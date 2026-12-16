@@ -1148,17 +1148,22 @@ function hlRetryOrder(all, byId) {
   }
   return ordered;
 }
-/* A floor moves when a reply gets a sequence number. With no visible saved messages it sorts before saved history. */
-function hlEntryActivity(x, replies) {
-  let seq = x.m.seq;
-  if (replies) {
-    seq ??= 0;
-    for (const reply of replies) seq = Math.max(seq, reply.m.seq ?? 0);
-  }
-  if (seq != null || (x.m.thread && x.m.thread !== x.m.id)) return { live: 0, order: seq ?? 0 };
-  return { live: 1, order: x.turn?.startedAt ?? x.m.createdAt ?? 0 };
+/* A floor moves when a saved reply gets a sequence number, or when a running turn starts or refreshes past its activity window. */
+function hlEntryActivity(x, replies, t) {
+  let best = null;
+  const take = function (candidate) {
+    if (!best || hlCompareActivity(candidate, best) > 0) best = candidate;
+  };
+  const inspect = function (entry) {
+    if (entry.m.seq != null) take({ seq: entry.m.seq, liveAt: 0, rank: 0 });
+    if (entry.turn) take(hlLiveActivity(t, entry.turn));
+  };
+  inspect(x);
+  if (replies) for (const reply of replies) inspect(reply);
+  if (best) return best;
+  if (replies || (x.m.thread && x.m.thread !== x.m.id)) return { seq: 0, liveAt: 0, rank: 0 };
+  return { seq: Infinity, liveAt: x.m.createdAt ?? 0, rank: 0 };
 }
-function hlCompareActivity(a, b) { return (a.live - b.live) || (a.order - b.order); }
 /* Structural stream plan without computing per-row Markdown/HTML (hlItem runs lazily only for dirty rows).
    Floors stay under their heads and sort by their latest saved message; timeline mode renders messages flat by seq. */
 function hlChatStreamPlan(t, all, live, archived, filtering) {
@@ -1204,7 +1209,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
   for (const x of ordered) {
     const mid = x.inFloor ? x.m.thread : x.m.id, replies = floors.get(mid);
     if (x.inFloor && (byId.has(mid) || replies[0] !== x)) continue;
-    const activity = hlEntryActivity(x, replies);
+    const activity = hlEntryActivity(x, replies, t);
     units.push({ x: x, mid: mid, replies: replies, activity: activity, index: units.length });
   }
   units.sort(function (a, b) { return hlCompareActivity(a.activity, b.activity) || (a.index - b.index); });
@@ -1876,7 +1881,9 @@ function hlLiveMessage(turn) {
     replyTo: turn.replyTo, thread: turn.thread, replyToDeleted: turn.replyToDeleted, threadDeleted: turn.threadDeleted };
 }
 function hlChatAllEntries(t) {
-  const live = Object.values(t.live).sort(function (a, b) { return a.startedAt - b.startedAt; });
+  const live = Object.values(t.live).sort(function (a, b) {
+    return hlCompareActivity(hlLiveActivity(t, a), hlLiveActivity(t, b)) || (a.startedAt - b.startedAt);
+  });
   const saved = new Set(t.messages.map(function (m) { return m.id; }));
   const all = t.messages.map(function (m) {
     const turn = t.live[m.id];

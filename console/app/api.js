@@ -27,7 +27,61 @@ function hlRunSyncParticipants(participants) {
   }
 }
 const HL_STREAM_ROW = pdlKeyed('hlStreamRow');
-let HL_STREAM_FAST = false, HL_STREAM_DIRTY = false, HL_MEMBERS_VER = 0, HL_OWNER_VER = 0;
+const HL_LIVE_ACTIVITY_MS = 30000;
+let HL_STREAM_FAST = false, HL_STREAM_DIRTY = false, HL_MEMBERS_VER = 0, HL_OWNER_VER = 0, HL_LIVE_ACTIVITY_RANK = 0;
+function hlLatestSavedSeq(t) {
+  let max = 0;
+  for (const m of (t?.messages || [])) {
+    if (m.seq != null && m.seq > max) max = m.seq;
+  }
+  return max;
+}
+function hlSeqAtTime(t, at) {
+  let max = 0;
+  const hasAt = typeof at === 'number' && isFinite(at);
+  for (const m of (t?.messages || [])) {
+    if (m.seq == null) continue;
+    if (!hasAt || m.createdAt == null || m.createdAt <= at) {
+      if (m.seq > max) max = m.seq;
+    }
+  }
+  return max;
+}
+/* Live activity tuple (seq, liveAt, rank): saved messages carry liveAt=0; running turns carry liveAt>=1 and
+   advance their activity anchor only on start or after HL_LIVE_ACTIVITY_MS without adding any timer. */
+function hlLiveActivity(t, turn) {
+  const seq = turn._actSeq != null ? turn._actSeq : hlSeqAtTime(t, turn.startedAt);
+  const at = turn._actAt != null ? turn._actAt : (turn.startedAt ?? 0);
+  return { seq: seq, liveAt: at > 0 ? at : 1, rank: turn._actRank || 0 };
+}
+function hlCompareActivity(a, b) {
+  return (a.seq - b.seq) || (a.liveAt - b.liveAt) || ((a.rank || 0) - (b.rank || 0));
+}
+function hlLiveStampActivity(t, turn, now) {
+  const ts = typeof now === 'number' ? now : Date.now();
+  turn._actSeq = hlLatestSavedSeq(t);
+  turn._actAt = ts;
+  turn._actRank = ++HL_LIVE_ACTIVITY_RANK;
+}
+function hlLiveTouchActivity(t, turn, now) {
+  if (!t || !turn) return false;
+  const ts = typeof now === 'number' ? now : Date.now();
+  const baseAt = turn._actAt != null ? turn._actAt : Math.min(ts, turn.startedAt ?? ts);
+  if (ts - baseAt < HL_LIVE_ACTIVITY_MS) return false;
+  const prev = hlLiveActivity(t, turn);
+  const latestSeq = hlLatestSavedSeq(t);
+  let moved = latestSeq > prev.seq;
+  if (!moved) {
+    for (const other of Object.values(t.live || {})) {
+      if (other === turn || other.messageId === turn.messageId) continue;
+      if (hlCompareActivity(hlLiveActivity(t, other), prev) >= 0) { moved = true; break; }
+    }
+  }
+  turn._actSeq = Math.max(prev.seq, latestSeq);
+  turn._actAt = ts;
+  turn._actRank = ++HL_LIVE_ACTIVITY_RANK;
+  return moved;
+}
 function hlStreamMarkDirty() { HL_STREAM_DIRTY = true; HL_STREAM_FAST = false; }
 function hlStreamTouch(mid) { if (mid) HL_STREAM_ROW.touch(mid); }
 function hlStreamTouchFast(mid) {
@@ -778,6 +832,9 @@ async function hlResyncTopic() {
           if (hlNewerStreamPart(part, turn.parts[i])) turn.parts[i] = part;
         });
         turn.model ||= seen.model;
+        if (seen._actSeq != null) turn._actSeq = seen._actSeq;
+        if (seen._actAt != null) turn._actAt = seen._actAt;
+        if (seen._actRank != null) turn._actRank = seen._actRank;
       }
       live[turn.messageId] = hlMarkDeletedRefs(turn);
     });
@@ -1029,6 +1086,7 @@ function hlConnect() {
     hlRunner(HL.busy, d.turn.topicId, d.turn.memberId, true);
     if (!t) return false;
     hlSyncChanged(t);
+    hlLiveStampActivity(t, d.turn, Date.now());
     t.live[d.turn.messageId] = d.turn;
     delete t.queuedRetries?.[d.turn.messageId];
     if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
@@ -1072,10 +1130,13 @@ function hlConnect() {
     return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;
   });
   on('turn.model', function (d) {
-    const turn = HL.topic?.id === d.topicId && HL.topic.live[d.messageId]; if (!turn || turn.turnId !== d.turnId) return false;
+    const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId]; if (!turn || turn.turnId !== d.turnId) return false;
+    const changed = turn.model !== d.model;
     turn.model = d.model;
+    const moved = changed && hlLiveTouchActivity(t, turn, Date.now());
     hlRunTouchMember(turn.memberId);
-    hlStreamTouchFast(d.messageId);
+    if (moved) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
+    else hlStreamTouchFast(d.messageId);
   });
   on('turn.stream', function (d) {
     const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];
@@ -1087,13 +1148,16 @@ function hlConnect() {
       else void hlResyncTopic();
       return false;
     }
+    let changed = false;
     if (d.part) {
-      if (!part || !hlNewerStreamPart(part, d.part)) turn.parts[d.index] = d.part;
+      if (!part || !hlNewerStreamPart(part, d.part)) { turn.parts[d.index] = d.part; changed = true; }
     } else {
-      part.text += d.delta.slice(part.text.length - offset);
+      const added = d.delta.slice(part.text.length - offset);
+      if (added) { part.text += added; changed = true; }
     }
+    const moved = changed && hlLiveTouchActivity(t, turn, Date.now());
     if (typeof hlViewShown === 'function' && hlViewShown('run')) hlRunTouchMember(turn.memberId);
-    if (d.part && d.part.type !== 'text' && d.part.type !== 'thinking' && d.part.type !== 'tool') { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
+    if (moved || (d.part && d.part.type !== 'text' && d.part.type !== 'thinking' && d.part.type !== 'tool')) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
   });
   on('turn.ended', function (d) {
@@ -1145,6 +1209,7 @@ function hlConnect() {
       const turn = t?.live[m.id];
       if (turn && turn.turnId === m.turnId) {
         turn.parts = m.parts;
+        hlLiveTouchActivity(t, turn, Date.now());
         hlSyncChanged(t);
         hlStreamMarkDirty();
         return true;

@@ -10238,13 +10238,13 @@ test('deleting a streaming reply’s trigger keeps new main-line messages below 
   nav.run("HL.topic.messages.push(makeMessage('next-main', 6))");
   assert.deepEqual(order(), ['earlier-main', 'head', 'prior', 'writing', 'new-main', 'next-main']);
   nav.run("remove('head'); remove('prior')");
-  assert.deepEqual(order(), ['deleted-head:head', 'writing', 'earlier-main', 'new-main', 'next-main'],
-    'a floor with no visible saved messages remains visible ahead of saved history');
+  assert.deepEqual(order(), ['earlier-main', 'deleted-head:head', 'writing', 'new-main', 'next-main'],
+    'a deleted-head floor with a live reply keeps its live activity position between earlier and newer messages');
   nav.run(`
     HL.topic.live.detached = { messageId: 'detached', turnId: 'turn_d', memberId: 'agy', startedAt: 70,
       seq: null, read: ['next-main'], parts: [] };
   `);
-  assert.deepEqual(order(), ['deleted-head:head', 'writing', 'earlier-main', 'new-main', 'next-main', 'detached'],
+  assert.deepEqual(order(), ['earlier-main', 'deleted-head:head', 'writing', 'new-main', 'next-main', 'detached'],
     'a standalone streaming reply still appears at the end');
 });
 
@@ -18261,4 +18261,200 @@ test('participants SSE burst coalesces to one request, skips unchanged redraws, 
   assert.equal(res.afterUnchangedBurst.participantsAdded, 1, 'burst of 4 SSE events must coalesce into 1 /participants request');
   assert.equal(res.afterChanged.participantsAdded, 1);
   assert.ok(res.afterChanged.draws >= 1, 'changed participants snapshot must schedule redraw');
+});
+
+test('streaming turns float old floors on start, refresh activity on 30s window without timers, settle immediately, and survive resync', async () => {
+  const { run } = messageNavigation();
+  run(`
+    let clock = 100000;
+    Date.now = () => clock;
+    let timersAdded = 0;
+    const origSetTimeout = setTimeout;
+    setTimeout = (...args) => { timersAdded++; return origSetTimeout(...args); };
+    const listeners = new Map();
+    globalThis.EventSource = class {
+      addEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).concat(fn)); }
+      close() {}
+    };
+    globalThis.setInterval = (...args) => { timersAdded++; return 0; };
+    hlRender = () => {};
+    hlDrawSoon = () => {};
+    hlParticipantsReadSoon = () => {};
+    hlParticipantsRead = () => {};
+    hlRunTouchMember = () => {};
+    hlRunTouchAll = () => {};
+    hlEnsureFloor = () => {};
+    hlListen();
+    const emit = (type, data) => (listeners.get(type) || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
+
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'a', name: 'A', handle: 'a', enabled: true, kind: 'agent' },
+      { id: 'b', name: 'B', handle: 'b', enabled: true, kind: 'agent' },
+    ];
+    fixtureTopics([{ id: 'top_stream', title: '流式排序', archivedAt: null }]);
+    HL.topic = {
+      id: 'top_stream', chatView: 'floors', text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(['f1', 'f2']), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 10,
+      messages: [
+        { id: 'f1', seq: 1, createdAt: 1000, from: { kind: 'member', id: 'owner' }, content: '旧楼1', parts: [] },
+        { id: 'f1_r1', seq: 2, createdAt: 2000, from: { kind: 'member', id: 'a' }, content: '旧回复1', parts: [], thread: 'f1', replyTo: 'f1' },
+        { id: 'f2', seq: 3, createdAt: 3000, from: { kind: 'member', id: 'owner' }, content: '旧楼2', parts: [] },
+        { id: 'recent', seq: 4, createdAt: 4000, from: { kind: 'member', id: 'owner' }, content: '最新消息', parts: [] },
+      ],
+    };
+    const mids = () => {
+      const items = VM.hlStream().items;
+      HL_STREAM_DIRTY = false;
+      HL_STREAM_FAST = false;
+      return items.map(i => i.mid);
+    };
+    globalThis._test = { emit, mids, setClock: (v) => { clock = v; }, getTimers: () => timersAdded, resetTimers: () => { timersAdded = 0; } };
+  `);
+
+  const mids = () => JSON.parse(run('JSON.stringify(_test.mids())'));
+  assert.deepEqual(mids(), ['f1', 'f1_r1', 'f2', 'recent']);
+
+  // 1. Old floor f1 gets a live turn -> immediately floats to bottom below recent, with 0 extra timers.
+  run(`
+    _test.resetTimers();
+    _test.emit('turn.started', { turn: { turnId: 'ta', topicId: 'top_stream', messageId: 'live_a', memberId: 'a',
+      thread: 'f1', replyTo: 'f1_r1', startedAt: 100000, parts: [] } });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), true);
+  assert.equal(run('_test.getTimers()'), 0, 'turn.started must not schedule activity timers');
+  assert.deepEqual(mids(), ['f2', 'recent', 'f1', 'f1_r1', 'live_a']);
+
+  // 2. Concurrent live floor f2 starts 5s later -> floats below f1.
+  run(`
+    _test.setClock(105000);
+    _test.emit('turn.started', { turn: { turnId: 'tb', topicId: 'top_stream', messageId: 'live_b', memberId: 'b',
+      thread: 'f2', replyTo: 'f2', startedAt: 105000, parts: [] } });
+  `);
+  assert.deepEqual(mids(), ['recent', 'f1', 'f1_r1', 'live_a', 'f2', 'live_b']);
+
+  // 3. Within 30s window, streaming chunks on f1 update body immediately via fast path without reordering or timers.
+  run(`
+    _test.resetTimers();
+    _test.setClock(120000);
+    _test.emit('turn.stream', { topicId: 'top_stream', turnId: 'ta', messageId: 'live_a', index: 0, part: { type: 'text', text: '第一段' } });
+    _test.setClock(129999);
+    _test.emit('turn.stream', { topicId: 'top_stream', turnId: 'ta', messageId: 'live_a', index: 0, offset: 3, delta: '继续' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), false, 'within 30s window stream deltas must stay on fast path');
+  assert.equal(run('HL_STREAM_FAST'), true);
+  assert.equal(run('_test.getTimers()'), 0, 'turn.stream must not schedule activity timers');
+  assert.equal(run('HL.topic.live.live_a.parts[0].text'), '第一段继续', 'streaming body updates immediately without throttling');
+  assert.deepEqual(mids(), ['recent', 'f1', 'f1_r1', 'live_a', 'f2', 'live_b']);
+
+  // 4. Duplicate/no-op delta past 30s does NOT falsely reorder f1.
+  run(`
+    _test.setClock(130500);
+    _test.emit('turn.stream', { topicId: 'top_stream', turnId: 'ta', messageId: 'live_a', index: 0, offset: 3, delta: '继续' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), false, 'duplicate delta must not advance activity');
+  assert.deepEqual(mids(), ['recent', 'f1', 'f1_r1', 'live_a', 'f2', 'live_b']);
+
+  // 5. Real new content on f1 at >= 30s floats f1 below f2.
+  run(`
+    _test.emit('turn.stream', { topicId: 'top_stream', turnId: 'ta', messageId: 'live_a', index: 0, offset: 5, delta: '更新' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), true, 'real stream activity at >= 30s refreshes floor order');
+  assert.deepEqual(mids(), ['recent', 'f2', 'live_b', 'f1', 'f1_r1', 'live_a']);
+
+  // 6. When f1 is already strictly at the bottom and crosses another 30s window, fast path stays intact (no redundant dirty).
+  run(`
+    _test.setClock(161000);
+    _test.emit('turn.stream', { topicId: 'top_stream', turnId: 'ta', messageId: 'live_a', index: 0, offset: 7, delta: '再追加' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), false, 'already-bottom turn skips structural dirty while resetting window');
+  assert.equal(run('HL.topic.live.live_a._actAt'), 161000);
+
+  // 7. A new saved message arrives at seq 5 -> stays below f1 until f1 crosses another 30s window.
+  run(`
+    _test.setClock(165000);
+    _test.emit('message.appended', { message: { id: 'm5', topicId: 'top_stream', seq: 5, createdAt: 165000,
+      from: { kind: 'member', id: 'owner' }, content: '插话', parts: [] } });
+  `);
+  assert.deepEqual(mids(), ['recent', 'f2', 'live_b', 'f1', 'f1_r1', 'live_a', 'm5']);
+
+  // 8. Resync preserves refreshed activity anchors (f1 stays below f2, not snapped back to startedAt order).
+  await run(`(async () => {
+    hlFetch = async () => ({
+      through: 5,
+      messages: HL.topic.messages.slice(),
+      live: [
+        { turnId: 'ta', topicId: 'top_stream', messageId: 'live_a', memberId: 'a', thread: 'f1', replyTo: 'f1_r1', startedAt: 100000, parts: [] },
+        { turnId: 'tb', topicId: 'top_stream', messageId: 'live_b', memberId: 'b', thread: 'f2', replyTo: 'f2', startedAt: 105000, parts: [] },
+      ],
+      unread: [], queuedRetries: [], turns: [],
+    });
+    S.route = 'chat';
+    await hlResyncTopic();
+  })()`);
+  assert.deepEqual(mids(), ['recent', 'f2', 'live_b', 'f1', 'f1_r1', 'live_a', 'm5'], 'resync preserves live activity anchors');
+
+  // 9. Inside the same floor (and timeline tail): two concurrent live turns swap only after >= 30s window.
+  run(`
+    _test.setClock(200000);
+    _test.emit('turn.started', { turn: { turnId: 'tc', topicId: 'top_stream', messageId: 'live_c', memberId: 'b',
+      thread: 'f1', replyTo: 'f1_r1', startedAt: 200000, parts: [] } });
+  `);
+  assert.deepEqual(mids(), ['recent', 'f2', 'live_b', 'm5', 'f1', 'f1_r1', 'live_a', 'live_c'],
+    'new live turn in f1 floats f1 below m5 and appends after live_a inside f1');
+  run(`
+    _test.setClock(210000);
+    _test.emit('turn.stream', { topicId: 'top_stream', turnId: 'ta', messageId: 'live_a', index: 0, offset: 10, delta: '!' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), true, 'live_a crossed >= 30s since 161000 and sits above live_c');
+  assert.deepEqual(mids(), ['recent', 'f2', 'live_b', 'm5', 'f1', 'f1_r1', 'live_c', 'live_a'],
+    'inside the same floor, live_a floats below live_c once past 30s');
+
+  // 10. Timeline view keeps saved messages strictly by seq while ordering the live tail by activity.
+  run(`HL.topic.chatView = 'timeline'; hlStreamMarkDirty();`);
+  assert.deepEqual(mids(), ['f1', 'f1_r1', 'f2', 'recent', 'm5', 'live_b', 'live_c', 'live_a']);
+  run(`HL.topic.chatView = 'floors'; hlStreamMarkDirty();`);
+
+  // 11. Terminal turn.ended ALWAYS updates immediately even inside the 30s window.
+  run(`
+    _test.setClock(212000);
+    _test.emit('turn.ended', {
+      turn: { id: 'tb', topicId: 'top_stream', memberId: 'b', replyId: 'live_b', startedAt: 105000, endedAt: 212000, status: 'completed' },
+      message: { id: 'live_b', topicId: 'top_stream', seq: 6, createdAt: 212000, from: { kind: 'member', id: 'b' },
+        content: 'B 完成', parts: [], thread: 'f2', replyTo: 'f2', turnId: 'tb', status: 'completed' },
+    });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), true, 'turn.ended must always trigger structural update');
+  assert.deepEqual(mids(), ['recent', 'm5', 'f1', 'f1_r1', 'live_c', 'live_a', 'f2', 'live_b'],
+    'settled floor f2 moves immediately to seq 6 at the bottom');
+
+  // 12. In-place retry on an older saved message floats its floor on start and returns cleanly on end.
+  run(`
+    _test.setClock(220000);
+    _test.emit('turn.started', { turn: { turnId: 'tr', topicId: 'top_stream', messageId: 'recent', seq: 4, memberId: 'a',
+      startedAt: 220000, parts: [] } });
+  `);
+  assert.deepEqual(mids(), ['m5', 'f1', 'f1_r1', 'live_c', 'live_a', 'f2', 'live_b', 'recent'],
+    'in-place retry floats its message to the bottom while running');
+  run(`
+    _test.setClock(221000);
+    _test.emit('turn.ended', {
+      turn: { id: 'tr', topicId: 'top_stream', memberId: 'a', replyId: 'recent', startedAt: 220000, endedAt: 221000, status: 'completed' },
+      message: { id: 'recent', topicId: 'top_stream', seq: 4, createdAt: 4000, from: { kind: 'member', id: 'owner' },
+        content: '最新消息', parts: [], turnId: 'tr', status: 'completed' },
+    });
+  `);
+  assert.deepEqual(mids(), ['recent', 'm5', 'f1', 'f1_r1', 'live_c', 'live_a', 'f2', 'live_b'],
+    'after in-place retry ends, message returns to its saved seq position');
+
+  // 13. Fresh snapshot without turn.started floats an old floor using hlSeqAtTime(startedAt) while keeping newer saved messages below it.
+  run(`
+    HL.topic.live = {
+      fresh_live: { turnId: 'tf', topicId: 'top_stream', messageId: 'fresh_live', memberId: 'a',
+        thread: 'f1', replyTo: 'f1_r1', startedAt: 170000, parts: [] },
+    };
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['recent', 'm5', 'f1', 'f1_r1', 'fresh_live', 'f2', 'live_b'],
+    'freshly loaded live reply (startedAt 170000) floats old floor f1 below m5 (165000) while staying above f2/live_b (212000)');
 });
