@@ -19,7 +19,7 @@ test('the plans page and workbench share search, counted states, lineage and row
   const { views, rows, inserts } = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
   assert.equal(views['page.plans'].blocks[1].id, 'hl.plans');
   assert.equal(views['ws.plans'].blocks[0].id, 'hl.plans');
-  const [sections, search, states, , , graph, list, settings] = views['hl.plans'].blocks;
+  const [sections, search, states, doingSummary, , , graph, list, settings] = views['hl.plans'].blocks;
   assert.deepEqual([sections.items[0].type, settings.id, settings.when], ['seg', 'config.group', '$.settingsShown']);
   assert.equal(search.type, 'toolbar');
   assert.equal(search.items[0].use, 'labelSearch');
@@ -27,16 +27,17 @@ test('the plans page and workbench share search, counted states, lineage and row
     ['select', 'plugin:plans/hlPlansGroupBy', '$.list']);
   assert.equal(search.items[2].act, 'plugin:plans/hlPlansToggleView');
   assert.deepEqual([states.type, states.items.map((item: { type: string }) => item.type)], ['toolbar', ['seg']]);
+  assert.deepEqual([doingSummary.type, doingSummary.text], ['text', '$.doingSummary']);
   assert.deepEqual([graph.use, graph.when, list.when], ['graph', '$.graph', '$.list']);
   assert.equal(list.row, 'plans.row', 'the board and the overview share one row template');
   const row = rows['plans.row'];
   assert.equal(row.cols, undefined, 'the plan actions use the standard hover area');
   assert.deepEqual(row.acts.map((action: { act: string }) => action.act), [
-    'plugin:plans/hlPlanEdit', 'hlGo', 'plugin:plans/hlPlanDone', 'plugin:plans/hlPlanSuspend', 'plugin:plans/hlPlanDrop',
+    'plugin:plans/hlPlanEdit', 'hlGo', 'plugin:plans/hlPlanDone', 'plugin:plans/hlPlanDefer', 'plugin:plans/hlPlanDrop',
   ]);
   assert.equal(row.acts[1].label, '@goLabel');
   assert.equal(row.acts[2].when, '@canDone');
-  assert.equal(row.acts[3].when, '@canSuspend');
+  assert.equal(row.acts[3].when, '@canDefer');
   assert.equal(row.acts[4].why.of, '@dropped');
   // The overview gets an "in progress" section from the plugin, with the same rows, and none when nothing is in progress.
   const overview = inserts.find((insert: { anchor: string }) => insert.anchor === 'overview.sections');
@@ -172,7 +173,7 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
     `user: 开始做一条规划：「第一件」（${first}）`, `- 它记在主题「提的地方」（${home.id}）里。`,
     `- 出处：[用户：「这个以后再做」](#chat-${home.id}/${raised.id})，消息编号 ${raised.id}，用 message_get 读全文`,
     '- 交给别人等待复核、验收或答复时，用 plan_set 的 waiting: { on, why } 声明，恢复推进时填 waiting: null。',
-    `- 合入或上线验收后，用 plan_set 回写同一条 ${first} 为 done，where 填验收回执消息编号。暂缓就挂起或改回 later 并写原因；放弃用 dropped 写原因。`,
+    `- 合入或上线验收后，用 plan_set 回写同一条 ${first} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
   ].join('\n'));
   assert.match(t.history(child.id)[1]!, /^pat: /);
   const kickoff = t.messages.page(child.id)[0]!;
@@ -218,7 +219,9 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
 
 test('noting, changing, starting or mentioning a plan tells the console its topic’s plans changed', async () => {
   const t = await testHost();
-  const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处' })];
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  t.a2a.hold(true);
+  const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处', defaultMember: ann.id })];
   const changed: string[][] = [];
   t.watchPush('plans.changed', (event) => changed.push((event as { topicIds: string[] }).topicIds.sort()));
   const id = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '一件事', doc: summaryDoc(home) })).body.id as string;
@@ -274,7 +277,9 @@ test('saving an arrangement is quiet; starting in an existing topic delivers the
   const answer = t.messages.page(work.id).findLast((message) => message.from.id === pat.id)!;
   assert.deepEqual([started.id, started.state, started.at, started.jump], [id, 'doing', work.id, { kind: 'current', url: address.message(work.id, answer.id) }],
     'the row jumps to where the assignee last spoke on it; the handoff stays in the trail');
-  assert.equal(started.responsible, pat.id);
+  assert.equal(started.assignee, pat.id);
+  assert.equal(started.handler, pat.id);
+  assert.equal(started.createdBy, ann.id);
   assert.deepEqual(events, [[home.id, work.id].sort()]);
 });
 
@@ -285,14 +290,11 @@ test('a saved new-topic arrangement creates one child under its chosen parent wh
   const home = t.topics.create({ title: '需求' });
   const parent = t.topics.create({ title: '项目' });
   const { body: plan } = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
-    title: '子题的任务', doc: summaryDoc(home), dispatch: { mode: 'new', parent: parent.id, member: ann.id }, suspended: true,
+    title: '子题的任务', doc: summaryDoc(home), dispatch: { mode: 'new', parent: parent.id, member: ann.id },
   });
   const start = () => api(t, 'POST', `/api/plans/${plan.id}/start`, {});
   const children = () => t.topics.list().filter((topic) => topic.parentId === parent.id);
   assert.equal(children().length, 0);
-  assert.match((await start()).body.error, /已暂挂/);
-  assert.equal(children().length, 0);
-  assert.equal((await api(t, 'PATCH', `/api/plans/${plan.id}`, { suspended: false })).status, 200);
   const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
   t.config.set('settings', 'a2a.autoAllow', false);
   t.config.set('settings', 'a2a.maxDepth', 1);
@@ -643,18 +645,15 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
   assert.deepEqual([first.state, first.at, first.trigger, first.from.message], ['doing', home!.id, 'approved', address.message(home!.id, original.id)]);
   const pages = async () => (await t.host.runtime.implementations('memory')[0]!.value.search('EvidenceQuasar', { kinds: ['page'] })).hits.filter((hit) => /:plans(?:-closed)?$/.test(hit.id) && hit.text.includes('EvidenceQuasar')).map((hit) => hit.id).sort();
   assert.deepEqual(await pages(), ['page:' + home!.id + ':plans']);
-  const edited = await api(t, 'PATCH', path, { at: work!.id, topic: moved!.id, description: 'Details', dependencies: 'CI', when: 'Friday', suspended: true, why: 'waiting' });
+  const edited = await api(t, 'PATCH', path, { at: work!.id, topic: moved!.id, description: 'Details', dependencies: 'CI', when: 'Friday', why: 'waiting' });
   assert.equal(edited.status, 200);
   assert.equal(edited.body.at, work!.id);
   assert.deepEqual(changes.splice(0), [[home!.id], [home!.id, work!.id, moved!.id].sort()]);
   assert.deepEqual(await pages(), [work, moved].map((topic) => 'page:' + topic!.id + ':plans').sort());
-  assert.equal((await api(t, 'PATCH', path, { suspended: true })).status, 200);
   assert.equal((await api(t, 'PATCH', path, { state: 'dropped', why: '  ' })).status, 400);
   assert.deepEqual(changes, []);
   assert.match(await tool(t, work!.id, ann.id, 'plans', 'plan_set', { id, state: 'done', where: receipt.id }), /做完/);
   const closed = (await api(t, 'GET', '/api/plans?state=done')).body;
-  assert.equal(closed[0].suspended, undefined);
-  assert.ok(closed[0].trail.some((s: Plan['trail'][number]) => s.what === 'suspended'));
   assert.deepEqual(closed.map((p: Plan) => [p.id, p.from.message, p.trail.findLast((s) => s.what === 'done')?.where]),
     [[id, address.message(home!.id, original.id), address.message(work!.id, receipt.id)]]);
   assert.deepEqual(await pages(), [work, moved].map((topic) => 'page:' + topic!.id + ':plans-closed').sort());
@@ -700,22 +699,24 @@ test('a plan completed without a handoff links to its receipt, then its survivin
   assert.deepEqual((await completed()).jump, { kind: 'work', url: address.topic(work.id) });
 });
 
-test('dropping a suspended plan ends the hold and reopening preserves its history', async (ctx) => {
+test('dropping an active plan records why and reopening to later preserves its history and assignee', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  t.a2a.hold(true);
   const home = t.topics.create({ title: 'Work' });
-  const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Waiting', doc: summaryDoc(home), state: 'doing', suspended: true })).body;
+  const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Waiting', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', '/api/plans/' + id + '/start', { topic: home.id, member: ann.id });
   const path = '/api/plans/' + id;
   const dropped = await api(t, 'PATCH', path, { state: 'dropped', why: 'Superseded' });
   assert.equal(dropped.status, 200);
-  assert.equal(dropped.body.suspended, undefined);
-  assert.deepEqual(dropped.body.trail.map((s: Plan['trail'][number]) => s.what), ['noted', 'started', 'suspended', 'dropped']);
+  assert.deepEqual(dropped.body.trail.map((s: Plan['trail'][number]) => s.what), ['noted', 'started', 'dropped']);
   const reopened = (await api(t, 'PATCH', path, { state: 'later' })).body;
-  assert.deepEqual([reopened.state, reopened.suspended, reopened.at], ['later', undefined, undefined]);
+  assert.deepEqual([reopened.state, reopened.at, reopened.assignee], ['later', undefined, ann.id]);
   assert.equal(reopened.trail.at(-2).why, 'Superseded');
 });
 
-test('dependency references follow their plans, and an elapsed date maintains one dismissible notice', async (ctx) => {
+test('dependency references follow their plans, both prerequisites and when must be met, and an elapsed date maintains one per-plan notice', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   const home = t.topics.create({ title: 'Work' }), other = t.topics.create({ title: 'Dependencies' });
@@ -724,7 +725,7 @@ test('dependency references follow their plans, and an elapsed date maintains on
   const set = (id: string, patch: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + id, patch);
   const read = async (id: string) => (await api(t, 'GET', '/api/plans?topic=' + home.id)).body.find((item: Plan) => item.id === id);
   const notices = t.host.runtime.get('notices');
-  const attention = () => notices.list().find(({ key }) => key === 'plans.attention');
+  const itemNotice = (id: string) => notices.list().find(({ key }) => key === `plans.item:${id}`);
   const prereq = await note(other, 'Finish the prerequisite');
   const legacy = await note(home, 'Manual timing', { dependencies: 'coordinate with the team', when: 'after 2026-11-01' });
   const dated = await note(home, 'Start after prerequisite', {
@@ -734,33 +735,34 @@ test('dependency references follow their plans, and an elapsed date maintains on
   assert.equal((await read(dated.id)).ready, undefined);
   assert.deepEqual((await read(dated.id)).prerequisites, [prereq.id]);
   assert.equal((await read(dated.id)).due, undefined);
+  assert.equal((await read(dated.id)).laterBucket, 'conditions');
   assert.equal((await read(legacy.id)).due, undefined);
   assert.equal((await read(legacy.id)).ready, undefined);
+  assert.equal((await read(legacy.id)).laterBucket, 'conditions');
   await set(prereq.id, { state: 'done' });
-  assert.equal((await read(dated.id)).ready, true, 'references work across books and a topic-filtered list');
-  assert.equal(attention(), undefined, 'dependency readiness is a board signal');
+  assert.equal((await read(dated.id)).ready, undefined, 'when is still in the future so unified readiness waits for both');
+  assert.equal((await read(dated.id)).laterBucket, 'conditions');
+  assert.equal(itemNotice(dated.id), undefined, 'dependency readiness is a board signal');
   await set(dated.id, { when: new Date(Date.now() + 1200).toISOString() });
-  await until(() => !!attention(), 'the due timer to publish without a write or a browser');
-  const card = attention()!;
+  await until(() => !!itemNotice(dated.id), 'the due timer to publish a per-plan notice without a write or a browser');
+  const card = itemNotice(dated.id)!;
   assert.match(card.text, /已到期/);
-  assert.equal(card.open, 'plans/attention');
+  assert.equal(card.open, `plans/${dated.id}`);
   assert.equal((await read(dated.id)).due, true);
+  assert.equal((await read(dated.id)).ready, true, 'both prerequisite and due time are now met');
+  assert.equal((await read(dated.id)).laterBucket, 'ready');
   const alsoDue = await note(home, 'A second date', { when: '2020-01-01T00:00:00Z' });
-  assert.equal(attention()?.id, card.id);
-  assert.match(attention()!.text, /2 条规划/);
-  await set(alsoDue.id, { suspended: true, why: 'Await review' });
-  assert.doesNotMatch(attention()!.text, /second date/);
+  assert.ok(itemNotice(alsoDue.id), 'each due plan gets its own per-plan notice');
+  assert.notEqual(itemNotice(alsoDue.id)?.id, card.id);
   notices.remove(card.id);
   await set(legacy.id, { title: 'Keep manual timing' });
-  assert.equal(attention(), undefined, 'the same reminder does not nag again');
+  assert.equal(itemNotice(dated.id), undefined, 'dismissing a per-plan notice does not recreate it on unrelated edits');
   await set(dated.id, { dependencies: '#plans/plan_missing' });
   assert.equal((await read(dated.id)).ready, undefined);
   await set(dated.id, { when: '' });
-  assert.equal(attention(), undefined);
-  await set(alsoDue.id, { suspended: false });
-  assert.match(attention()!.text, /second date/);
+  assert.equal(itemNotice(dated.id), undefined);
   await set(alsoDue.id, { state: 'done' });
-  assert.equal(attention(), undefined, 'the source removes its resolved notice');
+  assert.equal(itemNotice(alsoDue.id), undefined, 'the source removes its resolved notice');
 });
 
 test('plans can share prerequisites across topics and reject newly introduced cycles', async (ctx) => {
@@ -824,7 +826,7 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
   })).body;
   const get = async () => (await api(t, 'GET', '/api/plans')).body.find((plan: Plan) => plan.id === id);
   const set = (details: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + id, details);
-  const attention = () => runtime.get('notices').list().find(({ key }) => key === 'plans.attention');
+  const attention = () => runtime.get('notices').list().find(({ key }) => key === `plans.item:${id}`);
 
   t.a2a.hold(true);
   const kickoff = (await api(t, 'POST', '/api/plans/' + id + '/start', { topic: work.id, member: ann.id })).body;
@@ -847,7 +849,7 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
 
   t.members.save({ ...ann, enabled: false });
   assert.deepEqual((await get()).activity, { kind: 'blocked', reason: 'unavailable', detail: '这个成员不存在或已停用' });
-  assert.match(attention()!.text, /受阻/);
+  assert.match(attention()!.text, /已停用/);
   const moved = (await set({ member: pat.id })).body;
   assert.equal(moved.at, work.id);
   assert.equal(moved.dispatch, undefined, 'reassignment never rewrites the preset');
@@ -860,8 +862,8 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
   assert.equal((await get()).jump.url, moved.jump.url, 'repeating the request sends nothing');
   t.topics.update(work.id, { members: [ann.id] });
   assert.deepEqual((await get()).activity, { kind: 'blocked', reason: 'unavailable', detail: '这个成员不在这个主题的成员名单里' });
-  await set({ suspended: true, why: '等待 Pat 回到承接主题' });
-  assert.equal((await get()).state, 'doing');
+  await set({ state: 'later', why: '等待 Pat 回到承接主题' });
+  assert.equal((await get()).state, 'later');
   assert.equal((await get()).activity, undefined);
   assert.equal(kept(t, home.id)[0]!.trail.at(-1)?.why, '等待 Pat 回到承接主题');
   assert.equal(attention(), undefined);
@@ -869,7 +871,7 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
   release();
 });
 
-test('a dispatch acknowledgment does not hand the plan back, and a new work turn clears inferred waiting', async (ctx) => {
+test('a dispatch acknowledgment marks work active, and an explicit wait overrides until returned', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -885,41 +887,38 @@ test('a dispatch acknowledgment does not hand the plan back, and a new work turn
   const queued = await read();
   const handoff = queued.jump.url.split('/')[1];
   assert.equal(t.messages.get(handoff)?.from.id, pat.id);
-  assert.deepEqual([queued.activity, queued.waitingOn], [{ kind: 'advancing', reason: 'unread' }, undefined]);
+  assert.deepEqual([queued.activity, queued.handler], [{ kind: 'advancing', reason: 'unread' }, ann.id]);
 
   const release = pauseTurnInput(t);
   ctx.after(release);
   t.a2a.hold(false);
   await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === ann.id), 'the assigned member to start');
   const live = await read();
-  assert.deepEqual([live.activity, live.waitingOn], [{ kind: 'advancing', reason: 'turn' }, undefined]);
+  assert.deepEqual([live.activity, live.handler], [{ kind: 'advancing', reason: 'turn' }, ann.id]);
   release();
   await idle(t, work.id);
 
   const ack = await read();
   assert.ok(ack.lastWorkAt);
-  assert.deepEqual([ack.activity, ack.waitingOn], [undefined, undefined]);
+  assert.deepEqual([ack.activity, ack.handler], [undefined, ann.id]);
 
+  // Casual chatter in the floor does not infer a wait; only explicit waiting changes handler.
   const review = t.a2a.send({ topicId: work.id, fromTopic: work.id, from: { kind: 'member', id: pat.id }, targets: [ann.id],
     replyTo: handoff, content: 'Is it ready for review?\n!say 已交付，请复核。' }).message;
   await until(() => t.a2a.turns(work.id, 2).some((turn) => t.messages.get(turn.replyId)?.replyTo === review.id && turn.status === 'completed'), 'the review reply');
-  const waiting = await read();
-  assert.deepEqual([waiting.activity, waiting.waitingOn], [{ kind: 'waiting', reason: 'reply' }, pat.id]);
+  const afterChatter = await read();
+  assert.deepEqual([afterChatter.activity, afterChatter.handler], [undefined, ann.id]);
 
-  const resume = pauseTurnInput(t);
-  ctx.after(resume);
-  t.a2a.send({ topicId: work.id, from: { kind: 'system', id: 'resume' }, targets: [ann.id],
-    replyTo: handoff, content: 'Continue work\n!say NO_REPLY' });
-  await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === ann.id), 'the follow-up turn to start');
-  const running = await read();
-  assert.deepEqual([running.activity, running.waitingOn], [{ kind: 'advancing', reason: 'turn' }, undefined]);
-  resume();
-  await idle(t, work.id);
-  const resumed = await read();
-  assert.deepEqual([resumed.activity, resumed.waitingOn], [undefined, undefined]);
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '待复核' } });
+  const declared = await read();
+  assert.deepEqual([declared.activity, declared.handler], [{ kind: 'waiting', reason: 'declared' }, pat.id]);
+
+  await tool(t, work.id, pat.id, 'plans', 'plan_set', { id, waiting: null });
+  const returned = await read();
+  assert.deepEqual([returned.waiting, returned.handler], [undefined, ann.id]);
 });
 
-test('an in-place retry can name a reviewer in the original reply', async (ctx) => {
+test('an in-place retry keeps the original reply timestamp and clears failure on completion', async (ctx) => {
   let attempts = 0;
   const t = await testHost(undefined, [{
     name: 'plans-retry-fixture',
@@ -957,13 +956,13 @@ test('an in-place retry can name a reviewer in the original reply', async (ctx) 
   assert.ok(reply.createdAt < turn.startedAt, 'the reply keeps its old timestamp');
   t.a2a.markRead(work.id, 'owner', reply.id);
   const plan = (await api(t, 'GET', '/api/plans')).body.find((item: Plan) => item.id === id);
-  assert.deepEqual([plan.activity, plan.waitingOn], [{ kind: 'waiting', reason: 'reply' }, 'owner']);
+  assert.equal(plan.activity, undefined, 'retry clears the failed state without inventing an inferred wait');
+  assert.equal(plan.handler, ann.id);
 });
 
-test('a reply that hands the plan to someone waits for them, and a plan marked as started without work is flagged', async (ctx) => {
+test('a plan marked as started without work is flagged after stallMinutes, and explicit wait is not cleared by system/plugin lines', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
-  const { runtime } = t.host;
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const home = t.topics.create({ title: 'Requirements' }), work = t.topics.create({ title: 'Delivery' });
   const owner = { kind: 'member' as const, id: 'owner' };
@@ -975,20 +974,17 @@ test('a reply that hands the plan to someone waits for them, and a plan marked a
   };
   const minutes = (n: number) => n * 60 * 1000;
 
-  const review = await create({ title: 'Reviewed work', description: `Build it\n!say (at)${t.members.get(owner.id)!.handle} 已交付，请验收` });
+  const review = await create({ title: 'Reviewed work', description: 'Build it' });
   const handoff = (await api(t, 'POST', '/api/plans/' + review + '/start', { topic: work.id, member: ann.id })).body.jump.url.split('/')[1];
   await until(() => t.a2a.live(work.id).length === 0 && !!t.a2a.turns(work.id, 1)[0]?.replyId, 'the delivery reply');
-  const delivered = t.messages.get(t.a2a.turns(work.id, 1)[0]!.replyId!)!;
-  assert.equal(delivered.replyTo, handoff);
-  assert.deepEqual(delivered.to, [owner.id]);
-  t.a2a.markRead(work.id, owner.id, delivered.id);
-  assert.deepEqual([(await read(review)).activity, (await read(review)).waitingOn], [{ kind: 'waiting', reason: 'reply' }, 'owner']);
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: review, waiting: { on: '@me', why: '已交付，请验收' } });
+  assert.deepEqual((await read(review)).activity, { kind: 'waiting', reason: 'declared' });
   const late = await read(review, minutes(61));
-  assert.deepEqual([late.activity, late.waitingOn], [{ kind: 'stalled', reason: 'reply' }, 'owner']);
+  assert.deepEqual(late.activity, { kind: 'stalled', reason: 'declared' });
   t.messages.publish({ topicId: work.id, from: { kind: 'system', id: 'restart' }, content: '宿主要重启', replyTo: handoff });
-  assert.equal((await read(review, minutes(61))).waitingOn, 'owner', 'a host notice on the floor is not an answer');
+  assert.equal((await list()).find((p) => p.id === review)?.waiting?.on, 'owner', 'a host notice on the floor is not an answer');
   t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'plans' }, content: '规划提醒', replyTo: handoff });
-  assert.equal((await read(review, minutes(61))).waitingOn, 'owner', 'nor is a plugin member posting there');
+  assert.equal((await list()).find((p) => p.id === review)?.waiting?.on, 'owner', 'nor is a plugin member posting there');
 
   const ask = t.messages.publish({ topicId: work.id, from: owner, content: 'Tidy up later' });
   await tool(t, work.id, ann.id, 'plans', 'plan_note', { title: 'Marked only', state: 'doing', message: ask.id });
@@ -999,24 +995,6 @@ test('a reply that hands the plan to someone waits for them, and a plan marked a
   await until(() => t.a2a.live(work.id).length === 0 && t.a2a.turns(work.id, 5).length === 2, 'a turn on the plan');
   const begun = await read(unstarted, minutes(31));
   assert.equal(begun.activity?.reason === 'unstarted', false, 'a turn after the start counts as beginning');
-
-  t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
-  t.a2a.hold(true);
-  const asked = t.messages.publish({ topicId: work.id, from: owner, content: 'Fix and send for review' });
-  await tool(t, work.id, ann.id, 'plans', 'plan_note', { title: 'Done in one go', state: 'doing', message: asked.id });
-  const handed = (await list()).find((plan) => plan.title === 'Done in one go')!.id;
-  await tool(t, work.id, ann.id, 'hostlet', 'post_message', { content: '@pat 请审 #plans/' + handed });
-  const reviewing = await read(handed, minutes(29));
-  assert.deepEqual([reviewing.activity, reviewing.waitingOn], [{ kind: 'advancing', reason: 'unread' }, undefined],
-    'a review requested by name in the registering turn is not unstarted; the reviewer has it');
-  assert.deepEqual((await read(handed, minutes(31))).activity, { kind: 'stalled', reason: 'reply' },
-    'an old unread review does not count as work in progress');
-
-  t.messages.publish({ topicId: work.id, from: owner, content: '验收意见', replyTo: delivered.id, to: [ann.id] });
-  t.a2a.send({ topicId: work.id, from: owner, targets: [ann.id], content: '请改一下', replyTo: delivered.id });
-  const answered = await read(review, minutes(61));
-  assert.equal(answered.waitingOn, undefined, 'an answer on the plan ends the wait');
-  t.a2a.hold(false);
 });
 
 test('an assignee can declare the wait, and only one reminder reaches that member in the original floor', async (ctx) => {
@@ -1041,33 +1019,32 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   assert.equal((await list()).waiting, undefined);
   assert.match(await declare(ann.id, '待复核合入'), /待复核合入/);
   const first = (await list()).waiting;
-  assert.deepEqual(first, { on: pat.id, why: '待复核合入', since: Date.now() });
+  assert.deepEqual(first, { on: pat.id, why: '待复核合入', since: Date.now(), seq: 1 });
   assert.deepEqual((await list()).activity, { kind: 'waiting', reason: 'declared' });
   const oldAssignment = structuredClone(kept(t, home.id)[0]!);
   oldAssignment.trail.find((s) => s.what === 'started')!.at -= 2 * 86_400_000;
   const readAt = (elapsed: number) => planProgress(t.pluginContext, [oldAssignment], 60_000, first.since + elapsed)(oldAssignment);
-  assert.equal(readAt(60_000).alert, undefined, 'an old assignment does not age a new declared wait');
-  assert.equal(readAt(86_400_000).alert, 'waiting');
+  assert.equal(readAt(59_000).escalate, undefined, 'an old assignment does not age a new declared wait');
+  assert.equal(readAt(60_000).escalate?.level, 1);
   t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Reading along', replyTo: root });
   mock.timers.tick(59_999);
   await list();
   assert.equal(nudges().length, 0);
   mock.timers.tick(1);
   const overdue = await list();
-  assert.deepEqual(overdue.activity, { kind: 'stalled', reason: 'declared' });
-  assert.equal(overdue.waitingOn, undefined);
+  assert.deepEqual(overdue.activity, { kind: 'waiting', reason: 'declared' });
+  assert.equal(overdue.escalation?.level, 1);
   const [nudge] = nudges();
   assert.ok(nudge);
   assert.equal(nudge.thread, null);
-  assert.ok(nudge.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === address.message(work.id, root)));
   assert.deepEqual(nudge.to, [pat.id]);
   assert.match(nudge.content, /@pat.*#plans\/plan_.*\n待复核合入/);
   assert.equal(overdue.reminder, address.message(work.id, nudge.id));
-  assert.ok(!t.host.runtime.get('notices').list().some((n) => n.key === 'plans.attention'));
+  assert.ok(!t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${noted.id}`));
   await declare(ann.id, '待复核合入');
   assert.deepEqual((await list()).waiting, first);
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
-  mock.timers.tick(60_000);
+  mock.timers.tick(30_000);
   await list();
   assert.equal(nudges().length, 1, 'the reminder receipt survives plugin reload and the same declaration');
 
@@ -1085,16 +1062,20 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
     topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核通过', replyTo: nudges().at(-1)!.id,
   });
   const replied = await list();
-  assert.equal(replied.waiting, undefined, 'the awaited member answered in the original floor');
+  assert.equal(replied.waiting, undefined, 'replying directly to the reminder resolves this handoff');
   assert.equal(replied.trail.at(-1).where, address.message(work.id, answered.id));
   await declare(ann.id, '待发布复核');
   assert.equal((await list()).waiting.why, '待发布复核', 'a reply earlier in the same millisecond does not resolve a new wait');
   t.members.save({ ...pat, enabled: false });
   mock.timers.tick(60_000);
   await list();
-  const card = t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention');
+  assert.equal(nudges().length, 2, 'disabled reviewer is skipped to assignee escalation first');
+  assert.ok(t.messages.page(work.id, { limit: 30 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes('待发布复核')),
+    'Tier 2 notifies assignee when waited member is disabled');
+  mock.timers.tick(60_000);
+  await list();
+  const card = t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${noted.id}`);
   assert.match(card!.text, /待发布复核/);
-  assert.equal(nudges().length, 2, 'a reviewer who became unavailable is surfaced in the inbox');
   t.members.save({ ...pat, enabled: true });
   const reassigned = (await api(t, 'PATCH', path, { member: pat.id })).body;
   assert.equal(reassigned.waiting, undefined);
@@ -1181,7 +1162,11 @@ test('declared review reminders stay with the actual request and its audience, i
   assert.ok(!t.host.runtime.get('notices').list().some((n) => n.text.includes('11c272f')));
   const ownerView = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === plan.id);
   assert.ok(!JSON.stringify(ownerView).includes(request.id) && !JSON.stringify(ownerView).includes('11c272f'));
-  const reply = speak(review.id, floor.id, 'Candidate reviewed');
+  // Casual reply in the review floor does not clear the wait; replying to the reminder does.
+  speak(review.id, floor.id, 'Casual note in the floor');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(book().waiting?.on, pat.id);
+  const reply = speak(review.id, nudge.id, 'Candidate reviewed');
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(book().waiting, undefined);
   assert.equal(book().trail.at(-1)?.where, address.message(review.id, reply.id));
@@ -1298,7 +1283,6 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   const set = (fields: object) => tool(t, work.id, bob.id, 'plans', 'plan_set', { id: plan.id, ...fields });
   await set({ where: source.id, waiting: { on: '@pat', why } });
   await until(() => kept(t, work.id)[0]?.waiting?.until === resetAt, 'the provider reset to be saved on the declared wait');
-  await set({ suspended: true });
   const refused = await tool(t, work.id, bob.id, 'hostlet', 'post_to_topic', {
     topicId: review.id, content: '@pat Please review 11c272f for #plans/' + plan.id, messageIds: [source.id],
   });
@@ -1309,7 +1293,6 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   await idle(t, work.id);
   assert.equal(facts()[0]?.state, 'pending');
   assert.equal(sent().length, 0);
-  await set({ suspended: false });
   assert.equal(kept(t, work.id)[0]?.waiting?.until, resetAt);
   assert.equal(sent().length, 0);
   used = 6;
@@ -1438,7 +1421,7 @@ test('a declared wait shows the named reviewer working on its floor', async (ctx
         const plans = kept(t, topic.id);
         const overdue = planProgress(t.pluginContext, plans, 1, Date.now() + 1_000)(plans[0]!);
         assert.deepEqual(overdue.signals.activity, { kind: 'advancing', reason: 'turn' });
-        assert.equal(overdue.reminder, undefined, 'the running review postpones an overdue nudge');
+        assert.equal(overdue.escalate, undefined, 'the running review postpones an overdue nudge');
       }
     } finally {
       release();
@@ -1447,10 +1430,13 @@ test('a declared wait shows the named reviewer working on its floor', async (ctx
   };
   await checkLive(undefined, 'waiting');
   await checkLive(root, 'advancing');
+  // A live turn pauses escalation without silently clearing the wait; explicit return clears it.
+  assert.equal((await api(t, 'GET', '/api/plans')).body[0].waiting.on, pat.id);
+  await tool(t, topic.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: null });
   assert.equal((await api(t, 'GET', '/api/plans')).body[0].waiting, undefined);
 });
 
-test('owner waits use one aggregate card, while a stalled assignment reminds its own member once', async (ctx) => {
+test('owner waits publish one per-plan inbox card each, while a stalled assignment reminds its own member once', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   const { mock } = ctx;
@@ -1471,16 +1457,18 @@ test('owner waits use one aggregate card, while a stalled assignment reminds its
     assert.equal(status, 200, JSON.stringify(body));
   }
   const list = () => api(t, 'GET', '/api/plans');
-  const cards = () => t.host.runtime.get('notices').list().filter((n) => n.key === 'plans.attention');
+  const cards = () => t.host.runtime.get('notices').list().filter((n) => n.key?.startsWith('plans.item:'));
+  const cardFor = (id: string) => cards().find((n) => n.key === `plans.item:${id}`);
   const nudges = () => t.messages.page(topic.id, { limit: 30 }).filter((m) => m.from.id === 'plans' && m.to.length);
   mock.timers.tick(29 * 60_000);
   await list();
   assert.equal(cards().length, 0, 'the row names the owner at once; the inbox card waits for the threshold like any wait');
   mock.timers.tick(60_000);
   const { body } = await list();
-  assert.equal(cards().length, 1);
-  assert.match(cards()[0]!.text, /2 条规划.*待机主验收/s);
-  assert.equal(cards()[0]!.open, 'plans/attention');
+  assert.equal(cards().length, 2, 'each owner wait gets its own per-plan inbox card');
+  assert.match(cardFor(waits[0].id)!.text, /Scan code.*待机主验收/s);
+  assert.equal(cardFor(waits[0].id)!.open, `plans/${waits[0].id}`);
+  assert.match(cardFor(waits[1].id)!.text, /Confirm changes.*待机主验收/s);
   assert.equal(nudges().length, 1);
   assert.deepEqual(nudges()[0]!.to, [ann.id]);
   assert.equal(nudges()[0]!.thread, null);
@@ -1491,9 +1479,10 @@ test('owner waits use one aggregate card, while a stalled assignment reminds its
   await list();
   assert.equal(nudges().length, 1);
   await patch(waits[0], { state: 'done' });
-  assert.doesNotMatch(cards()[0]!.text, /Scan code/);
-  await patch(waits[1], { suspended: true });
-  assert.equal(cards().length, 0);
+  assert.equal(cardFor(waits[0].id), undefined);
+  assert.ok(cardFor(waits[1].id));
+  await patch(waits[1], { state: 'later', why: '先不做' });
+  assert.equal(cardFor(waits[1].id), undefined);
 });
 
 test('a failed or deleted idle reminder is attempted again only after new work stalls', async (ctx) => {
@@ -1536,7 +1525,8 @@ test('a failed or deleted idle reminder is attempted again only after new work s
   assert.equal(failed.reminder, null);
   assert.match(failed.trail.at(-1).why, /temporary delivery failure/);
   assert.equal(failed.trail.at(-1).at, Date.now());
-  assert.equal(t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention')?.text.includes(noted.id), true);
+  const failedCard = t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${noted.id}`);
+  assert.ok(failedCard && failedCard.open === `plans/${noted.id}` && failedCard.text.includes('Recover a reminder'));
   await refresh();
   assert.equal(attempts, 1, 'the same stalled period does not retry a failed delivery');
 
@@ -1563,7 +1553,7 @@ test('a failed or deleted idle reminder is attempted again only after new work s
   assert.ok(again.reminder && again.reminder !== sent.reminder);
 });
 
-test('replying to an idle reminder can hand the plan to another member', async (ctx) => {
+test('replying to an idle reminder keeps the plan on its assignee until an explicit waiting handoff is declared', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
@@ -1585,12 +1575,13 @@ test('replying to an idle reminder can hand the plan to another member', async (
   assert.equal((await read()).lastWorkAt, stalled.lastWorkAt);
 
   const handoff = reply('@pat 请复核修订', [pat.id]);
-  assert.deepEqual((await read()).activity, { kind: 'advancing', reason: 'unread' });
   t.a2a.markRead(topic.id, pat.id, handoff.id);
+  assert.equal((await read()).handler, ann.id, 'no inferred wait without explicit declaration');
+  await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: noted.id, where: handoff.id, waiting: { on: '@pat', why: '请复核修订' } });
   const reviewing = await read();
-  assert.deepEqual(reviewing.activity, { kind: 'waiting', reason: 'reply' });
-  assert.equal(reviewing.waitingOn, pat.id);
-  assert.equal(reviewing.reminder, stalled.reminder);
+  assert.deepEqual(reviewing.activity, { kind: 'waiting', reason: 'declared' });
+  assert.equal(reviewing.handler, pat.id);
+  assert.equal(reviewing.reminder, undefined);
 });
 
 test('a member working in the plan topic can say it waits for the owner; the row names who holds it and jumps where it was asked', async (ctx) => {
@@ -1604,7 +1595,7 @@ test('a member working in the plan topic can say it waits for the owner; the row
   const { body: started } = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
   const root = started.jump.url.split('/')[1];
   const get = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
-  assert.deepEqual([(await get()).responsible, (await get()).jump.kind], [ann.id, 'handoff']);
+  assert.deepEqual([(await get()).handler, (await get()).jump.kind], [ann.id, 'handoff']);
 
   const progress = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '接口通了 #plans/' + noted.id, replyTo: root });
   t.messages.publish({ topicId: elsewhere.id, from: { kind: 'member', id: ann.id }, content: '顺带提一句 #plans/' + noted.id });
@@ -1613,14 +1604,18 @@ test('a member working in the plan topic can say it waits for the owner; the row
   const question = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '@me 用哪家 ASR？#plans/' + noted.id });
   assert.match(await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@me', why: '等 lang 选 ASR 服务' }, where: question.id }), /选 ASR 服务/);
   const plan = await get();
-  assert.deepEqual([plan.responsible, plan.waiting.on], ['owner', 'owner']);
+  assert.deepEqual([plan.handler, plan.assignee, plan.waiting.on], ['owner', ann.id, 'owner']);
   assert.deepEqual(plan.jump, { kind: 'current', url: address.message(work.id, question.id) }, 'the jump goes where the wait was asked');
   t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '先做别的 #plans/' + noted.id, replyTo: root });
   assert.equal((await get()).jump.url, address.message(work.id, question.id), 'a later word in passing does not move it');
 
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '用本地的', replyTo: question.id });
-  for (let i = 0; i < 40 && (await get()).waiting; i++) await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal((await get()).waiting, undefined, 'answering where it was asked ends the wait, outside the handoff floor too');
+  // Plain chatter on the floor does not clear the wait; explicit waiting: null clears it and wakes assignee.
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '还在看', replyTo: question.id });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await get()).waiting.on, 'owner');
+  await api(t, 'PATCH', `/api/plans/${noted.id}`, { waiting: null });
+  assert.equal((await get()).waiting, undefined);
+  assert.equal((await get()).handler, ann.id);
 });
 
 test('a noted plan with an arrangement starts by itself when its prerequisites are done, queued per member', async (ctx) => {
@@ -2167,12 +2162,12 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   t.members.save({ ...ann, enabled: false });
   await api(t, 'PATCH', `/api/plans/${stuck.id}`, { waiting: { on: pat.id, why: '双方都停用', until: new Date(Date.now() + 150).toISOString() } });
   await until(() => {
-    const card = t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention');
+    const card = t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${stuck.id}`);
     return !!card?.text.includes('Both unavailable');
   }, 'inbox alert when neither target nor assignee is deliverable');
 });
 
-test('a suspended plan with resumeAt lifts automatically and continues via auto-start or working floor nudge', async (ctx) => {
+test('deferring a doing plan to later either schedules auto-restart via when+dispatch or parks cleanly with dispatch cleared', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   t.a2a.hold(true);
@@ -2181,51 +2176,48 @@ test('a suspended plan with resumeAt lifts automatically and continues via auto-
   const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
   const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
 
-  // Validation: resumeAt requires suspended=true and a valid ISO date-time.
-  const badNote = await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Not held', doc: summaryDoc(home), resumeAt: '2099-01-01T00:00:00Z' });
-  assert.equal(badNote.status, 400);
-  const badFmt = await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Bad date', doc: summaryDoc(home), suspended: true, resumeAt: 'tomorrow' });
-  assert.equal(badFmt.status, 400);
+  // 1. Deferring a doing plan with a future ISO `when` auto-fills `dispatch` to its existing work topic & assignee and auto-starts on time.
+  const scheduled = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Scheduled defer', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${scheduled.id}/start`, { topic: work.id, member: ann.id });
+  const resumeAt = new Date(Date.now() + 200).toISOString();
+  const deferredScheduled = await api(t, 'PATCH', `/api/plans/${scheduled.id}`, { state: 'later', why: '等 200ms 后继续', when: resumeAt });
+  assert.equal(deferredScheduled.status, 200);
+  assert.equal(deferredScheduled.body.state, 'later');
+  assert.deepEqual(deferredScheduled.body.dispatch, { mode: 'existing', topic: work.id, member: ann.id });
+  assert.equal(deferredScheduled.body.laterBucket, 'conditions');
+  await until(() => stored(scheduled.id)?.state === 'doing', 'scheduled deferred plan auto-starts when `when` arrives');
+  const restarted = await read(scheduled.id);
+  assert.equal(restarted.state, 'doing');
+  assert.equal(restarted.at, work.id);
+  assert.equal(restarted.assignee, ann.id);
+  assert.equal(restarted.trail.at(-1).what, 'started');
+  assert.equal(restarted.trail.at(-1).by, 'plans');
 
-  // 1. A suspended later plan with dispatch and no separate `when` auto-resumes and auto-starts when resumeAt arrives.
-  const laterResume = new Date(Date.now() + 200).toISOString();
-  const heldLater = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
-    title: 'Auto resume later', doc: summaryDoc(home),
+  // 2. Deferring a doing plan without a future `when` clears `dispatch` and expired `when` so it does not auto-restart immediately.
+  const parked = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Parked defer', doc: summaryDoc(home),
     dispatch: { mode: 'existing', topic: work.id, member: ann.id },
-    suspended: true, resumeAt: laterResume,
+    when: '2020-01-01T00:00:00Z',
   })).body;
-  assert.equal(heldLater.suspended, true);
-  assert.equal(heldLater.resumeAt, laterResume);
-  await until(() => stored(heldLater.id)?.state === 'doing', 'suspended later plan auto-resumes and auto-starts');
-  const started = await read(heldLater.id);
-  assert.equal(started.suspended, undefined);
-  assert.equal(started.resumeAt, undefined);
-  assert.ok(started.trail.some((s: Plan['trail'][number]) => s.what === 'resumed' && s.by === 'plans'));
-  assert.equal(started.trail.at(-1).what, 'started');
-  assert.equal(started.trail.at(-1).by, 'plans');
+  await until(() => stored(parked.id)?.state === 'doing', 'initially auto-started');
+  const deferredParked = await api(t, 'PATCH', `/api/plans/${parked.id}`, { state: 'later', why: '先不做，后续再决定' });
+  assert.equal(deferredParked.status, 200);
+  assert.equal(deferredParked.body.state, 'later');
+  assert.equal(deferredParked.body.dispatch, undefined, 'manual defer without future when clears dispatch');
+  assert.equal(deferredParked.body.when, undefined, 'manual defer clears expired when so it will not bounce back');
+  assert.equal(deferredParked.body.assignee, ann.id, 'previous assignee is preserved as history');
+  assert.equal(deferredParked.body.laterBucket, 'parked');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(stored(parked.id)?.state, 'later', 'parked plan stays in later');
 
-  // 2. A suspended doing plan with resumeAt auto-resumes and nudges its assignee in the working floor.
-  const doingPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Auto resume doing', doc: summaryDoc(home) })).body;
-  await api(t, 'POST', `/api/plans/${doingPlan.id}/start`, { topic: work.id, member: ann.id });
-  const doingResume = new Date(Date.now() + 200).toISOString();
-  const held = await api(t, 'PATCH', `/api/plans/${doingPlan.id}`, { suspended: true, why: '暂缓至额度恢复', resumeAt: doingResume });
-  assert.equal(held.status, 200);
-  assert.equal(held.body.resumeAt, doingResume);
-  await until(() => !stored(doingPlan.id)?.suspended, 'suspended doing plan auto-resumes');
-  const resumed = await read(doingPlan.id);
-  assert.equal(resumed.resumeAt, undefined);
-  const resumeStep = resumed.trail.findLast((s: Plan['trail'][number]) => s.what === 'resumed');
-  assert.equal(resumeStep?.by, 'plans');
-  assert.ok(resumeStep?.where, 'resumed step links to the wake message in the working floor');
-  assert.ok(t.messages.page(work.id).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(`#plans/${doingPlan.id}`)));
-
-  // 3. Clearing suspended manually also clears resumeAt.
-  const manual = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
-    title: 'Manual clear', doc: summaryDoc(home), suspended: true, resumeAt: '2999-01-01T00:00:00Z',
+  // 3. Explicit dispatch: null clears an existing arrangement on a later plan.
+  const withArr = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Clear arrangement', doc: summaryDoc(home),
+    dispatch: { mode: 'existing', topic: work.id, member: ann.id },
   })).body;
-  const cleared = await api(t, 'PATCH', `/api/plans/${manual.id}`, { suspended: false });
+  const cleared = await api(t, 'PATCH', `/api/plans/${withArr.id}`, { dispatch: null });
   assert.equal(cleared.status, 200);
-  assert.equal(cleared.body.resumeAt, undefined);
+  assert.equal(cleared.body.dispatch, undefined);
 });
 
 test('auto-start schedules a wake at the adapter quota reset time and retries once quota resets', async (ctx) => {
@@ -2974,32 +2966,32 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
     return origSend(event, data, client);
   });
   const notices = t.host.runtime.get('notices');
-  const attention = () => notices.list().find((n) => n.key === 'plans.attention');
+  const attentionFor = (id: string) => notices.list().find((n) => n.key === `plans.item:${id}`);
   const list = async (query = '') => (await api(t, 'GET', '/api/plans' + query)).body as (Plan & { activity?: { kind: string; reason: string } })[];
   const read = async (id: string, query = '') => (await list(query)).find((p) => p.id === id);
 
-  // Plan A: filed in unarchived home, working in child work, waiting on disabled Pat (due soon -> triggers inbox attention).
+  // Plan A: filed in unarchived home, working in child work, waiting on disabled Pat (due soon -> triggers per-plan inbox notice).
   const planA = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Work-archived wait', doc: summaryDoc(home) })).body;
   await api(t, 'POST', `/api/plans/${planA.id}/start`, { topic: work.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
   await api(t, 'PATCH', `/api/plans/${planA.id}`, {
     waiting: { on: pat.id, why: '待复核', until: new Date(Date.now() + 80).toISOString() },
   });
-  await until(() => !!attention()?.text.includes('Work-archived wait'), 'initial attention notice before archiving work');
+  await until(() => !!attentionFor(planA.id)?.text.includes('Work-archived wait'), 'initial attention notice before archiving work');
 
-  // Plan B: filed in unarchived home, working in child work, suspended with resumeAt due soon.
+  // Plan B: filed in unarchived home, deferred to later with scheduled `when` targeting child work.
   const planB = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Work-archived resume', doc: summaryDoc(home) })).body;
   t.members.save({ ...ann, enabled: true });
   await api(t, 'POST', `/api/plans/${planB.id}/start`, { topic: work.id, member: ann.id });
   const resumeAt = new Date(Date.now() + 180).toISOString();
-  await api(t, 'PATCH', `/api/plans/${planB.id}`, { suspended: true, why: '暂缓', resumeAt });
+  await api(t, 'PATCH', `/api/plans/${planB.id}`, { state: 'later', why: '暂缓', when: resumeAt });
 
   const workMsgsBefore = t.messages.page(work.id, { limit: 50 }).length;
   const pushesBefore = progressPushes;
 
   // Archive ONLY the work topic while home remains active.
   t.topics.archive(work.id);
-  await until(() => progressPushes > pushesBefore && !attention()?.text.includes('Work-archived wait'),
+  await until(() => progressPushes > pushesBefore && !attentionFor(planA.id),
     'archiving work topic immediately pushes plans.progress and clears inbox attention');
 
   // History remains readable from both home and archived work, without false blocked/unavailable signal.
@@ -3009,37 +3001,37 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   assert.equal(archivedAFromHome.activity, undefined, 'archived work topic does not surface as blocked/unavailable');
   assert.ok(archivedAFromHome.trail.length >= 2, 'plan trail is preserved');
 
-  // Wait past resumeAt and re-enable Pat while work is still archived: nothing wakes, nudges, resumes, or alerts.
+  // Wait past `when` and re-enable Pat while work is still archived: nothing wakes, nudges, auto-starts, or alerts.
   t.members.save({ ...pat, enabled: true });
   await new Promise((resolve) => setTimeout(resolve, 260));
-  assert.equal(t.messages.page(work.id, { limit: 50 }).length, workMsgsBefore, 'no reminder or resume nudge sent while work is archived');
-  assert.equal(kept(t, home.id).find((p) => p.id === planB.id)?.suspended, true, 'resumeAt does not fire while work is archived');
-  assert.equal(kept(t, home.id).find((p) => p.id === planB.id)?.resumeAt, resumeAt, 'resumeAt stays intact while archived');
-  assert.ok(!attention()?.text.includes('Work-archived wait'), 'no inbox attention recreated while work is archived');
+  assert.equal(t.messages.page(work.id, { limit: 50 }).length, workMsgsBefore, 'no reminder or auto-start sent while work is archived');
+  assert.equal(kept(t, home.id).find((p) => p.id === planB.id)?.state, 'later', 'scheduled when does not auto-start while work is archived');
+  assert.equal(kept(t, home.id).find((p) => p.id === planB.id)?.when, resumeAt, 'when stays intact while archived');
+  assert.equal(attentionFor(planA.id), undefined, 'no inbox attention recreated while work is archived');
 
-  // Unarchiving work restores normal evaluation: Plan B resumes automatically and nudges Ann.
+  // Unarchiving work restores normal evaluation: Plan B auto-starts and notifies Ann.
   const pushesBeforeUnarchive = progressPushes;
   t.topics.unarchive(work.id);
   await until(() => progressPushes > pushesBeforeUnarchive, 'unarchiving pushes plans.progress');
-  await until(() => kept(t, home.id).find((p) => p.id === planB.id)?.suspended !== true, 'resumeAt lifts after work is unarchived');
-  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(`#plans/${planB.id}`)),
-    'resumed plan nudges assignee after work is unarchived');
+  await until(() => kept(t, home.id).find((p) => p.id === planB.id)?.state === 'doing', 'scheduled plan auto-starts after work is unarchived');
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(planB.id)),
+    'restarted plan hands off to assignee after work is unarchived');
 
   // Now archive home while a plan works in an unarchived separate-branch topic (externalWork): home archive also silences it.
   const planC = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Home-archived plan', doc: summaryDoc(home) })).body;
   await api(t, 'POST', `/api/plans/${planC.id}/start`, { topic: externalWork.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
-  await until(() => !!attention()?.text.includes('Home-archived plan'), 'attention shown while home is active');
+  await until(() => !!attentionFor(planC.id)?.text.includes('Home-archived plan'), 'attention shown while home is active');
   const pushesBeforeHomeArchive = progressPushes;
   t.topics.archive(home.id);
-  await until(() => progressPushes > pushesBeforeHomeArchive && !attention()?.text.includes('Home-archived plan'),
+  await until(() => progressPushes > pushesBeforeHomeArchive && !attentionFor(planC.id),
     'archiving home silences plan working in another active topic and clears attention');
   const archivedC = await read(planC.id, `?topic=${externalWork.id}`);
   assert.ok(archivedC, 'plan history remains readable when home is archived');
   assert.equal(archivedC.activity, undefined, 'archived home suppresses live signals');
 
   t.topics.unarchive(home.id);
-  await until(() => !!attention()?.text.includes('Home-archived plan'), 'unarchiving home restores attention evaluation');
+  await until(() => !!attentionFor(planC.id)?.text.includes('Home-archived plan'), 'unarchiving home restores attention evaluation');
 });
 
 test('archiving a work topic stops pending stalled reminders and unarchiving resumes stalled nudges', async (ctx) => {
@@ -3514,4 +3506,406 @@ test('scoped progress invalidation, setImmediate deferral, lazy turnSummaries an
   assert.notEqual(d2, d1);
   assert.equal(d2, directoryDigest(dir, 12));
   assert.equal(yieldedTurns >= 0, true);
+});
+
+test('v2 handoff isolation: same topic and same waited person never cross-clear, late replies to old seq are ignored, and handback wakes assignee', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Shared Work Topic' });
+  const planA = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Sibling Plan A', doc: summaryDoc(work) })).body;
+  const planB = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Sibling Plan B', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${planA.id}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'POST', `/api/plans/${planB.id}/start`, { topic: work.id, member: bob.id });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: planA.id, waiting: { on: '@pat', why: '复核 A' } });
+  await tool(t, work.id, bob.id, 'plans', 'plan_set', { id: planB.id, waiting: { on: '@pat', why: '复核 B' } });
+
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
+
+  // Plain message from Pat in the same topic clears NEITHER plan.
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '还在看，稍等' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await read(planA.id)).waiting?.on, pat.id);
+  assert.equal((await read(planB.id)).waiting?.on, pat.id);
+
+  // Trigger Tier 1 reminders for both plans.
+  ctx.mock.timers.tick(60_000);
+  const a1 = await read(planA.id);
+  const b1 = await read(planB.id);
+  assert.ok(a1.reminder && b1.reminder && a1.reminder !== b1.reminder);
+  const remA1 = a1.reminder.split('/')[1]!;
+
+  // Reply specifically to Plan A's reminder -> clears ONLY Plan A and wakes Ann (not Bob); Plan B stays waiting!
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: 'A 已看，请继续', replyTo: remA1 });
+  const aAfter = await read(planA.id);
+  const bAfter = await read(planB.id);
+  assert.equal(aAfter.waiting, undefined, 'replying to A reminder clears Plan A');
+  assert.equal(aAfter.handler, ann.id);
+  assert.equal(bAfter.waiting?.on, pat.id, 'Plan B stays waiting untouched');
+  const wakeAnn = t.messages.page(work.id, { limit: 50 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(planA.id));
+  assert.ok(wakeAnn, 'clearing wait wakes Plan A assignee');
+
+  // Re-declare a newer wait (seq 2) on Plan A; a late reply on old reminder remA1 must NEVER clear seq 2!
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: planA.id, waiting: { on: '@pat', why: '第二轮复核 A' } });
+  assert.equal((await read(planA.id)).waiting?.seq, 2);
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '补一句旧轮次的意见', replyTo: remA1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await read(planA.id)).waiting?.seq, 2, 'late reply to old handoff reminder cannot clear a newer wait seq');
+
+  // Explicit waiting: null from Pat on Plan B clears Plan B and wakes Bob.
+  await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: planB.id, waiting: null });
+  assert.equal((await read(planB.id)).waiting, undefined);
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(bob.id) && m.content.includes(planB.id)),
+    'explicit waiting: null wakes Plan B assignee');
+});
+
+test('v2 404 resilience: NO_REPLY never binds ghost message, and missing waiting.where or started.where still surfaces and nudges cleanly', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Ghost Resilience' });
+
+  // 1. Live turn that ends with NO_REPLY declares waiting without explicit `where` -> must NOT store ghost messageId.
+  const noReplyPlan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'NoReply wait', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${noReplyPlan.id}/start`, { topic: work.id, member: ann.id });
+  await idle(t, work.id);
+  const release = pauseTurnInput(t);
+  t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: '交审后静默\n!say NO_REPLY' });
+  await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === ann.id), 'ann turn live');
+  const ghostMsgId = t.a2a.live(work.id).find((turn) => turn.memberId === ann.id)!.messageId;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noReplyPlan.id, waiting: { on: '@pat', why: '待 Pat 复核' } });
+  release();
+  await idle(t, work.id);
+  const storedNoReply = kept(t, work.id).find((p) => p.id === noReplyPlan.id);
+  assert.equal(storedNoReply?.waiting?.where, undefined, 'waiting.where never binds unpublished live turn placeholder');
+  assert.notEqual(storedNoReply?.waiting?.where, address.message(work.id, ghostMsgId));
+
+  // 2. Simulate legacy 404 waiting.where AND 404 started.where directly on disk, then reload plans.
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const brokenWait = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Broken wait 404', doc: summaryDoc(work) })).body;
+  const brokenStart = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Broken start 404', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${brokenWait.id}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'POST', `/api/plans/${brokenStart.id}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'PATCH', `/api/plans/${brokenWait.id}`, { waiting: { on: pat.id, why: '404 原消息等待' } });
+  await api(t, 'PATCH', `/api/plans/${brokenStart.id}`, { waiting: { on: pat.id, why: '404 开工消息等待' } });
+
+  const bookFile = join(t.topics.get(work.id)!.dir, 'plans.json');
+  const book = JSON.parse(readFileSync(bookFile, 'utf8'));
+  const bw = book.items.find((p: Plan) => p.id === brokenWait.id);
+  bw.waiting.where = `chat-${work.id}/msg_deleted_ghost_wait`;
+  const bs = book.items.find((p: Plan) => p.id === brokenStart.id);
+  bs.trail.find((s: Plan['trail'][number]) => s.what === 'started').where = `chat-${work.id}/msg_deleted_ghost_start`;
+  writeFileSync(bookFile, JSON.stringify(book, null, 2));
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+
+  // Both plans MUST remain visible with waiting intact in owner's GET /api/plans!
+  const visible = (await api(t, 'GET', '/api/plans')).body as Plan[];
+  assert.equal(visible.find((p) => p.id === brokenWait.id)?.waiting?.why, '404 原消息等待');
+  assert.equal(visible.find((p) => p.id === brokenStart.id)?.waiting?.why, '404 开工消息等待');
+
+  // After stallMinutes, BOTH nudge Pat cleanly in work topic without crashing or silencing!
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+  const nudges = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(pat.id));
+  assert.ok(nudges.some((m) => m.content.includes(brokenWait.id)), '404 waiting.where plan still nudges Pat in work topic');
+  assert.ok(nudges.some((m) => m.content.includes(brokenStart.id)), '404 started.where plan still nudges Pat in work topic');
+});
+
+test('v2 4-tier escalation ladder, reload persistence, deleted creator skipping, and non-reassignment', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const creator = t.members.save({ name: 'Cre', handle: 'cre', adapter: 'echo' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Escalation Ladder' });
+
+  // Creator notes plan, Ann is assigned, Ann waits on Pat -> distinct 4 tiers: Pat(1) -> Ann(2) -> Cre(3) -> Owner(4).
+  const notedText = await tool(t, work.id, creator.id, 'plans', 'plan_note', { title: 'Four tier ladder', doc: summaryDoc(work) });
+  const id = /plan_\w+/.exec(notedText)![0];
+  await api(t, 'POST', `/api/plans/${id}/start`, { topic: work.id, member: ann.id });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '需要 Pat 复核' } });
+
+  const read = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
+  const plansMsgs = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.content.includes(id));
+  const notice = () => t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${id}`);
+
+  // Tier 1: nudge handler Pat.
+  ctx.mock.timers.tick(60_000);
+  const t1 = await read();
+  assert.equal(t1.escalation?.level, 1);
+  assert.equal(t1.assignee, ann.id, 'escalation never mutates assignee');
+  assert.equal(plansMsgs().filter((m) => m.to.includes(pat.id)).length, 1);
+
+  // Reload plans mid-round: patrol level persists and does NOT re-send Tier 1!
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  ctx.mock.timers.tick(30_000);
+  await read();
+  assert.equal(plansMsgs().filter((m) => m.to.includes(pat.id)).length, 1, 'reload preserves patrol state without duplicate Tier 1');
+
+  // Tier 2: escalate to assignee Ann.
+  ctx.mock.timers.tick(30_000);
+  const t2 = await read();
+  assert.equal(t2.escalation?.level, 2);
+  assert.equal(t2.assignee, ann.id);
+  assert.equal(plansMsgs().filter((m) => m.to.includes(ann.id)).length, 1);
+  assert.equal(notice(), undefined);
+
+  // Tier 3: escalate to creator Cre.
+  ctx.mock.timers.tick(60_000);
+  const t3 = await read();
+  assert.equal(t3.escalation?.level, 3);
+  assert.equal(plansMsgs().filter((m) => m.to.includes(creator.id)).length, 1);
+  assert.equal(notice(), undefined);
+
+  // Tier 4: escalate to Owner inbox (per-plan key plans.item:<id>).
+  ctx.mock.timers.tick(60_000);
+  const t4 = await read();
+  assert.equal(t4.escalation?.level, 4);
+  assert.ok(notice(), 'Tier 4 creates per-plan owner inbox notice');
+  assert.ok(notice()!.open === `plans/${id}` || notice()!.open?.startsWith(`chat-${work.id}/`), 'Tier 4 notice opens the plan or active reminder');
+  assert.match(notice()!.text, /Four tier ladder/);
+  assert.equal(t4.assignee, ann.id, 'still preserves original assignee');
+
+  // Closing the plan withdraws its per-plan notice immediately.
+  await api(t, 'PATCH', `/api/plans/${id}`, { state: 'done' });
+  assert.equal(notice(), undefined, 'closing withdraws per-plan notice');
+
+  // Now verify deleted creator is preserved on createdBy and skipped straight to Owner inbox!
+  const noted2 = await tool(t, work.id, creator.id, 'plans', 'plan_note', { title: 'Deleted creator skip', doc: summaryDoc(work) });
+  const id2 = /plan_\w+/.exec(noted2)![0];
+  await api(t, 'POST', `/api/plans/${id2}/start`, { topic: work.id, member: ann.id });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: id2, waiting: { on: '@pat', why: '复核 2' } });
+  t.members.remove(creator.id);
+  const view2 = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id2);
+  assert.equal(view2.createdBy, creator.id, 'createdBy stays immutable even after member deletion');
+  ctx.mock.timers.tick(60_000); // Tier 1 -> Pat
+  await api(t, 'GET', '/api/plans');
+  ctx.mock.timers.tick(60_000); // Tier 2 -> Ann
+  await api(t, 'GET', '/api/plans');
+  ctx.mock.timers.tick(60_000); // Tier 3 Cre deleted -> skips directly to Tier 4 Owner!
+  const escalated2 = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id2);
+  assert.equal(escalated2.escalation?.level, 4);
+  assert.ok(t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${id2}`), 'deleted creator skips cleanly to owner inbox');
+});
+
+test('v2 card answer on waiting.where clears waiting and wakes assignee', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Decision Topic' });
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Needs owner choice', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+
+  // Ann asks a choice card and binds plan waiting.where to that card message.
+  await tool(t, work.id, ann.id, 'hostlet', 'ask_choice', {
+    title: '选哪个方案？',
+    options: [{ label: '方案 A' }, { label: '方案 B' }],
+  });
+  const cardMsg = t.messages.page(work.id, { limit: 20 }).find((m) => m.parts.some((p) => p.type === 'card'))!;
+  assert.ok(cardMsg);
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: plan.id, where: cardMsg.id, waiting: { on: '@me', why: '请选方案 A/B' },
+  });
+  assert.equal((await api(t, 'GET', '/api/plans')).body[0].waiting?.on, 'owner');
+
+  // Owner answers the choice card -> waiting clears automatically and wakes Ann!
+  const cardPart = cardMsg.parts.find((p) => p.type === 'card');
+  assert.ok(cardPart && cardPart.type === 'card' && cardPart.options?.[0]);
+  const answered = await api(t, 'POST', `/api/cards/${cardMsg.id}/answer`, { rev: cardPart.rev, picked: [cardPart.options[0].id] });
+  assert.equal(answered.status, 200);
+  await until(() => !kept(t, work.id).find((p) => p.id === plan.id)?.waiting, 'card answer clears waiting');
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(plan.id)),
+    'answering the waited card wakes the assignee');
+});
+
+test('v2 migration script is idempotent, converts suspended plans without closing any, strips 404 wait links, and seeds patrol baselines', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'hostlet-migrate-v2-'));
+  try {
+    const tHome = join(tmpHome, 'topics', 'top_home');
+    const tWork = join(tmpHome, 'topics', 'top_work');
+    mkdirSync(tHome, { recursive: true });
+    mkdirSync(tWork, { recursive: true });
+    writeFileSync(join(tHome, 'topic.json'), JSON.stringify({ id: 'top_home', title: 'Home', archivedAt: null, deletedAt: null }));
+    writeFileSync(join(tWork, 'topic.json'), JSON.stringify({ id: 'top_work', title: 'Work', archivedAt: null, deletedAt: null }));
+    writeFileSync(join(tmpHome, 'members.json'), JSON.stringify([
+      { id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true },
+      { id: 'mem_pat', name: 'Pat', handle: 'pat', kind: 'agent', enabled: true },
+    ]));
+    // Create a minimal hostlet.db with only msg_real present (msg_ghost_404 absent).
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(tmpHome, 'hostlet.db'));
+    db.exec('CREATE TABLE messages (id TEXT PRIMARY KEY, topic_id TEXT, to_members TEXT, deleted_at INTEGER, parts TEXT)');
+    db.prepare('INSERT INTO messages (id, topic_id, to_members, deleted_at, parts) VALUES (?, ?, ?, NULL, ?)').run('msg_real', 'top_work', '[]', '[]');
+    db.close();
+    // Legacy notices.json with plans.attention (Hostlet stores notices as a JSON array).
+    mkdirSync(join(tmpHome, 'plugins', 'notices'), { recursive: true });
+    const noticesPath = join(tmpHome, 'plugins', 'notices', 'notices.json');
+    writeFileSync(noticesPath, JSON.stringify([
+      { id: 'ntc_1', key: 'plans.attention', text: '旧聚合卡', open: 'plans/attention' },
+      { id: 'ntc_2', key: 'other.notice', text: '保留通知', open: 'other' },
+    ]));
+    const now = Date.now();
+    const futureIso = new Date(now + 3_600_000).toISOString();
+    const initialPlans = {
+      items: [
+        // 1. doing + suspended + resumeAt (scheduled -> later with when + dispatch)
+        {
+          id: 'plan_sched', title: 'Scheduled hold', state: 'doing', at: 'top_work',
+          suspended: true, resumeAt: futureIso, from: { doc: { resource: 'res:topic/top_home/summary.md' } },
+          trail: [
+            { at: now - 10000, what: 'noted', by: 'owner' },
+            { at: now - 9000, what: 'started', by: 'owner', assignee: 'mem_ann', where: 'chat-top_work/msg_real' },
+            { at: now - 5000, what: 'suspended', by: 'owner', why: '等定时恢复' },
+          ],
+        },
+        // 2. doing + suspended indefinite (-> later, dispatch cleared, assignee preserved)
+        {
+          id: 'plan_indef', title: 'Indefinite hold', state: 'doing', at: 'top_work',
+          suspended: true, dispatch: { mode: 'existing', topic: 'top_work', member: 'mem_ann' },
+          from: { doc: { resource: 'res:topic/top_home/summary.md' } },
+          trail: [
+            { at: now - 10000, what: 'noted', by: 'owner' },
+            { at: now - 9000, what: 'started', by: 'owner', assignee: 'mem_ann', where: 'chat-top_work/msg_real' },
+            { at: now - 5000, what: 'suspended', by: 'owner', why: '先不做' },
+          ],
+        },
+        // 3. later + suspended + dispatch (-> later, suspended & dispatch cleared)
+        {
+          id: 'plan_later_susp', title: 'Later suspended', state: 'later', suspended: true,
+          dispatch: { mode: 'existing', topic: 'top_work', member: 'mem_ann' },
+          from: { doc: { resource: 'res:topic/top_home/summary.md' } },
+          trail: [{ at: now - 10000, what: 'noted', by: 'owner' }],
+        },
+        // 4. doing + waiting with 404 ghost message (-> waiting preserved, where stripped, seq: 1, assignee backfilled, patrol baseline seeded)
+        {
+          id: 'plan_ghost', title: 'Ghost wait', state: 'doing', at: 'top_work',
+          waiting: { on: 'mem_pat', why: '等复核', since: now - 7_200_000, where: 'chat-top_work/msg_ghost_404' },
+          from: { doc: { resource: 'res:topic/top_home/summary.md' } },
+          trail: [
+            { at: now - 10000, what: 'noted', by: 'owner' },
+            { at: now - 9000, what: 'started', by: 'owner', assignee: 'mem_ann', where: 'chat-top_work/msg_real' },
+            { at: now - 8000, what: 'waiting', by: 'mem_ann', waitingOn: 'mem_pat', where: 'chat-top_work/msg_ghost_404' },
+          ],
+        },
+      ],
+    };
+    const bookPath = join(tHome, 'plans.json');
+    const rawBefore = JSON.stringify(initialPlans, null, 2);
+    writeFileSync(bookPath, rawBefore);
+
+    const script = new URL('../scripts/migrate-plans-v2.mjs', import.meta.url).pathname;
+    // 1. Dry-run writes nothing to disk.
+    const dryOut = JSON.parse(execFileSync(process.execPath, [script, '--home', tmpHome, '--dry-run', '--json'], { encoding: 'utf8' }));
+    assert.equal(dryOut.summary.dryRun, true);
+    assert.equal(dryOut.summary.plansChanged, 4);
+    assert.equal(readFileSync(bookPath, 'utf8'), rawBefore, 'dry-run must not modify disk');
+    assert.equal(existsSync(join(tmpHome, 'plugins', 'plans', 'patrol.json')), false);
+
+    // 2. Live apply migrates everything cleanly without closing a single plan.
+    const liveOut = JSON.parse(execFileSync(process.execPath, [script, '--home', tmpHome, '--json'], { encoding: 'utf8' }));
+    assert.equal(liveOut.summary.dryRun, false);
+    assert.equal(liveOut.summary.doingSuspendedScheduled, 1);
+    assert.equal(liveOut.summary.doingSuspendedIndefinite, 1);
+    assert.equal(liveOut.summary.laterSuspendedCleaned, 1);
+    assert.equal(liveOut.summary.waitingRestoredFrom404, 1);
+    assert.equal(liveOut.summary.patrolBaselinesSeeded, 1);
+    assert.equal(liveOut.summary.legacyAttentionRemoved, true);
+
+    const after = JSON.parse(readFileSync(bookPath, 'utf8')).items as any[];
+    assert.equal(after.length, 4, 'zero plans dropped or deleted');
+    assert.ok(after.every((p) => p.state !== 'done' && p.state !== 'dropped'), 'zero plans auto-closed');
+    assert.ok(after.every((p) => p.suspended === undefined && p.resumeAt === undefined), 'no suspended/resumeAt left');
+
+    const sched = after.find((p) => p.id === 'plan_sched');
+    assert.equal(sched.state, 'later');
+    assert.equal(sched.when, futureIso);
+    assert.deepEqual(sched.dispatch, { mode: 'existing', topic: 'top_work', member: 'mem_ann' });
+    assert.equal(sched.assignee, 'mem_ann');
+
+    const indef = after.find((p) => p.id === 'plan_indef');
+    assert.equal(indef.state, 'later');
+    assert.equal(indef.dispatch, undefined);
+    assert.equal(indef.assignee, 'mem_ann');
+
+    const ls = after.find((p) => p.id === 'plan_later_susp');
+    assert.equal(ls.state, 'later');
+    assert.equal(ls.dispatch, undefined);
+
+    const ghost = after.find((p) => p.id === 'plan_ghost');
+    assert.equal(ghost.state, 'doing');
+    assert.equal(ghost.assignee, 'mem_ann');
+    assert.equal(ghost.waiting.on, 'mem_pat');
+    assert.equal(ghost.waiting.why, '等复核');
+    assert.equal(ghost.waiting.seq, 1);
+    assert.equal(ghost.waiting.where, undefined, '404 ghost waiting.where stripped');
+    assert.equal(ghost.waiting.since, now - 7_200_000, 'original waiting.since preserved');
+
+    const patrolFile = JSON.parse(readFileSync(join(tmpHome, 'plugins', 'plans', 'patrol.json'), 'utf8'));
+    assert.equal(patrolFile.entries.plan_ghost.roundKey, 'wait:1');
+    assert.equal(patrolFile.entries.plan_ghost.level, 0);
+    assert.ok(typeof patrolFile.entries.plan_ghost.baselineAt === 'number');
+
+    const noticesAfter = JSON.parse(readFileSync(noticesPath, 'utf8'));
+    assert.deepEqual(noticesAfter.map((n: any) => n.key), ['other.notice']);
+
+    // 3. Re-running migration is 100% idempotent (0 changes).
+    const secondOut = JSON.parse(execFileSync(process.execPath, [script, '--home', tmpHome, '--json'], { encoding: 'utf8' }));
+    assert.equal(secondOut.summary.plansChanged, 0);
+    assert.equal(secondOut.summary.patrolBaselinesSeeded, 0);
+    assert.equal(secondOut.summary.legacyAttentionRemoved, false);
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v2 patrol baselineAt suppresses immediate startup bursts even for doing plans with prior lastWorkAt', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Migrated Work' });
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Previously active', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+  await idle(t, work.id);
+
+  // Simulate migration seeding patrol.json with work:<startedAt>:0 and baselineAt = now + 2h
+  // while the plan already had a prior completed turn (lastWorkAt > 0) 2 hours ago.
+  const startedAt = kept(t, work.id)[0]!.trail.find((s) => s.what === 'started')!.at;
+  const now = Date.now() + 7_200_000;
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const patrolDir = join(t.home, 'plugins', 'plans');
+  mkdirSync(patrolDir, { recursive: true });
+  writeFileSync(join(patrolDir, 'patrol.json'), JSON.stringify({
+    version: 1,
+    entries: { [plan.id]: { roundKey: `work:${startedAt}:0`, level: 0, lastAt: now, baselineAt: now } },
+  }, null, 2));
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  t.a2a.hold(true);
+
+  const beforeNudges = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id)).length;
+  await api(t, 'GET', '/api/plans');
+  assert.equal(
+    t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id)).length,
+    beforeNudges,
+    'migrated doing plan with prior turns must NOT burst-nudge on reload before baselineAt + stallMinutes',
+  );
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+  assert.equal(
+    t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id)).length,
+    beforeNudges + 1,
+    'after baselineAt + stallMinutes elapses, Tier 1 nudge fires cleanly',
+  );
 });

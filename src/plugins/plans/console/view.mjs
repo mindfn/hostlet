@@ -27,7 +27,7 @@ export default function (ui) {
   const models = {}, actions = {}, inputs = {}, changes = {};
   const t = ui.t;
   /* What the topics have put off, on its own page or beside a conversation. */
-  const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'topic', lineage: false, seen: '', dirty: true, jump: null };
+  const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'status', lineage: false, seen: '', dirty: true, jump: null };
   const HL_PLAN_LIST = 'hl-plans';
   const HL_OVERVIEW_LIST = 'hl-sec-plans';
   const HL_OVERVIEW = { topicId: '', items: null, dirty: true, seq: 0, timer: null };
@@ -86,7 +86,7 @@ export default function (ui) {
     }
   }
   const HL_PLAN_STATE_KEYS = { later: 'stLater', doing: 'stDoing', done: 'stDone', dropped: 'stDropped' };
-  const HL_PLAN_FILTER_KEYS = [['later', 'fltPlanned'], ['doing', 'fltDoing'], ['closed', 'fltClosed'], ['all', 'fltAll']];
+  const HL_PLAN_FILTER_KEYS = [['later', 'fltPlanned'], ['doing', 'fltDoing'], ['closed', 'fltClosed']];
   const HL_PLAN_STEP_KEYS = { noted: 'stepNoted', started: 'stepStarted', done: 'stepDone', dropped: 'stepDropped', reopened: 'stepReopened', suspended: 'stepSuspended', resumed: 'stepResumed', waiting: 'stepWaiting', continued: 'stepContinued', reminded: 'stepReminded', checked: 'stepChecked', acceptanceAsked: 'stepAcceptanceAsked', mentioned: 'stepMentioned', sourceCorrected: 'stepSourceCorrected' };
   /* The overview's own read is the fresher one while the whole list waits to be read again. */
   function hlPlan(id) {
@@ -94,10 +94,24 @@ export default function (ui) {
     const overview = HL_OVERVIEW.items?.find(function (p) { return p.id === id; });
     return hlPlanResolved(hlPlansFresh() ? board || overview : overview || board);
   }
-  function canIntervene(p) { return p.activity?.kind === 'stalled' || p.activity?.kind === 'blocked'; }
+  function hlPlanTabOf(state) { return state === 'later' ? 'later' : state === 'doing' ? 'doing' : 'closed'; }
+  function hlPlanHandler(p) { return p.state === 'doing' ? (p.handler || p.waiting?.on || p.assignee || '') : ''; }
+  function hlPlanLaterBucket(p) {
+    if (p.laterBucket) return p.laterBucket;
+    if (p.ready || p.due) return 'ready';
+    if (p.trigger || p.dependencies || p.when) return 'conditions';
+    return 'parked';
+  }
+  function hlPlanDoingBucket(p) {
+    if (hlPlanHandler(p) === 'owner') return 'owner';
+    if (p.activity?.kind === 'blocked' || p.activity?.kind === 'stalled' || (p.escalation?.level >= 2)) return 'stuck';
+    if (p.activity?.kind === 'advancing' || p.activity?.kind === 'recovering') return 'running';
+    return 'member';
+  }
+  function canIntervene(p) { return hlPlanHandler(p) === 'owner' || p.activity?.kind === 'stalled' || p.activity?.kind === 'blocked' || (p.escalation?.level >= 2); }
   function hlPlanState(p, state) {
     if (state === 'attention') return p.ready || p.due || canIntervene(p);
-    return state === 'all' || (state === 'closed' ? !openState(p.state) : p.state === state);
+    return state === 'closed' ? !openState(p.state) : p.state === state;
   }
   function hlPlanPath(id) { return ui.topicPath(id).map(function (tp) { return tp.title; }).join(' › '); }
   function hlPlanSearch(p, q) { return !q || [p.title, p.source, hlPlanPath(p.topicId)].some(function (s) { return s.toLowerCase().includes(q); }); }
@@ -335,8 +349,9 @@ export default function (ui) {
       if (curRoute.route === 'plans') ui.open('plans', { address: true });
       return;
     }
-    if (!hlPlanState(plan, HL_PLANS.state)) { HL_PLANS.state = 'all'; HL_PLAN_ROW.touchAll(); }
-    if (!hlPlanSearch(plan, (ls.q || '').trim().toLowerCase())) { ls.q = ''; ls.conds = []; if (HL_PLANS.state !== 'all') HL_PLAN_ROW.touchAll(); HL_PLANS.state = 'all'; }
+    const targetTab = hlPlanTabOf(plan.state);
+    if (!hlPlanState(plan, HL_PLANS.state)) { HL_PLANS.state = targetTab; HL_PLAN_ROW.touchAll(); }
+    if (!hlPlanSearch(plan, (ls.q || '').trim().toLowerCase())) { ls.q = ''; ls.conds = []; if (HL_PLANS.state !== targetTab) HL_PLAN_ROW.touchAll(); HL_PLANS.state = targetTab; }
     if (!hlPlanScope(ls, curRoute.route === 'chat' && ui.topic()).includes(plan)) {
       ls.conds = ls.conds.filter(function (c) { return c.type !== 'scope'; });
     }
@@ -422,20 +437,18 @@ export default function (ui) {
     const progress = p.trail.filter(function (step) { return progressSteps.has(step.what); });
     const latest = progress.at(-1), place = ui.topicTitle(p.at) ?? p.place?.title;
     const source = p.messageSource?.url || p.documentSource?.url, corrected = p.trail.some(function (step) { return step.what === 'sourceCorrected'; });
-    const resumeMs = p.resumeAt && /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}|$)/.test(p.resumeAt) ? Date.parse(p.resumeAt) : NaN;
-    const suspendedLabel = openState(p.state) && p.suspended
-      ? (Number.isFinite(resumeMs) ? t('suspendedUntil', hlPlanTime(resumeMs)) : t('suspended')) : '';
-    const sub = [p.pinned ? rowReads.path(p.topicId) : '', p.source, suspendedLabel];
+    const sub = [p.pinned ? rowReads.path(p.topicId) : '', p.source];
     const reason = p.activity && activityDetails[p.activity.reason];
-    const stalled = p.activity?.kind === 'stalled' && ['idle', 'unstarted', 'reply'].includes(p.activity.reason);
+    const stalled = p.activity?.kind === 'stalled' && ['idle', 'unstarted'].includes(p.activity.reason);
+    const handler = hlPlanHandler(p);
     const waitingWho = p.waiting
       ? (!rowReads.enabled(p.waiting.on) ? t('memberDisabled', rowReads.name(p.waiting.on)) : rowReads.name(p.waiting.on)) : '';
     const waitingWhy = p.waiting
       ? [p.waiting.why, p.waiting.until ? t('waitUntil', hlPlanTime(p.waiting.until)) : ''].filter(Boolean).join(' · ') : '';
-    const declared = p.waiting && !p.suspended ? t('responsibleWaiting', waitingWho, waitingWhy) : '';
-    const detail = [declared || p.activity?.detail || (reason && t(reason)),
-      p.waitingOn && t('workInferred', rowReads.name(p.waitingOn))].filter(Boolean).join(' · ');
-    const activity = p.activity && t(p.activity.reason === 'declared' ? 'waiting' : activityLabels[p.activity.kind]);
+    const declared = p.waiting ? t('handlerWaiting', waitingWho, waitingWhy) : '';
+    const escalated = p.escalation && p.escalation.level >= 2 ? t('escalatedBadge') : '';
+    const detail = [declared || p.activity?.detail || (reason && t(reason)), escalated].filter(Boolean).join(' · ');
+    const activity = p.activity && t(p.activity.reason === 'declared' ? (p.activity.kind === 'stalled' ? 'stalled' : 'waiting') : activityLabels[p.activity.kind]);
     const workSummary = stalled ? t('attentionIdle') : declared || activity;
     const attention = attentionMode ? hlPlanAttention(p, declared ? '' : detail, workSummary) : null;
     const conditions = [p.ready && !attention && t('dependencyReady'), p.due && !attention && t('due'), activity].filter(Boolean).join(' · ');
@@ -448,8 +461,8 @@ export default function (ui) {
     } else if (holdText) sub.unshift(holdText);
     if (p.state === 'doing') {
       if (!attention && (detail || stalled)) sub.unshift([stalled && t('attentionIdle'), detail].filter(Boolean).join(' · '));
-      if (p.responsible && !declared) sub.unshift(t('responsible', rowReads.name(p.responsible)));
-      if (p.assignee && p.assignee !== p.responsible) sub.push(t('followUp', rowReads.name(p.assignee)));
+      if (handler && !declared) sub.unshift(t('handler', !rowReads.enabled(handler) ? t('memberDisabled', rowReads.name(handler)) : rowReads.name(handler)));
+      if (p.assignee && p.assignee !== handler) sub.push(t('followUp', rowReads.name(p.assignee)));
       if (place) sub.push(t('doingIn', place));
       if (p.lastWorkAt) sub.push(t('lastProgress', hlPlanTime(p.lastWorkAt)));
     } else if (p.state === 'done' || p.state === 'dropped') {
@@ -471,7 +484,7 @@ export default function (ui) {
       id: p.id, title: p.title, state: t(HL_PLAN_STATE_KEYS[p.state]), sub: sub.filter(Boolean), conditions: conditions,
       running: p.activity?.kind === 'advancing',
       go: p.jump.url, goLabel: t({ acceptance: 'goAcceptance', current: 'goCurrent', handoff: 'goHandoff', receipt: 'goReceipt', source: 'goMessage', document: 'goDocument', work: 'goWork', home: 'goTopic' }[p.jump.kind]), open: open,
-      dropped: p.state === 'dropped', canDone: openState(p.state), canSuspend: openState(p.state) && !p.suspended,
+      dropped: p.state === 'dropped', canDone: openState(p.state), canDefer: p.state === 'doing',
       attention: !!attention, facts: facts,
       trail: open ? p.trail.filter(function (step) { return step.what in HL_PLAN_STEP_KEYS && step.what !== 'mentioned'; }).map(record) : [],
       mentions: mentions, mentionKey: mentionPrefix + '-mentions-' + p.id, mentionLabel: t('mentionCount', mentions.length), hasMentions: !!mentions.length,
@@ -577,6 +590,27 @@ export default function (ui) {
     };
   }
 
+  function hlPlanStatusGroups(visible, tabState) {
+    const specs = tabState === 'later'
+      ? [['ready', 'grpReady'], ['conditions', 'grpConditions'], ['parked', 'grpParked']]
+      : tabState === 'doing'
+        ? [['owner', 'grpOwnerWait'], ['stuck', 'grpStuck'], ['running', 'grpRunning'], ['member', 'grpMemberWait']]
+        : tabState === 'closed'
+          ? [['done', 'grpDone'], ['dropped', 'grpDropped']]
+          : [['owner', 'grpOwnerWait'], ['stuck', 'grpStuck'], ['ready', 'grpReady'], ['member', 'grpMemberWait']];
+    const buckets = new Map(specs.map(function ([k, labelKey]) { return [k, { key: 'st:' + k, title: t(labelKey), ids: [] }]; }));
+    for (const plan of visible) {
+      let k;
+      if (tabState === 'later') k = hlPlanLaterBucket(plan);
+      else if (tabState === 'doing') k = hlPlanDoingBucket(plan);
+      else if (tabState === 'closed') k = plan.state;
+      else k = plan.state === 'later' ? 'ready' : hlPlanDoingBucket(plan);
+      const bucket = buckets.get(k) || buckets.values().next().value;
+      if (bucket) bucket.ids.push(plan.id);
+    }
+    return [...buckets.values()].filter(function (g) { return g.ids.length > 0; });
+  }
+
   function hlPlanTopicGroups(visible) {
     const groups = new Map(), pinned = { key: 'pinned', title: t('pinned'), ids: [] };
     for (const plan of visible) {
@@ -646,6 +680,7 @@ export default function (ui) {
     const plans = all.filter(function (p) { return scope.includes(p) && hlPlanSearch(p, q); });
     const visible = plans.filter(function (p) { return hlPlanState(p, HL_PLANS.state); });
     const byDocument = HL_PLANS.groupBy === 'document';
+    const byStatus = HL_PLANS.groupBy === 'status';
     const closed = HL_PLANS.state === 'closed';
     const decided = function (p) { return p.trail.findLast(function (s) { return s.what === p.state; }).at; };
     const readPlanRow = function (id) {
@@ -653,29 +688,61 @@ export default function (ui) {
       return p ? hlPlanRow(p) : null;
     };
     const ordered = HL_PLANS.lineage ? [] : visible.slice().sort(function (a, b) {
-      const pin = byDocument ? Number(!!b.pinned) - Number(!!a.pinned) : 0;
+      const pin = (byDocument || byStatus) ? Number(!!b.pinned) - Number(!!a.pinned) : 0;
       return pin || (closed ? decided(b) - decided(a) : a.trail[0].at - b.trail[0].at);
     });
     const scopeId = ls.conds.find(function (c) { return c.type === 'scope'; })?.id || 'all';
     const filterKey = [HL_PLANS.state, HL_PLANS.groupBy, q, scopeId, scope.limited && topic ? topic.id : ''].join('\0');
-    const groups = (byDocument ? hlPlanDocumentGroups(plans, ordered) : hlPlanTopicGroups(ordered)).map(function ({ ids, ...group }) {
+    const rawGroups = byStatus
+      ? hlPlanStatusGroups(ordered, HL_PLANS.state)
+      : byDocument
+        ? hlPlanDocumentGroups(plans, ordered)
+        : hlPlanTopicGroups(ordered);
+    const groups = rawGroups.map(function ({ ids, ...group }) {
       return { ...group, count: group.count != null ? group.count : ids.length, items: ui.keyedList(ids, readPlanRow) };
     });
-    const counts = { later: 0, doing: 0, closed: 0, all: plans.length };
+    const counts = { later: 0, doing: 0, closed: 0 };
+    const doingBuckets = { owner: 0, stuck: 0, running: 0, member: 0 };
+    const memberLoads = new Map();
     for (const p of plans) {
       if (p.state === 'later') counts.later++;
-      else if (p.state === 'doing') counts.doing++;
-      else counts.closed++;
+      else if (p.state === 'doing') {
+        counts.doing++;
+        doingBuckets[hlPlanDoingBucket(p)]++;
+        if (p.assignee) memberLoads.set(p.assignee, (memberLoads.get(p.assignee) || 0) + 1);
+      } else counts.closed++;
     }
-    const groupByOptions = [['topic', t('groupByTopic')], ['document', t('groupByDocument')]];
+    const doingLabel = doingBuckets.owner && doingBuckets.stuck
+      ? t('doingTabBoth', doingBuckets.owner, doingBuckets.stuck)
+      : doingBuckets.owner
+        ? t('doingTabOwner', doingBuckets.owner)
+        : doingBuckets.stuck
+          ? t('doingTabStuck', doingBuckets.stuck)
+          : t('fltDoing');
+    const loadText = [...memberLoads.entries()]
+      .sort(function (a, b) { return b[1] - a[1] || hlPlanName(a[0]).localeCompare(hlPlanName(b[0])); })
+      .map(function ([id, n]) { return hlPlanName(id) + ' ' + n; })
+      .join(' · ');
+    const doingSummary = HL_PLANS.state === 'doing' && counts.doing > 0
+      ? [
+          [
+            doingBuckets.owner ? t('grpOwnerWait') + ' ' + doingBuckets.owner : '',
+            doingBuckets.stuck ? t('grpStuck') + ' ' + doingBuckets.stuck : '',
+            doingBuckets.running ? t('grpRunning') + ' ' + doingBuckets.running : '',
+            doingBuckets.member ? t('grpMemberWait') + ' ' + doingBuckets.member : '',
+          ].filter(Boolean).join(' · '),
+          loadText ? t('memberLoad', loadText) : '',
+        ].filter(Boolean).join('　｜　')
+      : '';
+    const groupByOptions = [['status', t('groupByStatus')], ['topic', t('groupByTopic')], ['document', t('groupByDocument')]];
     return {
       ...sections,
       search: { key: 'plans', inputId: 'hl-plans-q', placeholder: t('s05'), types: [], defaultScope: false },
-      state: HL_PLANS.state, groups, filterKey,
+      state: HL_PLANS.state, groups, filterKey, doingSummary,
       attention: HL_PLANS.state === 'attention', groupBy: HL_PLANS.groupBy, groupByOptions: groupByOptions,
       list: !HL_PLANS.lineage, switchView: t(HL_PLANS.lineage ? 'listView' : 'lineageView'),
-      graph: HL_PLANS.lineage ? hlPlanLineage(all, visible, !!q || scope.limited || HL_PLANS.state !== 'all') : null,
-      filters: HL_PLAN_FILTER_KEYS.map(function (f) { return { v: f[0], label: t(f[1]), count: counts[f[0]] }; }),
+      graph: HL_PLANS.lineage ? hlPlanLineage(all, visible, !!q || scope.limited || true) : null,
+      filters: HL_PLAN_FILTER_KEYS.map(function (f) { return { v: f[0], label: f[0] === 'doing' ? doingLabel : t(f[1]), count: counts[f[0]] }; }),
       empty: HL_PLANS.items === null ? t('loading') : HL_PLANS.items.length ? t('emptyFiltered') : t('emptyAll')
     };
   };
@@ -730,7 +797,7 @@ export default function (ui) {
   }
   function hlPlanSourceFields(plan) {
     const first = plan.trail[0], fields = [
-      { label: t('recordedBy'), text: hlPlanName(first.by) },
+      { label: t('recordedBy'), text: hlPlanName(plan.createdBy || first.by) },
       { label: t('recordedAt'), text: hlPlanTime(first.at) }
     ];
     const source = plan.messageSource;
@@ -766,11 +833,21 @@ export default function (ui) {
   changes.hlPlanDispatch = function (e) {
     ui.syncDialog();
     if (e.target.id === 'plan-dispatch-member') return;
-    const fields = ui.dialogState().fields, target = fields.findIndex(function (field) { return field.id === 'plan-dispatch-target'; });
-    const mode = ui.val('plan-dispatch-mode'), destination = e.target.id === 'plan-dispatch-mode' ? '' : ui.val('plan-dispatch-target');
-    const member = hlPlanDispatchMember(mode, destination, ui.val('plan-dispatch-member'));
+    const fields = ui.dialogState().fields;
+    const modeIndex = fields.findIndex(function (field) { return field.id === 'plan-dispatch-mode'; });
+    const targetIndex = fields.findIndex(function (field) { return field.id === 'plan-dispatch-target'; });
+    const mode = ui.val('plan-dispatch-mode');
+    if (mode === 'none') {
+      if (targetIndex >= 0) fields.splice(targetIndex, 2);
+      ui.render();
+      return;
+    }
+    const destination = e.target.id === 'plan-dispatch-mode' ? '' : ui.val('plan-dispatch-target');
+    const member = hlPlanDispatchMember(mode, destination, targetIndex >= 0 ? ui.val('plan-dispatch-member') : '');
     if (!member.members.includes(member.value)) member.value = '';
-    fields.splice(target, 2, hlPlanDispatchTarget(mode, destination), member);
+    const nextFields = [hlPlanDispatchTarget(mode, destination), member];
+    if (targetIndex >= 0) fields.splice(targetIndex, 2, ...nextFields);
+    else fields.splice(modeIndex + 1, 0, ...nextFields);
     ui.render();
   };
   actions.hlPlanSource = function (data) {
@@ -806,22 +883,28 @@ export default function (ui) {
       }
     });
   };
-  actions.hlPlanSuspend = function ({ id }) {
-    ui.dialog({ title: t('suspendTitle', hlPlan(id).title), ok: t('suspend'),
+  actions.hlPlanDefer = function ({ id }) {
+    const plan = hlPlan(id);
+    if (!plan) { ui.toast(t('notFound')); return; }
+    ui.dialog({
+      title: t('deferTitle', plan.title), ok: t('defer'),
       fields: [
-        { id: 'plan-hold-reason', label: t('holdReason'), area: true, req: true },
-        { id: 'plan-hold-resume', label: t('resumeAt'), type: 'datetime-local', value: '' }
+        { id: 'plan-defer-reason', label: t('deferReason'), area: true, req: true },
+        { id: 'plan-defer-when', label: t('deferWhen'), type: 'datetime-local', value: '', foot: t('deferWhenHint') }
       ],
       on: function () {
-        const why = ui.val('plan-hold-reason');
-        if (!why) throw new Error(t('holdReasonRequired'));
-        const resume = ui.val('plan-hold-resume');
-        return ui.request('PATCH', '/api/plans/' + id, { suspended: true, why: why, ...(resume ? { resumeAt: new Date(resume).toISOString() } : {}) });
+        const why = ui.val('plan-defer-reason');
+        if (!why) throw new Error(t('deferReasonRequired'));
+        const when = ui.val('plan-defer-when');
+        return ui.request('PATCH', '/api/plans/' + id, {
+          state: 'later',
+          why: why,
+          ...(when ? { when: new Date(when).toISOString() } : { dispatch: null }),
+        });
       }
     });
   };
   const switchField = (key, value) => ({ id: 'plan-' + key, label: t(key), type: 'switch', value: !!value });
-  const resumeAtField = (value) => ({ id: 'plan-resume-at', label: t('resumeAt'), type: 'datetime-local', value: value || '', foot: t('resumeAtHint') });
   function hlPlanPrerequisites(plan) {
     const available = HL_PLANS.items.filter(function (p) {
       return p.id !== plan.id && ui.topicRef(p.topicId);
@@ -855,22 +938,12 @@ export default function (ui) {
     input.value = text;
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  changes.hlPlanEditState = function (e) {
-    const fields = ui.dialogState().fields, index = fields.findIndex(function (f) { return f.id === 'plan-suspended'; });
-    const resumeIndex = fields.findIndex(function (f) { return f.id === 'plan-resume-at'; });
+  changes.hlPlanEditState = function () {
+    const fields = ui.dialogState().fields;
     ui.syncDialog();
     for (const id of ['plan-why', 'plan-where']) {
       fields.find(function (f) { return f.id === id; }).value = '';
       document.getElementById(id).value = '';
-    }
-    if (openState(e.target.value) && index < 0) {
-      const pinned = fields.findIndex(function (f) { return f.id === 'plan-pinned'; });
-      fields.splice(pinned >= 0 ? pinned : fields.length, 0, switchField('suspended', false), resumeAtField(''));
-    }
-    if (!openState(e.target.value)) {
-      if (resumeIndex >= 0) fields.splice(resumeIndex, 1);
-      const nextIndex = fields.findIndex(function (f) { return f.id === 'plan-suspended'; });
-      if (nextIndex >= 0) fields.splice(nextIndex, 1);
     }
     ui.render();
   };
@@ -912,21 +985,23 @@ export default function (ui) {
     const plan = base ? hlPlanResolved(base) : null;
     if (!plan) { ui.toast(t('notFound')); return; }
     const when = hlPlanLocalTime(plan.when);
-    const resumeAt = hlPlanLocalTime(plan.resumeAt);
     const doc = plan.from.doc;
-    const dispatch = plan.dispatch || { mode: 'new' }, destination = dispatch.topic || dispatch.parent || '';
+    const hadDispatch = !!plan.dispatch;
+    const dispatchMode = hadDispatch ? plan.dispatch.mode : 'none';
+    const destination = hadDispatch ? (plan.dispatch.topic || plan.dispatch.parent || '') : '';
     const decision = plan.trail.findLast(function (step) {
-      return step.what === (plan.suspended ? 'suspended' : plan.state === 'later' ? 'reopened' : plan.state === 'doing' ? 'started' : plan.state);
+      return step.what === (plan.state === 'later' ? 'reopened' : plan.state === 'doing' ? 'started' : plan.state);
     });
     const initialWhy = decision?.why || '', initialWhere = decision?.where?.split('/')[1] || '';
     const options = hlPlanTopics().map(function (topic) { return [topic.id, hlPlanPath(topic.id)]; });
     const work = [['', t('pickTopic')]].concat(options.filter(function ([id]) { return ui.topicById(id).archivedAt == null || id === plan.at; }));
-    const member = hlPlanDispatchMember(dispatch.mode, destination, dispatch.member || '');
-    if (dispatch.member && !member.members.includes(dispatch.member)) member.members.push(dispatch.member);
+    const dispatchMember = hadDispatch ? hlPlanDispatchMember(dispatchMode, destination, plan.dispatch.member || '') : null;
+    if (dispatchMember && plan.dispatch.member && !dispatchMember.members.includes(plan.dispatch.member)) dispatchMember.members.push(plan.dispatch.member);
     const prerequisites = hlPlanPrerequisites(plan);
     const dependencyDraft = { id: 'plan-dependencies', label: t('dependencies'), value: plan.dependencies || '',
       control: { type: 'input', id: '@id', label: '@label', value: '@value', rows: 3, input: ui.key('hlPlanDependencies') } };
     hlPlanSyncPrerequisites(prerequisites, dependencyDraft.value);
+    const handler = hlPlanHandler(plan);
     const fields = [
       { id: 'plan-title', label: t('fieldTitle'), req: true, value: plan.title },
       ...hlPlanSourceFields(plan),
@@ -938,18 +1013,17 @@ export default function (ui) {
       dependencyDraft,
       prerequisites,
       { id: 'plan-when', label: t('when'), type: 'datetime-local', value: when, foot: !when && plan.when ? t('previousWhen', plan.when) : '' },
-      { id: 'plan-dispatch-mode', label: t('dispatchMode'), options: [['new', t('dispatchNew')], ['existing', t('dispatchExisting')]], value: dispatch.mode, change: ui.key('hlPlanDispatch') },
-      hlPlanDispatchTarget(dispatch.mode, destination),
-      member,
+      { id: 'plan-dispatch-mode', label: t('dispatchMode'), options: [['none', t('dispatchNone')], ['new', t('dispatchNew')], ['existing', t('dispatchExisting')]], value: dispatchMode, change: ui.key('hlPlanDispatch') },
+      ...(hadDispatch ? [hlPlanDispatchTarget(dispatchMode, destination), dispatchMember] : []),
       { id: 'plan-state', label: t('state'), change: ui.key('hlPlanEditState'), options: Object.entries(HL_PLAN_STATE_KEYS).map(function ([v, key]) { return [v, t(key)]; }), value: plan.state },
       ...(plan.state === 'doing' ? [
+        ...(handler && handler !== plan.assignee ? [{ label: t('currentHandler'), text: hlPlanName(handler) }] : []),
         { id: 'plan-work', label: t('workTopic'), options: work, value: plan.at || '', change: ui.key('hlPlanWork') },
         hlPlanAssignee(plan.at, plan.assignee, true)
       ] : []),
       { id: 'plan-home', label: t('homeTopic'), options: options, value: plan.topicId },
       { id: 'plan-why', label: t('reason'), value: initialWhy },
       { id: 'plan-where', label: t('receipt'), value: initialWhere },
-      ...(openState(plan.state) ? [switchField('suspended', plan.suspended), resumeAtField(resumeAt)] : []),
       switchField('pinned', plan.pinned)
     ];
     ui.dialog({ title: t('edit'), ok: t('save'), fields: fields, on: function () {
@@ -971,11 +1045,17 @@ export default function (ui) {
         body.doc = resource ? { resource: resource, ...(section ? { section: section } : {}) } : null;
       }
       if (date !== when) body.when = date ? new Date(date).toISOString() : '';
-      const mode = ui.val('plan-dispatch-mode'), target = ui.val('plan-dispatch-target'), memberId = ui.val('plan-dispatch-member');
+      const mode = ui.val('plan-dispatch-mode');
       const starting = state === 'doing' && plan.state !== 'doing';
-      if (starting || mode !== dispatch.mode || target !== destination || memberId !== (dispatch.member || '')) {
-        if (mode === 'existing' && !target) throw new Error(t('needDispatchTopic'));
-        body.dispatch = { mode: mode, ...(target ? { [mode === 'existing' ? 'topic' : 'parent']: target } : {}), ...(memberId ? { member: memberId } : {}) };
+      if (mode === 'none') {
+        if (starting) body.dispatch = { mode: 'new' };
+        else if (hadDispatch) body.dispatch = null;
+      } else {
+        const target = ui.val('plan-dispatch-target'), memberId = ui.val('plan-dispatch-member');
+        if (starting || mode !== dispatchMode || target !== destination || memberId !== (plan.dispatch?.member || '')) {
+          if (mode === 'existing' && !target) throw new Error(t('needDispatchTopic'));
+          body.dispatch = { mode: mode, ...(target ? { [mode === 'existing' ? 'topic' : 'parent']: target } : {}), ...(memberId ? { member: memberId } : {}) };
+        }
       }
       for (const key of textFields) {
         const value = ui.val('plan-' + key);
@@ -983,15 +1063,8 @@ export default function (ui) {
         if (value !== (key === 'description' ? original.replace(/\r\n?/g, '\n') : original)) body[key] = value;
       }
       if (dependencyDraft.value !== (plan.dependencies || '')) body.dependencies = dependencyDraft.value;
-      for (const key of ['suspended', 'pinned']) {
-        const on = fields.find(function (f) { return f.id === 'plan-' + key; })?.value === true;
-        if (on !== !!plan[key]) body[key] = on;
-      }
-      if (openState(state)) {
-        const suspendedOn = fields.find(function (f) { return f.id === 'plan-suspended'; })?.value === true;
-        const resume = ui.val('plan-resume-at');
-        if (suspendedOn && resume !== resumeAt) body.resumeAt = resume ? new Date(resume).toISOString() : '';
-      }
+      const pinnedOn = fields.find(function (f) { return f.id === 'plan-pinned'; })?.value === true;
+      if (pinnedOn !== !!plan.pinned) body.pinned = pinnedOn;
       if (why && (why !== initialWhy || state !== plan.state)) { body.why = why; body.state = state; }
       const where = ui.val('plan-where');
       if (where && (where !== initialWhere || state !== plan.state)) { body.where = where; body.state = state; }

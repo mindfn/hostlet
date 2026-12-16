@@ -1623,9 +1623,9 @@ test('plan_note is generated from the declaration, with the topic filled in cent
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
   const { result } = await listed.json() as { result: { tools: { name: string; inputSchema: { properties: object; required: string[] } }[] } };
   assert.deepEqual(result.tools.map((one) => [one.name, Object.keys(one.inputSchema.properties), one.inputSchema.required]), [
-    ['plan_note', ['description', 'trigger', 'when', 'dependencies', 'prerequisites', 'suspended', 'resumeAt', 'dispatch', 'state', 'at', 'title', 'message', 'doc', 'acceptance', 'statement'], ['title']],
+    ['plan_note', ['description', 'trigger', 'when', 'dependencies', 'prerequisites', 'dispatch', 'state', 'at', 'title', 'message', 'doc', 'acceptance', 'statement'], ['title']],
     ['plan_list', ['topic', 'state', 'closed', 'summary'], []],
-    ['plan_set', ['id', 'description', 'trigger', 'when', 'dependencies', 'prerequisites', 'suspended', 'resumeAt', 'dispatch', 'waiting', 'acceptance', 'check', 'statement', 'message', 'doc', 'state', 'at', 'member', 'why', 'where', 'title', 'pinned', 'topic'], ['id']],
+    ['plan_set', ['id', 'description', 'trigger', 'when', 'dependencies', 'prerequisites', 'dispatch', 'waiting', 'acceptance', 'check', 'statement', 'message', 'doc', 'state', 'at', 'member', 'why', 'where', 'title', 'pinned', 'topic'], ['id']],
     ['plan_start', ['id', 'topic', 'title', 'member', 'parent'], ['id']],
   ]);
   const plans = await hostlet(t, here.id, ann.id, 'plans');

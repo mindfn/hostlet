@@ -12991,11 +12991,10 @@ test('topic mark boundaries isolate literal prefixes before @mentions, nested #t
   ]);
 });
 
-test('plans board renders disabled waiting targets, expected recovery times, and resumeAt in suspend and edit dialogs', async () => {
+test('plans board renders 3 tabs, mutually exclusive status buckets, handler/disabled targets, defer-to-later and dispatch-none editor', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
-  const resumeIso = '2026-12-01T16:20:00.000Z';
   const waitUntil = Date.parse('2026-12-01T17:00:00.000Z');
   nav.run(`
     Object.assign(PDL_VIEWS, pdl.views);
@@ -13020,26 +13019,39 @@ test('plans board renders disabled waiting targets, expected recovery times, and
     const plans = [
       {
         id: 'plan_wait', title: '等停用成员', state: 'doing', topicId: 'top_p', topic: '规划工作台', at: 'top_p',
+        createdBy: 'mem_ann',
         from: { doc: source }, documentSource, source: documentSource.label,
-        jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_ann', responsible: 'mem_pat',
-        waiting: { on: 'mem_pat', why: '等额度重置后复核', since: 1000, until: ${waitUntil} },
+        jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_ann', handler: 'mem_pat',
+        waiting: { on: 'mem_pat', why: '等额度重置后复核', since: 1000, seq: 1, until: ${waitUntil} },
         activity: { kind: 'waiting', reason: 'declared' },
         trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_hold', title: '定时恢复挂起', state: 'later', topicId: 'top_delivery', topic: '交付',
+        id: 'plan_owner_wait', title: '等机主拍板', state: 'doing', topicId: 'top_p', topic: '规划工作台', at: 'top_p',
+        createdBy: 'mem_ann',
+        from: { message: 'chat-top_p/msg_owner' }, source: '请拍板',
+        jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_bob', handler: 'owner',
+        waiting: { on: 'owner', why: '待机主验收', since: 1200, seq: 1 },
+        activity: { kind: 'waiting', reason: 'declared' },
+        trail: [{ at: 1200, by: 'mem_ann', what: 'noted' }, { at: 1250, by: 'mem_bob', what: 'started', assignee: 'mem_bob' }],
+      },
+      {
+        id: 'plan_hold', title: '先不做项', state: 'later', topicId: 'top_delivery', topic: '交付',
+        createdBy: 'mem_ann', laterBucket: 'parked',
         from: { doc: source }, documentSource, source: documentSource.label, pinned: true,
-        jump: { kind: 'home', url: 'chat-top_p' }, prerequisites: [], suspended: true, resumeAt: '${resumeIso}',
-        trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }, { at: 2100, by: 'mem_ann', what: 'suspended', why: '等额度恢复' }],
+        jump: { kind: 'home', url: 'chat-top_p' }, prerequisites: [],
+        trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }],
       },
       {
         id: 'plan_done', title: '已做完的进度目标', state: 'done', topicId: 'top_p', topic: '规划工作台',
+        createdBy: 'mem_ann',
         from: { doc: source }, documentSource, source: documentSource.label,
         jump: { kind: 'document', url: documentSource.url }, prerequisites: [],
         trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }, { at: 2300, by: 'mem_ann', what: 'done' }],
       },
       {
         id: 'plan_other', title: '另一个章节', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        createdBy: 'mem_ann', laterBucket: 'conditions', trigger: '等外部发布',
         from: { doc: { ...source, section: '归档' } },
         documentSource: { label: '规划工作台 › artifacts/rfc.md「归档」', url: 'chat-top_p?source=archive' }, source: '归档',
         jump: { kind: 'document', url: 'chat-top_p?source=archive' }, prerequisites: [],
@@ -13047,12 +13059,14 @@ test('plans board renders disabled waiting targets, expected recovery times, and
       },
       {
         id: 'plan_message', title: '来自聊天', state: 'later', topicId: 'top_delivery', topic: '交付',
+        createdBy: 'mem_ann', laterBucket: 'parked',
         from: { message: 'chat-top_delivery/msg_source' }, source: '聊天原话',
         jump: { kind: 'source', url: 'chat-top_delivery/msg_source' }, prerequisites: [],
         trail: [{ at: 2500, by: 'mem_ann', what: 'noted' }],
       },
       {
         id: 'plan_auto', title: '额度暂缓', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        createdBy: 'mem_ann', laterBucket: 'ready',
         from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
         dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
         autoHold: { reason: 'quota', member: 'mem_ann', until: ${waitUntil} },
@@ -13061,6 +13075,7 @@ test('plans board renders disabled waiting targets, expected recovery times, and
       },
       {
         id: 'plan_busy', title: '并行已满', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        createdBy: 'mem_ann', laterBucket: 'ready',
         from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
         dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
         autoHold: { reason: 'busy', member: 'mem_ann' },
@@ -13091,41 +13106,62 @@ test('plans board renders disabled waiting targets, expected recovery times, and
   await new Promise((resolve) => setTimeout(resolve, 30));
 
   const model = "VM['plugin:plans/hlPlans']()";
-  assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(${model}.filters.map((f) => f.label))`)), ['规划', '进行中', '结项', '全部']);
+  assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(${model}.filters.map((f) => f.v))`)), ['later', 'doing', 'closed']);
+  assert.equal(nav.run(`${model}.filters[1].label`), '进行中 · 等你 1');
+  // Later tab defaults to status grouping: 可开工 / 等条件 / 先不做
+  assert.deepEqual(
+    JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => [g.key, g.count]))`)),
+    [['st:ready', 2], ['st:conditions', 1], ['st:parked', 2]],
+  );
   nav.run("A['plugin:plans/hlPlansSection']({v: 'settings'});");
   assert.equal(nav.run(`${model}.settingsShown`), true);
   assert.equal(nav.run(`${model}.itemsShown`), false);
-  nav.run("A['plugin:plans/hlPlansSection']({v: 'items'}); A['plugin:plans/hlPlansState']({v: 'all'});");
-  const html = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
-  assert.match(html, /当前责任人：Pat（已停用） · 等额度重置后复核 · 预计 /);
-  assert.match(html, /暂时挂起 · 预计 .* 恢复/);
-  assert.match(html, /自动开工暂缓：Ann 额度受限 · .* 复查/);
-  assert.match(html, /自动开工暂缓：Ann 在做的规划已满/);
+  nav.run("A['plugin:plans/hlPlansSection']({v: 'items'}); A['plugin:plans/hlPlansState']({v: 'doing'});");
+  const doingHtml = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
+  assert.match(doingHtml, /当前处理人：Pat（已停用） · 等额度重置后复核 · 预计 /);
+  assert.match(doingHtml, /成员在做：Ann 1 · Bob 1/);
+  assert.deepEqual(
+    JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => [g.key, g.items.map((r) => r.id)]))`)),
+    [['st:owner', ['plan_owner_wait']], ['st:member', ['plan_wait']]],
+  );
+
+  // Later autoHold rendering
+  nav.run("A['plugin:plans/hlPlansState']({v: 'later'});");
+  const laterHtml = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
+  assert.match(laterHtml, /自动开工暂缓：Ann 额度受限 · .* 复查/);
+  assert.match(laterHtml, /自动开工暂缓：Ann 在做的规划已满/);
+
   nav.run("A['plugin:plans/hlPlansState']({v: 'attention'});");
   const attentionFacts = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_auto')?.facts)`));
   assert.match(String(attentionFacts?.[0]), /自动开工暂缓：Ann 额度受限/);
-  nav.run("A['plugin:plans/hlPlansState']({v: 'all'});");
 
   // Re-enabling Pat updates the row text to drop the disabled marker.
-  nav.run("HL.members[1].enabled = true;");
+  nav.run("A['plugin:plans/hlPlansState']({v: 'doing'}); HL.members[1].enabled = true;");
   const enabledHtml = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
-  assert.match(enabledHtml, /当前责任人：Pat · 等额度重置后复核 · 预计 /);
+  assert.match(enabledHtml, /当前处理人：Pat · 等额度重置后复核 · 预计 /);
   assert.doesNotMatch(enabledHtml, /Pat（已停用）/);
 
-  nav.run("CHANGES['plugin:plans/hlPlansGroupBy']({target: {value: 'document'}});");
+  nav.run("CHANGES['plugin:plans/hlPlansGroupBy']({target: {value: 'document'}}); A['plugin:plans/hlPlansState']({v: 'later'});");
   const groups = () => JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => ({...g, items:g.items.map((p) => p.id)})))`));
   const documents = groups();
   const progress = documents.find((g: { title: string }) => g.title.endsWith('「进度」'));
-  assert.deepEqual([progress.count, progress.items, progress.args.a], ['待落实 2', ['plan_hold', 'plan_wait', 'plan_done'], 'chat-top_p?source=section']);
+  assert.deepEqual([progress.count, progress.items, progress.args.a], ['待落实 2', ['plan_hold'], 'chat-top_p?source=section']);
   assert.equal(documents.find((g: { title: string }) => g.title.endsWith('「归档」')).count, '待落实 1');
   assert.equal(documents.at(-1).title, '未关联文档');
   nav.run("A['plugin:plans/hlPlansState']({v: 'closed'});");
   assert.deepEqual(groups().map((g: { count: string; items: string[] }) => [g.count, g.items]), [['待落实 2', ['plan_done']]]);
-  nav.run("A['plugin:plans/hlPlansState']({v: 'all'});");
 
-  // Done quick-action button is shown only on open plans, warns when acceptance items are unmet, and submits state: 'done'.
-  const canDoneById = Object.fromEntries(JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).map((r) => [r.id, r.canDone]))`)));
-  assert.deepEqual([canDoneById.plan_wait, canDoneById.plan_hold, canDoneById.plan_done], [true, true, false]);
+  // Done quick-action button is shown on open plans, defer button only on doing plans.
+  nav.run("A['plugin:plans/hlPlansState']({v: 'doing'});");
+  const doingRow = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_wait'))`));
+  assert.deepEqual([doingRow.canDone, doingRow.canDefer], [true, true]);
+  nav.run("A['plugin:plans/hlPlansState']({v: 'later'});");
+  const laterRow = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_hold'))`));
+  assert.deepEqual([laterRow.canDone, laterRow.canDefer], [true, false]);
+  nav.run("A['plugin:plans/hlPlansState']({v: 'closed'});");
+  const closedRow = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_done'))`));
+  assert.deepEqual([closedRow.canDone, closedRow.canDefer], [false, false]);
+
   nav.run("A['plugin:plans/hlPlanDone']({ id: 'plan_wait' });");
   assert.deepEqual(JSON.parse(nav.run("JSON.stringify(S.dialog.fields.map((f) => f.id))")), ['plan-done-why']);
   assert.equal(nav.run("S.dialog.text || ''"), '');
@@ -13140,37 +13176,43 @@ test('plans board renders disabled waiting targets, expected recovery times, and
   const bareDonePatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
   assert.deepEqual([bareDonePatch.path, bareDonePatch.body], ['/api/plans/plan_wait', { state: 'done' }]);
 
-  // Suspend dialog includes plan-hold-resume and submits resumeAt when filled.
-  nav.run("A['plugin:plans/hlPlanSuspend']({ id: 'plan_wait' });");
-  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(S.dialog.fields.map((f) => f.id))")), ['plan-hold-reason', 'plan-hold-resume']);
-  nav.run("__setVal('plan-hold-reason', '等 08:20 恢复'); __setVal('plan-hold-resume', '2026-12-01T08:20');");
+  // Defer dialog returns a doing plan to later (with optional scheduled `when` or clearing dispatch when blank).
+  nav.run("A['plugin:plans/hlPlanDefer']({ id: 'plan_wait' });");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(S.dialog.fields.map((f) => f.id))")), ['plan-defer-reason', 'plan-defer-when']);
+  nav.run("__setVal('plan-defer-reason', '等 08:20 恢复'); __setVal('plan-defer-when', '2026-12-01T08:20');");
   await nav.run("S.dialog.on()");
-  const suspendPatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
-  assert.equal(suspendPatch.path, '/api/plans/plan_wait');
-  assert.equal(suspendPatch.body.suspended, true);
-  assert.equal(suspendPatch.body.why, '等 08:20 恢复');
-  assert.equal(suspendPatch.body.resumeAt, new Date('2026-12-01T08:20').toISOString());
+  const deferScheduled = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
+  assert.deepEqual([deferScheduled.path, deferScheduled.body], [
+    '/api/plans/plan_wait',
+    { state: 'later', why: '等 08:20 恢复', when: new Date('2026-12-01T08:20').toISOString() },
+  ]);
+  nav.run("A['plugin:plans/hlPlanDefer']({ id: 'plan_wait' }); __setVal('plan-defer-reason', '先不做'); __setVal('plan-defer-when', '');");
+  await nav.run("S.dialog.on()");
+  const deferParked = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
+  assert.deepEqual([deferParked.path, deferParked.body], ['/api/plans/plan_wait', { state: 'later', why: '先不做', dispatch: null }]);
 
-  // Edit dialog exposes plan-resume-at for open states, hides it on closed states, and saves changes while suspended.
-  nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_hold' });");
-  assert.ok(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"));
-  // Preset dispatch member dropdown lists only enabled, receiving agent members (never plugin identities or non-receiving agents).
-  assert.deepEqual(
-    JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
-    ['mem_ann', 'mem_bob'],
-    'new-topic dispatch member picker excludes plugin identities (approval/plans/background/weixin) and non-receiving members',
-  );
-  // Switching dispatch target to a member-restricted existing topic narrows to working agents only.
-  nav.run("__setVal('plan-dispatch-mode', 'existing'); __setVal('plan-dispatch-target', 'top_delivery'); CHANGES['plugin:plans/hlPlanDispatch']({ target: { id: 'plan-dispatch-target' } });");
+  // Edit dialog removes suspended/resumeAt, supports clearing dispatch (mode='none'), and filters dispatch members.
+  nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_auto' });");
+  assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-suspended' || f.id === 'plan-resume-at')"), false);
+  // Existing-topic dispatch member picker respects topic roster and excludes plugin identities.
   assert.deepEqual(
     JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
     ['mem_ann'],
     'existing-topic dispatch member picker respects topic roster and excludes plugin identities',
   );
-  nav.run("const el = { value: '' }; globalThis.document = { getElementById: () => el }; CHANGES['plugin:plans/hlPlanEditState']({ target: { value: 'done' } });");
-  assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"), false);
-  nav.run("CHANGES['plugin:plans/hlPlanEditState']({ target: { value: 'later' } });");
-  assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"), true);
+  // Switching to new-topic lists all enabled, receiving agent members (never plugin identities).
+  nav.run("__setVal('plan-dispatch-mode', 'new'); CHANGES['plugin:plans/hlPlanDispatch']({ target: { id: 'plan-dispatch-mode' } });");
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
+    ['mem_ann', 'mem_bob'],
+    'new-topic dispatch member picker excludes disabled and plugin identities',
+  );
+  // Switching dispatch mode to 'none' hides target/member and submits dispatch: null.
+  nav.run("__setVal('plan-dispatch-mode', 'none'); CHANGES['plugin:plans/hlPlanDispatch']({ target: { id: 'plan-dispatch-mode' } });");
+  assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-dispatch-target' || f.id === 'plan-dispatch-member')"), false);
+  await nav.run("S.dialog.on()");
+  const clearDispatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
+  assert.deepEqual([clearDispatch.path, clearDispatch.body], ['/api/plans/plan_auto', { dispatch: null }]);
 });
 
 test('dialog and PDL date fields share a trigger and retain the native value carrier', () => {
@@ -16925,14 +16967,16 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   const page1 = readState();
   assert.equal(page1.shownIds.length, 45);
   assert.equal(page1.closedFilterCount, 45);
-  assert.deepEqual(page1.counts, [['top_a', 25, 25], ['top_b', 20, 20]]);
+  assert.deepEqual(page1.counts, [['st:done', 45, 45]]);
+  nav.run("CHANGES['plugin:plans/hlPlansGroupBy']({ target: { value: 'topic' } });");
+  assert.deepEqual(readState().counts, [['top_a', 25, 25], ['top_b', 20, 20]]);
   const plansPdl = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
   const plansList = JSON.stringify(plansPdl);
   assert.match(plansList, /"id":"hl-plans"[^}]*"pagination":\{"resetOn":"\$\.filterKey"\}/);
   assert.doesNotMatch(plansList, /hlPlansMore|showMore|hasMore/);
 
-  // Switching filter changes the reset key.
-  nav.run("A['plugin:plans/hlPlansState']({ v: 'all' });");
+  // Switching filter changes the reset key; deep jump to a closed plan switches straight to the 'closed' tab (never 'all').
+  nav.run("A['plugin:plans/hlPlansState']({ v: 'doing' });");
   assert.notEqual(readState().filterKey, page1.filterKey);
 
   // Switching chat topic while fresh triggers ZERO extra GET /api/plans requests.

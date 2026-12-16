@@ -251,8 +251,22 @@ export function resolveDeliveryPlace(
   const redact = originKind === 'private';
   const targetTopic = topicAllowed(plan.at) ? plan.at : (homeTopicId && topicAllowed(homeTopicId) ? homeTopicId : undefined);
   if (!targetTopic) return { place: undefined, includeRequestLink: false, redactWaitWhy: redact, privateOrigin: redact };
+  let fromThread: string | undefined;
+  let visibility: Message['visibility'];
+  if (!plan.waiting && targetTopic === plan.at) {
+    const startMsgId = assignmentMessageId(plan, plan.trail.findLast(({ what }) => what === 'started')?.where);
+    if (startMsgId) {
+      const history = messages.forMember(recipient);
+      const visible = history.get(startMsgId);
+      const head = visible ? (visible.thread ? history.get(visible.thread) : visible) : undefined;
+      if (visible && head && visible.topicId === targetTopic && head.topicId === targetTopic) {
+        fromThread = head.id;
+        visibility = sharedVisibility([head.visibility, visible.visibility]);
+      }
+    }
+  }
   return {
-    place: { topicId: targetTopic },
+    place: { topicId: targetTopic, ...(fromThread ? { fromThread } : {}), ...(visibility ? { visibility } : {}) },
     includeRequestLink: originKind === 'visible',
     redactWaitWhy: redact,
   };
@@ -505,14 +519,16 @@ export function planProgress(
     ): Pick<Observation, 'escalate' | 'ownerNotice' | 'nextAt'> => {
       const elapsed = formatElapsed(Math.max(0, now - displaySince));
       const handlerName = handler ? nameOf(handler) : '未指定成员';
+      const ownerWaitPrivate = !!plan.waiting && !!resolveDeliveryPlace(runtime, plan, OWNER_ID, 'wait').privateOrigin;
+      const safeOwnerWhy = ownerWaitPrivate ? '存在受限可见的等待交办' : waitWhy;
       const ownerNoticeSpec = (): OwnerNoticeSpec => {
         if (plan.waiting?.on === OWNER_ID) {
           return makeNotice(plan, ltext('plansAttention.ownerWaitNotice', {
-            title: plan.title, elapsed, why: plan.waiting.why,
+            title: plan.title, elapsed, why: safeOwnerWhy,
           }));
         }
         return makeNotice(plan, ltext('plansAttention.escalatedNotice', {
-          title: plan.title, elapsed, who: handlerName, why: waitWhy,
+          title: plan.title, elapsed, who: handlerName, why: safeOwnerWhy,
         }));
       };
       if (curLevel >= 4) {
@@ -679,6 +695,13 @@ export function planProgress(
             roundKey,
           };
         }
+        if (curLevel >= 4) {
+          return {
+            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
+            roundKey,
+            ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
+          };
+        }
         const nextEscalationAt = curLastAt + attentionMs;
         if (nextEscalationAt > now) {
           return {
@@ -695,6 +718,13 @@ export function planProgress(
       }
 
       // 1d. Standard wait clock with unified `attentionMs` cadence.
+      if (curLevel >= 4) {
+        return {
+          signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
+          roundKey,
+          ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
+        };
+      }
       const clockBase = curLevel === 0 ? Math.max(waiting.since, baselineAt ?? 0) : curLastAt;
       const deadline = clockBase + attentionMs;
       if (deadline > now) {
@@ -774,7 +804,9 @@ export function planProgress(
           const patrolEntry = patrol?.get(plan.id);
           const sameRound = patrolEntry?.roundKey === roundKey;
           const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
-          const clockBase = curLevel === 0 ? Math.max(issue.failedAt, sameRound ? (patrolEntry?.baselineAt ?? 0) : 0) : patrolEntry!.lastAt;
+          const workBaseline = (sameRound || (patrolEntry?.level === 0 && patrolEntry.roundKey.startsWith(`work:${since}:`)))
+            ? patrolEntry?.baselineAt : undefined;
+          const clockBase = curLevel === 0 ? Math.max(issue.failedAt, workBaseline ?? 0) : patrolEntry!.lastAt;
           const nextAt = clockBase + attentionMs;
           const stateSignals: PlanSignals = {
             ...signals,
@@ -796,7 +828,8 @@ export function planProgress(
       silent = !!anchor && found.turn.status === 'completed' && !hasContent(found.reply) && found.reply.read.includes(anchor);
     }
 
-    const last = Math.max(since, signals.lastWorkAt ?? 0);
+    const lastContinuedAt = plan.trail.findLast(({ what }) => what === 'continued')?.at ?? 0;
+    const last = Math.max(since, signals.lastWorkAt ?? 0, lastContinuedAt);
     const registrar = plan.trail.findLast(({ what }) => what === 'started')?.by;
     const unstarted = !worked || (worked.turn.startedAt < since && worked.memberId === registrar);
     const memberIssue = assignee ? health?.status(assignee, viewerId).failures[0] : undefined;
@@ -805,11 +838,13 @@ export function planProgress(
     const queued = !blockedByMember || unreadAt > blockedByMember.failedAt ? pending(unreadAt) : undefined;
     if (queued) return queued;
     if (blockedByMember) {
-      const roundKey = `work:${since}:${signals.lastWorkAt ?? 0}`;
+      const roundKey = `work:${since}:${Math.max(signals.lastWorkAt ?? 0, lastContinuedAt)}`;
       const patrolEntry = patrol?.get(plan.id);
       const sameRound = patrolEntry?.roundKey === roundKey;
       const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
-      const clockBase = curLevel === 0 ? Math.max(blockedByMember.failedAt, sameRound ? (patrolEntry?.baselineAt ?? 0) : 0) : patrolEntry!.lastAt;
+      const workBaseline = (sameRound || (patrolEntry?.level === 0 && patrolEntry.roundKey.startsWith(`work:${since}:`)))
+        ? patrolEntry?.baselineAt : undefined;
+      const clockBase = curLevel === 0 ? Math.max(blockedByMember.failedAt, workBaseline ?? 0) : patrolEntry!.lastAt;
       const nextAt = clockBase + attentionMs;
       const stateSignals: PlanSignals = {
         ...signals,
@@ -824,19 +859,20 @@ export function planProgress(
       };
     }
 
-    const roundKey = `work:${since}:${signals.lastWorkAt ?? 0}`;
+    const roundKey = `work:${since}:${Math.max(signals.lastWorkAt ?? 0, lastContinuedAt)}`;
     const patrolEntry = patrol?.get(plan.id);
     const sameRound = patrolEntry?.roundKey === roundKey;
     const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
     const curLastAt = sameRound ? patrolEntry.lastAt : last;
-    const baselineAt = sameRound ? patrolEntry.baselineAt : undefined;
+    const baselineAt = (sameRound || (patrolEntry?.level === 0 && patrolEntry.roundKey.startsWith(`work:${since}:`)))
+      ? patrolEntry?.baselineAt : undefined;
     if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: curLastAt };
 
     const roundStart = Math.max(last, unreadAt);
     const clockBase = curLevel === 0 ? Math.max(roundStart, baselineAt ?? 0) : curLastAt;
     const nextAt = clockBase + attentionMs;
     signals.lastWorkAt = last;
-    if (nextAt <= now) {
+    if (curLevel >= 4 || nextAt <= now) {
       const reason = unstarted ? 'unstarted' : 'idle';
       const why = i18n.render(ltext('plansAttention.idleNudge'));
       return {
@@ -956,6 +992,9 @@ export function watchPlanProgress(
     return ids;
   };
 
+  const sentNoticeSig = new Map<string, string>();
+  let seededSentNotices = false;
+
   function syncPerPlanNotices(items: { topic: Topic; plan: Plan; ownerNotice?: OwnerNoticeSpec }[]) {
     // Clean up legacy aggregate notice if still sitting in notices.json.
     if (notices.list().some((n) => n.key === LEGACY_NOTICE_KEY)) {
@@ -971,10 +1010,22 @@ export function watchPlanProgress(
         .filter((n) => n.key?.startsWith(PLAN_NOTICE_PREFIX))
         .map((n) => [n.key!, n]),
     );
+    if (!seededSentNotices) {
+      seededSentNotices = true;
+      for (const [key, n] of existing) {
+        sentNoticeSig.set(key, JSON.stringify([n.open ?? '', n.i18n ?? n.text]));
+      }
+    }
     for (const key of existing.keys()) {
       if (!desired.has(key)) notices.removeKey(key);
     }
+    for (const key of sentNoticeSig.keys()) {
+      if (!desired.has(key)) sentNoticeSig.delete(key);
+    }
     for (const [key, spec] of desired) {
+      const sig = JSON.stringify([spec.open, spec.i18n ?? spec.text]);
+      if (sentNoticeSig.get(key) === sig) continue;
+      sentNoticeSig.set(key, sig);
       const prev = existing.get(key);
       if (prev && prev.open === spec.open && JSON.stringify(prev.i18n) === JSON.stringify(spec.i18n)) continue;
       notices.add({ key, from: sender, text: spec.text, i18n: spec.i18n, open: spec.open });
@@ -1070,7 +1121,13 @@ export function watchPlanProgress(
     for (const { topic, plan, escalate, answered, waitDue } of items) {
       if (answered) update.answered(topic, plan, answered);
       else if (waitDue) update.waitDue?.(topic, plan);
-      else if (escalate) update.escalate(topic, plan, escalate);
+      else if (escalate) {
+        update.escalate(topic, plan, escalate);
+        if (escalate.level === 4) {
+          const entry = observations.get(plan.id);
+          if (entry) entry.obs.signals.escalation = { level: 4, lastAt: now };
+        }
+      }
     }
 
     clearTimeout(clock);

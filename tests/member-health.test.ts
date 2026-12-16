@@ -196,7 +196,7 @@ test('member cards, the real plan board and batch handoff share the settled atte
   const board = async () => (await api<Plan[]>(t, 'GET', '/api/plans')).find((entry) => entry.id === plan.id)!;
   assert.equal((await board()).activity?.kind, 'blocked');
   assert.equal((await board()).activity?.detail, first.error);
-  assert.equal(cards(t).some(({ key }) => key === 'plans.attention'), false, 'the member card owns the notification');
+  assert.equal(cards(t).some(({ key }) => key === 'plans.item:' + plan.id || key === 'plans.attention'), false, 'the member card owns the notification');
   const originalFloor = say(t, b, ann, { threadable: true });
   const second = await failure(t, b, ann);
   say(t, c, third);
@@ -670,9 +670,8 @@ test('a member health issue blocks the member\'s other idle plans, suppresses re
   assert.match(entryC.activity?.detail ?? '', /rate limit/);
   assert.equal(entryC.reminder, undefined);
   assert.equal(board.find((entry) => entry.id === queued.id)!.state, 'later', 'auto-start waits while member has an account issue');
-  const attentionText = cards(t).find(({ key }) => key === 'plans.attention')?.text ?? '';
-  assert.equal(attentionText.includes(planB.id), false, 'member health owns the alert for planB');
-  assert.equal(attentionText.includes(planC.id), false, 'member health owns the alert for planC');
+  assert.equal(cards(t).some(({ key }) => key === 'plans.item:' + planB.id), false, 'member health owns the alert for planB');
+  assert.equal(cards(t).some(({ key }) => key === 'plans.item:' + planC.id), false, 'member health owns the alert for planC');
 });
 
 test('manually deleting or clearing a member-health notice hides the card without resurrecting while keeping memberIssue active', async (ctx) => {
