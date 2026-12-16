@@ -2971,7 +2971,7 @@ test('render reports the original frame error, recovers on the next paint and re
     const fault = new Error('interrupted DOM patch'), reported = [], calls = [];
     globalThis.reportError = error => reported.push(error);
     let fail = true;
-    renderAll = () => {
+    renderAll = (keep) => {
       calls.push('full paint');
       if (fail) {
         ctBegin();
@@ -2979,8 +2979,9 @@ test('render reports the original frame error, recovers on the next paint and re
         keptStub('leaf:main', '<main></main>');
         throw fault;
       }
+      renderAfter(keep);
     };
-    renderLocal = () => { calls.push('local paint'); return true; };
+    renderLocal = (keep) => { calls.push('local paint'); renderAfter(keep); return true; };
     render(true);
     calls.push('save');
   `);
@@ -6891,6 +6892,7 @@ test('opening a session reads its steps and choosing the input row reads just th
 });
 
 const settlePanel = () => new Promise<void>((resolve) => setImmediate(resolve));
+const settleParticipants = () => new Promise<void>((resolve) => setTimeout(resolve, 110));
 
 test('execution context gauge renders plugin-supplied threshold marks and refreshes on member and plugin changes', async () => {
   const { run, json } = runPanel();
@@ -6927,7 +6929,7 @@ test('execution context gauge renders plugin-supplied threshold marks and refres
            participant('b', { usage: { contextUsed: 120, contextSize: 200 }, contextMark: { at: 85, note: '（到 85% 提醒记录进度）' } }),
          ]);
          ${event};`);
-    await settlePanel();
+    await settleParticipants();
     assert.deepEqual(gauge('a'), checks(at));
     assert.deepEqual(gauge('b'), checks(85));
   }
@@ -7556,7 +7558,7 @@ test('execution distinguishes unavailable participants from an empty list and di
   assert.match(run('vm().participantsMessage'), /暂时无法读取/);
   assert.deepEqual(json('vm().members'), []);
   run("reply(topicPath('second', 'participants'), []); emit('channel.updated', { topicId: 'second', ownerUnread: 0 })");
-  await settlePanel();
+  await settleParticipants();
   assert.match(run('vm().participantsMessage'), /还没有成员参与/);
   assert.deepEqual(json('vm().members'), []);
   assert.equal(run("hlMentionItems('').length"), 2);
@@ -17918,4 +17920,345 @@ test('touch devices do not expose hover-reveal rules that cause iOS Safari doubl
   assert.match(capsulesCss, /@media \(hover: hover\)\s*\{[\s\S]*\[data-swap\]:hover \.swap-d/);
   const capsulesUnconditional = stripHoverOnly(capsulesCss);
   assert.doesNotMatch(capsulesUnconditional, /\[data-swap\]:hover \.swap-d/);
+});
+
+test('pdl telemetry and topic switches keep space-scoped nav cached, update only changed topic rows, and coalesce re-entrant renders after snap commit', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/rows.js', 'pdl/library/tabs.js');
+  const res = JSON.parse(nav.run(`(() => {
+    const measured = [];
+    const prevMeasurements = ENGINE_PARTS.measurements;
+    ENGINE_PARTS.measurements = {
+      'pdl.render'(attrs, run) { const r = run(); measured.push({ k: 'render', route: attrs.route, redrawn: !!attrs.redrawn }); return r; },
+      'pdl.container'(attrs, run) { const r = run(); measured.push({ k: 'container', route: attrs.route, container: attrs.container }); return r; },
+    };
+    const release = () => { ENGINE_PARTS.measurements = prevMeasurements; };
+    const mkTopic = (id, title) => ({ id, title, createdAt: 1, lastActiveAt: 1, tags: [], unreadCount: 0, pinned: false, archivedAt: null });
+    fixtureTopics([mkTopic('top_a', 'Topic A'), mkTopic('top_b', 'Topic B'), mkTopic('top_c', 'Topic C'), mkTopic('top_d', 'Topic D')]);
+    HL.ready = true;
+    HL.topic = { id: 'top_a', messages: [], live: {}, turns: {}, unread: [], participants: [] };
+    go('chat-top_a');
+    navFocusSync();
+    hlNavSyncSelected();
+
+    // 1. Reading S.route / S.space / S.param inside a tracked scope must subscribe ONLY to keyed navFocus,
+    //    NOT coarse ~NAV.st; and nav telemetry spans must not leak ~NAV.st into reads.
+    const routeReads = new Set();
+    READ_SCOPES.push(routeReads);
+    const routeVal = S.route;
+    const spaceVal = S.space;
+    const paramVal = S.param;
+    span('pdl.container', { route: navRouteRaw(), container: 'nav' }, () => hlNavTopicRow(hlTopic('top_a'), true));
+    READ_SCOPES.pop();
+
+    // 2. Switching topic top_a -> top_b keeps NAV_FOCUS route='chat' unchanged and only touches HL_NAV_ROW for top_a & top_b.
+    const keyedBefore = keyedChanged();
+    HL.topic = { id: 'top_b', messages: [], live: {}, turns: {}, unread: [], participants: [] };
+    go('chat-top_b');
+    navFocusSync();
+    hlNavSyncSelected();
+    const keyedAfterSwitch = keyedChanged();
+
+    // 3. Space-scoped pdlView under leaf:nav omits S.thread from sig.
+    CT_UP.push('leaf:nav');
+    let capturedSig = null;
+    const origCtLeaf = ctLeaf;
+    ctLeaf = function (k, sig, draw) { capturedSig = sig; return ''; };
+    pdlView('nav.topicsTop');
+    ctLeaf = origCtLeaf;
+    CT_UP.pop();
+
+    // 4. Re-entrant render(true) triggered synchronously inside renderAfter (e.g. plugin update() -> ui.render())
+    //    must be queued by RENDER_ACTIVE and drained iteratively AFTER STATE_SNAP commits (never nested inside renderAll).
+    let maxDepth = 0, curDepth = 0, nestedRenderAll = 0, allCalls = 0, localCalls = 0, fired = false;
+    const origRenderAll = renderAll, origRenderLocal = renderLocal;
+    const prevReportError = globalThis.reportError;
+    globalThis.reportError = e => { throw e; };
+    START_BOOT = true;
+    renderLocal = function () { localCalls++; return true; };
+    renderAll = function () {
+      if (curDepth > 0) nestedRenderAll++;
+      curDepth++;
+      maxDepth = Math.max(maxDepth, curDepth);
+      allCalls++;
+      try {
+        renderSnapCommit();
+        if (!fired) {
+          fired = true;
+          render(true);
+        }
+      } finally { curDepth--; }
+    };
+    render(true);
+    globalThis.reportError = prevReportError;
+    renderAll = origRenderAll;
+    renderLocal = origRenderLocal;
+    release();
+    return JSON.stringify({
+      routeVal,
+      spaceVal,
+      paramVal,
+      routeReads: Array.from(routeReads),
+      navHasCoarseNavSt: routeReads.has('~NAV.st'),
+      keyedAfterSwitch,
+      capturedSig,
+      maxDepth,
+      nestedRenderAll,
+      allCalls,
+      localCalls,
+      renderMeasuredCount: measured.filter(m => m.k === 'render').length,
+    });
+  })()`));
+  assert.equal(res.routeVal, 'chat');
+  assert.equal(res.spaceVal, 'workspace');
+  assert.equal(res.paramVal, 'top_a');
+  assert.equal(res.navHasCoarseNavSt, false, 'S.route/S.space/S.param + telemetry + hlNavTopicRow must not subscribe to coarse ~NAV.st');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('top_a')), true, 'old selected row top_a must be touched');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('top_b')), true, 'new selected row top_b must be touched');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('top_c') || k.includes('top_d')), false, 'unrelated rows must not be touched');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('"navFocus"|"route"')), false, 'route key stays unchanged across chat->chat topic switch');
+  assert.equal(res.capturedSig.includes('top_b'), false, 'space-scoped nav view sig must omit S.thread');
+  assert.equal(res.maxDepth, 1, 're-entrant render(true) must never nest synchronously inside renderAll');
+  assert.equal(res.nestedRenderAll, 0, 're-entrant render(true) must not trigger nested double renderAll');
+  assert.equal(res.allCalls, 1, 'initial render runs renderAll once');
+  assert.equal(res.localCalls, 1, 'queued re-entrant render drains iteratively via renderLocal after STATE_SNAP commit');
+});
+
+test('renderAfter commits STATE_SNAP once before hooks so plugin update dialogs paint and multi-step chains converge cleanly', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/rows.js', 'pdl/library/tabs.js');
+  const res = JSON.parse(await nav.run(`(async () => {
+    START_BOOT = true;
+    const prevReportError = globalThis.reportError;
+    globalThis.reportError = e => { throw e; };
+    const origLocal = renderLocal, origAll = renderAll;
+    let paintedDialog = null, dialogUpdates = 0, chainUpdates = 0, chainSent = 0, phase = '', dismiss = null;
+    const seenChanged = [], keepObserved = [];
+
+    renderAll = function (keep) {
+      keepObserved.push(keep);
+      OV_READS = new Set(['~S.dialog']);
+      SHELL_OWN = new Set();
+      paintedDialog = S.dialog ? S.dialog.title : null;
+      renderAfter(keep);
+    };
+    renderLocal = function (keep, changed) {
+      keepObserved.push(keep);
+      seenChanged.push(changed.slice());
+      if (changed.includes('~S.dialog')) paintedDialog = S.dialog ? S.dialog.title : null;
+      renderAfter(keep);
+      return true;
+    };
+
+    const reg = { revision: 1 }, name = 'reentrantProbe';
+    hlPluginBind(name, reg, {
+      default: ui => ({
+        update() {
+          if (phase === 'dialog') {
+            dialogUpdates++;
+            if (dialogUpdates === 1) {
+              dismiss = ui.dialog({ title: 'Review live change', text: 'Test confirmation', ok: 'OK' });
+            }
+          } else if (phase === 'chain6') {
+            chainUpdates++;
+            if (chainSent < 6) {
+              chainSent++;
+              ui.render('next');
+            }
+          } else if (phase === 'chain20') {
+            chainUpdates++;
+            if (chainSent < 20) {
+              chainSent++;
+              if (chainSent === 17) {
+                HL_PLUGIN_VER.touch(name + ':next');
+                render();
+              } else {
+                ui.render('next');
+              }
+            }
+          }
+        },
+      }),
+    });
+    PLUG_INDEX.set(name, reg);
+    try {
+      S.dialog = null;
+      render(true);
+      seenChanged.length = 0;
+
+      // 1. Plugin update() calls ui.dialog() -> next coalesced drain MUST observe ~S.dialog and paint dialog
+      phase = 'dialog';
+      render(true);
+      const dialogResult = {
+        state: S.dialog?.title || null,
+        paintedDialog,
+        dialogUpdates,
+        sawDialogChange: seenChanged.some(c => c.includes('~S.dialog')),
+      };
+      phase = '';
+      dismiss?.();
+      render(true);
+
+      // 2. 6-step finite ui.render('next') chain converges synchronously (7 updates, 0 leftover dirty keys)
+      phase = 'chain6';
+      chainUpdates = 0; chainSent = 0;
+      render(true);
+      const chain6Result = {
+        sent: chainSent,
+        updates: chainUpdates,
+        dirtyAfter: Array.from(KEYED_DIRTY).filter(k => k.includes(name)),
+      };
+
+      // 3. 20-step chain exceeds RENDER_DRAIN_LIMIT=16, preserves falsy keep across continuation,
+      //    and finishes cleanly with 0 leftover dirty keys
+      phase = 'chain20';
+      chainUpdates = 0; chainSent = 0; keepObserved.length = 0;
+      render(true);
+      const midChain20 = { sent: chainSent, updates: chainUpdates, hasQueued: !!RENDER_QUEUED, queuedKeep: RENDER_QUEUED?.keep ?? null };
+      await new Promise(resolve => setTimeout(resolve, 40));
+      const endChain20 = {
+        sent: chainSent,
+        updates: chainUpdates,
+        hasQueued: !!RENDER_QUEUED,
+        dirtyAfter: Array.from(KEYED_DIRTY).filter(k => k.includes(name)),
+        sawFalseKeepOnContinuation: keepObserved.includes(false),
+      };
+      return JSON.stringify({ dialogResult, chain6Result, midChain20, endChain20 });
+    } finally {
+      phase = '';
+      PLUG_INDEX.delete(name);
+      reg.dispose?.();
+      renderAll = origAll;
+      renderLocal = origLocal;
+      globalThis.reportError = prevReportError;
+    }
+  })()`));
+
+  assert.deepEqual(res.dialogResult, {
+    state: 'Review live change',
+    paintedDialog: 'Review live change',
+    dialogUpdates: 2,
+    sawDialogChange: true,
+  });
+  assert.deepEqual(res.chain6Result, {
+    sent: 6,
+    updates: 7,
+    dirtyAfter: [],
+  });
+  assert.equal(res.midChain20.sent, 17, 'yields after RENDER_DRAIN_LIMIT=16 synchronous drains');
+  assert.equal(res.midChain20.hasQueued, true, 'preserves queued request across budget boundary');
+  assert.equal(res.midChain20.queuedKeep, false, 'preserves falsy keep semantics on continuation');
+  assert.deepEqual(res.endChain20, {
+    sent: 20,
+    updates: 21,
+    hasQueued: false,
+    dirtyAfter: [],
+    sawFalseKeepOnContinuation: true,
+  });
+});
+
+test('ops restartView diffs status and scopes ui.render calls so background restart heartbeats skip redraws when popup is closed', async () => {
+  const { run } = runPanel();
+  run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst mountRestart = restartView;');
+  const res = JSON.parse(await run(`(async () => {
+    const renders = [];
+    let popOpen = false;
+    const restart = mountRestart({
+      key: name => 'plugin:ops/' + name,
+      request: () => Promise.resolve({ supervised: true, checking: false, waiting: null }),
+      signal: new AbortController().signal,
+      t: k => k,
+      tText: (i, fb) => fb,
+      dialog: () => {},
+      fail: () => {},
+      shown: () => false,
+      render: scope => renders.push(scope),
+      vm: () => [],
+      owner: () => ({ id: 'owner' }),
+      topic: () => null,
+      topicById: () => null,
+      toast: () => {},
+      popIsOpen: id => id === 'restart.waiting' && popOpen,
+      closePop: () => { popOpen = false; },
+    });
+    await Promise.resolve();
+    const afterEmptyInitial = renders.slice();
+    // Waiting starts (hasDetail false -> true): touches composer & waiting (holding still false)
+    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-1', actions: [] } } });
+    const afterStart = renders.slice();
+    // Heartbeat updates detail.text while popup is closed and hasDetail/holding unchanged -> 0 renders!
+    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-2', actions: [] } } });
+    const afterClosedHeartbeat = renders.slice();
+    // Open popup -> heartbeat updates detail.text -> renders ONLY ['waiting']!
+    popOpen = true;
+    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-3', actions: [] } } });
+    const afterOpenHeartbeat = renders.slice();
+    // Holding flips false -> true with same detail -> renders ONLY ['delivery']!
+    restart.events['restart.changed']({ waiting: { holding: true, detail: { text: 'busy-3', actions: [] } } });
+    const afterHolding = renders.slice();
+    return JSON.stringify({ afterEmptyInitial, afterStart, afterClosedHeartbeat, afterOpenHeartbeat, afterHolding });
+  })()`));
+  assert.deepEqual(res.afterEmptyInitial, [], 'empty initial restart status triggers 0 renders');
+  assert.deepEqual(res.afterStart, [['composer', 'waiting']]);
+  assert.deepEqual(res.afterClosedHeartbeat, [['composer', 'waiting']], 'closed popup heartbeat triggers 0 renders');
+  assert.deepEqual(res.afterOpenHeartbeat, [['composer', 'waiting'], ['waiting']], 'open popup heartbeat only renders waiting scope');
+  assert.deepEqual(res.afterHolding, [['composer', 'waiting'], ['waiting'], ['delivery']], 'holding flip only renders delivery scope');
+});
+
+test('participants SSE burst coalesces to one request, skips unchanged redraws, and ignores unrelated background topics', async () => {
+  const { run } = runPanel();
+  await run(`
+    HL.members = [member('a'), member('b')];
+    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: false }]);
+    reply(topicPath('first', 'participants'), [participant('a', { state: 'idle' })]);
+    reply(topicPath('first', 'state'), { unread: [], queuedRetries: [], live: [] });
+    Promise.all([hlBusy(), hlOpenTopic('first')]);
+  `);
+  await settleParticipants();
+  const res = JSON.parse(await run(`(async () => {
+    const partCount = () => requests.filter(r => r.path === topicPath('first', 'participants')).length;
+    const baseParticipants = partCount();
+    let draws = 0;
+    const origDrawSoon = hlDrawSoon;
+    hlDrawSoon = () => { draws++; };
+
+    // 1. Background topic instances.changed + turn.started + turn.ended + channel.updated -> 0 /participants & 0 redraws
+    reply('/api/instances', [
+      { topicId: 'first', memberId: 'a', busy: false },
+      { topicId: 'other', memberId: 'b', busy: true },
+    ]);
+    emit('instances.changed', {});
+    emit('turn.started', { turn: { turnId: 't-bg', messageId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, parts: [] } });
+    emit('turn.ended', { turn: { turnId: 't-bg', replyId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, endedAt: 2 } });
+    emit('channel.updated', { topicId: 'other', ownerUnread: 1 });
+    await new Promise(r => setTimeout(r, 120));
+    const afterBg = { participantsAdded: partCount() - baseParticipants, draws };
+
+    // 2. Burst for open topic with UNCHANGED participants -> coalesces to 1 request
+    const beforeBurst = partCount();
+    draws = 0;
+    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: true }]);
+    emit('turn.started', { turn: { turnId: 't-open', messageId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, parts: [] } });
+    emit('channel.updated', { topicId: 'first', ownerUnread: 0 });
+    emit('instances.changed', {});
+    emit('turn.ended', { turn: { turnId: 't-open', replyId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, endedAt: 12 } });
+    await new Promise(r => setTimeout(r, 120));
+    const afterUnchangedBurst = { participantsAdded: partCount() - beforeBurst };
+
+    // 3. Open topic instances.changed with CHANGED participants -> 1 request and triggers hlDrawSoon
+    const beforeChanged = partCount();
+    draws = 0;
+    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: false }]);
+    reply(topicPath('first', 'participants'), [participant('a', { state: 'ended', turnCount: 1 })]);
+    emit('instances.changed', {});
+    await new Promise(r => setTimeout(r, 120));
+    const afterChanged = { participantsAdded: partCount() - beforeChanged, draws };
+
+    hlDrawSoon = origDrawSoon;
+    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged });
+  })()`));
+  assert.deepEqual(res.afterBg, { participantsAdded: 0, draws: 0 }, 'unrelated background topic SSE must not fetch /participants or redraw');
+  assert.equal(res.afterUnchangedBurst.participantsAdded, 1, 'burst of 4 SSE events must coalesce into 1 /participants request');
+  assert.equal(res.afterChanged.participantsAdded, 1);
+  assert.ok(res.afterChanged.draws >= 1, 'changed participants snapshot must schedule redraw');
 });

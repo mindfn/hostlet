@@ -172,15 +172,25 @@ function hlRunner(byTopic, topicId, memberId, running) {
 }
 /* The instance list is read whole when it changes. A slower snapshot must not overwrite newer turn events. */
 let HL_BUSY_N = 0, HL_TURN_N = 0;
+function hlTopicInstancesSig(list, topicId) {
+  if (!topicId) return '';
+  return JSON.stringify((list || []).filter(function (i) { return i.topicId === topicId; }));
+}
 function hlBusy() {
   const n = ++HL_BUSY_N, turn = HL_TURN_N;
   return hlFetch('GET', '/api/instances').then(function (list) {
-    if (n !== HL_BUSY_N) return;
+    if (n !== HL_BUSY_N) return null;
+    const prev = HLP.instances || [];
+    const openId = HL.topic?.id || '';
+    const instancesChanged = JSON.stringify(prev) !== JSON.stringify(list);
+    const topicInstancesChanged = !!openId && hlTopicInstancesSig(prev, openId) !== hlTopicInstancesSig(list, openId);
     HLP.instances = list;
-    if (turn !== HL_TURN_N) return;
-    const busy = {};
-    list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
-    HL.busy = busy;
+    if (turn === HL_TURN_N) {
+      const busy = {};
+      list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
+      HL.busy = busy;
+    }
+    return { instancesChanged: instancesChanged, topicInstancesChanged: topicInstancesChanged };
   });
 }
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
@@ -374,15 +384,41 @@ function hlAboutRead(id) {
       render(true);
     }, function () {}).finally(function () { reading.pending = null; });
 }
+function hlParticipantsReadSoon(topic) {
+  if (!topic || HL.topic !== topic) return;
+  if (topic.participantsReading) { topic.participantsDirty = true; return; }
+  clearTimeout(topic.participantsTimer);
+  topic.participantsTimer = setTimeout(function () {
+    topic.participantsTimer = null;
+    if (HL.topic === topic) hlParticipantsRead(topic);
+  }, 80);
+}
 function hlParticipantsRead(topic) {
+  if (!topic || HL.topic !== topic) return Promise.resolve();
+  clearTimeout(topic.participantsTimer);
+  topic.participantsTimer = null;
+  topic.participantsDirty = false;
   const reading = topic.participantsReading = {};
-  return hlFetch('GET', '/api/topics/' + topic.id + '/participants').catch(function () { return null; }).then(function (participants) {
-    if (HL.topic !== topic || topic.participantsReading !== reading) return;
-    delete topic.participantsReading;
-    topic.participants = participants;
-    hlRunSyncParticipants(participants);
-    render(true);
-  });
+  return hlFetch('GET', '/api/topics/' + topic.id + '/participants')
+    .catch(function () { return null; })
+    .then(function (participants) {
+      if (HL.topic !== topic || topic.participantsReading !== reading) return;
+      delete topic.participantsReading;
+      const first = topic.participants === undefined;
+      const sig = JSON.stringify(participants);
+      const changed = first || topic.participantsSig !== sig;
+      topic.participants = participants;
+      topic.participantsSig = sig;
+      if (changed) {
+        hlRunSyncParticipants(participants);
+        if (first) render(true);
+        else hlDrawSoon();
+      }
+      if (topic.participantsDirty && HL.topic === topic) {
+        topic.participantsDirty = false;
+        hlParticipantsReadSoon(topic);
+      }
+    });
 }
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }
@@ -948,7 +984,7 @@ function hlConnect() {
           hlComposerPickerClose();
         } else hlRevealTopic(d.topic.id);
       }
-      hlParticipantsRead(HL.topic);
+      hlParticipantsReadSoon(HL.topic);
     }
     if (views !== null && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
     if (upstream || (here && (d.capsChanged?.length || d.refsBefore || d.tree))) hlAboutRead(id);
@@ -978,11 +1014,12 @@ function hlConnect() {
       HL_MEMBERS_VER++;
       if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
       hlRunTouchAll();
-        hlStreamTouchAll();
-      if (HL.topic) hlParticipantsRead(HL.topic);
+      hlStreamTouchAll();
+      if (HL.topic) hlParticipantsReadSoon(HL.topic);
       hlMdInvalidate();
       render(true);
     });
+    return false;
   });
   on('turn.started', function (d) {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
@@ -990,25 +1027,25 @@ function hlConnect() {
     if (t?.turns[hlTurnId(d.turn)]?.endedAt != null || (active && (active.turnId === d.turn.turnId || active.startedAt > d.turn.startedAt))) return false;
     HL_TURN_N++;
     hlRunner(HL.busy, d.turn.topicId, d.turn.memberId, true);
-    if (t) {
-      hlSyncChanged(t);
-      t.live[d.turn.messageId] = d.turn;
-      delete t.queuedRetries?.[d.turn.messageId];
-      if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
-      hlRunTouchMember(d.turn.memberId);
-      hlStreamMarkDirty();
-      hlParticipantsRead(t);
-    }
+    if (!t) return false;
+    hlSyncChanged(t);
+    t.live[d.turn.messageId] = d.turn;
+    delete t.queuedRetries?.[d.turn.messageId];
+    if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
+    hlRunTouchMember(d.turn.memberId);
+    hlStreamMarkDirty();
+    hlParticipantsReadSoon(t);
   });
   on('config.changed', function (d) {
     Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/owner'), d.scope === 'env' && HLP.hostPaths ? hlFetch('GET', '/api/host/paths') : null]).then(function (r) {
       hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]);
       if (d.scope === 'settings' && (!d.key || d.key === 'chat.floorFoldAt' || d.key === 'chat.floorTail')) hlStreamMarkDirty();
       render(true);
-      if (HL.topic) hlParticipantsRead(HL.topic);
+      if (HL.topic) hlParticipantsReadSoon(HL.topic);
       if (d.scope === 'settings' && (!d.key || d.key === HL_TRASH_KEEP)) trashChanged();
       if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();
     }, function () {});
+    return false;
   });
   on('plugin.changed', function () {
     hlConfigRefresh().then(hlDrawSoon, hlFail);
@@ -1016,12 +1053,20 @@ function hlConnect() {
       hlAdaptersRead(true).then(hlDrawSoon, hlFail);
     }
     if (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps) hlApprovalOpsRead();
-    if (HL.topic) hlParticipantsRead(HL.topic);
+    if (HL.topic) hlParticipantsReadSoon(HL.topic);
     return false;
   });
   on('instances.changed', function () {
-    hlBusy().then(function () { render(true); });
-    if (HL.topic) hlParticipantsRead(HL.topic);
+    const topic = HL.topic;
+    hlBusy().then(function (diff) {
+      if (!diff) return;
+      if (diff.topicInstancesChanged && topic && HL.topic === topic) {
+        hlParticipantsReadSoon(topic);
+        if (!Array.isArray(topic.participants)) hlDrawSoon();
+      }
+      if (diff.instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
+    });
+    return false;
   });
   on('storage.clean.changed', function (d) {
     return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;
@@ -1059,20 +1104,19 @@ function hlConnect() {
     if (!t || !Object.values(t.live).some(function (turn) { return turn.memberId === d.turn.memberId && turn.turnId !== tid; })) {
       hlRunner(HL.busy, d.turn.topicId, d.turn.memberId, false);
     }
-    if (t) {
-      hlSyncChanged(t);
-      if (d.message) hlUpdateMessage(t, d.message);
-      if (hlTurnId(active) === tid) delete t.live[mid];
-      if (d.discardedReplyId) {
-        if (HU.trajFocus === d.discardedReplyId) HU.trajFocus = id;
-        if (typeof hlTrajRetarget === 'function') hlTrajRetarget(d.discardedReplyId, id);
-      }
-      if (t.turns[tid]) t.turns[tid] = d.turn;
-      else t.turns = { [tid]: d.turn, ...t.turns };
-      hlRunTouchMember(d.turn.memberId);
-      hlStreamMarkDirty();
-      hlParticipantsRead(t);
+    if (!t) return false;
+    hlSyncChanged(t);
+    if (d.message) hlUpdateMessage(t, d.message);
+    if (hlTurnId(active) === tid) delete t.live[mid];
+    if (d.discardedReplyId) {
+      if (HU.trajFocus === d.discardedReplyId) HU.trajFocus = id;
+      if (typeof hlTrajRetarget === 'function') hlTrajRetarget(d.discardedReplyId, id);
     }
+    if (t.turns[tid]) t.turns[tid] = d.turn;
+    else t.turns = { [tid]: d.turn, ...t.turns };
+    hlRunTouchMember(d.turn.memberId);
+    hlStreamMarkDirty();
+    hlParticipantsReadSoon(t);
   });
   on('message.appended', function (d) {
     const m = d.message, t = HL.topic?.id === m.topicId ? HL.topic : null;
@@ -1117,7 +1161,7 @@ function hlConnect() {
   on('channel.updated', function (d) {
     const t = HL.topic;
     if (t?.id === d.topicId) {
-      hlParticipantsRead(t);
+      hlParticipantsReadSoon(t);
       const read = ++stateRead;
       hlFetch('GET', '/api/topics/' + d.topicId + '/state').then(function (s) {
         if (HL.topic !== t || read !== stateRead) return;
@@ -1131,6 +1175,7 @@ function hlConnect() {
         render(true);
       });
     }
+    return false;
   });
 }
 

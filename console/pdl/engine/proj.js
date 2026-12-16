@@ -9,7 +9,9 @@
    从外面切换一个容器（换空间、窄栏 / 侧栏里的页面入口）是隐藏不是销毁：切走的栈是兄弟（NAV.kept），切回来原样回来。
    引擎不认容器、页面、面板的名字：容器的角色都是容器树上的声明（pages / space / tabs / cover）。 */
 'use strict';
-const NAV = pdlTrack({ st: {}, fwd: {}, tabs: {}, pop: [], focus: null, seq: 0, kept: {}, spLast: {}, on: {} }, 'NAV');   /* on[容器]：和它的孩子并排打开的节点（beside） */   /* 导航也是界面状态：读过它的块在它变了时重画 */   /* kept[容器]：被切走的兄弟（从外面切换掉的栈，留着）；spLast[空间]：离开这个空间时它的页面（回来时回到这里） */
+const NAV_RAW = { st: {}, fwd: {}, tabs: {}, pop: [], focus: null, seq: 0, kept: {}, spLast: {}, on: {} };
+const NAV = pdlTrack(NAV_RAW, 'NAV');   /* on[容器]：和它的孩子并排打开的节点（beside） */   /* 导航也是界面状态：读过它的块在它变了时重画 */   /* kept[容器]：被切走的兄弟（从外面切换掉的栈，留着）；spLast[空间]：离开这个空间时它的页面（回来时回到这里） */
+const NAV_FOCUS = pdlKeyed('navFocus');
 const NAV_CAP = 5;
 let DATA_VER = 0;
 const LAYER_DOM = {};    /* 层 id → 它在 DOM 里的元素（缓存，不进状态） */
@@ -33,16 +35,22 @@ function ctLevels() { const all = ctNodes(); return Object.keys(all).filter(func
 /* ───────── 栈 ───────── */
 function navId() { NAV.seq += 1; return 'L' + NAV.seq; }
 function navLayer(f, a) { return { id: navId(), f: f, a: a || {} }; }
-function navBase(c) {
-  if (ctCoverable(c)) return navLayer('@');
-  if (c === ctPages()) return navLayer(startRoute());
-  if (c === ctSpaceC()) return navLayer(routeSpace(startRoute()));
-  const r = navTabOf(c); if (r) return navLayer(r.k);
-  const n = ctNode(c); if (n && n.tabs) return navLayer(rtHome(c));
-  return navLayer('@');
+function navDefaultFrame(c) {
+  if (ctCoverable(c)) return '@';
+  if (c === ctPages()) return startRoute();
+  if (c === ctSpaceC()) return routeSpace(startRoute());
+  const r = navTabOf(c); if (r) return r.k;
+  const n = ctNode(c); if (n && n.tabs) return rtHome(c);
+  return '@';
 }
+function navBase(c) { return navLayer(navDefaultFrame(c)); }
 function navStack(c) { if (!NAV.st[c] || !NAV.st[c].length) NAV.st[c] = [navBase(c)]; return NAV.st[c]; }
 function navTop(c) { const s = navStack(c); return s[s.length - 1]; }
+function navTopRaw(c) {
+  if (!c) return null;
+  const s = NAV_RAW.st[c];
+  return s && s.length ? s[s.length - 1] : { f: navDefaultFrame(c), a: {} };
+}
 function navDepth(c) { return navStack(c).length; }
 /* 标签式容器里一项的栈键：容器 + '/' + 项 */
 function navTabKey(r, k) { return r + '/' + k; }
@@ -58,16 +66,63 @@ function navRouteOf(l) {
 
 /* ───────── 焦点：最外面一个盖着的投影层；没有就是页面容器的栈顶。S.route / S.param 读它（画某一层时读那一层） ───────── */
 function navCovers() { return ctLevels().filter(ctCoverable).sort(function (a, b) { return ctAnc(a).length - ctAnc(b).length; }); }   /* 由外到内 */
-function navFocusC() {
-  const cs = navCovers();
-  for (let i = 0; i < cs.length; i++) if (navTop(cs[i]).f !== '@') return cs[i];
+function navFocusC(readTop) {
+  const topOf = readTop || navTop, cs = navCovers();
+  for (let i = 0; i < cs.length; i++) {
+    const top = topOf(cs[i]);
+    if (top && top.f !== '@') return cs[i];
+  }
   return ctPages();
 }
 /* 正在画的那一层是页面就读它；标签式容器里的层是容器的项（键可能和某个页面同名，比如工作台的 home），不是页面 */
-function navRouteLayer() { if (NAV_CTX && navRouteOf(NAV_CTX.l) && !(String(NAV_CTX.c).split('/')[0] in REGION_TABS)) return NAV_CTX.l; return navTop(navFocusC()); }
-Object.defineProperty(S, 'route', { configurable: true, get: function () { return navRouteOf(navRouteLayer()); }, set: function () {} });
-Object.defineProperty(S, 'param', { configurable: true, get: function () { const l = navRouteLayer(); return l && l.a.p != null ? l.a.p : null; }, set: function () {} });
-Object.defineProperty(S, 'space', { configurable: true, get: function () { return ctSpaceC() ? navTop(ctSpaceC()).f : null; }, set: function (v) { if (v && ctSpaceC()) { const t = navTop(ctSpaceC()); if (t.f !== v) { const b = (NAV.st[ctPages()] || [])[0]; if (b) NAV.spLast[t.f] = { f: b.f, a: b.a }; NAV.st[ctSpaceC()] = [navLayer(v)]; } } } });   /* 换空间：记下离开的空间停在哪一页（它的层留着，见 navHide） */
+function navContextLayer() {
+  return NAV_CTX && navRouteOf(NAV_CTX.l) && !(String(NAV_CTX.c).split('/')[0] in REGION_TABS) ? NAV_CTX.l : null;
+}
+function navRouteLayer(readTop) {
+  const ctx = navContextLayer();
+  if (ctx) return ctx;
+  const topOf = readTop || navTop;
+  return topOf(navFocusC(topOf));
+}
+function navParamOf(l) { return l && l.a && l.a.p != null ? l.a.p : null; }
+function navRouteRaw() { return navRouteOf(navRouteLayer(navTopRaw)); }
+function navSpaceRaw() { const c = ctSpaceC(); const top = c && navTopRaw(c); return top ? top.f : null; }
+function navFocusSync() {
+  const l = navTopRaw(navFocusC(navTopRaw));
+  NAV_FOCUS.set('route', navRouteOf(l));
+  NAV_FOCUS.set('param', navParamOf(l));
+  NAV_FOCUS.set('space', navSpaceRaw());
+}
+if (typeof beforeRender === 'function') beforeRender(navFocusSync);
+Object.defineProperty(S, 'route', {
+  configurable: true,
+  get: function () {
+    const ctx = navContextLayer();
+    if (ctx) return navRouteOf(ctx);
+    NAV_FOCUS.get('route');
+    return navRouteOf(navTopRaw(navFocusC(navTopRaw)));
+  },
+  set: function () {}
+});
+Object.defineProperty(S, 'param', {
+  configurable: true,
+  get: function () {
+    const ctx = navContextLayer();
+    if (ctx) return navParamOf(ctx);
+    NAV_FOCUS.get('param');
+    return navParamOf(navTopRaw(navFocusC(navTopRaw)));
+  },
+  set: function () {}
+});
+Object.defineProperty(S, 'space', {
+  configurable: true,
+  get: function () {
+    if (!ctSpaceC()) return null;
+    NAV_FOCUS.get('space');
+    return navSpaceRaw();
+  },
+  set: function (v) { if (v && ctSpaceC()) { const t = navTop(ctSpaceC()); if (t.f !== v) { const b = (NAV.st[ctPages()] || [])[0]; if (b) NAV.spLast[t.f] = { f: b.f, a: b.a }; NAV.st[ctSpaceC()] = [navLayer(v)]; } } }
+});   /* 换空间：记下离开的空间停在哪一页（它的层留着，见 navHide） */
 Object.defineProperty(S, 'popOrder', { configurable: true, get: function () { return NAV.pop; }, set: function (v) { NAV.pop = v; } });
 /* 画一层时：把它设成当前的那一层（页面读 S.route / S.param / navArg） */
 function navWith(c, l, fn) { const prev = NAV_CTX; NAV_CTX = { c: c, l: l }; try { return fn(); } finally { NAV_CTX = prev; } }

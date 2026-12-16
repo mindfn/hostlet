@@ -982,8 +982,9 @@ function hlCollapsedTopicTip(state, label, path, archive) {
   return [running, pending.length ? tc('hl.chat.collapsedPending', label, pending.join(' · ')) : ''].filter(Boolean).join(' · ');
 }
 function hlNavTopicRow(t, isTree, key) {
+  if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.get(t.id);
   const path = hlNavPath(t.id), own = HL_NAV.state.own(path);
-  const on = S.route === 'chat' && HL.topic?.id === t.id;
+  const on = typeof HL_NAV_CUR_ID === 'string' ? HL_NAV_CUR_ID === t.id : S.route === 'chat' && HL.topic?.id === t.id;
   const runners = (own.running || []).map(hlMember).filter(Boolean).map(function (m) { return { id: m.id, tip: tc('hl.chat.runnerTip', m.name) }; });
   const pluginDots = typeof hlTopicIndicatorDots === 'function' ? hlTopicIndicatorDots(own) : [];
   const unreadCount = own.unread || 0;

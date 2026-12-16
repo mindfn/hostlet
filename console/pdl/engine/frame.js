@@ -671,6 +671,7 @@ function renderAfter(keep) {
     READ_SINK.clear();
     live.forEach(function (r) { if (r[0] !== '~') Set.prototype.add.call(READ_SINK, r); });
   }
+  renderSnapCommit();
   RENDER_AFTER.forEach(function (f) { f(keep); });
 }
 /* 输入法组合时留住正在编辑的节点。组合结束后下一帧补画，等最后一个 input 先把上屏文字写进状态。 */
@@ -690,19 +691,66 @@ function finishComposition() {
 function compositionLeft(e) { if (e.target === COMPOSING) finishComposition(); }
 document.addEventListener('compositionend', compositionLeft, true);
 document.addEventListener('focusout', compositionLeft, true);
+let RENDER_ACTIVE = false, RENDER_QUEUED = null, RENDER_CONT = null;
+const RENDER_DRAIN_LIMIT = 16;
+function renderSnapCommit() {
+  RENDER_CHANGED = null;
+  STATE_SNAP = stateSnap(STATE_READS);
+}
+function renderScheduleContinuation() {
+  if (RENDER_CONT || !RENDER_QUEUED) return;
+  RENDER_CONT = setTimeout(function () {
+    RENDER_CONT = null;
+    if (!RENDER_QUEUED || RENDER_ACTIVE) return;
+    const next = RENDER_QUEUED;
+    RENDER_QUEUED = null;
+    render(next.keep);
+  }, 0);
+}
 function render(keep, skipTransition) {
   if (!START_BOOT) return;   /* 启动途中的事件、读回来的数据先只改状态，第一屏在 boot 阶段统一画 */
   try {
     if (COMPOSING && (!COMPOSING.isConnected || document.activeElement !== COMPOSING)) finishComposition();
     if (COMPOSING || IME_FLUSH) { if (IME_KEEP !== false) IME_KEEP = keep; return; }
     if (ENGINE_PARTS.deferRender?.(keep, skipTransition)) return;
-    const attributes = { route: S.route, redrawn: false };
-    return span('pdl.render', attributes, () => {
-      const before = SETTLE.n;
-      try { return renderView(keep); } finally { attributes.redrawn = before !== SETTLE.n; }
-    });
+    if (RENDER_ACTIVE) {
+      /* 渲染或后置钩子（如插件 update()）里同步触发重画时，合批排到当前帧提交 STATE_SNAP 之后再画，避免旧快照重入双倍 renderAll */
+      const nextKeep = !!keep;
+      RENDER_QUEUED = { keep: RENDER_QUEUED ? RENDER_QUEUED.keep && nextKeep : nextKeep };
+      return;
+    }
+    if (RENDER_CONT) { clearTimeout(RENDER_CONT); RENDER_CONT = null; }
+    let curKeep = keep;
+    if (RENDER_QUEUED) {
+      curKeep = !!keep && RENDER_QUEUED.keep;
+      RENDER_QUEUED = null;
+    }
+    RENDER_ACTIVE = true;
+    try {
+      let drains = 0;
+      for (;;) {
+        const attributes = { route: typeof navRouteRaw === 'function' ? navRouteRaw() : S.route, redrawn: false };
+        span('pdl.render', attributes, () => {
+          const before = SETTLE.n;
+          try { renderView(curKeep); } finally { attributes.redrawn = before !== SETTLE.n; }
+        });
+        if (!RENDER_QUEUED) break;
+        if (++drains > RENDER_DRAIN_LIMIT) {
+          /* 超出本轮同步补画预算：保留待处理请求与 keep 语义，交下一宏任务继续收敛，既不丢更新也不锁死主线程 */
+          renderScheduleContinuation();
+          break;
+        }
+        curKeep = RENDER_QUEUED.keep;
+        RENDER_QUEUED = null;
+      }
+    } finally {
+      RENDER_ACTIVE = false;
+    }
   } catch (error) {
     // A partial DOM patch is not a baseline. Rebuild on the next requested paint.
+    RENDER_ACTIVE = false;
+    RENDER_QUEUED = null;
+    if (RENDER_CONT) { clearTimeout(RENDER_CONT); RENDER_CONT = null; }
     RENDERING = false;
     RENDER_CHANGED = null;
     KEPT_HTML = {};
@@ -721,8 +769,6 @@ function renderView(keep) {
   const kd = typeof keyedChanged === 'function' ? keyedChanged() : [];
   RENDER_CHANGED = STATE_SNAP ? stateChanged(STATE_SNAP, stateSnap(STATE_READS)).concat(kd, vmChanged()) : null;
   if (!RENDER_CHANGED || !renderLocal(keep, RENDER_CHANGED)) renderAll(keep);
-  RENDER_CHANGED = null;
-  STATE_SNAP = stateSnap(STATE_READS);
 }
 /* 定义变了：下一次用新一代定义重画。仍保留行的键，让分批绘制知道哪些行已经在页面上；重画后回收消失的容器。 */
 let RENDER_GEN = 0;   /* 第几代定义：组件自己留的画法（列表单元）按它作废 */
@@ -933,7 +979,7 @@ function ctLeaf(k, sig, draw, localRoot) {
   try {
     PROJ_FOCUS = false;
     const structural = (ENGINE_PARTS.spans || ENGINE_PARTS.measurements) && (k.startsWith('leaf:') || k.startsWith('cover:'));
-    x = structural ? span('pdl.container', { route: S.route, container: k.slice(k.indexOf(':') + 1) }, draw) : draw();
+    x = structural ? span('pdl.container', { route: typeof navRouteRaw === 'function' ? navRouteRaw() : S.route, container: k.slice(k.indexOf(':') + 1) }, draw) : draw();
     delete LEAF_ERR[k];
   }
   catch (err) {   /* 这一块画的时候出错（插件这类外部声明和数据）：留着上一次画好的，第一次就出错则空着；同一个错只报一次；别的块照常画。

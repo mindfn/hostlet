@@ -20,7 +20,7 @@ return function (ui) {
     actions: {
       tab({ v }) {
         selectedTab[ui.shown('ops') ? 'global' : 'topic'] = v;
-        ui.render();
+        ui.render('dashboard');
       },
     },
   };
@@ -60,12 +60,12 @@ return function (ui) {
       } else query.set(params[cond.type], cond.id);
     }
     const queryString = query.toString();
-    if (!force && queryString === lastQuery) { ui.render(); return; }
+    if (!force && queryString === lastQuery) { ui.render('summary'); return; }
     lastQuery = queryString;
     const reading = ++request;
     loading = true;
     error = '';
-    ui.render();
+    ui.render('summary');
     void ui.request('GET', '/api/ops/usage?' + queryString).then(data => {
       if (reading !== request) return;
       result = data;
@@ -75,7 +75,7 @@ return function (ui) {
     }).finally(() => {
       if (reading !== request || ui.signal.aborted) return;
       loading = false;
-      ui.render();
+      ui.render('summary');
     });
   }
 
@@ -108,14 +108,14 @@ return function (ui) {
         if (period === 'custom') {
           const selected = result?.range;
           draft = { from: selected?.from ?? '', to: selected?.to ?? '' };
-          ui.render();
+          ui.render('summary');
           return;
         }
         range = { period };
         read();
       },
-      from(event) { draft.from = event.target.value; ui.render(); },
-      to(event) { draft.to = event.target.value; ui.render(); },
+      from(event) { draft.from = event.target.value; ui.render('summary'); },
+      to(event) { draft.to = event.target.value; ui.render('summary'); },
     },
     actions: {
       reload() { read(true); },
@@ -314,13 +314,13 @@ return function (ui, collection) {
   async function read() {
     const revision = ++request;
     data = presentation = undefined; failure = ''; selected = '';
-    ui.render();
+    ui.render('recent');
     try {
       const result = await get('metrics?' + new URLSearchParams({ kind, window }), ui.signal);
       if (revision === request && !ui.signal.aborted) data = result;
     } catch (error) {
       if (revision === request && !ui.signal.aborted) failure = error.message;
-    } finally { if (revision === request && !ui.signal.aborted) ui.render(); }
+    } finally { if (revision === request && !ui.signal.aborted) ui.render('recent'); }
   }
 
   function model() {
@@ -366,7 +366,7 @@ return function (ui, collection) {
   }
   return {
     models: { recent: model },
-    actions: { refresh: read, choose({ id }) { selected = id; ui.render(); } },
+    actions: { refresh: read, choose({ id }) { selected = id; ui.render('recent'); } },
     changes: {
       kind(e) { kind = e.target.value; return read(); },
       window(e) { window = e.target.value; return read(); },
@@ -570,7 +570,7 @@ return function (ui, collection) {
     if (!current(n)) return;
     selected = pick ? recordKey(pick) : '';
     rows = waterfall(spans, t);
-    ui.render();
+    ui.render('page');
   }
   async function read(id, n) {
     missingSample = false;
@@ -618,7 +618,7 @@ return function (ui, collection) {
           list = server ? [{ ...server, root, start: first.start, duration: first.duration }] : [];
           selected = server ? trace : '';
           rows = waterfall(spans, t);
-          ui.render();
+          ui.render('page');
           requestAnimationFrame(() => Array.from(document.querySelectorAll('[data-view="trace.waterfall"] .section-head'))
             .find(el => !el.closest('.layer-covered') && el.getClientRects().length)?.scrollIntoView({ block: 'start' }));
         });
@@ -655,17 +655,36 @@ function collectionBus() {
 }
 
 function restartView(ui) {
-  let status = null, seen = false;
+  let status = null, seen = false, lastHasDetail = false, lastHolding = false, lastDetailSig = '';
   const waiting = () => status?.waiting || null;
   const detail = () => waiting()?.detail || null;
   const textOf = (value, fallback) => value?.i18n && ui.tText ? ui.tText(value.i18n, fallback) : fallback;
   const local = (value) => value?.labelI18n && ui.tText ? ui.tText(value.labelI18n, value.label) : value?.label;
   const keyOf = (action) => JSON.stringify([action.method, action.path, action.body]);
 
+  function applyStatus(current, closeOnEmpty) {
+    status = current;
+    const nextWaiting = status?.waiting || null;
+    const nextDetail = nextWaiting?.detail || null;
+    const nextHasDetail = Boolean(nextDetail);
+    const nextHolding = Boolean(nextWaiting?.holding);
+    const nextDetailSig = nextDetail ? JSON.stringify(nextDetail) : '';
+    if (closeOnEmpty && !nextHasDetail) ui.closePop('restart.waiting');
+    const scopes = [];
+    if (nextHasDetail !== lastHasDetail) scopes.push('composer');
+    if (nextHolding !== lastHolding) scopes.push('delivery');
+    if (nextDetailSig !== lastDetailSig && (nextHasDetail !== lastHasDetail || ui.popIsOpen?.('restart.waiting'))) {
+      scopes.push('waiting');
+    }
+    lastHasDetail = nextHasDetail;
+    lastHolding = nextHolding;
+    lastDetailSig = nextDetailSig;
+    if (scopes.length) ui.render(scopes);
+  }
+
   ui.request('GET', '/api/host/restart').then(function (current) {
     if (seen) return;
-    status = current;
-    ui.render();
+    applyStatus(current, false);
   }).catch(ui.fail);
 
   const members = () => ui.vm('hlPluginMembers') || [];
@@ -733,9 +752,7 @@ function restartView(ui) {
     events: {
       'restart.changed'(current) {
         seen = true;
-        status = current;
-        if (!current?.waiting?.detail) ui.closePop('restart.waiting');
-        ui.render();
+        applyStatus(current, true);
       },
     },
   };
@@ -752,7 +769,7 @@ export default function (ui) {
       loaded = true;
       const fields = Object.fromEntries((projection.groups[0]?.fields || []).map(field => [field.key, field.value]));
       collection.set(fields);
-      ui.render();
+      ui.render(['recent', 'page']);
     }, error => { if (!ui.signal.aborted) ui.fail(error); });
   }
   readCollection();
