@@ -3,7 +3,7 @@ export default function (ui) {
   let status, list, pairing, visible = false, working = false;
   let expiry, revision = 0;
   let portDraft, keyDraft = '';
-  // Cloudflare: authorized zones and existing tunnel hostnames, read only while the channel is idle.
+  // Cloudflare: authorized zones and existing tunnel hostnames, read only while its setup is open (not the connected method).
   let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
   // The method shown while idle; a running channel shows its own. LAN addresses are read when that method is shown.
   let method, lan, sshDraft;
@@ -41,10 +41,12 @@ export default function (ui) {
       if (next.origin !== status?.origin) closePair();
       if (next.port !== status?.port) portDraft = undefined;
       // A channel that just started is what the page shows; another method can still be opened to look at it.
-      if (next.active && !status?.active) method = undefined;
+      if (next.active && (!status?.active || kindOf(next) !== kindOf(status))) method = undefined;
       const view = shownOf(next);
-      if (!next.busy && view === 'cloudflare' && (!cloud || (status?.active && !next.active))) void readCloud();
-      if (!next.busy && view === 'lan' && !lan) void readLan();
+      // Only a method whose setup is open reads its provider; the connected one shows its status instead.
+      const setup = !next.busy && !(next.active && view === kindOf(next));
+      if (setup && view === 'cloudflare' && (!cloud || (status?.active && !next.active))) void readCloud();
+      if (setup && view === 'lan' && !lan) void readLan();
       status = next;
       list = devices;
       ui.render();
@@ -143,6 +145,7 @@ export default function (ui) {
     if (working) return;
     if (status?.active) {
       working = true;
+      ui.drawSoon();
       try { await ui.request('POST', '/api/remote/stop', {}); }
       finally { working = false; }
     }
@@ -168,8 +171,9 @@ export default function (ui) {
   }
   function choose(e) {
     method = e.v ?? e.target?.value;
-    if (method === 'lan') { lan = undefined; void readLan(); }
-    if (method === 'cloudflare' && !cloud) void readCloud();
+    const setup = !(status?.active && method === kindOf(status));
+    if (setup && method === 'lan') { lan = undefined; void readLan(); }
+    if (setup && method === 'cloudflare' && !cloud) void readCloud();
     ui.drawSoon();
   }
   function useLan({ address }) {
