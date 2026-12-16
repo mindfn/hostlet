@@ -170,7 +170,7 @@ function popLayer() {
   const declarations = Object.assign({}, POPUPS, PDL_POPUPS);
   Object.keys(POP_READS).forEach(function (k) { if (!Object.hasOwn(declarations, k)) delete POP_READS[k]; });
   Object.keys(declarations).forEach(function (k) { const html = popRead(k); if (html) open[k] = html; });
-  S.popOrder = S.popOrder.filter(function (k) { if (!open[k]) delete ANCHORED[k]; return open[k]; });
+  S.popOrder = S.popOrder.filter(function (k) { if (!open[k]) anchorTo(k, null); return open[k]; });
   Object.keys(open).forEach(function (k) { if (S.popOrder.indexOf(k) < 0) popPush(k, open); });
   return S.popOrder.map(function (k, i) { return ctKid({ key: 'popup:' + k, html: popHost(k, open[k], i) }); }).join('') + ctKid({ key: 'overlays:end', html: '' });
 }
@@ -213,7 +213,7 @@ function popRefresh(k) {
   SHELL.ov = null;   /* 浮层就地改过：下一次整页画浮层时不能按上次画的 HTML 当作没变 */
   if (host && html) { const t = document.createElement('template'); t.innerHTML = html; patchKids(host, t.content); const a = ANCHORED[k]; if (a) host.style.setProperty('--u-anchor', a.name); keySelShow(host); return; }
   if (host) {
-    host.remove(); delete ANCHORED[k]; S.popOrder = S.popOrder.filter(function (x) { return x !== k; });
+    host.remove(); anchorTo(k, null); S.popOrder = S.popOrder.filter(function (x) { return x !== k; });
   }
   else if (html) { const open = {}; open[k] = 1; S.popOrder.forEach(function (x) { open[x] = 1; }); popPush(k, open); const layer = SHELL.el.nextElementSibling, t = document.createElement('template'); t.innerHTML = ctKid({ key: 'popup:' + k, html: popHost(k, html, S.popOrder.length - 1) }); layer.insertBefore(t.content, groupsOf(layer).find(function (g) { return g.key === 'overlays:end'; }).mark); recordSegs(layer); }
   scrimSync(); popSnap(); anchorCheck(); popCascade();
@@ -265,8 +265,10 @@ function scrimSync() {
   el.classList.toggle('spot', spot);
   el.classList.toggle('on', i >= 0 || occFocus || spot);
   /* 弹层落在哪个容器里：声明的容器（看不见就往上退）；容器画了但没有占位（比如工作台铺满时被收起的主区）也往上退 */
+  const withinTargets = [];
   document.querySelectorAll('.pop-host[data-within]').forEach(function (host) { let c = navEffective(host.dataset.within), target = document.querySelector('[data-c="' + CSS.escape(c) + '"]');
-    while (target && !target.getClientRects().length && ctParent(c)) { c = navEffective(ctParent(c)); target = document.querySelector('[data-c="' + CSS.escape(c) + '"]'); } host.style.setProperty('--u-within', anchorOf(target)); });
+    while (target && !target.getClientRects().length && ctParent(c)) { c = navEffective(ctParent(c)); target = document.querySelector('[data-c="' + CSS.escape(c) + '"]'); } if (target) withinTargets.push(target); host.style.setProperty('--u-within', anchorOf(target)); });
+  if (typeof anchorUse === 'function') anchorUse('within', withinTargets);
   /* 聚焦的是整棵子树：沿用原生顶层 + CSS 锚点，尺寸容器不再裁切其越界内容。
      原节点留在原来的 DOM 里，占位只保留原有布局；普通弹窗仍按现有栈排列。 */
   const focused = Array.from(document.querySelectorAll('[data-focus]')).filter(function (n) { return !n.closest(POP_SEL) && !n.closest('.layer-covered'); });

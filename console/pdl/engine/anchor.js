@@ -25,9 +25,47 @@ function anchorScope(el) { for (let n = el.parentElement; n && n !== document.bo
 /* 身份的一段 → 名字里合法的字符（字母、数字、- 和非 ASCII 原样，其余写成 _十六进制_） */
 function anchorEsc(key) { return key.replace(/[^a-zA-Z0-9\u0080-\uffff-]/g, function (c) { return '_' + c.charCodeAt(0).toString(16) + '_'; }); }
 const ANCHOR_ATTR_OK = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('anchor-name', 'attr(data-aname type(<custom-ident>))');
-function anchorWrite(el, name) {
-  if (el.getAttribute('data-aname') !== name) el.setAttribute('data-aname', name);
-  if (!ANCHOR_ATTR_OK && el.style && el.style.getPropertyValue('--u-aname') !== name) el.style.setProperty('--u-aname', name);
+const ANCHOR_LIVE = new Set();
+const ANCHOR_USED = {};
+function anchorClearVar(el) {
+  if (!el || !el.style || !el.style.getPropertyValue('--u-aname')) return;
+  el.style.removeProperty('--u-aname');
+  if (!el.getAttribute('style')) el.removeAttribute('style');
+}
+// On WebKit/Safari where typed attr() in anchor-name is unsupported, only active CSS positioning anchors (ANCHORED +
+// ANCHOR_USED groups such as data-within / ct-ring) get --u-aname so large topics never register thousands of live
+// CSS anchor-name boxes simultaneously.
+function anchorSyncActive() {
+  if (ANCHOR_ATTR_OK) return;
+  const next = new Set();
+  const mark = function (el, name) {
+    if (!el || !name) return;
+    next.add(el);
+    if (el.style && el.style.getPropertyValue('--u-aname') !== name) el.style.setProperty('--u-aname', name);
+  };
+  Object.keys(ANCHORED).forEach(function (k) {
+    const a = ANCHORED[k], el = a && anchorEl(a.name);
+    if (el) mark(el, a.name);
+  });
+  Object.keys(ANCHOR_USED).forEach(function (g) {
+    ANCHOR_USED[g].forEach(function (name) {
+      const el = anchorEl(name);
+      if (el) mark(el, name);
+    });
+  });
+  ANCHOR_LIVE.forEach(function (el) {
+    if (!next.has(el)) anchorClearVar(el);
+  });
+  ANCHOR_LIVE.clear();
+  next.forEach(function (el) { ANCHOR_LIVE.add(el); });
+}
+/* 登记一组直接写进 CSS 定位属性（如 data-within 的 --u-within、.ct-ring 的 --u-anchor）的活跃锚点；空数组清空该组并回收 --u-aname */
+function anchorUse(group, els) {
+  const names = (els || []).map(anchorOf).filter(Boolean);
+  if (names.length) ANCHOR_USED[group] = names;
+  else delete ANCHOR_USED[group];
+  anchorSyncActive();
+  return names;
 }
 if (typeof attrKeep === 'function') {
   attrKeep(function (live, next) {
@@ -39,13 +77,8 @@ if (typeof attrKeep === 'function') {
 if (typeof LOCAL_NORM !== 'undefined') {
   LOCAL_NORM.push(function (c) {
     if (ANCHOR_ATTR_OK) return;
-    const strip = function (n) {
-      if (!n.style || !n.style.getPropertyValue('--u-aname')) return;
-      n.style.removeProperty('--u-aname');
-      if (!n.getAttribute('style')) n.removeAttribute('style');
-    };
-    strip(c);
-    c.querySelectorAll('[data-aname]').forEach(strip);
+    anchorClearVar(c);
+    c.querySelectorAll('[data-aname]').forEach(anchorClearVar);
   });
 }
 /* 作用域的名字：整页是 --a；带身份的祖先用它自己的锚点名（它在自己的作用域里已经排过第几个，树键相同的两个节点也分得开） */
@@ -70,8 +103,8 @@ function anchorStamp(nodes) {
           const sig = anchorSig(el), i = (seen.get(sig) || 0) + 1;
           seen.set(sig, i);
           const name = base + '_2f_' + anchorEsc(sig + (i > 1 ? '~' + i : ''));
-          if (el.getAttribute('data-aname') !== name || (!ANCHOR_ATTR_OK && el.style && el.style.getPropertyValue('--u-aname') !== name)) {
-            anchorWrite(el, name);
+          if (el.getAttribute('data-aname') !== name) {
+            el.setAttribute('data-aname', name);
             if (identity) scopes.add(el);
           }
         }
@@ -88,8 +121,7 @@ treeIn(anchorStamp);
 function anchorOf(el) {
   if (!el) return null;
   treeFlush();
-  if (!el.hasAttribute('data-aname')) { if (el.matches(ANCHOR_SEL)) anchorStamp([el]); else anchorWrite(el, anchorBase(anchorScope(el)) + '_2f_' + anchorEsc(anchorSig(el))); }
-  else if (!ANCHOR_ATTR_OK) anchorWrite(el, el.getAttribute('data-aname'));
+  if (!el.hasAttribute('data-aname')) { if (el.matches(ANCHOR_SEL)) anchorStamp([el]); else el.setAttribute('data-aname', anchorBase(anchorScope(el)) + '_2f_' + anchorEsc(anchorSig(el))); }
   return el.getAttribute('data-aname');
 }
 function anchorEl(name) { treeFlush(); return name ? document.querySelector('[data-aname="' + CSS.escape(name) + '"]') : null; }
@@ -97,9 +129,10 @@ function anchorEl(name) { treeFlush(); return name ? document.querySelector('[da
 const ANCHORED = {};
 /* 锚在一个没有身份的元素上（比如输入框的外框）：它重画后认不出来，就在它身上放一个同样大小的看不见的锚点，跟着这个浮层走 */
 function anchorTo(k, el, gone) {
-  if (!el) { delete ANCHORED[k]; return null; }
+  if (!el) { delete ANCHORED[k]; anchorSyncActive(); return null; }
   if (!el.matches(ANCHOR_SEL)) { const r = el.getBoundingClientRect(); el = spotAt(k, el, r) || el; if (SPOTS[k]) SPOTS[k].pop = k; }
   ANCHORED[k] = { name: anchorOf(el), gone: gone };
+  anchorSyncActive();
   return ANCHORED[k].name;
 }
 /* ───────── 看不见的锚点（唯一的一处） ─────────
@@ -226,5 +259,6 @@ function anchorCheck() {
     const a = ANCHORED[k]; if (!a || anchorEl(a.name)) return;
     delete ANCHORED[k]; if (a.gone) a.gone();
   });
+  anchorSyncActive();
 }
 onRender(anchorCheck);   /* 整页重画后；只重画一条消息（streamPatch）时它自己调 */
