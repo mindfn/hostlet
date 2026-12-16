@@ -46,6 +46,10 @@ export function collector(record: (span: RecordedSpan) => void) {
       try {
         const result = run();
         if (result instanceof Promise) {
+          if (name === 'event.dispatch' || name === 'hook.dispatch') {
+            // Only the synchronous segment until the callback returns its Promise; later time can overlap other work.
+            current.attributes = { ...attributes, syncMs: Math.max(0, now() - current.start) };
+          }
           return result.then(value => { finish(current); return value; }, error => { finish(current, true); throw error; }) as T;
         }
         finish(current);

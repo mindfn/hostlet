@@ -1,5 +1,7 @@
 /** Turn execution: the lifecycle, persistence and client-event flow of a2a turns. Who is woken, what they are
  * given and where replies go is delivery, in a2a-delivery.ts; this module never touches delivery tables or state. */
+import { DatabaseSync } from 'node:sqlite';
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import type { Ctx } from '../runtime/runtime.ts';
 import { turnAttachments } from './attachments.ts';
 import { HttpError } from './entry.ts';
@@ -64,6 +66,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     );
     CREATE INDEX IF NOT EXISTS a2a_turns_topic ON a2a_turns (topic_id, started_at);
     CREATE INDEX IF NOT EXISTS a2a_turns_ended ON a2a_turns (ended_at) WHERE ended_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS a2a_turns_bills ON a2a_turns (ended_at, id, topic_id, member_id, session_id, model, usage) WHERE ended_at IS NOT NULL;
     ${turnClientsSchema}
   `);
   const key = pairKey;
@@ -93,14 +96,18 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const { _inputFormat, ...usage } = saved;
     return usage;
   };
-  const settledBills = db.prepare(`SELECT t.id, t.topic_id, t.member_id, t.session_id,
-    COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
-    t.status, t.reply_id, t.started_at, t.ended_at, t.usage,
+  const billColumns = `t.id, t.topic_id, t.member_id, t.session_id,
+    COALESCE(t.model, json_extract(t.usage, '$.model')) AS model, t.ended_at, t.usage, c.client`;
+  const billRange = `FROM a2a_turns t LEFT JOIN a2a_turn_clients c ON c.turn_id = t.id
+    WHERE t.ended_at >= ? AND t.ended_at < ?`;
+  const settledBills = db.prepare(`SELECT ${billColumns}, t.status, t.reply_id, t.started_at,
     json_extract(t.trace, '$.failure') AS trace_failure,
-    json_extract(t.trace, '$.modelMismatch') AS trace_model_mismatch,
-    c.client
-    FROM a2a_turns t LEFT JOIN a2a_turn_clients c ON c.turn_id = t.id
-    WHERE t.ended_at >= ? AND t.ended_at < ?`);
+    json_extract(t.trace, '$.modelMismatch') AS trace_model_mismatch ${billRange}`);
+  const readBill = (row: Row) => ({
+    id: row.id as string, topicId: row.topic_id as string, memberId: row.member_id as string,
+    sessionId: row.session_id as string | null, model: (row.model as string | null) ?? null,
+    endedAt: row.ended_at as number, usage: readUsage(row), client: row.client as string | null,
+  });
   // The most recent attempt for each input wins, including after an in-place retry or a manual read-now.
   const inputAttempts = db.prepare(`SELECT status, json_extract(trace, '$.delivered') AS inputs, json_extract(trace, '$.deferred') AS postponed
     FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' ORDER BY rowid DESC`);
@@ -841,15 +848,30 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         const failure = row.trace_failure as TurnFailure | null;
         const modelMismatch = row.trace_model_mismatch as string | null;
         yield {
-          id: row.id as string, topicId: row.topic_id as string, memberId: row.member_id as string,
-          sessionId: row.session_id as string | null, model: (row.model as string | null) ?? null,
+          ...readBill(row),
           status: row.status === 'interrupted' ? 'failed' : row.status as TurnRecord['status'],
           replyId: row.reply_id as string, startedAt: row.started_at as number,
-          endedAt: row.ended_at as number, usage: readUsage(row), client: row.client as string | null,
           ...(failure ? { failure } : {}),
           ...(modelMismatch ? { modelMismatch } : {}),
         };
       }
+    },
+    async *usageBatches(from: number, until: number) {
+      // Keep a stable WAL snapshot across event-loop turns without retaining a cursor on the writer.
+      const reader = new DatabaseSync(db.location()!, { readOnly: true });
+      try {
+        const rows = reader.prepare(`SELECT ${billColumns} ${billRange}`);
+        let batch: ReturnType<typeof readBill>[] = [];
+        for (const row of rows.iterate(from, until) as Iterable<Row>) {
+          batch.push(readBill(row));
+          if (batch.length === 128) {
+            yield batch;
+            batch = [];
+            await yieldToLoop();
+          }
+        }
+        if (batch.length) yield batch;
+      } finally { reader.close(); }
     },
     lastModel(memberId: string) {
       const row = latestMemberModel.get(memberId) as Row | undefined;

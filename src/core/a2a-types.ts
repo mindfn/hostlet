@@ -226,6 +226,8 @@ export interface A2A extends HandoffConsumer {
   turnSummaries(topicId: string): Iterable<{ memberId: string; turn: TurnSummary; usage: Usage | null }>;
   /** One final bill per ended attempt in the half-open interval, without content or trace payloads. */
   settledUsage(from: number, until: number): Iterable<SettledUsage>;
+  /** Narrow, cooperative batches from a single read snapshot; no diagnostic metadata. */
+  usageBatches(from: number, until: number): AsyncIterable<ReadonlyArray<Pick<SettledUsage, 'id' | 'topicId' | 'memberId' | 'sessionId' | 'model' | 'endedAt' | 'usage' | 'client'>>>;
   /** The most recent actual model reported by this member's turns, if any. */
   lastModel(memberId: string): { model: string; turnId: string; at: number } | null;
   /** The actual model reported for one turn, if any. */

@@ -108,7 +108,7 @@ export function startUsage(ctx: Ctx) {
     about: '按客户端、模型、成员、主题或日期汇总已结束的尝试。自定义日期包含起止两日，可用 after/before 收窄毫秒区间，缓存命中率仅用可比较的样本。',
     http: ['GET', '/api/ops/usage'],
     input,
-    run(query, caller) {
+    async run(query, caller) {
       const groupBy = query.groupBy ?? 'client';
       const range = usageRange(query);
       const day = query.day;
@@ -133,28 +133,30 @@ export function startUsage(ctx: Ctx) {
       const groups = new Map<string, ReturnType<typeof accumulator>>();
       let unrecordedTurns = 0, lastUnrecordedAt: number | null = null;
       if (range.since < range.until) {
-        for (const turn of a2a.settledUsage(range.since, range.until)) {
-          if (topicIds && !topicIds.has(turn.topicId)) continue;
-          let client = turn.client ?? '';
-          if (turn.client === null && turn.sessionId) {
-            const key = JSON.stringify([turn.topicId, turn.memberId, turn.sessionId]);
-            client = sessions.get(key) ?? instances.storedSessionAdapter(turn.topicId, turn.memberId, turn.sessionId) ?? '';
-            sessions.set(key, client);
+        for await (const batch of a2a.usageBatches(range.since, range.until)) {
+          for (const turn of batch) {
+            if (topicIds && !topicIds.has(turn.topicId)) continue;
+            let client = turn.client ?? '';
+            if (turn.client === null && turn.sessionId) {
+              const key = JSON.stringify([turn.topicId, turn.memberId, turn.sessionId]);
+              client = sessions.get(key) ?? instances.storedSessionAdapter(turn.topicId, turn.memberId, turn.sessionId) ?? '';
+              sessions.set(key, client);
+            }
+            const values = {
+              client, model: turn.model ?? '', member: turn.memberId, topic: turn.topicId, day: dayKey(new Date(turn.endedAt)),
+            };
+            for (const dimension of dimensions) choices[dimension].add(values[dimension]);
+            if (filters.some((dimension) => values[dimension] !== queryValues[dimensionParams[dimension]])) continue;
+            if (!client) {
+              unrecordedTurns++;
+              lastUnrecordedAt = Math.max(lastUnrecordedAt ?? turn.endedAt, turn.endedAt);
+            }
+            const key = values[groupBy];
+            const group = groups.get(key) ?? accumulator();
+            if (!groups.has(key)) groups.set(key, group);
+            add(group, turn.usage);
+            add(total, turn.usage);
           }
-          const values = {
-            client, model: turn.model ?? '', member: turn.memberId, topic: turn.topicId, day: dayKey(new Date(turn.endedAt)),
-          };
-          for (const dimension of dimensions) choices[dimension].add(values[dimension]);
-          if (filters.some((dimension) => values[dimension] !== queryValues[dimensionParams[dimension]])) continue;
-          if (!client) {
-            unrecordedTurns++;
-            lastUnrecordedAt = Math.max(lastUnrecordedAt ?? turn.endedAt, turn.endedAt);
-          }
-          const key = values[groupBy];
-          const group = groups.get(key) ?? accumulator();
-          if (!groups.has(key)) groups.set(key, group);
-          add(group, turn.usage);
-          add(total, turn.usage);
         }
       }
       return {

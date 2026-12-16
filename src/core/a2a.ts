@@ -88,6 +88,7 @@ export const a2aPlugin: Plugin = {
       pending: delivery.pending,
       turnSummaries: kernel.turnSummaries,
       settledUsage: kernel.settledUsage,
+      usageBatches: kernel.usageBatches,
       lastModel: kernel.lastModel,
       turnModel: kernel.turnModel,
       live: kernel.live,

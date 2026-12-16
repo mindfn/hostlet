@@ -252,3 +252,58 @@ test('a settled attempt retains the executing client when the member seals and r
   assert.equal(report.unrecordedClient.turns, 0);
   await reopened.close();
 });
+
+test('usage batches cooperate, hold one snapshot and omit diagnostics while fresh usage rereads current bills', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Batch usage' });
+  const db = t.host.runtime.get('store').db;
+  const at = Date.now();
+  const usage = JSON.stringify({ inputTokens: 1, model: 'fallback-model' });
+  const trace = JSON.stringify({ read: [], delivered: [], deferred: [], failure: 'network', modelMismatch: 'configured-model' });
+  const insert = db.prepare(`INSERT INTO a2a_turns
+    (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at, session_id, model, trace, usage)
+    VALUES (?, ?, ?, 'completed', 'host', ?, ?, ?, ?, NULL, ?, ?)`);
+  t.host.runtime.get('store').tx(() => {
+    for (let index = 1; index <= 513; index++) {
+      insert.run('bill-' + index, topic.id, member.id, 'reply-' + index, at - 1, at, 'session-' + index, trace, usage);
+    }
+  });
+
+  const batches = t.a2a.usageBatches(at, at + 1)[Symbol.asyncIterator]();
+  const first = await batches.next();
+  assert.equal(first.done, false);
+  const firstBatch = first.value!;
+  assert.ok(firstBatch.length > 0 && firstBatch.length < 513);
+  assert.equal(firstBatch[0]!.model, 'fallback-model');
+  assert.deepEqual(Object.keys(firstBatch[0]!).sort(), ['client', 'endedAt', 'id', 'memberId', 'model', 'sessionId', 'topicId', 'usage'].sort());
+
+  db.prepare(`UPDATE a2a_turns SET usage = '{"inputTokens":2}' WHERE ended_at = ?`).run(at);
+  insert.run('bill-514', topic.id, member.id, 'reply-514', at - 1, at, 'session-514', trace, JSON.stringify({ inputTokens: 1, model: 'fallback-model' }));
+  let progressed = false;
+  setImmediate(() => { progressed = true; });
+  const second = await batches.next();
+  assert.equal(progressed, true);
+  assert.equal(second.done, false);
+  const rows = [...firstBatch, ...second.value!];
+  while (true) {
+    const next = await batches.next();
+    if (next.done) break;
+    rows.push(...next.value);
+  }
+  assert.equal(rows.length, 513);
+  assert.equal(new Set(rows.map((row) => row.id)).size, 513);
+  assert.ok(rows.every((row) => row.usage?.inputTokens === 1));
+  assert.ok(!rows.some((row) => row.id === 'bill-514'));
+
+  const fresh = await t.host.runtime.get('entry').invoke('ops.usage', { after: at, before: at + 1 }) as {
+    total: { turns: number; inputTokens: number };
+  };
+  assert.equal(fresh.total.turns, 514);
+  assert.equal(fresh.total.inputTokens, 1027);
+  const settled = [...t.a2a.settledUsage(at, at + 1)];
+  const diagnostic = settled.find((row) => row.id === 'bill-1');
+  assert.equal(diagnostic?.failure, 'network');
+  assert.equal(diagnostic?.modelMismatch, 'configured-model');
+});

@@ -49,6 +49,42 @@ test('a missing span provider passes through results, promises and errors; concu
   assert.equal(runtime.span('after', {}, () => promise), promise);
 });
 
+test('async dispatch spans record only their synchronous segment and rejections keep it', async () => {
+  const recorded: RecordedSpan[] = [];
+  const { span } = collector((s) => recorded.push(s));
+  const gate = Promise.withResolvers<void>();
+  const asyncAttributes = Object.freeze({ event: 'probe', plugin: 'probe', listener: 'async' });
+  const syncAttributes = Object.freeze({ event: 'probe', plugin: 'probe', listener: 'sync' });
+  const pending = span('root', {}, () => {
+    const dispatched = span('event.dispatch', asyncAttributes, () => gate.promise);
+    span('event.dispatch', syncAttributes, () => undefined);
+    gate.resolve();
+    return dispatched;
+  });
+  await pending;
+  const event = recorded.find((s) => s.name === 'event.dispatch' && s.attributes.listener === 'async')!;
+  const sibling = recorded.find((s) => s.name === 'event.dispatch' && s.attributes.listener === 'sync')!;
+  const syncMs = event.attributes.syncMs;
+  assert.equal(typeof syncMs, 'number');
+  assert.ok(syncMs as number <= sibling.start - event.start);
+  assert.ok(event.duration >= sibling.start - event.start);
+  assert.deepEqual(asyncAttributes, { event: 'probe', plugin: 'probe', listener: 'async' });
+  assert.deepEqual(syncAttributes, { event: 'probe', plugin: 'probe', listener: 'sync' });
+  assert.equal('syncMs' in sibling.attributes, false);
+
+  const hookAttributes = Object.freeze({ hook: 'probe', plugin: 'probe' });
+  const rejection = Promise.withResolvers<never>();
+  const error = new Error('hook failed');
+  const hook = span('hook.dispatch', hookAttributes, () => rejection.promise);
+  const failed = assert.rejects(hook, (thrown) => thrown === error);
+  rejection.reject(error);
+  await failed;
+  const hookSpan = recorded.find((s) => s.name === 'hook.dispatch')!;
+  assert.equal(hookSpan.failed, true);
+  assert.equal(typeof hookSpan.attributes.syncMs, 'number');
+  assert.deepEqual(hookAttributes, { hook: 'probe', plugin: 'probe' });
+});
+
 test('ops tracing starts without a plugin reload, joins host and browser spans, and persists its switch', async () => {
   const home = testDirectory('trace-home-');
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['plans'] }));
