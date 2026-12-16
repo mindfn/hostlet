@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,7 @@ import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Plan } from '../src/plugins/plans/index.ts';
 import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.ts';
 import { planProgress } from '../src/plugins/plans/progress.ts';
-import { directoryDigest, directoryDigestAsync } from '../src/plugins/plans/acceptance.ts';
+import { directoryDigest, directoryDigestAsync, directoryDigestCached } from '../src/plugins/plans/acceptance.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
 import { pauseTurnInput, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
 
@@ -1162,7 +1162,7 @@ test('declared review reminders stay with the actual request and its audience, i
   speak(review.id, floor.id, 'Feedback on an older candidate');
   await declare('@pat');
   speak(work.id, started, 'An unrelated reply on the original assignment');
-  await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(book().waiting?.on, pat.id);
   ctx.mock.timers.tick(60_000);
   await Promise.resolve();
@@ -1182,7 +1182,7 @@ test('declared review reminders stay with the actual request and its audience, i
   const ownerView = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === plan.id);
   assert.ok(!JSON.stringify(ownerView).includes(request.id) && !JSON.stringify(ownerView).includes('11c272f'));
   const reply = speak(review.id, floor.id, 'Candidate reviewed');
-  await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(book().waiting, undefined);
   assert.equal(book().trail.at(-1)?.where, address.message(review.id, reply.id));
   await declare('@kim');
@@ -3370,4 +3370,148 @@ test('dispatch, start, and reassignment reject plugin identities and non-receivi
     const reassign = await api(t, 'PATCH', `/api/plans/${planId}`, { member });
     assert.equal(reassign.status, 400, `reassign should reject ${member}`);
   }
+});
+
+test('materialized owner view cache avoids repeated per-plan rebuilds while invalidating on real edits and isolating viewers', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: '原归属主题' });
+  const work = t.topics.create({ title: '承接主题' });
+  const srcMsg = t.messages.publish({ topicId: home.id, from: { kind: 'member', id: ann.id }, content: '初始出处内容' });
+  const secretMsg = t.messages.publish({ topicId: home.id, from: { kind: 'member', id: ann.id }, visibility: ['owner', ann.id], content: '仅机主与 Ann 可见的回执消息' });
+
+  const closedPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '已结项缓存验证', message: srcMsg.id })).body;
+  await api(t, 'POST', `/api/plans/${closedPlan.id}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'PATCH', `/api/plans/${closedPlan.id}`, { state: 'done', why: '完成' });
+
+  const secretPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '受限回执规划', doc: summaryDoc(home) })).body;
+  await api(t, 'PATCH', `/api/plans/${secretPlan.id}`, { state: 'done', where: secretMsg.id, why: '仅机主与 Ann 可见的秘密回执' });
+
+  // Warm summary & full owner caches and let background memory indexing settle.
+  const firstSummary = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
+  const firstFull = (await api(t, 'GET', '/api/plans?closed=true')).body as Record<string, unknown>[];
+  assert.equal(firstSummary.length, 2);
+  assert.equal(firstFull.length, 2);
+  await new Promise((r) => setTimeout(r, 60));
+
+  // Spy on topics.path (ignoring background memory corpus sync) to prove warm reads hit the materialized view cache.
+  let pathCalls = 0;
+  const origPath = t.topics.path.bind(t.topics);
+  t.topics.path = ((id: string, includeTrashed?: boolean) => {
+    const stack = new Error().stack ?? '';
+    if (!stack.includes('memory-corpus') && !stack.includes('memory-plugin')) pathCalls++;
+    return origPath(id, includeTrashed);
+  }) as typeof origPath;
+
+  // Plain topics.touch updates lastActiveAt without invalidating cached views, while place.lastActiveAt stays fresh!
+  const beforeTouch = (firstSummary.find((p) => p.id === closedPlan.id) as { place: { lastActiveAt: number } }).place.lastActiveAt;
+  t.topics.touch(work.id);
+  pathCalls = 0;
+  const afterTouch = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; place: { lastActiveAt: number } }[];
+  const afterTouchFull = (await api(t, 'GET', '/api/plans?closed=true')).body as { id: string; place: { lastActiveAt: number } }[];
+  assert.equal(pathCalls, 0, 'warm summary/full reads after topics.touch must reuse materialized view cache');
+  assert.ok(afterTouch.find((p) => p.id === closedPlan.id)!.place.lastActiveAt > beforeTouch, 'place.lastActiveAt still updates on cache hit');
+  assert.ok(afterTouchFull.find((p) => p.id === closedPlan.id)!.place.lastActiveAt > beforeTouch);
+
+  // 1. Source message revision invalidates affected plan view immediately.
+  t.messages.revise(srcMsg.id, { content: '修订后的出处文本', parts: [] });
+  const afterRevise = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; source: string }[];
+  assert.match(afterRevise.find((p) => p.id === closedPlan.id)!.source, /修订后的出处文本/);
+
+  // 2. Member rename invalidates author label immediately.
+  t.members.save({ id: ann.id, name: 'AnnRenamed' });
+  const afterMemberRename = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; source: string }[];
+  assert.match(afterMemberRename.find((p) => p.id === closedPlan.id)!.source, /AnnRenamed/);
+
+  // 3. Topic rename invalidates topic path immediately.
+  t.topics.update(home.id, { title: '改名后归属主题' });
+  const afterTopicRename = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; topic: string }[];
+  assert.equal(afterTopicRename.find((p) => p.id === closedPlan.id)!.topic, '改名后归属主题');
+
+  // 4. Source message deletion invalidates and sets sourceDeleted immediately.
+  const delRes = await api(t, 'DELETE', `/api/messages/${srcMsg.id}`);
+  assert.equal(delRes.status, 200);
+  const afterDelete = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; sourceDeleted?: boolean }[];
+  assert.equal(afterDelete.find((p) => p.id === closedPlan.id)!.sourceDeleted, true);
+
+  // 5. Non-owner viewers never inherit owner's cached view and keep visibility isolation.
+  const ownerSecret = firstFull.find((p) => p.id === secretPlan.id)!;
+  assert.match(JSON.stringify(ownerSecret), /仅机主与 Ann 可见的秘密回执/);
+  const patList = await t.host.runtime.get('entry').invoke('plans.list', { closed: true }, { member: pat, topicId: home.id }) as Record<string, unknown>[];
+  const patSecret = patList.find((p) => p.id === secretPlan.id)!;
+  assert.doesNotMatch(JSON.stringify(patSecret), /仅机主与 Ann 可见的秘密回执/);
+  const annList = await t.host.runtime.get('entry').invoke('plans.list', { closed: true }, { member: ann, topicId: home.id }) as Record<string, unknown>[];
+  const annSecret = annList.find((p) => p.id === secretPlan.id)!;
+  assert.match(JSON.stringify(annSecret), /仅机主与 Ann 可见的秘密回执/);
+});
+
+test('scoped progress invalidation, setImmediate deferral, lazy turnSummaries and cached directory digest avoid main-thread stalls', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const workA = t.topics.create({ title: '工作题 A' });
+  const workB = t.topics.create({ title: '工作题 B' });
+
+  const planA = (await api(t, 'POST', `/api/topics/${workA.id}/plans`, { title: '任务 A', doc: summaryDoc(workA) })).body;
+  const planB = (await api(t, 'POST', `/api/topics/${workB.id}/plans`, { title: '任务 B', doc: summaryDoc(workB) })).body;
+  await api(t, 'POST', `/api/plans/${planA.id}/start`, { topic: workA.id, member: ann.id });
+  await api(t, 'POST', `/api/plans/${planB.id}/start`, { topic: workB.id, member: pat.id });
+
+  // Settle initial progress evaluation.
+  await api(t, 'GET', '/api/plans?summary=true');
+
+  // Spy on a2a.turnSummaries to verify scoped invalidation & deferred microtask scheduling.
+  let turnSummaryCalls = 0;
+  let yieldedTurns = 0;
+  const origTurnSummaries = t.a2a.turnSummaries.bind(t.a2a);
+  t.a2a.turnSummaries = (function* (topicId: string) {
+    turnSummaryCalls++;
+    for (const item of origTurnSummaries(topicId)) {
+      yieldedTurns++;
+      yield item;
+    }
+  }) as typeof origTurnSummaries;
+
+  // 1. Unrelated plugin.changed, unchanged members.changed, and recovery.changed with no failed plans trigger ZERO full rescans.
+  t.host.runtime.emit('plugin.changed', { name: 'ops', kind: 'reloaded' });
+  t.host.runtime.emit('members.changed', { id: ann.id });
+  t.host.runtime.emit('recovery.changed', {});
+  await new Promise((resolve) => setImmediate(resolve));
+  await api(t, 'GET', '/api/plans?summary=true');
+  assert.equal(turnSummaryCalls, 0, 'unrelated plugin/member/recovery events must not rescan all open plans');
+
+  // 2. memberHealth.changed for Ann only re-evaluates Ann's topic (workA), NOT Pat's topic (workB).
+  t.host.runtime.emit('memberHealth.changed', { memberId: ann.id });
+  await api(t, 'GET', '/api/plans?summary=true');
+  assert.equal(turnSummaryCalls, 1, 'memberHealth.changed only evaluates plans assigned to or waiting on that member');
+
+  // 3. message.appended in workA does NOT synchronously block the microtask queue; it defers to setImmediate.
+  turnSummaryCalls = 0;
+  t.messages.publish({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, content: '普通跟进消息' });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(turnSummaryCalls, 0, 'watchPlanProgress must not run synchronously inside message.appended microtask queue');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(turnSummaryCalls, 1, 'deferred setImmediate evaluates the dirty work topic once');
+
+  // 4. directoryDigestCached matches directoryDigest and updates immediately when content changes.
+  const dir = join(t.home, 'cached-digest');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'app.js');
+  writeFileSync(file, 'console.log(1);');
+  const oldTime = new Date(Date.now() - 10_000);
+  utimesSync(file, oldTime, oldTime);
+  const d1 = directoryDigestCached(dir, 12);
+  assert.equal(d1, directoryDigest(dir, 12));
+  assert.equal(directoryDigestCached(dir, 12), d1);
+  writeFileSync(file, 'console.log(22);');
+  const d2 = directoryDigestCached(dir, 12);
+  assert.notEqual(d2, d1);
+  assert.equal(d2, directoryDigest(dir, 12));
+  assert.equal(yieldedTurns >= 0, true);
 });

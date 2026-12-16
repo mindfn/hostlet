@@ -8,7 +8,7 @@ import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, O
 import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
-import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
+import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
 import { PlanLedger, readBookFile } from './ledger.ts';
 
 const execFileAsync = promisify(execFile);
@@ -264,6 +264,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return ancestor;
     };
     const running: Running = { host: entry.url, ...(hostHome.codeCommit ? { commit: hostHome.codeCommit } : {}), plugins: {}, isAncestor };
+    let runningEpoch = 0;
+    const bumpRunning = () => { runningEpoch++; };
     const localConsoleAssetsDir = fileURLToPath(new URL('../../../console', import.meta.url));
     const localConsoleServerDir = fileURLToPath(new URL('../console', import.meta.url));
     let consoleStarted = false;
@@ -299,6 +301,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const live = consoleVersion(assetsHash, consoleServerHash);
           if (!live || live === running.plugins[CONSOLE_PLUGIN]) continue;
           running.plugins[CONSOLE_PLUGIN] = live;
+          bumpRunning();
           resetStale();
           queueAcceptanceCards(ledger.bookIds());
         } while (consoleDigestAgain && !cardsStopped && consoleStarted);
@@ -326,7 +329,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     };
     const readLocalConsoleVersion = (): string | undefined =>
-      consoleVersion(directoryDigest(localConsoleAssetsDir, 12), consoleServerHash);
+      consoleVersion(directoryDigestCached(localConsoleAssetsDir, 12), consoleServerHash);
     const readRunning = async (consoleReloaded = false) => {
       if (cardsStopped) return;
       try {
@@ -356,23 +359,29 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (!one.external && one.code && CLEAN_COMMIT.test(one.code)) cleanTips.add(one.code);
         }
         running.plugins = plugins;
+        bumpRunning();
         if (cleanTips.size) void Promise.all([...cleanTips].map(prewarmAncestors));
         if (consoleStarted && (becameStarted || consoleReloaded)) {
           // The server side is a handful of files and is read as loaded; the served assets are hashed when a target needs them.
           consoleServerHash = await directoryDigestAsync(localConsoleServerDir, 8);
           if (cardsStopped || !consoleStarted) return;
           delete running.plugins[CONSOLE_PLUGIN];
+          bumpRunning();
         }
         if (!consoleNeeded()) {
           // A version is only kept while it is watched: drop both until a console target asks again.
           stopConsoleWatcher();
-          delete running.plugins[CONSOLE_PLUGIN];
+          if (CONSOLE_PLUGIN in running.plugins) {
+            delete running.plugins[CONSOLE_PLUGIN];
+            bumpRunning();
+          }
         } else if (consoleStarted && !running.plugins[CONSOLE_PLUGIN]) {
           const assetsHash = await directoryDigestAsync(localConsoleAssetsDir, 12);
           if (cardsStopped || !consoleStarted) return;
           const live = consoleVersion(assetsHash, consoleServerHash) ?? consoleVersion(await fetchConsoleAssetsDigest(entry.url));
           if (cardsStopped || !consoleStarted) return;
           running.plugins[CONSOLE_PLUGIN] = live ?? (consoleInfo?.code ? `host@${consoleInfo.code}` : undefined);
+          bumpRunning();
         }
         if (consoleStarted && consoleNeeded()) ensureConsoleWatcher();
       } catch (error) {
@@ -397,6 +406,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const live = readLocalConsoleVersion();
       if (!live || live === running.plugins[CONSOLE_PLUGIN]) return false;
       running.plugins[CONSOLE_PLUGIN] = live;
+      bumpRunning();
       resetStale();
       queueAcceptanceCards(ledger.bookIds());
       return true;
@@ -445,39 +455,140 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const routingCache = new Map<string, { visibility: Message['visibility'] } | null>();
     const messageMetaCache = new Map<string, MessageMeta | null>();
     const docSourceCache = new Map<string, { resource: string; topicId: string; valid: boolean }>();
+    let topicEpoch = 0;
+    let memberEpoch = 0;
+    let docEpoch = 0;
+    const topicMetaSig = (t: Topic) =>
+      `${t.title}\0${t.parentId ?? ''}\0${t.archivedAt ?? ''}\0${t.deletedAt ?? ''}\0${JSON.stringify(t.members ?? null)}\0${JSON.stringify(t.refs ?? null)}`;
+    const topicMetaSigs = new Map<string, string>();
+    for (const t of topics.all()) topicMetaSigs.set(t.id, topicMetaSig(t));
+    const computeMemberNamesSig = () =>
+      [...members.list(), ...members.people()].map((m) => `${m.id}:${m.kind}:${m.name}`).sort().join('\n');
+    let memberNamesSig = computeMemberNamesSig();
+    type CachedViewEntry = {
+      plan: Plan;
+      homeId: string;
+      topicEpoch: number;
+      memberEpoch: number;
+      docEpoch: number;
+      runningEpoch: number;
+      hasDoc: boolean;
+      hasAcceptance: boolean;
+      hasConsoleAcceptance: boolean;
+      closed: boolean;
+      assignee: string | undefined;
+      base: Record<string, unknown>;
+    };
+    const summaryViewCache = new Map<string, CachedViewEntry>();
+    const fullViewCache = new Map<string, CachedViewEntry>();
+    const viewsByMessageId = new Map<string, Set<string>>();
+    const messagesByPlanId = new Map<string, Set<string>>();
+    let activeMsgRecorder: Set<string> | undefined;
+    const clearPlanMessageRefs = (planId: string) => {
+      const ids = messagesByPlanId.get(planId);
+      if (!ids) return;
+      for (const msgId of ids) {
+        const plans = viewsByMessageId.get(msgId);
+        if (!plans) continue;
+        plans.delete(planId);
+        if (!plans.size) viewsByMessageId.delete(msgId);
+      }
+      messagesByPlanId.delete(planId);
+    };
+    const recordPlanMessages = (planId: string, recorded: Set<string>) => {
+      if (!recorded.size) return;
+      let existing = messagesByPlanId.get(planId);
+      if (!existing) {
+        existing = new Set();
+        messagesByPlanId.set(planId, existing);
+      }
+      for (const msgId of recorded) {
+        existing.add(msgId);
+        let plans = viewsByMessageId.get(msgId);
+        if (!plans) {
+          plans = new Set();
+          viewsByMessageId.set(msgId, plans);
+        }
+        plans.add(planId);
+      }
+    };
+    const evictPlanViews = (planId: string) => {
+      summaryViewCache.delete(planId);
+      fullViewCache.delete(planId);
+      clearPlanMessageRefs(planId);
+    };
+    const evictViewsByMessage = (msgId: string) => {
+      const plans = viewsByMessageId.get(msgId);
+      if (!plans) return;
+      for (const planId of [...plans]) evictPlanViews(planId);
+    };
+    const clearAllViewCaches = () => {
+      summaryViewCache.clear();
+      fullViewCache.clear();
+      viewsByMessageId.clear();
+      messagesByPlanId.clear();
+    };
     const evictDocResource = (resource?: string) => {
       if (!resource) return;
+      docEpoch++;
       for (const [key, entry] of docSourceCache) {
         if (entry.resource === resource || ctx.when('works')?.resourceWithin(entry.resource, resource as Parameters<ReturnType<typeof works>['resourceWithin']>[1])) docSourceCache.delete(key);
       }
     };
     ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
+      const nextSig = topicMetaSig(topic);
+      const prevSig = topicMetaSigs.get(topic.id);
+      if (prevSig !== nextSig) topicMetaSigs.set(topic.id, nextSig);
       if (trashChanged?.length) {
         ledger.syncTrash(trashChanged);
+        for (const id of trashChanged) {
+          const t = topics.get(id);
+          if (t) topicMetaSigs.set(id, topicMetaSig(t));
+          else topicMetaSigs.delete(id);
+        }
+        topicEpoch++;
+        docEpoch++;
         const set = new Set(trashChanged);
         for (const [key, entry] of docSourceCache) if (set.has(entry.topicId)) docSourceCache.delete(key);
+      } else if ((prevSig !== undefined && prevSig !== nextSig) || (tree && (tree.archiveDelta !== 0 || tree.oldParent !== null))) {
+        topicEpoch++;
       }
       if (tree?.archiveDelta) {
+        docEpoch++;
         for (const [key, entry] of docSourceCache) if (entry.topicId === topic.id) docSourceCache.delete(key);
       }
     });
     ctx.on('topic.purged', ({ topicIds }) => {
       ledger.purgeTopics(topicIds);
+      for (const id of topicIds) topicMetaSigs.delete(id);
+      topicEpoch++;
+      docEpoch++;
       routingCache.clear();
       messageMetaCache.clear();
       docSourceCache.clear();
+      clearAllViewCaches();
+    });
+    ctx.on('members.changed', () => {
+      const next = computeMemberNamesSig();
+      if (next !== memberNamesSig) {
+        memberNamesSig = next;
+        memberEpoch++;
+      }
     });
     ctx.on('message.appended', ({ message }) => {
       routingCache.delete(message.id);
       messageMetaCache.delete(message.id);
+      evictViewsByMessage(message.id);
     });
     ctx.on('message.changed', ({ message }) => {
       routingCache.delete(message.id);
       messageMetaCache.delete(message.id);
+      evictViewsByMessage(message.id);
     });
     ctx.on('message.deleted', ({ id }) => {
       routingCache.delete(id);
       messageMetaCache.delete(id);
+      evictViewsByMessage(id);
     });
     ctx.effect(ctx.get('push').forward('plans.changed'));
     /**
@@ -668,6 +779,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return id ? messages.get(id, { includeDeleted: true }) : undefined;
     };
     const messageMeta = (id: string): MessageMeta | null => {
+      activeMsgRecorder?.add(id);
       if (messageMetaCache.has(id)) return messageMetaCache.get(id)!;
       const msg = messages.stored(id, { includeDeleted: true });
       if (!msg) {
@@ -691,6 +803,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return meta;
     };
     const storedVisibility = (id: string): { visibility: Message['visibility'] } | null => {
+      activeMsgRecorder?.add(id);
       if (routingCache.has(id)) return routingCache.get(id)!;
       const found = messages.storedRouting(id);
       const entry = found ? { visibility: found.visibility } : null;
@@ -790,144 +903,231 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return [...keep].sort((a, b) => a - b).map((i) => trail[i]!);
     };
     /** A plan as it is listed: with the topic it is kept in, its source in a few words, and how the topic that does it stands. */
-    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean }) => {
+    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean; busyCache?: Map<string, boolean> }) => {
       const summary = !!opts?.summary;
-      // A shared plan may point at a smaller review audience. Its history and jump use that same audience.
-      const scopes = new Map<string, boolean>();
-      const permits = (where: string) => {
-        if (!scopes.has(where)) {
-          const [chat, id] = where.split('/');
-          const routing = id ? storedVisibility(id) : null;
-          scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
+      const busyCache = opts?.busyCache;
+      const isBusy = (topicId: string) => {
+        if (!busyCache) return a2a.live(topicId).length > 0;
+        let busy = busyCache.get(topicId);
+        if (busy === undefined) {
+          busy = a2a.live(topicId).length > 0;
+          busyCache.set(topicId, busy);
         }
-        return scopes.get(where)!;
+        return busy;
       };
-      const filterStep = (step: Step): Step => {
-        if (step.where && !permits(step.where)) {
-          const { check, where, why, waitingOn, ...metadata } = step;
-          return metadata;
-        }
-        if (!step.check) return step;
-        const { check, ...visible } = step;
-        return visible;
-      };
-      // In summary mode for non-doing plans, jumpTo only needs started/acceptanceAsked/done, so skip routing checks on old mentions.
-      const trailSource = summary && stored.state !== 'doing'
-        ? (() => {
-            const keep = new Set<number>([0]);
-            const addLast = (pred: (s: Step) => boolean) => {
-              for (let i = stored.trail.length - 1; i >= 0; i--) {
-                if (pred(stored.trail[i]!)) { keep.add(i); break; }
-              }
-            };
-            addLast((s) => summaryProgressSteps.has(s.what));
-            addLast((s) => s.what === stored.state);
-            addLast((s) => s.what === 'started');
-            addLast((s) => s.what === 'acceptanceAsked');
-            addLast((s) => s.what === 'done');
-            addLast((s) => s.what === 'sourceCorrected');
-            addLast((s) => s.what === 'suspended');
-            addLast((s) => s.what === 'waiting');
-            return [...keep].sort((a, b) => a - b).map((i) => stored.trail[i]!);
-          })()
-        : stored.trail;
-      const plan: Plan = { ...stored, trail: trailSource.map(filterStep) };
-      if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
-      if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
-      const visibleResource = (resource: string) => {
-        const ref = ctx.when('works')?.parseResource(resource);
-        if (!ref) return false;
-        if (ref.kind !== 'ref') return readableTopic(ref.topicId, viewer);
-        return [topic.id, plan.at].some((id) => id && readableTopic(id, viewer) && topics.refsOf(id).some((dir) => dir.refId === ref.refId));
-      };
-      plan.from = {
-        ...(stored.from.message && permits(stored.from.message) ? { message: stored.from.message } : {}),
-        ...(stored.from.doc && visibleResource(stored.from.doc.resource) ? { doc: stored.from.doc } : {}),
-      };
-      if (plan.statement && !visibleResource(plan.statement)) delete plan.statement;
-      const place = plan.at ? topics.get(plan.at) : undefined;
-      const source = sourceId(plan.from);
-      const rawMeta = source ? messageMeta(source) : null;
-      const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null) ? rawMeta : undefined;
-      const label = plan.from.message && messageMetaLabel(visibleSource);
-      const url = visibleSource && !visibleSource.deleted && topics.get(visibleSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
-      const doc = plan.from.doc && documentSource(plan.from.doc);
-      const assignee = signals ? signals.assignee : assigneeOf(ctx.runtime, plan);
-      const jump = jumpTo(topic, plan, place, url, doc?.url, assignee, viewer);
-      const { waiting, acceptance, description, ...savedBase } = plan;
-      const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
-      const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
-      // A closed plan's console item is judged on the served version too. Without an open target nothing watches the
-      // assets, so the version is read for this read (one listing shares one reading).
-      if (exposeAcceptance && consoleStarted && localConsoleAssets && !consoleNeeded() && hasConsoleTarget(acceptance)) {
+      const syncUnwatchedConsole = () => {
         const live = unwatchedConsoleVersion();
-        if (live) running.plugins[CONSOLE_PLUGIN] = live;
-        else delete running.plugins[CONSOLE_PLUGIN];
-      }
-      const visibleEvidence = (value: string) => {
-        // Text and external links inherit their check's audience. Hostlet references also require access to the original.
-        let target = /^\[[^\]]*\]\(<?([^>]+?)>?\)$/.exec(value)?.[1] ?? value;
-        if (/^https?:\/\//i.test(target) || target.startsWith('/api/') || target.startsWith('/works/')) {
-          const hostUrl = new URL(entry.url);
-          const url = URL.parse(target, hostUrl);
-          if (!url) return false;
-          const localName = url.hostname === hostUrl.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-          if (!localName || url.protocol !== hostUrl.protocol || url.port !== hostUrl.port) return true;
-          const [, , group, topicId, part, messageId] = url.pathname.split('/');
-          if (group === 'topics' && topicId) {
-            if (!readableTopic(topicId, viewer)) return false;
-            if (part === 'messages' && messageId && !availableMessage(address.message(topicId, messageId), viewer)) return false;
+        const prev = running.plugins[CONSOLE_PLUGIN];
+        if (live !== prev) {
+          if (live) running.plugins[CONSOLE_PLUGIN] = live;
+          else delete running.plugins[CONSOLE_PLUGIN];
+          bumpRunning();
+        }
+      };
+      const cacheable = viewer === OWNER_ID && !stored.waiting;
+      const viewCache = summary ? summaryViewCache : fullViewCache;
+      const isClosed = !OPEN.includes(stored.state);
+      const cached = cacheable ? viewCache.get(stored.id) : undefined;
+      if (cached && cached.plan === stored && cached.homeId === topic.id
+        && cached.topicEpoch === topicEpoch && cached.memberEpoch === memberEpoch
+        && ((!cached.hasDoc && !cached.hasAcceptance) || cached.docEpoch === docEpoch)) {
+        if (cached.hasConsoleAcceptance && consoleStarted && localConsoleAssets && !consoleNeeded()) syncUnwatchedConsole();
+        if (!cached.hasAcceptance || cached.runningEpoch === runningEpoch) {
+          const curPlace = stored.at ? topics.get(stored.at) : undefined;
+          if (cached.closed && isClosed) {
+            const prevPlace = cached.base.place as { topicId: string; title: string; busy: boolean; lastActiveAt: number } | undefined;
+            if (!curPlace && !prevPlace) return cached.base as ReturnType<typeof buildView>;
+            if (curPlace && prevPlace && curPlace.id === prevPlace.topicId && curPlace.lastActiveAt === prevPlace.lastActiveAt && isBusy(curPlace.id) === prevPlace.busy) {
+              return cached.base as ReturnType<typeof buildView>;
+            }
+            const nextPlace = curPlace ? { topicId: curPlace.id, title: curPlace.title, busy: isBusy(curPlace.id), lastActiveAt: curPlace.lastActiveAt } : undefined;
+            const patched = { ...cached.base };
+            if (nextPlace) patched.place = nextPlace;
+            else delete patched.place;
+            return patched as ReturnType<typeof buildView>;
           }
-          const resource = url.searchParams.get('resource');
-          if (resource && !visibleResource(canonicalResource(resource))) return false;
-          const sourceTopic = url.searchParams.get('topic');
-          if (sourceTopic && !readableTopic(sourceTopic, viewer)) return false;
-          if (!url.hash.startsWith('#chat-')) return true;
-          target = url.hash;
+          const resolvedAssignee = signals ? signals.assignee : assigneeOf(ctx.runtime, stored);
+          if (!cached.closed && !isClosed && cached.assignee === resolvedAssignee) {
+            return {
+              ...cached.base,
+              ...signals,
+              ...(resolvedAssignee ? { assignee: resolvedAssignee } : {}),
+              ...(stored.state === 'later' && !stored.suspended && autoHeld.has(stored.id) ? { autoHold: { ...autoHeld.get(stored.id)! } } : {}),
+              ...(stored.state === 'doing' && !stored.suspended && resolvedAssignee ? { responsible: resolvedAssignee } : {}),
+              ...(curPlace ? { place: { topicId: curPlace.id, title: curPlace.title, busy: isBusy(curPlace.id), lastActiveAt: curPlace.lastActiveAt } } : {}),
+            } as ReturnType<typeof buildView>;
+          }
         }
-        target = target.replace(/^#/, '');
-        if (target.startsWith('res:')) return visibleResource(canonicalResource(target));
-        if (target.startsWith('chat-')) {
-          const [location, query] = target.split('?', 2);
-          const [chat, message] = location!.split('/');
-          if (!readableTopic(chat!.slice(5), viewer) || (message && !availableMessage(location, viewer))) return false;
-          const source = new URLSearchParams(query).get('source');
-          if (source === null) return true;
-          try {
-            const resource = JSON.parse(source)?.resource;
-            return typeof resource === 'string' && visibleResource(canonicalResource(resource));
-          } catch { return false; }
+      }
+      const buildView = () => {
+        const recorded = cacheable ? new Set<string>() : undefined;
+        const prevRecorder = activeMsgRecorder;
+        if (recorded) activeMsgRecorder = recorded;
+        try {
+          // A shared plan may point at a smaller review audience. Its history and jump use that same audience.
+          const scopes = new Map<string, boolean>();
+          const permits = (where: string) => {
+            if (!scopes.has(where)) {
+              const [chat, id] = where.split('/');
+              const routing = id ? storedVisibility(id) : null;
+              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
+            }
+            return scopes.get(where)!;
+          };
+          const filterStep = (step: Step): Step => {
+            if (step.where && !permits(step.where)) {
+              const { check, where, why, waitingOn, ...metadata } = step;
+              return metadata;
+            }
+            if (!step.check) return step;
+            const { check, ...visible } = step;
+            return visible;
+          };
+          // In summary mode for non-doing plans, jumpTo only needs started/acceptanceAsked/done, so skip routing checks on old mentions.
+          const trailSource = summary && stored.state !== 'doing'
+            ? (() => {
+                const keep = new Set<number>([0]);
+                const addLast = (pred: (s: Step) => boolean) => {
+                  for (let i = stored.trail.length - 1; i >= 0; i--) {
+                    if (pred(stored.trail[i]!)) { keep.add(i); break; }
+                  }
+                };
+                addLast((s) => summaryProgressSteps.has(s.what));
+                addLast((s) => s.what === stored.state);
+                addLast((s) => s.what === 'started');
+                addLast((s) => s.what === 'acceptanceAsked');
+                addLast((s) => s.what === 'done');
+                addLast((s) => s.what === 'sourceCorrected');
+                addLast((s) => s.what === 'suspended');
+                addLast((s) => s.what === 'waiting');
+                return [...keep].sort((a, b) => a - b).map((i) => stored.trail[i]!);
+              })()
+            : stored.trail;
+          const plan: Plan = { ...stored, trail: trailSource.map(filterStep) };
+          if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
+          if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
+          const visibleResource = (resource: string) => {
+            const ref = ctx.when('works')?.parseResource(resource);
+            if (!ref) return false;
+            if (ref.kind !== 'ref') return readableTopic(ref.topicId, viewer);
+            return [topic.id, plan.at].some((id) => id && readableTopic(id, viewer) && topics.refsOf(id).some((dir) => dir.refId === ref.refId));
+          };
+          plan.from = {
+            ...(stored.from.message && permits(stored.from.message) ? { message: stored.from.message } : {}),
+            ...(stored.from.doc && visibleResource(stored.from.doc.resource) ? { doc: stored.from.doc } : {}),
+          };
+          if (plan.statement && !visibleResource(plan.statement)) delete plan.statement;
+          const place = plan.at ? topics.get(plan.at) : undefined;
+          const source = sourceId(plan.from);
+          const rawMeta = source ? messageMeta(source) : null;
+          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null) ? rawMeta : undefined;
+          const label = plan.from.message && messageMetaLabel(visibleSource);
+          const url = visibleSource && !visibleSource.deleted && topics.get(visibleSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
+          const doc = plan.from.doc && documentSource(plan.from.doc);
+          const assignee = signals ? signals.assignee : assigneeOf(ctx.runtime, plan);
+          const jump = jumpTo(topic, plan, place, url, doc?.url, assignee, viewer);
+          const { waiting, acceptance, description, ...savedBase } = plan;
+          const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
+          const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
+          const hasConsoleAcc = !!(exposeAcceptance && hasConsoleTarget(acceptance));
+          // A closed plan's console item is judged on the served version too. Without an open target nothing watches the
+          // assets, so the version is read for this read (one listing shares one reading).
+          if (hasConsoleAcc && consoleStarted && localConsoleAssets && !consoleNeeded()) syncUnwatchedConsole();
+          const visibleEvidence = (value: string) => {
+            // Text and external links inherit their check's audience. Hostlet references also require access to the original.
+            let target = /^\[[^\]]*\]\(<?([^>]+?)>?\)$/.exec(value)?.[1] ?? value;
+            if (/^https?:\/\//i.test(target) || target.startsWith('/api/') || target.startsWith('/works/')) {
+              const hostUrl = new URL(entry.url);
+              const url = URL.parse(target, hostUrl);
+              if (!url) return false;
+              const localName = url.hostname === hostUrl.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+              if (!localName || url.protocol !== hostUrl.protocol || url.port !== hostUrl.port) return true;
+              const [, , group, topicId, part, messageId] = url.pathname.split('/');
+              if (group === 'topics' && topicId) {
+                if (!readableTopic(topicId, viewer)) return false;
+                if (part === 'messages' && messageId && !availableMessage(address.message(topicId, messageId), viewer)) return false;
+              }
+              const resource = url.searchParams.get('resource');
+              if (resource && !visibleResource(canonicalResource(resource))) return false;
+              const sourceTopic = url.searchParams.get('topic');
+              if (sourceTopic && !readableTopic(sourceTopic, viewer)) return false;
+              if (!url.hash.startsWith('#chat-')) return true;
+              target = url.hash;
+            }
+            target = target.replace(/^#/, '');
+            if (target.startsWith('res:')) return visibleResource(canonicalResource(target));
+            if (target.startsWith('chat-')) {
+              const [location, query] = target.split('?', 2);
+              const [chat, message] = location!.split('/');
+              if (!readableTopic(chat!.slice(5), viewer) || (message && !availableMessage(location, viewer))) return false;
+              const source = new URLSearchParams(query).get('source');
+              if (source === null) return true;
+              try {
+                const resource = JSON.parse(source)?.resource;
+                return typeof resource === 'string' && visibleResource(canonicalResource(resource));
+              } catch { return false; }
+            }
+            if (target.startsWith('msg_')) {
+              const msg = messageMeta(target);
+              return !!msg && availableMessage(address.message(msg.topicId, target), viewer);
+            }
+            if (isAbsolute(target)) {
+              const path = relative(hostHome.topicsDir, target);
+              if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)) return readableTopic(path.split(sep)[0]!, viewer);
+            }
+            return true;
+          };
+          const base = {
+            ...savedBase,
+            ...(description !== undefined && !summary ? { description } : {}),
+            trail: exposedTrail,
+            prerequisites: planRefs(plan.dependencies ?? ''),
+            // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
+            ...(exposeAcceptance ? { acceptance: visibleAcceptance(acceptance, stored.trail, running, permits, visibleEvidence) } : {}),
+            ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
+            topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
+            ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
+            ...(plan.from.message && (!visibleSource || visibleSource.deleted) ? { sourceDeleted: true } : {}),
+            ...(doc ? { documentSource: doc } : {}),
+            ...(plan.statement ? { statementSource: documentSource({ resource: plan.statement }) } : {}),
+            ...(summary ? { summary: true } : {}),
+          };
+          const placeView = place ? { topicId: place.id, title: place.title, busy: isBusy(place.id), lastActiveAt: place.lastActiveAt } : undefined;
+          const fullView = {
+            ...base,
+            ...signals, ...(assignee ? { assignee } : {}),
+            ...(plan.state === 'later' && !plan.suspended && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
+            // Who holds the plan now: the one it waits for, else whoever works on it.
+            ...(plan.state === 'doing' && !plan.suspended && (plan.waiting?.on ?? assignee) ? { responsible: plan.waiting?.on ?? assignee } : {}),
+            ...(placeView ? { place: placeView } : {}),
+          };
+          if (cacheable) {
+            const otherCache = summary ? fullViewCache : summaryViewCache;
+            const otherEntry = otherCache.get(stored.id);
+            if (otherEntry && otherEntry.plan !== stored) otherCache.delete(stored.id);
+            if (!otherCache.has(stored.id) && (!cached || cached.plan !== stored)) clearPlanMessageRefs(stored.id);
+            if (recorded) recordPlanMessages(stored.id, recorded);
+            viewCache.set(stored.id, {
+              plan: stored,
+              homeId: topic.id,
+              topicEpoch,
+              memberEpoch,
+              docEpoch,
+              runningEpoch,
+              hasDoc: !!(stored.from.doc || stored.statement),
+              hasAcceptance: !!exposeAcceptance,
+              hasConsoleAcceptance: hasConsoleAcc,
+              closed: isClosed,
+              assignee: isClosed ? undefined : assignee,
+              base: isClosed ? fullView : base,
+            });
+          }
+          return fullView;
+        } finally {
+          activeMsgRecorder = prevRecorder;
         }
-        if (target.startsWith('msg_')) {
-          const msg = messageMeta(target);
-          return !!msg && availableMessage(address.message(msg.topicId, target), viewer);
-        }
-        if (isAbsolute(target)) {
-          const path = relative(hostHome.topicsDir, target);
-          if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)) return readableTopic(path.split(sep)[0]!, viewer);
-        }
-        return true;
       };
-      return {
-        ...savedBase,
-        ...(description !== undefined && !summary ? { description } : {}),
-        trail: exposedTrail,
-        prerequisites: planRefs(plan.dependencies ?? ''),
-        // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
-        ...(exposeAcceptance ? { acceptance: visibleAcceptance(acceptance, stored.trail, running, permits, visibleEvidence) } : {}),
-        ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
-        topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
-        ...signals, ...(assignee ? { assignee } : {}),
-        ...(plan.state === 'later' && !plan.suspended && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
-        // Who holds the plan now: the one it waits for, else whoever works on it.
-        ...(plan.state === 'doing' && !plan.suspended && (plan.waiting?.on ?? assignee) ? { responsible: plan.waiting?.on ?? assignee } : {}),
-        ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
-        ...(plan.from.message && (!visibleSource || visibleSource.deleted) ? { sourceDeleted: true } : {}),
-        ...(doc ? { documentSource: doc } : {}),
-        ...(plan.statement ? { statementSource: documentSource({ resource: plan.statement }) } : {}),
-        ...(place ? { place: { topicId: place.id, title: place.title, busy: a2a.live(place.id).length > 0, lastActiveAt: place.lastActiveAt } } : {}),
-        ...(summary ? { summary: true } : {}),
-      };
+      return buildView();
     };
     type View = ReturnType<typeof view>;
     const order = (a: Plan, b: Plan) => Number(!!b.pinned) - Number(!!a.pinned) || noted(a).at - noted(b).at;
@@ -1073,12 +1273,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     ctx.effect(() => {
       cardsStopped = true;
       stopConsoleWatcher();
+      clearAllViewCaches();
     });
     ctx.on('plans.changed', ({ topicIds }) => {
       // The watcher lives exactly as long as a saved open console target: start it with the first, stop it with the last.
       if (consoleWatcher && !consoleNeeded()) {
         stopConsoleWatcher();
-        delete running.plugins[CONSOLE_PLUGIN];
+        if (CONSOLE_PLUGIN in running.plugins) {
+          delete running.plugins[CONSOLE_PLUGIN];
+          bumpRunning();
+        }
       } else if (!consoleWatcher && consoleStarted && localConsoleAssets && consoleNeeded()) {
         ensureConsoleWatcher();
         void refreshConsoleAssetsAsync();
@@ -1348,23 +1552,28 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans', eager: true },
       run({ topic, state, closed, summary }: { topic?: string; state?: Plan['state']; closed?: boolean; summary?: boolean }, caller) {
         const viewer = who(caller);
+        const closedOnly = state !== undefined && !OPEN.includes(state);
         const useTracker = viewer === OWNER_ID && !!progressTracker;
-        if (useTracker) progressTracker!.flush();
-        const needClosed = !!closed || (state !== undefined && !OPEN.includes(state));
+        if (useTracker && !closedOnly) progressTracker!.flush();
+        const needClosed = !!closed || closedOnly;
         const pool = topic ? ledger.forTopic(topic) : needClosed ? ledger.all() : ledger.openEntries();
         const filtered = pool
           .filter(({ topic: home, plan }) => (!topic || home.id === topic || plan.at === topic)
             && (state ? plan.state === state : closed || OPEN.includes(plan.state)))
           .sort((a, b) => order(a.plan, b.plan));
         let read: ReturnType<typeof planProgress> | undefined;
-        if (!useTracker || !progressTracker!.initialized()) {
+        if (!closedOnly && (!useTracker || !progressTracker!.initialized())) {
           const openPlans = filtered
             .filter(({ topic: home, plan }) => OPEN.includes(plan.state) && !planArchived(topics, home, plan))
             .map(({ plan }) => plan);
-          read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
+          if (openPlans.length) read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
         }
-        const opts = summary ? { summary: true } : undefined;
-        return filtered.map(({ topic: home, plan }) => view(home, plan, signalsForView(home, plan, viewer, read), viewer, opts));
+        const opts = { ...(summary ? { summary: true } : {}), busyCache: new Map<string, boolean>() };
+        try {
+          return filtered.map(({ topic: home, plan }) => view(home, plan, signalsForView(home, plan, viewer, read), viewer, opts));
+        } finally {
+          read?.close();
+        }
       },
       text(list: View[]) {
         const groups = new Map<string, View[]>();
@@ -1402,15 +1611,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       http: ['GET', '/api/plans/:id'], agent: true,
       run({ id }: { id: string }, caller) {
         const viewer = who(caller);
+        const initial = find(id);
         const useTracker = viewer === OWNER_ID && !!progressTracker;
-        if (useTracker) progressTracker!.flush();
-        const { topic: home, plan } = find(id);
+        if (useTracker && OPEN.includes(initial.plan.state)) progressTracker!.flush();
+        const { topic: home, plan } = useTracker && OPEN.includes(initial.plan.state) ? find(id) : initial;
+        const isOpen = OPEN.includes(plan.state);
         let signals: PlanSignals | undefined;
-        if (!planArchived(topics, home, plan)) {
+        if (isOpen && !planArchived(topics, home, plan)) {
           if (useTracker && progressTracker!.initialized()) {
             signals = progressTracker!.signalsFor(plan);
-          } else if (OPEN.includes(plan.state)) {
-            signals = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() })(plan).signals;
+          } else {
+            const read = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
+            try {
+              signals = read(plan).signals;
+            } finally {
+              read.close();
+            }
           }
         }
         return view(home, plan, signals, viewer);
@@ -2016,9 +2232,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           } else {
             const place = deliveryPlace(plan, on);
             if (place) {
-              if (evidence && planProgress(ctx, [plan], attentionMs, Date.now(), on, { doneIds: ledger.doneIds() })(plan).answered) {
-                blockedWaits.resolve(evidence);
-                return;
+              if (evidence) {
+                const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on, { doneIds: ledger.doneIds() });
+                let isAnswered = false;
+                try { isAnswered = !!checkAnswered(plan).answered; } finally { checkAnswered.close(); }
+                if (isAnswered) {
+                  blockedWaits.resolve(evidence);
+                  return;
+                }
               }
               const recipient = members.get(on)!;
               sendReminder(home, plan, planNudge(ctx.runtime, plan, recipient, plan.waiting.why, place));
@@ -2270,9 +2491,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           return false;
         }
       }
-      if (planProgress(ctx, [plan], attentionMs, Date.now(), on)(plan).answered) {
-        blockedWaits.resolve(match);
-        return false;
+      {
+        const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on);
+        let isAnswered = false;
+        try { isAnswered = !!checkAnswered(plan).answered; } finally { checkAnswered.close(); }
+        if (isAnswered) {
+          blockedWaits.resolve(match);
+          return false;
+        }
       }
       void handleWaitingWake(plan.id, 'blocked').catch((error) => {
         ctx.runtime.onError('plans blocked handoff ' + plan.id, error);

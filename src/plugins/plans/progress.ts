@@ -30,6 +30,8 @@ interface Observation {
   resume?: true;
   /** A declared wait whose expected recovery time has arrived. */
   waitDue?: true;
+  /** True when the plan's latest turn ended in failure (the only state affected by recovery.changed). */
+  failedTurn?: true;
 }
 
 type ReminderPlace = { topicId: string; fromThread?: string; visibility?: Message['visibility'] };
@@ -200,6 +202,11 @@ export function latestWork(
   return undefined;
 }
 
+export type PlanProgressReader = ((plan: Plan) => Observation) & {
+  /** Release any open SQLite turn iterators created during this read. */
+  close(): void;
+};
+
 /** One live read of the board. Reuse topic facts within this read, never store a derived condition in the book. */
 export function planProgress(
   ctx: Ctx,
@@ -208,7 +215,7 @@ export function planProgress(
   now = Date.now(),
   viewer?: string,
   opts?: { doneIds?: ReadonlySet<string> },
-): (plan: Plan) => Observation {
+): PlanProgressReader {
   const { runtime } = ctx;
   const viewerId = viewer ?? OWNER_ID;
   const a2a = runtime.get('a2a'), topics = runtime.get('topics'), members = runtime.get('members');
@@ -223,26 +230,62 @@ export function planProgress(
     if (!messages.has(id)) messages.set(id, history.get(id, { includeDeleted: true }));
     return messages.get(id);
   };
-  const turnSummaries = new Map<string, { memberId: string; turn: TurnSummary }[]>();
-  const summariesOf = (topicId: string) => {
-    let list = turnSummaries.get(topicId);
-    if (!list) {
-      list = [...a2a.turnSummaries(topicId)];
-      turnSummaries.set(topicId, list);
+  type TurnEntry = { memberId: string; turn: TurnSummary };
+  const turnStreams = new Map<string, { iter: Iterator<TurnEntry>; items: TurnEntry[]; done: boolean }>();
+  let streamsClosed = false;
+  let closeScheduled = false;
+  const closeStreams = () => {
+    if (streamsClosed) return;
+    streamsClosed = true;
+    for (const stream of turnStreams.values()) {
+      if (!stream.done) {
+        stream.done = true;
+        stream.iter.return?.();
+      }
     }
-    return list;
+    turnStreams.clear();
   };
+  /** Lazy cached prefix over `a2a.turnSummaries(topicId)`: stops scanning SQLite once `latestWork` finds a match or passes `since`. */
+  const summariesOf = (topicId: string): Iterable<TurnEntry> => ({
+    *[Symbol.iterator]() {
+      if (streamsClosed) {
+        yield* a2a.turnSummaries(topicId);
+        return;
+      }
+      let stream = turnStreams.get(topicId);
+      if (!stream) {
+        if (!closeScheduled) {
+          closeScheduled = true;
+          queueMicrotask(closeStreams);
+        }
+        stream = { iter: a2a.turnSummaries(topicId)[Symbol.iterator](), items: [], done: false };
+        turnStreams.set(topicId, stream);
+      }
+      for (let i = 0; ; i++) {
+        if (i < stream.items.length) {
+          yield stream.items[i]!;
+          continue;
+        }
+        if (stream.done) return;
+        const next = stream.iter.next();
+        if (next.done) {
+          stream.done = true;
+          return;
+        }
+        stream.items.push(next.value);
+        yield next.value;
+      }
+    },
+  });
   const startedAt = (plan: Plan) => plan.trail.findLast(({ what }) => what === 'started')?.at ?? plan.trail[0]!.at;
-  const floors = new Map<string, MessageHead[]>();
-  /** One read per topic of what was said since the earliest plan in progress there started. */
-  const headsOf = (topicId: string, reader = viewerId) => {
+  const floors = new Map<string, { since: number; heads: MessageHead[] }>();
+  /** Per-topic cached message heads from the tightest required timestamp, reused across plans in this read. */
+  const headsOf = (topicId: string, minSince: number, reader = viewerId) => {
     const key = topicId + '/' + reader;
-    let heads = floors.get(key);
-    if (!heads) {
-      const since = Math.min(...plans.filter((p) => p.state === 'doing' && !p.suspended
-        && (p.at === topicId || requestTopic(waitRequest(p)) === topicId || requestTopic(p.reminder ?? undefined) === topicId)).map(startedAt));
-      floors.set(key, heads = Number.isFinite(since) ? runtime.get('messages').forMember(reader).heads(topicId, since) : []);
-    }
+    const cached = floors.get(key);
+    if (cached && cached.since <= minSince) return cached.heads;
+    const heads = Number.isFinite(minSince) ? runtime.get('messages').forMember(reader).heads(topicId, minSince) : [];
+    floors.set(key, { since: minSince, heads });
     return heads;
   };
   /**
@@ -251,12 +294,13 @@ export function planProgress(
    * New work supersedes an earlier wait, and an in-place retry can update a reply with an older timestamp.
    */
   const awaited = (topicId: string, assignee: string, since: number,
-    { anchor, on, unanchored }: ReturnType<typeof assignmentContext>, work: TurnSummary | undefined, reminderId?: string) => {
+    { anchor, on, unanchored }: ReturnType<typeof assignmentContext>, work: { turn: TurnSummary; reply: Message } | undefined, reminderId?: string) => {
     // Plugin members (restart, background jobs, reminders) post as members too; only people and agents answer.
     const speaker = (id: string) => id === OWNER_ID || (members.get(id)?.kind ?? 'plugin') !== 'plugin';
     const known = (id: string) => id !== assignee && speaker(id);
-    const last = headsOf(topicId).findLast((head) => head.createdAt >= since
-      && (!work || head.createdAt >= work.startedAt || head.id === work.replyId)
+    const minHeadAt = Math.max(since, work ? Math.min(work.turn.startedAt, work.reply.createdAt) : 0);
+    const last = headsOf(topicId, minHeadAt).findLast((head) => head.createdAt >= since
+      && (!work || head.createdAt >= work.turn.startedAt || head.id === work.turn.replyId)
       && head.from.kind === 'member' && speaker(head.from.id)
       && head.status !== 'failed' && head.status !== 'canceled'
       && (!reminderId || head.replyTo !== reminderId || head.to.some(known))
@@ -279,7 +323,7 @@ export function planProgress(
     return facts;
   };
 
-  return (plan) => {
+  const evaluate = (plan: Plan): Observation => {
     const assignee = assigneeOf(runtime, plan);
     const signals: PlanSignals = assignee ? { assignee } : {};
     if (plan.at && topicArchived(topics.get(plan.at))) return { signals };
@@ -354,7 +398,8 @@ export function planProgress(
       const after = askedTopic === topic.id ? waiting.after : waiting.requestAfter;
       const answers = (head: MessageHead) => head.from.kind === 'member' && head.from.id === waiting.on
         && head.status !== 'failed' && head.status !== 'canceled' && head.content.trim();
-      const answered = place && headsOf(askedTopic, reader).find((head) => head.seq !== null
+      const waitSince = after === undefined ? waiting.since : Math.max(startedAt(plan), waiting.since - 5_000);
+      const answered = place && headsOf(askedTopic, waitSince, reader).find((head) => head.seq !== null
         && (after === undefined ? head.createdAt > waiting.since : head.seq > after) && answers(head)
         && (inReminder(head) || settled(head.id, receipt) || settled(head.id, askedId) || !askedId && (floor ? head.thread === floor : on(head))));
       if (answered) return { signals, answered: { ...answered, topicId: askedTopic } };
@@ -362,7 +407,7 @@ export function planProgress(
       const sent = place && receipt ? runtime.get('messages').forMember(reader).get(receipt) : undefined;
       if (sent && sent.seq !== null && sent.to.includes(waiting.on) && a2a.worksIn(sent.topicId, reader)
         && (sent.topicId !== askedTopic || sent.thread !== place?.fromThread)) {
-        const answer = headsOf(sent.topicId, reader).find((head) => head.seq !== null && head.seq > sent.seq! && answers(head)
+        const answer = headsOf(sent.topicId, sent.createdAt, reader).find((head) => head.seq !== null && head.seq > sent.seq! && answers(head)
           && (head.replyTo === sent.id || head.thread === sent.id || settled(head.id, sent.id) || !!sent.thread && head.thread === sent.thread && planRefs(head.content).includes(plan.id)));
         if (answer) return { signals, answered: { ...answer, topicId: sent.topicId } };
       }
@@ -424,31 +469,31 @@ export function planProgress(
       const nextAt = Math.max(since, resumed, signals.lastWorkAt ?? 0, from) + attentionMs;
       return from && nextAt > now ? { ...advancing('unread'), nextAt } : undefined;
     };
-    let silent = false, worked: { memberId: string; turn: TurnSummary } | undefined;
+    let silent = false, worked: { memberId: string; turn: TurnSummary; reply: Message } | undefined;
     const found = latestWork(runtime, plan, viewerId, summariesOf);
     if (found) {
       const { turn } = found;
       const endedAt = turn.endedAt!;
       signals.lastWorkAt = endedAt;
-      worked = { memberId: found.memberId, turn };
+      worked = found;
       if (turn.status === 'failed') {
         if (recovery?.waiting(turn.replyId, turn.id)) {
-          return { signals: { ...signals, activity: { kind: 'recovering', reason: 'recovery' } } };
+          return { signals: { ...signals, activity: { kind: 'recovering', reason: 'recovery' } }, failedTurn: true };
         }
-        if (facts.retries.some((retry) => retry.turnId === turn.id)) return advancing('retry');
+        if (facts.retries.some((retry) => retry.turnId === turn.id)) return { ...advancing('retry'), failedTurn: true };
         const issue = health?.status(found.memberId, viewerId).failures.find((one) => one.topicId === topic.id && one.replyId === turn.replyId && one.turnId === turn.id);
         if (issue) {
           const { signals: state } = blocked('failure', issue.reason ?? undefined);
-          return { signals: state };
+          return { signals: state, failedTurn: true };
         }
         const queued = unreadAt > endedAt ? pending(unreadAt) : undefined;
-        if (queued) return queued;
-        return blocked('failure', turn.error ?? undefined);
+        if (queued) return { ...queued, failedTurn: true };
+        return { ...blocked('failure', turn.error ?? undefined), failedTurn: true };
       }
       silent = !!anchor && found.turn.status === 'completed' && !hasContent(found.reply) && found.reply.read.includes(anchor);
     }
     const last = Math.max(since, resumed, signals.lastWorkAt ?? 0);
-    const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked?.turn, reminderId) : undefined;
+    const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked, reminderId) : undefined;
     // The turn in which a member marked its own plan as started does not count as beginning it, unless it handed the plan to someone by name.
     const registrar = plan.trail.findLast(({ what }) => what === 'started')?.by;
     const unstarted = (!worked || worked.turn.startedAt < since && worked.memberId === registrar) && !waiting?.named;
@@ -485,12 +530,14 @@ export function planProgress(
     else if (!unstarted && silent && resumed <= since) signals.activity = { kind: 'stalled', reason: 'silent' };
     return { signals, nextAt };
   };
+  return Object.assign(evaluate, { close: closeStreams });
 }
 
 export interface ProgressBooks {
   openEntries(): { topic: Topic; plan: Plan }[];
   doneIds(): ReadonlySet<string>;
   doneVersion(): number;
+  booksTouching?(topicIds: Iterable<string>): Set<string>;
 }
 
 export interface ProgressTracker {
@@ -525,12 +572,42 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
   const topicMembersSig = new Map<string, string>();
   const topicChannelSig = new Map<string, string>();
   let clock: NodeJS.Timeout | undefined;
+  let pendingImmediate: NodeJS.Immediate | undefined;
   let lastSignals: string | undefined, lastNotice: string | undefined;
   let lastDoneVersion = -1;
   let dirtyAll = true;
   const dirtyTopics = new Set<string>();
+  const dirtyPlans = new Set<string>();
   let dirtyTimer = false;
+  let dirtyNotice = false;
   let pending = false, stopped = false, hasInitialized = false;
+  const memberSigs = new Map<string, { status: string; name: string }>();
+  let memberSigsSeeded = false;
+  const PROGRESS_PLUGINS = new Set(['recovery', 'member-health', 'background']);
+  const memberSnapshot = (id: string): { status: string; name: string } => {
+    const member = members.get(id);
+    if (!member) return { status: 'gone', name: '' };
+    return { status: `${member.enabled ? 1 : 0}:${members.acceptsDelivery(id) ? 1 : 0}:${member.kind}`, name: member.name };
+  };
+  const seedMemberSigs = () => {
+    memberSigs.clear();
+    for (const member of [...members.list(), ...members.people()]) {
+      memberSigs.set(member.id, memberSnapshot(member.id));
+    }
+    memberSigsSeeded = true;
+  };
+  const markMemberPlans = (memberId: string, includeInferred = true) => {
+    let hit = false;
+    for (const [planId, { plan, obs }] of observations) {
+      if (plan.state !== 'doing' || plan.suspended) continue;
+      if (obs.signals.assignee === memberId || plan.waiting?.on === memberId
+        || (includeInferred && obs.signals.waitingOn === memberId) || !obs.signals.assignee) {
+        dirtyPlans.add(planId);
+        hit = true;
+      }
+    }
+    return hit;
+  };
 
   const membersSig = (topicId: string) => JSON.stringify(topics.get(topicId)?.members ?? null);
   const channelSig = (topicId: string) => JSON.stringify([
@@ -552,10 +629,14 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
   function refresh(now = Date.now()) {
     const evalAll = dirtyAll || !hasInitialized;
     const topicsChanged = new Set(dirtyTopics);
+    const plansChanged = new Set(dirtyPlans);
     const evalTimer = dirtyTimer;
     dirtyAll = false;
     dirtyTopics.clear();
+    dirtyPlans.clear();
     dirtyTimer = false;
+    dirtyNotice = false;
+    if (!memberSigsSeeded) seedMemberSigs();
 
     const active = books.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
       && (!plan.suspended || !!plan.resumeAt))
@@ -587,6 +668,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     const toEval = evalAll ? active : active.filter(({ topic, plan }) => {
       const prev = observations.get(plan.id);
       if (!prev || prev.plan !== plan || prev.topic.id !== topic.id) return true;
+      if (plansChanged.has(plan.id)) return true;
       if (doneChanged && plan.state === 'later' && !plan.suspended && planRefs(plan.dependencies ?? '').length > 0) return true;
       if (evalTimer && prev.obs.nextAt !== undefined && prev.obs.nextAt <= now) return true;
       return planTopicsOf(topic, plan).some((id) => topicsChanged.has(id));
@@ -594,7 +676,11 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
 
     if (toEval.length) {
       const read = planProgress(ctx, toEval.map(({ plan }) => plan), attentionMs, now, undefined, { doneIds: books.doneIds() });
-      for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan) });
+      try {
+        for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan) });
+      } finally {
+        read.close();
+      }
       const syncTopics = evalAll ? workTopics : topicsChanged;
       for (const id of syncTopics) {
         if (!workTopics.has(id)) continue;
@@ -639,18 +725,31 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     clearTimeout(clock);
     const next = items.reduce((at, item) => Math.min(at, item.nextAt ?? Infinity), Infinity);
     if (Number.isFinite(next)) {
-      clock = setTimeout(() => { dirtyTimer = true; schedule(); }, Math.min(2 ** 31 - 1, Math.max(1, next - Date.now()))).unref();
+      clock = setTimeout(() => {
+        if (stopped) return;
+        dirtyTimer = true;
+        if (pendingImmediate) {
+          clearImmediate(pendingImmediate);
+          pendingImmediate = undefined;
+        }
+        pending = false;
+        try { refresh(); } catch (error) { ctx.runtime.onError('plans progress', error); }
+      }, Math.min(2 ** 31 - 1, Math.max(1, next - Date.now()))).unref();
     }
   }
 
   function schedule() {
     if (stopped || pending || !ctx.runtime.ready) return;
     pending = true;
-    queueMicrotask(() => {
+    // Defer to the next check phase instead of the microtask queue so synchronous senders (e.g. channel.send)
+    // finish their HTTP response before progress recalculation runs; plans.list/get still call flush() on demand.
+    pendingImmediate = setImmediate(() => {
+      pendingImmediate = undefined;
       pending = false;
       if (stopped) return;
       try { refresh(); } catch (error) { ctx.runtime.onError('plans progress', error); }
     });
+    pendingImmediate.unref?.();
   }
 
   const markAll = () => { dirtyAll = true; schedule(); };
@@ -659,13 +758,22 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     dirtyTopics.add(topicId);
     schedule();
   };
+  const markTopics = (topicIds: readonly string[]) => {
+    if (!books.booksTouching) {
+      markAll();
+      return;
+    }
+    for (const id of topicIds) dirtyTopics.add(id);
+    for (const id of books.booksTouching(topicIds)) dirtyTopics.add(id);
+    schedule();
+  };
   ctx.on('plans.changed', ({ topicIds }) => {
     for (const id of topicIds) dirtyTopics.add(id);
     schedule();
   });
   ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
     if (tree?.archiveDelta || trashChanged?.length) {
-      markAll();
+      markTopics(trashChanged ?? [topic.id]);
       return;
     }
     if (!workTopics.has(topic.id)) return;
@@ -675,11 +783,65 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     dirtyTopics.add(topic.id);
     schedule();
   });
-  ctx.on('topic.purged', markAll);
-  ctx.on('plugin.changed', markAll);
-  ctx.on('members.changed', markAll);
-  ctx.on('recovery.changed', markAll);
-  ctx.on('memberHealth.changed', markAll);
+  ctx.on('topic.purged', ({ topicIds }) => {
+    if (topicIds?.length) markTopics(topicIds);
+    else markAll();
+  });
+  ctx.on('plugin.changed', (event) => {
+    if (event?.name && !PROGRESS_PLUGINS.has(event.name)) return;
+    markAll();
+  });
+  ctx.on('members.changed', (event) => {
+    if (!hasInitialized || !memberSigsSeeded) {
+      markAll();
+      return;
+    }
+    const checkIds = event?.id
+      ? [event.id]
+      : [...new Set([...memberSigs.keys(), ...members.list().map((m) => m.id), ...members.people().map((m) => m.id)])];
+    let shouldSchedule = false;
+    for (const id of checkIds) {
+      const prev = memberSigs.get(id);
+      const next = memberSnapshot(id);
+      if (next.status === 'gone') memberSigs.delete(id);
+      else memberSigs.set(id, next);
+      if (prev && prev.status === next.status) {
+        if (prev.name !== next.name) {
+          dirtyNotice = true;
+          shouldSchedule = true;
+        }
+        continue;
+      }
+      if (markMemberPlans(id, true)) shouldSchedule = true;
+    }
+    if (shouldSchedule) schedule();
+  });
+  ctx.on('recovery.changed', () => {
+    if (!hasInitialized) {
+      markAll();
+      return;
+    }
+    let hit = false;
+    for (const [planId, { plan, obs }] of observations) {
+      if (plan.state !== 'doing' || plan.suspended) continue;
+      if (obs.failedTurn) {
+        dirtyPlans.add(planId);
+        hit = true;
+      }
+    }
+    if (hit) schedule();
+  });
+  ctx.on('memberHealth.changed', (event) => {
+    if (!hasInitialized) {
+      markAll();
+      return;
+    }
+    if (!event?.memberId) {
+      markAll();
+      return;
+    }
+    if (markMemberPlans(event.memberId, false)) schedule();
+  });
   ctx.on('channel.updated', ({ topicId }) => {
     if (!workTopics.has(topicId)) return;
     const sig = channelSig(topicId);
@@ -699,6 +861,11 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     if (stopped) return;
     stopped = true;
     clearTimeout(clock);
+    if (pendingImmediate) {
+      clearImmediate(pendingImmediate);
+      pendingImmediate = undefined;
+    }
+    pending = false;
     notices.removeKey(noticeKey);
   };
   ctx.on('host.stopping', stop);
@@ -710,7 +877,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     flush(now = Date.now()) {
       if (stopped || !ctx.runtime.ready) return;
       let hasDue = false;
-      if (hasInitialized && !pending && !dirtyAll && !dirtyTopics.size && !dirtyTimer) {
+      if (hasInitialized && !pending && !dirtyAll && !dirtyTopics.size && !dirtyPlans.size && !dirtyTimer && !dirtyNotice) {
         for (const { obs } of observations.values()) {
           if (obs.nextAt !== undefined && obs.nextAt <= now) {
             hasDue = true;
@@ -718,8 +885,12 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
           }
         }
       }
-      if (!hasInitialized || pending || dirtyAll || dirtyTopics.size || dirtyTimer || hasDue) {
+      if (!hasInitialized || pending || dirtyAll || dirtyTopics.size || dirtyPlans.size || dirtyTimer || dirtyNotice || hasDue) {
         if (hasDue) dirtyTimer = true;
+        if (pendingImmediate) {
+          clearImmediate(pendingImmediate);
+          pendingImmediate = undefined;
+        }
         pending = false;
         try { refresh(now); } catch (error) { ctx.runtime.onError('plans progress', error); }
       }

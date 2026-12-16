@@ -35,6 +35,7 @@ export default function (ui) {
   const HL_OVERVIEW_ROW = ui.keyed('hlPlansOverviewRow');
   const HL_PLAN_FULL = new Map();
   const HL_PLAN_FULL_MARK = new Map();
+  const HL_PLAN_FULL_STRUCT = new Map();
   const HL_PLAN_FULL_INFLIGHT = new Map();
   const HL_PLAN_FULL_FAILED = new Map();
   const HL_TOPIC_TITLES = new Map();
@@ -48,7 +49,13 @@ export default function (ui) {
     name: hlPlanName, path: hlPlanPath,
     enabled: function (id) { return id === 'owner' ? true : ui.member(id)?.enabled !== false; },
   });
-  function hlPlanFullFresh(id) { return HL_PLAN_FULL.has(id) && HL_PLAN_FULL_MARK.get(id) === HL_PLANS_CHANGES; }
+  function hlPlanFullFresh(id) {
+    const full = HL_PLAN_FULL.get(id);
+    if (!full) return false;
+    return openState(full.state)
+      ? HL_PLAN_FULL_MARK.get(id) === HL_PLANS_CHANGES
+      : HL_PLAN_FULL_STRUCT.get(id) === HL_PLANS_STRUCT;
+  }
   function hlPlanResolved(p) { return p && p.summary && hlPlanFullFresh(p.id) ? HL_PLAN_FULL.get(p.id) : p; }
   function rowSigMap(store) {
     let map = rowSigs.get(store);
@@ -101,35 +108,66 @@ export default function (ui) {
     return { limited: true, includes: function (p) { return ids.has(p.topicId) || ids.has(p.at); } };
   }
 
-  /* The board fetches the whole list. A burst of pushes is one refresh, and a hidden board waits until it is shown. */
+  /* The board fetches the whole list on initial load and structural changes; progress-only pushes refresh only open plans. */
   let HL_PLANS_TIMER = null, HL_PLANS_READ = 0;
   /* One rule for the whole list, for the board and everything outside it: a snapshot is current only once a read that
      began after the latest change has been written. Changes are counted; a read remembers the count it began at. */
-  let HL_PLANS_CHANGES = 0, HL_PLANS_SNAPSHOT = -1, HL_PLANS_INFLIGHT = null;
-  function hlPlansFresh() { return !!HL_PLANS.items && HL_PLANS_SNAPSHOT === HL_PLANS_CHANGES; }
+  let HL_PLANS_CHANGES = 0, HL_PLANS_STRUCT = 0, HL_PLANS_SNAPSHOT = -1, HL_PLANS_FULL_DIRTY = true, HL_PLANS_INFLIGHT = null;
+  function hlPlansFresh() { return !!HL_PLANS.items && HL_PLANS_SNAPSHOT === HL_PLANS_CHANGES && !HL_PLANS_FULL_DIRTY; }
   function hlPlansRead() {
-    if (HL_PLANS_INFLIGHT && HL_PLANS_INFLIGHT.mark === HL_PLANS_CHANGES) return HL_PLANS_INFLIGHT.promise;
-    const mark = HL_PLANS_CHANGES, read = ++HL_PLANS_READ;
-    const promise = ui.request('GET', '/api/plans?closed=true&summary=true').then(function (items) {
+    const openOnly = !!HL_PLANS.items && !HL_PLANS_FULL_DIRTY;
+    if (HL_PLANS_INFLIGHT && HL_PLANS_INFLIGHT.mark === HL_PLANS_CHANGES && (!HL_PLANS_INFLIGHT.openOnly || openOnly)) {
+      return HL_PLANS_INFLIGHT.promise;
+    }
+    const mark = HL_PLANS_CHANGES, struct = HL_PLANS_STRUCT, read = ++HL_PLANS_READ;
+    const url = openOnly ? '/api/plans?summary=true' : '/api/plans?closed=true&summary=true';
+    const promise = ui.request('GET', url).then(function (items) {
       if (HL_PLANS_INFLIGHT?.promise === promise) HL_PLANS_INFLIGHT = null;
-      if (read === HL_PLANS_READ) {
-        HL_PLANS.items = items;
+      if (read !== HL_PLANS_READ) return HL_PLANS.items;
+      if (openOnly) {
+        if (HL_PLANS_FULL_DIRTY || struct !== HL_PLANS_STRUCT) return hlPlansRead();
+        const prevOpenIds = new Set(), closedItems = [];
+        for (const p of (HL_PLANS.items || [])) {
+          if (openState(p.state)) prevOpenIds.add(p.id);
+          else closedItems.push(p);
+        }
+        const sameOpenSet = items.length === prevOpenIds.size && items.every(function (p) { return prevOpenIds.has(p.id); });
+        if (!sameOpenSet) {
+          HL_PLANS_FULL_DIRTY = true;
+          return hlPlansRead();
+        }
+        HL_PLANS.items = items.concat(closedItems);
         HL_PLANS_SNAPSHOT = mark;
-        for (const [id, cachedMark] of HL_PLAN_FULL_MARK) {
-          if (cachedMark !== mark) {
+        for (const [id, full] of HL_PLAN_FULL) {
+          if (openState(full.state) && HL_PLAN_FULL_MARK.get(id) !== mark) {
             HL_PLAN_FULL.delete(id);
             HL_PLAN_FULL_MARK.delete(id);
+            HL_PLAN_FULL_STRUCT.delete(id);
           }
         }
-        syncRows(HL_PLAN_ROW, items);
-        syncTopicTitles();
+        for (const p of items) syncOneRow(HL_PLAN_ROW, p);
+        return HL_PLANS.items;
       }
+      HL_PLANS.items = items;
+      HL_PLANS_SNAPSHOT = mark;
+      if (struct === HL_PLANS_STRUCT) HL_PLANS_FULL_DIRTY = false;
+      for (const [id, cachedMark] of HL_PLAN_FULL_MARK) {
+        const full = HL_PLAN_FULL.get(id);
+        const keep = full && (openState(full.state) ? cachedMark === mark : HL_PLAN_FULL_STRUCT.get(id) === struct);
+        if (!keep) {
+          HL_PLAN_FULL.delete(id);
+          HL_PLAN_FULL_MARK.delete(id);
+          HL_PLAN_FULL_STRUCT.delete(id);
+        }
+      }
+      syncRows(HL_PLAN_ROW, items);
+      syncTopicTitles();
       return HL_PLANS.items;
     }, function (error) {
       if (HL_PLANS_INFLIGHT?.promise === promise) HL_PLANS_INFLIGHT = null;
       throw error;
     });
-    HL_PLANS_INFLIGHT = { mark: mark, promise: promise };
+    HL_PLANS_INFLIGHT = { mark: mark, openOnly: openOnly, promise: promise };
     return promise;
   }
   function hlPlanEnsureFull(id, { render = false } = {}) {
@@ -137,14 +175,15 @@ export default function (ui) {
     if (!current) return Promise.resolve(null);
     if (!current.summary) return Promise.resolve(current);
     if (hlPlanFullFresh(id)) return Promise.resolve(HL_PLAN_FULL.get(id));
-    const mark = HL_PLANS_CHANGES;
+    const mark = HL_PLANS_CHANGES, struct = HL_PLANS_STRUCT;
     const inflight = HL_PLAN_FULL_INFLIGHT.get(id);
     if (inflight && inflight.mark === mark) return inflight.promise;
     const promise = ui.request('GET', '/api/plans/' + encodeURIComponent(id)).then(function (full) {
       if (HL_PLAN_FULL_INFLIGHT.get(id)?.promise === promise) HL_PLAN_FULL_INFLIGHT.delete(id);
-      if (mark === HL_PLANS_CHANGES) {
+      if (openState(full.state) ? mark === HL_PLANS_CHANGES : struct === HL_PLANS_STRUCT) {
         HL_PLAN_FULL.set(id, full);
         HL_PLAN_FULL_MARK.set(id, mark);
+        HL_PLAN_FULL_STRUCT.set(id, struct);
         HL_PLAN_FULL_FAILED.delete(id);
         if (HL_PLAN_ROW.peek(id)) syncOneRow(HL_PLAN_ROW, full);
         if (render) ui.render();
@@ -230,16 +269,24 @@ export default function (ui) {
     }, 250);
   }
   function hlPlansChanged() {
+    HL_PLANS_STRUCT++;
+    HL_PLANS_FULL_DIRTY = true;
+    hlListsChanged(true);
+    hlPlansExpandedRefresh();
+  }
+  function hlPlansProgressChanged() {
     hlListsChanged(true);
     hlPlansExpandedRefresh();
   }
   /* A topic moved into or out of the trash, archived or moved changes which plans are listed: the snapshot is outdated and
      expanded rows read again. A title rename refreshes what is shown. Plain activity (topics.touch) does nothing. */
   function hlTopicsChanged(d) {
-    if (!d) { hlListsChanged(false); return; }
+    if (!d) { HL_PLANS_STRUCT++; HL_PLANS_FULL_DIRTY = true; hlListsChanged(false); return; }
     const visibility = !!(d.trashChanged?.length || d.tree);
     if (visibility) {
       syncTopicTitles();
+      HL_PLANS_STRUCT++;
+      HL_PLANS_FULL_DIRTY = true;
       hlListsChanged(true);
       hlPlansExpandedRefresh();
       return;
@@ -248,7 +295,11 @@ export default function (ui) {
       if (!HL_TOPIC_TITLES.size) syncTopicTitles();
       const prev = HL_TOPIC_TITLES.get(d.topic.id);
       HL_TOPIC_TITLES.set(d.topic.id, d.topic.title);
-      if (prev !== undefined && prev !== d.topic.title) hlListsChanged(false);
+      if (prev !== undefined && prev !== d.topic.title) {
+        HL_PLANS_STRUCT++;
+        HL_PLANS_FULL_DIRTY = true;
+        hlListsChanged(false);
+      }
     }
   }
   function hlListsChanged(outdated) {
@@ -978,6 +1029,7 @@ export default function (ui) {
         }
         return;
       }
+      if (item !== 'attention' && !hlPlan(item)) HL_PLANS_FULL_DIRTY = true;
       HL_PLANS.dirty = true;
       if (ui.shown('plans')) hlPlansQueue(0);
     },
@@ -996,7 +1048,7 @@ export default function (ui) {
       'message.changed'({ message }) { sourceChanged(message.topicId, message.id); },
       'message.deleted'({ topicId, id }) { sourceChanged(topicId, id, true); },
       'topic.updated': hlTopicsChanged,
-      'plans.progress': hlPlansChanged
+      'plans.progress': hlPlansProgressChanged
     },
     dispose() {
       clearTimeout(HL_PLANS_TIMER);

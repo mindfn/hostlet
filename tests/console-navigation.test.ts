@@ -16968,6 +16968,84 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
 });
 
+test('ws.plans refreshes only open plans on plans.progress while preserving closed plans and cached closed details', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' }];
+    fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 100 }]);
+    const openPlan = {
+      id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', topic: '主题甲', at: 'top_a',
+      source: '出处', from: { message: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
+      prerequisites: [], assignee: 'mem_ann', activity: { kind: 'advancing', reason: 'unread' }, summary: true,
+      trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+    };
+    const closedPlan = {
+      id: 'plan_closed', title: '已结项历史', state: 'done', topicId: 'top_a', topic: '主题甲',
+      source: '历史出处', from: { message: 'chat-top_a/msg_2' }, jump: { kind: 'receipt', url: 'chat-top_a/msg_2' },
+      prerequisites: [], summary: true,
+      trail: [{ at: 500, by: 'mem_ann', what: 'noted' }, { at: 900, by: 'mem_ann', what: 'done', why: '完成' }],
+    };
+    const closedFull = { ...closedPlan, summary: undefined, description: '已结项完整正文' };
+    globalThis.__openState = openPlan;
+    globalThis.__openList = [openPlan];
+    globalThis.__fetches = [];
+    hlFetch = (method, path) => {
+      globalThis.__fetches.push(method + ' ' + path);
+      if (method === 'GET' && path === '/api/plans?closed=true&summary=true') return Promise.resolve([...globalThis.__openList, closedPlan]);
+      if (method === 'GET' && path === '/api/plans?summary=true') return Promise.resolve([...globalThis.__openList]);
+      if (method === 'GET' && path === '/api/plans/plan_closed') return Promise.resolve(closedFull);
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+    render = () => {};
+    hlFail = (err) => { throw err; };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  nav.run("go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+
+  // Expand closed plan so its full detail is cached.
+  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); S.folds['row:hl-plans'] = 'plan_closed'; VM['plugin:plans/hlPlans']().groups[0].items[0];");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_closed']);
+
+  // plans.progress fetches ONLY GET /api/plans?summary=true (no closed=true!), updates open signal, and preserves closed plan & its full detail cache!
+  nav.run("__fetches.length = 0; __openList = [{ ...__openState, activity: { kind: 'advancing', reason: 'turn' } }]; PLUG_INDEX.get('plans').ui.events['plans.progress']({});");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true']);
+  const afterProgress = JSON.parse(nav.run(`JSON.stringify((() => {
+    const vmClosed = VM['plugin:plans/hlPlans']();
+    A['plugin:plans/hlPlansState']({ v: 'doing' });
+    const vmDoing = VM['plugin:plans/hlPlans']();
+    return {
+      closedCount: vmClosed.filters.find((f) => f.v === 'closed')?.count,
+      doingRunning: vmDoing.groups[0]?.items[0]?.running,
+    };
+  })())`));
+  assert.equal(afterProgress.closedCount, 1, 'closed plans stay intact after open-only progress refresh');
+  assert.equal(afterProgress.doingRunning, true, 'open plan live signal updated from open-only refresh');
+
+  // Re-reading expanded closed plan does NOT re-fetch GET /api/plans/plan_closed after plans.progress.
+  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); VM['plugin:plans/hlPlans']().groups[0].items[0];");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'expanded closed plan detail stays cached across plans.progress');
+
+  // If the open set changed before plans.changed arrived, plans.progress falls back cleanly to a full refresh.
+  nav.run("__fetches.length = 0; __openList = []; PLUG_INDEX.get('plans').ui.events['plans.progress']({});");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true', 'GET /api/plans?closed=true&summary=true']);
+
+  // Structural plans.changed always performs a full refresh.
+  nav.run("__fetches.length = 0; __openList = [__openState]; PLUG_INDEX.get('plans').ui.events['plans.changed']({ topicIds: ['top_a'] });");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+});
+
 test('empty replies keep ordinary message actions, their address and a zero-step link in both views', () => {
   const { run } = messageNavigation();
   run(`
