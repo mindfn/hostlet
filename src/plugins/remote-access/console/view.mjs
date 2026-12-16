@@ -40,9 +40,11 @@ export default function (ui) {
       if (reading !== revision || ui.signal.aborted) return;
       if (next.origin !== status?.origin) closePair();
       if (next.port !== status?.port) portDraft = undefined;
-      const idle = !next.active && !next.busy;
-      if (idle && (!status || status.active || !cloud)) void readCloud();
-      if (idle && (method ?? next.channel?.kind) === 'lan' && !lan) void readLan();
+      // A channel that just started is what the page shows; another method can still be opened to look at it.
+      if (next.active && !status?.active) method = undefined;
+      const view = shownOf(next);
+      if (!next.busy && view === 'cloudflare' && (!cloud || (status?.active && !next.active))) void readCloud();
+      if (!next.busy && view === 'lan' && !lan) void readLan();
       status = next;
       list = devices;
       ui.render();
@@ -72,12 +74,15 @@ export default function (ui) {
       if (submit) submit.disabled = busy;
     }
   }
+  const kindOf = s => ({ named: 'cloudflare', lan: 'lan', server: 'server' })[s?.channel?.kind];
+  const shownOf = s => method ?? kindOf(s) ?? 'cloudflare';
   function main() {
     const busy = isBusy();
     const active = !!status?.active;
-    const idle = !!status && !active;
-    const kind = { named: 'cloudflare', lan: 'lan', server: 'server' }[status?.channel?.kind];
-    const shown = active ? kind : method ?? kind ?? 'cloudflare';
+    const kind = kindOf(status);
+    const shown = shownOf(status);
+    // A method's setup is open unless it is the one already connected.
+    const idle = !!status && !(active && shown === kind);
     const cf = idle && shown === 'cloudflare';
     const ready = cf && cloud?.status === 'ready';
     const tunnels = ready ? cloud.tunnels : [];
@@ -85,7 +90,7 @@ export default function (ui) {
     return {
       method: shown,
       methods: [['cloudflare', 'Cloudflare'], ['lan', t('lan')], ['server', t('server')]].map(([v, label]) =>
-        ({ v, label, why: (active || busy || deploying && !deploying.error) && v !== shown ? t('stopFirst') : undefined })),
+        ({ v, label, why: busy && v !== shown ? t('busy') : undefined })),
       busy, active, idle, cf,
       lanShown: idle && shown === 'lan', lanReading: idle && shown === 'lan' && !lan,
       lanRows: (lan || []).map(a => ({ address: a.address, detail: a.name })), lanEmpty: !!lan && !lan.length,
@@ -129,11 +134,25 @@ export default function (ui) {
     try { await ui.request(verb, '/api/remote/' + action, body); }
     finally { working = false; cloud = undefined; await refresh(); }
   }
+  // Connecting while another channel runs replaces it: say so once, then stop the old one and start the new one.
+  function switching(text) {
+    if (!status?.active) return text;
+    return t('switchNote', status.origin || '') + text;
+  }
+  async function begin(body) {
+    if (working) return;
+    if (status?.active) {
+      working = true;
+      try { await ui.request('POST', '/api/remote/stop', {}); }
+      finally { working = false; }
+    }
+    return channel('start', body);
+  }
   function connect(hostname, created) {
     if (working || !hostname) return;
     const title = t(created ? 'create' : 'reuse');
-    ui.dialog({ title, text: t(created ? 'confirmCreate' : 'confirmReuse', hostname), ok: title,
-      on: () => channel('start', { hostname }) });
+    ui.dialog({ title, text: switching(t(created ? 'confirmCreate' : 'confirmReuse', hostname)), ok: title,
+      on: () => begin({ hostname }) });
   }
   function createSub({ v }) {
     const label = String(v).trim().toLowerCase();
@@ -150,12 +169,13 @@ export default function (ui) {
   function choose(e) {
     method = e.v ?? e.target?.value;
     if (method === 'lan') { lan = undefined; void readLan(); }
+    if (method === 'cloudflare' && !cloud) void readCloud();
     ui.drawSoon();
   }
   function useLan({ address }) {
     if (working || !address) return;
-    ui.dialog({ title: t('lanConnect'), text: t('lanConfirm', address + ':' + status.port), ok: t('connect'),
-      on: () => channel('start', { kind: 'lan', address }) });
+    ui.dialog({ title: t('lanConnect'), text: switching(t('lanConfirm', address + ':' + status.port)), ok: t('connect'),
+      on: () => begin({ kind: 'lan', address }) });
   }
   function deploy({ v }) {
     const command = String(v).trim();
@@ -272,7 +292,9 @@ export default function (ui) {
       remove,
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
       method: choose, useLan, deploy, cancelSsh, undeploy,
-      serverStart: () => channel('start', { kind: 'server' }),
+      serverStart: () => status?.active
+        ? ui.dialog({ title: t('connect'), text: switching(''), ok: t('connect'), on: () => begin({ kind: 'server' }) })
+        : begin({ kind: 'server' }),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
     },
     events: { 'remote.changed': function (change) {

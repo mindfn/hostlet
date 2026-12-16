@@ -635,7 +635,7 @@
    "step.install": "正在安装 Caddy…",
    "step.configure": "正在配置站点…",
    "step.certificate": "正在申请 HTTPS 证书…",
-   "stopFirst": "请先断开当前通道，或等部署完成"
+   "switchNote": "会先断开当前通道（{0}），已配对的设备要在新地址上重新配对。"
   },
   "en": {
    "title": "Remote access",
@@ -731,7 +731,7 @@
    "step.install": "Installing Caddy…",
    "step.configure": "Configuring the site…",
    "step.certificate": "Getting the HTTPS certificate…",
-   "stopFirst": "Disconnect the current channel or wait for the deployment first"
+   "switchNote": "This disconnects the current channel ({0}) first; paired devices need to pair again at the new address. "
   }
  }
 }
