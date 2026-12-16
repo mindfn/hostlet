@@ -165,8 +165,8 @@ command -v ss >/dev/null 2>&1 || { echo HOSTLET_OK; exit 0; }
 if ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"; then echo "HOSTLET_ERROR busy"; exit 3; fi
 echo HOSTLET_OK
 `;
-export async function portFree(args: string[], cwd: string, port: number) {
-  const result = await run([...args, remote(PORT_FREE, String(port))], cwd, 30_000);
+export async function portFree(args: string[], cwd: string, port: number, signal?: AbortSignal) {
+  const result = await run([...args, remote(PORT_FREE, String(port))], cwd, 30_000, signal);
   if (result.output.includes('HOSTLET_ERROR busy')) throw new HttpError(409, '服务器上的端口 ' + port + ' 已被占用，请换一个回环端口');
   if (result.code !== 0 || !result.output.includes('HOSTLET_OK')) throw new HttpError(409, '无法在服务器上检查端口，请确认这行命令能免密码登录');
 }

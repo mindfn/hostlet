@@ -267,15 +267,19 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
     assertActive();
     busy = true;
+    changed();
+    // The same abort as a deployment: stopping the plugin ends the SSH check instead of waiting it out.
+    deployAbort = new AbortController();
+    const signal = deployAbort.signal;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      await server.probe(args, dir);
-      await server.portFree(args, dir, port);
+      await server.probe(args, dir, signal);
+      await server.portFree(args, dir, port, signal);
       assertActive();
       state.server = { kind: 'server', command: input.command.trim(), hostname: host, remotePort: port, managed: false };
       persist();
       deploying = undefined;
-    } finally { busy = false; changed(); }
+    } finally { busy = false; if (!disposed) changed(); }
   }
   async function undeploy() {
     const saved = state.server;

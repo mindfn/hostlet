@@ -101,7 +101,7 @@ export default function (ui) {
       canAttach: idle && shown === 'server' && !deployed && !(deploying && !deploying.error) && serverMode === 'attach',
       serverModes: idle && shown === 'server' && !deployed ? [{ v: 'deploy', label: t('modeDeploy') }, { v: 'attach', label: t('modeAttach') }] : null,
       serverMode, proxyHost: proxy.host, proxyPort: proxy.port,
-      serverKind: deployed ? t(deployed.managed ? 'modeDeploy' : 'modeAttach') : '',
+      serverKind: deployed ? t(deployed.managed !== false ? 'modeDeploy' : 'modeAttach') : '',
       ssh: sshDraft ?? '',
       deployStep: deploying && !deploying.error ? t('step.' + deploying.step) : '',
       deployError: idle && shown === 'server' ? deploying?.error || '' : '',
@@ -197,12 +197,14 @@ export default function (ui) {
   function attach() {
     const command = (document.getElementById('remote-attach-ssh')?.value ?? sshDraft ?? '').trim();
     const hostname = (document.getElementById('remote-attach-host')?.value ?? proxy.host).trim();
-    const port = Number((document.getElementById('remote-attach-port')?.value ?? proxy.port).trim());
-    sshDraft = command; proxy = { host: hostname, port: String(port || '') };
+    const raw = (document.getElementById('remote-attach-port')?.value ?? proxy.port).trim();
+    sshDraft = command; proxy = { host: hostname, port: raw };
     if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
     if (!hostname) return ui.fail(t('proxyHostHint'));
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) return ui.fail(t('proxyPortHint'));
-    return channel('server/attach', { command, hostname, remotePort: port });
+    const port = Number(raw);
+    if (!/^\d+$/.test(raw) || port < 1024 || port > 65535) return ui.fail(t('proxyPortHint'));
+    // A button action: its rejection reaches no dialog, so show it here.
+    return channel('server/attach', { command, hostname, remotePort: port }).catch(ui.fail);
   }
   function undeploy() {
     ui.dialog({ title: t('undeploy'), text: t('undeployConfirm', status?.server?.hostname), ok: t('undeploy'), danger: true,
@@ -291,6 +293,8 @@ export default function (ui) {
     cloudRead++;
     cancelKey();
     portDraft = cloud = lan = method = sshDraft = undefined;
+    serverMode = 'deploy';
+    proxy = { host: '', port: '' };
     closePair();
     list = status = null;
   }
@@ -316,7 +320,7 @@ export default function (ui) {
       serverMode: e => { serverMode = e.v ?? e.target?.value ?? serverMode; ui.drawSoon(); },
       serverStart: () => status?.active
         ? ui.dialog({ title: t('connect'), text: switching(''), ok: t('connect'), on: () => begin({ kind: 'server' }) })
-        : begin({ kind: 'server' }),
+        : begin({ kind: 'server' })?.catch(ui.fail),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
     },
     events: { 'remote.changed': function (change) {
