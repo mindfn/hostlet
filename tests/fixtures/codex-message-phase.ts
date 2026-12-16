@@ -55,14 +55,16 @@ async function run() {
       return;
     case 'independent-message':
       agentMessage(['正在', '准备回复。'], 'commentary', null);
-      await post('post_message', { content: '夹具独立答复' });
+      await post('post_message', { content: '夹具独立答复', replyTo: readFileSync(destination, 'utf8').trim() });
       agentMessage(['NO_', 'REPLY'], 'final_answer');
       return;
-    case 'independent-receipt':
+    case 'independent-receipt': {
+      const [topicId, replyTo] = destination!.split(':');
       agentMessage(['正在', '投递。'], 'commentary');
-      await post('post_to_topic', { topicId: destination, content: '@me 夹具跨题交付', summary: '夹具跨题回执' });
+      await post('post_to_topic', { topicId, ...(replyTo ? { replyTo } : {}), content: '@me 夹具跨题交付', summary: '夹具跨题回执' });
       messageSnapshot('NO_REPLY', 'final_answer');
       return;
+    }
     case 'answer-tools':
       messageSnapshot('下面核对输出。', 'commentary');
       agentMessage(['先给', '出一项结果。'], 'partial_answer');

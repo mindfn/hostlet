@@ -567,7 +567,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const sceneNeeded = opening || changed;
       if (!prepare || withScene !== sceneNeeded) {
         prepare = prepareInput({
-          topicId, turnId: live.turnId, member, opening: sceneNeeded, append: false, crossFloor: own.length !== ids.length,
+          topicId, turnId: live.turnId, member, opening: sceneNeeded, append: false, defaultRead: own, crossFloor: own.length !== ids.length,
           messages: [...batch, ...(context?.messages ?? [])], skipped: context?.skipped, trees: context?.trees, full: context?.full,
           reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
           ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}),
@@ -605,9 +605,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const context = project(live.topicId, member.id, split < 0 ? addressed : addressed.slice(0, split), [], cursorOf(live.topicId, member.id));
     const batch = context.requests;
     const own = atDefault(live.replyTo, live.thread, visibility);
+    const defaultRead = batch.map(({ id }) => id).filter(own);
     const prepare = prepareInput({
       topicId: live.topicId, turnId: live.turnId, member, messages: [...batch, ...context.messages], append: true, trees: context.trees, full: context.full, skipped: context.skipped,
-      crossFloor: batch.some(({ id }) => !own(id)),
+      defaultRead, crossFloor: defaultRead.length !== batch.length,
       reply: { replyTo: live.replyTo, thread: live.thread, visibility },
     }, batch);
     // Let the triggering send/HTTP call finish before running turn.init hooks for the append.
@@ -622,7 +623,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const readingNow = new Map<string, Set<string> | null>();
-  const dispatchTurn = (topicId: string, member: Member) => {
+  const dispatchTurn = (topicId: string, member: Member, skipUnread = false) => {
     const pair = key(topicId, member.id);
     if (readingNow.get(pair) === null || kernel.isSettling(topicId, member.id)) return;
     if (interrupted.has(pair)) {
@@ -636,13 +637,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         deliver(topicId, member, retry);
         return;
       }
+      if (skipUnread) return;
       const addressed = awaitingDelivery(topicId, member.id);
       const postponed = readingNow.get(pair);
       readingNow.delete(pair);
       const batch = postponed?.size ? addressed.filter(({ id }) => !postponed.has(id)) : addressed;
       if (batch.length) deliver(topicId, member, batch, postponed ?? undefined);
       else if (addressed.length) deliver(topicId, member, addressed);
-    } else if (!live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
+    } else if (!skipUnread && !live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
       const addressed = awaitingDelivery(topicId, member.id).filter((m) => !live.delivered.includes(m.id) && !returned.get(live)?.has(m.id));
       if (addressed.length) return appendTo(live, member, addressed);
     }
@@ -832,9 +834,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (called) topics.update(topicId, { title: called });
     }
     const current = live && sameVisibility(visibility, liveScope) ? live : undefined;
-    // The receipt rides on the running reply when it is said on that reply's floor; elsewhere it is a line of its own.
-    const carrier = current && (fromThread === undefined || fromThread === current.thread) ? current : undefined;
-    const relay = source && { topic: source, receiptId: carrier?.messageId ?? newId('msg'), thread: fromThread ?? live?.thread };
+    // A new cross-topic task (omitting replyTo without an explicit fromThread) opens its own main-line floor in the
+    // source topic and links back to the originating floor; replying to a destination message keeps the receipt on the
+    // running turn's reply.
+    const opensSourceFloor = Boolean(source && replyTo === undefined && fromThread === undefined);
+    const carrier = !opensSourceFloor && current && (fromThread === undefined || fromThread === current.thread) ? current : undefined;
+    const relay = source && {
+      topic: source,
+      receiptId: carrier?.messageId ?? newId('msg'),
+      thread: opensSourceFloor ? undefined : (fromThread ?? live?.thread),
+      sourceFloor: opensSourceFloor ? live?.thread : undefined,
+    };
     const settleUnread = !!(agent && !relay && !quote && replyTo && answered && sameVisibility(answered.visibility, visibility)
       && isUnreadAddressed.get(topicId, from.id, replyTo) !== undefined);
     const claim = !relay && !quote && replyTo
@@ -886,8 +896,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (carrier) {
         kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref]);
       } else {
+        const receiptParts: Part[] = [ref];
+        if (relay.sourceFloor) {
+          const head = messages.stored(relay.sourceFloor, { includeDeleted: true });
+          const visibleOrigin = head && (visibleTo(head.visibility)
+            || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id))));
+          const origin = visibleOrigin ? sourceFloorRef(relay.topic.id, relay.sourceFloor, receiptParts) : undefined;
+          if (origin) receiptParts.push(origin);
+        }
         messages.publish({
-          id: relay.receiptId, topicId: relay.topic.id, from, visibility, replyTo: relay.thread, content: '', parts: [ref],
+          id: relay.receiptId, topicId: relay.topic.id, from, visibility, replyTo: relay.thread, content: '', parts: receiptParts,
         }, (receipt) => { if (current) kernel.recordIndependentPost(current, receipt, 'relay'); });
       }
     }
@@ -934,7 +952,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       });
     },
     onChannelUpdated: (topicId) => channelUpdated(topicId),
-    onTurnIdle: (topicId) => { void wake(topicId); },
+    onTurnIdle: (topicId, opts) => {
+      if (!opts?.canceledMemberId) {
+        void wake(topicId);
+        return;
+      }
+      if (kernel.isStopped() || held || !canWake(topicId)) return;
+      const member = members.get(opts.canceledMemberId);
+      if (!member || !usable(member.id) || !worksIn(topicId)(member.id) || !member.adapter) return;
+      dispatchTurn(topicId, member, true);
+      channelUpdated(topicId);
+    },
     onTurnSettled(live, outcome, settled) {
       waits.settled(live);
       read(live.memberId, settled);
@@ -1158,7 +1186,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (!targets.includes(memberId)) return;
     const batch = [message];
     const member = members.get(memberId)!;
-    const prepare = prepareInput({ topicId, turnId, member, messages: batch, append: true }, batch);
+    const prepare = prepareInput({ topicId, turnId, member, messages: batch, append: true, defaultRead: batch.map(({ id }) => id) }, batch);
     void prepare().then(async (input) => {
       if (held && pending({ topicId, memberId }).some(({ messageId }) => messageId === message.id)
         && await appendInput(live, batch, input, turnId)) channelUpdated(topicId);
@@ -1257,7 +1285,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     // The receipts stay pending. Persist the decision with the attempt before returning to the client.
     kernel.recordDeferred(live, ids.filter((id) => live.unclaimed.includes(id)));
     channelUpdated(topicId);
-    return { deferred: ids, remaining: live.unclaimed.length };
+    return { deferred: ids, remaining: live.read.length, outside: Math.max(0, live.unclaimed.length - live.read.length) };
   },
   };
 

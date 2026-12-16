@@ -1905,7 +1905,7 @@ test('independent replies claim the addressed message while the turn keeps its d
 
   const partial = await post('@me 第一条独立答复', deep.id);
   assert.equal(partial.isError, false, partial.text);
-  assert.match(partial.text, /本轮剩余未认领消息 1 条/);
+  assert.match(partial.text, /默认回复会一并结清 1 条/);
   assert.doesNotMatch(partial.text, /NO_REPLY/);
   assert.equal((await post('@me 第二条独立答复', deep.id)).isError, false);
   const replies = t.messages.page(topicId).filter((message) => message.from.id === ann.id);
@@ -1983,6 +1983,7 @@ test('post_to_topic during a text reply keeps one message with interleaved relay
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const here = t.topics.create({ title: 'From' });
   const there = t.topics.create({ title: 'To', defaultMember: bob.id });
+  const destHead = t.messages.publish({ topicId: there.id, from: { kind: 'member', id: 'owner' }, content: '目标讨论楼' });
   const client = await mcp(t, here.id, ann.id);
   t.a2a.hold(false);
   const resume = pauseTurnInput(t);
@@ -1990,9 +1991,9 @@ test('post_to_topic during a text reply keeps one message with interleaved relay
   const original = t.say(here.id, `${mention('ann')} 派活并汇报\n!say 已同步完成`).message;
   await until(() => t.a2a.live(here.id).length === 1, 'ann turn to start');
   const live = t.a2a.live(here.id)[0]!;
-  const result = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@bob 请跟进', summary: '把任务交给 Bob' });
+  const result = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, replyTo: destHead.id, content: '@bob 请跟进', summary: '把任务交给 Bob' });
   assert.equal(result.isError, false, result.text);
-  const delivered = t.messages.page(there.id)[0]!;
+  const delivered = t.messages.page(there.id).at(-1)!;
   const mid = t.messages.publish({ topicId: here.id, from: { kind: 'member', id: 'owner' }, content: '中间插入一条' });
   resume();
   await until(() => t.a2a.live(here.id).length === 0, 'reply with relay to settle');
@@ -2121,7 +2122,7 @@ test('post_message opens or joins floors and a fully claimed turn does not relay
   assert.equal(sent.isError, false, sent.text);
   assert.match(sent.text, /已发到「当前楼主」那一楼/);
   assert.ok(sent.text.includes(`已认领 ${handoff.id}`));
-  assert.match(sent.text, /本轮剩余未认领消息 0 条。.*NO_REPLY/);
+  assert.match(sent.text, /默认回复范围已清空（0 条）。.*NO_REPLY/);
   const floorReply = last();
   assert.deepEqual([floorReply.thread, floorReply.replyTo, floorReply.read, floorReply.to],
     [head.id, handoff.id, [handoff.id], []]);

@@ -66,12 +66,50 @@ test('Codex commentary and a standalone final NO_REPLY stay out of the live and 
 test('Codex preserves the process of a quiet turn with an independent message or cross-topic receipt', async (t) => {
   const host = await testHost();
   t.after(() => host.close());
+  const scratch = mkdtempSync(join(tmpdir(), 'codex-independent-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const idFile = join(scratch, 'input-id');
   const destination = host.topics.create({ title: 'Relay destination' });
+  const destHead = host.messages.publish({ topicId: destination.id, from: { kind: 'member', id: 'owner' }, content: 'Relay floor' });
   for (const [scenario, narration, tool] of [
     ['independent-message', '正在准备回复。', 'post_message'],
     ['independent-receipt', '正在投递。', 'post_to_topic'],
   ] as const) {
-    const { input, turn, channel, textDeltas, thinkingDeltas, liveText } = await run(host, scenario, { destination: destination.id });
+    let result: Awaited<ReturnType<typeof run>>;
+    if (tool === 'post_message') {
+      host.a2a.hold(true);
+      const topicId = host.topics.create({ title: scenario }).id;
+      const command = `"${process.execPath}" "${fixture}" ${scenario} "${idFile}"`;
+      const member = host.members.save({ name: 'Codex ' + scenario, adapter: 'codex', options: { command } });
+      const textDeltas: string[] = [], thinkingDeltas: string[] = [], liveText: string[] = [];
+      const partTypes = new Map<number, Part['type']>();
+      const off = host.watchPush('turn.stream', (value) => {
+        const event = value as { topicId: string; index: number; part?: Part; delta?: string };
+        if (event.topicId !== topicId) return;
+        if (event.part) partTypes.set(event.index, event.part.type);
+        const chunk = event.delta ?? (event.part && 'text' in event.part ? event.part.text : '');
+        if (partTypes.get(event.index) === 'text' && chunk) textDeltas.push(chunk);
+        if (chunk && partTypes.get(event.index) === 'thinking') thinkingDeltas.push(chunk);
+        for (const part of host.a2a.live(topicId)[0]?.parts ?? []) {
+          if (part.type === 'text' && part.text) liveText.push(part.text);
+        }
+      });
+      try {
+        const input = host.say(topicId, `${mention(member.handle)}\nFixture input`).message;
+        writeFileSync(idFile, input.id);
+        host.a2a.hold(false);
+        const latestTurn = () => host.a2a.turns(topicId)[0];
+        await until(() => latestTurn() !== undefined && latestTurn()?.status !== 'running', scenario);
+        const turn = latestTurn()!;
+        assert.equal(turn.status, 'completed', turn.error ?? scenario);
+        result = { input, turn, channel: host.messages.page(topicId), firstText: undefined, textDeltas, thinkingDeltas, liveText };
+      } finally {
+        off();
+      }
+    } else {
+      result = await run(host, scenario, { destination: `${destination.id}:${destHead.id}` });
+    }
+    const { input, turn, channel, textDeltas, thinkingDeltas, liveText } = result;
     assert.deepEqual(textDeltas, [], scenario);
     assert.deepEqual(liveText, [], scenario);
     assert.equal(thinkingDeltas.join(''), narration, scenario);
@@ -90,7 +128,7 @@ test('Codex preserves the process of a quiet turn with an independent message or
       assert.equal(posted?.content, '');
       assert.deepEqual(parts, ['thinking', 'hostlet.post_to_topic', 'reference']);
       assert.deepEqual(posted?.steps, { count: 2, tools: 1, failed: 0 });
-      const relayed = host.messages.page(destination.id)[0]!;
+      const relayed = host.messages.page(destination.id).at(-1)!;
       assert.match(relayed.content, /夹具跨题交付/);
       const ref = posted?.parts.at(-1);
       assert.equal(ref?.type, 'reference');

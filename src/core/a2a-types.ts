@@ -210,7 +210,8 @@ export interface A2A extends HandoffConsumer {
    * `fromTopic`: the topic a member or a person says this in. When that is another topic, it hands the work to this one:
    * with no names, the target is the other topic's available default member, then the sender itself there.
    * The topic it was said from gets a brief receipt. `summary` supplies the words for that receipt. The receipt goes
-   * on the floor `fromThread` heads there; without one, on the floor of the member's running turn, else the main line.
+   * on the floor `fromThread` heads there; without one, omitting `replyTo` opens a new main-line floor linked back to
+   * the originating floor, while providing `replyTo` keeps the receipt on the member's running turn, else the main line.
    *
    * `replyTo`: a message visible to the sender in the destination topic. The reply joins its floor.
    * On a hand-off, the root bounds the audience. Omit `replyTo` to start a new main-line message.
@@ -289,7 +290,7 @@ export interface A2A extends HandoffConsumer {
    * and in the turn's visibility, deepen the turn as a hand-over would; they stay waiting. Handled ones do not count. */
   markSeen(topicId: string, memberId: string, messageIds: readonly string[]): void;
   /** Defer extra/appended messages in the current running turn until after this turn finishes. */
-  defer(topicId: string, memberId: string, messageIds: string[]): { deferred: string[]; remaining: number };
+  defer(topicId: string, memberId: string, messageIds: string[]): { deferred: string[]; remaining: number; outside: number };
 }
 
 export interface TurnInit {
@@ -320,6 +321,8 @@ export interface TurnInit {
   full?: ReadonlySet<string>;
   /** Visible unread nodes omitted by the projection. Omitted requests remain pending. */
   skipped?: { count: number; from: number; to: number; addressed?: number };
+  /** Addressed message ids in this batch settled by the turn's default reply unless claimed or deferred. */
+  defaultRead?: string[];
   /** Some addressed item in this delivery needs an independent reply away from the default position. */
   crossFloor?: boolean;
   /** True when this input joins a turn that is already running. */
@@ -404,7 +407,7 @@ export interface TurnKernelHooks {
   onReplyClosed(live: RunningTurn, message: Message, relay: ReplyRelay): void;
   onReplyTooDeep(live: RunningTurn, visibility: Message['visibility']): void;
   onChannelUpdated(topicId: string): void;
-  onTurnIdle(topicId: string): void;
+  onTurnIdle(topicId: string, opts?: { canceledMemberId?: string }): void;
   /**
    * Runs inside the closing transaction, before `turn.ended`: write what the attempt settled. `settled` is the
    * default reply's share on success and empty otherwise; exact independent replies settled when they were posted.

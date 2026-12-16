@@ -1899,11 +1899,12 @@ test('a cross-topic receipt after the closing words keeps them on the reply', as
   const member = host.members.save({ name: 'Pat', handle: 'pat', adapter: 'narrating' });
   const topic = host.topics.create({ title: '回执在后' });
   const elsewhere = host.topics.create({ title: '外部主题' });
+  const discussion = host.messages.publish({ topicId: elsewhere.id, from: owner, content: '外部讨论楼' });
   const input = host.say(topic.id, `${mention('pat')} 现在进展如何`).message;
   await narrate.ready;
   const tool = await memberTool(host, topic.id, member);
   assert.equal((await tool('post_message', { content: '中间回执。', replyTo: input.id })).isError, false);
-  const relayed = await tool('post_to_topic', { topicId: elsewhere.id, content: '把结论记到外部主题。' });
+  const relayed = await tool('post_to_topic', { topicId: elsewhere.id, replyTo: discussion.id, content: '把结论记到外部主题。' });
   assert.equal(relayed.isError, false, relayed.text);
   assert.deepEqual(host.a2a.live(topic.id)[0]?.parts.at(-1)?.type, 'reference', 'the receipt lands after the closing words');
   narrate.finish();

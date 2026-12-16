@@ -622,13 +622,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.when('tools', (tools) => tools.register('hostlet', {
         name: 'wake_later',
         plugin: 'schedule',
-        description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。',
+        description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。无固定落点的周期性职责（如巡检、定时汇总）不要填 replyTo，让每次提醒在主线自成一楼。',
         input: {
           type: 'object',
           properties: {
             minutes: { type: 'number' },
             note: { type: 'string', description: '到时候要做什么，会原样带回给你' },
-            replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）' },
+            replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）。周期性职责不要填 replyTo，让每次提醒在主线自成一楼' },
           },
           required: ['minutes'],
           additionalProperties: false,

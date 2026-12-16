@@ -335,3 +335,66 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
 
   await t.close();
 });
+
+test('turn.init marks trigger vs default-scope vs outside-default items including single-person appends and documents gather', async () => {
+  const { t, ann, topic, owner, say } = await scene();
+  const compose = async (init: Parameters<typeof t.host.runtime.serial<'turn.init'>>[1]) =>
+    (await t.host.runtime.serial('turn.init', init)).join('\n\n');
+
+  const m1 = say({ from: owner, to: [ann.id], content: '主线问题一' });
+  const m2 = say({ from: owner, to: [ann.id], content: '主线问题二' });
+  const otherHead = say({ from: owner, content: '别的楼' });
+  const mOther = say({ from: owner, to: [ann.id], content: '别楼问题', replyTo: otherHead.id });
+
+  // 1. Main-line opening batch: marks trigger vs default scope, shows defer hint even when crossFloor is false, no old claim-all prompt.
+  const mainBatch = await compose({
+    topicId: topic.id, turnId: 'scope-1', member: ann, trigger: m1, messages: [m1, m2],
+    addressed: [m1.id, m2.id], defaultRead: [m1.id, m2.id], crossFloor: false, append: false,
+    reply: { replyTo: m1.id, thread: m1.id },
+  });
+  assert.match(mainBatch, new RegExp(`post_message\\(replyTo=${m1.id}\\) · 触发本轮（默认结清，不可延后）`));
+  assert.match(mainBatch, new RegExp(`post_message\\(replyTo=${m2.id}\\) · 默认一并结清`));
+  assert.match(mainBatch, /请用 defer_message 移出本轮默认结清范围、退回普通待读投递（回合取消时跳过本次自动检查）/);
+  assert.doesNotMatch(mainBatch, /别楼事项逐条用 post_message\(replyTo\) 认领/);
+
+  // 2. Single-person append shortcut: main-line default-scope append gets scope tag + defer hint.
+  const mainAppend = await compose({
+    topicId: topic.id, turnId: 'scope-2', member: ann, trigger: m2, messages: [m2],
+    addressed: [m2.id], defaultRead: [m2.id], crossFloor: false, append: true,
+    reply: { replyTo: m1.id, thread: m1.id },
+  });
+  assert.match(mainAppend, new RegExp(`replyTo=${m2.id} · 默认一并结清\\]`));
+  assert.match(mainAppend, /defer_message/);
+
+  // 3. Single-person append shortcut: other-floor append gets outside-default tag + outside hint, no defer_message.
+  const otherAppend = await compose({
+    topicId: topic.id, turnId: 'scope-3', member: ann, trigger: mOther, messages: [mOther],
+    addressed: [mOther.id], defaultRead: [], crossFloor: true, append: true,
+    reply: { replyTo: m1.id, thread: m1.id },
+  });
+  assert.match(otherAppend, new RegExp(`replyTo=${mOther.id} · 默认范围外（不回留到下轮）\\]`));
+  assert.match(otherAppend, /默认范围外的消息，与本轮无关可直接不回复/);
+  assert.doesNotMatch(otherAppend, /defer_message/);
+
+  // 4. Reversed display order (mOther shown before trigger m1): trigger tag follows reply.replyTo, not display index.
+  const reversed = await compose({
+    topicId: topic.id, turnId: 'scope-4', member: ann, trigger: m1, messages: [m1, otherHead, mOther],
+    addressed: [m1.id, mOther.id], defaultRead: [m1.id], crossFloor: true, append: false,
+    reply: { replyTo: m1.id, thread: m1.id },
+    trees: [{ anchor: mOther.id, ids: [otherHead.id, mOther.id] }, { anchor: m1.id, ids: [m1.id] }],
+  });
+  assert.ok(reversed.indexOf(mOther.content) < reversed.indexOf(m1.content), 'mOther displayed before m1');
+  assert.match(reversed, new RegExp(`post_message\\(replyTo=${mOther.id}\\) · 默认范围外（不回留到下轮）`));
+  assert.match(reversed, new RegExp(`post_message\\(replyTo=${m1.id}\\) · 触发本轮（默认结清，不可延后）`));
+  assert.doesNotMatch(reversed, /defer_message/);
+
+  // 5. Platform guide documents gather: true in zh and en.
+  const zhSession = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n\n');
+  assert.match(zhSession, /post_message\(targets, gather: true\).*普通行首 @ 与 post_to_topic 不会登记汇聚.*已答、已延后或允许静默后再输出 NO_REPLY/);
+  t.host.runtime.get('i18n').setLang('en');
+  const enSession = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n\n');
+  assert.match(enSession, /post_message\(targets, gather: true\).*plain leading @ and post_to_topic do not register a gather.*answered, deferred, or allowed to stay silent/);
+  t.host.runtime.get('i18n').setLang('zh');
+
+  await t.close();
+});

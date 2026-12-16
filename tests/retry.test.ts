@@ -445,6 +445,7 @@ test('quiet retries keep the original body and tools, and late adapter events ca
   const t = await testHost(undefined, [controlledTurns(calls)]);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
   const destination = t.topics.create({ title: 'Destination' });
+  const destHead = t.messages.publish({ topicId: destination.id, from: owner, content: 'Destination discussion' });
   for (const [quiet, message] of [['', undefined], ['NO_REPLY', undefined], ['NO_REPLY', 'repeated-message']] as const) {
     const topic = t.topics.create({ title: `quiet retry: ${message ?? (quiet || 'empty')}` });
     const start = calls.length;
@@ -454,7 +455,7 @@ test('quiet retries keep the original body and tools, and late adapter events ca
     const { input: { turnId: first }, emit } = calls[start]!;
     emit({ type: 'text', turn: first, message, delta: 'body from the first attempt' });
     const relayed = t.a2a.send({
-      topicId: destination.id, fromTopic: topic.id, from: { kind: 'member', id: ann.id },
+      topicId: destination.id, replyTo: destHead.id, fromTopic: topic.id, from: { kind: 'member', id: ann.id },
       content: 'Details for the other topic', summary: 'inline handoff', targets: [owner.id],
     }).message;
     emit({ type: 'tool', turn: first, id: 'tool', phase: 'start', name: 'first-tool' });
@@ -1081,7 +1082,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
       topicId: after, memberId: ann.id, event: { type: 'usage', turn: live.turnId,
         usage: { inputTokens: 17, outputTokens: 2, cachedReadTokens: 8, cachedWriteTokens: 0 } },
     });
-    say(canceled, annMention + ' CANCEL ME\\n!slow 10000');
+    const canceledHead = say(canceled, annMention + ' CANCEL ME\\n!slow 10000');
     await wait(() => a2a.live(canceled)[0]?.dispatchedAt);
     await a2a.stop(canceled, ann.id, { force: true });
 
@@ -1104,7 +1105,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
     emit({ type: 'tool', phase: 'start', id: 'checkpoint-tool', name: 'Checkpoint tool' });
     assert.deepEqual(savedText(), ['NO_']);
     emit({ type: 'text', message: 'tentative-answer', delta: 'R' });
-    a2a.send({ topicId: canceled, fromTopic: retrying, from: { kind: 'member', id: ann.id },
+    a2a.send({ topicId: canceled, replyTo: canceledHead.id, fromTopic: retrying, from: { kind: 'member', id: ann.id },
       content: 'Checkpoint receipt', targets: ['owner'] });
     assert.deepEqual(savedText(), ['NO_', 'R']);
 

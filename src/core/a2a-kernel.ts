@@ -498,12 +498,13 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const k = key(live.topicId, live.memberId);
     if (stopped || running.get(k) !== live || settling.has(k)) return;
     settling.set(k, { turnId: live.turnId });
+    let replyStatus: Message['status'] | undefined;
     try {
-      settleTurn(live, outcome, error, failure, retryAt, sessionId);
+      replyStatus = settleTurn(live, outcome, error, failure, retryAt, sessionId);
     } finally {
       settling.delete(k);
     }
-    hooks.onTurnIdle(live.topicId);
+    hooks.onTurnIdle(live.topicId, replyStatus === 'canceled' ? { canceledMemberId: live.memberId } : undefined);
   };
 
   const processText = (live: RunningTurn): Set<Part> => {
@@ -528,8 +529,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     running.delete(k);
     const last = live[textMessage];
     const completed = outcome === 'completed';
-    const fullyClaimed = live[independent].claimed.size > 0 && live.unclaimed.length === 0;
-    const allClaimed = completed && fullyClaimed && live[deferred].size === 0;
+    const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
+    const allClaimed = completed && fullyClaimed;
     const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
       allClaimed) : undefined;
     const settled = controlled ?? live.parts;
@@ -541,11 +542,22 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const text = textOf(spoken);
     const previous = live[priorReply];
     const visibility = live[replyVisibility];
-    const postedId = live[independent].posted.at(-1)?.messageId;
     const quiet = outcome === 'completed' && !text;
     // A positioned reply and a reply with a durable card both keep their address.
     const durable = quiet && (previous || live[revisedReply]);
-    const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
+    const defaultFloor = live.thread ?? live.replyTo;
+    // A cross-topic relay receipt never absorbs default settlement, and an off-floor post never absorbs unclaimed
+    // default-scope reads from the originating floor.
+    const target = quiet && !durable ? (() => {
+      for (let i = live[independent].posted.length - 1; i >= 0; i--) {
+        const entry = live[independent].posted[i]!;
+        if (entry.kind === 'relay') continue;
+        const stored = messages.stored(entry.messageId);
+        if (!stored) continue;
+        if (live.read.length === 0 || (defaultFloor !== undefined && (stored.thread ?? stored.id) === defaultFloor)) return stored;
+      }
+      return undefined;
+    })() : undefined;
     const expected = live[configuredModel];
     const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
     const closeTurn = (replyId: string, trace: TurnTrace) => {
@@ -628,6 +640,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       });
       sendTurn(next, async () => ({ text: input }));
     }
+    return message.status;
   };
 
   const cancel = (scope: Pick<StopScope, 'topicId' | 'memberId'>, reason: string, startingOnly = false) => {
