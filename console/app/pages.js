@@ -4313,6 +4313,7 @@ function hlIsComposerPicker(p) { return p?.kind === 'mention' || p?.kind === 'to
 function hlComposerPickerClose(input) {
   const p = HU.pop;
   if (!hlIsComposerPicker(p) || (input && input !== p.input)) return false;
+  hlPopPress = 0;
   A.hlPopClose();
   return true;
 }
@@ -4339,12 +4340,12 @@ function hlCheckComposerPicker(ta, e) {
   const pos = ta.selectionStart;
   if (e.isComposing || e.inputType === 'insertFromPaste' || pos !== ta.selectionEnd) return hlComposerPickerClose(ta.id);
   const before = ta.value.slice(0, pos);
-  // A matching # query comes after any bare @ in the same run of text.
-  const m = /(?<![\w#\\])(#)([^\s@#\u2063]*)$/.exec(before) || /(?<![\w@])(@)([^\s@\u2063]*)$/.exec(before);
+  // A matching # query comes after any bare @ (including full-width ＠ from Chinese IMEs) in the same run of text.
+  const m = /(?<![\w#\\])(#)([^\s@#＠\u2063]*)$/.exec(before) || /(?<![\w@＠])([@＠])([^\s@＠\u2063]*)$/.exec(before);
   if (!m) return hlComposerPickerClose(ta.id);
   const [, trigger, q] = m;
   if (trigger === '#' && m.index === before.lastIndexOf('\n') + 1 && ta.value[m.index + 1] === ' ') return hlComposerPickerClose(ta.id);
-  const kind = trigger === '@' ? 'mention' : 'topic';
+  const kind = trigger === '#' ? 'topic' : 'mention';
   if (kind === 'mention') {
     const topic = HL.topic;
     const loading = topic && 'all'.startsWith(q.toLowerCase()) && !Array.isArray(topic.participants);
@@ -4353,7 +4354,7 @@ function hlCheckComposerPicker(ta, e) {
   }
   spotOpen('caret', ta.parentElement, caretRect(ta), function (spot) {
     popAnchor('hl.pop', spot);
-    HU.pop = { kind: kind, input: ta.id, q: q, start: m.index, parent: '', i: 0 };
+    HU.pop = { kind: kind, trigger: trigger, input: ta.id, q: q, start: m.index, parent: '', i: 0 };
     popRefresh('hl.pop');
   });
 }
@@ -4363,7 +4364,7 @@ function hlTopicMarkText(topic, draft, currentText) {
 }
 function hlComposerPickerAt(el, p) {
   const end = p.start + p.q.length + 1;
-  const trigger = p.kind === 'topic' ? '#' : '@';
+  const trigger = p.trigger || (p.kind === 'topic' ? '#' : '@');
   return el.selectionStart === end && el.selectionEnd === end && el.value.slice(p.start, end) === trigger + p.q;
 }
 function hlComposerPick(p, item) {
@@ -4420,11 +4421,18 @@ function hlComposerPickerCheckCaret(el) {
 document.addEventListener('selectionchange', function () {
   hlComposerPickerCheckCaret(document.activeElement);
 });
+let hlPopPress = 0;
+document.addEventListener('pointerdown', function (e) {
+  if (e.target?.closest?.('[data-pop="hl.pop"]')) hlPopPress = Date.now();
+}, true);
 document.addEventListener('focusout', function (e) {
-  if (hlIsComposer(e.target.id) && !RENDERING && !e.relatedTarget?.closest('[data-pop="hl.pop"]')) hlComposerPickerClose();
+  if (!hlIsComposer(e.target.id) || RENDERING) return;
+  if (e.relatedTarget?.closest?.('[data-pop="hl.pop"]')) return;
+  if (hlPopPress && Date.now() - hlPopPress < 400) return;
+  hlComposerPickerClose();
 });
 document.addEventListener('compositionend', function (e) {
-  if (e.data && hlIsComposer(e.target.id)) hlCheckComposerPicker(e.target, e);
+  if (hlIsComposer(e.target.id)) hlCheckComposerPicker(e.target, e);
 });
 /* Typing: save the draft a moment later and open any candidates at the caret. */
 const hlDraftSaves = new Map();

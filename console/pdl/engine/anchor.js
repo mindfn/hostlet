@@ -24,6 +24,30 @@ function anchorIdent(n) { return nodeId(n) || (n.dataset && n.dataset.c && !n.da
 function anchorScope(el) { for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) if (anchorIdent(n)) return n; return document.body; }
 /* 身份的一段 → 名字里合法的字符（字母、数字、- 和非 ASCII 原样，其余写成 _十六进制_） */
 function anchorEsc(key) { return key.replace(/[^a-zA-Z0-9\u0080-\uffff-]/g, function (c) { return '_' + c.charCodeAt(0).toString(16) + '_'; }); }
+const ANCHOR_ATTR_OK = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('anchor-name', 'attr(data-aname type(<custom-ident>))');
+function anchorWrite(el, name) {
+  if (el.getAttribute('data-aname') !== name) el.setAttribute('data-aname', name);
+  if (!ANCHOR_ATTR_OK && el.style && el.style.getPropertyValue('--u-aname') !== name) el.style.setProperty('--u-aname', name);
+}
+if (typeof attrKeep === 'function') {
+  attrKeep(function (live, next) {
+    if (ANCHOR_ATTR_OK || !live.style) return;
+    const v = live.style.getPropertyValue('--u-aname');
+    if (v) next.style.setProperty('--u-aname', v);
+  });
+}
+if (typeof LOCAL_NORM !== 'undefined') {
+  LOCAL_NORM.push(function (c) {
+    if (ANCHOR_ATTR_OK) return;
+    const strip = function (n) {
+      if (!n.style || !n.style.getPropertyValue('--u-aname')) return;
+      n.style.removeProperty('--u-aname');
+      if (!n.getAttribute('style')) n.removeAttribute('style');
+    };
+    strip(c);
+    c.querySelectorAll('[data-aname]').forEach(strip);
+  });
+}
 /* 作用域的名字：整页是 --a；带身份的祖先用它自己的锚点名（它在自己的作用域里已经排过第几个，树键相同的两个节点也分得开） */
 function anchorBase(s) { return s === document.body ? '--a' : s.getAttribute('data-aname') || anchorOf(s); }
 /* 给一批刚画出来的节点所在的作用域写名字：名字 = 作用域的名字 / 自己的签名，作用域里同签名的按文档顺序从第 2 个起加 ~序号；同样的结构总是同样的名字。
@@ -46,8 +70,8 @@ function anchorStamp(nodes) {
           const sig = anchorSig(el), i = (seen.get(sig) || 0) + 1;
           seen.set(sig, i);
           const name = base + '_2f_' + anchorEsc(sig + (i > 1 ? '~' + i : ''));
-          if (el.getAttribute('data-aname') !== name) {
-            el.setAttribute('data-aname', name);
+          if (el.getAttribute('data-aname') !== name || (!ANCHOR_ATTR_OK && el.style && el.style.getPropertyValue('--u-aname') !== name)) {
+            anchorWrite(el, name);
             if (identity) scopes.add(el);
           }
         }
@@ -64,7 +88,8 @@ treeIn(anchorStamp);
 function anchorOf(el) {
   if (!el) return null;
   treeFlush();
-  if (!el.hasAttribute('data-aname')) { if (el.matches(ANCHOR_SEL)) anchorStamp([el]); else el.setAttribute('data-aname', anchorBase(anchorScope(el)) + '_2f_' + anchorEsc(anchorSig(el))); }
+  if (!el.hasAttribute('data-aname')) { if (el.matches(ANCHOR_SEL)) anchorStamp([el]); else anchorWrite(el, anchorBase(anchorScope(el)) + '_2f_' + anchorEsc(anchorSig(el))); }
+  else if (!ANCHOR_ATTR_OK) anchorWrite(el, el.getAttribute('data-aname'));
   return el.getAttribute('data-aname');
 }
 function anchorEl(name) { treeFlush(); return name ? document.querySelector('[data-aname="' + CSS.escape(name) + '"]') : null; }

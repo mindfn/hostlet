@@ -74,7 +74,7 @@ function pdlUnitsFillAll() {
 }
 if (typeof ENGINE_PARTS !== 'undefined') ENGINE_PARTS.unitsAll = pdlUnitsFillAll;
 
-function unitNodeVer(n) { return n.outerHTML.replace(/ data-aname="[^"]*"/g, ''); }
+function unitNodeVer(n) { return typeof stripAnchorAttr === 'function' ? stripAnchorAttr(n.outerHTML) : n.outerHTML.replace(/ data-aname="[^"]*"/g, ''); }
 
 function pdlUnitsStats(reset) {
   const snap = Object.assign({}, UNITS_STATS);

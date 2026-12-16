@@ -130,6 +130,9 @@
 /* 横向滚动道里的胶囊：展开时胶囊本体是顶层的 popover，锚在自己的胶囊上（capsules.js 的 capLift）；节点不搬，向左展开的贴右边。
    顶层里的元素悬停不传给 DOM 上的父元素，所以展开规则也认胶囊本体上的 data-hot（指针在上面时由 capLift 写上） */
 .scroll-x .cap { anchor-name: --cap, attr(data-aname type(<custom-ident>), --cap); anchor-scope: --cap; }   /* 结构锚点（胶囊本体锚在自己的胶囊上）+ 自己的锚点名（ui.js），两个并存 */
+@supports not (anchor-name: attr(data-aname type(<custom-ident>))) {
+  .scroll-x .cap { anchor-name: --cap, var(--u-aname, --cap); }
+}
 .scroll-x .cap > .cap-pill:popover-open { position: fixed; position-anchor: --cap; inset: auto; top: anchor(top); left: anchor(left); margin: 0; border: 0; overflow: visible; color: inherit; }
 .scroll-x .cap.cap-left > .cap-pill:popover-open { left: auto; right: anchor(right); }
 .scroll-x .cap > .cap-pill[popover]:not(:popover-open) { display: flex; }   /* 带着 popover 属性但不在顶层（重画时被移出过文档）：照常显示在原位 */

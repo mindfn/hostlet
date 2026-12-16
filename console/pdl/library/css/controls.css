@@ -123,6 +123,9 @@ button.avatar { border: 0; padding: 0; cursor: pointer; }
 /* 看不见的锚点（点击处、选中的文字、光标）：放在所在容器里，按相对容器的偏移摆（engine/anchor.js 的 spotAt），浮层像锚在元素上一样锚在它上面 */
 /* 锚点名（engine/anchor.js 的锚定）：节点的身份推出的名字写在 data-aname 上，这一条规则把它变成 anchor-name；浮层用 position-anchor: var(--u-anchor) 引用 */
 [data-aname]:not([data-grid]) { anchor-name: attr(data-aname type(<custom-ident>)); }   /* 网格保留 --ct-box 与运行时名；其他结构锚点也各自保留两个名字。 */
+@supports not (anchor-name: attr(data-aname type(<custom-ident>))) {
+  [data-aname]:not([data-grid]) { anchor-name: var(--u-aname); }
+}
 .anchor-spot { position: absolute; left: var(--u-dx, 0px); top: var(--u-dy, 0px); width: var(--u-sw, var(--sp-hairline)); height: var(--u-sh, var(--sp-hairline)); pointer-events: none; visibility: hidden; }
 .menu { position: fixed; z-index: var(--z-menu); min-width: calc(45 * var(--unit)); position-anchor: var(--u-anchor); position-visibility: always; position-area: bottom span-right; margin-block: var(--sp-xs); position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }   /* 锚定：贴着打开它的元素，放不下翻到上方 / 左边 */
 .select-wrap[data-span] { max-inline-size: min(100%, var(--u-span)); }

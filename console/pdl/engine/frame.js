@@ -1190,7 +1190,7 @@ function navCapture() {
 function layerVer(el) { const c = el.cloneNode(true); c.querySelectorAll(REUSE_SEL).forEach(function (n) { n.replaceChildren(); }); c.querySelectorAll('textarea').forEach(function (n) { n.textContent = ''; }); c.querySelectorAll('input').forEach(function (n) { n.removeAttribute('value'); });
   /* 运行时的打扮不算版本：锚点名、刻度的“在视口里”、复制后的一闪、折叠量出来的记号都是画完之后加上去的，
      留着的层带着它们、刚画出来的一版还没有——不剥掉的话，切走再回来会被当成“界面状态变了”，换掉整个层 */
-  [c].concat(Array.prototype.slice.call(c.querySelectorAll('*'))).forEach(function (n) { n.removeAttribute('data-aname'); n.removeAttribute('data-vis'); n.removeAttribute('data-copied'); n.removeAttribute('data-foldable'); if (n.classList && n.classList.contains('arrive')) n.classList.remove('arrive'); });
+  [c].concat(Array.prototype.slice.call(c.querySelectorAll('*'))).forEach(function (n) { n.removeAttribute('data-aname'); if (n.style && n.style.getPropertyValue('--u-aname')) { n.style.removeProperty('--u-aname'); if (!n.getAttribute('style')) n.removeAttribute('style'); } n.removeAttribute('data-vis'); n.removeAttribute('data-copied'); n.removeAttribute('data-foldable'); if (n.classList && n.classList.contains('arrive')) n.classList.remove('arrive'); });
   c.querySelectorAll('[data-tick]').forEach(function (n) { n.textContent = ''; });   /* 会走的字（节拍钟每拍写一次，core.js tickSync）不是界面状态 */
   return c.outerHTML; }   /* 输入框里的东西是用户的，节点本身就是它的来源（留着的节点原样带着） */
 /* 画之后：占位换成缓存的节点（盖住：隐藏 + inert）；重新露出来的层（缓存的节点是被盖住的）没过期就换回缓存的节点、过期就留着刚画的，

@@ -17473,3 +17473,123 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
     ['/api/plugins/failed-on/switch', 'disable'],
   ]);
 });
+
+test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebKit/iOS) and mobile @ picker handles fullwidth ＠, empty compositionend, and touch focusout', () => {
+  const controlsCss = read('pdl/library/css/controls.css');
+  const pageCss = read('pdl/library/css/page.css');
+  const streamCss = read('pdl/library/css/stream.css');
+  const partsCss = read('pdl/library/css/parts.css');
+
+  // 1. All 4 anchor-name rules provide @supports not fallback using var(--u-aname) for WebKit/Safari.
+  assert.match(controlsCss, /@supports not \(anchor-name: attr\(data-aname type\(<custom-ident>\)\)\)[\s\S]*\[data-aname\]:not\(\[data-grid\]\)\s*\{\s*anchor-name:\s*var\(--u-aname\);\s*\}/);
+  assert.match(pageCss, /@supports not \(anchor-name: attr\(data-aname type\(<custom-ident>\)\)\)[\s\S]*\[data-grid\]\s*\{\s*anchor-name:\s*--ct-box,\s*var\(--u-aname,\s*--ct-box\);\s*\}/);
+  assert.match(streamCss, /@supports not \(anchor-name: attr\(data-aname type\(<custom-ident>\)\)\)[\s\S]*\.scroll-x \.cap\s*\{\s*anchor-name:\s*--cap,\s*var\(--u-aname,\s*--cap\);\s*\}/);
+  assert.match(partsCss, /@supports not \(anchor-name: attr\(data-aname type\(<custom-ident>\)\)\)[\s\S]*\.panel\.ws\s*\{\s*anchor-name:\s*--ws-panel,\s*var\(--u-aname,\s*--ws-panel\);\s*\}/);
+
+  // 2. Behavioral check on anchor.js + core.js + units.js when CSS.supports rejects typed attr().
+  const anav = consoleNav(true);
+  anav.run(`
+    globalThis.CSS = { escape: s => s, supports: () => false };
+    var _keptFns = [];
+    attrKeep = fn => { _keptFns.push(fn); };
+    treeIn = () => {};
+    treeFlush = () => {};
+    onRender = () => {};
+    nodeId = () => '';
+    const _makeEl = (tag, attrs = {}) => {
+      const a = new Map(Object.entries(attrs));
+      const st = new Map();
+      return {
+        nodeType: 1, tagName: tag.toUpperCase(), isConnected: true, parentElement: document.body,
+        firstElementChild: null, nextElementSibling: null, classList: [], dataset: {},
+        matches: () => false, querySelectorAll: () => [],
+        hasAttribute: k => a.has(k),
+        getAttribute: k => a.has(k) ? a.get(k) : null,
+        setAttribute: (k, v) => a.set(k, String(v)),
+        removeAttribute: k => a.delete(k),
+        style: {
+          getPropertyValue: k => st.get(k) || '',
+          setProperty: (k, v) => st.set(k, String(v)),
+          removeProperty: k => st.delete(k),
+        },
+        _style: st,
+      };
+    };
+    var _mk = _makeEl;
+  `);
+  anav.load('pdl/engine/anchor.js');
+  anav.run(`
+    const spot = _mk('span', { 'data-spot': 'caret' });
+    var _aname = anchorOf(spot);
+    var _uAname = spot._style.get('--u-aname');
+    const nextSpot = _mk('span', { 'data-spot': 'caret' });
+    _keptFns.forEach(fn => fn(spot, nextSpot));
+    var _keptAname = nextSpot._style.get('--u-aname');
+    var _ver1 = stripAnchorAttr('<span data-aname="--a" style="--u-aname: --a;">hi</span>');
+    var _ver2 = stripAnchorAttr('<span data-aname="--a" style="color: red; --u-aname: --a">hi</span>');
+  `);
+  assert.ok(String(anav.run('_aname')).startsWith('--a_2f_'));
+  assert.equal(anav.run('_uAname'), anav.run('_aname'), 'writes --u-aname inline when typed attr() is unsupported');
+  assert.equal(anav.run('_keptAname'), anav.run('_aname'), 'attrKeep preserves --u-aname across repaints');
+  assert.equal(anav.run('_ver1'), '<span>hi</span>');
+  assert.equal(anav.run('_ver2'), '<span style="color: red">hi</span>');
+
+  // 3. Behavioral check on pages.js: full-width ＠, empty-data compositionend, and iOS pointerdown->focusout(null)->click.
+  const nav = consoleNav(false);
+  nav.run(`
+    var _docL = {};
+    const _origAdd = document.addEventListener;
+    document.addEventListener = (type, fn, cap) => {
+      (_docL[type] ||= []).push(fn);
+      if (_origAdd) return _origAdd.call(document, type, fn, cap);
+    };
+  `);
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  nav.run(`
+    HL.members = [
+      { id: 'm1', name: 'Pollux', handle: 'pollux', enabled: true, canReceive: true, kind: 'agent' },
+      { id: 'm2', name: 'Clay', handle: 'claude', enabled: true, canReceive: true, kind: 'agent' },
+    ];
+    HL.topic = { id: 't1', title: 'Test', draft: { text: '' }, participants: ['m1', 'm2'], messages: [] };
+    spotOpen = (_name, _host, _rect, cb) => cb({ id: 'spot' });
+    caretRect = () => ({ left: 10, top: 10, width: 1, height: 18 });
+    popAnchor = () => {};
+    popRefresh = () => {};
+    hlPaintDraftMarks = () => {};
+    hlDraftSchedule = () => {};
+    render = () => {};
+    focusField = () => {};
+    const ta = { id: HL_COMPOSE_INPUT, value: '＠', selectionStart: 1, selectionEnd: 1, parentElement: {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }, focus() {} };
+    document.getElementById = id => id === HL_COMPOSE_INPUT ? ta : null;
+
+    // Full-width ＠ opens mention picker and records trigger='＠'.
+    hlCheckComposerPicker(ta, { isComposing: false, inputType: 'insertText' });
+    var _fwKind = HU.pop && HU.pop.kind;
+    var _fwTrigger = HU.pop && HU.pop.trigger;
+
+    // iOS tap inside [data-pop="hl.pop"] fires focusout(relatedTarget: null) before click; popup must stay open until click picks.
+    _docL.pointerdown.forEach(fn => fn({ target: { closest: sel => sel === '[data-pop="hl.pop"]' ? {} : null } }));
+    _docL.focusout.forEach(fn => fn({ target: ta, relatedTarget: null }));
+    var _openAfterTouchFocusout = !!HU.pop;
+    A.hlComposerPick({ id: 'm1' });
+    var _textAfterFullwidthPick = ta.value;
+    var _closedAfterPick = HU.pop === null;
+
+    // compositionend with empty e.data still checks textarea value and opens picker.
+    ta.value = '@'; ta.selectionStart = ta.selectionEnd = 1;
+    _docL.compositionend.forEach(fn => fn({ target: ta, data: '' }));
+    var _openAfterEmptyCompEnd = HU.pop && HU.pop.kind;
+
+    // focusout outside hl.pop (without recent pointerdown inside hl.pop) closes picker.
+    hlPopPress = 0;
+    _docL.focusout.forEach(fn => fn({ target: ta, relatedTarget: null }));
+    var _closedOnOutsideFocusout = HU.pop === null;
+  `);
+  assert.equal(nav.run('_fwKind'), 'mention');
+  assert.equal(nav.run('_fwTrigger'), '＠');
+  assert.equal(nav.run('_openAfterTouchFocusout'), true, 'touch focusout with null relatedTarget after pointerdown inside hl.pop keeps picker open');
+  assert.equal(nav.run('_textAfterFullwidthPick'), '@pollux\u2063 ', 'picking from full-width ＠ replaces it with standard ASCII @handle');
+  assert.equal(nav.run('_closedAfterPick'), true);
+  assert.equal(nav.run('_openAfterEmptyCompEnd'), 'mention', 'compositionend with empty data still checks composer value');
+  assert.equal(nav.run('_closedOnOutsideFocusout'), true);
+});
