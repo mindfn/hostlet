@@ -7,6 +7,7 @@ import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, v
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
 import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, requestTopic, resolveDeliveryPlace, sharedVisibility, topicAudience, watchPlanProgress, type EscalationAction, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { PatrolStore } from './patrol.ts';
+import { migratePlansV2OnStart } from './migrate.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
@@ -434,6 +435,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const ledger = new PlanLedger(topics, hostHome.path('plugins', 'plans', 'starts.json'));
     const patrol = new PatrolStore(hostHome.path('plugins', 'plans', 'patrol.json'));
+    if (!hostHome.checkOnly) {
+      migratePlansV2OnStart({
+        ctx,
+        ledger,
+        patrol,
+        backupDir: hostHome.path('plugins', 'plans', 'backups'),
+      });
+    }
     const bookOf = (topic: Topic) => ledger.bookOf(topic);
     const everywhere = () => ledger.all();
     const receipts = () => ledger.receipts();

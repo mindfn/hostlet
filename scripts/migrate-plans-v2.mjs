@@ -1,27 +1,20 @@
 #!/usr/bin/env node
 /**
- * One-shot idempotent migration for the plans plugin v2 refactor (plan_mxqci6z057675b1f):
- *   1. Backfills explicit top-level `assignee` on `doing` plans (no more runtime fallback guessing).
- *   2. Removes `suspended` & `resumeAt`:
- *      - `doing + suspended` with valid `resumeAt` -> `later` with `when = resumeAt` and
- *        `dispatch = { mode: 'existing', topic: oldAt, member: assignee }` (when work topic is active).
- *      - `doing + suspended` without `resumeAt` -> `later` parked (clears `dispatch` and expired `when`).
- *      - `later + suspended` -> removes hold flags; moves `resumeAt -> when` if set, or clears `dispatch`
- *        when indefinite so removing `suspended` never triggers unexpected auto-start.
- *   3. Normalizes active `waiting` objects (`waitSeq` / `waiting.seq`, removes `after`/`requestAfter`,
- *      attaches `waiting.where` only when the referenced message actually exists and is not deleted).
- *   4. Seeds `plugins/plans/patrol.json` with a `baselineAt` for migrated active `doing` plans so
- *      member escalations start cleanly at Tier 1 on reload while preserving original `waiting.since`.
- *   5. Removes legacy aggregate notice `plans.attention` from `plugins/notices/notices.json`.
- *   6. Never auto-closes (`done` / `dropped`) any plan.
+ * Read-only preview report for the plans plugin v2 migration (plan_mxqci6z057675b1f).
+ *
+ * IMPORTANT: This script NEVER writes to disk. Actual migration runs automatically,
+ * atomically, and idempotently inside the `plans` plugin startup
+ * (`src/plugins/plans/migrate.ts`), writing pre-migration backups under
+ * `<home>/plugins/plans/backups/`, persisting via `PlanLedger.writeBooks()`,
+ * and removing legacy `plans.attention` via the live in-memory `notices` service.
  *
  * Usage:
  *   node scripts/migrate-plans-v2.mjs [--home ~/.hostlet] [--dry-run] [--json]
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const ISO_DT = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}|$)/;
@@ -31,7 +24,9 @@ const parseIso = (v) => {
   return Number.isFinite(ms) ? ms : undefined;
 };
 
-export function migratePlansV2({ homeDir, dryRun = false, now = Date.now() }) {
+export function migratePlansV2({ homeDir, now = Date.now() }) {
+  // Always read-only preview: real migration runs atomically inside `plans` plugin startup.
+  const dryRun = true;
   const topicsDir = join(homeDir, 'topics');
   const membersFile = join(homeDir, 'members.json');
   const dbFile = join(homeDir, 'hostlet.db');
@@ -313,25 +308,13 @@ export function migratePlansV2({ homeDir, dryRun = false, now = Date.now() }) {
 
       if (bookDirty) {
         summary.booksChanged++;
-        if (!dryRun) {
-          writeFileSync(bookPath, `${JSON.stringify({ items: nextItems }, null, 2)}\n`);
-        }
       }
-    }
-
-    if (patrolChanged && !dryRun) {
-      mkdirSync(dirname(patrolFile), { recursive: true });
-      writeFileSync(patrolFile, `${JSON.stringify(patrol, null, 2)}\n`);
     }
 
     if (existsSync(noticesFile)) {
       const notices = JSON.parse(readFileSync(noticesFile, 'utf8'));
       if (Array.isArray(notices) && notices.some((n) => n?.key === 'plans.attention')) {
         summary.legacyAttentionRemoved = true;
-        if (!dryRun) {
-          const kept = notices.filter((n) => n?.key !== 'plans.attention');
-          writeFileSync(noticesFile, `${JSON.stringify(kept, null, 2)}\n`);
-        }
       }
     }
   } finally {
@@ -341,28 +324,27 @@ export function migratePlansV2({ homeDir, dryRun = false, now = Date.now() }) {
   return { summary, actions };
 }
 
-// CLI entry
+// CLI entry (strictly read-only preview)
 if (import.meta.url === `file://${process.argv[1]}`) {
   const argv = process.argv.slice(2);
   let homeDir = join(homedir(), '.hostlet');
-  let dryRun = false;
   let asJson = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--dry-run') dryRun = true;
+    if (arg === '--dry-run') continue;
     else if (arg === '--json') asJson = true;
     else if (arg === '--home' && argv[i + 1]) homeDir = resolve(argv[++i]);
     else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/migrate-plans-v2.mjs [--home ~/.hostlet] [--dry-run] [--json]');
+      console.log('Usage: node scripts/migrate-plans-v2.mjs [--home ~/.hostlet] [--dry-run] [--json] (read-only preview)');
       process.exit(0);
     }
   }
-  const result = migratePlansV2({ homeDir, dryRun });
+  const result = migratePlansV2({ homeDir });
   if (asJson) {
     console.log(JSON.stringify(result, null, 2));
   } else {
     const s = result.summary;
-    console.log(`plans-v2 migration (${s.dryRun ? 'DRY RUN' : 'APPLIED'}) @ ${s.homeDir}`);
+    console.log(`plans-v2 migration (READ-ONLY PREVIEW — applied automatically on plans plugin reload) @ ${s.homeDir}`);
     console.log(`  books: ${s.booksChanged}/${s.booksScanned} changed | plans: ${s.plansChanged}/${s.plansScanned} changed`);
     console.log(`  doing+suspended -> later: ${s.doingSuspendedScheduled} scheduled, ${s.doingSuspendedIndefinite} indefinite`);
     console.log(`  later+suspended cleaned: ${s.laterSuspendedCleaned} | assignees backfilled: ${s.assigneesBackfilled}`);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -3730,144 +3730,144 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
     'answering the waited card wakes the assignee');
 });
 
-test('v2 migration script is idempotent, converts suspended plans without closing any, strips 404 wait links, and seeds patrol baselines', async () => {
-  const tmpHome = mkdtempSync(join(tmpdir(), 'hostlet-migrate-v2-'));
-  try {
-    const tHome = join(tmpHome, 'topics', 'top_home');
-    const tWork = join(tmpHome, 'topics', 'top_work');
-    mkdirSync(tHome, { recursive: true });
-    mkdirSync(tWork, { recursive: true });
-    writeFileSync(join(tHome, 'topic.json'), JSON.stringify({ id: 'top_home', title: 'Home', archivedAt: null, deletedAt: null }));
-    writeFileSync(join(tWork, 'topic.json'), JSON.stringify({ id: 'top_work', title: 'Work', archivedAt: null, deletedAt: null }));
-    writeFileSync(join(tmpHome, 'members.json'), JSON.stringify([
-      { id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true },
-      { id: 'mem_pat', name: 'Pat', handle: 'pat', kind: 'agent', enabled: true },
-    ]));
-    // Create a minimal hostlet.db with only msg_real present (msg_ghost_404 absent).
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(join(tmpHome, 'hostlet.db'));
-    db.exec('CREATE TABLE messages (id TEXT PRIMARY KEY, topic_id TEXT, to_members TEXT, deleted_at INTEGER, parts TEXT)');
-    db.prepare('INSERT INTO messages (id, topic_id, to_members, deleted_at, parts) VALUES (?, ?, ?, NULL, ?)').run('msg_real', 'top_work', '[]', '[]');
-    db.close();
-    // Legacy notices.json with plans.attention (Hostlet stores notices as a JSON array).
-    mkdirSync(join(tmpHome, 'plugins', 'notices'), { recursive: true });
-    const noticesPath = join(tmpHome, 'plugins', 'notices', 'notices.json');
-    writeFileSync(noticesPath, JSON.stringify([
-      { id: 'ntc_1', key: 'plans.attention', text: '旧聚合卡', open: 'plans/attention' },
-      { id: 'ntc_2', key: 'other.notice', text: '保留通知', open: 'other' },
-    ]));
-    const now = Date.now();
-    const futureIso = new Date(now + 3_600_000).toISOString();
-    const initialPlans = {
-      items: [
-        // 1. doing + suspended + resumeAt (scheduled -> later with when + dispatch)
-        {
-          id: 'plan_sched', title: 'Scheduled hold', state: 'doing', at: 'top_work',
-          suspended: true, resumeAt: futureIso, from: { doc: { resource: 'res:topic/top_home/summary.md' } },
-          trail: [
-            { at: now - 10000, what: 'noted', by: 'owner' },
-            { at: now - 9000, what: 'started', by: 'owner', assignee: 'mem_ann', where: 'chat-top_work/msg_real' },
-            { at: now - 5000, what: 'suspended', by: 'owner', why: '等定时恢复' },
-          ],
-        },
-        // 2. doing + suspended indefinite (-> later, dispatch cleared, assignee preserved)
-        {
-          id: 'plan_indef', title: 'Indefinite hold', state: 'doing', at: 'top_work',
-          suspended: true, dispatch: { mode: 'existing', topic: 'top_work', member: 'mem_ann' },
-          from: { doc: { resource: 'res:topic/top_home/summary.md' } },
-          trail: [
-            { at: now - 10000, what: 'noted', by: 'owner' },
-            { at: now - 9000, what: 'started', by: 'owner', assignee: 'mem_ann', where: 'chat-top_work/msg_real' },
-            { at: now - 5000, what: 'suspended', by: 'owner', why: '先不做' },
-          ],
-        },
-        // 3. later + suspended + dispatch (-> later, suspended & dispatch cleared)
-        {
-          id: 'plan_later_susp', title: 'Later suspended', state: 'later', suspended: true,
-          dispatch: { mode: 'existing', topic: 'top_work', member: 'mem_ann' },
-          from: { doc: { resource: 'res:topic/top_home/summary.md' } },
-          trail: [{ at: now - 10000, what: 'noted', by: 'owner' }],
-        },
-        // 4. doing + waiting with 404 ghost message (-> waiting preserved, where stripped, seq: 1, assignee backfilled, patrol baseline seeded)
-        {
-          id: 'plan_ghost', title: 'Ghost wait', state: 'doing', at: 'top_work',
-          waiting: { on: 'mem_pat', why: '等复核', since: now - 7_200_000, where: 'chat-top_work/msg_ghost_404' },
-          from: { doc: { resource: 'res:topic/top_home/summary.md' } },
-          trail: [
-            { at: now - 10000, what: 'noted', by: 'owner' },
-            { at: now - 9000, what: 'started', by: 'owner', assignee: 'mem_ann', where: 'chat-top_work/msg_real' },
-            { at: now - 8000, what: 'waiting', by: 'mem_ann', waitingOn: 'mem_pat', where: 'chat-top_work/msg_ghost_404' },
-          ],
-        },
-      ],
-    };
-    const bookPath = join(tHome, 'plans.json');
-    const rawBefore = JSON.stringify(initialPlans, null, 2);
-    writeFileSync(bookPath, rawBefore);
+test('v2 startup migration runs atomically on plugin reload with backups, clears live notices, seeds patrol baselines, and preview script is strictly read-only', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  const work = t.topics.create({ title: 'Work' });
+  const realMsg = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Real kickoff' });
 
-    const script = new URL('../scripts/migrate-plans-v2.mjs', import.meta.url).pathname;
-    // 1. Dry-run writes nothing to disk.
-    const dryOut = JSON.parse(execFileSync(process.execPath, [script, '--home', tmpHome, '--dry-run', '--json'], { encoding: 'utf8' }));
-    assert.equal(dryOut.summary.dryRun, true);
-    assert.equal(dryOut.summary.plansChanged, 4);
-    assert.equal(readFileSync(bookPath, 'utf8'), rawBefore, 'dry-run must not modify disk');
-    assert.equal(existsSync(join(tmpHome, 'plugins', 'plans', 'patrol.json')), false);
+  // Inject legacy aggregate `plans.attention` into live in-memory notices service (and a sibling notice).
+  const notices = t.host.runtime.get('notices');
+  notices.add({ key: 'plans.attention', from: { kind: 'member', id: 'plans' }, text: '旧聚合卡', open: 'plans/attention' });
+  notices.add({ key: 'other.notice', from: { kind: 'system', id: 'test' }, text: '保留通知', open: 'other' });
+  assert.ok(notices.list().some((n) => n.key === 'plans.attention'));
 
-    // 2. Live apply migrates everything cleanly without closing a single plan.
-    const liveOut = JSON.parse(execFileSync(process.execPath, [script, '--home', tmpHome, '--json'], { encoding: 'utf8' }));
-    assert.equal(liveOut.summary.dryRun, false);
-    assert.equal(liveOut.summary.doingSuspendedScheduled, 1);
-    assert.equal(liveOut.summary.doingSuspendedIndefinite, 1);
-    assert.equal(liveOut.summary.laterSuspendedCleaned, 1);
-    assert.equal(liveOut.summary.waitingRestoredFrom404, 1);
-    assert.equal(liveOut.summary.patrolBaselinesSeeded, 1);
-    assert.equal(liveOut.summary.legacyAttentionRemoved, true);
+  const now = Date.now();
+  const futureIso = new Date(now + 3_600_000).toISOString();
+  const initialPlans = {
+    items: [
+      // 1. doing + suspended + resumeAt (scheduled -> later with when + dispatch)
+      {
+        id: 'plan_sched', title: 'Scheduled hold', state: 'doing', at: work.id,
+        suspended: true, resumeAt: futureIso, from: { doc: summaryDoc(home) },
+        trail: [
+          { at: now - 10000, what: 'noted', by: 'owner' },
+          { at: now - 9000, what: 'started', by: 'owner', assignee: ann.id, where: address.message(work.id, realMsg.id) },
+          { at: now - 5000, what: 'suspended', by: 'owner', why: '等定时恢复' },
+        ],
+      },
+      // 2. doing + suspended indefinite (-> later, dispatch cleared, assignee preserved)
+      {
+        id: 'plan_indef', title: 'Indefinite hold', state: 'doing', at: work.id,
+        suspended: true, dispatch: { mode: 'existing', topic: work.id, member: ann.id },
+        from: { doc: summaryDoc(home) },
+        trail: [
+          { at: now - 10000, what: 'noted', by: 'owner' },
+          { at: now - 9000, what: 'started', by: 'owner', assignee: ann.id, where: address.message(work.id, realMsg.id) },
+          { at: now - 5000, what: 'suspended', by: 'owner', why: '先不做' },
+        ],
+      },
+      // 3. later + suspended + dispatch (-> later, suspended & dispatch cleared)
+      {
+        id: 'plan_later_susp', title: 'Later suspended', state: 'later', suspended: true,
+        dispatch: { mode: 'existing', topic: work.id, member: ann.id },
+        from: { doc: summaryDoc(home) },
+        trail: [{ at: now - 10000, what: 'noted', by: 'owner' }],
+      },
+      // 4. doing + waiting with 404 ghost message (-> waiting preserved, where stripped, seq: 1, assignee backfilled, patrol baseline seeded)
+      {
+        id: 'plan_ghost', title: 'Ghost wait', state: 'doing', at: work.id,
+        waiting: { on: pat.id, why: '等复核', since: now - 7_200_000, where: `chat-${work.id}/msg_ghost_404` },
+        from: { doc: summaryDoc(home) },
+        trail: [
+          { at: now - 10000, what: 'noted', by: 'owner' },
+          { at: now - 9000, what: 'started', by: 'owner', assignee: ann.id, where: address.message(work.id, realMsg.id) },
+          { at: now - 8000, what: 'waiting', by: ann.id, waitingOn: pat.id, where: `chat-${work.id}/msg_ghost_404` },
+        ],
+      },
+    ],
+  };
+  const bookPath = join(home.dir, 'plans.json');
+  const rawBefore = `${JSON.stringify(initialPlans, null, 2)}\n`;
+  writeFileSync(bookPath, rawBefore);
 
-    const after = JSON.parse(readFileSync(bookPath, 'utf8')).items as any[];
-    assert.equal(after.length, 4, 'zero plans dropped or deleted');
-    assert.ok(after.every((p) => p.state !== 'done' && p.state !== 'dropped'), 'zero plans auto-closed');
-    assert.ok(after.every((p) => p.suspended === undefined && p.resumeAt === undefined), 'no suspended/resumeAt left');
+  // 1. Preview script is strictly read-only even without --dry-run (never mutates disk while host runs).
+  const script = new URL('../scripts/migrate-plans-v2.mjs', import.meta.url).pathname;
+  const preview = JSON.parse(execFileSync(process.execPath, [script, '--home', t.home, '--json'], { encoding: 'utf8' }));
+  assert.equal(preview.summary.dryRun, true);
+  assert.equal(preview.summary.plansChanged, 4);
+  assert.equal(preview.summary.doingSuspendedScheduled, 1);
+  assert.equal(preview.summary.doingSuspendedIndefinite, 1);
+  assert.equal(preview.summary.laterSuspendedCleaned, 1);
+  assert.equal(preview.summary.waitingRestoredFrom404, 1);
+  assert.equal(preview.summary.patrolBaselinesSeeded, 1);
+  assert.equal(preview.summary.legacyAttentionRemoved, true);
+  assert.equal(readFileSync(bookPath, 'utf8'), rawBefore, 'preview script must never modify disk');
 
-    const sched = after.find((p) => p.id === 'plan_sched');
-    assert.equal(sched.state, 'later');
-    assert.equal(sched.when, futureIso);
-    assert.deepEqual(sched.dispatch, { mode: 'existing', topic: 'top_work', member: 'mem_ann' });
-    assert.equal(sched.assignee, 'mem_ann');
+  // 2. Hot-reloading plans runs atomic in-plugin migration with pre-migration backup and live notices cleanup.
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
 
-    const indef = after.find((p) => p.id === 'plan_indef');
-    assert.equal(indef.state, 'later');
-    assert.equal(indef.dispatch, undefined);
-    assert.equal(indef.assignee, 'mem_ann');
+  // Verify pre-migration backup exists verbatim.
+  const backupsRoot = join(t.home, 'plugins', 'plans', 'backups');
+  const backupDirs = readdirSync(backupsRoot);
+  assert.equal(backupDirs.length, 1, 'one timestamped backup directory created');
+  assert.equal(readFileSync(join(backupsRoot, backupDirs[0]!, `${home.id}.plans.json`), 'utf8'), rawBefore);
 
-    const ls = after.find((p) => p.id === 'plan_later_susp');
-    assert.equal(ls.state, 'later');
-    assert.equal(ls.dispatch, undefined);
+  // Verify legacy `plans.attention` was removed in memory AND stays gone after a subsequent notice write.
+  assert.equal(notices.list().some((n) => n.key === 'plans.attention'), false);
+  notices.add({ key: 'third.notice', from: { kind: 'system', id: 'test' }, text: '新通知', open: 'third' });
+  assert.equal(notices.list().some((n) => n.key === 'plans.attention'), false, 'subsequent notice write must not resurrect plans.attention');
+  assert.ok(notices.list().some((n) => n.key === 'other.notice'));
 
-    const ghost = after.find((p) => p.id === 'plan_ghost');
-    assert.equal(ghost.state, 'doing');
-    assert.equal(ghost.assignee, 'mem_ann');
-    assert.equal(ghost.waiting.on, 'mem_pat');
-    assert.equal(ghost.waiting.why, '等复核');
-    assert.equal(ghost.waiting.seq, 1);
-    assert.equal(ghost.waiting.where, undefined, '404 ghost waiting.where stripped');
-    assert.equal(ghost.waiting.since, now - 7_200_000, 'original waiting.since preserved');
+  // Verify migrated plans on disk and through live API (zero plans auto-closed).
+  const after = JSON.parse(readFileSync(bookPath, 'utf8')).items as any[];
+  assert.equal(after.length, 4, 'zero plans dropped or deleted');
+  assert.ok(after.every((p) => p.state !== 'done' && p.state !== 'dropped'), 'zero plans auto-closed');
+  assert.ok(after.every((p) => p.suspended === undefined && p.resumeAt === undefined), 'no suspended/resumeAt left');
 
-    const patrolFile = JSON.parse(readFileSync(join(tmpHome, 'plugins', 'plans', 'patrol.json'), 'utf8'));
-    assert.equal(patrolFile.entries.plan_ghost.roundKey, 'wait:1');
-    assert.equal(patrolFile.entries.plan_ghost.level, 0);
-    assert.ok(typeof patrolFile.entries.plan_ghost.baselineAt === 'number');
+  const sched = after.find((p) => p.id === 'plan_sched');
+  assert.equal(sched.state, 'later');
+  assert.equal(sched.when, futureIso);
+  assert.deepEqual(sched.dispatch, { mode: 'existing', topic: work.id, member: ann.id });
+  assert.equal(sched.assignee, ann.id);
 
-    const noticesAfter = JSON.parse(readFileSync(noticesPath, 'utf8'));
-    assert.deepEqual(noticesAfter.map((n: any) => n.key), ['other.notice']);
+  const indef = after.find((p) => p.id === 'plan_indef');
+  assert.equal(indef.state, 'later');
+  assert.equal(indef.dispatch, undefined);
+  assert.equal(indef.assignee, ann.id);
 
-    // 3. Re-running migration is 100% idempotent (0 changes).
-    const secondOut = JSON.parse(execFileSync(process.execPath, [script, '--home', tmpHome, '--json'], { encoding: 'utf8' }));
-    assert.equal(secondOut.summary.plansChanged, 0);
-    assert.equal(secondOut.summary.patrolBaselinesSeeded, 0);
-    assert.equal(secondOut.summary.legacyAttentionRemoved, false);
-  } finally {
-    rmSync(tmpHome, { recursive: true, force: true });
-  }
+  const ls = after.find((p) => p.id === 'plan_later_susp');
+  assert.equal(ls.state, 'later');
+  assert.equal(ls.dispatch, undefined);
+
+  const ghost = after.find((p) => p.id === 'plan_ghost');
+  assert.equal(ghost.state, 'doing');
+  assert.equal(ghost.assignee, ann.id);
+  assert.equal(ghost.waiting.on, pat.id);
+  assert.equal(ghost.waiting.why, '等复核');
+  assert.equal(ghost.waiting.seq, 1);
+  assert.equal(ghost.waiting.where, undefined, '404 ghost waiting.where stripped');
+  assert.equal(ghost.waiting.since, now - 7_200_000, 'original waiting.since preserved');
+
+  // Verify live API exposes the restored ghost wait and patrol baseline suppresses startup burst nudges.
+  const listed = (await api(t, 'GET', '/api/plans')).body as any[];
+  assert.equal(listed.find((p) => p.id === 'plan_ghost')?.waiting?.why, '等复核');
+  const patrolFile = JSON.parse(readFileSync(join(t.home, 'plugins', 'plans', 'patrol.json'), 'utf8'));
+  assert.equal(patrolFile.entries.plan_ghost.roundKey, 'wait:1');
+  assert.equal(patrolFile.entries.plan_ghost.level, 0);
+  assert.ok(typeof patrolFile.entries.plan_ghost.baselineAt === 'number');
+  assert.equal(t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans').length, 0, 'zero startup burst nudges');
+
+  // 3. Second hot-reload is 100% idempotent (0 new backups, 0 changes in preview).
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  assert.equal(readdirSync(backupsRoot).length, 1, 'second reload writes no new backup');
+  const secondPreview = JSON.parse(execFileSync(process.execPath, [script, '--home', t.home, '--json'], { encoding: 'utf8' }));
+  assert.equal(secondPreview.summary.plansChanged, 0);
+  assert.equal(secondPreview.summary.legacyAttentionRemoved, false);
 });
 
 test('v2 patrol baselineAt suppresses immediate startup bursts even for doing plans with prior lastWorkAt', async (ctx) => {

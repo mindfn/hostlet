@@ -141,8 +141,13 @@ function assignmentMessageId(plan: Plan, where?: string): string | undefined {
   return where?.startsWith(prefix) ? where.slice(prefix.length) : undefined;
 }
 
-export const waitRequest = (plan: Plan) =>
-  plan.waiting ? (plan.waiting.where ?? plan.trail.findLast((step) => step.what === 'waiting')?.where) : undefined;
+export const waitRequest = (plan: Plan) => {
+  if (!plan.waiting) return undefined;
+  if (plan.waiting.where) return plan.waiting.where;
+  if (plan.waiting.seq !== undefined) return undefined;
+  const step = plan.trail.findLast((s) => s.what === 'waiting');
+  return step && step.at === plan.waiting.since && step.waitingOn === plan.waiting.on ? step.where : undefined;
+};
 
 export const requestTopic = (where?: string) => where?.split('/')[0]?.slice('chat-'.length);
 
@@ -618,17 +623,24 @@ export function planProgress(
       return skipMemberHealthOwner ? {} : { ownerNotice: ownerNoticeSpec() };
     };
 
+    const readPatrol = (roundKey: string, fallbackLastAt: number, workPrefix?: string) => {
+      const entry = patrol?.get(plan.id);
+      const sameRound = entry?.roundKey === roundKey;
+      const curLevel: EscalationLevel = sameRound ? entry.level : 0;
+      const curLastAt = sameRound ? entry.lastAt : fallbackLastAt;
+      const baselineAt = (sameRound || (workPrefix && entry?.level === 0 && entry.roundKey.startsWith(workPrefix)))
+        ? entry?.baselineAt
+        : undefined;
+      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: curLastAt };
+      return { curLevel, curLastAt, baselineAt };
+    };
+
     // ── Branch 1: Explicit declared waiting ────────────────────────────────
     if (plan.waiting) {
       const waiting = plan.waiting;
       const waitSeq = waiting.seq ?? 1;
       const roundKey = `wait:${waitSeq}`;
-      const patrolEntry = patrol?.get(plan.id);
-      const sameRound = patrolEntry?.roundKey === roundKey;
-      const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
-      const curLastAt = sameRound ? patrolEntry.lastAt : (waiting.until ?? waiting.since);
-      const baselineAt = sameRound ? patrolEntry.baselineAt : undefined;
-      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: curLastAt };
+      const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, waiting.until ?? waiting.since);
 
       // 1a. Explicit direct reply to THIS plan's own reminder message for THIS handoff seq.
       // Plain messages in the topic NEVER clear waiting (prevents releasing sibling plans in the same topic).
@@ -666,73 +678,26 @@ export function planProgress(
           || (askedId !== undefined && (msg.replyTo === askedId || (deliveryInfo.place?.fromThread !== undefined && msg.thread === deliveryInfo.place.fromThread)))
         );
       };
-      const checkTopics = new Set([askedTopic, topic.id, ...(remTopic ? [remTopic] : [])]);
-      for (const tid of checkTopics) {
-        if (factsFor(tid).live.some((turn) => turn.memberId === waiting.on && readsPlan(turn, reviewing))) {
-          return advancing('turn');
-        }
-        if (factsFor(tid).jobs.some((job) => job.memberId === waiting.on && job.startedAt >= waiting.since && reviewing(job.thread))) {
-          return advancing('background');
-        }
+      for (const tid of new Set([askedTopic, topic.id, ...(remTopic ? [remTopic] : [])])) {
+        if (factsFor(tid).live.some((turn) => turn.memberId === waiting.on && readsPlan(turn, reviewing))) return advancing('turn');
+        if (factsFor(tid).jobs.some((job) => job.memberId === waiting.on && job.startedAt >= waiting.since && reviewing(job.thread))) return advancing('background');
       }
 
-      // 1c. Scheduled wait (`until`): stay quiet until `until` arrives.
+      // 1c. Scheduled (`until`) and standard wait clocks share the same 4-tier escalation path.
       if (waiting.until !== undefined) {
         if (waiting.until > now) {
           return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until, roundKey };
         }
-        if (waiting.on === OWNER_ID) {
-          return {
-            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-            roundKey,
-            ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
-          };
+        if (waiting.on !== OWNER_ID && curLevel === 0) {
+          return { signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } }, waitDue: true, roundKey };
         }
-        if (curLevel === 0) {
-          return {
-            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-            waitDue: true,
-            roundKey,
-          };
-        }
-        if (curLevel >= 4) {
-          return {
-            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-            roundKey,
-            ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
-          };
-        }
-        const nextEscalationAt = curLastAt + attentionMs;
-        if (nextEscalationAt > now) {
-          return {
-            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-            nextAt: nextEscalationAt,
-            roundKey,
-          };
-        }
-        return {
-          signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-          roundKey,
-          ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
-        };
       }
-
-      // 1d. Standard wait clock with unified `attentionMs` cadence.
-      if (curLevel >= 4) {
-        return {
-          signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-          roundKey,
-          ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
-        };
-      }
+      const dueNow = curLevel >= 4 || (waiting.until !== undefined && waiting.on === OWNER_ID);
       const clockBase = curLevel === 0 ? Math.max(waiting.since, baselineAt ?? 0) : curLastAt;
       const deadline = clockBase + attentionMs;
-      if (deadline > now) {
-        return {
-          signals: { ...signals, activity: { kind: curLevel >= 2 ? 'stalled' : 'waiting', reason: 'declared' } },
-          nextAt: deadline,
-          roundKey,
-        };
+      if (!dueNow && deadline > now) {
+        const stalled = waiting.until !== undefined || curLevel >= 2;
+        return { signals: { ...signals, activity: { kind: stalled ? 'stalled' : 'waiting', reason: 'declared' } }, nextAt: deadline, roundKey };
       }
       return {
         signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
@@ -742,30 +707,45 @@ export function planProgress(
     }
 
     // ── Branch 2: Assignee working directly (no declared waiting) ──────────
-    if (assignee && !members.get(assignee)?.enabled) {
-      const detail = i18n.render(ltext('host.err.memberUnavailable'));
-      const roundKey = `work:${since}:unavail`;
-      const patrolEntry = patrol?.get(plan.id);
-      const curLevel: EscalationLevel = patrolEntry?.roundKey === roundKey ? patrolEntry.level : 0;
-      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: patrolEntry!.lastAt };
+    const unavailable = assignee
+      ? (!members.get(assignee)?.enabled
+        ? { suffix: 'unavail', detail: i18n.render(ltext('host.err.memberUnavailable')) }
+        : !a2a.worksIn(topic.id, assignee)
+          ? { suffix: 'notin', detail: i18n.render(ltext('host.err.memberNotInTopic')) }
+          : undefined)
+      : undefined;
+    if (unavailable) {
+      const roundKey = `work:${since}:${unavailable.suffix}`;
+      const { curLevel } = readPatrol(roundKey, since);
       return {
-        signals: { ...signals, activity: { kind: 'blocked', reason: 'unavailable', detail } },
+        signals: { ...signals, activity: { kind: 'blocked', reason: 'unavailable', detail: unavailable.detail } },
         roundKey,
-        ...resolveEscalation(roundKey, curLevel, since, detail),
+        ...resolveEscalation(roundKey, curLevel, since, unavailable.detail),
       };
     }
-    if (assignee && !a2a.worksIn(topic.id, assignee)) {
-      const detail = i18n.render(ltext('host.err.memberNotInTopic'));
-      const roundKey = `work:${since}:notin`;
-      const patrolEntry = patrol?.get(plan.id);
-      const curLevel: EscalationLevel = patrolEntry?.roundKey === roundKey ? patrolEntry.level : 0;
-      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: patrolEntry!.lastAt };
-      return {
-        signals: { ...signals, activity: { kind: 'blocked', reason: 'unavailable', detail } },
-        roundKey,
-        ...resolveEscalation(roundKey, curLevel, since, detail),
+
+    const workPrefix = `work:${since}:`;
+    const escalateIssue = (
+      roundKey: string,
+      issue: { failedAt: number; reason?: string | null },
+      workedAt?: number,
+      failedTurn?: true,
+    ): Observation => {
+      const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, issue.failedAt, workPrefix);
+      const clockBase = curLevel === 0 ? Math.max(issue.failedAt, baselineAt ?? 0) : curLastAt;
+      const nextAt = clockBase + attentionMs;
+      const stateSignals: PlanSignals = {
+        ...signals,
+        activity: { kind: 'blocked', reason: 'failure', ...(issue.reason ? { detail: issue.reason } : {}) },
       };
-    }
+      if (curLevel < 4 && nextAt > now) return { signals: stateSignals, nextAt, roundKey, ...(failedTurn ? { failedTurn } : {}) };
+      return {
+        signals: stateSignals,
+        roundKey,
+        ...(failedTurn ? { failedTurn } : {}),
+        ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员账号或服务商异常', workedAt),
+      };
+    };
 
     const matchesMember = (memberId: string) => !assignee || assignee === memberId;
     if (facts.live.some((turn) => matchesMember(turn.memberId) && (
@@ -798,29 +778,7 @@ export function planProgress(
         }
         if (facts.retries.some((retry) => retry.turnId === turn.id)) return { ...advancing('retry'), failedTurn: true };
         const issue = health?.status(found.memberId, viewerId).failures.find((one) => one.topicId === topic.id && one.replyId === turn.replyId && one.turnId === turn.id);
-        if (issue) {
-          // Member-health owns the immediate account-fix card; only escalate for reassignment after attentionMs.
-          const roundKey = `work:${since}:${endedAt}`;
-          const patrolEntry = patrol?.get(plan.id);
-          const sameRound = patrolEntry?.roundKey === roundKey;
-          const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
-          const workBaseline = (sameRound || (patrolEntry?.level === 0 && patrolEntry.roundKey.startsWith(`work:${since}:`)))
-            ? patrolEntry?.baselineAt : undefined;
-          const clockBase = curLevel === 0 ? Math.max(issue.failedAt, workBaseline ?? 0) : patrolEntry!.lastAt;
-          const nextAt = clockBase + attentionMs;
-          const stateSignals: PlanSignals = {
-            ...signals,
-            activity: { kind: 'blocked', reason: 'failure', ...(issue.reason ? { detail: issue.reason } : {}) },
-            ...(curLevel > 0 ? { escalation: { level: curLevel, lastAt: patrolEntry!.lastAt } } : {}),
-          };
-          if (nextAt > now) return { signals: stateSignals, nextAt, roundKey, failedTurn: true };
-          return {
-            signals: stateSignals,
-            roundKey,
-            failedTurn: true,
-            ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员账号或服务商异常', endedAt),
-          };
-        }
+        if (issue) return escalateIssue(`work:${since}:${endedAt}`, issue, endedAt, true);
         const queued = unreadAt > endedAt ? pending(unreadAt) : undefined;
         if (queued) return { ...queued, failedTurn: true };
         return { ...blocked('failure', turn.error ?? undefined), failedTurn: true };
@@ -837,37 +795,10 @@ export function planProgress(
       ? memberIssue : undefined;
     const queued = !blockedByMember || unreadAt > blockedByMember.failedAt ? pending(unreadAt) : undefined;
     if (queued) return queued;
-    if (blockedByMember) {
-      const roundKey = `work:${since}:${Math.max(signals.lastWorkAt ?? 0, lastContinuedAt)}`;
-      const patrolEntry = patrol?.get(plan.id);
-      const sameRound = patrolEntry?.roundKey === roundKey;
-      const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
-      const workBaseline = (sameRound || (patrolEntry?.level === 0 && patrolEntry.roundKey.startsWith(`work:${since}:`)))
-        ? patrolEntry?.baselineAt : undefined;
-      const clockBase = curLevel === 0 ? Math.max(blockedByMember.failedAt, workBaseline ?? 0) : patrolEntry!.lastAt;
-      const nextAt = clockBase + attentionMs;
-      const stateSignals: PlanSignals = {
-        ...signals,
-        activity: { kind: 'blocked', reason: 'failure', ...(blockedByMember.reason ? { detail: blockedByMember.reason } : {}) },
-        ...(curLevel > 0 ? { escalation: { level: curLevel, lastAt: patrolEntry!.lastAt } } : {}),
-      };
-      if (nextAt > now) return { signals: stateSignals, nextAt, roundKey };
-      return {
-        signals: stateSignals,
-        roundKey,
-        ...resolveEscalation(roundKey, curLevel, blockedByMember.failedAt, blockedByMember.reason ?? '成员账号或服务商异常', worked?.turn.endedAt ?? undefined),
-      };
-    }
-
     const roundKey = `work:${since}:${Math.max(signals.lastWorkAt ?? 0, lastContinuedAt)}`;
-    const patrolEntry = patrol?.get(plan.id);
-    const sameRound = patrolEntry?.roundKey === roundKey;
-    const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
-    const curLastAt = sameRound ? patrolEntry.lastAt : last;
-    const baselineAt = (sameRound || (patrolEntry?.level === 0 && patrolEntry.roundKey.startsWith(`work:${since}:`)))
-      ? patrolEntry?.baselineAt : undefined;
-    if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: curLastAt };
+    if (blockedByMember) return escalateIssue(roundKey, blockedByMember, worked?.turn.endedAt ?? undefined);
 
+    const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, last, workPrefix);
     const roundStart = Math.max(last, unreadAt);
     const clockBase = curLevel === 0 ? Math.max(roundStart, baselineAt ?? 0) : curLastAt;
     const nextAt = clockBase + attentionMs;
@@ -881,11 +812,8 @@ export function planProgress(
         ...resolveEscalation(roundKey, curLevel, roundStart, why, worked?.turn.endedAt ?? undefined),
       };
     }
-    if (curLevel > 0) {
-      signals.activity = { kind: 'stalled', reason: unstarted ? 'unstarted' : 'idle' };
-    } else if (!unstarted && silent) {
-      signals.activity = { kind: 'stalled', reason: 'silent' };
-    }
+    if (curLevel > 0) signals.activity = { kind: 'stalled', reason: unstarted ? 'unstarted' : 'idle' };
+    else if (!unstarted && silent) signals.activity = { kind: 'stalled', reason: 'silent' };
     return { signals, nextAt, roundKey };
   };
   return Object.assign(evaluate, { close: closeStreams });
