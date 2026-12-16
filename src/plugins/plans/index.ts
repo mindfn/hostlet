@@ -2010,6 +2010,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const why = OPEN.includes(plan.state) ? undefined : seen.trail.findLast((step) => step.what === plan.state)?.why;
         return {
           id: plan.id, title: plan.title, address: planAddress(plan), sourceMessageId: sourceId(seen.from),
+          at: noted(plan).at, dropped: plan.state === 'dropped',
           assignee: seen.assignee, waiting: seen.waiting,
           sub: [
             `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.place && seen.place.topicId !== topicId ? `在「${seen.place.title}」做` : '',
@@ -2068,6 +2069,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           text: rows.map((row) => [row.title, row.sub, row.fallbackText].filter(Boolean).join('：')).join('\n'),
           rowIds: rows.map((row) => row.id),
           rowAddresses: Object.fromEntries(rows.map((row) => [row.id, row.address])),
+          rowAnchors: Object.fromEntries(rows.filter((row) => !row.dropped).map((row) => [row.id, { title: row.title, at: row.at }])),
           rowMessages: rows.flatMap((row) => row.sourceMessageId ? [row.sourceMessageId] : []),
         });
         return [

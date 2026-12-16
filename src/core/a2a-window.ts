@@ -90,6 +90,7 @@ export function deliveryWindow(requests: Message[], background: Message[], curso
   const skipped = [...requests, ...background].filter((m) => !selection.has(m.id));
   const trees = [...groups.values()].sort((a, b) => b.latest - a.latest);
   return {
+    remainingBudget: Math.max(0, remaining),
     trees, excluded, full,
     requests: requests.filter((m) => selection.has(m.id)),
     messages: [...selection.values()].filter((m) => !pending.has(m.id)).sort((a, b) => a.seq! - b.seq!),

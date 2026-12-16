@@ -15,11 +15,11 @@ async function scene() {
   let turnN = 0;
   const turn = async (init: {
     messages: Message[]; addressed: Message[]; trigger?: Message; append?: boolean; reply?: { replyTo?: string; thread?: string };
-    opening?: boolean; skipped?: { count: number; from: number; to: number };
+    opening?: boolean; skipped?: { count: number; from: number; to: number }; remainingBudget?: number;
   }) =>
     (await t.host.runtime.serial('turn.init', {
       topicId: topic.id, turnId: `turn-input-${++turnN}`, member: ann, trigger: init.trigger ?? init.addressed[0], messages: init.messages,
-      addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening,
+      addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening, remainingBudget: init.remainingBudget,
       skipped: init.skipped, ...(init.reply ? { reply: init.reply } : {}),
     })).join('\n\n');
   // These cases compose ordinary turns of an established session; confirm an empty opening first
@@ -62,6 +62,48 @@ test('the batch for a member comes first, in sequence, with how to answer each; 
   assert.doesNotMatch(mine!, /回到：默认回复|post_message\(replyTo:|原话：/);
   assert.ok(background!.includes('主线上另一件事') && background!.includes('别处的进展'), 'other floors are background');
   assert.doesNotMatch(text, /统一答复本批/, 'one item needs no batch rule');
+  await t.close();
+});
+
+
+test('turn.context contributions share the remaining input budget as whole lines', async () => {
+  const { t, ann, owner, say, turn } = await scene();
+  const accepted: string[] = [];
+  let enabled = true;
+  t.pluginContext.hook('turn.context', () => enabled ? {
+    heading: 'A', lines: ['- 😀', '- 😀'], included: (count) => { accepted.push(`a${count}`); },
+  } : undefined);
+  t.pluginContext.hook('turn.context', () => enabled ? {
+    heading: 'B', lines: ['- 😀', '- 😀'], included: (count) => { accepted.push(`b${count}`); },
+  } : undefined);
+
+  const one = say({ from: owner, to: [ann.id], content: '请处理这件事' });
+  accepted.length = 0;
+  const single = await turn({ messages: [one], addressed: [one], remainingBudget: 22 });
+  assert.deepEqual(accepted, ['a2', 'b1']);
+  assert.ok(single.indexOf('请处理这件事') < single.indexOf('[A]'), single);
+  assert.ok(single.indexOf('[A]') < single.indexOf('[B]') && single.indexOf('[B]') < single.indexOf('未展开'), single);
+  assert.equal((single.match(/- 😀/g) ?? []).length, 3, 'emoji lines are counted as Unicode code points');
+
+  const first = say({ from: owner, to: [ann.id], content: '第一件' });
+  const second = say({ from: owner, to: [ann.id], content: '第二件' });
+  accepted.length = 0;
+  const ordinary = await turn({ messages: [first, second], addressed: [first, second], remainingBudget: 22 });
+  assert.deepEqual(accepted, ['a2', 'b1']);
+  assert.ok(ordinary.indexOf('给你的消息') < ordinary.indexOf('[A]') && ordinary.indexOf('[A]') < ordinary.indexOf('未展开'), ordinary);
+
+  accepted.length = 0;
+  const tight = await turn({ messages: [one], addressed: [one], remainingBudget: 12 });
+  assert.deepEqual(accepted, ['a1']);
+  assert.ok(tight.includes('[A]') && !tight.includes('[B]'), 'a contributor with no complete line leaves no orphan heading');
+
+  accepted.length = 0;
+  const appended = await turn({ messages: [one], addressed: [one], append: true, remainingBudget: 22 });
+  assert.ok(!appended.includes('[A]') && !appended.includes('[B]'), 'appended input does not consume turn.context');
+  assert.deepEqual(accepted, []);
+  enabled = false;
+  const disabled = await turn({ messages: [one], addressed: [one], remainingBudget: 22 });
+  assert.ok(!disabled.includes('[A]') && !disabled.includes('[B]'));
   await t.close();
 });
 

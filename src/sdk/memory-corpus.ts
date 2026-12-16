@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat as statFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import type { TurnRecord } from '../core/a2a.ts';
@@ -230,9 +230,10 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
       const text = topics.summary(topic.id).trim();
       if (text) {
         seen.set(summary, 'topics');
+        const stat = await missing(statFile(join(topic.dir, 'summary.md')));
         yield fingerprint({
           ...place, origin: originOf({ topicId: topic.id, doc: 'summary.md' }), id: summary, kind: 'page', title: '摘要', who: '摘要', text, state: 'active',
-          createdAt: topic.createdAt, updatedAt: topic.createdAt, meta: { sectionPlugin: 'topics' },
+          createdAt: topic.createdAt, updatedAt: stat?.mtimeMs ?? topic.createdAt, meta: { sectionPlugin: 'topics' },
         });
       }
     }
@@ -254,6 +255,7 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
           createdAt: topic.createdAt, updatedAt: topic.createdAt, meta: {
             sectionPlugin: owner,
             ...(item.rowIds ? { rowIds: item.rowIds } : {}),
+            ...(item.rowAnchors ? { rowAnchors: item.rowAnchors } : {}),
             ...(messages ? { rowMessages: messages } : {}),
           },
         });

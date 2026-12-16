@@ -11,6 +11,7 @@ import type {
   MemoryEngine, MemoryHit, MemoryKind, MemoryScope, MemorySearchFilters, MemorySearchMode,
   MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, RankedDoc, ToolCaller as Caller,
 } from './contracts.ts';
+import { mountMemoryAnchors } from './memory-anchors.ts';
 import { createMemoryCorpus } from './memory-corpus.ts';
 import type { MemoryCorpus, MemoryCorpusChange } from './memory-corpus.ts';
 import { whereOf } from './memory-origin.ts';
@@ -33,8 +34,8 @@ const searchFields = {
 } satisfies Record<string, Schema>;
 
 export const MEMORY_SESSION_HINT = {
-  zh: '不确定某件事是否发生过、没有明确证据时，按意图先调 memory_search，并核对结果是否仍有效、是否准确。',
-  en: 'When unsure whether something happened and lacking direct evidence, call memory_search by intent first and verify whether the results are still valid and accurate.',
+  zh: '不确定事实或要改删现有机制、约定时，先用 memory_search 搜名称或意图，回读原文并核对是否仍有效。刚定下或改了、以后还用得上的事，用 memory_note 记一句并连回原话；RFC 定稿或机主拍板时由交付方记。',
+  en: 'Before changing or removing a mechanism or agreement, or when uncertain, use memory_search by name or intent and verify the current original. Record reusable decisions and changes in one sentence with memory_note and link the source; the deliverer does this when an RFC is finalized or the owner decides.',
 } as const;
 
 export interface MemoryPluginOptions {
@@ -352,8 +353,27 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
 
   ctx.implement('memory', service);
 
-  ctx.note('session.init', { title: '按意图先查记忆并核对时效', when: '每段会话开头' });
+  ctx.note('session.init', { title: '两句常驻规则：先查记忆核对，后记可复用决定', when: '每段会话开头' });
   ctx.hook('session.init', () => ctx.get('i18n').lang() === 'en' ? MEMORY_SESSION_HINT.en : MEMORY_SESSION_HINT.zh);
+  mountMemoryAnchors(ctx, async (name, topicId, deadline) => {
+    if (closed || !opened || sync.state !== 'ready' || searches >= RANKED_SEARCHES || performance.now() >= deadline) return [];
+    searches++;
+    try {
+      return await withEngine(async () => {
+        if (closed || sync.state !== 'ready' || performance.now() >= deadline) return [];
+        await flush();
+        if (performance.now() >= deadline) return [];
+        const mode = engine.modes().find((mode) => mode.id === 'lexical')?.id;
+        if (!mode) return [];
+        const local = await engine.search(name, { mode, topicIds: [topicId], kinds: ['file', 'note', 'page'], limit: 8 });
+        if (performance.now() >= deadline) return local.hits;
+        const global = await engine.search(name, { mode, kinds: ['note', 'file', 'page'], limit: 12 });
+        return [...local.hits, ...global.hits];
+      });
+    } finally {
+      searches--;
+    }
+  });
   ctx.note('turn.ended', { title: '异步同步主题产物文件', when: '成员完成一轮后' });
 
   if (opts.skillsDir) {

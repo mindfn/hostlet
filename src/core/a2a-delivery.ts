@@ -568,7 +568,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (!prepare || withScene !== sceneNeeded) {
         prepare = prepareInput({
           topicId, turnId: live.turnId, member, opening: sceneNeeded, append: false, defaultRead: own, crossFloor: own.length !== ids.length,
-          messages: [...batch, ...(context?.messages ?? [])], skipped: context?.skipped, trees: context?.trees, full: context?.full,
+          messages: [...batch, ...(context?.messages ?? [])], skipped: context?.skipped, trees: context?.trees, full: context?.full, remainingBudget: context?.remainingBudget,
           reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
           ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}),
         }, batch);

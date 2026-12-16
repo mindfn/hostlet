@@ -1,4 +1,4 @@
-import type { TurnRecord } from '../core/a2a.ts';
+import type { TurnInit, TurnRecord } from '../core/a2a.ts';
 import type { Op } from '../core/entry.ts';
 import type { Notice } from '../core/notices.ts';
 import type { Locator, ResourceChange, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
@@ -470,6 +470,8 @@ declare module '../runtime/runtime.ts' {
     'skills.dirs': [Record<string, never>, string];
     /** Names at a topic's root that a plugin writes and keeps (`works.json`, `.claude`): storage cleanup never treats them as `other`. */
     'topic.records': [Record<string, never>, string | string[]];
+    /** Optional whole lines, placed and charged by the prompt's turn.init hook. */
+    'turn.context': [TurnInit, { heading: string; lines: string[]; included?(count: number): void }];
   }
 }
 
@@ -937,6 +939,7 @@ export interface MemoryDoc {
     size?: number;
     sectionPlugin?: string;
     rowIds?: string[];
+    rowAnchors?: Record<string, { title: string; at: number }>;
     rowMessages?: string[];
   };
 }
@@ -1141,6 +1144,7 @@ export interface MemorySourceDoc {
   text: string;
   rowIds?: string[];
   rowAddresses?: Record<string, string>;
+  rowAnchors?: Record<string, { title: string; at: number }>;
   rowMessages?: string[];
 }
 

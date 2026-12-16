@@ -278,7 +278,9 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return [...(link + block)].length + 2 + (m.replyTo ? 6 : 0);
         };
       });
-      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, trees, full, running = [], skipped, append, note, reply, defaultRead, crossFloor }) => {
+      ctx.point('turn.context', { title: '可选回合线索', group: '每一轮', about: '在消息投影的余量内按完整行补充短线索。', order: 31 });
+      ctx.hook('turn.init', async (init) => {
+        const { topicId, turnId, member, opening, trigger, messages, addressed, trees, full, running = [], skipped, append, note, reply, defaultRead, crossFloor } = init;
         const lang = currentLang();
         const en = lang === 'en';
         const isOpening = opening === true;
@@ -386,11 +388,32 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           }
           return lines.join('\n');
         };
+        const context: string[] = [];
+        let remaining = Math.min(init.remainingBudget ?? 0, 360);
+        if (!append && remaining > 0 && addressed.length) {
+          const entries = await ctx.runtime.serialBy('turn.context', init, undefined, { isolate: true });
+          for (const { value } of entries) {
+            let block = `[${value.heading}]`;
+            let cost = 2 + [...block].length;
+            let count = 0;
+            for (const line of value.lines) {
+              const size = 1 + [...line].length;
+              if (cost + size > remaining) break;
+              block += `\n${line}`;
+              cost += size;
+              count++;
+            }
+            if (!count) continue;
+            context.push(block);
+            remaining -= cost;
+            value.included?.(count);
+          }
+        }
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
         if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo && only.id === triggerId) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
           const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (replyTo=${only.id})` : `${nameOf(only, lang)} 在主线找你。（replyTo=${only.id}）`) + said(only);
-          return base + '\n\n' + left;
+          return [base, ...context, left].join('\n\n');
         }
         if (only && byPerson(only) && append) {
           const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)} replyTo=${only.id} · ${scopeTagOf(only.id)}] ${[contextFor(only), said(only)].filter(Boolean).join('\n')}`;
@@ -425,6 +448,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${directed.join('\n\n')}`];
         if (deferHint) blocks.push(deferHint);
         if (outsideHint) blocks.push(outsideHint);
+        blocks.push(...context);
         if (background.length) blocks.push(backgroundBlock(background.join('\n')));
         if (!background.length && (expanded.size || rest.length)) blocks.push(lookup);
         const head = append

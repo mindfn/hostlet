@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { TurnRecord } from '../src/core/a2a.ts';
+import type { TurnInit } from '../src/core/a2a-types.ts';
 import type { Member, Message } from '../src/core/types.ts';
 import { NoteStore } from '../src/plugins/notes/store.ts';
 import { MEMORY_SESSION_HINT, mountMemoryPlugin, resolveSource } from 'hostlet/sdk';
@@ -227,6 +228,308 @@ test('enabling an unscoped section provider discovers its existing content witho
   await json(t, '/api/plugins/unscoped/switch', 'POST', { action: 'enable' });
   assert.deepEqual((await memory.search('PlainVega', { mode: 'lexical' })).hits.map((hit) => hit.id), ['page:' + place + ':plain']);
   assert.equal(reads, 0);
+});
+
+test('memory anchors add verify-only pointers for explicit new-input identifiers and respect cooldowns', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const rt = t.host.runtime;
+  const member = t.members.save({ name: 'AnchorAnn', handle: 'anchor-ann', adapter: 'echo' });
+  const otherMember = t.members.save({ name: 'AnchorBob', handle: 'anchor-bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '锚点主题', summary: 'ownsummary_mech 只在本文主题摘要里' });
+  const memory = memoryOf(t);
+
+  const note = notesOf(t).add({ topicId: null, who: 'Tester', authorId: 'owner', title: 'defer_message 机制', text: 'defer_message 的正文细节不应进入提示' });
+  const pluginNote = notesOf(t).add({ topicId: null, who: 'Tester', authorId: 'owner', title: 'fts-tree 记忆插件', text: 'fts-tree 的正文细节不应进入提示' });
+  mkdirSync(join(topic.dir, 'artifacts'), { recursive: true });
+  writeFileSync(join(topic.dir, 'artifacts', 'rfc-anchor.md'), '# 锚点机制\n\nanchor_mech 的正文细节不应进入提示。\n');
+  writeFileSync(join(topic.dir, 'artifacts', 'rfc-local.md'), '# 本地机制\n\nlocalrfc_mech 只在正文准确定位当前 RFC。\n');
+  const foreignTopic = t.topics.create({ title: '外部顺带提及' });
+  mkdirSync(join(foreignTopic.dir, 'artifacts'), { recursive: true });
+  writeFileSync(join(foreignTopic.dir, 'artifacts', 'foreign-unrelated.md'), '# 无关案卷\n\ndefer_message 只是正文顺带提及，不能凭这个入选。\n');
+  writeFileSync(join(foreignTopic.dir, 'artifacts', 'other.md'), '# block layout\n');
+  for (let index = 0; index < 3; index++) {
+    notesOf(t).add({ topicId: null, who: 'Tester', title: `localrfc_mech 干扰 ${index}`, text: 'localrfc_mech 干扰笔记' });
+  }
+  const retired = notesOf(t).add({ topicId: null, who: 'Tester', title: 'retired_mech', text: 'retired_mech' });
+  notesOf(t).update(retired.id, { state: 'retired' });
+  const replaced = notesOf(t).add({ topicId: null, who: 'Tester', title: 'replaced_mech', text: 'replaced_mech' });
+  notesOf(t).update(replaced.id, { replacedBy: note.id });
+  const archivedTopic = t.topics.create({ title: '归档笔记主题' });
+  notesOf(t).add({ topicId: archivedTopic.id, who: 'Tester', title: 'archived_mech', text: 'archived_mech' });
+  t.topics.archive(archivedTopic.id);
+  const summaryTopic = t.topics.create({ title: '其他摘要主题', summary: 'othersummary_mech 的摘要正文细节不应进入提示' });
+  for (let index = 0; index < 4; index++) {
+    notesOf(t).add({
+      topicId: null, who: 'Tester',
+      title: index === 0 ? `shared_mech ${'界'.repeat(80)}\u0007` : `shared_mech 线索 ${index}`,
+      text: `shared_mech 正文 ${index}`,
+    });
+  }
+  await memory.rebuild();
+  await waitMemoryState(memory);
+
+  let turnN = 0;
+  const say = (content: string) => t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content });
+  const initFor = (message: Message, turnId = `memory-anchor-${++turnN}`, overrides: Partial<TurnInit> = {}): TurnInit => ({
+    ...overrides,
+    topicId: overrides.topicId ?? topic.id, turnId, member: overrides.member ?? member,
+    messages: overrides.messages ?? [message], addressed: overrides.addressed ?? [message.id],
+    append: overrides.append ?? false, remainingBudget: overrides.remainingBudget ?? 360,
+  });
+  const anchors = async (init: TurnInit) => {
+    const blocks = (await rt.serialBy('turn.context', init, 'fts-tree')).flatMap(({ value }) => value ? [value] : []);
+    for (const value of blocks) value.included?.(value.lines.length);
+    return blocks.map((value) => [value.heading, ...value.lines].join('\n')).join('\n');
+  };
+  const anchorsFor = async (content: string, overrides: Partial<TurnInit> = {}) => anchors(initFor(say(content), undefined, overrides));
+
+  const firstMessage = say('请核对 defer_message 和 fts-tree。');
+  const firstInit = initFor(firstMessage, 'memory-anchor-cooldown');
+  const first = await anchors(firstInit);
+  assert.match(first, /记忆线索：仅供核对，未读原文/);
+  assert.ok(first.includes(note.id), first);
+  assert.ok(first.includes(pluginNote.id), first);
+  assert.ok(!first.includes('正文细节'), first);
+  assert.equal((first.match(/defer_message/g) ?? []).length, 1, 'only the pointer title mentions the mechanism');
+  assert.equal(await anchors(firstInit), first, 'recomposing the same turn keeps the cues');
+
+  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: firstInit.turnId, dispatchedAt: Date.now() });
+  assert.equal(await anchorsFor('请再核对 defer_message。'), '', 'a dispatched member/topic/id tuple cools down for 24h');
+  const otherInit = initFor(say('请核对 defer_message。'), `memory-anchor-${++turnN}`, { member: otherMember });
+  assert.ok((await anchors(otherInit)).includes(note.id), 'another member is not cooled down');
+  const otherTopic = t.topics.create({ title: '另一主题' });
+  const otherTopicMessage = t.messages.publish({ topicId: otherTopic.id, from: owner, to: [member.id], content: '请核对 defer_message。' });
+  assert.ok((await anchors(initFor(otherTopicMessage, `memory-anchor-${++turnN}`, { topicId: otherTopic.id }))).includes(note.id), 'another topic is not cooled down');
+
+  let now = Date.now();
+  ctx.mock.method(Date, 'now', () => now);
+  now += 23 * 3_600_000;
+  assert.equal(await anchorsFor('二十三小时后核对 defer_message。'), '', 'the tuple is still suppressed at 23h');
+  now += 3_600_000;
+  assert.ok((await anchorsFor('请再次核对 defer_message。')).includes(note.id), 'the tuple is shown again at 24h');
+
+  const artifact = await anchorsFor('请核对 `anchor_mech`。');
+  assert.ok(artifact.includes('rfc-anchor.md') || artifact.includes('file:'), artifact);
+  assert.ok(!artifact.includes('正文细节'), artifact);
+  const endedMessage = say('请核对 `anchor_mech`。');
+  const endedInit = initFor(endedMessage, 'memory-anchor-ended');
+  assert.ok((await anchors(endedInit)).includes('rfc-anchor.md'));
+  rt.emit('turn.ended', {
+    turn: {
+      id: endedInit.turnId, topicId: topic.id, memberId: member.id, status: 'completed', origin: 'host',
+      replyId: endedMessage.id, inputText: '', model: null, usage: null, error: null, depth: 0,
+      startedAt: endedMessage.createdAt, endedAt: Date.now(), dispatchedAt: null, sessionId: null,
+    },
+  });
+  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: endedInit.turnId, dispatchedAt: Date.now() });
+  assert.ok((await anchorsFor('请核对 `anchor_mech`。')).includes('rfc-anchor.md'), 'an ended turn cannot commit a late dispatch');
+  assert.equal(await anchorsFor('没有命中 `missing_mech`。'), '', 'no header on a miss');
+  assert.equal(await anchorsFor('请核对 defer_message。', { append: true }), '', 'append input is not augmented');
+  assert.equal(
+    await anchorsFor('```\n`defer_message`\n```\n> quoted_unregistered\nhttps://example.invalid/`defer_message`'),
+    '',
+    'fenced snippets, unregistered text and URLs are not cues',
+  );
+  assert.ok((await anchorsFor('> defer_message 留给下一轮独立开回合')).includes(note.id), 'a selected quote in addressed input can carry the tool name');
+  const background = say('背景里提到 `anchor_mech`。');
+  const addressed = say('这条没有标识符。');
+  assert.equal(await anchors(initFor(addressed, undefined, { messages: [background, addressed] })), '', 'only addressed messages are cues');
+  const floorRoot = say('同一层查看记忆线索。');
+  t.messages.publish({ topicId: topic.id, from: owner, content: `前面已贴 ${note.id}`, replyTo: floorRoot.id });
+  const later = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], replyTo: floorRoot.id, content: '请核对 defer_message。' });
+  assert.equal(await anchors(initFor(later)), '', 'links already visible before the addressed reply are not repeated');
+  const beforeFuture = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], replyTo: floorRoot.id, content: '请核对 `anchor_mech`。' });
+  t.messages.publish({ topicId: topic.id, from: owner, content: '未来才贴 rfc-anchor.md', replyTo: floorRoot.id });
+  assert.ok((await anchors(initFor(beforeFuture))).includes('rfc-anchor.md'), 'a later link cannot suppress history before the addressed reply');
+
+  assert.equal(await anchorsFor('数值 0.440 不是标识符。'), '', 'bare decimals are not cues');
+  assert.equal(await anchorsFor('核对 `block`。'), '', 'an unregistered simple word cannot select an unrelated foreign report');
+  assert.ok(!first.includes('foreign-unrelated'), 'a foreign artifact body mention alone is not evidence');
+  const localRfc = await anchorsFor('请核对 `localrfc_mech`。');
+  assert.ok(localRfc.includes('rfc-local.md') || localRfc.includes('file:'), localRfc);
+  assert.ok(!localRfc.includes('干扰笔记'), 'surrounding global notes do not crowd out the local RFC');
+  for (const cue of ['retired_mech', 'replaced_mech', 'archived_mech', 'ownsummary_mech']) {
+    assert.equal(await anchorsFor(`请核对 \`${cue}\`。`), '', `${cue} is filtered`);
+  }
+  const otherSummary = await anchorsFor('请核对 `othersummary_mech`。');
+  assert.ok(otherSummary.includes(`page:${summaryTopic.id}:summary`), otherSummary);
+  assert.ok(!otherSummary.includes('摘要正文细节'), otherSummary);
+  const partialInit = initFor(say('部分采用 `shared_mech`。'), 'memory-anchor-partial');
+  const partialBlock = (await rt.serialBy('turn.context', partialInit, 'fts-tree')).flatMap(({ value }) => value ? [value] : [])[0]!;
+  assert.ok(partialBlock.lines.length > 1, partialBlock.lines.join('\n'));
+  const partialId = partialBlock.lines[0]!.match(/note_[\w-]+/)![0];
+  partialBlock.included?.(1);
+  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: partialInit.turnId, dispatchedAt: Date.now() });
+  const afterPartial = await anchorsFor('再次核对 `shared_mech`。');
+  assert.ok(!afterPartial.includes(partialId), 'only the accepted leading line cools down');
+  assert.ok(afterPartial.includes('shared_mech'), 'unaccepted lines remain eligible');
+
+  const capped = await anchorsFor('请核对 `shared_mech`。');
+  const lines = capped.split('\n').filter((line) => line.startsWith('- '));
+  assert.ok(lines.length > 0 && lines.length <= 3, capped);
+  assert.ok(!capped.includes('\u0007') && capped.split('\n').every((line) => !line.includes('  ')), capped);
+  ctx.mock.method(t.topics, 'pluginEnabled', () => false);
+  assert.equal(await anchorsFor('请核对 `anchor_mech`。'), '', 'a topic-level disabled memory plugin contributes nothing');
+});
+
+test('memory anchors reach real echo turns only within the remaining input budget', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const member = t.members.save({ name: 'BudgetAnn', handle: 'budget-ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '预算锚点' });
+  const note = notesOf(t).add({ topicId: null, who: 'Tester', title: 'budget_mech 机制', text: 'budget_mech 的正文不应进入提示' });
+  await memoryOf(t).rebuild();
+  await waitMemoryState(memoryOf(t));
+
+  t.a2a.send({ topicId: topic.id, from: owner, content: '请核对 `budget_mech`', targets: [member.id] });
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'echo consumes trigger');
+  const input = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.ok(input.indexOf('请核对 `budget_mech`') < input.indexOf(note.id), input);
+  assert.ok(input.indexOf(note.id) < input.indexOf('未展开'), input);
+  assert.ok(!input.includes('正文不应进入提示'), input);
+
+  t.config.set('settings', 'a2a.inputBudget', 1);
+  const tightTopic = t.topics.create({ title: '无余量锚点' });
+  t.a2a.send({ topicId: tightTopic.id, from: owner, content: '请核对 `budget_mech`', targets: [member.id] });
+  await until(() => t.a2a.turns(tightTopic.id)[0]?.status === 'completed', 'echo consumes tight-budget trigger');
+  const tight = t.a2a.turns(tightTopic.id)[0]!.inputText;
+  assert.ok(tight.includes('请核对 `budget_mech`'), tight);
+  assert.ok(!tight.includes(note.id) && !tight.includes('记忆线索'), tight);
+});
+
+test('memory anchors use provider row anchors and skip unrelated pages and opening rows', async (ctx) => {
+  let place = '';
+  const provider: Plugin = {
+    name: 'fixture-row-anchors',
+    start(ctx) {
+      ctx.hook('memory.sources', () => ({
+        docs: (topicId) => topicId !== place ? [] : [
+          {
+            id: 'rows', title: 'Rows', text: 'row_mech open_mech 验收 row_mech',
+            rowIds: ['plan_row'], rowAddresses: { plan_row: 'plans/plan_row' },
+            rowAnchors: { plan_row: { title: 'row_mech open_mech 验收', at: 1_700_000_000_000 } },
+          },
+          { id: 'unrelated', title: 'Unrelated', text: 'row_mech plain mention' },
+        ],
+      }));
+    },
+  };
+  const t = await testHost(undefined, [provider]);
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const rt = t.host.runtime;
+  const member = t.members.save({ name: 'RowAnn', handle: 'row-ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '行锚点' });
+  place = topic.id;
+  mkdirSync(join(topic.dir, 'artifacts'), { recursive: true });
+  writeFileSync(join(topic.dir, 'artifacts', 'rfc-mechanisms.md'), '# 机制\n\nrow_mech other_mech\n');
+  await memoryOf(t).rebuild();
+  await waitMemoryState(memoryOf(t));
+  const say = (content: string) => t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content });
+  const anchors = async (message: Message, turnId: string, opening = false) => {
+    const blocks = (await rt.serialBy('turn.context', {
+      topicId: topic.id, turnId, member, messages: [message], addressed: [message.id], append: false, opening,
+    }, 'fts-tree')).flatMap(({ value }) => value ? [value] : []);
+    for (const value of blocks) value.included?.(value.lines.length);
+    return blocks.map((value) => [value.heading, ...value.lines].join('\n')).join('\n');
+  };
+
+  const shown = await anchors(say('请核对 `row_mech`。'), 'memory-anchor-rows');
+  assert.ok(shown.includes('plan_row'), shown);
+  assert.ok(!shown.includes('rfc-mechanisms.md'), 'the more specific row title precedes an incidental RFC body mention');
+  assert.ok(!shown.includes('unrelated') && !shown.includes('plain mention'), shown);
+  assert.equal(await anchors(say('开场核对 `open_mech`。'), 'memory-anchor-rows-opening', true), '', 'current-topic opening rows are already in opening context');
+  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: 'memory-anchor-rows', dispatchedAt: Date.now() });
+  const rfc = await anchors(say('请核对 `other_mech`。'), 'memory-anchor-rfc');
+  assert.ok(rfc.includes('rfc-mechanisms.md'), rfc);
+});
+
+test('memory anchors fail open when the engine lookup errors', async (ctx) => {
+  let releaseStalled: (result: MemorySearchResult<never>) => void = () => {};
+  const stalled = new Promise<MemorySearchResult<never>>((resolve) => { releaseStalled = resolve; });
+  let stalledSettled = false;
+  void stalled.then(() => { stalledSettled = true; });
+  const engine: MemoryEngine = {
+    id: 'anchor-error', title: 'Anchor error', about: 'Lookup failure fixture',
+    open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+    modes: () => [{ id: 'lexical', label: 'Lexical' }],
+    search: (query) => query === 'slow_mech' ? stalled : Promise.reject(new Error('lookup boom')),
+    status: () => ({ state: 'ready', label: 'Ready' }),
+  };
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const member = t.members.save({ name: 'ErrAnn', handle: 'err-ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '错误记忆' });
+  const errors: string[] = [];
+  const previous = t.host.runtime.onError;
+  t.host.runtime.onError = (where, error) => { errors.push(`${where}: ${String(error)}`); };
+  await mountCustomMemory(t, 'anchor-error-memory', engine);
+  await waitMemoryState(memoryOf(t));
+  const message = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content: '请核对 defer_message。' });
+  const result = await t.host.runtime.serialBy('turn.context', {
+    topicId: topic.id, turnId: 'memory-anchor-error', member, messages: [message], addressed: [message.id], append: false,
+  }, 'anchor-error-memory');
+  assert.deepEqual(result, []);
+  assert.ok(errors.some((line) => line.includes('memory anchors') && line.includes('lookup boom')), errors.join('\n'));
+  const slowMessage = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content: '请核对 `slow_mech`。' });
+  try {
+    const slow = await t.host.runtime.serialBy('turn.context', {
+      topicId: topic.id, turnId: 'memory-anchor-slow', member, messages: [slowMessage], addressed: [slowMessage.id], append: false,
+    }, 'anchor-error-memory');
+    assert.deepEqual(slow, []);
+    assert.equal(stalledSettled, false, 'the optional hook does not wait for a hung engine search');
+    const delivered = await t.host.runtime.serial('turn.init', {
+      topicId: topic.id, turnId: 'memory-anchor-slow-prompt', member, messages: [slowMessage], addressed: [slowMessage.id], append: false, remainingBudget: 360,
+    });
+    assert.ok(delivered.join('\n').includes('请核对 `slow_mech`。'), 'prompt delivery continues without the optional memory block');
+    assert.equal(stalledSettled, false, 'prompt delivery does not wait for a hung engine search');
+  } finally {
+    releaseStalled({ by: 'lexical', total: 0, hits: [] });
+    await stalled;
+  }
+  t.host.runtime.onError = previous;
+});
+
+test('memory anchors skip lookup while the memory index is not ready', async (ctx) => {
+  let releaseOpen: () => void = () => {};
+  const openGate = new Promise<void>((resolve) => { releaseOpen = resolve; });
+  let searches = 0;
+  const engine: MemoryEngine = {
+    id: 'anchor-pending', title: 'Anchor pending', about: 'Pending index fixture',
+    open: () => openGate, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+    modes: () => [{ id: 'lexical', label: 'Lexical' }],
+    search: () => { searches++; return Promise.resolve({ by: 'lexical', total: 0, hits: [] }); },
+    status: () => ({ state: 'ready', label: 'Ready' }),
+  };
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const member = t.members.save({ name: 'PendingAnn', handle: 'pending-ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '未就绪记忆' });
+  await t.host.runtime.disable('fts-tree');
+  await t.host.runtime.load({
+    name: 'anchor-pending-memory',
+    start(ctx) {
+      mountMemoryPlugin(ctx, { dir: join(t.home, 'data', 'anchor-pending-memory', 'index'), engine });
+    },
+  });
+  const message = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content: '请核对 defer_message。' });
+  let result: unknown[] = [];
+  try {
+    result = await t.host.runtime.serialBy('turn.context', {
+      topicId: topic.id, turnId: 'memory-anchor-pending', member, messages: [message], addressed: [message.id], append: false,
+    }, 'anchor-pending-memory');
+  } finally {
+    releaseOpen();
+  }
+  assert.deepEqual(result, []);
+  assert.equal(searches, 0, 'a not-ready memory index is skipped without querying the engine');
+  await waitMemoryState(memoryOf(t));
 });
 
 test('unique memory group switches plugins cleanly, swapping tools, ops, console PDL, session hint, and skills', async (test) => {
