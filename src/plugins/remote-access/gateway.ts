@@ -13,6 +13,8 @@ const shell = new Map([
   ['/apple-touch-icon.png', 'image/png'], ['/icon-192.png', 'image/png'], ['/icon-512.png', 'image/png'],
   ['/favicon.svg', 'image/svg+xml'],
 ]);
+// Public icon and manifest assets must remain cacheable: iOS's Home Screen icon fetcher drops icons served with no-store.
+const cacheableShell = new Set(['/manifest.webmanifest', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png', '/favicon.svg']);
 
 function json(res: ServerResponse, status: number, data: object) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(data));
@@ -68,6 +70,14 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       return json(res, 403, { error: '只接受当前入口的同源请求' });
     }
     if (raw.headers.authorization) return json(res, 403, { error: '网关仅接受设备凭据' });
+    if (read && cacheableShell.has(path)) {
+      const body = readFileSync(join(assets, path));
+      res.setHeader('cache-control', 'public, max-age=3600');
+      res.setHeader('content-type', shell.get(path)!);
+      res.setHeader('content-length', String(body.length));
+      res.end(raw.method === 'HEAD' ? undefined : body);
+      return;
+    }
     if (read && (path === '/pair' || path === '/pair/' || path === '/pair.js')) {
       const script = path === '/pair.js';
       const content = readFileSync(join(dir, 'public', script ? 'pair.js' : 'pair.html'), 'utf8');

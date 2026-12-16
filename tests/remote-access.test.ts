@@ -756,3 +756,64 @@ test('re-pairing with the same clientId on the same origin replaces the previous
   assert.deepEqual(listed.map(d => d.id).sort(), [otherId, secondId].sort());
   for (const item of listed) assert.equal('clientId' in item, false, 'internal clientId is not exposed in device list');
 });
+
+test('gateway serves cacheable opaque PWA icons and manifest before and after pairing, while keeping dynamic responses no-store', integration, async t => {
+  const { f, url, local, phone } = await started(t);
+  t.after(() => f.close());
+
+  const iconBytes = readFileSync(join(import.meta.dirname, '../console/apple-touch-icon.png'));
+  // PNG IHDR: bytes 16..20 width, 20..24 height, byte 25 color type (2 = truecolor RGB without alpha).
+  assert.equal(iconBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(iconBytes.readUInt32BE(16), 180);
+  assert.equal(iconBytes.readUInt32BE(20), 180);
+  assert.equal(iconBytes[25], 2, 'apple-touch-icon.png must be opaque RGB without alpha transparency');
+
+  assert.match(readFileSync(join(import.meta.dirname, '../console/index.html'), 'utf8'),
+    /<link rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon\.png\?v=3">/);
+  assert.match((await phone.read('/pair')).text,
+    /<link rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon\.png\?v=3">/);
+
+  const checkCacheable = async (c: ReturnType<typeof client>, path: string, expectedType: string) => {
+    const get = await c.open(path);
+    const chunks: Buffer[] = [];
+    for await (const chunk of get) chunks.push(Buffer.from(chunk));
+    assert.equal(get.statusCode, 200, path);
+    assert.equal(get.headers['cache-control'], 'public, max-age=3600', path);
+    assert.equal(get.headers['content-type'], expectedType, path);
+    assert.equal(get.headers['set-cookie'], undefined, path);
+    assert.equal(Number(get.headers['content-length']), Buffer.concat(chunks).length, path);
+
+    const head = await c.open(path, 'HEAD');
+    const headChunks: Buffer[] = [];
+    for await (const chunk of head) headChunks.push(Buffer.from(chunk));
+    assert.equal(head.statusCode, 200, 'HEAD ' + path);
+    assert.equal(head.headers['cache-control'], 'public, max-age=3600', 'HEAD ' + path);
+    assert.equal(Number(head.headers['content-length']), Buffer.concat(chunks).length, 'HEAD ' + path);
+    assert.equal(Buffer.concat(headChunks).length, 0, 'HEAD ' + path);
+  };
+
+  for (const [path, mime] of [
+    ['/apple-touch-icon.png?v=3', 'image/png'],
+    ['/icon-192.png', 'image/png'],
+    ['/icon-512.png', 'image/png'],
+    ['/favicon.svg', 'image/svg+xml'],
+    ['/manifest.webmanifest', 'application/manifest+json'],
+  ] as const) {
+    await checkCacheable(phone, path, mime);
+  }
+
+  const pairRes = await phone.open('/pair');
+  pairRes.resume();
+  assert.equal(pairRes.headers['cache-control'], 'no-store');
+
+  const pairedRes = await phone.pair((await local.start()).code);
+  assert.equal(pairedRes.status, 200);
+  const paired = client(url, remote, pairedRes.cookie!.split(';')[0]!);
+  await checkCacheable(paired, '/apple-touch-icon.png?v=3', 'image/png');
+  await checkCacheable(paired, '/manifest.webmanifest', 'application/manifest+json');
+
+  const apiRes = await paired.open('/api/devices');
+  apiRes.resume();
+  assert.equal(apiRes.statusCode, 200);
+  assert.equal(apiRes.headers['cache-control'], 'no-store');
+});

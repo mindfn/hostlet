@@ -9,7 +9,7 @@ test('console serves Hostlet favicons and declares a two-tone workspace wordmark
   assert.match(indexHtml, /<title>Hostlet<\/title>/);
   assert.match(indexHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="\/favicon\.svg\?v=\d+">/);
   assert.match(indexHtml, /<link\s+rel="icon"\s+href="\/favicon\.ico\?v=\d+"\s+sizes="any">/);
-  assert.match(indexHtml, /<link\s+rel="apple-touch-icon"\s+href="\/apple-touch-icon\.png">/);
+  assert.match(indexHtml, /<link\s+rel="apple-touch-icon"\s+sizes="180x180"\s+href="\/apple-touch-icon\.png\?v=\d+">/);
 
   const theme = JSON.parse(readFileSync(fileURLToPath(new URL('../console/theme/theme.json', import.meta.url)), 'utf8'));
   const navProps = theme.pdl.views['nav.workspace.shell'].blocks[0].props;
