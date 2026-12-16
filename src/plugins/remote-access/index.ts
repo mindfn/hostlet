@@ -128,7 +128,7 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: ({ command }) => driver.deploy(command),
     }));
     ctx.effect(entry.op({
-      name: 'remote.server_attach', about: '登记一台已有反向代理的服务器：反代已把一个 HTTPS 子域转到服务器的回环端口，插件只检查 SSH 免密登录和该端口空闲，之后保持 SSH 反向转发。不改服务器上的任何配置。',
+      name: 'remote.server_attach', about: '登记一台已有反向代理的服务器：反代已把一个 HTTPS 域名或公网 IP（可带端口）转到服务器的回环端口，插件只检查 SSH 免密登录和该端口空闲，之后保持 SSH 反向转发。不改服务器上的任何配置。',
       input: object({
         command: { type: 'string', maxLength: 512 }, hostname: { type: 'string' }, remotePort: { type: 'integer' },
       }, ['command', 'hostname', 'remotePort']),
