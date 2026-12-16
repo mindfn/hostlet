@@ -82,6 +82,33 @@ function hlLiveTouchActivity(t, turn, now) {
   turn._actRank = ++HL_LIVE_ACTIVITY_RANK;
   return moved;
 }
+function hlSameValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!hlSameValue(a[i], b[i])) return false;
+    return true;
+  }
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !hlSameValue(a[k], b[k])) return false;
+  }
+  return true;
+}
+function hlIsSimpleStreamPart(p) {
+  return !!p && (p.type === 'text' || p.type === 'thinking' || p.type === 'tool');
+}
+function hlHasStructuredPartChange(prev, next) {
+  const a = prev || [], b = next || [], n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (hlSameValue(a[i], b[i])) continue;
+    if (!hlIsSimpleStreamPart(a[i]) || !hlIsSimpleStreamPart(b[i])) return true;
+  }
+  return false;
+}
 function hlStreamMarkDirty() { HL_STREAM_DIRTY = true; HL_STREAM_FAST = false; }
 function hlStreamTouch(mid) { if (mid) HL_STREAM_ROW.touch(mid); }
 function hlStreamTouchFast(mid) {
@@ -1130,10 +1157,10 @@ function hlConnect() {
     return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;
   });
   on('turn.model', function (d) {
-    const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId]; if (!turn || turn.turnId !== d.turnId) return false;
-    const changed = turn.model !== d.model;
+    const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];
+    if (!turn || turn.turnId !== d.turnId || turn.model === d.model) return false;
     turn.model = d.model;
-    const moved = changed && hlLiveTouchActivity(t, turn, Date.now());
+    const moved = hlLiveTouchActivity(t, turn, Date.now());
     hlRunTouchMember(turn.memberId);
     if (moved) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
@@ -1150,14 +1177,18 @@ function hlConnect() {
     }
     let changed = false;
     if (d.part) {
-      if (!part || !hlNewerStreamPart(part, d.part)) { turn.parts[d.index] = d.part; changed = true; }
+      if (!part || !hlNewerStreamPart(part, d.part)) {
+        changed = !part || !hlSameValue(part, d.part);
+        if (changed) turn.parts[d.index] = d.part;
+      }
     } else {
       const added = d.delta.slice(part.text.length - offset);
       if (added) { part.text += added; changed = true; }
     }
-    const moved = changed && hlLiveTouchActivity(t, turn, Date.now());
+    if (!changed) return false;
+    const moved = hlLiveTouchActivity(t, turn, Date.now());
     if (typeof hlViewShown === 'function' && hlViewShown('run')) hlRunTouchMember(turn.memberId);
-    if (moved || (d.part && d.part.type !== 'text' && d.part.type !== 'thinking' && d.part.type !== 'tool')) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
+    if (moved || (d.part && !hlIsSimpleStreamPart(d.part))) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
   });
   on('turn.ended', function (d) {
@@ -1208,10 +1239,13 @@ function hlConnect() {
     if (m.status === 'processing' || m.seq === null) {
       const turn = t?.live[m.id];
       if (turn && turn.turnId === m.turnId) {
+        if (hlSameValue(turn.parts, m.parts)) return false;
+        const structural = hlHasStructuredPartChange(turn.parts, m.parts);
         turn.parts = m.parts;
-        hlLiveTouchActivity(t, turn, Date.now());
+        const moved = hlLiveTouchActivity(t, turn, Date.now());
         hlSyncChanged(t);
-        hlStreamMarkDirty();
+        if (moved || structural) { hlStreamMarkDirty(); hlStreamTouch(m.id); }
+        else hlStreamTouchFast(m.id);
         return true;
       }
       return false;

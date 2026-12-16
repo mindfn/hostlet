@@ -18458,3 +18458,145 @@ test('streaming turns float old floors on start, refresh activity on 30s window 
   assert.deepEqual(mids(), ['recent', 'm5', 'f1', 'f1_r1', 'fresh_live', 'f2', 'live_b'],
     'freshly loaded live reply (startedAt 170000) floats old floor f1 below m5 (165000) while staying above f2/live_b (212000)');
 });
+
+test('same-floor mixed saved/live replies share unified activity order across stream and hlFloorReplies, and identical replays do not advance activity or redraw', () => {
+  const { run } = messageNavigation();
+  run(`
+    let clock = 100000;
+    Date.now = () => clock;
+    const listeners = new Map();
+    globalThis.EventSource = class {
+      addEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).concat(fn)); }
+      close() {}
+    };
+    globalThis.setInterval = () => 0;
+    hlRender = () => {};
+    hlDrawSoon = () => {};
+    hlParticipantsReadSoon = () => {};
+    hlParticipantsRead = () => {};
+    hlRunTouchMember = () => {};
+    hlRunTouchAll = () => {};
+    hlEnsureFloor = () => {};
+    hlListen();
+    const emit = (type, data) => (listeners.get(type) || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
+
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'a', name: 'A', handle: 'a', enabled: true, kind: 'agent' },
+      { id: 'b', name: 'B', handle: 'b', enabled: true, kind: 'agent' },
+    ];
+    fixtureTopics([{ id: 'top_mix', title: '同楼混合', archivedAt: null }]);
+    HL.topic = {
+      id: 'top_mix', chatView: 'floors', text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(['head']), closedFloors: new Set(), revealedFloors: new Map(), expandedRetries: new Set(), foldSeq: 2,
+      messages: [
+        { id: 'head', seq: 1, createdAt: 1000, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+        { id: 'trigger', seq: 2, createdAt: 2000, from: { kind: 'member', id: 'owner' }, content: '触发', parts: [], thread: 'head', replyTo: 'head' },
+      ],
+    };
+    const state = () => {
+      const dom = VM.hlStream().items.map((i) => i.mid);
+      const replies = hlFloorReplies(HL.topic, 'head').map((e) => e.m.id);
+      HL_STREAM_DIRTY = false;
+      HL_STREAM_FAST = false;
+      return { dom, replies };
+    };
+    globalThis._mix = { emit, state, setClock: (v) => { clock = v; } };
+  `);
+  const state = () => JSON.parse(run('JSON.stringify(_mix.state())'));
+
+  // 1. Two concurrent live replies A and B start in head; then saved reply C arrives in the same floor.
+  run(`
+    _mix.emit('turn.started', { turn: { turnId: 'ta', topicId: 'top_mix', messageId: 'A', memberId: 'a', thread: 'head', replyTo: 'trigger', startedAt: 100000, parts: [{ type: 'text', text: 'alpha' }] } });
+    _mix.emit('turn.started', { turn: { turnId: 'tb', topicId: 'top_mix', messageId: 'B', memberId: 'b', thread: 'head', replyTo: 'trigger', startedAt: 100000, parts: [{ type: 'text', text: 'beta' }] } });
+  `);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'A', 'B'], replies: ['trigger', 'A', 'B'] });
+
+  run(`
+    _mix.setClock(105000);
+    _mix.emit('message.appended', { message: { id: 'C', topicId: 'top_mix', seq: 3, createdAt: 105000, from: { kind: 'member', id: 'owner' }, content: '插话C', parts: [], thread: 'head', replyTo: 'head' } });
+  `);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'A', 'B', 'C'], replies: ['trigger', 'A', 'B', 'C'] },
+    'newer saved reply C stays below live A and B while their anchors are still seq 2');
+
+  // 2. Within 30s, A streams new text -> stays above C.
+  run(`
+    _mix.setClock(112000);
+    _mix.emit('turn.stream', { topicId: 'top_mix', turnId: 'ta', messageId: 'A', index: 0, offset: 5, delta: ' 12s' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), false);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'A', 'B', 'C'], replies: ['trigger', 'A', 'B', 'C'] });
+
+  // 3. Past 30s, A streams new text -> floats below C (order B, C, A) and stays there when A ends at seq 4.
+  run(`
+    _mix.setClock(131000);
+    _mix.emit('turn.stream', { topicId: 'top_mix', turnId: 'ta', messageId: 'A', index: 0, offset: 9, delta: ' 31s' });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), true);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'B', 'C', 'A'], replies: ['trigger', 'B', 'C', 'A'] });
+
+  run(`
+    _mix.setClock(132000);
+    _mix.emit('turn.ended', {
+      turn: { id: 'ta', topicId: 'top_mix', memberId: 'a', replyId: 'A', startedAt: 100000, endedAt: 132000, status: 'completed' },
+      message: { id: 'A', topicId: 'top_mix', seq: 4, createdAt: 132000, from: { kind: 'member', id: 'a' }, content: 'alpha 12s 31s', parts: [], thread: 'head', replyTo: 'trigger', turnId: 'ta', status: 'completed' },
+    });
+  `);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'B', 'C', 'A'], replies: ['trigger', 'B', 'C', 'A'] },
+    'settled A (seq 4) stays at bottom; older live B (anchor seq 2) does not sit beneath settled A');
+
+  // 4. Folded floor uses the exact same reply order and keeps live B + latest saved A visible cleanly.
+  run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 1 },
+    ] }] };
+    HL.topic.openFloors.clear();
+    HL.topic.foldSeq = 4;
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'B', 'floor:omit:head:0', 'A'], replies: ['trigger', 'B', 'C', 'A'] },
+    'folded floor keeps live B, its trigger, and tail A while omitting C between B and A');
+  run(`A.hlFloorExpandRun({ mid: 'head', start: 2, end: 3 });`);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'B', 'C', 'A'], replies: ['trigger', 'B', 'C', 'A'] },
+    'expanding omitted run uses the exact same reply indices and reveals C between B and A');
+  run(`HL.topic.openFloors.add('head'); hlStreamMarkDirty();`);
+
+  // 5. Ending B at seq 5 moves B to the bottom (C, A, B).
+  run(`
+    _mix.setClock(133000);
+    _mix.emit('turn.ended', {
+      turn: { id: 'tb', topicId: 'top_mix', memberId: 'b', replyId: 'B', startedAt: 100000, endedAt: 133000, status: 'completed' },
+      message: { id: 'B', topicId: 'top_mix', seq: 5, createdAt: 133000, from: { kind: 'member', id: 'b' }, content: 'beta', parts: [], thread: 'head', replyTo: 'trigger', turnId: 'tb', status: 'completed' },
+    });
+  `);
+  assert.deepEqual(state(), { dom: ['head', 'trigger', 'C', 'A', 'B'], replies: ['trigger', 'C', 'A', 'B'] });
+
+  // 6. Identical full-part turn.stream replay, identical turn.model, and identical message.changed(processing) do NOT advance anchor or redraw.
+  run(`
+    _mix.setClock(140000);
+    _mix.emit('turn.started', { turn: { turnId: 't_rep', topicId: 'top_mix', messageId: 'L', memberId: 'a', thread: 'head', replyTo: 'B', startedAt: 140000, model: 'm1', parts: [{ type: 'text', text: 'same' }] } });
+    _mix.emit('message.appended', { message: { id: 'other', topicId: 'top_mix', seq: 6, createdAt: 141000, from: { kind: 'member', id: 'owner' }, content: '新主线', parts: [] } });
+  `);
+  assert.equal(state().dom.at(-1), 'other');
+  const beforeAnchor = run('JSON.stringify(hlLiveActivity(HL.topic, HL.topic.live.L))');
+
+  run(`
+    _mix.setClock(175000);
+    _mix.emit('turn.stream', { topicId: 'top_mix', turnId: 't_rep', messageId: 'L', index: 0, part: { type: 'text', text: 'same' } });
+    _mix.emit('turn.model', { topicId: 'top_mix', turnId: 't_rep', messageId: 'L', model: 'm1' });
+    _mix.emit('message.changed', { message: { id: 'L', topicId: 'top_mix', turnId: 't_rep', status: 'processing', seq: null, parts: [{ type: 'text', text: 'same' }] } });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), false, 'identical replays past 30s must not mark stream dirty');
+  assert.equal(run('HL_STREAM_FAST'), false, 'identical replays past 30s must not trigger fast touch');
+  assert.equal(run('JSON.stringify(hlLiveActivity(HL.topic, HL.topic.live.L))'), beforeAnchor, 'identical replays must not advance activity anchor');
+  assert.equal(state().dom.at(-1), 'other');
+
+  // 7. Real structured part change in message.changed(processing) DOES mark dirty and floats past 30s.
+  run(`
+    _mix.emit('message.changed', { message: { id: 'L', topicId: 'top_mix', turnId: 't_rep', status: 'processing', seq: null,
+      parts: [{ type: 'text', text: 'same' }, { type: 'card', kind: 'choice.ask', ask: 'k1', to: ['owner'], state: 'pending', rev: 0, title: '确认' }] } });
+  `);
+  assert.equal(run('HL_STREAM_DIRTY'), true, 'real structured part change must mark stream dirty');
+  assert.equal(state().dom.at(-1), 'L', 'real structured part change past 30s floats floor below other');
+});

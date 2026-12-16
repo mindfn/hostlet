@@ -1148,6 +1148,35 @@ function hlRetryOrder(all, byId) {
   }
   return ordered;
 }
+/* Inside a floor, saved replies keep seq order while unsaved live replies follow the same activity tuple.
+   Retry chains stay glued behind their predecessor in the same floor. */
+function hlReplyActivity(t, x) {
+  if (x.m.seq != null) return { seq: x.m.seq, liveAt: 0, rank: 0 };
+  if (x.turn) return hlLiveActivity(t, x.turn);
+  return { seq: Infinity, liveAt: x.m.createdAt ?? 0, rank: 0 };
+}
+function hlOrderFloorReplies(t, replies) {
+  if (replies.length < 2) return replies;
+  const byId = new Map(replies.map(function (x) { return [x.m.id, x]; }));
+  const retries = new Map(), moved = new Set();
+  for (const x of replies) {
+    const prev = x.m.retryOf ? byId.get(x.m.retryOf) : null;
+    if (!prev) continue;
+    retries.set(prev.m.id, x);
+    moved.add(x.m.id);
+  }
+  const roots = [];
+  for (const x of replies) {
+    if (moved.has(x.m.id)) continue;
+    roots.push({ x: x, activity: hlReplyActivity(t, x), index: roots.length });
+  }
+  roots.sort(function (a, b) { return hlCompareActivity(a.activity, b.activity) || (a.index - b.index); });
+  const out = [];
+  for (const r of roots) {
+    for (let cur = r.x; cur; cur = retries.get(cur.m.id)) out.push(cur);
+  }
+  return out;
+}
 /* A floor moves when a saved reply gets a sequence number, or when a running turn starts or refreshes past its activity window. */
 function hlEntryActivity(x, replies, t) {
   let best = null;
@@ -1205,6 +1234,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
     if (!floors.has(m.thread)) floors.set(m.thread, []);
     floors.get(m.thread).push(x);
   }
+  floors.forEach(function (list, mid) { floors.set(mid, hlOrderFloorReplies(t, list)); });
   const units = [];
   for (const x of ordered) {
     const mid = x.inFloor ? x.m.thread : x.m.id, replies = floors.get(mid);
@@ -1430,10 +1460,10 @@ onRender(function () { HL_STREAM_USE_PLAN = null; });
 function hlFloorReplies(t, mid) {
   const { all } = hlChatAllEntries(t);
   const byId = new Map(all.map(function (x) { return [x.m.id, x]; }));
-  return hlRetryOrder(all, byId).filter(function (x) {
+  return hlOrderFloorReplies(t, hlRetryOrder(all, byId).filter(function (x) {
     const m = x.m;
     return m.thread === mid && m.thread !== m.id && (byId.has(mid) || m.threadDeleted);
-  });
+  }));
 }
 function hlSetFloorOpen(t, mid, open) {
   t.revealedFloors?.delete(mid);
