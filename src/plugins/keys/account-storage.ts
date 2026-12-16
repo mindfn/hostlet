@@ -49,11 +49,12 @@ async function plainParents(dir: string, path: string) {
   return true;
 }
 
-async function measureItems(dir: string, offered: ClientAccountStorage[]): Promise<AccountStorageItem[]> {
+async function measureItems(dir: string, offered: ClientAccountStorage[], signal?: AbortSignal): Promise<AccountStorageItem[]> {
   const items: AccountStorageItem[] = [];
   for (const { path, kind } of offered) {
+    signal?.throwIfAborted();
     if (!await plainParents(dir, path)) continue;
-    const measured = await measureEntry(join(dir, ...path.split('/')));
+    const measured = await measureEntry(join(dir, ...path.split('/')), signal);
     if (!measured?.files) continue;
     items.push({ path, kind, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version: measured.version });
   }
@@ -61,13 +62,20 @@ async function measureItems(dir: string, offered: ClientAccountStorage[]): Promi
 }
 
 /** The whole directory and the items it offers now; undefined when the directory is not a real directory. */
-export async function accountUsage(dir: string, client: ClientAccount | undefined, sessions: boolean) {
+export async function accountUsage(dir: string, client: ClientAccount | undefined, sessions: boolean, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   let info;
   try { info = await lstat(dir); }
   catch { return; }
   if (!info.isDirectory()) return;
-  const items = await measureItems(dir, declared(dir, client, sessions));
-  const rest = await measureTree(dir, info.mtimeMs, new Set(items.map((item) => join(dir, ...item.path.split('/')))));
+  const items = await measureItems(dir, declared(dir, client, sessions), signal);
+  const rest = await measureTree(
+    dir,
+    info.mtimeMs,
+    new Set(items.map((item) => join(dir, ...item.path.split('/')))),
+    undefined,
+    signal ? { signal } : undefined,
+  );
   return {
     files: rest.files + items.reduce((sum, item) => sum + item.files, 0),
     bytes: rest.bytes + items.reduce((sum, item) => sum + item.bytes, 0),

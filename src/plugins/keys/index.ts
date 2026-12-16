@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
+import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
@@ -215,18 +215,28 @@ export default function keysPlugin(home: Home): Plugin {
       };
       const sessionsAllowed = (id: string) => !users(id).some((member) => instances.hasAdopted(member.id));
       ctx.provide('storage.accounts', {
-        async inventory() {
-          const out = [];
-          for (const account of storageAccounts()) {
-            const usage = await accountUsage(dir(account), capability(account.adapter), sessionsAllowed(account.id));
-            if (!usage) continue;
-            const busy = cleaning.has(account.id) || busyAccount(account.id);
-            out.push({
-              accountId: account.id, name: account.name, adapter: account.adapter, adapterTitle: account.adapterTitle || account.adapter,
-              files: usage.files, bytes: usage.bytes, busy, sessionsKept: !sessionsAllowed(account.id), items: busy ? [] : usage.items,
-            });
-          }
-          return out;
+        async inventory(signal) {
+          signal?.throwIfAborted();
+          const accounts = storageAccounts();
+          const out: (AccountStorageEntry | undefined)[] = new Array(accounts.length);
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < accounts.length) {
+              signal?.throwIfAborted();
+              const index = cursor++;
+              const account = accounts[index]!;
+              const usage = await accountUsage(dir(account), capability(account.adapter), sessionsAllowed(account.id), signal);
+              if (!usage) continue;
+              const busy = cleaning.has(account.id) || busyAccount(account.id);
+              out[index] = {
+                accountId: account.id, name: account.name, adapter: account.adapter, adapterTitle: account.adapterTitle || account.adapter,
+                files: usage.files, bytes: usage.bytes, busy, sessionsKept: !sessionsAllowed(account.id), items: busy ? [] : usage.items,
+              };
+            }
+          };
+          const workers = Math.min(4, accounts.length);
+          await Promise.all(Array.from({ length: workers }, worker));
+          return out.filter((entry): entry is AccountStorageEntry => entry !== undefined);
         },
         async clean(accountId, items) {
           const account = storageAccounts().find((item) => item.id === accountId);

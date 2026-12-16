@@ -2,7 +2,7 @@ import { lstat, readdir, realpath, rm, unlink } from 'node:fs/promises';
 import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { dirVersion, fileVersion, measureTree, parseResource, resourceWithin, topicPathResource } from 'hostlet/sdk';
-import type { ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
+import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
 /** The topic folders with a meaning of their own. Anything else at the topic root nobody declared is `other`. */
@@ -78,8 +78,8 @@ async function insideCheckout(base: string, file: string): Promise<boolean> {
  * folder itself. The walk matches the marker without case, a superset of `isCheckout` on any volume, so it only ever
  * keeps more. Removal decides on `gitAny` from this last walk, so a checkout made after earlier checks still stops it.
  */
-async function measureUnit(dir: string, stat: Stats) {
-  const measured = await measureTree(dir, stat.mtimeMs, undefined, GIT_MARKER);
+async function measureUnit(dir: string, stat: Stats, options?: MeasureTreeOptions) {
+  const measured = await measureTree(dir, stat.mtimeMs, undefined, GIT_MARKER, options);
   const marked = measured.marked ?? [];
   return { ...measured, gitDescendant: marked.some((path) => path !== dir), gitAny: marked.length > 0 };
 }
@@ -104,9 +104,12 @@ type Policy = {
   marks: RetentionMarks;
   /** Topic-root names that are records (the host's and those plugins declare); never `other`. */
   records?: ReadonlySet<string>;
+  /** Abort scanning promptly when the enclosing storage scan times out. */
+  signal?: AbortSignal;
 };
 
 export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<CleanupUnit[]> {
+  policy.signal?.throwIfAborted();
   if (topic.deletedAt !== null || topic.archivedAt !== null) return [];
   let base: string;
   try { base = await realpath(topic.dir); }
@@ -116,9 +119,17 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
   const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
   const isMounted = (file: string) => mounted.some((root) => relativeFile(root, file) !== undefined);
   const containsMounted = (dir: string) => mounted.some((root) => relativeFile(dir, root) !== undefined);
+  const knownGitRoots = new Set<string>();
+  const hasKnownGitDescendant = (dir: string) => {
+    for (const root of knownGitRoots) {
+      if (root !== dir && relativeFile(dir, root) !== undefined) return true;
+    }
+    return false;
+  };
   const eligible: CleanupUnit[] = [];
   let ops = 0;
   const yieldLoop = async () => {
+    policy.signal?.throwIfAborted();
     if ((++ops & 255) === 0) await new Promise<void>((resolve) => setImmediate(resolve));
   };
 
@@ -158,9 +169,14 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
       });
       return;
     }
-    if (!stat.isDirectory() || await isCheckout(file)) return;
-    const partial = hasProtectedDescendant(resource, policy.marks) || (zone === 'tmp' && containsMounted(file));
-    const measured = partial ? undefined : await measureUnit(file, stat);
+    if (!stat.isDirectory() || knownGitRoots.has(file) || await isCheckout(file)) return;
+    const partial = hasProtectedDescendant(resource, policy.marks)
+      || (zone === 'tmp' && containsMounted(file))
+      || hasKnownGitDescendant(file);
+    const measured = partial ? undefined : await measureUnit(file, stat, { signal: policy.signal, stopAtMarker: true });
+    if (measured?.marked) {
+      for (const root of measured.marked) knownGitRoots.add(root);
+    }
     // A folder holding a checkout below it is split like one holding a mounted worktree; one that became a checkout is kept.
     if (measured?.gitAny && !measured.gitDescendant) return;
     if (measured && !measured.gitDescendant) {
@@ -265,7 +281,7 @@ export async function removeVerifiedTarget(
     const [dev, ino, mtimeMs, files, bytes, newest] = parts.slice(1).map(Number);
     if (latest.dev !== dev || latest.ino !== ino || latest.mtimeMs !== mtimeMs) return;
     // Git is judged last, after the slow walk, so a repository made around the target meanwhile still stops removal.
-    if ((await measureUnit(file, latest)).gitAny || await isCheckout(file) || await insideCheckout(base, file)) return;
+    if ((await measureUnit(file, latest, { stopAtMarker: true })).gitAny || await isCheckout(file) || await insideCheckout(base, file)) return;
     try {
       await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
     } catch (error) {

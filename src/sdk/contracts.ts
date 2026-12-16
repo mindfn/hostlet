@@ -836,7 +836,7 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     /** Client account directories, from the plugin that owns the accounts. */
     'storage.accounts': {
-      inventory(): Promise<AccountStorageEntry[]>;
+      inventory(signal?: AbortSignal): Promise<AccountStorageEntry[]>;
       /**
        * Measure the listed items again and remove them all if every one is still offered at the same version;
        * undefined (nothing removed) when the account is busy or any item changed.
@@ -846,7 +846,7 @@ declare module '../runtime/runtime.ts' {
     };
     'storage.topicResources': {
       /** Unprotected cleanup units in `tmp/`, `attachments/` and undeclared `other`. Never scans `artifacts/`. */
-      candidates(topicIds: readonly string[]): Promise<TopicCleanupEntry[]>;
+      candidates(topicIds: readonly string[], signal?: AbortSignal): Promise<TopicCleanupEntry[]>;
       /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */
       clean(topicId: string, entries: readonly { resource: string; version: string }[]): Promise<TopicCleanupEntry[]>;
       /** Why cleanup keeps (or splits) one topic resource, judged by the same rules cleanup uses. Undefined outside a live topic. */
