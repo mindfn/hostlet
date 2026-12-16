@@ -40,27 +40,17 @@ export function topicParticipants(runtime: Runtime, topicId: string): TopicParti
   const liveTurns = new Map(a2a.live(topicId).map((turn) => [turn.memberId, turn]));
   const sessions = new Map(instances.topicSessions(topicId).map((s) => [s.memberId, s]));
   const ends = new Map(instances.sessionEnds(topicId).map((end) => [`${end.memberId}\0${end.sessionId}`, end.reason]));
-  const history = new Map<string, { latest: TurnSummary; groups: Map<string | null, ParticipantSession>; usage: Usage | null }>();
-  for (const { memberId, turn, usage } of a2a.turnSummaries(topicId)) {
-    let saved = history.get(memberId);
-    if (!saved) {
-      saved = { latest: turn, groups: new Map(), usage: null };
-      history.set(memberId, saved);
-    }
-    const current = sessions.get(memberId)?.sessionId;
-    const sessionId = turn.sessionId || (turn.id === liveTurns.get(memberId)?.turnId ? current : null) || null;
-    if (current && current === turn.sessionId) saved.usage ??= usage;
-    const lastAt = Math.max(turn.startedAt, turn.endedAt ?? 0);
-    const group = saved.groups.get(sessionId);
-    if (group) {
-      group.turnCount++;
-      group.firstAt = turn.startedAt;
-      group.lastAt = Math.max(group.lastAt, lastAt);
-    } else {
+  const currentSessions = new Map([...sessions].map(([memberId, s]) => [memberId, s.sessionId]));
+  const liveTurnIds = new Map([...liveTurns].map(([memberId, turn]) => [memberId, turn.turnId]));
+  const history = new Map<string, { latest: TurnSummary; groups: ParticipantSession[]; usage: Usage | null }>();
+  for (const entry of a2a.participantTurnHistory(topicId, { currentSessions, liveTurns: liveTurnIds })) {
+    const current = currentSessions.get(entry.memberId);
+    const groups = entry.sessions.map(({ sessionId, turnCount, firstAt, lastAt }): ParticipantSession => {
       const kind = sessionId === null ? 'unknown' : sessionId === current ? 'current' : 'previous';
-      const reason = kind === 'previous' && sessionId !== null ? ends.get(`${memberId}\0${sessionId}`) : undefined;
-      saved.groups.set(sessionId, { sessionId, kind, ...(reason ? { reason } : {}), turnCount: 1, firstAt: turn.startedAt, lastAt });
-    }
+      const reason = kind === 'previous' && sessionId !== null ? ends.get(`${entry.memberId}\0${sessionId}`) : undefined;
+      return { sessionId, kind, ...(reason ? { reason } : {}), turnCount, firstAt, lastAt };
+    });
+    history.set(entry.memberId, { latest: entry.latest, groups, usage: entry.usage });
   }
   const unread = new Map<string, number>();
   for (const { memberId } of a2a.pending({ topicId })) unread.set(memberId, (unread.get(memberId) ?? 0) + 1);
@@ -77,7 +67,7 @@ export function topicParticipants(runtime: Runtime, topicId: string): TopicParti
     const sessionId = session?.sessionId ?? null;
     const enabled = member?.enabled === true;
     const lastTurn = saved?.latest ?? null;
-    const memberSessions = [...(saved?.groups.values() ?? [])];
+    const memberSessions = [...(saved?.groups ?? [])];
     if (session?.sessionId && !memberSessions.some((s) => s.kind === 'current')) {
       memberSessions.push({
         sessionId: session.sessionId, kind: 'current', turnCount: 0,

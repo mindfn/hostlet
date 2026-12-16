@@ -87,6 +87,7 @@ export const a2aPlugin: Plugin = {
       recentContacts: delivery.recentContacts,
       pending: delivery.pending,
       turnSummaries: kernel.turnSummaries,
+      participantTurnHistory: kernel.participantTurnHistory,
       settledUsage: kernel.settledUsage,
       lastModel: kernel.lastModel,
       turnModel: kernel.turnModel,

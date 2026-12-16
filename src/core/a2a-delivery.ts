@@ -610,6 +610,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       crossFloor: batch.some(({ id }) => !own(id)),
       reply: { replyTo: live.replyTo, thread: live.thread, visibility },
     }, batch);
+    // Let the triggering send/HTTP call finish before running turn.init hooks for the append.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (kernel.isStopped() || kernel.liveSlot(live.topicId, member.id) !== live) return false;
     const input = await prepare();
     const eligible = new Set(awaitingDelivery(live.topicId, member.id).map(({ id }) => id));
     if (batch.some(({ id }) => !eligible.has(id) || live.delivered.includes(id))) return false;

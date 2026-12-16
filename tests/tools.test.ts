@@ -681,7 +681,7 @@ test('works: what was done with one is told in the same few words by a person an
   const two = t.topics.create({ title: 'two', refs: [{ path: repo }] });
   const works = async (id: string) => (await (await fetch(`${t.host.url}/api/topics/${id}/works`)).json()) as { id: string; kind: string; title: string; current: boolean }[];
   t.say(one.id, `${mention('ann')} go\n!slow 60`);
-  await until(() => t.a2a.live(one.id).length === 1, 'the turn to run');
+  await until(() => t.a2a.live(one.id).some((turn) => turn.dispatchedAt !== undefined), 'the turn to run');
   writeFileSync(join(repo, 'a.txt'), '2'); git('commit', '-qam', 'made in topic one');
   await until(() => t.a2a.live(one.id).length === 0, 'the turn to end');
   assert.deepEqual((await works(one.id)).filter((w) => w.kind === 'commit').map((w) => w.title), ['made in topic one'], 'not what was there before, only what was committed during its turn');

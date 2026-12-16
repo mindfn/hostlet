@@ -64,6 +64,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     );
     CREATE INDEX IF NOT EXISTS a2a_turns_topic ON a2a_turns (topic_id, started_at);
     CREATE INDEX IF NOT EXISTS a2a_turns_ended ON a2a_turns (ended_at) WHERE ended_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_session ON a2a_turns (topic_id, member_id, session_id, started_at, ended_at);
+    CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_latest ON a2a_turns (topic_id, member_id, started_at);
+    CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_usage ON a2a_turns (topic_id, member_id, session_id, started_at) WHERE usage IS NOT NULL;
     ${turnClientsSchema}
   `);
   const key = pairKey;
@@ -75,6 +78,23 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const idleWaiters = new Map<string, (() => void)[]>();
   const textMessageOf = new WeakMap<Part, string>();
+  const pendingStarts = new Map<RunningTurn, { event: { turn: LiveTurn }; timer: ReturnType<typeof setImmediate> }>();
+  const pendingSends = new Set<ReturnType<typeof setImmediate>>();
+  const clearPendingWork = () => {
+    for (const { timer } of pendingStarts.values()) clearImmediate(timer);
+    pendingStarts.clear();
+    for (const timer of pendingSends) clearImmediate(timer);
+    pendingSends.clear();
+  };
+  ctx.effect(clearPendingWork);
+  const emitTurnStarted = (live: RunningTurn) => {
+    const pending = pendingStarts.get(live);
+    if (!pending) return;
+    clearImmediate(pending.timer);
+    pendingStarts.delete(live);
+    if (stopped || running.get(key(live.topicId, live.memberId)) !== live) return;
+    ctx.runtime.emit('turn.started', pending.event);
+  };
   // Once the host is stopping nothing new is started: the store may already be closed.
   let stopped = false;
 
@@ -157,6 +177,20 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
   const turnInput = db.prepare('SELECT input_text FROM a2a_turns WHERE topic_id = ? AND id = ?');
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
+  const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
+    FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
+  const selectTopicSessionStats = db.prepare(`SELECT member_id, session_id,
+    COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
+    FROM a2a_turns WHERE topic_id = ? GROUP BY member_id, session_id`);
+  const selectMemberSessionStatsExcluding = db.prepare(`SELECT session_id,
+    COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
+    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id != ? GROUP BY session_id`);
+  const selectLatestMemberTurn = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id
+    FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`);
+  const selectLatestSessionUsage = db.prepare(`SELECT usage
+    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND session_id = ? AND usage IS NOT NULL
+    ORDER BY started_at DESC, rowid DESC LIMIT 1`);
+  const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
       json_extract(t.trace, '$.modelMismatch') AS model_mismatch
@@ -447,7 +481,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     if (topic) startTurnTrace(topic.dir, turnId);
     const event = { turn: withDeletedRefs(messages, [liveView(live)])[0]! };
     pushTurn(live, 'turn.started', event);
-    ctx.runtime.emit('turn.started', event);
+    // Defer plugin turn.started listeners off the synchronous send/HTTP path; sendTurn flushes it before turn.init.
+    const timer = setImmediate(() => emitTurnStarted(live));
+    pendingStarts.set(live, { event, timer });
     return live;
   };
 
@@ -476,6 +512,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
     const { topicId, memberId, turnId } = live;
     const k = key(topicId, memberId);
+    const pendingStart = pendingStarts.get(live);
+    if (pendingStart) {
+      clearImmediate(pendingStart.timer);
+      pendingStarts.delete(live);
+    }
     ctx.runtime.emit('turn.closing', { turn: live });
     running.delete(k);
     const last = live[textMessage];
@@ -612,19 +653,25 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       if (!input) finalize(live, 'canceled', '唤醒这轮的消息已删除');
       return input;
     };
-    void (async () => {
-      const input = await ready();
-      if (!input) return;
-      await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
-        const input = await ready(refreshed);
+    const timer = setImmediate(() => {
+      pendingSends.delete(timer);
+      if (!current()) return;
+      emitTurnStarted(live);
+      void (async () => {
+        const input = await ready();
         if (!input) return;
-        db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
-        return adapterInput(live, input);
-      }, adapter => { saveTurnClient.run(turnId, adapter); });
-      if (current()) markDispatched(live);
-    })().catch((error) => {
-      if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined, error instanceof TurnFailureError ? error.retryAt : undefined);
+        await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
+          const input = await ready(refreshed);
+          if (!input) return;
+          db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
+          return adapterInput(live, input);
+        }, adapter => { saveTurnClient.run(turnId, adapter); });
+        if (current()) markDispatched(live);
+      })().catch((error) => {
+        if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined, error instanceof TurnFailureError ? error.retryAt : undefined);
+      });
     });
+    pendingSends.add(timer);
   };
 
   const stream = (live: RunningTurn, index: number, delta?: string) => {
@@ -830,11 +877,79 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const a2aQueries = {
     *turnSummaries(topicId: string) {
-      const rows = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
-        FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
-      for (const row of rows.iterate(topicId) as Iterable<Row>) {
+      for (const row of selectTurnSummaries.iterate(topicId) as Iterable<Row>) {
         yield { memberId: row.member_id as string, turn: readTurnSummary(row), usage: readUsage(row) };
       }
+    },
+    participantTurnHistory(
+      topicId: string,
+      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string> },
+    ) {
+      const grouped = new Map<string, Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>>();
+      const mergeRow = (
+        map: Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>,
+        sessionId: string | null,
+        turnCount: number,
+        firstAt: number,
+        lastAt: number,
+      ) => {
+        const existing = map.get(sessionId);
+        if (existing) {
+          existing.turnCount += turnCount;
+          existing.firstAt = Math.min(existing.firstAt, firstAt);
+          existing.lastAt = Math.max(existing.lastAt, lastAt);
+        } else {
+          map.set(sessionId, { sessionId, turnCount, firstAt, lastAt });
+        }
+      };
+      for (const row of selectTopicSessionStats.all(topicId) as Row[]) {
+        const memberId = row.member_id as string;
+        let map = grouped.get(memberId);
+        if (!map) {
+          map = new Map();
+          grouped.set(memberId, map);
+        }
+        const sid = (row.session_id as string | null) || null;
+        mergeRow(map, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
+      }
+      const results: {
+        memberId: string;
+        latest: TurnSummary;
+        usage: Usage | null;
+        sessions: { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }[];
+      }[] = [];
+      for (const [memberId, groups] of grouped) {
+        const latestRow = selectLatestMemberTurn.get(topicId, memberId) as Row | undefined;
+        if (!latestRow) continue;
+        const latest = readTurnSummary(latestRow);
+        const current = opts?.currentSessions?.get(memberId) || null;
+        const liveTurnId = opts?.liveTurns?.get(memberId);
+        let memberGroups = groups;
+        // A live turn whose session_id has not been written yet belongs to the member's current session bucket.
+        if (current && liveTurnId) {
+          const liveRow = latest.id === liveTurnId
+            ? { session_id: latest.sessionId, started_at: latest.startedAt, ended_at: latest.endedAt }
+            : selectTurnTiming.get(topicId, memberId, liveTurnId) as Row | undefined;
+          if (liveRow && !((liveRow.session_id as string | null) || null)) {
+            memberGroups = new Map();
+            for (const row of selectMemberSessionStatsExcluding.all(topicId, memberId, liveTurnId) as Row[]) {
+              const sid = (row.session_id as string | null) || null;
+              mergeRow(memberGroups, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
+            }
+            const startedAt = liveRow.started_at as number;
+            const endedAt = (liveRow.ended_at as number | null) ?? 0;
+            mergeRow(memberGroups, current, 1, startedAt, Math.max(startedAt, endedAt));
+          }
+        }
+        const usageRow = current ? selectLatestSessionUsage.get(topicId, memberId, current) as Row | undefined : undefined;
+        results.push({
+          memberId,
+          latest,
+          usage: usageRow ? readUsage(usageRow) : null,
+          sessions: [...memberGroups.values()],
+        });
+      }
+      return results;
     },
     *settledUsage(from: number, until: number) {
       for (const row of settledBills.iterate(from, until) as Iterable<Row>) {
@@ -864,6 +979,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const shutdown = () => {
     if (stopped) return;
+    clearPendingWork();
     for (const live of running.values()) checkpoint(live);
     stopped = true;
   };
