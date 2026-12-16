@@ -185,7 +185,7 @@ export interface TopicSessionInfo {
   instance?: InstanceInfo & { context?: { used: number; size: number } };
 }
 
-export type SessionEndReason = 'sealed' | 'threshold' | 'prompt' | 'gone' | 'adopted' | 'adapter' | 'account' | 'expired';
+export type SessionEndReason = 'sealed' | 'threshold' | 'session' | 'prompt' | 'gone' | 'adopted' | 'adapter' | 'account' | 'expired';
 export interface SessionEndInfo {
   memberId: string;
   sessionId: string;
@@ -249,8 +249,8 @@ export interface Instances {
   opening(topicId: string, memberId: string): boolean;
   /** Whether any topic holds a session the member's client made outside the host, taken in and not yet given a turn. */
   hasAdopted(memberId: string): boolean;
-  /** Forget the pair's session: the next instance opens a new one. `threshold` when its context filled up, else `sealed`. */
-  seal(topicId: string, memberId: string, reason?: 'sealed' | 'threshold'): Promise<void>;
+  /** Forget the pair's session: the next instance opens a new one. `threshold` when its context filled up, `session` when the client session can no longer continue, else `sealed`. */
+  seal(topicId: string, memberId: string, reason?: 'sealed' | 'threshold' | 'session'): Promise<void>;
   /**
    * The sessions the member's client already has under a directory, as its adapter lists them; `topicId` on one that
    * is some pair's session here already. Throws when the client cannot say.
@@ -315,6 +315,8 @@ interface Handle {
   startedAt: number;
   lastUsedAt: number;
   busyTurn?: string;
+  /** Set while the current turn is the first delivery into an externally adopted session. */
+  adoptedFirstTurn?: { turnId: string; sessionId: string };
   /** Why this instance is to be ended once it settles: its adapter was replaced or unloaded. */
   retire?: string;
   /** True once this instance's session was sealed while active: reject appends and never persist the old session back. */
@@ -556,6 +558,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
       if (handle && handle.busyTurn === message.turnId) handle.instance.answer(card.ask, answer.picked![0]!);
     });
 
+    const AUTO_SEALED_SESSION_HINT = '宿主已自动封存原会话，重试或继续发送消息将开启新会话。';
+    const ADOPTED_SESSION_FAILURE_HINT = '当前会话为外部接管会话，宿主已保留绑定、未自动封存；如需继续，请手动封存会话后重试。';
+    const appendSessionFailureHint = (error: string | undefined, hint: string) => {
+      const base = error?.trim();
+      return base ? (base.includes(hint) ? base : `${base}\n${hint}`) : hint;
+    };
+
     const dispatchEvent = (handle: Handle, event: InstanceEvent) => {
       const k = key(handle.topicId, handle.memberId);
       if (event.type === 'ask') {
@@ -580,11 +589,34 @@ export const instancesPlugin = (home: Home): Plugin => ({
           saveSession(handle.topicId, handle.memberId, event.id);
         }
       }
+      let autoSealSessionId: string | undefined;
       if (event.type === 'turn_end') {
+        const adoptedFirstTurn = handle.adoptedFirstTurn?.turnId === event.turn ? handle.adoptedFirstTurn : undefined;
+        handle.adoptedFirstTurn = undefined;
         handle.busyTurn = undefined;
         handle.lastUsedAt = Date.now();
         if (event.outcome === 'completed' && !handle.sealed && handle.sessionId && handle.fingerprints) {
           saveFingerprints(handle.topicId, handle.memberId, handle.sessionId, handle.adapter, handle.fingerprints);
+        }
+        if (event.outcome === 'failed' && event.failure === 'session') {
+          const saved = sessionRow(handle.topicId, handle.memberId);
+          if (adoptedFirstTurn) {
+            if (!handle.sealed && saved?.session_id === adoptedFirstTurn.sessionId) {
+              // Keep first-delivery external adopted sessions bound for manual confirmation, matching SessionGoneError.
+              db.prepare('UPDATE sessions SET adopted = 1 WHERE topic_id = ? AND member_id = ? AND session_id = ?')
+                .run(handle.topicId, handle.memberId, adoptedFirstTurn.sessionId);
+              event = { ...event, error: appendSessionFailureHint(event.error, ADOPTED_SESSION_FAILURE_HINT) };
+            }
+          } else {
+            const topic = topics.get(handle.topicId);
+            const candidateSessionId = handle.sessionId ?? saved?.session_id ?? undefined;
+            const sameSession = !saved?.session_id || !handle.sessionId || saved.session_id === handle.sessionId;
+            const stillCurrent = handles.get(k) === handle || (!!handle.sessionId && saved?.session_id === handle.sessionId);
+            if (!handle.sealed && topic && !topic.deletedAt && topic.archivedAt === null && candidateSessionId && sameSession && stillCurrent) {
+              autoSealSessionId = candidateSessionId;
+              event = { ...event, error: appendSessionFailureHint(event.error, AUTO_SEALED_SESSION_HINT) };
+            }
+          }
         }
         // Retired while this turn ran: end it now that it settled, before the turn's end is published,
         // so what dispatches next waits for the stop and opens a new instance under the current adapter.
@@ -592,6 +624,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       }
       if (event.type === 'exit') {
         handles.delete(k);
+        handle.adoptedFirstTurn = undefined;
         if (handle.busyTurn) {
           const turn = handle.busyTurn;
           handle.busyTurn = undefined;
@@ -602,6 +635,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
         }
       }
       ctx.runtime.emit('instance.event', { topicId: handle.topicId, memberId: handle.memberId, adapter: handle.adapter, event });
+      if (autoSealSessionId) {
+        const currentSaved = sessionRow(handle.topicId, handle.memberId);
+        const alreadyEnded = selectSessionEnd.get(handle.topicId, handle.memberId, autoSealSessionId) !== undefined;
+        if (!handle.sealed && !alreadyEnded && (!currentSaved?.session_id || currentSaved.session_id === autoSealSessionId)) {
+          void instances.seal(handle.topicId, handle.memberId, 'session');
+        }
+      }
       if (sessionChanged || event.type === 'turn_end' || event.type === 'exit' || event.type === 'turn_start') changed();
       if (event.type === 'turn_start' || event.type === 'turn_end' || event.type === 'exit') {
         ctx.runtime.emit('instances.busy_changed', { topicId: handle.topicId });
@@ -1041,6 +1081,17 @@ export const instancesPlugin = (home: Home): Plugin => ({
         try {
           return await open(sessionId, !sessionId || adopted);
         } catch (error) {
+          if (error instanceof TurnFailureError && error.failure === 'session' && sessionId
+            && !topic.deletedAt && topic.archivedAt === null && !stopping.has(k) && adapterOf(member.adapter)) {
+            const currentSaved = sessionRow(topicId, memberId);
+            if (currentSaved?.session_id !== sessionId) throw error;
+            if (adopted) {
+              throw new TurnFailureError('session', new Error(appendSessionFailureHint(error.message, ADOPTED_SESSION_FAILURE_HINT), { cause: error }), error.retryAt, sessionId);
+            }
+            clearSession(topicId, memberId);
+            recordSessionEnd(topicId, memberId, sessionId, 'session', saved?.adapter ?? member.adapter);
+            throw new TurnFailureError('session', new Error(appendSessionFailureHint(error.message, AUTO_SEALED_SESSION_HINT), { cause: error }), error.retryAt, sessionId);
+          }
           // A session taken in from outside that cannot be continued is said so, not quietly replaced by a new one.
           if (!(error instanceof SessionGoneError) || !sessionId || adopted || topic.deletedAt || topic.archivedAt !== null
             || stopping.has(k) || !adapterOf(member.adapter)) throw error;
@@ -1065,6 +1116,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const k = key(handle.topicId, handle.memberId);
       handles.delete(k);
       const turn = handle.busyTurn;
+      handle.adoptedFirstTurn = undefined;
       // The turn's end is the host's word, with the host's reason: it goes first, so a cancel the adapter
       // itself emits while stopping is filtered out as belonging to no running turn.
       if (turn) {
@@ -1168,17 +1220,28 @@ export const instancesPlugin = (home: Home): Plugin => ({
           }
           if (handles.get(k) !== handle) throw new Error('实例在收到这一轮之前已停止');
           onDispatch?.(handle.adapter);
+          const currentRow = sessionRow(topicId, memberId);
+          const adoptedSessionId = currentRow?.adopted === 1 && currentRow.session_id ? currentRow.session_id : undefined;
           handle.busyTurn = input.turnId;
+          handle.adoptedFirstTurn = adoptedSessionId ? { turnId: input.turnId, sessionId: adoptedSessionId } : undefined;
           handle.lastUsedAt = Date.now();
           changed();
           ctx.runtime.emit('instances.busy_changed', { topicId });
           reclaim();
+          if (adoptedSessionId) {
+            db.prepare('UPDATE sessions SET adopted = 0 WHERE topic_id = ? AND member_id = ? AND session_id = ? AND adopted = 1')
+              .run(topicId, memberId, adoptedSessionId);
+          }
           handle.instance.send(ready);
           handle.awaitingOpening = false;
-          db.prepare('UPDATE sessions SET adopted = 0 WHERE topic_id = ? AND member_id = ? AND adopted = 1').run(topicId, memberId);
         } catch (error) {
           if (handle?.busyTurn === input.turnId) {
             handle.busyTurn = undefined;
+            if (handle.adoptedFirstTurn?.turnId === input.turnId) {
+              db.prepare('UPDATE sessions SET adopted = 1 WHERE topic_id = ? AND member_id = ? AND session_id = ?')
+                .run(topicId, memberId, handle.adoptedFirstTurn.sessionId);
+              handle.adoptedFirstTurn = undefined;
+            }
             changed();
             ctx.runtime.emit('instances.busy_changed', { topicId });
           }
@@ -1248,7 +1311,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           sessions.set(row.member_id, {
             topicId, memberId: row.member_id, updatedAt: row.updated_at, sessionId,
             adopted: sessionId !== null && row.adopted === 1,
-            sealed: row.session_id === null && ['sealed', 'threshold'].includes(latestSessionEnd(topicId, row.member_id) ?? ''),
+            sealed: row.session_id === null && ['sealed', 'threshold', 'session'].includes(latestSessionEnd(topicId, row.member_id) ?? ''),
           });
         }
         for (const handle of handles.values()) {
@@ -1330,7 +1393,8 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const endedAdapter = prev?.adapter ?? live?.adapter ?? members.get(memberId)?.adapter;
         if (live) live.sealed = true;
         // stop removes idle handles synchronously and marks any busy handle to retire once settled.
-        const stopped = instances.stop({ topicId, memberId }, { force: false, retire: true, reason: '会话已封存' });
+        const stopReason = reason === 'session' ? '会话不可继续，已自动封存' : '会话已封存';
+        const stopped = instances.stop({ topicId, memberId }, { force: false, retire: true, reason: stopReason });
         clearSession(topicId, memberId);
         recordSessionEnd(topicId, memberId, endedId, reason, endedAdapter);
         await stopped;

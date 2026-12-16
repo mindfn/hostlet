@@ -550,8 +550,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
 
       if (home.checkOnly) return;
       ctx.note('turn.ended', {
-        title: '网络失败后探测并原位重试，未分类失败直接推送收件箱提醒',
-        when: '回合失败时（网络失败或未分类失败）',
+        title: '网络失败后探测并原位重试，未分类失败与会话不可继续失败直接推送收件箱提醒',
+        when: '回合失败时（网络失败、会话不可继续失败或未分类失败）',
       });
       ctx.on('turn.ended', ({ turn, message, discardedReplyId }) => {
         if (stopped) return;
@@ -581,7 +581,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
             return;
           }
         }
-        if (turn.failure === undefined && failedReply(item.replyId)?.turnId === item.turnId) individual(item);
+        if ((turn.failure === undefined || turn.failure === 'session') && failedReply(item.replyId)?.turnId === item.turnId) individual(item);
         if (turn.failure !== 'network' || !current(item)) {
           abandon(item);
           return;

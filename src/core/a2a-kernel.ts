@@ -494,12 +494,12 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return live;
   };
 
-  const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+  const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number, sessionId?: string) => {
     const k = key(live.topicId, live.memberId);
     if (stopped || running.get(k) !== live || settling.has(k)) return;
     settling.set(k, { turnId: live.turnId });
     try {
-      settleTurn(live, outcome, error, failure, retryAt);
+      settleTurn(live, outcome, error, failure, retryAt, sessionId);
     } finally {
       settling.delete(k);
     }
@@ -516,7 +516,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return found;
   };
 
-  const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+  const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number, sessionId?: string) => {
     const { topicId, memberId, turnId } = live;
     const k = key(topicId, memberId);
     const pendingStart = pendingStarts.get(live);
@@ -552,7 +552,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       hooks.onTurnSettled(live, outcome, outcome === 'completed' ? live.read : []);
       db.prepare('UPDATE a2a_turns SET reply_id = ?, status = ?, usage = ?, error = ?, ended_at = ?, session_id = COALESCE(session_id, ?), trace = ? WHERE id = ?')
         .run(replyId, outcome, live.usage ? JSON.stringify({ ...live.usage, _inputFormat: 'inclusive' }) : null, error ?? null, Date.now(),
-          instances.session(live.topicId, live.memberId) ?? null,
+          sessionId ?? instances.session(live.topicId, live.memberId) ?? null,
           JSON.stringify(savedMetaOf(live, trace.parts, {
             read: trace.read,
             modelMismatch,
@@ -675,7 +675,12 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         }, adapter => { saveTurnClient.run(turnId, adapter); });
         if (current()) markDispatched(live);
       })().catch((error) => {
-        if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined, error instanceof TurnFailureError ? error.retryAt : undefined);
+        if (current()) finalize(
+          live, 'failed', errorText(error),
+          error instanceof TurnFailureError ? error.failure : undefined,
+          error instanceof TurnFailureError ? error.retryAt : undefined,
+          error instanceof TurnFailureError ? error.sessionId : undefined,
+        );
       });
     });
     pendingSends.add(timer);

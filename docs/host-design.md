@@ -429,7 +429,7 @@ interface TurnAttachment {
   size: number                        // 字节数
 }
 
-type TurnFailure = 'network' | 'account' | 'provider'
+type TurnFailure = 'network' | 'account' | 'provider' | 'session'
 
 type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实例时绑定一次
   | { type: 'turn_start'; turn: string; origin: 'host' | 'self' }
@@ -444,7 +444,7 @@ type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实�
   | { type: 'exit'; reason: string }
 ```
 
-实例启动时已经确认的客户端失败可用 `TurnFailureError` 附相同类别、原错误和可选 `retryAt`。宿主按未投递的失败落定。
+实例启动时已经确认的客户端失败可用 `TurnFailureError` 附相同类别、原错误和可选 `retryAt` / `sessionId`。宿主按未投递的失败落定并保留本次加载的旧会话编号。其中 `failure: 'session'` 表示当前客户端会话本身不可继续（如累计媒体或上下文超限）；实例管理器在发出 `instance.event` 让失败回合保留原会话编号落库后，对普通会话就地自动封存（`session_ends` 记为 `session`）并回收旧实例，对仍处于绑定的首次接管外部导入会话沿用 `SessionGoneError` 保守原则保留绑定并提示手动封存。Wasat (@wasat)
 
 宿主只从这次发起或追加实际投递、对成员可见的消息提取附件，跳过不可用的原件。PNG、JPEG、GIF、WebP 的文件头匹配且大小不超过 20 MiB 时标为 `image`，其余标为 `file`。开场和历史上下文继续按原提示词格式提供。续接重试只发继续指令，重放从可恢复的原投递批次重组输入。回合记录仍保存完整提示词。
 
@@ -634,7 +634,7 @@ manager.stop(scope, { force })
 
 会话插件提供 `channel.participants`（`GET /api/topics/:id/participants`），用本题的运行中回合、实例与会话、历次执行摘要、待读记录及频道中的回复作者生成参与者列表。每个参与者按当前状态区分 `running`、`idle`（含外部接管未发言的空闲实例）、`ended`（已回收/停止但保留可续接会话、换段后仍有当前会话，或仅有历史回合）与 `sealed`（确因手动封存或上下文到阈值封存而没有当前会话），保留已停用、移出白名单和已移除的历史参与者，用量仅关联当前有效会话（封存或换会话后不沿用旧会话用量）。
 
-参与者的 `sessions` 汇总该成员在本主题的全量回合，包含回合数与起止时间。当前会话排在首位，包含尚无回合的导入会话。历史会话记为 `previous` 并按最后活动时间、首次活动时间从新到旧排序，同一时间按会话编号排序；`session_ends` 记录的原因（`sealed`、`threshold`、`prompt`、`gone`、`adopted`、`adapter`、`account`、`expired`）随条目给出，只有封存（`sealed` 手动、`threshold` 上下文到阈值）显示为已封存，其余显示旧会话及换段原因，早期没有原因记录的只显示旧会话。缺少会话编号的回合归在末尾的 `unknown` 项。已有当前会话时，新开的进行中回合在写入会话编号前也计入当前会话。
+参与者的 `sessions` 汇总该成员在本主题的全量回合，包含回合数与起止时间。当前会话排在首位，包含尚无回合的导入会话。历史会话记为 `previous` 并按最后活动时间、首次活动时间从新到旧排序，同一时间按会话编号排序；`session_ends` 记录的原因（`sealed`、`threshold`、`session`、`prompt`、`gone`、`adopted`、`adapter`、`account`、`expired`）随条目给出，只有封存（`sealed` 手动、`threshold` 上下文到阈值、`session` 会话不可继续自动封存）显示为已封存，其余显示旧会话及换段原因，早期没有原因记录的只显示旧会话。缺少会话编号的回合归在末尾的 `unknown` 项。已有当前会话时，新开的进行中回合在写入会话编号前也计入当前会话。
 
 `GET /api/topics/:id/turns`（`channel.turns`）可按 `memberId` 与 `sessionId` 筛选回合，或用 `withoutSession=true` 读取缺少会话编号（`NULL` 或空串，与 `unknown` 分桶一致）的旧回合；已有当前会话时，尚在准备投递的进行中回合按与 `participants.sessions` 相同的当前会话归属参与筛选（同时保留行内原始 `sessionId` 与已结束回合的真实编号）。筛选后按 `limit` 取最新回合，默认 50 轮。空白 `sessionId` 或同时指定 `sessionId` 与 `withoutSession=true` 返回 400。
 
@@ -661,7 +661,7 @@ manager.stop(scope, { force })
 
 封存只结束会话，不多跑一轮、不生成文件内容。手动封存（执行面板，`instances.seal` / `POST /api/topics/:id/seal`，返回被封存的 `sessionId`）与上下文到阈值都直接调用实例管理器的 `instances.seal(主题, 成员, 原因)`：没有活动回合时立即清掉会话、写 `session_ends`、发 `session.ended`；有活动回合时把实例标为待淘汰（`retire`），本轮照常做完，结束后不回写旧会话，下一次投递开新会话。阈值封存在 `turn.ended` 中判定：成功回合的上下文用量达到成员的 `handoffAt`，且该回合用的会话仍是当前会话（已被别的原因换掉就不动），原因记为 `threshold`；手动封存记为 `sealed`。
 
-核心实例管理器在每次会话结束（`sealed`、`threshold`、`prompt`、`gone`、`adopted`、`adapter`、`account`、`expired`）写 `session_ends` 后发出通用 `session.ended` 事件；已写入 `session_ends` 的旧会话在切回原客户端或原账号时不会复活（除非显式 `adopt` 重新接管）。通过 `session_keys` 记录会话所属凭据，在成员切换客户端（`adapter`）或切换账号/密钥（`account`）时立即停止旧实例并标记换段。`sealed` 与 `threshold` 在参与者状态和执行面板里都算「已封存」。
+核心实例管理器在每次会话结束（`sealed`、`threshold`、`session`、`prompt`、`gone`、`adopted`、`adapter`、`account`、`expired`）写 `session_ends` 后发出通用 `session.ended` 事件；已写入 `session_ends` 的旧会话在切回原客户端或原账号时不会复活（除非显式 `adopt` 重新接管）。通过 `session_keys` 记录会话所属凭据，在成员切换客户端（`adapter`）或切换账号/密钥（`account`）时立即停止旧实例并标记换段。`sealed`、`threshold` 与 `session` 在参与者状态和执行面板里都算「已封存」。Wasat (@wasat)
 
 「从哪接着做」不在封存时拍快照，由新会话首轮实时组装（`prompt` 插件的 `turn.init`）：① 本批说明（为什么叫你、回复落在哪；机主在主线直接说一句时是一行「某某在主线找你」）→ ② 接手点 → ③ 主题 → ④ 续接，然后才是本批消息正文与旁观背景。新成员第一次进主题与续接走同一套，只有 ④ 按条件出现。②③④ 来自插件经 `topic.context` 返回的块（`ContextBlock { section: 'pickup' | 'topic' | 'resume'; title?; lines; more?; keep? }`，字符串等同一行 `topic` 块），`prompt` 与 `topic_about` 共用同一次规范化；`topic_about` 只全量渲染 ③。
 

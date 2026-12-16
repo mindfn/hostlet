@@ -358,17 +358,25 @@ export interface TurnInput {
   attachments?: TurnAttachment[];
 }
 
-export type TurnFailure = 'network' | 'account' | 'provider';
+/**
+ * Failure classes an adapter can attach to a failed turn or start error:
+ * - `network` / `account` / `provider`: upstream or credential faults handled by recovery / health;
+ * - `session`: the current client session itself cannot continue (e.g. accumulated media or context limits),
+ *   so the host seals ordinary sessions automatically while keeping first-delivery adopted sessions for manual handling.
+ */
+export type TurnFailure = 'network' | 'account' | 'provider' | 'session';
 
 /** An adapter can report the same failure when opening a session as at turn end. */
 export class TurnFailureError extends Error {
   readonly failure: TurnFailure;
   readonly retryAt?: number;
+  readonly sessionId?: string;
 
-  constructor(failure: TurnFailure, cause: Error, retryAt?: number) {
+  constructor(failure: TurnFailure, cause: Error, retryAt?: number, sessionId?: string) {
     super(cause.message, { cause });
     this.failure = failure;
     this.retryAt = retryAt;
+    this.sessionId = sessionId;
   }
 }
 

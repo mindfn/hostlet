@@ -340,6 +340,14 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
       update(sessionId, 'agent_message_chunk', `⚠ ${report}\n`);
       return { stopReason: 'end_turn' };
     }
+    if (command?.startsWith('!agy-report-after-first ')) {
+      if ((sessions.read()[sessionId]?.heard.length ?? 0) > 1) {
+        const report = JSON.parse(command.slice('!agy-report-after-first '.length)) as string;
+        reportFailure(report, sessionId);
+        update(sessionId, 'agent_message_chunk', `⚠ ${report}\n`);
+        return { stopReason: 'end_turn' };
+      }
+    }
     if (command?.startsWith('!acp-model-text ')) {
       for (const chunk of JSON.parse(command.slice('!acp-model-text '.length)) as string[]) {
         update(sessionId, 'agent_message_chunk', chunk);

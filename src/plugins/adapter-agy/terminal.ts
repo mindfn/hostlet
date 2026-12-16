@@ -1,7 +1,9 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Adapter, Instance, InstanceContext, InstanceEvent } from 'hostlet/sdk';
+import type { AcpRpcError, WatchedFailure } from '@hostlet/adapter-kit';
+import { TurnFailureError } from 'hostlet/sdk';
+import type { Adapter, Instance, InstanceContext, InstanceEvent, TurnFailure } from 'hostlet/sdk';
 
 const executorReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (agent executor error: .+|failed to construct executor(?:: .+)?)$/;
 const oauthReady = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server_oauth\.go:\d+\] OAuth: authenticated successfully\b/m;
@@ -9,10 +11,29 @@ const experimentsReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\
 const experimentsRequest = /^Post "https?:\/\/[^"\r\n]+\/v1internal:listExperiments(?:\?[^"\r\n]*)?": /;
 const experimentsServerStatus = /^(?:[A-Z_]+ \(code 5\d\d\)|HTTP 5\d\d)(?:[: ]|$)/;
 const unrecoverableModelState = /^failed to construct executor: (?:plan model not specified\b|unknown model key\b)/;
+const inlineMediaBudgetExceeded = /^(?:agent executor error:\s+(?:[^"'`{},\r\n]+:\s+)*)?mediaresolve:\s*request inline media budget exceeded(?:[:\s]|$)/i;
 const dataDirectory = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ launcher\.go:\d+\] ACP app data directory: (.+) \(cliDir=.*\)$/;
 const sessionUuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const errorMessageStep = 17;
 const logTailBytes = 64 * 1024;
+
+export const AGY_INLINE_MEDIA_BUDGET_ERROR =
+  'Gemini 当前会话累计图片/视频超过 24 MiB 内联媒体上限，原会话无法继续；若单轮附带的媒体本身超限，请先压缩、抽帧或拆分后再试。';
+
+export function isAgyInlineMediaBudgetError(text: string | undefined): boolean {
+  return typeof text === 'string' && inlineMediaBudgetExceeded.test(text);
+}
+
+function rpcTextCandidates(data: Record<string, unknown>, error?: AcpRpcError): string[] {
+  const nested = data.error && typeof data.error === 'object' ? (data.error as Record<string, unknown>) : undefined;
+  return [error?.message, data.message, data.details, data.error, nested?.message, nested?.details]
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
+}
+
+/** Classify ACP JSON-RPC errors that render the current agy session unresumable. */
+export function agyRpcFailure(data: Record<string, unknown>, error?: AcpRpcError): TurnFailure | undefined {
+  return rpcTextCandidates(data, error).some((text) => isAgyInlineMediaBudgetError(text)) ? 'session' : undefined;
+}
 
 export function configuredLog(args: string[]): string | undefined {
   let path: string | undefined;
@@ -132,6 +153,10 @@ export function withAgyExecutorRecovery(
             ctx.emit(event);
             return;
           }
+          if (event.type === 'turn_end' && event.outcome === 'failed' && event.failure === 'session') {
+            ctx.emit({ ...event, error: AGY_INLINE_MEDIA_BUDGET_ERROR });
+            return;
+          }
           const restart = event.type === 'turn_end'
             && event.outcome === 'failed'
             && needsAgyInstanceRestart(event.error);
@@ -155,7 +180,12 @@ export function withAgyExecutorRecovery(
         get pid() {
           return inner.pid;
         },
-        start: (input) => inner.start(input),
+        start: (input) => inner.start(input).catch((error) => {
+          if (error instanceof TurnFailureError && error.failure === 'session') {
+            throw new TurnFailureError('session', new Error(AGY_INLINE_MEDIA_BUDGET_ERROR, { cause: error }), error.retryAt, error.sessionId);
+          }
+          throw error;
+        }),
         send: (input) => inner.send(input),
         ...(inner.append ? { append: (input) => inner.append!(input) } : {}),
         interrupt: () => inner.interrupt(),
@@ -178,10 +208,14 @@ export function watchAgyFailure(log: string, privateLog: boolean) {
     const before = lastStep(file);
     if (before === undefined) return;
     const offset = privateLog ? logSize(log) : undefined;
-    return (): string | undefined => {
+    return (): WatchedFailure | undefined => {
       const after = lastStep(file);
       if (after?.step_type !== errorMessageStep || after.idx <= (before?.idx ?? -1)) return;
-      return loggedFailure(log, offset) ?? 'Gemini 本轮执行失败';
+      const report = loggedFailure(log, offset);
+      if (isAgyInlineMediaBudgetError(report)) {
+        return { error: AGY_INLINE_MEDIA_BUDGET_ERROR, failure: 'session' };
+      }
+      return report ?? 'Gemini 本轮执行失败';
     };
   };
 }

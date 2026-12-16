@@ -12,6 +12,7 @@ import type { Member, Plugin, SessionEndReason } from 'hostlet/sdk';
 const REASON_LABELS: Record<SessionEndReason, string> = {
   sealed: '手动封存或成员交接（sealed）',
   threshold: '上下文到达封存阈值（threshold）',
+  session: '会话不可继续，已自动封存（session）',
   adapter: '切换客户端（adapter）',
   account: '切换账号（account）',
   gone: '原会话已不存在（gone）',
