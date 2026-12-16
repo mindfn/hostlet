@@ -57,6 +57,7 @@
   :is(.section, .vw-box):has(> .vw-scroll) > .vw-scroll { flex: 0 1 auto; min-height: 0; }
   .vw-box:has(.vw-scroll):not(:has(> .vw-scroll, .vw-split, .vw-panes)) { flex: 0 1 auto; min-height: 0; overflow: hidden; }   /* 视图经插入点套进几层 box 时，高度链穿过中间的 box 接到列表（box 本身已是竖排 flex） */
   :is(.page, .panel-body, .dialog-body, .vw-pane-scroll, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)) .vw-scroll { flex: 0 1 auto; min-height: 0; }
+  :is(.page, .panel-body, .dialog-body, .vw-pane-scroll, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)) .vw-scroll.g-fill { flex: 1 1 0; min-height: calc(6 * var(--row-h-1)); }
   .page:not(:has(.vw-split)):has(.vw-scroll) { height: 100%; padding-bottom: var(--page-gap); }
   :is(.main, .main-col, .cover-in):not(:has(> .page .vw-split, > .layer:not(.layer-covered) .vw-split)):has(> .page .vw-scroll, > .layer:not(.layer-covered) > .page .vw-scroll) { overflow: hidden; }
   :is(.panel-body, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)):has(.vw-scroll) { padding-bottom: var(--sp-m); }
@@ -68,7 +69,7 @@
 }
 @media (height < 540px) {
   /* 外层恢复滚动时，列表与滚动结果区按内容展开，避免在弹性列里缩到只剩几行（限行列表与可拖移图谱保留自身滚动）。 */
-  :is(.page, .panel-body, .dialog-body, .vw-pane-scroll, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)) .vw-scroll:not([data-rows], .g-scroll) { flex: none; overflow: visible; }
+  :is(.page, .panel-body, .dialog-body, .vw-pane-scroll, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)) .vw-scroll:not([data-rows], .g-scroll, .g-fill) { flex: none; overflow: visible; }
 }
 .vw-page-split, .page:where(:has(> .vw-split), :has(> .frame.tall), :has(> .vw-widget[src].tall)) { max-inline-size: none; margin: 0; padding: var(--sp-l) var(--g-pad) calc(30 * var(--unit)); }   /* 分栏是应用布局的两列，不是阅读页：铺满容器（列表从左边距开始，详情一直到右边距），不居中。页里是分栏就是这样（分栏组件自己的样子，视图不声明） */
 .page:where(:has(> .frame.tall), :has(> .vw-widget[src].tall)) { display: flex; flex-direction: column; min-block-size: 100%; padding-block-end: var(--sp-l); }   /* 整页的插件 / 内置空间：框占满这一层剩下的高度 */

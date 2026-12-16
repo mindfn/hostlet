@@ -542,7 +542,7 @@ export function createFtsTreeEngine(ctx: Ctx, fallback: TreeFallback) {
       return {
         state: 'ready', label: '零模型', tone: 'ok',
         rows: [
-          { label: '文档数', value: String(documents) }, { label: '段落块数', value: String(passages) },
+          { label: '语料条目', value: String(documents) }, { label: '段落块数', value: String(passages) },
           { label: '显式边数', value: edges.total + ' · ' + Object.entries(edges.byKind).map(([kind, count]) => kind + ' ' + count).join(' · ') },
           { label: '专名实体数', value: String(entities) }, { label: '索引体积', value: (indexBytes / 1024).toFixed(0) + ' KB' },
         ],

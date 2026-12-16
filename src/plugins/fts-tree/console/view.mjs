@@ -10,10 +10,11 @@ export default function (ui) {
     const m = state.status, f = state.found, e = m?.engine;
     const busy = !!state.busy || m?.sync.state === 'syncing';
     const counts = m?.counts, states = { syncing: t('syncSyncing'), ready: t('syncReady'), error: t('syncError') };
-    const countsText = counts && [
+    const countsTotal = counts && (counts.topic + counts.message + counts.note + counts.page + counts.file);
+    const countsText = counts && t('cntTotal', countsTotal, [
       t('cntTopic', counts.topic), t('cntMessage', counts.message), t('cntNote', counts.note),
       t('cntPage', counts.page), t('cntFile', counts.file),
-    ].join(' · ');
+    ].join(' · '));
     const hits = f?.hits.filter((x) => !ui.isMessageDeleted(x.id) && (!x.topicId || ui.topicRef(x.topicId))).map((x) => ({
       key: x.id, title: x.title || ui.line(x.text, 120), text: x.text,
       sub: [x.path, x.who === x.where.file ? '' : x.who, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.createdAt), x.where.label].filter(Boolean).join(' · '),
@@ -29,21 +30,21 @@ export default function (ui) {
     const byLabel = f && (f.degraded ? t('byDegraded', f.by, degradedKeys[f.degraded] ? t(degradedKeys[f.degraded]) : f.degraded) : f.by);
     const ins = state.inspectData;
     const inspectMetrics = ins ? [
-      { label: t('inspectDocs'), value: String(ins.documents) },
-      { label: t('inspectPassages'), value: String(ins.passages) },
-      { label: t('inspectEntityCount'), value: String(ins.entities) },
-      { label: t('inspectEdgeTotal'), value: String(ins.edges.total) },
-      { label: t('inspectSize'), value: (ins.indexBytes / 1024).toFixed(0) + ' KB' },
+      { key: 'm:docs', label: t('inspectDocs'), value: String(ins.documents) },
+      { key: 'm:passages', label: t('inspectPassages'), value: String(ins.passages) },
+      { key: 'm:entities', label: t('inspectEntityCount'), value: String(ins.entities) },
+      { key: 'm:edges', label: t('inspectEdgeTotal'), value: String(ins.edges.total) },
+      { key: 'm:size', label: t('inspectSize'), value: (ins.indexBytes / 1024).toFixed(0) + ' KB' },
     ] : null;
     const inspectEdges = ins ? Object.entries(ins.edges.byKind).map(([kind, value]) => ({
-      label: edgeKeys[kind] ? t(edgeKeys[kind]) : kind, value: String(value),
+      key: 'e:' + kind, label: edgeKeys[kind] ? t(edgeKeys[kind]) : kind, value: String(value),
     })) : null;
     const iq = ins?.query;
     const inspectTrace = iq ? [
-      { label: t('inspectTokens'), value: iq.tokens.join(', ') || '—' },
-      { label: t('inspectEntities'), value: iq.entities.map((ent) => `${ent.term} (${ent.documents})`).join(' · ') || '—' },
-      { label: t('inspectSeeds'), value: String(iq.seedIds.length) },
-      ...(iq.broad ? [{ label: t('inspectBroad'), value: 'true' }] : []),
+      { key: 't:tokens', label: t('inspectTokens'), value: iq.tokens.join(', ') || '—' },
+      { key: 't:entities', label: t('inspectEntities'), value: iq.entities.map((ent) => `${ent.term} (${ent.documents})`).join(' · ') || '—' },
+      { key: 't:seeds', label: t('inspectSeeds'), value: String(iq.seedIds.length) },
+      ...(iq.broad ? [{ key: 't:broad', label: t('inspectBroad'), value: 'true' }] : []),
     ] : null;
     const inspectRows = iq ? [
       ...iq.edges.map((edge, i) => ({

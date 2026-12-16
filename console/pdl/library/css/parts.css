@@ -29,8 +29,10 @@
   .pdl-two-pane[data-scroll="panes"] { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); align-items: stretch; flex: 1; min-height: 0; }
   .pdl-two-pane[data-scroll="panes"] > * { min-height: 0; padding-bottom: var(--sp-xl); overscroll-behavior: contain; }
   .pdl-two-pane[data-scroll="panes"] > * > * { flex: none; }
+  .pdl-two-pane[data-scroll="panes"] > * > .g-fill { flex: 1 1 0; min-height: calc(6 * var(--row-h-1)); }
   .ws-noted:has(.pdl-two-pane[data-scroll="panes"]) { flex: 1; min-height: 0; }
   .page:has(.pdl-two-pane[data-scroll="panes"]) { height: 100%; padding-bottom: 0; overflow: hidden; }
+  .panel-body:has(.pdl-two-pane[data-scroll="panes"]) { overflow: hidden; padding-bottom: 0; }
   [data-key="hl-stage-view"]:has(.pdl-two-pane[data-scroll="panes"]) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
   [data-key="hl-stage-view"]:has(.pdl-two-pane[data-scroll="panes"]) > :not(.vw-view, .pdl-two-pane),
   [data-key="hl-stage-view"]:has(.pdl-two-pane[data-scroll="panes"]) .vw-view > :not(.vw-view, .pdl-two-pane) { flex-shrink: 0; }

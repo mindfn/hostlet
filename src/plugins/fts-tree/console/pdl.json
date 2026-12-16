@@ -198,6 +198,7 @@
        "type": "list",
        "id": "hl-mem-hits",
        "expand": "many",
+       "scroll": true,
        "when": "$.searched",
        "row": {
         "layout": "two",
@@ -255,6 +256,7 @@
        "type": "list",
        "id": "hl-mem-notes",
        "expand": "many",
+       "scroll": true,
        "row": {
         "layout": "two",
         "key": "@key",
@@ -324,7 +326,7 @@
        "when": "$.inspectLoading"
       },
       {
-       "type": "kv",
+       "type": "settings",
        "from": "$.inspectMetrics",
        "when": "$.inspectMetrics"
       }
@@ -336,7 +338,7 @@
      "when": "$.inspectEdges",
      "blocks": [
       {
-       "type": "kv",
+       "type": "settings",
        "from": "$.inspectEdges"
       }
      ]
@@ -347,12 +349,13 @@
      "when": "$.inspectTrace",
      "blocks": [
       {
-       "type": "kv",
+       "type": "settings",
        "from": "$.inspectTrace"
       },
       {
        "type": "list",
        "id": "fts-inspect-rows",
+       "scroll": true,
        "row": {
         "layout": "two",
         "key": "@key",
@@ -412,7 +415,8 @@
    "cntNote": "{0} 条笔记",
    "cntPage": "{0} 个页面小节",
    "cntFile": "{0} 份文件",
-   "corpus": "语料",
+   "cntTotal": "共 {0} 条 · {1}",
+   "corpus": "语料条目",
    "lastSynced": "上次同步",
    "lastRebuilt": "上次重建",
    "global": "全局",
@@ -447,7 +451,7 @@
    "inspectEntities": "命中实体",
    "inspectSeeds": "种子文档",
    "inspectBroad": "宽搜降级",
-   "inspectDocs": "文档",
+   "inspectDocs": "语料条目",
    "inspectPassages": "段落块",
    "inspectEntityCount": "专名实体",
    "inspectEdgeTotal": "显式边总数",
@@ -495,7 +499,8 @@
    "cntNote": "{0} notes",
    "cntPage": "{0} page sections",
    "cntFile": "{0} files",
-   "corpus": "Corpus",
+   "cntTotal": "{0} total · {1}",
+   "corpus": "Corpus items",
    "lastSynced": "Last synced",
    "lastRebuilt": "Last rebuilt",
    "global": "Global",
@@ -530,7 +535,7 @@
    "inspectEntities": "Matched entities",
    "inspectSeeds": "Seed docs",
    "inspectBroad": "Broad fallback",
-   "inspectDocs": "Documents",
+   "inspectDocs": "Corpus items",
    "inspectPassages": "Passages",
    "inspectEntityCount": "Entities",
    "inspectEdgeTotal": "Edges",

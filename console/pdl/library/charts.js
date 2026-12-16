@@ -60,7 +60,7 @@ PDL_COMPONENTS.graph = function (g, sc, root) {
   const svg = '<svg class="graph' + (g.pan ? ' pan' : '') + '" viewBox="' + view.join(' ') + '"' + size + ' role="' + role + '" aria-label="' + (g.item ? pvText(g.label, sc, root) : h(g.label)) + '"' + (g.pan ? ' data-pan="' + h(g.pan.act) + '"' : '') + '>' +
     edges.map(graphEdge).join('') +
     nodes.map(graphNode).join('') + '</svg>';
-  return legend + '<div class="group g-wrap' + (g.scroll ? ' g-scroll scroll vw-scroll' : '') + '">' + svg + '</div>';
+  return legend + '<div class="group g-wrap' + (g.scroll ? ' g-scroll scroll vw-scroll' : g.fill ? ' g-fill vw-scroll' : '') + '">' + svg + '</div>';
 };
 /* 平移过程中只改视口位置，配置了 pan.act 的图在松手时保存 viewBox。 */
 (function () {
@@ -73,7 +73,8 @@ PDL_COMPONENTS.graph = function (g, sc, root) {
     if (g.dataset.pan) {
       if (e.target.closest('.g-node')) return;
       const vb = g.getAttribute('viewBox').split(' ').map(Number);
-      drag = { ...start, vb: vb, scale: vb[2] / g.getBoundingClientRect().width, el: g };
+      const rect = g.getBoundingClientRect();
+      drag = { ...start, vb: vb, scale: Math.max(vb[2] / Math.max(1, rect.width), vb[3] / Math.max(1, rect.height)), el: g };
       return;
     }
     const box = g.closest('.g-scroll');

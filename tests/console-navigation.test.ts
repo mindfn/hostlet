@@ -12392,6 +12392,9 @@ test('primary list views declare inner list scrolling backed by shared container
   assert.equal(sigItems?.scroll, true);
   assert.equal(sigSources?.scroll, true);
   assert.equal(pdl.frags.trajList[1]?.scroll, true);
+  const ftsPdl = JSON.parse(readPlugin('fts-tree/console/pdl.json'));
+  assert.equal(ftsPdl.views['fts.search'].blocks[0].blocks.find((b: { id?: string }) => b.id === 'hl-mem-hits')?.scroll, true);
+  assert.equal(ftsPdl.views['fts.notes'].blocks[0].blocks.find((b: { id?: string }) => b.id === 'hl-mem-notes')?.scroll, true);
   assert.match(readPlugin('annotations/console/view.mjs'), /class="annotation-groups vw-scroll scroll"/);
 
   const blocksCss = readFileSync(new URL('../console/pdl/library/css/blocks.css', import.meta.url), 'utf8');
@@ -12402,11 +12405,18 @@ test('primary list views declare inner list scrolling backed by shared container
   assert.match(blocksCss, /\.vw-box:has\(\.vw-scroll\):not\(:has\(> \.vw-scroll, \.vw-split, \.vw-panes\)\)\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-height:\s*0;[^}]*overflow:\s*hidden/);
   assert.match(blocksCss, /:is\(\.panel-body, \.vw-pane-scroll\):not\(:has\(\.vw-scroll, \.vw-split, \.vw-panes, \.stream-list\)\)\s+\.group\.lr-list:not\(\.vw-scroll, \[data-rows\], \.lr-tree\)\s*\{[^}]*max-height:\s*min\(52dvh,\s*460px\)[^}]*overflow-y:\s*auto[^}]*overscroll-behavior:\s*auto/);
   assert.match(blocksCss, /:is\(\.panel-body, \.vw-pane-scroll\):not\(:has\(\.vw-scroll, \.vw-split, \.vw-panes, \.stream-list\)\)\s+\.lr-more\s+\.group\.lr-list:not\(\.vw-scroll, \[data-rows\], \.lr-tree\)\s*\{[^}]*max-height:\s*none[^}]*overflow-y:\s*visible/);
-  assert.match(blocksCss, /@media \(height < 540px\)\s*\{[\s\S]*:is\(\.page, \.panel-body, \.dialog-body, \.vw-pane-scroll, \[data-key="hl-stage-view"\]\):not\(:has\(\.vw-split, \.vw-panes\)\)\s+\.vw-scroll:not\(\[data-rows\], \.g-scroll\)\s*\{\s*flex:\s*none;\s*overflow:\s*visible;\s*\}/);
+  assert.match(blocksCss, /@media \(height < 540px\)\s*\{[\s\S]*:is\(\.page, \.panel-body, \.dialog-body, \.vw-pane-scroll, \[data-key="hl-stage-view"\]\):not\(:has\(\.vw-split, \.vw-panes\)\)\s+\.vw-scroll:not\(\[data-rows\], \.g-scroll, \.g-fill\)\s*\{\s*flex:\s*none;\s*overflow:\s*visible;\s*\}/);
+  assert.match(blocksCss, /\.vw-scroll\.g-fill\s*\{[^}]*flex:\s*1 1 0/);
   assert.match(blocksCss, /\.panel-body:has\(\.vw-panes\)\s*\{[^}]*overflow:\s*hidden;[^}]*padding-bottom:\s*var\(--sp-m\);/);
   assert.match(blocksCss, /:not\(\.layer-covered\)\s*>\s*\.page\s+\.vw-scroll/);
   const partsCss = readFileSync(new URL('../console/pdl/library/css/parts.css', import.meta.url), 'utf8');
   assert.match(partsCss, /\[data-key="hl-stage-view"\]:has\(\.pdl-two-pane\[data-scroll="panes"\]\)/);
+  assert.match(partsCss, /\.pdl-two-pane\[data-scroll="panes"\]\s*>\s*\*\s*>\s*\.g-fill\s*\{[^}]*flex:\s*1 1 0/);
+
+  const nav = consoleNav(true);
+  nav.load('pdl/library/buttons.js', 'pdl/library/charts.js');
+  const html = nav.run("PDL_COMPONENTS.graph({ fill: true, label: 'Test', nodes: [{ id: 'a', x: 0, y: 0, text: 'A' }], edges: [] }, {}, {})") as string;
+  assert.match(html, /class="group g-wrap g-fill vw-scroll"/);
 });
 
 test('fresh conversation welcome screen shows greeting and intro without member starter pills', () => {
