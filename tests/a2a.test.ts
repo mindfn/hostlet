@@ -2319,6 +2319,92 @@ test('gather completion notice on canceled recipient wakes only the requester wi
   await until(() => lab.a2a.live(topic.id).length === 0, 'all settled');
 });
 
+test('targeted gather wakes serialize with ordinary wakes so busy author receives each notice exactly once', async (test) => {
+  type Call = { member: string; input: TurnInput; finish: (text?: string) => void };
+  const calls: Call[] = [];
+  const annAppends: string[] = [];
+  let annActiveAppends = 0;
+  let annMaxActive = 0;
+  const lab = await testHost(undefined, [{
+    name: 'gather-overlap-adapter',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'gather-overlap',
+        adapter: {
+          ...echoAdapter,
+          open(ic) {
+            return {
+              ...echoAdapter.open(ic),
+              async append(input) {
+                if (ic.member.handle === 'ann') {
+                  annAppends.push(input.text);
+                  annActiveAppends++;
+                  annMaxActive = Math.max(annMaxActive, annActiveAppends);
+                  await new Promise((r) => setTimeout(r, 60));
+                  annActiveAppends--;
+                }
+              },
+              send(input) {
+                calls.push({
+                  member: ic.member.id,
+                  input,
+                  finish(text = 'NO_REPLY') {
+                    if (text) ic.emit({ type: 'text', turn: input.turnId, delta: text });
+                    ic.emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+                  },
+                });
+              },
+            };
+          },
+        },
+      });
+    },
+  }]);
+  test.after(() => lab.close());
+  const ann = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'gather-overlap' });
+  const bob = lab.members.save({ name: 'Bob', handle: 'bob', adapter: 'gather-overlap' });
+  const topic = lab.topics.create({ title: 'gather-overlap' });
+  const from = { kind: 'member', id: 'owner' } as const;
+  const callTool = async (member: typeof ann, name: string, args: Record<string, unknown>) => {
+    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat().find((s) => s.name === 'hostlet')!;
+    const res = await fetch(srv.url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { result } = await res.json() as { result: { isError?: boolean; content: { text: string }[] } };
+    assert.ok(result && !result.isError, JSON.stringify(result));
+    return result.content.map((i) => i.text).join('\n');
+  };
+
+  const head = lab.messages.publish({ topicId: topic.id, from, content: 'overlap floor' });
+  lab.a2a.send({ topicId: topic.id, from, replyTo: head.id, targets: [ann.id], content: 'start ann' });
+  await until(() => calls.some((c) => c.member === ann.id), 'ann active');
+
+  await callTool(ann, 'post_message', { replyTo: head.id, targets: [bob.id], gather: true, content: 'gather 1' });
+  await until(() => calls.some((c) => c.member === bob.id), 'bob active');
+  const g2Res = await callTool(ann, 'post_message', { replyTo: head.id, targets: [bob.id], gather: true, content: 'gather 2' });
+  const g2Id = g2Res.match(/消息 (msg_[a-z0-9]+)/)![1]!;
+  await until(() => lab.a2a.live(topic.id).find((t) => t.memberId === bob.id)?.delivered.includes(g2Id) === true, 'g2 appended to bob');
+
+  // Overlap an ordinary follow-up U to Ann with two gather notices finishing together.
+  const uMsg = lab.a2a.send({ topicId: topic.id, from, replyTo: head.id, targets: [ann.id], content: 'ordinary U' }).message;
+  await until(() => annActiveAppends === 1, 'ordinary append in flight');
+  calls.find((c) => c.member === bob.id)!.finish('NO_REPLY');
+
+  await until(() => lab.messages.page(topic.id).filter((m) => m.from.id === 'a2a').length === 2, 'two gather notices published');
+  const noticeIds = lab.messages.page(topic.id).filter((m) => m.from.id === 'a2a').map((m) => m.id);
+  const expected = [uMsg.id, ...noticeIds];
+  await until(() => expected.every((id) => lab.a2a.live(topic.id).find((t) => t.memberId === ann.id)?.delivered.includes(id)), 'all delivered to ann');
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(annMaxActive, 1, 'appends to busy author must stay serialized');
+  for (const id of expected) {
+    assert.equal(annAppends.filter((text) => text.includes(`replyTo=${id}`)).length, 1, `${id} must be appended exactly once`);
+  }
+  calls.find((c) => c.member === ann.id)!.finish('NO_REPLY');
+  await until(() => lab.a2a.live(topic.id).length === 0, 'all settled');
+});
+
 test('main-line partial replay keeps original floor anchor and defer hint when only non-trigger default item remains', async (test) => {
   type Call = { input: TurnInput; finish: (outcome?: 'completed' | 'failed', text?: string) => void };
   const calls: Call[] = [];

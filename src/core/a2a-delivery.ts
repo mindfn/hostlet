@@ -674,9 +674,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (receive) return () => dispatchMessages(topicId, member.id, receive);
     if (member.adapter) return () => dispatchTurn(topicId, member);
   };
-  const wakeOnce = async (topicId: string) => {
+  const wakeOnce = async (topicId: string, only?: ReadonlySet<string>) => {
     for (const member of members.list()) {
       if (kernel.isStopped() || held || !canWake(topicId)) return;
+      if (only && !only.has(member.id)) continue;
       if (!usable(member.id) || !worksIn(topicId)(member.id)) continue;
       const pending = dispatchTarget(topicId, member)?.();
       if (pending) await pending;
@@ -685,37 +686,40 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const waking = new Set<string>();
-  const dirty = new Set<string>();
+  const dirty = new Map<string, 'all' | Set<string>>();
   let held = false;
   let catchUpReady = false;
 
   const everyone = () => [...members.list(), ...members.people()].filter((m) => m.enabled);
-  const wake = async (topicId: string) => {
+  const enqueueWake = (topicId: string, onlyMemberId?: string) => {
+    const existing = dirty.get(topicId);
+    if (!onlyMemberId || existing === 'all') {
+      dirty.set(topicId, 'all');
+    } else if (existing) {
+      existing.add(onlyMemberId);
+    } else {
+      dirty.set(topicId, new Set([onlyMemberId]));
+    }
+  };
+  const wake = async (topicId: string, onlyMemberId?: string) => {
     if (kernel.isStopped() || held || !canWake(topicId)) return;
     if (waking.has(topicId)) {
-      dirty.add(topicId);
+      enqueueWake(topicId, onlyMemberId);
       return;
     }
     waking.add(topicId);
     try {
-      do {
+      let scope: 'all' | Set<string> | undefined = onlyMemberId ? new Set([onlyMemberId]) : 'all';
+      while (scope) {
+        await wakeOnce(topicId, scope === 'all' ? undefined : scope);
+        scope = dirty.get(topicId);
         dirty.delete(topicId);
-        await wakeOnce(topicId);
-      } while (dirty.has(topicId));
+      }
     } catch (error) {
       log('a2a', 'wake failed', error);
     } finally {
       waking.delete(topicId);
     }
-  };
-  const wakeMember = async (topicId: string, memberId: string) => {
-    if (kernel.isStopped() || held || !canWake(topicId)) return;
-    if (!usable(memberId) || !worksIn(topicId)(memberId)) return;
-    const member = members.get(memberId);
-    if (!member) return;
-    const pending = dispatchTarget(topicId, member)?.();
-    if (pending) await pending;
-    channelUpdated(topicId);
   };
   const recover = (pair: string) => {
     const { id, topicId, memberId, replyId } = interrupted.get(pair)!.turn;
@@ -748,7 +752,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const waits = deliveryWaits(ctx, kernel, {
     available: (topic, id) => !!members.get(id)?.adapter && usable(id) && worksIn(topic)(id),
     retrying: (topic, member, reply) => !!retryQueue.get(key(topic, member))?.some((r) => r.replyId === reply),
-    wake: (topic, memberId) => memberId ? wakeMember(topic, memberId) : wake(topic),
+    wake,
   });
 
   const send = (input: SendInput, { returning, recordChange }: SendOptions & {
