@@ -388,7 +388,19 @@ test('turn.init marks trigger vs default-scope vs outside-default items includin
   assert.match(reversed, new RegExp(`post_message\\(replyTo=${m1.id}\\) · 触发本轮（默认结清，不可延后）`));
   assert.doesNotMatch(reversed, /defer_message/);
 
-  // 5. Platform guide documents gather: true in zh and en.
+  // 5. Single-item main-line partial replay (trigger m1 already claimed, only deferrable m2 remains):
+  //    must NOT collapse into the main-line shortcut; must show m1's floor anchor, scope tag, and defer_message hint.
+  const mainReplay = await compose({
+    topicId: topic.id, turnId: 'scope-5', member: ann, trigger: m2, messages: [m2],
+    addressed: [m2.id], defaultRead: [m2.id], crossFloor: false, append: false,
+    reply: { replyTo: m1.id, thread: m1.id },
+    note: '[系统] 上一轮未能完成。下面的消息请重新处理：',
+  });
+  assert.ok(mainReplay.includes(m1.id), 'replay header keeps original default floor anchor m1');
+  assert.match(mainReplay, new RegExp(`post_message\\(replyTo=${m2.id}\\) · 默认一并结清`));
+  assert.match(mainReplay, /defer_message/);
+
+  // 6. Platform guide documents gather: true in zh and en.
   const zhSession = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n\n');
   assert.match(zhSession, /post_message\(targets, gather: true\).*普通行首 @ 与 post_to_topic 不会登记汇聚.*已答、已延后或允许静默后再输出 NO_REPLY/);
   t.host.runtime.get('i18n').setLang('en');

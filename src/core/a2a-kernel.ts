@@ -546,18 +546,15 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     // A positioned reply and a reply with a durable card both keep their address.
     const durable = quiet && (previous || live[revisedReply]);
     const defaultFloor = live.thread ?? live.replyTo;
-    // A cross-topic relay receipt never absorbs default settlement, and an off-floor post never absorbs unclaimed
-    // default-scope reads from the originating floor.
-    const target = quiet && !durable ? (() => {
-      for (let i = live[independent].posted.length - 1; i >= 0; i--) {
-        const entry = live[independent].posted[i]!;
-        if (entry.kind === 'relay') continue;
-        const stored = messages.stored(entry.messageId);
-        if (!stored) continue;
-        if (live.read.length === 0 || (defaultFloor !== undefined && (stored.thread ?? stored.id) === defaultFloor)) return stored;
-      }
-      return undefined;
-    })() : undefined;
+    // A cross-topic relay receipt never absorbs default settlement. Check only the last non-relay independent post
+    // (if it was deleted, settle in place instead of falling back to an earlier post). While unclaimed default-scope
+    // reads remain, neither an off-floor post nor an independent post answering another message may absorb them.
+    const lastPost = quiet && !durable ? live[independent].posted.findLast((entry) => entry.kind !== 'relay') : undefined;
+    const candidate = lastPost ? messages.stored(lastPost.messageId) : undefined;
+    const target = candidate && (live.read.length === 0
+      || (defaultFloor !== undefined && (candidate.thread ?? candidate.id) === defaultFloor && !candidate.read.length
+        && (!lastPost!.replyTo || lastPost!.replyTo === live.replyTo)))
+      ? candidate : undefined;
     const expected = live[configuredModel];
     const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
     const closeTurn = (replyId: string, trace: TurnTrace) => {

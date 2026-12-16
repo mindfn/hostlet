@@ -708,6 +708,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       waking.delete(topicId);
     }
   };
+  const wakeMember = async (topicId: string, memberId: string) => {
+    if (kernel.isStopped() || held || !canWake(topicId)) return;
+    if (!usable(memberId) || !worksIn(topicId)(memberId)) return;
+    const member = members.get(memberId);
+    if (!member) return;
+    const pending = dispatchTarget(topicId, member)?.();
+    if (pending) await pending;
+    channelUpdated(topicId);
+  };
   const recover = (pair: string) => {
     const { id, topicId, memberId, replyId } = interrupted.get(pair)!.turn;
     if (!catchUpReady || held || kernel.isStopped() || kernel.isBusy(topicId, memberId)) return;
@@ -739,7 +748,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const waits = deliveryWaits(ctx, kernel, {
     available: (topic, id) => !!members.get(id)?.adapter && usable(id) && worksIn(topic)(id),
     retrying: (topic, member, reply) => !!retryQueue.get(key(topic, member))?.some((r) => r.replyId === reply),
-    wake,
+    wake: (topic, memberId) => memberId ? wakeMember(topic, memberId) : wake(topic),
   });
 
   const send = (input: SendInput, { returning, recordChange }: SendOptions & {

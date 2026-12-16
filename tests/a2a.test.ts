@@ -2127,7 +2127,49 @@ test('independent relay receipt never hijacks quiet default settlement or gather
   assert.match(annGatherCBody, /- Bob：静默/);
   assert.doesNotMatch(annGatherCBody, new RegExp(answerXId));
   calls.filter((c) => c.member === ann.id)[2]!.finish('NO_REPLY');
-  await until(() => lab.a2a.live(here.id).length === 0 && lab.a2a.live(there.id).length === 0, 'all turns settled after C');
+  // Case D (same-floor dual gather): A sends gather S and C sends gather X in the SAME floor O.
+  // Bob answers ONLY X via post_message(replyTo=X) -> P then ends with NO_REPLY.
+  // P must keep read=[X] only, S must settle silently (A sees Bob: 静默), and C sees Bob: 已回复 · P.
+  const cyRec = lab.members.save({ name: 'CyRec', handle: 'cyrec', adapter: 'relay-gather' });
+  const headD = lab.messages.publish({ topicId: here.id, from, content: 'gather floor D' });
+  const sentDS = await callTool(ann, 'post_message', { replyTo: headD.id, targets: [bob.id], gather: true, content: '同楼汇聚 S' });
+  const dsId = sentDS.match(/消息 (msg_[a-z0-9]+)/)![1]!;
+  await until(() => calls.filter((c) => c.member === bob.id).length === 4, 'bob turn for same-floor dual gather');
+  const sentDX = await callTool(cyRec, 'post_message', { replyTo: headD.id, targets: [bob.id], gather: true, content: '同楼汇聚 X' });
+  const dxId = sentDX.match(/消息 (msg_[a-z0-9]+)/)![1]!;
+  await until(() => lab.a2a.live(here.id).find((t) => t.memberId === bob.id)?.delivered.includes(dxId) === true, 'dx appended to bob');
+  const answerDXRes = await callTool(bob, 'post_message', { replyTo: dxId, targets: [], content: '仅答同楼 X' });
+  const answerDXId = answerDXRes.match(/消息 (msg_[a-z0-9]+)/)![1]!;
+  calls.filter((c) => c.member === bob.id)[3]!.finish('NO_REPLY');
+
+  await until(() => calls.filter((c) => c.member === ann.id).length === 4 && calls.filter((c) => c.member === cyRec.id).length === 1, 'both gather authors woken');
+  const finalAnswerDX = lab.messages.stored(answerDXId)!;
+  assert.deepEqual(finalAnswerDX.read, [dxId], 'same-floor targeted post P for X must not absorb S into P.read');
+  const bobTurnD = lab.a2a.turns(here.id, { memberId: bob.id })[0]!;
+  assert.ok(bobTurnD.trace?.read.includes(dsId) && bobTurnD.trace?.read.includes(dxId));
+  const annGatherDBody = calls.filter((c) => c.member === ann.id)[3]!.input.text.split('[旁观背景')[0]!;
+  const cyGatherDBody = calls.filter((c) => c.member === cyRec.id)[0]!.input.text.split('[旁观背景')[0]!;
+  assert.match(annGatherDBody, /- Bob：静默/);
+  assert.doesNotMatch(annGatherDBody, new RegExp(answerDXId));
+  assert.match(cyGatherDBody, new RegExp(`- Bob：已回复 · ${answerDXId}`));
+  calls.filter((c) => c.member === ann.id)[3]!.finish('NO_REPLY');
+  calls.filter((c) => c.member === cyRec.id)[0]!.finish('NO_REPLY');
+  await until(() => lab.a2a.live(here.id).length === 0 && lab.a2a.live(there.id).length === 0, 'all turns settled after D');
+
+  // Case E (deleted last independent post): Bob replies twice to S (P1, P2), owner deletes P2, Bob ends with NO_REPLY.
+  // Settlement must stay at the original turn reply instead of falling back to older P1.
+  const headE = lab.messages.publish({ topicId: here.id, from, content: 'delete-last floor E' });
+  const msgES = lab.a2a.send({ topicId: here.id, from, replyTo: headE.id, targets: [bob.id], content: '两次回复后删末条' }).message;
+  await until(() => calls.filter((c) => c.member === bob.id).length === 5, 'bob turn for E');
+  const origReplyE = lab.a2a.live(here.id).find((t) => t.memberId === bob.id)!.messageId;
+  const p1Id = (await callTool(bob, 'post_message', { replyTo: msgES.id, targets: [], content: '第一条独立回复 P1' })).match(/消息 (msg_[a-z0-9]+)/)![1]!;
+  const p2Id = (await callTool(bob, 'post_message', { replyTo: msgES.id, targets: [], content: '第二条独立回复 P2' })).match(/消息 (msg_[a-z0-9]+)/)![1]!;
+  lab.messages.remove(p2Id, 'owner');
+  calls.filter((c) => c.member === bob.id)[4]!.finish('NO_REPLY');
+  await until(() => lab.a2a.live(here.id).length === 0, 'E settled');
+  const bobTurnE = lab.a2a.turns(here.id, { memberId: bob.id })[0]!;
+  assert.equal(bobTurnE.replyId, origReplyE, 'deleted last post settles in place rather than falling back to P1');
+  assert.equal(lab.messages.stored(p1Id)!.turnId, null);
 });
 
 test('canceled turn drains accepted manual retry without falling back to ordinary unread', async (test) => {
@@ -2208,4 +2250,149 @@ test('canceled turn drains accepted manual retry without falling back to ordinar
   await until(() => calls.length === 6, 'external message wakes normally');
   calls[5]!.finish('completed', 'handled');
   await until(() => lab.a2a.live(topic.id).length === 0, 'settled');
+});
+
+test('gather completion notice on canceled recipient wakes only the requester without re-waking deferred work', async (test) => {
+  type Call = { member: string; input: TurnInput; finish: (outcome?: 'completed' | 'canceled', text?: string) => void };
+  const calls: Call[] = [];
+  const lab = await testHost(undefined, [{
+    name: 'gather-cancel-adapter',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'gather-cancel',
+        adapter: {
+          ...echoAdapter,
+          open(ic) {
+            return {
+              ...echoAdapter.open(ic),
+              async append() {},
+              send(input) {
+                calls.push({
+                  member: ic.member.id,
+                  input,
+                  finish(outcome = 'completed', text = 'NO_REPLY') {
+                    if (text) ic.emit({ type: 'text', turn: input.turnId, delta: text });
+                    ic.emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'canceled' ? { error: 'stopped' } : {}) });
+                  },
+                });
+              },
+            };
+          },
+        },
+      });
+    },
+  }]);
+  test.after(() => lab.close());
+  const ann = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'gather-cancel' });
+  const bob = lab.members.save({ name: 'Bob', handle: 'bob', adapter: 'gather-cancel' });
+  const topic = lab.topics.create({ title: 'gather-cancel' });
+  const from = { kind: 'member', id: 'owner' } as const;
+  const callTool = async (member: typeof ann, name: string, args: Record<string, unknown>) => {
+    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat().find((s) => s.name === 'hostlet')!;
+    const res = await fetch(srv.url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { result } = await res.json() as { result: { isError?: boolean; content: { text: string }[] } };
+    assert.ok(result && !result.isError, JSON.stringify(result));
+    return result.content.map((i) => i.text).join('\n');
+  };
+
+  const head = lab.messages.publish({ topicId: topic.id, from, content: 'gather cancel floor' });
+  await callTool(ann, 'post_message', { replyTo: head.id, targets: [bob.id], gather: true, content: 'task S' });
+  await until(() => calls.filter((c) => c.member === bob.id).length === 1, 'bob receives S');
+  const xMsg = lab.a2a.send({ topicId: topic.id, from, replyTo: head.id, targets: [bob.id], content: 'deferred X' }).message;
+  await until(() => lab.a2a.live(topic.id).find((t) => t.memberId === bob.id)?.delivered.includes(xMsg.id) === true, 'X appended');
+  await callTool(bob, 'defer_message', { ids: [xMsg.id] });
+
+  calls.find((c) => c.member === bob.id)!.finish('canceled', 'stopped');
+  await until(() => calls.filter((c) => c.member === ann.id).length === 1, 'ann woken by gather notice');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(calls.filter((c) => c.member === bob.id).length, 1, 'gather notice to ann must not wake canceled bob for deferred X');
+  assert.ok(lab.a2a.pending({ topicId: topic.id, memberId: bob.id }).some((p) => p.messageId === xMsg.id));
+
+  // External message to bob still wakes bob normally and delivers X.
+  lab.a2a.send({ topicId: topic.id, from, replyTo: head.id, targets: [bob.id], content: 'external wake bob' });
+  await until(() => calls.filter((c) => c.member === bob.id).length === 2, 'external message wakes bob');
+  calls.filter((c) => c.member === bob.id)[1]!.finish('completed', 'handled X');
+  calls.find((c) => c.member === ann.id)!.finish('completed', 'NO_REPLY');
+  await until(() => lab.a2a.live(topic.id).length === 0, 'all settled');
+});
+
+test('main-line partial replay keeps original floor anchor and defer hint when only non-trigger default item remains', async (test) => {
+  type Call = { input: TurnInput; finish: (outcome?: 'completed' | 'failed', text?: string) => void };
+  const calls: Call[] = [];
+  const lab = await testHost(undefined, [{
+    name: 'main-replay-adapter',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'main-replay',
+        adapter: {
+          ...echoAdapter,
+          open(ic) {
+            return {
+              ...echoAdapter.open(ic),
+              async append() {},
+              send(input) {
+                calls.push({
+                  input,
+                  finish(outcome = 'completed', text = 'NO_REPLY') {
+                    if (text) ic.emit({ type: 'text', turn: input.turnId, delta: text });
+                    ic.emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: 'probe' } : {}) });
+                  },
+                });
+              },
+            };
+          },
+        },
+      });
+    },
+  }]);
+  test.after(() => lab.close());
+  const pat = lab.members.save({ name: 'Pat', handle: 'pat', adapter: 'main-replay' });
+  const topic = lab.topics.create({ title: 'main-replay' });
+  const from = { kind: 'member', id: 'owner' } as const;
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member: pat })).flat().find((s) => s.name === 'hostlet')!;
+    const res = await fetch(srv.url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { result } = await res.json() as { result: { isError?: boolean; content: { text: string }[] } };
+    assert.ok(result && !result.isError, JSON.stringify(result));
+    return result.content.map((i) => i.text).join('\n');
+  };
+
+  const m1 = lab.a2a.send({ topicId: topic.id, from, targets: [pat.id], content: 'm1 original trigger' }).message;
+  await until(() => calls.length === 1, 'turn 1');
+  const m2 = lab.a2a.send({ topicId: topic.id, from, targets: [pat.id], content: 'm2 unrelated main-line' }).message;
+  await until(() => lab.a2a.live(topic.id)[0]?.delivered.includes(m2.id) === true, 'm2 appended');
+  await callTool('post_message', { replyTo: m1.id, targets: [], content: 'm1 answered' });
+  calls[0]!.finish('failed', 'failed');
+  await until(() => lab.a2a.live(topic.id).length === 0, 'failed settled');
+  const failed = lab.a2a.turns(topic.id)[0]!;
+
+  // Run an intervening turn so retry switches to mode=replay.
+  lab.a2a.send({ topicId: topic.id, from, targets: [pat.id], content: 'intervening' });
+  await until(() => calls.length === 2, 'intervening turn');
+  calls[1]!.finish('completed', 'done');
+  await until(() => lab.a2a.live(topic.id).length === 0, 'intervening settled');
+
+  const retried = lab.a2a.retry(topic.id, failed.replyId, failed.id);
+  assert.equal(retried.mode, 'replay');
+  await until(() => calls.length === 3, 'replay turn started');
+  const live = lab.a2a.live(topic.id)[0]!;
+  assert.equal(live.replyTo, m1.id);
+  assert.deepEqual(live.delivered, [m2.id]);
+  assert.deepEqual(live.read, [m2.id]);
+  const replayInput = calls[2]!.input.text;
+  assert.ok(replayInput.includes(m1.id), 'replay input keeps original default floor anchor m1');
+  assert.match(replayInput, /默认一并结清/);
+  assert.match(replayInput, /defer_message/);
+  const deferOut = await callTool('defer_message', { ids: [m2.id] });
+  assert.ok(deferOut.includes(m2.id));
+  calls[2]!.finish('completed', 'NO_REPLY');
+  await until(() => calls.length === 4, 'deferred m2 wakes on its own turn');
+  calls[3]!.finish('completed', 'm2 handled');
+  await until(() => lab.a2a.live(topic.id).length === 0, 'all settled');
 });

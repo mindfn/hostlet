@@ -387,7 +387,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return lines.join('\n');
         };
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
-        if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo) {
+        if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo && only.id === triggerId) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
           const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (replyTo=${only.id})` : `${nameOf(only, lang)} 在主线找你。（replyTo=${only.id}）`) + said(only);
           return base + '\n\n' + left;
@@ -404,7 +404,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           && items.some((m) => m.id === reply.thread && !m.thread));
         const replyHead = !append && reply?.thread ? named(reply.thread) : '';
         let index = 0;
-        const multi = items.length > 1 || !!crossFloor || append;
+        const multi = items.length > 1 || !!crossFloor || append || hasDeferrableDefault;
         const item = (m: Message) => request(m, index++, multi, trees ? '' : contextFor(m), multi ? scopeTagOf(m.id) : '');
         const directed: string[] = [], background: string[] = [];
         if (trees) {

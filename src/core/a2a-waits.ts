@@ -16,7 +16,7 @@ type Target = Request & {
 export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   available(topic: string, member: string): boolean;
   retrying(topic: string, member: string, reply: string): boolean;
-  wake(topic: string): Promise<void>;
+  wake(topic: string, memberId?: string): Promise<void>;
 }) {
   const { db } = ctx.get('store');
   const messages = ctx.get('messages'), members = ctx.get('members'), topics = ctx.get('topics');
@@ -86,7 +86,10 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (turn.status === 'completed') {
       const trace = turn.trace;
       if (!trace?.read.includes(t.source)) return;
-      const output = trace.parts.some((part) => part.type === 'text' ? !!part.text.trim()
+      const attached = trace.replies?.find((reply) => reply.messageId === turn.replyId);
+      const answeredHere = !attached || attached.kind === 'default'
+        || (attached.kind === 'post' && attached.replyTo === t.source);
+      const output = answeredHere && trace.parts.some((part) => part.type === 'text' ? !!part.text.trim()
         : part.type !== 'thinking' && part.type !== 'tool' && part.type !== 'reference');
       const result = output && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;
       return { state: result ? 'replied' as const : 'silent' as const, result };
@@ -112,7 +115,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
             enqueue.run(topic, m.id, author, m.seq);
         }
       });
-      void ops.wake(topic);
+      void ops.wake(topic, author);
       return;
     }
     let pending = false;
@@ -132,7 +135,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       if (!complete.run(notice.id, source).changes) throw new Error('交单已经结清');
       enqueue.run(topic, notice.id, author, notice.seq);
     });
-    void ops.wake(topic);
+    void ops.wake(topic, author);
   }
 
   // Resolve after turn.ended listeners have reserved cleanup or requested recovery.
