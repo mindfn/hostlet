@@ -170,7 +170,7 @@ function popLayer() {
   const declarations = Object.assign({}, POPUPS, PDL_POPUPS);
   Object.keys(POP_READS).forEach(function (k) { if (!Object.hasOwn(declarations, k)) delete POP_READS[k]; });
   Object.keys(declarations).forEach(function (k) { const html = popRead(k); if (html) open[k] = html; });
-  S.popOrder = S.popOrder.filter(function (k) { if (!open[k]) delete ANCHORED[k]; return open[k]; });
+  S.popOrder = S.popOrder.filter(function (k) { if (!open[k]) anchorTo(k, null); return open[k]; });
   Object.keys(open).forEach(function (k) { if (S.popOrder.indexOf(k) < 0) popPush(k, open); });
   return S.popOrder.map(function (k, i) { return ctKid({ key: 'popup:' + k, html: popHost(k, open[k], i) }); }).join('') + ctKid({ key: 'overlays:end', html: '' });
 }
@@ -213,7 +213,7 @@ function popRefresh(k) {
   SHELL.ov = null;   /* 浮层就地改过：下一次整页画浮层时不能按上次画的 HTML 当作没变 */
   if (host && html) { const t = document.createElement('template'); t.innerHTML = html; patchKids(host, t.content); const a = ANCHORED[k]; if (a) host.style.setProperty('--u-anchor', a.name); keySelShow(host); return; }
   if (host) {
-    host.remove(); delete ANCHORED[k]; S.popOrder = S.popOrder.filter(function (x) { return x !== k; });
+    host.remove(); anchorTo(k, null); S.popOrder = S.popOrder.filter(function (x) { return x !== k; });
   }
   else if (html) { const open = {}; open[k] = 1; S.popOrder.forEach(function (x) { open[x] = 1; }); popPush(k, open); const layer = SHELL.el.nextElementSibling, t = document.createElement('template'); t.innerHTML = ctKid({ key: 'popup:' + k, html: popHost(k, html, S.popOrder.length - 1) }); layer.insertBefore(t.content, groupsOf(layer).find(function (g) { return g.key === 'overlays:end'; }).mark); recordSegs(layer); }
   scrimSync(); popSnap(); anchorCheck(); popCascade();

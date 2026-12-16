@@ -17543,17 +17543,27 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
   anav.load('pdl/engine/anchor.js');
   anav.run(`
     const spot = _mk('span', { 'data-spot': 'caret' });
+    spot.matches = sel => sel.includes('[data-spot]');
+    document.body.isConnected = true;
+    document.body.firstElementChild = spot;
+    document.querySelector = sel => sel === '[data-aname="' + CSS.escape(spot.getAttribute('data-aname') || '') + '"]' ? spot : null;
     var _aname = anchorOf(spot);
-    var _uAname = spot._style.get('--u-aname');
+    var _idleAname = spot._style.get('--u-aname') || '';
+    anchorTo('hl.pop', spot);
+    var _activeAname = spot._style.get('--u-aname') || '';
     const nextSpot = _mk('span', { 'data-spot': 'caret' });
     _keptFns.forEach(fn => fn(spot, nextSpot));
-    var _keptAname = nextSpot._style.get('--u-aname');
+    var _keptAname = nextSpot._style.get('--u-aname') || '';
+    anchorTo('hl.pop', null);
+    var _clearedAname = spot._style.get('--u-aname') || '';
     var _ver1 = stripAnchorAttr('<span data-aname="--a" style="--u-aname: --a;">hi</span>');
     var _ver2 = stripAnchorAttr('<span data-aname="--a" style="color: red; --u-aname: --a">hi</span>');
   `);
   assert.ok(String(anav.run('_aname')).startsWith('--a_2f_'));
-  assert.equal(anav.run('_uAname'), anav.run('_aname'), 'writes --u-aname inline when typed attr() is unsupported');
-  assert.equal(anav.run('_keptAname'), anav.run('_aname'), 'attrKeep preserves --u-aname across repaints');
+  assert.equal(anav.run('_idleAname'), '', 'idle nodes do not register inline --u-aname on WebKit');
+  assert.equal(anav.run('_activeAname'), anav.run('_aname'), 'writes --u-aname inline only while actively anchored via anchorTo');
+  assert.equal(anav.run('_keptAname'), anav.run('_aname'), 'attrKeep preserves active --u-aname across repaints');
+  assert.equal(anav.run('_clearedAname'), '', 'clears --u-aname immediately when the popup unanchors');
   assert.equal(anav.run('_ver1'), '<span>hi</span>');
   assert.equal(anav.run('_ver2'), '<span style="color: red">hi</span>');
 
@@ -17746,4 +17756,44 @@ test('stick-end uses top-down flow with single-writer bottom anchor and stream p
     afterWheelDown: 2,
     afterWheelUp: 3,
   });
+});
+
+test('touch devices do not expose hover-reveal rules that cause iOS Safari double-tap on topic rows', () => {
+  const hoverCss = read('pdl/library/css/hover.css');
+  const rowsCss = read('pdl/library/css/rows.css');
+  const capsulesCss = read('pdl/library/css/capsules.css');
+
+  // Helper: extract blocks inside @media (hover: hover) { ... } (supports nested @starting-style).
+  const stripHoverOnly = (css: string) => {
+    let out = '';
+    for (let i = 0; i < css.length; ) {
+      const idx = css.indexOf('@media (hover: hover)', i);
+      if (idx < 0) { out += css.slice(i); break; }
+      out += css.slice(i, idx);
+      let brace = css.indexOf('{', idx), depth = 0, j = brace;
+      for (; j < css.length; j++) {
+        if (css[j] === '{') depth++;
+        else if (css[j] === '}' && --depth === 0) { j++; break; }
+      }
+      i = j;
+    }
+    return out;
+  };
+
+  assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-end > \.lr-acts/);
+  assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.nav-row:hover \.nav-pin/);
+  const hoverUnconditional = stripHoverOnly(hoverCss);
+  assert.doesNotMatch(hoverUnconditional, /\.lr-head:hover/, 'lr-head:hover reveal must stay inside @media (hover: hover)');
+  assert.doesNotMatch(hoverUnconditional, /\.nav-row:hover/, 'nav-row:hover reveal must stay inside @media (hover: hover)');
+  assert.doesNotMatch(hoverUnconditional, /\.stream-message:hover/, 'stream-message:hover reveal must stay inside @media (hover: hover)');
+
+  assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-main/);
+  assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr:hover \.lr-pin/);
+  const rowsUnconditional = stripHoverOnly(rowsCss);
+  assert.doesNotMatch(rowsUnconditional, /\.lr-head:hover > \.lr-main/);
+  assert.doesNotMatch(rowsUnconditional, /\.lr:hover \.lr-pin/);
+
+  assert.match(capsulesCss, /@media \(hover: hover\)\s*\{[\s\S]*\[data-swap\]:hover \.swap-d/);
+  const capsulesUnconditional = stripHoverOnly(capsulesCss);
+  assert.doesNotMatch(capsulesUnconditional, /\[data-swap\]:hover \.swap-d/);
 });
