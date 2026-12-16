@@ -6,10 +6,39 @@ import { planRefs } from './dependencies.ts';
 export const activityKinds = ['advancing', 'recovering', 'waiting', 'stalled', 'blocked'] as const;
 export const activityReasons = ['turn', 'unread', 'background', 'retry', 'recovery', 'silent', 'idle', 'reply', 'unstarted', 'declared', 'failure', 'unavailable'] as const;
 
+export type LaterBucket = 'ready' | 'conditions' | 'parked';
+
+export function laterReadiness(
+  plan: Pick<Plan, 'dependencies' | 'when' | 'trigger'>,
+  doneIds: ReadonlySet<string>,
+  now = Date.now(),
+): { bucket: LaterBucket; ready?: true; due?: true; nextAt?: number } {
+  const refs = planRefs(plan.dependencies ?? '');
+  const hasRefs = refs.length > 0;
+  const refsMet = !hasRefs || refs.every((id) => doneIds.has(id));
+  const dueAt = parseIsoTime(plan.when);
+  const hasWhen = dueAt !== undefined;
+  const whenMet = !hasWhen || dueAt <= now;
+  const nextAt = hasWhen && dueAt > now ? dueAt : undefined;
+  if ((hasRefs || hasWhen) && refsMet && whenMet) {
+    return {
+      bucket: 'ready',
+      ...(hasRefs ? { ready: true as const } : {}),
+      ...(hasWhen ? { due: true as const } : {}),
+    };
+  }
+  if ((hasRefs && !refsMet) || (hasWhen && !whenMet) || !!plan.trigger?.trim() || (!!plan.dependencies?.trim() && !hasRefs)) {
+    return { bucket: 'conditions', ...(nextAt !== undefined ? { nextAt } : {}) };
+  }
+  return { bucket: 'parked' };
+}
+
 export interface PlanSignals {
   assignee?: string;
+  handler?: string;
   ready?: true;
   due?: true;
+  laterBucket?: LaterBucket;
   activity?: {
     kind: typeof activityKinds[number];
     reason: typeof activityReasons[number];
@@ -26,8 +55,6 @@ interface Observation {
   alert?: 'due' | 'stalled' | 'blocked' | 'waiting';
   reminder?: Reminder;
   answered?: PlanAnswer;
-  /** A suspended plan whose resumeAt has arrived. */
-  resume?: true;
   /** A declared wait whose expected recovery time has arrived. */
   waitDue?: true;
   /** True when the plan's latest turn ended in failure (the only state affected by recovery.changed). */
@@ -67,7 +94,7 @@ function assignmentMessageId(plan: Plan, where?: string): string | undefined {
   return where?.startsWith(prefix) ? where.slice(prefix.length) : undefined;
 }
 
-export const waitRequest = (plan: Plan) => plan.waiting ? plan.trail.findLast((step) => step.what === 'waiting')?.where : undefined;
+export const waitRequest = (plan: Plan) => plan.waiting ? (plan.waiting.where ?? plan.trail.findLast((step) => step.what === 'waiting')?.where) : undefined;
 
 export const requestTopic = (where?: string) => where?.split('/')[0]?.slice('chat-'.length);
 
@@ -130,16 +157,9 @@ export function planNudge(runtime: Ctx['runtime'], plan: Plan, recipient: { id: 
   return { ...place, targets: [recipient.id], content };
 }
 
-export function assigneeOf(runtime: Ctx['runtime'], plan: Plan): string | undefined {
+export function assigneeOf(plan: Pick<Plan, 'state' | 'assignee' | 'trail'>): string | undefined {
   if (plan.state !== 'doing') return undefined;
-  const step = plan.trail.findLast(({ what }) => what === 'started');
-  if (!step || step.assignee) return step?.assignee;
-  const messages = runtime.get('messages'), members = runtime.get('members');
-  const id = assignmentMessageId(plan, step.where);
-  const handoff = id && messages.get(id, { includeDeleted: true });
-  // Existing plans already carry the delivery address, or the member that started the work here.
-  const agent = (id: string) => id !== OWNER_ID && members.get(id)?.kind !== 'person';
-  return (handoff && handoff.to.find(agent)) || (agent(step.by) ? step.by : undefined);
+  return plan.assignee ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
 }
 
 /** The handoff's floor, explicit plan references, and the time of an assignment without a handoff message. */
@@ -177,7 +197,7 @@ export function latestWork(
   const topicId = plan.at;
   if (!topicId) return undefined;
   const history = runtime.get('messages').forMember(viewer);
-  const assignee = assigneeOf(runtime, plan) ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
+  const assignee = assigneeOf(plan) ?? plan.assignee ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
   const getMessage = (id: string) => history.get(id, { includeDeleted: true });
   const { since, unanchored, related } = assignmentContext(plan, assignee, getMessage);
   const reminderId = assignmentMessageId(plan, plan.reminder ?? undefined);
@@ -324,24 +344,17 @@ export function planProgress(
   };
 
   const evaluate = (plan: Plan): Observation => {
-    const assignee = assigneeOf(runtime, plan);
-    const signals: PlanSignals = assignee ? { assignee } : {};
+    const assignee = assigneeOf(plan);
+    const handler = plan.state === 'doing' ? (plan.waiting?.on ?? assignee) : undefined;
+    const signals: PlanSignals = { ...(assignee ? { assignee } : {}), ...(handler ? { handler } : {}) };
     if (plan.at && topicArchived(topics.get(plan.at))) return { signals };
-    if (plan.suspended) {
-      const at = parseIsoTime(plan.resumeAt);
-      if (at !== undefined) {
-        if (at > now) return { signals, nextAt: at };
-        return { signals, resume: true };
-      }
-      return { signals };
-    }
     if (plan.state === 'later') {
-      const refs = planRefs(plan.dependencies ?? '');
-      if (refs.length && refs.every((id) => done.has(id))) signals.ready = true;
-      const due = parseIsoTime(plan.when);
-      if (due === undefined) return { signals };
-      if (due > now) return { signals, nextAt: due };
-      return { signals: { ...signals, due: true }, alert: 'due' };
+      const readiness = laterReadiness(plan, done, now);
+      signals.laterBucket = readiness.bucket;
+      if (readiness.ready) signals.ready = true;
+      if (readiness.due) signals.due = true;
+      if (readiness.nextAt !== undefined) return { signals, nextAt: readiness.nextAt };
+      return readiness.due ? { signals, alert: 'due' } : { signals };
     }
     if (plan.state !== 'doing') return { signals };
 
@@ -395,12 +408,11 @@ export function planProgress(
         receipt !== undefined && (message.replyTo === receipt || message.thread === receipt)
         || askedId !== undefined && (message.replyTo === askedId || message.thread === place?.fromThread);
       // Sequences belong to a topic. A declaration made elsewhere keeps that topic's watermark as well.
-      const after = askedTopic === topic.id ? waiting.after : waiting.requestAfter;
       const answers = (head: MessageHead) => head.from.kind === 'member' && head.from.id === waiting.on
         && head.status !== 'failed' && head.status !== 'canceled' && head.content.trim();
-      const waitSince = after === undefined ? waiting.since : Math.max(startedAt(plan), waiting.since - 5_000);
+      const waitSince = Math.max(startedAt(plan), waiting.since - 5_000);
       const answered = place && headsOf(askedTopic, waitSince, reader).find((head) => head.seq !== null
-        && (after === undefined ? head.createdAt > waiting.since : head.seq > after) && answers(head)
+        && head.createdAt > waiting.since && answers(head)
         && (inReminder(head) || settled(head.id, receipt) || settled(head.id, askedId) || !askedId && (floor ? head.thread === floor : on(head))));
       if (answered) return { signals, answered: { ...answered, topicId: askedTopic } };
       // A refused cross-topic tool send can have its addressed receipt in a different destination floor.
@@ -554,8 +566,6 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
   attentionMs: number, update: {
     remind(home: Topic, plan: Plan, reminder: Reminder): void;
     answered(home: Topic, plan: Plan, reply: PlanAnswer): void;
-    /** A suspended plan whose scheduled resumeAt has arrived. */
-    resume?(home: Topic, plan: Plan): void;
     /** A declared wait whose expected recovery time has arrived. */
     waitDue?(home: Topic, plan: Plan): void;
     /** An acceptance card or a returned delivery already has its own recipient. */
@@ -599,7 +609,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
   const markMemberPlans = (memberId: string, includeInferred = true) => {
     let hit = false;
     for (const [planId, { plan, obs }] of observations) {
-      if (plan.state !== 'doing' || plan.suspended) continue;
+      if (plan.state !== 'doing') continue;
       if (obs.signals.assignee === memberId || plan.waiting?.on === memberId
         || (includeInferred && obs.signals.waitingOn === memberId) || !obs.signals.assignee) {
         dirtyPlans.add(planId);
@@ -638,15 +648,14 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     dirtyNotice = false;
     if (!memberSigsSeeded) seedMemberSigs();
 
-    const active = books.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
-      && (!plan.suspended || !!plan.resumeAt))
+    const active = books.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan))
       .sort((a, b) => a.plan.id.localeCompare(b.plan.id));
     const activeIds = new Set(active.map(({ plan }) => plan.id));
     for (const id of observations.keys()) if (!activeIds.has(id)) observations.delete(id);
 
     const nextWorkTopics = new Set<string>();
     for (const { plan } of active) {
-      if (plan.suspended || plan.state !== 'doing' || !plan.at) continue;
+      if (plan.state !== 'doing' || !plan.at) continue;
       nextWorkTopics.add(plan.at);
       const waitTopic = requestTopic(waitRequest(plan));
       if (waitTopic) nextWorkTopics.add(waitTopic);
@@ -669,7 +678,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
       const prev = observations.get(plan.id);
       if (!prev || prev.plan !== plan || prev.topic.id !== topic.id) return true;
       if (plansChanged.has(plan.id)) return true;
-      if (doneChanged && plan.state === 'later' && !plan.suspended && planRefs(plan.dependencies ?? '').length > 0) return true;
+      if (doneChanged && plan.state === 'later' && planRefs(plan.dependencies ?? '').length > 0) return true;
       if (evalTimer && prev.obs.nextAt !== undefined && prev.obs.nextAt <= now) return true;
       return planTopicsOf(topic, plan).some((id) => topicsChanged.has(id));
     });
@@ -696,8 +705,8 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
       lastSignals = signals;
       push.send('plans.progress', {});
     }
-    const ready = items.flatMap(({ topic, plan, signals }) => !plan.suspended && plan.state === 'later' && plan.dispatch
-      && !dispatchTargetArchived(topics, topic, plan.dispatch) && (signals.ready || signals.due)
+    const ready = items.flatMap(({ topic, plan, signals }) => plan.state === 'later' && plan.dispatch
+      && !dispatchTargetArchived(topics, topic, plan.dispatch) && signals.laterBucket === 'ready'
       ? [{ topic, plan, rule: signals.ready ? 'ready' as const : 'due' as const }] : []);
     if (ready.length) update.ready?.(ready);
     const attention = items.filter(({ plan, alert }) => alert !== undefined && !update.hasSeparateNotice?.(plan)
@@ -716,9 +725,8 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
         notices.add({ key: noticeKey, from: sender, text: i18n.render(text), i18n: text, open: address.item('plans', 'attention') });
       }
     }
-    for (const { topic, plan, reminder, answered, resume, waitDue } of items) {
-      if (resume) update.resume?.(topic, plan);
-      else if (answered) update.answered(topic, plan, answered);
+    for (const { topic, plan, reminder, answered, waitDue } of items) {
+      if (answered) update.answered(topic, plan, answered);
       else if (waitDue) update.waitDue?.(topic, plan);
       else if (reminder) update.remind(topic, plan, reminder);
     }
@@ -823,7 +831,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     }
     let hit = false;
     for (const [planId, { plan, obs }] of observations) {
-      if (plan.state !== 'doing' || plan.suspended) continue;
+      if (plan.state !== 'doing') continue;
       if (obs.failedTurn) {
         dirtyPlans.add(planId);
         hit = true;

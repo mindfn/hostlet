@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
@@ -38,7 +38,7 @@ type AutoHold = { reason: 'quota' | 'busy' | 'memberIssue' | 'unavailable' | 're
 type AutoTurn = { home: Topic; plan: Plan; memberId: string; rule: 'ready' | 'due'; quotaPercent: number };
 type StartOptions = { topic?: string; title?: string; member?: string; parent?: string };
 type DocumentSource = { resource: string; section?: string };
-type Waiting = { on: string; why: string; since: number; after: number; requestAfter?: number; until?: number };
+type Waiting = { on: string; why: string; since: number; seq: number; until?: number; where?: string };
 
 /**
  * A deferred task or an accepted change. The original request, handoff and receipt stay in their
@@ -51,18 +51,21 @@ export interface Plan {
   state: 'later' | 'doing' | 'done' | 'dropped';
   /** The topic it is done in, or was. */
   at?: string;
+  /** Explicit responsible member (editable; set on start/reassignment). */
+  assignee?: string;
   dispatch?: Dispatch;
   pinned?: boolean;
   description?: string;
   trigger?: string;
   when?: string;
   dependencies?: string;
-  suspended?: boolean;
-  /** ISO date-time at which a hold lifts automatically. */
-  resumeAt?: string;
+  /** Monotonic handoff version counter for `waiting`. */
+  waitSeq?: number;
   waiting?: Waiting;
   /** Receipt for the current reminder, or null when delivery failed and the inbox takes over. */
   reminder?: string | null;
+  /** Handoff version (`waiting.seq`) that `reminder` belongs to. */
+  reminderSeq?: number;
   /** What has to be seen to call it done, and who looks; all passed before it can be done. */
   acceptance?: Acceptance[];
   /** The temporary acceptance statement for the owner (a topic file under tmp/): what to expect, the steps, what each shows. */
@@ -81,8 +84,6 @@ const detailFields = {
   when: { type: 'string', description: '什么时候做（ISO 日期时间），空字符串清空' },
   dependencies: { type: 'string', description: '依赖事项或规划地址' },
   prerequisites: { ...array(stringValue), description: '前置规划编号列表；替换依赖说明里的规划引用，空列表清除' },
-  suspended: { type: 'boolean', description: '是否暂时挂起' },
-  resumeAt: { type: 'string', description: '暂挂后的恢复时间（ISO 日期时间），到点自动接续；空字符串清空' },
 } satisfies Record<string, Schema>;
 const dispatchField = {
   ...object({
@@ -109,7 +110,7 @@ const waitingInput = {
   type: ['object', 'null'],
   description: '声明当前卡点；null 清除',
 } satisfies Schema;
-type Details = Pick<Plan, typeof textDetails[number] | 'suspended' | 'resumeAt'> & { prerequisites?: string[] };
+type Details = Pick<Plan, typeof textDetails[number]> & { prerequisites?: string[] };
 function editDetails(plan: Plan, input: Details) {
   for (const key of textDetails) {
     if (input[key] === undefined) continue;
@@ -117,22 +118,13 @@ function editDetails(plan: Plan, input: Details) {
     if (value) plan[key] = value;
     else delete plan[key];
   }
-  if (input.suspended) plan.suspended = true;
-  else if (input.suspended === false) delete plan.suspended;
-  if (input.resumeAt !== undefined) {
-    const value = input.resumeAt.trim();
-    if (!value) delete plan.resumeAt;
-    else {
-      if (parseIsoTime(value) === undefined) throw new HttpError(400, '恢复时间请填写有效的 ISO 日期时间');
-      plan.resumeAt = value;
-    }
-  }
-  if (!plan.suspended) delete plan.resumeAt;
 }
 const planFields = {
   ...detailFields, dispatch: dispatchField, sourceDeleted: { type: 'boolean' },
   jump: object({ kind: { type: 'string', enum: ['acceptance', 'current', 'handoff', 'receipt', 'source', 'document', 'work', 'home'] }, url: stringValue }, ['kind', 'url']),
-  responsible: stringValue,
+  createdBy: stringValue,
+  handler: stringValue,
+  laterBucket: { type: 'string', enum: ['ready', 'conditions', 'parked'] },
   id: stringValue, title: stringValue, from: object({ message: stringValue, doc: docField }),
   messageSource: object({ label: stringValue, url: stringValue }, ['label']),
   documentSource: object({ label: stringValue, url: stringValue }, ['label']),
@@ -143,7 +135,7 @@ const planFields = {
     what: { type: 'string', enum: stepKinds },
   }, ['at', 'by', 'what'])),
   topicId: stringValue, topic: stringValue, source: stringValue,
-  waiting: object({ on: stringValue, why: stringValue, since: numberValue, until: numberValue }, ['on', 'why', 'since']),
+  waiting: object({ on: stringValue, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['on', 'why', 'since']),
   reminder: { type: ['string', 'null'] },
   acceptance: acceptanceOutput, statement: stringValue,
   statementSource: object({ label: stringValue, url: stringValue }, ['label']),
@@ -162,7 +154,7 @@ const planFields = {
   },
   summary: { type: 'boolean', description: '列表摘要视图标记：精简经过并省去详细正文，展开或编辑时按单条接口读取全文' },
 } satisfies Record<string, Schema>;
-const requiredPlan = ['id', 'title', 'from', 'state', 'trail', 'topicId', 'topic', 'source', 'jump', 'prerequisites'] as const;
+const requiredPlan = ['id', 'title', 'from', 'state', 'createdBy', 'trail', 'topicId', 'topic', 'source', 'jump', 'prerequisites'] as const;
 const planOutput = object(planFields, requiredPlan);
 
 const OPEN: Plan['state'][] = ['later', 'doing'];
@@ -647,8 +639,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       plan.state = 'doing';
       plan.at = sent.at;
+      if (sent.step.assignee) plan.assignee = sent.step.assignee;
       delete plan.waiting;
       delete plan.reminder;
+      delete plan.reminderSeq;
       plan.trail.push(sent.step);
       return true;
     };
@@ -708,7 +702,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const history = messages.forMember(OWNER_ID);
         const getMessage = (id: string) => history.get(id, { includeDeleted: true });
         return ledger.forTopic(turn.topicId).flatMap(({ topic: home, plan }) => {
-          if (home.archivedAt !== null || plan.suspended || plan.at !== turn.topicId || assigneeOf(ctx.runtime, plan) !== turn.memberId) return [];
+          if (home.archivedAt !== null || plan.at !== turn.topicId || assigneeOf(plan) !== turn.memberId) return [];
           const { since, related, unanchored } = assignmentContext(plan, turn.memberId, getMessage);
           if (turn.endedAt === null || turn.endedAt < since || (!related(reply.id) && !related(reply.thread) && !related(reply.replyTo)
             && !(turn.trace?.read ?? reply.read).some(related) && !unanchored(turn.startedAt, turn.memberId))) return [];
@@ -857,8 +851,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const currentPlace = (plan: Plan, working: Topic, assignee: string | undefined, viewer?: string) => {
       const since = plan.trail.findLast((s) => s.what === 'started')?.at ?? 0;
       const waited = plan.waiting ? plan.trail.findLast((s) => s.what === 'waiting') : undefined;
+      const waitWhere = plan.waiting?.where ?? waited?.where;
       // A declared wait points where it was asked, even in another topic; nothing said later in passing moves it.
-      if (waited?.where && availableMessage(waited.where, viewer)) return waited;
+      if (waitWhere && availableMessage(waitWhere, viewer)) return { what: 'waiting' as const, where: waitWhere };
       // Whoever declared the wait asked the question there: their word on it counts too.
       const holders = new Set([assignee, plan.waiting?.on, waited?.by].filter(Boolean));
       const here = address.topic(working.id) + '/';
@@ -874,7 +869,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (plan.state === 'doing' && working?.deletedAt === null) {
         const cardId = card?.split('/')[1];
         const cardMeta = cardId ? messageMeta(cardId) : null;
-        if (!plan.suspended && plan.waiting?.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
+        if (plan.waiting?.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
           && availableMessage(card, viewer) && cardMeta?.pendingAcceptance) return { kind: 'acceptance', url: card };
         const now = currentPlace(plan, working, assignee, viewer);
         if (now && now.what !== 'started') return { kind: now.where === card ? 'acceptance' : 'current', url: now.where! };
@@ -898,7 +893,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       addLast((s) => summaryProgressSteps.has(s.what));
       addLast((s) => s.what === state);
       addLast((s) => s.what === 'sourceCorrected');
-      addLast((s) => s.what === 'suspended');
       addLast((s) => s.what === 'waiting');
       return [...keep].sort((a, b) => a - b).map((i) => trail[i]!);
     };
@@ -946,14 +940,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             else delete patched.place;
             return patched as ReturnType<typeof buildView>;
           }
-          const resolvedAssignee = signals ? signals.assignee : assigneeOf(ctx.runtime, stored);
+          const resolvedAssignee = signals ? signals.assignee : assigneeOf(stored);
           if (!cached.closed && !isClosed && cached.assignee === resolvedAssignee) {
+            const laterFallback = stored.state === 'later' && !signals?.laterBucket
+              ? laterReadiness(stored, ledger.doneIds()) : undefined;
             return {
               ...cached.base,
               ...signals,
+              ...(laterFallback ? { laterBucket: laterFallback.bucket, ...(laterFallback.ready ? { ready: true as const } : {}), ...(laterFallback.due ? { due: true as const } : {}) } : {}),
               ...(resolvedAssignee ? { assignee: resolvedAssignee } : {}),
-              ...(stored.state === 'later' && !stored.suspended && autoHeld.has(stored.id) ? { autoHold: { ...autoHeld.get(stored.id)! } } : {}),
-              ...(stored.state === 'doing' && !stored.suspended && resolvedAssignee ? { responsible: resolvedAssignee } : {}),
+              ...(stored.state === 'later' && autoHeld.has(stored.id) ? { autoHold: { ...autoHeld.get(stored.id)! } } : {}),
+              ...(stored.state === 'doing' && resolvedAssignee ? { handler: resolvedAssignee } : {}),
               ...(curPlace ? { place: { topicId: curPlace.id, title: curPlace.title, busy: isBusy(curPlace.id), lastActiveAt: curPlace.lastActiveAt } } : {}),
             } as ReturnType<typeof buildView>;
           }
@@ -998,13 +995,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 addLast((s) => s.what === 'acceptanceAsked');
                 addLast((s) => s.what === 'done');
                 addLast((s) => s.what === 'sourceCorrected');
-                addLast((s) => s.what === 'suspended');
                 addLast((s) => s.what === 'waiting');
                 return [...keep].sort((a, b) => a - b).map((i) => stored.trail[i]!);
               })()
             : stored.trail;
           const plan: Plan = { ...stored, trail: trailSource.map(filterStep) };
-          if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
+          // Only redact waiting when it points to a real existing message outside the viewer's audience.
+          // Missing/404 placeholder pointers never silence the plan's waiting declaration.
+          const waitWhere = stored.waiting?.where ?? stored.trail.findLast((s) => s.what === 'waiting')?.where;
+          const waitMsgId = waitWhere?.split('/')[1];
+          const privateWait = !!(waitWhere && waitMsgId && storedVisibility(waitMsgId) && !permits(waitWhere));
+          if (stored.waiting && privateWait) delete plan.waiting;
           if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
           const visibleResource = (resource: string) => {
             const ref = ctx.when('works')?.parseResource(resource);
@@ -1024,9 +1025,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const label = plan.from.message && messageMetaLabel(visibleSource);
           const url = visibleSource && !visibleSource.deleted && topics.get(visibleSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
           const doc = plan.from.doc && documentSource(plan.from.doc);
-          const assignee = signals ? signals.assignee : assigneeOf(ctx.runtime, plan);
+          const assignee = signals ? signals.assignee : assigneeOf(plan);
           const jump = jumpTo(topic, plan, place, url, doc?.url, assignee, viewer);
-          const { waiting, acceptance, description, ...savedBase } = plan;
+          const { waiting, acceptance, description, waitSeq: _waitSeq, reminderSeq: _reminderSeq, ...savedBase } = plan;
           const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
           const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
           const hasConsoleAcc = !!(exposeAcceptance && hasConsoleTarget(acceptance));
@@ -1077,14 +1078,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             }
             return true;
           };
+          const visibleWaitWhere = waiting?.where && permits(waiting.where) ? waiting.where : undefined;
           const base = {
             ...savedBase,
+            createdBy: noted(plan).by,
             ...(description !== undefined && !summary ? { description } : {}),
             trail: exposedTrail,
             prerequisites: planRefs(plan.dependencies ?? ''),
             // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
             ...(exposeAcceptance ? { acceptance: visibleAcceptance(acceptance, stored.trail, running, permits, visibleEvidence) } : {}),
-            ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
+            ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, seq: waiting.seq ?? 1, ...(waiting.until !== undefined ? { until: waiting.until } : {}), ...(visibleWaitWhere ? { where: visibleWaitWhere } : {}) } } : {}),
             topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
             ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
             ...(plan.from.message && (!visibleSource || visibleSource.deleted) ? { sourceDeleted: true } : {}),
@@ -1093,12 +1096,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             ...(summary ? { summary: true } : {}),
           };
           const placeView = place ? { topicId: place.id, title: place.title, busy: isBusy(place.id), lastActiveAt: place.lastActiveAt } : undefined;
+          const laterFallback = plan.state === 'later' && !signals?.laterBucket
+            ? laterReadiness(plan, ledger.doneIds()) : undefined;
+          const handler = plan.state === 'doing' ? (plan.waiting?.on ?? assignee) : undefined;
           const fullView = {
             ...base,
-            ...signals, ...(assignee ? { assignee } : {}),
-            ...(plan.state === 'later' && !plan.suspended && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
-            // Who holds the plan now: the one it waits for, else whoever works on it.
-            ...(plan.state === 'doing' && !plan.suspended && (plan.waiting?.on ?? assignee) ? { responsible: plan.waiting?.on ?? assignee } : {}),
+            ...signals,
+            ...(laterFallback ? { laterBucket: laterFallback.bucket, ...(laterFallback.ready ? { ready: true as const } : {}), ...(laterFallback.due ? { due: true as const } : {}) } : {}),
+            ...(assignee ? { assignee } : {}),
+            ...(plan.state === 'later' && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
+            // Who currently holds the ball: derived from waiting?.on ?? assignee (never stored separately).
+            ...(handler ? { handler } : {}),
             ...(placeView ? { place: placeView } : {}),
           };
           if (cacheable) {
@@ -1145,7 +1153,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     // The channel card is the handoff and receipt. The plan only keeps its address and the results of its checks.
     const acceptanceCard = (home: Topic, plan: Plan): NewCard | undefined => {
-      if (plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== OWNER_ID || !plan.at) return;
+      if (plan.state !== 'doing' || plan.waiting?.on !== OWNER_ID || !plan.at) return;
       const work = topics.get(plan.at);
       if (home.archivedAt !== null || home.deletedAt !== null || work?.archivedAt !== null || work.deletedAt !== null) return;
       const pending = unmet(plan.acceptance, running);
@@ -1154,14 +1162,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (versions.includes(undefined)) return;
       const statement = plan.statement && documentSource({ resource: plan.statement }).url;
       return {
-        kind: ACCEPTANCE_CARD, title: `结项验收 · ${plan.title}`, by: assigneeOf(ctx.runtime, plan),
+        kind: ACCEPTANCE_CARD, title: `结项验收 · ${plan.title}`, by: assigneeOf(plan),
         body: [planLink(plan), plan.waiting.why, statement && link('打开验收声明', statement)].filter(Boolean).join('\n\n'),
         items: pending.map((item, index) => ({
           id: item.id, title: item.result,
           fields: [{ label: '入口', value: item.entry }, { label: '操作', value: item.action },
             ...(item.target ? [{ label: '验收环境', value: `${targetText(item.target)} · ${versions[index]}` }] : [])],
         })),
-        data: { plan: plan.id, since: plan.waiting.since, versions },
+        data: { plan: plan.id, since: plan.waiting.since, seq: plan.waiting.seq ?? 1, versions },
         approve: '验收通过并结项', reject: '退回继续处理',
       };
     };
@@ -1195,6 +1203,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (answer.approved && unmet(next.acceptance, running).length) return { ok: false, text: '还有待验收项，请查看当前的结项验收' };
       delete next.waiting;
       delete next.reminder;
+      delete next.reminderSeq;
       if (answer.approved) next.state = 'done';
       next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? '机主验收通过' : '机主退回验收' });
       replace(topic, plan, next);
@@ -1380,7 +1389,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       // Located the way the board jumps, with the owner's access; a link goes in only when the actual recipient
       // works in that topic and can read the message — when in doubt, no link.
       const working = plan.at ? topics.get(plan.at) : undefined;
-      const follower = assigneeOf(ctx.runtime, plan) ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
+      const follower = assigneeOf(plan) ?? plan.assignee ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
       const now = startedBefore && working?.deletedAt === null ? currentPlace(plan, working, follower, OWNER_ID) : undefined;
       const progress = now && now.what !== 'started' ? now : undefined;
       const legible = (where?: string) => {
@@ -1412,7 +1421,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           ...(plan.statement ? [`- 临时验收声明：${plan.statement}`] : []),
           ...(unmet(plan.acceptance, running).length ? [`- 验收项（全部通过才能标 done，结果用 plan_set 的 check 记录）：`, ...unmet(plan.acceptance, running).map((item) => `  - ${acceptanceLine(item, running)}`)] : []),
           `- 交给别人等待复核、验收或答复时，用 plan_set 的 waiting: { on, why } 声明，恢复推进时填 waiting: null。`,
-          `- 合入或上线验收后，用 plan_set 回写同一条 ${plan.id} 为 done，where 填验收回执消息编号。暂缓就挂起或改回 later 并写原因；放弃用 dropped 写原因。`,
+          `- 合入或上线验收后，用 plan_set 回写同一条 ${plan.id} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
         ].join('\n'),
       };
     }
@@ -1430,11 +1439,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       const where = sent ? address.message(target.id, sent.message.id) : self ? decidedAt(undefined, caller) : undefined;
       const assignee = sent?.targets.find((id) => members.get(id)?.kind === 'agent') ?? (self ? caller.member!.id : undefined);
+      if (!assignee) {
+        dropReceipt(plan.id);
+        throw new HttpError(400, '进入进行中需要明确负责成员（请指定承接成员或由承接成员本人接手）');
+      }
       plan.state = 'doing';
       plan.at = target.id;
+      plan.assignee = assignee;
       delete plan.waiting;
       delete plan.reminder;
-      const step: Step = { at: Date.now(), by: who(caller), what: 'started', ...(where ? { where } : {}), ...(assignee ? { assignee } : {}), ...stamp };
+      delete plan.reminderSeq;
+      const step: Step = { at: Date.now(), by: who(caller), what: 'started', ...(where ? { where } : {}), assignee, ...stamp };
       plan.trail.push(step);
       if (sent) {
         try {
@@ -1517,7 +1532,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           evictDocResource(plan.statement);
         }
         editDetails(plan, args);
-        if (args.resumeAt?.trim() && !plan.suspended) throw new HttpError(400, '恢复时间只能配合暂挂的未了结规划使用');
         editPrerequisites(plan, args);
         if (args.dispatch) plan.dispatch = checkedDispatch(args.dispatch);
         if (args.at && args.state !== 'doing') throw new Error('只有在做的规划可以交办');
@@ -1525,9 +1539,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           launch(topic, plan, caller, { topic: args.at, member: plan.dispatch.member });
         } else if (args.state === 'doing') {
           const target = need(args.at ?? caller.topicId ?? topic.id);
-          assign(plan, target, caller, target.id !== topic.id ? handoff(topic, plan, caller) : undefined);
+          const self = !!caller.member && target.id === caller.topicId;
+          assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller));
         }
-        if (plan.suspended) plan.trail.push({ at: Date.now(), by: who(caller), what: 'suspended' });
         save([[topic, [...bookOf(topic), plan]]], [plan.at]);
         return view(topic, plan, undefined, who(caller));
       },
@@ -1589,10 +1603,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             plan.ready ? '依赖就绪' : '', plan.due ? '已到期' : '',
             plan.prerequisites.length ? '前置：' + plan.prerequisites.map((id) => '#plans/' + id).join('、') : '',
             status && status.kind !== 'waiting' && status.reason !== 'declared' ? activity[status.kind] + (status.detail ? `（${status.detail}）` : '') : '',
-            plan.waiting && !plan.suspended ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}` : '',
-            plan.suspended && plan.resumeAt ? `暂挂至 ${new Date(Date.parse(plan.resumeAt)).toLocaleString()}` : '',
-            status?.kind === 'stalled' && ['idle', 'unstarted', 'reply'].includes(status.reason) ? '无人推进' : '',
-            plan.waitingOn ? `推断：等 ${nameOf(plan.waitingOn)} 回应` : '',
+            plan.waiting ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}` : '',
+            status?.kind === 'stalled' && ['idle', 'unstarted'].includes(status.reason) ? '无人推进' : '',
             status?.reason === 'unstarted' ? '登记在做后没有新的工作' : '',
             plan.source && `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${plan.source}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
           ].filter(Boolean).join(' · ');
@@ -1632,27 +1644,70 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         return view(home, plan, signals, viewer);
       },
     });
+    const wakeAssigneeOnReturn = (plan: Plan, byId: string, reason?: string) => {
+      const assignee = assigneeOf(plan);
+      if (!assignee || assignee === byId || !plan.at) return;
+      const work = topics.get(plan.at);
+      if (!work || work.archivedAt !== null || work.deletedAt !== null) return;
+      const member = members.get(assignee);
+      if (!member?.enabled || !members.acceptsDelivery(assignee) || !a2a.worksIn(work.id, assignee)) return;
+      const whyLine = reason?.trim() ? `（${reason.trim()}）` : '';
+      try {
+        quietly(() => a2a.send({
+          topicId: work.id, from: sender, targets: [assignee], requireRecipient: true,
+          content: `@${member.handle} 规划${planLink(plan)}的等待已由 ${nameOf(byId)} 结束${whyLine}，请继续推进。`,
+        }));
+      } catch (error) {
+        ctx.runtime.onError('plans return wake ' + plan.id, error);
+      }
+    };
+    // When a non-acceptance card referenced by `plan.waiting.where` is answered, clear that handoff's wait and wake the assignee.
+    ctx.on('message.changed', ({ message }) => {
+      const card = message.parts.find((part): part is AcceptancePart => part.type === 'card' && part.kind !== ACCEPTANCE_CARD);
+      if (!card || card.state !== 'answered' || !card.answer) return;
+      const where = address.message(message.topicId, message.id);
+      for (const { topic: home, plan } of ledger.openEntries()) {
+        if (plan.state !== 'doing' || !plan.waiting) continue;
+        if (plan.waiting.where !== where) continue;
+        if (card.answer.at < plan.waiting.since) continue;
+        if (planArchived(topics, home, plan)) continue;
+        const next: Plan = {
+          ...plan,
+          trail: [...plan.trail, {
+            what: 'continued', at: card.answer.at, by: card.answer.by, where,
+            why: card.answer.text?.trim() ? `卡片已作答：${card.answer.text.trim()}` : '卡片已作答',
+          }],
+        };
+        delete next.waiting;
+        delete next.reminder;
+        delete next.reminderSeq;
+        replace(home, plan, next);
+        wakeAssigneeOnReturn(next, card.answer.by, card.answer.text);
+      }
+    });
     op({
       name: 'plans.set',
-      about: '改规划状态或元信息：waiting 声明等谁和为什么（null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派已在做，done 用原编号标完（where 指向验收回执），暂缓挂起或回 later，dropped 写原因放弃。',
+      about: '改规划状态或元信息：waiting 声明等谁和为什么（null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派负责成员，done 用原编号标完（where 指向验收回执），暂缓退回 later 并写原因（可填 when 定时开工，dispatch: null 清空自动安排），dropped 写原因放弃。',
       input: object({
         id: { type: 'string', description: '规划的编号（plan_…）' },
-        ...detailFields, dispatch: dispatchField, waiting: waitingInput, acceptance: acceptanceInput, check: checkInput,
+        ...detailFields,
+        dispatch: { ...dispatchField, type: ['object', 'null'], description: '预设的执行安排；null 清除' },
+        waiting: waitingInput, acceptance: acceptanceInput, check: checkInput,
         statement: { type: 'string', description: '临时验收声明的主题资源地址（tmp/ 下），空字符串清除' },
         message: { type: 'string', description: '订正出处为现有消息编号' },
         doc: { ...docField, type: ['object', 'null'], description: '订正文档出处；null 清除' },
         state: { type: 'string', enum: Object.keys(LABEL) },
         at: { type: 'string', description: '显式指定承接主题；改为 doing 时可省略并采用执行安排' },
-        member: { type: 'string', member: true, description: '给已在做且未挂起的规划换跟进成员，按原编号重新交办' },
+        member: { type: 'string', member: true, description: '给已在做的规划更换负责成员，按原编号重新交办' },
         why: { type: 'string', description: '原因（标不做了时必填）' },
-        where: { type: 'string', description: '在哪定的（消息编号）；成员不填取本轮回复' },
+        where: { type: 'string', description: '在哪定的（消息编号）；声明等待时仅在显式传入时绑定消息' },
         title: { type: 'string' },
         pinned: { type: 'boolean' },
         topic: { type: 'string', description: '挪到这个主题里记着' },
       }, ['id']),
       output: planOutput, sdk: true,
       http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
-      run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch; waiting?: { on: string; why: string; until?: string } | null;
+      run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null; waiting?: { on: string; why: string; until?: string } | null;
         acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
         let found = find(args.id);
         if ((hasConsoleTarget(args.acceptance ?? undefined) || hasConsoleTarget(found.plan.acceptance)) && syncConsoleVersion(true)) {
@@ -1665,7 +1720,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (args.acceptance !== undefined) {
           if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要改验收清单，先改回记着或在做');
           const { items, changed } = args.acceptance ? withAcceptance(plan.acceptance, args.acceptance, () => newId('acc'), running) : { items: [], changed: [] };
-          const follower = step.by !== OWNER_ID && step.by === assigneeOf(ctx.runtime, plan);
+          const follower = step.by !== OWNER_ID && step.by === assigneeOf(plan);
           guardOwnerItems(plan.acceptance, items, { owner: step.by === OWNER_ID, follower });
           if (items.length) next.acceptance = items;
           else delete next.acceptance;
@@ -1687,14 +1742,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (args.check) {
           if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要重新验收，先改回记着或在做');
           const { items, item, receipt } = checkAcceptance(next.acceptance ?? [], args.check,
-            { id: step.by, owner: step.by === OWNER_ID, assignee: assigneeOf(ctx.runtime, plan) }, running, step.at);
+            { id: step.by, owner: step.by === OWNER_ID, assignee: assigneeOf(plan) }, running, step.at);
           next.acceptance = items;
           const where = decidedAt(args.where, caller);
           next.trail.push({ ...step, what: 'checked', check: receipt, why: acceptanceLine(item) + (item.checked?.note ? `：${item.checked.note}` : ''), ...(where ? { where } : {}) });
         }
         editDetails(next, args);
         editPrerequisites(next, args, plan);
-        if (args.dispatch) next.dispatch = checkedDispatch(args.dispatch);
+        if (args.dispatch !== undefined) {
+          if (args.dispatch === null) delete next.dispatch;
+          else next.dispatch = checkedDispatch(args.dispatch);
+        }
         if (args.message !== undefined) {
           const message = messageAt(args.message);
           if (message !== plan.from.message) {
@@ -1726,16 +1784,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const why = args.why?.trim();
         const target = args.topic && args.topic !== home.id ? need(args.topic) : home;
         const state = args.state ?? plan.state;
-        if (!OPEN.includes(state)) {
-          delete next.suspended;
-          delete next.resumeAt;
-        }
-        if (args.resumeAt?.trim() && (!next.suspended || !OPEN.includes(state))) {
-          throw new HttpError(400, '恢复时间只能配合暂挂的未了结规划使用');
-        }
         if (args.at && state !== 'doing') throw new Error('只有在做的规划可以交办');
-        if (args.member && (plan.state !== 'doing' || state !== 'doing' || next.suspended)) {
-          throw new HttpError(409, '只有未挂起且在做的规划可以转派成员');
+        if (args.member && (plan.state !== 'doing' || state !== 'doing')) {
+          throw new HttpError(409, '只有进行中的规划可以转派成员');
         }
         if (state === 'dropped' && state !== plan.state && !why) throw new Error('请写下不做这条规划的原因');
         const open = state === 'done' && state !== plan.state ? unmet(next.acceptance, running) : [];
@@ -1743,21 +1794,24 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           throw new HttpError(409, `还有验收项没在目标当前运行的版本上通过，不能标做完：\n${open.map((item) => acceptanceLine(item, running)).join('\n')}`);
         }
         const decision = decidedAt(args.where, caller);
+        // Never bind a waiting declaration to an unpublished live turn placeholder that NO_REPLY would discard.
+        const explicitWaitWhere = args.where ? messageAt(args.where, who(caller)) : undefined;
         let where: string | undefined;
         let checkWaitQuota: { id: string; on: string; since: number } | undefined;
-        const previousAssignee = assigneeOf(ctx.runtime, plan);
+        let wakeReturnedAssignee = false;
+        const previousAssignee = assigneeOf(plan);
         const reassigned = (args.at && (args.at !== plan.at || next.dispatch?.member !== plan.dispatch?.member))
           || (args.member && args.member !== previousAssignee);
         if (args.waiting !== undefined) {
-          const assignee = assigneeOf(ctx.runtime, plan);
-          // The owner, the assignee, or a member working in the plan's topic (who sees where it stands) may say whom it waits for.
-          if (step.by !== OWNER_ID && step.by !== assignee && !(caller.member && caller.topicId === plan.at)) {
-            throw new HttpError(403, '由跟进成员或在承接主题里工作的成员声明或清除卡点');
+          const assignee = assigneeOf(plan);
+          // The owner, the assignee, the current handler, or a member working in the plan's topic may update waiting.
+          if (step.by !== OWNER_ID && step.by !== assignee && step.by !== plan.waiting?.on && !(caller.member && caller.topicId === plan.at)) {
+            throw new HttpError(403, '由负责成员、当前处理人或在承接主题里工作的成员声明或清除卡点');
           }
           if (args.waiting) {
             if (plan.state !== 'doing' || state !== 'doing' || reassigned) throw new HttpError(409, '请在承接规划后声明卡点');
-            const { on } = args.waiting, why = args.waiting.why.trim();
-            if (!why || on === assignee) throw new HttpError(400, '请填写正在等的其他成员与原因');
+            const { on } = args.waiting, waitWhy = args.waiting.why.trim();
+            if (!waitWhy || on === assignee) throw new HttpError(400, '请填写正在等的其他成员与原因');
             const rawUntil = args.waiting.until?.trim();
             const until = rawUntil ? parseIsoTime(rawUntil) : undefined;
             if (rawUntil && until === undefined) throw new HttpError(400, '等待到期时间请填写有效的 ISO 日期时间');
@@ -1768,21 +1822,27 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               if (!members.acceptsDelivery(on)) throw new Error(`成员 ${targetMember.name} 未声明接收消息`);
               if (!a2a.worksIn(work.id, on)) throw new Error(`成员 ${targetMember.name} 不在这个主题的成员里`);
             }
-            const sameWait = plan.waiting?.on === on && plan.waiting.why === why;
+            const sameWait = plan.waiting?.on === on && plan.waiting.why === waitWhy;
             if (!sameWait) {
-              const askedIn = requestTopic(decision);
-              next.waiting = { on, why, since: step.at, after: messages.lastSeq(work.id),
-                ...(askedIn && askedIn !== work.id ? { requestAfter: messages.lastSeq(askedIn) } : {}),
-                ...(until !== undefined ? { until } : {}) };
-              next.trail.push({ ...step, what: 'waiting', waitingOn: on, why, ...(decision ? { where: decision } : {}) });
+              const seq = (plan.waitSeq ?? 0) + 1;
+              next.waitSeq = seq;
+              next.waiting = {
+                on, why: waitWhy, since: step.at, seq,
+                ...(until !== undefined ? { until } : {}),
+                ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}),
+              };
+              next.trail.push({ ...step, what: 'waiting', waitingOn: on, why: waitWhy, ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}) });
               delete next.reminder;
+              delete next.reminderSeq;
             } else if (until !== undefined && plan.waiting!.until !== until) {
               next.waiting = { ...plan.waiting!, until };
               delete next.reminder;
+              delete next.reminderSeq;
             } else if (args.waiting.until !== undefined && !rawUntil && plan.waiting!.until !== undefined) {
               const { until: _cleared, ...rest } = plan.waiting!;
               next.waiting = rest;
               delete next.reminder;
+              delete next.reminderSeq;
             }
             if (next.waiting && next.waiting.until === undefined && on !== OWNER_ID) {
               checkWaitQuota = { id: next.id, on, since: next.waiting.since };
@@ -1790,7 +1850,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           } else if (plan.waiting) {
             delete next.waiting;
             delete next.reminder;
-            next.trail.push({ ...step, what: 'continued', ...(decision ? { where: decision } : {}) });
+            delete next.reminderSeq;
+            next.trail.push({ ...step, what: 'continued', ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}), ...(why ? { why } : {}) });
+            if (step.by !== assignee) wakeReturnedAssignee = true;
           }
         }
         let closeWhy = why;
@@ -1806,8 +1868,31 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           next.state = state;
           delete next.waiting;
           delete next.reminder;
-          if (state === 'later') delete next.at;
-          else if (state === 'done' && !next.at && caller.member) next.at = caller.topicId!;
+          delete next.reminderSeq;
+          if (state === 'later') {
+            const oldAt = plan.at;
+            delete next.at;
+            const scheduledAt = parseIsoTime(next.when);
+            const hasFutureWhen = scheduledAt !== undefined && scheduledAt > step.at;
+            if (plan.state === 'doing') {
+              if (hasFutureWhen) {
+                if (args.dispatch === undefined && !next.dispatch && oldAt) {
+                  const oldTopic = topics.get(oldAt);
+                  if (oldTopic && oldTopic.deletedAt === null && oldTopic.archivedAt === null) {
+                    const keepAssignee = previousAssignee && members.get(previousAssignee)?.enabled && members.canReceive(previousAssignee) && a2a.worksIn(oldAt, previousAssignee)
+                      ? previousAssignee : undefined;
+                    next.dispatch = { mode: 'existing', topic: oldAt, ...(keepAssignee ? { member: keepAssignee } : {}) };
+                  }
+                }
+              } else {
+                // Manual return to `later` without a future schedule cancels automatic dispatch so patrol won't immediately restart it.
+                if (args.dispatch === undefined) delete next.dispatch;
+                if (args.when === undefined && scheduledAt !== undefined && scheduledAt <= step.at) delete next.when;
+              }
+            }
+          } else if (state === 'done' && !next.at && caller.member) {
+            next.at = caller.topicId!;
+          }
           if (state === 'done' && step.by === OWNER_ID && open.length) {
             const note = `机主直接确认结项（放行 ${open.length} 项未通过验收项）`;
             closeWhy = why ? `${why}；${note}` : note;
@@ -1815,22 +1900,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           next.trail.push({ ...step, what: state === 'later' ? 'reopened' : state, ...(where ? { where } : {}), ...(closeWhy ? { why: closeWhy } : {}) });
           said.push(state === 'later' ? '改回了记着' : `标成了${LABEL[state]}`);
         }
-        if (OPEN.includes(state) && !!next.suspended !== !!plan.suspended) {
-          next.trail.push({ ...step, what: next.suspended ? 'suspended' : 'resumed', ...(decision || where ? { where: decision ?? where } : {}), ...(why ? { why } : {}) });
-        } else if (args.state === plan.state && (next.suspended || state === 'done' || state === 'dropped') && (args.where || why)) {
-          const index = next.trail.findLastIndex((record) => record.what === (next.suspended ? 'suspended' : state));
-          next.trail[index] = { ...next.trail[index]!, ...(args.where ? { where: decision } : {}), ...(why ? { why } : {}) };
+        if (args.state === plan.state && (state === 'done' || state === 'dropped') && (args.where || why)) {
+          const index = next.trail.findLastIndex((record) => record.what === state);
+          if (index >= 0) next.trail[index] = { ...next.trail[index]!, ...(args.where ? { where: decision } : {}), ...(why ? { why } : {}) };
         }
         if (home.id === target.id && isDeepStrictEqual(next, plan)) {
           if (checkWaitQuota) syncWaitingReset(checkWaitQuota.id, checkWaitQuota.on, checkWaitQuota.since);
           return view(home, plan, undefined, who(caller));
         }
         replace(home, plan, next, target);
-        if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(ctx.runtime, next)
+        if (wakeReturnedAssignee) wakeAssigneeOnReturn(next, step.by, why);
+        if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(next)
           && a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
           try {
             quietly(() => a2a.send({ topicId: plan.at!, from: sender, targets: [previousAssignee], requireRecipient: true,
-              content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(assigneeOf(ctx.runtime, next) ?? OWNER_ID)}继续跟进。${where ? link('新的交办', where) : ''}` }));
+              content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(assigneeOf(next) ?? OWNER_ID)}继续跟进。${where ? link('新的交办', where) : ''}` }));
           } catch (error) {
             ctx.runtime.onError('plans reassignment notice ' + plan.id, error);
           }
@@ -1845,11 +1929,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         return view(target, next, undefined, who(caller));
       },
-      text: (plan: View) => `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${plan.waiting ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。` : ''}${plan.suspended && plan.resumeAt ? `暂挂至 ${new Date(Date.parse(plan.resumeAt)).toLocaleString()}。` : ''}`,
+      text: (plan: View) => `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${plan.waiting ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。` : ''}`,
     });
     op({
       name: 'plans.start',
-      about: '开始做一条记着且未挂起的规划。默认按已存安排交办，没有安排则在归属主题下开子主题。可显式指定已有主题或新主题标题；只传 member 则在已选去向换接收成员。交办消息带任务、出处和收尾要求。',
+      about: '开始做一条记着的规划。默认按已存安排交办，没有安排则在归属主题下开子主题。可显式指定已有主题或新主题标题；只传 member 则在已选去向换接收成员。交办消息带任务、出处和收尾要求。',
       input: object({
         id: { type: 'string', description: '规划的编号（plan_…）' },
         topic: { type: 'string', description: '交给哪个已有的主题（主题编号）' },
@@ -1865,7 +1949,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const { topic: home, plan } = found;
         if (plan.state === 'doing') throw new Error(`已经在做了：在主题「${pathText(plan.at!)}」（${plan.at}）`);
         if (plan.state !== 'later') throw new Error(`这条已经${LABEL[plan.state]}。要重新做，先用 plans.set 把 state 改回 later`);
-        if (plan.suspended) throw new Error('这条规划已暂挂，请先解除暂挂');
         const next = { ...plan, trail: [...plan.trail] };
         const { target, created, where, woke } = launch(home, next, caller, args);
         replace(home, plan, next);
@@ -1891,7 +1974,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     ctx.hook('turn.init', ({ topicId, member, append }) => {
       if (append) return undefined;
       const activePlans = () => ledger.forTopic(topicId)
-        .filter(({ topic: home, plan }) => home.archivedAt === null && plan.state === 'doing' && plan.at === topicId && !plan.suspended && assigneeOf(ctx.runtime, plan) === member.id)
+        .filter(({ topic: home, plan }) => home.archivedAt === null && plan.state === 'doing' && plan.at === topicId && assigneeOf(plan) === member.id)
         .map(({ plan }) => plan);
       let mine = activePlans();
       if (mine.some((plan) => hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) mine = activePlans();
@@ -1911,7 +1994,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const why = OPEN.includes(plan.state) ? undefined : seen.trail.findLast((step) => step.what === plan.state)?.why;
         return {
           id: plan.id, title: plan.title, address: planAddress(plan), sourceMessageId: sourceId(seen.from),
-          assignee: seen.assignee, waiting: seen.waiting, suspended: !!plan.suspended,
+          assignee: seen.assignee, waiting: seen.waiting,
           sub: [
             `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.place && seen.place.topicId !== topicId ? `在「${seen.place.title}」做` : '',
             `出处：${seen.source}`, `${nameOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
@@ -1933,7 +2016,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const entries = entriesFor(topicId, member?.id, false);
       if (!entries) return undefined;
       const me = opening === true ? member?.id : undefined;
-      const mine = entries.open.filter((row) => me && row.assignee === me && !row.suspended);
+      const mine = entries.open.filter((row) => me && row.assignee === me);
       const rest = entries.open.filter((row) => !mine.includes(row));
       const clip = (text: string, max: number) => {
         const compact = text.replace(/\s+/g, ' ').trim();
@@ -2005,7 +2088,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       clearTimeout(autoClock);
       // Only plans still waiting for their turn keep a retry: a plan held, started, closed, archived or gone leaves the queue.
       const waiting = new Set(ledger.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
-        && plan.state === 'later' && !plan.suspended && plan.dispatch
+        && plan.state === 'later' && plan.dispatch
         && !dispatchTargetArchived(topics, topic, plan.dispatch)).map(({ plan }) => plan.id));
       for (const id of autoFailed.keys()) if (!waiting.has(id)) autoFailed.delete(id);
       for (const id of autoQuotaWait.keys()) if (!waiting.has(id)) autoQuotaWait.delete(id);
@@ -2027,7 +2110,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       else enabledAgents.delete(id);
       if (!hostHome.checkOnly && reenabled) {
         for (const { topic, plan } of ledger.openEntries()) {
-          if (planArchived(topics, topic, plan) || plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
+          if (planArchived(topics, topic, plan) || plan.state !== 'doing' || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
           void handleWaitingWake(plan.id, 'enabled');
         }
         void startReady();
@@ -2057,14 +2140,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const found = ledger.get(id);
       if (!found) return undefined;
       const { topic: home, plan } = found;
-      if (planArchived(topics, home, plan) || plan.state !== 'later' || plan.suspended || !plan.dispatch || dispatchTargetArchived(topics, home, plan.dispatch)) return undefined;
+      if (planArchived(topics, home, plan) || plan.state !== 'later' || !plan.dispatch || dispatchTargetArchived(topics, home, plan.dispatch)) return undefined;
       if (receiptOf(plan)) return undefined;
-      const refs = planRefs(plan.dependencies ?? '');
-      const done = ledger.doneIds();
-      if (refs.some((ref) => !done.has(ref))) return undefined;
-      const at = parseIsoTime(plan.when);
-      if (at !== undefined && at > Date.now()) return undefined;
-      if (!refs.length && at === undefined) return undefined;
+      const readiness = laterReadiness(plan, ledger.doneIds(), Date.now());
+      if (readiness.bucket !== 'ready') return undefined;
       const memberId = autoMember(home, plan.dispatch);
       const member = memberId ? members.get(memberId) : undefined;
       const failed = autoFailed.get(plan.id);
@@ -2076,14 +2155,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if ((ctx.when('memberHealth')?.status(member.id, OWNER_ID).state ?? 'ok') !== 'ok') return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
       const open = ledger.openEntries();
-      const working = open.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
+      const working = open.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && assigneeOf(item.plan) === member.id).length
         + receipts().filter((item) => {
           if (item.step?.assignee !== member.id) return false;
           const hit = ledger.get(item.plan);
           return !!hit && hit.plan.state !== 'doing';
         }).length;
       if (working >= rules.perMember) return { hold: { reason: 'busy', member: member.id } };
-      return { turn: { home, plan, memberId: member.id, rule: refs.length ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent } };
+      return { turn: { home, plan, memberId: member.id, rule: readiness.ready ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent } };
     };
     const autoTurn = (id: string) => {
       const checked = autoCheck(id);
@@ -2127,7 +2206,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const found = ledger.get(planId);
         if (!found) return;
         const { topic: home, plan } = found;
-        if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting) return;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !plan.waiting) return;
         if (plan.waiting.on !== memberId || plan.waiting.since !== since || plan.waiting.until !== undefined) return;
         replace(home, plan, { ...plan, waiting: { ...plan.waiting, until: status.retryAt } });
       }).catch((error) => {
@@ -2146,11 +2225,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const receipt = a2a.returnBlockedHandoff(fact.id, step.by);
       if (!receipt) return;
       const current = ledger.get(planId);
-      if (!current || current.plan.suspended || current.plan.waiting?.since !== step.at || current.plan.waiting.on !== step.waitingOn) return;
-      const assignee = assigneeOf(ctx.runtime, current.plan);
+      if (!current || current.plan.waiting?.since !== step.at || current.plan.waiting.on !== step.waitingOn) return;
+      const assignee = assigneeOf(current.plan);
       const returned = assignee && messages.forMember(assignee).get(receipt.messageId);
       if (!assignee || !returned || returned.topicId !== receipt.topicId || !returned.to.includes(assignee)) return;
-      const { waiting, reminder, ...next } = current.plan;
+      const { waiting, reminder, reminderSeq, ...next } = current.plan;
       replace(current.topic, current.plan, { ...next, trail: [...next.trail, {
         what: 'continued', by: sender.id, at: Date.now(), where: address.message(returned.topicId, returned.id),
         why: '原交办尚未确认送达，已交还原跟进成员处理',
@@ -2194,7 +2273,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const recorded = step.where && plan.trail.some((s) => s.what === 'reminded' && s.where === step.where);
       const trail = recorded ? plan.trail : [...plan.trail, step];
       if (!recorded && step.at < plan.trail.at(-1)!.at) trail.sort((a, b) => a.at - b.at);
-      replace(home, plan, { ...plan, trail, reminder: step.where ?? null });
+      replace(home, plan, { ...plan, trail, reminder: step.where ?? null, ...(plan.waiting ? { reminderSeq: plan.waiting.seq ?? 1 } : {}) });
     }
     const handlingWait = new Set<string>();
     async function handleWaitingWake(planId: string, mode: 'due' | 'enabled' | 'blocked'): Promise<void> {
@@ -2204,7 +2283,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const initial = ledger.get(planId);
         if (!initial) return;
         const { topic: initialHome, plan: snap } = initial;
-        if (planArchived(topics, initialHome, snap) || snap.state !== 'doing' || snap.suspended || !snap.waiting || !snap.at) return;
+        if (planArchived(topics, initialHome, snap) || snap.state !== 'doing' || !snap.waiting || !snap.at) return;
         const { on, since, until } = snap.waiting;
         if (on === OWNER_ID || mode === 'blocked' && until !== undefined && until > Date.now()) return;
         if (deliveryPlace(snap, on)) {
@@ -2213,7 +2292,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const fresh = ledger.get(planId);
           if (!fresh) return;
           const { topic: home, plan } = fresh;
-          if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+          if (planArchived(topics, home, plan) || plan.state !== 'doing' || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
           const evidence = blockedWaits.forWait(plan);
           if (mode === 'blocked' && !evidence) return;
           if (evidence && status.unknown) {
@@ -2251,7 +2330,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const fresh = ledger.get(planId);
         if (!fresh) return;
         const { topic: home, plan } = fresh;
-        if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
         const blocked = blockedWaits.forWait(plan);
         if (blocked) {
           returnUndelivered(plan.id, blocked);
@@ -2260,7 +2339,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (mode === 'blocked') return;
         const lastReminder = plan.reminder !== undefined ? plan.trail.findLast(({ what }) => what === 'reminded') : undefined;
         if (until !== undefined && lastReminder && lastReminder.at >= until) return;
-        const assignee = assigneeOf(ctx.runtime, plan);
+        const assignee = assigneeOf(plan);
         const place = assignee && assignee !== on ? deliveryPlace(plan, assignee) : undefined;
         if (assignee && place) {
           const assigneeMember = members.get(assignee)!;
@@ -2279,6 +2358,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             };
             delete next.waiting;
             delete next.reminder;
+            delete next.reminderSeq;
             replace(home, plan, next);
             return;
           } catch (error) {
@@ -2286,43 +2366,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           }
         }
         const step: Step = { what: 'reminded', at: Date.now(), by: sender.id, why: `等 ${nameOf(on)} 已到期，但对方与原跟进人均不可投递` };
-        replace(home, plan, { ...plan, trail: [...plan.trail, step], reminder: null });
+        replace(home, plan, { ...plan, trail: [...plan.trail, step], reminder: null, reminderSeq: plan.waiting.seq ?? 1 });
       } finally {
         handlingWait.delete(planId);
       }
     }
-    const resumeHeld = (planId: string) => {
-      const fresh = ledger.get(planId);
-      if (!fresh) return;
-      const { topic: home, plan } = fresh;
-      if (planArchived(topics, home, plan) || !plan.suspended || !plan.resumeAt) return;
-      const at = parseIsoTime(plan.resumeAt);
-      if (at === undefined || at > Date.now()) return;
-      const next: Plan = { ...plan, trail: [...plan.trail] };
-      delete next.suspended;
-      delete next.resumeAt;
-      if (next.state === 'later' && parseIsoTime(next.when) === undefined) next.when = plan.resumeAt;
-      const step: Step = { what: 'resumed', at: Date.now(), by: sender.id, why: '到达预定恢复时间，自动解除暂挂' };
-      if (next.state === 'doing' && !next.waiting && next.at) {
-        const work = topics.get(next.at);
-        const assignee = assigneeOf(ctx.runtime, next);
-        const place = assignee ? deliveryPlace(next, assignee) : undefined;
-        if (work && assignee && place) {
-          try {
-            const recipient = members.get(assignee)!;
-            const { message } = quietly(() => a2a.send({
-              ...place, from: sender, targets: [assignee], requireRecipient: true,
-              content: i18n.render(ltext('plansAttention.resumeDue', { handle: recipient.handle, plan: '#' + planAddress(next) })),
-            }));
-            step.where = address.message(message.topicId, message.id);
-          } catch (error) {
-            ctx.runtime.onError('plans auto resume ' + next.id, error);
-          }
-        }
-      }
-      next.trail.push(step);
-      replace(home, plan, next);
-    };
     /** One pass over the noted plans with an arrangement. A change that comes during a pass is read in one more pass after it. */
     async function startReady() {
       if (autoRunning) { autoAgain = true; return; }
@@ -2330,7 +2378,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       try {
         do {
           autoAgain = false;
-          const ids = ledger.openEntries().filter(({ plan }) => plan.state === 'later' && plan.dispatch && !plan.suspended)
+          const ids = ledger.openEntries().filter(({ plan }) => plan.state === 'later' && plan.dispatch)
             .sort((a, b) => a.plan.trail[0]!.at - b.plan.trail[0]!.at).map(({ plan }) => plan.id);
           // Handoffs that went out but were not recorded: record them first, whoever started them.
           for (const receipt of receipts()) {
@@ -2474,7 +2522,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         return false;
       }
       heldHandoffs.set(fact.id, { id: fact.id, sourceTopicId: fact.sourceTopicId, viewer: step.by });
-      if (plan.suspended || on === OWNER_ID || plan.waiting!.until !== undefined && plan.waiting!.until > Date.now()) {
+      if (on === OWNER_ID || plan.waiting!.until !== undefined && plan.waiting!.until > Date.now()) {
         return true;
       }
       if (!fact.canResume || fact.contacts?.[on] || !deliveryPlace(plan, on)) {
@@ -2522,7 +2570,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     }
     if (!hostHome.checkOnly) progressTracker = watchPlanProgress(ctx, sender, ledger, planLink, attentionMs, {
       ready() { void startReady(); },
-      resume(_home, plan) { resumeHeld(plan.id); },
       waitDue(_home, plan) { void handleWaitingWake(plan.id, 'due'); },
       hasSeparateNotice(plan) {
         if (acceptancePart(messages.get(acceptancePlace(plan)?.split('/')[1] ?? ''))?.state === 'pending') return true;
@@ -2541,7 +2588,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }] };
         delete next.waiting;
         delete next.reminder;
+        delete next.reminderSeq;
         replace(home, plan, next);
+        const replyMsg = messages.stored(reply.id);
+        const assignee = assigneeOf(next);
+        if (assignee && !replyMsg?.to.includes(assignee)) wakeAssigneeOnReturn(next, reply.from.id);
       },
     });
   },

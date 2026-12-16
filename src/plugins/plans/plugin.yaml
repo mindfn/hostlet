@@ -28,12 +28,12 @@ configuration:
   - key: autoStart
     kind: boolean
     label: 自动开工
-    description: 记着、未暂挂、预设了执行安排的规划，前置规划都已完成且约定时间已到（两者至少有一项）时，按执行安排自动交办。交给执行安排里的成员，没有时交给承接主题（新子题按父题）的默认接话人，都没有就不自动开工。交办由「规划」发出，记录写明触发规则。
+    description: 记着（later）且预设了执行安排的规划，前置规划都已完成且约定时间已到（两者至少有一项，都有则须同时满足）时，按执行安排自动交办。交给执行安排里的成员，没有时交给承接主题（新子题按父题）的默认接话人，都没有就不自动开工。交办由「规划」发出，记录写明触发规则。
     default: true
   - key: autoStartPerMember
     kind: number
     label: 每位成员同时在做上限
-    description: 被交办成员手上未暂挂的在做规划达到这个数时，自动开工先排队。
+    description: 被交办成员手上在做的规划达到这个数时，自动开工先排队（不拦截手动开工）。
     default: 3
     minimum: 1
   - key: autoStartQuotaPercent

@@ -24,10 +24,11 @@ export function blockedPlanWaits(ctx: Ctx, books: () => Book[]) {
   const forWait = (plan: Plan): BlockedWait | undefined => {
     if (!plan.waiting) return;
     const step = plan.trail.findLast((s) => s.what === 'waiting');
-    const topicId = requestTopic(step?.where);
+    const topicId = requestTopic(plan.waiting.where ?? step?.where);
     if (!step || !topicId) return;
-    const fact = a2a.blockedHandoffs(topicId, step.by).findLast((h) => matches(h, plan, step));
-    return fact && { fact, step };
+    const matchedStep = plan.waiting.where && !step.where ? { ...step, where: plan.waiting.where } : step;
+    const fact = a2a.blockedHandoffs(topicId, matchedStep.by).findLast((h) => matches(h, plan, matchedStep));
+    return fact && { fact, step: matchedStep };
   };
   const forEvent = (event: { id: string; sourceTopicId: string }) => {
     const candidates: (Book & BlockedWait)[] = [];
