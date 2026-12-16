@@ -817,3 +817,50 @@ test('gateway serves cacheable opaque PWA icons and manifest before and after pa
   assert.equal(apiRes.statusCode, 200);
   assert.equal(apiRes.headers['cache-control'], 'no-store');
 });
+
+test('port holders are named from ss output', async () => {
+  const { holders } = await import('../src/plugins/remote-access/server.ts');
+  const out = 'HOSTLET_ERROR ports\nLISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=5),("nginx",pid=2,fd=5))\nLISTEN 0 511 [::]:443 [::]:* users:(("nginx",pid=1,fd=8))';
+  assert.equal(holders(out), 'nginx');
+  assert.equal(holders('HOSTLET_ERROR ports'), '');
+});
+
+test('a server with its own proxy is attached without changing it, forwarded, and forgotten without SSH', integration, async t => {
+  const { home, bin } = await fixture(t);
+  const ctl = testDirectory('ssh-attach-');
+  const log = join(ctl, 'calls');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+const cmd = args.at(-1);
+if (args.includes('-R')) setInterval(() => {}, 10000);
+else if (cmd === 'true') process.exitCode = 0;
+else if (cmd.includes('base64')) {
+  if (cmd.includes(' 24999')) { console.log('HOSTLET_ERROR busy'); process.exitCode = 3; }
+  else console.log('HOSTLET_OK');
+}
+`, { mode: 0o755 });
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const attach = (body: Record<string, unknown>) => local.read('/api/remote/server/attach', 'POST', body);
+  assert.equal((await attach({ command: 'ssh box', hostname: 'hostlet.example.com', remotePort: 80 })).status, 400);
+  assert.equal((await attach({ command: 'ssh box', hostname: 'https://x', remotePort: 24180 })).status, 400);
+  assert.equal((await attach({ command: 'ssh box', hostname: 'hostlet.example.com', remotePort: 24999 })).status, 409);
+  const ok = await attach({ command: 'ssh box', hostname: 'Hostlet.Example.com', remotePort: 24180 });
+  assert.equal(ok.status, 200, ok.text);
+  const status = async () => (await local.read('/api/remote')).json();
+  assert.deepEqual((await status()).server, { command: 'ssh box', hostname: 'hostlet.example.com', remotePort: 24180, managed: false });
+  assert.equal((await local.read(channel, 'POST', { kind: 'server' })).status, 200);
+  assert.equal((await status()).origin, 'https://hostlet.example.com');
+  const calls = () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]);
+  for (let n = 0; n < 100 && !calls().some(a => a.includes('-R')); n++) await wait(50);
+  const forward = calls().find(a => a.includes('-R'))!;
+  assert.match(forward[forward.indexOf('-R') + 1]!, /^127\.0\.0\.1:24180:127\.0\.0\.1:\d+$/);
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+  const before = calls().length;
+  assert.equal((await local.read('/api/remote/server', 'DELETE')).status, 200);
+  assert.equal(calls().length, before, 'forgetting an attached server runs nothing on it');
+  assert.equal((await status()).server, undefined);
+});

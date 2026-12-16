@@ -128,7 +128,15 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: ({ command }) => driver.deploy(command),
     }));
     ctx.effect(entry.op({
-      name: 'remote.server_remove', about: '删除服务器上由插件添加的 Caddy 站点配置，并忘记这台服务器。Caddy 本身保留。',
+      name: 'remote.server_attach', about: '登记一台已有反向代理的服务器：反代已把一个 HTTPS 子域转到服务器的回环端口，插件只检查 SSH 免密登录和该端口空闲，之后保持 SSH 反向转发。不改服务器上的任何配置。',
+      input: object({
+        command: { type: 'string', maxLength: 512 }, hostname: { type: 'string' }, remotePort: { type: 'integer' },
+      }, ['command', 'hostname', 'remotePort']),
+      http: ['POST', '/api/remote/server/attach'], localPage: true, workload: 'external',
+      run: args => driver.attach(args),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.server_remove', about: '忘记这台服务器；若是插件部署的 Caddy 站点，一并删除该站点配置（Caddy 本身保留）。已有反代的服务器不做任何改动。',
       http: ['DELETE', '/api/remote/server'], localPage: true, workload: 'external',
       run: () => driver.undeploy(),
     }));

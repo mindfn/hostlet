@@ -6,7 +6,7 @@ export default function (ui) {
   // Cloudflare: authorized zones and existing tunnel hostnames, read only while its setup is open (not the connected method).
   let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
   // The method shown while idle; a running channel shows its own. LAN addresses are read when that method is shown.
-  let method, lan, sshDraft;
+  let method, lan, sshDraft, serverMode = 'deploy', proxy = { host: '', port: '' };
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -97,7 +97,11 @@ export default function (ui) {
       lanShown: idle && shown === 'lan', lanReading: idle && shown === 'lan' && !lan,
       lanRows: (lan || []).map(a => ({ address: a.address, detail: a.name })), lanEmpty: !!lan && !lan.length,
       serverShown: idle && shown === 'server',
-      canDeploy: idle && shown === 'server' && !deployed && !(deploying && !deploying.error),
+      canDeploy: idle && shown === 'server' && !deployed && !(deploying && !deploying.error) && serverMode === 'deploy',
+      canAttach: idle && shown === 'server' && !deployed && !(deploying && !deploying.error) && serverMode === 'attach',
+      serverModes: idle && shown === 'server' && !deployed ? [{ v: 'deploy', label: t('modeDeploy') }, { v: 'attach', label: t('modeAttach') }] : null,
+      serverMode, proxyHost: proxy.host, proxyPort: proxy.port,
+      serverKind: deployed ? t(deployed.managed ? 'modeDeploy' : 'modeAttach') : '',
       ssh: sshDraft ?? '',
       deployStep: deploying && !deploying.error ? t('step.' + deploying.step) : '',
       deployError: idle && shown === 'server' ? deploying?.error || '' : '',
@@ -189,6 +193,17 @@ export default function (ui) {
       on: () => ui.request('POST', '/api/remote/server', { command }).then(refresh) });
   }
   function cancelSsh(_, input) { input.value = sshDraft ?? ''; }
+  // An existing reverse proxy: the user's SSH command, the HTTPS hostname it serves and the loopback port it forwards to.
+  function attach() {
+    const command = (document.getElementById('remote-attach-ssh')?.value ?? sshDraft ?? '').trim();
+    const hostname = (document.getElementById('remote-attach-host')?.value ?? proxy.host).trim();
+    const port = Number((document.getElementById('remote-attach-port')?.value ?? proxy.port).trim());
+    sshDraft = command; proxy = { host: hostname, port: String(port || '') };
+    if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
+    if (!hostname) return ui.fail(t('proxyHostHint'));
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return ui.fail(t('proxyPortHint'));
+    return channel('server/attach', { command, hostname, remotePort: port });
+  }
   function undeploy() {
     ui.dialog({ title: t('undeploy'), text: t('undeployConfirm', status?.server?.hostname), ok: t('undeploy'), danger: true,
       on: () => channel('server', undefined, 'DELETE') });
@@ -288,6 +303,8 @@ export default function (ui) {
       port(e) { portDraft = e.target.value; },
       key(e) { keyDraft = e.target.value; },
       ssh(e) { sshDraft = e.target.value; },
+      proxyHost(e) { proxy = { ...proxy, host: e.target.value }; },
+      proxyPort(e) { proxy = { ...proxy, port: e.target.value }; },
     },
     actions: {
       login, refresh, pair, newCode, revoke, savePort, setKey, createSub, cancelSub,
@@ -295,7 +312,8 @@ export default function (ui) {
       use: ({ hostname }) => connect(hostname, false),
       remove,
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
-      method: choose, useLan, deploy, cancelSsh, undeploy,
+      method: choose, useLan, deploy, cancelSsh, undeploy, attach,
+      serverMode: e => { serverMode = e.v ?? e.target?.value ?? serverMode; ui.drawSoon(); },
       serverStart: () => status?.active
         ? ui.dialog({ title: t('connect'), text: switching(''), ok: t('connect'), on: () => begin({ kind: 'server' }) })
         : begin({ kind: 'server' }),

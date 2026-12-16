@@ -136,12 +136,16 @@ const remote = (script: string, ...params: string[]) =>
 const REASONS: Record<string, string> = {
   root: '登录用户不是 root，也不能免密码 sudo。请换成 root 或配置免密码 sudo。',
   package: '服务器上没有 apt、dnf 或 apk，无法自动安装 Caddy。',
-  ports: '服务器的 80 或 443 端口已被其他程序占用。请换一台空服务器，或先停掉占用端口的程序。',
+  ports: '服务器的 80 或 443 端口已被{0}占用。服务器上已有网站时，请改用「已有反代」：让现有反代把一个子域转到回环端口，插件只负责转发。',
   config: 'Caddy 配置校验失败。',
   service: '服务器上没有 systemd 或 OpenRC，无法启动 Caddy。',
   ss: '服务器上没有 ss 命令（iproute2），无法检查 80、443 端口是否被占用。',
   certificate: 'HTTPS 证书在 90 秒内没有签下来。请确认服务器的 80 和 443 端口对公网开放，再重试。',
 };
+
+// ss -p names each listener as users:(("nginx",pid=…)); collect the program names holding 80 or 443.
+export const holders = (output: string) =>
+  [...new Set([...output.matchAll(/users:\(\("([^"]+)"/g)].map(m => m[1]!))].join('、');
 
 export async function deploy(args: string[], cwd: string, host: string, port: number, step: (name: string) => void, signal?: AbortSignal) {
   let failure = '';
@@ -151,7 +155,20 @@ export async function deploy(args: string[], cwd: string, host: string, port: nu
     if (match?.[1] === 'ERROR') failure = match[2]!;
   });
   if (result.code === 0 && result.output.includes('HOSTLET_OK')) return;
-  throw new HttpError(409, REASONS[failure] ?? '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + result.code));
+  const reason = REASONS[failure]?.replace('{0}', holders(result.output) || '其他程序');
+  throw new HttpError(409, reason ?? '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + result.code));
+}
+
+// The server already runs a reverse proxy: only make sure nothing else listens on the loopback port it will use.
+const PORT_FREE = String.raw`set -u
+command -v ss >/dev/null 2>&1 || { echo HOSTLET_OK; exit 0; }
+if ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"; then echo "HOSTLET_ERROR busy"; exit 3; fi
+echo HOSTLET_OK
+`;
+export async function portFree(args: string[], cwd: string, port: number) {
+  const result = await run([...args, remote(PORT_FREE, String(port))], cwd, 30_000);
+  if (result.output.includes('HOSTLET_ERROR busy')) throw new HttpError(409, '服务器上的端口 ' + port + ' 已被占用，请换一个回环端口');
+  if (result.code !== 0 || !result.output.includes('HOSTLET_OK')) throw new HttpError(409, '无法在服务器上检查端口，请确认这行命令能免密码登录');
 }
 
 export async function undeploy(args: string[], cwd: string) {

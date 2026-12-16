@@ -9,7 +9,9 @@ import * as server from './server.ts';
 type Named = { kind: 'named'; id: string; hostname: string; needsDns: boolean };
 type Lan = { kind: 'lan'; address: string };
 // A server prepared by deploy(): the user's SSH command, the HTTPS name Caddy serves and its loopback port there.
-type Server = { kind: 'server'; command: string; hostname: string; remotePort: number };
+// managed: the plugin deployed Caddy there and removes its site on undeploy. Otherwise the server's own proxy forwards
+// the hostname to remotePort, and the plugin only keeps the SSH forward.
+type Server = { kind: 'server'; command: string; hostname: string; remotePort: number; managed?: boolean };
 type Channel = Named | Lan | Server;
 type State = { port?: number; channel?: Channel; server?: Server; enabled: boolean };
 type Gateway = {
@@ -242,7 +244,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       const ip = await server.publicAddress(args, dir);
       const previous = state.server?.command === line.trim() ? state.server : undefined;
       const next: Server = { kind: 'server', command: line.trim(), hostname: previous?.hostname ?? server.sslipName(ip),
-        remotePort: previous?.remotePort ?? server.remotePort() };
+        remotePort: previous?.remotePort ?? server.remotePort(), managed: true };
       await server.deploy(args, dir, next.hostname, next.remotePort, step => { deploying = { step, error: '' }; changed(); }, signal);
       assertActive();
       state.server = next;
@@ -254,6 +256,27 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     }
     changed();
   }
+  // A server whose own reverse proxy already forwards a hostname to a loopback port: check login and that port, then
+  // remember it. Nothing on the server is changed.
+  async function attach(input: { command: string; hostname: string; remotePort: number }) {
+    const args = server.sshCommand(input.command);
+    const host = hostname(input.hostname);
+    const port = input.remotePort;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new HttpError(400, '回环端口请填 1024–65535 之间的整数');
+    if (busy || deployInProgress()) throw new HttpError(409, '正在更改通道，请稍后再试');
+    if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    assertActive();
+    busy = true;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      await server.probe(args, dir);
+      await server.portFree(args, dir, port);
+      assertActive();
+      state.server = { kind: 'server', command: input.command.trim(), hostname: host, remotePort: port, managed: false };
+      persist();
+      deploying = undefined;
+    } finally { busy = false; changed(); }
+  }
   async function undeploy() {
     const saved = state.server;
     if (!saved) return;
@@ -263,7 +286,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     busy = true;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      await server.undeploy(server.sshCommand(saved.command), dir);
+      if (saved.managed !== false) await server.undeploy(server.sshCommand(saved.command), dir);
       assertActive();
       state.server = undefined;
       if (state.channel?.kind === 'server') { state.channel = undefined; state.enabled = false; }
@@ -291,11 +314,12 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   }
   return {
     start, stop, overview, configure, remove,
-    deploy,
+    deploy, attach,
     undeploy,
     lan: () => lanAddresses(),
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
     status: () => ({ channel: state.channel, active: !!running, busy, error, port: port(),
-      server: state.server && { command: state.server.command, hostname: state.server.hostname }, deploying }),
+      server: state.server && { command: state.server.command, hostname: state.server.hostname,
+        remotePort: state.server.remotePort, managed: state.server.managed !== false }, deploying }),
   };
 }
