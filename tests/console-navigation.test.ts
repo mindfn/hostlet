@@ -17556,6 +17556,45 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
     var _keptAname = nextSpot._style.get('--u-aname') || '';
     anchorTo('hl.pop', null);
     var _clearedAname = spot._style.get('--u-aname') || '';
+
+    // data-within container and ct-ring anchors register through anchorUse() and clear when closed.
+    const ct = _mk('div', { 'data-c': 'main' });
+    ct.dataset = { c: 'main' };
+    ct.matches = sel => sel.includes('[data-c]');
+    ct.getClientRects = () => [{ width: 390, height: 800 }];
+    spot.nextElementSibling = ct;
+    const _withinHost = _mk('div', { 'data-within': 'main', 'data-pop': 'preview' });
+    _withinHost.dataset = { within: 'main', pop: 'preview' };
+    let _withinOpen = true;
+    document.querySelector = sel => {
+      if (sel === '[data-aname="' + CSS.escape(spot.getAttribute('data-aname') || '') + '"]') return spot;
+      if (sel === '[data-aname="' + CSS.escape(ct.getAttribute('data-aname') || '') + '"]') return ct;
+      if (sel === '[data-c="main"]') return ct;
+      return null;
+    };
+    document.querySelectorAll = sel => {
+      if (sel === '.pop-host[data-within]') return _withinOpen ? [_withinHost] : [];
+      return [];
+    };
+    document.documentElement = { toggleAttribute() {} };
+    document.getElementById = id => id === 'scrim' ? { toggleAttribute() {}, style: { setProperty() {} }, classList: { toggle() {} } } : null;
+    S.popOrder = ['preview'];
+    navEffective = c => c;
+    ctParent = () => null;
+    popTopFocus = () => -1;
+    scrimSync();
+    var _withinAnchor = _withinHost._style.get('--u-within') || '';
+    var _withinCtVar = ct._style.get('--u-aname') || '';
+    _withinOpen = false;
+    S.popOrder = [];
+    scrimSync();
+    var _withinCleared = ct._style.get('--u-aname') || '';
+
+    anchorUse('ct-ring', [ct]);
+    var _ringVar = ct._style.get('--u-aname') || '';
+    anchorUse('ct-ring', []);
+    var _ringCleared = ct._style.get('--u-aname') || '';
+
     var _ver1 = stripAnchorAttr('<span data-aname="--a" style="--u-aname: --a;">hi</span>');
     var _ver2 = stripAnchorAttr('<span data-aname="--a" style="color: red; --u-aname: --a">hi</span>');
   `);
@@ -17564,6 +17603,11 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
   assert.equal(anav.run('_activeAname'), anav.run('_aname'), 'writes --u-aname inline only while actively anchored via anchorTo');
   assert.equal(anav.run('_keptAname'), anav.run('_aname'), 'attrKeep preserves active --u-aname across repaints');
   assert.equal(anav.run('_clearedAname'), '', 'clears --u-aname immediately when the popup unanchors');
+  assert.ok(String(anav.run('_withinAnchor')).startsWith('--a_2f_'), 'scrimSync sets --u-within on data-within popups');
+  assert.equal(anav.run('_withinCtVar'), anav.run('_withinAnchor'), 'data-within container receives --u-aname while popup is open');
+  assert.equal(anav.run('_withinCleared'), '', 'data-within container clears --u-aname once popup closes');
+  assert.equal(anav.run('_ringVar'), anav.run('_withinAnchor'), 'ct-ring anchorUse writes --u-aname onto highlighted container');
+  assert.equal(anav.run('_ringCleared'), '', 'ct-ring anchorUse clears --u-aname when closed');
   assert.equal(anav.run('_ver1'), '<span>hi</span>');
   assert.equal(anav.run('_ver2'), '<span style="color: red">hi</span>');
 

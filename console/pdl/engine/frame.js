@@ -265,8 +265,10 @@ function scrimSync() {
   el.classList.toggle('spot', spot);
   el.classList.toggle('on', i >= 0 || occFocus || spot);
   /* 弹层落在哪个容器里：声明的容器（看不见就往上退）；容器画了但没有占位（比如工作台铺满时被收起的主区）也往上退 */
+  const withinTargets = [];
   document.querySelectorAll('.pop-host[data-within]').forEach(function (host) { let c = navEffective(host.dataset.within), target = document.querySelector('[data-c="' + CSS.escape(c) + '"]');
-    while (target && !target.getClientRects().length && ctParent(c)) { c = navEffective(ctParent(c)); target = document.querySelector('[data-c="' + CSS.escape(c) + '"]'); } host.style.setProperty('--u-within', anchorOf(target)); });
+    while (target && !target.getClientRects().length && ctParent(c)) { c = navEffective(ctParent(c)); target = document.querySelector('[data-c="' + CSS.escape(c) + '"]'); } if (target) withinTargets.push(target); host.style.setProperty('--u-within', anchorOf(target)); });
+  if (typeof anchorUse === 'function') anchorUse('within', withinTargets);
   /* 聚焦的是整棵子树：沿用原生顶层 + CSS 锚点，尺寸容器不再裁切其越界内容。
      原节点留在原来的 DOM 里，占位只保留原有布局；普通弹窗仍按现有栈排列。 */
   const focused = Array.from(document.querySelectorAll('[data-focus]')).filter(function (n) { return !n.closest(POP_SEL) && !n.closest('.layer-covered'); });

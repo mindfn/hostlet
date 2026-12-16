@@ -26,27 +26,46 @@ function anchorScope(el) { for (let n = el.parentElement; n && n !== document.bo
 function anchorEsc(key) { return key.replace(/[^a-zA-Z0-9\u0080-\uffff-]/g, function (c) { return '_' + c.charCodeAt(0).toString(16) + '_'; }); }
 const ANCHOR_ATTR_OK = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('anchor-name', 'attr(data-aname type(<custom-ident>))');
 const ANCHOR_LIVE = new Set();
+const ANCHOR_USED = {};
 function anchorClearVar(el) {
   if (!el || !el.style || !el.style.getPropertyValue('--u-aname')) return;
   el.style.removeProperty('--u-aname');
   if (!el.getAttribute('style')) el.removeAttribute('style');
 }
-// On WebKit/Safari where typed attr() in anchor-name is unsupported, only active ANCHORED elements get --u-aname so
-// large topics never register thousands of live CSS anchor-name boxes simultaneously.
+// On WebKit/Safari where typed attr() in anchor-name is unsupported, only active CSS positioning anchors (ANCHORED +
+// ANCHOR_USED groups such as data-within / ct-ring) get --u-aname so large topics never register thousands of live
+// CSS anchor-name boxes simultaneously.
 function anchorSyncActive() {
   if (ANCHOR_ATTR_OK) return;
   const next = new Set();
+  const mark = function (el, name) {
+    if (!el || !name) return;
+    next.add(el);
+    if (el.style && el.style.getPropertyValue('--u-aname') !== name) el.style.setProperty('--u-aname', name);
+  };
   Object.keys(ANCHORED).forEach(function (k) {
     const a = ANCHORED[k], el = a && anchorEl(a.name);
-    if (!el) return;
-    next.add(el);
-    if (el.style && el.style.getPropertyValue('--u-aname') !== a.name) el.style.setProperty('--u-aname', a.name);
+    if (el) mark(el, a.name);
+  });
+  Object.keys(ANCHOR_USED).forEach(function (g) {
+    ANCHOR_USED[g].forEach(function (name) {
+      const el = anchorEl(name);
+      if (el) mark(el, name);
+    });
   });
   ANCHOR_LIVE.forEach(function (el) {
     if (!next.has(el)) anchorClearVar(el);
   });
   ANCHOR_LIVE.clear();
   next.forEach(function (el) { ANCHOR_LIVE.add(el); });
+}
+/* 登记一组直接写进 CSS 定位属性（如 data-within 的 --u-within、.ct-ring 的 --u-anchor）的活跃锚点；空数组清空该组并回收 --u-aname */
+function anchorUse(group, els) {
+  const names = (els || []).map(anchorOf).filter(Boolean);
+  if (names.length) ANCHOR_USED[group] = names;
+  else delete ANCHOR_USED[group];
+  anchorSyncActive();
+  return names;
 }
 if (typeof attrKeep === 'function') {
   attrKeep(function (live, next) {
