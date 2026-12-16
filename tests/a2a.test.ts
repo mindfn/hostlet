@@ -1607,3 +1607,70 @@ test('external human connectors with receive open floors while non-receiving mec
   assert.deepEqual([replyToMech.replyTo, replyToMech.thread], [fromMech.id, fromMech.id]);
   await t.close();
 });
+
+test('channel.send resolves before deferred turn.started listeners and turn.init hooks run, preserving turn.started before turn.init', async () => {
+  const events: string[] = [];
+  const plugin: import('../src/runtime/runtime.ts').Plugin = {
+    name: 'send-deferral-probe',
+    start(ctx) {
+      ctx.on('turn.started', ({ turn }) => {
+        events.push(`turn.started:${turn.turnId}`);
+      });
+      ctx.hook('turn.init', ({ turnId, append }) => {
+        events.push(`turn.init:${append ? 'append' : 'open'}:${turnId}`);
+        return undefined;
+      });
+    },
+  };
+  const t = await testHost(undefined, [plugin]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Async dispatch boundary' });
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  t.config.set('settings', 'a2a.autoAllow', false);
+
+  // 1. Opening turn path: channel.send resolves before turn.started or turn.init executes.
+  await entry.invoke('channel.send', { id: topic.id, content: `${mention('ann')} first\n!ask` }, {});
+  assert.equal(events.length, 0, 'channel.send must resolve before deferred turn.started/turn.init run');
+  const live = t.a2a.live(topic.id)[0]!;
+  assert.ok(live, 'the opened turn is already tracked in live state');
+  await until(() => cards.pending({ topicId: topic.id }).length === 1, 'turn to reach permission card');
+  assert.deepEqual(events.slice(0, 2), [`turn.started:${live.turnId}`, `turn.init:open:${live.turnId}`],
+    'turn.started must still fire strictly before turn.init');
+
+  // 2. Append path: channel.send resolves before appendTo runs turn.init.
+  const beforeAppend = events.length;
+  const appended = await entry.invoke('channel.send', { id: topic.id, content: `${mention('ann')} follow-up` }, {}) as { message: Message };
+  assert.equal(events.length, beforeAppend, 'append channel.send must resolve before turn.init runs');
+  const appendedId = appended.message.id;
+  await until(() => live.delivered.includes(appendedId), 'follow-up appended to running turn');
+  assert.ok(events.slice(beforeAppend).includes(`turn.init:append:${live.turnId}`));
+
+  const [card] = cards.pending({ topicId: topic.id })[0]!.parts;
+  assert.ok(card?.type === 'card');
+  cards.answer(live.messageId, 'owner', { ask: card.ask, rev: card.rev, picked: ['yes'] });
+  await until(() => t.a2a.live(topic.id).length === 0, 'turn to finish');
+  await t.close();
+});
+
+test('canceling a turn before deferred turn.started runs never emits turn.started after turn.ended', async () => {
+  const events: string[] = [];
+  const plugin: import('../src/runtime/runtime.ts').Plugin = {
+    name: 'cancel-before-emit-probe',
+    start(ctx) {
+      ctx.on('turn.started', ({ turn }) => events.push(`started:${turn.turnId}`));
+      ctx.on('turn.ended', ({ turn }) => events.push(`ended:${turn.id}`));
+    },
+  };
+  const t = await testHost(undefined, [plugin]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Immediate cancel' });
+
+  t.say(topic.id, `${mention('ann')} cancel me`);
+  const live = t.a2a.live(topic.id)[0]!;
+  assert.ok(live);
+  await t.a2a.stop(topic.id, ann.id);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, [`ended:${live.turnId}`], 'deferred turn.started must be dropped once the turn settles');
+  await t.close();
+});

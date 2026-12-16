@@ -7,9 +7,10 @@ import type {
 import { textEditor, wordEditor } from './editors.ts';
 
 export const TEXT_LIMIT = 400_000;
-export function readText(file: string): Buffer {
+const BINARY_PROBE_LIMIT = 8192;
+export function readText(file: string, limit = TEXT_LIMIT): Buffer {
   const fd = openSync(file, 'r');
-  const buffer = Buffer.allocUnsafe(TEXT_LIMIT);
+  const buffer = Buffer.allocUnsafe(limit);
   try { return buffer.subarray(0, readSync(fd, buffer)); }
   finally { closeSync(fd); }
 }
@@ -73,11 +74,15 @@ export function viewers(registered: () => readonly ViewerRegistration[]) {
     return best;
   };
   const choose = (r: ResolvedResource) => match(r.kind, r.path) ??
-    (readText(r.path!).includes(0) ? fallbackBinary : fallbackText);
+    (readText(r.path!, BINARY_PROBE_LIMIT).includes(0) ? fallbackBinary : fallbackText);
 
   return {
     match,
     editor: (r: ResolvedResource) => choose(r).editor,
+    /* Both fallback viewers open the same viewer URL in a frame, so listings do not need to sniff file bytes. */
+    openTarget(r: ResolvedResource, ctx: { topicId: string; locator?: Locator }): OpenTarget {
+      return (match(r.kind, r.path) ?? fallbackText).open(r, ctx);
+    },
     open(r: ResolvedResource, ctx: { topicId: string; locator?: Locator; canEdit?: boolean }): ResourceView {
       const viewer = choose(r);
       return {

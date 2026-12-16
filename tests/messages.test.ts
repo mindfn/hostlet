@@ -1056,6 +1056,7 @@ test('deleting twice appends one tombstone and preserves the last sequence throu
     DROP TRIGGER message_search_ai;
     DROP TRIGGER message_search_au;
     DROP TRIGGER message_search_ad;
+    DROP INDEX IF EXISTS messages_topic_repliers;
     DROP INDEX message_search_order;
     DROP INDEX message_search_topic_order;
     DROP TABLE message_search_fts;

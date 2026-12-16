@@ -14,9 +14,7 @@ function streamJumpSync(s) {
   if (!s || !s.isConnected) return;
   const host = s.closest && (s.closest('[data-view="page.topic"]') || s.closest('.chat'));
   if (!host) return;
-  const far = s.classList && s.classList.contains('stick-end')
-    ? Math.abs(s.scrollTop) >= 240
-    : (s.scrollHeight - s.clientHeight - s.scrollTop) >= 240;
+  const far = (s.scrollHeight - s.clientHeight - s.scrollTop) >= 240;
   host.toggleAttribute('data-stream-far', far);
 }
 function tickVisMark(mid) {

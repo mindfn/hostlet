@@ -1,6 +1,6 @@
 import type { Step } from './index.ts';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { array, object, OWNER_ID } from 'hostlet/sdk';
@@ -40,6 +40,58 @@ export function directoryDigest(dir: string, length = 12): string | undefined {
     return undefined;
   }
   return count ? hash.digest('hex').slice(0, length) : undefined;
+}
+
+const statDigestCache = new Map<string, { fingerprint: string; digest: string | undefined }>();
+const STAT_FRESH_GUARD_NS = 2_000_000_000n;
+
+/**
+ * Stat-fingerprinted content digest for read paths when no watcher is active: avoids reading and SHA-256 hashing every
+ * static asset on repeated reads while falling back to full hashing whenever any file's stat signature changed or was
+ * touched within the last 2 seconds (protecting coarse-timestamp filesystems).
+ */
+export function directoryDigestCached(dir: string, length = 12): string | undefined {
+  if (!existsSync(dir)) {
+    statDigestCache.delete(`${dir}\0${length}`);
+    return undefined;
+  }
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const parts: string[] = [];
+  let recent = false;
+  let count = 0;
+  const walk = (current: string, prefix: string) => {
+    for (const ent of readdirSync(current, { withFileTypes: true }).sort(byName)) {
+      if (ent.name === '.DS_Store') continue;
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = join(current, ent.name);
+      if (ent.isDirectory()) walk(full, rel);
+      else if (ent.isFile()) {
+        const st = statSync(full, { bigint: true });
+        if (nowNs - st.mtimeNs < STAT_FRESH_GUARD_NS || nowNs - st.ctimeNs < STAT_FRESH_GUARD_NS) recent = true;
+        parts.push(`${rel}\0${st.size}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.ino}`);
+        count++;
+      }
+    }
+  };
+  try {
+    walk(dir, '');
+  } catch {
+    return undefined;
+  }
+  const key = `${dir}\0${length}`;
+  if (!count) {
+    statDigestCache.set(key, { fingerprint: '', digest: undefined });
+    return undefined;
+  }
+  const fingerprint = parts.join('\n');
+  if (!recent) {
+    const cached = statDigestCache.get(key);
+    if (cached && cached.fingerprint === fingerprint) return cached.digest;
+  }
+  const digest = directoryDigest(dir, length);
+  if (statDigestCache.size >= 32) statDigestCache.clear();
+  statDigestCache.set(key, { fingerprint, digest });
+  return digest;
 }
 
 /** Async equivalent of `directoryDigest`, avoiding event-loop stalls on background/startup reads. */

@@ -1943,13 +1943,15 @@ test('opening earlier replies above keeps the message below in place', () => {
   assert.equal(pin(false).first, 'm:chat|floor:omit:m1:0', 'other toggles keep themselves in place');
 });
 
-test('a long message covering the viewport keeps its reading position as output below grows', () => {
+test('a long message covering the viewport keeps its reading position as output grows above or below', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
     globalThis.CSS = { escape: String };
-    let growth = 0, scrollTop = -500;
+    let aboveGrowth = 0, belowGrowth = 0, scrollTop = 500;
     const scroll = {
       id: 'stream', isConnected: true,
+      get scrollHeight() { return 2000 + aboveGrowth + belowGrowth; },
+      clientHeight: 400,
       get scrollTop() { return scrollTop; },
       set scrollTop(value) { scrollTop = Math.round(value); },
       classList: { contains: key => key === 'stick-end' },
@@ -1962,7 +1964,7 @@ test('a long message covering the viewport keeps its reading position as output 
       },
       matches: () => true,
       getBoundingClientRect() {
-        const top = -800 - scroll.scrollTop - growth;
+        const top = 200 + aboveGrowth - scroll.scrollTop;
         return { top, bottom: top + 1000, height: 1000 };
       },
     };
@@ -1970,25 +1972,28 @@ test('a long message covering the viewport keeps its reading position as output 
     ANCHOR.set(scroll, anchorTake(scroll));
     let drift = 0;
     for (let frame = 1; frame <= 12; frame++) {
-      growth = frame * 20.25;
+      aboveGrowth = frame * 20.25;
+      belowGrowth = frame * 30;
       anchorKeep(scroll);
       drift = Math.max(drift, Math.abs(message.getBoundingClientRect().top + 300));
     }
-    growth += 108;
+    belowGrowth += 108;
     JSON.stringify({ scroll: scroll.scrollTop, drift, saved: streamReadingPosition(scroll) });
   `));
-  assert.deepEqual(result, { scroll: -743, drift: 0.5, saved: { mid: 'msg_long', off: -400 } });
+  assert.deepEqual(result, { scroll: 743, drift: 0.5, saved: { mid: 'msg_long', off: -400 } });
 });
 
 test('a restored message stays anchored when the first scroll is clamped and the layout grows', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
     globalThis.CSS = { escape: String };
-    let targetGrowth = -1100, nextGrowth = 0, targetVisible = false, arriving = true, measured = false, scrollTop = 0;
+    let targetGrowth = 0, nextGrowth = 0, targetVisible = false, arriving = true, measured = false, scrollTop = 0;
     const scroll = {
       id: 'stream', isConnected: true,
-      get scrollTop() { return Math.min(targetVisible ? 1 : 0, scrollTop); },
-      set scrollTop(value) { scrollTop = Math.min(targetVisible ? 1 : 0, Math.round(value)); },
+      get scrollHeight() { return 900 + targetGrowth + nextGrowth; },
+      clientHeight: 400,
+      get scrollTop() { return Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, scrollTop)); },
+      set scrollTop(value) { scrollTop = Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, Math.round(value))); },
       classList: { contains: key => key === 'stick-end' },
       getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
       contains: node => node === target || node === next, querySelectorAll: () => [target, next],
@@ -1999,14 +2004,14 @@ test('a restored message stays anchored when the first scroll is clamped and the
       setAttribute() { targetVisible = true; }, removeAttribute() { targetVisible = false; }, matches: () => true,
       getBoundingClientRect() {
         measured ||= targetVisible;
-        const top = -1150 - scrollTop - targetGrowth + (arriving ? 4 : 0);
+        const top = 650 - scroll.scrollTop + (arriving ? 4 : 0);
         return { top, bottom: top + 800, height: 800 };
       },
     };
     const next = {
       id: 'next', dataset: {}, isConnected: true, parentElement: scroll, matches: () => true,
       getBoundingClientRect() {
-        const top = -330 - scrollTop - nextGrowth;
+        const top = 1470 - scroll.scrollTop + targetGrowth;
         return { top, bottom: top + 70, height: 70 };
       },
     };
@@ -2015,14 +2020,14 @@ test('a restored message stays anchored when the first scroll is clamped and the
     streamMessage = () => target;
     streamScrollTo({ mid: 'msg_target', off: -500 });
     const clamped = scroll.scrollTop;
-    targetGrowth = nextGrowth = 20; anchorKeep(scroll);
-    targetGrowth += 60; anchorKeep(scroll);
+    targetGrowth = nextGrowth = 400; anchorKeep(scroll);
+    targetGrowth += 200; anchorKeep(scroll);
     const offset = target.getBoundingClientRect().top - 100;
     streamScrollTo(null);
-    targetGrowth += 30; anchorKeep(scroll);
-    JSON.stringify({ clamped, offset, latest: scroll.scrollTop, measured, targetVisible, arriving });
+    targetGrowth += 120; anchorKeep(scroll);
+    JSON.stringify({ clamped, offset, latest: scroll.scrollTop, maxAtEnd: scroll.scrollHeight - scroll.clientHeight, measured, targetVisible, arriving });
   `));
-  assert.deepEqual(result, { clamped: 0, offset: -500, latest: 0, measured: true, targetVisible: false, arriving: false });
+  assert.deepEqual(result, { clamped: 500, offset: -500, latest: 1620, maxAtEnd: 1620, measured: true, targetVisible: false, arriving: false });
 });
 
 test('trash has a workspace address and shows one row per batch with the full topic count in the footer', () => {
@@ -2966,7 +2971,7 @@ test('render reports the original frame error, recovers on the next paint and re
     const fault = new Error('interrupted DOM patch'), reported = [], calls = [];
     globalThis.reportError = error => reported.push(error);
     let fail = true;
-    renderAll = () => {
+    renderAll = (keep) => {
       calls.push('full paint');
       if (fail) {
         ctBegin();
@@ -2974,8 +2979,9 @@ test('render reports the original frame error, recovers on the next paint and re
         keptStub('leaf:main', '<main></main>');
         throw fault;
       }
+      renderAfter(keep);
     };
-    renderLocal = () => { calls.push('local paint'); return true; };
+    renderLocal = (keep) => { calls.push('local paint'); renderAfter(keep); return true; };
     render(true);
     calls.push('save');
   `);
@@ -6886,6 +6892,7 @@ test('opening a session reads its steps and choosing the input row reads just th
 });
 
 const settlePanel = () => new Promise<void>((resolve) => setImmediate(resolve));
+const settleParticipants = () => new Promise<void>((resolve) => setTimeout(resolve, 110));
 
 test('execution context gauge renders plugin-supplied threshold marks and refreshes on member and plugin changes', async () => {
   const { run, json } = runPanel();
@@ -6922,7 +6929,7 @@ test('execution context gauge renders plugin-supplied threshold marks and refres
            participant('b', { usage: { contextUsed: 120, contextSize: 200 }, contextMark: { at: 85, note: '（到 85% 提醒记录进度）' } }),
          ]);
          ${event};`);
-    await settlePanel();
+    await settleParticipants();
     assert.deepEqual(gauge('a'), checks(at));
     assert.deepEqual(gauge('b'), checks(85));
   }
@@ -7551,7 +7558,7 @@ test('execution distinguishes unavailable participants from an empty list and di
   assert.match(run('vm().participantsMessage'), /暂时无法读取/);
   assert.deepEqual(json('vm().members'), []);
   run("reply(topicPath('second', 'participants'), []); emit('channel.updated', { topicId: 'second', ownerUnread: 0 })");
-  await settlePanel();
+  await settleParticipants();
   assert.match(run('vm().participantsMessage'), /还没有成员参与/);
   assert.deepEqual(json('vm().members'), []);
   assert.equal(run("hlMentionItems('').length"), 2);
@@ -12995,12 +13002,17 @@ test('plans board renders disabled waiting targets, expected recovery times, and
     Object.assign(PDL_ROWS, pdl.rows);
     HL.owner = { id: 'owner', name: 'lang' };
     HL.members = [
-      { id: 'mem_ann', name: 'Ann', handle: 'ann', enabled: true, canReceive: true, adapter: 'echo' },
-      { id: 'mem_pat', name: 'Pat', handle: 'pat', enabled: false, canReceive: false, adapter: 'echo' },
+      { id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' },
+      { id: 'mem_pat', name: 'Pat', handle: 'pat', kind: 'agent', enabled: false, canReceive: false, adapter: 'echo' },
+      { id: 'mem_bob', name: 'Bob', handle: 'bob', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' },
+      { id: 'host-api', name: '审批', handle: 'approval', kind: 'plugin', enabled: true, canReceive: false },
+      { id: 'plans', name: '规划', handle: 'plans', kind: 'plugin', enabled: true, canReceive: false },
+      { id: 'background', name: '后台任务', handle: 'background', kind: 'plugin', enabled: true, canReceive: false },
+      { id: 'weixin:demo', name: '微信', handle: 'weixin', kind: 'plugin', enabled: true, canReceive: true, suggest: false },
     ];
     fixtureTopics([
       { id: 'top_p', title: '规划工作台', tags: [], archivedAt: null, createdAt: 1 },
-      { id: 'top_delivery', title: '交付', tags: [], archivedAt: null, createdAt: 2 },
+      { id: 'top_delivery', title: '交付', tags: [], archivedAt: null, createdAt: 2, members: ['mem_ann'] },
     ]);
     globalThis.__patches = [];
     const source = { resource: 'res:topic/top_p/artifacts/rfc.md', section: '进度' };
@@ -13142,6 +13154,19 @@ test('plans board renders disabled waiting targets, expected recovery times, and
   // Edit dialog exposes plan-resume-at for open states, hides it on closed states, and saves changes while suspended.
   nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_hold' });");
   assert.ok(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"));
+  // Preset dispatch member dropdown lists only enabled, receiving agent members (never plugin identities or non-receiving agents).
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
+    ['mem_ann', 'mem_bob'],
+    'new-topic dispatch member picker excludes plugin identities (approval/plans/background/weixin) and non-receiving members',
+  );
+  // Switching dispatch target to a member-restricted existing topic narrows to working agents only.
+  nav.run("__setVal('plan-dispatch-mode', 'existing'); __setVal('plan-dispatch-target', 'top_delivery'); CHANGES['plugin:plans/hlPlanDispatch']({ target: { id: 'plan-dispatch-target' } });");
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
+    ['mem_ann'],
+    'existing-topic dispatch member picker respects topic roster and excludes plugin identities',
+  );
   nav.run("const el = { value: '' }; globalThis.document = { getElementById: () => el }; CHANGES['plugin:plans/hlPlanEditState']({ target: { value: 'done' } });");
   assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"), false);
   nav.run("CHANGES['plugin:plans/hlPlanEditState']({ target: { value: 'later' } });");
@@ -16945,6 +16970,84 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
 });
 
+test('ws.plans refreshes only open plans on plans.progress while preserving closed plans and cached closed details', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' }];
+    fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 100 }]);
+    const openPlan = {
+      id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', topic: '主题甲', at: 'top_a',
+      source: '出处', from: { message: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
+      prerequisites: [], assignee: 'mem_ann', activity: { kind: 'advancing', reason: 'unread' }, summary: true,
+      trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+    };
+    const closedPlan = {
+      id: 'plan_closed', title: '已结项历史', state: 'done', topicId: 'top_a', topic: '主题甲',
+      source: '历史出处', from: { message: 'chat-top_a/msg_2' }, jump: { kind: 'receipt', url: 'chat-top_a/msg_2' },
+      prerequisites: [], summary: true,
+      trail: [{ at: 500, by: 'mem_ann', what: 'noted' }, { at: 900, by: 'mem_ann', what: 'done', why: '完成' }],
+    };
+    const closedFull = { ...closedPlan, summary: undefined, description: '已结项完整正文' };
+    globalThis.__openState = openPlan;
+    globalThis.__openList = [openPlan];
+    globalThis.__fetches = [];
+    hlFetch = (method, path) => {
+      globalThis.__fetches.push(method + ' ' + path);
+      if (method === 'GET' && path === '/api/plans?closed=true&summary=true') return Promise.resolve([...globalThis.__openList, closedPlan]);
+      if (method === 'GET' && path === '/api/plans?summary=true') return Promise.resolve([...globalThis.__openList]);
+      if (method === 'GET' && path === '/api/plans/plan_closed') return Promise.resolve(closedFull);
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+    render = () => {};
+    hlFail = (err) => { throw err; };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  nav.run("go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+
+  // Expand closed plan so its full detail is cached.
+  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); S.folds['row:hl-plans'] = 'plan_closed'; VM['plugin:plans/hlPlans']().groups[0].items[0];");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_closed']);
+
+  // plans.progress fetches ONLY GET /api/plans?summary=true (no closed=true!), updates open signal, and preserves closed plan & its full detail cache!
+  nav.run("__fetches.length = 0; __openList = [{ ...__openState, activity: { kind: 'advancing', reason: 'turn' } }]; PLUG_INDEX.get('plans').ui.events['plans.progress']({});");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true']);
+  const afterProgress = JSON.parse(nav.run(`JSON.stringify((() => {
+    const vmClosed = VM['plugin:plans/hlPlans']();
+    A['plugin:plans/hlPlansState']({ v: 'doing' });
+    const vmDoing = VM['plugin:plans/hlPlans']();
+    return {
+      closedCount: vmClosed.filters.find((f) => f.v === 'closed')?.count,
+      doingRunning: vmDoing.groups[0]?.items[0]?.running,
+    };
+  })())`));
+  assert.equal(afterProgress.closedCount, 1, 'closed plans stay intact after open-only progress refresh');
+  assert.equal(afterProgress.doingRunning, true, 'open plan live signal updated from open-only refresh');
+
+  // Re-reading expanded closed plan does NOT re-fetch GET /api/plans/plan_closed after plans.progress.
+  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); VM['plugin:plans/hlPlans']().groups[0].items[0];");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'expanded closed plan detail stays cached across plans.progress');
+
+  // If the open set changed before plans.changed arrived, plans.progress falls back cleanly to a full refresh.
+  nav.run("__fetches.length = 0; __openList = []; PLUG_INDEX.get('plans').ui.events['plans.progress']({});");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true', 'GET /api/plans?closed=true&summary=true']);
+
+  // Structural plans.changed always performs a full refresh.
+  nav.run("__fetches.length = 0; __openList = [__openState]; PLUG_INDEX.get('plans').ui.events['plans.changed']({ topicIds: ['top_a'] });");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+});
+
 test('empty replies keep ordinary message actions, their address and a zero-step link in both views', () => {
   const { run } = messageNavigation();
   run(`
@@ -17228,7 +17331,7 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
     const sListeners = {};
     const stream = {
       isConnected: true,
-      scrollTop: 0,
+      scrollTop: 700,
       scrollHeight: 1200,
       clientHeight: 500,
       classList: { contains: c => c === 'stick-end' },
@@ -17238,10 +17341,10 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
     };
     tickVisRoot(stream);
     var _farAtBottom = far;
-    stream.scrollTop = -300;
+    stream.scrollTop = 400;
     sListeners.scroll();
     var _farScrolledUp = far;
-    stream.scrollTop = -120;
+    stream.scrollTop = 580;
     sListeners.scroll();
     var _farBackNearBottom = far;
 
@@ -17520,17 +17623,71 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
   anav.load('pdl/engine/anchor.js');
   anav.run(`
     const spot = _mk('span', { 'data-spot': 'caret' });
+    spot.matches = sel => sel.includes('[data-spot]');
+    document.body.isConnected = true;
+    document.body.firstElementChild = spot;
+    document.querySelector = sel => sel === '[data-aname="' + CSS.escape(spot.getAttribute('data-aname') || '') + '"]' ? spot : null;
     var _aname = anchorOf(spot);
-    var _uAname = spot._style.get('--u-aname');
+    var _idleAname = spot._style.get('--u-aname') || '';
+    anchorTo('hl.pop', spot);
+    var _activeAname = spot._style.get('--u-aname') || '';
     const nextSpot = _mk('span', { 'data-spot': 'caret' });
     _keptFns.forEach(fn => fn(spot, nextSpot));
-    var _keptAname = nextSpot._style.get('--u-aname');
+    var _keptAname = nextSpot._style.get('--u-aname') || '';
+    anchorTo('hl.pop', null);
+    var _clearedAname = spot._style.get('--u-aname') || '';
+
+    // data-within container and ct-ring anchors register through anchorUse() and clear when closed.
+    const ct = _mk('div', { 'data-c': 'main' });
+    ct.dataset = { c: 'main' };
+    ct.matches = sel => sel.includes('[data-c]');
+    ct.getClientRects = () => [{ width: 390, height: 800 }];
+    spot.nextElementSibling = ct;
+    const _withinHost = _mk('div', { 'data-within': 'main', 'data-pop': 'preview' });
+    _withinHost.dataset = { within: 'main', pop: 'preview' };
+    let _withinOpen = true;
+    document.querySelector = sel => {
+      if (sel === '[data-aname="' + CSS.escape(spot.getAttribute('data-aname') || '') + '"]') return spot;
+      if (sel === '[data-aname="' + CSS.escape(ct.getAttribute('data-aname') || '') + '"]') return ct;
+      if (sel === '[data-c="main"]') return ct;
+      return null;
+    };
+    document.querySelectorAll = sel => {
+      if (sel === '.pop-host[data-within]') return _withinOpen ? [_withinHost] : [];
+      return [];
+    };
+    document.documentElement = { toggleAttribute() {} };
+    document.getElementById = id => id === 'scrim' ? { toggleAttribute() {}, style: { setProperty() {} }, classList: { toggle() {} } } : null;
+    S.popOrder = ['preview'];
+    navEffective = c => c;
+    ctParent = () => null;
+    popTopFocus = () => -1;
+    scrimSync();
+    var _withinAnchor = _withinHost._style.get('--u-within') || '';
+    var _withinCtVar = ct._style.get('--u-aname') || '';
+    _withinOpen = false;
+    S.popOrder = [];
+    scrimSync();
+    var _withinCleared = ct._style.get('--u-aname') || '';
+
+    anchorUse('ct-ring', [ct]);
+    var _ringVar = ct._style.get('--u-aname') || '';
+    anchorUse('ct-ring', []);
+    var _ringCleared = ct._style.get('--u-aname') || '';
+
     var _ver1 = stripAnchorAttr('<span data-aname="--a" style="--u-aname: --a;">hi</span>');
     var _ver2 = stripAnchorAttr('<span data-aname="--a" style="color: red; --u-aname: --a">hi</span>');
   `);
   assert.ok(String(anav.run('_aname')).startsWith('--a_2f_'));
-  assert.equal(anav.run('_uAname'), anav.run('_aname'), 'writes --u-aname inline when typed attr() is unsupported');
-  assert.equal(anav.run('_keptAname'), anav.run('_aname'), 'attrKeep preserves --u-aname across repaints');
+  assert.equal(anav.run('_idleAname'), '', 'idle nodes do not register inline --u-aname on WebKit');
+  assert.equal(anav.run('_activeAname'), anav.run('_aname'), 'writes --u-aname inline only while actively anchored via anchorTo');
+  assert.equal(anav.run('_keptAname'), anav.run('_aname'), 'attrKeep preserves active --u-aname across repaints');
+  assert.equal(anav.run('_clearedAname'), '', 'clears --u-aname immediately when the popup unanchors');
+  assert.ok(String(anav.run('_withinAnchor')).startsWith('--a_2f_'), 'scrimSync sets --u-within on data-within popups');
+  assert.equal(anav.run('_withinCtVar'), anav.run('_withinAnchor'), 'data-within container receives --u-aname while popup is open');
+  assert.equal(anav.run('_withinCleared'), '', 'data-within container clears --u-aname once popup closes');
+  assert.equal(anav.run('_ringVar'), anav.run('_withinAnchor'), 'ct-ring anchorUse writes --u-aname onto highlighted container');
+  assert.equal(anav.run('_ringCleared'), '', 'ct-ring anchorUse clears --u-aname when closed');
   assert.equal(anav.run('_ver1'), '<span>hi</span>');
   assert.equal(anav.run('_ver2'), '<span style="color: red">hi</span>');
 
@@ -17592,4 +17749,516 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
   assert.equal(nav.run('_closedAfterPick'), true);
   assert.equal(nav.run('_openAfterEmptyCompEnd'), 'mention', 'compositionend with empty data still checks composer value');
   assert.equal(nav.run('_closedOnOutsideFocusout'), true);
+});
+
+test('stick-end uses top-down flow with single-writer bottom anchor and stream pagination observes only .hl-earlier', () => {
+  const streamCss = read('pdl/library/css/stream.css');
+  const rowsJs = read('pdl/library/rows.js');
+  assert.doesNotMatch(streamCss, /\.scroll\.stick-end\s*\{[^}]*column-reverse/, '.scroll.stick-end avoids column-reverse compositor scroll_origin bug');
+  assert.match(streamCss, /\.scroll\.stick-end\s*>\s*\*\s*\{[^}]*margin-top:\s*auto;/, 'short stick-end content still pins to bottom via margin-top: auto');
+  assert.doesNotMatch(rowsJs, /\[data-own="stream"\]\s*>\s*:first-child/, 'legacy :first-child stream observer is removed');
+
+  // 1. Engine stickEndSync + anchorKeepAll: initial mount pins to bottom, content growth and viewport shrink stay at bottom,
+  //    scrolling up (including all the way to scrollTop = 0) locks onto the visible message unit and compensates top prepend.
+  const { run } = consoleNav();
+  const engineRes = JSON.parse(run(`(() => {
+    globalThis.CSS = { escape: String };
+    let scrollHeight = 2000, clientHeight = 500, scrollTop = 0, prepended = 0;
+    const sc = {
+      id: 'stream', isConnected: true,
+      get scrollHeight() { return scrollHeight + prepended; },
+      get clientHeight() { return clientHeight; },
+      get scrollTop() { return scrollTop; },
+      set scrollTop(v) { scrollTop = Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, Math.round(v))); },
+      classList: { contains: k => k === 'stick-end' || k === 'scroll' },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight }),
+      contains: n => n === msgTop,
+      querySelectorAll: () => [msgTop],
+    };
+    const msgTop = {
+      dataset: { mid: 'msg_1' }, isConnected: true,
+      parentElement: { dataset: { stream: 'chat' }, hasAttribute: k => k === 'data-stream', parentElement: sc },
+      matches: () => true,
+      getBoundingClientRect() { const top = 20 + prepended - sc.scrollTop; return { top, bottom: top + 120, height: 120 }; },
+    };
+    sc.firstElementChild = msgTop;
+
+    // Initial mount pins to bottom (1500)
+    stickEndSync([sc]);
+    const afterMount = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+
+    // Content grows (+400) while at bottom -> stays at bottom (1900)
+    scrollHeight += 400;
+    anchorKeep(sc);
+    const afterGrow = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+
+    // Composer grows (clientHeight shrinks 500 -> 380) -> stickEndSync ResizeObserver keeps at bottom (2020)
+    clientHeight = 380;
+    stickEndSync([sc]);
+    const afterShrink = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+
+    // User scrolls all the way to top (scrollTop = 0): must anchor on msg_1, NOT { top: true }!
+    scrollTop = 0;
+    ANCHOR.set(sc, anchorTake(sc));
+    const atTopAnchor = { bottom: !!ANCHOR.get(sc)?.bottom, top: !!ANCHOR.get(sc)?.top, mid: ANCHOR.get(sc)?.refs?.[0]?.el?.dataset?.mid };
+
+    // Prepend +3000px above msg_1 -> scrollTop advances 0 -> 3000 so msg_1 stays at top=20
+    prepended = 3000;
+    anchorKeep(sc);
+    const afterPrepend = { st: sc.scrollTop, msgTopY: msgTop.getBoundingClientRect().top };
+
+    return JSON.stringify({ afterMount, afterGrow, afterShrink, atTopAnchor, afterPrepend });
+  })()`));
+  assert.deepEqual(engineRes, {
+    afterMount: { st: 1500, bottom: true },
+    afterGrow: { st: 1900, bottom: true },
+    afterShrink: { st: 2020, bottom: true },
+    atTopAnchor: { bottom: false, top: false, mid: 'msg_1' },
+    afterPrepend: { st: 3000, msgTopY: 20 },
+  });
+
+  // 2. .hl-earlier pagination observer: watches stable .hl-earlier, blocks while [data-units-held] exists,
+  //    fires once per entry into near zone, does not loop on settle, and re-arms on leaving near or upward wheel.
+  const nav = consoleNav(false);
+  nav.run(`
+    const _nearHandlers = [];
+    const _wheelHandlers = [];
+    nearView = (sel, fn) => { _nearHandlers.push({ sel, fn }); };
+    const origAdd = document.addEventListener;
+    document.addEventListener = (type, fn, opts) => {
+      if (type === 'wheel') _wheelHandlers.push(fn);
+      if (origAdd) origAdd.call(document, type, fn, opts);
+    };
+    var _nh = _nearHandlers, _wh = _wheelHandlers;
+  `);
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  const pageRes = JSON.parse(nav.run(`(() => {
+    let calls = 0, held = true, auto = true, finish = null;
+    HL.topic = { id: 't1', more: true, earlierPromise: null, messages: [] };
+    hlEarlierLoad = (done) => { calls++; finish = done; return true; };
+    const earlierEl = {
+      isConnected: true,
+      __near: true,
+      hasAttribute: k => k === 'data-auto' && auto,
+      checkVisibility: () => true,
+      closest: sel => sel === '.scroll' || sel === '#stream' ? sc : null,
+    };
+    const sc = {
+      querySelector: sel => sel === '[data-units-held]' ? (held ? {} : null) : sel === '.hl-earlier' ? earlierEl : null,
+    };
+    const reg = _nh.find(x => x.sel === '.hl-earlier');
+    // Blocked while progressive units are still held
+    reg.fn(earlierEl, true);
+    const whileHeld = calls;
+    // Once progressive units finish painting, entering near triggers exactly once
+    held = false;
+    reg.fn(earlierEl, true);
+    const firstTrigger = calls;
+    finish();
+    // Staying near after load completes does NOT re-trigger automatically
+    reg.fn(earlierEl, true);
+    const whileStillNear = calls;
+    // Leaving near and re-entering triggers once more
+    reg.fn(earlierEl, false);
+    reg.fn(earlierEl, true);
+    const afterReenter = calls;
+    finish();
+    // Upward wheel while near (e.g. short page) triggers once more when ready, downward wheel does not
+    _wh.forEach(fn => fn({ deltaY: 120, target: earlierEl }));
+    const afterWheelDown = calls;
+    _wh.forEach(fn => fn({ deltaY: -120, target: earlierEl }));
+    const afterWheelUp = calls;
+    finish();
+    return JSON.stringify({ selector: reg?.sel, whileHeld, firstTrigger, whileStillNear, afterReenter, afterWheelDown, afterWheelUp });
+  })()`));
+  assert.deepEqual(pageRes, {
+    selector: '.hl-earlier',
+    whileHeld: 0,
+    firstTrigger: 1,
+    whileStillNear: 1,
+    afterReenter: 2,
+    afterWheelDown: 2,
+    afterWheelUp: 3,
+  });
+});
+
+test('touch devices do not expose hover-reveal rules that cause iOS Safari double-tap on topic rows', () => {
+  const hoverCss = read('pdl/library/css/hover.css');
+  const rowsCss = read('pdl/library/css/rows.css');
+  const capsulesCss = read('pdl/library/css/capsules.css');
+
+  // Helper: extract blocks inside @media (hover: hover) { ... } (supports nested @starting-style).
+  const stripHoverOnly = (css: string) => {
+    let out = '';
+    for (let i = 0; i < css.length; ) {
+      const idx = css.indexOf('@media (hover: hover)', i);
+      if (idx < 0) { out += css.slice(i); break; }
+      out += css.slice(i, idx);
+      let brace = css.indexOf('{', idx), depth = 0, j = brace;
+      for (; j < css.length; j++) {
+        if (css[j] === '{') depth++;
+        else if (css[j] === '}' && --depth === 0) { j++; break; }
+      }
+      i = j;
+    }
+    return out;
+  };
+
+  assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-end > \.lr-acts/);
+  assert.match(hoverCss, /@media \(hover: hover\)\s*\{[\s\S]*\.nav-row:hover \.nav-pin/);
+  const hoverUnconditional = stripHoverOnly(hoverCss);
+  assert.doesNotMatch(hoverUnconditional, /\.lr-head:hover/, 'lr-head:hover reveal must stay inside @media (hover: hover)');
+  assert.doesNotMatch(hoverUnconditional, /\.nav-row:hover/, 'nav-row:hover reveal must stay inside @media (hover: hover)');
+  assert.doesNotMatch(hoverUnconditional, /\.stream-message:hover/, 'stream-message:hover reveal must stay inside @media (hover: hover)');
+
+  assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-main/);
+  assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr:hover \.lr-pin/);
+  const rowsUnconditional = stripHoverOnly(rowsCss);
+  assert.doesNotMatch(rowsUnconditional, /\.lr-head:hover > \.lr-main/);
+  assert.doesNotMatch(rowsUnconditional, /\.lr:hover \.lr-pin/);
+
+  assert.match(capsulesCss, /@media \(hover: hover\)\s*\{[\s\S]*\[data-swap\]:hover \.swap-d/);
+  const capsulesUnconditional = stripHoverOnly(capsulesCss);
+  assert.doesNotMatch(capsulesUnconditional, /\[data-swap\]:hover \.swap-d/);
+});
+
+test('pdl telemetry and topic switches keep space-scoped nav cached, update only changed topic rows, and coalesce re-entrant renders after snap commit', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/rows.js', 'pdl/library/tabs.js');
+  const res = JSON.parse(nav.run(`(() => {
+    const measured = [];
+    const prevMeasurements = ENGINE_PARTS.measurements;
+    ENGINE_PARTS.measurements = {
+      'pdl.render'(attrs, run) { const r = run(); measured.push({ k: 'render', route: attrs.route, redrawn: !!attrs.redrawn }); return r; },
+      'pdl.container'(attrs, run) { const r = run(); measured.push({ k: 'container', route: attrs.route, container: attrs.container }); return r; },
+    };
+    const release = () => { ENGINE_PARTS.measurements = prevMeasurements; };
+    const mkTopic = (id, title) => ({ id, title, createdAt: 1, lastActiveAt: 1, tags: [], unreadCount: 0, pinned: false, archivedAt: null });
+    fixtureTopics([mkTopic('top_a', 'Topic A'), mkTopic('top_b', 'Topic B'), mkTopic('top_c', 'Topic C'), mkTopic('top_d', 'Topic D')]);
+    HL.ready = true;
+    HL.topic = { id: 'top_a', messages: [], live: {}, turns: {}, unread: [], participants: [] };
+    go('chat-top_a');
+    navFocusSync();
+    hlNavSyncSelected();
+
+    // 1. Reading S.route / S.space / S.param inside a tracked scope must subscribe ONLY to keyed navFocus,
+    //    NOT coarse ~NAV.st; and nav telemetry spans must not leak ~NAV.st into reads.
+    const routeReads = new Set();
+    READ_SCOPES.push(routeReads);
+    const routeVal = S.route;
+    const spaceVal = S.space;
+    const paramVal = S.param;
+    span('pdl.container', { route: navRouteRaw(), container: 'nav' }, () => hlNavTopicRow(hlTopic('top_a'), true));
+    READ_SCOPES.pop();
+
+    // 2. Switching topic top_a -> top_b keeps NAV_FOCUS route='chat' unchanged and only touches HL_NAV_ROW for top_a & top_b.
+    const keyedBefore = keyedChanged();
+    HL.topic = { id: 'top_b', messages: [], live: {}, turns: {}, unread: [], participants: [] };
+    go('chat-top_b');
+    navFocusSync();
+    hlNavSyncSelected();
+    const keyedAfterSwitch = keyedChanged();
+
+    // 3. Space-scoped pdlView under leaf:nav omits S.thread from sig.
+    CT_UP.push('leaf:nav');
+    let capturedSig = null;
+    const origCtLeaf = ctLeaf;
+    ctLeaf = function (k, sig, draw) { capturedSig = sig; return ''; };
+    pdlView('nav.topicsTop');
+    ctLeaf = origCtLeaf;
+    CT_UP.pop();
+
+    // 4. Re-entrant render(true) triggered synchronously inside renderAfter (e.g. plugin update() -> ui.render())
+    //    must be queued by RENDER_ACTIVE and drained iteratively AFTER STATE_SNAP commits (never nested inside renderAll).
+    let maxDepth = 0, curDepth = 0, nestedRenderAll = 0, allCalls = 0, localCalls = 0, fired = false;
+    const origRenderAll = renderAll, origRenderLocal = renderLocal;
+    const prevReportError = globalThis.reportError;
+    globalThis.reportError = e => { throw e; };
+    START_BOOT = true;
+    renderLocal = function () { localCalls++; return true; };
+    renderAll = function () {
+      if (curDepth > 0) nestedRenderAll++;
+      curDepth++;
+      maxDepth = Math.max(maxDepth, curDepth);
+      allCalls++;
+      try {
+        renderSnapCommit();
+        if (!fired) {
+          fired = true;
+          render(true);
+        }
+      } finally { curDepth--; }
+    };
+    render(true);
+    globalThis.reportError = prevReportError;
+    renderAll = origRenderAll;
+    renderLocal = origRenderLocal;
+    release();
+    return JSON.stringify({
+      routeVal,
+      spaceVal,
+      paramVal,
+      routeReads: Array.from(routeReads),
+      navHasCoarseNavSt: routeReads.has('~NAV.st'),
+      keyedAfterSwitch,
+      capturedSig,
+      maxDepth,
+      nestedRenderAll,
+      allCalls,
+      localCalls,
+      renderMeasuredCount: measured.filter(m => m.k === 'render').length,
+    });
+  })()`));
+  assert.equal(res.routeVal, 'chat');
+  assert.equal(res.spaceVal, 'workspace');
+  assert.equal(res.paramVal, 'top_a');
+  assert.equal(res.navHasCoarseNavSt, false, 'S.route/S.space/S.param + telemetry + hlNavTopicRow must not subscribe to coarse ~NAV.st');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('top_a')), true, 'old selected row top_a must be touched');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('top_b')), true, 'new selected row top_b must be touched');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('top_c') || k.includes('top_d')), false, 'unrelated rows must not be touched');
+  assert.equal(res.keyedAfterSwitch.some((k: string) => k.includes('"navFocus"|"route"')), false, 'route key stays unchanged across chat->chat topic switch');
+  assert.equal(res.capturedSig.includes('top_b'), false, 'space-scoped nav view sig must omit S.thread');
+  assert.equal(res.maxDepth, 1, 're-entrant render(true) must never nest synchronously inside renderAll');
+  assert.equal(res.nestedRenderAll, 0, 're-entrant render(true) must not trigger nested double renderAll');
+  assert.equal(res.allCalls, 1, 'initial render runs renderAll once');
+  assert.equal(res.localCalls, 1, 'queued re-entrant render drains iteratively via renderLocal after STATE_SNAP commit');
+});
+
+test('renderAfter commits STATE_SNAP once before hooks so plugin update dialogs paint and multi-step chains converge cleanly', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/rows.js', 'pdl/library/tabs.js');
+  const res = JSON.parse(await nav.run(`(async () => {
+    START_BOOT = true;
+    const prevReportError = globalThis.reportError;
+    globalThis.reportError = e => { throw e; };
+    const origLocal = renderLocal, origAll = renderAll;
+    let paintedDialog = null, dialogUpdates = 0, chainUpdates = 0, chainSent = 0, phase = '', dismiss = null;
+    const seenChanged = [], keepObserved = [];
+
+    renderAll = function (keep) {
+      keepObserved.push(keep);
+      OV_READS = new Set(['~S.dialog']);
+      SHELL_OWN = new Set();
+      paintedDialog = S.dialog ? S.dialog.title : null;
+      renderAfter(keep);
+    };
+    renderLocal = function (keep, changed) {
+      keepObserved.push(keep);
+      seenChanged.push(changed.slice());
+      if (changed.includes('~S.dialog')) paintedDialog = S.dialog ? S.dialog.title : null;
+      renderAfter(keep);
+      return true;
+    };
+
+    const reg = { revision: 1 }, name = 'reentrantProbe';
+    hlPluginBind(name, reg, {
+      default: ui => ({
+        update() {
+          if (phase === 'dialog') {
+            dialogUpdates++;
+            if (dialogUpdates === 1) {
+              dismiss = ui.dialog({ title: 'Review live change', text: 'Test confirmation', ok: 'OK' });
+            }
+          } else if (phase === 'chain6') {
+            chainUpdates++;
+            if (chainSent < 6) {
+              chainSent++;
+              ui.render('next');
+            }
+          } else if (phase === 'chain20') {
+            chainUpdates++;
+            if (chainSent < 20) {
+              chainSent++;
+              if (chainSent === 17) {
+                HL_PLUGIN_VER.touch(name + ':next');
+                render();
+              } else {
+                ui.render('next');
+              }
+            }
+          }
+        },
+      }),
+    });
+    PLUG_INDEX.set(name, reg);
+    try {
+      S.dialog = null;
+      render(true);
+      seenChanged.length = 0;
+
+      // 1. Plugin update() calls ui.dialog() -> next coalesced drain MUST observe ~S.dialog and paint dialog
+      phase = 'dialog';
+      render(true);
+      const dialogResult = {
+        state: S.dialog?.title || null,
+        paintedDialog,
+        dialogUpdates,
+        sawDialogChange: seenChanged.some(c => c.includes('~S.dialog')),
+      };
+      phase = '';
+      dismiss?.();
+      render(true);
+
+      // 2. 6-step finite ui.render('next') chain converges synchronously (7 updates, 0 leftover dirty keys)
+      phase = 'chain6';
+      chainUpdates = 0; chainSent = 0;
+      render(true);
+      const chain6Result = {
+        sent: chainSent,
+        updates: chainUpdates,
+        dirtyAfter: Array.from(KEYED_DIRTY).filter(k => k.includes(name)),
+      };
+
+      // 3. 20-step chain exceeds RENDER_DRAIN_LIMIT=16, preserves falsy keep across continuation,
+      //    and finishes cleanly with 0 leftover dirty keys
+      phase = 'chain20';
+      chainUpdates = 0; chainSent = 0; keepObserved.length = 0;
+      render(true);
+      const midChain20 = { sent: chainSent, updates: chainUpdates, hasQueued: !!RENDER_QUEUED, queuedKeep: RENDER_QUEUED?.keep ?? null };
+      await new Promise(resolve => setTimeout(resolve, 40));
+      const endChain20 = {
+        sent: chainSent,
+        updates: chainUpdates,
+        hasQueued: !!RENDER_QUEUED,
+        dirtyAfter: Array.from(KEYED_DIRTY).filter(k => k.includes(name)),
+        sawFalseKeepOnContinuation: keepObserved.includes(false),
+      };
+      return JSON.stringify({ dialogResult, chain6Result, midChain20, endChain20 });
+    } finally {
+      phase = '';
+      PLUG_INDEX.delete(name);
+      reg.dispose?.();
+      renderAll = origAll;
+      renderLocal = origLocal;
+      globalThis.reportError = prevReportError;
+    }
+  })()`));
+
+  assert.deepEqual(res.dialogResult, {
+    state: 'Review live change',
+    paintedDialog: 'Review live change',
+    dialogUpdates: 2,
+    sawDialogChange: true,
+  });
+  assert.deepEqual(res.chain6Result, {
+    sent: 6,
+    updates: 7,
+    dirtyAfter: [],
+  });
+  assert.equal(res.midChain20.sent, 17, 'yields after RENDER_DRAIN_LIMIT=16 synchronous drains');
+  assert.equal(res.midChain20.hasQueued, true, 'preserves queued request across budget boundary');
+  assert.equal(res.midChain20.queuedKeep, false, 'preserves falsy keep semantics on continuation');
+  assert.deepEqual(res.endChain20, {
+    sent: 20,
+    updates: 21,
+    hasQueued: false,
+    dirtyAfter: [],
+    sawFalseKeepOnContinuation: true,
+  });
+});
+
+test('ops restartView diffs status and scopes ui.render calls so background restart heartbeats skip redraws when popup is closed', async () => {
+  const { run } = runPanel();
+  run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst mountRestart = restartView;');
+  const res = JSON.parse(await run(`(async () => {
+    const renders = [];
+    let popOpen = false;
+    const restart = mountRestart({
+      key: name => 'plugin:ops/' + name,
+      request: () => Promise.resolve({ supervised: true, checking: false, waiting: null }),
+      signal: new AbortController().signal,
+      t: k => k,
+      tText: (i, fb) => fb,
+      dialog: () => {},
+      fail: () => {},
+      shown: () => false,
+      render: scope => renders.push(scope),
+      vm: () => [],
+      owner: () => ({ id: 'owner' }),
+      topic: () => null,
+      topicById: () => null,
+      toast: () => {},
+      popIsOpen: id => id === 'restart.waiting' && popOpen,
+      closePop: () => { popOpen = false; },
+    });
+    await Promise.resolve();
+    const afterEmptyInitial = renders.slice();
+    // Waiting starts (hasDetail false -> true): touches composer & waiting (holding still false)
+    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-1', actions: [] } } });
+    const afterStart = renders.slice();
+    // Heartbeat updates detail.text while popup is closed and hasDetail/holding unchanged -> 0 renders!
+    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-2', actions: [] } } });
+    const afterClosedHeartbeat = renders.slice();
+    // Open popup -> heartbeat updates detail.text -> renders ONLY ['waiting']!
+    popOpen = true;
+    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-3', actions: [] } } });
+    const afterOpenHeartbeat = renders.slice();
+    // Holding flips false -> true with same detail -> renders ONLY ['delivery']!
+    restart.events['restart.changed']({ waiting: { holding: true, detail: { text: 'busy-3', actions: [] } } });
+    const afterHolding = renders.slice();
+    return JSON.stringify({ afterEmptyInitial, afterStart, afterClosedHeartbeat, afterOpenHeartbeat, afterHolding });
+  })()`));
+  assert.deepEqual(res.afterEmptyInitial, [], 'empty initial restart status triggers 0 renders');
+  assert.deepEqual(res.afterStart, [['composer', 'waiting']]);
+  assert.deepEqual(res.afterClosedHeartbeat, [['composer', 'waiting']], 'closed popup heartbeat triggers 0 renders');
+  assert.deepEqual(res.afterOpenHeartbeat, [['composer', 'waiting'], ['waiting']], 'open popup heartbeat only renders waiting scope');
+  assert.deepEqual(res.afterHolding, [['composer', 'waiting'], ['waiting'], ['delivery']], 'holding flip only renders delivery scope');
+});
+
+test('participants SSE burst coalesces to one request, skips unchanged redraws, and ignores unrelated background topics', async () => {
+  const { run } = runPanel();
+  await run(`
+    HL.members = [member('a'), member('b')];
+    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: false }]);
+    reply(topicPath('first', 'participants'), [participant('a', { state: 'idle' })]);
+    reply(topicPath('first', 'state'), { unread: [], queuedRetries: [], live: [] });
+    Promise.all([hlBusy(), hlOpenTopic('first')]);
+  `);
+  await settleParticipants();
+  const res = JSON.parse(await run(`(async () => {
+    const partCount = () => requests.filter(r => r.path === topicPath('first', 'participants')).length;
+    const baseParticipants = partCount();
+    let draws = 0;
+    const origDrawSoon = hlDrawSoon;
+    hlDrawSoon = () => { draws++; };
+
+    // 1. Background topic instances.changed + turn.started + turn.ended + channel.updated -> 0 /participants & 0 redraws
+    reply('/api/instances', [
+      { topicId: 'first', memberId: 'a', busy: false },
+      { topicId: 'other', memberId: 'b', busy: true },
+    ]);
+    emit('instances.changed', {});
+    emit('turn.started', { turn: { turnId: 't-bg', messageId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, parts: [] } });
+    emit('turn.ended', { turn: { turnId: 't-bg', replyId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, endedAt: 2 } });
+    emit('channel.updated', { topicId: 'other', ownerUnread: 1 });
+    await new Promise(r => setTimeout(r, 120));
+    const afterBg = { participantsAdded: partCount() - baseParticipants, draws };
+
+    // 2. Burst for open topic with UNCHANGED participants -> coalesces to 1 request
+    const beforeBurst = partCount();
+    draws = 0;
+    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: true }]);
+    emit('turn.started', { turn: { turnId: 't-open', messageId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, parts: [] } });
+    emit('channel.updated', { topicId: 'first', ownerUnread: 0 });
+    emit('instances.changed', {});
+    emit('turn.ended', { turn: { turnId: 't-open', replyId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, endedAt: 12 } });
+    await new Promise(r => setTimeout(r, 120));
+    const afterUnchangedBurst = { participantsAdded: partCount() - beforeBurst };
+
+    // 3. Open topic instances.changed with CHANGED participants -> 1 request and triggers hlDrawSoon
+    const beforeChanged = partCount();
+    draws = 0;
+    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: false }]);
+    reply(topicPath('first', 'participants'), [participant('a', { state: 'ended', turnCount: 1 })]);
+    emit('instances.changed', {});
+    await new Promise(r => setTimeout(r, 120));
+    const afterChanged = { participantsAdded: partCount() - beforeChanged, draws };
+
+    hlDrawSoon = origDrawSoon;
+    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged });
+  })()`));
+  assert.deepEqual(res.afterBg, { participantsAdded: 0, draws: 0 }, 'unrelated background topic SSE must not fetch /participants or redraw');
+  assert.equal(res.afterUnchangedBurst.participantsAdded, 1, 'burst of 4 SSE events must coalesce into 1 /participants request');
+  assert.equal(res.afterChanged.participantsAdded, 1);
+  assert.ok(res.afterChanged.draws >= 1, 'changed participants snapshot must schedule redraw');
 });

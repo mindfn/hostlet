@@ -1502,7 +1502,7 @@ Object.assign(PDL_BLOCKS, {
       head: b.head ? pvBlocks(b.head, sc, root) : '', body: b.view ? pdlView(pv(b.view, sc, root)) : pvBlocks(b.blocks, sc, root), bare: card });   /* 两种角色都用同一个面；摘要卡不套滚动层，保留原有内容结构。 */
   },
   /* 对话页的外壳（组件库）：顶部 → 浮在上面的条 → 消息流（唯一的滚动容器 #stream：流顶部的几行 + 消息）→ 右侧消息导航 → 底部（“到最新”、提示条、输入框）→ 浮层。
-     #stream 的结构固定在这里：停在底部是组件库的 stick-end（反向排列，浏览器负责）；“到最新”是一个普通控件（jump），放在哪由 PDL 决定，离底部远时才显示 */
+     #stream 的结构固定在这里：停在底部是组件库的 stick-end（正向流，不足一屏靠 margin-top: auto 贴底，溢出后由引擎锚点维护底部与阅读位置）；“到最新”是一个普通控件（jump），放在哪由 PDL 决定，离底部远时才显示 */
   chatpage: function (b, sc, root) {
     /* 对话页的两个子容器：消息流（内容，不动）和输入框（容器，可以在对话页里上下换位置；它附属的上沿三栏、工具栏是它的子节点，跟着走） */
     const key = b.key || 'main.chat';

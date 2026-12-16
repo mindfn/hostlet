@@ -335,6 +335,8 @@ export const messagesPlugin: Plugin = {
       CREATE INDEX messages_topic_seq ON messages (topic_id, seq);
       CREATE INDEX messages_topic_root_seq ON messages (topic_id, root, seq);
       CREATE INDEX messages_parent ON messages(reply_to);
+      CREATE INDEX messages_topic_repliers ON messages (topic_id, (${HAS_CONTENT}), from_id, seq)
+        WHERE from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL;
       CREATE TABLE message_parts (
         message_id TEXT NOT NULL, topic_id TEXT NOT NULL, type TEXT NOT NULL, state TEXT
       );
@@ -461,6 +463,14 @@ export const messagesPlugin: Plugin = {
       || PART_INDEXES.some((name) => !indexesHave.includes(name))
       || TURN_INDEXES.some((name) => !turnIndexesHave.includes(name))
       || PART_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
+    db.exec(`CREATE INDEX IF NOT EXISTS messages_topic_repliers
+      ON messages (topic_id, (${HAS_CONTENT}), from_id, seq)
+      WHERE from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL`);
+    const selectRepliers = db.prepare(`
+      SELECT from_id FROM messages
+      WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND (${HAS_CONTENT}) = 1
+      GROUP BY from_id ORDER BY MAX(seq) DESC
+    `);
     const recordMessageTurnStmt = db.prepare('INSERT OR IGNORE INTO message_turns (message_id, topic_id, seq_order, turn_id, prior_parts) VALUES (?, ?, ?, ?, ?)');
     const countMessageTurnsStmt = db.prepare('SELECT COUNT(*) AS n FROM message_turns WHERE message_id = ?');
     const selectMessageTurnsStmt = db.prepare('SELECT turn_id, prior_parts FROM message_turns WHERE message_id = ? ORDER BY seq_order ASC');
@@ -940,10 +950,7 @@ export const messagesPlugin: Plugin = {
         return rows.map(read);
       },
       repliers(topicId) {
-        return (db.prepare(`
-          SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND ${HAS_CONTENT}
-          GROUP BY from_id ORDER BY MAX(seq) DESC
-        `).all(topicId) as Row[]).map((row) => row.from_id as string);
+        return (selectRepliers.all(topicId) as Row[]).map((row) => row.from_id as string);
       },
       lastReplier: (topicId) => messages.repliers(topicId)[0],
       openReplies: () => (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read),

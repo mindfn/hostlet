@@ -48,6 +48,8 @@ export async function probe(args: string[], cwd: string, signal?: AbortSignal) {
   }
 }
 
+const PRIVATE_IPV4 = /^(0|10|127)\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./;
+
 /** The address the SSH configuration resolves to, as the IPv4 address an sslip.io name can encode. */
 export async function publicAddress(args: string[], cwd: string) {
   let host = '';
@@ -58,10 +60,36 @@ export async function publicAddress(args: string[], cwd: string) {
   await child.exited;
   if (!host) throw new HttpError(409, '无法从 SSH 配置读出服务器地址');
   const ip = isIP(host) === 4 ? host : (await lookup(host, { family: 4 }).catch(() => undefined))?.address;
-  if (!ip || /^(10|127)\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./.test(ip)) {
+  if (!ip || PRIVATE_IPV4.test(ip)) {
     throw new HttpError(409, '服务器地址 ' + host + ' 不是公网 IPv4，无法自动生成 HTTPS 域名');
   }
   return ip;
+}
+
+/** Public HTTPS host (domain or public IPv4) with optional non-default port, for an existing reverse proxy. */
+export function publicHost(value: unknown, checkDomain: (input: unknown) => string) {
+  if (typeof value !== 'string') throw new HttpError(400, '请填写对外域名或公网 IP（可带端口，例如 hostlet.example.com 或 1.2.3.4:8443）');
+  const raw = value.trim().toLowerCase();
+  if (!raw || /[\s/?#@\\]/.test(raw) || raw.includes('://')) {
+    throw new HttpError(400, '请填写对外域名或公网 IP（可带端口），不含协议或路径');
+  }
+  const parts = raw.split(':');
+  if (parts.length > 2) throw new HttpError(400, '公开地址格式不对，请填写域名或公网 IP（可带端口）');
+  const [hostPart, portPart] = parts;
+  let port: number | undefined;
+  if (portPart !== undefined) {
+    if (!/^\d+$/.test(portPart)) throw new HttpError(400, '对外端口请填 1–65535 之间的整数');
+    port = Number(portPart);
+    if (port < 1 || port > 65535) throw new HttpError(400, '对外端口请填 1–65535 之间的整数');
+  }
+  let host: string;
+  if (isIP(hostPart!) === 4) {
+    if (PRIVATE_IPV4.test(hostPart!)) throw new HttpError(400, '公网服务器地址不能是内网或本机 IP');
+    host = hostPart!;
+  } else {
+    host = checkDomain(hostPart);
+  }
+  return port && port !== 443 ? `${host}:${port}` : host;
 }
 
 export const sslipName = (ip: string) => 'h-' + randomBytes(3).toString('hex') + '.' + ip.replaceAll('.', '-') + '.sslip.io';

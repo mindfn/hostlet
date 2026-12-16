@@ -256,11 +256,11 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     }
     changed();
   }
-  // A server whose own reverse proxy already forwards a hostname to a loopback port: check login and that port, then
-  // remember it. Nothing on the server is changed.
+  // A server whose own reverse proxy already forwards a hostname (or public IP / custom HTTPS port) to a loopback port:
+  // check login and that port, then remember it. Nothing on the server is changed.
   async function attach(input: { command: string; hostname: string; remotePort: number }) {
     const args = server.sshCommand(input.command);
-    const host = hostname(input.hostname);
+    const host = server.publicHost(input.hostname, hostname);
     const port = input.remotePort;
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new HttpError(400, '回环端口请填 1024–65535 之间的整数');
     if (busy || deployInProgress()) throw new HttpError(409, '正在更改通道，请稍后再试');

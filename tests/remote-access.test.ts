@@ -864,3 +864,47 @@ else if (cmd.includes('base64')) {
   assert.equal(calls().length, before, 'forgetting an attached server runs nothing on it');
   assert.equal((await status()).server, undefined);
 });
+
+test('existing-proxy attach accepts public IPv4 and custom HTTPS ports, rejects private IPs and pairs over non-443 origins', integration, async t => {
+  const { publicHost } = await import('../src/plugins/remote-access/server.ts');
+  const { hostname } = await import('../src/plugins/remote-access/cloudflare-zone.ts');
+  assert.equal(publicHost('Hostlet.Example.com', hostname), 'hostlet.example.com');
+  assert.equal(publicHost('hostlet.example.com:443', hostname), 'hostlet.example.com');
+  assert.equal(publicHost('hostlet.example.com:8443', hostname), 'hostlet.example.com:8443');
+  assert.equal(publicHost('59.110.94.180', hostname), '59.110.94.180');
+  assert.equal(publicHost('59.110.94.180:443', hostname), '59.110.94.180');
+  assert.equal(publicHost('59.110.94.180:8443', hostname), '59.110.94.180:8443');
+  for (const bad of ['', '127.0.0.1:8443', '10.0.0.1', '192.168.1.2:8443', '172.16.0.1', '0.0.0.0:8443',
+    'https://59.110.94.180:8443', '59.110.94.180:0', '59.110.94.180:65536', '59.110.94.180:abc', '59.110.94.180:',
+    'hostlet.example.com/path', '[::1]:8443']) {
+    assert.throws(() => publicHost(bad, hostname), { status: 400 }, bad);
+  }
+
+  const { home, bin, url } = await fixture(t);
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('-R')) setInterval(() => {}, 10000);
+else if (args.at(-1) === 'true') process.exitCode = 0;
+else if (args.at(-1)?.includes('base64')) console.log('HOSTLET_OK');
+`, { mode: 0o755 });
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const attach = (body: Record<string, unknown>) => local.read('/api/remote/server/attach', 'POST', body);
+  assert.equal((await attach({ command: 'ssh box', hostname: '127.0.0.1:8443', remotePort: 24180 })).status, 400);
+  const ok = await attach({ command: 'ssh box', hostname: '59.110.94.180:8443', remotePort: 24180 });
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal((await local.read(channel, 'POST', { kind: 'server' })).status, 200);
+  const ipOrigin = 'https://59.110.94.180:8443';
+  assert.equal((await local.read('/api/remote')).json().origin, ipOrigin);
+
+  const phone = client(url, ipOrigin);
+  assert.equal((await phone.read('/pair')).status, 200);
+  const startedPair = await local.start();
+  assert.equal(startedPair.url, ipOrigin + '/pair');
+  const pairedRes = await phone.pair(startedPair.code);
+  assert.equal(pairedRes.status, 200, pairedRes.text);
+  assert.match(pairedRes.cookie!, /; Secure;/);
+  const paired = client(url, ipOrigin, pairedRes.cookie!.split(';')[0]!);
+  assert.equal((await paired.read('/api/console/about')).status, 200);
+});

@@ -430,18 +430,27 @@ function hlPluginBind(pk, registration, module) {
     const hit = pack && (i18nLeaf(pack[i18nLang()] || {}, k) ?? i18nLeaf(pack.zh || {}, k));
     return tc.apply(null, [hit != null ? ns + '.' + k : k].concat(rest));
   };
+  const touchScope = function (scope) {
+    if (Array.isArray(scope)) {
+      let touched = false;
+      for (const s of scope) if (s && typeof s === 'string') { HL_PLUGIN_VER.touch(pk + ':' + s); touched = true; }
+      if (!touched) HL_PLUGIN_VER.touch(pk);
+      return;
+    }
+    HL_PLUGIN_VER.touch(scope && typeof scope === 'string' ? pk + ':' + scope : pk);
+  };
   const uiApi = {
     key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn,
     emit: function (name, data) { if (!controller.signal.aborted && typeof ioSend === 'function') ioSend(name, data); },
     t: t, tText: tcText, tc: function () { return tc.apply(null, arguments); }, lang: function () { return S.lang; },
     render: function (scope) {
       if (controller.signal.aborted) return;
-      HL_PLUGIN_VER.touch(scope && typeof scope === 'string' ? pk + ':' + scope : pk);
+      touchScope(scope);
       render(true);
     },
-    drawSoon: function () {
+    drawSoon: function (scope) {
       if (controller.signal.aborted) return;
-      HL_PLUGIN_VER.touch(pk);
+      touchScope(scope);
       if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
     },
     touchMessage: function (topicId, mid, draw) {

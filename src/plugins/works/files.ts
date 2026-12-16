@@ -1,6 +1,6 @@
 import { lstatSync, opendirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import type { Dir, Dirent, Stats } from 'node:fs';
-import { lstat, opendir, readdir, realpath } from 'node:fs/promises';
+import { lstat, opendir, readdir, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseResource, topicPathResource, topicResource } from 'hostlet/sdk';
 import type { FileBasis, ResourceRef, Topic } from 'hostlet/sdk';
@@ -131,23 +131,40 @@ function readDirSync(scan: Scan, current: ScanDir): Dirent[] | undefined {
   }
 }
 
-async function readDirAsync(scan: Scan, current: ScanDir): Promise<Dirent[] | undefined> {
+const DIR_CONCURRENCY_HIGH = 16;
+const DIR_CONCURRENCY_LOW = 4;
+const STAT_BATCH = 32;
+
+interface DirReadResult {
+  current: ScanDir;
+  entries: Dirent[];
+  readCount: number;
+  truncated: boolean;
+}
+
+// Missing or non-real directories have no eligible children. Only a truncated read returns truncated: true.
+async function readDirAsync(scan: Scan, current: ScanDir, maxVisible: number, maxAttempts: number): Promise<DirReadResult> {
   let handle: Dir | undefined;
   try {
-    if (!(await lstat(current.dir)).isDirectory()) return [];
+    if (!(await lstat(current.dir)).isDirectory()) return { current, entries: [], readCount: 0, truncated: false };
     const real = await realpath(current.dir);
     if (!current.rel) scan.realRoot = real;
-    else if (relativeFile(scan.realRoot, real) !== current.rel) return [];
-    handle = await opendir(current.dir);
+    else if (relativeFile(scan.realRoot, real) !== current.rel) return { current, entries: [], readCount: 0, truncated: false };
+    handle = await opendir(current.dir, { bufferSize: 256 });
     const entries: Dirent[] = [];
+    let readCount = 0;
     for (;;) {
       const entry = await handle.read();
-      if (!entry) return entries;
-      if (!take(scan, entries, entry)) return;
+      if (!entry) return { current, entries, readCount, truncated: false };
+      readCount++;
+      if (!entry.name.startsWith('.')) entries.push(entry);
+      if (entries.length > maxVisible || readCount >= maxAttempts) {
+        return { current, entries, readCount, truncated: true };
+      }
     }
   } catch (error) {
     missing(error);
-    return [];
+    return { current, entries: [], readCount: 0, truncated: false };
   } finally {
     await handle?.close();
   }
@@ -172,21 +189,54 @@ function scanRunSync(scan: Scan) {
 }
 
 async function scanRunAsync(scan: Scan) {
-  for (const current of directories(scan)) {
-    const read = await readDirAsync(scan, current);
-    if (!read) {
-      scan.skipped.add(dirResource(scan.topic.id, current.rel));
-      continue;
+  let head = 0;
+  while (head < scan.queue.length) {
+    if (!scan.budget || !scan.attempts) {
+      while (head < scan.queue.length) scan.skipped.add(dirResource(scan.topic.id, scan.queue[head++]!.rel));
+      break;
     }
-    const leaves = accept(scan, current, read);
-    /* Stat in small parallel chunks instead of one synchronous loop, never following directory links. */
-    for (let at = 0; at < leaves.length; at += 16) {
-      const batch = leaves.slice(at, at + 16);
-      const stats = await Promise.all(batch.map(({ path }) => lstat(path).catch(missing)));
-      batch.forEach(({ rel, path }, i) => {
-        const info = stats[i];
-        if (info?.isFile()) scan.files.set(topicResource(scan.topic.id, rel), localFile(path, info));
-      });
+    /* Read the root alone first so scan.realRoot is set before child directories validate against it;
+       then read queued BFS directories in bounded parallel batches and commit in exact BFS order. */
+    const width = head === 0 ? 1 : (scan.budget > 256 ? DIR_CONCURRENCY_HIGH : DIR_CONCURRENCY_LOW);
+    const batch = scan.queue.slice(head, head + width);
+    head += batch.length;
+    const maxVisible = scan.budget;
+    const maxAttempts = scan.attempts;
+    const results = await Promise.all(batch.map((current) => readDirAsync(scan, current, maxVisible, maxAttempts)));
+    const leaves: Leaf[] = [];
+    for (const result of results) {
+      if (!scan.budget || !scan.attempts) {
+        scan.skipped.add(dirResource(scan.topic.id, result.current.rel));
+        continue;
+      }
+      const overflow = result.truncated || result.entries.length > scan.budget || result.readCount >= scan.attempts;
+      scan.attempts = Math.max(0, scan.attempts - result.readCount);
+      if (overflow) {
+        scan.skipped.add(dirResource(scan.topic.id, result.current.rel));
+        continue;
+      }
+      leaves.push(...accept(scan, result.current, result.entries));
+    }
+    /* Stat accepted leaves in parallel batches instead of one synchronous loop, never following directory links. */
+    for (let at = 0; at < leaves.length; at += STAT_BATCH) {
+      const chunk = leaves.slice(at, at + STAT_BATCH);
+      const resolved = await Promise.all(chunk.map(async (leaf) => {
+        if (!leaf.link) {
+          const info = await lstat(leaf.path).catch(missing);
+          return info?.isFile() ? { rel: leaf.rel, path: leaf.path, info } : undefined;
+        }
+        const info = await stat(leaf.path).catch(missing);
+        if (!info?.isFile()) return undefined;
+        const real = await realpath(leaf.path).catch(missing);
+        const target = real ? relativeFile(scan.realRoot, real) : undefined;
+        if (target && target.split('/').every((part) => !part.startsWith('.'))) {
+          return { rel: target, path: join(scan.root, target), info };
+        }
+        return undefined;
+      }));
+      for (const item of resolved) {
+        if (item) scan.files.set(topicResource(scan.topic.id, item.rel), localFile(item.path, item.info));
+      }
     }
   }
 }
@@ -260,9 +310,8 @@ export function localFiles(topic: Topic, linkFiles = false, explicit?: Iterable<
   return scan.files;
 }
 
-/** The turn snapshots use the same enumeration asynchronously: no synchronous stat loop inside a turn boundary. */
-export async function snapshotFiles(topic: Topic, explicit?: Iterable<ResourceRef>): Promise<FileSnapshot> {
-  const scan = scanOpen(topic, false);
+async function scanAsyncWithPriority(topic: Topic, linkFiles: boolean, explicit?: Iterable<ResourceRef>): Promise<FileSnapshot> {
+  const scan = scanOpen(topic, linkFiles);
   await scanRunAsync(scan);
   if (!scan.realRoot) return { files: scan.files, skipped: scan.skipped };
   const root = dirResource(topic.id, '');
@@ -272,8 +321,8 @@ export async function snapshotFiles(topic: Topic, explicit?: Iterable<ResourceRe
     return { files: scan.files, skipped: scan.skipped };
   }
   const rels = priorityPaths(topic, names, explicit);
-  for (let at = 0; at < rels.length; at += 16) {
-    const batch = rels.slice(at, at + 16);
+  for (let at = 0; at < rels.length; at += STAT_BATCH) {
+    const batch = rels.slice(at, at + STAT_BATCH);
     const found = await Promise.all(batch.map((rel) =>
       scan.files.has(topicResource(topic.id, rel)) ? undefined : directFileAsync(scan, rel)));
     batch.forEach((rel, i) => {
@@ -282,4 +331,14 @@ export async function snapshotFiles(topic: Topic, explicit?: Iterable<ResourceRe
     });
   }
   return { files: scan.files, skipped: scan.skipped };
+}
+
+/** Asynchronous bounded work listing: same semantics as `localFiles` without blocking the event loop. */
+export async function localFilesAsync(topic: Topic, linkFiles = false, explicit?: Iterable<ResourceRef>): Promise<Map<ResourceRef, LocalFile>> {
+  return (await scanAsyncWithPriority(topic, linkFiles, explicit)).files;
+}
+
+/** The turn snapshots use the same enumeration asynchronously: no synchronous stat loop inside a turn boundary. */
+export async function snapshotFiles(topic: Topic, explicit?: Iterable<ResourceRef>): Promise<FileSnapshot> {
+  return scanAsyncWithPriority(topic, false, explicit);
 }

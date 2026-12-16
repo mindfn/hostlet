@@ -42,7 +42,7 @@ const inboxPlugin: Plugin = {
     const parentName = (id?: string | null) => (id && pathText(id)) || ltext('host.notice.tree.root');
 
     let active = true;
-    let scheduled = false;
+    let scheduled: ReturnType<typeof setImmediate> | undefined;
     let last: string | undefined;
     const snapshot = () => inboxFor(ctx, OWNER_ID);
     const sendNow = (client?: string) => {
@@ -57,10 +57,9 @@ const inboxPlugin: Plugin = {
       push.send('inbox.changed', current);
     };
     const publish = () => {
-      if (!active || scheduled) return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
+      if (!active || scheduled !== undefined) return;
+      scheduled = setImmediate(() => {
+        scheduled = undefined;
         if (active) sendNow();
       });
     };
@@ -78,6 +77,10 @@ const inboxPlugin: Plugin = {
     });
     ctx.effect(() => {
       active = false;
+      if (scheduled !== undefined) {
+        clearImmediate(scheduled);
+        scheduled = undefined;
+      }
       last = undefined;
       push.send('inbox.changed', []);
     });

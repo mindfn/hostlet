@@ -247,9 +247,12 @@ function ctRingEls(key) {
 }
 function ctRingSync() {
   document.querySelectorAll('.ct-ring').forEach(function (x) { x.remove(); });
-  const host = document.querySelector('[data-calc-rings]'); if (!host || !S.calc.open || S.calc.tab !== 'tree') return;
+  const host = document.querySelector('[data-calc-rings]');
+  if (!host || !S.calc.open || S.calc.tab !== 'tree') { if (typeof anchorUse === 'function') anchorUse('ct-ring', []); return; }
   const key = pdlCtInfo(S.calc.ct) ? S.calc.ct : pdlTree().key;
-  ctRingEls(key).forEach(function (el) { const r = document.createElement('div'); r.className = 'ct-ring'; r.dataset.ring = key; r.setAttribute('aria-hidden', 'true'); r.style.setProperty('--u-anchor', anchorOf(el)); host.appendChild(r); });
+  const els = ctRingEls(key);
+  if (typeof anchorUse === 'function') anchorUse('ct-ring', els);
+  els.forEach(function (el) { const r = document.createElement('div'); r.className = 'ct-ring'; r.dataset.ring = key; r.setAttribute('aria-hidden', 'true'); r.style.setProperty('--u-anchor', anchorOf(el)); host.appendChild(r); });
 }
 /* 重画时如果深浅模式变了，按新模式重读参数 */
 function calcFollowMode() { if (S.calc.open && S.calc.mode !== calcMode()) { S.calc.P = null; calcDraw(); } }
