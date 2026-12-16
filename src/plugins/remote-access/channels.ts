@@ -256,13 +256,40 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     }
     changed();
   }
+  // What the server's own proxy already serves: the first HTTPS site forwarding to a loopback port nobody listens on is
+  // the one waiting for this gateway. A site answering any name uses the address the SSH configuration resolves to.
+  async function suggest(args: string[], signal?: AbortSignal) {
+    const [found, ip] = await Promise.all([server.inspect(args, dir, signal),
+      server.publicAddress(args, dir).catch(() => '')]);
+    const address = (site: server.ProxySite) => {
+      const host = site.host || ip;
+      try { return host ? server.publicHost(site.port === 443 ? host : host + ':' + site.port, hostname) : ''; } catch { return ''; }
+    };
+    const sites = found.sites.filter(site => !found.listening.has(site.upstream))
+      .map(site => ({ hostname: address(site), remotePort: site.upstream })).filter(site => site.hostname);
+    let spare = server.remotePort();
+    for (let n = 0; n < 50 && found.listening.has(spare); n++) spare = server.remotePort();
+    return { sites, ip, spare };
+  }
+  async function inspect(command: string) {
+    const args = server.sshCommand(command);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    await server.probe(args, dir);
+    const { sites, ip, spare } = await suggest(args);
+    const site = sites[0];
+    return { hostname: site?.hostname ?? (ip ? server.publicHost(ip, hostname) : ''), remotePort: site?.remotePort ?? spare,
+      detected: !!site, sites };
+  }
   // A server whose own reverse proxy already forwards a hostname (or public IP / custom HTTPS port) to a loopback port:
-  // check login and that port, then remember it. Nothing on the server is changed.
-  async function attach(input: { command: string; hostname: string; remotePort: number }) {
+  // check login and that port, then remember it. Nothing on the server is changed. A blank address or port is filled
+  // from the proxy configuration; with no matching site the port is a free one the proxy still has to forward to.
+  async function attach(input: { command: string; hostname?: string; remotePort?: number }) {
     const args = server.sshCommand(input.command);
-    const host = server.publicHost(input.hostname, hostname);
-    const port = input.remotePort;
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new HttpError(400, '回环端口请填 1024–65535 之间的整数');
+    let host = input.hostname?.trim() ? server.publicHost(input.hostname, hostname) : '';
+    let port = input.remotePort;
+    if (port !== undefined && (!Number.isInteger(port) || port < 1024 || port > 65535)) {
+      throw new HttpError(400, '回环端口请填 1024–65535 之间的整数');
+    }
     if (busy || deployInProgress()) throw new HttpError(409, '正在更改通道，请稍后再试');
     if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
     assertActive();
@@ -274,11 +301,21 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       await server.probe(args, dir, signal);
+      let detected = true;
+      if (!host || port === undefined) {
+        const { sites, ip, spare } = await suggest(args, signal);
+        const site = sites.find(s => (!host || s.hostname === host) && (port === undefined || s.remotePort === port));
+        detected = !!site;
+        host ||= site?.hostname ?? (ip ? server.publicHost(ip, hostname) : '');
+        port ??= site?.remotePort ?? spare;
+        if (!host) throw new HttpError(409, '没能从服务器读出对外地址，请手动填写反代使用的域名或公网 IP');
+      }
       await server.portFree(args, dir, port, signal);
       assertActive();
       state.server = { kind: 'server', command: input.command.trim(), hostname: host, remotePort: port, managed: false };
       persist();
       deploying = undefined;
+      return { hostname: host, remotePort: port, detected };
     } finally { busy = false; if (!disposed) changed(); }
   }
   async function undeploy() {
@@ -318,7 +355,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   }
   return {
     start, stop, overview, configure, remove,
-    deploy, attach,
+    deploy, attach, inspect,
     undeploy,
     lan: () => lanAddresses(),
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),

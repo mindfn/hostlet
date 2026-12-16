@@ -28,7 +28,7 @@ function run(argv: string[], cwd: string, timeout: number, signal?: AbortSignal,
   signal?.throwIfAborted();
   let output = '';
   const child = startChild('ssh', [...options, ...argv], {
-    cwd, env: {}, onLine(line) { if (output.length < 65536) output += line + '\n'; onLine(line); },
+    cwd, env: {}, onLine(line) { if (output.length < 1 << 20) output += line + '\n'; onLine(line); },
   });
   const kill = () => child.kill();
   const timer = setTimeout(kill, timeout);
@@ -209,4 +209,106 @@ export function forward(args: string[], cwd: string, port: number, target: strin
   const { hostname: host, port: local } = new URL(target);
   return startChild('ssh', [...options, '-N', '-T', '-o', 'ExitOnForwardFailure=yes',
     '-R', '127.0.0.1:' + port + ':' + host + ':' + local, ...args], { cwd, env: {}, onLine: () => {} });
+}
+
+// Read-only look at an existing reverse proxy: which TCP ports listen, and the nginx / Caddy configuration as the
+// programs themselves print it. Nothing is written; without root or sudo the parts that need it are simply missing.
+const INSPECT = String.raw`set -u
+SUDO=""
+if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; fi
+echo "HOSTLET_SECTION listen"
+command -v ss >/dev/null 2>&1 && ss -ltnH 2>/dev/null | awk '{print $4}'
+if command -v nginx >/dev/null 2>&1; then echo "HOSTLET_SECTION nginx"; $SUDO nginx -T 2>/dev/null; fi
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then
+  echo "HOSTLET_SECTION caddy"; $SUDO caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile 2>/dev/null; echo
+fi
+if command -v curl >/dev/null 2>&1; then echo "HOSTLET_SECTION caddy"; curl -s --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null; echo; fi
+echo "HOSTLET_SECTION end"
+`;
+
+/** One HTTPS site of the server's proxy that forwards to a loopback port: host is '' when it answers any name. */
+export type ProxySite = { host: string; port: number; upstream: number };
+
+const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/;
+const portOf = (address: string) => { const m = /(?:^|:)(\d+)$/.exec(address.trim()); return m ? Number(m[1]) : undefined; };
+
+// Blocks like `server { … }` / `upstream name { … }` with balanced braces, in nginx -T output.
+function blocks(text: string, keyword: string) {
+  const out: { name: string; body: string }[] = [];
+  const re = new RegExp('(?:^|[\\s;{}])' + keyword + '(?:\\s+([^\\s{;]+))?\\s*\\{', 'g');
+  for (let m; (m = re.exec(text));) {
+    let depth = 1, i = re.lastIndex;
+    for (; i < text.length && depth; i++) depth += text[i] === '{' ? 1 : text[i] === '}' ? -1 : 0;
+    out.push({ name: m[1] ?? '', body: text.slice(re.lastIndex, i - 1) });
+    re.lastIndex = i;
+  }
+  return out;
+}
+
+export function nginxSites(text: string): ProxySite[] {
+  const clean = text.split('\n').map(line => line.replace(/#.*$/, '')).join('\n');
+  const upstreams = new Map<string, number>();
+  for (const { name, body } of blocks(clean, 'upstream')) {
+    const m = /\bserver\s+(\S+?)[\s;]/.exec(body), port = m && LOOPBACK.exec(m[1]!)?.[1];
+    if (port) upstreams.set(name, Number(port));
+  }
+  const sites: ProxySite[] = [];
+  for (const { body } of blocks(clean, 'server')) {
+    const ports = [...body.matchAll(/\blisten\s+([^;]+);/g)].flatMap(([, value]) => {
+      const tokens = value!.trim().split(/\s+/), port = portOf(tokens[0]!);
+      return port && (tokens.includes('ssl') || port === 443 && /\bssl_certificate\b/.test(body)) ? [port] : [];
+    });
+    const names = (/\bserver_name\s+([^;]+);/.exec(body)?.[1] ?? '').trim().split(/\s+/)
+      .filter(n => n && n !== '_' && n !== 'localhost' && !/[*~]/.test(n));
+    const ups = [...body.matchAll(/\bproxy_pass\s+https?:\/\/([^/;\s]+)/g)].flatMap(([, target]) => {
+      const port = LOOPBACK.exec(target!)?.[1] ?? upstreams.get(target!);
+      return port ? [Number(port)] : [];
+    });
+    for (const port of new Set(ports)) for (const upstream of new Set(ups)) sites.push({ host: names[0] ?? '', port, upstream });
+  }
+  return sites;
+}
+
+export function caddySites(config: unknown): ProxySite[] {
+  const servers = (config as { apps?: { http?: { servers?: Record<string, any> } } })?.apps?.http?.servers ?? {};
+  const sites: ProxySite[] = [];
+  const dials = (node: unknown, out: number[] = []) => {
+    if (Array.isArray(node)) node.forEach(n => dials(n, out));
+    else if (node && typeof node === 'object') {
+      const n = node as Record<string, unknown>;
+      if (n.handler === 'reverse_proxy' && Array.isArray(n.upstreams)) {
+        for (const u of n.upstreams as { dial?: string }[]) { const port = LOOPBACK.exec(u?.dial ?? '')?.[1]; if (port) out.push(Number(port)); }
+      }
+      Object.values(n).forEach(v => dials(v, out));
+    }
+    return out;
+  };
+  for (const s of Object.values(servers)) {
+    const ports = ((s?.listen ?? [':443']) as string[]).map(portOf).filter((p): p is number => !!p && p !== 80);
+    for (const route of (s?.routes ?? []) as { match?: { host?: string[] }[] }[]) {
+      const host = (route.match ?? []).flatMap(m => m.host ?? []).find(h => !/[*{]/.test(h)) ?? '';
+      for (const port of ports) for (const upstream of new Set(dials(route))) sites.push({ host, port, upstream });
+    }
+  }
+  return sites;
+}
+
+/** Split the inspect script's output into listening ports and the proxy sites it found. */
+export function readInspect(output: string) {
+  const listening = new Set<number>(), sites: ProxySite[] = [];
+  for (const part of output.split(/^HOSTLET_SECTION /m).slice(1)) {
+    const newline = part.indexOf('\n'), kind = part.slice(0, newline).trim(), body = part.slice(newline + 1);
+    if (kind === 'listen') for (const line of body.split('\n')) { const port = portOf(line); if (port) listening.add(port); }
+    if (kind === 'nginx') sites.push(...nginxSites(body));
+    if (kind === 'caddy' && body.trim().startsWith('{')) {
+      try { sites.push(...caddySites(JSON.parse(body))); } catch { /* not a configuration Caddy printed */ }
+    }
+  }
+  return { listening, sites };
+}
+
+export async function inspect(args: string[], cwd: string, signal?: AbortSignal) {
+  const result = await run([...args, remote(INSPECT)], cwd, 30_000, signal);
+  if (!result.output.includes('HOSTLET_SECTION end')) throw new HttpError(409, '无法读取服务器上的端口和反代配置，请确认这行命令能免密码登录');
+  return readInspect(result.output);
 }

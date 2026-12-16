@@ -7,6 +7,8 @@ export default function (ui) {
   let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
   // The method shown while idle; a running channel shows its own. LAN addresses are read when that method is shown.
   let method, lan, sshDraft, serverMode = 'deploy', proxy = { host: '', port: '' };
+  // What the attach form read from the server's own proxy (or the fallback it offers), for the line under the fields.
+  let proxyRead, proxyReading = false, proxyFor = '';
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -101,6 +103,8 @@ export default function (ui) {
       canAttach: idle && shown === 'server' && !deployed && !(deploying && !deploying.error) && serverMode === 'attach',
       serverModes: idle && shown === 'server' && !deployed ? [{ v: 'deploy', label: t('modeDeploy') }, { v: 'attach', label: t('modeAttach') }] : null,
       serverMode, proxyHost: proxy.host, proxyPort: proxy.port,
+      proxyNote: !(idle && shown === 'server' && !deployed && serverMode === 'attach') ? '' : proxyReading ? t('proxyReading') : proxyRead
+        ? t(proxyRead.detected ? 'proxyFound' : 'proxyMissing', proxyRead.hostname, proxyRead.remotePort) : '',
       serverKind: deployed ? t(deployed.managed !== false ? 'modeDeploy' : 'modeAttach') : '',
       ssh: sshDraft ?? '',
       deployStep: deploying && !deploying.error ? t('step.' + deploying.step) : '',
@@ -193,18 +197,43 @@ export default function (ui) {
       on: () => ui.request('POST', '/api/remote/server', { command }).then(refresh) });
   }
   function cancelSsh(_, input) { input.value = sshDraft ?? ''; }
-  // An existing reverse proxy: the user's SSH command, the HTTPS hostname it serves and the loopback port it forwards to.
-  function attach() {
+  // An existing reverse proxy: once the SSH command is entered, read the proxy configuration (read only) and fill the
+  // address and loopback port the user has left blank.
+  async function inspectProxy() {
+    const command = (document.getElementById('remote-attach-ssh')?.value ?? sshDraft ?? '').trim();
+    sshDraft = command;
+    if (!/^ssh\s+\S/.test(command) || command === proxyFor || proxyReading) return;
+    proxyReading = true; proxyFor = command; proxyRead = undefined;
+    ui.drawSoon();
+    try {
+      const found = await ui.request('POST', '/api/remote/server/inspect', { command });
+      if (sshDraft !== command) return;
+      proxyRead = found;
+      proxy = { host: proxy.host.trim() || found.hostname, port: String(proxy.port).trim() || String(found.remotePort) };
+    } catch (error) { proxyFor = ''; ui.fail(error); }
+    finally { proxyReading = false; ui.drawSoon(); }
+  }
+  // Blank fields are filled on the server from the same reading.
+  async function attach() {
     const command = (document.getElementById('remote-attach-ssh')?.value ?? sshDraft ?? '').trim();
     const hostname = (document.getElementById('remote-attach-host')?.value ?? proxy.host).trim();
-    const raw = (document.getElementById('remote-attach-port')?.value ?? proxy.port).trim();
+    const raw = String(document.getElementById('remote-attach-port')?.value ?? proxy.port).trim();
     sshDraft = command; proxy = { host: hostname, port: raw };
     if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
-    if (!hostname) return ui.fail(t('proxyHostHint'));
     const port = Number(raw);
-    if (!/^\d+$/.test(raw) || port < 1024 || port > 65535) return ui.fail(t('proxyPortHint'));
-    // A button action: its rejection reaches no dialog, so show it here.
-    return channel('server/attach', { command, hostname, remotePort: port }).catch(ui.fail);
+    if (raw && (!/^\d+$/.test(raw) || port < 1024 || port > 65535)) return ui.fail(t('proxyPortHint'));
+    if (working) return;
+    working = true;
+    ui.drawSoon();
+    try {
+      const saved = await ui.request('POST', '/api/remote/server/attach',
+        { command, ...(hostname ? { hostname } : {}), ...(raw ? { remotePort: port } : {}) });
+      proxy = { host: saved.hostname, port: String(saved.remotePort) };
+      // No site of the proxy forwards here yet: say exactly what to add before connecting.
+      if (!saved.detected) ui.dialog({ title: t('attach'), text: t('proxyMissing', saved.hostname, saved.remotePort), ok: t('connect'),
+        on: () => begin({ kind: 'server' }) });
+    } catch (error) { ui.fail(error); }
+    finally { working = false; cloud = undefined; await refresh(); }
   }
   function undeploy() {
     ui.dialog({ title: t('undeploy'), text: t('undeployConfirm', status?.server?.hostname), ok: t('undeploy'), danger: true,
@@ -295,6 +324,7 @@ export default function (ui) {
     portDraft = cloud = lan = method = sshDraft = undefined;
     serverMode = 'deploy';
     proxy = { host: '', port: '' };
+    proxyRead = undefined; proxyFor = '';
     closePair();
     list = status = null;
   }
@@ -302,6 +332,7 @@ export default function (ui) {
     models: { main, pairing: pairModel },
     changes: {
       zone(e) { zone = e.target.value; ui.drawSoon(); },
+      attachSsh: () => inspectProxy(),
     },
     inputs: {
       port(e) { portDraft = e.target.value; },

@@ -908,3 +908,83 @@ else if (args.at(-1)?.includes('base64')) console.log('HOSTLET_OK');
   const paired = client(url, ipOrigin, pairedRes.cookie!.split(';')[0]!);
   assert.equal((await paired.read('/api/console/about')).status, 200);
 });
+
+test('existing-proxy sites are read from nginx -T and Caddy JSON: HTTPS sites forwarding to a loopback port', async () => {
+  const { nginxSites, caddySites, readInspect } = await import('../src/plugins/remote-access/server.ts');
+  const nginx = `# configuration file /etc/nginx/nginx.conf:
+http {
+  upstream hl { server 127.0.0.1:24190; }
+  server { listen 80; server_name a.example.com; return 301 https://$host$request_uri; }
+  server {
+    listen 443 ssl; listen [::]:443 ssl;
+    server_name a.example.com www.a.example.com;
+    location / { proxy_pass http://127.0.0.1:24180; proxy_buffering off; }
+  }
+  server { listen 8443 ssl; server_name _; location / { proxy_pass http://hl; } }
+  server { listen 443 ssl; server_name blog.example.com; location / { proxy_pass http://10.0.0.5:8080; } }
+}`;
+  assert.deepEqual(nginxSites(nginx), [
+    { host: 'a.example.com', port: 443, upstream: 24180 },
+    { host: '', port: 8443, upstream: 24190 },
+  ]);
+  const caddy = { apps: { http: { servers: {
+    srv0: { listen: [':8443'], routes: [{ match: [{ host: ['59.110.94.180'] }],
+      handle: [{ handler: 'subroute', routes: [{ handle: [{ handler: 'reverse_proxy', flush_interval: -1, upstreams: [{ dial: '127.0.0.1:24180' }] }] }] }] }] },
+    srv1: { listen: [':80'], routes: [{ handle: [{ handler: 'static_response' }] }] },
+  } } } };
+  assert.deepEqual(caddySites(caddy), [{ host: '59.110.94.180', port: 8443, upstream: 24180 }]);
+  const read = readInspect(['HOSTLET_SECTION listen', '0.0.0.0:22', '[::]:443', '127.0.0.1:24190',
+    'HOSTLET_SECTION nginx', nginx, 'HOSTLET_SECTION caddy', JSON.stringify(caddy), 'HOSTLET_SECTION caddy', '', 'HOSTLET_SECTION end'].join('\n'));
+  assert.deepEqual([...read.listening].sort(), [22, 24190, 443]);
+  assert.equal(read.sites.length, 3);
+});
+
+test('existing-proxy attach fills a blank address and port from the proxy, or offers the public IP and a free port', integration, async t => {
+  const { home, bin } = await fixture(t);
+  const ctl = testDirectory('ssh-inspect-');
+  const mode = join(ctl, 'mode');
+  writeFileSync(mode, 'found');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const cmd = args.at(-1);
+if (args[0] === '-G') console.log('user root\\nhostname 59.110.94.180\\nport 22');
+else if (args.includes('-R')) setInterval(() => {}, 10000);
+else if (cmd === 'true') process.exitCode = 0;
+else if (cmd.includes('base64')) {
+  const script = Buffer.from(cmd.split(' ')[2], 'base64').toString();
+  if (!script.includes('HOSTLET_SECTION')) console.log('HOSTLET_OK');
+  else {
+    console.log('HOSTLET_SECTION listen\\n0.0.0.0:22\\n0.0.0.0:8443');
+    if (fs.readFileSync(${JSON.stringify(mode)}, 'utf8') === 'found') {
+      console.log('HOSTLET_SECTION caddy');
+      console.log(JSON.stringify({ apps: { http: { servers: { s: { listen: [':8443'], routes: [{ match: [{ host: ['59.110.94.180'] }],
+        handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: '127.0.0.1:24180' }] }] }] } } } } }));
+    }
+    console.log('HOSTLET_SECTION end');
+  }
+}
+`, { mode: 0o755 });
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const inspected = await local.read('/api/remote/server/inspect', 'POST', { command: 'ssh box' });
+  assert.equal(inspected.status, 200, inspected.text);
+  assert.deepEqual({ ...inspected.json(), sites: undefined },
+    { hostname: '59.110.94.180:8443', remotePort: 24180, detected: true, sites: undefined });
+
+  const found = await local.read('/api/remote/server/attach', 'POST', { command: 'ssh box' });
+  assert.equal(found.status, 200, found.text);
+  assert.deepEqual(found.json(), { hostname: '59.110.94.180:8443', remotePort: 24180, detected: true });
+  assert.equal((await local.read('/api/remote/server', 'DELETE')).status, 200);
+
+  writeFileSync(mode, 'none');
+  const missing = await local.read('/api/remote/server/attach', 'POST', { command: 'ssh box' });
+  assert.equal(missing.status, 200, missing.text);
+  const body = missing.json();
+  assert.equal(body.hostname, '59.110.94.180');
+  assert.equal(body.detected, false);
+  assert.ok(body.remotePort >= 20000 && body.remotePort < 30000, String(body.remotePort));
+  assert.deepEqual((await local.read('/api/remote')).json().server,
+    { command: 'ssh box', hostname: '59.110.94.180', remotePort: body.remotePort, managed: false });
+});
