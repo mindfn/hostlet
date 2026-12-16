@@ -49,6 +49,16 @@ export function resourceRetention(resource: string, { retained = [], pinned }: R
   };
 }
 
+export function retentionChecker({ retained = [], pinned }: RetentionMarks): (resource: string) => ResourceRetention {
+  const retainedSet = new Set(retained);
+  const pinnedSet = new Set(pinned);
+  return (resource: string) => ({
+    retained: retainedSet.has(resource),
+    protected: pinnedSet.has(resource) || retainedSet.has(resource)
+      || (retained.length > 0 && retained.some((root) => resourceWithin(resource, root as ResourceRef))),
+  });
+}
+
 function hasProtectedDescendant(resource: ResourceRef, { retained = [], pinned }: RetentionMarks): boolean {
   return pinned.some((item) => resourceWithin(item, resource))
     || retained.some((root) => resourceWithin(root, resource));

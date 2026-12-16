@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { hash } from 'node:crypto';
 import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,17 +14,133 @@ import type {
   ResourceRef, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
-import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, sameVersion, snapshotFiles } from './files.ts';
+import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, localFilesAsync, sameVersion, snapshotFiles } from './files.ts';
 import type { FileAttribution, FileAuthor, FileVersion, LocalFile } from './files.ts';
 import { registerProjectFiles } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
+import type { FileRoot } from './resource.ts';
 import { BUILTIN_VIEWERS, viewers } from './viewers.ts';
 import { documentWords } from './document-words.ts';
-import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, storageZone } from './retention.ts';
+import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, storageZone } from './retention.ts';
 
 type Stored = Omit<Work, 'resource' | 'pinned' | 'current' | 'from'>;
 
 const sourceLine = (from: WorkSource) => (from.via === 'ancestor' ? '继承自' : '引用自') + '「' + from.title + '」';
+const workTimeFormat = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+});
+const opTimeFormat = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric', minute: '2-digit', second: '2-digit',
+});
+const HEX_SHA = /^[0-9a-f]{40,64}$/;
+
+function gitAsync(repo: string, args: string[], input?: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const child = execFile('git', ['-C', repo, ...args], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 10 * 1024 * 1024,
+    }, (error, stdout) => {
+      if (error) reject(error);
+      else resolvePromise(stdout.trim());
+    });
+    if (input !== undefined) child.stdin?.end(input);
+    else child.stdin?.end();
+  });
+}
+
+function findPackedRef(packed: string, refRel: string): string | undefined {
+  const suffix = ' ' + refRel;
+  for (const rawLine of packed.split('\n')) {
+    const line = rawLine.trimEnd();
+    if (!line || line[0] === '#' || line[0] === '^') continue;
+    if (line.endsWith(suffix)) {
+      const sha = line.slice(0, line.length - suffix.length);
+      if (HEX_SHA.test(sha)) return sha;
+    }
+  }
+  return undefined;
+}
+
+/** Resolve HEAD directly from git ref files without spawning a subprocess; returns undefined for reftable/unborn/unknown layouts. */
+function fastHeadSync(repo: string): string | undefined {
+  const dotGit = join(repo, '.git');
+  const st = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!st) return undefined;
+  let gitDir = dotGit;
+  let commonDir = dotGit;
+  if (st.isFile()) {
+    let content = '';
+    try { content = readFileSync(dotGit, 'utf8'); } catch { return undefined; }
+    const match = /^gitdir:\s*(.+)$/.exec(content.trim());
+    if (!match) return undefined;
+    gitDir = resolve(repo, match[1]!.trim());
+    try {
+      const commonText = readFileSync(join(gitDir, 'commondir'), 'utf8').trim();
+      commonDir = commonText ? resolve(gitDir, commonText) : gitDir;
+    } catch {
+      commonDir = gitDir;
+    }
+  } else if (!st.isDirectory()) {
+    return undefined;
+  }
+  if (lstatSync(join(commonDir, 'reftable'), { throwIfNoEntry: false })) return undefined;
+  let headText = '';
+  try { headText = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim(); } catch { return undefined; }
+  if (HEX_SHA.test(headText)) return headText;
+  const refMatch = /^ref:\s*(refs\/[^\s]+)$/.exec(headText);
+  if (!refMatch || refMatch[1]!.includes('..')) return undefined;
+  const refRel = refMatch[1]!;
+  for (const base of gitDir === commonDir ? [commonDir] : [gitDir, commonDir]) {
+    try {
+      const sha = readFileSync(join(base, refRel), 'utf8').trim();
+      if (HEX_SHA.test(sha)) return sha;
+    } catch { /* fall through to commonDir / packed-refs */ }
+  }
+  const packedPath = join(commonDir, 'packed-refs');
+  const packedStat = lstatSync(packedPath, { throwIfNoEntry: false });
+  if (packedStat?.isFile() && packedStat.size <= 512 * 1024) {
+    try { return findPackedRef(readFileSync(packedPath, 'utf8'), refRel); }
+    catch { /* fall back to git */ }
+  }
+  return undefined;
+}
+
+/** Async variant for turn-end and background git checks. */
+async function fastHeadAsync(repo: string): Promise<string | undefined> {
+  const dotGit = join(repo, '.git');
+  const st = await lstat(dotGit).catch(() => undefined);
+  if (!st) return undefined;
+  let gitDir = dotGit;
+  let commonDir = dotGit;
+  if (st.isFile()) {
+    const content = await readFile(dotGit, 'utf8').catch(() => '');
+    const match = /^gitdir:\s*(.+)$/.exec(content.trim());
+    if (!match) return undefined;
+    gitDir = resolve(repo, match[1]!.trim());
+    const commonText = await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => '');
+    commonDir = commonText.trim() ? resolve(gitDir, commonText.trim()) : gitDir;
+  } else if (!st.isDirectory()) {
+    return undefined;
+  }
+  if (await lstat(join(commonDir, 'reftable')).then(() => true, () => false)) return undefined;
+  const headText = (await readFile(join(gitDir, 'HEAD'), 'utf8').catch(() => '')).trim();
+  if (HEX_SHA.test(headText)) return headText;
+  const refMatch = /^ref:\s*(refs\/[^\s]+)$/.exec(headText);
+  if (!refMatch || refMatch[1]!.includes('..')) return undefined;
+  const refRel = refMatch[1]!;
+  for (const base of gitDir === commonDir ? [commonDir] : [gitDir, commonDir]) {
+    const sha = (await readFile(join(base, refRel), 'utf8').catch(() => '')).trim();
+    if (HEX_SHA.test(sha)) return sha;
+  }
+  const packedPath = join(commonDir, 'packed-refs');
+  const packedStat = await lstat(packedPath).catch(() => undefined);
+  if (packedStat?.isFile() && packedStat.size <= 512 * 1024) {
+    const packed = await readFile(packedPath, 'utf8').catch(() => '');
+    return findPackedRef(packed, refRel);
+  }
+  return undefined;
+}
 
 /** Resolve existing links before creating directories or writing a file. */
 function topicFile(root: string, path: string): string {
@@ -86,7 +202,8 @@ export default function worksPlugin(home: Home): Plugin {
         tails.set(id, next);
         void next.then(() => { if (tails.get(id) === next) tails.delete(id); });
       };
-      ctx.effect(async () => { await Promise.allSettled([...tails.values()]); fileTurns.clear(); tails.clear(); });
+      let claimedTail: Promise<void> = Promise.resolve();
+      ctx.effect(async () => { await Promise.allSettled([...tails.values(), claimedTail]); fileTurns.clear(); tails.clear(); });
       const changed = (change: ResourceChange) => queueMicrotask(() => {
         ctx.runtime.emit('resource.changed', change);
         if (change.resource.startsWith('res:work/')) ctx.runtime.emit('address.changed', { addresses: [change.resource] });
@@ -129,12 +246,18 @@ export default function worksPlugin(home: Home): Plugin {
       ctx.effect(entry.group('works', '一个主题的产物、工作台观测和查看器操作'));
       ctx.hook('address.labels', ({ addresses }) => {
         const labels: Record<string, string> = Object.create(null);
+        const books = new Map<string, Book>();
         for (const href of addresses) {
           const parsed = parseResource(href);
           if (parsed?.kind !== 'work') continue;
           const topic = topics.get(parsed.topicId);
           if (!topic || topic.deletedAt !== null) continue;
-          const item = bookOf(topic).items.find((entry) => entry.id === href);
+          let book = books.get(topic.id);
+          if (!book) {
+            book = bookOf(topic);
+            books.set(topic.id, book);
+          }
+          const item = book.items.find((entry) => entry.id === href);
           if (item?.title) labels[href] = item.title;
         }
         return labels;
@@ -179,7 +302,7 @@ export default function worksPlugin(home: Home): Plugin {
       const conflictError = () => Object.assign(new Error('works.json 在盘点期间被改写'), { conflict: true });
       /* Stage the new book next to works.json, then replace it only while no synchronous write has
          landed since `revision` was read; the check and the rename happen without a yield. */
-      const saveAsync = async (topic: Topic, book: Book, revision: number) => {
+      const saveAsync = async (topic: Topic, book: Book, revision: number, touch = true) => {
         const file = bookFile(topic);
         const temp = join(topic.dir, '.' + newId('works'));
         let staged = false, moved = false;
@@ -201,7 +324,7 @@ export default function worksPlugin(home: Home): Plugin {
         }
         bumpRevision(topic.id);
         if (linkIndex && !topic.deletedAt) linkIndex.set(topic.id, linksIn(book));
-        topics.touch(topic.id);
+        if (touch) topics.touch(topic.id);
       };
       /* Files worth a direct lookup even when their directory stayed outside the enumeration budget:
          registered file items, pinned entries and explicitly written files — not historic auto rows. */
@@ -237,9 +360,9 @@ export default function worksPlugin(home: Home): Plugin {
       };
       const updateFileRecords = (book: Book, resource: ResourceRef, next?: ResourceRef) =>
         rewriteFileRecords(book, (id) => resourceWithin(id, resource) ? next && next + id.slice(resource.length) : id);
-      const retentionFor = (topic: Topic) => {
-        const marks = bookOf(topic);
-        return (resource: ResourceRef) => managedResource(topic.id, resource) ? resourceRetention(resource, marks) : undefined;
+      const retentionFor = (topic: Topic, book = bookOf(topic)) => {
+        const checkRetention = retentionChecker(book);
+        return (resource: ResourceRef) => managedResource(topic.id, resource) ? checkRetention(resource) : undefined;
       };
       const projectChanged = (change: ResourceChange) => {
         try {
@@ -331,6 +454,92 @@ export default function worksPlugin(home: Home): Plugin {
             .flatMap((ref) => share(topics.get(ref.topicId)!, 'ref', ref.note)),
         ];
       };
+      type OwnListData = { works: Work[]; book: Book; verifiedFiles: Set<ResourceRef> };
+      const ownListAsync = async (topic: Topic): Promise<OwnListData> => {
+        const book = await readBookAsync(topic);
+        const local = await localFilesAsync(topic, true, explicitIds(topic, book));
+        const rows = new Map([...local].map(([id, file]) => [id, madeFile(id, file)]));
+        const verifiedFiles = new Set<ResourceRef>(local.keys());
+        const pinned = new Set(book.pinned);
+        let roots: FileRoot[] | undefined;
+        const registeredFiles: Stored[] = [];
+        for (const item of book.items) {
+          if (item.kind !== 'file') {
+            rows.set(item.id, item);
+            continue;
+          }
+          const file = local.get(item.id);
+          if (file) {
+            rows.set(item.id, { ...madeFile(item.id, file), title: item.title, registeredBy: item.registeredBy });
+            continue;
+          }
+          registeredFiles.push(item);
+        }
+        if (registeredFiles.length) {
+          await Promise.all(registeredFiles.map(async (item) => {
+            let path = item.path;
+            if (!path) {
+              const at = resourceFile(topic.id, roots ??= rootsOf(topic), item.id);
+              const candidate = at && join(at.root.dir, at.path);
+              if (candidate) {
+                const real = await realpath(candidate).catch(() => undefined);
+                if (real && relativeFile(at.boundary, real) !== undefined) path = real;
+              }
+            }
+            if (!path && inTopicArtifacts(topic.id, item.id)) return;
+            const info = path ? await stat(path).catch(() => undefined) : undefined;
+            if (info?.isFile()) verifiedFiles.add(item.id);
+            rows.set(item.id, attributed({ ...item, path }, book.files?.[item.id], info && fileVersion(info)));
+          }));
+        }
+        for (const [id, file] of local) rows.set(id, attributed(rows.get(id)!, book.files?.[id], file.version));
+        const hidden = book.hidden?.length ? new Set(book.hidden) : undefined;
+        const all = [...rows.values()].filter((w) => !hidden?.has(w.id)).sort((a, b) => b.at - a.at);
+        const works = all.map((w) => {
+          const isPinned = pinned.has(w.id);
+          return { ...present(w), pinned: isPinned, current: isPinned || w.kind === 'note' || inTopicArtifacts(topic.id, w.id) };
+        });
+        return { works, book, verifiedFiles };
+      };
+      const sharedSources = (topic: Topic) => {
+        const ancestors = topics.scopeIds(topic.id, 'lineage').filter((id) => id !== topic.id).reverse();
+        const inherited = new Set(ancestors);
+        return [
+          ...ancestors.map((id) => ({ source: topics.get(id)!, via: 'ancestor' as const, note: undefined as string | undefined })),
+          ...topics.topicRefsOf(topic.id).filter((ref) => !inherited.has(ref.topicId))
+            .map((ref) => ({ source: topics.get(ref.topicId)!, via: 'ref' as const, note: ref.note })),
+        ];
+      };
+      const assembleShared = (own: Work[], sources: { source: Topic; via: WorkSource['via']; note?: string; data: OwnListData }[]) => {
+        const seen = new Set(own.map((work) => work.resource));
+        const verifiedFiles = new Set<ResourceRef>();
+        const shared: Work[] = [];
+        for (const { source, via, note, data } of sources) {
+          const from: WorkSource = { topicId: source.id, title: source.title, via, ...(note ? { note } : {}) };
+          for (const w of data.works) {
+            if (seen.has(w.resource)) continue;
+            seen.add(w.resource);
+            shared.push({ ...w, from });
+            if (data.verifiedFiles.has(w.resource)) verifiedFiles.add(w.resource);
+          }
+        }
+        return { shared, verifiedFiles };
+      };
+      const listAllAsync = async (topic: Topic, includeShared: boolean) => {
+        const specs = includeShared ? sharedSources(topic) : [];
+        const [ownData, ...sharedData] = await Promise.all([
+          ownListAsync(topic),
+          ...specs.map(({ source }) => ownListAsync(source)),
+        ]);
+        if (!includeShared) return { own: ownData.works, shared: [] as Work[], book: ownData.book, verifiedFiles: ownData.verifiedFiles };
+        const { shared, verifiedFiles: sharedVerified } = assembleShared(
+          ownData.works,
+          specs.map((spec, i) => ({ ...spec, data: sharedData[i]! })),
+        );
+        const verifiedFiles = new Set<ResourceRef>(ownData.verifiedFiles);
+        for (const res of sharedVerified) verifiedFiles.add(res);
+        return { own: ownData.works, shared, book: ownData.book, verifiedFiles };
+      };
       const list = (topic: Topic) => {
         const own = ownList(topic);
         return [...own, ...sharedList(topic, own)];
@@ -413,11 +622,20 @@ export default function worksPlugin(home: Home): Plugin {
         return { resource, kind: 'file', path, title, url: url ?? content + '&render=true', content };
       };
       type Openable = ResolvedResource & { repo?: string; hash?: string; from?: WorkSource };
-      const workView = (topic: Topic, work: Work): Openable | undefined => {
+      const cachedRootsOf = (source: Topic, rootsCache?: Map<string, FileRoot[]>) => {
+        if (!rootsCache) return rootsOf(source);
+        let roots = rootsCache.get(source.id);
+        if (!roots) {
+          roots = rootsOf(source);
+          rootsCache.set(source.id, roots);
+        }
+        return roots;
+      };
+      const workView = (topic: Topic, work: Work, rootsCache?: Map<string, FileRoot[]>, verifiedFiles?: ReadonlySet<ResourceRef>): Openable | undefined => {
         const { resource, title, kind, path, url, text, repo, hash } = work;
         if (kind !== 'file') return { resource, title, kind, url, text, repo, hash, from: work.from, content: contentUrl(topic.id, resource) };
-        if (!path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return;
-        const source = sourceOf(topic, work), at = resourceFile(source.id, rootsOf(source), resource);
+        if (!path || (!verifiedFiles?.has(resource) && !statSync(path, { throwIfNoEntry: false })?.isFile())) return;
+        const source = sourceOf(topic, work), at = resourceFile(source.id, cachedRootsOf(source, rootsCache), resource);
         return { ...fileView(topic.id, resource, path, at && previewFile(source.id, at.root, at.path), title), from: work.from };
       };
       const resolveResource = (topic: Topic, address: string): Openable | undefined => {
@@ -791,7 +1009,7 @@ export default function worksPlugin(home: Home): Plugin {
           Object.keys(position).length && JSON.stringify(position), op.payload && JSON.stringify(op.payload),
         ].filter(Boolean);
         const target = op.resource ? works.get(op.resource)?.title ?? op.resource : `${op.surface} ${op.target}`;
-        return [`[${new Date(op.at).toLocaleTimeString()}]`, nameOf(op.by) || '归属未确认', op.event, target, ...details].join(' ');
+        return [`[${opTimeFormat.format(op.at)}]`, nameOf(op.by) || '归属未确认', op.event, target, ...details].join(' ');
       };
 
       // ── file authorship: compare at each turn boundary ─────────────────────────
@@ -924,63 +1142,23 @@ export default function worksPlugin(home: Home): Plugin {
             changed({ topicId: topic.id, resource: from, kind: 'moved', nextResource: to });
             if (++moveCount % 16 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
           }
-          return;
+          return book;
         }
       };
-      const scanBaseline = async (topic: Topic): Promise<FileTurns> => {
+      const scanBaseline = async (topic: Topic): Promise<{ state: FileTurns; book: Book }> => {
         const book = await readBookAsync(topic);
         const snap = await snapshotFiles(topic, explicitIds(topic, book));
-        return { files: snap.files, skipped: snap.skipped, active: new Map() };
+        return { state: { files: snap.files, skipped: snap.skipped, active: new Map() }, book };
       };
       /* A failed capture leaves coverage uncertain: later boundaries must not guess authorship. */
-      const captureGuarded = async (topic: Topic, state: FileTurns) => {
+      const captureGuarded = async (topic: Topic, state: FileTurns): Promise<Book | undefined> => {
         try {
-          await captureAsync(topic, state);
+          return await captureAsync(topic, state);
         } catch (error) {
           state.uncertain = true;
           throw error;
         }
       };
-      ctx.on('turn.started', ({ turn }) => {
-        const topic = topics.get(turn.topicId);
-        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
-        enqueue(topic.id, async () => {
-          const live = topics.get(turn.topicId);
-          if (!live || live.deletedAt !== null || live.archivedAt !== null) return;
-          const state = fileTurns.get(live.id);
-          if (!state) {
-            const baseline = await scanBaseline(live);
-            baseline.active.set(turn.turnId, turn.memberId);
-            fileTurns.set(live.id, baseline);
-            return;
-          }
-          try {
-            await captureGuarded(live, state);
-          } finally {
-            state.active.set(turn.turnId, turn.memberId);
-          }
-        });
-      });
-      ctx.on('turn.ended', ({ turn }) => {
-        enqueue(turn.topicId, async () => {
-          const state = fileTurns.get(turn.topicId);
-          if (!state?.active.has(turn.id)) return;
-          try {
-            const topic = topics.get(turn.topicId);
-            if (topic && topic.deletedAt === null && topic.archivedAt === null) await captureGuarded(topic, state);
-          } finally {
-            state.active.delete(turn.id);
-            if (!state.active.size) fileTurns.delete(turn.topicId);
-          }
-        });
-      });
-      /* A CLI must not write before its opening baseline exists: the first turn of a burst waits for the
-         queued opening snapshot, without adding anything to its prompt. */
-      ctx.hook('turn.init', async ({ topicId, append }) => {
-        if (!append) await tails.get(topicId);
-        return undefined;
-      });
-
       // ── commits: what was committed during this topic's turns, in the repositories it references ──
       mkdirSync(home.path('plugins', 'works'), { recursive: true });
       const claimedFile = home.path('plugins', 'works', 'claimed.json');
@@ -991,66 +1169,229 @@ export default function worksPlugin(home: Home): Plugin {
       for (const [directory, claims] of Object.entries(archives)) {
         for (const claim of claims) archiveOf.set(claim, directory);
       }
-      const git = (repo: string, args: string[], input?: string) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', input, timeout: 10_000, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
-      const reposOf = (topicId: string) => topics.refsOf(topicId).filter(({ path }) => existsSync(join(path, '.git')));
+      const reposOfAsync = async (topicId: string) => {
+        const refs = topics.refsOf(topicId);
+        if (!refs.length) return [];
+        const checks = await Promise.all(refs.map((ref) => lstat(join(ref.path, '.git')).then(() => true, () => false)));
+        return refs.filter((_, i) => checks[i]);
+      };
       const repoPath = (topicId: string, work: Pick<Work, 'repo' | 'hash'>) => {
         const ref = topics.refsOf(topicId).find((ref) => ref.refId === work.repo);
         return ref && (archiveOf.get(`${work.repo}:${work.hash}`) ?? ref.path);
       };
-      const headOf = (repo: string) => { try { return git(repo, ['rev-parse', 'HEAD']); } catch { return ''; } };
-      const missingCommit = (repo: string, hash: string) =>
-        git(repo, ['--no-replace-objects', 'cat-file', '--batch-check=%(objecttype)'], hash + '\n') === `${hash} missing`;
-      ctx.on('turn.started', ({ turn }) => {
-        const topic = topics.get(turn.topicId);
-        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
-        const repos = reposOf(topic.id);
-        if (!repos.length) return;
-        const book = bookOf(topic);
-        let changedHead = false;
-        for (const { refId, path } of repos) {
-          const old = book.heads[refId];
-          const head = headOf(path);
-          // A replacement clone can have no common objects with the repository that supplied the last checkpoint.
-          // Start at this turn's observed HEAD so an unrelated history is never attributed to this member.
-          if (old === undefined || (old && head && old !== head && missingCommit(path, old))) {
-            book.heads[refId] = head;
-            changedHead = true;
+      const headOfAsync = async (repo: string) => {
+        const fast = await fastHeadAsync(repo);
+        if (fast) return fast;
+        try { return await gitAsync(repo, ['rev-parse', 'HEAD']); } catch { return ''; }
+      };
+      const missingCommitAsync = async (repo: string, commitHash: string) =>
+        (await gitAsync(repo, ['--no-replace-objects', 'cat-file', '--batch-check=%(objecttype)'], commitHash + '\n')) === `${commitHash} missing`;
+      const observeHeads = async (topic: Topic) => {
+        const repos = await reposOfAsync(topic.id);
+        if (!repos.length) return [];
+        return Promise.all(repos.map(async ({ refId, path }) => ({ refId, path, head: await headOfAsync(path) })));
+      };
+      const applyHeadCheckpoints = async (topic: Topic, observed: { refId: string; path: string; head: string }[], initialBook?: Book) => {
+        if (initialBook) {
+          let needed = false;
+          for (const { refId, path, head } of observed) {
+            const old = initialBook.heads[refId];
+            if (old === undefined || (old && head && old !== head && await missingCommitAsync(path, old))) {
+              needed = true;
+              break;
+            }
+          }
+          if (!needed) return;
+        }
+        for (let attempt = 0; ; attempt++) {
+          const live = topics.get(topic.id);
+          if (!live || live.deletedAt !== null || live.archivedAt !== null) return;
+          if (attempt >= 5) throw new Error('works.json 在记录仓库基线期间持续被改写');
+          const revision = revisions.get(topic.id) ?? 0;
+          let book: Book;
+          try {
+            book = await readBookAsync(live);
+          } catch (error) {
+            if ((revisions.get(topic.id) ?? 0) !== revision) continue;
+            throw error;
+          }
+          const updates: [string, string][] = [];
+          for (const { refId, path, head } of observed) {
+            const old = book.heads[refId];
+            // A replacement clone can have no common objects with the repository that supplied the last checkpoint.
+            // Start at this turn's observed HEAD so an unrelated history is never attributed to this member.
+            if (old === undefined || (old && head && old !== head && await missingCommitAsync(path, old))) {
+              updates.push([refId, head]);
+            }
+          }
+          if (!updates.length) return;
+          if ((revisions.get(topic.id) ?? 0) !== revision) continue;
+          for (const [refId, head] of updates) book.heads[refId] = head;
+          try {
+            await saveAsync(live, book, revision, false);
+            return;
+          } catch (error) {
+            if ((error as { conflict?: boolean }).conflict) continue;
+            throw error;
           }
         }
-        if (changedHead) { writeFileSync(bookFile(topic), `${JSON.stringify(book, null, 2)}\n`); bumpRevision(topic.id); }
-      });
-      ctx.on('turn.ended', ({ turn }) => {
-        const topic = topics.get(turn.topicId);
-        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
-        const repos = reposOf(topic.id);
-        if (!repos.length) return;
-        const book = bookOf(topic);
-        const claimed = new Set<string>(existsSync(claimedFile) ? JSON.parse(readFileSync(claimedFile, 'utf8')) as string[] : []);
-        const hashes = new Set([...claimed].map((claim) => claim.slice(claim.indexOf(':') + 1)));
-        const found: Stored[] = [];
-        let advanced = false;
-        for (const { refId, path } of repos) {
-          const head = headOf(path);
-          const old = book.heads[refId];
-          if (old === undefined || head === old) continue;
+      };
+      const claimStore = <T>(fn: (claimed: Set<string>) => T): Promise<T> => {
+        const next = claimedTail.then(async () => {
+          let stored: string[] = [];
           try {
-            for (const line of git(path, ['log', '--format=%H%x09%ct%x09%s', '-n', '100', old ? `${old}..HEAD` : 'HEAD']).split('\n').filter(Boolean)) {
-              const [hash, at, title] = line.split('\t');
-              if (hashes.has(hash!)) continue; // one topic claims a commit, even through another reference to the same repository
-              hashes.add(hash!);
-              claimed.add(`${refId}:${hash}`);
-              found.push({ id: workResource(topic.id, `commit:${hash!.slice(0, 12)}`), kind: 'commit', title: title ?? hash!, repo: refId, hash: hash!, by: turn.memberId, at: Number(at) * 1000 });
+            stored = JSON.parse(await readFile(claimedFile, 'utf8')) as string[];
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+          const claimed = new Set<string>(stored);
+          const before = claimed.size;
+          const result = fn(claimed);
+          if (claimed.size !== before) {
+            const temp = join(dirname(claimedFile), '.' + newId('claimed'));
+            let staged = false, moved = false;
+            try {
+              await writeFile(temp, JSON.stringify([...claimed]), { flag: 'wx' });
+              staged = true;
+              await replaceFile(temp, claimedFile, () => true);
+              moved = true;
+            } finally {
+              if (staged && !moved) await rm(temp, { force: true }).catch(() => { /* best-effort cleanup */ });
             }
-            book.heads[refId] = head;
-            advanced = true;
+          }
+          return result;
+        });
+        claimedTail = next.then(() => undefined, () => undefined);
+        return next;
+      };
+      const claimCommits = async (topic: Topic, memberId: string, knownBook?: Book) => {
+        const observed = await observeHeads(topic);
+        if (!observed.length) return;
+        const initialBook = knownBook ?? await readBookAsync(topic);
+        const moved = observed.filter(({ refId, head }) => {
+          const old = initialBook.heads[refId];
+          return old !== undefined && head !== old;
+        });
+        if (!moved.length) return;
+        const logs = new Map<string, { head: string; commits: { hash: string; at: number; title: string }[] }>();
+        for (const { refId, path, head } of moved) {
+          const old = initialBook.heads[refId]!;
+          try {
+            const out = await gitAsync(path, ['log', '--format=%H%x09%ct%x09%s', '-n', '100', old ? `${old}..HEAD` : 'HEAD']);
+            const commits = out.split('\n').filter(Boolean).map((line) => {
+              const [commitHash, at, title] = line.split('\t');
+              return { hash: commitHash!, at: Number(at) * 1000, title: title ?? commitHash! };
+            });
+            logs.set(refId, { head, commits });
           } catch (problem) {
             ctx.runtime.onError('works: reading commits', problem);
           }
         }
-        if (!advanced) return;
-        if (found.length) writeFileSync(claimedFile, JSON.stringify([...claimed]));
-        save(topic, { ...book, items: [...book.items, ...found] });
+        if (!logs.size) return;
+        const found = await claimStore((claimed) => {
+          const hashes = new Set([...claimed].map((claim) => claim.slice(claim.indexOf(':') + 1)));
+          const newlyClaimed: Stored[] = [];
+          for (const [refId, { commits }] of logs) {
+            for (const { hash: commitHash, at, title } of commits) {
+              if (hashes.has(commitHash)) continue; // one topic claims a commit, even through another reference to the same repository
+              hashes.add(commitHash);
+              claimed.add(`${refId}:${commitHash}`);
+              newlyClaimed.push({
+                id: workResource(topic.id, `commit:${commitHash.slice(0, 12)}`), kind: 'commit', title,
+                repo: refId, hash: commitHash, by: memberId, at,
+              });
+            }
+          }
+          return newlyClaimed;
+        });
+        for (let attempt = 0; ; attempt++) {
+          const live = topics.get(topic.id);
+          if (!live || live.deletedAt !== null || live.archivedAt !== null) return;
+          if (attempt >= 5) throw new Error('works.json 在认领提交期间持续被改写');
+          const revision = revisions.get(topic.id) ?? 0;
+          let book: Book;
+          try {
+            book = await readBookAsync(live);
+          } catch (error) {
+            if ((revisions.get(topic.id) ?? 0) !== revision) continue;
+            throw error;
+          }
+          for (const [refId, { head }] of logs) book.heads[refId] = head;
+          if (found.length) book.items = [...book.items, ...found];
+          try {
+            await saveAsync(live, book, revision);
+            break;
+          } catch (error) {
+            if ((error as { conflict?: boolean }).conflict) continue;
+            throw error;
+          }
+        }
         for (const work of found) changed({ topicId: topic.id, resource: work.id, kind: 'created' });
+      };
+      ctx.on('turn.started', ({ turn }) => {
+        const topic = topics.get(turn.topicId);
+        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
+        /* Capture loose/packed HEAD synchronously without spawning git so a commit made immediately after
+           turn.started is never absorbed into the opening checkpoint; unknown layouts fall back asynchronously. */
+        const openingRefs = topics.refsOf(topic.id)
+          .filter(({ path }) => !!lstatSync(join(path, '.git'), { throwIfNoEntry: false }))
+          .map(({ refId, path }) => ({ refId, path, head: fastHeadSync(path) }));
+        enqueue(topic.id, async () => {
+          const live = topics.get(turn.topicId);
+          if (!live || live.deletedAt !== null || live.archivedAt !== null) return;
+          /* Resolve any fallback git HEADs in parallel with the artifact baseline, then apply any needed head updates
+             serially after the file baseline so the two never race on works.json revisions. */
+          const headsPromise = openingRefs.length
+            ? Promise.all(openingRefs.map(async ({ refId, path, head }) => ({
+              refId, path, head: head ?? await headOfAsync(path),
+            })))
+            : Promise.resolve([] as { refId: string; path: string; head: string }[]);
+          let latestBook: Book | undefined;
+          try {
+            const state = fileTurns.get(live.id);
+            if (!state) {
+              const { state: baseline, book } = await scanBaseline(live);
+              latestBook = book;
+              baseline.active.set(turn.turnId, turn.memberId);
+              fileTurns.set(live.id, baseline);
+            } else {
+              try {
+                latestBook = await captureGuarded(live, state);
+              } finally {
+                state.active.set(turn.turnId, turn.memberId);
+              }
+            }
+          } finally {
+            const observed = await headsPromise;
+            if (observed.length) await applyHeadCheckpoints(live, observed, latestBook);
+          }
+        });
+      });
+      ctx.on('turn.ended', ({ turn }) => {
+        enqueue(turn.topicId, async () => {
+          const topic = topics.get(turn.topicId);
+          const state = fileTurns.get(turn.topicId);
+          let latestBook: Book | undefined;
+          try {
+            if (state?.active.has(turn.id)) {
+              try {
+                if (topic && topic.deletedAt === null && topic.archivedAt === null) latestBook = await captureGuarded(topic, state);
+              } finally {
+                state.active.delete(turn.id);
+                if (!state.active.size) fileTurns.delete(turn.topicId);
+              }
+            }
+          } finally {
+            const live = topics.get(turn.topicId);
+            if (live && live.deletedAt === null && live.archivedAt === null) await claimCommits(live, turn.memberId, latestBook);
+          }
+        });
+      });
+      /* A CLI must not write before its opening file baseline and git checkpoint exist: the first turn of a burst
+         waits for the queued opening snapshot, without adding anything to its prompt. */
+      ctx.hook('turn.init', async ({ topicId, append }) => {
+        if (!append) await tails.get(topicId);
+        return undefined;
       });
 
       const workLine = (topic: Topic, w: Work) => {
@@ -1062,15 +1403,18 @@ export default function worksPlugin(home: Home): Plugin {
           (w.from ? '共享' : '') + (w.current ? '产物' : '素材'), w.pinned && '置顶', w.from && sourceLine(w.from),
         ].filter(Boolean).join(' · ');
       };
-      const describeWork = (topic: Topic, w: Work) => {
+      const workSubtitle = (topic: Topic, w: Work) => {
         const path = w.kind === 'file' && w.path ? relativeFile(sourceOf(topic, w).dir, w.path) ?? w.path : w.resource;
         const detail = w.kind === 'file' ? `文件 ${path}` : w.kind === 'link' ? `链接 ${w.url}` :
           w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(sourceOf(topic, w).id, w) ?? w.repo!)}` : w.text;
-        const target = workView(topic, w);
-        const address = target && registry.open(target, { topicId: topic.id }).open;
+        return [detail, w.from && sourceLine(w.from), w.from?.note,
+          ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]), workTimeFormat.format(w.at)].filter(Boolean).join('　· ');
+      };
+      const describeWork = (topic: Topic, w: Work, rootsCache?: Map<string, FileRoot[]>, verifiedFiles?: ReadonlySet<ResourceRef>) => {
+        const target = workView(topic, w, rootsCache, verifiedFiles);
+        const address = target && registry.openTarget(target, { topicId: topic.id });
         return {
-          sub: [detail, w.from && sourceLine(w.from), w.from?.note,
-            ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]), new Date(w.at).toLocaleString()].filter(Boolean).join('　· '),
+          sub: workSubtitle(topic, w),
           ...(address ? { open: { url: address.url, ...(address.frame ? { frame: true } : {}) } } : {}),
         };
       };
@@ -1085,12 +1429,14 @@ export default function worksPlugin(home: Home): Plugin {
         async run({ id, scope, target }) {
           const topic = need(id);
           /* Listing through the operation waits for queued turn-boundary captures, so a caller right
-             after a turn sees the attribution that boundary produced. The plain service stays synchronous. */
+             after a turn sees the attribution and commits that boundary produced. The plain service stays synchronous. */
           await tails.get(topic.id);
-          const available = scope === 'own' ? ownList(topic) : scope === 'shared' ? sharedList(topic) : list(topic);
+          const { own, shared, book, verifiedFiles } = await listAllAsync(topic, scope !== 'own');
+          const available = scope === 'own' ? own : scope === 'shared' ? shared : [...own, ...shared];
           const selected = target ? available.filter((work) => work.resource === target) : available;
-          const retentionOf = retentionFor(topic);
-          return selected.map((work) => ({ ...work, ...describeWork(topic, work),
+          const retentionOf = retentionFor(topic, book);
+          const rootsCache = new Map<string, FileRoot[]>();
+          return selected.map((work) => ({ ...work, ...describeWork(topic, work, rootsCache, verifiedFiles),
             retention: work.from ? undefined : retentionOf(work.resource) }));
         },
         text: (works: Work[], { id }) => {
@@ -1196,9 +1542,8 @@ export default function worksPlugin(home: Home): Plugin {
       ctx.hook('topic.records', () => ['works.json', 'works.jsonl']);
 
       // ── for the overview, topic context and memory ────────────────────────
-      const groupsFor = (topic: Topic) => {
-        const own = ownList(topic);
-        const shared = sharedList(topic, own);
+      const groupsForAsync = async (topic: Topic) => {
+        const { own, shared } = await listAllAsync(topic, true);
         return [
           { id: 'works', title: '产物', rows: own.filter((w) => w.current), scope: 'own' },
           { id: 'shared-works', title: '共享产物', rows: shared.filter((w) => w.current), scope: 'shared' },
@@ -1207,11 +1552,11 @@ export default function worksPlugin(home: Home): Plugin {
         ];
       };
       ctx.note('topic.context', { title: '本主题产物清单以及素材和共享条目数量', when: '成员查看主题说明或进入主题首轮时，按需用 works.list 查明细' });
-      ctx.hook('topic.context', ({ topicId }) => {
+      ctx.hook('topic.context', async ({ topicId }) => {
         const topic = topics.get(topicId);
         if (!topic) return;
-        const line = (w: Work) => `- ${w.title}（${w.id}）：${describeWork(topic, w).sub}`;
-        return groupsFor(topic).flatMap(({ id, title, rows, scope }): ContextBlock[] => {
+        const line = (w: Work) => `- ${w.title}（${w.id}）：${workSubtitle(topic, w)}`;
+        return (await groupsForAsync(topic)).flatMap(({ id, title, rows, scope }): ContextBlock[] => {
           if (id === 'works') {
             // The topic's standard documents (artifacts/rfc-*.md) are where its design is read: never trimmed.
             const rfc = rows.filter((w) => w.kind === 'file' && /^rfc-.*\.md$/i.test(basename(w.path ?? '')));
@@ -1236,18 +1581,18 @@ export default function worksPlugin(home: Home): Plugin {
           for (const id of sources) for (const ref of topics.referencedBy(id)) affected.add(ref.topicId);
           return affected;
         },
-        docs(topicId: string) {
+        async docs(topicId: string) {
           const topic = topics.get(topicId);
           if (!topic) return [];
-          return groupsFor(topic).filter(({ rows }) => rows.length).map(({ id, title, rows }) => ({
+          return (await groupsForAsync(topic)).filter(({ rows }) => rows.length).map(({ id, title, rows }) => ({
             id, title,
-            text: rows.map((w) => [w.title, describeWork(topic, w).sub].filter(Boolean).join('：')).join('\n'),
+            text: rows.map((w) => [w.title, workSubtitle(topic, w)].filter(Boolean).join('：')).join('\n'),
             rowIds: rows.map((row) => row.id),
           }));
         },
       }));
       // What the viewer shows: the file of a work as it is (with ranges, for video), or what a commit changed.
-      ctx.effect(entry.route('GET', '/api/topics/:id/works/content', ({ params, query, raw, res }) => {
+      ctx.effect(entry.route('GET', '/api/topics/:id/works/content', async ({ params, query, raw, res }) => {
         const topic = need(params.id!);
         const address = query.get('resource');
         const work = address && resolveResource(topic, address);
@@ -1256,7 +1601,7 @@ export default function worksPlugin(home: Home): Plugin {
           const repo = repoPath(work.from?.topicId ?? topic.id, work);
           if (!repo) throw new HttpError(404, '没有这个仓库引用');
           try {
-            return { text: git(repo, ['--no-replace-objects', 'show', '--no-ext-diff', '--no-textconv', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', work.hash!, '--']).slice(0, 400_000) };
+            return { text: (await gitAsync(repo, ['--no-replace-objects', 'show', '--no-ext-diff', '--no-textconv', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', work.hash!, '--'])).slice(0, 400_000) };
           } catch (error) {
             throw new HttpError(400, errorText(error));
           }
