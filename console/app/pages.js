@@ -1157,25 +1157,10 @@ function hlReplyActivity(t, x) {
 }
 function hlOrderFloorReplies(t, replies) {
   if (replies.length < 2) return replies;
-  const byId = new Map(replies.map(function (x) { return [x.m.id, x]; }));
-  const retries = new Map(), moved = new Set();
-  for (const x of replies) {
-    const prev = x.m.retryOf ? byId.get(x.m.retryOf) : null;
-    if (!prev) continue;
-    retries.set(prev.m.id, x);
-    moved.add(x.m.id);
-  }
-  const roots = [];
-  for (const x of replies) {
-    if (moved.has(x.m.id)) continue;
-    roots.push({ x: x, activity: hlReplyActivity(t, x), index: roots.length });
-  }
-  roots.sort(function (a, b) { return hlCompareActivity(a.activity, b.activity) || (a.index - b.index); });
-  const out = [];
-  for (const r of roots) {
-    for (let cur = r.x; cur; cur = retries.get(cur.m.id)) out.push(cur);
-  }
-  return out;
+  const sorted = replies.map(function (x, index) { return { x: x, activity: hlReplyActivity(t, x), index: index }; })
+    .sort(function (a, b) { return hlCompareActivity(a.activity, b.activity) || (a.index - b.index); })
+    .map(function (item) { return item.x; });
+  return hlRetryOrder(sorted, new Map(sorted.map(function (x) { return [x.m.id, x]; })));
 }
 /* A floor moves when a saved reply gets a sequence number, or when a running turn starts or refreshes past its activity window. */
 function hlEntryActivity(x, replies, t) {
@@ -1460,7 +1445,7 @@ onRender(function () { HL_STREAM_USE_PLAN = null; });
 function hlFloorReplies(t, mid) {
   const { all } = hlChatAllEntries(t);
   const byId = new Map(all.map(function (x) { return [x.m.id, x]; }));
-  return hlOrderFloorReplies(t, hlRetryOrder(all, byId).filter(function (x) {
+  return hlOrderFloorReplies(t, all.filter(function (x) {
     const m = x.m;
     return m.thread === mid && m.thread !== m.id && (byId.has(mid) || m.threadDeleted);
   }));
@@ -1919,8 +1904,9 @@ function hlChatAllEntries(t) {
     const turn = t.live[m.id];
     return { m: turn ? { ...m, status: 'processing', turnId: turn.turnId } : m, turn: turn || null };
   });
+  const timeline = (t.chatView || 'floors') === 'timeline';
   for (const turn of live) {
-    if (saved.has(turn.messageId) || (turn.seq != null && t.before != null && turn.seq < t.before)) continue;
+    if (saved.has(turn.messageId) || (timeline && turn.seq != null && t.before != null && turn.seq < t.before)) continue;
     const at = turn.seq == null ? -1 : all.findIndex(function (x) { return x.m.seq > turn.seq || x.m.seq == null; });
     all.splice(at < 0 ? all.length : at, 0, { m: hlLiveMessage(turn), turn: turn });
   }

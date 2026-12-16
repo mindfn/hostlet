@@ -34,6 +34,9 @@ function hlLatestSavedSeq(t) {
   for (const m of (t?.messages || [])) {
     if (m.seq != null && m.seq > max) max = m.seq;
   }
+  for (const turn of Object.values(t?.live || {})) {
+    if (turn._actSeq != null && turn._actSeq > max) max = turn._actSeq;
+  }
   return max;
 }
 function hlSeqAtTime(t, at) {

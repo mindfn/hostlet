@@ -18600,3 +18600,117 @@ test('same-floor mixed saved/live replies share unified activity order across st
   assert.equal(run('HL_STREAM_DIRTY'), true, 'real structured part change must mark stream dirty');
   assert.equal(state().dom.at(-1), 'L', 'real structured part change past 30s floats floor below other');
 });
+
+test('long-floor in-place retry outside floor tail shows in place and floats the floor, and deleting latest saved message never stalls concurrent live turns', () => {
+  const { run } = messageNavigation();
+  run(`
+    let clock = 200000;
+    Date.now = () => clock;
+    const listeners = new Map();
+    globalThis.EventSource = class {
+      addEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).concat(fn)); }
+      close() {}
+    };
+    globalThis.setInterval = () => 0;
+    hlRender = () => {};
+    hlDrawSoon = () => {};
+    hlParticipantsReadSoon = () => {};
+    hlParticipantsRead = () => {};
+    hlRunTouchMember = () => {};
+    hlRunTouchAll = () => {};
+    hlEnsureFloor = () => {};
+    hlListen();
+    const emit = (type, data) => (listeners.get(type) || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
+
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'a', name: 'A', handle: 'a', enabled: true, kind: 'agent' },
+      { id: 'b', name: 'B', handle: 'b', enabled: true, kind: 'agent' },
+    ];
+    fixtureTopics([{ id: 'top_edge', title: '边界回归', archivedAt: null }]);
+    // Part 1: Long floor (head seq 1 + last-20 tail seq 7..26, floor page cursor before=26) + newer main message seq 27.
+    const tailReplies = Array.from({ length: 20 }, (_, i) => ({
+      id: 'r' + (7 + i), seq: 7 + i, createdAt: 1000 + (7 + i), from: { kind: 'member', id: 'owner' },
+      content: 'tail ' + (7 + i), parts: [], thread: 'head', replyTo: 'head',
+      ...(i === 0 ? { floorEarlier: 6 } : {}),
+    }));
+    HL.topic = {
+      id: 'top_edge', chatView: 'floors', before: 26, more: false, text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(), expandedRetries: new Set(), foldSeq: 27,
+      messages: [
+        { id: 'head', seq: 1, createdAt: 1000, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+        ...tailReplies,
+        { id: 'recent', seq: 27, createdAt: 2000, from: { kind: 'member', id: 'owner' }, content: '最新主线', parts: [] },
+      ],
+    };
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 3 },
+      { key: 'chat.floorTail', value: 2 },
+    ] }] };
+    const dom = () => {
+      const ids = VM.hlStream().items.map((i) => i.mid);
+      HL_STREAM_DIRTY = false;
+      HL_STREAM_FAST = false;
+      return ids;
+    };
+    globalThis._edge = { emit, dom, setClock: (v) => { clock = v; } };
+  `);
+  const dom = (): string[] => JSON.parse(run('JSON.stringify(_edge.dom())'));
+  assert.equal(dom().at(-1), 'recent');
+
+  // In-place retry on seq 3 (< before=26) must appear inside the floor in floors view and float the floor below recent.
+  run(`
+    _edge.emit('turn.started', { turn: { turnId: 't_retry', topicId: 'top_edge', messageId: 'retry3', seq: 3, memberId: 'a',
+      thread: 'head', replyTo: 'head', startedAt: 200000, parts: [{ type: 'text', text: '重跑正文' }] } });
+  `);
+  const afterRetryStart = dom();
+  assert.ok(afterRetryStart.includes('retry3'), 'in-place retry outside last-20 tail must render in floors view');
+  assert.equal(afterRetryStart.filter((id) => id === 'retry3').length, 1, 'in-place retry must not duplicate');
+  assert.ok(afterRetryStart.indexOf('head') > afterRetryStart.indexOf('recent'), 'floor with active in-place retry floats below recent');
+  assert.ok(afterRetryStart.indexOf('retry3') < afterRetryStart.indexOf('r25'), 'in-place retry keeps its seq=3 position ahead of newer tail replies');
+
+  // Timeline view still respects t.before pagination cutoff for seq < before.
+  run(`HL.topic.chatView = 'timeline'; hlStreamMarkDirty();`);
+  assert.equal(dom().includes('retry3'), false, 'timeline pagination still hides seq < t.before');
+  run(`HL.topic.chatView = 'floors'; hlStreamMarkDirty();`);
+  assert.equal(dom().includes('retry3'), true);
+
+  // Part 2: Concurrent A & B in a floor, add C (seq 3), B advances past 30s, delete C -> A at 35s & 66s must overtake B.
+  run(`
+    _edge.setClock(300000);
+    HL.topic = {
+      id: 'top_edge', chatView: 'floors', before: 1, more: false, text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(['h']), closedFloors: new Set(), revealedFloors: new Map(), expandedRetries: new Set(), foldSeq: 2,
+      messages: [
+        { id: 'h', seq: 1, createdAt: 1000, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+        { id: 'tr', seq: 2, createdAt: 2000, from: { kind: 'member', id: 'owner' }, content: '触发', parts: [], thread: 'h', replyTo: 'h' },
+      ],
+    };
+    _edge.emit('turn.started', { turn: { turnId: 'ta', topicId: 'top_edge', messageId: 'A', memberId: 'a', thread: 'h', replyTo: 'tr', startedAt: 300000, parts: [{ type: 'text', text: 'a' }] } });
+    _edge.emit('turn.started', { turn: { turnId: 'tb', topicId: 'top_edge', messageId: 'B', memberId: 'b', thread: 'h', replyTo: 'tr', startedAt: 300000, parts: [{ type: 'text', text: 'b' }] } });
+    _edge.emit('message.appended', { message: { id: 'C', topicId: 'top_edge', seq: 3, createdAt: 301000, from: { kind: 'member', id: 'owner' }, content: '插话', parts: [], thread: 'h', replyTo: 'h' } });
+    _edge.setClock(331000);
+    _edge.emit('turn.stream', { topicId: 'top_edge', turnId: 'tb', messageId: 'B', index: 0, offset: 1, delta: '!' });
+    _edge.emit('message.deleted', { id: 'C', topicId: 'top_edge' });
+  `);
+  assert.deepEqual(dom(), ['h', 'tr', 'A', 'B']);
+
+  run(`
+    _edge.setClock(335000);
+    _edge.emit('turn.stream', { topicId: 'top_edge', turnId: 'ta', messageId: 'A', index: 0, offset: 1, delta: '1' });
+  `);
+  assert.deepEqual(dom(), ['h', 'tr', 'B', 'A'], 'A overtakes B at 35s even after C (seq 3) was deleted');
+
+  run(`
+    _edge.setClock(366000);
+    _edge.emit('turn.stream', { topicId: 'top_edge', turnId: 'ta', messageId: 'A', index: 0, offset: 2, delta: '2' });
+  `);
+  assert.deepEqual(dom(), ['h', 'tr', 'B', 'A'], 'A stays below B at 66s');
+
+  // A new turn starting after C was deleted also adopts active max seq (3) and sits below A.
+  run(`
+    _edge.setClock(367000);
+    _edge.emit('turn.started', { turn: { turnId: 'tc', topicId: 'top_edge', messageId: 'D', memberId: 'b', thread: 'h', replyTo: 'tr', startedAt: 367000, parts: [] } });
+  `);
+  assert.deepEqual(dom(), ['h', 'tr', 'B', 'A', 'D'], 'new turn.started shares the same active seq ceiling as window refresh');
+});
