@@ -540,3 +540,50 @@ test('history retains disabled, ineligible and removed members through a channel
   assert.deepEqual(new Set(archived.map((p) => p.memberId)), new Set([...expected.keys(), eligible.id]));
   await rebuilt.close();
 });
+
+test('participants queries use SQLite covering indexes and match empty/deleted replier semantics', async () => {
+  const client = sessionClient();
+  const t = await testHost(undefined, [client.plugin]);
+  const dev = t.members.save({ name: 'Dev', adapter: 'participant-test' });
+  const topic = t.topics.create({ title: 'indexed participants' });
+  t.say(topic.id, `${mention('dev')} first`);
+  await dispatched(t, topic.id);
+  const handle = client.clients.get(topic.id)!;
+  handle.emit({ type: 'usage', turn: handle.turn!, usage: { inputTokens: 12, outputTokens: 8, contextUsed: 100, contextSize: 1000 } });
+  client.finish(topic.id);
+
+  // Add an empty completed reply for another member (must not count as a replier) and a deleted reply.
+  const ghost = t.members.save({ name: 'Ghost', adapter: 'echo' });
+  const emptyReply = t.messages.openReply({ topicId: topic.id, memberId: ghost.id, turnId: 'turn_empty' });
+  t.messages.closeReply(emptyReply.id, { status: 'completed', content: '', parts: [] });
+  const deletedReply = t.messages.openReply({ topicId: topic.id, memberId: ghost.id, turnId: 'turn_deleted' });
+  t.messages.closeReply(deletedReply.id, { status: 'completed', content: 'bye', parts: [{ type: 'text', text: 'bye' }] });
+  t.messages.remove(deletedReply.id, OWNER_ID);
+  assert.deepEqual(t.messages.repliers(topic.id), [dev.id]);
+
+  const db = t.host.runtime.get('store').db;
+  const planOf = (sql: string, ...args: (string | number)[]) =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as { detail: string }[]).map((row) => row.detail).join(' | ');
+  const sessionPlan = planOf(
+    'SELECT member_id, session_id, COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at FROM a2a_turns WHERE topic_id = ? GROUP BY member_id, session_id',
+    topic.id,
+  );
+  assert.match(sessionPlan, /COVERING INDEX a2a_turns_topic_member_session/);
+  const latestPlan = planOf(
+    'SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1',
+    topic.id, dev.id,
+  );
+  assert.match(latestPlan, /INDEX a2a_turns_topic_member_latest/);
+  const usagePlan = planOf(
+    'SELECT usage FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND session_id = ? AND usage IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1',
+    topic.id, dev.id, 'made-1',
+  );
+  assert.match(usagePlan, /INDEX a2a_turns_topic_member_usage/);
+  const repliersPlan = planOf(
+    `SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND ((content != '' OR parts != '[]' OR attachments != '[]')) = 1 GROUP BY from_id ORDER BY MAX(seq) DESC`,
+    topic.id,
+  );
+  assert.match(repliersPlan, /INDEX messages_topic_repliers/);
+  assert.doesNotMatch(repliersPlan, /TEMP B-TREE FOR GROUP BY/);
+  await t.close();
+});

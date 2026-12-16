@@ -187,6 +187,20 @@ export type MessageReceiver = NonNullable<PluginMemberRegistration['receive']>;
 export type DeliveryGrant = { credential: string; topicId: string; messageId: string; memberId: string; replyId: string };
 
 /** The single way in for every input, and the only place that decides who gets what and when. */
+export interface ParticipantSessionTurns {
+  sessionId: string | null;
+  turnCount: number;
+  firstAt: number;
+  lastAt: number;
+}
+
+export interface ParticipantTurnHistory {
+  memberId: string;
+  latest: TurnSummary;
+  usage: Usage | null;
+  sessions: ParticipantSessionTurns[];
+}
+
 export interface A2A extends HandoffConsumer {
   /**
    * What an agent says is one hand-over deeper than what it answers, or than its turn without `replyTo`.
@@ -224,6 +238,11 @@ export interface A2A extends HandoffConsumer {
   live(topicId: string): LiveTurn[];
   /** Per-attempt facts, newest first, without prompt text or trace payloads. */
   turnSummaries(topicId: string): Iterable<{ memberId: string; turn: TurnSummary; usage: Usage | null }>;
+  /** Aggregated per-member session counts, latest turn and latest usage for the active session. */
+  participantTurnHistory(
+    topicId: string,
+    opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string> },
+  ): ParticipantTurnHistory[];
   /** One final bill per ended attempt in the half-open interval, without content or trace payloads. */
   settledUsage(from: number, until: number): Iterable<SettledUsage>;
   /** The most recent actual model reported by this member's turns, if any. */

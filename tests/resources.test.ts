@@ -463,7 +463,7 @@ test('archived claims keep their original addresses while a replacement reposito
   }
   assert.equal((await content(outside.id, id)).status, 404);
   t.say(source.id, `${mention('ann')} change the current repository\n!ask`);
-  await until(() => t.a2a.live(source.id).length === 1, 'opening the turn in the replacement repository');
+  await until(() => t.a2a.live(source.id).some((turn) => turn.dispatchedAt !== undefined), 'opening the turn in the replacement repository');
   writeFileSync(join(working, 'report.txt'), 'new content\n');
   git(working, 'commit', '-qam', 'new change');
   const next = git(working, 'rev-parse', 'HEAD');
@@ -513,7 +513,7 @@ test('reordering and moving a reference keep its file, preview and commit claim 
 
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.say(topic.id, `${mention('ann')} commit a change\n!ask`);
-  await until(() => t.a2a.live(topic.id).length === 1, 'opening repository snapshot');
+  await until(() => t.a2a.live(topic.id).some((turn) => turn.dispatchedAt !== undefined), 'opening repository snapshot');
   writeFileSync(join(project, 'report.html'), '<p>Revised</p>');
   git('commit', '-qam', 'Claimed edit');
   const hash = git('rev-parse', 'HEAD');
