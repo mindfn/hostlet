@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { findMentions, MENTION_MARK } from '../src/core/mentions.ts';
 import { leadingMentionEnd } from '../console/sdk-browser/mentions.mjs';
 import { mentions } from 'hostlet/sdk';
 import type { Card, Message, TurnInput } from '../src/core/types.ts';
-import type { Events } from '../src/runtime/runtime.ts';
+import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { mention, testHost, until } from './helpers.ts';
 
@@ -1412,22 +1412,31 @@ test('a turn says which messages it read, while it runs and on its reply once it
   await t.close();
 });
 
-test('an instance started for a turn is not reclaimed for being over the limit before the turn is its own', async () => {
+test('an instance started for a turn is not reclaimed for being over the limit before the turn is its own', async (test) => {
   const t = await testHost();
+  test.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const one = t.topics.create({ title: 'one' });
   const two = t.topics.create({ title: 'two' });
   t.config.set('settings', 'instances.max', 1);
-  t.say(one.id, `${mention('ann')} first\n!slow 300`);
-  await until(() => t.instances.list().some((i) => i.memberId === ann.id && i.busy), 'ann at work');
-  t.say(two.id, `${mention('bob')} hello\n!slow 100`);
-  await until(() => t.a2a.live(two.id).length === 1, 'bob at work');
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.ok(t.instances.list().some((i) => i.memberId === bob.id && i.busy), 'the instance that runs the turn is still the pair\'s');
-  await until(() => t.history(two.id).some((line) => line.startsWith('bob: ')), 'bob says it', 6000);
-  await until(() => t.history(one.id).some((line) => line.startsWith('ann: ')), 'ann says it', 6000);
-  await t.close();
+  // Hold both echoes at a permission request so even a slow second start must exceed the limit.
+  t.config.set('settings', 'a2a.autoAllow', false);
+  const dispatch = async (topicId: string, member: typeof ann, text: string) => {
+    t.say(topicId, `${mention(member.handle)} ${text}\n!ask\n!say ${text}`);
+    await until(() => t.a2a.live(topicId)[0]?.dispatchedAt !== undefined, `${member.handle} to receive the turn`);
+    const live = t.a2a.live(topicId);
+    assert.deepEqual(live.map((turn) => turn.memberId), [member.id]);
+    assert.ok(t.instances.list().some((i) => i.topicId === topicId && i.memberId === member.id && i.busy),
+      `${member.handle} still owns the busy instance in this topic`);
+    return live[0]!.messageId;
+  };
+  const first = await dispatch(one.id, ann, 'first');
+  const second = await dispatch(two.id, bob, 'hello');
+  const cards = t.host.runtime.get('cards');
+  for (const id of [second, first]) cards.answer(id, 'owner', { ask: 'a1', rev: 0, picked: ['yes'] });
+  await until(() => t.history(two.id).includes('bob: hello'), 'bob says it', 6000);
+  await until(() => t.history(one.id).includes('ann: first'), 'ann says it', 6000);
 });
 
 test('another turn getting an instance does not reclaim an instance that is still starting', async (test) => {
@@ -1676,11 +1685,25 @@ test('canceling a turn before deferred turn.started runs never emits turn.starte
   await t.close();
 });
 
+// The startup scan can independently wake deferred work or service a queued retry.
+// Run it on the empty host so the tests observe only what cancellation itself schedules.
+async function hostAfterStartupScan(test: TestContext, plugin: Plugin) {
+  test.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const lab = await testHost(undefined, [plugin]);
+    test.after(() => lab.close());
+    test.mock.timers.tick(1500);
+    return lab;
+  } finally {
+    test.mock.timers.reset();
+  }
+}
+
 test('directed message lifecycle covers m1~m4, budget split, cross-floor, D3, failure, and canceled stop-skipping auto-wake', async (test) => {
   type RecordedCall = { input: TurnInput; finish: (text: string, outcome?: 'completed' | 'failed' | 'canceled') => void };
   let calls: RecordedCall[] = [];
   let appends: TurnInput[] = [];
-  const lab = await testHost(undefined, [{
+  const lab = await hostAfterStartupScan(test, {
     name: 'lifecycle-recording-adapter',
     start(ctx) {
       ctx.implement('adapter', {
@@ -1705,8 +1728,7 @@ test('directed message lifecycle covers m1~m4, budget split, cross-floor, D3, fa
         },
       });
     },
-  }]);
-  test.after(() => lab.close());
+  });
   const { a2a, members, messages } = lab;
   const member = members.save({ name: 'Recorder', handle: 'recorder', adapter: 'recording' });
   const memberId = member.id;
@@ -1772,7 +1794,9 @@ test('directed message lifecycle covers m1~m4, budget split, cross-floor, D3, fa
 
     if (outcome === 'canceled') {
       // Canceled reply skips the post-turn auto-wake once; deferred items stay queued until an external trigger arrives.
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(events[0]!.status, 'canceled');
+      assert.equal(live(), undefined, 'cancellation must leave the delivery slot empty');
       assert.equal(calls.length, 1, 'canceled reply must not auto-start a follow-up turn');
       assert.deepEqual(queue(), ['m2', 'm4']);
       send('m5');
@@ -2175,7 +2199,7 @@ test('independent relay receipt never hijacks quiet default settlement or gather
 test('canceled turn drains accepted manual retry without falling back to ordinary unread', async (test) => {
   type Call = { input: TurnInput; finish: (outcome?: 'completed' | 'failed' | 'canceled', text?: string) => void };
   const calls: Call[] = [];
-  const lab = await testHost(undefined, [{
+  const lab = await hostAfterStartupScan(test, {
     name: 'cancel-retry-adapter',
     start(ctx) {
       ctx.implement('adapter', {
@@ -2200,8 +2224,7 @@ test('canceled turn drains accepted manual retry without falling back to ordinar
         },
       });
     },
-  }]);
-  test.after(() => lab.close());
+  });
   const pat = lab.members.save({ name: 'Pat', handle: 'pat', adapter: 'cancel-retry' });
   const topic = lab.topics.create({ title: 'cancel-retry' });
   const from = { kind: 'member', id: 'owner' } as const;
@@ -2219,8 +2242,8 @@ test('canceled turn drains accepted manual retry without falling back to ordinar
   assert.ok('queued' in queued, 'retry queued while B is busy');
   calls[1]!.finish('canceled');
 
-  await until(() => calls.length === 3, 'queued manual retry starts immediately after B cancels');
-  assert.equal(lab.a2a.live(topic.id)[0]?.messageId, failedTurn.replyId);
+  assert.equal(lab.a2a.live(topic.id)[0]?.messageId, failedTurn.replyId, 'canceling B reserves the queued retry in place');
+  await until(() => calls.length === 3, 'queued manual retry reaches the adapter');
   calls[2]!.finish('completed', 'A retried ok');
   await until(() => lab.a2a.live(topic.id).length === 0, 'A retry settled');
 
@@ -2240,14 +2263,15 @@ test('canceled turn drains accepted manual retry without falling back to ordinar
   lab.messages.remove(failedTurn2.replyId, 'owner');
   calls[4]!.finish('canceled');
 
-  await until(() => lab.a2a.live(topic.id).length === 0, 'B2 canceled');
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(lab.a2a.live(topic.id).length, 0, 'B2 canceled without opening a turn for U');
   assert.equal(calls.length, 5, 'invalid queued retry must not fall back to waking ordinary unread U');
   assert.ok(lab.a2a.pending({ topicId: topic.id, memberId: pat.id }).some((p) => p.messageId === unreadU.id));
 
   // Subsequent external message wakes normally and delivers U too.
-  lab.a2a.send({ topicId: topic.id, from, targets: [pat.id], content: 'external wake' });
+  const wake = lab.a2a.send({ topicId: topic.id, from, targets: [pat.id], content: 'external wake' }).message;
   await until(() => calls.length === 6, 'external message wakes normally');
+  assert.deepEqual(lab.a2a.live(topic.id)[0]!.delivered, [unreadU.id, wake.id]);
   calls[5]!.finish('completed', 'handled');
   await until(() => lab.a2a.live(topic.id).length === 0, 'settled');
 });
@@ -2255,7 +2279,7 @@ test('canceled turn drains accepted manual retry without falling back to ordinar
 test('gather completion notice on canceled recipient wakes only the requester without re-waking deferred work', async (test) => {
   type Call = { member: string; input: TurnInput; finish: (outcome?: 'completed' | 'canceled', text?: string) => void };
   const calls: Call[] = [];
-  const lab = await testHost(undefined, [{
+  const lab = await hostAfterStartupScan(test, {
     name: 'gather-cancel-adapter',
     start(ctx) {
       ctx.implement('adapter', {
@@ -2281,8 +2305,7 @@ test('gather completion notice on canceled recipient wakes only the requester wi
         },
       });
     },
-  }]);
-  test.after(() => lab.close());
+  });
   const ann = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'gather-cancel' });
   const bob = lab.members.save({ name: 'Bob', handle: 'bob', adapter: 'gather-cancel' });
   const topic = lab.topics.create({ title: 'gather-cancel' });
@@ -2307,7 +2330,7 @@ test('gather completion notice on canceled recipient wakes only the requester wi
 
   calls.find((c) => c.member === bob.id)!.finish('canceled', 'stopped');
   await until(() => calls.filter((c) => c.member === ann.id).length === 1, 'ann woken by gather notice');
-  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(!lab.a2a.live(topic.id).some((turn) => turn.memberId === bob.id), 'only Ann has a new turn');
   assert.equal(calls.filter((c) => c.member === bob.id).length, 1, 'gather notice to ann must not wake canceled bob for deferred X');
   assert.ok(lab.a2a.pending({ topicId: topic.id, memberId: bob.id }).some((p) => p.messageId === xMsg.id));
 
