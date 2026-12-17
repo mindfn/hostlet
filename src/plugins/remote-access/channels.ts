@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { HttpError, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
+import { HttpError, log, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
 import { credentials, hostname, plan, tunnels, unroute, uuid, zones } from './cloudflare-zone.ts';
 import * as server from './server.ts';
 
@@ -134,6 +134,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       running = undefined;
       gateway.unlisten();
       error = reason(result.code ?? result.signal);
+      log('remote-access', `Channel exited: ${error}`);
       changed();
     });
   }
@@ -190,6 +191,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     } catch (cause) {
       gateway.unlisten();
       error = cause instanceof Error ? cause.message : '启动通道失败';
+      log('remote-access', `Channel start failed: ${error}`);
       throw cause;
     } finally {
       busy = false;
@@ -253,6 +255,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     } catch (cause) {
       if (disposed || signal.aborted) return;
       deploying = { step: deploying?.step ?? 'probe', error: cause instanceof Error ? cause.message : '部署失败' };
+      log('remote-access', `Server deploy failed at ${deploying.step}: ${deploying.error}`);
     }
     changed();
   }

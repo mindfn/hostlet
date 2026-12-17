@@ -1,2 +1,8 @@
 pluginId: remote-access
 console: console/
+name: 远程接入
+description:
+  default: 为手机和其他远程设备提供本机 Hostlet 接入与主屏 PWA 入口。支持 Cloudflare 隧道、局域网直连和自备公网服务器（自动部署 Caddy 或对接已有反代），通过扫码和一次性配对码接入，随时可撤销。
+  translations:
+    zh: 为手机和其他远程设备提供本机 Hostlet 接入与主屏 PWA 入口。支持 Cloudflare 隧道、局域网直连和自备公网服务器（自动部署 Caddy 或对接已有反代），通过扫码和一次性配对码接入，随时可撤销。
+    en: Connect phones and other remote devices to this Hostlet as a Home Screen PWA over a Cloudflare tunnel, local network, or your own public server (auto-deployed Caddy or existing reverse proxy) using one-time pairing codes.

@@ -1193,3 +1193,47 @@ test('connect and remove dialogs wait for the channel request and keep its refus
   }
   assert.deepEqual(errors, [], 'a refusal is shown in the dialog, not as a passing toast');
 });
+
+test('remote-access declares phone icon, full description and caution, and exposes read-only remote.status to members', integration, async t => {
+  const { home, bin } = await fixture(t);
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === '-G') console.log('user root\\nhostname 59.110.94.180\\nport 22');
+else if (args.at(-1) === 'true') process.exitCode = 0;
+else {
+  console.log('HOSTLET_ERROR ports');
+  console.log('LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=123,fd=6))');
+  process.exitCode = 12;
+}
+`, { mode: 0o755 });
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+
+  const plugins = (await local.read('/api/plugins')).json() as { name: string; icon?: string; about?: string; caution?: string }[];
+  const self = plugins.find(p => p.name === 'remote-access');
+  assert.ok(self);
+  assert.equal(self.icon, 'phone');
+  assert.ok(self.about && self.about.includes('Cloudflare') && self.about.includes('公网服务器') && self.about.includes('PWA'));
+  assert.ok(self.caution && self.caution.includes('断开'));
+
+  // Trigger a failing blank-server deploy and confirm a member can inspect the error via read-only remote.status.
+  const startedDeploy = await local.read('/api/remote/server', 'POST', { command: 'ssh box' });
+  assert.equal(startedDeploy.status, 200, startedDeploy.text);
+
+  const entry = f.host.runtime.get('entry');
+  const member = f.members.save({ name: 'Helper', handle: 'helper', adapter: 'echo' });
+  const topicId = f.topics.create({ title: 'Help' }).id;
+  let status: { deploying?: { step: string; error: string }; protected?: boolean } = {};
+  for (let i = 0; i < 40; i++) {
+    status = await entry.invoke('remote.status', {}, { member, topicId }) as typeof status;
+    if (status.deploying?.error) break;
+    await wait(50);
+  }
+  assert.match(status.deploying?.error ?? '', /nginx/);
+  assert.equal('devices' in status, false);
+
+  // Mutating remote operations remain closed to members.
+  await assert.rejects(entry.invoke('remote.server_deploy', { command: 'ssh box' }, { member, topicId }), { status: 403 });
+  await assert.rejects(entry.invoke('remote.stop', {}, { member, topicId }), { status: 403 });
+});

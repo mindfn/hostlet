@@ -11,8 +11,10 @@ const portField = { type: 'integer', minimum: 1, maximum: 65535 } as const;
 export default (home: Home, ext: ExternalPluginContext): Plugin => ({
   name: ext.id,
   title: '远程接入',
-  about: '经 Cloudflare、局域网或自己的公网服务器配对手机。持有设备凭据的客户端具有完整机主权限。',
+  about: '为手机和其他远程设备提供本机 Hostlet 接入与主屏 PWA 入口。支持 Cloudflare 隧道（自有域名 HTTPS）、局域网直连（同网 HTTP）和自备公网服务器（空服务器 SSH 自动安装 Caddy 与证书，或对接已有 nginx/Caddy 反代只做 SSH 反向转发）。设备通过扫码和 5 分钟一次性配对码（可选接入口令）接入，随时可撤销；已配对设备与本机控制台具有完整机主权限。',
   group: '界面',
+  icon: 'phone',
+  caution: '关掉后会立刻停止当前远程通道（Cloudflare 隧道、局域网监听或公网服务器 SSH 转发），并断开所有已配对设备的连接；本机控制台与已保存的设备记录不受影响。',
   async start(ctx) {
     const entry = ctx.get('entry');
     const dir = home.path('data', ext.id);
@@ -42,8 +44,8 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
     ctx.effect(entry.group('remote', '远程接入通道'));
     ctx.effect(entry.group('devices', '远程设备与一次性配对码'));
     ctx.effect(entry.op({
-      name: 'remote.status', about: '查看接入通道（Cloudflare、局域网或公网服务器）、入口、网关和服务器部署进度。',
-      http: ['GET', '/api/remote'],
+      name: 'remote.status', about: '查看接入通道（Cloudflare、局域网或公网服务器）、入口、网关和服务器部署进度与失败原因（只读，不含设备凭据或口令）。',
+      http: ['GET', '/api/remote'], agent: true,
       run: () => ({ ...driver.status(), origin: gateway.origin(), protected: key.enabled() }),
     }));
     ctx.effect(entry.op({
