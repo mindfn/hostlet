@@ -428,6 +428,46 @@ export default function (ui) {
       return member.enabled && member.kind === 'agent' && member.canReceive && ui.topicWorksHere(topicId, member);
     }).map(function (member) { return member.id; });
   }
+  function hlPlanRefText(p) {
+    const label = String(p.title || p.id).replace(/\[/g, '［').replace(/\]/g, '］').replace(/\s+/g, ' ').trim() || p.id;
+    return '[' + label + '](#plans/' + p.id + ')';
+  }
+  function hlPlanGoMeta(p) {
+    if (p.state === 'doing' && p.jump?.kind === 'acceptance' && p.jump.url) {
+      return { acceptance: true, icon: 'tasks', label: t('goAcceptance'), addr: p.jump.url };
+    }
+    const workTopicId = p.state === 'later' ? '' : (p.place?.topicId || (p.at && ui.topicById(p.at) ? p.at : ''));
+    const targetTopicId = workTopicId || p.topicId;
+    const floorKind = p.state !== 'later' && (p.jump?.kind === 'current' || p.jump?.kind === 'handoff' || p.jump?.kind === 'receipt' || p.jump?.kind === 'acceptance');
+    const floorOk = !!(targetTopicId && floorKind && p.jump?.url && p.jump.url.startsWith('chat-' + targetTopicId + '/'));
+    return {
+      acceptance: false,
+      icon: 'chat',
+      label: workTopicId ? t('discussWork') : t('discussHome'),
+      addr: floorOk ? p.jump.url : targetTopicId ? 'chat-' + targetTopicId : '',
+    };
+  }
+  function hlPlanPrefillComposer(p) {
+    const input = document.getElementById('hl-input');
+    if (!input || input.disabled || input.readOnly) return;
+    const ref = hlPlanRefText(p);
+    const token = '#plans/' + p.id;
+    const cur = String(input.value || '');
+    if (!cur.includes(token)) {
+      const prefix = cur && !/[\s\n]$/.test(cur) ? cur + ' ' : cur;
+      input.value = prefix + ref + ' ';
+      if (typeof input.setSelectionRange === 'function') {
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      }
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    ui.focusField('hl-input');
+    if (typeof input.setSelectionRange === 'function') {
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+    }
+  }
   function hlPlanRow(p, listId = HL_PLAN_LIST, attentionMode = HL_PLANS.state === 'attention') {
     const open = ui.rowOpen(listId, p.id);
     if (open && p.summary) {
@@ -480,10 +520,11 @@ export default function (ui) {
     }
     const mentions = open ? p.trail.filter(function (step) { return step.what === 'mentioned'; }).map(record) : [];
     const mentionPrefix = listId === HL_PLAN_LIST ? 'plan' : listId;
+    const nav = hlPlanGoMeta(p);
     return {
       id: p.id, title: p.title, state: t(HL_PLAN_STATE_KEYS[p.state]), sub: sub.filter(Boolean), conditions: conditions,
       running: p.activity?.kind === 'advancing',
-      go: p.jump.url, goLabel: t({ acceptance: 'goAcceptance', current: 'goCurrent', handoff: 'goHandoff', receipt: 'goReceipt', source: 'goMessage', document: 'goDocument', work: 'goWork', home: 'goTopic' }[p.jump.kind]), open: open,
+      go: nav.addr, goIcon: nav.icon, goLabel: nav.label, open: open,
       dropped: p.state === 'dropped', canDone: openState(p.state), canDefer: p.state === 'doing',
       attention: !!attention, facts: facts,
       trail: open ? p.trail.filter(function (step) { return step.what in HL_PLAN_STEP_KEYS && step.what !== 'mentioned'; }).map(record) : [],
@@ -858,6 +899,14 @@ export default function (ui) {
     const fields = ui.dialogState().fields, at = fields.findIndex(function (f) { return f.id === 'plan-assignee'; });
     fields[at] = hlPlanAssignee(ui.val('plan-work'), ui.val('plan-assignee'), false);
     ui.render();
+  };
+  actions.hlPlanGo = function ({ id }) {
+    const plan = hlPlan(id);
+    if (!plan) { ui.toast(t('notFound')); return; }
+    const nav = hlPlanGoMeta(plan);
+    if (!nav.addr) return;
+    if (nav.acceptance) { ui.go(nav.addr); return; }
+    ui.go(nav.addr, function () { hlPlanPrefillComposer(plan); });
   };
   actions.hlPlanDone = function ({ id }) {
     const plan = hlPlan(id);

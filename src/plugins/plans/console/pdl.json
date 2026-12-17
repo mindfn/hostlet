@@ -42,11 +42,11 @@
      }
     },
     {
-     "icon": "jump",
+     "icon": "@goIcon",
      "label": "@goLabel",
-     "act": "hlGo",
+     "act": "plugin:plans/hlPlanGo",
      "args": {
-      "a": "@go"
+      "id": "@id"
      }
     },
     {
@@ -364,7 +364,9 @@
    "acceptElsewhere": "记录的通过不在目标宿主当前版本上",
    "acceptTarget": "在 {0} 当前版本上验",
    "stepAcceptanceAsked": "交验",
-   "goAcceptance": "跳转到结项验收卡",
+   "goAcceptance": "去验收卡",
+   "discussWork": "去承接主题并引用规划",
+   "discussHome": "去归属主题并引用规划",
    "stepChecked": "验收",
    "acceptBy_self": "自验",
    "acceptBy_member": "成员验",
@@ -383,8 +385,6 @@
    "stepMentioned": "提到这条规划",
    "notFound": "找不到这一条规划",
    "doingIn": "在「{0}」做",
-   "goMessage": "去出处消息",
-   "goTopic": "去提出它的主题",
    "pinned": "置顶",
    "loading": "正在读取规划…",
    "emptyFiltered": "没有符合的规划。",
@@ -417,7 +417,6 @@
    "documentResource": "文档资源地址",
    "documentSection": "文档章节（可选）",
    "needDocumentResource": "填写章节时请选择文档资源地址。",
-   "goDocument": "打开出处文档",
    "sourceMessageId": "出处消息编号",
    "copySourceMessageId": "复制出处消息编号",
    "recordedBy": "记录人",
@@ -445,12 +444,9 @@
    "needTitle": "请填写规划标题。",
    "workOnlyDoing": "交办时请把状态设为「在做」。",
    "dropHelp": "这条规划会移出「没了结」。原因和记录都会保留，可在「不做了」中编辑并恢复。",
-   "goHandoff": "跳转到交办消息",
-   "goCurrent": "跳转到当前进展",
    "handler": "当前处理人：{0}",
    "handlerWaiting": "当前处理人：{0} · {1}",
    "escalatedBadge": "已升级",
-   "goWork": "跳转到承接主题",
    "mentionCount": "被提到 {0} 次",
    "dependencyReady": "依赖就绪",
    "due": "已到期",
@@ -500,8 +496,7 @@
    "stepWaiting": "声明卡点",
    "stepContinued": "结束等待",
    "stepReminded": "已提醒",
-   "stepReminderFailed": "提醒投递失败",
-   "goReceipt": "跳转到验收回执"
+   "stepReminderFailed": "提醒投递失败"
   },
   "en": {
    "s01": "Plans",
@@ -541,7 +536,9 @@
    "acceptElsewhere": "The recorded pass is not on the target's current version",
    "acceptTarget": "On the version {0} runs",
    "stepAcceptanceAsked": "Ready for acceptance",
-   "goAcceptance": "Jump to the acceptance card",
+   "goAcceptance": "Go to acceptance card",
+   "discussWork": "Go to work topic and reference plan",
+   "discussHome": "Go to topic and reference plan",
    "stepChecked": "Acceptance",
    "acceptBy_self": "Self-check",
    "acceptBy_member": "Member check",
@@ -560,8 +557,6 @@
    "stepMentioned": "Mentioned",
    "notFound": "This plan was not found",
    "doingIn": "Working in \"{0}\"",
-   "goMessage": "Jump to source message",
-   "goTopic": "Open source topic",
    "pinned": "Pinned",
    "loading": "Loading plans…",
    "emptyFiltered": "No matching plans.",
@@ -594,7 +589,6 @@
    "documentResource": "Document resource address",
    "documentSection": "Document section (optional)",
    "needDocumentResource": "Enter a document resource address to specify a section.",
-   "goDocument": "Open source document",
    "sourceMessageId": "Source message ID",
    "copySourceMessageId": "Copy source message ID",
    "recordedBy": "Recorded by",
@@ -622,12 +616,9 @@
    "needTitle": "Enter a plan title.",
    "workOnlyDoing": "Set the plan to In progress to assign it.",
    "dropHelp": "This removes the plan from Open. Its reason and history are kept. Restore it by editing it under Dropped.",
-   "goHandoff": "Jump to assignment message",
-   "goCurrent": "Jump to where it stands now",
    "handler": "Handler: {0}",
    "handlerWaiting": "Handler: {0} · {1}",
    "escalatedBadge": "Escalated",
-   "goWork": "Jump to working topic",
    "mentionCount": "Mentioned {0} times",
    "dependencyReady": "Dependencies ready",
    "due": "Due",
@@ -677,8 +668,7 @@
    "stepWaiting": "Declared a blocker",
    "stepContinued": "Wait ended",
    "stepReminded": "Sent a reminder",
-   "stepReminderFailed": "Could not send the reminder",
-   "goReceipt": "Jump to acceptance receipt"
+   "stepReminderFailed": "Could not send the reminder"
   }
  }
 }
