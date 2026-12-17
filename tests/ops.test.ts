@@ -159,7 +159,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(missing, /^没有 nope 这一组，有：/);
   const listed = missing.split('有：')[1]!.split('、').filter((name) => name !== 'memory_fts_tree').sort();
   assert.deepEqual(listed,
-    ['annotations', 'cards', 'channel', 'console', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
+    ['annotations', 'cards', 'channel', 'console', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'recovery', 'remote', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
   const info = (await tool('host_api_info', { name: 'demo.echo' })).text;
   assert.match(info, /^demo\.echo — 把给的原样给回来/);
   assert.match(info, /"required":\["id"\]/);

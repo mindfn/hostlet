@@ -39,6 +39,25 @@ function run(argv: string[], cwd: string, timeout: number, signal?: AbortSignal,
   }).finally(() => { clearTimeout(timer); signal?.removeEventListener('abort', kill); });
 }
 
+const DIAGNOSTIC = new WeakMap<Error, string>();
+function withDiagnostic(error: HttpError, diagnostic: string): HttpError {
+  DIAGNOSTIC.set(error, diagnostic);
+  return error;
+}
+/** Return the bounded, non-secret diagnostic summary for a server error, if attached. */
+export const diagnosticOf = (cause: unknown): string | undefined =>
+  cause instanceof Error ? DIAGNOSTIC.get(cause) : undefined;
+
+function probeDiagnostic(reason: string, code: number | string | null): string {
+  if (/Permission denied \([^)]+\)\.?$/i.test(reason)) return 'SSH 认证被拒（请检查用户名、密钥、证书或 ssh-agent）';
+  if (/Host key verification failed/i.test(reason)) return 'SSH 主机密钥校验失败（请在本机终端核对主机指纹）';
+  if (/Connection closed|Connection reset|Broken pipe/i.test(reason)) return 'SSH 连接被远端关闭';
+  if (/Connection timed out|Operation timed out/i.test(reason)) return 'SSH 连接超时';
+  if (/Could not resolve hostname/i.test(reason)) return '无法解析 SSH 目标主机';
+  if (/Connection refused/i.test(reason)) return 'SSH 连接被拒绝';
+  return 'SSH 连接失败（退出码 ' + (code ?? '未知') + '，请在本机终端运行同一条 SSH 命令排查）';
+}
+
 /** BatchMode suppresses prompts. Only give authentication advice when SSH reports an authentication failure. */
 export async function probe(args: string[], cwd: string, signal?: AbortSignal) {
   const result = await run([...args, 'true'], cwd, 30_000, signal);
@@ -49,7 +68,10 @@ export async function probe(args: string[], cwd: string, signal?: AbortSignal) {
       : /Host key verification failed/i.test(reason)
         ? '请在本机终端核对服务器的主机密钥指纹。'
         : '请在本机终端运行同一条 SSH 命令，检查连接。';
-    throw new HttpError(409, 'SSH 连接失败' + (reason ? '（' + reason + '）' : '') + '。' + hint);
+    throw withDiagnostic(
+      new HttpError(409, 'SSH 连接失败' + (reason ? '（' + reason + '）' : '') + '。' + hint),
+      probeDiagnostic(reason, result.code ?? result.signal),
+    );
   }
 }
 
@@ -66,7 +88,10 @@ export async function publicAddress(args: string[], cwd: string) {
   if (!host) throw new HttpError(409, '无法从 SSH 配置读出服务器地址');
   const ip = isIP(host) === 4 ? host : (await lookup(host, { family: 4 }).catch(() => undefined))?.address;
   if (!ip || PRIVATE_IPV4.test(ip)) {
-    throw new HttpError(409, '服务器地址 ' + host + ' 不是公网 IPv4，无法自动生成 HTTPS 域名');
+    throw withDiagnostic(
+      new HttpError(409, '服务器地址 ' + host + ' 不是公网 IPv4，无法自动生成 HTTPS 域名'),
+      '服务器地址不是公网 IPv4，无法自动生成 HTTPS 域名',
+    );
   }
   return ip;
 }
@@ -176,9 +201,9 @@ const REASONS: Record<string, string> = {
   certificate: 'HTTPS 证书在 90 秒内没有签下来。请确认服务器的 80 和 443 端口对公网开放，再重试。',
 };
 
-// ss -p names each listener as users:(("nginx",pid=…)); collect the program names holding 80 or 443.
+// ss -p names each listener as users:(("nginx",pid=…)); collect the safe program names holding 80 or 443.
 export const holders = (output: string) =>
-  [...new Set([...output.matchAll(/users:\(\("([^"]+)"/g)].map(m => m[1]!))].join('、');
+  [...new Set([...output.matchAll(/users:\(\("([^"]+)"/g)].map(m => m[1]!).filter(name => /^[a-zA-Z0-9._-]{1,64}$/.test(name)))].join('、');
 
 export async function deploy(args: string[], cwd: string, host: string, port: number, step: (name: string) => void, signal?: AbortSignal) {
   let failure = '';
@@ -189,7 +214,11 @@ export async function deploy(args: string[], cwd: string, host: string, port: nu
   });
   if (result.code === 0 && result.output.includes('HOSTLET_OK')) return;
   const reason = REASONS[failure]?.replace('{0}', holders(result.output) || '其他程序');
-  throw new HttpError(409, reason ?? '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + result.code));
+  if (reason) throw withDiagnostic(new HttpError(409, reason), reason);
+  throw withDiagnostic(
+    new HttpError(409, '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + (result.code ?? result.signal))),
+    '部署脚本执行失败（退出码 ' + (result.code ?? result.signal ?? '未知') + '）',
+  );
 }
 
 // The server already runs a reverse proxy: only make sure nothing else listens on the loopback port it will use.

@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { HttpError, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
+import { HttpError, log, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
 import { credentials, hostname, plan, tunnels, unroute, uuid, zones } from './cloudflare-zone.ts';
 import * as server from './server.ts';
 
@@ -39,11 +39,16 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   const args = (file: string) => ['tunnel', '--config', file, '--no-autoupdate'];
   let task: Child | undefined;
   let running: Running | undefined;
-  let deploying: { step: string; error: string } | undefined;
+  let deploying: { step: string; error: string; diagnostic: string } | undefined;
   let deployAbort: AbortController | undefined;
   let busy = false;
   let disposed = false;
-  let error = '';
+  let lastError = { detail: '', diagnostic: '' };
+  const setError = (detail: string, diagnostic = detail) => { lastError = { detail, diagnostic }; };
+  const clearError = () => { lastError = { detail: '', diagnostic: '' }; };
+
+  const diagnosticOf = (cause: unknown, fallback: string) =>
+    server.diagnosticOf(cause) ?? (cause instanceof HttpError ? cause.message : fallback);
 
   function assertActive() {
     if (disposed) throw new HttpError(409, '网关正在关闭');
@@ -133,7 +138,8 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       if (child !== running) return;
       running = undefined;
       gateway.unlisten();
-      error = reason(result.code ?? result.signal);
+      setError(reason(result.code ?? result.signal));
+      log('remote-access', `Channel exited: ${lastError.diagnostic}`);
       changed();
     });
   }
@@ -173,7 +179,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (deployInProgress()) throw new HttpError(409, '公网服务器还在部署，请稍候');
     assertActive();
     busy = true;
-    error = '';
+    clearError();
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
@@ -189,7 +195,8 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       launch(channel, target);
     } catch (cause) {
       gateway.unlisten();
-      error = cause instanceof Error ? cause.message : '启动通道失败';
+      setError(cause instanceof Error ? cause.message : '启动通道失败', diagnosticOf(cause, '启动通道失败'));
+      log('remote-access', `Channel start failed: ${lastError.diagnostic}`);
       throw cause;
     } finally {
       busy = false;
@@ -214,12 +221,13 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       await previous?.stop();
       assertActive();
       launch(state.channel, target);
-      error = '';
+      clearError();
     } catch (cause) {
       if (!running) gateway.unlisten();
-      error = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
+      const message = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
         ? '该网关端口已被占用，请换一个端口' : '未能切换网关端口，请检查通道状态';
-      throw new HttpError(409, error);
+      setError(message);
+      throw new HttpError(409, message);
     } finally { busy = false; changed(); }
   }
 
@@ -232,7 +240,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     assertActive();
     // ssh runs in the plugin's data directory, which a fresh install has not created yet.
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    deploying = { step: 'probe', error: '' };
+    deploying = { step: 'probe', error: '', diagnostic: '' };
     deployAbort = new AbortController();
     changed();
     void prepare(line, args, deployAbort.signal);
@@ -245,14 +253,18 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       const previous = state.server?.command === line.trim() ? state.server : undefined;
       const next: Server = { kind: 'server', command: line.trim(), hostname: previous?.hostname ?? server.sslipName(ip),
         remotePort: previous?.remotePort ?? server.remotePort(), managed: true };
-      await server.deploy(args, dir, next.hostname, next.remotePort, step => { deploying = { step, error: '' }; changed(); }, signal);
+      await server.deploy(args, dir, next.hostname, next.remotePort, step => { deploying = { step, error: '', diagnostic: '' }; changed(); }, signal);
       assertActive();
       state.server = next;
       persist();
       deploying = undefined;
     } catch (cause) {
       if (disposed || signal.aborted) return;
-      deploying = { step: deploying?.step ?? 'probe', error: cause instanceof Error ? cause.message : '部署失败' };
+      const step = deploying?.step ?? 'probe';
+      const detail = cause instanceof Error ? cause.message : '部署失败';
+      const diagnostic = diagnosticOf(cause, '部署失败');
+      deploying = { step, error: detail, diagnostic };
+      log('remote-access', `Server deploy failed at ${step}: ${diagnostic}`);
     }
     changed();
   }
@@ -351,7 +363,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (unload) gateway.publish();
     else gateway.unlisten();
     try { await Promise.all([task?.stop(), process?.stop()]); }
-    finally { busy = false; error = ''; if (!unload) changed(); }
+    finally { busy = false; clearError(); if (!unload) changed(); }
   }
   return {
     start, stop, overview, configure, remove,
@@ -359,8 +371,32 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     undeploy,
     lan: () => lanAddresses(),
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
-    status: () => ({ channel: state.channel, active: !!running, busy, error, port: port(),
+    status: () => ({ channel: state.channel, active: !!running, busy, error: lastError.detail, port: port(),
       server: state.server && { command: state.server.command, hostname: state.server.hostname,
-        remotePort: state.server.remotePort, managed: state.server.managed !== false }, deploying }),
+        remotePort: state.server.remotePort, managed: state.server.managed !== false },
+      deploying: deploying && { step: deploying.step, error: deploying.error } }),
+    // Bounded diagnostic view for Hostlet members: never exposes SSH commands, tunnel IDs or raw process stderr.
+    memberStatus: () => ({
+      channel: state.channel ? {
+        kind: state.channel.kind,
+        ...(state.channel.kind === 'named' ? { hostname: state.channel.hostname } : {}),
+        ...(state.channel.kind === 'lan' ? { address: state.channel.address } : {}),
+        ...(state.channel.kind === 'server' ? {
+          hostname: state.channel.hostname,
+          remotePort: state.channel.remotePort,
+          managed: state.channel.managed !== false,
+        } : {}),
+      } : undefined,
+      active: !!running,
+      busy,
+      error: lastError.diagnostic,
+      port: port(),
+      server: state.server && {
+        hostname: state.server.hostname,
+        remotePort: state.server.remotePort,
+        managed: state.server.managed !== false,
+      },
+      deploying: deploying && { step: deploying.step, error: deploying.diagnostic },
+    }),
   };
 }
