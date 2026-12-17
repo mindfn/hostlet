@@ -64,7 +64,6 @@ export function buildConsoleBundle(consoleDir: string): BundleSnapshot | null {
 
   const cssPaths: { web: string; full: string }[] = [];
   const jsPaths: { web: string; full: string }[] = [];
-  const extras: string[] = [];
 
   for (const rawLine of match[1]!.split('\n')) {
     const line = rawLine.trim();
@@ -72,14 +71,19 @@ export function buildConsoleBundle(consoleDir: string): BundleSnapshot | null {
     const linkMatch = LINK_RE.exec(line);
     if (linkMatch) {
       const full = resolveContained(consoleDir, realRoot, linkMatch[1]!);
-      if (full) { cssPaths.push({ web: linkMatch[1]!, full }); continue; }
+      if (!full) return null;
+      cssPaths.push({ web: linkMatch[1]!, full });
+      continue;
     }
     const scriptMatch = SCRIPT_RE.exec(line);
     if (scriptMatch) {
       const full = resolveContained(consoleDir, realRoot, scriptMatch[1]!);
-      if (full) { jsPaths.push({ web: scriptMatch[1]!, full }); continue; }
+      if (!full) return null;
+      jsPaths.push({ web: scriptMatch[1]!, full });
+      continue;
     }
-    extras.push(line);
+    // Fail closed to original HTML order if any entry cannot be safely bundled without reordering.
+    return null;
   }
 
   if (!cssPaths.length && !jsPaths.length) return null;
@@ -101,7 +105,6 @@ export function buildConsoleBundle(consoleDir: string): BundleSnapshot | null {
   const tags: string[] = [];
   if (cssPaths.length) tags.push(`<link rel="stylesheet" href="/assets/${cssFile}">`);
   if (jsPaths.length) tags.push(`<script src="/assets/${jsFile}"></script>`);
-  tags.push(...extras);
 
   const rewritten = rawHtml.slice(0, match.index)
     + `<template id="console-assets">\n${tags.join('\n')}\n</template>`
@@ -122,24 +125,53 @@ export function buildConsoleBundle(consoleDir: string): BundleSnapshot | null {
   };
 }
 
-function acceptsEncoding(header: string | undefined, encoding: string): boolean {
-  if (!header) return false;
-  for (const part of header.split(',')) {
-    const [rawName, ...params] = part.trim().toLowerCase().split(';');
-    if (rawName?.trim() !== encoding) continue;
-    const qParam = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
-    const q = qParam ? Number(qParam.slice(2)) : 1;
-    return Number.isFinite(q) && q > 0;
+/** Negotiate br / gzip / identity per RFC 9110 §12.5.3; returns null when all encodings are unacceptable (406). */
+export function negotiateEncoding(header: string | undefined): 'br' | 'gzip' | 'identity' | null {
+  if (!header || !header.trim()) return 'identity';
+  const weights = new Map<string, number>();
+  for (const rawPart of header.split(',')) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const [rawName, ...params] = trimmed.split(';');
+    const name = rawName?.trim().toLowerCase();
+    if (!name) continue;
+    let q = 1;
+    const qParam = params.map((p) => p.trim().toLowerCase()).find((p) => p.startsWith('q='));
+    if (qParam !== undefined) {
+      const val = qParam.slice(2);
+      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(val)) continue;
+      q = Number(val);
+    }
+    const prev = weights.get(name);
+    weights.set(name, prev === undefined ? q : Math.max(prev, q));
   }
-  return false;
+  const wildcard = weights.get('*');
+  const weightOf = (coding: 'br' | 'gzip' | 'identity'): number => {
+    const explicit = weights.get(coding);
+    if (explicit !== undefined) return explicit;
+    if (wildcard !== undefined) return wildcard;
+    return coding === 'identity' ? 0.0001 : 0;
+  };
+  let best: 'br' | 'gzip' | 'identity' | null = null;
+  let bestWeight = 0;
+  for (const coding of ['br', 'gzip', 'identity'] as const) {
+    const w = weightOf(coding);
+    if (w > bestWeight) {
+      bestWeight = w;
+      best = coding;
+    }
+  }
+  return best;
 }
 
-function selectEncoding(asset: BundleAsset, acceptEncoding: string | undefined): { body: Buffer; encoding?: 'br' | 'gzip'; etag: string } {
-  if (acceptsEncoding(acceptEncoding, 'br')) {
+function selectEncoding(asset: BundleAsset, acceptEncoding: string | undefined): { body: Buffer; encoding?: 'br' | 'gzip'; etag: string } | null {
+  const chosen = negotiateEncoding(acceptEncoding);
+  if (!chosen) return null;
+  if (chosen === 'br') {
     asset.br ??= brotliCompressSync(asset.raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } });
     return { body: asset.br, encoding: 'br', etag: `"${asset.hash}-br"` };
   }
-  if (acceptsEncoding(acceptEncoding, 'gzip')) {
+  if (chosen === 'gzip') {
     asset.gz ??= gzipSync(asset.raw);
     return { body: asset.gz, encoding: 'gzip', etag: `"${asset.hash}-gz"` };
   }
@@ -212,7 +244,13 @@ export function registerConsoleBundles(ctx: Ctx, consoleDir: string): void {
     }
     if (!asset) throw new HttpError(404, '资源已更新，请刷新页面');
 
-    const { body, encoding, etag } = selectEncoding(asset, raw.headers['accept-encoding']);
+    const selected = selectEncoding(asset, raw.headers['accept-encoding']);
+    if (!selected) {
+      res.writeHead(406, { 'content-type': 'text/plain; charset=utf-8', 'vary': 'accept-encoding' });
+      res.end(headOnly ? undefined : 'Not Acceptable');
+      return HANDLED;
+    }
+    const { body, encoding, etag } = selected;
     const headers: Record<string, string> = {
       'content-type': asset.mime,
       'cache-control': 'private, max-age=31536000, immutable',

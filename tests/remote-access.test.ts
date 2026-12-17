@@ -1123,6 +1123,17 @@ test('console serves content-hashed, compressed, privately cacheable CSS/JS bund
   assert.deepEqual(brotliDecompressSync(brJs.body), identityJs.body);
   assert.ok(brJs.headers['etag']);
 
+  // Weighted and wildcard Accept-Encoding per RFC 9110 §12.5.3, plus 406 when all encodings are excluded.
+  const weightedGz = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'gzip;q=1, br;q=0.1' });
+  assert.equal(weightedGz.status, 200);
+  assert.equal(weightedGz.headers['content-encoding'], 'gzip');
+  const wildcardBr = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'identity;q=0, *;q=1' });
+  assert.equal(wildcardBr.status, 200);
+  assert.equal(wildcardBr.headers['content-encoding'], 'br');
+  const rejected = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'br;q=0, gzip;q=0, identity;q=0' });
+  assert.equal(rejected.status, 406);
+  assert.equal(rejected.headers['vary'], 'accept-encoding');
+
   // ETag conditional request returns 304 Not Modified with empty body.
   const notModified = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'br', 'if-none-match': String(brJs.headers['etag']) });
   assert.equal(notModified.status, 304);
