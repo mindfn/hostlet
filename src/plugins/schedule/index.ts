@@ -376,6 +376,58 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         else arm();
       }
 
+      const addOwnerFailureNotice = (task: Task, summary: string, detail: string, disable: boolean) => {
+        notices.add({
+          from: sender,
+          key: 'schedule:' + task.id,
+          text: '定时任务执行失败（' + detail + '）' + (disable ? '，已停用' : '') + '：' + summary,
+          i18n: ltext(disable ? 'host.notice.schedule.failedOpDisabled' : 'host.notice.schedule.failedOp', { error: detail, summary }),
+          open: address.page('schedule'),
+        });
+      };
+
+      const notifyAgentTaskFailure = (task: Task, summary: string, detail: string, disable: boolean): string | undefined => {
+        const topicId = task.topicId;
+        if (!topicId) return undefined;
+        const topic = topics.get(topicId);
+        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return undefined;
+        const author = members.get(task.by);
+        if (!author?.enabled || author.kind !== 'agent') return undefined;
+        try {
+          a2a.checkTargets(topicId, [author.id]);
+        } catch {
+          return undefined;
+        }
+        const visibleInTopic = (id?: string) => {
+          if (!id) return undefined;
+          const msg = messages.forMember(reminder.id).get(id);
+          return msg && msg.topicId === topicId && msg.deletedAt === undefined ? msg : undefined;
+        };
+        const targetReply = visibleInTopic(task.replyTo);
+        const replyTo = targetReply && (!task.replyThread || targetReply.id === task.replyThread || targetReply.thread === task.replyThread)
+          ? targetReply.id
+          : visibleInTopic(task.replyThread)?.id;
+        const rawFromThread = !replyTo
+          ? (task.notify?.fromThread ?? (typeof task.args?.fromThread === 'string' && task.args.fromThread ? task.args.fromThread : undefined))
+          : undefined;
+        const fromFloor = visibleInTopic(rawFromThread);
+        const fromThread = fromFloor ? (fromFloor.thread ?? fromFloor.id) : undefined;
+        const content = disable
+          ? `定时任务「${summary}」（${task.id}）执行失败（${detail}），已自动停用。请检查并修复后按需重新启用或重建。`
+          : `一次性定时任务「${summary}」（${task.id}）执行失败（${detail}）。请检查原因并按需处理。`;
+        try {
+          const { message } = reminder.send({
+            topicId,
+            content,
+            targets: [author.id],
+            ...(replyTo ? { replyTo } : fromThread ? { fromThread } : {}),
+          });
+          return address.message(topicId, message.id);
+        } catch {
+          return undefined;
+        }
+      };
+
       async function run(task: Task, now: number, manual = false, next?: Task) {
         if (signal.aborted) throw new HttpError(400, RESTARTED);
         const { due, missed } = manual ? { due: now, missed: 0 } : lastDue(task.when, task.next, now);
@@ -483,32 +535,40 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           finished.error = errorText(error);
         }
         if (signal.aborted) return { ...finished, error: RESTARTED };
-        if (!running.delete(ran.id)) return finished;
-        record(finished);
+        if (!running.has(ran.id)) return finished;
+        let disabled = false;
         if (finished.ok) {
           failures.delete(task.id);
           notices.removeKey('schedule:' + task.id);
         } else if (!manual && finished.error !== undefined && !archived(task) && (!next || tasks.some((one) => one.id === task.id))) {
           const recurring = next !== undefined && tasks.includes(next);
+          const oneShot = next === undefined;
           const permanent = isPermanentFailure(caught);
           const count = recurring && !permanent ? (failures.get(task.id) ?? 0) + 1 : 0;
           const disable = recurring && (permanent || count >= MAX_CONSECUTIVE_FAILURES);
           if (disable) {
             next.enabled = false;
             failures.delete(task.id);
+            disabled = true;
           } else if (recurring) {
             failures.set(task.id, count);
           }
           const summary = operationLabel(task);
           const detail = disable && !permanent ? `连续失败 ${count} 次：${finished.error}` : finished.error;
-          notices.add({
-            from: sender, key: 'schedule:' + task.id,
-            text: '定时任务执行失败（' + detail + '）' + (disable ? '，已停用' : '') + '：' + summary,
-            i18n: ltext(disable ? 'host.notice.schedule.failedOpDisabled' : 'host.notice.schedule.failedOp', { error: detail, summary }),
-            open: address.page('schedule'),
-          });
-          if (disable) { changed(); return finished; }
+          const agentTopicTask = task.topicId !== undefined && task.by !== OWNER_ID && !task.by.startsWith('plugin:');
+          if (agentTopicTask) {
+            if (disable || oneShot) {
+              const open = notifyAgentTaskFailure(task, summary, detail, disable);
+              if (open) finished.open = open;
+              else addOwnerFailureNotice(task, summary, detail, disable);
+            }
+          } else {
+            addOwnerFailureNotice(task, summary, detail, disable);
+          }
         }
+        running.delete(ran.id);
+        record(finished);
+        if (disabled) { changed(); return finished; }
         arm();
         publish();
         return finished;
