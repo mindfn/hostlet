@@ -1178,13 +1178,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const statement = plan.statement && documentSource({ resource: plan.statement }).url;
       const assignee = assigneeOf(plan);
       const versions = pending.map(({ target }) => target?.plugin ? running.plugins[target.plugin] : target ? running.commit : null);
+      const request = plan.waiting.where && availableMessage(plan.waiting.where, OWNER_ID) ? plan.waiting.where : undefined;
+      // A wait asked on a card (a choice, an approval) is answered there: that card is the owner's entry, and no closeout
+      // or confirmation card is put beside it until it is answered.
+      const asked = request ? messages.stored(request.split('/')[1]!) : undefined;
+      if (asked?.parts.some((part) => part.type === 'card' && part.state === 'pending')) return;
       // A plan waiting on the owner always has a card. Only owner items with known versions are checked one by one;
       // otherwise the owner confirms the whole delivery, and any item still open for others is listed on the card.
       if (!pending.length || pending.some((item) => item.by !== 'owner') || versions.includes(undefined)) {
-        const request = plan.waiting.where && availableMessage(plan.waiting.where, OWNER_ID) ? plan.waiting.where : undefined;
-        // A wait asked on a card (a choice, an approval) is answered there: that card is the owner's entry, not a second one.
-        const asked = request ? messages.stored(request.split('/')[1]!) : undefined;
-        if (asked?.parts.some((part) => part.type === 'card' && part.state === 'pending')) return;
         // Every item still open is on the card, and its exact wording is in the card data: a changed item is a new revision.
         const open = pending;
         return {

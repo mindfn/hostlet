@@ -3838,6 +3838,35 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
     'answering the waited card wakes the assignee');
 });
 
+test('a wait asked on a pending choice card is never bypassed by a closeout card, even once only owner items remain', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Decision with checks' });
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Pick then ship', doc: summaryDoc(work), acceptance: [
+    { entry: 'tests', action: 'run', result: 'green', by: 'self' },
+    { entry: 'console', action: 'open', result: 'looks right', by: 'owner' },
+  ] })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+  await tool(t, work.id, ann.id, 'hostlet', 'ask_choice', { title: '选哪个方案？', options: [{ label: 'A' }, { label: 'B' }] });
+  const choice = t.messages.page(work.id, { limit: 20 }).find((m) => m.parts.some((p) => p.type === 'card'))!;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: plan.id, where: choice.id, waiting: { on: '@me', why: '请选方案' } });
+  const self = (await api(t, 'GET', `/api/plans/${plan.id}`)).body.acceptance[0].id;
+  await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: plan.id, check: { id: self, state: 'passed' } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const planCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card'));
+  assert.equal(planCards().length, 0, 'only owner items remain, yet the open choice card stays the only entry');
+  assert.equal((await api(t, 'GET', `/api/plans/${plan.id}`)).body.jump.url, address.message(work.id, choice.id));
+  const part = choice.parts.find((p) => p.type === 'card');
+  assert.ok(part?.type === 'card' && part.options?.[0]);
+  assert.equal((await api(t, 'POST', `/api/cards/${choice.id}/answer`, { rev: part.rev, picked: [part.options[0].id] })).status, 200);
+  await until(() => !kept(t, work.id)[0]?.waiting, 'answering the choice hands the plan back');
+  assert.equal(kept(t, work.id)[0]!.state, 'doing');
+  assert.equal(kept(t, work.id)[0]!.acceptance?.[1]?.state, 'pending', 'the owner item is still to be checked');
+});
+
 test('v2 startup migration runs atomically on plugin reload with backups, clears live notices, seeds patrol baselines, and preview script is strictly read-only', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
