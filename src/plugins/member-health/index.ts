@@ -130,9 +130,12 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (active.reply.thread && !seen.get(active.reply.thread)) return [];
         const ids = new Set(active.turn.trace?.delivered ?? active.turn.trace?.read ?? active.reply.read);
         if (active.reply.replyTo) ids.add(active.reply.replyTo);
+        // An invitation to sign is for the invited member only: its failure goes back to the requester, who withdraws
+        // the card and asks another member. Handing it over would give the work to someone who cannot sign.
+        const invited = (message: Message) => message.parts.some((part) => part.type === 'card' && part.quorum?.who.includes(active.ref.memberId));
         return [...ids].flatMap((id) => {
           const message = seen.get(id);
-          return message?.topicId === active.ref.topicId && ownerHistory.get(id) ? [message] : [];
+          return message?.topicId === active.ref.topicId && ownerHistory.get(id) && !invited(message) ? [message] : [];
         });
       }
       function canTake({ active, plan }: Selection, to: string) {
@@ -162,6 +165,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (!active) return [];
           const plans = related(active) ?? [];
           const sources = sourceFor(active, OWNER_ID);
+          if (!plans.length && !sources.length) return [];
           const planSources = plans.flatMap((plan) => {
             const source = plan.sourceMessageId ? ownerHistory.get(plan.sourceMessageId) : undefined;
             return source ? [source] : [];

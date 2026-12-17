@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Notice } from '../src/core/notices.ts';
 import type { Member, Message, Topic, TurnFailure } from '../src/core/types.ts';
-import { pauseTurnInput, testHost, until } from './helpers.ts';
+import { pauseTurnInput, registerTestNotifier, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
 const client = fileURLToPath(new URL('./fixtures/member-health-client.mjs', import.meta.url));
@@ -443,6 +443,119 @@ test('batch handoff skips work the recipient cannot take and hands the rest', as
   const card = healthCard(t, ann)!;
   assert.doesNotMatch(card.text, /Can hand off/);
   assert.match(card.text, /Cannot hand off/);
+});
+
+test('a signer whose turn fails on its invitation is reported to the requester, and the invitation is not handed to another member', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Signing invitation' });
+  const { sender: approvals } = await registerTestNotifier(t, 'approvals');
+  const invitation = t.host.runtime.get('cards').send({
+    topicId: topic.id, from: approvals,
+    card: { kind: 'approval', title: 'Review a commit', by: pat.id, items: [{ title: 'merge' }], quorum: { need: 1, who: [ann.id], openedAt: Date.now() } },
+  });
+  assert.deepEqual(invitation.to, ['owner', ann.id]);
+  const failed = await failure(t, topic, ann);
+  const reply = t.messages.get(failed.replyId)!;
+  assert.deepEqual([reply.status, reply.replyTo, reply.to], ['failed', invitation.id, [pat.id]], 'the requester the card was sent for hears of the failure');
+  await until(() => t.a2a.turns(topic.id, { memberId: pat.id })[0]?.status === 'completed', 'Pat to read the failure');
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 0);
+
+  const card = healthCard(t, ann)!;
+  assert.deepEqual(card.actions!.map(({ label }) => label), ['暂停这个成员', '再试一次'], 'nobody else can sign in Ann’s place');
+  const result = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', workPath(ann) + '/handoff', {
+    attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: bob.id,
+  });
+  assert.deepEqual([result.handed, result.skipped.map(({ replyId }) => replyId)], [[], [failed.replyId]]);
+  assert.ok(!t.messages.page(topic.id).some((message) => message.to.includes(bob.id)));
+});
+
+test('pausing a member with only a signing invitation disables the member without sending a handoff', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Signing invitation pause' });
+  const { sender: approvals } = await registerTestNotifier(t, 'approvals');
+  t.host.runtime.get('cards').send({
+    topicId: topic.id, from: approvals,
+    card: { kind: 'approval', title: 'Review a commit', by: pat.id, items: [{ title: 'merge' }], quorum: { need: 1, who: [ann.id], openedAt: Date.now() } },
+  });
+  await failure(t, topic, ann);
+  await until(() => t.a2a.turns(topic.id, { memberId: pat.id })[0]?.status === 'completed', 'Pat to read the failure');
+
+  // Bob spoke in the topic, so an unaddressed pause handoff would normally route to Bob.
+  say(t, topic, bob);
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'Bob to finish talking');
+
+  const card = healthCard(t, ann)!;
+  assert.deepEqual(card.actions!.map(({ label }) => label), ['暂停这个成员', '再试一次']);
+  const paused = await api<{ feedback: string }>(t, 'POST', workPath(ann) + '/pause', actionBody(card, 0));
+  assert.equal(paused.feedback, '已暂停 Ann');
+  assert.equal(t.members.get(ann.id)?.enabled, false);
+  assert.equal(healthCard(t, ann), undefined);
+  assert.deepEqual(t.messages.page(topic.id).filter((message) => message.from.id === 'member-health'), []);
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1);
+});
+
+test('handoff with pause hands ordinary work, pauses valid remaining plans, and sends no handoff for signing invitations', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const next = t.members.save({ name: 'Next', adapter: 'echo' });
+  const inviteTopic = t.topics.create({ title: 'Signing invitation mixed' });
+  const taskTopic = t.topics.create({ title: 'Ordinary task' });
+  const planTopic = t.topics.create({ title: 'Remaining plan' });
+  t.topics.update(planTopic.id, { members: [ann.id, next.id] });
+
+  const { sender: approvals } = await registerTestNotifier(t, 'approvals');
+  t.host.runtime.get('cards').send({
+    topicId: inviteTopic.id, from: approvals,
+    card: { kind: 'approval', title: 'Review a commit', by: pat.id, items: [{ title: 'merge' }], quorum: { need: 1, who: [ann.id], openedAt: Date.now() } },
+  });
+  const inviteFailure = await failure(t, inviteTopic, ann);
+  await until(() => t.a2a.turns(inviteTopic.id, { memberId: pat.id })[0]?.status === 'completed', 'Pat to read the failure');
+  say(t, inviteTopic, bob);
+  await until(() => t.a2a.turns(inviteTopic.id, { memberId: bob.id })[0]?.status === 'completed', 'Bob to finish talking');
+
+  say(t, taskTopic, ann);
+  const taskFailure = await failure(t, taskTopic, ann);
+
+  const planSource = t.messages.publish({ topicId: planTopic.id, from: owner, content: 'Plan request' });
+  const plan = await api<Plan>(t, 'POST', '/api/topics/' + planTopic.id + '/plans', { title: 'Keep plan handoff', message: planSource.id });
+  await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: planTopic.id, member: ann.id });
+  const planFailure = await failure(t, planTopic, ann);
+
+  const card = healthCard(t, ann)!;
+  const result = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[]; feedback: string }>(
+    t, 'POST', workPath(ann) + '/handoff', { ...actionBody(card, 1), to: bob.id, pause: true },
+  );
+  assert.deepEqual(result.handed, [taskFailure.replyId]);
+  assert.deepEqual(result.skipped.map(({ replyId }) => replyId).sort(), [inviteFailure.replyId, planFailure.replyId].sort());
+  assert.match(result.feedback, /已交给 Bob 1 项，跳过 2 项。/);
+  assert.match(result.feedback, /已暂停 Ann/);
+  assert.match(result.feedback, /Remaining plan 交给 Next/);
+  assert.doesNotMatch(result.feedback, /Signing invitation mixed/);
+  assert.equal(t.members.get(ann.id)?.enabled, false);
+  assert.equal(healthCard(t, ann), undefined);
+
+  assert.equal(t.messages.page(taskTopic.id).some((message) => message.to.includes(bob.id) && message.content.includes('请从原楼接手')), true);
+  assert.equal(t.messages.page(taskTopic.id).some((message) => message.content.includes('Ann 已暂停')), false);
+  const planPause = t.messages.page(planTopic.id).find((message) => message.from.id === 'member-health' && message.content.includes('Ann 已暂停'))!;
+  assert.ok(planPause);
+  assert.deepEqual(planPause.to, [next.id]);
+  assert.match(planPause.content, new RegExp(`plans/${plan.id}`));
+  assert.deepEqual(t.messages.page(inviteTopic.id).filter((message) => message.from.id === 'member-health'), []);
+  assert.equal(t.a2a.turns(inviteTopic.id, { memberId: bob.id }).length, 1);
 });
 
 test('handoff with pause leaves no pause message on handed work and routes the rest in place', async (ctx) => {
