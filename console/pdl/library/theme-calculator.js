@@ -198,21 +198,30 @@ function calcPolicyHtml(si, t, label) {
   const data = function (x) { return ' data-kind="' + x.kind + '" data-id="' + h(x.id) + '"'; };
   const policy = '<div class="calc-sec"><div class="calc-sec-h">' + h(tc('structure.openPolicy')) + helpTip(tc('structure.helpOpenPolicy')) + '</div>' + holders.map(function (x) {
     return srow(holders.length > 1 ? x.name : tc('structure.openTo'), pick('calc-opens-' + x.id, [{ v: '', label: tc('structure.openUnset') }].concat(opts), x.rule ? x.rule.anchor : '', tc('structure.openTo'), 'calcCtOpens', data(x))) +
-      srow(tc('structure.force'), sw(!!(x.rule && x.rule.force), 'calcCtForce', data(x), tc('structure.force')));
+      srow(tc('structure.force'), '<div class="calc-entry-ctls">' + (x.rule && x.rule.force ? muted(h(tc('structure.forcedNote', calcCtName(x.rule.anchor || ctPages(), label)))) : '') + sw(!!(x.rule && x.rule.force), 'calcCtForce', data(x), tc('structure.force')) + '</div>');
   }).join('') + '</div>';
   const trig = pdlEntryIds().filter(function (id) { const e = pdlEntry(id), sl = pdlSlotOf(id); return sl && pdlSlotBox(sl) === k && e && e.open && !e.open.ref && !e.open.action && !e.open.space; });
   if (!trig.length) return policy;
   return policy + '<div class="calc-sec"><div class="calc-sec-h">' + h(tc('structure.triggersHere')) + helpTip(tc('structure.helpTriggersHere')) + '</div>' + trig.map(function (id) {
-    const e = pdlEntry(id), o = pdlOpenOf(id), sl = pdlSlotOf(id), own = calcEntryOpenValue(e, o);
-    const dests = e.movable === false ? [] : slotBoxes.filter(function (b) { return b.slot === sl || !pdlDropWhy(id, sl, b.slot); });
-    const placeCtl = dests.length > 1
-      ? pick('calc-place-' + id, dests.map(function (b) { return { v: b.slot, label: b.label }; }), sl, tc('structure.placeIn'), 'calcEntryMove', ' data-id="' + h(id) + '"', { prefix: tc('structure.placeIn') })
-      : '';
-    const openCtl = o.forced
-      ? pick('calc-trig-' + id, opts, o.target || ctPages(), tc('structure.openTo'), '', '', { prefix: tc('structure.openTo'), disabled: true, tip: tc('structure.whyForcedTip') })
-      : pick('calc-trig-' + id, calcOpenOptions(e, opts, true), own, tc('structure.openTo'), 'calcTrigTo', ' data-id="' + h(id) + '"', { prefix: tc('structure.openTo') });
-    return srow(calcEntryLabel(e, id), '<div class="calc-entry-ctls">' + placeCtl + openCtl + '</div>');
+    const e = pdlEntry(id), sl = pdlSlotOf(id);
+    const dests = e.movable === false ? [] : slotBoxes.filter(function (b) { return b.slot !== sl && !pdlDropWhy(id, sl, b.slot); });
+    return srow(calcEntryLabel(e, id), '<div class="calc-entry-ctls">' + calcOpenCtl('calc-trig-', id, opts, calcEntryOpenValue(e, pdlOpenOf(id)), 'calcTrigTo', label) + calcMoveBtn(id, dests) + '</div>');
   }).join('') + '</div>';
+}
+function calcCtName(key, label) { const ct = pdlCtInfo(key); return ct ? label(ct.node) : key; }
+/* 一个按钮“开到哪”：强制时直接写出实际去处（灰字，悬停说怎么解开）；否则是下拉（跟随容器 / 浮窗 / 指定容器） */
+function calcOpenCtl(pre, id, opts, val, change, label) {
+  const e = pdlEntry(id), o = pdlOpenOf(id);
+  if (o.forced) {
+    return '<span class="t-m muted" data-tip="' + h(tc('structure.whyForcedTip')) + '">' + h(tc('structure.openTo')) + ' ' + h(calcCtName(o.target || ctPages(), label)) + '</span>';
+  }
+  return pick(pre + id, calcOpenOptions(e, opts, true), val, tc('structure.openTo'), change, ' data-id="' + h(id) + '"', { prefix: tc('structure.openTo') });
+}
+/* 移动：图标按钮，点开只列放得进去的容器；没有别处可去就不画 */
+function calcMoveBtn(id, dests) {
+  if (!dests.length) return '';
+  const menu = menuLive(dests.map(function (b) { return { label: b.label, act: 'calcEntryMoveTo', data: { id: id, to: b.slot } }; }));
+  return btn(tc('structure.moveTo'), { iconOnly: true, icon: 'move', sm: true, act: 'menu', data: ' data-menu="' + menu + '"' + MENU_DECL });
 }
 /* 改一处打开策略：内容容器的在主题文档的 slots 里，容器自己的在容器树上 */
 function calcOpensSet(kind, id, fn) {
@@ -228,11 +237,11 @@ A.calcCtForce = function (d) {
     return { anchor: def, as: REGION_TABS[def] ? 'beside' : 'cover', force: true };
   });
 };
-/* 把按钮本身挪到另一个容器的插槽里 */
-CHANGES.calcEntryMove = function (e) {
-  const id = e.target.dataset.id, to = e.target.value, from = pdlSlotOf(id);
-  if (!to || to === from || pdlDropWhy(id, from, to)) return;
-  if (pdlNodeMove(id, to)) { render(true); calcDraw(); }
+/* 把按钮本身挪到另一个容器的插槽里（移动菜单的一项） */
+A.calcEntryMoveTo = function (d) {
+  const from = pdlSlotOf(d.id);
+  if (!d.to || d.to === from || pdlDropWhy(d.id, from, d.to)) return;
+  if (pdlNodeMove(d.id, d.to)) { render(true); calcDraw(); }
 };
 /* 按钮跟随容器 = 去掉它自己的 anchor / depth / as；单独指定 = 浮窗或指定容器 */
 CHANGES.calcTrigTo = function (e) {
@@ -245,11 +254,7 @@ function calcHostsHtml(si, t, label) {
   if (!external.length) return '';
   const opts = calcOpenTargets(t, label);
   return '<div class="calc-sec"><div class="calc-sec-h">' + h(tc('structure.opensHere')) + helpTip(tc('structure.helpOpensHere')) + '</div>' + external.map(function (id) {
-    const e = pdlEntry(id), o = pdlOpenOf(id);
-    const ctl = o.forced
-      ? pick('calc-open-' + id, opts, o.target || si.node.key, tc('structure.openTo'), '', '', { prefix: tc('structure.openTo'), disabled: true, tip: tc('structure.whyForcedTip') })
-      : pick('calc-open-' + id, calcOpenOptions(e, opts, true), calcEntryOpenValue(e, o) || si.node.key, tc('structure.openTo'), 'calcOpenTo', ' data-id="' + h(id) + '"', { prefix: tc('structure.openTo') });
-    return srow(calcEntryLabel(e, id), ctl);
+    return srow(calcEntryLabel(pdlEntry(id), id), '<div class="calc-entry-ctls">' + calcOpenCtl('calc-open-', id, opts, calcEntryOpenValue(pdlEntry(id), pdlOpenOf(id)) || si.node.key, 'calcOpenTo', label) + '</div>');
   }).join('') + '</div>';
 }
 /* 同一个容器属性编辑器；根容器使用全局背景视图，子容器只编辑声明。 */

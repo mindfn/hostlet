@@ -300,7 +300,8 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
     sw: (_on: boolean, act: string, data: string, _label: string, off?: boolean) => `<input type="checkbox" data-act="${act}"${data}${off ? ' disabled' : ''}>`,
     muted: (t: string) => `<span>${t}</span>`,
     helpTip: () => '',
-    btn: (l: string) => `<button>${l}</button>`,
+    btn: (l: string, o?: { iconOnly?: boolean; data?: string }) => (o?.iconOnly ? `<button aria-label="${l}"${o.data ?? ''}></button>` : `<button>${l}</button>`),
+    MENU_DECL: ' data-menu-decl',
     moreBtn: () => '',
     seg: () => '<div></div>',
     ltree: () => '<div></div>',
@@ -349,14 +350,19 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
   assert.ok(!panelHtml.includes('t:hl.pdl.s022'), 'container labels must be translated, not raw i18n key');
   assert.ok(!panelHtml.includes('t:hl.pdl.s089'), 'workbench container label must be translated');
   assert.ok(panelHtml.includes('data-label="运维"'), 'renders localized 运维');
-  assert.ok(panelHtml.includes('id="calc-place-plugin:demo/panel.ops.topic"'), 'offers container placement selector');
-  assert.ok(panelHtml.includes('data-prefix="放在"'), 'location selector carries prefix label');
-  assert.ok(panelHtml.includes('id="calc-trig-plugin:demo/panel.ops.topic" data-change="" data-val="panel" data-prefix="开到" disabled'), 'forced entry shows disabled open selector with enforced target');
+  const opsMenu = new Script(`Object.keys(MENU_LIVE).map(function (k) { return MENU_LIVE[k]; }).find(function (items) { return items.some(function (it) { return it.act === 'calcEntryMoveTo' && it.data.id === 'plugin:demo/panel.ops.topic'; }); })`).runInContext(ctx) as { label: string; data: { to: string } }[];
+  assert.ok(opsMenu, 'offers a move menu for the entry');
+  assert.ok(opsMenu.some((it) => it.data.to === 'nav.workspace'), 'move menu lists the conversation sidebar');
+  assert.ok(!opsMenu.some((it) => it.data.to === 'panel.tools'), 'move menu leaves out the current container');
+  assert.ok(panelHtml.includes('aria-label="移到其他容器"'), 'move is an icon button labelled for its action');
+  assert.ok(!panelHtml.includes('id="calc-trig-plugin:demo/panel.ops.topic"'), 'forced entry has no open selector');
+  assert.match(panelHtml, /data-tip="容器已开启「强制」[^"]*">开到 [^<]+<\/span>/, 'forced entry states its enforced target as text');
+  assert.ok(panelHtml.includes('已统一开到'), 'force switch explains the enforced target');
   assert.ok(!panelHtml.includes('开在这里的按钮'), 'does not duplicate panel entries under opensHere');
 
-  // 2. Move ops from panel.tools to nav.workspace via calcEntryMove, then click -> opens standalone ops page!
+  // 2. Move ops from panel.tools to nav.workspace via the move menu, then click -> opens standalone ops page!
   new Script(`
-    CHANGES.calcEntryMove({ target: { dataset: { id: 'plugin:demo/panel.ops.topic' }, value: 'nav.workspace' } });
+    A.calcEntryMoveTo({ id: 'plugin:demo/panel.ops.topic', to: 'nav.workspace' });
     pdlOpenSpec({ ref: 'plugin:demo/panel.ops.topic' });
   `).runInContext(ctx);
   assert.equal(new Script(`pdlSlotOf('plugin:demo/panel.ops.topic')`).runInContext(ctx), 'nav.workspace');
