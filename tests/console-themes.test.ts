@@ -355,8 +355,7 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
   assert.ok(opsMenu.some((it) => it.data.to === 'nav.workspace'), 'move menu lists the conversation sidebar');
   assert.ok(!opsMenu.some((it) => it.data.to === 'panel.tools'), 'move menu leaves out the current container');
   assert.ok(panelHtml.includes('aria-label="移到其他容器"'), 'move is an icon button labelled for its action');
-  assert.ok(!panelHtml.includes('id="calc-trig-plugin:demo/panel.ops.topic"'), 'forced entry has no open selector');
-  assert.match(panelHtml, /data-tip="打开位置 · 容器已开启「强制」[^"]*">工作台<\/span>/, 'forced entry states its enforced target as text, explained on hover');
+  assert.match(panelHtml, /id="calc-trig-plugin:demo\/panel\.ops\.topic" data-change="" data-val="panel" disabled data-tip="打开位置 · 容器已开启「强制」/, 'forced entry shows the same select, disabled, with the enforced target');
   assert.ok(!panelHtml.includes('开在这里的按钮'), 'does not duplicate panel entries under opensHere');
 
   // 2. Move ops from panel.tools to nav.workspace via the move menu, then click -> opens standalone ops page!
