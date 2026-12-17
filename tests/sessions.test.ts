@@ -155,12 +155,59 @@ test('agy cancels the superseding request and keeps the first segment usage', as
   assert.deepEqual(events.filter((event) => event.type === 'turn_end'), [{ type: 'turn_end', turn: turn!.id, outcome: 'canceled' }]);
 });
 
+test('agy waits for an unconfirmed append when the current owner fails', async (test) => {
+  const { t, turns, say, saw, outside, events, first } = await supersedeScene(test, 'unconfirmed');
+  await until(() => saw('Started the first request.'), 'first prompt');
+  const second = say('Take over', first.id);
+  await until(() => saw('Append awaiting confirmation.'), 'initial error with append still pending');
+  assert.equal(turns()[0]?.status, 'running');
+  outside.release();
+  await until(() => !!turns()[0]?.endedAt, 'the append to confirm and finish');
+  const [turn] = turns();
+  assert.equal(turns().length, 1);
+  assert.equal(turn!.status, 'completed');
+  assert.equal(turn!.usage?.inputTokens, 432);
+  assert.deepEqual(t.messages.get(turn!.replyId)!.read, [first.id, second.id]);
+  assert.equal(events.filter(event => event.type === 'turn_end').length, 1);
+});
+
+test('agy ends on the accepted append even when the original prompt never replies', async (test) => {
+  const { t, turns, say, saw, events, first } = await supersedeScene(test, 'missing');
+  await until(() => saw('Started the first request.'), 'first prompt');
+  const second = say('Take over', first.id);
+  await until(() => saw('Newest request answered.'), 'append result');
+  await until(() => !!turns()[0]?.endedAt, 'owner to end without the old prompt');
+  const [turn] = turns();
+  assert.equal(turns().length, 1);
+  assert.equal(turn!.status, 'completed');
+  assert.equal(turn!.usage?.inputTokens, 307);
+  assert.deepEqual(t.messages.get(turn!.replyId)!.read, [first.id, second.id]);
+  assert.equal(events.filter(event => event.type === 'turn_end').length, 1);
+});
+
+test('agy reports an append error before a late superseded reply and does not redeliver the append', async (test) => {
+  const { t, turns, say, saw, outside, events, first } = await supersedeScene(test, 'protocol-error');
+  await until(() => saw('Started the first request.'), 'first prompt');
+  const second = say('Take over', first.id);
+  await until(() => !!turns()[0]?.endedAt, 'owner failure before releasing the old reply');
+  const [turn] = turns();
+  assert.equal(turn!.status, 'failed');
+  assert.equal(turn!.error, 'Latest prompt reported an error');
+  assert.deepEqual(t.messages.get(turn!.replyId)!.terminal, { status: 'failed', reason: turn!.error });
+  assert.deepEqual(turn!.trace?.delivered, [first.id, second.id]);
+  outside.release();
+  say('Next turn', first.id);
+  await until(() => turns().length >= 2 && turns().every(item => item.endedAt), 'following turn');
+  assert.equal(turns().length, 2);
+  assert.equal(turns().find(item => item.id !== turn!.id)?.status, 'completed');
+  assert.equal(events.filter(event => event.type === 'turn_end').length, 2);
+});
+
 for (const [mode, marker, reason] of [
   ['step-error', 'Continued after append 1.', /Error 404/],
   ['rpc-error', 'Continued after append 1.', /Latest prompt failed/],
-  ['protocol-error', 'Newest request answered.', /Latest prompt reported an error/],
 ] as const) {
-  test(`agy reports ${mode} from the latest prompt after all replies settle`, async (test) => {
+  test(`agy reports ${mode} from the latest prompt after the first has yielded`, async (test) => {
     const { t, turns, say, saw, outside, events, first } = await supersedeScene(test, mode);
     await until(() => saw('Started the first request.'), 'the first prompt to stream');
     say('Added before failure', first.id);

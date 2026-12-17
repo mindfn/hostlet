@@ -191,7 +191,7 @@ type RawUsage = Usage & { thoughtTokens?: number };
 type SupersedePrompts = {
   sent: number;
   owner: number;
-  pending: number;
+  pending: number; // Diagnostic only: superseded prompts need not reply.
   ownerOutcome?: PromptOutcome;
   appending?: PendingAppend;
   tokens: RawUsage;
@@ -269,11 +269,16 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
   };
   const asks = new Map<string, number | string>();
 
+  const logPrompt = (id: string, prompts: SupersedePrompts, event: string) => {
+    ctx.log(`ACP supersede turn=${id} ${event} owner=${prompts.owner} pending=${prompts.pending}`);
+  };
+
   const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
     if (!turn) return;
     turn.reply?.flush(ctx, turn.id, true);
     clearTimeout(turn.retry);
     const id = turn.id;
+    if (turn.prompts) logPrompt(id, turn.prompts, `end=${outcome}`);
     const pendingAppend = turn.prompts?.appending;
     if (pendingAppend) turn.prompts!.appending = undefined;
     turn = undefined;
@@ -503,15 +508,18 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       prompts.pending++;
       if (attempt !== undefined) prompts.owner = sequence;
       if (pendingAppend) prompts.appending = { sequence, resolve: pendingAppend.resolve, reject: pendingAppend.reject };
+      logPrompt(current.id, prompts, `sent=${sequence}`);
     }
 
     const undoSplit = attempt === undefined ? current.reply?.split(true) : undefined;
     const settle = (outcome: PromptOutcome) => {
       // stop() owns the final outcome once the host has decided to end the process.
       if (turn !== current || stopping) return;
-      if ('error' in outcome) undoSplit?.();
+      const superseded = prompts && sequence < prompts.owner;
+      if ('error' in outcome && !superseded) undoSplit?.();
       if (prompts) {
         prompts.pending--;
+        logPrompt(current.id, prompts, `reply=${sequence}`);
         // A busy first prompt can be retried while it is still the only prompt for this turn.
         if ('error' in outcome && attempt !== undefined && attempt < BUSY_RETRY_MS.length &&
           prompts.sent === sequence && isBusy(outcome.error)) {
@@ -521,30 +529,44 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           }, BUSY_RETRY_MS[attempt]);
           return;
         }
+        // A superseded reply can add usage until turn_end, but must never start a second failure check.
+        const usage = recordUsage(current, 'result' in outcome ? usageOf(outcome.result?.usage) : undefined, true);
+        if (superseded) return;
         const appending = prompts.appending;
-        if (appending?.sequence === sequence) {
+        const accept = (append: PendingAppend, result?: PromptOutcome) => {
           prompts.appending = undefined;
+          logPrompt(current.id, prompts, `accepted=${append.sequence}`);
+          prompts.owner = append.sequence;
+          prompts.ownerOutcome = result;
+          logPrompt(current.id, prompts, `handoff=${append.sequence}`);
+          append.resolve();
+        };
+        if (appending?.sequence === sequence) {
           if ('error' in outcome) {
+            prompts.appending = undefined;
             appending.reject(outcome.error);
           } else if (outcome.result?.stopReason === 'cancelled' && (current.interrupting || prompts.ownerOutcome)) {
+            prompts.appending = undefined;
             appending.reject(new Error('这一轮已取消，未能追加'));
           } else {
-            prompts.owner = sequence;
-            prompts.ownerOutcome = outcome;
-            appending.resolve();
+            accept(appending, outcome);
           }
-        } else if (sequence === prompts.owner) {
-          if (appending && 'result' in outcome && outcome.result?.stopReason === 'end_turn') {
-            prompts.appending = undefined;
-            prompts.owner = appending.sequence;
-            prompts.ownerOutcome = undefined;
-            appending.resolve();
-          } else {
-            prompts.ownerOutcome = outcome;
-          }
+        } else if (appending && 'result' in outcome && outcome.result?.stopReason === 'end_turn') {
+          accept(appending);
+        } else {
+          prompts.ownerOutcome = outcome;
         }
-        const usage = recordUsage(current, 'result' in outcome ? usageOf(outcome.result?.usage) : undefined, true);
-        if (prompts.pending === 0) finishPrompt(current, prompts.ownerOutcome!, usage);
+        const terminal = prompts.ownerOutcome;
+        if (!terminal || prompts.appending) return;
+        // The append result can itself confirm delivery. Let append()'s awaiters commit
+        // the accepted input before turn_end, even if both replies arrived in one read.
+        if (pendingAppend) {
+          setImmediate(() => {
+            if (turn === current && !stopping) finishPrompt(current, terminal, recordUsage(current, undefined));
+          });
+        } else {
+          finishPrompt(current, terminal, usage);
+        }
         return;
       }
 
@@ -686,7 +708,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
             if (current.retry) throw new Error('这一轮正在等待重试');
             if (asks.size > 0) throw new Error('这一轮正在等待权限确认');
             if (current.prompts) {
-              if (current.prompts.ownerOutcome || current.prompts.pending === 0) throw new Error('这一轮现在不能追加');
+              if (current.prompts.ownerOutcome) throw new Error('这一轮现在不能追加');
               if (current.prompts.appending) throw new Error('上一条追加尚未确认');
               const pending = Promise.withResolvers<void>();
               run(current, input, undefined, pending);
