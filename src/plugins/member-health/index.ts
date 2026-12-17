@@ -246,7 +246,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         }
         for (const notice of notices.list()) {
           if (!notice.key?.startsWith(noticePrefix)) continue;
-          if ((notice.group === groupKey || notice.key === groupKey) && !desiredKeys.has(notice.key)) {
+          if (notice.group === groupKey && !desiredKeys.has(notice.key)) {
             notices.removeKey(notice.key);
           }
         }
@@ -445,9 +445,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
       const refresh = () => {
         const ids = new Set(saved.map(({ memberId }) => memberId));
         for (const notice of notices.list()) {
-          if (!notice.key?.startsWith(noticePrefix)) continue;
-          if (notice.from.kind === 'member') ids.add(notice.from.id);
-          else if (notice.group?.startsWith(noticePrefix)) ids.add(notice.group.slice(noticePrefix.length));
+          if (notice.key?.startsWith(noticePrefix)) ids.add((notice.from as { kind: 'member'; id: string }).id);
         }
         for (const memberId of ids) publish(memberId);
         for (const notice of notices.list()) {
