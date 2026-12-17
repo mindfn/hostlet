@@ -1538,6 +1538,44 @@ test('a plan waiting on the owner without acceptance items gets a confirmation c
   assert.equal(stored(returned).acceptance, undefined, 'a confirmation records no acceptance items');
 });
 
+test('a confirmation card lists every open item, takes a new revision when one changes, and says what it released', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Delivery' });
+  const cards = t.host.runtime.get('cards');
+  const { body } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Mixed checks', doc: summaryDoc(topic), acceptance: [
+    { entry: 'tests', action: 'run', result: 'green', by: 'self' },
+    { entry: 'console', action: 'open', result: 'looks right', by: 'owner' },
+  ] });
+  const id = body.id as string;
+  await api(t, 'POST', '/api/plans/' + id + '/start', { topic: topic.id, member: ann.id });
+  await api(t, 'PATCH', '/api/plans/' + id, { waiting: { on: 'owner', why: '看一下控制台' } });
+  const card = () => cards.pending({ topicId: topic.id }).find((m) => m.parts[0]?.type === 'card');
+  await until(() => !!card(), 'the confirmation card');
+  const first = card()!, part = first.parts[0]!;
+  assert.ok(part.type === 'card');
+  assert.match(part.body!, /还有 2 项验收未通过[\s\S]*green[\s\S]*looks right/);
+  // Editing an open item gives the card a new revision; the earlier one cannot close the plan.
+  const items = (await api(t, 'GET', '/api/plans/' + id)).body.acceptance;
+  await api(t, 'PATCH', '/api/plans/' + id, { acceptance: [{ ...items[0], result: 'all green' }, items[1]].map(({ id: itemId, entry, action, result, by }) => ({ id: itemId, entry, action, result, by })) });
+  await until(() => { const now = card()?.parts[0]; return now?.type === 'card' && now.rev > part.rev; }, 'a new revision');
+  assert.equal((await api(t, 'POST', '/api/cards/' + first.id + '/answer', { rev: part.rev, approved: true })).status, 409);
+  const current = card()!.parts[0]!;
+  assert.ok(current.type === 'card');
+  assert.match(current.body!, /all green/);
+  const answered = await api(t, 'POST', '/api/cards/' + first.id + '/answer', { rev: current.rev, approved: true });
+  assert.equal(answered.status, 200);
+  const plan = () => kept(t, topic.id).find((p) => p.id === id)!;
+  await until(() => plan().state === 'done', 'closed');
+  assert.equal(plan().trail.at(-1)!.why, '机主确认结项（放行 2 项未通过验收项）');
+  await until(() => { const p = t.messages.get(first.id)!.parts[0]; return p?.type === 'card' && !!p.outcome; }, 'the card receipt');
+  const done = t.messages.get(first.id)!.parts[0]!;
+  assert.ok(done.type === 'card');
+  assert.equal(done.outcome?.text, '已确认结项，放行 2 项未通过验收项');
+});
+
 test('a failed or deleted idle reminder is attempted again only after new work stalls', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
@@ -1871,7 +1909,7 @@ test('the closeout card carries the statement, returns work to the assignee and 
   await until(() => pending().length === 1, 'the owner gets a confirmation card at once');
   const early = currentCard();
   assert.ok(early.part.title?.startsWith('确认结项'));
-  assert.match(early.part.body!, /还有 1 项验收未通过/);
+  assert.match(early.part.body!, /还有 2 项验收未通过/, 'every open item is on the card, the owner one included');
   await set({ check: { id: self, state: 'passed' } });
   await until(() => currentCard().part.title?.startsWith('结项验收'), 'the same card turns into the closeout card');
   const first = currentCard();
@@ -3785,6 +3823,9 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
     id: plan.id, where: cardMsg.id, waiting: { on: '@me', why: '请选方案 A/B' },
   });
   assert.equal((await api(t, 'GET', '/api/plans')).body[0].waiting?.on, 'owner');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(!t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card')),
+    'a wait asked on a pending card keeps that card as the only entry: no confirmation card on top');
 
   // Owner answers the choice card -> waiting clears automatically and wakes Ann!
   const cardPart = cardMsg.parts.find((p) => p.type === 'card');

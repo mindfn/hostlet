@@ -1182,7 +1182,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       // otherwise the owner confirms the whole delivery, and any item still open for others is listed on the card.
       if (!pending.length || pending.some((item) => item.by !== 'owner') || versions.includes(undefined)) {
         const request = plan.waiting.where && availableMessage(plan.waiting.where, OWNER_ID) ? plan.waiting.where : undefined;
-        const open = pending.filter((item) => item.by !== 'owner' || !versions[pending.indexOf(item)]);
+        // A wait asked on a card (a choice, an approval) is answered there: that card is the owner's entry, not a second one.
+        const asked = request ? messages.stored(request.split('/')[1]!) : undefined;
+        if (asked?.parts.some((part) => part.type === 'card' && part.state === 'pending')) return;
+        // Every item still open is on the card, and its exact wording is in the card data: a changed item is a new revision.
+        const open = pending;
         return {
           kind: ACCEPTANCE_CARD, title: `确认结项 · ${plan.title}`, by: assignee,
           body: [
@@ -1196,7 +1200,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             ...(assignee ? [{ label: '负责人', value: nameOf(assignee) }] : []),
             { label: '等你自', value: new Date(plan.waiting.since).toISOString().slice(0, 16).replace('T', ' ') },
           ] }],
-          data: { plan: plan.id, since: plan.waiting.since, seq: plan.waiting.seq ?? 1, confirm: true, open: open.map((item) => item.id) },
+          data: { plan: plan.id, since: plan.waiting.since, seq: plan.waiting.seq ?? 1, confirm: true, open: open.map((item) => acceptanceLine(item, running)) },
           approve: '确认结项', reject: '退回继续处理',
         };
       }
@@ -1217,7 +1221,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       card.title === next.title && card.body === next.body && card.by === next.by
       && isDeepStrictEqual(card.data, next.data) && isDeepStrictEqual(card.items, next.items);
     const cardPlan = (card: AcceptancePart) => typeof card.data?.plan === 'string' ? ledger.get(card.data.plan) : undefined;
-    const acceptanceResult = (approved?: boolean) => ({ ok: true, text: approved ? '验收通过，规划已结项' : '已退回，规划继续进行' });
+    const acceptanceResult = (approved?: boolean, done = '验收通过，规划已结项') => ({ ok: true, text: approved ? done : '已退回，规划继续进行' });
     const useAcceptanceAnswer = ({ message, answer }: Answered) => {
       syncConsoleVersion();
       const card = acceptancePart(message)!;
@@ -1225,7 +1229,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const where = address.message(message.topicId, message.id);
       const applied = located?.plan.trail.some((step) => step.where === where && step.at === answer.at && step.by === answer.by
         && step.what === (answer.approved ? 'done' : 'continued'));
-      if (applied) return acceptanceResult(answer.approved);
+      if (applied) return acceptanceResult(answer.approved, card.data?.confirm === true ? '已确认结项' : undefined);
       const asked = located && acceptanceCard(located.topic, located.plan);
       if (answer.by !== OWNER_ID || !located || !asked || acceptancePlace(located.plan) !== where || !sameAcceptanceCard(card, asked)) {
         return { ok: false, text: '规划或验收环境已更新，请查看当前的结项验收' };
@@ -1249,7 +1253,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const doneWhy = confirm ? (released ? `机主确认结项（放行 ${released} 项未通过验收项）` : '机主确认结项') : '机主验收通过';
       next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? doneWhy : (answer.text?.trim() ? `机主退回：${answer.text.trim()}` : '机主退回验收') });
       replace(topic, plan, next);
-      return acceptanceResult(answer.approved);
+      return acceptanceResult(answer.approved, confirm ? (released ? `已确认结项，放行 ${released} 项未通过验收项` : '已确认结项') : undefined);
     };
     const syncAcceptanceCard = (home: Topic, plan: Plan) => {
       const cards = ctx.when('cards');
