@@ -231,10 +231,10 @@ export function registerConsoleBundles(ctx: Ctx, consoleDir: string): void {
   }
 
   const entry = ctx.get('entry');
-  for (const path of ['/', '/index.html']) {
-    ctx.effect(entry.route('GET', path, ({ query, res }) => serveIndex(query, res, false)));
-    ctx.effect(entry.route('HEAD', path, ({ query, res }) => serveIndex(query, res, true)));
-  }
+  ctx.effect(entry.route('GET', '/', ({ query, res }) => serveIndex(query, res, false)));
+  ctx.effect(entry.route('HEAD', '/', ({ query, res }) => serveIndex(query, res, true)));
+  ctx.effect(entry.route('GET', '/index.html', ({ query, res }) => serveIndex(query, res, false)));
+  ctx.effect(entry.route('HEAD', '/index.html', ({ query, res }) => serveIndex(query, res, true)));
   ctx.effect(entry.route('GET', '/assets/:file', ({ params, raw, res }) => serveAsset(params.file!, raw, res, false)));
   ctx.effect(entry.route('HEAD', '/assets/:file', ({ params, raw, res }) => serveAsset(params.file!, raw, res, true)));
 }
