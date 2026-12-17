@@ -26,7 +26,20 @@ function hlThemeWriteFlush() {
 }
 if (typeof THEME_DOCS !== 'undefined') {
   THEME_DOCS = {
-    read: function () { return hlFetch('GET', '/api/console/themes').then(function (r) { return (r && r.themes) || null; }).catch(function () { return null; }); },
+    read: function () {
+      return hlFetch('GET', '/api/console/themes').then(function (r) {
+        if (r && r.themes) return r.themes;
+        const local = store.get('pdl-themes-v1', null);
+        if (!local || typeof local.active !== 'string' || !Array.isArray(local.customs)) return null;
+        const customs = local.customs.filter(function (c) { return c && c.id && c.name && c.base && c.full && !c.full.place; });
+        const active = customs.some(function (c) { return c.id === local.active; }) || !/^c\d/.test(local.active) ? local.active : 'sys:1';
+        const migrated = { active: active, customs: customs };
+        return hlFetch('PUT', '/api/console/themes', migrated).then(function () {
+          try { localStorage.removeItem(PDL_PREF_PREFIX + 'pdl-themes-v1'); } catch (e) { /* ignore */ }
+          return migrated;
+        }).catch(function () { return migrated; });
+      }).catch(function () { return null; });
+    },
     write: function (t) { hlThemeWritePending = pdlClone(t); return hlThemeWriteFlush(); }
   };
 }

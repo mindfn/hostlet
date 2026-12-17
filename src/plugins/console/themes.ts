@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { Readable } from 'node:stream';
 import {
   cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
@@ -610,11 +611,31 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       ? custom.full.layout.tree
       : isRecord(pack.pdl.layout) && isRecord(pack.pdl.layout.tree) ? pack.pdl.layout.tree : null);
     const tabsBoxes = new Set<string>();
+    const slotWithinContainer = (slotId: string, containerKey: string): boolean => {
+      if (!layoutTree) return false;
+      let hit = false;
+      walkLayoutTree(layoutTree, (n) => {
+        if (n.key !== containerKey) return;
+        walkLayoutTree(n, (desc) => {
+          if (Array.isArray(desc.slots) && desc.slots.includes(slotId)) hit = true;
+        });
+      });
+      return hit;
+    };
     if (layoutTree) {
       walkLayoutTree(layoutTree, (n) => {
         if (n.tabs && typeof n.key === 'string') tabsBoxes.add(n.key);
       });
     }
+    const viewDecl = (viewId: string): JsonRecord | null => {
+      if (isRecord(custom.full.views) && isRecord(custom.full.views[viewId])) return custom.full.views[viewId] as JsonRecord;
+      if (isRecord(pack.pdl.views) && isRecord(pack.pdl.views[viewId])) return pack.pdl.views[viewId] as JsonRecord;
+      for (const { fragment } of opts.fragments.values()) {
+        const views = (fragment as JsonRecord).views;
+        if (isRecord(views) && isRecord(views[viewId])) return views[viewId] as JsonRecord;
+      }
+      return null;
+    };
 
     const ownSlots = isRecord(custom.full.slots) ? custom.full.slots : (custom.full.slots = {});
     const ensureOwnSlot = (sid: string): JsonRecord => {
@@ -624,11 +645,16 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       ownSlots[sid] = copy;
       return copy;
     };
-    const findEntry = (id: string): { sid: string; idx: number; item: JsonRecord } => {
+    const findEntry = (id: string): { sid: string; idx: number; item: JsonRecord; effNode: JsonRecord | null } => {
+      const effNodeOf = (sid: string) => {
+        const slot = eff[sid];
+        const hit = Array.isArray(slot?.kids) ? slot.kids.find((k) => nodeIdOf(k) === id) : null;
+        return isRecord(hit) ? hit : null;
+      };
       for (const [sid, slot] of Object.entries(ownSlots)) {
         if (!isRecord(slot) || !Array.isArray(slot.kids)) continue;
         const idx = slot.kids.findIndex((k) => nodeIdOf(k) === id);
-        if (idx >= 0) return { sid, idx, item: slot.kids[idx] as JsonRecord };
+        if (idx >= 0) return { sid, idx, item: slot.kids[idx] as JsonRecord, effNode: effNodeOf(sid) };
       }
       for (const [sid, slot] of Object.entries(eff)) {
         if (sid in ownSlots) continue;
@@ -636,7 +662,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         const idx = slot.kids.findIndex((k) => nodeIdOf(k) === id);
         if (idx >= 0) {
           const own = ensureOwnSlot(sid);
-          return { sid, idx, item: (own.kids as JsonRecord[])[idx]! };
+          return { sid, idx, item: (own.kids as JsonRecord[])[idx]!, effNode: effNodeOf(sid) };
         }
       }
       throw new HttpError(404, `找不到入口 ${id}`);
@@ -650,6 +676,22 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         if (!Array.isArray(fromSlot.kids) || !Array.isArray(toSlot.kids)) {
           throw new HttpError(400, `插槽 ${op.toSlot} 不支持存放入口`);
         }
+        const meta = hit.effNode ?? hit.item;
+        if (meta.movable === false) throw new HttpError(400, `入口 ${op.id} 不允许移动`);
+        if (meta.move) {
+          const allowed = Array.isArray(meta.move) ? meta.move : [meta.move];
+          const ok = allowed.some((c) => typeof c === 'string' && (c === op.toSlot || slotWithinContainer(op.toSlot, c)));
+          if (!ok) throw new HttpError(400, `入口 ${op.id} 不能移动到插槽 ${op.toSlot}`);
+        }
+        const entryRow = meta.scope === 'row';
+        const targetRow = toSlot.scope === 'row';
+        if (entryRow !== targetRow) throw new HttpError(400, `入口 ${op.id} 与目标插槽 ${op.toSlot} 的作用域不匹配`);
+        if (toSlot.accepts === 'page') {
+          const openSpec = isRecord(hit.item.open) ? hit.item.open : (isRecord(meta.open) ? meta.open : null);
+          if (!openSpec || (!openSpec.page && !openSpec.node)) {
+            throw new HttpError(400, `插槽 ${op.toSlot} 只接收打开页面或视图的入口`);
+          }
+        }
         const [moved] = fromSlot.kids.splice(hit.idx, 1);
         if (op.after === null) {
           toSlot.kids.unshift(moved);
@@ -662,14 +704,17 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         }
       } else if (op.op === 'open') {
         const hit = findEntry(op.id);
-        const baseEff = eff[hit.sid];
-        const effNode = Array.isArray(baseEff?.kids) ? baseEff.kids.find((k) => nodeIdOf(k) === op.id) : null;
-        const prevOpen = isRecord(hit.item.open) ? clone(hit.item.open) : (isRecord(effNode) && isRecord(effNode.open) ? clone(effNode.open) : {});
+        const prevOpen = isRecord(hit.item.open) ? clone(hit.item.open) : (isRecord(hit.effNode?.open) ? clone(hit.effNode.open) : {});
         delete prevOpen.depth;
         if (!op.target) {
           delete prevOpen.anchor;
           delete prevOpen.as;
         } else if (op.target === 'float') {
+          const nodeName = typeof prevOpen.node === 'string' ? prevOpen.node : '';
+          const vd = nodeName ? viewDecl(nodeName) : null;
+          if (prevOpen.as !== 'float' && !(vd && vd.popup)) {
+            throw new HttpError(400, `入口 ${op.id} 对应的视图未声明 popup，不支持浮窗打开`);
+          }
           delete prevOpen.anchor;
           prevOpen.as = 'float';
         } else {
@@ -710,6 +755,33 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     const firstSegs = new Set(rawNames.map((n) => (n.includes('/') ? n.split('/')[0]! : '')));
     const stripPrefix = firstSegs.size === 1 && !firstSegs.has('') ? `${[...firstSegs][0]}/` : '';
 
+    const readZipEntryBounded = (zipEntry: JSZip.JSZipObject, remaining: number): Promise<Buffer> => new Promise((resolveBuf, rejectBuf) => {
+      const stream = zipEntry.nodeStream('nodebuffer') as Readable;
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      let done = false;
+      const fail = (err: Error) => {
+        if (done) return;
+        done = true;
+        stream.destroy();
+        rejectBuf(err);
+      };
+      stream.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > remaining) {
+          fail(new HttpError(413, '主题包解压体积超过 20 MB 上限'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
+      stream.on('end', () => {
+        if (done) return;
+        done = true;
+        resolveBuf(Buffer.concat(chunks, bytes));
+      });
+    });
+
     const files = new Map<string, Buffer>();
     let totalBytes = 0;
     for (let i = 0; i < entries.length; i++) {
@@ -717,9 +789,8 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       const rel = safeRelPath(relRaw);
       if (!rel) throw new HttpError(400, `主题包包含非法路径：${entries[i]!.name}`);
       if (rel.startsWith('__MACOSX/')) continue;
-      const content = await entries[i]!.async('nodebuffer');
+      const content = await readZipEntryBounded(entries[i]!, PACK_MAX_BYTES - totalBytes);
       totalBytes += content.length;
-      if (totalBytes > PACK_MAX_BYTES) throw new HttpError(413, '主题包解压体积超过 20 MB 上限');
       files.set(rel, content);
     }
 

@@ -86,6 +86,16 @@ test('console theme persistence, inspect, copy-on-write edit, entryOps, activate
   });
   assert.equal(badTok.status, 400);
 
+  // Reject invalid entryOps: action-only entry into accepts:'page' slot, and non-popup entry as float.
+  const badMove = await api(baseUrl, '/api/console/themes/edit', 'POST', {
+    entryOps: [{ op: 'move', id: 'new', toSlot: 'panel.tools' }],
+  });
+  assert.equal(badMove.status, 400);
+  const badFloat = await api(baseUrl, '/api/console/themes/edit', 'POST', {
+    entryOps: [{ op: 'open', id: 'plugin:ops/panel.ops.topic', target: 'float' }],
+  });
+  assert.equal(badFloat.status, 400);
+
   // Switch back to built-in system theme.
   const back = await api(baseUrl, '/api/console/themes/activate', 'POST', { id: 'sys:2' });
   assert.equal(back.status, 200);
@@ -367,4 +377,89 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
   const inboxFloatAgain = new Script(`pdlOpenOf('plugin:demo/open')`).runInContext(ctx) as { as: string; target: string | null };
   assert.equal(inboxFloatAgain.as, 'float');
   assert.equal(inboxFloatAgain.target, null);
+});
+
+test('boot THEME_DOCS.read migrates existing browser pdl-themes-v1 into host once when host has no themes yet', async () => {
+  const consoleRoot = new URL('../console/', import.meta.url);
+  const read = (rel: string) => fs.readFileSync(new URL(rel, consoleRoot), 'utf8');
+  const existing = {
+    active: 'c1001',
+    customs: [{ id: 'c1001', name: '我的老主题', skin: 'default', palette: 'cream', full: { style: { readSize: '16' } }, base: { v: 5, slots: {}, views: {} } }],
+  };
+  const prefs = new Map<string, string>([['pdl:pdl-themes-v1', JSON.stringify(existing)]]);
+  let hostThemes: unknown = null;
+  let putCalls = 0;
+
+  const ctx = createContext({
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Map,
+    Set,
+    Promise,
+    URL,
+    URLSearchParams,
+    location: { hash: '' },
+    history: { replaceState() {} },
+    window: { addEventListener() {} },
+    document: { addEventListener() {} },
+    localStorage: {
+      getItem: (k: string) => prefs.get(k) ?? null,
+      setItem: (k: string, v: string) => prefs.set(k, String(v)),
+      removeItem: (k: string) => prefs.delete(k),
+    },
+    PDL_PREF_PREFIX: 'pdl:',
+    store: {
+      get: (k: string, d: unknown) => {
+        const raw = prefs.get('pdl:' + k);
+        return raw == null ? d : JSON.parse(raw);
+      },
+      set: (k: string, v: unknown) => prefs.set('pdl:' + k, JSON.stringify(v)),
+    },
+    pdlClone: <T>(v: T): T => JSON.parse(JSON.stringify(v)),
+    hlFetch: async (method: string, path: string, body?: unknown) => {
+      if (method === 'GET' && path === '/api/console/themes') return { themes: hostThemes };
+      if (method === 'PUT' && path === '/api/console/themes') {
+        putCalls += 1;
+        hostThemes = body;
+        return body;
+      }
+      return {};
+    },
+    hlFail: () => {},
+    tc: (k: string) => k,
+    referenceLabelTarget: () => null,
+    referenceLabelMount: () => {},
+    REFERENCE_LABEL_SELECTOR: '',
+    MD_REF: {},
+    OWN: {},
+    treeMatch: () => {},
+    THEME_DOCS: null as unknown,
+    THEME_PACKS: null as unknown,
+    A: {},
+    onStart: () => {},
+    hlLoadShared: () => {},
+    hlListen: () => {},
+    applyThemeVals: () => {},
+    applyAssets: () => {},
+    openAddress: () => {},
+    hlTakeViewerQuote: () => null,
+  });
+
+  new Script(read('app/boot.js'), { filename: 'app/boot.js' }).runInContext(ctx);
+
+  // First boot: host returns null -> local pdl-themes-v1 is written to host and cleared from localStorage.
+  const first = await new Script(`THEME_DOCS.read()`).runInContext(ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(first)), existing);
+  assert.equal(putCalls, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(hostThemes)), existing);
+  assert.equal(prefs.has('pdl:pdl-themes-v1'), false, 'local key removed after one-time migration');
+
+  // Second boot: reads directly from host without writing again.
+  const second = await new Script(`THEME_DOCS.read()`).runInContext(ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(second)), existing);
+  assert.equal(putCalls, 1);
 });

@@ -159,7 +159,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(missing, /^没有 nope 这一组，有：/);
   const listed = missing.split('有：')[1]!.split('、').filter((name) => name !== 'memory_fts_tree').sort();
   assert.deepEqual(listed,
-    ['annotations', 'cards', 'channel', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
+    ['annotations', 'cards', 'channel', 'console', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
   const info = (await tool('host_api_info', { name: 'demo.echo' })).text;
   assert.match(info, /^demo\.echo — 把给的原样给回来/);
   assert.match(info, /"required":\["id"\]/);
@@ -696,6 +696,8 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'GET /api/cards/:id/image/:option',
     'GET /api/console/pdl',
     'GET /api/console/pdl/:plugin',
+    'GET /api/console/theme-packs/:id/asset/:path',
+    'GET /api/console/theme-packs/:id/export',
     'GET /api/events',
     'GET /api/i18n',
     'GET /api/members/:id/avatar/:file',
@@ -706,6 +708,7 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'GET /api/topics/:id/view/files/:path',
     'GET /api/topics/:id/works/content',
     'GET /mcp/:server',
+    'POST /api/console/theme-packs/upload',
     'POST /api/plugins/install/archive',
     'POST /api/topics/:id/attachments',
     'POST /mcp/:server',
