@@ -106,7 +106,7 @@ const docField = {
 const waitingInput = {
   ...object({
     on: { type: 'string', member: true, description: '在等的成员或机主' },
-    why: { type: 'string', description: '在等什么，一句话' },
+    why: { type: 'string', description: '在等什么，一句话。等机主时写清要机主验什么、在哪验，这句会原样出现在机主的确认卡上' },
     until: { type: 'string', description: '预期恢复时间（ISO 日期时间）；省略且对方额度受限时自动取其重置时间' },
   }, ['on', 'why']),
   type: ['object', 'null'],
@@ -165,6 +165,8 @@ const link = (label: string, to: string) => `[${label.replace(/\[/g, '［').repl
 const planAddress = (plan: Plan) => address.item('plans', plan.id);
 const planLink = (plan: Plan) => link(`「${plan.title}」`, planAddress(plan));
 const ACCEPTANCE_CARD = 'approval.plan-acceptance';
+/** The single item of a card on which the owner confirms a whole delivery rather than checking items one by one. */
+const CONFIRM_ITEM = 'confirm';
 const acceptancePlace = (plan: Plan) => plan.trail.findLast(({ what }) => what === 'acceptanceAsked')?.where;
 type AcceptancePart = Extract<Message['parts'][number], { type: 'card' }>;
 const acceptancePart = (message?: Message) => message?.parts.find((part): part is AcceptancePart => part.type === 'card' && part.kind === ACCEPTANCE_CARD);
@@ -1173,10 +1175,31 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const work = topics.get(plan.at);
       if (home.archivedAt !== null || home.deletedAt !== null || work?.archivedAt !== null || work.deletedAt !== null) return;
       const pending = unmet(plan.acceptance, running);
-      if (!pending.length || pending.some((item) => item.by !== 'owner')) return;
-      const versions = pending.map(({ target }) => target?.plugin ? running.plugins[target.plugin] : target ? running.commit : null);
-      if (versions.includes(undefined)) return;
       const statement = plan.statement && documentSource({ resource: plan.statement }).url;
+      const assignee = assigneeOf(plan);
+      const versions = pending.map(({ target }) => target?.plugin ? running.plugins[target.plugin] : target ? running.commit : null);
+      // A plan waiting on the owner always has a card. Only owner items with known versions are checked one by one;
+      // otherwise the owner confirms the whole delivery, and any item still open for others is listed on the card.
+      if (!pending.length || pending.some((item) => item.by !== 'owner') || versions.includes(undefined)) {
+        const request = plan.waiting.where && availableMessage(plan.waiting.where, OWNER_ID) ? plan.waiting.where : undefined;
+        const open = pending.filter((item) => item.by !== 'owner' || !versions[pending.indexOf(item)]);
+        return {
+          kind: ACCEPTANCE_CARD, title: `确认结项 · ${plan.title}`, by: assignee,
+          body: [
+            planLink(plan),
+            `要你确认：${plan.waiting.why}`,
+            request && link('打开交单', request),
+            statement && link('打开验收声明', statement),
+            open.length ? `还有 ${open.length} 项验收未通过，确认结项即由你直接放行：\n${open.map((item) => `- ${acceptanceLine(item, running)}`).join('\n')}` : '',
+          ].filter(Boolean).join('\n\n'),
+          items: [{ id: CONFIRM_ITEM, title: plan.waiting.why, fields: [
+            ...(assignee ? [{ label: '负责人', value: nameOf(assignee) }] : []),
+            { label: '等你自', value: new Date(plan.waiting.since).toISOString().slice(0, 16).replace('T', ' ') },
+          ] }],
+          data: { plan: plan.id, since: plan.waiting.since, seq: plan.waiting.seq ?? 1, confirm: true, open: open.map((item) => item.id) },
+          approve: '确认结项', reject: '退回继续处理',
+        };
+      }
       return {
         kind: ACCEPTANCE_CARD, title: `结项验收 · ${plan.title}`, by: assigneeOf(plan),
         body: [planLink(plan), plan.waiting.why, statement && link('打开验收声明', statement)].filter(Boolean).join('\n\n'),
@@ -1210,18 +1233,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const { topic, plan } = located;
       const next: Plan = { ...plan, trail: [...plan.trail] };
       const step = { at: answer.at, by: answer.by, where };
-      for (const { id } of asked.items!) {
+      const confirm = asked.data?.confirm === true;
+      for (const { id } of confirm ? [] : asked.items!) {
         const { items, item, receipt } = checkAcceptance(next.acceptance!, { id: id!, state: answer.approved ? 'passed' : 'failed', note: answer.text },
           { id: answer.by, owner: true }, running, answer.at);
         next.acceptance = items;
         next.trail.push({ ...step, what: 'checked', check: receipt, why: acceptanceLine(item) });
       }
-      if (answer.approved && unmet(next.acceptance, running).length) return { ok: false, text: '还有待验收项，请查看当前的结项验收' };
+      if (!confirm && answer.approved && unmet(next.acceptance, running).length) return { ok: false, text: '还有待验收项，请查看当前的结项验收' };
+      const released = confirm && answer.approved ? unmet(next.acceptance, running).length : 0;
       delete next.waiting;
       delete next.reminder;
       delete next.reminderSeq;
       if (answer.approved) next.state = 'done';
-      next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? '机主验收通过' : '机主退回验收' });
+      const doneWhy = confirm ? (released ? `机主确认结项（放行 ${released} 项未通过验收项）` : '机主确认结项') : '机主验收通过';
+      next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? doneWhy : (answer.text?.trim() ? `机主退回：${answer.text.trim()}` : '机主退回验收') });
       replace(topic, plan, next);
       return acceptanceResult(answer.approved);
     };
