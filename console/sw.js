@@ -3,6 +3,9 @@ const PREFIX = 'hostlet-shell-';
 const CACHE = PREFIX + new URL(self.location.href).searchParams.get('v');
 const ASSETS = ['/app/pwa.js', '/pdl/library/css/access.css', '/apple-touch-icon.png'];
 const PAGES = ['/', '/index.html'];
+// Explicit pass-through for content-hashed console bundles lets iOS Safari reuse its HTTP disk cache
+// without ever storing authenticated assets in Cache Storage.
+const BUNDLE = /^\/assets\/console\.[0-9a-f]{12}\.(?:css|js)$/;
 
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(CACHE);
@@ -36,4 +39,5 @@ self.addEventListener('fetch', event => {
   if (url.origin !== self.location.origin) return;
   const page = req.mode === 'navigate' && PAGES.includes(url.pathname);
   if (page || (!url.search && ASSETS.includes(url.pathname))) event.respondWith(shell(req, page));
+  else if (!url.search && BUNDLE.test(url.pathname)) event.respondWith(fetch(req));
 });

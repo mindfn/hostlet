@@ -41,6 +41,7 @@ test('worker caches only the public preamble, leaving API, project and plugin re
       return bytes && new Response(bytes.toString());
     },
   };
+  let cacheOpens = 0;
   runInNewContext(asset('sw.js').toString(), {
     URL, Response, Request: class extends Request {
       constructor(path: string, init: RequestInit) { super(new URL(path, origin), init); }
@@ -52,12 +53,12 @@ test('worker caches only the public preamble, leaving API, project and plugin re
     },
     caches: {
       keys: () => ['hostlet-shell-old', 'other-app', 'hostlet-shell-candidate'],
-      open(key: string) { assert.equal(key, 'hostlet-shell-candidate'); return cache; },
+      open(key: string) { assert.equal(key, 'hostlet-shell-candidate'); cacheOpens++; return cache; },
       delete(key: string) { removed.push(key); },
     },
-    fetch() {
-      if (!online) throw new Error('offline');
-      return new Response('network');
+    fetch(req: { url?: string }) {
+      if (!online) return Promise.reject(new Error('offline'));
+      return Promise.resolve(new Response(req?.url ? 'network:' + new URL(req.url).pathname : 'network'));
     },
   });
   async function lifecycle(name: string) {
@@ -76,8 +77,27 @@ test('worker caches only the public preamble, leaving API, project and plugin re
   await lifecycle('activate');
   assert.deepEqual(removed, ['hostlet-shell-old']);
   assert.deepEqual([...cached.keys()].sort(), ['/app/pwa.js', '/apple-touch-icon.png', '/index.html', '/pdl/library/css/access.css']);
-  assert.equal(await (await request('/'))!.text(), 'network');
+  assert.equal(await (await request('/'))!.text(), 'network:/');
+  // Same-origin content-hashed console bundles pass straight through fetch() without touching Cache Storage,
+  // preserving iOS Safari's HTTP disk cache reuse while keeping Cache Storage strictly public-shell-only.
+  const opensBefore = cacheOpens;
+  assert.equal(await (await request('/assets/console.0123456789ab.css', 'no-cors'))!.text(), 'network:/assets/console.0123456789ab.css');
+  assert.equal(await (await request('/assets/console.abcdef012345.js', 'no-cors'))!.text(), 'network:/assets/console.abcdef012345.js');
+  assert.equal(cacheOpens, opensBefore, 'bundle pass-through must never open or write Cache Storage');
+  assert.deepEqual([...cached.keys()].sort(), ['/app/pwa.js', '/apple-touch-icon.png', '/index.html', '/pdl/library/css/access.css']);
+  for (const skip of [
+    '/assets/console.0123456789ab.js?v=1',
+    '/assets/console.short.js',
+    '/assets/console.0123456789ab.map',
+    '/assets/other.js',
+    'https://other.test/assets/console.0123456789ab.js',
+  ]) {
+    assert.equal(request(skip, 'no-cors'), undefined, skip);
+  }
+  assert.equal(request('/assets/console.0123456789ab.js', 'cors', 'POST'), undefined);
   online = false;
+  await assert.rejects(request('/assets/console.0123456789ab.js', 'no-cors')!, /offline/);
+  assert.equal(cacheOpens, opensBefore, 'offline bundle failure must not fall back to Cache Storage');
   for (const path of ['/api', '/api/pair', '/api/events', '/api/topics/topic/works/content', '/p/topic/0/', '/member-icons/x.png',
     '/plugin/', '/custom/index.html', 'https://other.test/', '/app/api.js', '/app/pwa.js?private']) {
     assert.equal(request(path), undefined, path);
