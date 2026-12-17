@@ -1201,7 +1201,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             { label: '等你自', value: new Date(plan.waiting.since).toISOString().slice(0, 16).replace('T', ' ') },
           ] }],
           data: { plan: plan.id, since: plan.waiting.since, seq: plan.waiting.seq ?? 1, confirm: true, open: open.map((item) => acceptanceLine(item, running)) },
-          approve: '确认结项', reject: '退回继续处理',
+          approve: '确认结项', reject: '答复并交回负责人',
         };
       }
       return {
@@ -1251,7 +1251,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       delete next.reminderSeq;
       if (answer.approved) next.state = 'done';
       const doneWhy = confirm ? (released ? `机主确认结项（放行 ${released} 项未通过验收项）` : '机主确认结项') : '机主验收通过';
-      next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? doneWhy : (answer.text?.trim() ? `机主退回：${answer.text.trim()}` : '机主退回验收') });
+      next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? doneWhy : (answer.text?.trim() ? `${confirm ? '机主答复并交回' : '机主退回'}：${answer.text.trim()}` : confirm ? '机主交回负责人' : '机主退回验收') });
       replace(topic, plan, next);
       return acceptanceResult(answer.approved, confirm ? (released ? `已确认结项，放行 ${released} 项未通过验收项` : '已确认结项') : undefined);
     };

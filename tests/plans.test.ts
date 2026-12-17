@@ -1534,7 +1534,7 @@ test('a plan waiting on the owner without acceptance items gets a confirmation c
   assert.equal((await answer(cardOf(returned)!.id, false, '不清楚要验什么，写清入口和步骤')).status, 200);
   await until(() => !stored(returned).waiting, 'sending back clears the wait');
   assert.equal(stored(returned).state, 'doing');
-  assert.equal(stored(returned).trail.at(-1)!.why, '机主退回：不清楚要验什么，写清入口和步骤');
+  assert.equal(stored(returned).trail.at(-1)!.why, '机主答复并交回：不清楚要验什么，写清入口和步骤');
   assert.equal(stored(returned).acceptance, undefined, 'a confirmation records no acceptance items');
 });
 
