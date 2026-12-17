@@ -198,7 +198,7 @@ function calcPolicyHtml(si, t, label) {
   const data = function (x) { return ' data-kind="' + x.kind + '" data-id="' + h(x.id) + '"'; };
   const policy = '<div class="calc-sec"><div class="calc-sec-h">' + h(tc('structure.openPolicy')) + helpTip(tc('structure.helpOpenPolicy')) + '</div>' + holders.map(function (x) {
     return srow(holders.length > 1 ? x.name : tc('structure.openTo'), pick('calc-opens-' + x.id, [{ v: '', label: tc('structure.openUnset') }].concat(opts), x.rule ? x.rule.anchor : '', tc('structure.openTo'), 'calcCtOpens', data(x))) +
-      srow(tc('structure.force'), sw(!!(x.rule && x.rule.force), 'calcCtForce', data(x), tc('structure.force'), !x.rule));
+      srow(tc('structure.force'), sw(!!(x.rule && x.rule.force), 'calcCtForce', data(x), tc('structure.force')));
   }).join('') + '</div>';
   const trig = pdlEntryIds().filter(function (id) { const e = pdlEntry(id), sl = pdlSlotOf(id); return sl && pdlSlotBox(sl) === k && e && e.open && !e.open.ref && !e.open.action && !e.open.space; });
   if (!trig.length) return policy;
@@ -206,11 +206,11 @@ function calcPolicyHtml(si, t, label) {
     const e = pdlEntry(id), o = pdlOpenOf(id), sl = pdlSlotOf(id), own = calcEntryOpenValue(e, o);
     const dests = e.movable === false ? [] : slotBoxes.filter(function (b) { return b.slot === sl || !pdlDropWhy(id, sl, b.slot); });
     const placeCtl = dests.length > 1
-      ? pick('calc-place-' + id, dests.map(function (b) { return { v: b.slot, label: b.label }; }), sl, tc('structure.placeIn'), 'calcEntryMove', ' data-id="' + h(id) + '"')
+      ? pick('calc-place-' + id, dests.map(function (b) { return { v: b.slot, label: b.label }; }), sl, tc('structure.placeIn'), 'calcEntryMove', ' data-id="' + h(id) + '"', { prefix: tc('structure.placeIn') })
       : '';
     const openCtl = o.forced
-      ? muted(h(tc('structure.whyForced')))
-      : pick('calc-trig-' + id, calcOpenOptions(e, opts, true), own, tc('structure.openTo'), 'calcTrigTo', ' data-id="' + h(id) + '"');
+      ? pick('calc-trig-' + id, opts, o.target || ctPages(), tc('structure.openTo'), '', '', { prefix: tc('structure.openTo'), disabled: true, tip: tc('structure.whyForcedTip') })
+      : pick('calc-trig-' + id, calcOpenOptions(e, opts, true), own, tc('structure.openTo'), 'calcTrigTo', ' data-id="' + h(id) + '"', { prefix: tc('structure.openTo') });
     return srow(calcEntryLabel(e, id), '<div class="calc-entry-ctls">' + placeCtl + openCtl + '</div>');
   }).join('') + '</div>';
 }
@@ -221,7 +221,13 @@ function calcOpensSet(kind, id, fn) {
   render(true); calcDraw();
 }
 CHANGES.calcCtOpens = function (e) { const v = e.target.value; calcOpensSet(e.target.dataset.kind, e.target.dataset.id, function (rule) { return v ? Object.assign({}, rule, { anchor: v, as: (rule && rule.as) || (REGION_TABS[v] ? 'beside' : 'cover') }) : null; }); };
-A.calcCtForce = function (d) { calcOpensSet(d.kind, d.id, function (rule) { return rule && Object.assign({}, rule, { force: !rule.force }); }); };
+A.calcCtForce = function (d) {
+  calcOpensSet(d.kind, d.id, function (rule) {
+    if (rule) return Object.assign({}, rule, { force: !rule.force });
+    const def = ctPages();
+    return { anchor: def, as: REGION_TABS[def] ? 'beside' : 'cover', force: true };
+  });
+};
 /* 把按钮本身挪到另一个容器的插槽里 */
 CHANGES.calcEntryMove = function (e) {
   const id = e.target.dataset.id, to = e.target.value, from = pdlSlotOf(id);
@@ -240,7 +246,10 @@ function calcHostsHtml(si, t, label) {
   const opts = calcOpenTargets(t, label);
   return '<div class="calc-sec"><div class="calc-sec-h">' + h(tc('structure.opensHere')) + helpTip(tc('structure.helpOpensHere')) + '</div>' + external.map(function (id) {
     const e = pdlEntry(id), o = pdlOpenOf(id);
-    return srow(calcEntryLabel(e, id), o.forced ? muted(h(tc('structure.whyForced'))) : pick('calc-open-' + id, calcOpenOptions(e, opts, true), calcEntryOpenValue(e, o) || si.node.key, tc('structure.openTo'), 'calcOpenTo', ' data-id="' + h(id) + '"'));
+    const ctl = o.forced
+      ? pick('calc-open-' + id, opts, o.target || si.node.key, tc('structure.openTo'), '', '', { prefix: tc('structure.openTo'), disabled: true, tip: tc('structure.whyForcedTip') })
+      : pick('calc-open-' + id, calcOpenOptions(e, opts, true), calcEntryOpenValue(e, o) || si.node.key, tc('structure.openTo'), 'calcOpenTo', ' data-id="' + h(id) + '"', { prefix: tc('structure.openTo') });
+    return srow(calcEntryLabel(e, id), ctl);
   }).join('') + '</div>';
 }
 /* 同一个容器属性编辑器；根容器使用全局背景视图，子容器只编辑声明。 */

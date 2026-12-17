@@ -295,9 +295,9 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
     onRender: () => {},
     beforeRender: () => {},
     srow: (label: string, trail: string) => `<div class="srow" data-label="${label}">${trail}</div>`,
-    pick: (id: string, opts: Array<{ v: string; label: string }>, val: string, _lbl: string, act: string, data: string) =>
-      `<select id="${id}" data-change="${act}" data-val="${val}"${data}>${opts.map((o) => `<option value="${o.v}">${o.label}</option>`).join('')}</select>`,
-    sw: () => '<input type="checkbox">',
+    pick: (id: string, opts: Array<{ v: string; label: string }>, val: string, _lbl: string, act: string, data: string, extra?: { prefix?: string; disabled?: boolean; tip?: string }) =>
+      `<select id="${id}" data-change="${act}" data-val="${val}"${extra?.prefix ? ` data-prefix="${extra.prefix}"` : ''}${extra?.disabled ? ' disabled' : ''}${extra?.tip ? ` data-tip="${extra.tip}"` : ''}${data}>${opts.map((o) => `<option value="${o.v}">${o.label}</option>`).join('')}</select>`,
+    sw: (_on: boolean, act: string, data: string, _label: string, off?: boolean) => `<input type="checkbox" data-act="${act}"${data}${off ? ' disabled' : ''}>`,
     muted: (t: string) => `<span>${t}</span>`,
     helpTip: () => '',
     btn: (l: string) => `<button>${l}</button>`,
@@ -350,6 +350,8 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
   assert.ok(!panelHtml.includes('t:hl.pdl.s089'), 'workbench container label must be translated');
   assert.ok(panelHtml.includes('data-label="运维"'), 'renders localized 运维');
   assert.ok(panelHtml.includes('id="calc-place-plugin:demo/panel.ops.topic"'), 'offers container placement selector');
+  assert.ok(panelHtml.includes('data-prefix="放在"'), 'location selector carries prefix label');
+  assert.ok(panelHtml.includes('id="calc-trig-plugin:demo/panel.ops.topic" data-change="" data-val="panel" data-prefix="开到" disabled'), 'forced entry shows disabled open selector with enforced target');
   assert.ok(!panelHtml.includes('开在这里的按钮'), 'does not duplicate panel entries under opensHere');
 
   // 2. Move ops from panel.tools to nav.workspace via calcEntryMove, then click -> opens standalone ops page!
@@ -377,6 +379,19 @@ test('theme calculator structure tab localizes titles, deduplicates panel hosts,
   const inboxFloatAgain = new Script(`pdlOpenOf('plugin:demo/open')`).runInContext(ctx) as { as: string; target: string | null };
   assert.equal(inboxFloatAgain.as, 'float');
   assert.equal(inboxFloatAgain.target, null);
+
+  // 4. Container Force switch is enabled even when nav uses default open target (main),
+  // and enforces priority: container force > entry own open (float) > container default.
+  assert.ok(!navHtml.includes('data-act="calcCtForce" data-kind="slot" data-id="nav.workspace" disabled'), 'force switch on nav is enabled by default');
+  new Script(`A.calcCtForce({ kind: 'slot', id: 'nav.workspace' });`).runInContext(ctx);
+  const forcedInbox = new Script(`pdlOpenOf('plugin:demo/open')`).runInContext(ctx) as { as: string; target: string; forced: boolean };
+  assert.equal(forcedInbox.forced, true);
+  assert.equal(forcedInbox.target, 'main', 'container force overrides entry own float declaration');
+  // Turning Force back off restores entry own float declaration.
+  new Script(`A.calcCtForce({ kind: 'slot', id: 'nav.workspace' });`).runInContext(ctx);
+  const unforcedInbox = new Script(`pdlOpenOf('plugin:demo/open')`).runInContext(ctx) as { as: string; target: string | null; forced: boolean };
+  assert.equal(unforcedInbox.forced, false);
+  assert.equal(unforcedInbox.as, 'float', 'disabling container force restores entry own open mode');
 });
 
 test('boot THEME_DOCS.read migrates existing browser pdl-themes-v1 into host once when host has no themes yet', async () => {
