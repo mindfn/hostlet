@@ -80,13 +80,26 @@ async function takeOver(sessionId: string, pending: PendingPrompt) {
   pending.reply = reply;
   const count = ++pending.appends;
   const earlier = { stopReason: 'end_turn', ...(count === 1 ? { usage: firstSegment } : {}) };
-  if (pending.mode === '!supersede-protocol-error') {
-    void wait(0).then(async () => {
-      update(sessionId, 'agent_message_chunk', 'Newest request answered.\n');
-      await waitForRelease();
-      superseded.delete(sessionId);
-      previous.resolve(earlier);
-    });
+  if (pending.mode === '!supersede-unconfirmed') {
+    previous.resolve({ stopReason: 'error', error: { message: 'First prompt failed' }, usage: firstSegment });
+    await wait(0);
+    update(sessionId, 'agent_message_chunk', 'Append awaiting confirmation.\n');
+    await waitForRelease();
+    superseded.delete(sessionId);
+    activeTool(sessionId, 'completed');
+    traceStep(sessionId, 15);
+    return { stopReason: 'end_turn', usage: lastSegment };
+  }
+  if (pending.mode === '!supersede-missing' || pending.mode === '!supersede-protocol-error') {
+    // The append answers before its predecessor (which may never reply).
+    superseded.delete(sessionId);
+    activeTool(sessionId, 'completed');
+    update(sessionId, 'agent_message_chunk', 'Newest request answered.\n');
+    if (pending.mode === '!supersede-missing') {
+      traceStep(sessionId, 15);
+      return { stopReason: 'end_turn', usage: lastSegment };
+    }
+    void waitForRelease().then(() => previous.resolve(earlier));
     return { stopReason: 'error', error: { message: 'Latest prompt reported an error' } };
   }
   previous.resolve(earlier);
