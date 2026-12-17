@@ -10,10 +10,21 @@
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=3">
-<div id="offline" role="status" class="access" hidden>
-  <header><img src="/apple-touch-icon.png" width="44" height="44" alt="Hostlet"><strong>重连中…</strong></header>
+<div id="offline" class="access">
+  <form>
+    <header role="status">
+      <img src="/apple-touch-icon.png" width="44" height="44" alt="">
+      <strong data-opening-en="Opening Hostlet…"
+              data-slow="页面加载较慢，请稍候或重试" data-slow-en="Loading is taking longer. Wait or retry."
+              data-offline="正在重新连接…" data-offline-en="Reconnecting…"
+              data-failed="页面未能完整加载，请重试" data-failed-en="Page failed to load. Please retry.">正在打开 Hostlet…</strong>
+    </header>
+    <button type="submit" data-en="Reload">重新加载</button>
+  </form>
 </div>
 <!-- online console -->
+<div id="app"></div>
+<template id="console-assets">
 <link rel="stylesheet" href="/pdl/library/css/base.css">
 <link rel="stylesheet" href="/pdl/library/css/shell.css">
 <link rel="stylesheet" href="/pdl/library/css/page.css">
@@ -42,7 +53,6 @@
 <link rel="stylesheet" href="/pdl/library/css/parts.css">
 <link rel="stylesheet" href="/pdl/library/css/widgets.css">
 <link rel="stylesheet" href="/pdl/library/css/library.css">
-<div id="app"></div>
 <script src="/pdl/engine/i18n.js"></script>
 <script src="/pdl/engine/core.js"></script>
 <script src="/pdl/engine/theme.js"></script>
@@ -102,4 +112,5 @@
 <script src="/app/compose-quote.js"></script>
 <script src="/app/reference-labels.js"></script>
 <script src="/app/boot.js"></script>
+</template>
 </html>
