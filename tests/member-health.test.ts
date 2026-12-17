@@ -15,7 +15,9 @@ const owner = { kind: 'member', id: 'owner' } as const;
 type Host = Awaited<ReturnType<typeof testHost>>;
 type Plan = { id: string; assignee: string; activity?: { kind: string; detail?: string } };
 const cards = (host: Host) => host.host.runtime.get('notices').list();
-const healthCard = (host: Host, user: Member) => cards(host).find((card) => card.key === 'member-health:' + user.id);
+const healthCards = (host: Host, user: Member) => cards(host).filter((card) => card.group === 'member-health:' + user.id);
+const healthCard = (host: Host, user: Member, replyId?: string) =>
+  replyId ? cards(host).find((card) => card.key === 'member-health:' + replyId) : healthCards(host, user)[0];
 const workPath = (user: Member) => '/api/member-health/' + user.id;
 const actionBody = (notice: Notice, i: number) => notice.actions![i]!.body!;
 
@@ -203,11 +205,17 @@ test('member cards, the real plan board and batch handoff share the settled atte
   const other = await failure(t, c, third);
   say(t, secret, ann, { visibility: [ann.id] });
   const invisible = await failure(t, secret, ann);
-  const both = healthCard(t, ann)!;
-  assert.equal(both.group, 'member-health:' + ann.id);
-  assert.match(both.text, /Plan topic.*Assigned work/s);
-  assert.match(both.text, /Conversation topic/);
-  assert.doesNotMatch(both.text, /Hidden from the owner/);
+  const annCards = healthCards(t, ann);
+  assert.equal(annCards.length, 2, 'each visible failure emits its own notice sharing the member group');
+  assert.deepEqual(annCards.map((card) => card.key), ['member-health:' + first.replyId, 'member-health:' + second.replyId]);
+  assert.deepEqual(annCards.map((card) => card.group), ['member-health:' + ann.id, 'member-health:' + ann.id]);
+  const firstCard = healthCard(t, ann, first.replyId)!;
+  const secondCard = healthCard(t, ann, second.replyId)!;
+  assert.equal(firstCard.open, `chat-${a.id}/${first.replyId}`);
+  assert.equal(secondCard.open, `chat-${b.id}/${second.replyId}`);
+  assert.match(firstCard.text, /Plan topic.*Assigned work/s);
+  assert.match(secondCard.text, /Conversation topic/);
+  assert.equal(annCards.some((card) => /Hidden from the owner/.test(card.text)), false);
   assert.match(healthCard(t, third)!.text, /Local fixture model unavailable/);
   const health = t.host.runtime.get('memberHealth');
   assert.deepEqual(health.status(pat.id, owner.id), { state: 'ok', failures: [] }, 'no pending failures is a plain ok status');
@@ -219,9 +227,9 @@ test('member cards, the real plan board and batch handoff share the settled atte
     'a viewer outside the topic does not see its failure');
   assert.equal(health.status(ann.id, owner.id).failures.find((one) => one.replyId === invisible.replyId), undefined,
     'even the owner does not see a failure on a reply hidden from them');
-  assert.deepEqual(both.actions!.map(({ label }) => label), ['暂停这个成员', '换成员接手', '再试一次']);
-  assert.equal(both.actions!.some((action) => action.open?.startsWith('member-')), false);
-  const handoffAction = both.actions![1]!;
+  assert.deepEqual(firstCard.actions!.map(({ label }) => label), ['暂停这个成员', '换成员接手', '再试一次']);
+  assert.equal(firstCard.actions!.some((action) => action.open?.startsWith('member-')), false);
+  const handoffAction = firstCard.actions![1]!;
   assert.equal(handoffAction.method, 'POST');
   const fields = handoffAction.confirm!.fields!;
   assert.deepEqual(fields.map(({ name }) => name), ['to', 'pause']);
@@ -230,15 +238,22 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.ok(recipient.options!.some(({ value }) => value === pat.id));
   assert.ok(recipient.options!.every(({ value }) => value !== ann.id));
   assert.equal(fields[1]!.check, true);
-  const stalePause = actionBody(both, 0);
+  const stalePause = actionBody(firstCard, 0);
   watch();
   const home = t.home;
   await t.close(true);
   t = await testHost(home);
-  assert.equal(healthCard(t, ann)?.id, both.id);
+  assert.equal(healthCard(t, ann, first.replyId)?.id, firstCard.id);
+  assert.equal(healthCard(t, ann, second.replyId)?.id, secondCard.id);
   await api(t, 'POST', '/api/plugins/member-health/reload');
-  assert.match(healthCard(t, ann)!.text, /Assigned work/);
-  const request = { ...actionBody(healthCard(t, ann)!, 1), to: pat.id };
+  assert.match(healthCard(t, ann, first.replyId)!.text, /Assigned work/);
+  const request = {
+    attempts: [
+      ...(actionBody(healthCard(t, ann, first.replyId)!, 1).attempts as unknown[]),
+      ...(actionBody(healthCard(t, ann, second.replyId)!, 1).attempts as unknown[]),
+    ],
+    to: pat.id,
+  };
   const handed = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', workPath(ann) + '/handoff', request);
   assert.deepEqual(handed.handed, [first.replyId, second.replyId]);
   assert.deepEqual(handed.skipped, []);
@@ -277,9 +292,15 @@ test('a retry applies only to its listed attempt and reports partial outcomes', 
   const keep = await failure(t, a, ann);
   say(t, b, ann);
   const removed = await failure(t, b, ann);
-  const request = actionBody(healthCard(t, ann)!, 1);
+  const request = {
+    attempts: [
+      ...(actionBody(healthCard(t, ann, keep.replyId)!, 1).attempts as unknown[]),
+      ...(actionBody(healthCard(t, ann, removed.replyId)!, 1).attempts as unknown[]),
+    ],
+  };
   await api(t, 'DELETE', '/api/messages/' + removed.replyId);
-  assert.doesNotMatch(healthCard(t, ann)!.text, /Remove this/);
+  assert.equal(healthCard(t, ann, removed.replyId), undefined);
+  assert.ok(healthCard(t, ann, keep.replyId));
   const decided = await api(t, 'POST', workPath(ann) + '/retry', request);
   assert.deepEqual(decided.started, [keep.replyId]);
   assert.deepEqual(decided.skipped.map(({ replyId }: { replyId: string }) => replyId), [removed.replyId]);
@@ -308,15 +329,18 @@ for (const restart of [false, true]) {
     const board = async () => (await api<Plan[]>(t, 'GET', '/api/plans')).find(({ id }) => id === plan.id)!;
     const first = await failure(t, a, ann);
     const attempt = { replyId: first.replyId, turnId: first.id };
-    const firstRetry = actionBody(healthCard(t, ann)!, 2);
+    const firstRetry = actionBody(healthCard(t, ann, first.replyId)!, 2);
     assert.equal((await board()).activity?.kind, 'blocked');
     say(t, b, ann);
     const second = await failure(t, b, ann);
     const otherAttempt = { replyId: second.replyId, turnId: second.id };
-    const oldCard = healthCard(t, ann)!;
+    const oldFirstCard = healthCard(t, ann, first.replyId)!;
+    const oldSecondCard = healthCard(t, ann, second.replyId)!;
     const path = workPath(ann);
     const handoff = { attempts: [attempt], to: pat.id };
-    assert.deepEqual(actionBody(oldCard, 2), { attempts: [attempt, otherAttempt] });
+    assert.deepEqual(actionBody(oldFirstCard, 0), { attempts: [attempt, otherAttempt] });
+    assert.deepEqual(actionBody(oldFirstCard, 2), { attempts: [attempt] });
+    assert.deepEqual(actionBody(oldSecondCard, 2), { attempts: [otherAttempt] });
 
     release = pauseTurnInput(t);
     say(t, a, ann);
@@ -337,19 +361,19 @@ for (const restart of [false, true]) {
     assert.equal(t.messages.get(first.replyId)?.terminal?.status, 'failed');
     assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).failures.find((one) => one.replyId === first.replyId && one.turnId === first.id), undefined,
       'a queued retry clears the pending reference');
-    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
-    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
+    assert.equal(healthCard(t, ann, first.replyId), undefined);
+    assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 2), { attempts: [otherAttempt] });
     assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
 
     await api(t, 'POST', '/api/plugins/member-health/reload');
-    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
-    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
+    assert.equal(healthCard(t, ann, first.replyId), undefined);
+    assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 2), { attempts: [otherAttempt] });
     const skippedHandoff = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', path + '/handoff', handoff);
     assert.deepEqual(skippedHandoff.handed, []);
     assert.deepEqual(skippedHandoff.skipped.map(({ replyId }) => replyId), [first.replyId]);
     assert.match(skippedHandoff.skipped[0]!.reason, /已处理或已有新的尝试/);
-    await api(t, 'POST', path + '/pause', actionBody(oldCard, 0), 409);
-    const retried = await api(t, 'POST', path + '/retry', actionBody(oldCard, 2));
+    await api(t, 'POST', path + '/pause', actionBody(oldFirstCard, 0), 409);
+    const retried = await api(t, 'POST', path + '/retry', { attempts: [attempt, otherAttempt] });
     assert.deepEqual(retried.skipped.map(({ replyId }: { replyId: string }) => replyId), [first.replyId]);
     assert.deepEqual(retried.started, [second.replyId]);
     assert.deepEqual(retried.queued, []);
@@ -642,7 +666,8 @@ test('a handoff with pause is stale when any listed attempt is already queued', 
     { replyId: first.replyId, turnId: first.id },
     { replyId: second.replyId, turnId: second.id },
   ];
-  assert.deepEqual(actionBody(healthCard(t, ann)!, 1), { attempts });
+  assert.deepEqual(actionBody(healthCard(t, ann, first.replyId)!, 1), { attempts: [attempts[0]] });
+  assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 1), { attempts: [attempts[1]] });
 
   release = pauseTurnInput(t);
   say(t, firstTopic, ann);
@@ -853,9 +878,18 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(t.messages.get(first.replyId)?.terminal?.status, 'failed');
   say(t, topic, ann);
   await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((turn) => turn.status === 'failed').length === 2, 'new failure from Ann');
-  const freshCard = healthCard(t, ann)!;
-  assert.ok(freshCard, 'a new failure still raises a fresh notice');
-  assert.equal((freshCard.actions![0]!.body!.attempts as unknown[]).length, 1, 'dismissed attempt is not dragged back onto the fresh card');
+  const freshCards = healthCards(t, ann);
+  assert.equal(freshCards.length, 1, 'a new failure raises only a fresh notice and does not resurrect the dismissed attempt');
+  assert.equal((freshCards[0]!.actions![0]!.body!.attempts as unknown[]).length, 1, 'dismissed attempt is not dragged back onto pause attempts');
+
+  // Deleting a whole group (DELETE /api/notices?group=...) dismisses every open failure notice in that member's group.
+  say(t, topic, ann);
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((turn) => turn.status === 'failed').length === 3, 'third failure from Ann');
+  assert.equal(healthCards(t, ann).length, 2, 'two active failures share Ann group');
+  const clearGroup = await fetch(t.host.url + '/api/notices?group=' + encodeURIComponent('member-health:' + ann.id), { method: 'DELETE' });
+  assert.equal(clearGroup.status, 200);
+  assert.equal(healthCards(t, ann).length, 0, 'group delete hides all open failures for Ann');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider', 'group delete preserves member health status');
 
   // Clear-all (DELETE /api/notices) also permanently dismisses every active member-health notice while preserving memberIssue.
   say(t, topic, bob);

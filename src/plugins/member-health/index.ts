@@ -20,7 +20,6 @@ const handoffInput = object({ memberId: memberRef, attempts: array(attemptInput)
 
 const packs = {
   zh: {
-    title: '{member} 有 {count} 条回复需要处理',
     account: '账号或额度',
     provider: '服务商或模型',
     modelMismatch: '配置模型：{configured} · 实际模型：{actual}',
@@ -32,7 +31,7 @@ const packs = {
     pauseNobody: '{topic} 没有成员接手：{note}',
     handoff: '换成员接手',
     handoffTitle: '把 {member} 的工作交给谁？',
-    handoffText: '会一次交接卡上全部待处置工作；接手成员无法接手的条目会跳过。',
+    handoffText: '将这项待处置工作交给选定成员；接手成员无法接手时会跳过。',
     handoffOk: '确认交接',
     handoffTo: '接手成员',
     handoffPause: '同时暂停 {member}',
@@ -44,7 +43,6 @@ const packs = {
     ineligible: '这个成员无法接手该任务，或无法查看原任务出处。',
   },
   en: {
-    title: '{member} has {count} replies that need attention',
     account: 'Account or quota',
     provider: 'Provider or model',
     modelMismatch: 'Configured model: {configured} · Actual model: {actual}',
@@ -56,7 +54,7 @@ const packs = {
     pauseNobody: 'Nobody took over in {topic}: {note}',
     handoff: 'Reassign',
     handoffTitle: 'Who should take over {member}’s work?',
-    handoffText: 'This hands over all pending work on the card at once. Entries the member cannot take are skipped.',
+    handoffText: 'Hands over this pending work to the selected member. Entries the member cannot take are skipped.',
     handoffOk: 'Confirm handoff',
     handoffTo: 'Replacement member',
     handoffPause: 'Also pause {member}',
@@ -81,7 +79,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
   return {
     name: id,
     title: '成员异常',
-    about: '按成员汇总账号、服务商与模型偏差，提示机主处理。',
+    about: '检测成员的账号、服务商与模型偏差，按成员分组发出通知提示机主处理。',
     group: '成员',
     start(ctx) {
       const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
@@ -156,7 +154,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
         }
         return [...selections.values()];
       }
-      const choices = (memberId: string) => selectionsFor(refsOf(memberId).filter((ref) => !ref.dismissed));
       const snapshotsOf = (memberId: string, attempts?: Attempt[]): Snapshot[] => {
         const wanted = attempts ? new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId])) : undefined;
         return refsOf(memberId).flatMap((ref) => {
@@ -202,23 +199,25 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (!hasQueuedRetry(ref)) active.push({ one, plans: plans ?? [] });
         }
         if (changed) save();
-        const key = noticePrefix + memberId;
+        const groupKey = noticePrefix + memberId;
         const shown = active.filter(({ one: { ref } }) => !ref.dismissed);
-        if (!shown.length) notices.removeKey(key);
-        else {
-          const { member } = shown[0]!.one;
-          const attempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
-          const body = { attempts };
-          const lines = shown.map(({ one: { ref, issue, turn }, plans }) => ljoin([
-            '- ' + link(topics.get(ref.topicId)!.title, address.message(ref.topicId, ref.replyId)),
+        const allAttempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
+        const pauseBody = { attempts: allAttempts };
+        const base = api + '/' + encodeURIComponent(memberId);
+        const desiredKeys = new Set<string>();
+        for (const { one: { ref, issue, turn, member }, plans } of shown) {
+          const key = noticePrefix + ref.replyId;
+          desiredKeys.add(key);
+          const open = address.message(ref.topicId, ref.replyId);
+          const itemBody = { attempts: [{ replyId: ref.replyId, turnId: ref.turnId }] };
+          const i18nText = ljoin([
+            link(topics.get(ref.topicId)!.title, open),
             msg(issue.failure),
             ...(issue.reason ? [md(issue.reason)] : []),
             ...(turn.modelMismatch && turn.model ? [msg('modelMismatch', { configured: md(turn.modelMismatch), actual: md(turn.model) })] : []),
             ...plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
-          ], ' · '));
-          const i18nText = ljoin([msg('title', { member: member.name, count: shown.length }), ljoin(lines, '\n')], '\n\n');
-          const base = api + '/' + encodeURIComponent(memberId);
-          const selections = choices(memberId);
+          ], ' · ');
+          const selections = selectionsFor([ref]);
           const candidates = members.list().filter((candidate) => selections.some((selection) => canTake(selection, candidate.id)))
             .map(({ id: value, name: label }) => ({ value, label }));
           const handoffFields: NoticeField[] = [
@@ -226,22 +225,29 @@ export default function memberHealthPlugin(home: Home): Plugin {
             { name: 'pause', label: text('handoffPause', { member: member.name }), labelI18n: msg('handoffPause', { member: member.name }), check: true },
           ];
           const actions: NoticeAction[] = [
-            { ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
+            { ...label('pause'), method: 'POST', path: base + '/pause', body: pauseBody, danger: true, confirm: {
               title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
               text: text('pauseText'), textI18n: msg('pauseText'),
             } },
-            ...(candidates.length ? [{ ...label('handoff'), method: 'POST', path: base + '/handoff', body, confirm: {
+            ...(candidates.length ? [{ ...label('handoff'), method: 'POST', path: base + '/handoff', body: itemBody, confirm: {
               title: text('handoffTitle', { member: member.name }), titleI18n: msg('handoffTitle', { member: member.name }),
               text: text('handoffText'), textI18n: msg('handoffText'),
               ok: text('handoffOk'), okI18n: msg('handoffOk'),
               fields: handoffFields,
             } } satisfies NoticeAction] : []),
-            { ...label('restart'), method: 'POST', path: base + '/retry', body },
+            { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
           const rendered = i18n.render(i18nText);
           const existing = notices.list().find((notice) => notice.key === key);
-          if (existing?.text !== rendered || existing.group !== key || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions) || changed) {
-            notices.add({ key, group: key, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
+          if (!existing || existing.text !== rendered || existing.open !== open || existing.group !== groupKey
+            || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions)) {
+            notices.add({ key, group: groupKey, open, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
+          }
+        }
+        for (const notice of notices.list()) {
+          if (!notice.key?.startsWith(noticePrefix)) continue;
+          if ((notice.group === groupKey || notice.key === groupKey) && !desiredKeys.has(notice.key)) {
+            notices.removeKey(notice.key);
           }
         }
         ctx.runtime.emit('memberHealth.changed', { memberId });
@@ -335,10 +341,14 @@ export default function memberHealthPlugin(home: Home): Plugin {
         input: handoffInput,
         http: ['POST', api + '/:memberId/handoff'],
         async run({ memberId, attempts, to, pause }) {
-          if (pause) requireCurrentAttempts(memberId, attempts);
+          const unique = [...new Map(attempts.map((one) => [one.replyId, one])).values()];
+          if (pause) {
+            const member = members.get(memberId);
+            if (!member?.adapter || !unique.length || unique.some((attempt) => !forAttempt(memberId, attempt))) throw stale();
+          }
           const skipped: { replyId: string; reason: string }[] = [];
           const refs: Reference[] = [];
-          for (const attempt of new Map(attempts.map((one) => [one.replyId, one])).values()) {
+          for (const attempt of unique) {
             const active = forAttempt(memberId, attempt);
             if (active) refs.push(active.ref);
             else skipped.push({ replyId: attempt.replyId, reason: text('stale') });
@@ -380,7 +390,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           }
           publish(memberId, true);
           let feedback = text('handoffResult', { member: members.get(to)?.name ?? to, handed: handed.length, skipped: skipped.length });
-          if (pause) feedback += ' ' + pauseMember(memberId, attempts).feedback;
+          if (pause) feedback += ' ' + pauseMember(memberId).feedback;
           return { handed, skipped, feedback };
         },
       }));
@@ -392,7 +402,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (shuttingDown) return;
         for (const notice of notices.list()) if (notice.key?.startsWith(noticePrefix)) notices.removeKey(notice.key);
       });
-      ctx.note('turn.ended', { title: '按成员汇总异常回复', when: '发现账号或服务商异常时' });
+      ctx.note('turn.ended', { title: '发现账号或服务商异常时按成员分组发通知', when: '发现账号或服务商异常时' });
       ctx.on('turn.ended', ({ turn, message }) => {
         if (!message || (turn.failure !== 'account' && turn.failure !== 'provider')) return;
         const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
@@ -409,27 +419,19 @@ export default function memberHealthPlugin(home: Home): Plugin {
           publish(memberId);
         }
       };
-      ctx.note('notice.dismissed', { title: '机主删除或清空异常卡时将已展示项标为已忽略，保留成员健康事实但不再重建通知', when: '通知属于成员异常卡时' });
+      ctx.note('notice.dismissed', { title: '机主删除、按组清除或清空异常通知时将对应项标为已忽略，保留成员健康事实但不再重建通知', when: '通知属于成员异常时' });
       ctx.on('notice.dismissed', ({ notices: dismissed }) => {
+        const affected = new Set<string>();
         for (const notice of dismissed) {
           if (!notice.key?.startsWith(noticePrefix)) continue;
-          const memberId = notice.key.slice(noticePrefix.length);
-          const raw = notice.actions?.[0]?.body?.attempts;
-          const shown = Array.isArray(raw) ? raw as Attempt[] : undefined;
-          let updated = false;
-          for (const ref of refsOf(memberId)) {
-            if (ref.dismissed) continue;
-            const match = shown
-              ? shown.some((attempt) => attempt.replyId === ref.replyId && attempt.turnId === ref.turnId)
-              : !hasQueuedRetry(ref);
-            if (!match) continue;
-            ref.dismissed = true;
-            updated = true;
-          }
-          if (updated) {
-            save();
-            publish(memberId);
-          }
+          const ref = pending.get(notice.key.slice(noticePrefix.length));
+          if (!ref || ref.dismissed) continue;
+          ref.dismissed = true;
+          affected.add(ref.memberId);
+        }
+        if (affected.size) {
+          save();
+          for (const memberId of affected) publish(memberId);
         }
       });
       ctx.on('turn.retryQueued', ({ replyId }) => checkReply(replyId));
@@ -442,8 +444,17 @@ export default function memberHealthPlugin(home: Home): Plugin {
       ctx.on('plans.changed', ({ topicIds }) => checkTopics(topicIds));
       const refresh = () => {
         const ids = new Set(saved.map(({ memberId }) => memberId));
-        for (const notice of notices.list()) if (notice.key?.startsWith(noticePrefix)) ids.add(notice.key.slice(noticePrefix.length));
+        for (const notice of notices.list()) {
+          if (!notice.key?.startsWith(noticePrefix)) continue;
+          if (notice.from.kind === 'member') ids.add(notice.from.id);
+          else if (notice.group?.startsWith(noticePrefix)) ids.add(notice.group.slice(noticePrefix.length));
+        }
         for (const memberId of ids) publish(memberId);
+        for (const notice of notices.list()) {
+          if (notice.key?.startsWith(noticePrefix) && !pending.has(notice.key.slice(noticePrefix.length))) {
+            notices.removeKey(notice.key);
+          }
+        }
       };
       if (ctx.runtime.ready) refresh();
       else ctx.hook('host.ready', refresh);

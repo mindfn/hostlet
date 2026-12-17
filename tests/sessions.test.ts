@@ -1115,7 +1115,7 @@ test('agy preserves executor reports on the failed turn and offers a retry witho
   const t = await testHost();
   t.members.save({ name: 'Backup', handle: 'backup', adapter: 'echo' });
   const notices = t.host.runtime.get('notices');
-  const healthCard = (memberId: string) => notices.list().find((notice) => notice.key === `member-health:${memberId}`);
+  const healthCard = (memberId: string) => notices.list().find((notice) => notice.group === `member-health:${memberId}`);
   const cases = [
     ['executor', 'failed to construct executor: local fixture invalid'],
     ['plan-missing', 'failed to construct executor: plan model not specified; you must specify a valid model'],

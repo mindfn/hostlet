@@ -139,6 +139,8 @@ const api = async <T>(host: Host, method: string, path: string, body?: Record<st
 const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
 const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
+const memberNotice = (t: Host, memberId: string): Notice | undefined =>
+  t.host.runtime.get('notices').list().find((item) => item.group === 'member-health:' + memberId);
 const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'completed') => {
   emit({ type: 'text', turn: input.turnId, delta: 'partial reply' });
   emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: 'network timeout', failure: 'network' } : {}) });
@@ -711,10 +713,10 @@ test('a rate-limit cooldown survives reload and restart, retries once at retryAt
   assert.equal(t.a2a.live(topic.id)[0]?.messageId, live.messageId);
   assert.equal(t.host.runtime.get('recovery').gaveUp(live.messageId, live.turnId), false);
   const retried = t.a2a.live(topic.id)[0]!;
-  await until(() => !notice(t, 'member-health:' + ann.id), 'member-health card to clear when the retry starts');
+  await until(() => !memberNotice(t, ann.id), 'member-health card to clear when the retry starts');
 
   failTurn(calls[1]!, 'account', 'quota still exhausted', Date.now() + 100);
-  await until(() => !!notice(t, 'member-health:' + ann.id), 'the second failure to return to member-health');
+  await until(() => !!memberNotice(t, ann.id), 'the second failure to return to member-health');
   await sleep(150);
   assert.equal(calls.length, 2, 'the exhausted automatic retry count does not loop');
   assert.deepEqual((await status(t)).cooldowns, []);
@@ -745,7 +747,7 @@ test('rate-limit cooldown is skipped beyond maxWaitMinutes, when timed waits are
   await sleep(30);
   assert.deepEqual((await status(t)).cooldowns, []);
   assert.equal(calls.length, 3);
-  assert.ok(notice(t, 'member-health:' + ann.id), 'account failures remain with member-health');
+  assert.ok(memberNotice(t, ann.id), 'account failures remain with member-health');
 });
 
 test('lowering maxWaitMinutes drops a saved cooldown beyond the new limit on reload', async (ctx) => {
@@ -761,7 +763,7 @@ test('lowering maxWaitMinutes drops a saved cooldown beyond the new limit on rel
   await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { maxWaitMinutes: '1' } });
   await untilStatus(t, (value) => value.cooldowns.length === 0, 'the lowered limit to drop the cooldown');
   assert.equal(calls.length, 1, 'the dropped cooldown does not retry');
-  assert.ok(notice(t, 'member-health:' + ann.id), 'the account failure remains with member-health');
+  assert.ok(memberNotice(t, ann.id), 'the account failure remains with member-health');
 });
 
 test('new floor progress cancels cooldown and outage recovery, while unrelated or non-progress messages do not', async (ctx) => {
@@ -942,7 +944,7 @@ test('an ACP provider 503 stays in manual handling with a Retry-After header', a
   assert.equal(first.failure, 'provider');
   assert.equal(first.retryAt, undefined, 'a provider failure does not carry retryAt even with a Retry-After header');
   assert.equal(t.host.runtime.get('recovery').waiting(first.replyId, first.id), false);
-  assert.ok(notice(t, 'member-health:' + member.id), 'provider failures remain with member-health');
+  assert.ok(memberNotice(t, member.id), 'provider failures remain with member-health');
   await sleep(1550);
   assert.equal(t.a2a.turns(topic.id, { memberId: member.id }).length, 1, 'a provider failure is not automatically retried');
 });
@@ -960,7 +962,7 @@ test('an ACP invalid-key 401 does not turn Retry-After into a cooldown', async (
   assert.equal(first.failure, 'account');
   assert.equal(first.retryAt, undefined, 'a non-rate-limit account failure does not carry retryAt');
   assert.equal(t.host.runtime.get('recovery').waiting(first.replyId, first.id), false);
-  assert.ok(notice(t, 'member-health:' + member.id), 'authentication failures remain with member-health');
+  assert.ok(memberNotice(t, member.id), 'authentication failures remain with member-health');
   await sleep(1550);
   assert.equal(t.a2a.turns(topic.id, { memberId: member.id }).length, 1, 'an invalid key is not automatically retried');
 });
