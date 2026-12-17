@@ -12130,10 +12130,11 @@ test('keys page switches add-account dialog between terminal login and subscript
 test('keys page keeps static rows independent of aggregate adapters and scopes slow or failed statuses to their rows', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
-    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/shell.js');
   nav.run(`
     Object.assign(PDL_VIEWS, pdl.views);
     Object.assign(PDL_ROWS, pdl.rows);
+    Object.assign(PDL_POPUPS, pdl.popups);
     S.route = 'keys';
     HL.members = [
       { id: 'm_qiniu', name: 'Qiniu', handle: 'qiniu', kind: 'agent', adapter: 'qiniu', key: 'key_qiniu', enabled: true, options: {} },
@@ -12165,7 +12166,10 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (path === '/api/keys/account_bad/status') return Promise.reject(new Error('bad probe'));
       if (path === '/api/keys/key_qiniu/status') return Promise.resolve({ quotaMember: 'm_qiniu' });
       if (path === '/api/keys/key_qiniu/models') return Promise.reject(new Error('try failed'));
-      if (method === 'DELETE' && path === '/api/keys/account_bad') return Promise.reject(new Error('directory deletion blocked'));
+      if (method === 'DELETE' && path === '/api/keys/account_bad') {
+        globalThis.__badDeletes = (globalThis.__badDeletes || 0) + 1;
+        return new Promise((_, reject) => { globalThis.__rejectBad = () => reject(new Error('directory deletion blocked')); });
+      }
       if (method === 'DELETE' && path === '/api/keys/account_good') {
         const at = keys.findIndex((k) => k.id === 'account_good');
         if (at >= 0) keys.splice(at, 1);
@@ -12217,20 +12221,45 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.equal(afterTry.accounts[1].quotaNote, '这一行暂不可用：bad probe');
 
   nav.run("A['plugin:keys/hlKeyRemove']({ id: 'account_bad' })");
-  await nav.run('S.dialog.on()');
+  nav.run('globalThis.__badSubmit = dialogSubmit()');
+  const holdState = () => JSON.parse(nav.run(`JSON.stringify({
+    open: !!S.dialog,
+    pending: !!S.dialog?.pending,
+    deletes: __badDeletes,
+    exitsOff: S.dialog ? /data-act="close"[^>]*disabled/.test(dialogHtml(S.dialog)) : null,
+    error: S.dialog?.error || '',
+  })`) as string);
+  nav.run("A.close({ popup: 'dialog' }); popEsc(); popClose('dialog'); dialogSubmit()");
+  assert.deepEqual(holdState(), { open: true, pending: true, deletes: 1, exitsOff: true, error: '' },
+    'while deleting, cancel, \u00d7, Esc and a second submit neither close the dialog nor send another DELETE');
+  await nav.run('__rejectBad(); __badSubmit');
+  assert.deepEqual(holdState(), { open: true, pending: false, deletes: 1, exitsOff: false, error: 'directory deletion blocked' },
+    'a failed delete stays in its confirm dialog with the reason and gives cancel back');
+  nav.run('globalThis.__badSubmit = dialogSubmit()');
+  assert.deepEqual(holdState(), { open: true, pending: true, deletes: 2, exitsOff: true, error: '' }, 'retry after a failure sends one more DELETE');
+  await nav.run('__rejectBad(); __badSubmit');
+  nav.run("A.close({ popup: 'dialog' })");
+  assert.equal(nav.run('S.dialog'), null, 'cancel closes the dialog again once the delete has failed');
   const afterRemove = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
-  assert.equal(afterRemove.accounts[1].quotaNote, 'directory deletion blocked');
+  assert.equal(afterRemove.accounts[1].quotaNote, '这一行暂不可用：bad probe');
   assert.match(afterRemove.accounts[0].sub, /已保存登录/);
   assert.equal(afterRemove.keys[0].quotaNote, 'try failed');
 
   // Deleting a referenced managed account warns which members use it and surfaces a non-blocking logout warning toast.
   nav.run("A['plugin:keys/hlAccountLogout']({ id: 'account_good' })");
-  await nav.run('S.dialog.on()');
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null, 'logout closes its confirm dialog once done');
   nav.run("A['plugin:keys/hlKeyRemove']({ id: 'account_good' })");
   assert.equal(nav.run('S.dialog.danger'), true);
   assert.match(nav.run('S.dialog.text') as string, /Bound/);
   assert.match(nav.run('S.dialog.text') as string, /仍在引用/);
-  await nav.run('S.dialog.on()');
+  const deleting = JSON.parse(nav.run(`(() => {
+    globalThis.__deleting = dialogSubmit();
+    return JSON.stringify({ pending: S.dialog?.pending === true, busy: /type="submit"[^>]*aria-busy="true"/.test(dialogHtml(S.dialog)), opener: Object.keys(BUSY_AT).length });
+  })()`) as string);
+  assert.deepEqual(deleting, { pending: true, busy: true, opener: 0 }, 'the confirm dialog stays open with a busy OK button while deleting');
+  await nav.run('__deleting');
+  assert.equal(nav.run('S.dialog'), null, 'the confirm dialog closes after the delete finishes');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__toasts)') as string), [
     '客户端注销未成功，已直接清理本地凭据文件',
     '客户端注销未成功，已直接清理本地目录与登记',

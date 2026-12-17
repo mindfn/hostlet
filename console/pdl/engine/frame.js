@@ -329,8 +329,9 @@ function leaveForms(els, then) {
   if (!els.some(leaveDirty)) { go2(); return; }
   S.popConfirm = { then: go2 }; render(true);
 }
-/* 关一个弹窗：离开检查之后执行它声明的 close；force = 不问（连带关闭、确认过放弃） */
+/* 关一个弹窗：离开检查之后执行它声明的 close；force = 不问（连带关闭、确认过放弃）；暂时关不掉的（POP_HOLD）不是 force 就不关 */
 function popClose(k, force) {
+  if (!force && POP_HOLD[k] && POP_HOLD[k]()) return;
   const host = document.querySelector('.pop-host[data-pop="' + k + '"]');
   const shut = function () { delete POP_SNAP[k]; const act = (PDL_POPUPS[k] || {}).close; if (act && actFn(act)) actFn(act)(Object.assign({ k: k }, (PDL_POPUPS[k] || {}).closeArgs)); else render(true); };
   if (force) shut(); else leave(host, shut);

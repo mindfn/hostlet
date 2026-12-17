@@ -78,7 +78,7 @@
 /* 进行中（refresh）：读的那一下按钮自己用骨架同一个节拍淡入淡出，读完停；不能再点 */
 [aria-busy="true"] > .ic { animation: mo-spin var(--loop) linear infinite; }   /* 进行中：按钮自己的图标（刷新、安装……）转起来 */
 @keyframes mo-spin { to { transform: rotate(360deg); } }
-[data-busy-at][aria-busy="true"]:not(:has(> .ic))::before { content: ''; display: inline-block; inline-size: 1em; block-size: 1em; margin-inline-end: .35em; vertical-align: -.125em; border: .125em solid currentColor; border-inline-end-color: transparent; border-radius: 50%; animation: mo-spin var(--loop) linear infinite; }   /* 引擎标的进行中（对话框确定后还在做）：没有图标的按钮前面转一个圈，和有图标的转图标是同一个意思 */
+:is([data-busy-at], [type="submit"])[aria-busy="true"]:not(:has(> .ic))::before { content: ''; display: inline-block; inline-size: 1em; block-size: 1em; margin-inline-end: .35em; vertical-align: -.125em; border: .125em solid currentColor; border-inline-end-color: transparent; border-radius: 50%; animation: mo-spin var(--loop) linear infinite; }   /* 引擎标的进行中（对话框确定后还在做：打开它的按钮，或 hold 对话框自己的确定按钮）：没有图标的按钮前面转一个圈，和有图标的转图标是同一个意思 */
 /* A busy action remains the hit target inside a clickable row. The action dispatcher ignores activation. */
 [aria-busy="true"]:not(button[data-act]) { pointer-events: none; }
 /* 复制：图标原地变成勾，--hold-copied 后变回；不弹提示 */

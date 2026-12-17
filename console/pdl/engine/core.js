@@ -183,6 +183,8 @@ const NAV_OVERRIDE = {};
 const OVERLAY_OVERRIDE = {};
 /* 弹窗登记：POPUPS[key]() 返回这个弹窗现在的内容（没开就返回 ''）；key 对应 PDL_POPUPS 里的声明。栈、层级、遮罩由引擎推导（frame.js） */
 const POPUPS = {};
+/* 暂时关不掉的弹窗：POP_HOLD[key]() 为真时，取消、×、Esc、点外面都不关它（frame.js popClose），比如 hold 对话框确定后还在等 */
+const POP_HOLD = {};
 /* A view and its tabs use the same identity and placement. The theme chooses where to show them. */
 const VIEW_ENTRIES = new Map(), WS_GROUPS = [];
 function registerView(spec) {
@@ -244,6 +246,7 @@ POPUPS.menu = function () { return S.menu ? ENGINE_PARTS.menu(S.menu) : ''; };
 /* 菜单贴着打开它的元素（组件库的锚定）；那个元素不在了，菜单就收起 */
 function menuAnchor(el) { popAnchor('menu', el); }
 POPUPS.dialog = function () { return S.dialog ? ENGINE_PARTS.dialog(S.dialog) : ''; };
+POP_HOLD.dialog = function () { return !!(S.dialog && S.dialog.pending); };
 /* 声明里的一组值整个按绑定取值（'$.x' / 't:…' / { t, args }，嵌套的对象和数组逐层取）；函数原样留着 */
 /* 数组里的 { from, item } 按一组数据展开（item 里 @ 是那一项），带 when 的项不成立就不要 */
 function pvDeep(x, root, sc) {
@@ -1202,11 +1205,12 @@ document.addEventListener('submit', function (e) {
   if (kind === 'dialog') return dialogSubmit();
 });
 /* 提交：同步的校验（返回 false、抛错）留在对话框里。确定之后要等的（安装、更新、保存……）：对话框马上关，
-   打开它的那个按钮自己转（进行中，和刷新同一个状态）；没成功（false、{ error }、出错）就带着填过的内容和原因重新打开同一个对话框 */
+   打开它的那个按钮自己转（进行中，和刷新同一个状态）；没成功（false、{ error }、出错）就带着填过的内容和原因重新打开同一个对话框。
+   声明 hold 的（删除、注销这类很快就完的确认）：对话框留着，确定按钮转着等，做完再关；没成功就留在原处显示原因，打开它的按钮不转 */
 let DLG_SUBMITTING = null;
 function dialogSubmit() {
   const d = S.dialog;
-  if (!d || !d.ok || d.signal?.aborted) return;
+  if (!d || !d.ok || d.pending || d.signal?.aborted) return;
   dlgSync(); d.error = ''; S.dialog = null;
   let result;
   const prevSubmitting = DLG_SUBMITTING;
@@ -1216,6 +1220,15 @@ function dialogSubmit() {
   finally { DLG_SUBMITTING = prevSubmitting; }
   if (result === false) { if (!S.dialog && !d.signal?.aborted) S.dialog = d; render(true); return false; }   /* 校验没过：留在对话框里 */
   if (!result || typeof result.then !== 'function') { if (!d.on) render(true); return result; }
+  if (d.hold && !S.dialog && !d.signal?.aborted) {
+    d.pending = true; S.dialog = d; render(true);
+    const stay = function (error) { if (d.signal?.aborted) return; d.error = error; if (!S.dialog) S.dialog = d; };
+    return settleHold(Promise.resolve(result).then(function (value) {
+      if (value && value.error) stay(value.error);
+      else if (value === false) stay('');
+      else if (S.dialog === d) S.dialog = null;
+    }, function (error) { stay(error.message || String(error)); }).finally(function () { d.pending = false; render(true); }));
+  }
   const from = d.from, again = function (error) { if (!S.dialog && !d.signal?.aborted) { d.error = error; S.dialog = d; } };
   if (from) BUSY_AT[from] = (BUSY_AT[from] || 0) + 1;
   render(true);
