@@ -743,36 +743,16 @@ export default function (ui) {
       return { ...group, count: group.count != null ? group.count : ids.length, items: ui.keyedList(ids, readPlanRow) };
     });
     const counts = { later: 0, doing: 0, closed: 0 };
-    const doingBuckets = { owner: 0, stuck: 0, running: 0, member: 0 };
-    const memberLoads = new Map();
     for (const p of plans) {
       if (p.state === 'later') counts.later++;
-      else if (p.state === 'doing') {
-        counts.doing++;
-        doingBuckets[hlPlanDoingBucket(p)]++;
-        if (p.assignee) memberLoads.set(p.assignee, (memberLoads.get(p.assignee) || 0) + 1);
-      } else counts.closed++;
+      else if (p.state === 'doing') counts.doing++;
+      else counts.closed++;
     }
-    const loadText = [...memberLoads.entries()]
-      .sort(function (a, b) { return b[1] - a[1] || hlPlanName(a[0]).localeCompare(hlPlanName(b[0])); })
-      .map(function ([id, n]) { return hlPlanName(id) + ' ' + n; })
-      .join(' · ');
-    const doingSummary = HL_PLANS.state === 'doing' && counts.doing > 0
-      ? [
-          [
-            doingBuckets.owner ? t('grpOwnerWait') + ' ' + doingBuckets.owner : '',
-            doingBuckets.stuck ? t('grpStuck') + ' ' + doingBuckets.stuck : '',
-            doingBuckets.running ? t('grpRunning') + ' ' + doingBuckets.running : '',
-            doingBuckets.member ? t('grpMemberWait') + ' ' + doingBuckets.member : '',
-          ].filter(Boolean).join(' · '),
-          loadText ? t('memberLoad', loadText) : '',
-        ].filter(Boolean).join('　｜　')
-      : '';
     const groupByOptions = [['status', t('groupByStatus')], ['topic', t('groupByTopic')], ['document', t('groupByDocument')]];
     return {
       ...sections,
       search: { key: 'plans', inputId: 'hl-plans-q', placeholder: t('s05'), types: [], defaultScope: false },
-      state: HL_PLANS.state, groups, filterKey, doingSummary,
+      state: HL_PLANS.state, groups, filterKey,
       attention: HL_PLANS.state === 'attention', groupBy: HL_PLANS.groupBy, groupByOptions: groupByOptions,
       list: !HL_PLANS.lineage, switchView: t(HL_PLANS.lineage ? 'listView' : 'lineageView'),
       graph: HL_PLANS.lineage ? hlPlanLineage(all, visible, !!q || scope.limited || true) : null,

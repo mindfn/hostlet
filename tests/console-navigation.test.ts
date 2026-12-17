@@ -13228,7 +13228,8 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   nav.run("A['plugin:plans/hlPlansSection']({v: 'items'}); A['plugin:plans/hlPlansState']({v: 'doing'});");
   const doingHtml = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
   assert.match(doingHtml, /当前处理人：Pat（已停用） · 等额度重置后复核 · 预计 /);
-  assert.match(doingHtml, /成员在做：Ann 1 · Bob 1/);
+  assert.doesNotMatch(doingHtml, /成员在做/);
+  assert.equal(nav.run(`${model}.doingSummary`), undefined);
   assert.deepEqual(
     JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => [g.key, g.items.map((r) => r.id)]))`)),
     [['st:owner', ['plan_owner_wait']], ['st:member', ['plan_wait']]],
