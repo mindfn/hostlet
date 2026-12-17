@@ -209,12 +209,10 @@ function calcPolicyHtml(si, t, label) {
   }).join('') + '</div>';
 }
 function calcCtName(key, label) { const ct = pdlCtInfo(key); return ct ? label(ct.node) : key; }
-/* 一个按钮的打开位置：强制时直接写出实际去处（灰字，悬停说是打开位置、怎么解开）；否则是下拉，悬停提示“打开位置”（跟随容器 / 浮窗 / 指定容器） */
+/* 一个按钮的打开位置：强制时同一个下拉置灰不能点，回显实际去处（悬停说是打开位置、怎么解开）；否则是下拉，悬停提示“打开位置”（跟随容器 / 浮窗 / 指定容器） */
 function calcOpenCtl(pre, id, opts, val, change, label) {
   const e = pdlEntry(id), o = pdlOpenOf(id);
-  if (o.forced) {
-    return '<span class="t-m muted" data-tip="' + h(tc('structure.openTo') + ' · ' + tc('structure.whyForcedTip')) + '">' + h(calcCtName(o.target || ctPages(), label)) + '</span>';
-  }
+  if (o.forced) return pick(pre + id, opts, o.target || ctPages(), tc('structure.openTo'), '', ' data-id="' + h(id) + '"', { disabled: true, tip: tc('structure.openTo') + ' · ' + tc('structure.whyForcedTip') });
   return pick(pre + id, calcOpenOptions(e, opts, true), val, tc('structure.openTo'), change, ' data-id="' + h(id) + '"', { tip: tc('structure.openTo') });
 }
 /* 移动：图标按钮，点开只列放得进去的容器；没有别处可去就不画 */
