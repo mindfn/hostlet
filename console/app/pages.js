@@ -2315,8 +2315,6 @@ A.hlForwardMessages = async function () {
   } });
 };
 function hlPatch(id, body) { return hlFetch('PATCH', '/api/topics/' + id, body); }
-/* What a dialog's button does while the host decides: the dialog stays open until the change is accepted, and shows the reason when it is not. */
-function hlSave(promise) { promise.then(function () { S.dialog = null; render(true); }, function (e) { dlgError(String((e && e.message) || e)); }); return false; }
 /* Topic actions come from the page head (the open topic) or from a row's menu in the side list (that row's topic). */
 function hlTid(d) { return (d && d.id) || (HL.topic && HL.topic.id); }
 /* A sub-topic of any topic, from its menu: it is made under that topic and the way down to it opens in the side tree. */
@@ -2601,7 +2599,7 @@ function hlApprovalRuleModal(index) {
         const next = hlApprovalRules().slice();
         if (s.index != null && s.index >= 0 && s.index < next.length) next[s.index] = entry;
         else next.push(entry);
-        return hlSave(hlApprovalRuleSaveAll(next));
+        return hlApprovalRuleSaveAll(next);
       },
     });
   };
@@ -2624,7 +2622,7 @@ A.hlApprovalRuleDelete = function (d) {
     ok: tc('hl.common.delete'), danger: true,
     on: function () {
       const next = hlApprovalRules().filter(function (_one, idx) { return idx !== i; });
-      return hlSave(hlApprovalRuleSaveAll(next));
+      return hlApprovalRuleSaveAll(next);
     },
   });
 };
@@ -2681,11 +2679,11 @@ A.hlTrashPurge = function (d) {
   const item = hlTrashItem(d.id);
   if (!item) return;
   dialog({ title: tc('hl.trash.purgeTitle', item.title), text: tc('hl.trash.purgeText'),
-    ok: tc('hl.trash.purgeOk'), danger: true, on: function () { return hlSave(hlFetch('DELETE', '/api/trash/' + d.id)); } });
+    ok: tc('hl.trash.purgeOk'), danger: true, on: function () { return hlFetch('DELETE', '/api/trash/' + d.id); } });
 };
 A.hlTrashEmpty = function () {
   dialog({ title: tc('hl.trash.emptyTitle'), text: tc('hl.trash.emptyText', HL.trash.length),
-    ok: tc('hl.trash.emptyOk'), danger: true, on: function () { return hlSave(hlFetch('POST', '/api/trash/empty')); } });
+    ok: tc('hl.trash.emptyOk'), danger: true, on: function () { return hlFetch('POST', '/api/trash/empty'); } });
 };
 A.hlSeal = function (d) {
   const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
@@ -3234,7 +3232,7 @@ A.hlMsgDelete = function (d) {
   const warn = typeof hlPartDeleteWarning === 'function' ? hlPartDeleteWarning(m) : '';
   if (warn) text += (S.lang === 'en' ? ' ' : '') + warn;
   dialog({ title: tc('hl.msg.delConfirmTitle'), text: text, ok: tc('hl.common.delete'), danger: true, on: function () {
-    return hlSave(hlFetch('DELETE', '/api/messages/' + m.id).then(hlMsgRemoved));
+    return hlFetch('DELETE', '/api/messages/' + m.id).then(hlMsgRemoved);
   } });
 };
 let HL_JUMP_TOKEN = 0, HL_JUMP = null;
@@ -3551,8 +3549,8 @@ A.hlTopicSet = function (d) {
   dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
     const s = hlTsKeep(), title = s.title.trim(), who = s.defaultMember;
     if (!title) { s.tab = 'basic'; render(true); return false; }
-    return hlSave(hlPatch(id, { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members,
-      defaultMember: !s.members.length || s.members.indexOf(who) >= 0 ? who : '' }));
+    return hlPatch(id, { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members,
+      defaultMember: !s.members.length || s.members.indexOf(who) >= 0 ? who : '' });
   } });
   if (!cachedCaps) hlTopicSetCapsRead(id);
 };
@@ -3937,7 +3935,7 @@ function hlCall(call, more, after) {
   const bodyless = call.method === 'GET' || call.method === 'DELETE';
   return hlFetch(call.method, call.path, bodyless ? undefined : Object.assign({}, call.body || {}, more || {})).then(after || function () { return HL.topic ? hlAboutRead(HL.topic.id) : null; });
 }
-function hlRunAction(a, after, show = dialog, save = hlSave) {
+function hlRunAction(a, after, show = dialog, save = function (p) { return p; }) {
   if (!a) return;
   if (!a.ask || !a.ask.length) { hlCall(a.call, null, after).catch(hlFail); return; }
   /* One thing asked for, and it is a directory: it is chosen by looking. */
@@ -4027,7 +4025,7 @@ A.hlOverviewAddRef = async function () {
     on: function () {
       const topicId = val('hl-ov-ref-topic'); if (!topicId) return false;
       const note = val('hl-ov-ref-note');
-      return hlSave(hlFetch('POST', '/api/topics/' + id + '/refs', { topicId: topicId, ...(note ? { note: note } : {}) }).then(function () { return hlAboutRead(id); }));
+      return hlFetch('POST', '/api/topics/' + id + '/refs', { topicId: topicId, ...(note ? { note: note } : {}) }).then(function () { return hlAboutRead(id); });
     },
   });
 };
@@ -4084,7 +4082,7 @@ async function hlDirPick(title, on) {
   hlNativeDirOpen = true;
   try {
     const picked = await hlFetch('POST', '/api/console/directory/pick', { title: title });
-    return accept(picked.path);
+    return await accept(picked.path);
   } catch (error) {
     hlFail(error);
   } finally {
@@ -5059,9 +5057,9 @@ function hlPluginInstall(send) {
   return send(false).then(finish, function (error) {
     if (error.status !== 409) throw error;
     dialog({ title: tc('hl.ext.overwriteTitle'), text: h(error.message), ok: tc('hl.ext.overwriteOk'), danger: false, on: function () {
-      return hlSave(send(true).then(finish));
+      return send(true).then(finish);
     } });
-  }).catch(hlFail);
+  });
 }
 A.hlPluginDirectory = function () {
   hlDirPick(tc('hl.ext.installDirTitle'), function (path) {
@@ -5103,7 +5101,7 @@ A.hlCatalogInstall = function (d) {
   });
 };
 A.hlPluginSwitchToNpm = function (d) {
-  return hlInstallNpm(d.package);
+  return hlInstallNpm(d.package).catch(hlFail);
 };
 A.hlPluginCheckUpdate = function (d) {
   const path = hlPluginPath(d.name) + '/update';
@@ -5131,7 +5129,7 @@ A.hlPluginUninstall = function (d) {
     fields: restore ? [] : [{ id: 'hl-plugin-purge', check: tc('hl.ext.uninstallPurge') }],
     ok: tc(restore ? 'hl.ext.restoreBuiltin' : 'hl.common.uninstall'), danger: !restore, on: function () {
       const purge = !restore && document.getElementById('hl-plugin-purge').checked;
-      return hlSave(hlFetch('DELETE', hlPluginPath(d.name) + (purge ? '?purgeData=true' : '')).then(function () {
+      return hlFetch('DELETE', hlPluginPath(d.name) + (purge ? '?purgeData=true' : '')).then(function () {
         cfReset('plugin:' + d.name);
         if (restore) return hlReload('settings');
         if (HU.extSel.plugins === 'p:' + d.name) {
@@ -5139,7 +5137,7 @@ A.hlPluginUninstall = function (d) {
           if (S.route === 'plugins') history.replaceState(null, '', '#plugins');
         }
         render(true);
-      }));
+      });
     } });
 };
 A.hlExtToggle = function (d, el) { return A.hlPluginToggle({ name: d.k.slice(2) }, el); };
@@ -5854,7 +5852,7 @@ function hlMemberSave(m, more) {
   return hlFetch('POST', '/api/members', Object.assign(profile, more));
 }
 A.hlMemberToggle = function (d) { const m = hlMember(d.id); hlMemberSave(m, { enabled: !m.enabled }).catch(hlFail); };
-A.hlMemberRemove = function (d) { const m = hlMember(d.id); dialog({ title: tc('hl.members.removeTitle', m.name), text: tc('hl.members.removeText'), ok: tc('hl.common.remove'), on: function () { return hlSave(hlFetch('DELETE', '/api/members/' + d.id)); } }); };
+A.hlMemberRemove = function (d) { const m = hlMember(d.id); dialog({ title: tc('hl.members.removeTitle', m.name), text: tc('hl.members.removeText'), ok: tc('hl.common.remove'), on: function () { return hlFetch('DELETE', '/api/members/' + d.id); } }); };
 /* A member edit stays in the same dialog while the adapter refreshes its declarations. */
 function hlMemberFieldValue(f) { return f.value; }
 function hlMemberAdapter(edit, adapterName) {
@@ -6313,7 +6311,7 @@ A.hlInstanceStop = function (d) {
   hlFetch('POST', '/api/instances/stop', { scope: scope, force: false }).then(function (busy) {
     hlReload('instances').catch(hlFail);
     if (busy.length) dialog({ title: tc('hl.members.busyStopTitle', busy.length), text: tc('hl.members.busyStopText'), ok: tc('hl.members.busyStopOk'), on: function () {
-      return hlSave(hlFetch('POST', '/api/instances/stop', { scope: scope, force: true }));
+      return hlFetch('POST', '/api/instances/stop', { scope: scope, force: true });
     } });
   }, hlFail);
 };

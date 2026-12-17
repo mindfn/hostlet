@@ -646,7 +646,7 @@ test('member edit scopes retries to current account and settles credentials and 
     INPUTS.cfIn({ target: { value: '', dataset: { p: S.dialog.memberEdit.configDetail.stateKey, k: 'model' }, removeAttribute() {} } });
     globalThis.__submit1 = dialogSubmit();
   `);
-  assert.equal(nav.run('S.dialog'), null);
+  assert.equal(nav.run('S.dialog?.pending'), true, 'the dialog stays open and waits while the save is in flight');
   await Promise.resolve();
   nav.run('globalThis.__releaseCreds()');
   await nav.run('globalThis.__submit1');
@@ -4351,7 +4351,6 @@ test('a multiline hook action keeps the original line endings when the editor te
     let sent;
     val = (_id, raw) => raw ? editorValue : editorValue.trim();
     hlCall = (_call, body) => { sent = body.text; return Promise.resolve(); };
-    hlSave = () => true;
     const action = { label: 'Edit rules', ask: [{ id: 'text', area: true, value: original }] };
     const saveRules = () => hlRunAction(action, undefined, d => d.on());
   `);
@@ -12255,9 +12254,9 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.match(nav.run('S.dialog.text') as string, /仍在引用/);
   const deleting = JSON.parse(nav.run(`(() => {
     globalThis.__deleting = dialogSubmit();
-    return JSON.stringify({ pending: S.dialog?.pending === true, busy: /type="submit"[^>]*aria-busy="true"/.test(dialogHtml(S.dialog)), opener: Object.keys(BUSY_AT).length });
+    return JSON.stringify({ pending: S.dialog?.pending === true, busy: /type="submit"[^>]*aria-busy="true"/.test(dialogHtml(S.dialog)) });
   })()`) as string);
-  assert.deepEqual(deleting, { pending: true, busy: true, opener: 0 }, 'the confirm dialog stays open with a busy OK button while deleting');
+  assert.deepEqual(deleting, { pending: true, busy: true }, 'the confirm dialog stays open with a busy OK button while deleting');
   await nav.run('__deleting');
   assert.equal(nav.run('S.dialog'), null, 'the confirm dialog closes after the delete finishes');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__toasts)') as string), [
@@ -14506,7 +14505,6 @@ test('approval exception notes preserve card grants and distinguish the automati
     S.lang = 'en';
     let saved;
     hlApprovalRuleSaveAll = (next) => { saved = next; };
-    hlSave = () => false;
     A.hlApprovalRuleOpen({ i: 0 });
   `);
   assert.match(nav.run('VM.hlApprovals().rows[0].summary'), /All example\.install calls/);
@@ -14684,7 +14682,7 @@ test('extensions page inlines installed and recommended catalog disclosures with
   // Triggering A.hlPluginSwitchToNpm runs replace:false -> 409 overwrite confirmation -> replace:true.
   const switchTrace = JSON.parse(await (nav.run(`(async () => {
     const calls = [];
-    const prevFetch = hlFetch, prevDialog = dialog, prevSave = hlSave, prevReload = hlReload;
+    const prevFetch = hlFetch, prevDialog = dialog, prevReload = hlReload;
     let opened = null;
     try {
       hlFetch = (method, url, body) => {
@@ -14693,13 +14691,12 @@ test('extensions page inlines installed and recommended catalog disclosures with
         return Promise.resolve({ name: 'feishu' });
       };
       dialog = (d) => { opened = d; };
-      hlSave = (p) => p;
       hlReload = () => Promise.resolve();
       await A.hlPluginSwitchToNpm({ package: '@hostlet-plugins/feishu' });
       if (opened && opened.on) await opened.on();
       return JSON.stringify({ calls, openedTitle: opened?.title || '' });
     } finally {
-      hlFetch = prevFetch; dialog = prevDialog; hlSave = prevSave; hlReload = prevReload;
+      hlFetch = prevFetch; dialog = prevDialog; hlReload = prevReload;
     }
   })()`) as Promise<string>));
   assert.equal(switchTrace.calls.length, 2);
@@ -15068,18 +15065,18 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
     const origDlgError = typeof dlgError === 'function' ? dlgError : null;
     dlgError = function (msg) { globalThis.__dlgErrors.push(msg); };
 
-    // 1. Real dialogSubmit() + active plugin: resolve closes dialog
+    // 1. Real dialogSubmit() + active plugin: the dialog waits with its OK busy, then closes once the save resolves
     dialog({ title: 'D1', ok: 'Save', on: () => globalThis.__demoUi.save(Promise.resolve('ok')) });
-    globalThis.__saveReturn = dialogSubmit();
-    await Promise.resolve(); await Promise.resolve();
+    const saving = dialogSubmit();
+    globalThis.__saveWaits = S.dialog?.title === 'D1' && S.dialog.pending === true;
+    await saving;
     globalThis.__saveClosedD1 = S.dialog === null;
 
     // 2. Real dialogSubmit() + active plugin: reject keeps dialog open and reports error
     dialog({ title: 'DErr', ok: 'Save', on: () => globalThis.__demoUi.save(Promise.reject(new Error('boom'))) });
     const dErr = S.dialog;
-    dialogSubmit();
-    await Promise.resolve(); await Promise.resolve();
-    globalThis.__saveErrStillOpen = S.dialog === dErr;
+    await dialogSubmit();
+    globalThis.__saveErrStillOpen = S.dialog === dErr && dErr.error === 'boom' && !dErr.pending;
 
     // 3. Real dialogSubmit() + disposing a plugin mid-save ignores AbortError and does not pollute a subsequently opened dialog
     const reg2 = { name: 'demo2', revision: '1', routes: [] };
@@ -15100,10 +15097,9 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
   })()`);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__navGo)') as string), ['#chat-top_b']);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__openCalls)') as string), [{ page: 'plans', args: { tab: 'all' } }]);
-  assert.equal(nav.run('globalThis.__saveReturn'), false);
+  assert.equal(nav.run('globalThis.__saveWaits'), true);
   assert.equal(nav.run('globalThis.__saveClosedD1'), true);
   assert.equal(nav.run('globalThis.__saveErrStillOpen'), true);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__dlgErrors)') as string), ['boom']);
   assert.equal(nav.run('globalThis.__otherDialogKept'), true);
 
   // Verify unloaded plugin view guard in pdlViewOf triggers pluginLoad and returns empty string without throwing
@@ -15171,7 +15167,7 @@ test('background console frontend is fully decoupled into src/plugins/background
   const bgViewSrc = readPlugin('background/console/view.mjs');
   assert.doesNotMatch(
     bgViewSrc,
-    /(?<!\.)\b(?:HL|HLP|HU|S|A|VM|render|hlFetch|hlSave|hlFail|hlTopic|hlMember|hlGo|hlOpen|hlTook|pdlKeyed|pdlKeyedList|tc|toast|icon)\b/,
+    /(?<!\.)\b(?:HL|HLP|HU|S|A|VM|render|hlFetch|hlFail|hlTopic|hlMember|hlGo|hlOpen|hlTook|pdlKeyed|pdlKeyedList|tc|toast|icon)\b/,
     'background/console/view.mjs must not reference shell globals',
   );
 
@@ -19077,4 +19073,22 @@ test('long-floor in-place retry outside floor tail shows in place and floats the
     _edge.emit('turn.started', { turn: { turnId: 'tc', topicId: 'top_edge', messageId: 'D', memberId: 'b', thread: 'h', replyTo: 'tr', startedAt: 367000, parts: [] } });
   `);
   assert.deepEqual(dom(), ['h', 'tr', 'B', 'A', 'D'], 'new turn.started shares the same active seq ceiling as window refresh');
+});
+
+test('a waiting dialog locks its fields so nothing typed after OK is lost, and unlocks them on failure', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/shell.js', 'pdl/library/overlays.js');
+  nav.run(`
+    let failSave;
+    dialog({ ok: 'Save', fields: [{ id: 'dlg-name', label: 'Name', value: 'Saved-A' }], on() { return new Promise((resolve, reject) => { failSave = reject; }); } });
+  `);
+  const locked = /class="dialog-body[^"]*"[^>]*\binert\b/;
+  assert.doesNotMatch(nav.run('dialogHtml(S.dialog)') as string, locked);
+  const pending = nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog.pending'), true);
+  assert.match(nav.run('dialogHtml(S.dialog)') as string, locked, 'the body is inert while the save is in flight');
+  nav.run('failSave(new Error("conflict"))');
+  await pending;
+  assert.equal(nav.run('S.dialog.error'), 'conflict');
+  assert.doesNotMatch(nav.run('dialogHtml(S.dialog)') as string, locked, 'a failed save gives the fields back for a retry');
 });

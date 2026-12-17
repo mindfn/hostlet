@@ -1158,3 +1158,38 @@ test('console serves content-hashed, compressed, privately cacheable CSS/JS bund
   assert.equal(rawHtml.status, 200);
   assert.match(rawHtml.body.toString('utf8'), /\/pdl\/engine\/core\.js/);
 });
+
+test('connect and remove dialogs wait for the channel request and keep its refusal', async t => {
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { getElementById: () => null } });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'document'); });
+  const view = (await import(new URL('../src/plugins/remote-access/console/view.mjs', import.meta.url).href)).default;
+  const dialogs: Array<{ on: () => unknown }> = [], errors: unknown[] = [];
+  const pending = new Map<string, PromiseWithResolvers<unknown>>();
+  const page = view({
+    t: (key: string) => key, shown: () => true, signal: new AbortController().signal,
+    render() {}, drawSoon() {}, toast() {}, fail(error: unknown) { errors.push(error); },
+    dialog(spec: { on: () => unknown }) { dialogs.push(spec); },
+    request(method: string, path: string) {
+      if (path === '/api/remote') return { channel: { kind: 'named' } };
+      if (path === '/api/devices') return { devices: [] };
+      const call = Promise.withResolvers<unknown>();
+      pending.set(method + ' ' + path, call);
+      return call.promise;
+    },
+  });
+  await page.update();
+  for (const [open, key] of [
+    [() => page.actions.use({ hostname: 'a.example.com' }), 'POST /api/remote/start'],
+    [() => page.actions.remove({ hostname: 'b.example.com' }), 'POST /api/remote/remove'],
+  ] as const) {
+    open();
+    const settled = Promise.resolve(dialogs.at(-1)!.on()).then(() => 'resolved', (error: Error) => 'rejected: ' + error.message);
+    let early = '';
+    void settled.then(v => { early = v; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(early, '', key + ': the dialog is still waiting for the host to answer');
+    pending.get(key)!.reject(new Error('refused'));
+    assert.equal(await settled, 'rejected: refused', key + ': the refusal goes back to the dialog');
+  }
+  assert.deepEqual(errors, [], 'a refusal is shown in the dialog, not as a passing toast');
+});

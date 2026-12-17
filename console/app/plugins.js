@@ -722,22 +722,13 @@ function hlPluginBind(pk, registration, module) {
       unbind.push(release);
       return release;
     },
+    /* 弹窗确定时要等的事：原样交回，由引擎 dialogSubmit 留着弹窗、确定按钮转着等，成功就关、失败显示原因；插件已经卸下的不再等 */
     save: function (promise) {
       if (controller.signal.aborted) {
         if (promise && typeof promise.catch === 'function') promise.catch(function () {});
         return false;
       }
-      if (!promise || typeof promise.then !== 'function') return false;
-      const opened = S.dialog || (typeof DLG_SUBMITTING !== 'undefined' ? DLG_SUBMITTING : null);
-      Promise.resolve(promise).then(function () {
-        if (!opened || controller.signal.aborted || S.dialog !== opened) return;
-        S.dialog = null;
-        render(true);
-      }, function (e) {
-        if (!opened || controller.signal.aborted || S.dialog !== opened) return;
-        if (typeof dlgError === 'function') dlgError(String((e && e.message) || e));
-      });
-      return false;
+      return promise && typeof promise.then === 'function' ? promise : false;
     },
     onTopicChange: function (fn) {
       if (typeof fn !== 'function' || controller.signal.aborted) return function () {};

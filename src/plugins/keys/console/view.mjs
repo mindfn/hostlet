@@ -672,12 +672,10 @@ actions.hlAccountToken = function (d) {
     const token = ui.val('hl-account-token');
     if (!token) return false;
     return (async function () {
-      const done = await rowAction(account.id, async function () {
-        await ui.request('POST', '/api/keys/' + account.id + '/token', { token: token });
-        await requestCredentialStatus(account.id, true);
-        return true;
-      });
-      if (done) ui.toast(t('tokenSaved', account.name));
+      await ui.request('POST', '/api/keys/' + account.id + '/token', { token: token });
+      setRowError(account.id, '');
+      void requestCredentialStatus(account.id, true);
+      ui.toast(t('tokenSaved', account.name));
     })();
   } });
 };
@@ -702,7 +700,7 @@ actions.hlAccountLogout = function (d) {
   const isToken = !!credentialStatusPeek(account?.id)?.token;
   ui.dialog({ title: t(isToken ? 'tokenClearTitle' : 'logoutTitle', account.name),
     text: t(isToken ? 'tokenClearText' : 'logoutText'),
-    ok: t(isToken ? 'tokenClear' : 'logout'), danger: true, hold: true,
+    ok: t(isToken ? 'tokenClear' : 'logout'), danger: true,
     on: async function () {
       const result = await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
       setRowError(account.id, '');
@@ -763,7 +761,7 @@ actions.hlKeyRemove = function (d) {
   const text = using.length
     ? baseText + '\n' + t('delInUse', using.map(function (m) { return m.name + (m.enabled ? '' : ui.tc('hl.members.disabledTag')); }).join(sep))
     : baseText;
-  ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'), danger: true, hold: true,
+  ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'), danger: true,
     on: async function () {
       const result = await ui.request('DELETE', '/api/keys/' + d.id);
       setRowError(d.id, '');

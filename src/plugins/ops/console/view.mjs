@@ -733,9 +733,9 @@ function restartView(ui) {
         const run = function () {
           return ui.request(action.method, action.path, action.body).then(function (result) {
             if (typeof result?.feedback === 'string') ui.toast(result.feedback);
-          }).catch(ui.fail);
+          });
         };
-        if (!action.confirm) return run();
+        if (!action.confirm) return run().catch(ui.fail);
         const confirm = action.confirm;
         const title = confirm.titleI18n && ui.tText ? ui.tText(confirm.titleI18n, confirm.title) : confirm.title;
         const text = confirm.textI18n && ui.tText ? ui.tText(confirm.textI18n, confirm.text) : confirm.text;

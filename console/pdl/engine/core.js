@@ -183,7 +183,7 @@ const NAV_OVERRIDE = {};
 const OVERLAY_OVERRIDE = {};
 /* 弹窗登记：POPUPS[key]() 返回这个弹窗现在的内容（没开就返回 ''）；key 对应 PDL_POPUPS 里的声明。栈、层级、遮罩由引擎推导（frame.js） */
 const POPUPS = {};
-/* 暂时关不掉的弹窗：POP_HOLD[key]() 为真时，取消、×、Esc、点外面都不关它（frame.js popClose），比如 hold 对话框确定后还在等 */
+/* 暂时关不掉的弹窗：POP_HOLD[key]() 为真时，取消、×、Esc、点外面都不关它（frame.js popClose），比如对话框确定后还在等 */
 const POP_HOLD = {};
 /* A view and its tabs use the same identity and placement. The theme chooses where to show them. */
 const VIEW_ENTRIES = new Map(), WS_GROUPS = [];
@@ -1139,14 +1139,11 @@ Object.assign(A, {
   /* 重新读一份数据：按钮自己转（aria-busy），读完停下；列表重画本身就是反馈，不弹提示（读取由接口层负责） */
   refresh: function (d) { BUSY[d.k] = true; busySync(); ioSend('refresh', { k: d.k }); }
 });
-/* 进行中的状态（引擎）：BUSY[键] = true 时，画出来的同一个按钮（data-act="refresh" data-k=键）带 aria-busy；接口推 refreshed 时停下。
-   BUSY_AT[锚点名]：对话框确定后还在做的那件事，打开它的按钮带 aria-busy（dialogSubmit） */
-const BUSY = {}, BUSY_AT = {};
+/* 进行中的状态（引擎）：BUSY[键] = true 时，画出来的同一个按钮（data-act="refresh" data-k=键）带 aria-busy；接口推 refreshed 时停下 */
+const BUSY = {};
 function busySet(b, on) { if (on !== (b.getAttribute('aria-busy') === 'true')) { if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy'); } }
 function busySync() {
   document.querySelectorAll('[data-act="refresh"][data-k]').forEach(function (b) { busySet(b, !!BUSY[b.dataset.k]); });
-  document.querySelectorAll('[data-busy-at]').forEach(function (b) { if (!BUSY_AT[b.dataset.aname]) { b.removeAttribute('data-busy-at'); busySet(b, false); } });   /* 只拿掉引擎自己加的 */
-  Object.keys(BUSY_AT).forEach(function (name) { const b = anchorEl(name); if (b && !b.hasAttribute('data-busy-at')) { b.setAttribute('data-busy-at', ''); busySet(b, true); } });
 }
 onRender(busySync);
 ioOn('refreshed', function (e) { delete BUSY[e.k]; render(true); });
@@ -1204,38 +1201,26 @@ document.addEventListener('submit', function (e) {
   if (FORMS[kind]) { FORMS[kind](f, e); return; }
   if (kind === 'dialog') return dialogSubmit();
 });
-/* 提交：同步的校验（返回 false、抛错）留在对话框里。确定之后要等的（安装、更新、保存……）：对话框马上关，
-   打开它的那个按钮自己转（进行中，和刷新同一个状态）；没成功（false、{ error }、出错）就带着填过的内容和原因重新打开同一个对话框。
-   声明 hold 的（删除、注销这类很快就完的确认）：对话框留着，确定按钮转着等，做完再关；没成功就留在原处显示原因，打开它的按钮不转 */
-let DLG_SUBMITTING = null;
+/* 提交：同步的校验（返回 false、抛错）留在对话框里。确定之后要等的：对话框留着，确定按钮转着等，取消、×、Esc 停用（POP_HOLD），
+   做完再关；没成功（false、{ error }、出错）就留在原处显示原因，取消和重试恢复。确实很漫长的事（盘点这类）做成异步接口：
+   这里只等启动的请求，进度由页面上独立的进度组件给。确定时已经换成别的对话框的（接力）：不再留着，没成功才带着原因重开 */
 function dialogSubmit() {
   const d = S.dialog;
   if (!d || !d.ok || d.pending || d.signal?.aborted) return;
   dlgSync(); d.error = ''; S.dialog = null;
   let result;
-  const prevSubmitting = DLG_SUBMITTING;
-  DLG_SUBMITTING = d;
   try { result = d.on && d.on(); }
   catch (error) { if (!d.signal?.aborted) { S.dialog = d; dlgError(error.message || String(error)); } return; }
-  finally { DLG_SUBMITTING = prevSubmitting; }
   if (result === false) { if (!S.dialog && !d.signal?.aborted) S.dialog = d; render(true); return false; }   /* 校验没过：留在对话框里 */
   if (!result || typeof result.then !== 'function') { if (!d.on) render(true); return result; }
-  if (d.hold && !S.dialog && !d.signal?.aborted) {
-    d.pending = true; S.dialog = d; render(true);
-    const stay = function (error) { if (d.signal?.aborted) return; d.error = error; if (!S.dialog) S.dialog = d; };
-    return settleHold(Promise.resolve(result).then(function (value) {
-      if (value && value.error) stay(value.error);
-      else if (value === false) stay('');
-      else if (S.dialog === d) S.dialog = null;
-    }, function (error) { stay(error.message || String(error)); }).finally(function () { d.pending = false; render(true); }));
-  }
-  const from = d.from, again = function (error) { if (!S.dialog && !d.signal?.aborted) { d.error = error; S.dialog = d; } };
-  if (from) BUSY_AT[from] = (BUSY_AT[from] || 0) + 1;
+  if (!S.dialog && !d.signal?.aborted) { d.pending = true; S.dialog = d; }
   render(true);
+  const stay = function (error) { if (d.signal?.aborted) return; d.error = error; if (!S.dialog) S.dialog = d; };
   return settleHold(Promise.resolve(result).then(function (value) {
-    if (value && value.error) again(value.error);
-    else if (value === false) again('');
-  }, function (error) { again(error.message || String(error)); }).finally(function () { if (from && !--BUSY_AT[from]) delete BUSY_AT[from]; render(true); }));
+    if (value && value.error) stay(value.error);
+    else if (value === false) stay('');
+    else if (S.dialog === d) S.dialog = null;
+  }, function (error) { stay(error.message || String(error)); }).finally(function () { d.pending = false; if (d.signal?.aborted && S.dialog === d) S.dialog = null; render(true); }));   /* 提供它的插件片段已经卸下：不留 */
 }
 /* 节拍钟（每拍一次）：只跑登记在 RUN_TICK 里的局部更新（比如计时的字、状态跨过安静门槛时只改头像 / 圆点的状态属性），从不整页重画（局部变化只更新自己的节点）。
    会走的字是一种通用节点：画的时候标 data-tick="名字"，字由 TICK_TEXT[名字]() 给（应用登记）；tickSync() 只改这些节点的字。

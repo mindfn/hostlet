@@ -258,9 +258,9 @@ export default function (ui) {
         const run = function (values) {
           return ui.request(action.method, action.path, Object.assign({}, action.body, values)).then(function (result) {
             if (typeof result?.feedback === 'string') ui.toast(result.feedback);
-          }).catch(function (error) { ui.fail(error); });
+          });
         };
-        if (!action.confirm) return run();
+        if (!action.confirm) return run().catch(function (error) { ui.fail(error); });
         const confirm = action.confirm;
         const cTitle = confirm.titleI18n ? ui.tText(confirm.titleI18n, confirm.title) : confirm.title;
         const cText = confirm.textI18n ? ui.tText(confirm.textI18n, confirm.text) : confirm.text;

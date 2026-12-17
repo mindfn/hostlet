@@ -145,7 +145,7 @@ function sourceConsole() {
         render: function () { render(true); },
         toast: toast,
         val: val,
-        save: hlSave,
+        save: function (p) { return p && typeof p.then === 'function' ? p : false; },
         topic: function () { return HL.topic ? { id: HL.topic.id } : null; },
         topicPath: hlTopicPath,
         refreshTopicAbout: hlAboutRead,
