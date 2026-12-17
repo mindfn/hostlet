@@ -378,19 +378,20 @@ function textInput(id, val, ph, o) { o = o || {}; return '<input class="input' +
    提交前可以放一个框里的小件（选颜色）。提交的动作拿到 { 框上的参数…, v: 第一个输入的值, vals: 每个输入的值 }。
    o = { id, value, placeholder, label, mono, list, listFrom, input, go, data（参数属性串）, icon, goLabel, cancel, more: [{ id, value, placeholder, label, mono }], extra } */
 function goField(o, addDraft) {
+  const disabled = o.disabled || o.busy;
   if (o.add) {
     const open = !!S.folds['field:' + o.id], data = ' data-field="' + h(o.id) + '"';
     return '<span class="field-add" data-add-field="' + h(o.id) + '" data-open="' + open + '">' +
-      btn(o.label || tc('common.add'), { iconOnly: true, icon: 'plus', act: 'fieldAddToggle', data: data + ' aria-expanded="' + open + '"' }) +
+      btn(o.label || tc('common.add'), { iconOnly: true, icon: 'plus', disabled, act: 'fieldAddToggle', data: data + ' aria-expanded="' + open + '"' }) +
       goField(Object.assign({}, o, { add: false, go: 'fieldAddCommit', cancel: 'fieldAddCancel', data: (o.data || '') + data + ' data-commit="' + h(o.go) + '"' }), true) + '</span>';
   }
   const one = function (x) {
     /* 新增项的未绑定草稿只在输入节点里，旁边的行变化时复用该节点。 */
     const keep = addDraft && x.id && x.value == null && !x.input ? ' data-island="field-draft:' + h(x.id) + '"' : '';
-    return '<input class="input' + (x.mono ? ' mono' : '') + '" id="' + h(x.id) + '" value="' + h(x.value == null ? '' : x.value) + '" placeholder="' + h(x.placeholder || '') + '" aria-label="' + h(x.label || x.placeholder || '') + '"' + keep + (x.list ? ' list="' + h(x.list) + '"' : '') + (x.input ? ' data-input="' + x.input + '"' : '') + ' data-on-enter="fieldGo" data-on-esc="fieldEsc"' + (o.cancel ? ' data-on-blur="fieldBlur"' : '') + ' autocomplete="off" spellcheck="false">';
+    return '<input class="input' + (x.mono ? ' mono' : '') + '" id="' + h(x.id) + '" value="' + h(x.value == null ? '' : x.value) + '" placeholder="' + h(x.placeholder || '') + '" aria-label="' + h(x.label || x.placeholder || '') + '"' + keep + (disabled ? ' disabled' : '') + (x.list ? ' list="' + h(x.list) + '"' : '') + (x.input ? ' data-input="' + x.input + '"' : '') + ' data-on-enter="fieldGo" data-on-esc="fieldEsc"' + (o.cancel ? ' data-on-blur="fieldBlur"' : '') + ' autocomplete="off" spellcheck="false">';
   };
   return '<span class="ifield" data-go="' + h(o.go) + '"' + (o.cancel ? ' data-cancel="' + h(o.cancel) + '"' : '') + (o.data || '') + '>' + [o].concat(o.more || []).map(one).join('<span class="ifield-sep" aria-hidden="true">' + icon('right', 12) + '</span>') + (o.extra || '') +
-    btn(o.goLabel || tc('common.add'), { iconOnly: true, sm: true, icon: o.icon || 'check', act: 'fieldGo', cls: 'ifield-go' }) + '</span>' +
+    btn(o.goLabel || tc('common.add'), { iconOnly: true, sm: true, icon: o.busy ? 'refresh' : o.icon || 'check', busy: o.busy, disabled, act: 'fieldGo', cls: 'ifield-go' }) + '</span>' +
     (o.list ? '<datalist id="' + h(o.list) + '">' + (o.listFrom || []).map(function (x) { return '<option value="' + h(x) + '">'; }).join('') + '</datalist>' : '');
 }
 /* 添加与编辑共用同一个输入框；加号只负责本地展开，不重画外层容器。 */

@@ -8,7 +8,7 @@ export default function (ui) {
   // The method shown while idle; a running channel shows its own. LAN addresses are read when that method is shown.
   let method, lan, sshDraft, serverMode = 'deploy', proxy = { host: '', port: '' };
   // What the attach form read from the server's own proxy (or the fallback it offers), for the line under the fields.
-  let proxyRead, proxyReading = false;
+  let proxyRead, inspection;
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -61,7 +61,6 @@ export default function (ui) {
   }
   // goField handles submission and cancellation but doesn't forward native input options.
   function syncFields() {
-    const busy = isBusy();
     for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-sub', 63], ['remote-ssh', 512], ['remote-attach-ssh', 512]]) {
       const input = document.getElementById(id);
       if (!input) continue;
@@ -73,15 +72,13 @@ export default function (ui) {
       }
       if (id === 'remote-port') input.inputMode = 'numeric';
       input.maxLength = max;
-      input.disabled = busy;
-      const submit = input.parentElement.querySelector('button');
-      if (submit) submit.disabled = busy;
     }
   }
   const kindOf = s => ({ named: 'cloudflare', lan: 'lan', server: 'server' })[s?.channel?.kind];
   const shownOf = s => method ?? kindOf(s) ?? 'cloudflare';
   function main() {
     const busy = isBusy();
+    const proxyReading = !!inspection;
     const active = !!status?.active;
     const kind = kindOf(status);
     const shown = shownOf(status);
@@ -101,8 +98,9 @@ export default function (ui) {
       serverShown: idle && shown === 'server',
       canDeploy: idle && shown === 'server' && !deployed && !(deploying && !deploying.error) && serverMode === 'deploy',
       canAttach: idle && shown === 'server' && !deployed && !(deploying && !deploying.error) && serverMode === 'attach',
-      serverModes: idle && shown === 'server' && !deployed ? [{ v: 'deploy', label: t('modeDeploy') }, { v: 'attach', label: t('modeAttach') }] : null,
-      serverMode, proxyHost: proxy.host, proxyPort: proxy.port,
+      serverModes: idle && shown === 'server' && !deployed ? [{ v: 'deploy', label: t('modeDeploy'), why: proxyReading ? t('proxyReading') : undefined }, { v: 'attach', label: t('modeAttach') }] : null,
+      serverMode, proxyHost: proxy.host, proxyPort: proxy.port, proxyReading, attachBusy: busy || proxyReading,
+      inspectLabel: t(proxyReading ? 'proxyReading' : 'proxyInspect'),
       proxyNote: !(idle && shown === 'server' && !deployed && serverMode === 'attach') ? '' : proxyReading ? t('proxyReading') : proxyRead
         ? proxyText(proxyRead) : '',
       serverKind: deployed ? t(deployed.managed !== false ? 'modeDeploy' : 'modeAttach') : '',
@@ -203,23 +201,29 @@ export default function (ui) {
   const proxyText = found => !found.hostname ? t('proxyNoHost', '', found.remotePort)
     : t(found.detected ? 'proxyFound' : 'proxyMissing', found.hostname, found.remotePort);
   async function inspectProxy({ v }) {
+    if (inspection || isBusy()) return;
     const command = String(v ?? '').trim();
     sshDraft = command;
     if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
-    if (proxyReading) return;
-    proxyReading = true; proxyRead = undefined;
-    ui.drawSoon();
+    const current = { command };
+    inspection = current;
+    proxyRead = undefined;
+    ui.render();
     try {
-      const found = await ui.request('POST', '/api/remote/server/inspect', { command });
-      if (sshDraft !== command) return;
+      const found = await ui.request('POST', '/api/remote/server/inspect', current);
+      if (inspection !== current) return;
       proxyRead = found;
       proxy = { host: found.hostname || proxy.host, port: String(found.remotePort) };
       ui.toast(t('proxyChecked') + proxyText(found));
-    } catch (error) { ui.fail(error); }
-    finally { proxyReading = false; ui.drawSoon(); }
+    } catch (error) {
+      if (inspection === current) ui.fail(error);
+    } finally {
+      if (inspection === current) { inspection = undefined; ui.render(); }
+    }
   }
   // Blank fields are filled on the server from the same reading.
   async function attach() {
+    if (inspection || isBusy()) return;
     const command = (document.getElementById('remote-attach-ssh')?.value ?? sshDraft ?? '').trim();
     const hostname = (document.getElementById('remote-attach-host')?.value ?? proxy.host).trim();
     const raw = String(document.getElementById('remote-attach-port')?.value ?? proxy.port).trim();
@@ -227,7 +231,6 @@ export default function (ui) {
     if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
     const port = Number(raw);
     if (raw && (!/^\d+$/.test(raw) || port < 1024 || port > 65535)) return ui.fail(t('proxyPortHint'));
-    if (working) return;
     working = true;
     ui.drawSoon();
     try {
@@ -329,7 +332,7 @@ export default function (ui) {
     portDraft = cloud = lan = method = sshDraft = undefined;
     serverMode = 'deploy';
     proxy = { host: '', port: '' };
-    proxyRead = undefined;
+    inspection = proxyRead = undefined;
     closePair();
     list = status = null;
   }
@@ -341,7 +344,7 @@ export default function (ui) {
     inputs: {
       port(e) { portDraft = e.target.value; },
       key(e) { keyDraft = e.target.value; },
-      ssh(e) { sshDraft = e.target.value; },
+      ssh(e) { sshDraft = e.target.value; proxyRead = undefined; },
       proxyHost(e) { proxy = { ...proxy, host: e.target.value }; },
       proxyPort(e) { proxy = { ...proxy, port: e.target.value }; },
     },
