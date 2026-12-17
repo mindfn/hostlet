@@ -386,13 +386,27 @@ test('the gateway owns its port, rebinds only after a successful listen and rest
   assert.ok(address && typeof address !== 'string');
   const port = address.port;
   const old = await local.start();
+  const entry = f.host.runtime.get('entry');
+  const member = f.members.save({ name: 'Watcher', handle: 'watcher', adapter: 'echo' });
+  const topicId = f.topics.create({ title: 'PortSwitch' }).id;
   try {
     assert.equal((await setPort(port)).status, 409);
-    assert.equal((await local.read('/api/remote')).json().port, from);
+    const ownerBusy = (await local.read('/api/remote')).json() as { port: number; error: string };
+    const memberBusy = await entry.invoke('remote.status', {}, { member, topicId }) as { port: number; error: string };
+    assert.equal(ownerBusy.port, from);
+    assert.match(ownerBusy.error, /已被占用/);
+    assert.equal(memberBusy.port, from);
+    assert.equal(memberBusy.error, ownerBusy.error);
     assert.equal((await client(url).read('/pair')).status, 200);
   } finally { await new Promise<void>(resolve => occupied.close(() => resolve())); }
   const next = 'http://127.0.0.1:' + port;
   assert.equal((await setPort(port)).status, 200);
+  const ownerRecovered = (await local.read('/api/remote')).json() as { port: number; error: string };
+  const memberRecovered = await entry.invoke('remote.status', {}, { member, topicId }) as { port: number; error: string };
+  assert.equal(ownerRecovered.port, port);
+  assert.equal(ownerRecovered.error, '');
+  assert.equal(memberRecovered.port, port);
+  assert.equal(memberRecovered.error, '');
   await assert.rejects(client(url).read('/pair'));
   assert.equal((await client(next).pair(old.code)).status, 400);
   assert.equal(JSON.parse(readFileSync(join(dir, 'ingress.yml'), 'utf8')).ingress[0].service, next);
@@ -1265,9 +1279,9 @@ else if (args.at(-1) === 'true') {
     if (status.deploying?.error) break;
     await wait(50);
   }
-  assert.ok(status.deploying?.error);
+  assert.match(status.deploying?.error ?? '', /退出码 1/);
   assert.equal(JSON.stringify(status).includes('DISPLAY_ONLY_DIAGNOSTIC_MARKER'), false);
-  assert.ok(logs.length > 0);
+  assert.ok(logs.some(line => line.includes('退出码 1')));
   assert.equal(logs.some(line => line.includes('DISPLAY_ONLY_DIAGNOSTIC_MARKER')), false);
   // Owner console still gets the raw SSH reason for interactive debugging.
   const ownerStderr = (await local.read('/api/remote')).json() as { deploying?: { error: string } };

@@ -48,14 +48,14 @@ function withDiagnostic(error: HttpError, diagnostic: string): HttpError {
 export const diagnosticOf = (cause: unknown): string | undefined =>
   cause instanceof Error ? DIAGNOSTIC.get(cause) : undefined;
 
-function probeDiagnostic(reason: string): string {
+function probeDiagnostic(reason: string, code: number | string | null): string {
   if (/Permission denied \([^)]+\)\.?$/i.test(reason)) return 'SSH 认证被拒（请检查用户名、密钥、证书或 ssh-agent）';
   if (/Host key verification failed/i.test(reason)) return 'SSH 主机密钥校验失败（请在本机终端核对主机指纹）';
   if (/Connection closed|Connection reset|Broken pipe/i.test(reason)) return 'SSH 连接被远端关闭';
   if (/Connection timed out|Operation timed out/i.test(reason)) return 'SSH 连接超时';
   if (/Could not resolve hostname/i.test(reason)) return '无法解析 SSH 目标主机';
   if (/Connection refused/i.test(reason)) return 'SSH 连接被拒绝';
-  return 'SSH 连接失败（请在本机终端运行同一条 SSH 命令排查）';
+  return 'SSH 连接失败（退出码 ' + (code ?? '未知') + '，请在本机终端运行同一条 SSH 命令排查）';
 }
 
 /** BatchMode suppresses prompts. Only give authentication advice when SSH reports an authentication failure. */
@@ -70,7 +70,7 @@ export async function probe(args: string[], cwd: string, signal?: AbortSignal) {
         : '请在本机终端运行同一条 SSH 命令，检查连接。';
     throw withDiagnostic(
       new HttpError(409, 'SSH 连接失败' + (reason ? '（' + reason + '）' : '') + '。' + hint),
-      probeDiagnostic(reason),
+      probeDiagnostic(reason, result.code ?? result.signal),
     );
   }
 }
@@ -216,8 +216,8 @@ export async function deploy(args: string[], cwd: string, host: string, port: nu
   const reason = REASONS[failure]?.replace('{0}', holders(result.output) || '其他程序');
   if (reason) throw withDiagnostic(new HttpError(409, reason), reason);
   throw withDiagnostic(
-    new HttpError(409, '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + result.code)),
-    '部署脚本执行失败（退出码 ' + (result.code ?? '未知') + '）',
+    new HttpError(409, '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + (result.code ?? result.signal))),
+    '部署脚本执行失败（退出码 ' + (result.code ?? result.signal ?? '未知') + '）',
   );
 }
 

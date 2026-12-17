@@ -43,8 +43,9 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   let deployAbort: AbortController | undefined;
   let busy = false;
   let disposed = false;
-  let error = '';
-  let errorDiagnostic = '';
+  let lastError = { detail: '', diagnostic: '' };
+  const setError = (detail: string, diagnostic = detail) => { lastError = { detail, diagnostic }; };
+  const clearError = () => { lastError = { detail: '', diagnostic: '' }; };
 
   const diagnosticOf = (cause: unknown, fallback: string) =>
     server.diagnosticOf(cause) ?? (cause instanceof HttpError ? cause.message : fallback);
@@ -137,9 +138,8 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       if (child !== running) return;
       running = undefined;
       gateway.unlisten();
-      error = reason(result.code ?? result.signal);
-      errorDiagnostic = error;
-      log('remote-access', `Channel exited: ${errorDiagnostic}`);
+      setError(reason(result.code ?? result.signal));
+      log('remote-access', `Channel exited: ${lastError.diagnostic}`);
       changed();
     });
   }
@@ -179,8 +179,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (deployInProgress()) throw new HttpError(409, '公网服务器还在部署，请稍候');
     assertActive();
     busy = true;
-    error = '';
-    errorDiagnostic = '';
+    clearError();
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
@@ -196,9 +195,8 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       launch(channel, target);
     } catch (cause) {
       gateway.unlisten();
-      error = cause instanceof Error ? cause.message : '启动通道失败';
-      errorDiagnostic = diagnosticOf(cause, '启动通道失败');
-      log('remote-access', `Channel start failed: ${errorDiagnostic}`);
+      setError(cause instanceof Error ? cause.message : '启动通道失败', diagnosticOf(cause, '启动通道失败'));
+      log('remote-access', `Channel start failed: ${lastError.diagnostic}`);
       throw cause;
     } finally {
       busy = false;
@@ -223,13 +221,13 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       await previous?.stop();
       assertActive();
       launch(state.channel, target);
-      error = '';
+      clearError();
     } catch (cause) {
       if (!running) gateway.unlisten();
-      error = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
+      const message = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
         ? '该网关端口已被占用，请换一个端口' : '未能切换网关端口，请检查通道状态';
-      errorDiagnostic = error;
-      throw new HttpError(409, error);
+      setError(message);
+      throw new HttpError(409, message);
     } finally { busy = false; changed(); }
   }
 
@@ -365,7 +363,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (unload) gateway.publish();
     else gateway.unlisten();
     try { await Promise.all([task?.stop(), process?.stop()]); }
-    finally { busy = false; error = ''; errorDiagnostic = ''; if (!unload) changed(); }
+    finally { busy = false; clearError(); if (!unload) changed(); }
   }
   return {
     start, stop, overview, configure, remove,
@@ -373,7 +371,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     undeploy,
     lan: () => lanAddresses(),
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
-    status: () => ({ channel: state.channel, active: !!running, busy, error, port: port(),
+    status: () => ({ channel: state.channel, active: !!running, busy, error: lastError.detail, port: port(),
       server: state.server && { command: state.server.command, hostname: state.server.hostname,
         remotePort: state.server.remotePort, managed: state.server.managed !== false },
       deploying: deploying && { step: deploying.step, error: deploying.error } }),
@@ -391,7 +389,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       } : undefined,
       active: !!running,
       busy,
-      error: errorDiagnostic,
+      error: lastError.diagnostic,
       port: port(),
       server: state.server && {
         hostname: state.server.hostname,
