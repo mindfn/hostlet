@@ -12134,6 +12134,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   nav.run(`
     Object.assign(PDL_VIEWS, pdl.views);
     Object.assign(PDL_ROWS, pdl.rows);
+    Object.assign(PDL_POPUPS, pdl.popups);
     S.route = 'keys';
     HL.members = [
       { id: 'm_qiniu', name: 'Qiniu', handle: 'qiniu', kind: 'agent', adapter: 'qiniu', key: 'key_qiniu', enabled: true, options: {} },
@@ -12165,7 +12166,10 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (path === '/api/keys/account_bad/status') return Promise.reject(new Error('bad probe'));
       if (path === '/api/keys/key_qiniu/status') return Promise.resolve({ quotaMember: 'm_qiniu' });
       if (path === '/api/keys/key_qiniu/models') return Promise.reject(new Error('try failed'));
-      if (method === 'DELETE' && path === '/api/keys/account_bad') return Promise.reject(new Error('directory deletion blocked'));
+      if (method === 'DELETE' && path === '/api/keys/account_bad') {
+        globalThis.__badDeletes = (globalThis.__badDeletes || 0) + 1;
+        return new Promise((_, reject) => { globalThis.__rejectBad = () => reject(new Error('directory deletion blocked')); });
+      }
       if (method === 'DELETE' && path === '/api/keys/account_good') {
         const at = keys.findIndex((k) => k.id === 'account_good');
         if (at >= 0) keys.splice(at, 1);
@@ -12217,10 +12221,25 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.equal(afterTry.accounts[1].quotaNote, '这一行暂不可用：bad probe');
 
   nav.run("A['plugin:keys/hlKeyRemove']({ id: 'account_bad' })");
-  await nav.run('dialogSubmit()');
-  assert.equal(nav.run('S.dialog?.error'), 'directory deletion blocked', 'a failed delete stays in its confirm dialog with the reason');
-  assert.equal(nav.run('S.dialog.pending'), false);
-  nav.run('S.dialog = null');
+  nav.run('globalThis.__badSubmit = dialogSubmit()');
+  const holdState = () => JSON.parse(nav.run(`JSON.stringify({
+    open: !!S.dialog,
+    pending: !!S.dialog?.pending,
+    deletes: __badDeletes,
+    exitsOff: S.dialog ? /data-act="close"[^>]*disabled/.test(dialogHtml(S.dialog)) : null,
+    error: S.dialog?.error || '',
+  })`) as string);
+  nav.run("A.close({ popup: 'dialog' }); popEsc(); popClose('dialog'); dialogSubmit()");
+  assert.deepEqual(holdState(), { open: true, pending: true, deletes: 1, exitsOff: true, error: '' },
+    'while deleting, cancel, \u00d7, Esc and a second submit neither close the dialog nor send another DELETE');
+  await nav.run('__rejectBad(); __badSubmit');
+  assert.deepEqual(holdState(), { open: true, pending: false, deletes: 1, exitsOff: false, error: 'directory deletion blocked' },
+    'a failed delete stays in its confirm dialog with the reason and gives cancel back');
+  nav.run('globalThis.__badSubmit = dialogSubmit()');
+  assert.deepEqual(holdState(), { open: true, pending: true, deletes: 2, exitsOff: true, error: '' }, 'retry after a failure sends one more DELETE');
+  await nav.run('__rejectBad(); __badSubmit');
+  nav.run("A.close({ popup: 'dialog' })");
+  assert.equal(nav.run('S.dialog'), null, 'cancel closes the dialog again once the delete has failed');
   const afterRemove = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.equal(afterRemove.accounts[1].quotaNote, '这一行暂不可用：bad probe');
   assert.match(afterRemove.accounts[0].sub, /已保存登录/);

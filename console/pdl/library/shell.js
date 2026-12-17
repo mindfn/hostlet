@@ -138,9 +138,9 @@ POPUPS.confirm = function () {
     acts: [[tc('pop.keepEditing'), { act: 'close', data: ' data-path="s.popConfirm" data-autofocus="1"' }], [tc('pop.discard'), { primary: true, danger: true, act: 'popDiscard' }]] });
 };
 /* 取消按钮：和 × 一样走 popClose（离开检查）；默认焦点在它上面（安全的那个），除非弹窗声明 focus: 'confirm' */
-function popCancel(k, focus) { return btn(tc('common.cancel'), { act: 'close', data: ' data-popup="' + k + '"' + (focus === 'confirm' ? '' : ' data-autofocus="1"') }); }
+function popCancel(k, focus, off) { return btn(tc('common.cancel'), { act: 'close', disabled: !!off, data: ' data-popup="' + k + '"' + (focus === 'confirm' ? '' : ' data-autofocus="1"') }); }   /* off：暂时关不掉（POP_HOLD），按钮停用 */
 /* × 按钮：弹窗唯一的 ×，只在弹窗声明了 exit: x 时画 */
-function popX(k) { return popExits(k, 'x') ? btn(tc('common.close'), { iconOnly: true, icon: 'close', sm: true, act: 'close', data: ' data-popup="' + k + '"' }) : ''; }
+function popX(k, off) { return popExits(k, 'x') ? btn(tc('common.close'), { iconOnly: true, icon: 'close', sm: true, act: 'close', disabled: !!off, data: ' data-popup="' + k + '"' }) : ''; }
 /* 内置容器的画法（区域引擎）：窄栏、侧栏、身体（主区 + 工作台的分栏）、主区（页面容器的栈顶）、工作台（标签式容器） */
 CT_DRAW.rail = function () { return { key: 'rail', html: rail(), col: 'var(--rail-w)' }; };
 CT_DRAW.nav = function () { const sp = space(), html = NAV_OVERRIDE[sp] ? NAV_OVERRIDE[sp]() : ''; return html ? { key: 'nav', html: html, col: 'var(--nav-w, var(--nav-w0))', drawer: true } : null; };

@@ -183,6 +183,8 @@ const NAV_OVERRIDE = {};
 const OVERLAY_OVERRIDE = {};
 /* 弹窗登记：POPUPS[key]() 返回这个弹窗现在的内容（没开就返回 ''）；key 对应 PDL_POPUPS 里的声明。栈、层级、遮罩由引擎推导（frame.js） */
 const POPUPS = {};
+/* 暂时关不掉的弹窗：POP_HOLD[key]() 为真时，取消、×、Esc、点外面都不关它（frame.js popClose），比如 hold 对话框确定后还在等 */
+const POP_HOLD = {};
 /* A view and its tabs use the same identity and placement. The theme chooses where to show them. */
 const VIEW_ENTRIES = new Map(), WS_GROUPS = [];
 function registerView(spec) {
@@ -244,6 +246,7 @@ POPUPS.menu = function () { return S.menu ? ENGINE_PARTS.menu(S.menu) : ''; };
 /* 菜单贴着打开它的元素（组件库的锚定）；那个元素不在了，菜单就收起 */
 function menuAnchor(el) { popAnchor('menu', el); }
 POPUPS.dialog = function () { return S.dialog ? ENGINE_PARTS.dialog(S.dialog) : ''; };
+POP_HOLD.dialog = function () { return !!(S.dialog && S.dialog.pending); };
 /* 声明里的一组值整个按绑定取值（'$.x' / 't:…' / { t, args }，嵌套的对象和数组逐层取）；函数原样留着 */
 /* 数组里的 { from, item } 按一组数据展开（item 里 @ 是那一项），带 when 的项不成立就不要 */
 function pvDeep(x, root, sc) {
