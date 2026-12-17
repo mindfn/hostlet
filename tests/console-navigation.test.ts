@@ -13188,6 +13188,7 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
         trail: [{ at: 2700, by: 'mem_ann', what: 'noted' }],
       },
     ];
+    globalThis.Event = class Event { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } };
     globalThis.__plans = plans;
     hlFetch = (method, path, body) => {
       if (method === 'GET' && (path === '/api/plans?closed=true&summary=true' || path === '/api/plans?closed=true')) return Promise.resolve(plans);
@@ -13321,6 +13322,187 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   await nav.run("S.dialog.on()");
   const clearDispatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
   assert.deepEqual([clearDispatch.path, clearDispatch.body], ['/api/plans/plan_auto', { dispatch: null }]);
+});
+
+test('plans row-tail quick jump separates pending acceptance cards from topic jump with composer reference prefill', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [
+      { id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' },
+    ];
+    fixtureTopics([
+      { id: 'top_home', title: '规划归属', tags: [], archivedAt: null, createdAt: 1 },
+      { id: 'top_work', title: '承接主题', parentId: 'top_home', tags: [], archivedAt: null, createdAt: 2 },
+    ]);
+    const plans = [
+      {
+        id: 'plan_acc', title: '待验收功能', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
+        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1000 },
+        createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'owner',
+        from: { message: 'chat-top_home/msg_src1' }, source: '原话 1',
+        jump: { kind: 'acceptance', url: 'chat-top_work/msg_card1' }, prerequisites: [],
+        waiting: { on: 'owner', why: '等待验收', since: 1000, seq: 1 },
+        trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+      },
+      {
+        id: 'plan_floor', title: '有活跃楼 [v2]', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
+        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1200 },
+        createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
+        from: { message: 'chat-top_home/msg_src2' }, source: '原话 2',
+        jump: { kind: 'current', url: 'chat-top_work/msg_active' }, prerequisites: [],
+        trail: [{ at: 1200, by: 'mem_ann', what: 'noted' }, { at: 1250, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+      },
+      {
+        id: 'plan_doing_src', title: '交办楼丢失回退出处', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
+        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1300 },
+        createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
+        from: { message: 'chat-top_home/msg_old_src' }, source: '旧出处',
+        jump: { kind: 'source', url: 'chat-top_home/msg_old_src' }, prerequisites: [],
+        trail: [{ at: 1300, by: 'mem_ann', what: 'noted' }, { at: 1350, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+      },
+      {
+        id: 'plan_later_doc', title: '未开工文档项', state: 'later', topicId: 'top_home', topic: '规划归属',
+        createdBy: 'mem_ann', laterBucket: 'parked',
+        from: { doc: { resource: 'res:topic/top_home/artifacts/rfc.md', section: '一' } },
+        documentSource: { label: 'RFC', url: 'chat-top_home?source=doc1' }, source: 'RFC',
+        jump: { kind: 'document', url: 'chat-top_home?source=doc1' }, prerequisites: [],
+        trail: [{ at: 1400, by: 'mem_ann', what: 'noted' }],
+      },
+      {
+        id: 'plan_done_acc', title: '已验收结项', state: 'done', topicId: 'top_home', topic: '规划归属', at: 'top_work',
+        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1500 },
+        createdBy: 'mem_ann', assignee: 'mem_ann',
+        from: { message: 'chat-top_home/msg_src5' }, source: '原话 5',
+        jump: { kind: 'acceptance', url: 'chat-top_work/msg_done_card' }, prerequisites: [],
+        trail: [{ at: 1500, by: 'mem_ann', what: 'noted' }, { at: 1550, by: 'mem_ann', what: 'done', where: 'chat-top_work/msg_done_card' }],
+      },
+    ];
+    globalThis.Event = class Event { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } };
+    globalThis.__plans = plans;
+    globalThis.__opens = [];
+    globalThis.__focused = [];
+    globalThis.__composer = {
+      id: 'hl-input', value: '', disabled: false, readOnly: false,
+      selectionStart: 0, selectionEnd: 0, events: 0,
+      setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
+      dispatchEvent(ev) { if (ev.type === 'input') this.events++; },
+    };
+    const origById = document.getElementById.bind(document);
+    document.getElementById = (id) => (id === 'hl-input' ? globalThis.__composer : origById(id));
+    focusField = (id) => { globalThis.__focused.push(id); };
+    hlOpen = (addr, after) => {
+      globalThis.__opens.push({ addr, hasAfter: typeof after === 'function' });
+      if (typeof after === 'function') after();
+      return true;
+    };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path.startsWith('/api/plans?topic=top_work&state=doing')) {
+        return Promise.resolve(plans.filter((p) => p.state === 'doing'));
+      }
+      if (method === 'GET' && path.startsWith('/api/plans')) return Promise.resolve(plans);
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+    render = () => {};
+    hlFail = (err) => { throw err; };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  nav.run("go('plans'); VM['plugin:plans/hlPlans']();");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const rowOf = (tab: string, id: string) => {
+    nav.run(`A['plugin:plans/hlPlansState']({ v: ${JSON.stringify(tab)} });`);
+    return JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === ${JSON.stringify(id)}))`));
+  };
+
+  // 1. Doing + pending acceptance card -> tasks icon, direct jump, no composer prefill.
+  const accRow = rowOf('doing', 'plan_acc');
+  assert.deepEqual([accRow.goIcon, accRow.goLabel, accRow.go], ['tasks', '去验收卡', 'chat-top_work/msg_card1']);
+  nav.run("A['plugin:plans/hlPlanGo']({ id: 'plan_acc' });");
+  assert.equal(nav.run("__opens.at(-1).addr"), 'chat-top_work/msg_card1');
+  assert.deepEqual([nav.run("__composer.value"), nav.run("__composer.events"), nav.run("__focused.length")], ['', 0, 0]);
+
+  // 2. Doing + active floor -> chat icon, work topic floor jump + prefilled plan reference with bracket escaping.
+  const floorRow = rowOf('doing', 'plan_floor');
+  assert.deepEqual([floorRow.goIcon, floorRow.goLabel, floorRow.go], ['chat', '去承接主题并引用规划', 'chat-top_work/msg_active']);
+  nav.run("A['plugin:plans/hlPlanGo']({ id: 'plan_floor' });");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(__opens.at(-1))")), { addr: 'chat-top_work/msg_active', hasAfter: true });
+  assert.equal(nav.run("__composer.value"), '[有活跃楼 ［v2］](#plans/plan_floor) ');
+  assert.equal(nav.run("__composer.events"), 1);
+  assert.equal(nav.run("__composer.selectionStart"), nav.run("__composer.value.length"));
+  assert.equal(nav.run("__focused.at(-1)"), 'hl-input');
+
+  // Clicking again is idempotent (no duplicate link) and still focuses composer.
+  nav.run("A['plugin:plans/hlPlanGo']({ id: 'plan_floor' });");
+  assert.equal(nav.run("__composer.value"), '[有活跃楼 ［v2］](#plans/plan_floor) ');
+  assert.equal(nav.run("__composer.events"), 1);
+
+  // Preserves existing draft text with a clean space separator.
+  nav.run("__composer.value = '帮我看下'; A['plugin:plans/hlPlanGo']({ id: 'plan_doing_src' });");
+  const doingSrcRow = rowOf('doing', 'plan_doing_src');
+  assert.deepEqual([doingSrcRow.goIcon, doingSrcRow.goLabel, doingSrcRow.go], ['chat', '去承接主题并引用规划', 'chat-top_work']);
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(__opens.at(-1))")), { addr: 'chat-top_work', hasAfter: true });
+  assert.equal(nav.run("__composer.value"), '帮我看下 [交办楼丢失回退出处](#plans/plan_doing_src) ');
+
+  // 3. Later plan with document source -> never jumps to source doc, jumps to home topic + prefills.
+  const laterRow = rowOf('later', 'plan_later_doc');
+  assert.deepEqual([laterRow.goIcon, laterRow.goLabel, laterRow.go], ['chat', '去归属主题并引用规划', 'chat-top_home']);
+  nav.run("__composer.value = ''; A['plugin:plans/hlPlanGo']({ id: 'plan_later_doc' });");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(__opens.at(-1))")), { addr: 'chat-top_home', hasAfter: true });
+  assert.equal(nav.run("__composer.value"), '[未开工文档项](#plans/plan_later_doc) ');
+
+  // 4. Done plan closed by acceptance card -> chat icon (not pending acceptance), jumps to receipt floor + prefills.
+  const doneRow = rowOf('closed', 'plan_done_acc');
+  assert.deepEqual([doneRow.goIcon, doneRow.goLabel, doneRow.go], ['chat', '去承接主题并引用规划', 'chat-top_work/msg_done_card']);
+  nav.run("__composer.value = ''; A['plugin:plans/hlPlanGo']({ id: 'plan_done_acc' });");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(__opens.at(-1))")), { addr: 'chat-top_work/msg_done_card', hasAfter: true });
+  assert.equal(nav.run("__composer.value"), '[已验收结项](#plans/plan_done_acc) ');
+
+  // 5. Missing/disabled composer (e.g. archived topic) does not throw.
+  nav.run("__composer.disabled = true; A['plugin:plans/hlPlanGo']({ id: 'plan_floor' }); __composer = null; A['plugin:plans/hlPlanGo']({ id: 'plan_floor' });");
+
+  // 6. Overview-only row (when board items were not fetched) also works via hlPlan lookup.
+  const navOv = consoleNav(true);
+  navOv.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  navOv.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' }];
+    fixtureTopics([{ id: 'top_ov', title: '概览题', tags: [], archivedAt: null, createdAt: 1 }]);
+    HL.topic = { id: 'top_ov', title: '概览题' };
+    globalThis.Event = class Event { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } };
+    globalThis.__ovComposer = { id: 'hl-input', value: '', disabled: false, readOnly: false, dispatchEvent() {}, setSelectionRange() {} };
+    const origById = document.getElementById.bind(document);
+    document.getElementById = (id) => (id === 'hl-input' ? globalThis.__ovComposer : origById(id));
+    focusField = () => {};
+    hlOpen = (_addr, after) => { if (typeof after === 'function') after(); return true; };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path.startsWith('/api/plans?topic=top_ov&state=doing')) {
+        return Promise.resolve([{
+          id: 'plan_ov', title: '概览进行中', state: 'doing', topicId: 'top_ov', topic: '概览题', at: 'top_ov',
+          place: { topicId: 'top_ov', title: '概览题', busy: false, lastActiveAt: 100 },
+          createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
+          from: { message: 'chat-top_ov/msg_1' }, source: '原话',
+          jump: { kind: 'handoff', url: 'chat-top_ov/msg_start' }, prerequisites: [],
+          trail: [{ at: 100, by: 'mem_ann', what: 'noted' }, { at: 120, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+        }]);
+      }
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+    render = () => {};
+    hlFail = (err) => { throw err; };
+  `);
+  mountConsolePlugin(navOv, 'plans');
+  navOv.run("go('chat', { p: 'top_ov' }); S.panel = 'overview'; VM['plugin:plans/hlPlansOverview']();");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  navOv.run("A['plugin:plans/hlPlanGo']({ id: 'plan_ov' });");
+  assert.equal(navOv.run("__ovComposer.value"), '[概览进行中](#plans/plan_ov) ');
 });
 
 test('dialog and PDL date fields share a trigger and retain the native value carrier', () => {

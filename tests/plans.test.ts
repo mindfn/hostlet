@@ -33,9 +33,9 @@ test('the plans page and workbench share search, counted states, lineage and row
   const row = rows['plans.row'];
   assert.equal(row.cols, undefined, 'the plan actions use the standard hover area');
   assert.deepEqual(row.acts.map((action: { act: string }) => action.act), [
-    'plugin:plans/hlPlanEdit', 'hlGo', 'plugin:plans/hlPlanDone', 'plugin:plans/hlPlanDefer', 'plugin:plans/hlPlanDrop',
+    'plugin:plans/hlPlanEdit', 'plugin:plans/hlPlanGo', 'plugin:plans/hlPlanDone', 'plugin:plans/hlPlanDefer', 'plugin:plans/hlPlanDrop',
   ]);
-  assert.equal(row.acts[1].label, '@goLabel');
+  assert.deepEqual([row.acts[1].icon, row.acts[1].label], ['@goIcon', '@goLabel']);
   assert.equal(row.acts[2].when, '@canDone');
   assert.equal(row.acts[3].when, '@canDefer');
   assert.equal(row.acts[4].why.of, '@dropped');
