@@ -1239,10 +1239,14 @@ else if (args.at(-1) === 'true') {
 
   const plugins = (await local.read('/api/plugins')).json() as { name: string; icon?: string; about?: string; caution?: string }[];
   const self = plugins.find(p => p.name === 'remote-access');
+  const detail = (await local.read('/api/plugins/remote-access')).json() as { icon?: string; about?: string; caution?: string };
   assert.ok(self);
-  assert.equal(self.icon, 'phone');
-  assert.ok(self.about && self.about.includes('Cloudflare') && self.about.includes('公网服务器') && self.about.includes('PWA'));
-  assert.ok(self.caution && self.caution.includes('断开'));
+  for (const view of [self, detail]) {
+    assert.equal(view.icon, 'phone');
+    assert.ok(view.about && view.about.includes('Cloudflare') && view.about.includes('局域网') && view.about.includes('公网服务器') && view.about.includes('PWA'));
+    assert.ok(view.about.includes('完整机主权限'), 'plugin description must preserve the full-owner-permission notice');
+    assert.ok(view.caution && view.caution.includes('断开'));
+  }
 
   const entry = f.host.runtime.get('entry');
   const member = f.members.save({ name: 'Helper', handle: 'helper', adapter: 'echo' });
