@@ -373,22 +373,9 @@ function hlReceived(topic, turn, key) {
 function hlReadReceipt(m) {
   return m?.status === 'completed' && m.turnId && !m.content && !m.parts?.length && !m.attachments?.length;
 }
-/* Who read a message, and in which turn: a turn that runs says what it has read so far; one that ended left the list on its reply. */
-function hlReadBy(t, live) {
-  const by = new Map(), put = function (mid, r) {
-    if (!by.has(mid)) by.set(mid, new Map());
-    by.get(mid).set(r.memberId, r);
-  };
-  t.messages.forEach(function (m) {
-    if (m.from.kind !== 'member' || t.live[m.id] || m.status === 'processing') return;
-    (m.read || []).forEach(function (mid) { put(mid, { memberId: m.from.id, reply: m.id, state: m.status === 'failed' ? 'failed' : m.status === 'canceled' ? 'canceled' : hlReadReceipt(m) ? 'read' : 'answered' }); });
-  });
-  live.forEach(function (turn) { (turn.unclaimed || []).forEach(function (mid) { put(mid, { memberId: turn.memberId, reply: turn.messageId, state: 'working' }); }); });
-  return by;
-}
 /* A reply as a post: what the member said. How it got there (what it was given, thinking, tools) is the trajectory's to show.
    x.inFloor: it is kept under a message of the main line, and is drawn set in from it. */
-function hlItem(x, readBy, archived, adjacent, savedById) {
+function hlItem(x, working, archived, adjacent, savedById) {
   const m = x.m, live = x.turn;
   const member = m.from.kind === 'member' && hlMember(m.from.id);
   const turn = live || HL.topic.turns[m.turnId || m.id];
@@ -489,14 +476,14 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     permissions: permissions,
     modelWarning: modelWarning,
     foot: foot.join(' · '), steps: turnId ? steps : '', usage: usage.join(' · '),
-    /* Who it was for: the small capsules under the message. Each follows the turn that read it — not read yet, being
-       worked on (the avatar pulses as it does on the reply), answered, failed, canceled — and goes to that turn's reply.
-       Read outside any turn (or before turns said what they read): read, and nowhere to go. */
+    /* Saved receipts travel with their source. Only a running turn can still be working on one. */
     delivery: !live && m.to && m.to.length ? m.to.map(function (id) {
-      const who = { kind: 'member', id: id }, r = readBy.get(m.id)?.get(id);
-      const waiting = waitingFor.find(function (u) { return u.memberId === id; });
+      const who = { kind: 'member', id: id }, waiting = waitingFor.find(function (u) { return u.memberId === id; });
       if (waiting) return { who: who, state: waiting.deferred ? 'deferred' : 'pending' };
-      return r ? { who: who, state: r.state, live: r.state === 'working' ? 'streaming' : '', open: { act: 'msgJump', args: { mid: r.reply } } } : { who: who, state: 'read' };
+      const active = working?.get(id), receipt = m.readBy?.[id];
+      if (!active && !receipt) return { who: who, state: 'read' };
+      return { who: who, state: active ? 'working' : receipt.state, live: active ? 'streaming' : '',
+        open: { act: 'msgJump', args: { mid: active || receipt.replyId } } };
     }) : null
   };
 }
@@ -1186,15 +1173,29 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
   const ordered = hlRetryOrder(all, byId);
   const mode = t.chatView || 'floors';
   /* A message read by a reply on another floor: it has no floor of its own, so the reply says where it was answered. */
-  const answered = new Set(), readIn = new Map();
+  const answered = new Set(), liveReaders = new Map(), working = new Map();
   for (const x of all) {
     const m = x.m;
     if (m.from.kind !== 'member' || m.from.id === 'owner') continue;
-    ((x.turn ? x.turn.read : m.read) || []).forEach(function (id) { if (id !== m.replyTo) readIn.set(id, x); });
     if (m.replyTo) answered.add(m.replyTo);
     if (m.thread && m.thread !== m.id) answered.add(m.thread);
+    if (x.turn) for (const id of x.turn.read || []) liveReaders.set(id, x);
   }
-  const readBy = hlReadBy(t, live), entries = [], byMid = new Map(), keys = [];
+  /* The cross-floor label needs the loaded reply and its thread. The avatar needs only its ID. */
+  const viaReader = function (m) {
+    if (answered.has(m.id)) return null;
+    let reader = liveReaders.get(m.id);
+    if (!reader && m.readBy) for (const receipt of Object.values(m.readBy)) {
+      const x = byId.get(receipt.replyId);
+      if (x && x.m.from.id !== 'owner' && (!reader || x.m.seq > reader.m.seq)) reader = x;
+    }
+    return reader?.m.thread && reader.m.thread !== m.id ? reader : null;
+  };
+  for (const turn of live) for (const mid of turn.unclaimed || []) {
+    if (!working.has(mid)) working.set(mid, new Map());
+    working.get(mid).set(turn.memberId, turn.messageId);
+  }
+  const entries = [], byMid = new Map(), keys = [];
   const pushEntry = function (e) { entries.push(e); byMid.set(e.mid, e); keys.push(e.mid); };
   const canCompose = hlTopicViewSpec(t.id)?.composer !== false;
   /* A message others reply under heads a floor, and a floor can become a subtopic. */
@@ -1206,11 +1207,9 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       x.inFloor = false;
       x.adjacent = mainLast === x.m.replyTo;
       mainLast = x.m.id;
-      const mid = x.m.id, reader = readIn.get(mid);
-      const viaReader = reader && !answered.has(mid) && reader.m.thread && reader.m.thread !== mid ? reader : null;
-      pushEntry({ kind: 'msg', mid: mid, x: x, viaReader: viaReader, head: heads.has(mid) });
+      pushEntry({ kind: 'msg', mid: x.m.id, x: x, viaReader: viaReader(x.m), head: heads.has(x.m.id) });
     }
-    return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, readBy: readBy, entries: entries, byMid: byMid, keys: keys };
+    return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
   }
   for (const x of ordered) {
     const m = x.m;
@@ -1243,11 +1242,9 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
   }
   for (const u of units) {
     const x = u.x, mid = u.mid, replies = u.replies;
-    const reader = !x.inFloor ? readIn.get(mid) : null;
-    const viaReader = reader && !answered.has(mid) && reader.m.thread && reader.m.thread !== mid ? reader : null;
     const entry = x.inFloor
       ? { kind: 'deleted-head', mid: 'deleted-head:' + mid, floorMid: mid }
-      : { kind: 'msg', mid: mid, x: x, viaReader: viaReader, head: heads.has(mid) };
+      : { kind: 'msg', mid: mid, x: x, viaReader: viaReader(x.m), head: heads.has(mid) };
     pushEntry(entry);
     if (!replies) continue;
     const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies);
@@ -1284,7 +1281,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       pushEntry(replyEntry);
     }
   }
-  return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, readBy: readBy, entries: entries, byMid: byMid, keys: keys };
+  return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, working: working, entries: entries, byMid: byMid, keys: keys };
 }
 function hlStreamBuildEntry(plan, entry) {
   if (entry.kind === 'earlier') return { kind: 'floor', mid: entry.mid, floorSummary: { toggle: {
@@ -1297,7 +1294,7 @@ function hlStreamBuildEntry(plan, entry) {
     if (entry.floorSummary) out.floorSummary = entry.floorSummary;
     return out;
   }
-  const item = hlItem(entry.x, plan.readBy, plan.archived, entry.x.adjacent, plan.savedById);
+  const item = hlItem(entry.x, plan.working.get(entry.mid), plan.archived, entry.x.adjacent, plan.savedById);
   if (!item.via && entry.viaReader) {
     const reader = entry.viaReader;
     const head = plan.byId.get(reader.m.thread)?.m;
@@ -1336,7 +1333,7 @@ function hlObjId(o) {
 }
 let HL_STREAM_PLAN = null, HL_STREAM_USE_PLAN = null, HL_STREAM_FP_TOPIC = null;
 const HL_STREAM_FP = new Map();
-function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
+function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
   if (entry.kind === 'earlier') return 'earlier|' + S.lang + '|' + entry.count + '|' + entry.before;
   if (entry.kind === 'omit') return 'om|' + S.lang + '|' + entry.count + '|' + entry.floorMid + '|' + entry.start + '|' + entry.end;
   if (entry.kind === 'deleted-head') {
@@ -1346,7 +1343,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   const x = entry.x, m = x.m, live = x.turn;
   const turn = live || t.turns[m.turnId || m.id];
   const waitingFor = live ? '' : (unreadByMid.get(m.id) || '');
-  const rb = !live && m.to?.length ? (readBySig.get(m.id) || '') : '';
+  const active = working.get(m.id);
   const qMsg = m.replyTo ? plan.savedById.get(m.replyTo) : null;
   const readIds = (live ? live.read : m.read) || [];
   const recvSig = m.from.kind === 'member' && m.from.id !== 'owner' && readIds.length
@@ -1369,7 +1366,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
     !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,
-    waitingFor, rb, hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
+    waitingFor, hlObjId(m.readBy), active ? Array.from(active).join() : '', hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
     !!t.selection, t.selection?.ids.has(m.id)
   ].join('\u0001');
 }
@@ -1397,18 +1394,12 @@ function hlStreamSync(t) {
     const tok = u.memberId + ':' + (u.deferred ? 1 : 0);
     unreadByMid.set(u.messageId, prev ? prev + ',' + tok : tok);
   }
-  const readBySig = new Map();
-  plan.readBy.forEach(function (map, mid) {
-    const parts = [];
-    map.forEach(function (r, memberId) { parts.push(memberId + ':' + r.reply + ':' + r.state); });
-    readBySig.set(mid, parts.join(','));
-  });
   const liveByTurnId = new Map();
   for (const lt of plan.live) liveByTurnId.set(lt.turnId, lt.messageId);
   const seen = new Set();
   for (const entry of plan.entries) {
     seen.add(entry.mid);
-    const fp = hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId);
+    const fp = hlStreamEntryFp(t, plan, entry, unreadByMid, plan.working, liveByTurnId);
     if (HL_STREAM_FP.get(entry.mid) !== fp) {
       HL_STREAM_FP.set(entry.mid, fp);
       HL_STREAM_ROW.touch(entry.mid);
@@ -3335,11 +3326,13 @@ async function hlJumpToMessage(t, mid, opts) {
       const seq = view === 'floors' ? (loc.floorSeq ?? loc.seq ?? loc.threadSeq) : loc.seq;
       if (seq != null) {
         const from = Math.max(1, seq - 5);
-        const end = view === 'floors' ? seq : (hlMessageIn(t, mid) ? seq : loc.seq ?? seq);
-        const before = Math.max(t.before ?? 0, end + 1);
-        const history = await hlReadMessageRange(t.id, from, before, signal, view);
-        if (!hlJumpCurrent(job)) return;
-        hlMergeMessageRange(t, history, from);
+        /* A loaded head needs only the targeted reply page. Keep the main list cursor intact. */
+        if (view !== 'floors' || !loc.thread || !hlMessageIn(t, loc.thread)) {
+          const before = Math.max(t.before ?? 0, seq + 1);
+          const history = await hlReadMessageRange(t.id, from, before, signal, view);
+          if (!hlJumpCurrent(job)) return;
+          hlMergeMessageRange(t, history, from);
+        }
         if (view === 'floors' && !hlMessageIn(t, mid) && loc.seq != null) {
           const page = await hlFetch('GET', path + '/messages?thread=' + encodeURIComponent(mid) + '&limit=20&summary=true', undefined, signal);
           if (!hlJumpCurrent(job)) return;

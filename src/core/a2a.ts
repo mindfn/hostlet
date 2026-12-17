@@ -214,7 +214,7 @@ export const a2aPlugin: Plugin = {
           unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
-            messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode)))
+            messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode), memberId))
               .map((message) => summary ? messagePreview(message) : message),
             through: messages.lastSeq(topic.id),
             turns: visibleTurns(a2a.turns(topic.id, { summary }), memberId, summary),

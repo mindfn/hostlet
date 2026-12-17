@@ -1268,6 +1268,22 @@ function hlConnect() {
     return updated;
   });
   on('message.deleted', hlMsgRemoved);
+  /* Each affected source gets its whole visible receipt map, even if the reply is off-page. */
+  on('message.reads', function (d) {
+    const t = HL.topic;
+    if (t?.id !== d.topicId) return false;
+    hlSyncChanged(t);
+    let changed = false;
+    for (const m of t.messages) {
+      const next = d.receipts[m.id];
+      if (!next || hlSameValue(m.readBy || {}, next)) continue;
+      if (Object.keys(next).length) m.readBy = next;
+      else delete m.readBy;
+      changed = true;
+    }
+    if (changed) hlStreamMarkDirty();
+    return changed;
+  });
   /* Who has not read what yet; and what each turn that runs has read so far (a message taken in mid-turn is read by that turn). */
   on('channel.updated', function (d) {
     const t = HL.topic;

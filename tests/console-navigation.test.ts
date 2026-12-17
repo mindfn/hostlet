@@ -4973,6 +4973,68 @@ function messageNavigation(folding?: { at: number; tail: number }) {
   return nav;
 }
 
+for (const loaded of [true, false]) {
+  test('a delivery avatar reveals a folded reply ' + (loaded ? 'already in memory' : 'outside the loaded floor page'), async () => {
+    const { run, state } = messageNavigation({ at: 3, tail: 2 });
+    run(`
+      const source = historyMessage(1, { to: ['ann', 'bob'], readBy: {
+        ann: { replyId: 'msg_3', state: 'read' }, bob: { replyId: 'msg_60', state: 'answered' }
+      } });
+      const reply = (seq, extra) => historyMessage(seq, { thread: source.id, replyTo: source.id, ...extra });
+      const receipt = (seq, id) => reply(seq, { from: { kind: 'member', id }, read: [source.id],
+        status: 'completed', turnId: 'turn_' + seq, content: '', parts: [] });
+      const target = receipt(3, 'ann'), page = [reply(2), target];
+      const tail = Array.from({ length: 19 }, (_, i) => reply(41 + i, { floorEarlier: i ? undefined : 40 }));
+      HL.topic = channel('top_here', [source, ...(${loaded} ? page : []), ...tail, receipt(60, 'bob')]);
+      HL.topic.before = HL.topic.foldSeq = 60;
+      const items = () => VM.hlStream().items;
+      const recipients = () => items().find(m => m.mid === source.id).delivery;
+      const deliveryAction = () => recipients()[0].open;
+      const requests = [];
+      hlFetch = async (_, url) => {
+        requests.push(url);
+        if (url.endsWith('/msg_3/locate')) return { status: 'ok', id: target.id, seq: 3, thread: source.id, floorSeq: 60 };
+        return page;
+      };
+    `);
+    assert.equal(run('items().some(m => m.mid === target.id)'), false);
+    assert.equal(run('deliveryAction().args.mid'), 'msg_3');
+    assert.equal(run('recipients()[0].state'), 'read', 'a silent receipt has a destination');
+    assert.equal(run('recipients()[1].open.args.mid'), 'msg_60');
+    await run('A[deliveryAction().act](deliveryAction().args)');
+    assert.deepEqual(JSON.parse(run('JSON.stringify(requests)')), loaded ? [] : [
+      '/api/topics/top_here/messages/msg_3/locate',
+      '/api/topics/top_here/messages?thread=msg_3&limit=20&summary=true',
+    ]);
+    assert.equal(run('HL.topic.before'), 60);
+    assert.equal(run('scrolled[0][1]'), 'msg_3');
+    assert.equal(state()[1], '#chat-top_here/msg_3');
+    assert.equal(run('items().filter(m => m.mid === target.id).length'), 1);
+    assert.equal(run('items().some(m => m.mid === "msg_50")'), false, 'other replies stay folded');
+    assert.equal(run('deliveryAction().args.mid'), 'msg_3', 'loading more history does not change the target');
+  });
+}
+
+test('a delivery avatar uses the projected reply in another floor over a loaded reply from the same member', async () => {
+  const { run } = messageNavigation({ at: 1, tail: 1 });
+  run(`
+    HL.topic = channel('top_here', [historyMessage(90, { to: ['ann'], readBy: { ann: { replyId: 'msg_12', state: 'answered' } } }), historyMessage(91, {
+      thread: 'msg_90', replyTo: 'msg_90', from: { kind: 'member', id: 'ann' }, read: []
+    })]);
+    HL.topic.foldSeq = 91;
+    const recipient = VM.hlStream().items.find(m => m.mid === 'msg_90').delivery[0];
+    hlFetch = async (_, url) => url.endsWith('/msg_12/locate')
+      ? { status: 'ok', id: 'msg_12', seq: 12, thread: 'msg_10', floorSeq: 19 }
+      : [historyMessage(10), historyMessage(12, { thread: 'msg_10', read: ['msg_90'], from: { kind: 'member', id: 'ann' } }),
+         historyMessage(19, { thread: 'msg_10' })];
+  `);
+  assert.equal(run('recipient.state'), 'answered');
+  assert.equal(run('recipient.open.args.mid'), 'msg_12');
+  await run('A[recipient.open.act](recipient.open.args)');
+  assert.equal(run('scrolled[0][1]'), 'msg_12');
+  assert.equal(run('HL.topic.addressMid'), 'msg_12');
+});
+
 test('a fixed message address reveals conversation, a folded floor and the original of a retry before scrolling', async () => {
   const { run, state } = messageNavigation({ at: 1, tail: 0 });
   run(`
@@ -6554,6 +6616,46 @@ test('turn events and deletion keep an existing selection by key and leave a mis
   assert.equal(run('HU.trajPick'), '');
 });
 
+test('receipt pushes update only affected avatars, with live and pending delivery taking precedence', () => {
+  const run = consoleTrajectory();
+  listenForTurnEvents(run);
+  run(`
+    const asked = { id: 'asked', topicId: 'here', seq: 3, from: { kind: 'member', id: 'owner' }, to: ['helper'], createdAt: 3, content: '问', parts: [] };
+    emit('message.appended', { message: asked });
+    const delivery = () => chat().items.find(m => m.mid === 'asked').delivery[0];
+    const update = (value, topicId = 'here') => emit('message.reads', { topicId, receipts: {
+      asked: value ? { helper: value } : {}, offPage: { helper: { replyId: 'unknown', state: 'read' } }
+    } });
+    hlStreamSync(HL.topic);
+    const touched = [];
+    HL_STREAM_ROW.touch = mid => touched.push(mid);
+    const receipt = { replyId: 'outside', state: 'answered' };
+    update(receipt, 'another-topic');
+  `);
+  assert.equal(run('delivery().open'), undefined);
+  run('update(receipt); hlStreamSync(HL.topic); update(receipt); hlStreamSync(HL.topic)');
+  assert.equal(run('touched.join()'), 'asked');
+  assert.equal(run('delivery().state'), 'answered');
+  assert.equal(run('delivery().open.args.mid'), 'outside');
+  run(`
+    HL.topic.unread = [{ messageId: 'asked', memberId: 'helper' }];
+    HL.topic.live.now = { messageId: 'now', memberId: 'helper', startedAt: 4, parts: [], unclaimed: ['asked'] };
+    hlStreamSync(HL.topic);
+  `);
+  assert.equal(run('delivery().state'), 'pending');
+  assert.equal(run('delivery().open'), undefined);
+  run('HL.topic.unread = []');
+  assert.equal(run('delivery().state'), 'working');
+  assert.equal(run('delivery().open.args.mid'), 'now');
+  run("update({ replyId: 'older', state: 'failed' }); delete HL.topic.live.now; hlStreamSync(HL.topic)");
+  assert.equal(run('delivery().state'), 'failed');
+  assert.equal(run('delivery().open.args.mid'), 'older');
+  run('update(null); hlStreamSync(HL.topic)');
+  assert.equal(run('delivery().state'), 'read');
+  assert.equal(run('delivery().open'), undefined);
+  assert.equal(run("HL.topic.messages.some(m => m.id === 'offPage')"), false);
+});
+
 test('settling a silent turn moves its trajectory and read receipt to the independent message', async () => {
   const run = consoleTrajectory();
   listenForTurnEvents(run);
@@ -6566,6 +6668,7 @@ test('settling a silent turn moves its trajectory and read receipt to the indepe
     emit('message.appended', { message: original });
     emit('turn.started', { turn: live });
     emit('message.appended', { message: posted });
+    emit('message.reads', { topicId: 'here', receipts: { asked: { helper: { replyId: 'posted', state: 'answered' } } } });
     HL.topic.turns[running.id] = running;
     const pending = Promise.withResolvers();
     hlFetch = (_method, path) => path.includes('/turns?') ? pending.promise : Promise.resolve([]);
@@ -6615,6 +6718,7 @@ test('a standalone silent turn keeps its empty reply and the same step target fr
     const posted = { id: 'quiet', topicId: 'here', seq: 2, from: first.from, createdAt: 1004, content: '', to: [],
       read: ['asked'], status: 'completed', parts: [], steps: { count: 1 }, turnId: live.turnId };
     emit('message.appended', { message: posted });
+    emit('message.reads', { topicId: 'here', receipts: { asked: { helper: { replyId: 'quiet', state: 'read' } } } });
     emit('turn.ended', { turn: completed, message: posted });
   `);
   assert.equal(run('HL.topic.live.quiet'), undefined);
@@ -6631,6 +6735,7 @@ test('a standalone silent turn keeps its empty reply and the same step target fr
   assert.equal(run('quiet().segs[0].status.text'), '(No Text Content)');
   assert.equal(run('quiet().text'), '');
   assert.equal(run("chat().items.find(x => x.mid === 'asked').delivery[0].state"), 'read');
+  assert.equal(run("chat().items.find(x => x.mid === 'asked').delivery[0].open.args.mid"), 'quiet');
   assert.equal(run('hlRunTurn(HL.topic, completed, posted).title'), '(No Text Content)');
   assert.equal(run('hlRunTurn(HL.topic, completed, posted).go'), 'chat-here/quiet');
 
@@ -10321,7 +10426,7 @@ test('the console names a message by the gist the host sends, falling back to it
       messages: [
         { id: 'H', createdAt: 1, from: { kind: 'member', id: 'agy' }, content: '我先读一下 RFC。\\n\\n菜单顺序改好了', gist: '菜单顺序改好了，提交在 1b799c6d。\\n\\n细节如下', parts: [] },
         { id: 'X', createdAt: 2, from: { kind: 'member', id: 'owner' }, content: '别的话题', parts: [] },
-        { id: 'B', createdAt: 3, from: { kind: 'member', id: 'owner' }, content: '顺带问一句', parts: [] },
+        { id: 'B', createdAt: 3, from: { kind: 'member', id: 'owner' }, content: '顺带问一句', parts: [], readBy: { agy: { replyId: 'R', state: 'answered' } } },
         { id: 'R', createdAt: 4, from: { kind: 'member', id: 'agy' }, content: '都在这楼回', parts: [], thread: 'H', replyTo: 'H', read: ['B'] },
         { id: 'Q', createdAt: 5, from: { kind: 'member', id: 'owner' }, content: '追问', parts: [], replyTo: 'H', quote: true }
       ] };
@@ -10343,7 +10448,7 @@ test('a main-line message answered inside another floor says so and goes there',
     HL.topic = { id: 'top_u', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), expandedRetries: new Set(),
       messages: [
         { id: 'A', createdAt: 1, from: { kind: 'member', id: 'owner' }, content: '[image (95).png] [image (96).png] 系统提示词怎么注入', gist: '系统提示词怎么注入', attachments: ['attachments/image (95).png', 'attachments/image (96).png'], parts: [] },
-        { id: 'B', createdAt: 2, from: { kind: 'member', id: 'owner' }, content: '补充：要给楼主摘录', parts: [] },
+        { id: 'B', createdAt: 2, from: { kind: 'member', id: 'owner' }, content: '补充：要给楼主摘录', parts: [], readBy: { agy: { replyId: 'R', state: 'answered' } } },
         { id: 'R', createdAt: 3, from: { kind: 'member', id: 'agy' }, content: '都按 A 那楼回', parts: [], thread: 'A', replyTo: 'A', read: ['A', 'B'] }
       ] };
   `);

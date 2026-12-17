@@ -353,6 +353,152 @@ test('a fixed message address reports its position, floor and visibility even af
   await t.close();
 });
 
+test('messages project per-member readBy receipts from the SQLite index across folded floors, visibility scopes, live pushes and rebuilds', async (ctx) => {
+  const t = await testHost();
+  let reopened: Awaited<ReturnType<typeof testHost>> | undefined;
+  let rebuilt: Awaited<ReturnType<typeof testHost>> | undefined;
+  ctx.after(async () => {
+    await rebuilt?.close();
+    await reopened?.close();
+    await t.close();
+  });
+  type MessageWithReceipts = Message & { readBy?: Record<string, { replyId: string; state: 'answered' | 'read' | 'failed' | 'canceled' }> };
+  type ReadsEvent = { topicId: string; receipts: Record<string, Record<string, { replyId: string; state: string }>> };
+  const readsEvents: ReadsEvent[] = [];
+  t.watchPush('message.reads', (payload) => readsEvents.push(payload as ReadsEvent));
+
+  const topic = t.topics.create({ title: 'Message reads projection' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const cyd = t.members.save({ name: 'Cyd', handle: 'cyd', adapter: 'echo' });
+  const fromMember = (id: string) => ({ kind: 'member' as const, id });
+  const detail = (mid: string, host = t) => json<MessageWithReceipts>(host, `/api/topics/${topic.id}/messages/${mid}`);
+
+  const head = t.messages.publish({ topicId: topic.id, from: owner, content: 'Floor head', to: [ann.id, bob.id, cyd.id] });
+  const otherFloor = t.messages.publish({ topicId: topic.id, from: owner, content: 'Other floor' });
+  // Unrelated reply with replyTo=head.id (no read) and a system notice with read must not populate readBy.
+  t.messages.publish({ topicId: topic.id, from: fromMember(ann.id), content: 'No read claim', replyTo: head.id });
+  t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: ann.id }, content: 'System notice', replyTo: head.id, read: [head.id] });
+  assert.equal((await detail(head.id)).readBy, undefined);
+  assert.equal(readsEvents.length, 0);
+
+  // 1. publish with read pushes message.reads and attaches readBy.
+  const annFirst = t.messages.publish({
+    topicId: topic.id, from: fromMember(ann.id), content: 'Ann first reply', replyTo: head.id, read: [head.id],
+  });
+  assert.deepEqual(readsEvents.at(-1), { topicId: topic.id, receipts: { [head.id]: { [ann.id]: { replyId: annFirst.id, state: 'answered' } } } });
+
+  // 2. Cross-floor newer reply overrides earlier reply; silent completed reply projects state='read'.
+  const annCross = t.messages.publish({
+    topicId: topic.id, from: fromMember(ann.id), content: 'Ann cross-floor reply', replyTo: otherFloor.id, read: [head.id],
+  });
+  const bobOpen = t.messages.openReply({ topicId: topic.id, memberId: bob.id, turnId: 'turn_bob_silent', replyTo: head.id });
+  const bobSilent = t.messages.closeReply(bobOpen.id, { content: '', parts: [], status: 'completed', read: [head.id] });
+  assert.deepEqual(readsEvents.at(-1), {
+    topicId: topic.id,
+    receipts: { [head.id]: { [ann.id]: { replyId: annCross.id, state: 'answered' }, [bob.id]: { replyId: bobSilent.id, state: 'read' } } },
+  });
+
+  // 3. Revising a silent reply to add text flips state from 'read' to 'answered' and pushes message.reads.
+  t.messages.revise(bobSilent.id, { content: 'Now has text', parts: [{ type: 'text', text: 'Now has text' }] });
+  assert.deepEqual(readsEvents.at(-1), {
+    topicId: topic.id,
+    receipts: { [head.id]: { [ann.id]: { replyId: annCross.id, state: 'answered' }, [bob.id]: { replyId: bobSilent.id, state: 'answered' } } },
+  });
+  // Revising again without changing hasContent does not emit a redundant message.reads.
+  const countBeforeNoopRevise = readsEvents.length;
+  t.messages.revise(bobSilent.id, { content: 'Still has text', parts: [{ type: 'text', text: 'Still has text' }] });
+  assert.equal(readsEvents.length, countBeforeNoopRevise);
+
+  // 4. Failed / canceled replies project their terminal state; reopenReply (processing) clears/falls back via message.reads.
+  const cydOpen = t.messages.openReply({ topicId: topic.id, memberId: cyd.id, turnId: 'turn_cyd_1', replyTo: head.id });
+  const cydFailed = t.messages.closeReply(cydOpen.id, { content: 'partial', parts: [], status: 'failed', reason: 'err', read: [head.id] });
+  assert.equal((await detail(head.id)).readBy?.[cyd.id]?.state, 'failed');
+  t.messages.reopenReply(cydFailed.id, 'turn_cyd_2');
+  assert.equal(readsEvents.at(-1)?.receipts[head.id]?.[cyd.id], undefined, 'processing reply is excluded from readBy');
+  assert.equal((await detail(head.id)).readBy?.[cyd.id], undefined);
+  t.messages.closeReply(cydFailed.id, { content: 'stopped', parts: [], status: 'canceled', read: [head.id] });
+  assert.deepEqual((await detail(head.id)).readBy?.[cyd.id], { replyId: cydFailed.id, state: 'canceled' });
+
+  // 5. Private reply invisible to owner neither leaks into owner readBy nor emits owner message.reads.
+  const eventsBeforePrivate = readsEvents.length;
+  const annPrivate = t.messages.publish({
+    topicId: topic.id, from: fromMember(ann.id), content: 'Only Ann sees this', replyTo: head.id, visibility: [ann.id], read: [head.id],
+  });
+  assert.equal(readsEvents.length, eventsBeforePrivate);
+  assert.deepEqual((await detail(head.id)).readBy?.[ann.id], { replyId: annCross.id, state: 'answered' });
+  assert.deepEqual(t.messages.forMember(ann.id).receipts(topic.id, [head.id]).get(head.id)?.[ann.id], { replyId: annPrivate.id, state: 'answered' });
+  assert.deepEqual(t.messages.forMember(bob.id).receipts(topic.id, [head.id]).get(head.id)?.[ann.id], { replyId: annCross.id, state: 'answered' });
+
+  // 6. Private source invisible to owner never leaks receipts to owner or Bob.
+  const privateSource = t.messages.publish({ topicId: topic.id, from: fromMember(ann.id), content: 'Private source', visibility: [ann.id] });
+  const eventsBeforePrivateSourceReply = readsEvents.length;
+  const replyToPrivate = t.messages.publish({
+    topicId: topic.id, from: fromMember(ann.id), content: 'Public reply to private source', read: [privateSource.id],
+  });
+  assert.equal(readsEvents.length, eventsBeforePrivateSourceReply);
+  assert.equal(t.messages.forMember(owner.id).receipts(topic.id, [privateSource.id]).size, 0);
+  assert.equal(t.messages.forMember(bob.id).receipts(topic.id, [privateSource.id]).size, 0);
+  assert.deepEqual(t.messages.forMember(ann.id).receipts(topic.id, [privateSource.id]).get(privateSource.id), {
+    [ann.id]: { replyId: replyToPrivate.id, state: 'answered' },
+  });
+
+  // 7. Folded long floor: head in view=floors carries readBy even when the reply sits outside the loaded 20-message tail.
+  for (let i = 0; i < 22; i++) t.messages.publish({ topicId: topic.id, from: owner, content: `Filler ${i}`, replyTo: head.id });
+  const floorsPage = await json<MessageWithReceipts[]>(t, `/api/topics/${topic.id}/messages?view=floors&limit=50&summary=true`);
+  assert.equal(floorsPage.some((m) => m.id === annFirst.id), false, 'earlier floor reply is outside loaded tail');
+  const headInFloors = floorsPage.find((m) => m.id === head.id)!;
+  assert.deepEqual(headInFloors.readBy, {
+    [ann.id]: { replyId: annCross.id, state: 'answered' },
+    [bob.id]: { replyId: bobSilent.id, state: 'answered' },
+    [cyd.id]: { replyId: cydFailed.id, state: 'canceled' },
+  });
+  // channel.state snapshot also carries projected readBy.
+  const stateSnap = await json<{ messages: MessageWithReceipts[] }>(t, `/api/topics/${topic.id}/state?from=${headInFloors.seq}&view=floors&summary=true`);
+  assert.deepEqual(stateSnap.messages.find((m) => m.id === head.id)?.readBy, headInFloors.readBy);
+
+  // 8. Deleting latest visible reply falls back to earlier visible reply via message.reads; deleting all clears to {}.
+  await remove(t, annCross.id);
+  assert.deepEqual(readsEvents.at(-1)?.receipts[head.id]?.[ann.id], { replyId: annFirst.id, state: 'answered' });
+  await remove(t, annFirst.id);
+  assert.equal(readsEvents.at(-1)?.receipts[head.id]?.[ann.id], undefined);
+  await remove(t, bobSilent.id);
+  await remove(t, cydFailed.id);
+  assert.deepEqual(readsEvents.at(-1), { topicId: topic.id, receipts: { [head.id]: {} } });
+  assert.equal((await detail(head.id)).readBy, undefined);
+
+  // 9. attachTurn attaches a later message's id onto an earlier published post (reply.seq < source.seq) and pushes message.reads.
+  const earlyPost = t.messages.publish({ topicId: topic.id, from: fromMember(ann.id), content: 'Early independent post' });
+  const appendedSource = t.messages.publish({ topicId: topic.id, from: owner, content: 'Arrived mid-turn' });
+  t.messages.attachTurn(earlyPost.id, { turnId: 'turn_attached', parts: [], read: [appendedSource.id] });
+  assert.ok(earlyPost.seq! < appendedSource.seq!);
+  assert.deepEqual(readsEvents.at(-1), {
+    topicId: topic.id,
+    receipts: { [appendedSource.id]: { [ann.id]: { replyId: earlyPost.id, state: 'answered' } } },
+  });
+  assert.deepEqual((await detail(appendedSource.id)).readBy, { [ann.id]: { replyId: earlyPost.id, state: 'answered' } });
+
+  // 10. OpenAPI exposes readBy on messageOutput and keeps messages.locate without readBy query parameter.
+  const spec = await json<{ paths: Record<string, { get?: { parameters?: { name: string }[]; responses?: { 200?: { content?: { 'application/json'?: { schema?: { properties?: Record<string, unknown> } } } } } } }> }>(t, '/api/openapi.json');
+  assert.ok(spec.paths['/api/topics/{id}/messages/{messageId}']?.get?.responses?.[200]?.content?.['application/json']?.schema?.properties?.readBy);
+  assert.equal(spec.paths['/api/topics/{id}/messages/{messageId}/locate']?.get?.parameters?.some((p) => p.name === 'readBy'), false);
+
+  // 11. Dropping message_reads or messages rebuilds the derived index cleanly from channel.jsonl on restart.
+  await t.close(true);
+  const db1 = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db1.exec('DROP TABLE message_reads');
+  db1.close();
+  reopened = await testHost(t.home);
+  assert.deepEqual((await detail(appendedSource.id, reopened)).readBy, { [ann.id]: { replyId: earlyPost.id, state: 'answered' } });
+  await reopened.close(true);
+
+  const db2 = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db2.exec('DROP TABLE messages');
+  db2.close();
+  rebuilt = await testHost(t.home);
+  assert.deepEqual((await detail(appendedSource.id, rebuilt)).readBy, { [ann.id]: { replyId: earlyPost.id, state: 'answered' } });
+});
+
 test('a person moves a message that went to the wrong place: out to the main line or under another main-line message, keeping its address', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'Moving' });
@@ -1053,6 +1199,9 @@ test('deleting twice appends one tombstone and preserves the last sequence throu
     DROP TRIGGER IF EXISTS messages_parts_ai;
     DROP TRIGGER IF EXISTS messages_parts_au;
     DROP TRIGGER IF EXISTS messages_parts_ad;
+    DROP TRIGGER IF EXISTS messages_reads_ai;
+    DROP TRIGGER IF EXISTS messages_reads_au;
+    DROP TRIGGER IF EXISTS messages_reads_ad;
     DROP TRIGGER message_search_ai;
     DROP TRIGGER message_search_au;
     DROP TRIGGER message_search_ad;
@@ -1396,7 +1545,7 @@ test('history pages and live replies identify deleted references without returni
   assert.equal(live[0]?.replyToDeleted, undefined);
   await until(() => t.a2a.live(topic.id).length === 0, 'the floor reply to end');
   const recent = await json<WithRefs<Message>[]>(t, `${path}?limit=2`);
-  assert.deepEqual(recent[0], { ...out(wake), threadDeleted: true });
+  assert.deepEqual(recent[0], { ...out(wake), threadDeleted: true, readBy: { [ann.id]: { replyId: recent[1]!.id, state: 'answered' } } });
   assert.equal(recent[1]?.threadDeleted, true);
   assert.doesNotMatch(t.a2a.turns(topic.id)[0]!.inputText, /removed floor title/);
   await t.close();
