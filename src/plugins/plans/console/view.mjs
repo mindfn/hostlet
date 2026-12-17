@@ -712,13 +712,6 @@ export default function (ui) {
         if (p.assignee) memberLoads.set(p.assignee, (memberLoads.get(p.assignee) || 0) + 1);
       } else counts.closed++;
     }
-    const doingLabel = doingBuckets.owner && doingBuckets.stuck
-      ? t('doingTabBoth', doingBuckets.owner, doingBuckets.stuck)
-      : doingBuckets.owner
-        ? t('doingTabOwner', doingBuckets.owner)
-        : doingBuckets.stuck
-          ? t('doingTabStuck', doingBuckets.stuck)
-          : t('fltDoing');
     const loadText = [...memberLoads.entries()]
       .sort(function (a, b) { return b[1] - a[1] || hlPlanName(a[0]).localeCompare(hlPlanName(b[0])); })
       .map(function ([id, n]) { return hlPlanName(id) + ' ' + n; })
@@ -742,7 +735,7 @@ export default function (ui) {
       attention: HL_PLANS.state === 'attention', groupBy: HL_PLANS.groupBy, groupByOptions: groupByOptions,
       list: !HL_PLANS.lineage, switchView: t(HL_PLANS.lineage ? 'listView' : 'lineageView'),
       graph: HL_PLANS.lineage ? hlPlanLineage(all, visible, !!q || scope.limited || true) : null,
-      filters: HL_PLAN_FILTER_KEYS.map(function (f) { return { v: f[0], label: f[0] === 'doing' ? doingLabel : t(f[1]), count: counts[f[0]] }; }),
+      filters: HL_PLAN_FILTER_KEYS.map(function (f) { return { v: f[0], label: t(f[1]), count: counts[f[0]] }; }),
       empty: HL_PLANS.items === null ? t('loading') : HL_PLANS.items.length ? t('emptyFiltered') : t('emptyAll')
     };
   };

@@ -13211,8 +13211,11 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   await new Promise((resolve) => setTimeout(resolve, 30));
 
   const model = "VM['plugin:plans/hlPlans']()";
-  assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(${model}.filters.map((f) => f.v))`)), ['later', 'doing', 'closed']);
-  assert.equal(nav.run(`${model}.filters[1].label`), '进行中 · 等你 1');
+  assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(${model}.filters.map((f) => [f.v, f.label, f.count]))`)), [
+    ['later', '规划', 5],
+    ['doing', '进行中', 2],
+    ['closed', '结项', 1],
+  ]);
   // Later tab defaults to status grouping: 可开工 / 等条件 / 先不做
   assert.deepEqual(
     JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => [g.key, g.count]))`)),
