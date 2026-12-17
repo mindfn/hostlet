@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Notice } from '../src/core/notices.ts';
 import type { Member, Message, Topic, TurnFailure } from '../src/core/types.ts';
-import { pauseTurnInput, testHost, until } from './helpers.ts';
+import { pauseTurnInput, registerTestNotifier, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
 const client = fileURLToPath(new URL('./fixtures/member-health-client.mjs', import.meta.url));
@@ -443,6 +443,35 @@ test('batch handoff skips work the recipient cannot take and hands the rest', as
   const card = healthCard(t, ann)!;
   assert.doesNotMatch(card.text, /Can hand off/);
   assert.match(card.text, /Cannot hand off/);
+});
+
+test('a signer whose turn fails on its invitation is reported to the requester, and the invitation is not handed to another member', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Signing invitation' });
+  const { sender: approvals } = await registerTestNotifier(t, 'approvals');
+  const invitation = t.host.runtime.get('cards').send({
+    topicId: topic.id, from: approvals,
+    card: { kind: 'approval', title: 'Review a commit', by: pat.id, items: [{ title: 'merge' }], quorum: { need: 1, who: [ann.id], openedAt: Date.now() } },
+  });
+  assert.deepEqual(invitation.to, ['owner', ann.id]);
+  const failed = await failure(t, topic, ann);
+  const reply = t.messages.get(failed.replyId)!;
+  assert.deepEqual([reply.status, reply.replyTo, reply.to], ['failed', invitation.id, [pat.id]], 'the requester the card was sent for hears of the failure');
+  await until(() => t.a2a.turns(topic.id, { memberId: pat.id })[0]?.status === 'completed', 'Pat to read the failure');
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 0);
+
+  const card = healthCard(t, ann)!;
+  assert.deepEqual(card.actions!.map(({ label }) => label), ['暂停这个成员', '再试一次'], 'nobody else can sign in Ann’s place');
+  const result = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', workPath(ann) + '/handoff', {
+    attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: bob.id,
+  });
+  assert.deepEqual([result.handed, result.skipped.map(({ replyId }) => replyId)], [[], [failed.replyId]]);
+  assert.ok(!t.messages.page(topic.id).some((message) => message.to.includes(bob.id)));
 });
 
 test('handoff with pause leaves no pause message on handed work and routes the rest in place', async (ctx) => {

@@ -932,9 +932,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const kernelHooks: TurnKernelHooks = {
     resolveReplyRelay(live, { outcome, text, fullyClaimed, visibility, previous }) {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
-      // except the writers of failed replies: two members that fail do not go on telling each other.
+      // except the writers of failed replies: two members that fail do not go on telling each other. A message a
+      // plugin sent on a member's behalf (`answerTo`, e.g. a card inviting signers) is awaited by that member.
       const here = worksIn(live.topicId);
-      const asked = () => [...new Set(live.unclaimed.map((id) => messages.stored(id)).filter((m) => m?.from.kind === 'member' && m.status !== 'failed').map((m) => m!.from.id))]
+      const awaiting = (m: Message) => m.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string')
+        ?? (m.from.kind === 'member' ? m.from.id : undefined);
+      const asked = () => [...new Set(live.unclaimed.map((id) => messages.stored(id)).flatMap((m) => {
+        const id = m && m.status !== 'failed' ? awaiting(m) : undefined;
+        return id ? [id] : [];
+      }))]
         .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && here(id));
       const canRelay = outcome === 'completed' && text && !fullyClaimed && !live.followUpOf;
       let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
