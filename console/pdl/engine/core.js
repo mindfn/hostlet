@@ -1202,11 +1202,12 @@ document.addEventListener('submit', function (e) {
   if (kind === 'dialog') return dialogSubmit();
 });
 /* 提交：同步的校验（返回 false、抛错）留在对话框里。确定之后要等的（安装、更新、保存……）：对话框马上关，
-   打开它的那个按钮自己转（进行中，和刷新同一个状态）；没成功（false、{ error }、出错）就带着填过的内容和原因重新打开同一个对话框 */
+   打开它的那个按钮自己转（进行中，和刷新同一个状态）；没成功（false、{ error }、出错）就带着填过的内容和原因重新打开同一个对话框。
+   声明 hold 的（删除、注销这类很快就完的确认）：对话框留着，确定按钮转着等，做完再关；没成功就留在原处显示原因，打开它的按钮不转 */
 let DLG_SUBMITTING = null;
 function dialogSubmit() {
   const d = S.dialog;
-  if (!d || !d.ok || d.signal?.aborted) return;
+  if (!d || !d.ok || d.pending || d.signal?.aborted) return;
   dlgSync(); d.error = ''; S.dialog = null;
   let result;
   const prevSubmitting = DLG_SUBMITTING;
@@ -1216,6 +1217,15 @@ function dialogSubmit() {
   finally { DLG_SUBMITTING = prevSubmitting; }
   if (result === false) { if (!S.dialog && !d.signal?.aborted) S.dialog = d; render(true); return false; }   /* 校验没过：留在对话框里 */
   if (!result || typeof result.then !== 'function') { if (!d.on) render(true); return result; }
+  if (d.hold && !S.dialog && !d.signal?.aborted) {
+    d.pending = true; S.dialog = d; render(true);
+    const stay = function (error) { if (d.signal?.aborted) return; d.error = error; if (!S.dialog) S.dialog = d; };
+    return settleHold(Promise.resolve(result).then(function (value) {
+      if (value && value.error) stay(value.error);
+      else if (value === false) stay('');
+      else if (S.dialog === d) S.dialog = null;
+    }, function (error) { stay(error.message || String(error)); }).finally(function () { d.pending = false; render(true); }));
+  }
   const from = d.from, again = function (error) { if (!S.dialog && !d.signal?.aborted) { d.error = error; S.dialog = d; } };
   if (from) BUSY_AT[from] = (BUSY_AT[from] || 0) + 1;
   render(true);

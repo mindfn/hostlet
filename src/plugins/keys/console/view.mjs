@@ -702,13 +702,12 @@ actions.hlAccountLogout = function (d) {
   const isToken = !!credentialStatusPeek(account?.id)?.token;
   ui.dialog({ title: t(isToken ? 'tokenClearTitle' : 'logoutTitle', account.name),
     text: t(isToken ? 'tokenClearText' : 'logoutText'),
-    ok: t(isToken ? 'tokenClear' : 'logout'), danger: true,
-    on: function () {
-      return rowAction(account.id, async function () {
-        const result = await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
-        await requestCredentialStatus(account.id, true);
-        if (result?.warning) ui.toast(result.warning);
-      });
+    ok: t(isToken ? 'tokenClear' : 'logout'), danger: true, hold: true,
+    on: async function () {
+      const result = await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
+      setRowError(account.id, '');
+      void requestCredentialStatus(account.id, true);
+      if (result?.warning) ui.toast(result.warning);
     } });
 };
 actions.hlAccountTier = function (d) {
@@ -764,15 +763,14 @@ actions.hlKeyRemove = function (d) {
   const text = using.length
     ? baseText + '\n' + t('delInUse', using.map(function (m) { return m.name + (m.enabled ? '' : ui.tc('hl.members.disabledTag')); }).join(sep))
     : baseText;
-  ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'), danger: true,
-    on: function () {
-      return rowAction(d.id, async function () {
-        const result = await ui.request('DELETE', '/api/keys/' + d.id);
-        clearQuota(d.id);
-        ui.members().forEach(function (member) { if (member.key === d.id) clearQuota(member.id); });
-        await readKeys();
-        if (result?.warning) ui.toast(result.warning);
-      });
+  ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'), danger: true, hold: true,
+    on: async function () {
+      const result = await ui.request('DELETE', '/api/keys/' + d.id);
+      setRowError(d.id, '');
+      clearQuota(d.id);
+      ui.members().forEach(function (member) { if (member.key === d.id) clearQuota(member.id); });
+      await readKeys().catch(ui.fail);
+      if (result?.warning) ui.toast(result.warning);
     } });
 };
 
