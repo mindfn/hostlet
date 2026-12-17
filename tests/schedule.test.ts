@@ -2413,3 +2413,246 @@ test('migrateScheduleFromThread converts legacy args.thread and notify.thread of
     assert.ok(m.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
   }
 });
+
+test('agent-created topic tasks stay quiet on transient retries 1..4 and notify the owning topic creator on auto-disable or one-shot failure', async ({ mock }) => {
+  let mode: 'transient' | 'forbidden' | 'ok' = 'transient';
+  const fixture: Plugin = {
+    name: 'agent_fail_fixture',
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('agent_fail_fixture', '成员任务失败分流测试'));
+      ctx.effect(entry.op({
+        name: 'agent_fail_fixture.poll',
+        about: '模拟成员定时巡检',
+        input: object({}),
+        http: ['POST', '/api/agent_fail_fixture/poll'],
+        agent: true,
+        run() {
+          if (mode === 'transient') throw new HttpError(400, '调用外部 MCP 失败：429 Too Many Requests');
+          if (mode === 'forbidden') throw new HttpError(403, '外部 MCP 服务在当前主题未启用');
+          return { ok: true, count: 0 };
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [fixture]);
+  try {
+    const now = Date.now();
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    t.a2a.hold(true);
+    const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+    const topic = t.topics.create({ title: 'RSI 评论巡检' });
+    const floor = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '巡检楼头', to: [] });
+    const entry = t.host.runtime.get('entry');
+    const cards = t.host.runtime.get('cards');
+    const notices = t.host.runtime.get('notices');
+    const drain = async () => {
+      for (let k = 0; k < 10; k++) await Promise.resolve();
+    };
+    const createByMember = async (args: object, topicId = topic.id): Promise<Task> => {
+      const before = new Set(((await api(t, 'GET', taskURL)).body as Task[]).map((one) => one.id));
+      await entry.say('schedule.create', args, { member: ann, topicId, why: '创建主题巡检任务' });
+      const pending = cards.pending({ topicId }).at(-1)!;
+      const card = pending.parts[0] as { rev: number };
+      cards.answer(pending.id, 'owner', { rev: card.rev, approved: true });
+      await drain();
+      const created = ((await api(t, 'GET', taskURL)).body as Task[]).find((one) => !before.has(one.id));
+      assert.ok(created, 'approved member task should be created');
+      return created;
+    };
+    const reminderMsgs = () => t.messages.page(topic.id).filter((m) => m.from.id === 'schedule:reminder');
+
+    // 1. Agent recurring task with notify.fromThread
+    const recurring = await createByMember({
+      when: { kind: 'every', minutes: 1, from: now },
+      topicId: topic.id,
+      op: 'agent_fail_fixture.poll',
+      args: {},
+      about: '门户评论巡检',
+      notify: { when: { path: 'count', gt: 0 }, fromThread: floor.id, targets: [ann.id] },
+    });
+
+    // Transient failures 1..2: recorded in runs, enabled=true, NO topic message, NO owner inbox notice.
+    for (let i = 1; i <= 2; i++) {
+      mock.timers.tick(60_000);
+      await drain();
+      assert.equal(runRows(t.home).filter((r) => r.taskId === recurring.id && r.error !== undefined).length, i);
+      assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === recurring.id)!.enabled, true);
+      assert.equal(reminderMsgs().length, 0, `no topic message on transient failure ${i}`);
+      assert.equal(notices.list().some((n) => n.key === 'schedule:' + recurring.id), false, `no owner notice on transient failure ${i}`);
+    }
+
+    // Recovery run succeeds silently and resets counter.
+    mode = 'ok';
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).filter((r) => r.taskId === recurring.id && r.ok === true).length, 1);
+    assert.equal(reminderMsgs().length, 0);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + recurring.id), false);
+
+    // 5 consecutive transient failures: 1..4 silent, 5th auto-disables and sends ONE topic message targeting creator with source floor capsule.
+    mode = 'transient';
+    for (let i = 1; i <= 4; i++) {
+      mock.timers.tick(60_000);
+      await drain();
+      assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === recurring.id)!.enabled, true);
+      assert.equal(reminderMsgs().length, 0);
+      assert.equal(notices.list().some((n) => n.key === 'schedule:' + recurring.id), false);
+    }
+
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === recurring.id)!.enabled, false);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + recurring.id), false, 'owner inbox stays clear for agent topic task');
+    const msgsAfterDisable = reminderMsgs();
+    assert.equal(msgsAfterDisable.length, 1);
+    const disableMsg = msgsAfterDisable[0]!;
+    assert.deepEqual(disableMsg.to, [ann.id]);
+    assert.match(disableMsg.content, new RegExp(`门户评论巡检.*${recurring.id}.*连续失败 5 次.*429 Too Many Requests.*已自动停用`));
+    assert.equal(disableMsg.thread, null);
+    assert.ok(disableMsg.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
+    const failedRuns = runRows(t.home).filter((r) => r.taskId === recurring.id && r.error !== undefined);
+    assert.equal(failedRuns.length, 7);
+    assert.equal(failedRuns[failedRuns.length - 1]!.open, `chat-${topic.id}/${disableMsg.id}`);
+
+    // 2. Agent recurring task hitting permanent failure (403) disables on 1st failure and notifies topic creator directly.
+    mode = 'forbidden';
+    const permTask = await createByMember({
+      when: { kind: 'every', minutes: 1, from: Date.now() },
+      topicId: topic.id,
+      op: 'agent_fail_fixture.poll',
+      args: {},
+      about: '权限受限巡检',
+    });
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === permTask.id)!.enabled, false);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + permTask.id), false);
+    const msgsAfterPerm = reminderMsgs();
+    assert.equal(msgsAfterPerm.length, 2);
+    const permMsg = msgsAfterPerm[1]!;
+    assert.deepEqual(permMsg.to, [ann.id]);
+    assert.match(permMsg.content, new RegExp(`权限受限巡检.*${permTask.id}.*外部 MCP 服务在当前主题未启用.*已自动停用`));
+    assert.doesNotMatch(permMsg.content, /连续失败/);
+
+    // 3. Agent one-shot task failing sends failure message to topic creator with no owner notice.
+    mode = 'transient';
+    const onceTask = await createByMember({
+      when: { kind: 'once', at: Date.now() + 60_000 },
+      topicId: topic.id,
+      op: 'agent_fail_fixture.poll',
+      args: {},
+      about: '一次性检查',
+    });
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + onceTask.id), false);
+    const msgsAfterOnce = reminderMsgs();
+    assert.equal(msgsAfterOnce.length, 3);
+    const onceMsg = msgsAfterOnce[2]!;
+    assert.deepEqual(onceMsg.to, [ann.id]);
+    assert.match(onceMsg.content, new RegExp(`一次性定时任务.*一次性检查.*${onceTask.id}.*429 Too Many Requests`));
+    assert.doesNotMatch(onceMsg.content, /已自动停用/);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
+
+test('agent-created topic task failures fall back to owner notices when creator or topic is unavailable, and plugin tasks stay in owner notices', async ({ mock }) => {
+  const fixture: Plugin = {
+    name: 'fallback_fixture',
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('fallback_fixture', '失败兜底测试'));
+      ctx.effect(entry.op({
+        name: 'fallback_fixture.fail',
+        about: '总是失败',
+        input: object({}),
+        http: ['POST', '/api/fallback_fixture/fail'],
+        agent: true,
+        run() {
+          throw new HttpError(403, '配置失效');
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [fixture]);
+  try {
+    const now = Date.now();
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    t.a2a.hold(true);
+    const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+    const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+    const topic1 = t.topics.create({ title: '成员离开的主题' });
+    const topic2 = t.topics.create({ title: '即将删除的主题' });
+    const entry = t.host.runtime.get('entry');
+    const cards = t.host.runtime.get('cards');
+    const notices = t.host.runtime.get('notices');
+    const schedule = t.host.runtime.get('schedule');
+    const drain = async () => {
+      for (let k = 0; k < 10; k++) await Promise.resolve();
+    };
+    const createByMember = async (args: object, topicId: string): Promise<Task> => {
+      const before = new Set(((await api(t, 'GET', taskURL)).body as Task[]).map((one) => one.id));
+      await entry.say('schedule.create', args, { member: ann, topicId, why: '创建主题巡检任务' });
+      const pending = cards.pending({ topicId }).at(-1)!;
+      const card = pending.parts[0] as { rev: number };
+      cards.answer(pending.id, 'owner', { rev: card.rev, approved: true });
+      await drain();
+      const created = ((await api(t, 'GET', taskURL)).body as Task[]).find((one) => !before.has(one.id));
+      assert.ok(created, 'approved member task should be created');
+      return created;
+    };
+
+    // Case 1: Creator removed from topic roster -> permanent failure cannot deliver to creator, falls back to owner inbox.
+    const removedMemberTask = await createByMember({
+      when: { kind: 'every', minutes: 1, from: now },
+      topicId: topic1.id,
+      op: 'fallback_fixture.fail',
+      args: {},
+      about: '离组巡检',
+    }, topic1.id);
+    t.topics.update(topic1.id, { members: [bob.id] });
+
+    // Case 2: Topic soft-deleted -> permanent failure cannot deliver to topic, falls back to owner inbox.
+    const deletedTopicTask = await createByMember({
+      when: { kind: 'every', minutes: 1, from: now },
+      topicId: topic2.id,
+      op: 'fallback_fixture.fail',
+      args: {},
+      about: '删题巡检',
+    }, topic2.id);
+    t.topics.remove(topic2.id);
+
+    // Case 3: Plugin-registered task -> still routes to owner inbox, not topic messages.
+    const disposePluginTask = schedule.register({
+      key: 'fallback_fixture:job',
+      when: { kind: 'every', minutes: 1, from: now },
+      op: 'fallback_fixture.fail',
+      args: {},
+      about: '插件定时巡检',
+    }, 'plugin:fallback_fixture');
+    const pluginTask = ((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.key === 'fallback_fixture:job')!;
+
+    mock.timers.tick(60_000);
+    await drain();
+    disposePluginTask();
+
+    assert.equal(t.messages.page(topic1.id).filter((m) => m.from.id === 'schedule:reminder').length, 0);
+    const n1 = notices.list().find((n) => n.key === 'schedule:' + removedMemberTask.id);
+    assert.ok(n1, 'should fall back to owner inbox when creator left topic');
+    assert.match(n1.text, /已停用.*离组巡检/);
+
+    const n2 = notices.list().find((n) => n.key === 'schedule:' + deletedTopicTask.id);
+    assert.ok(n2, 'should fall back to owner inbox when topic is deleted');
+    assert.match(n2.text, /已停用.*删题巡检/);
+
+    const n3 = notices.list().find((n) => n.key === 'schedule:' + pluginTask.id);
+    assert.ok(n3, 'plugin-registered tasks should continue notifying owner inbox');
+    assert.match(n3.text, /配置失效.*已停用.*插件定时巡检/);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
