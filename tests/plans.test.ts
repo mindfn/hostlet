@@ -3826,6 +3826,7 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(!t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card')),
     'a wait asked on a pending card keeps that card as the only entry: no confirmation card on top');
+  assert.equal((await api(t, 'GET', '/api/plans')).body[0].jump.url, address.message(work.id, cardMsg.id), 'the row jumps to the question card');
 
   // Owner answers the choice card -> waiting clears automatically and wakes Ann!
   const cardPart = cardMsg.parts.find((p) => p.type === 'card');
