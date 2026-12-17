@@ -14896,6 +14896,124 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
   ]);
 });
 
+test('inbox folds notices sharing Notice.group.key into expandable groups while preserving single-item flat rows and group/item actions', async () => {
+  const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
+  nav.run(`
+    globalThis.__groupCalls = [];
+    globalThis.__groupToasts = [];
+    toast = function (msg) { globalThis.__groupToasts.push(msg); };
+    HL.members = [
+      { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true },
+      { id: 'bob', name: 'Bob', handle: 'bob', kind: 'agent', enabled: true },
+    ];
+    defineI18n('zh', { demo: { annGroup: 'Ann 遇到异常' } });
+    defineI18n('en', { demo: { annGroup: 'Ann encountered errors' } });
+    hlFetch = function (method, path, body) {
+      globalThis.__groupCalls.push({ method: method, path: path, body: body });
+      if (path === '/api/notices') return Promise.resolve(globalThis.__notices);
+      if (path === '/api/notices/muted') return Promise.resolve([]);
+      return Promise.resolve({ feedback: 'ok' });
+    };
+    const annGroup = {
+      key: 'member-health:ann',
+      title: 'Ann 遇到异常',
+      titleI18n: { key: 'demo.annGroup' },
+      actions: [{ label: '暂停 Ann', method: 'POST', path: '/api/plugins/member-health/ann/pause', danger: true }],
+    };
+    const bobGroup = {
+      key: 'member-health:bob',
+      title: 'Bob 遇到异常',
+      actions: [{ label: '暂停 Bob', method: 'POST', path: '/api/plugins/member-health/bob/pause', danger: true }],
+    };
+    globalThis.__notices = [
+      { id: 'ntc_a1', key: 'member-health:r1', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 A：额度不足', open: 'chat-topA/r1', actions: [{ label: '重试 A', method: 'POST', path: '/api/retry/a' }], group: annGroup, at: 1770000001000 },
+      { id: 'ntc_b1', key: 'member-health:r2', muteCategory: 'member-health:', from: { kind: 'member', id: 'bob' }, text: '主题 B：超时', open: 'chat-topB/r2', actions: [{ label: '重试 B', method: 'POST', path: '/api/retry/b' }], group: bobGroup, at: 1770000002000 },
+      { id: 'ntc_a2', key: 'member-health:r3', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 C：额度不足', open: 'chat-topC/r3', actions: [{ label: '重试 C', method: 'POST', path: '/api/retry/c' }], group: annGroup, at: 1770000003000 },
+      { id: 'ntc_m1', key: 'github:pr:r#1', muteCategory: 'github:pr:', from: { kind: 'member', id: 'ann' }, text: 'PR #1 评论', open: 'chat-topG/m1', group: { key: 'repo:r' }, at: 1770000004000 },
+      { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: { key: 'repo:r' }, at: 1770000005000 },
+    ];
+  `);
+  inboxEvent(nav, 'notices.changed');
+  await flushConsolePromises();
+
+  const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const items = vm.groups.find((g: { key: string }) => g.key === 'notices').items;
+  // 5 raw notices fold into 3 top-level rows: bob (1, flat), ann (2, folded), repo:r (2, folded, mixed senders & mixed muteCategory).
+  assert.equal(items.length, 3);
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 3);
+
+  // Single-item group stays flat, merges item + group actions, and keeps goNotice empty when actions exist.
+  const bobRow = items[0];
+  assert.equal(bobRow.isGroup, undefined);
+  assert.equal(bobRow.id, 'ntc_b1');
+  assert.equal(bobRow.goNotice, '');
+  assert.deepEqual(bobRow.actions.map((a: { label: string; groupAction: boolean }) => [a.label, a.groupAction]), [
+    ['重试 B', false],
+    ['暂停 Bob', true],
+  ]);
+
+  // Same-sender 2-item group folds with member avatar, localized title, group actions, shared muteCategory, and child rows newest-first.
+  const annRow = items[1];
+  assert.equal(annRow.isGroup, true);
+  assert.equal(annRow.key, 'ng:member-health:ann');
+  assert.equal(annRow.who, 'ann');
+  assert.equal(annRow.title, 'Ann 遇到异常');
+  assert.match(annRow.sub, /2 条通知/);
+  assert.equal(annRow.clearId, '');
+  assert.equal(annRow.clearGroup, 'member-health:ann');
+  assert.equal(annRow.canMute, true);
+  assert.equal(annRow.canMuteCategory, true);
+  assert.equal(annRow.canMuteItem, false);
+  assert.equal(annRow.muteId, 'ntc_a2');
+  assert.deepEqual(annRow.actions.map((a: { label: string; noticeId: string; groupAction: boolean }) => [a.label, a.noticeId, a.groupAction]), [
+    ['暂停 Ann', 'ntc_a2', true],
+  ]);
+  assert.deepEqual(annRow.items.map((c: { id: string; title: string }) => [c.id, c.title]), [
+    ['ntc_a2', '主题 C：额度不足'],
+    ['ntc_a1', '主题 A：额度不足'],
+  ]);
+
+  // Mixed-sender group without title falls back to latest text, omits shared muteCategory, and preserves sender on children.
+  const mixedRow = items[2];
+  assert.equal(mixedRow.isGroup, true);
+  assert.equal(mixedRow.who, '');
+  assert.equal(mixedRow.title, 'Issue 2 打开');
+  assert.equal(mixedRow.canMute, false);
+  assert.deepEqual(mixedRow.items.map((c: { id: string; title: string; goNotice: string }) => [c.id, c.title, c.goNotice]), [
+    ['ntc_m2', 'Bob · Issue 2 打开', 'ntc_m2'],
+    ['ntc_m1', 'Ann · PR 1 评论', 'ntc_m1'],
+  ]);
+
+  // Switching language updates group title and count subtitle live.
+  nav.run("hlApplyLang('en')");
+  const enVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const enAnn = enVm.groups.find((g: { key: string }) => g.key === 'notices').items[1];
+  assert.equal(enAnn.title, 'Ann encountered errors');
+  assert.match(enAnn.sub, /2 notices/);
+
+  // Group actions, child actions, group clear, and child clear all hit their exact endpoints.
+  await nav.run("A['plugin:inbox/noticeAct']({ id: 'ntc_a2', i: 0, group: 'true' })");
+  await nav.run("A['plugin:inbox/noticeAct']({ id: 'ntc_a1', i: 0, group: 'false' })");
+  await nav.run("A['plugin:inbox/noticeClear']({ id: '', group: 'member-health:ann' })");
+  await nav.run("A['plugin:inbox/noticeClear']({ id: 'ntc_m1', group: '' })");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__groupCalls.filter(c => c.method !== 'GET'))") as string), [
+    { method: 'POST', path: '/api/plugins/member-health/ann/pause', body: {} },
+    { method: 'POST', path: '/api/retry/a', body: {} },
+    { method: 'DELETE', path: '/api/notices?group=member-health%3Aann' },
+    { method: 'DELETE', path: '/api/notices/ntc_m1' },
+  ]);
+
+  // Dropping Ann's group from 2 notices down to 1 unwraps it cleanly back to a single flat row.
+  nav.run("globalThis.__notices = globalThis.__notices.filter(n => n.id !== 'ntc_a1')");
+  inboxEvent(nav, 'notices.changed');
+  await flushConsolePromises();
+  const afterDrop = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const annSingle = afterDrop.groups.find((g: { key: string }) => g.key === 'notices').items.find((x: { id?: string }) => x.id === 'ntc_a2');
+  assert.equal(annSingle.isGroup, undefined);
+  assert.deepEqual(annSingle.actions.map((a: { label: string }) => a.label), ['重试 C', '暂停 Ann']);
+});
+
 test('PDL control containers support plugin view inserts, keyed capsule stacks, message body anchors, and explicit plugin ui contract', async () => {
   // 1. Universal container anchors in theme.json & CSS rules
   const lanes = pdl.views['chat.composer'].blocks[0].blocks[0].lanes;

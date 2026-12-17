@@ -30,6 +30,17 @@ export type NoticeAction = NoticeActionLabel & ({
   confirm?: { title: string; titleI18n?: LText; text: string; textI18n?: LText; ok?: string; okI18n?: LText; fields?: NoticeField[] };
 });
 
+export interface NoticeGroup {
+  /** Grouping key: notices sharing the same `group.key` are folded into one group entry in the inbox when 2+. */
+  key: string;
+  /** Optional group header title; when omitted, the inbox derives a header from the group's notices. */
+  title?: string;
+  /** Structured localizable form of `title`. */
+  titleI18n?: LText;
+  /** Optional group-level actions (e.g., batch retry, pause member, handoff all). */
+  actions?: NoticeAction[];
+}
+
 /**
  * Something the host or a plugin tells the owner, outside any topic: a plugin was updated, an install ended, a
  * client has a new version. A notice can be cleared by hand. The console can also clear an informational notice
@@ -49,6 +60,8 @@ export interface Notice {
   open?: string;
   actions?: NoticeAction[];
   key?: string;
+  /** Optional grouping metadata so the inbox automatically folds related notices together. */
+  group?: NoticeGroup;
   at: number;
 }
 
@@ -88,7 +101,8 @@ export interface Notices {
   /** With an observed timestamp, clears only the version that was shown. */
   remove(id: string, at?: number): void;
   removeKey(key: string): void;
-  clear(): void;
+  /** Clear all notices, or only notices belonging to the specified `group` key. */
+  clear(group?: string): void;
   muted(): NoticeMute[];
   /** Mute a currently open keyed notice by its category prefix (default) or exact key. */
   mute(id: string, scope?: NoticeMuteScope): NoticeMute;
@@ -138,10 +152,10 @@ export function noticesPlugin(home: Home): Plugin {
         removeKey(key) {
           if (all.some((n) => n.key === key)) write(all.filter((n) => n.key !== key));
         },
-        clear() {
-          if (!all.length) return;
-          const removed = all;
-          write([]);
+        clear(group?: string) {
+          const removed = group === undefined ? all : all.filter((notice) => notice.group?.key === group);
+          if (!removed.length) return;
+          write(group === undefined ? [] : all.filter((notice) => !removed.includes(notice)));
           ctx.runtime.emit('notice.dismissed', { notices: removed });
         },
         muted: () => muted,
@@ -212,7 +226,11 @@ export function noticesPlugin(home: Home): Plugin {
         input: object({ id: { type: 'string', description: '通知编号' }, at: { type: 'integer', description: '看到的通知时间戳' } }, ['id']),
         http: ['DELETE', '/api/notices/:id'], run: ({ id, at }) => notices.remove(id, at),
       }));
-      ctx.effect(entry.op({ name: 'channel.notices_clear', about: '清掉全部通知。', http: ['DELETE', '/api/notices'], run: () => notices.clear() }));
+      ctx.effect(entry.op({
+        name: 'channel.notices_clear', about: '清掉全部通知；带 group 时仅清掉该分组的通知。',
+        input: object({ group: { type: 'string', description: '分组标识，省略时清掉全部通知' } }),
+        http: ['DELETE', '/api/notices'], run: ({ group }) => notices.clear(group),
+      }));
     },
   };
 }

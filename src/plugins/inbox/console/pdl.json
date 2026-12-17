@@ -9,6 +9,8 @@
    "clearDraft": "清理",
    "readAll": "全部标为已读",
    "deleteNotice": "删掉这条通知",
+   "deleteNoticeGroup": "删掉这组通知",
+   "groupNoticeCount": "{0} 条通知",
    "notice": "通知",
    "goNotice": "去看看",
    "noticeUpdated": "这条通知有更新，请重新选择操作。",
@@ -43,6 +45,8 @@
    "clearDraft": "Clean up",
    "readAll": "Mark all as read",
    "deleteNotice": "Delete notice",
+   "deleteNoticeGroup": "Delete notice group",
+   "groupNoticeCount": "{0} notices",
    "notice": "Notice",
    "goNotice": "Open",
    "noticeUpdated": "This notice changed; please choose an action again.",
@@ -270,11 +274,118 @@
              "act": "plugin:inbox/noticeAct",
              "args": {
               "id": "@noticeId",
-              "i": "@i"
+              "i": "@i",
+              "group": "@groupAction"
              }
             }
            }
           ]
+         },
+         {
+          "type": "list",
+          "id": "@groupListId",
+          "from": "@items",
+          "when": "@isGroup",
+          "row": {
+           "layout": "two",
+           "key": "@key",
+           "title": [
+            {
+             "text": "@title"
+            }
+           ],
+           "sub": [
+            {
+             "text": "@sub"
+            }
+           ],
+           "expand": [
+            {
+             "type": "content",
+             "html": "@html",
+             "when": "@html"
+            },
+            {
+             "type": "toolbar",
+             "when": "@actions",
+             "items": [
+              {
+               "type": "each",
+               "from": "@actions",
+               "control": {
+                "type": "button",
+                "label": "@label",
+                "danger": "@danger",
+                "act": "plugin:inbox/noticeAct",
+                "args": {
+                 "id": "@noticeId",
+                 "i": "@i",
+                 "group": "@groupAction"
+                }
+               }
+              }
+             ]
+            },
+            {
+             "type": "toolbar",
+             "when": "@canMute",
+             "items": [
+              {
+               "type": "button",
+               "label": "t:inbox.muteCategory",
+               "act": "plugin:inbox/noticeMute",
+               "args": {
+                "id": "@muteId",
+                "scope": "category"
+               },
+               "when": "@canMuteCategory"
+              },
+              {
+               "type": "button",
+               "label": "t:inbox.muteItem",
+               "act": "plugin:inbox/noticeMute",
+               "args": {
+                "id": "@muteId",
+                "scope": "item"
+               },
+               "when": "@canMuteItem"
+              },
+              {
+               "type": "button",
+               "label": "t:inbox.muteNotice",
+               "act": "plugin:inbox/noticeMute",
+               "args": {
+                "id": "@muteId",
+                "scope": "item"
+               },
+               "when": "!@canMuteCategory"
+              }
+             ]
+            }
+           ],
+           "acts": [
+            {
+             "icon": "delete",
+             "label": "t:inbox.deleteNotice",
+             "act": "plugin:inbox/noticeClear",
+             "args": {
+              "id": "@clearId"
+             },
+             "when": "@clear"
+            },
+            {
+             "icon": "jump",
+             "label": "@goLabel",
+             "act": "plugin:inbox/go",
+             "args": {
+              "a": "@go",
+              "notice": "@goNotice",
+              "at": "@goAt"
+             },
+             "when": "@go"
+            }
+           ]
+          }
          },
          {
           "type": "toolbar",
@@ -285,7 +396,7 @@
             "label": "t:inbox.muteCategory",
             "act": "plugin:inbox/noticeMute",
             "args": {
-             "id": "@id",
+             "id": "@muteId",
              "scope": "category"
             },
             "when": "@canMuteCategory"
@@ -295,17 +406,17 @@
             "label": "t:inbox.muteItem",
             "act": "plugin:inbox/noticeMute",
             "args": {
-             "id": "@id",
+             "id": "@muteId",
              "scope": "item"
             },
-            "when": "@canMuteCategory"
+            "when": "@canMuteItem"
            },
            {
             "type": "button",
             "label": "t:inbox.muteNotice",
             "act": "plugin:inbox/noticeMute",
             "args": {
-             "id": "@id",
+             "id": "@muteId",
              "scope": "item"
             },
             "when": "!@canMuteCategory"
@@ -316,10 +427,11 @@
         "acts": [
          {
           "icon": "delete",
-          "label": "t:inbox.deleteNotice",
+          "label": "@clearLabel",
           "act": "plugin:inbox/noticeClear",
           "args": {
-           "id": "@id"
+           "id": "@clearId",
+           "group": "@clearGroup"
           },
           "when": "@clear"
          },
