@@ -274,8 +274,7 @@
              "act": "plugin:inbox/noticeAct",
              "args": {
               "id": "@noticeId",
-              "i": "@i",
-              "group": "@groupAction"
+              "i": "@i"
              }
             }
            }
@@ -319,8 +318,7 @@
                 "act": "plugin:inbox/noticeAct",
                 "args": {
                  "id": "@noticeId",
-                 "i": "@i",
-                 "group": "@groupAction"
+                 "i": "@i"
                 }
                }
               }

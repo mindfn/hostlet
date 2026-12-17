@@ -37,19 +37,16 @@ export default function (ui) {
     const t = ui.topicRef(d.topicId);
     return { ...d, key: 'd:' + d.topicId, sig: [ui.lang(), t?.title] };
   }
-  function noticeGroupKey(n) {
-    return typeof n.group?.key === 'string' && n.group.key.trim() ? n.group.key.trim() : '';
-  }
   function noticeItem(n) {
     const text = n.i18n ? ui.tText(n.i18n, n.text) : n.text;
     return { ...n, key: 'n:' + n.id, canMute: !!n.key, resolvedText: text, sig: [ui.lang(), whoOf(n.from)] };
   }
-  function mapNoticeActions(actions, noticeId, groupAction) {
+  function mapNoticeActions(actions, noticeId) {
     if (!actions?.length) return [];
     return actions.map(function (action, i) {
       return {
         label: action.labelI18n ? ui.tText(action.labelI18n, action.label) : action.label,
-        danger: action.danger, noticeId: noticeId, i: i, groupAction: !!groupAction,
+        danger: action.danger, noticeId: noticeId, i: i,
       };
     });
   }
@@ -58,7 +55,7 @@ export default function (ui) {
   function noticeItems() {
     const grouped = new Map();
     for (let i = 0; i < notices.length; i++) {
-      const gk = noticeGroupKey(notices[i]);
+      const gk = notices[i].group;
       if (!gk) continue;
       let bucket = grouped.get(gk);
       if (!bucket) grouped.set(gk, bucket = { items: [], lastIndex: i });
@@ -68,7 +65,7 @@ export default function (ui) {
     const out = [];
     for (let i = 0; i < notices.length; i++) {
       const n = notices[i];
-      const gk = noticeGroupKey(n);
+      const gk = n.group;
       if (!gk) {
         out.push(noticeItem(n));
         continue;
@@ -181,21 +178,15 @@ export default function (ui) {
       const children = n.items, latest = children[0];
       const sameSender = children.every(function (c) { return c.from?.kind === latest.from?.kind && c.from?.id === latest.from?.id; });
       const m = sameSender ? memberOf(latest.from) : null;
-      const titleSource = children.find(function (c) { return c.group?.title || c.group?.titleI18n; });
-      const title = titleSource
-        ? (titleSource.group.titleI18n ? ui.tText(titleSource.group.titleI18n, titleSource.group.title) : titleSource.group.title)
-        : ((sameSender ? whoOf(latest.from) + ' · ' : '') + plain(latest.resolvedText, 48));
-      const actionOwner = children.find(function (c) { return c.group?.actions?.length; });
-      const actions = actionOwner ? mapNoticeActions(actionOwner.group.actions, actionOwner.id, true) : [];
+      const title = (sameSender ? whoOf(latest.from) + ' · ' : '') + plain(latest.resolvedText, 48);
       const sharedMuteCategory = latest.muteCategory && children.every(function (c) { return c.muteCategory === latest.muteCategory; }) ? latest.muteCategory : '';
       const childRows = children.map(function (c) {
-        const cText = c.resolvedText ?? (c.i18n ? ui.tText(c.i18n, c.text) : c.text);
-        const cActions = mapNoticeActions(c.actions, c.id, false);
+        const cActions = mapNoticeActions(c.actions, c.id);
         return {
           key: c.key, id: c.id, clearId: c.id, muteId: c.id,
-          title: (sameSender ? '' : whoOf(c.from) + ' · ') + plain(cText, sameSender ? 56 : 48),
+          title: (sameSender ? '' : whoOf(c.from) + ' · ') + plain(c.resolvedText, sameSender ? 56 : 48),
           sub: ui.formatHm(c.at),
-          html: ui.markdown(cText),
+          html: ui.markdown(c.resolvedText),
           clear: true,
           actions: cActions.length ? cActions : undefined,
           canMute: c.canMute, canMuteCategory: !!c.muteCategory, canMuteItem: !!c.muteCategory,
@@ -208,15 +199,14 @@ export default function (ui) {
         title: title,
         sub: [ui.t('groupNoticeCount', children.length), ui.formatHm(latest.at)].join(' · '),
         clear: true, clearId: '', clearGroup: n.groupKey, clearLabel: ui.t('deleteNoticeGroup'),
-        actions: actions.length ? actions : undefined,
         items: childRows,
         muteId: sharedMuteCategory ? latest.id : '',
         canMute: !!sharedMuteCategory, canMuteCategory: !!sharedMuteCategory, canMuteItem: false,
       };
     }
     const key = n.key;
-    const m = memberOf(n.from), text = n.resolvedText ?? (n.i18n ? ui.tText(n.i18n, n.text) : n.text);
-    const actions = mapNoticeActions(n.actions, n.id, false).concat(mapNoticeActions(n.group?.actions, n.id, true));
+    const m = memberOf(n.from), text = n.resolvedText;
+    const actions = mapNoticeActions(n.actions, n.id);
     return { key: key, id: n.id, clearId: n.id, clearGroup: '', clearLabel: ui.t('deleteNotice'), muteId: n.id,
       who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : n.from.kind === 'system' ? sysLabel() : n.from.id) + ' · ' + plain(text, 48), sub: [ui.t('notice'), ui.formatHm(n.at)].join(' · '), html: ui.markdown(text), clear: true,
       canMute: n.canMute, canMuteCategory: !!n.muteCategory, canMuteItem: !!n.muteCategory,
@@ -332,8 +322,7 @@ export default function (ui) {
       noticeAct(d) {
         const getAction = function () {
           const notice = notices.find(function (n) { return n.id === d.id; });
-          const isGroup = d.group === true || d.group === 'true';
-          return isGroup ? notice?.group?.actions?.[d.i] : notice?.actions?.[d.i];
+          return notice?.actions?.[d.i];
         };
         const action = getAction();
         if (!action) return;

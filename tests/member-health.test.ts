@@ -204,6 +204,7 @@ test('member cards, the real plan board and batch handoff share the settled atte
   say(t, secret, ann, { visibility: [ann.id] });
   const invisible = await failure(t, secret, ann);
   const both = healthCard(t, ann)!;
+  assert.equal(both.group, 'member-health:' + ann.id);
   assert.match(both.text, /Plan topic.*Assigned work/s);
   assert.match(both.text, /Conversation topic/);
   assert.doesNotMatch(both.text, /Hidden from the owner/);

@@ -55,7 +55,7 @@ export type { Members, PluginDelivery, PluginMember, PluginMemberAttachment, Plu
 export type { Messages, SavedAttachment } from '../core/messages.ts';
 export { mentions } from '../../console/sdk-browser/mentions.mjs';
 export type { MentionCandidate, MentionParse } from '../../console/sdk-browser/mentions.mjs';
-export type { Notice, NoticeAction, NoticeField, NoticeGroup, Notices } from '../core/notices.ts';
+export type { Notice, NoticeAction, NoticeField, Notices } from '../core/notices.ts';
 export type { FromSchema, Schema } from '../core/ops.ts';
 export type { Push } from '../core/push.ts';
 export type { Locator, ResourceChange, ResourceLocation, ResourceRef } from '../core/resource.ts';

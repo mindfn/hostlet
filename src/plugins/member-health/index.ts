@@ -240,8 +240,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
           ];
           const rendered = i18n.render(i18nText);
           const existing = notices.list().find((notice) => notice.key === key);
-          if (existing?.text !== rendered || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions) || changed) {
-            notices.add({ key, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
+          if (existing?.text !== rendered || existing.group !== key || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions) || changed) {
+            notices.add({ key, group: key, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
           }
         }
         ctx.runtime.emit('memberHealth.changed', { memberId });
