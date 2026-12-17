@@ -6,6 +6,7 @@ import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { accessKey } from '../src/plugins/remote-access/access-key.ts';
 import { createGateway } from '../src/plugins/remote-access/gateway.ts';
 import { testDirectory, testHost } from './helpers.ts';
@@ -1064,4 +1065,85 @@ test('the SSH inspection keeps one command in flight and ignores stale results a
   reads[2]!.resolve({ hostname: 'new.test', remotePort: 2345 });
   await current;
   assert.deepEqual([model().proxyHost, model().proxyPort, model().attachBusy], ['new.test', '2345', false]);
+});
+
+test('console serves content-hashed, compressed, privately cacheable CSS/JS bundles over gateway and localhost', integration, async t => {
+  const { f, local, phone, url } = await started(t);
+  t.after(() => f.close());
+
+  async function rawGet(target: ReturnType<typeof client>, path: string, method = 'GET', headers: Record<string, string> = {}) {
+    const res = await target.open(path, method, undefined, headers);
+    const chunks: Buffer[] = [];
+    for await (const chunk of res) chunks.push(Buffer.from(chunk));
+    return { status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) };
+  }
+
+  // Pair a phone over the gateway.
+  const startedPair = (await local.read('/api/devices/pair-start', 'POST', {})).json();
+  const pairedRes = await phone.read('/api/pair', 'POST', { code: startedPair.code, name: 'iPhone', clientId: 'bundle-client-01' });
+  assert.equal(pairedRes.status, 200, pairedRes.text);
+  const authed = client(url, remote, pairedRes.cookie!.split(';')[0]!);
+
+  // Authenticated gateway HTML preserves no-store and collapses template assets to 2 content-hashed bundles.
+  const htmlRes = await rawGet(authed, '/');
+  assert.equal(htmlRes.status, 200);
+  assert.equal(htmlRes.headers['cache-control'], 'no-store');
+  const html = htmlRes.body.toString('utf8');
+  const tpl = html.match(/<template id="console-assets">([\s\S]*?)<\/template>/)?.[1] ?? '';
+  const cssPath = tpl.match(/<link rel="stylesheet" href="(\/assets\/console\.[0-9a-f]{12}\.css)">/)?.[1];
+  const jsPath = tpl.match(/<script src="(\/assets\/console\.[0-9a-f]{12}\.js)"><\/script>/)?.[1];
+  assert.ok(cssPath && jsPath, 'bundled HTML must reference content-hashed CSS and JS bundles');
+  assert.equal(tpl.trim().split('\n').filter(Boolean).length, 2);
+
+  // Unauthenticated gateway requests to bundles are rejected with 401; /index.html still serves public shell.
+  assert.equal((await rawGet(phone, jsPath)).status, 401);
+  assert.equal((await rawGet(phone, cssPath)).status, 401);
+  const unauthedIndex = await rawGet(phone, '/index.html');
+  assert.equal(unauthedIndex.status, 200);
+  assert.equal(unauthedIndex.headers['cache-control'], 'no-store');
+
+  // Authenticated bundles are compressed, privately cacheable (immutable), and support 304 + HEAD.
+  const identityJs = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'identity' });
+  assert.equal(identityJs.status, 200);
+  assert.equal(identityJs.headers['cache-control'], 'private, max-age=31536000, immutable');
+  assert.equal(identityJs.headers['vary'], 'accept-encoding');
+  assert.equal(identityJs.headers['x-content-type-options'], 'nosniff');
+  assert.equal(identityJs.headers['content-encoding'], undefined);
+
+  const gzJs = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'gzip' });
+  assert.equal(gzJs.status, 200);
+  assert.equal(gzJs.headers['content-encoding'], 'gzip');
+  assert.equal(gzJs.headers['cache-control'], 'private, max-age=31536000, immutable');
+  assert.ok(gzJs.body.length < identityJs.body.length / 2, 'gzip shrinks JS bundle substantially');
+  assert.deepEqual(gunzipSync(gzJs.body), identityJs.body);
+
+  const brJs = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'br, gzip' });
+  assert.equal(brJs.status, 200);
+  assert.equal(brJs.headers['content-encoding'], 'br');
+  assert.deepEqual(brotliDecompressSync(brJs.body), identityJs.body);
+  assert.ok(brJs.headers['etag']);
+
+  // ETag conditional request returns 304 Not Modified with empty body.
+  const notModified = await rawGet(authed, jsPath, 'GET', { 'accept-encoding': 'br', 'if-none-match': String(brJs.headers['etag']) });
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.body.length, 0);
+
+  // HEAD on CSS bundle returns 200 with content-length and empty body.
+  const headCss = await rawGet(authed, cssPath, 'HEAD', { 'accept-encoding': 'gzip' });
+  assert.equal(headCss.status, 200);
+  assert.equal(headCss.body.length, 0);
+  assert.ok(Number(headCss.headers['content-length']) > 0);
+
+  // Unknown bundle hash returns 404.
+  assert.equal((await rawGet(authed, '/assets/console.000000000000.js')).status, 404);
+
+  // Localhost serves bundled HTML with no-cache, and ?raw=1 serves raw unbundled index.html for debugging.
+  const localHtml = await rawGet(local, '/');
+  assert.equal(localHtml.status, 200);
+  assert.equal(localHtml.headers['cache-control'], 'no-cache');
+  assert.match(localHtml.body.toString('utf8'), /\/assets\/console\.[0-9a-f]{12}\.js/);
+
+  const rawHtml = await rawGet(local, '/?raw=1');
+  assert.equal(rawHtml.status, 200);
+  assert.match(rawHtml.body.toString('utf8'), /\/pdl\/engine\/core\.js/);
 });

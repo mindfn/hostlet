@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext, Script } from 'node:vm';
 
 const asset = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url));
 const origin = 'https://pair.test';
@@ -188,4 +191,39 @@ test('startup recovery redirects an expired session and merges offline wakeups w
   for (const name of ['online', 'pageshow', 'visibilitychange']) offline.window.dispatchEvent(new Event(name));
   assert.deepEqual(offline.actions, ['/api/console/about', '/api/console/about']);
   assert.equal(offline.status.hidden || offline.button.hidden, false);
+});
+
+test('console static bundle collapses template CSS and JS into content-hashed assets and preserves syntax and preamble', async () => {
+  const { buildConsoleBundle } = await import('../src/plugins/console/bundle.ts');
+  const consoleDir = fileURLToPath(new URL('../console', import.meta.url));
+  const built = buildConsoleBundle(consoleDir);
+  assert.ok(built);
+  assert.ok(built.cssFiles.length >= 20, 'bundles all console stylesheets');
+  assert.ok(built.jsFiles.length >= 50, 'bundles all console scripts');
+  const html = built.html.toString('utf8');
+  assert.equal(html.split('<!-- online console -->')[0], index.split('<!-- online console -->')[0], 'public offline preamble stays byte-for-byte identical');
+  const tpl = html.match(/<template id="console-assets">([\s\S]*?)<\/template>/)?.[1] ?? '';
+  const tags = tpl.trim().split('\n').map(line => line.trim()).filter(Boolean);
+  assert.deepEqual(tags, [
+    `<link rel="stylesheet" href="/assets/${built.cssAsset.file}">`,
+    `<script src="/assets/${built.jsAsset.file}"></script>`,
+  ]);
+  assert.doesNotThrow(() => new Script(built.jsAsset.raw.toString('utf8'), { filename: built.jsAsset.file }));
+
+  // Editing an included asset produces a new content hash cleanly.
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-bundle-'));
+  try {
+    writeFileSync(join(dir, 'a.css'), 'body{color:red}\n');
+    writeFileSync(join(dir, 'a.js'), 'const a = 1\n// trailing comment');
+    writeFileSync(join(dir, 'b.js'), '(function(){ return a; })()\n');
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><!-- online console --><template id="console-assets">\n<link rel="stylesheet" href="/a.css">\n<script src="/a.js"></script>\n<script src="/b.js"></script>\n</template>');
+    const v1 = buildConsoleBundle(dir)!;
+    assert.doesNotThrow(() => new Script(v1.jsAsset.raw.toString('utf8')));
+    writeFileSync(join(dir, 'b.js'), '(function(){ return a + 1; })()\n');
+    const v2 = buildConsoleBundle(dir)!;
+    assert.equal(v2.cssAsset.hash, v1.cssAsset.hash);
+    assert.notEqual(v2.jsAsset.hash, v1.jsAsset.hash);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

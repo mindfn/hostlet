@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
 import type { ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { registerBrowserOpening } from './browser.ts';
+import { registerConsoleBundles } from './bundle.ts';
 import { registerPathPickers } from './picker.ts';
 import { registerConsoleThemes } from './themes.ts';
 import { registerTopicViews } from './topic-view.ts';
@@ -58,7 +59,10 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
       },
     }));
     const dir = fileURLToPath(new URL('../../../console', import.meta.url));
-    if (existsSync(dir)) ctx.effect(entry.files('/', dir));
+    if (existsSync(dir)) {
+      registerConsoleBundles(ctx, dir);
+      ctx.effect(entry.files('/', dir));
+    }
     registerTopicViews(ctx);
 
     const fragments = new Map<string, { revision: string; fragment: ConsoleFragment }>();
