@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext, Script } from 'node:vm';
 
 const asset = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url));
 const origin = 'https://pair.test';
@@ -188,4 +191,140 @@ test('startup recovery redirects an expired session and merges offline wakeups w
   for (const name of ['online', 'pageshow', 'visibilitychange']) offline.window.dispatchEvent(new Event(name));
   assert.deepEqual(offline.actions, ['/api/console/about', '/api/console/about']);
   assert.equal(offline.status.hidden || offline.button.hidden, false);
+});
+
+test('console static bundle collapses template CSS and JS into content-hashed assets and preserves syntax and preamble', async () => {
+  const { buildConsoleBundle } = await import('../src/plugins/console/bundle.ts');
+  const consoleDir = fileURLToPath(new URL('../console', import.meta.url));
+  const built = buildConsoleBundle(consoleDir);
+  assert.ok(built);
+  assert.ok(built.cssFiles.length >= 20, 'bundles all console stylesheets');
+  assert.ok(built.jsFiles.length >= 50, 'bundles all console scripts');
+  const html = built.html.toString('utf8');
+  assert.equal(html.split('<!-- online console -->')[0], index.split('<!-- online console -->')[0], 'public offline preamble stays byte-for-byte identical');
+  const tpl = html.match(/<template id="console-assets">([\s\S]*?)<\/template>/)?.[1] ?? '';
+  const tags = tpl.trim().split('\n').map(line => line.trim()).filter(Boolean);
+  assert.deepEqual(tags, [
+    `<link rel="stylesheet" href="/assets/${built.cssAsset.file}">`,
+    `<script src="/assets/${built.jsAsset.file}"></script>`,
+  ]);
+  assert.doesNotThrow(() => new Script(built.jsAsset.raw.toString('utf8'), { filename: built.jsAsset.file }));
+
+  // Editing an included asset produces a new content hash cleanly.
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-bundle-'));
+  try {
+    writeFileSync(join(dir, 'a.css'), 'body{color:red}\n');
+    writeFileSync(join(dir, 'a.js'), 'const a = 1\n// trailing comment');
+    writeFileSync(join(dir, 'b.js'), '(function(){ return a; })()\n');
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><!-- online console --><template id="console-assets">\n<link rel="stylesheet" href="/a.css">\n<script src="/a.js"></script>\n<script src="/b.js"></script>\n</template>');
+    const v1 = buildConsoleBundle(dir)!;
+    assert.doesNotThrow(() => new Script(v1.jsAsset.raw.toString('utf8')));
+    writeFileSync(join(dir, 'b.js'), '(function(){ return a + 1; })()\n');
+    const v2 = buildConsoleBundle(dir)!;
+    assert.equal(v2.cssAsset.hash, v1.cssAsset.hash);
+    assert.notEqual(v2.jsAsset.hash, v1.jsAsset.hash);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('registerConsoleBundles fails closed to original HTML when an asset is temporarily missing and recovers cleanly on the same instance', async () => {
+  const { registerConsoleBundles, negotiateEncoding } = await import('../src/plugins/console/bundle.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-bundle-recover-'));
+  try {
+    writeFileSync(join(dir, 'style.css'), 'body{margin:0}\n');
+    writeFileSync(join(dir, 'first.js'), 'const buildName = "ok";\n');
+    writeFileSync(join(dir, 'second.js'), 'globalThis.__bundleResult = buildName;\n');
+    const rawHtml = [
+      '<!doctype html>',
+      '<!-- online console -->',
+      '<template id="console-assets">',
+      '<link rel="stylesheet" href="/style.css">',
+      '<script src="/first.js"></script>',
+      '<script src="/second.js"></script>',
+      '</template>',
+    ].join('\n');
+    writeFileSync(join(dir, 'index.html'), rawHtml);
+
+    type RouteHandler = (req: { params: Record<string, string>; query: URLSearchParams; raw: { headers: Record<string, string | undefined> }; res: unknown }) => unknown;
+    const routes = new Map<string, RouteHandler>();
+    const ctx = {
+      get(name: string) {
+        assert.equal(name, 'entry');
+        return {
+          route(method: string, pattern: string, handler: RouteHandler) {
+            routes.set(`${method} ${pattern}`, handler);
+            return () => routes.delete(`${method} ${pattern}`);
+          },
+        };
+      },
+      effect() {},
+    };
+    registerConsoleBundles(ctx as never, dir);
+
+    const invoke = (method: string, pattern: string, params: Record<string, string> = {}, headers: Record<string, string> = {}) => {
+      let status = 0;
+      let outHeaders: Record<string, string> = {};
+      let body: Buffer = Buffer.alloc(0);
+      const res = {
+        getHeader: () => undefined,
+        writeHead(code: number, h: Record<string, string>) {
+          status = code;
+          outHeaders = Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
+          return res;
+        },
+        end(chunk?: Buffer | string) {
+          if (chunk !== undefined) body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        },
+      };
+      routes.get(`${method} ${pattern}`)!({ params, query: new URLSearchParams(), raw: { headers }, res });
+      return { status, headers: outHeaders, body };
+    };
+
+    // 1. Complete manifest bundles into 1 CSS + 1 JS and runs cleanly.
+    const r1 = invoke('GET', '/');
+    assert.equal(r1.status, 200);
+    const jsFile1 = r1.body.toString('utf8').match(/\/assets\/(console\.[0-9a-f]{12}\.js)/)?.[1];
+    assert.ok(jsFile1);
+
+    // 2. Temporarily move first.js away: must fall back to original HTML in exact original order (no partial bundle).
+    renameSync(join(dir, 'first.js'), join(dir, 'first.js.away'));
+    const rMissing = invoke('GET', '/');
+    assert.equal(rMissing.status, 200);
+    assert.equal(rMissing.body.toString('utf8'), rawHtml);
+    assert.doesNotMatch(rMissing.body.toString('utf8'), /\/assets\/console\./);
+
+    // 3. Restore first.js: consecutive requests on the same instance recover the full ordered bundle immediately.
+    renameSync(join(dir, 'first.js.away'), join(dir, 'first.js'));
+    for (let i = 0; i < 2; i++) {
+      const rOk = invoke('GET', '/');
+      assert.equal(rOk.status, 200);
+      const jsFile = rOk.body.toString('utf8').match(/\/assets\/(console\.[0-9a-f]{12}\.js)/)?.[1];
+      assert.equal(jsFile, jsFile1);
+      const jsBody = invoke('GET', '/assets/:file', { file: jsFile! }, { 'accept-encoding': 'identity' }).body.toString('utf8');
+      const sandbox: Record<string, unknown> = {};
+      sandbox.globalThis = sandbox;
+      runInNewContext(jsBody, sandbox);
+      assert.equal(sandbox.__bundleResult, 'ok');
+    }
+
+    // 4. RFC 9110 §12.5.3 Accept-Encoding negotiation: weights, wildcards, exclusions, and 406.
+    assert.equal(negotiateEncoding(undefined), 'identity');
+    assert.equal(negotiateEncoding(''), 'identity');
+    assert.equal(negotiateEncoding('gzip;q=1, br;q=0.1'), 'gzip');
+    assert.equal(negotiateEncoding('identity;q=0, *;q=1'), 'br');
+    assert.equal(negotiateEncoding('br;q=0, gzip;q=0, *;q=0.5'), 'identity');
+    assert.equal(negotiateEncoding('br;q=0, gzip;q=0'), 'identity');
+    assert.equal(negotiateEncoding('br;q=0, gzip;q=0, identity;q=0'), null);
+    assert.equal(negotiateEncoding('*;q=0'), null);
+    assert.equal(negotiateEncoding('deflate, identity;q=0'), null);
+
+    assert.equal(invoke('GET', '/assets/:file', { file: jsFile1! }, { 'accept-encoding': 'gzip;q=1, br;q=0.1' }).headers['content-encoding'], 'gzip');
+    assert.equal(invoke('GET', '/assets/:file', { file: jsFile1! }, { 'accept-encoding': 'identity;q=0, *;q=1' }).headers['content-encoding'], 'br');
+    const r406 = invoke('GET', '/assets/:file', { file: jsFile1! }, { 'accept-encoding': 'br;q=0, gzip;q=0, identity;q=0' });
+    assert.equal(r406.status, 406);
+    assert.equal(r406.headers['vary'], 'accept-encoding');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

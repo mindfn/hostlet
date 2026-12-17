@@ -693,6 +693,7 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     [...readFileSync(new URL(file, src), 'utf8').matchAll(/\broute\(\s*['"]([A-Z]+)['"],\s*['"]([^'"]+)['"]/g)]
       .map(([, method, path]) => `${method} ${path}`));
   assert.deepEqual(routes.sort(), [
+    'GET /',
     'GET /api/cards/:id/image/:option',
     'GET /api/console/pdl',
     'GET /api/console/pdl/:plugin',
@@ -707,7 +708,12 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'GET /api/topics/:id/attachments/:name',
     'GET /api/topics/:id/view/files/:path',
     'GET /api/topics/:id/works/content',
+    'GET /assets/:file',
+    'GET /index.html',
     'GET /mcp/:server',
+    'HEAD /',
+    'HEAD /assets/:file',
+    'HEAD /index.html',
     'POST /api/console/theme-packs/upload',
     'POST /api/plugins/install/archive',
     'POST /api/topics/:id/attachments',
