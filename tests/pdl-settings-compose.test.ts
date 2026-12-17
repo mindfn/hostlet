@@ -352,3 +352,25 @@ test('pdlPluginRejects allows embedding another plugin view in settings.rows whi
   assert.equal(rejected[0].key, 'plugin:schedule/hlSchedEdit');
   assert.equal(rejected[0].reason, 'private action');
 });
+
+test('a busy go field keeps its value, disables editing and submission and shows the refresh icon', () => {
+  const { run } = createPdlHarness();
+  run(`
+    function renderField(busy, locked) {
+      const model = { busy, locked, command: 'ssh example' };
+      return pvControl({ type: 'input', id: 'cmd', go: 'inspect', goLabel: 'Inspect', busy: '$.busy',
+        disabled: '$.locked', value: '$.command', more: [{ id: 'extra' }] }, model, model);
+    }
+  `);
+  const reading = run('renderField(true, false)');
+  assert.match(reading, /value="ssh example"/);
+  assert.equal(countOccurrences(reading, /<input [^>]* disabled/g), 2);
+  assert.match(reading, /<button [^>]*aria-busy="true"[^>]* disabled/);
+  assert.match(reading, /data-mean="refresh"/);
+  const locked = run('renderField(false, true)');
+  assert.match(locked, /<button [^>]* disabled/);
+  assert.doesNotMatch(locked, /aria-busy/);
+  const idle = run('renderField(false, false)');
+  assert.doesNotMatch(idle, / disabled|aria-busy/);
+  assert.match(idle, /aria-label="Inspect"/);
+});

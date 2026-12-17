@@ -315,9 +315,10 @@
           "placeholder": "ssh my-server",
           "max": 512,
           "mono": true,
-          "disabled": "$.busy",
+          "disabled": "$.attachBusy",
           "go": "plugin:remote-access/inspectSsh",
-          "goLabel": "t:remote-access.proxyInspect",
+          "goLabel": "$.inspectLabel",
+          "busy": "$.proxyReading",
           "cancel": "plugin:remote-access/cancelSsh"
          }
         },
@@ -333,7 +334,7 @@
           "placeholder": "t:remote-access.proxyHostAuto",
           "max": 260,
           "mono": true,
-          "disabled": "$.busy",
+          "disabled": "$.attachBusy",
           "input": "plugin:remote-access/proxyHost"
          }
         },
@@ -349,7 +350,7 @@
           "placeholder": "t:remote-access.proxyPortAuto",
           "max": 5,
           "mono": true,
-          "disabled": "$.busy",
+          "disabled": "$.attachBusy",
           "input": "plugin:remote-access/proxyPort"
          }
         },
@@ -360,7 +361,7 @@
           "label": "t:remote-access.attach",
           "act": "plugin:remote-access/attach",
           "primary": true,
-          "disabled": "$.busy",
+          "disabled": "$.attachBusy",
           "icon": "link"
          }
         }

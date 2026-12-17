@@ -125,7 +125,7 @@ Object.assign(PDL_SCHEMA, {
   grow: { when: 1 },
   head: { actNote: 1, tools: 1, descAction: 1, actions: 1, close: 1, count: 1, desc: 1, eyebrow: 1, help: 1, label: 1, lead: 1, meta: 1, note: 1, sub: 1, title: 1, variant: R('head'), when: 1 },
   input: { change: 1, complete: 1, grow: 1, disabled: 1, id: 1, input: 1, on: 1, label: 1, rows: 1, code: 1, lead: 1, listFrom: 1, reload: 1, max: 1, mono: 1, num: 1, placeholder: 1, post: 1, ro: 1, invalid: 1, secret: 1, value: 1, variant: R('input'), when: 1,
-    go: 1, args: 1, icon: 1, goLabel: 1, cancel: 1, more: 1, tint: 1, add: 1 },   /* go：回车 / 框里的图标提交到这个动作（组件库 goField）；cancel：Esc / 失焦；more：同一个框里的另几个输入；tint：框里的选色 { id, value, input, label }（组件库的取色器） */
+    go: 1, busy: 1, args: 1, icon: 1, goLabel: 1, cancel: 1, more: 1, tint: 1, add: 1 },   /* go：回车 / 框里的图标提交到这个动作（组件库 goField）；busy：处理中锁住输入与提交；cancel：Esc / 失焦；more：同一个框里的另几个输入；tint：框里的选色 { id, value, input, label }（组件库的取色器） */
   inlineEdit: { act: 1, args: 1, disabled: 1, id: 1, label: 1, max: 1, note: 1, selectStem: 1, tip: 1, value: 1, variant: R('inlineEdit'), when: 1 },
   kv: { actions: 1, from: 1, itemKey: 1, when: 1 },
   label: { action: 1, count: 1, help: 1, text: 1, tip: 1, when: 1 },
@@ -526,6 +526,7 @@ function pvControl(c, sc, root) {
       if (c.go) {   /* 表单里的一个输入（组件库的 goField）：回车提交、Esc / 失焦取消，提交是框里唯一的图标 */
         const one = function (x) { return { id: P(x.id), value: P(x.value), placeholder: pvText(x.placeholder, sc, root), label: pvText(x.label || x.placeholder, sc, root), mono: !!P(x.mono) }; };
         return goField(Object.assign(one(c), { go: c.go, add: !!P(c.add), data: data, icon: c.icon, goLabel: pvText(c.goLabel, sc, root), cancel: c.cancel, list: c.list ? P(c.list) : '', listFrom: pvList(c.listFrom, sc, root), input: c.input,
+          disabled: !!P(c.disabled), busy: !!P(c.busy),
           more: (c.more || []).map(one), extra: c.tint ? colorCtl({ id: P(c.tint.id), value: P(c.tint.value), default: P(c.tint.default), input: c.tint.input, label: pvText(c.tint.label, sc, root) }) : '' }));   /* 框里的选色：组件库统一的取色器，值是固定的颜色 */
       }
       /* rows：多行输入（rows: true = 行数由所在的容器定，比如输入区的正文）；多行和单行是同一个输入框组件 */

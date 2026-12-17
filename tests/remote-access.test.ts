@@ -1016,3 +1016,52 @@ else if (cmd.includes('base64')) {
   assert.deepEqual((await local.read('/api/remote')).json().server,
     { command: 'ssh box', hostname: '59.110.94.180', remotePort: body.remotePort, managed: false });
 });
+
+test('the SSH inspection keeps one command in flight and ignores stale results after leaving settings', async t => {
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { getElementById: () => null } });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'document'); });
+  const view = (await import(new URL('../src/plugins/remote-access/console/view.mjs', import.meta.url).href)).default;
+  let shown = true;
+  const calls: string[] = [], errors: unknown[] = [];
+  const reads = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const page = view({
+    t: (key: string) => key, shown: () => shown, signal: new AbortController().signal,
+    render() {}, drawSoon() {}, toast() {}, fail(error: unknown) { errors.push(error); },
+    request(method: string, path: string, body: { command: string }) {
+      if (path === '/api/remote') return { channel: { kind: 'server' } };
+      if (path === '/api/devices') return { devices: [] };
+      assert.equal(path, '/api/remote/server/inspect');
+      assert.equal(method, 'POST');
+      calls.push(body.command);
+      return reads[calls.length - 1]!.promise;
+    },
+  });
+  async function enter() {
+    shown = true;
+    await page.update();
+    page.actions.serverMode({ v: 'attach' });
+  }
+  await enter();
+  const first = page.actions.inspectSsh({ v: 'ssh example' });
+  await page.actions.inspectSsh({ v: 'ssh second' });
+  await page.actions.attach();
+  assert.deepEqual(calls, ['ssh example']);
+  const model = page.models.main;
+  assert.deepEqual([model().ssh, model().proxyReading, model().attachBusy], ['ssh example', true, true]);
+  reads[0]!.reject(new Error('connection closed'));
+  await first;
+  assert.equal(errors.length, 1);
+  assert.deepEqual([model().ssh, model().proxyReading, model().attachBusy], ['ssh example', false, false]);
+
+  const old = page.actions.inspectSsh({ v: 'ssh example' });
+  shown = false;
+  page.update();
+  await enter();
+  const current = page.actions.inspectSsh({ v: 'ssh example' });
+  reads[1]!.resolve({ hostname: 'old.test', remotePort: 1234 });
+  await old;
+  assert.deepEqual([model().proxyHost, model().proxyReading], ['', true]);
+  reads[2]!.resolve({ hostname: 'new.test', remotePort: 2345 });
+  await current;
+  assert.deepEqual([model().proxyHost, model().proxyPort, model().attachBusy], ['new.test', '2345', false]);
+});

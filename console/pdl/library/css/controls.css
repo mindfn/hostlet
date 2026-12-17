@@ -78,6 +78,7 @@ textarea.input { height: auto; min-height: calc(3lh + 2 * var(--sp-s)); padding:
 .ifield:focus-within { outline: 2px solid var(--focus); outline-offset: -2px; }
 .ifield > .input { flex: 1; min-width: 0; height: 100%; background: none; }
 .ifield > .input:focus { outline: none; }
+.ifield > .input:disabled { color: var(--fg-muted); -webkit-text-fill-color: currentColor; opacity: 1; }
 .ifield-sep { display: inline-flex; color: var(--fg-faint); flex: none; }
 .ifield > .pdl-tint-picker { flex: none; }
 .opt { display: flex; gap: var(--sp-m); align-items: flex-start; padding: var(--sp-s) var(--sp-m); border-radius: var(--r-m); cursor: pointer; }
