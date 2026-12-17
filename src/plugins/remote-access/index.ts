@@ -44,9 +44,13 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
     ctx.effect(entry.group('remote', '远程接入通道'));
     ctx.effect(entry.group('devices', '远程设备与一次性配对码'));
     ctx.effect(entry.op({
-      name: 'remote.status', about: '查看接入通道（Cloudflare、局域网或公网服务器）、入口、网关和服务器部署进度与失败原因（只读，不含设备凭据或口令）。',
+      name: 'remote.status', about: '查看接入通道（Cloudflare、局域网或公网服务器）、入口、网关和服务器部署进度与脱敏诊断原因（只读；成员调用不返回 SSH 命令、原始工具输出、设备凭据或口令）。',
       http: ['GET', '/api/remote'], agent: true,
-      run: () => ({ ...driver.status(), origin: gateway.origin(), protected: key.enabled() }),
+      run: (_args, caller) => ({
+        ...(caller.member ? driver.memberStatus() : driver.status()),
+        origin: gateway.origin(),
+        protected: key.enabled(),
+      }),
     }));
     ctx.effect(entry.op({
       name: 'remote.configure', about: '设置回环端口，已启动时切换网关和隧道并作废配对码。',

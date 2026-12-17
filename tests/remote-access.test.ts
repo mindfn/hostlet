@@ -9,6 +9,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { accessKey } from '../src/plugins/remote-access/access-key.ts';
 import { createGateway } from '../src/plugins/remote-access/gateway.ts';
+import { setLogWriter } from '../src/core/util.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
 const remote = 'https://pair.test';
@@ -1194,20 +1195,32 @@ test('connect and remove dialogs wait for the channel request and keep its refus
   assert.deepEqual(errors, [], 'a refusal is shown in the dialog, not as a passing toast');
 });
 
-test('remote-access declares phone icon, full description and caution, and exposes read-only remote.status to members', integration, async t => {
-  const { home, bin } = await fixture(t);
+test('remote-access declares phone icon, full description and caution, and bounds member diagnostics and logs', integration, async t => {
+  const { home, dir, bin } = await fixture(t);
+  const ctl = testDirectory('meta-ctl-');
+  const mode = join(ctl, 'mode');
+  writeFileSync(mode, 'ports');
+  const savedServer = { kind: 'server', command: 'ssh -i ~/.ssh/custom_key root@59.110.94.180', remotePort: 42000, hostname: 'demo.invalid', managed: false };
+  writeFileSync(join(dir, 'channel.json'), JSON.stringify({ enabled: false, server: savedServer, channel: savedServer }));
   writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
 const args = process.argv.slice(2);
+const cur = fs.readFileSync(${JSON.stringify(mode)}, 'utf8');
 if (args[0] === '-G') console.log('user root\\nhostname 59.110.94.180\\nport 22');
-else if (args.at(-1) === 'true') process.exitCode = 0;
-else {
+else if (args.at(-1) === 'true') {
+  if (cur === 'stderr') { console.error('DISPLAY_ONLY_DIAGNOSTIC_MARKER'); process.exitCode = 1; }
+  else if (cur === 'auth') { console.error('root@59.110.94.180: Permission denied (publickey).'); process.exitCode = 255; }
+  else process.exitCode = 0;
+} else {
   console.log('HOSTLET_ERROR ports');
   console.log('LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=123,fd=6))');
   process.exitCode = 12;
 }
 `, { mode: 0o755 });
   const f = await testHost(home);
-  t.after(() => f.close());
+  const logs: string[] = [];
+  const unset = setLogWriter(line => { if (line.includes('[remote-access]')) logs.push(line); });
+  t.after(async () => { unset(); await f.close(); });
   const local = client(f.host.url, f.host.url);
 
   const plugins = (await local.read('/api/plugins')).json() as { name: string; icon?: string; about?: string; caution?: string }[];
@@ -1217,21 +1230,60 @@ else {
   assert.ok(self.about && self.about.includes('Cloudflare') && self.about.includes('公网服务器') && self.about.includes('PWA'));
   assert.ok(self.caution && self.caution.includes('断开'));
 
-  // Trigger a failing blank-server deploy and confirm a member can inspect the error via read-only remote.status.
-  const startedDeploy = await local.read('/api/remote/server', 'POST', { command: 'ssh box' });
-  assert.equal(startedDeploy.status, 200, startedDeploy.text);
-
   const entry = f.host.runtime.get('entry');
   const member = f.members.save({ name: 'Helper', handle: 'helper', adapter: 'echo' });
   const topicId = f.topics.create({ title: 'Help' }).id;
-  let status: { deploying?: { step: string; error: string }; protected?: boolean } = {};
+
+  // Owner console still gets saved SSH command for form prefill; member summary omits both channel.command and server.command.
+  const ownerInitial = (await local.read('/api/remote')).json() as { channel?: Record<string, unknown>; server?: Record<string, unknown> };
+  assert.equal(ownerInitial.server?.command, savedServer.command);
+  assert.equal(ownerInitial.channel?.command, savedServer.command);
+  const memberInitial = await entry.invoke('remote.status', {}, { member, topicId }) as { channel?: Record<string, unknown>; server?: Record<string, unknown> };
+  assert.equal('command' in (memberInitial.channel ?? {}), false);
+  assert.equal('command' in (memberInitial.server ?? {}), false);
+  assert.equal(memberInitial.server?.hostname, 'demo.invalid');
+  assert.equal(memberInitial.server?.remotePort, 42000);
+
+  // 1. Actionable structured failure (port held by nginx) reaches both member diagnostic and log.
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  let status: { deploying?: { step: string; error: string } } = {};
   for (let i = 0; i < 40; i++) {
     status = await entry.invoke('remote.status', {}, { member, topicId }) as typeof status;
     if (status.deploying?.error) break;
     await wait(50);
   }
   assert.match(status.deploying?.error ?? '', /nginx/);
-  assert.equal('devices' in status, false);
+  assert.ok(logs.some(line => line.includes('nginx')));
+
+  // 2. Unrecognized SSH stderr never leaks raw process output into member diagnostic or host log.
+  writeFileSync(mode, 'stderr');
+  logs.length = 0;
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  status = {};
+  for (let i = 0; i < 40; i++) {
+    status = await entry.invoke('remote.status', {}, { member, topicId }) as typeof status;
+    if (status.deploying?.error) break;
+    await wait(50);
+  }
+  assert.ok(status.deploying?.error);
+  assert.equal(JSON.stringify(status).includes('DISPLAY_ONLY_DIAGNOSTIC_MARKER'), false);
+  assert.ok(logs.length > 0);
+  assert.equal(logs.some(line => line.includes('DISPLAY_ONLY_DIAGNOSTIC_MARKER')), false);
+  // Owner console still gets the raw SSH reason for interactive debugging.
+  const ownerStderr = (await local.read('/api/remote')).json() as { deploying?: { error: string } };
+  assert.match(ownerStderr.deploying?.error ?? '', /DISPLAY_ONLY_DIAGNOSTIC_MARKER/);
+
+  // 3. Recognized SSH auth failure produces an actionable sanitized diagnostic without leaking raw user@host.
+  writeFileSync(mode, 'auth');
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  status = {};
+  for (let i = 0; i < 40; i++) {
+    status = await entry.invoke('remote.status', {}, { member, topicId }) as typeof status;
+    if (status.deploying?.error) break;
+    await wait(50);
+  }
+  assert.match(status.deploying?.error ?? '', /认证被拒/);
+  assert.equal(status.deploying?.error.includes('59.110.94.180'), false);
 
   // Mutating remote operations remain closed to members.
   await assert.rejects(entry.invoke('remote.server_deploy', { command: 'ssh box' }, { member, topicId }), { status: 403 });
