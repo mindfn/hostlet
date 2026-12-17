@@ -19,7 +19,7 @@ test('the plans page and workbench share search, counted states, lineage and row
   const { views, rows, inserts } = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
   assert.equal(views['page.plans'].blocks[1].id, 'hl.plans');
   assert.equal(views['ws.plans'].blocks[0].id, 'hl.plans');
-  const [sections, search, states, doingSummary, , , graph, list, settings] = views['hl.plans'].blocks;
+  const [sections, search, states, , , graph, list, settings] = views['hl.plans'].blocks;
   assert.deepEqual([sections.items[0].type, settings.id, settings.when], ['seg', 'config.group', '$.settingsShown']);
   assert.equal(search.type, 'toolbar');
   assert.equal(search.items[0].use, 'labelSearch');
@@ -27,7 +27,6 @@ test('the plans page and workbench share search, counted states, lineage and row
     ['select', 'plugin:plans/hlPlansGroupBy', '$.list']);
   assert.equal(search.items[2].act, 'plugin:plans/hlPlansToggleView');
   assert.deepEqual([states.type, states.items.map((item: { type: string }) => item.type)], ['toolbar', ['seg']]);
-  assert.deepEqual([doingSummary.type, doingSummary.text], ['text', '$.doingSummary']);
   assert.deepEqual([graph.use, graph.when, list.when], ['graph', '$.graph', '$.list']);
   assert.equal(list.row, 'plans.row', 'the board and the overview share one row template');
   const row = rows['plans.row'];

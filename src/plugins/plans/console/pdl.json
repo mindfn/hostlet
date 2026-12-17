@@ -266,12 +266,6 @@
     },
     {
      "type": "text",
-     "variant": "meta",
-     "text": "$.doingSummary",
-     "when": ["$.itemsShown", "$.doingSummary"]
-    },
-    {
-     "type": "text",
      "variant": "para",
      "text": "t:wsPlans.fltAttention",
      "when": ["$.itemsShown", "$.attention"]
@@ -360,7 +354,6 @@
    "fltDoing": "进行中",
    "fltClosed": "结项",
    "fltAttention": "需关注",
-   "memberLoad": "成员在做：{0}",
    "acceptElsewhere": "记录的通过不在目标宿主当前版本上",
    "acceptTarget": "在 {0} 当前版本上验",
    "stepAcceptanceAsked": "交验",
@@ -532,7 +525,6 @@
    "fltDoing": "In progress",
    "fltClosed": "Closed",
    "fltAttention": "Needs attention",
-   "memberLoad": "In progress by member: {0}",
    "acceptElsewhere": "The recorded pass is not on the target's current version",
    "acceptTarget": "On the version {0} runs",
    "stepAcceptanceAsked": "Ready for acceptance",
