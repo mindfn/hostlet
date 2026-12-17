@@ -1044,6 +1044,15 @@ function hlConnect() {
   es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
   hlPluginListen(es);
   hlTopicViewListen(es);
+  es.addEventListener('console.theme.changed', function () {
+    if (typeof THEME_DOCS === 'undefined' || !THEME_DOCS) return;
+    THEME_DOCS.read().then(function (next) { pdlThemesRefresh(next); }).catch(function () {});
+  });
+  es.addEventListener('console.theme_packs.changed', function (e) {
+    if (typeof THEME_PACKS === 'undefined' || !THEME_PACKS) return;
+    const data = e.data ? JSON.parse(e.data) : {};
+    THEME_PACKS.list().then(function (list) { pdlPacksRefresh(list, data.id); }).catch(function () {});
+  });
   let trashRefresh;
   const trashChanged = function () {
     clearTimeout(trashRefresh);

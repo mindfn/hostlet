@@ -4,6 +4,7 @@ import { array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
 import type { ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { registerBrowserOpening } from './browser.ts';
 import { registerPathPickers } from './picker.ts';
+import { registerConsoleThemes } from './themes.ts';
 import { registerTopicViews } from './topic-view.ts';
 
 const { version } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string };
@@ -89,6 +90,7 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
       return { views, popups, requests, components: lazy };
     }));
     ctx.effect(() => fragments.clear());
+    registerConsoleThemes(ctx, { consoleDir: dir, home, pluginId: ext.id, fragments });
     registerBrowserOpening(ctx, ext.config);
     registerPathPickers(ctx);
     ctx.runtime.emit('console.ready', {});

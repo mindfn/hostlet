@@ -383,9 +383,11 @@
     "name": "名字",
     "newName": "容器 {0}",
     "openPolicy": "打开策略",
+    "openFloat": "浮窗",
     "openTo": "开到",
     "openUnset": "不指定（主窗口）",
     "opensHere": "开在这里的按钮",
+    "placeIn": "放在",
     "props": "属性",
     "span": "份额",
     "spanOptions": {
@@ -1124,6 +1126,9 @@
      "mode": "明暗模式",
      "customThemes": "自定义主题",
      "customSub": "主题色 · {0}",
+     "themePacks": "主题包",
+     "packSub": "主题包 · v{0}",
+     "packInstalled": "已安装主题包「{0}」，在列表里点它就用上",
      "sysSub": "内置",
      "styleReset": "样式已恢复默认",
      "notThemeFile": "这个文件不是导出的主题。",
@@ -1961,9 +1966,11 @@
     "name": "Name",
     "newName": "Container {0}",
     "openPolicy": "Open policy",
+    "openFloat": "Popup",
     "openTo": "Open in",
     "openUnset": "Default (main window)",
     "opensHere": "Entries opening here",
+    "placeIn": "Place in",
     "props": "Properties",
     "span": "Span",
     "spanOptions": {
@@ -2702,6 +2709,9 @@
      "mode": "Color mode",
      "customThemes": "Custom themes",
      "customSub": "Theme color · {0}",
+     "themePacks": "Theme packs",
+     "packSub": "Theme pack · v{0}",
+     "packInstalled": "Installed theme pack \"{0}\". Click it in the list to apply.",
      "sysSub": "Built-in",
      "styleReset": "Style restored to default",
      "notThemeFile": "This file is not an exported theme.",
@@ -5344,6 +5354,16 @@
             "id": "@id"
            },
            "when": "@custom"
+          },
+          {
+           "label": "t:hl.pdl.s037",
+           "icon": "delete",
+           "act": "remove",
+           "args": {
+            "entity": "themePack",
+            "id": "@packId"
+           },
+           "when": "@pack"
           }
          ]
         }

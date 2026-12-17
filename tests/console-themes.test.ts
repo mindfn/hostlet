@@ -1,0 +1,370 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createContext, Script } from 'node:vm';
+import JSZip from 'jszip';
+import { testDirectory, testHost } from './helpers.ts';
+
+async function api(baseUrl: string, path: string, method = 'GET', body?: unknown) {
+  const headers: Record<string, string> = { origin: baseUrl };
+  let payload: string | undefined;
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const response = await fetch(baseUrl + path, { method, headers, body: payload });
+  const text = await response.text();
+  return { status: response.status, body: text ? JSON.parse(text) : null };
+}
+
+test('console theme persistence, inspect, copy-on-write edit, entryOps, activate and SSE events work end-to-end', async () => {
+  const t = await testHost();
+  const baseUrl = t.host.url;
+  const events: Array<{ name: string; data: unknown }> = [];
+  t.host.runtime._listen('console.theme.changed', (data) => events.push({ name: 'console.theme.changed', data }));
+
+  // Initial read is null (default built-in theme).
+  const initial = await api(baseUrl, '/api/console/themes');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.themes, null);
+
+  // Inspect summary & slots (including registered plugins like ops / schedule / inbox).
+  const summary = await api(baseUrl, '/api/console/themes/inspect');
+  assert.equal(summary.status, 200);
+  assert.equal(summary.body.active, 'sys:1');
+  assert.equal(summary.body.isCustom, false);
+  assert.ok(summary.body.packs.some((p: { id: string; builtin: boolean }) => p.id === 'default' && p.builtin));
+
+  const slots = await api(baseUrl, '/api/console/themes/inspect?section=slots');
+  assert.equal(slots.status, 200);
+  assert.ok(slots.body.slots['panel.tools'], 'panel.tools slot exists');
+  assert.ok(slots.body.slots['nav.workspace'], 'nav.workspace slot exists');
+  const opsEntry = slots.body.slots['panel.tools'].kids.find((k: { id: string }) => k.id === 'plugin:ops/panel.ops.topic');
+  assert.ok(opsEntry, 'ops workbench entry is registered in panel.tools');
+  assert.equal(opsEntry.open?.page, 'ops', 'ops entry links to standalone ops page');
+  assert.notEqual(opsEntry.title, 't:ops.workbench', 'ops title is localized');
+
+  // Copy-on-write edit on read-only system theme: style + tokens + entryOps (move ops to nav.workspace, rebind inbox).
+  const edit = await api(baseUrl, '/api/console/themes/edit', 'POST', {
+    name: '暖色测试',
+    style: { readSize: '16', radius: 'round' },
+    tokens: { light: { accent: '#b85038' } },
+    entryOps: [
+      { op: 'move', id: 'plugin:ops/panel.ops.topic', toSlot: 'nav.workspace' },
+      { op: 'open', id: 'plugin:inbox/open', target: 'main' },
+    ],
+  });
+  assert.equal(edit.status, 200);
+  assert.equal(edit.body.created, true);
+  assert.equal(edit.body.theme.name, '暖色测试');
+  assert.ok(events.some((e) => e.name === 'console.theme.changed'));
+
+  // Verify persisted state on host and base snapshot auto-filled.
+  const persisted = await api(baseUrl, '/api/console/themes');
+  assert.equal(persisted.status, 200);
+  assert.equal(persisted.body.themes.active, edit.body.active);
+  assert.equal(persisted.body.themes.customs.length, 1);
+  const saved = persisted.body.themes.customs[0];
+  assert.equal(saved.full.style.readSize, '16');
+  assert.equal(saved.full.tokens.cream.light.accent, '#b85038');
+  assert.ok(saved.base.slots['nav.workspace'], 'base snapshot captured nav.workspace');
+  assert.ok(saved.base.slots['panel.tools'], 'base snapshot captured panel.tools');
+
+  // Verify inspect now shows ops inside nav.workspace and inbox opening in main (cover, not float).
+  const slotsAfter = await api(baseUrl, '/api/console/themes/inspect?section=slots&id=nav.workspace');
+  assert.equal(slotsAfter.status, 200);
+  const movedOps = slotsAfter.body.slot.kids.find((k: { id: string }) => k.id === 'plugin:ops/panel.ops.topic');
+  assert.ok(movedOps, 'ops moved into nav.workspace');
+  const inboxEntry = slotsAfter.body.slot.kids.find((k: { id: string }) => k.id === 'plugin:inbox/open');
+  assert.equal(inboxEntry.open.anchor, 'main');
+  assert.equal(inboxEntry.open.as, 'cover');
+
+  // Reject LAYER_DERIVED token override.
+  const badTok = await api(baseUrl, '/api/console/themes/edit', 'POST', {
+    tokens: { light: { 'bg-hover': '#111111' } },
+  });
+  assert.equal(badTok.status, 400);
+
+  // Switch back to built-in system theme.
+  const back = await api(baseUrl, '/api/console/themes/activate', 'POST', { id: 'sys:2' });
+  assert.equal(back.status, 200);
+  assert.equal(back.body.active, 'sys:2');
+
+  // Reject invalid activate id.
+  const badAct = await api(baseUrl, '/api/console/themes/activate', 'POST', { id: 'no-such-theme' });
+  assert.equal(badAct.status, 404);
+
+  // Verify approval policies for member callers.
+  const member = t.members.save({ name: 'Tester', handle: 'tester', adapter: 'echo' });
+  const topic = t.topics.create({ title: '外观测试' });
+  const caller = { kind: 'member' as const, member, topicId: topic.id };
+  const entry = t.host.runtime.get('entry');
+  const editPrep = entry.prepare('console.theme_edit', { style: { readSize: '17' } }, caller);
+  assert.equal(editPrep.needsApproval, true);
+  assert.ok(editPrep.standing, 'console.theme_edit can be loosened to standing permission');
+
+  const packPrep = entry.prepare('console.theme_pack_install', { path: '/tmp/nonexistent.zip' }, caller);
+  assert.equal(packPrep.needsApproval, true);
+  assert.equal(packPrep.standing, undefined, 'console.theme_pack_install is owner-only (loosen: owner)');
+});
+
+test('console theme packs support zip upload, asset serving, export, activation, and uninstall fallback', async () => {
+  const t = await testHost();
+  const baseUrl = t.host.url;
+  const packEvents: unknown[] = [];
+  t.host.runtime._listen('console.theme_packs.changed', (data) => packEvents.push(data));
+
+  // Build a valid full theme pack zip with manifest, component CSS/JS, and asset.
+  const zip = new JSZip();
+  zip.file('ocean-pack/theme.yaml', [
+    'id: ocean-pack',
+    'name: Ocean Pack',
+    'version: "1.2.0"',
+    'contractVersion: "0.4.0"',
+    'assets:',
+    '  brand.mark:',
+    '    type: image',
+    '    mime: image/svg+xml',
+    '    src: assets/mark.svg',
+    'pdl:',
+    '  tokens:',
+    '    base:',
+    '      --accent: "#1b6ca8"',
+  ].join('\n'));
+  zip.file('ocean-pack/components/extra/badge.css', '.ocean-badge { color: #1b6ca8; }');
+  zip.file('ocean-pack/components/extra/badge.js', '/* ocean custom component */');
+  zip.file('ocean-pack/assets/mark.svg', '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  const zipBytes = await zip.generateAsync({ type: 'nodebuffer' });
+
+  // Upload zip via browser upload route.
+  const uploadRes = await fetch(baseUrl + '/api/console/theme-packs/upload', {
+    method: 'POST',
+    headers: {
+      origin: baseUrl,
+      'content-type': 'application/octet-stream',
+      'x-filename': encodeURIComponent('ocean-pack.zip'),
+    },
+    body: new Uint8Array(zipBytes),
+  });
+  assert.equal(uploadRes.status, 200);
+  const uploaded = await uploadRes.json() as { id: string; pack: { name: string } };
+  assert.equal(uploaded.id, 'ocean-pack');
+  assert.equal(uploaded.pack.name, 'Ocean Pack');
+  assert.ok(packEvents.length >= 1);
+
+  // List & read pack.
+  const list = await api(baseUrl, '/api/console/theme-packs');
+  assert.equal(list.status, 200);
+  assert.ok(list.body.some((p: { id: string }) => p.id === 'ocean-pack'));
+
+  const read = await api(baseUrl, '/api/console/theme-packs/ocean-pack');
+  assert.equal(read.status, 200);
+  assert.equal(read.body.components.extra.css[0], '.ocean-badge { color: #1b6ca8; }');
+  assert.equal(read.body.components.extra.js[0], '/* ocean custom component */');
+  assert.equal(read.body.assets['brand.mark'].src, '/api/console/theme-packs/ocean-pack/asset/assets%2Fmark.svg');
+
+  // Serve asset & reject traversal.
+  const assetRes = await fetch(baseUrl + read.body.assets['brand.mark'].src);
+  assert.equal(assetRes.status, 200);
+  assert.match(await assetRes.text(), /<svg/);
+  const badAsset = await fetch(baseUrl + '/api/console/theme-packs/ocean-pack/asset/' + encodeURIComponent('../themes.json'));
+  assert.equal(badAsset.status, 400);
+
+  // Export pack as zip.
+  const exportRes = await fetch(baseUrl + '/api/console/theme-packs/ocean-pack/export');
+  assert.equal(exportRes.status, 200);
+  const exportedZip = await JSZip.loadAsync(Buffer.from(await exportRes.arrayBuffer()));
+  assert.ok(exportedZip.file('theme.yaml'));
+
+  // Activate pack, then remove it and verify active falls back to sys1.
+  const act = await api(baseUrl, '/api/console/themes/activate', 'POST', { id: 'pkg:ocean-pack' });
+  assert.equal(act.status, 200);
+  assert.equal(act.body.active, 'pkg:ocean-pack');
+
+  const del = await api(baseUrl, '/api/console/theme-packs/ocean-pack', 'DELETE');
+  assert.equal(del.status, 200);
+  const afterDel = await api(baseUrl, '/api/console/themes');
+  assert.equal(afterDel.body.themes.active, 'sys:1');
+
+  // Install from a local directory via console.theme_pack_install.
+  const dir = testDirectory('theme-pack-dir');
+  fs.writeFileSync(join(dir, 'theme.json'), JSON.stringify({ id: 'dir-pack', name: 'Dir Pack', version: '1.0.0', pdl: {} }));
+  const dirInstall = await api(baseUrl, '/api/console/theme-packs/install', 'POST', { path: dir, activate: true });
+  assert.equal(dirInstall.status, 200);
+  assert.equal(dirInstall.body.kind, 'pack');
+  assert.equal(dirInstall.body.id, 'dir-pack');
+  assert.equal(dirInstall.body.activated, true);
+  assert.equal((await api(baseUrl, '/api/console/themes')).body.themes.active, 'pkg:dir-pack');
+});
+
+test('theme calculator structure tab localizes titles, deduplicates panel hosts, moves entries across containers, and preserves float open mode', () => {
+  const consoleRoot = new URL('../console/', import.meta.url);
+  const read = (rel: string) => fs.readFileSync(new URL(rel, consoleRoot), 'utf8');
+  const theme = JSON.parse(read('theme/theme.json'));
+  const tokens = JSON.parse(read('theme/tokens.json'));
+
+  const prefs = new Map<string, string>();
+  const ctx = createContext({
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Map,
+    Set,
+    RegExp,
+    Error,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    CSS: { escape: (s: string) => s },
+    localStorage: {
+      getItem: (k: string) => prefs.get(k) ?? null,
+      setItem: (k: string, v: string) => prefs.set(k, String(v)),
+      removeItem: (k: string) => prefs.delete(k),
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => '#a9624a' }),
+    document: {
+      documentElement: {
+        style: { setProperty() {}, removeProperty() {} },
+        dataset: {},
+        getAttribute: () => null,
+        setAttribute() {},
+        removeAttribute() {},
+      },
+      body: { classList: { toggle() {}, remove() {}, add() {} }, appendChild() {}, insertAdjacentHTML() {} },
+      head: { appendChild() {} },
+      addEventListener() {},
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {} }),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener() {} },
+    location: { reload() {}, hash: '' },
+    render: () => {},
+    popRefresh: () => {},
+    undoShow: () => {},
+    navStale: () => {},
+    renderForget: () => {},
+    ctPages: () => 'main',
+    REGION_TABS: { panel: { visible: () => true, exists: () => true } },
+    ENGINE_PARTS: {
+      panelEntries: () => [{ id: 'ws.files', title: 't:hl.pdl.s082', icon: 'file', open: { page: 'ws.files', node: 'files' } }],
+    },
+    VIEW_ENTRIES: new Map(),
+    PAGES: { ops: () => 'ops-page', schedule: () => 'schedule-page' },
+    pagesOpen: (page: string) => { ctx.__openedPage = page; },
+    navOpen: (spec: unknown) => { ctx.__openedNav = spec; },
+    navFrameAt: () => null,
+    navReset: () => {},
+    ctNode: (k: string) => k === 'main' || k === 'panel' || k === 'nav',
+    ctParent: () => null,
+    ctAnc: () => ['main'],
+    plugOn: () => true,
+    pdlPluginNeed: () => {},
+    pdlViewTree: () => ({}),
+    navSnapshot: () => ({}),
+    space: () => 'workspace',
+    treeMatch: () => {},
+    FOLD_TREE: 'tree:',
+    EDGE_DRAG: [],
+    POPUPS: {},
+    MENU_FNS: {},
+    CHANGES: {},
+    INPUTS: {},
+    SET_AFTER: {},
+    RESETS: {},
+    ENT: {},
+    DIALOGS: {},
+    A: { themeFlip() {} },
+    onStart: () => {},
+    onRender: () => {},
+    beforeRender: () => {},
+    srow: (label: string, trail: string) => `<div class="srow" data-label="${label}">${trail}</div>`,
+    pick: (id: string, opts: Array<{ v: string; label: string }>, val: string, _lbl: string, act: string, data: string) =>
+      `<select id="${id}" data-change="${act}" data-val="${val}"${data}>${opts.map((o) => `<option value="${o.v}">${o.label}</option>`).join('')}</select>`,
+    sw: () => '<input type="checkbox">',
+    muted: (t: string) => `<span>${t}</span>`,
+    helpTip: () => '',
+    btn: (l: string) => `<button>${l}</button>`,
+    moreBtn: () => '',
+    seg: () => '<div></div>',
+    ltree: () => '<div></div>',
+    icon: () => '',
+    twisty: () => '',
+    dialogHtml: (o: { body: string }) => o.body,
+    argAttrs: () => '',
+    h: (s: unknown) => String(s ?? ''),
+    __openedPage: null as string | null,
+    __openedNav: null as unknown,
+  });
+
+  const load = (rel: string) => new Script(read(rel), { filename: rel }).runInContext(ctx);
+  load('pdl/engine/i18n.js');
+  load('pdl/engine/core.js');
+  load('pdl/engine/theme.js');
+  load('pdl/engine/pdl-view.js');
+  load('pdl/engine/pdl.js');
+  load('pdl/engine/tree.js');
+  load('pdl/engine/pdl-doc.js');
+  load('pdl/library/theme-calculator.js');
+
+  new Script(`
+    ENGINE_PARTS.panelEntries = () => [{ id: 'ws.files', title: 't:hl.pdl.s082', icon: 'file', open: { page: 'ws.files', node: 'files' } }];
+    PAGES.ops = () => 'ops-page';
+    pagesOpen = (page) => { __openedPage = page; };
+    S.plugins.demo = { installed: true, on: true };
+    defineI18n('zh', ${JSON.stringify(theme.i18n.zh)});
+    defineI18n('zh', { ops: { workbench: '运维' }, inbox: { title: '收件箱' } });
+    pdlThemeLoad(${JSON.stringify(Object.assign({}, tokens, theme.pdl))}, { id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0' });
+    pdlBaseTake();
+    pdlRegister({
+      inserts: [
+        { id: 'panel.ops.topic', anchor: 'panel.tools', at: 'inside', node: { title: 't:ops.workbench', icon: 'pulse', open: { page: 'ops', node: 'ops.topic' } } },
+        { id: 'open', anchor: 'nav.workspace', at: 'inside', node: { title: 't:inbox.title', icon: 'inbox', open: { node: 'inbox.drawer', as: 'float' } } }
+      ],
+      views: { 'ops.topic': { blocks: [] }, 'inbox.drawer': { popup: 'inbox.drawer', blocks: [] } }
+    }, 'demo', { installed: true, on: true });
+    pdlDocBoot();
+  `).runInContext(ctx);
+
+  // 1. Structure tab for `panel`: localized titles, no `t:...`, no duplicate calcHostsHtml, has container mover.
+  const panelHtml = new Script(`S.folds = {}; S.calc.tab = 'tree'; S.calc.ct = 'panel'; calcTreeHtml();`).runInContext(ctx) as string;
+  assert.ok(!panelHtml.includes('t:ops.workbench'), 'ops title must be translated, not raw i18n key');
+  assert.ok(!panelHtml.includes('t:hl.pdl.s082'), 'files title must be translated, not raw i18n key');
+  assert.ok(!panelHtml.includes('t:hl.pdl.s022'), 'container labels must be translated, not raw i18n key');
+  assert.ok(!panelHtml.includes('t:hl.pdl.s089'), 'workbench container label must be translated');
+  assert.ok(panelHtml.includes('data-label="运维"'), 'renders localized 运维');
+  assert.ok(panelHtml.includes('id="calc-place-plugin:demo/panel.ops.topic"'), 'offers container placement selector');
+  assert.ok(!panelHtml.includes('开在这里的按钮'), 'does not duplicate panel entries under opensHere');
+
+  // 2. Move ops from panel.tools to nav.workspace via calcEntryMove, then click -> opens standalone ops page!
+  new Script(`
+    CHANGES.calcEntryMove({ target: { dataset: { id: 'plugin:demo/panel.ops.topic' }, value: 'nav.workspace' } });
+    pdlOpenSpec({ ref: 'plugin:demo/panel.ops.topic' });
+  `).runInContext(ctx);
+  assert.equal(new Script(`pdlSlotOf('plugin:demo/panel.ops.topic')`).runInContext(ctx), 'nav.workspace');
+  assert.equal(ctx.__openedPage, 'ops', 'moving ops to nav.workspace opens standalone ops page in main');
+
+  // 3. Structure tab for `nav`: inbox displays `float` (not Follow container), and switching to main clears `as: float`.
+  const navHtml = new Script(`S.calc.ct = 'nav'; calcTreeHtml();`).runInContext(ctx) as string;
+  assert.ok(navHtml.includes('id="calc-trig-plugin:demo/open" data-change="calcTrigTo" data-val="float"'), 'inbox shows float as selected open mode');
+  assert.ok(navHtml.includes('<option value="float">浮窗</option>'), 'float option is offered for popup view');
+  new Script(`
+    CHANGES.calcTrigTo({ target: { dataset: { id: 'plugin:demo/open' }, value: 'main' } });
+  `).runInContext(ctx);
+  const inboxOpen = new Script(`pdlOpenOf('plugin:demo/open')`).runInContext(ctx) as { as: string; target: string };
+  assert.equal(inboxOpen.as, 'cover', 'rebind from float to main clears float');
+  assert.equal(inboxOpen.target, 'main');
+  // Switch back to float cleanly.
+  new Script(`
+    CHANGES.calcTrigTo({ target: { dataset: { id: 'plugin:demo/open' }, value: 'float' } });
+  `).runInContext(ctx);
+  const inboxFloatAgain = new Script(`pdlOpenOf('plugin:demo/open')`).runInContext(ctx) as { as: string; target: string | null };
+  assert.equal(inboxFloatAgain.as, 'float');
+  assert.equal(inboxFloatAgain.target, null);
+});

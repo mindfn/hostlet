@@ -127,8 +127,11 @@ function hlPluginIndexApply(plugins, index) {
       return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || pluginIcon || 'file';
     };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
-    const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {
-      const open = routes.has(v.id) ? { page: v.id, node: v.id } : { node: v.id };
+    const workspaceRoutes = Object.values(frag.views || {}).filter(function (view) { return view.route && (view.space || 'workspace') === 'workspace'; }).map(function (view) { return view.route; });
+    const panelViews = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); });
+    const entries = panelViews.map(function (v) {
+      const page = routes.has(v.id) ? v.id : (panelViews.length === 1 && workspaceRoutes.length === 1 ? workspaceRoutes[0] : null);
+      const open = page ? { page: page, node: v.id } : { node: v.id };
       return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: viewIcon(v), open: open } };
     });
     const contribution = entries.length ? Object.assign({}, frag, { inserts: (frag.inserts || []).concat(entries) }) : frag;

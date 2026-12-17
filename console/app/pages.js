@@ -6211,13 +6211,19 @@ function hlPalette(id) { return BUILTIN_PALETTES.find(function (b) { return b.id
 VM.hlTheme = function () {
   const mode = S.tweaks.theme || 'system', t = pdlThemes(), st = S.style, pal = S.pdlPalette;
   const row = function (x, custom) {
-    return { id: x.id, name: pdlRoName(x), editKey: custom ? 'theme:' + x.id : '', sub: custom ? tc('hl.theme.customSub', pdlText(hlPalette(x.palette).name)) : tc('hl.theme.sysSub'), custom: custom, active: t.active === x.id,
+    return { id: x.id, name: pdlRoName(x), editKey: custom ? 'theme:' + x.id : '', sub: custom ? tc('hl.theme.customSub', pdlText(hlPalette(x.palette).name)) : tc('hl.theme.sysSub'), custom: custom, pack: false, active: t.active === x.id,
       accent: ((((x.full || {}).tokens || {})[x.palette] || {}).light || {}).accent || hlPalette(x.palette).accent || '' };
   };
   const palettes = PDL_SYS_THEMES.map(function (x) { return row(x, false); });
+  const packs = pdlThemePacks().map(function (p) {
+    return { id: p.id, packId: p.theme, name: p.name, editKey: '', sub: tc('hl.theme.packSub', p.src || '1'), custom: false, pack: !p.builtin, active: t.active === p.id, accent: '' };
+  });
   const customs = t.customs.map(function (c) { return row(c, true); });
+  const themeGroups = [{ key: 'palettes', items: palettes }];
+  if (packs.length) themeGroups.push({ key: 'packs', title: tc('hl.theme.themePacks'), items: packs });
+  themeGroups.push({ key: 'customs', title: tc('hl.theme.customThemes'), items: customs });
   return { modes: ['system', 'light', 'dark'].map(function (v) { return { v: v, active: mode === v, thumb: (v === 'dark' ? [] : [{ palette: pal, mode: 'light' }]).concat(v === 'light' ? [] : [{ palette: pal, mode: 'dark' }]) }; }),
-    themes: palettes.concat(customs), themeGroups: [{ key: 'palettes', items: palettes }, { key: 'customs', title: tc('hl.theme.customThemes'), items: customs }],
+    themes: palettes.concat(packs, customs), themeGroups: themeGroups,
     style: Object.assign({}, st, { motion: st.motion || 'system' }), density: S.tweaks.compact ? 'compact' : 'comfort' };
 };
 A.hlThemeMode = function (d) { S.tweaks.theme = d.v; store.set('tweaks', S.tweaks); applyTheme(); applyThemeVals(); render(true); };
@@ -6232,10 +6238,25 @@ RESETS.style = {
   set: function (v) { if (JSON.stringify(v) === JSON.stringify(RESETS.style.get())) return; pdlDocEdit(function (full) { full.style = v; }); applyStyle(); },
   def: function () { return {}; }, text: function () { return tc('hl.theme.styleReset'); }
 };
-/* A theme goes out as one JSON file and comes back in from one: there is no theme store on the host. */
-A.hlThemeExport = function (d) { const pack = pdlThemePack(d.id); PLATFORM.download(pack.name + '.hostlet-theme.json', JSON.stringify(pack, null, 1), 'application/json'); };
+/* Export & import: custom themes export as .hostlet-theme.json; installed packs export as .zip; import accepts both .json and .zip. */
+A.hlThemeExport = function (d) { return A.pdlThemeExport(d); };
 A.hlThemeImport = function () {
-  PLATFORM.pickFile('.json,application/json', function (file) {
+  PLATFORM.pickFile('.json,.zip,application/json,application/zip', function (file) {
+    if (/\.zip$/i.test(file.name)) {
+      THEME_PACKS.install(file).then(function (r) {
+        if (r.custom) {
+          const why = pdlThemePackWhy(r.custom);
+          if (why) { toast(why); return; }
+          const c = pdlThemeAdd(r.custom); toast(tc('hl.theme.imported', c.name)); render(true);
+          return;
+        }
+        return THEME_PACKS.list().then(function (list) {
+          pdlPacksRefresh(list, r.id);
+          toast(tc('hl.theme.packInstalled', (r.pack && r.pack.name) || r.id));
+        });
+      }).catch(function (err) { toast((err && err.message) || tc('hl.theme.notThemeFile')); });
+      return;
+    }
     file.text().then(function (text) {
       let pack = null; try { pack = JSON.parse(text); } catch (e) { /* said below */ }
       const why = pack ? pdlThemePackWhy(pack) : tc('hl.theme.notThemeFile');

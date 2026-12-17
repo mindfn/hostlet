@@ -188,6 +188,26 @@ function pdlThemeGo(t) {
   pdlThemesSave(t);
   if (pdlThemeSync()) render(true);
 }
+function pdlThemesRefresh(next) {
+  const normalized = next || null;
+  if (JSON.stringify(normalized) === JSON.stringify(THEMES_HELD)) return false;
+  THEMES_HELD = normalized ? pdlClone(normalized) : null;
+  if (pdlThemeSync()) render(true);
+  return true;
+}
+function pdlPacksRefresh(list, changedId) {
+  PACK_LIST = (list || []).filter(function (p) { return p.id !== PACK_BASE; });
+  if (PACK_LOADED && (PACK_LOADED === changedId || !PACK_LIST.some(function (p) { return p.id === PACK_LOADED; }))) {
+    const t = pdlThemes();
+    if (!PACK_LIST.some(function (p) { return p.id === PACK_LOADED; }) && pdlActivePack(t) === PACK_LOADED) {
+      t.active = PDL_SYS_THEMES[0].id;
+      pdlThemesSave(t);
+    }
+    THEMES_WRITE.then(function () { location.reload(); });
+    return;
+  }
+  render(true);
+}
 onStart('theme', function () { if (!THEME_DOCS) return pdlPackBoot(); return THEME_DOCS.read().then(function (t) { THEMES_HELD = t; return pdlPackBoot(); }); });
 function pdlSysTheme(id) { return PDL_SYS_THEMES.concat(pdlPackThemes(), pdlThemePacks()).find(function (x) { return x.id === id; }) || null; }   /* 只读主题：系统主题 + 主题插件带来的主题 + 装好的主题包 */
 /* 当前主题的名字（主题页、主题计算器标题都用它） */
@@ -335,7 +355,7 @@ A.pdlThemeImport = function () {
     if (!f) return Promise.resolve({ error: tc('pdlDoc.importNoFile') });
     return THEME_PACKS.install(f).then(function (r) {
       if (r.custom) { const why = pdlThemePackWhy(r.custom); if (why) return { error: why }; pdlThemeAdd(r.custom); return; }
-      return THEME_PACKS.list().then(function (list) { PACK_LIST = list; if (PACK_LOADED === r.id) location.reload(); else render(true); });
+      return THEME_PACKS.list().then(function (list) { pdlPacksRefresh(list, r.id); });
     }, function () { return { error: tc('pdlDoc.importBad') }; });
   } });
 };

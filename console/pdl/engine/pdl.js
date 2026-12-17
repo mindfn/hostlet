@@ -471,10 +471,22 @@ function pdlCtMove(k, target, zone) {
   });
   return true;
 }
-/* 单个按钮改开到哪（迁移承载也是它）：改的是按钮自己的 open（锚点 = 选的容器，层级 0），在当前主题文档里 */
+/* 单个按钮改开到哪（迁移承载也是它）：空串 = 跟随容器，'float' = 浮窗（需视图声明 popup），容器键 = 开到该容器并归一 as */
 function pdlOpenRebind(id, to) {
   const e = pdlEntry(id), o = pdlOpenOf(id); if (!e || !o || o.forced) return false;
-  const open = Object.assign({}, e.open, { anchor: to, as: o.as }); delete open.depth;
+  const open = Object.assign({}, e.open);
+  delete open.depth;
+  if (!to) {
+    delete open.anchor; delete open.as;
+  } else if (to === 'float') {
+    const nd = open.node ? PDL_VIEWS[open.node] : null;
+    if (e.open.as !== 'float' && !(nd && nd.popup)) return false;
+    delete open.anchor;
+    open.as = 'float';
+  } else {
+    open.anchor = to;
+    open.as = REGION_TABS[to] ? 'beside' : (o.as === 'float' || o.as === 'beside' ? 'cover' : (o.as || 'cover'));
+  }
   pdlNodeSet(id, { open: open });
   return true;
 }
@@ -650,9 +662,10 @@ function pdlOnEvent(e) {
 }
 /* 打开一个算好的 open（入口、引用、程序里按地址进来的都走这里） */
 function pdlOpenNode(o, el, id) {
-  const nd = o.node ? PDL_VIEWS[o.node] : null; if (o.node && nd && nd.plugin && !plugOn(nd.plugin)) return;
+  const nodeId = o.node ? (PDL_VIEWS[o.node] ? o.node : (typeof VIEW_ENTRIES !== 'undefined' && VIEW_ENTRIES.get(o.node)?.view) || o.node) : null;
+  const nd = nodeId ? PDL_VIEWS[nodeId] : null; if (o.node && nd && nd.plugin && !plugOn(nd.plugin)) return;
   if (nd && nd.plugin) pdlPluginNeed(nd.plugin);
-  if (o.as === 'float') { S.popOn[nd.popup] = !S.popOn[nd.popup]; if (o.after) o.after(); render(true); return; }   /* 浮窗之间不互斥（弹窗栈管层级） */
+  if (o.as === 'float' && nd && nd.popup) { S.popOn[nd.popup] = !S.popOn[nd.popup]; if (o.after) o.after(); render(true); return; }   /* 浮窗之间不互斥（弹窗栈管层级） */
   const tab = REGION_TABS[o.target];
   if (tab) {
     const k = o.node || ENGINE_PARTS.rtPage(o.target, id);
@@ -661,16 +674,17 @@ function pdlOpenNode(o, el, id) {
     if (o.page && PAGES[o.page]) { pagesOpen(o.page, o.args || {}, el, { address: o.address, replace: o.replace, exit: o.exit, after: o.after }); return; }
     rtReveal(o.target, k, o.after ? { after: o.after } : undefined); return;
   }   /* 标签式容器：容器可见且能承载时作为它的一项；容器不可用且有独立页面时退回页面 */
-  const f = nd ? 'node:' + o.node : o.page;
+  if (o.page && PAGES[o.page] && o.target === ctPages() && o.as !== 'beside') { pagesOpen(o.page, o.args || {}, el, { address: o.address, replace: o.replace, exit: o.exit, after: o.after }); return; }   /* 主区且有独立页面：走完整页面路由，第二栏不变 */
+  const f = nd ? 'node:' + nodeId : o.page;
   if (o.as === 'beside') { const on = NAV.on[o.target] = NAV.on[o.target] || []; if (on.indexOf(f) < 0) on.push(f); if (o.after) o.after(); render(true); return; }   /* 并排：已经开着就不再开一份；关由它自己（close { beside }） */
   if (!ctNode(o.target)) { const c = o.target; navLeave(navIdsFrom(c, 1), function () { navPushRaw(c, f, o.args || {}, navTitleAt(el)); if (o.after) o.after(); navAfter(); }); return; }   /* 视图里的容器：压进它自己的叠，返回在它左上角 */
   if (nd) {
-    const at = navFrameAt('node:' + o.node);   /* 入口还露在外面时再点一下就关掉 */
+    const at = navFrameAt('node:' + nodeId);   /* 入口还露在外面时再点一下就关掉 */
     if (at) { if (navDepth(at) > 1) navBack(at); else navClose(at); if (o.after) o.after(); return; }
     navReset({ popupsOnly: true });
-    navOpen({ f: 'node:' + o.node, a: o.args || {}, into: o.target, push: !!nd.focus, exit: o.exit || nd.exit }, el); if (o.after) o.after(); return;
+    navOpen({ f: 'node:' + nodeId, a: o.args || {}, into: o.target, push: !!nd.focus, exit: o.exit || nd.exit }, el); if (o.after) o.after(); return;
   }
-  if (o.page && o.target === ctPages()) { pagesOpen(o.page, o.args || {}, el, { address: o.address, replace: o.replace, exit: o.exit, after: o.after }); return; }   /* 主区：只换主区，第二栏不变 */
+  if (o.page && o.target === ctPages()) { pagesOpen(o.page, o.args || {}, el, { address: o.address, replace: o.replace, exit: o.exit, after: o.after }); return; }
   if (o.page) { navOpen({ f: o.page, a: o.args || {}, into: o.target }, el); if (o.after) o.after(); }
 }
 /* 切换空间：只有这里改第二栏（空间容器的栈顶）；页面容器切到这个空间上次停的那一页（没去过：它的主页）。切走的空间不销毁，它的页面隐藏着留下（proj.js navHide），回来时原样回来。
@@ -1002,10 +1016,11 @@ function pdlAnchorSpec(leaf, unique) {
   }
   return plain;
 }
-/* 编辑布局是只读的：点什么都不打开（不会误点进去、不会误触发），悬停展开、提示也关掉；只有编辑条、弹窗的 ×、分组改名这些编辑控件照常 */
+/* 编辑布局是只读的：点页面入口不触发导航，但编辑条、主题计算器、启动面板开关、弹窗关闭和分组改名照常交互 */
 document.addEventListener('click', function (e) {
   if (!S.editLayout || !e.target.closest) return;
-  if (e.target.closest('[data-pop="editbar"], .edit-leaf, .pdl-head-act, [data-act="close"][data-popup]')) return;
+  if (e.target.closest('[data-pop="editbar"], [data-pop="calc"], .edit-leaf, .pdl-head-act, [data-act="close"][data-popup], [data-act="wsPop"]')) return;
+  if (e.target.closest('[data-pop="ws.launcher"]') && !e.target.closest('[data-edit]')) return;
   e.stopImmediatePropagation(); e.preventDefault();
 }, true);
 function editShow(list) { document.querySelectorAll('.edit-home').forEach(function (x) { x.classList.remove('edit-home'); }); Array.prototype.forEach.call(list || [], function (x) { if (x) x.classList.add('edit-home'); }); }

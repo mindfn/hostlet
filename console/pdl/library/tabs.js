@@ -69,7 +69,7 @@ function panelHtml() {
   rtSplitSync(r);
   const cur = navTabCur(r); rtEnsure(r, cur);
   if (b.before) b.before();
-  return '<aside class="panel ws" data-okey="panel" data-c="' + r + '"' + (S.editLayout ? ' data-edit="region"' : '') + ' aria-label="' + h(tc('frame.workbench')) + '">' + resizeHandle({ which: 'panel', side: pdlLayout().order.indexOf('panel') < pdlLayout().order.indexOf('main') ? 'end' : 'start', label: tc('frame.panelDivider'), tip: tc('frame.navResizeTip') }) +
+  return '<aside class="panel ws" data-okey="panel" data-c="' + r + '"' + rtToolsAttr(r) + (S.editLayout ? ' data-edit="region"' : '') + ' aria-label="' + h(tc('frame.workbench')) + '">' + resizeHandle({ which: 'panel', side: pdlLayout().order.indexOf('panel') < pdlLayout().order.indexOf('main') ? 'end' : 'start', label: tc('frame.panelDivider'), tip: tc('frame.navResizeTip') }) +
     wsHeadHtml() + rtNotice(b.notice ? b.notice() : null) + rtPanes(r) + '</aside>';
 }
 /* 区域的框架提示（绑定方给 { tone, text, act }）：组件库的提示条，“知道了”执行 act */
@@ -149,7 +149,8 @@ function rtDragAttrs(r, k) {
 }
 function rtChip(r, t) {
   const b = REGION_TABS[r], ts = navTabs(r), on = t.k === navTabCur(r), side = !!ts.split && (ts.split.left === t.k || ts.split.right === t.k), ti = b.title(t.k), pinned = !!(b.pinned && b.pinned(t.k));
-  return '<span class="ws-chip' + (t.preview ? ' preview' : '') + (side ? ' side' : '') + '" role="tab" aria-selected="' + on + '"' + (pinned ? ' data-pinned="true"' : '') + ' data-okey="' + h(t.k) + '" data-edit="order"' + rtDragAttrs(r, t.k) + '>' +
+  const toolDrag = S.editLayout && !!rtPageEntry(r, t.k);
+  return '<span class="ws-chip' + (t.preview ? ' preview' : '') + (side ? ' side' : '') + '" role="tab" aria-selected="' + on + '"' + (pinned ? ' data-pinned="true"' : '') + ' data-okey="' + h(t.k) + '"' + (toolDrag ? ' data-k="' + h(t.k) + '" data-edit="tool"' : ' data-edit="order"' + rtDragAttrs(r, t.k)) + '>' +
     '<button type="button" class="ws-chip-t" data-drag-handle data-act="tab" data-op="show" data-r="' + r + '" data-k="' + h(t.k) + '" data-rt-tab="' + h(t.k) + '" data-tip="' + h(ti) + (t.preview ? tc('frame.previewTab') : '') + '">' +
     (!on && pinned ? icon('pin', 11) : '') +
     '<span class="ws-chip-l">' + h(ti) + '</span>' + (b.badge(t.k) ? badge(true, { tip: tc('frame.newActivity') }) : '') + '</button>' +

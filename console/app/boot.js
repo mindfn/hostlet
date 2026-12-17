@@ -8,12 +8,69 @@ MD_REF.label = function (href, text) {
 };
 OWN['reference-label'] = referenceLabelMount;
 treeMatch(REFERENCE_LABEL_SELECTOR, referenceLabelMount);
+let hlThemeWriteInFlight = null, hlThemeWritePending = null;
+function hlThemeWriteFlush() {
+  if (hlThemeWriteInFlight) return hlThemeWriteInFlight;
+  const run = async function () {
+    while (hlThemeWritePending) {
+      const next = hlThemeWritePending;
+      hlThemeWritePending = null;
+      await hlFetch('PUT', '/api/console/themes', next);
+    }
+  };
+  hlThemeWriteInFlight = run().catch(hlFail).finally(function () {
+    hlThemeWriteInFlight = null;
+    if (hlThemeWritePending) hlThemeWriteFlush();
+  });
+  return hlThemeWriteInFlight;
+}
+if (typeof THEME_DOCS !== 'undefined') {
+  THEME_DOCS = {
+    read: function () { return hlFetch('GET', '/api/console/themes').then(function (r) { return (r && r.themes) || null; }).catch(function () { return null; }); },
+    write: function (t) { hlThemeWritePending = pdlClone(t); return hlThemeWriteFlush(); }
+  };
+}
+const HL_DEFAULT_PACK_META = { id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true };
 THEME_PACKS = {
-  read: function () {
-    return Promise.all([fetch('/theme/tokens.json').then(function (r) { return r.json(); }), fetch('/theme/theme.json').then(function (r) { return r.json(); })])
-      .then(function (r) { return { id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true, uses: [], components: {}, assets: {}, i18n: r[1].i18n, pdl: Object.assign({}, r[0], r[1].pdl) }; });
+  read: function (id) {
+    if (!id || id === 'default') {
+      return Promise.all([fetch('/theme/tokens.json').then(function (r) { return r.json(); }), fetch('/theme/theme.json').then(function (r) { return r.json(); })])
+        .then(function (r) { return Object.assign({}, HL_DEFAULT_PACK_META, { uses: [], components: {}, assets: {}, i18n: r[1].i18n, pdl: Object.assign({}, r[0], r[1].pdl) }); });
+    }
+    return hlFetch('GET', '/api/console/theme-packs/' + encodeURIComponent(id));
   },
-  list: function () { return Promise.resolve([{ id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true }]); }
+  list: function () {
+    return hlFetch('GET', '/api/console/theme-packs').catch(function () { return [HL_DEFAULT_PACK_META]; });
+  },
+  install: function (file) {
+    return file.arrayBuffer().then(function (buf) {
+      return fetch('/api/console/theme-packs/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream', 'x-filename': encodeURIComponent(file.name || '') },
+        body: buf
+      }).then(async function (res) {
+        const text = await res.text();
+        const data = text ? JSON.parse(text) : {};
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        return data;
+      });
+    });
+  },
+  remove: function (id) { return hlFetch('DELETE', '/api/console/theme-packs/' + encodeURIComponent(id)); },
+  export: function (id) {
+    const a = document.createElement('a');
+    a.href = '/api/console/theme-packs/' + encodeURIComponent(id) + '/export';
+    a.download = id + '.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return Promise.resolve(id + '.zip');
+  },
+  exportCustom: function (pack) {
+    const name = pack.name + '.hostlet-theme.json';
+    PLATFORM.download(name, JSON.stringify(pack, null, 1), 'application/json');
+    return Promise.resolve(name);
+  }
 };
 A.hlRefreshShell = function () { location.reload(); };
 let hlMentionSyntax;
