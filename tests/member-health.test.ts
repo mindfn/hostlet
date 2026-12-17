@@ -560,13 +560,15 @@ test('handoff with pause hands ordinary work, pauses valid remaining plans, and 
   await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: planTopic.id, member: ann.id });
   const planFailure = await failure(t, planTopic, ann);
 
-  const card = healthCard(t, ann)!;
+  assert.deepEqual(healthCard(t, ann, inviteFailure.replyId)!.actions!.map(({ label }) => label), ['暂停这个成员', '再试一次']);
+  assert.ok(healthCard(t, ann, planFailure.replyId));
+  const card = healthCard(t, ann, taskFailure.replyId)!;
   const result = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[]; feedback: string }>(
     t, 'POST', workPath(ann) + '/handoff', { ...actionBody(card, 1), to: bob.id, pause: true },
   );
   assert.deepEqual(result.handed, [taskFailure.replyId]);
-  assert.deepEqual(result.skipped.map(({ replyId }) => replyId).sort(), [inviteFailure.replyId, planFailure.replyId].sort());
-  assert.match(result.feedback, /已交给 Bob 1 项，跳过 2 项。/);
+  assert.deepEqual(result.skipped, []);
+  assert.match(result.feedback, /已交给 Bob 1 项，跳过 0 项。/);
   assert.match(result.feedback, /已暂停 Ann/);
   assert.match(result.feedback, /Remaining plan 交给 Next/);
   assert.doesNotMatch(result.feedback, /Signing invitation mixed/);
