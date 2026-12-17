@@ -21,7 +21,24 @@ const stringValue = { type: 'string' } as const;
 const booleanValue = { type: 'boolean' } as const;
 export const deletedReferences = { replyToDeleted: booleanValue, threadDeleted: booleanValue };
 const countValue = { type: 'integer', minimum: 0 } as const;
-export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, gist: stringValue, model: stringValue, modelMismatch: stringValue } };
+export type MessageReceiptState = 'answered' | 'read' | 'failed' | 'canceled';
+export type MessageReceipt = { replyId: string; state: MessageReceiptState };
+export type MessageReceipts = Record<string, MessageReceipt>;
+const receiptOutput = object({
+  replyId: stringValue,
+  state: { type: 'string', enum: ['answered', 'read', 'failed', 'canceled'] },
+}, ['replyId', 'state']);
+export const messageOutput = {
+  ...messageSchema,
+  properties: {
+    ...messageSchema.properties,
+    ...deletedReferences,
+    gist: stringValue,
+    model: stringValue,
+    modelMismatch: stringValue,
+    readBy: { type: 'object' as const, additionalProperties: receiptOutput },
+  },
+};
 
 export function messagePreview<T extends Message>(message: T): T & { steps?: StepSummary } {
   const inline = stepSummary(message.parts);
@@ -69,6 +86,8 @@ export type MessageLocation =
 interface MessageReader {
   get(id: string, opts?: { includeDeleted?: boolean }): Message | undefined;
   locate(topicId: string, messageId: string): MessageLocation;
+  /** Latest visible undeleted reply receipt per member for each requested visible source message in this topic. */
+  receipts(topicId: string, sourceIds: Iterable<string>): Map<string, MessageReceipts>;
   floorCount(topicId: string, root: string, scope: Message['visibility']): number;
   /** A page of the history, oldest first. With `from`, begin at that sequence and page forward up to `before`. With a thread anchor, read back from that message, inclusive. */
   page(topicId: string, opts?: { before?: number; after?: number; from?: number; limit?: number; view?: MessageView; thread?: string }): Message[];
@@ -244,9 +263,34 @@ export function hasContent(m: Pick<Message, 'content' | 'parts' | 'attachments'>
 }
 const HAS_CONTENT = "(content != '' OR parts != '[]' OR attachments != '[]')";
 
-/** A message as it leaves the host: the state of its references and the words that stand for it. */
-export function messagesOut(messages: Messages, items: Message[]) {
-  return withDeletedRefs(messages, items).map((message) => ({ ...message, gist: messageGist(message) }));
+function receiptState(status: MessageStatus | null, turnId: string | null, hasTextOrMedia: boolean): MessageReceiptState {
+  if (status === 'failed') return 'failed';
+  if (status === 'canceled') return 'canceled';
+  if (status === 'completed' && turnId && !hasTextOrMedia) return 'read';
+  return 'answered';
+}
+
+/** A message as it leaves the host: the state of its references, read receipts, and the words that stand for it. */
+export function messagesOut(messages: Messages, items: Message[], viewerId: string | null = OWNER_ID) {
+  const withRefs = withDeletedRefs(messages, items);
+  const reader = viewerId === null ? messages : messages.forMember(viewerId);
+  const receiptsById = new Map<string, MessageReceipts>();
+  const byTopic = new Map<string, string[]>();
+  for (const item of items) {
+    let list = byTopic.get(item.topicId);
+    if (!list) {
+      list = [];
+      byTopic.set(item.topicId, list);
+    }
+    list.push(item.id);
+  }
+  for (const [topicId, ids] of byTopic) {
+    for (const [id, map] of reader.receipts(topicId, ids)) receiptsById.set(id, map);
+  }
+  return withRefs.map((message) => {
+    const readBy = receiptsById.get(message.id);
+    return { ...message, gist: messageGist(message), ...(readBy ? { readBy } : {}) };
+  });
 }
 
 /** Name each referenced attachment alongside its full path. */
@@ -325,6 +369,16 @@ export const messagesPlugin: Plugin = {
     const PART_TRIGGERS = ['messages_parts_ai', 'messages_parts_au', 'messages_parts_ad'];
     const TURNS_COLUMNS = ['message_id', 'topic_id', 'seq_order', 'turn_id', 'prior_parts'];
     const TURN_INDEXES = ['message_turns_order', 'message_turns_topic'];
+    const READS_COLUMNS = ['topic_id', 'source_id', 'member_id', 'reply_id', 'reply_seq'];
+    const READ_INDEXES = ['message_reads_lookup'];
+    const READ_TRIGGERS = ['messages_reads_ai', 'messages_reads_au', 'messages_reads_ad'];
+    const insertMessageReads = `
+        INSERT OR IGNORE INTO message_reads (topic_id, source_id, member_id, reply_id, reply_seq)
+        SELECT NEW.topic_id, read.value, NEW.from_id, NEW.id, NEW.seq
+        FROM json_each(NEW.read_ids) AS read
+        WHERE NEW.from_kind = 'member' AND NEW.seq IS NOT NULL AND NEW.deleted_at IS NULL
+          AND (NEW.status IS NULL OR NEW.status != 'processing')
+          AND typeof(read.value) = 'text';`;
     const create = () => db.exec(`
       CREATE TABLE messages (
         id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, seq INTEGER, from_kind TEXT NOT NULL, from_id TEXT NOT NULL,
@@ -366,6 +420,22 @@ export const messagesPlugin: Plugin = {
         DELETE FROM message_parts WHERE message_id = OLD.id;
         DELETE FROM message_turns WHERE message_id = OLD.id;
       END;
+      CREATE TABLE message_reads (
+        topic_id TEXT NOT NULL, source_id TEXT NOT NULL, member_id TEXT NOT NULL, reply_id TEXT NOT NULL, reply_seq INTEGER NOT NULL,
+        PRIMARY KEY (reply_id, source_id)
+      );
+      CREATE INDEX message_reads_lookup ON message_reads (topic_id, source_id, member_id, reply_seq DESC);
+      CREATE TRIGGER messages_reads_ai AFTER INSERT ON messages BEGIN
+        DELETE FROM message_reads WHERE reply_id = NEW.id;
+        ${insertMessageReads}
+      END;
+      CREATE TRIGGER messages_reads_au AFTER UPDATE OF read_ids, seq, status, deleted_at, from_kind, from_id, topic_id ON messages BEGIN
+        DELETE FROM message_reads WHERE reply_id = OLD.id;
+        ${insertMessageReads}
+      END;
+      CREATE TRIGGER messages_reads_ad AFTER DELETE ON messages BEGIN
+        DELETE FROM message_reads WHERE reply_id = OLD.id;
+      END;
     `);
     const markDeleted = 'UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?';
     const have = (db.prepare('PRAGMA table_info(messages)').all() as Row[]).map((c) => c.name as string);
@@ -387,7 +457,7 @@ export const messagesPlugin: Plugin = {
           ? (db.prepare(`SELECT ${TURNS_COLUMNS.join(', ')} FROM message_turns WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id, seq_order`)
               .all(JSON.stringify(openRows.map((row) => row.id))) as Row[])
           : [];
-        db.exec('DROP TABLE IF EXISTS message_turns; DROP TABLE IF EXISTS message_parts; DROP TABLE IF EXISTS messages');
+        db.exec('DROP TABLE IF EXISTS message_reads; DROP TABLE IF EXISTS message_turns; DROP TABLE IF EXISTS message_parts; DROP TABLE IF EXISTS messages');
         create();
         const updateCols = COLUMNS.filter((c) => c !== 'id').map((c) => `${c} = excluded.${c}`).join(', ');
         const insert = db.prepare(`INSERT INTO messages (${COLUMNS.join(', ')}) VALUES (${COLUMNS.map(() => '?').join(', ')}) ON CONFLICT(id) DO UPDATE SET ${updateCols}`);
@@ -455,14 +525,19 @@ export const messagesPlugin: Plugin = {
     const stateCol = partsInfo.find((c) => c.name === 'state');
     const indexesHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'message_parts'").all() as Row[]).map((r) => r.name as string);
     const turnIndexesHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'message_turns'").all() as Row[]).map((r) => r.name as string);
+    const readsHave = (db.prepare('PRAGMA table_info(message_reads)').all() as Row[]).map((c) => c.name as string);
+    const readIndexesHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'message_reads'").all() as Row[]).map((r) => r.name as string);
     const triggersHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'messages'").all() as Row[]).map((r) => r.name as string);
     if (!sameMessages
       || !sameTurns
       || partsHave.length !== PARTS_COLUMNS.length || PARTS_COLUMNS.some((c) => !partsHave.includes(c))
+      || readsHave.length !== READS_COLUMNS.length || READS_COLUMNS.some((c) => !readsHave.includes(c))
       || stateCol?.notnull !== 0
       || PART_INDEXES.some((name) => !indexesHave.includes(name))
       || TURN_INDEXES.some((name) => !turnIndexesHave.includes(name))
-      || PART_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
+      || READ_INDEXES.some((name) => !readIndexesHave.includes(name))
+      || PART_TRIGGERS.some((name) => !triggersHave.includes(name))
+      || READ_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
     db.exec(`CREATE INDEX IF NOT EXISTS messages_topic_repliers
       ON messages (topic_id, (${HAS_CONTENT}), from_id, seq)
       WHERE from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL`);
@@ -587,6 +662,45 @@ export const messagesPlugin: Plugin = {
       WHERE ${visibleHistory} AND seq IS NOT NULL AND created_at >= ? ORDER BY seq`);
     const forward = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
     const floorLastSeq = db.prepare(`SELECT MAX(seq) AS seq FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL AND root = ?`);
+    const selectReceipts = db.prepare(`
+      SELECT s.id AS source_id, r.member_id, r.reply_id, m.id AS visible_reply_id, m.status, m.turn_id,
+        (m.content != '' OR m.parts != '[]' OR m.attachments != '[]') AS has_content
+      FROM messages s
+      LEFT JOIN message_reads r ON r.topic_id = s.topic_id AND r.source_id = s.id
+      LEFT JOIN messages m ON m.id = r.reply_id AND m.deleted_at IS NULL AND message_visible(m.to_members, ?)
+      WHERE s.topic_id = ?
+        AND s.id IN (SELECT value FROM json_each(?))
+        AND s.deleted_at IS NULL
+        AND message_visible(s.to_members, ?)
+      ORDER BY s.id, r.member_id, r.reply_seq DESC
+    `);
+    const queryReceipts = (topicId: string, sourceIds: Iterable<string>, viewerId: string | null, includeEmpty = false) => {
+      const ids = [...new Set(sourceIds)];
+      const bySource = new Map<string, MessageReceipts>();
+      if (!ids.length) return bySource;
+      const rows = selectReceipts.all(viewerId, topicId, JSON.stringify(ids), viewerId) as {
+        source_id: string; member_id: string | null; reply_id: string | null; visible_reply_id: string | null;
+        status: MessageStatus | null; turn_id: string | null; has_content: number | null;
+      }[];
+      for (const row of rows) {
+        let map = bySource.get(row.source_id);
+        if (includeEmpty && !map) {
+          map = {};
+          bySource.set(row.source_id, map);
+        }
+        if (!row.visible_reply_id || !row.member_id || !row.reply_id) continue;
+        if (!map) {
+          map = {};
+          bySource.set(row.source_id, map);
+        }
+        if (Object.hasOwn(map, row.member_id)) continue;
+        map[row.member_id] = {
+          replyId: row.reply_id,
+          state: receiptState(row.status, row.turn_id, Boolean(row.has_content)),
+        };
+      }
+      return bySource;
+    };
     const floorScope = `${visibleHistory} AND root = ? AND seq IS NOT NULL`;
     const older = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq < ? ORDER BY seq DESC LIMIT ?`);
     const newer = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
@@ -659,6 +773,9 @@ export const messagesPlugin: Plugin = {
         const floorSeq = (floorLastSeq.get(topicId, memberId, floorId) as { seq: number | null } | undefined)?.seq ?? null;
         const at = { id, thread, threadSeq: root?.topicId === topicId ? root.seq : null };
         return seq === null ? { status: 'live', ...at, floorSeq } : { status: 'ok', seq, ...at, floorSeq: floorSeq ?? seq };
+      },
+      receipts(topicId, sourceIds) {
+        return queryReceipts(topicId, sourceIds, memberId);
       },
       page: (topicId, { before, after, from, limit, view: mode = 'timeline', thread } = {}) => ctx.runtime.span('sqlite.read', { database: 'host', query: 'messages.page', view: mode }, () => {
         if (thread !== undefined) {
@@ -768,6 +885,11 @@ export const messagesPlugin: Plugin = {
       return batch.map(({ id }) => stored(id)!);
     }
     const publicHistory = view(null);
+    const notifyReads = (topicId: string, sourceIds: Iterable<string>) => {
+      const current = queryReceipts(topicId, sourceIds, OWNER_ID, true);
+      if (!current.size) return;
+      push.send('message.reads', { topicId, receipts: Object.fromEntries(current) });
+    };
     const messages: Messages = {
       ...publicHistory,
       forMember: view,
@@ -809,6 +931,9 @@ export const messagesPlugin: Plugin = {
         });
         const event = { topicId, id, by, at };
         if (visibleTo(message.visibility, OWNER_ID)) push.send('message.deleted', event);
+        if (message.from.kind === 'member' && message.read.length && visibleTo(message.visibility, OWNER_ID)) {
+          notifyReads(topicId, message.read);
+        }
         ctx.runtime.emit('message.deleted', event);
         log('messages', `deleted ${id} in ${topicId} by ${by}`);
         return { id, topicId, deletedAt: at, deletedBy: by };
@@ -828,8 +953,10 @@ export const messagesPlugin: Plugin = {
         const isPublic = message.visibility === undefined || message.visibility === 'all';
         // A turn can attach later reads to an independent reply already in the channel.
         const rows = db.prepare(`
-          SELECT * FROM messages WHERE topic_id = ? AND seq IS NOT NULL AND deleted_at IS NULL
-            AND EXISTS (SELECT 1 FROM json_each(read_ids) WHERE value = ?) ORDER BY seq DESC
+          SELECT m.* FROM message_reads r
+          JOIN messages m ON m.id = r.reply_id
+          WHERE r.topic_id = ? AND r.source_id = ? AND m.deleted_at IS NULL
+          ORDER BY r.reply_seq DESC
         `).all(message.topicId, id) as Row[];
         for (const row of rows) {
           const candidate = read(row);
@@ -852,7 +979,11 @@ export const messagesPlugin: Plugin = {
           topics.noteActivity(topicId, saved.createdAt);
           return saved;
         });
-        return said(message);
+        const saved = said(message);
+        if (message.from.kind === 'member' && message.read.length && visibleTo(message.visibility, OWNER_ID)) {
+          notifyReads(topicId, message.read);
+        }
+        return saved;
       },
       revise(id, { content, parts, steps, tell = [] }, recordChange) {
         const was = stored(id);
@@ -866,7 +997,11 @@ export const messagesPlugin: Plugin = {
           record(now.topicId, now);
           return now;
         });
-        return revised(message, tell);
+        const updated = revised(message, tell);
+        if (message.from.kind === 'member' && message.read.length && hasContent(was) !== hasContent(message) && visibleTo(message.visibility, OWNER_ID)) {
+          notifyReads(message.topicId, message.read);
+        }
+        return updated;
       },
       withPart({ type, state, topicId }) {
         return ctx.runtime.span('sqlite.read', { database: 'host', query: 'messages.withPart', type }, () => {
@@ -889,6 +1024,9 @@ export const messagesPlugin: Plugin = {
         if (!reply || reply.seq === null || !reply.terminal) throw new Error(`cannot reopen reply: ${id}`);
         db.prepare("UPDATE messages SET status = 'processing', turn_id = ?, terminal_reason = NULL WHERE id = ?").run(turnId, id);
         recordMessageTurn(id, reply.topicId, turnId, reply.parts.length);
+        if (reply.from.kind === 'member' && reply.read.length && visibleTo(reply.visibility, OWNER_ID)) {
+          notifyReads(reply.topicId, reply.read);
+        }
         return stored(id)!;
       },
       checkpointReply(id, steps) {
@@ -910,7 +1048,12 @@ export const messagesPlugin: Plugin = {
           if (open.seq === null) topics.noteActivity(message.topicId, message.createdAt);
           return message;
         });
-        return open.seq === null ? said(message) : revised(message);
+        const emitted = open.seq === null ? said(message) : revised(message);
+        const touchedReads = [...new Set([...open.read, ...message.read])];
+        if (message.from.kind === 'member' && touchedReads.length && visibleTo(message.visibility, OWNER_ID)) {
+          notifyReads(message.topicId, touchedReads);
+        }
+        return emitted;
       },
       discardReply(id) {
         db.prepare("DELETE FROM messages WHERE id = ? AND seq IS NULL AND status = 'processing'").run(id);
@@ -923,6 +1066,10 @@ export const messagesPlugin: Plugin = {
         const message = stored(id)!;
         recordMessageTurn(id, message.topicId, turnId, before?.parts.length ?? 0);
         record(message.topicId, message);
+        const touchedReads = [...new Set([...(before?.read ?? []), ...message.read])];
+        if (message.from.kind === 'member' && touchedReads.length && visibleTo(message.visibility, OWNER_ID)) {
+          notifyReads(message.topicId, touchedReads);
+        }
         return message;
       },
       after(topicId, seq, memberId, cutoff = Number.MAX_SAFE_INTEGER, opts) {
@@ -967,8 +1114,8 @@ export const messagesPlugin: Plugin = {
     const entry = ctx.get('entry');
     const topicId = { type: 'string', description: '主题编号' } as const;
     const memberKey = { type: 'string', description: '成员编号' } as const;
-    const enrichOut = <T extends Message>(items: T[]) => {
-      const out = messagesOut(messages, items);
+    const enrichOut = <T extends Message>(items: T[], viewerId: string | null = OWNER_ID) => {
+      const out = messagesOut(messages, items, viewerId);
       return ctx.runtime.has('a2a') ? ctx.get('a2a').withReplyModels(out) : out;
     };
     ctx.effect(entry.op({
@@ -986,7 +1133,7 @@ export const messagesPlugin: Plugin = {
       http: ['GET', '/api/topics/:id/messages'], agent: true, topic: 'id', reach: 'any',
       run({ id, before, after, from, limit, view: mode, thread, summary }, caller) {
         const viewerId = caller.member?.id ?? OWNER_ID;
-        const replies = enrichOut(messages.forMember(viewerId).page(requireTopic(topics, id).id, { before, after, from, limit, view: mode, thread }));
+        const replies = enrichOut(messages.forMember(viewerId).page(requireTopic(topics, id).id, { before, after, from, limit, view: mode, thread }), viewerId);
         return summary ? replies.map(messagePreview) : replies;
       },
     }));
@@ -1001,7 +1148,7 @@ export const messagesPlugin: Plugin = {
         const message = messages.forMember(viewerId).get(messageId);
         if (message?.topicId !== id) throw new HttpError(404, '消息不存在');
         const detailed = ctx.runtime.has('a2a') ? ctx.get('a2a').withReplyDetail(message) : message;
-        return enrichOut([detailed])[0]!;
+        return enrichOut([detailed], viewerId)[0]!;
       },
     }));
     ctx.hook('address.labels', ({ addresses, memberId }) => {
@@ -1059,7 +1206,7 @@ export const messagesPlugin: Plugin = {
       http: ['POST', '/api/messages/:id/move'],
       run({ id, ids, replyTo }, caller) {
         const viewerId = caller.member?.id ?? OWNER_ID;
-        const moved = enrichOut(reparent([id, ...(ids ?? [])], replyTo, viewerId));
+        const moved = enrichOut(reparent([id, ...(ids ?? [])], replyTo, viewerId), viewerId);
         return ids ? moved : moved[0]!;
       },
     }));
