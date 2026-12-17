@@ -293,6 +293,12 @@
        "when": "$.canAttach"
       },
       {
+       "type": "text",
+       "variant": "para",
+       "text": "t:remote-access.sshAuth",
+       "when": "$.serverModes"
+      },
+      {
        "type": "settings",
        "when": "$.canAttach",
        "rows": [
@@ -311,6 +317,7 @@
           "mono": true,
           "disabled": "$.busy",
           "go": "plugin:remote-access/inspectSsh",
+          "goLabel": "t:remote-access.proxyInspect",
           "cancel": "plugin:remote-access/cancelSsh"
          }
         },
@@ -721,7 +728,8 @@
    "lanNone": "没找到可用的局域网地址，请确认电脑已连上 Wi-Fi 或有线网络。",
    "lanConnect": "使用局域网",
    "lanConfirm": "网关将监听 {0}，同一网络里的设备可以访问它（仍需配对）。继续？",
-   "serverGuide": "准备一台能 SSH 登录、80 和 443 端口对公网开放的空白 Linux 服务器。在下面填一行能免密码登录它的命令，插件会自动安装 Caddy、申请 HTTPS 证书，再把服务器接回这台电脑。",
+   "serverGuide": "空白 Linux 服务器需向公网开放 80 和 443 端口。插件会自动安装 Caddy、申请 HTTPS 证书，再把服务器接回这台电脑。",
+   "sshAuth": "支持 SSH 密钥或证书登录，可用本机 SSH 别名。后台无法输入密码，带口令的私钥可先用 ssh-agent 解锁。",
    "sshCommand": "SSH 连接命令",
    "sshHint": "请填一行以 ssh 开头的连接命令，例如 ssh my-server。",
    "deploy": "部署到服务器",
@@ -739,7 +747,7 @@
    "serverMode": "服务器类型",
    "modeDeploy": "空服务器（自动部署）",
    "modeAttach": "已有反代（只转发）",
-   "attachGuide": "服务器上已经有 nginx、Caddy 等反向代理时用这一项。填好 SSH 命令点 ✓ 后，插件会只读查看反代配置，自动填好对外地址和回环端口（反代转到哪个空闲的本机端口就用哪个）；找不到时填公网 IP 和一个空闲端口，并告诉你要在反代里加的转发。反代需关闭响应缓冲（实时消息要用），非 443 端口须保留原始 Host（含端口号）。插件不改服务器上的任何配置，只保持 SSH 反向转发。",
+   "attachGuide": "输入 SSH 命令后点 ✓，插件会读取 nginx 或 Caddy 配置，回填对外地址和回环端口。找不到匹配项时会建议公网 IP 和空闲端口。插件不改服务器配置。反代需关闭响应缓冲，非 443 端口须保留含端口号的原始 Host。",
    "proxyHost": "对外地址（域名或 IP）",
    "proxyPort": "服务器回环端口",
    "attach": "登记服务器",
@@ -747,6 +755,7 @@
    "proxyPortHint": "回环端口请填 1024–65535 之间的整数。",
    "proxyHostAuto": "填好 SSH 命令并点 ✓ 后自动回填",
    "proxyPortAuto": "自动回填一个可用端口",
+   "proxyInspect": "读取反代配置并回填",
    "proxyReading": "正在读取服务器上的反代配置…",
    "proxyFound": "已从反代配置读出：{0} → 127.0.0.1:{1}",
    "proxyMissing": "反代里还没有转到空闲回环端口的 HTTPS 站点。请在反代里把 {0} 转到 127.0.0.1:{1}（关闭响应缓冲），再点连接。",
@@ -833,7 +842,8 @@
    "lanNone": "No LAN address found. Check that this computer is on Wi-Fi or Ethernet.",
    "lanConnect": "Use the LAN",
    "lanConfirm": "The gateway will listen on {0}, reachable by devices on the same network (pairing is still required). Continue?",
-   "serverGuide": "Use a blank Linux server you can SSH into, with ports 80 and 443 open to the internet. Enter one command that logs in without a password; the plugin installs Caddy, gets an HTTPS certificate and connects the server back to this computer.",
+   "serverGuide": "Use a blank Linux server with ports 80 and 443 open to the internet. The plugin installs Caddy, gets an HTTPS certificate and connects the server back to this computer.",
+   "sshAuth": "Use an SSH key or certificate. Local SSH aliases work too. Background connections cannot prompt for passwords. You can unlock a protected key with ssh-agent first.",
    "sshCommand": "SSH command",
    "sshHint": "Enter one command starting with ssh, for example ssh my-server.",
    "deploy": "Deploy to server",
@@ -851,7 +861,8 @@
    "serverMode": "Server type",
    "modeDeploy": "Blank server (auto deploy)",
    "modeAttach": "Existing proxy (forward only)",
-   "attachGuide": "Use this when the server already runs nginx, Caddy or another reverse proxy. After you check the SSH command (✓) the plugin reads the proxy configuration (read only) and fills in the public address and the loopback port it forwards to; if none is found it offers the public IP and a free port and tells you what to forward. The proxy must not buffer responses (live updates need it) and must keep the full Host header on non-443 ports. Nothing on the server is changed; the plugin only keeps an SSH reverse forward.",
+   "attachGuide": "Enter the SSH command and select ✓ to fill in the public address and loopback port from nginx or Caddy. If no site matches, the plugin suggests a public IP and a free port. It makes no server changes. Disable response buffering for live updates. On ports other than 443, keep the original Host header including the port.",
+   "proxyInspect": "Read proxy settings and fill in the fields",
    "proxyHost": "Public address (host or IP)",
    "proxyPort": "Server loopback port",
    "attach": "Register server",

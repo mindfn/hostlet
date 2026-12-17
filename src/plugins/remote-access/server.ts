@@ -39,12 +39,17 @@ function run(argv: string[], cwd: string, timeout: number, signal?: AbortSignal,
   }).finally(() => { clearTimeout(timer); signal?.removeEventListener('abort', kill); });
 }
 
-/** Connect once without a terminal, so a password prompt or an unknown host key fails with ssh's own message. */
+/** BatchMode suppresses prompts. Only give authentication advice when SSH reports an authentication failure. */
 export async function probe(args: string[], cwd: string, signal?: AbortSignal) {
   const result = await run([...args, 'true'], cwd, 30_000, signal);
   if (result.code !== 0) {
-    const reason = result.stderr.trim().split('\n').filter(Boolean).at(-1) ?? '未知错误';
-    throw new HttpError(409, '无法用这行命令登录服务器：' + reason + '。请先在终端里确认它能免密码登录。');
+    const reason = result.stderr.trim().split('\n').at(-1) ?? '';
+    const hint = /Permission denied \([^)]+\)\.?$/i.test(reason)
+      ? '请检查用户名和 SSH 密钥或证书。私钥有口令时，可先用 ssh-agent 解锁。'
+      : /Host key verification failed/i.test(reason)
+        ? '请在本机终端核对服务器的主机密钥指纹。'
+        : '请在本机终端运行同一条 SSH 命令，检查连接。';
+    throw new HttpError(409, 'SSH 连接失败' + (reason ? '（' + reason + '）' : '') + '。' + hint);
   }
 }
 
@@ -162,7 +167,7 @@ const remote = (script: string, ...params: string[]) =>
   ['printf', '%s', Buffer.from(script).toString('base64'), '|', 'base64', '-d', '|', 'sh', '-s', '--', ...params].join(' ');
 
 const REASONS: Record<string, string> = {
-  root: '登录用户不是 root，也不能免密码 sudo。请换成 root 或配置免密码 sudo。',
+  root: '当前账号没有自动部署所需的权限。自动部署需要 root 或能在后台运行 sudo 的账号。',
   package: '服务器上没有 apt、dnf 或 apk，无法自动安装 Caddy。',
   ports: '服务器的 80 或 443 端口已被{0}占用。服务器上已有网站时，请改用「已有反代」：让现有反代把一个子域转到回环端口，插件只负责转发。',
   config: 'Caddy 配置校验失败。',
@@ -196,7 +201,7 @@ echo HOSTLET_OK
 export async function portFree(args: string[], cwd: string, port: number, signal?: AbortSignal) {
   const result = await run([...args, remote(PORT_FREE, String(port))], cwd, 30_000, signal);
   if (result.output.includes('HOSTLET_ERROR busy')) throw new HttpError(409, '服务器上的端口 ' + port + ' 已被占用，请换一个回环端口');
-  if (result.code !== 0 || !result.output.includes('HOSTLET_OK')) throw new HttpError(409, '无法在服务器上检查端口，请确认这行命令能免密码登录');
+  if (result.code !== 0 || !result.output.includes('HOSTLET_OK')) throw new HttpError(409, '无法在服务器上检查端口 ' + port + '，请检查 SSH 连接和远程命令执行权限。');
 }
 
 export async function undeploy(args: string[], cwd: string) {
@@ -309,6 +314,6 @@ export function readInspect(output: string) {
 
 export async function inspect(args: string[], cwd: string, signal?: AbortSignal) {
   const result = await run([...args, remote(INSPECT)], cwd, 30_000, signal);
-  if (!result.output.includes('HOSTLET_SECTION end')) throw new HttpError(409, '无法读取服务器上的端口和反代配置，请确认这行命令能免密码登录');
+  if (!result.output.includes('HOSTLET_SECTION end')) throw new HttpError(409, '无法读取服务器上的端口和反代配置，请检查 SSH 连接和远程命令执行权限。');
   return readInspect(result.output);
 }
