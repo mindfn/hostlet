@@ -597,10 +597,36 @@ test('an SSH command line is split into plain arguments and refuses shell syntax
   const { sshCommand } = await import('../src/plugins/remote-access/server.ts');
   assert.deepEqual(sshCommand(' ssh  -p 2222 root@203.0.113.9 '), ['-p', '2222', 'root@203.0.113.9']);
   assert.deepEqual(sshCommand('ssh -oProxyJump=jump box'), ['-oProxyJump=jump', 'box']);
+  assert.deepEqual(sshCommand('ssh -i ~/.ssh/key -o CertificateFile=~/.ssh/key-cert.pub box'),
+    ['-i', '~/.ssh/key', '-o', 'CertificateFile=~/.ssh/key-cert.pub', 'box']);
   assert.deepEqual(sshCommand('ssh -lfrank -JGateway box'), ['-lfrank', '-JGateway', 'box'], 'attached option values are fine');
   for (const bad of ['scp box', 'ssh', 'ssh box; rm -rf /', 'ssh box | cat', 'ssh "box"', 'ssh -R 1:2:3 box', 'ssh -L8080:x:80 box', 'ssh -fN box', 'ssh -G box', 'ssh $(x)', 7]) {
     assert.throws(() => sshCommand(bad), { status: 400 }, String(bad));
   }
+});
+
+test('SSH diagnostics distinguish a closed connection, host verification, user authentication and remote checks', integration, async t => {
+  const { bin, dir } = await fixture(t);
+  const { probe, inspect, portFree } = await import('../src/plugins/remote-access/server.ts');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (!args.includes('BatchMode=yes')) throw new Error('interactive SSH');
+const reason = {
+  closed: 'Connection closed by 192.0.2.1 port 22',
+  host: 'Host key verification failed.',
+  denied: 'user@box: Permission denied (publickey,password).',
+}[args.at(-2)];
+if (reason) { console.error(reason); process.exitCode = 255; }
+`, { mode: 0o755 });
+  await assert.rejects(probe(['closed'], dir), (error: Error) => {
+    assert.match(error.message, /Connection closed by 192\.0\.2\.1 port 22/);
+    assert.doesNotMatch(error.message, /密码|口令|密钥|证书/);
+    return true;
+  });
+  await assert.rejects(probe(['host'], dir), /主机密钥/);
+  await assert.rejects(probe(['denied'], dir), /密钥或证书/);
+  await assert.rejects(inspect(['box'], dir), { status: 409, message: /^(?!.*密码).*反代配置/ });
+  await assert.rejects(portFree(['box'], dir, 24180), { status: 409, message: /^(?!.*密码).*检查端口/ });
 });
 
 test('a blank server is deployed through the SSH command, then forwarded to the gateway and undeployed', integration, async t => {
