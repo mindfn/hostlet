@@ -165,6 +165,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (!active) return [];
           const plans = related(active) ?? [];
           const sources = sourceFor(active, OWNER_ID);
+          if (!plans.length && !sources.length) return [];
           const planSources = plans.flatMap((plan) => {
             const source = plan.sourceMessageId ? ownerHistory.get(plan.sourceMessageId) : undefined;
             return source ? [source] : [];
