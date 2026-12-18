@@ -193,6 +193,7 @@ export function migratePlansV2OnStart(deps: {
           plan.waitSeq = seq;
           plan.waiting = {
             on: waitOn,
+            ...(w.accept === true ? { accept: true as const } : {}),
             why: w.why,
             since: w.since,
             seq,

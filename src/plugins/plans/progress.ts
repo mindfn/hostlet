@@ -369,6 +369,8 @@ export function planProgress(
     doneIds?: ReadonlySet<string>;
     patrol?: PatrolStore;
     openTarget?: (plan: Plan) => string;
+    isOwnerAcceptance?: (plan: Plan) => boolean;
+    hasPendingWaitCard?: (plan: Plan) => boolean;
   },
 ): PlanProgressReader {
   const { runtime } = ctx;
@@ -381,6 +383,16 @@ export function planProgress(
   const i18n = runtime.get('i18n');
   const patrol = opts?.patrol;
   const openTarget = opts?.openTarget ?? ((plan: Plan) => address.item('plans', plan.id));
+  const isOwnerAcceptance = opts?.isOwnerAcceptance ?? ((plan: Plan) =>
+    isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID && plan.waiting.accept === true);
+  const hasPendingWaitCard = opts?.hasPendingWaitCard ?? ((plan: Plan) => {
+    if (!isMemberWaiting(plan.waiting) || !plan.waiting.where) return false;
+    const msgId = plan.waiting.where.split('/')[1];
+    if (!msgId) return false;
+    const msg = runtime.get('messages').stored(msgId);
+    return !!msg && msg.deletedAt === undefined
+      && msg.parts.some((part) => part.type === 'card' && part.kind !== 'approval.plan-acceptance' && part.state === 'pending');
+  });
   const done = opts?.doneIds ?? new Set(plans.filter((plan) => plan.state === 'done').map((plan) => plan.id));
   const messages = new Map<string, Message | undefined>();
   const getMessage = (id: string) => {
@@ -466,8 +478,13 @@ export function planProgress(
 
   const evaluate = (plan: Plan, homeTopicId?: string): Observation => {
     const assignee = assigneeOf(plan);
+    const ownerAcceptance = plan.state === 'doing' && isOwnerAcceptance(plan);
     const handler = plan.state === 'doing'
-      ? (plan.waiting ? (isMemberWaiting(plan.waiting) ? plan.waiting.on : undefined) : assignee)
+      ? (plan.waiting
+        ? (isMemberWaiting(plan.waiting)
+          ? (plan.waiting.on === OWNER_ID ? (ownerAcceptance ? OWNER_ID : assignee) : plan.waiting.on)
+          : undefined)
+        : assignee)
       : undefined;
     const signals: PlanSignals = { ...(assignee ? { assignee } : {}), ...(handler ? { handler } : {}) };
     if (plan.at && topicArchived(topics.get(plan.at))) return { signals };
@@ -545,7 +562,7 @@ export function planProgress(
       if (curLevel >= 4) {
         return skipMemberHealthOwner ? {} : { ownerNotice: ownerNoticeSpec() };
       }
-      if (handler === OWNER_ID) {
+      if (handler === OWNER_ID || (isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID)) {
         return {
           escalate: { level: 4, target: OWNER_ID, role: 'owner', roundKey },
           ownerNotice: ownerNoticeSpec(),
@@ -723,6 +740,10 @@ export function planProgress(
       }
 
       // 1c. Scheduled (`until`) and standard wait clocks share the same 4-tier escalation path.
+      // Mid-task wait on the owner with a bound pending choice/approval card stays calm until answered (unless `until` is set).
+      if (waiting.on === OWNER_ID && !ownerAcceptance && hasPendingWaitCard(plan) && waiting.until === undefined) {
+        return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, roundKey };
+      }
       if (waiting.until !== undefined) {
         if (waiting.until > now) {
           return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until, roundKey };
@@ -892,6 +913,10 @@ export function watchPlanProgress(
     waitDue?(home: Topic, plan: Plan): void;
     /** An acceptance card or a returned delivery already has its own recipient. */
     hasSeparateNotice?(plan: Plan): boolean;
+    /** Whether a doing plan's owner wait is formal acceptance/closeout rather than a mid-task question. */
+    isOwnerAcceptance?(plan: Plan): boolean;
+    /** Whether a doing plan's waiting.where points to a pending non-acceptance card (choice/approval). */
+    hasPendingWaitCard?(plan: Plan): boolean;
     /** Plans whose turn has come: noted, with an arrangement, and ready/due. */
     ready?(plans: { topic: Topic; plan: Plan; rule: 'ready' | 'due' }[]): void;
   },
@@ -1057,6 +1082,8 @@ export function watchPlanProgress(
           const home = homeById.get(plan.id);
           return home ? openTarget(home, plan) : address.item('plans', plan.id);
         },
+        isOwnerAcceptance: update.isOwnerAcceptance,
+        hasPendingWaitCard: update.hasPendingWaitCard,
       });
       try {
         for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan, topic.id) });

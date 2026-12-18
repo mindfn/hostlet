@@ -125,12 +125,13 @@ const docField = {
 const waitingInput = {
   ...object({
     on: { type: 'string', member: true, description: '在等的成员或机主（与 check 二选一）' },
+    accept: { type: 'boolean', description: '仅 on 为机主且交付全部完成、无待选事项时填 true 发「确认结项」卡；中途确认勿填' },
     check: externalCheckInputSchema,
-    why: { type: 'string', description: '在等什么，一句话。等机主时写清要验什么，原样显示在确认卡上' },
+    why: { type: 'string', description: '在等什么，一句话' },
     until: { type: 'string', description: '预期恢复或超时时间（ISO）；等外部条件省略不催办' },
   }, ['why']),
   type: ['object', 'null'],
-  description: '声明卡点（等人 on / 等外部条件 check 二选一）；null 清除',
+  description: '声明卡点（等人 on / 等外部 check 二选一）；null 清除。中途等机主请先发提问卡并填 where，勿填 accept',
 } satisfies Schema;
 type Details = Pick<Plan, typeof textDetails[number]> & { prerequisites?: string[] };
 function editDetails(plan: Plan, input: Details) {
@@ -143,7 +144,7 @@ function editDetails(plan: Plan, input: Details) {
 }
 const planFields = {
   ...detailFields, dispatch: dispatchField, sourceDeleted: { type: 'boolean' },
-  jump: object({ kind: { type: 'string', enum: ['acceptance', 'current', 'handoff', 'receipt', 'source', 'document', 'work', 'home'] }, url: stringValue }, ['kind', 'url']),
+  jump: object({ kind: { type: 'string', enum: ['acceptance', 'card', 'current', 'handoff', 'receipt', 'source', 'document', 'work', 'home'] }, url: stringValue }, ['kind', 'url']),
   createdBy: stringValue,
   handler: stringValue,
   laterBucket: { type: 'string', enum: ['ready', 'conditions', 'parked'] },
@@ -157,7 +158,7 @@ const planFields = {
     what: { type: 'string', enum: stepKinds },
   }, ['at', 'by', 'what'])),
   topicId: stringValue, topic: stringValue, source: stringValue,
-  waiting: object({ on: stringValue, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
+  waiting: object({ on: stringValue, accept: { type: 'boolean' }, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
   reminder: { type: ['string', 'null'] },
   acceptance: acceptanceOutput, statement: stringValue,
   statementSource: object({ label: stringValue, url: stringValue }, ['label']),
@@ -477,6 +478,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       visibility: Message['visibility'];
       deleted: boolean;
       pendingAcceptance: boolean;
+      pendingCard: boolean;
     };
     const routingCache = new Map<string, { visibility: Message['visibility'] } | null>();
     const messageMetaCache = new Map<string, MessageMeta | null>();
@@ -827,6 +829,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         visibility: msg.visibility,
         deleted: msg.deletedAt !== undefined,
         pendingAcceptance: acceptancePart(msg)?.state === 'pending',
+        pendingCard: msg.parts.some((part) => part.type === 'card' && part.kind !== ACCEPTANCE_CARD && part.state === 'pending'),
       };
       if (messageMetaCache.size >= 50_000) messageMetaCache.clear();
       messageMetaCache.set(id, meta);
@@ -882,6 +885,30 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const meta = messageMeta(id);
       return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null);
     };
+    const hasPendingWaitCard = (plan: Plan, viewer = OWNER_ID): boolean => {
+      if (!isMemberWaiting(plan.waiting) || !plan.waiting.where) return false;
+      if (!availableMessage(plan.waiting.where, viewer)) return false;
+      const msgId = plan.waiting.where.split('/')[1];
+      return !!(msgId && messageMeta(msgId)?.pendingCard);
+    };
+    /**
+     * Only formal owner acceptance/closeout transfers `handler` to the owner and emits a plans card:
+     * - `'structured'`: unmet acceptance items exist, all are `by: 'owner'`, and all target versions are known.
+     * - `'confirm'`: caller explicitly declared `waiting.accept: true` (whole-delivery closeout confirmation).
+     * Mid-task owner waits (with or without a pending ask_choice/approval card) stay owned by the assignee.
+     */
+    const ownerAcceptanceMode = (plan: Plan): 'structured' | 'confirm' | undefined => {
+      if (plan.state !== 'doing' || !isMemberWaiting(plan.waiting) || plan.waiting.on !== OWNER_ID) return undefined;
+      if (hasPendingWaitCard(plan, OWNER_ID)) return undefined;
+      const pending = unmet(plan.acceptance, running);
+      const versions = pending.map(({ target }) => target?.plugin ? running.plugins[target.plugin] : target ? running.commit : null);
+      if (pending.length > 0 && pending.every((item) => item.by === 'owner') && !versions.includes(undefined)) {
+        return 'structured';
+      }
+      if (plan.waiting.accept === true) return 'confirm';
+      return undefined;
+    };
+    const isOwnerAcceptance = (plan: Plan): boolean => ownerAcceptanceMode(plan) !== undefined;
     /**
      * Where the plan stands now: the latest message on it by whoever holds it (the assignee, or the one it waits for),
      * the wait it declared, or the reminder about it; failing those, the handoff. The source stays in the source.
@@ -909,8 +936,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const cardMeta = cardId ? messageMeta(cardId) : null;
         if (isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
           && availableMessage(card, viewer) && cardMeta?.pendingAcceptance) return { kind: 'acceptance', url: card };
+        const waitWhere = plan.waiting?.where;
+        const waitId = waitWhere?.split('/')[1];
+        if (waitWhere && waitId && availableMessage(waitWhere, viewer) && messageMeta(waitId)?.pendingCard) {
+          return { kind: 'card', url: waitWhere };
+        }
         const now = currentPlace(plan, working, assignee, viewer);
-        if (now && now.what !== 'started') return { kind: now.where === card ? 'acceptance' : 'current', url: now.where! };
+        if (now && now.what !== 'started') return { kind: now.where === card && cardMeta?.pendingAcceptance ? 'acceptance' : 'current', url: now.where! };
       }
       if (working?.deletedAt === null && floor?.startsWith(address.topic(working.id) + '/') && availableMessage(floor, viewer)) return { kind: 'handoff', url: floor };
       if (receipt && availableMessage(receipt, viewer)) return { kind: 'receipt', url: receipt };
@@ -1140,6 +1172,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 }
               : {
                   on: waiting.on,
+                  ...(waiting.accept === true ? { accept: true as const } : {}),
                   why: waiting.why,
                   since: waiting.since,
                   seq: waiting.seq ?? 1,
@@ -1166,7 +1199,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const laterFallback = plan.state === 'later' && !signals?.laterBucket
             ? laterReadiness(plan, ledger.doneIds()) : undefined;
           const handler = plan.state === 'doing'
-            ? (plan.waiting ? (isMemberWaiting(plan.waiting) ? plan.waiting.on : undefined) : assignee)
+            ? (plan.waiting
+              ? (isMemberWaiting(plan.waiting)
+                ? (plan.waiting.on === OWNER_ID ? (ownerAcceptanceMode(plan) ? OWNER_ID : assignee) : plan.waiting.on)
+                : undefined)
+              : assignee)
             : undefined;
           const fullView = {
             ...base,
@@ -1220,9 +1257,27 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         own = was;
       }
     };
+    const wakeAssigneeOnReturn = (plan: Plan, byId: string, reason?: string) => {
+      const assignee = assigneeOf(plan);
+      if (!assignee || assignee === byId || !plan.at) return;
+      const work = topics.get(plan.at);
+      if (!work || work.archivedAt !== null || work.deletedAt !== null) return;
+      const member = members.get(assignee);
+      if (!member?.enabled || !members.acceptsDelivery(assignee) || !a2a.worksIn(work.id, assignee)) return;
+      const whyLine = reason?.trim() ? `（${reason.trim()}）` : '';
+      try {
+        quietly(() => a2a.send({
+          topicId: work.id, from: sender, targets: [assignee], requireRecipient: true,
+          content: `@${member.handle} 规划${planLink(plan)}的等待已由 ${nameOf(byId)} 结束${whyLine}，请继续推进。`,
+        }));
+      } catch (error) {
+        ctx.runtime.onError('plans return wake ' + plan.id, error);
+      }
+    };
     // The channel card is the handoff and receipt. The plan only keeps its address and the results of its checks.
     const acceptanceCard = (home: Topic, plan: Plan): NewCard | undefined => {
-      if (plan.state !== 'doing' || !isMemberWaiting(plan.waiting) || plan.waiting.on !== OWNER_ID || !plan.at) return;
+      const mode = ownerAcceptanceMode(plan);
+      if (!mode || !plan.at || !isMemberWaiting(plan.waiting)) return;
       const work = topics.get(plan.at);
       if (home.archivedAt !== null || home.deletedAt !== null || work?.archivedAt !== null || work.deletedAt !== null) return;
       const pending = unmet(plan.acceptance, running);
@@ -1230,13 +1285,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const assignee = assigneeOf(plan);
       const versions = pending.map(({ target }) => target?.plugin ? running.plugins[target.plugin] : target ? running.commit : null);
       const request = plan.waiting.where && availableMessage(plan.waiting.where, OWNER_ID) ? plan.waiting.where : undefined;
-      // A wait asked on a card (a choice, an approval) is answered there: that card is the owner's entry, and no closeout
-      // or confirmation card is put beside it until it is answered.
-      const asked = request ? messages.stored(request.split('/')[1]!) : undefined;
-      if (asked?.parts.some((part) => part.type === 'card' && part.state === 'pending')) return;
-      // A plan waiting on the owner always has a card. Only owner items with known versions are checked one by one;
-      // otherwise the owner confirms the whole delivery, and any item still open for others is listed on the card.
-      if (!pending.length || pending.some((item) => item.by !== 'owner') || versions.includes(undefined)) {
+      if (mode === 'confirm') {
         // Every item still open is on the card, and its exact wording is in the card data: a changed item is a new revision.
         const open = pending;
         return {
@@ -1257,7 +1306,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         };
       }
       return {
-        kind: ACCEPTANCE_CARD, title: `结项验收 · ${plan.title}`, by: assigneeOf(plan),
+        kind: ACCEPTANCE_CARD, title: `结项验收 · ${plan.title}`, by: assignee,
         body: [planLink(plan), plan.waiting.why, statement && link('打开验收声明', statement)].filter(Boolean).join('\n\n'),
         items: pending.map((item, index) => ({
           id: item.id, title: item.result,
@@ -1326,7 +1375,35 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (!sameAcceptanceCard(card, wanted)) cards.update(previous!.id, wanted);
           return;
         }
-        cards.close(previous!.id, '规划已更新，当前无需在这张卡上验收');
+        const legacyConfirm = card.data?.confirm === true
+          && plan.state === 'doing'
+          && isMemberWaiting(plan.waiting)
+          && plan.waiting.on === OWNER_ID
+          && plan.waiting.accept !== true
+          && !hasPendingWaitCard(plan, OWNER_ID);
+        cards.close(
+          previous!.id,
+          legacyConfirm
+            ? '规则已更新：中途等机主不再自动发「确认结项」卡，已清除旧等待并交回负责人'
+            : '规划已更新，当前无需在这张卡上验收',
+        );
+        if (legacyConfirm) {
+          const reason = '旧规则自动发出的「确认结项」卡已关闭，请改发提问卡（ask_choice / 审批卡）并绑 where，或确认全部完成后显式传 waiting.accept: true 交验';
+          const next: Plan = {
+            ...plan,
+            trail: [...plan.trail, {
+              at: Date.now(), by: sender.id, what: 'continued',
+              where: address.message(previous!.topicId, previous!.id),
+              why: reason,
+            }],
+          };
+          delete next.waiting;
+          delete next.reminder;
+          delete next.reminderSeq;
+          replace(home, plan, next);
+          wakeAssigneeOnReturn(next, sender.id, reason);
+          return;
+        }
       }
       if (!wanted) return;
       const work = plan.at!;
@@ -1518,7 +1595,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           `- 出处：${sources.join('；')}`,
           ...(plan.statement ? [`- 临时验收声明：${plan.statement}`] : []),
           ...(unmet(plan.acceptance, running).length ? [`- 验收项（全部通过才能标 done，结果用 plan_set 的 check 记录）：`, ...unmet(plan.acceptance, running).map((item) => `  - ${acceptanceLine(item, running)}`)] : []),
-          `- 交给别人等待复核、验收或答复时，用 plan_set 的 waiting: { on, why } 声明，恢复推进时填 waiting: null。`,
+          `- 等别人复核或答复时用 plan_set 的 waiting: { on, why } 声明，恢复时填 waiting: null；中途需机主确认或做选择时，自行发 ask_choice / 审批卡并用 where 绑到该卡（职责仍在负责人，不发结项卡）；仅交付全部完成、前后一致且无待机主选择事项时，才传 waiting: { on, why, accept: true } 交验结项（仅剩结构化机主验收项时自动发验收卡）。`,
           `- 合入或上线验收后，用 plan_set 回写同一条 ${plan.id} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
         ].join('\n'),
       };
@@ -1678,7 +1755,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const openPlans = filtered
             .filter(({ topic: home, plan }) => OPEN.includes(plan.state) && !planArchived(topics, home, plan))
             .map(({ plan }) => plan);
-          if (openPlans.length) read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds(), patrol });
+          if (openPlans.length) read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, {
+            doneIds: ledger.doneIds(), patrol, isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
+          });
         }
         const opts = { ...(summary ? { summary: true } : {}), busyCache: new Map<string, boolean>() };
         try {
@@ -1735,7 +1814,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (useTracker && progressTracker!.initialized()) {
             signals = progressTracker!.signalsFor(plan);
           } else {
-            const read = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds(), patrol });
+            const read = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, {
+              doneIds: ledger.doneIds(), patrol, isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
+            });
             try {
               signals = read(plan).signals;
             } finally {
@@ -1751,23 +1832,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     let externalCheckStopped = false;
     const seedExternalCheck = (planId: string, seq: number, delayMs: number) => {
       externalCheckSchedule.set(planId, { seq, nextAt: Date.now() + delayMs, failures: 0, inFlight: false });
-    };
-    const wakeAssigneeOnReturn = (plan: Plan, byId: string, reason?: string) => {
-      const assignee = assigneeOf(plan);
-      if (!assignee || assignee === byId || !plan.at) return;
-      const work = topics.get(plan.at);
-      if (!work || work.archivedAt !== null || work.deletedAt !== null) return;
-      const member = members.get(assignee);
-      if (!member?.enabled || !members.acceptsDelivery(assignee) || !a2a.worksIn(work.id, assignee)) return;
-      const whyLine = reason?.trim() ? `（${reason.trim()}）` : '';
-      try {
-        quietly(() => a2a.send({
-          topicId: work.id, from: sender, targets: [assignee], requireRecipient: true,
-          content: `@${member.handle} 规划${planLink(plan)}的等待已由 ${nameOf(byId)} 结束${whyLine}，请继续推进。`,
-        }));
-      } catch (error) {
-        ctx.runtime.onError('plans return wake ' + plan.id, error);
-      }
     };
     // When a non-acceptance card referenced by `plan.waiting.where` is answered, clear that handoff's wait and wake the assignee.
     ctx.on('message.changed', ({ message }) => {
@@ -1815,13 +1879,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }, ['id']),
       output: planOutput, sdk: true,
       http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
-      async run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null; waiting?: { on?: string; check?: ExternalCheckInput; why: string; until?: string } | null;
+      async run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null; waiting?: { on?: string; accept?: boolean; check?: ExternalCheckInput; why: string; until?: string } | null;
         acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
         // Pre-validate and run initial probe for external condition waits before mutating state.
         let probedExternal: { spec: ExternalCheckSpec; why: string; until?: number } | undefined;
         if (args.waiting && args.waiting.check !== undefined) {
           if (args.waiting.on !== undefined) {
             throw new HttpError(400, '声明等待时 on（成员/机主）与 check（外部条件）只能二选一');
+          }
+          if (args.waiting.accept !== undefined) {
+            throw new HttpError(400, '等待外部条件时不能设置 accept');
           }
           const pre = find(args.id);
           const prePlan = pre.plan;
@@ -2013,6 +2080,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               const on = args.waiting.on, waitWhy = args.waiting.why.trim();
               if (!on) throw new HttpError(400, '声明等待时请二选一提供 on（成员/机主）或 check（外部条件）');
               if (!waitWhy || on === assignee) throw new HttpError(400, '请填写正在等的其他成员与原因');
+              const accept = args.waiting.accept === true ? true : undefined;
+              if (accept && on !== OWNER_ID) {
+                throw new HttpError(400, '只有等机主最终交验结项时才能设置 accept: true');
+              }
+              const explicitWaitMsgId = explicitWaitWhere?.split('/')[1];
+              if (accept && explicitWaitMsgId && messageMeta(explicitWaitMsgId)?.pendingCard) {
+                throw new HttpError(400, '已绑定待答提问卡或审批卡时不能同时设置 accept: true，请等机主在该卡作答后再交验');
+              }
               const rawUntil = args.waiting.until?.trim();
               const until = rawUntil ? parseIsoTime(rawUntil) : undefined;
               if (rawUntil && until === undefined) throw new HttpError(400, '等待到期时间请填写有效的 ISO 日期时间');
@@ -2023,12 +2098,18 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 if (!members.acceptsDelivery(on)) throw new Error(`成员 ${targetMember.name} 未声明接收消息`);
                 if (!a2a.worksIn(work.id, on)) throw new Error(`成员 ${targetMember.name} 不在这个主题的成员里`);
               }
-              const sameWait = isMemberWaiting(plan.waiting) && plan.waiting.on === on && plan.waiting.why === waitWhy;
+              const sameWait = isMemberWaiting(plan.waiting)
+                && plan.waiting.on === on
+                && plan.waiting.why === waitWhy
+                && (plan.waiting.accept === true) === (accept === true)
+                && (explicitWaitWhere === undefined || plan.waiting.where === explicitWaitWhere);
               if (!sameWait) {
                 const seq = (plan.waitSeq ?? 0) + 1;
                 next.waitSeq = seq;
                 next.waiting = {
-                  on, why: waitWhy, since: step.at, seq,
+                  on,
+                  ...(accept ? { accept: true as const } : {}),
+                  why: waitWhy, since: step.at, seq,
                   ...(until !== undefined ? { until } : {}),
                   ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}),
                 };
@@ -2136,7 +2217,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const waitText = !plan.waiting ? ''
           : isExternalWaiting(plan.waiting)
             ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}（每 ${plan.waiting.check.everyMinutes ?? 5} 分钟检查，满足后${(plan.waiting.check.onMet ?? 'done') === 'wake' ? '唤醒负责人' : '自动结项'}）${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
-            : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
+            : plan.waiting.on === OWNER_ID && plan.waiting.accept === true
+              ? `已提交机主确认结项：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
+              : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
         return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${waitText}`;
       },
     });
@@ -2177,7 +2260,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     ctx.note('session.init', { title: '规划的基本原则：什么事要记、怎么流转和收口', when: '每段会话开头' });
     ctx.hook('session.init', () => [
       '延后要做的事和当轮接下的机主改动请求，带原消息出处登记规划。',
-      '从交办到结项沿用原规划编号。结项附回执，需要验收时查工具说明。',
+      '从交办到结项沿用原规划编号。结项附回执；中途等机主自发提问卡，需要验收时查工具说明。',
     ].join('\n'));
     // Each turn of a member on a plan it follows here lists the acceptance items not passed yet.
     ctx.hook('turn.init', ({ topicId, member, append }) => {
@@ -2560,7 +2643,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             const place = deliveryPlace(plan, on);
             if (place) {
               if (evidence) {
-                const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on, { doneIds: ledger.doneIds() });
+                const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on, {
+                  doneIds: ledger.doneIds(), isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
+                });
                 let isAnswered = false;
                 try { isAnswered = !!checkAnswered(plan).answered; } finally { checkAnswered.close(); }
                 if (isAnswered) {
@@ -2789,7 +2874,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
       }
       {
-        const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on);
+        const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on, {
+          isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
+        });
         let isAnswered = false;
         try { isAnswered = !!checkAnswered(plan).answered; } finally { checkAnswered.close(); }
         if (isAnswered) {
@@ -2820,15 +2907,18 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const openNoticeTarget = (home: Topic, plan: Plan): string => {
       const working = plan.at ? topics.get(plan.at) : undefined;
       const jump = jumpTo(home, plan, working, undefined, undefined, assigneeOf(plan), OWNER_ID);
-      if (jump.kind === 'acceptance') return jump.url;
+      if (jump.kind === 'acceptance' || jump.kind === 'card') return jump.url;
       if (plan.waiting && jump.kind === 'current') return jump.url;
       return address.item('plans', plan.id);
     };
     if (!hostHome.checkOnly) progressTracker = watchPlanProgress(ctx, sender, ledger, patrol, openNoticeTarget, attentionMs, {
+      isOwnerAcceptance,
+      hasPendingWaitCard: (plan) => hasPendingWaitCard(plan, OWNER_ID),
       ready() { void startReady(); },
       waitDue(_home, plan) { void handleWaitingWake(plan.id, 'due'); },
       hasSeparateNotice(plan) {
         if (acceptancePart(messages.get(acceptancePlace(plan)?.split('/')[1] ?? ''))?.state === 'pending') return true;
+        if (hasPendingWaitCard(plan, OWNER_ID)) return true;
         const state = blockedWaits.forWait(plan)?.fact.state;
         return state === 'escalated' || state === 'returned';
       },

@@ -98,7 +98,9 @@ export default function (ui) {
   function hlPlanHandler(p) {
     if (p.state !== 'doing') return '';
     if (p.waiting && p.waiting.check) return '';
-    return p.handler || p.waiting?.on || p.assignee || '';
+    if (p.handler) return p.handler;
+    if (p.waiting?.on === 'owner' && p.waiting.accept !== true) return p.assignee || '';
+    return p.waiting?.on || p.assignee || '';
   }
   function hlPlanLaterBucket(p) {
     if (p.laterBucket) return p.laterBucket;
@@ -439,14 +441,17 @@ export default function (ui) {
   }
   function hlPlanGoMeta(p) {
     if (p.state === 'doing' && p.jump?.kind === 'acceptance' && p.jump.url) {
-      return { acceptance: true, icon: 'tasks', label: t('goAcceptance'), addr: p.jump.url };
+      return { direct: true, icon: 'tasks', label: t('goAcceptance'), addr: p.jump.url };
+    }
+    if (p.state === 'doing' && p.jump?.kind === 'card' && p.jump.url) {
+      return { direct: true, icon: 'jump', label: t('goCard'), addr: p.jump.url };
     }
     const workTopicId = p.state === 'later' ? '' : (p.place?.topicId || (p.at && ui.topicById(p.at) ? p.at : ''));
     const targetTopicId = workTopicId || p.topicId;
-    const floorKind = p.state !== 'later' && (p.jump?.kind === 'current' || p.jump?.kind === 'handoff' || p.jump?.kind === 'receipt' || p.jump?.kind === 'acceptance');
+    const floorKind = p.state !== 'later' && (p.jump?.kind === 'current' || p.jump?.kind === 'handoff' || p.jump?.kind === 'receipt' || p.jump?.kind === 'acceptance' || p.jump?.kind === 'card');
     const floorOk = !!(targetTopicId && floorKind && p.jump?.url && p.jump.url.startsWith('chat-' + targetTopicId + '/'));
     return {
-      acceptance: false,
+      direct: false,
       icon: 'chat',
       label: workTopicId ? t('discussWork') : t('discussHome'),
       addr: floorOk ? p.jump.url : targetTopicId ? 'chat-' + targetTopicId : '',
@@ -487,6 +492,9 @@ export default function (ui) {
     const stalled = p.activity?.kind === 'stalled' && ['idle', 'unstarted'].includes(p.activity.reason);
     const handler = hlPlanHandler(p);
     const externalCheck = p.waiting?.check || null;
+    const ownerMidWait = !!(p.waiting && !externalCheck && p.waiting.on === 'owner' && handler !== 'owner');
+    const handlerName = handler
+      ? (!rowReads.enabled(handler) ? t('memberDisabled', rowReads.name(handler)) : rowReads.name(handler)) : '';
     const waitingWho = p.waiting && !externalCheck
       ? (!rowReads.enabled(p.waiting.on) ? t('memberDisabled', rowReads.name(p.waiting.on)) : rowReads.name(p.waiting.on)) : '';
     const waitingWhy = p.waiting
@@ -495,7 +503,9 @@ export default function (ui) {
     const externalAction = externalCheck ? t(externalCheck.onMet === 'wake' ? 'externalOnMetWake' : 'externalOnMetDone') : '';
     const declared = externalCheck
       ? t('externalWaiting', externalLabel, [waitingWhy, externalAction].filter(Boolean).join(' · '))
-      : p.waiting ? t('handlerWaiting', waitingWho, waitingWhy) : '';
+      : ownerMidWait
+        ? (handlerName ? t('handlerWaitingOwner', handlerName, waitingWhy) : t('waitingOwner', waitingWhy))
+        : p.waiting ? t('handlerWaiting', waitingWho, waitingWhy) : '';
     const escalated = p.escalation && p.escalation.level >= 2 ? t('escalatedBadge') : '';
     const detail = [declared || p.activity?.detail || (reason && t(reason)), escalated].filter(Boolean).join(' · ');
     const activity = p.activity && t(
@@ -906,7 +916,7 @@ export default function (ui) {
     if (!plan) { ui.toast(t('notFound')); return; }
     const nav = hlPlanGoMeta(plan);
     if (!nav.addr) return;
-    if (nav.acceptance) { ui.go(nav.addr); return; }
+    if (nav.direct) { ui.go(nav.addr); return; }
     ui.go(nav.addr, function () { hlPlanPrefillComposer(plan); });
   };
   actions.hlPlanDone = function ({ id }) {
