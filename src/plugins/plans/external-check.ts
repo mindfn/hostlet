@@ -41,7 +41,7 @@ export interface ExternalCheckSpec {
   by: string;
 }
 
-export type MemberWaiting = { on: string; check?: undefined; why: string; since: number; seq: number; until?: number; where?: string };
+export type MemberWaiting = { on: string; accept?: true; check?: undefined; why: string; since: number; seq: number; until?: number; where?: string };
 export type ExternalWaiting = { check: ExternalCheckSpec; on?: undefined; why: string; since: number; seq: number; until?: number; where?: string };
 export type Waiting = MemberWaiting | ExternalWaiting;
 export const isExternalWaiting = (waiting?: Waiting): waiting is ExternalWaiting =>

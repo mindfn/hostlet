@@ -14528,6 +14528,25 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   await nav.run("S.dialog.on()");
   const clearWaitPatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
   assert.deepEqual([clearWaitPatch.path, clearWaitPatch.body], ['/api/plans/plan_ext', { waiting: null }]);
+
+  // Mid-task wait on owner keeps handler as assignee, stays out of `st:owner` ("等你"), and shows "当前处理人：<负责人> · 等机主处理：<why>".
+  nav.run(`
+    __plans.push({
+      id: 'plan_mid_owner', title: '形象与物理动作首版预览', state: 'doing', topicId: 'top_p', topic: '规划',
+      at: 'top_p', assignee: 'mem_bob', handler: 'mem_bob', source: 'lang：「做一版看看」', from: { message: 'chat-top_p/msg_mid' },
+      jump: { kind: 'card', url: 'chat-top_p/msg_choice1' }, prerequisites: [], createdBy: 'mem_ann',
+      waiting: { on: 'owner', why: '出了一版动作请看看', since: 1733000001000, seq: 1, where: 'chat-top_p/msg_choice1' },
+      activity: { kind: 'waiting', reason: 'declared' },
+      trail: [{ at: 1733000000000, by: 'mem_ann', what: 'noted' }, { at: 1733000000000, by: 'mem_bob', what: 'started', assignee: 'mem_bob' }],
+    });
+    CHANGES['plugin:plans/hlPlansGroupBy']({ target: { value: 'status' } });
+    A['plugin:plans/hlPlansState']({ v: 'doing' });
+  `);
+  const midGroups = JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => [g.key, g.items.map((r) => r.id)]))`));
+  assert.equal(midGroups.find((g: unknown[]) => g[0] === 'st:owner')[1].includes('plan_mid_owner'), false, 'mid-task owner wait must not enter "等你"');
+  assert.equal(midGroups.find((g: unknown[]) => g[0] === 'st:member')[1].includes('plan_mid_owner'), true);
+  const midDoingHtml = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
+  assert.match(midDoingHtml, /当前处理人：Bob · 等机主处理：出了一版动作请看看/);
 });
 
 test('plans row-tail quick jump separates pending acceptance cards from topic jump with composer reference prefill', async () => {
@@ -14552,8 +14571,17 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'owner',
         from: { message: 'chat-top_home/msg_src1' }, source: '原话 1',
         jump: { kind: 'acceptance', url: 'chat-top_work/msg_card1' }, prerequisites: [],
-        waiting: { on: 'owner', why: '等待验收', since: 1000, seq: 1 },
+        waiting: { on: 'owner', accept: true, why: '等待验收', since: 1000, seq: 1 },
         trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+      },
+      {
+        id: 'plan_mid_card', title: '中途提问选项卡', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
+        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1150 },
+        createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
+        from: { message: 'chat-top_home/msg_src_card' }, source: '原话 卡',
+        jump: { kind: 'card', url: 'chat-top_work/msg_choice_card' }, prerequisites: [],
+        waiting: { on: 'owner', why: '请选方案 A/B', since: 1150, seq: 1, where: 'chat-top_work/msg_choice_card' },
+        trail: [{ at: 1100, by: 'mem_ann', what: 'noted' }, { at: 1120, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
         id: 'plan_floor', title: '有活跃楼 [v2]', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
@@ -14630,6 +14658,13 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
   assert.deepEqual([accRow.goIcon, accRow.goLabel, accRow.go], ['tasks', '去验收卡', 'chat-top_work/msg_card1']);
   nav.run("A['plugin:plans/hlPlanGo']({ id: 'plan_acc' });");
   assert.equal(nav.run("__opens.at(-1).addr"), 'chat-top_work/msg_card1');
+  assert.deepEqual([nav.run("__composer.value"), nav.run("__composer.events"), nav.run("__focused.length")], ['', 0, 0]);
+
+  // 1b. Doing + pending non-acceptance choice/approval card -> jump icon, direct jump, no composer prefill.
+  const cardRow = rowOf('doing', 'plan_mid_card');
+  assert.deepEqual([cardRow.goIcon, cardRow.goLabel, cardRow.go], ['jump', '去待答卡片', 'chat-top_work/msg_choice_card']);
+  nav.run("A['plugin:plans/hlPlanGo']({ id: 'plan_mid_card' });");
+  assert.equal(nav.run("__opens.at(-1).addr"), 'chat-top_work/msg_choice_card');
   assert.deepEqual([nav.run("__composer.value"), nav.run("__composer.events"), nav.run("__focused.length")], ['', 0, 0]);
 
   // 2. Doing + active floor -> chat icon, work topic floor jump + prefilled plan reference with bracket escaping.

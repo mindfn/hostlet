@@ -172,7 +172,7 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
   assert.equal(t.history(child.id)[0], [
     `user: 开始做一条规划：「第一件」（${first}）`, `- 它记在主题「提的地方」（${home.id}）里。`,
     `- 出处：[用户：「这个以后再做」](#chat-${home.id}/${raised.id})，消息编号 ${raised.id}，用 message_get 读全文`,
-    '- 交给别人等待复核、验收或答复时，用 plan_set 的 waiting: { on, why } 声明，恢复推进时填 waiting: null。',
+    '- 等别人复核或答复时用 plan_set 的 waiting: { on, why } 声明，恢复时填 waiting: null；中途需机主确认或做选择时，自行发 ask_choice / 审批卡并用 where 绑到该卡（职责仍在负责人，不发结项卡）；仅交付全部完成、前后一致且无待机主选择事项时，才传 waiting: { on, why, accept: true } 交验结项（仅剩结构化机主验收项时自动发验收卡）。',
     `- 合入或上线验收后，用 plan_set 回写同一条 ${first} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
   ].join('\n'));
   assert.match(t.history(child.id)[1]!, /^pat: /);
@@ -1336,7 +1336,7 @@ test('a blocked post under a deferred wait stays held and a superseding owner de
   assert.match(refused, /接力深度/);
   const fact = () => t.a2a.blockedHandoffs(topic.id, bob.id)[0]!;
   assert.deepEqual([fact().kind, fact().state, fact().remaining], ['post', 'pending', [pat.id]]);
-  await setWait({ on: '@me', why: 'Approve the revised scope' });
+  await setWait({ on: '@me', accept: true, why: 'Approve the revised scope' });
   await until(() => fact().state === 'handled', 'superseded review to leave the queue');
   assert.ok(!t.a2a.unread(topic.id).some((item) => item.memberId === pat.id));
   assert.equal(kept(t, topic.id)[0]!.waiting?.on, 'owner');
@@ -1458,7 +1458,7 @@ test('each owner wait gets its own card in the work topic, while a stalled assig
   const idle = await start('No active work');
   const patch = (p: Plan, body: unknown) => api(t, 'PATCH', '/api/plans/' + p.id, body);
   for (const plan of waits) {
-    const { status, body } = await patch(plan, { waiting: { on: 'owner', why: '待机主验收' } });
+    const { status, body } = await patch(plan, { waiting: { on: 'owner', accept: true, why: '待机主验收' } });
     assert.equal(status, 200, JSON.stringify(body));
   }
   const list = () => api(t, 'GET', '/api/plans');
@@ -1515,7 +1515,7 @@ test('a plan waiting on the owner without acceptance items gets a confirmation c
   const stored = (id: string) => kept(t, topic.id).find((p) => p.id === id)!;
 
   const accepted = await start('Phone check');
-  await api(t, 'PATCH', '/api/plans/' + accepted, { waiting: { on: 'owner', why: '在 iPhone 上刷新 PWA，主屏图标应是新图标' } });
+  await api(t, 'PATCH', '/api/plans/' + accepted, { waiting: { on: 'owner', accept: true, why: '在 iPhone 上刷新 PWA，主屏图标应是新图标' } });
   await until(() => !!cardOf(accepted), 'the confirmation card');
   const card = cardOf(accepted)!;
   const part = card.parts[0]!;
@@ -1529,7 +1529,7 @@ test('a plan waiting on the owner without acceptance items gets a confirmation c
   assert.equal(stored(accepted).trail.at(-1)!.why, '机主确认结项');
 
   const returned = await start('Unclear check');
-  await api(t, 'PATCH', '/api/plans/' + returned, { waiting: { on: 'owner', why: '待机主验收' } });
+  await api(t, 'PATCH', '/api/plans/' + returned, { waiting: { on: 'owner', accept: true, why: '待机主验收' } });
   await until(() => !!cardOf(returned), 'the second card');
   assert.equal((await answer(cardOf(returned)!.id, false, '不清楚要验什么，写清入口和步骤')).status, 200);
   await until(() => !stored(returned).waiting, 'sending back clears the wait');
@@ -1551,7 +1551,7 @@ test('a confirmation card lists every open item, takes a new revision when one c
   ] });
   const id = body.id as string;
   await api(t, 'POST', '/api/plans/' + id + '/start', { topic: topic.id, member: ann.id });
-  await api(t, 'PATCH', '/api/plans/' + id, { waiting: { on: 'owner', why: '看一下控制台' } });
+  await api(t, 'PATCH', '/api/plans/' + id, { waiting: { on: 'owner', accept: true, why: '看一下控制台' } });
   const card = () => cards.pending({ topicId: topic.id }).find((m) => m.parts[0]?.type === 'card');
   await until(() => !!card(), 'the confirmation card');
   const first = card()!, part = first.parts[0]!;
@@ -1695,24 +1695,30 @@ test('a member working in the plan topic can say it waits for the owner; the row
   const question = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '@me 用哪家 ASR？#plans/' + noted.id });
   assert.match(await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@me', why: '等 lang 选 ASR 服务' }, where: question.id }), /选 ASR 服务/);
   const plan = await get();
-  assert.deepEqual([plan.handler, plan.assignee, plan.waiting.on], ['owner', ann.id, 'owner']);
-  // The owner's card carries the question; the row jumps to the card, which links back to where it was asked.
+  // Mid-task wait on owner keeps handler as assignee and emits no confirmation card.
+  assert.deepEqual([plan.handler, plan.assignee, plan.waiting.on], [ann.id, ann.id, 'owner']);
+  assert.deepEqual(plan.jump, { kind: 'current', url: address.message(work.id, question.id) });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(!t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card')),
+    'mid-task owner wait does not emit a confirmation card');
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '先做别的 #plans/' + noted.id, replyTo: root });
+  assert.equal((await get()).jump.url, address.message(work.id, question.id), 'a later word in passing does not move it');
+
+  // Plain chatter on the floor does not clear the wait; explicit accept: true switches handler to owner and emits the closeout card.
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '还在看', replyTo: question.id });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await get()).waiting.on, 'owner');
+  assert.match(await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@me', accept: true, why: 'ASR 方案已全部落地，请确认结项' }, where: question.id }), /已提交机主确认结项/);
+  assert.equal((await get()).handler, 'owner');
   let cardUrl = '';
   for (let i = 0; i < 100 && !cardUrl; i++) {
     const now = await get();
     if (now.jump.kind === 'acceptance') cardUrl = now.jump.url;
     else await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.ok(cardUrl, 'the row jumps to the owner card');
+  assert.ok(cardUrl, 'explicit accept: true jumps to the owner confirmation card');
   const cardPart = t.messages.get(cardUrl.split('/')[1])!.parts[0];
-  assert.ok(cardPart?.type === 'card' && cardPart.body!.includes('等 lang 选 ASR 服务') && cardPart.body!.includes(question.id));
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '先做别的 #plans/' + noted.id, replyTo: root });
-  assert.equal((await get()).jump.url, cardUrl, 'a later word in passing does not move it');
-
-  // Plain chatter on the floor does not clear the wait; explicit waiting: null clears it and wakes assignee.
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '还在看', replyTo: question.id });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal((await get()).waiting.on, 'owner');
+  assert.ok(cardPart?.type === 'card' && cardPart.body!.includes('ASR 方案已全部落地') && cardPart.body!.includes(question.id));
   await api(t, 'PATCH', `/api/plans/${noted.id}`, { waiting: null });
   assert.equal((await get()).waiting, undefined);
   assert.equal((await get()).handler, ann.id);
@@ -1905,7 +1911,7 @@ test('the closeout card carries the statement, returns work to the assignee and 
   await set({ member: pat.id });
   assert.equal(notices().length, 1, 'repeating a transfer does not notify the previous assignee');
 
-  await set({ waiting: { on: 'owner', why: '请验工作台' }, where: handoff.body.jump.url.split('/')[1] });
+  await set({ waiting: { on: 'owner', accept: true, why: '请验工作台' }, where: handoff.body.jump.url.split('/')[1] });
   await until(() => pending().length === 1, 'the owner gets a confirmation card at once');
   const early = currentCard();
   assert.ok(early.part.title?.startsWith('确认结项'));
@@ -3826,7 +3832,9 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(!t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card')),
     'a wait asked on a pending card keeps that card as the only entry: no confirmation card on top');
-  assert.equal((await api(t, 'GET', '/api/plans')).body[0].jump.url, address.message(work.id, cardMsg.id), 'the row jumps to the question card');
+  const listedCardWait = (await api(t, 'GET', '/api/plans')).body[0];
+  assert.equal(listedCardWait.handler, ann.id, 'mid-task choice card wait keeps handler as assignee');
+  assert.deepEqual(listedCardWait.jump, { kind: 'card', url: address.message(work.id, cardMsg.id) }, 'the row jumps directly to the pending question card');
 
   // Owner answers the choice card -> waiting clears automatically and wakes Ann!
   const cardPart = cardMsg.parts.find((p) => p.type === 'card');
@@ -3858,7 +3866,9 @@ test('a wait asked on a pending choice card is never bypassed by a closeout card
   await new Promise((resolve) => setTimeout(resolve, 50));
   const planCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card'));
   assert.equal(planCards().length, 0, 'only owner items remain, yet the open choice card stays the only entry');
-  assert.equal((await api(t, 'GET', `/api/plans/${plan.id}`)).body.jump.url, address.message(work.id, choice.id));
+  const listedChoice = (await api(t, 'GET', `/api/plans/${plan.id}`)).body;
+  assert.equal(listedChoice.handler, ann.id, 'open choice card keeps handler as assignee even when only owner items remain');
+  assert.deepEqual(listedChoice.jump, { kind: 'card', url: address.message(work.id, choice.id) });
   const part = choice.parts.find((p) => p.type === 'card');
   assert.ok(part?.type === 'card' && part.options?.[0]);
   assert.equal((await api(t, 'POST', `/api/cards/${choice.id}/answer`, { rev: part.rev, picked: [part.options[0].id] })).status, 200);
@@ -4354,4 +4364,167 @@ test('waiting.check composes with background instances.job_get and reconciles ac
   assert.equal(reconciled.state, 'doing');
   assert.equal(reconciled.waiting, undefined, 'reconcile clears wait when job canceled during reload');
   assert.match(reconciled.trail.at(-1).why, /外部条件未满足/);
+});
+
+test('mid-task owner check-in ("出了一版请看看") emits no confirm card, keeps handler on assignee, stays calm while choice card is pending, and never nudges assignee', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: '形象与物理动作' });
+  const p1 = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: '形象与物理动作第一版', doc: summaryDoc(work) })).body.id as string;
+  const p2 = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: '纯文字中途确认', doc: summaryDoc(work) })).body.id as string;
+  await api(t, 'POST', `/api/plans/${p1}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'POST', `/api/plans/${p2}/start`, { topic: work.id, member: ann.id });
+
+  // Scenario 1: Ann sends a choice card ("做好一版请看看") and binds waiting.where to it.
+  await tool(t, work.id, ann.id, 'hostlet', 'ask_choice', {
+    title: '第一版动作预览效果如何？',
+    options: [{ label: '方向 OK，继续细化' }, { label: '调整物理参数' }],
+  });
+  const choiceMsg = t.messages.page(work.id, { limit: 20 }).find((m) => m.parts.some((p) => p.type === 'card'))!;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p1, where: choiceMsg.id, waiting: { on: '@me', why: '出了一版效果请看看方向是否合适' },
+  });
+
+  // Scenario 2: Ann sets a plain-text mid-task wait on owner without accept: true and without a card.
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p2, waiting: { on: '@me', why: '先看看这版文案风格' },
+  });
+
+  await Promise.resolve();
+  const planCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card'));
+  assert.equal(planCards().length, 0, 'neither mid-task owner wait emits a confirmation card');
+
+  const initial = (await api(t, 'GET', '/api/plans')).body as Array<{ id: string; handler?: string; assignee?: string; jump: { kind: string; url: string }; activity?: { kind: string; reason: string } }>;
+  const r1 = initial.find((p) => p.id === p1)!;
+  const r2 = initial.find((p) => p.id === p2)!;
+  assert.equal(r1.handler, ann.id, 'handler stays assignee for mid-task choice-card wait');
+  assert.deepEqual(r1.jump, { kind: 'card', url: address.message(work.id, choiceMsg.id) });
+  assert.equal(r2.handler, ann.id, 'handler stays assignee for plain-text mid-task wait');
+
+  // Advance past stallMinutes (35m): neither plan nudges Ann, p1 stays waiting (not stalled, no duplicate inbox notice),
+  // while plain-text p2 notifies owner inbox without emitting a confirm card.
+  ctx.mock.timers.tick(35 * 60_000);
+  const afterStall = (await api(t, 'GET', '/api/plans')).body as typeof initial;
+  const r1After = afterStall.find((p) => p.id === p1)!;
+  const r2After = afterStall.find((p) => p.id === p2)!;
+  assert.deepEqual(r1After.activity, { kind: 'waiting', reason: 'declared' }, 'bound choice card stays calm rather than flipping to stalled');
+  assert.equal(r1After.handler, ann.id);
+  assert.equal(r2After.handler, ann.id);
+  assert.equal(planCards().length, 0, 'still zero confirmation cards after stallMinutes');
+  const nudgesToAnn = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id));
+  assert.equal(nudgesToAnn.length, 0, 'mid-task owner waits never nudge assignee');
+  const notices = t.host.runtime.get('notices').list();
+  assert.equal(notices.some((n) => n.key === `plans.item:${p1}`), false, 'bound choice card suppresses duplicate plans.item notice');
+  assert.equal(notices.some((n) => n.key === `plans.item:${p2}`), true, 'plain-text owner wait without card still notifies owner inbox');
+
+  // Answering the choice card clears p1 waiting, keeps state doing, and wakes Ann.
+  const choicePart = choiceMsg.parts.find((p) => p.type === 'card')!;
+  assert.ok(choicePart.type === 'card' && choicePart.options?.[0]);
+  assert.equal((await api(t, 'POST', `/api/cards/${choiceMsg.id}/answer`, { rev: choicePart.rev, picked: [choicePart.options[0].id] })).status, 200);
+  await until(() => !kept(t, work.id).find((p) => p.id === p1)?.waiting, 'choice answer clears mid-task wait');
+  assert.equal(kept(t, work.id).find((p) => p.id === p1)?.state, 'doing');
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(p1)));
+});
+
+test('waiting.accept validation rejects non-owner, external checks, and pending choice cards, and accepts explicit closeout confirmation', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Accept Validation' });
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Validate accept flag', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+
+  // 1. Rejects accept: true on non-owner member.
+  const nonOwner = await api(t, 'PATCH', `/api/plans/${plan.id}`, { waiting: { on: pat.id, accept: true, why: '请复核' } });
+  assert.equal(nonOwner.status, 400);
+  assert.match(String(nonOwner.body.error), /机主/);
+
+  // 2. Rejects accept: true combined with waiting.check.
+  const withCheck = await api(t, 'PATCH', `/api/plans/${plan.id}`, {
+    waiting: { accept: true, check: { op: 'plans.list', when: { path: 'length', equals: 99 } }, why: 'bad' },
+  });
+  assert.equal(withCheck.status, 400);
+  assert.match(String(withCheck.body.error), /accept/);
+
+  // 3. Rejects accept: true when where points to a pending choice card.
+  await tool(t, work.id, ann.id, 'hostlet', 'ask_choice', { title: '先选方案', options: [{ label: 'A' }, { label: 'B' }] });
+  const choice = t.messages.page(work.id, { limit: 20 }).find((m) => m.parts.some((p) => p.type === 'card'))!;
+  const withCard = await api(t, 'PATCH', `/api/plans/${plan.id}`, {
+    where: choice.id, waiting: { on: 'owner', accept: true, why: '顺便结项' },
+  });
+  assert.equal(withCard.status, 400);
+  assert.match(String(withCard.body.error), /待答提问卡/);
+
+  // 4. Upgrading a mid-task owner wait to accept: true (same why) transitions handler to owner and emits the confirm card.
+  assert.equal((await api(t, 'PATCH', `/api/plans/${plan.id}`, { waiting: { on: 'owner', why: '全部完成请确认' } })).status, 200);
+  assert.equal((await api(t, 'GET', `/api/plans/${plan.id}`)).body.handler, ann.id);
+  const upgraded = await api(t, 'PATCH', `/api/plans/${plan.id}`, { waiting: { on: 'owner', accept: true, why: '全部完成请确认' } });
+  assert.equal(upgraded.status, 200);
+  assert.equal(upgraded.body.handler, 'owner');
+  assert.equal(upgraded.body.waiting.accept, true);
+  await until(() => t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.state === 'pending')),
+    'upgraded accept: true emits confirmation card');
+});
+
+test('legacy pending confirmation card without waiting.accept is auto-closed on plans reload, clears waiting, and wakes assignee while structured owner acceptance card survives', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Legacy Confirm Cleanup' });
+  const cards = t.host.runtime.get('cards');
+
+  // Plan 1: create with accept: true so a real pending confirm card is issued, then strip `accept` on disk to simulate a pre-upgrade legacy confirm card.
+  const legacyId = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: '旧规则中途确认卡', doc: summaryDoc(work) })).body.id as string;
+  await api(t, 'POST', `/api/plans/${legacyId}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'PATCH', `/api/plans/${legacyId}`, { waiting: { on: 'owner', accept: true, why: '做好一版请看看' } });
+  const pendingConfirmOf = (planId: string) => cards.pending({ topicId: work.id }).find((m) =>
+    m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-acceptance' && (p.data as { plan?: string })?.plan === planId));
+  await until(() => !!pendingConfirmOf(legacyId), 'initial confirm card created');
+  const legacyCardId = pendingConfirmOf(legacyId)!.id;
+
+  // Plan 2: structured owner-only acceptance card (no `accept: true` needed) must survive reload untouched.
+  const structuredId = (await api(t, 'POST', `/api/topics/${work.id}/plans`, {
+    title: '结构化机主验收项', doc: summaryDoc(work),
+    acceptance: [{ entry: 'console', action: 'check', result: 'ok', by: 'owner' }],
+  })).body.id as string;
+  await api(t, 'POST', `/api/plans/${structuredId}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'PATCH', `/api/plans/${structuredId}`, { waiting: { on: 'owner', why: '请按项验收' } });
+  await until(() => !!pendingConfirmOf(structuredId), 'structured acceptance card created');
+  const structuredCardId = pendingConfirmOf(structuredId)!.id;
+
+  // Strip `waiting.accept` on disk for legacyId to simulate a legacy pre-upgrade plans.json book.
+  const bookPath = join(work.dir, 'plans.json');
+  const raw = JSON.parse(readFileSync(bookPath, 'utf8')) as { items: Plan[] };
+  const legacyPlan = raw.items.find((p) => p.id === legacyId)!;
+  assert.ok(legacyPlan.waiting && 'on' in legacyPlan.waiting && typeof legacyPlan.waiting.on === 'string');
+  delete legacyPlan.waiting.accept;
+  writeFileSync(bookPath, JSON.stringify(raw, null, 2));
+
+  // Reload plans: legacy confirm card auto-closes, clears waiting, appends continued, wakes Ann; structured card stays pending!
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  await until(() => {
+    const part = cards.get(legacyCardId)?.parts.find((p) => p.type === 'card');
+    return part?.type === 'card' && part.state === 'closed';
+  }, 'legacy confirm card auto-closed on reload');
+
+  const afterLegacy = (await api(t, 'GET', `/api/plans/${legacyId}`)).body;
+  assert.equal(afterLegacy.state, 'doing');
+  assert.equal(afterLegacy.waiting, undefined, 'legacy confirm cleanup clears waiting so it does not linger in owner bucket');
+  assert.equal(afterLegacy.handler, ann.id);
+  assert.equal(afterLegacy.trail.at(-1).what, 'continued');
+  assert.equal(afterLegacy.trail.at(-1).where, address.message(work.id, legacyCardId));
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(legacyId)),
+    'legacy confirm cleanup wakes assignee');
+
+  const structuredPart = cards.get(structuredCardId)?.parts.find((p) => p.type === 'card');
+  assert.ok(structuredPart?.type === 'card' && structuredPart.state === 'pending', 'structured owner acceptance card remains pending');
+  const afterStructured = (await api(t, 'GET', `/api/plans/${structuredId}`)).body;
+  assert.equal(afterStructured.handler, 'owner');
+  assert.equal(afterStructured.waiting?.on, 'owner');
 });
