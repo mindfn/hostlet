@@ -76,7 +76,10 @@ export default function (ui) {
         out.push(bucket.items[0]);
         continue;
       }
-      const children = bucket.items.slice().sort(function (a, b) { return b.at - a.at; });
+      // Newest first; notices added in the same millisecond keep the order they were added in, later first.
+      const children = bucket.items.map(function (item, index) { return { item: item, index: index }; })
+        .sort(function (a, b) { return b.item.at - a.item.at || b.index - a.index; })
+        .map(function (entry) { return entry.item; });
       out.push({
         key: 'ng:' + gk,
         isGroup: true,

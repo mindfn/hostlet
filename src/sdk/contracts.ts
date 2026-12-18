@@ -432,6 +432,8 @@ declare module '../runtime/runtime.ts' {
     recovery: {
       waiting(replyId: string, turnId: string): boolean;
       gaveUp(replyId: string, turnId: string): boolean;
+      /** The owner settled this attempt another way (handed over, paused): stop waiting and never retry it automatically. */
+      withdraw(replyId: string, turnId: string): void;
     };
   }
   interface Events {

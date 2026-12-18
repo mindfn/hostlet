@@ -142,7 +142,8 @@ function clientError({ code, message, data }: WireError): AcpRpcError {
 
 /** The session boundary is the only failure the host acts on; everything else is the client's error as it said it. */
 export function acpFailure(client: AcpClient, error: WireError): TurnFailure | undefined {
-  if (error.data?.service === 'command') return;
+  // ACP AuthRequired and errors from a tool's command are about the login or the command, never the session.
+  if (error.code === -32000 || error.data?.service === 'command') return;
   return client.sessionFailure?.(error.data ?? {}, clientError(error)) ? 'session' : undefined;
 }
 

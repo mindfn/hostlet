@@ -10,8 +10,6 @@ import type {
 const id = 'member-health';
 const api = '/api/' + id;
 const noticePrefix = id + ':';
-/** Failure notices the recovery plugin sent before every failed turn came here; adopted once on start. */
-const legacyPrefix = 'recovery.fail:';
 const string = { type: 'string' } as const;
 const boolean = { type: 'boolean' } as const;
 const attemptFields = { replyId: string, turnId: string };
@@ -178,12 +176,15 @@ export default function memberHealthPlugin(home: Home): Plugin {
         });
       };
 
+      // Work the owner handed over or paused must not also come back through an automatic network retry.
+      const settled = ({ replyId, turnId }: Reference) => ctx.when('recovery')?.withdraw(replyId, turnId);
+
+      // Pause acts on exactly the attempts the owner saw: one notice's, or the whole group's. Each must still be current.
       function requireCurrentAttempts(memberId: string, attempts: Attempt[]) {
-        const refs = refsOf(memberId).filter((ref) => !ref.dismissed && actionable(ref));
         const member = members.get(memberId);
         const versions = new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId]));
-        if (!member?.adapter || !refs.length || versions.size !== refs.length || versions.size !== attempts.length
-          || refs.some((ref) => versions.get(ref.replyId) !== ref.turnId)) throw stale();
+        if (!member?.adapter || !versions.size || versions.size !== attempts.length
+          || attempts.some((attempt) => !forAttempt(memberId, attempt))) throw stale();
       }
 
       function publish(memberId: string, changed = false) {
@@ -208,7 +209,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
         const shown = active.filter(({ one: { ref } }) => !ref.dismissed);
         const allAttempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
         const base = api + '/' + encodeURIComponent(memberId);
-        const pause = (member: Member): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body: { attempts: allAttempts }, danger: true, confirm: {
+        // Each notice's own actions name only its attempt, so a new failure in the group never rewrites older notices.
+        const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
           title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
           text: text('pauseText'), textI18n: msg('pauseText'),
         } });
@@ -241,7 +243,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
             ...plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
           ], ' · ');
           const actions: NoticeAction[] = [
-            pause(member),
+            pause(member, itemBody),
             ...handoff(member, [ref], itemBody, 'handoff', 'handoffText'),
             { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
@@ -264,11 +266,11 @@ export default function memberHealthPlugin(home: Home): Plugin {
           const { member } = shown[0]!.one;
           const all = { attempts: allAttempts };
           const groupActions: NoticeAction[] = [
-            pause(member),
+            pause(member, all),
             ...handoff(member, shown.map(({ one: { ref } }) => ref), all, 'handoffAll', 'handoffAllText'),
             { ...label('restartAll'), method: 'POST', path: base + '/retry', body: all },
           ];
-          const newest = notices.list().filter((notice) => notice.group === groupKey).reduce<Notice | undefined>((a, b) => !a || b.at > a.at ? b : a, undefined);
+          const newest = notices.list().filter((notice) => notice.group === groupKey).reduce<Notice | undefined>((a, b) => !a || b.at >= a.at ? b : a, undefined); // the inbox's order: same time, later wins
           if (newest && JSON.stringify(newest.groupActions ?? []) !== JSON.stringify(groupActions)) {
             const { id: _id, at: _at, ...rest } = newest;
             notices.add({ ...rest, groupActions });
@@ -310,7 +312,10 @@ export default function memberHealthPlugin(home: Home): Plugin {
             ...(group.visibility !== undefined ? { visibility: group.visibility } : {}),
             content: lines.join('\n'),
           });
-          for (const item of group.items) pending.delete(item.active.ref.replyId);
+          for (const item of group.items) {
+            pending.delete(item.active.ref.replyId);
+            settled(item.active.ref);
+          }
           const topic = topics.get(group.topicId)!.title;
           const names = message.to.map((memberId) => members.get(memberId)?.name ?? memberId).join('、');
           feedback.push(message.to.length
@@ -406,6 +411,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
                 pending.delete(replyId);
               }
               handed.push(replyId);
+              settled(active.ref);
             } catch (error) {
               skipped.push({ replyId, reason: errorText(error) });
             } finally {
@@ -468,22 +474,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
       ctx.on('plans.changed', ({ topicIds }) => checkTopics(topicIds));
       const refresh = () => {
         const ids = new Set(saved.map(({ memberId }) => memberId));
-        for (const notice of notices.list()) {
-          if (!notice.key?.startsWith(legacyPrefix)) continue;
-          const replyId = notice.key.slice(legacyPrefix.length);
-          const turnId = notice.actions?.[0]?.body?.turnId, from = notice.from;
-          const topicId = ownerHistory.get(replyId)?.topicId;
-          if (typeof turnId === 'string' && topicId && from.kind === 'member' && !pending.has(replyId)) {
-            const ref = { topicId, memberId: from.id, replyId, turnId };
-            if (resolve(ref)) {
-              pending.set(replyId, ref);
-              ids.add(from.id);
-            }
-          }
-          // A notice this plugin cannot take over keeps its own retry action and stays for the owner to handle.
-          if (pending.has(replyId)) notices.removeKey(notice.key);
-        }
-        if (pending.size !== saved.length) save();
         for (const notice of notices.list()) {
           if (notice.key?.startsWith(noticePrefix)) ids.add((notice.from as { kind: 'member'; id: string }).id);
         }

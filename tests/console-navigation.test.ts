@@ -14918,7 +14918,7 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
       { id: 'ntc_b1', key: 'member-health:r2', muteCategory: 'member-health:', from: { kind: 'member', id: 'bob' }, text: '主题 B：超时', open: 'chat-topB/r2', actions: [{ label: '重试 B', method: 'POST', path: '/api/retry/b' }], group: 'member-health:bob', at: 1770000002000 },
       { id: 'ntc_a2', key: 'member-health:r3', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 C：额度不足', open: 'chat-topC/r3', actions: [{ label: '重试 C', method: 'POST', path: '/api/retry/c' }], groupActions: [{ label: '全部重试', method: 'POST', path: '/api/retry/all', body: { attempts: ['r1', 'r3'] } }], group: 'member-health:ann', at: 1770000003000 },
       { id: 'ntc_m1', key: 'github:pr:r#1', muteCategory: 'github:pr:', from: { kind: 'member', id: 'ann' }, text: 'PR #1 评论', open: 'chat-topG/m1', group: 'repo:r', at: 1770000004000 },
-      { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: 'repo:r', at: 1770000005000 },
+      { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: 'repo:r', at: 1770000004000 }, // same millisecond: the later one is newer
     ];
   `);
   inboxEvent(nav, 'notices.changed');

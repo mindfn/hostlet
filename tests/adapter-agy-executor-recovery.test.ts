@@ -482,7 +482,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'session/load' || method === 'session/prompt') {
     const error = { code: -32603, message: 'Internal error' };
     if (mode === 'command') Object.assign(error, { message: 'command returned: ' + media, data: { service: 'command' } });
-    else if (mode === 'auth') Object.assign(error, { code: -32000, message: 'Authentication required. Diagnostic: ' + media });
+    else if (mode === 'auth') Object.assign(error, { code: -32000, message: 'Authentication required. Diagnostic: ' + media, data: { details: real } });
     else if (mode === 'result') error.data = { error: { message: real } };
     else if (mode.endsWith('details')) error.data = { details: real };
     else error.message = real;

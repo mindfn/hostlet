@@ -811,3 +811,46 @@ test('expired automatic outage waits fall back to manual handling, while manual 
   assert.equal(manual.t.a2a.live(manualTopic.id)[0]?.messageId, manualFailed.messageId);
   finish(manual.calls[1]!, 'completed');
 });
+
+test('work handed over or paused from member health while the network is down is not retried when it returns', async (ctx) => {
+  let online = false;
+  const { t, calls } = await fixture({ probe: async () => online, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'recovery-test' });
+  const a = t.topics.create({ title: 'handed' }), b = t.topics.create({ title: 'skipped' });
+  t.topics.update(b.id, { members: [ann.id] });
+  const handed = await reply(t, calls, a.id, ann, 'failed');
+  const skipped = await reply(t, calls, b.id, ann, 'failed');
+  await untilStatus(t, (value) => value.items.length === 2, 'both failures to wait in the outage');
+  const newest = t.host.runtime.get('notices').list().find((card) => card.group === 'member-health:' + ann.id && card.groupActions)!;
+  const handoff = newest.groupActions!.find((action) => action.path?.endsWith('/handoff'))!;
+  const result = await api<{ handed: string[]; skipped: { replyId: string }[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+  assert.deepEqual(result.handed, [handed.messageId]);
+  assert.deepEqual(result.skipped.map(({ replyId }) => replyId), [skipped.messageId]);
+  assert.deepEqual((await status(t)).items.map(({ replyId }) => replyId), [skipped.messageId], 'the handed attempt stops waiting');
+  await until(() => calls.length === 3, 'Bob starts');
+  finish(calls[2]!, 'completed');
+
+  online = true;
+  await api(t, 'POST', '/api/recovery/probe');
+  await until(() => calls.length === 4, 'the skipped work retries');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(calls.length, 4, 'Ann does not redo the handed work');
+  assert.ok(t.a2a.live(b.id).some((live) => live.messageId === skipped.messageId && live.memberId === ann.id));
+  finish(calls[3]!, 'completed');
+});
+
+test('a new failure in a member group leaves the older notices and their times alone', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => true });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const group = () => t.host.runtime.get('notices').list().filter((card) => card.group === 'member-health:' + ann.id);
+  for (const title of ['A', 'B']) await reply(t, calls, t.topics.create({ title }).id, ann, 'failed');
+  const before = group().map(({ id, at }) => [id, at]);
+  const third = await reply(t, calls, t.topics.create({ title: 'C' }).id, ann, 'failed');
+  assert.deepEqual(group().map(({ id, at }) => [id, at]).slice(0, 2), before);
+  const newest = [...group()].sort((x, y) => y.at - x.at)[0]!;
+  assert.equal(newest.key, failKey(third.messageId));
+  assert.equal((newest.groupActions!.at(-1)!.body!.attempts as unknown[]).length, 3);
+});

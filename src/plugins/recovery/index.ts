@@ -141,6 +141,12 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       ctx.provide('recovery', {
         waiting: (replyId, turnId) => (pending.get(replyId) ?? candidates.get(replyId))?.turnId === turnId,
         gaveUp,
+        withdraw(replyId, turnId) {
+          const item = pending.get(replyId) ?? candidates.get(replyId);
+          if (item?.turnId !== turnId) return;
+          forget(replyId, true);
+          abandon(item);
+        },
       });
       const save = () => {
         if (home.checkOnly) return;
@@ -486,7 +492,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           if (outage) schedule(Math.min(1000, backoffMs[0]!));
           else background(retryAll(true));
         } else if (candidates.size) background(check());
-        if (saved.items.length || saved.candidates?.length || saved.outage || 'cooldowns' in saved) persistPending();
+        if (saved.items.length || saved.candidates?.length || saved.outage) persistPending();
       };
       if (ctx.runtime.ready) restore();
       else ctx.hook('host.ready', restore);

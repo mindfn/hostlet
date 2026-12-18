@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -148,32 +148,6 @@ for (const protocol of ['codex', 'claude', 'acp'] as const) {
     if (protocol === 'acp') assert.match(hostLog, /prompt rpc error \(code=-32603 data=\{"cognition\.ai\/errorKind":"unknown"\}\)/);
   });
 }
-
-test('legacy recovery failure notices are taken over on restart; ones that cannot be taken over stay as they were', async (ctx) => {
-  let t = await testHost();
-  ctx.after(() => t.close());
-  await noProbes(t);
-  const ann = save(t, 'Ann', 'codex', 'unknown');
-  const topic = t.topics.create({ title: 'Legacy floor' });
-  say(t, topic, ann);
-  const failed = await failure(t, topic, ann);
-  const home = t.home;
-  await t.close(true);
-  // Rewind to what the previous version left behind: no member-health record, a recovery card per failure.
-  writeFileSync(join(home, 'plugins', 'member-health', 'pending.json'), '[]');
-  const noticesFile = join(home, 'plugins', 'notices', 'notices.json');
-  const legacy = (replyId: string, turnId: string) => ({
-    id: 'ntc_legacy_' + replyId, key: 'recovery.fail:' + replyId, from: { kind: 'member', id: ann.id }, text: 'old card ' + replyId,
-    actions: [{ label: '重试', method: 'POST', path: '/api/topics/' + topic.id + '/turns/' + replyId + '/retry', body: { turnId } }], at: 1,
-  });
-  writeFileSync(noticesFile, JSON.stringify([legacy(failed.replyId, failed.id), legacy('msg_gone', 'turn_gone')]));
-  t = await testHost(home);
-  const card = healthCard(t, ann, failed.replyId);
-  assert.ok(card, 'the adoptable legacy failure becomes a member-health notice');
-  assert.equal(card.group, 'member-health:' + ann.id);
-  assert.equal(cards(t).some(({ key }) => key === 'recovery.fail:' + failed.replyId), false);
-  assert.ok(cards(t).find(({ key }) => key === 'recovery.fail:msg_gone'), 'a legacy notice that cannot be taken over is kept');
-});
 
 test('member cards, the real plan board and batch handoff share the settled attempts', async (ctx) => {
   let t = await testHost();
@@ -341,7 +315,7 @@ for (const restart of [false, true]) {
     const oldSecondCard = healthCard(t, ann, second.replyId)!;
     const path = workPath(ann);
     const handoff = { attempts: [attempt], to: pat.id };
-    assert.deepEqual(actionBody(oldFirstCard, 0), { attempts: [attempt, otherAttempt] });
+    assert.deepEqual(actionBody(oldFirstCard, 0), { attempts: [attempt] }, 'a notice\'s pause names only its own attempt');
     assert.deepEqual(actionBody(oldFirstCard, 2), { attempts: [attempt] });
     assert.deepEqual(actionBody(oldSecondCard, 2), { attempts: [otherAttempt] });
 
@@ -710,9 +684,9 @@ test('pause handoffs split visibility so restricted sources stay restricted', as
   await failed(privateInput);
   assert.equal(t.messages.forMember(pat.id).get(privateInput.id), undefined);
 
-  const pause = healthCard(t, ann)!;
-  const pauseBody = actionBody(pause, 0) as { attempts: { replyId: string; turnId: string }[] };
-  assert.equal(pauseBody.attempts.length, 2);
+  const pause = healthCards(t, ann).find((card) => card.groupActions)!;
+  const pauseBody = pause.groupActions![0]!.body as { attempts: { replyId: string; turnId: string }[] };
+  assert.equal(pauseBody.attempts.length, 2, 'the group pause covers every attempt in the group');
   const result = await api<{ feedback: string }>(t, 'POST', workPath(ann) + '/pause', pauseBody);
   assert.match(result.feedback, /交给 Pat/);
   assert.match(result.feedback, /没有成员接手/);
