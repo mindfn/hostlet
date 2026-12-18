@@ -551,7 +551,7 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   const oldReceipt = notices.add({ from: { kind: 'member', id: 'restart' }, key: 'restart', text: '宿主重启好了。' });
   const active = () => notices.list().filter((notice) => notice.key === 'restart.waiting');
   let changes = 0;
-  t.watchPush('notices.changed', () => void changes++);
+  t.watchPush('notices', () => void changes++);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topic = t.topics.create({ title: 'work' });

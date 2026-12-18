@@ -442,8 +442,61 @@ function hlPluginBind(pk, registration, module) {
     }
     HL_PLUGIN_VER.touch(scope && typeof scope === 'string' ? pk + ':' + scope : pk);
   };
+  /* A pushed collection (see Push.collection on the host): read once, then apply each pushed change to the rows the
+     page holds. A push carries items in the query's own shape, so nothing is fetched again; only a reconnect, which
+     may have missed changes, reads the query once more. */
+  const listen = function (event, fn) {
+    const listener = function (e) { if (!controller.signal.aborted) fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
+    if (registration.events) { registration.events.push([event, listener]); plugEvents?.addEventListener(event, listener); }
+    else pendingEvents.push([event, listener]);
+  };
+  const pendingEvents = [];
+  const collection = function (name, spec) {
+    const keyOf = spec.key || function (item) { return item.id; };
+    let items = [], ready = false, reading = 0, queued = [];
+    const changed = function () {
+      if (controller.signal.aborted) return;
+      if (spec.changed) spec.changed(items); else uiApi.drawSoon();
+    };
+    const apply = function (change) {
+      if (!change) return;
+      if (change.op === 'replace') { items = (change.items || []).slice(); return; }
+      if (change.op === 'remove') {
+        const gone = new Set(change.ids || []);
+        items = items.filter(function (item) { return !gone.has(keyOf(item)); });
+        return;
+      }
+      if (change.op === 'upsert') {
+        const next = new Map((change.items || []).map(function (item) { return [keyOf(item), item]; }));
+        items = items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
+        next.forEach(function (item) { items.push(item); });
+      }
+    };
+    const read = function () {
+      const mine = ++reading;
+      queued = [];
+      return new Promise(function (resolve) { resolve(spec.read()); }).then(function (list) {
+        if (mine !== reading || controller.signal.aborted) return;
+        items = Array.isArray(list) ? list.slice() : [];
+        queued.forEach(apply); queued = [];   /* changes pushed while the read was on its way */
+        ready = true;
+        changed();
+      }, function () { /* a failed read keeps what the page holds; the next reconnect reads again */ });
+    };
+    listen(name, function (change) {
+      if (!ready) { if (reading) queued.push(change); return; }   /* nothing read yet: the first read brings it */
+      apply(change);
+      changed();
+    });
+    listen('push.connected', function () { if (ready || reading) read(); });
+    return {
+      items: function () { return items; },
+      ready: function () { return ready; },
+      read: read,
+    };
+  };
   const uiApi = {
-    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn,
+    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn, collection: collection,
     emit: function (name, data) { if (!controller.signal.aborted && typeof ioSend === 'function') ioSend(name, data); },
     t: t, tText: tcText, tc: function () { return tc.apply(null, arguments); }, lang: function () { return S.lang; },
     render: function (scope) {
@@ -902,6 +955,10 @@ function hlPluginBind(pk, registration, module) {
     plugEvents?.addEventListener(event, listener);
     return [event, listener];
   });
+  for (const [event, listener] of pendingEvents.splice(0)) {
+    plugEvents?.addEventListener(event, listener);
+    registration.events.push([event, listener]);
+  }
   registration.dispose = function () {
     controller.abort();
     for (const [event, listener] of registration.events) plugEvents?.removeEventListener(event, listener);

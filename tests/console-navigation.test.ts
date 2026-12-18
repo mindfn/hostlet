@@ -171,6 +171,15 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string, fixt
   `);
 }
 
+/** Deliver a push the way the event stream does, to every listener a plugin registered for it (events and collections). */
+function pluginPush(nav: ReturnType<typeof consoleNav>, plugin: string, name: string, data?: unknown) {
+  nav.run(`for (const [e, l] of PLUG_INDEX.get(${JSON.stringify(plugin)}).events) if (e === ${JSON.stringify(name)}) l({ data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} })`);
+}
+/** A reconnect: pushed collections read their query again. */
+function noticesReread(nav: ReturnType<typeof consoleNav>) {
+  pluginPush(nav, 'inbox', 'push.connected', { id: 'sse_test' });
+}
+
 function inboxEvent(nav: ReturnType<typeof consoleNav>, name: string, data?: unknown) {
   nav.run(`PLUG_INDEX.get('inbox').ui.events[${JSON.stringify(name)}](${JSON.stringify(data)})`);
 }
@@ -6317,6 +6326,37 @@ test('inbox navigation acknowledges only the opened item and leaves an unavailab
   assert.equal(run('JSON.stringify(acknowledgements[1])'), '["DELETE","/api/notices/notice_found?at=2",null]');
 });
 
+test('a pushed collection reads once, then applies pushed changes without fetching again, and rereads only after a reconnect', async () => {
+  const nav = messageNavigation();
+  const { run } = nav;
+  run(`
+    globalThis.__noticeReads = 0;
+    hlFetch = async (method, path) => {
+      if (path === '/api/notices') { globalThis.__noticeReads++; return [{ id: 'n1', from: { kind: 'system', id: 'host' }, text: 'one', at: 1 }]; }
+      return [];
+    };
+  `);
+  noticesReread(nav);
+  await flushConsolePromises();
+  const reads = run('globalThis.__noticeReads') as number;
+  const titles = () => run("JSON.stringify(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices')?.items.map(i => i.id).sort() || [])");
+  assert.equal(titles(), '["n1"]');
+
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n2', from: { kind: 'system', id: 'host' }, text: 'two', at: 2 }] });
+  await flushConsolePromises();
+  assert.equal(titles(), '["n1","n2"]');
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n1', from: { kind: 'system', id: 'host' }, text: 'one, edited', at: 3 }] });
+  pluginPush(nav, 'inbox', 'notices', { op: 'remove', ids: ['n2'] });
+  await flushConsolePromises();
+  assert.equal(titles(), '["n1"]');
+  assert.equal(run('globalThis.__noticeReads'), reads, 'pushed changes never fetch the list again');
+
+  noticesReread(nav);
+  await flushConsolePromises();
+  assert.equal(run('globalThis.__noticeReads'), reads + 1, 'a reconnect reads the query once');
+  assert.equal(titles(), '["n1"]');
+});
+
 test('the inbox reads everything at once through one host operation and leaves notices alone', async () => {
   const nav = messageNavigation();
   const { run } = nav;
@@ -6331,7 +6371,7 @@ test('the inbox reads everything at once through one host operation and leaves n
     };
   `);
   inboxEvent(nav, 'inbox.changed', [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }]);
-  inboxEvent(nav, 'notices.changed');
+  noticesReread(nav);
   await flushConsolePromises();
   assert.equal(run("VM['plugin:inbox/drawer']().hasUnread"), true);
   assert.equal(run("VM['plugin:inbox/drawer']().manyNotices"), false);
@@ -7426,7 +7466,7 @@ test('plugin members use notice avatars unless they declare a conversational per
       { id: 'persona', from: personaSender, text: 'East replied', at: 2 }
     ];
     hlFetch = async (method, path) => path === '/api/notices' ? noticeList : [];
-    PLUG_INDEX.get('inbox').ui.events['notices.changed']();
+    for (const [e, l] of PLUG_INDEX.get('inbox').events) if (e === 'push.connected') l({ data: '{}' });
     const renderAuthor = from => msgFrame({ frame: 'msg', mid: 'posted', from, body: '<pre>output</pre>' });
     const inboxAvatar = sender => who(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items.find(item => item.who === sender.id).who, 'avatar');
   `);
@@ -12862,7 +12902,7 @@ test('switching host.lang re-renders historical notices, inbox, composer, and pl
     fixtureTopics([{ id: 'top_1', title: 'Demo', archivedAt: null }]);
     HL.topic = { id: 'top_1', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set() };
   `);
-  inboxEvent(nav, 'notices.changed');
+  noticesReread(nav);
   await flushConsolePromises();
   assert.match(nav.run("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items[0].title") as string, /系统 · 已切换为「Sample」/);
   assert.equal(nav.run("REGION_TABS.panel.title('memory')"), '记忆');
@@ -16314,7 +16354,7 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
       { id: 'nmt_9', key: 'github:issue:', scope: 'category', from: { kind: 'system', id: 'github' }, label: 'Issue #5 opened', at: 1770000004000 },
     ];
   `);
-  inboxEvent(nav, 'notices.changed');
+  noticesReread(nav);
   await flushConsolePromises();
   const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const items = vm.groups.find((g: { key: string }) => g.key === 'notices').items;
@@ -16361,7 +16401,7 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
       { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: 'repo:r', at: 1770000004000 }, // same millisecond: the later one is newer
     ];
   `);
-  inboxEvent(nav, 'notices.changed');
+  noticesReread(nav);
   await flushConsolePromises();
 
   const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
@@ -16434,7 +16474,7 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
 
   // Dropping Ann's group from 2 notices down to 1 unwraps it cleanly back to a single flat row.
   nav.run("globalThis.__notices = globalThis.__notices.filter(n => n.id !== 'ntc_a1')");
-  inboxEvent(nav, 'notices.changed');
+  pluginPush(nav, 'inbox', 'notices', { op: 'remove', ids: ['ntc_a1'] });
   await flushConsolePromises();
   const afterDrop = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const annSingle = afterDrop.groups.find((g: { key: string }) => g.key === 'notices').items.find((x: { id?: string }) => x.id === 'ntc_a2');

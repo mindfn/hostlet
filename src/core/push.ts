@@ -7,8 +7,29 @@ const FORWARDED: (keyof Events & string)[] = [
   'topic.updated', 'topic.purged', 'members.changed', 'config.changed', 'plugin.changed', 'plugin.job.changed', 'address.changed',
 ];
 
+/**
+ * What a collection sends: the same items its query returns, never a separate event shape.
+ * `replace` is the whole list, `upsert` adds or updates items by key, `remove` drops keys.
+ */
+export type CollectionChange<T> = { op: 'replace'; items: T[] } | { op: 'upsert'; items: T[] } | { op: 'remove'; ids: string[] };
+
+/**
+ * A list the console reads once and then keeps in step from pushes. `list` is the query result: the HTTP route returns
+ * `collection.list()`, and every push carries items of that same type, so the pushed data is the query data.
+ */
+export interface Collection<T> {
+  readonly name: string;
+  list(): T[];
+  /** The whole list changed (or is small enough to resend): push `list()`. */
+  replace(client?: string): void;
+  upsert(items: T[]): void;
+  remove(ids: string[]): void;
+}
+
 /** Plugins name the events of their own that the console should hear about. */
 export interface Push {
+  /** Register a pushed collection: the event is `name`, its data a CollectionChange of `list()` items. */
+  collection<T>(name: string, spec: { list: () => T[] }): Collection<T>;
   /** Send to all consoles, or to one connection identified by push.connected. */
   send(event: string, payload: unknown, client?: string): void;
   forward(event: keyof Events & string): Disposer;
@@ -50,6 +71,16 @@ export const pushPlugin: Plugin = {
     }
     const push: Push = {
       send,
+      collection(name, spec) {
+        const change = <T>(data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        return {
+          name,
+          list: spec.list,
+          replace: (client) => change({ op: 'replace', items: spec.list() }, client),
+          upsert: (items) => { if (items.length) change({ op: 'upsert', items }); },
+          remove: (ids) => { if (ids.length) change({ op: 'remove', ids }); },
+        };
+      },
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),
       connect(res) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
