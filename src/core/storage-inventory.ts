@@ -61,8 +61,6 @@ export interface StorageInventoryOptions {
   signal?: AbortSignal;
   /** Optional wrapper to time or span sub-phases (`globalAreas`, `topics`, `disks`). */
   trace?: <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
-  /** Host and plugin topic-root records (read-only whitelist shown in the storage dialog). */
-  systemRecords?: readonly string[];
 }
 
 /** Count regular file lengths asynchronously. Skips links, excluded root, and subtrees already measured by cleanup candidates. */
@@ -362,5 +360,5 @@ export async function storageInventory(
   const usage = [categories.cache, categories.topics, categories.backups, categories.accounts, categories.plugins, categories.database, categories.other]
     .reduce((total, part) => add(total, part), empty());
   const volumeDisks = await trace('disks', () => disks(home, usage.bytes - topicsUsage.bytes, topicsUsage.bytes));
-  return { checkedAt, disks: volumeDisks, usage, categories, topics: rows, accounts, areas, systemRecords: [...(options?.systemRecords ?? [])] };
+  return { checkedAt, disks: volumeDisks, usage, categories, topics: rows, accounts, areas };
 }

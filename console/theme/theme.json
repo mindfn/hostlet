@@ -976,11 +976,6 @@
      "storageKept": "已加入白名单，不再清理",
      "storageWhitelist": "白名单",
      "storageRefresh": "刷新",
-     "storageWhitelistSystem": "系统与插件保留",
-     "storageWhitelistSystemSub": "宿主和当前启用的插件统一管理、写入主题根目录的文件或目录。这些项只读，不能修改。",
-     "storageWhitelistCustom": "自定义保留（全局对所有主题生效）",
-     "storageWhitelistCustomSub": "清理主题根目录的「其他」时忽略这些名称，支持精确名称和简单的 * 前后缀通配（如 .venv-*、*.local）。改动后返回或刷新即重新盘点。",
-     "storageWhitelistEmpty": "还没有自定义保留项。",
      "storageWhitelistAddLabel": "新增保留项",
      "storageWhitelistAddPh": "例如 .venv-* 或 *.local",
      "storageWhitelistAdd": "添加",
@@ -2578,11 +2573,6 @@
      "storageKept": "Marked as kept and excluded from cleanup",
      "storageWhitelist": "Whitelist",
      "storageRefresh": "Refresh",
-     "storageWhitelistSystem": "Kept by host and plugins",
-     "storageWhitelistSystemSub": "Files or folders the host and enabled plugins manage at each topic root. Read-only; these cannot be changed.",
-     "storageWhitelistCustom": "Custom kept names (apply to all topics)",
-     "storageWhitelistCustomSub": "Names ignored when cleaning each topic root's “Other”. Exact names and simple * prefix/suffix globs (such as .venv-* or *.local) are supported. Go back or refresh after editing to scan again.",
-     "storageWhitelistEmpty": "No custom kept names yet.",
      "storageWhitelistAddLabel": "Add kept name",
      "storageWhitelistAddPh": "e.g. .venv-* or *.local",
      "storageWhitelistAdd": "Add",
@@ -8148,78 +8138,40 @@
       ]
      },
      {
-      "type": "box",
+      "type": "toolbar",
       "when": "$.whitelistPage",
-      "blocks": [
+      "items": [
        {
-        "type": "section",
-        "title": "t:hl.system.storageWhitelistSystem",
-        "blocks": [
-         {
-          "type": "text",
-          "variant": "meta",
-          "text": "t:hl.system.storageWhitelistSystemSub"
-         },
-         {
-          "type": "toolbar",
-          "items": [
-           {
-            "type": "each",
-            "from": "$.systemRecords",
-            "control": {
-             "type": "chip",
-             "label": "@label"
-            }
-           }
-          ]
-         }
-        ]
+        "type": "each",
+        "from": "$.systemRecords",
+        "control": {
+         "type": "chip",
+         "label": "@label"
+        }
        },
        {
-        "type": "section",
-        "title": "t:hl.system.storageWhitelistCustom",
-        "blocks": [
-         {
-          "type": "text",
-          "variant": "meta",
-          "text": "t:hl.system.storageWhitelistCustomSub"
-         },
-         {
-          "type": "text",
-          "variant": "meta",
-          "text": "t:hl.system.storageWhitelistEmpty",
-          "when": "$.whitelistEmpty"
-         },
-         {
-          "type": "toolbar",
-          "items": [
-           {
-            "type": "each",
-            "from": "$.whitelist",
-            "control": {
-             "type": "chip",
-             "label": "@label",
-             "x": {
-              "act": "hlStorageWhitelistRemove",
-              "args": {
-               "entry": "@entry"
-              },
-              "label": "t:hl.system.storageWhitelistRemove"
-             }
-            }
-           },
-           {
-            "type": "input",
-            "add": true,
-            "id": "hl-storage-wl-in",
-            "label": "t:hl.system.storageWhitelistAddLabel",
-            "placeholder": "t:hl.system.storageWhitelistAddPh",
-            "go": "hlStorageWhitelistAdd",
-            "goLabel": "t:hl.system.storageWhitelistAdd"
-           }
-          ]
+        "type": "each",
+        "from": "$.whitelist",
+        "control": {
+         "type": "chip",
+         "label": "@label",
+         "x": {
+          "act": "hlStorageWhitelistRemove",
+          "args": {
+           "entry": "@entry"
+          },
+          "label": "t:hl.system.storageWhitelistRemove"
          }
-        ]
+        }
+       },
+       {
+        "type": "input",
+        "add": true,
+        "id": "hl-storage-wl-in",
+        "label": "t:hl.system.storageWhitelistAddLabel",
+        "placeholder": "t:hl.system.storageWhitelistAddPh",
+        "go": "hlStorageWhitelistAdd",
+        "goLabel": "t:hl.system.storageWhitelistAdd"
        }
       ]
      },

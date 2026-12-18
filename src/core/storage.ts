@@ -495,14 +495,13 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           let timedOut = false;
           const scanWork = (async () => {
             const all = topics.all();
-            const [candidates, accounts, systemRecords] = await Promise.all([
+            const [candidates, accounts] = await Promise.all([
               trace('candidates', async () => await topicResources()?.candidates(all.map(({ id }) => id), controller.signal) ?? []),
               trace('accounts', async () => await accountStorage()?.inventory(controller.signal) ?? []),
-              trace('records', async () => await topicResources()?.systemRecords() ?? []),
             ]);
             controller.signal.throwIfAborted();
             const report = await trace('inventory', () =>
-              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace, systemRecords }),
+              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace }),
             );
             if (!timedOut) {
               cleaner.rememberInventory(report);
@@ -597,19 +596,35 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         run: () => ({ job: cleaner.cancel() }),
       }));
 
+      const readWhitelist = () => {
+        const value = config.get<unknown>('settings', TOPIC_WHITELIST);
+        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+      };
+      ctx.effect(entry.op({
+        name: 'host.storage_whitelist',
+        about: '读取主题根目录保留白名单：返回只读的宿主与插件系统记录（system）以及全局自定义白名单（entries）。',
+        http: ['GET', '/api/host/storage/whitelist'],
+        run: async () => ({
+          system: await topicResources()?.systemRecords() ?? [],
+          entries: readWhitelist(),
+        }),
+      }));
       ctx.effect(entry.op({
         name: 'host.storage_whitelist_set',
         about: '保存全局自定义保留白名单（对每个主题根目录的 other 生效）。每项是文件或目录名称，支持精确名称和简单 * 前后缀通配（如 .venv-*、*.local）。',
         input: object({ entries: { type: 'array', items: { type: 'string' } } }, ['entries']),
         http: ['PUT', '/api/host/storage/whitelist'],
-        run({ entries }) {
+        async run({ entries }) {
           const list = [...new Set(entries.map((entry) => entry.trim()))];
           const invalid = list.find((entry) => !whitelistEntryValid(entry));
           if (invalid !== undefined) {
             throw new HttpError(400, `白名单项无效：${JSON.stringify(invalid)}（不能为空，不能含 /、\\ 或 ..，* 只能出现在开头或结尾）`);
           }
           config.set('settings', TOPIC_WHITELIST, list);
-          return { entries: list };
+          return {
+            system: await topicResources()?.systemRecords() ?? [],
+            entries: list,
+          };
         },
       }));
       ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
