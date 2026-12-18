@@ -120,7 +120,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
       };
       const refsOf = (memberId: string) => [...pending.values()].filter((ref) => ref.memberId === memberId);
       const related = ({ turn, reply }: Active) => ctx.when('plans')?.affectedWork(turn, reply);
-      // What the owner can act on is what the inbox shows: not dismissed, and not hidden by a mute.
+      // What the owner can act on is what the inbox shows: not dismissed (a mute that hid it dismisses it), and not hidden now.
       const visible = (ref: PendingRef) => !ref.dismissed && !notices.hides(noticePrefix + ref.replyId);
       const forAttempt = (memberId: string, attempt: Attempt) => {
         const ref = pending.get(attempt.replyId);
@@ -203,6 +203,12 @@ export default function memberHealthPlugin(home: Home): Plugin {
           }
           if (plans?.length && !ref.planned) {
             ref.planned = true;
+            changed = true;
+          }
+          // A failure the owner's mute hid stays handled once the mute is lifted: it remains a health fact,
+          // and only a later attempt notifies again.
+          if (!ref.dismissed && notices.hides(noticePrefix + ref.replyId)) {
+            ref.dismissed = true;
             changed = true;
           }
           // The queue is in memory. Preserve the failed attempt so a restart can show it again if still current.
