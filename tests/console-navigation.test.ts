@@ -20638,3 +20638,257 @@ test('a waiting dialog locks its fields so nothing typed after OK is lost, and u
   assert.equal(nav.run('S.dialog.error'), 'conflict');
   assert.doesNotMatch(nav.run('dialogHtml(S.dialog)') as string, locked, 'a failed save gives the fields back for a retry');
 });
+
+test('ops usage view refreshes silently on debounced turn.ended without clearing table or chart, and filters scoped topics', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/label-search.js', 'pdl/library/shell.js');
+  nav.run(`
+    S.route = 'chat';
+    HL.topic = { id: 'top_cur' };
+    HL.topics = new Map([
+      ['top_root', { id: 'top_root', title: 'Root', parentId: null }],
+      ['top_cur', { id: 'top_cur', title: 'Current', parentId: 'top_root' }],
+      ['top_child', { id: 'top_child', title: 'Child', parentId: 'top_cur' }],
+      ['top_other', { id: 'top_other', title: 'Other', parentId: 'top_root' }],
+    ]);
+    globalThis.hlTopicPath = (id) => {
+      const out = [];
+      let cur = HL.topics.get(id);
+      while (cur) { out.unshift(cur); cur = cur.parentId ? HL.topics.get(cur.parentId) : null; }
+      return out;
+    };
+    globalThis.hlViewShown = (k) => k === 'ops.topic';
+    const summaryRenders = [];
+    const origRender = globalThis.render;
+    globalThis.render = () => {
+      const vm = VM['plugin:ops/summary']?.();
+      if (vm) summaryRenders.push({ loading: vm.loading, hasTable: !!vm.table, turns: vm.table?.rows?.[0]?.cells?.[0]?.text || '' });
+    };
+    globalThis.__summaryRenders = summaryRenders;
+    const usageRequests = [];
+    globalThis.__usageRequests = usageRequests;
+    let nextPayload = {
+      range: { from: '2026-12-12', to: '2026-12-18', timeZone: 'America/Los_Angeles' },
+      choices: { client: [], model: [], member: [], topic: [], day: [] },
+      total: { turns: 10, coverage: { any: 10, inputTokens: 10, outputTokens: 10, cachedReadTokens: 10, cachedWriteTokens: 0, cacheHitRate: 10 }, inputTokens: 1000, outputTokens: 200, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.5 },
+      groups: [{ id: 'codex', turns: 10, coverage: { any: 10, inputTokens: 10, outputTokens: 10, cachedReadTokens: 10, cachedWriteTokens: 0, cacheHitRate: 10 }, inputTokens: 1000, outputTokens: 200, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.5 }],
+    };
+    let deferResolve = null;
+    globalThis.__setUsagePayload = (p) => { nextPayload = p; };
+    globalThis.__setUsageDeferred = (on) => { deferResolve = on ? 'defer' : null; };
+    globalThis.__resolveUsage = () => { if (typeof deferResolve === 'function') { const fn = deferResolve; deferResolve = null; fn(nextPayload); } };
+    globalThis.setInterval = () => 1;
+    globalThis.clearInterval = () => {};
+    globalThis.performance = { now: () => 0, timeOrigin: 0 };
+    globalThis.hlFetch = (method, path) => {
+      if (path === '/api/config?scope=plugin:ops') return Promise.resolve({ groups: [{ fields: [] }] });
+      if (path.startsWith('/api/ops/usage')) {
+        usageRequests.push(path);
+        if (deferResolve === 'defer') return new Promise(resolve => { deferResolve = resolve; });
+        return Promise.resolve(nextPayload);
+      }
+      return Promise.resolve({});
+    };
+  `);
+  mountConsolePlugin(nav, 'ops');
+  await nav.run("(PLUG_INDEX.get('ops').ui.update(), new Promise(r => setTimeout(r, 20)))");
+  assert.equal(nav.run('__usageRequests.length'), 1);
+  assert.equal(nav.run("VM['plugin:ops/summary']().loading"), false);
+  assert.equal(nav.run("Boolean(VM['plugin:ops/summary']().table)"), true);
+
+  // 1. Burst of turn.ended events coalesces to 1 silent background read; existing table stays visible throughout.
+  nav.run('__summaryRenders.length = 0; __setUsageDeferred(true);');
+  nav.run(`{
+    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
+    ev({ data: JSON.stringify({ turn: { topicId: 'top_other', memberId: 'm1' } }) });
+    ev({ data: JSON.stringify({ turn: { topicId: 'top_other', memberId: 'm2' } }) });
+  }`);
+  await nav.run('new Promise(r => setTimeout(r, 300))');
+  assert.equal(nav.run('__usageRequests.length'), 2, 'burst of turn.ended coalesces to a single background request');
+  assert.equal(nav.run("VM['plugin:ops/summary']().loading"), false, 'background refresh never flips loading=true while data is shown');
+  assert.equal(nav.run("Boolean(VM['plugin:ops/summary']().table)"), true, 'existing table stays visible while refreshing');
+  assert.equal(nav.run('__summaryRenders.length'), 0, 'no redundant pre-fetch render before response arrives');
+
+  // Identical payload triggers zero redraws.
+  nav.run('__resolveUsage()');
+  await nav.run('new Promise(r => setTimeout(r, 20))');
+  assert.equal(nav.run('__summaryRenders.length'), 0, 'identical usage payload skips redundant render');
+
+  // Changed payload updates in-place once without ever showing loading.
+  nav.run(`{
+    __setUsagePayload({
+      range: { from: '2026-12-12', to: '2026-12-18', timeZone: 'America/Los_Angeles' },
+      choices: { client: [], model: [], member: [], topic: [], day: [] },
+      total: { turns: 11, coverage: { any: 11, inputTokens: 11, outputTokens: 11, cachedReadTokens: 11, cachedWriteTokens: 0, cacheHitRate: 11 }, inputTokens: 1200, outputTokens: 250, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.45 },
+      groups: [{ id: 'codex', turns: 11, coverage: { any: 11, inputTokens: 11, outputTokens: 11, cachedReadTokens: 11, cachedWriteTokens: 0, cacheHitRate: 11 }, inputTokens: 1200, outputTokens: 250, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.45 }],
+    });
+    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
+    ev({ data: JSON.stringify({ turn: { topicId: 'top_cur', memberId: 'm1' } }) });
+  }`);
+  await nav.run('new Promise(r => setTimeout(r, 300))');
+  assert.equal(nav.run('__usageRequests.length'), 3);
+  assert.equal(nav.run('__summaryRenders.length'), 1);
+  assert.equal(nav.run('__summaryRenders[0].loading'), false);
+  assert.equal(nav.run('__summaryRenders[0].hasTable'), true);
+  assert.equal(nav.run('__summaryRenders[0].turns'), '11');
+
+  // 2. Scoped to current topic: unrelated topic turn.ended triggers zero requests.
+  nav.run(`
+    labelSearchValue('plugin:ops/topicFilters', { defaultScope: false }).conds.push({ type: 'topic', id: 'topic' });
+    A['plugin:ops/filters']();
+  `);
+  await nav.run('new Promise(r => setTimeout(r, 20))');
+  assert.equal(nav.run('__usageRequests.length'), 4);
+  nav.run(`{
+    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
+    ev({ data: JSON.stringify({ turn: { topicId: 'top_other', memberId: 'm1' } }) });
+  }`);
+  await nav.run('new Promise(r => setTimeout(r, 300))');
+  assert.equal(nav.run('__usageRequests.length'), 4, 'turn.ended from unrelated topic is ignored when scoped to current topic');
+
+  // Same-topic turn.ended still refreshes silently.
+  nav.run(`{
+    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
+    ev({ data: JSON.stringify({ turn: { topicId: 'top_cur', memberId: 'm1' } }) });
+  }`);
+  await nav.run('new Promise(r => setTimeout(r, 300))');
+  assert.equal(nav.run('__usageRequests.length'), 5, 'same-topic turn.ended still refreshes scoped view');
+});
+
+test('placeKids moves only out-of-order nodes via LIS/moveBefore, patchKids keeps duplicate keys, and stream kept avoids redundant arrive removal', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/stream.js');
+  const res = JSON.parse(nav.run(`JSON.stringify((() => {
+    function makeParent(connected, withMoveBefore) {
+      const parent = {
+        nodeType: 1, tagName: 'DIV', isConnected: connected, childNodes: [],
+        get children() { return this.childNodes; },
+        get firstChild() { return this.childNodes[0] || null; },
+        ops: { moveBefore: 0, insertBefore: 0, remove: 0 },
+        _detach(n) {
+          const i = this.childNodes.indexOf(n);
+          if (i >= 0) this.childNodes.splice(i, 1);
+        },
+        insertBefore(n, ref) {
+          this.ops.insertBefore++;
+          if (n.parentNode) n.parentNode._detach(n);
+          n.parentNode = this;
+          const i = ref ? this.childNodes.indexOf(ref) : -1;
+          if (i >= 0) this.childNodes.splice(i, 0, n);
+          else this.childNodes.push(n);
+          this._relink();
+          return n;
+        },
+        _relink() {
+          for (let i = 0; i < this.childNodes.length; i++) {
+            this.childNodes[i].nextSibling = this.childNodes[i + 1] || null;
+          }
+        },
+      };
+      if (withMoveBefore) {
+        parent.moveBefore = function (n, ref) {
+          this.ops.moveBefore++;
+          const from = this.childNodes.indexOf(n);
+          if (from >= 0) this.childNodes.splice(from, 1);
+          const to = ref ? this.childNodes.indexOf(ref) : -1;
+          if (to >= 0) this.childNodes.splice(to, 0, n);
+          else this.childNodes.push(n);
+          this._relink();
+        };
+      }
+      return parent;
+    }
+    function makeNode(id, parent, extra = {}) {
+      const attrs = new Map();
+      if (extra.k) attrs.set('data-k', extra.k);
+      if (extra.op) attrs.set('data-op', extra.op);
+      const node = {
+        nodeType: 1, tagName: extra.tag || 'DIV', id: '', className: extra.cls || 'btn',
+        dataset: { ...(extra.k ? { k: extra.k } : {}), ...(extra.op ? { op: extra.op } : {}), ...(extra.mid ? { mid: extra.mid } : {}) },
+        style: { cursor: '' }, parentNode: parent || null, nextSibling: null, childNodes: [],
+        get firstChild() { return this.childNodes[0] || null; },
+        get attributes() { return Array.from(attrs, ([name, value]) => ({ name, value })); },
+        hasAttribute(name) { return attrs.has(name); },
+        getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+        setAttribute(name, value) { attrs.set(name, String(value)); },
+        removeAttribute(name) { attrs.delete(name); },
+        matches() { return false; },
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.ops.remove++;
+            this.parentNode._detach(this);
+            this.parentNode._relink();
+            this.parentNode = null;
+          }
+        },
+        _id: id,
+      };
+      if (parent) { parent.childNodes.push(node); parent._relink(); }
+      return node;
+    }
+
+    // 1. Move 1st item of 20 to the bottom -> only 1 moveBefore, 0 insertBefore, 0 remove.
+    const list1 = makeParent(true, true);
+    const items1 = Array.from({ length: 20 }, (_, i) => makeNode('m' + i, list1));
+    placeKids(list1, items1.slice(1).concat(items1[0]));
+    const order1 = list1.childNodes.map(n => n._id);
+    const ops1 = { ...list1.ops };
+
+    // 2. Move 2-node floor from top to bottom + append 1 new node -> 2 moveBefore + 1 insertBefore.
+    const list2 = makeParent(true, true);
+    const items2 = Array.from({ length: 10 }, (_, i) => makeNode('f' + i, list2));
+    const fresh = makeNode('f_new', null);
+    placeKids(list2, items2.slice(2).concat(items2[0], items2[1], fresh));
+    const order2 = list2.childNodes.map(n => n._id);
+    const ops2 = { ...list2.ops };
+
+    // 3. Disconnected parent never calls moveBefore, still moves only 1 node via insertBefore.
+    const list3 = makeParent(false, true);
+    const items3 = Array.from({ length: 10 }, (_, i) => makeNode('d' + i, list3));
+    placeKids(list3, items3.slice(1).concat(items3[0]));
+    const ops3 = { ...list3.ops };
+
+    // 4. patchKids preserves all 3 sibling buttons that share the same data-k.
+    const chipLive = makeParent(true, true);
+    const b1 = makeNode('pin', chipLive, { tag: 'BUTTON', k: 'ops.topic', op: 'pin' });
+    const b2 = makeNode('main', chipLive, { tag: 'BUTTON', k: 'ops.topic', op: 'main' });
+    const b3 = makeNode('close', chipLive, { tag: 'BUTTON', k: 'ops.topic', op: 'close' });
+    const chipNext = makeParent(false, false);
+    makeNode('pin2', chipNext, { tag: 'BUTTON', k: 'ops.topic', op: 'pin' });
+    makeNode('main2', chipNext, { tag: 'BUTTON', k: 'ops.topic', op: 'main' });
+    makeNode('close2', chipNext, { tag: 'BUTTON', k: 'ops.topic', op: 'close' });
+    patchKids(chipLive, chipNext);
+    const chipKept = [chipLive.childNodes[0] === b1, chipLive.childNodes[1] === b2, chipLive.childNodes[2] === b3];
+    const chipOps = { ...chipLive.ops };
+
+    // 5. OWN.stream kept hook skips classList.remove('arrive') when class is absent.
+    let removeCalls = 0;
+    const streamLive = makeParent(true, true);
+    const msgLive = makeNode('msg_1', streamLive, { mid: 'msg_1' });
+    msgLive.classList = { contains: () => false, remove() { removeCalls++; }, add() {} };
+    const streamNext = makeParent(false, false);
+    const msgNext = makeNode('msg_1_stub', streamNext, { mid: 'msg_1' });
+    msgNext.setAttribute('data-kept', 'uk:1');
+    OWN.stream(streamLive, streamNext);
+
+    return { order1, ops1, order2, ops2, ops3, chipKept, chipOps, removeCalls };
+  })())`) as string) as {
+    order1: string[];
+    ops1: { moveBefore: number; insertBefore: number; remove: number };
+    order2: string[];
+    ops2: { moveBefore: number; insertBefore: number; remove: number };
+    ops3: { moveBefore: number; insertBefore: number; remove: number };
+    chipKept: boolean[];
+    chipOps: { moveBefore: number; insertBefore: number; remove: number };
+    removeCalls: number;
+  };
+
+  assert.deepEqual(res.order1, [...Array.from({ length: 19 }, (_, i) => 'm' + (i + 1)), 'm0']);
+  assert.deepEqual(res.ops1, { moveBefore: 1, insertBefore: 0, remove: 0 });
+  assert.deepEqual(res.order2, [...Array.from({ length: 8 }, (_, i) => 'f' + (i + 2)), 'f0', 'f1', 'f_new']);
+  assert.deepEqual(res.ops2, { moveBefore: 2, insertBefore: 1, remove: 0 });
+  assert.deepEqual(res.ops3, { moveBefore: 0, insertBefore: 1, remove: 0 });
+  assert.deepEqual(res.chipKept, [true, true, true], 'duplicate-keyed sibling buttons are all reused in place');
+  assert.deepEqual(res.chipOps, { moveBefore: 0, insertBefore: 0, remove: 0 });
+  assert.equal(res.removeCalls, 0, 'kept stream row does not mutate classList when arrive is absent');
+});

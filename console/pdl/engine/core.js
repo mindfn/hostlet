@@ -458,7 +458,7 @@ function reuseApply(old) {
     if (!el.isConnected || NODE_HTML.has(el)) return;   /* 外层换回了原节点，里面这个新节点已经不在页面上；已经有版本的是投影放回的原节点（被盖住的、重新露出来的层），不是这次画的 */
     const k = keys[i], o = old[k], v = streamVer(el);
     if (o && o.el === el) return;   /* 局部重画：这个容器整个没换，节点就是上一次的那个，不用（也不能）自己换自己 */
-    if (o && NODE_HTML.get(o.el) === v) { o.el.classList.remove('arrive'); el.replaceWith(o.el); if (o.r) kept.push(o); return; }
+    if (o && NODE_HTML.get(o.el) === v) { if (o.el.classList.contains('arrive')) o.el.classList.remove('arrive'); el.replaceWith(o.el); if (o.r) kept.push(o); return; }
     NODE_HTML.set(el, v);
     const m = msgOf(k); if (!o && m && had[m.stream] && (m.mid === 'typing' || !old[k.replace(/\|[^|/]*$/, '|typing')])) el.classList.add('arrive');   /* 占位出现时到达一次；正式消息接替占位不再到达 */
   });

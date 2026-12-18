@@ -502,7 +502,12 @@ function patchKids(live, next) {
   Array.prototype.forEach.call(live.childNodes, function (l) {
     if (l._covered) return;
     if (l.nodeType === 1 && l.hasAttribute('data-spot')) { spots.push(l); return; }   /* 看不见的锚点是运行时放进来的，不是画出来的内容：原样留着 */
-    const k = kidKey(l); if (k && !byKey.has(k)) byKey.set(k, l); else if (!k) loose.push(l);
+    const k = kidKey(l);
+    if (!k) { loose.push(l); return; }
+    const had = byKey.get(k);
+    if (!had) byKey.set(k, l);
+    else if (Array.isArray(had)) had.push(l);
+    else byKey.set(k, [had, l]);
   });
   Array.prototype.slice.call(next.childNodes).forEach(function (n) {   /* 拷下来再走：放进页面的新节点会从 next 里挪走 */
     if (n.nodeType === 1 && n.tagName === 'TEMPLATE' && n.hasAttribute('data-slot')) {
@@ -512,19 +517,69 @@ function patchKids(live, next) {
       return;
     }
     const k = kidKey(n); let o = null;
-    if (k) { o = byKey.get(k) || null; byKey.delete(k); }
+    if (k) {
+      const had = byKey.get(k);
+      if (Array.isArray(had)) { o = had.shift() || null; if (!had.length) byKey.delete(k); }
+      else { o = had || null; byKey.delete(k); }
+    }
     else { const c = n.nodeType === 1 ? n.className : null, i = loose.findIndex(function (l) { return l.nodeType === n.nodeType && (c === null || (l.tagName === n.tagName && String(l.className).split(' ')[0] === String(c).split(' ')[0])); }); if (i >= 0) o = loose.splice(i, 1)[0]; }
     plan.push(kidPatch(o, n));
   });
   placeKids(live, plan.concat(spots));
   return true;
 }
-/* 按定好的顺序摆孩子（引擎和自己管孩子的组件共用）：先拿掉不用的，再按顺序放；留下的节点顺序没变就一个都不挪 */
+/* 按定好的顺序摆孩子（引擎和自己管孩子的组件共用）：先拿掉不用的，再按最长递增子序列只挪真正变位的节点；
+   已在文档内的同父节点优先用 moveBefore 原子挪位（不拆离文档，避免打断合成层与动效） */
 function placeKids(live, plan) {
   const use = new Set(plan);
   Array.prototype.slice.call(live.childNodes).forEach(function (c) { if (!use.has(c)) c.remove(); });
-  let cursor = live.firstChild;
-  plan.forEach(function (n) { if (n === cursor) cursor = cursor.nextSibling; else live.insertBefore(n, cursor); });
+  if (!plan.length) return;
+  const pos = new Map();
+  let idx = 0;
+  for (let c = live.firstChild; c; c = c.nextSibling) pos.set(c, idx++);
+  const existing = [];
+  let ordered = true, prevPos = -1;
+  for (let i = 0; i < plan.length; i++) {
+    const p = pos.get(plan[i]);
+    if (p === undefined) continue;
+    if (p < prevPos) ordered = false;
+    prevPos = p;
+    existing.push({ pos: p, node: plan[i] });
+  }
+  const stay = new Set();
+  if (ordered) {
+    for (let i = 0; i < existing.length; i++) stay.add(existing[i].node);
+  } else {
+    const tails = [], prev = new Int32Array(existing.length);
+    for (let i = 0; i < existing.length; i++) {
+      const v = existing[i].pos;
+      let lo = 0, hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (existing[tails[mid]].pos < v) lo = mid + 1;
+        else hi = mid;
+      }
+      prev[i] = lo > 0 ? tails[lo - 1] : -1;
+      tails[lo] = i;
+    }
+    for (let k = tails[tails.length - 1]; k >= 0; k = prev[k]) stay.add(existing[k].node);
+  }
+  const canMove = !!(live.isConnected && typeof live.moveBefore === 'function');
+  let anchor = null;
+  for (let i = plan.length - 1; i >= 0; i--) {
+    const n = plan[i];
+    if (!stay.has(n)) {
+      if (pos.has(n)) {
+        if (n.nextSibling !== anchor) {
+          if (canMove && n.parentNode === live && (n.nodeType === 1 || n.nodeType === 3 || n.nodeType === 8)) live.moveBefore(n, anchor);
+          else live.insertBefore(n, anchor);
+        }
+      } else {
+        live.insertBefore(n, anchor);
+      }
+    }
+    anchor = n;
+  }
 }
 /* 段的形状：个数、类型、标签名。投影放回层的时候会把 <template data-slot> 换成一个层（或者拿掉），live 那边的形状就和刚画的 HTML 不同了，
    这时不能“整段留着”——照新的一版重画这一层，槽位由 navPlace 再放回去 */

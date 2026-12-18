@@ -75,7 +75,7 @@ OWN.stream = pdlUnitsOwn(streamNodeKey, {
     return { hadTyping: old.has('typing') || Array.prototype.some.call(live.children, function (c) { return c.dataset.mid === 'typing'; }),
       had: Array.prototype.some.call(next.children, function (n) { const k = streamNodeKey(n); return k && n.dataset.mid !== 'typing' && old.has(k); }) };
   },
-  kept: function (o) { o.classList.remove('arrive'); },
+  kept: function (o) { if (o.classList.contains('arrive')) o.classList.remove('arrive'); },
   added: function (n, o, c) { if (!o && c.had && !pdlUnitsFilling() && (n.dataset.mid === 'typing' || !c.hadTyping)) n.classList.add('arrive'); }
 });
 /* 消息导航：一格一个单元，按消息 id */
