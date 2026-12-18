@@ -11916,6 +11916,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.equal(vm.accounts[0].quota.id, 'm_codex_on');
   assert.deepEqual(vm.accounts[0].quota.rings.map((r: any) => r.num), [18, 42]);
   assert.equal(vm.accounts[0].quotaNote, '');
+  assert.match(vm.accounts[1].sub, /^成员配置 · \/opt\/codex-work · Dex Work 在用/, 'a member\'s own launch command is a member configuration, not the local default');
   assert.equal(vm.accounts[1].quota.id, 'm_codex_custom');
   assert.deepEqual(vm.accounts[1].quota.rings.map((r: any) => r.num), [7]);
   assert.match(vm.accounts[2].sub, /成员配置 · Dex Other Login 在用/);

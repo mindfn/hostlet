@@ -497,7 +497,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     return {
       key: g.key, id: account?.id, title: account ? account.name : client,
       identity: { name: client, avatarPath: account?.icon || g.icon, color: account?.color || g.color },
-      sub: [account ? client : t(g.configured ? 'configuredAccount' : 'localAccount'),
+      sub: [account ? client : t(g.configured || g.customCmd ? 'configuredAccount' : 'localAccount'),
         account?.methodName || '',
         isToken ? t('authToken') : '',
         tier,
