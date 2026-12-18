@@ -40,3 +40,31 @@ test('a second job for a package that is running is refused as busy, and steps a
   step!({ phase: 'download' });
   assert.deepEqual(heard.map((one) => `${one.status}:${one.phase}`), ['running:resolve', 'done:resolve']);
 });
+
+test('a local-directory update queued behind an uninstall does not bring the plugin back', async (t) => {
+  const { writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { testDirectory, testHost } = await import('./helpers.ts');
+  const id = 'local-change-queue';
+  const pause = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const hold = globalThis as { localQueuePause?: typeof pause; localQueueRelease?: typeof release };
+  hold.localQueuePause = pause;
+  hold.localQueueRelease = release;
+  const lab = await testHost();
+  t.after(async () => { release.resolve(); await lab.close(); delete hold.localQueuePause; delete hold.localQueueRelease; });
+  const local = testDirectory('plugin-local-queue-');
+  writeFileSync(join(local, 'plugin.yaml'), `pluginId: ${id}\nversion: 1.2.3\n`);
+  writeFileSync(join(local, 'index.mjs'), `export default () => ({ name: '${id}', start() {},
+    async stop() { globalThis.localQueuePause.resolve(); await globalThis.localQueueRelease.promise; } });`);
+  const api = (path: string, init?: RequestInit) => fetch(lab.host.url + '/api/plugins' + path, init);
+  const post = (body: unknown) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await api('/install', post({ source: { kind: 'local-directory', path: local } }))).status, 200);
+  const removing = api('/' + id, { method: 'DELETE' });
+  await pause.promise;
+  const refreshing = api('/' + id + '/update', post({}));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  release.resolve();
+  assert.equal((await removing).status, 200);
+  assert.equal((await refreshing).ok, false);
+  assert.equal((await api('/' + id)).status, 404);
+});

@@ -942,6 +942,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
   function installNpmPackage(pkg: string, replace: boolean, caller: Caller) {
     if (!isNpmPackage(pkg)) throw new HttpError(400, '请提供 npm 包名');
+    jobs.idle(pkg);
     const installed = [...registered.values()].find(({ record: { source } }) => source.kind === 'npm' && source.package === pkg);
     if (installed && !replace) throw new HttpError(409, `插件 ${installed.record.id} 已从 ${pkg} 安装，确认后可以覆盖更新`);
     return npmJob({ package: pkg, replace }, caller);
@@ -960,12 +961,17 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       if (!isNpmVersion(version) || !integrity || sha512Integrity(integrity) !== integrity) {
         throw new HttpError(400, '请先检查 npm 更新，确认具体版本和 SHA-512 后升级');
       }
+      jobs.idle(source.package);
       if (!isNpmVersion(installed) || !newerNpmVersion(version, installed)) throw new HttpError(409, '所选版本没有比已安装的版本新');
       return npmJob({ package: source.package, version, name, replace: true }, caller, { id: name, version, integrity });
     }
-    if (version !== undefined || integrity !== undefined) throw new HttpError(409, '插件的安装来源已变，请重新确认');
-    if (source.kind === 'local-directory') return changePlugin(() => installDirectory(source.path, true, name));
-    throw new HttpError(400, '离线包插件需要上传新版安装包来更新');
+    // Read where it comes from again in the queue: an uninstall or reinstall ahead of it may have changed that.
+    return changePlugin(async () => {
+      const { source } = external(name).record;
+      if (source.kind === 'npm' || version !== undefined || integrity !== undefined) throw new HttpError(409, '插件的安装来源已变，请重新确认');
+      if (source.kind === 'local-directory') return installDirectory(source.path, true, name);
+      throw new HttpError(400, '离线包插件需要上传新版安装包来更新');
+    });
   }
 
   interface SwitchEffect {

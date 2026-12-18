@@ -41,12 +41,16 @@ export function pluginJobs(emit: (job: PluginJob) => void) {
     for (const id of ended.splice(0, Math.max(0, ended.length - KEEP))) jobs.delete(id);
     emit(copy(job));
   };
+  /** Refuses as busy, before anything else is asked about the package, while a job for it runs. */
+  const idle = (pkg: string): void => {
+    const busy = [...jobs.values()].find(({ job }) => job.status === 'running' && job.package === pkg);
+    if (busy) throw new HttpError(409, `${pkg} 已有安装任务在进行`, undefined, undefined, { running: busy.job.id });
+  };
 
   return {
     start<T extends { name: string }>(init: Pick<PluginJob, 'package' | 'version' | 'name' | 'replace'>,
       work: (progress: (change: Progress) => void) => Promise<T>): PluginJob {
-      const busy = [...jobs.values()].find(({ job }) => job.status === 'running' && job.package === init.package);
-      if (busy) throw new HttpError(409, `${init.package} 已有安装任务在进行`, undefined, undefined, { running: busy.job.id });
+      idle(init.package);
       const job: PluginJob = { id: newId('pjob'), ...init, status: 'running', phase: 'resolve', startedAt: Date.now() };
       const progress = (change: Progress) => {
         if (job.status !== 'running') return;
@@ -67,6 +71,7 @@ export function pluginJobs(emit: (job: PluginJob) => void) {
       entry.done.catch(() => {});
       return copy(job);
     },
+    idle,
     /** Newest first. */
     list: (): PluginJob[] => [...jobs.values()].map(({ job }) => copy(job)).reverse(),
     /** Settles with the job: the installed plugin, or the error it failed with. */

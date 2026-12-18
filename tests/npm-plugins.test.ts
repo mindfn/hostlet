@@ -397,6 +397,9 @@ for (const change of ['uninstall', 'replace'] as const) {
     const twin = await api(url, json('POST', { version: next, integrity: offer.integrity }));
     assert.equal(twin.status, 409, 'the same package is busy');
     assert.ok((await twin.json()).running, 'busy is told apart from a conflict to overwrite');
+    const viaInstall = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
+    assert.equal(viaInstall.status, 409);
+    assert.ok((await viaInstall.json()).running, 'installing a package being upgraded is busy, not a question of overwriting');
     const local = testDirectory('plugin-npm-race-local-');
     writeFileSync(join(local, 'plugin.yaml'), `pluginId: ${pluginId}\nversion: 2.0.0\n`);
     writeFileSync(join(local, 'index.mjs'), `export default () => ({ name: '${pluginId}', start() {} });`);
