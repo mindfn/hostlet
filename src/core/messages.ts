@@ -374,7 +374,7 @@ export const messagesPlugin: Plugin = {
     const READ_TRIGGERS = ['messages_reads_ai', 'messages_reads_au', 'messages_reads_ad'];
     const insertMessageReads = `
         INSERT OR IGNORE INTO message_reads (topic_id, source_id, member_id, reply_id, reply_seq)
-        SELECT NEW.topic_id, read.value, NEW.from_id, NEW.id, NEW.seq
+        SELECT DISTINCT NEW.topic_id, read.value, NEW.from_id, NEW.id, NEW.seq
         FROM json_each(NEW.read_ids) AS read
         WHERE NEW.from_kind = 'member' AND NEW.seq IS NOT NULL AND NEW.deleted_at IS NULL
           AND (NEW.status IS NULL OR NEW.status != 'processing')

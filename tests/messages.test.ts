@@ -497,6 +497,24 @@ test('messages project per-member readBy receipts from the SQLite index across f
   db2.close();
   rebuilt = await testHost(t.home);
   assert.deepEqual((await detail(appendedSource.id, rebuilt)).readBy, { [ann.id]: { replyId: earlyPost.id, state: 'answered' } });
+
+  // 12. Rebuilding when a revised message in channel.jsonl carries duplicate read IDs succeeds cleanly.
+  const dupReply = rebuilt.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, to: [owner.id],
+    content: 'First revision', parts: [{ type: 'text', text: 'First revision' }],
+    read: [appendedSource.id, appendedSource.id],
+  });
+  rebuilt.messages.attachTurn(dupReply.id, {
+    turnId: 'turn_dup_read',
+    parts: [{ type: 'text', text: 'Second revision' }],
+    read: [appendedSource.id, appendedSource.id],
+  });
+  await rebuilt.close(true);
+  const db3 = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db3.exec('DROP TABLE message_reads');
+  db3.close();
+  rebuilt = await testHost(t.home);
+  assert.deepEqual((await detail(appendedSource.id, rebuilt)).readBy, { [ann.id]: { replyId: dupReply.id, state: 'answered' } });
 });
 
 test('a person moves a message that went to the wrong place: out to the main line or under another main-line message, keeping its address', async () => {
