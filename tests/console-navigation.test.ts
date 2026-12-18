@@ -20839,3 +20839,214 @@ test('placeKids moves only out-of-order nodes via LIS/moveBefore, patchKids keep
   assert.deepEqual(res.chipOps, { moveBefore: 0, insertBefore: 0, remove: 0 });
   assert.equal(res.removeCalls, 0, 'kept stream row does not mutate classList when arrive is absent');
 });
+
+test('CT_DRAW.rail, CT_DRAW.nav, and panelHtml wsHead redraw via renderLocal instead of falling back to renderAll', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'pdl/library/shell.js');
+
+  const res = JSON.parse(nav.run(`JSON.stringify((() => {
+    const pvNodes = new Map();
+    const patched = [];
+    function makeEl(initial = {}, tagName = 'DIV') {
+      const attrs = { ...initial };
+      return {
+        nodeType: 1, tagName, isConnected: true, style: { cursor: '' }, _attrs: attrs,
+        get attributes() { return Object.keys(attrs).map(name => ({ name, value: attrs[name] })); },
+        hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+        setAttribute(name, value) { attrs[name] = String(value); },
+        removeAttribute(name) { delete attrs[name]; },
+        closest() { return null; },
+        querySelectorAll() { return []; },
+      };
+    }
+    const origCreate = document.createElement, origQsa = document.querySelectorAll;
+    const origPatchEl = patchEl, origPopTake = popFieldsTake, origPopPut = popFieldsPut;
+    const origReuseNodes = reuseNodes, origReuseApply = reuseApply, origScrim = scrimSync;
+    const origTheme = globalThis.applyTheme, origTreeFlush = treeFlush, origRenderAfter = renderAfter;
+    const origAnchorKeep = anchorKeepAll;
+    const touchedScrollCalls = [];
+
+    document.createElement = (tag) => {
+      if (tag !== 'template') return origCreate.call(document, tag);
+      let raw = '';
+      return {
+        set innerHTML(html) { raw = String(html || ''); },
+        get innerHTML() { return raw; },
+        get content() {
+          const m = /^\\s*<([a-zA-Z0-9-]+)([^>]*)>/.exec(raw);
+          if (!m) return { childElementCount: 0, firstElementChild: null };
+          const attrs = {};
+          for (const a of m[2].matchAll(/([\\w:-]+)="([^"]*)"/g)) attrs[a[1]] = a[2];
+          const el = makeEl(attrs, m[1].toUpperCase());
+          el._raw = raw;
+          return { childElementCount: 1, firstElementChild: el };
+        },
+      };
+    };
+    document.querySelectorAll = (selector) => {
+      const match = /^\\[data-pv="(.*)"\\]$/.exec(selector);
+      const key = match && match[1].replace(/\\\\(.)/g, '$1');
+      if (key && pvNodes.has(key)) return [pvNodes.get(key)];
+      return origQsa.call(document, selector);
+    };
+    patchEl = (cur, next) => {
+      patched.push({ pv: cur.getAttribute('data-pv'), c: next.getAttribute('data-c'), layer: next.getAttribute('data-layer'), raw: next._raw });
+      syncAttrs(cur, next);
+      return true;
+    };
+    popFieldsTake = () => ({});
+    popFieldsPut = () => {};
+    reuseNodes = () => new Map();
+    reuseApply = () => {};
+    scrimSync = () => {};
+    globalThis.applyTheme = () => {};
+    treeFlush = () => {};
+    renderAfter = () => {};
+    anchorKeepAll = (list) => { touchedScrollCalls.push(Array.from(list || []).length); };
+
+    // 1. Rail badge change updates view:rail locally and preserves data-c="rail" and data-layer
+    let inboxCount = 1;
+    BADGES['test.inbox'] = () => { readNote('~vm:badge:test.inbox'); return inboxCount; };
+    const origSlots = { mark: PDL_SLOTS['rail.mark'], top: PDL_SLOTS['rail.top'], bottom: PDL_SLOTS['rail.bottom'] };
+    PDL_SLOTS['rail.mark'] = { display: 'mark', kids: [] };
+    PDL_SLOTS['rail.top'] = { display: 'icon', kids: [{ id: 'testInbox', title: 'Inbox', icon: 'inbox', badge: 'test.inbox', open: { page: 'inbox' } }] };
+    PDL_SLOTS['rail.bottom'] = { display: 'icon', kids: [] };
+    pdlTreeChanged();
+
+    // 2. Nav bare view change updates view:nav:workspace locally and preserves data-c="nav" and data-layer
+    let navCount = 2;
+    const origNavWs = NAV_OVERRIDE.workspace;
+    NAV_OVERRIDE.workspace = () => ctLeaf('view:test.bareNav@:', '', () => {
+      readNote('~vm:testNav');
+      return '<aside class="nav" data-n="' + navCount + '"></aside>';
+    }, false);
+
+    // 3. Workbench panel tab badge updates view:panel:head locally without redrawing panel body
+    let panelBadge = false;
+    let bodyDraws = 0;
+    const origPanelBind = REGION_TABS.panel;
+    const origPanelOpen = CT_DRAW.panel.open;
+    REGION_TABS.panel = {
+      visible: () => true,
+      exists: () => true,
+      title: (k) => 'Tab ' + k,
+      icon: () => 'file',
+      badge: (k) => { readNote('~vm:panelBadge:' + k); return panelBadge; },
+      view: () => { bodyDraws++; return '<div class="vw-view">body</div>'; },
+      chromeVM: () => ({ width: null, launcherOpen: false, wide: false }),
+    };
+    CT_DRAW.panel.open = () => true;
+    rtEnsure('panel', 'chat');
+    rtShow('panel', 'chat');
+    S.route = 'chat';
+    S.thread = 'top_1';
+
+    ctBegin();
+    const railLeaf = ctLeaf('leaf:rail', '', () => CT_DRAW.rail());
+    const navLeaf = ctLeaf('leaf:nav', '', () => CT_DRAW.nav());
+    const panelLeaf = ctLeaf('leaf:panel', '', () => CT_DRAW.panel());
+    ctEnd();
+    SHELL_OWN = new Set();
+
+    const railEl = makeEl({ class: 'rail', 'data-okey': 'rail', 'data-c': 'rail', 'data-layer': 'win0', 'data-pv': 'view:rail' }, 'NAV');
+    const navEl = makeEl({ class: 'nav', 'data-c': 'nav', 'data-layer': 'win0', 'data-pv': 'view:nav:workspace' }, 'ASIDE');
+    const panelHeadEl = makeEl({ class: 'panel-head ws-head', 'data-pv': 'view:panel:head' }, 'DIV');
+    pvNodes.set('view:rail', railEl);
+    pvNodes.set('view:nav:workspace', navEl);
+    pvNodes.set('view:panel:head', panelHeadEl);
+
+    inboxCount = 5;
+    const railLocalOk = renderLocal(true, ['~vm:badge:test.inbox']);
+
+    navCount = 9;
+    const navLocalOk = renderLocal(true, ['~vm:testNav']);
+
+    const bodyDrawsBeforeBadge = bodyDraws;
+    panelBadge = true;
+    const panelHeadLocalOk = renderLocal(true, ['~vm:panelBadge:chat']);
+    const bodyDrawsAfterBadge = bodyDraws;
+
+    // Switching topic invalidates view:panel:head sig on the next full projection
+    S.thread = 'top_2';
+    const prevHeadSig = CT_PIECE['view:panel:head']?.sig;
+    ctBegin();
+    ctLeaf('leaf:panel', '', () => CT_DRAW.panel());
+    ctEnd();
+    const nextHeadSig = CT_PIECE['view:panel:head']?.sig;
+
+    // Restore globals
+    if (origSlots.mark) PDL_SLOTS['rail.mark'] = origSlots.mark; else delete PDL_SLOTS['rail.mark'];
+    if (origSlots.top) PDL_SLOTS['rail.top'] = origSlots.top; else delete PDL_SLOTS['rail.top'];
+    if (origSlots.bottom) PDL_SLOTS['rail.bottom'] = origSlots.bottom; else delete PDL_SLOTS['rail.bottom'];
+    pdlTreeChanged();
+    delete BADGES['test.inbox'];
+    NAV_OVERRIDE.workspace = origNavWs;
+    REGION_TABS.panel = origPanelBind;
+    CT_DRAW.panel.open = origPanelOpen;
+    document.createElement = origCreate;
+    document.querySelectorAll = origQsa;
+    patchEl = origPatchEl;
+    popFieldsTake = origPopTake;
+    popFieldsPut = origPopPut;
+    reuseNodes = origReuseNodes;
+    reuseApply = origReuseApply;
+    scrimSync = origScrim;
+    globalThis.applyTheme = origTheme;
+    treeFlush = origTreeFlush;
+    renderAfter = origRenderAfter;
+    anchorKeepAll = origAnchorKeep;
+
+    return {
+      leafErr: { ...LEAF_ERR },
+      railHtml: railLeaf?.html || '',
+      navHtml: navLeaf?.html || '',
+      panelHtml: panelLeaf?.html || '',
+      railLocalOk,
+      navLocalOk,
+      panelHeadLocalOk,
+      bodyDrawsBeforeBadge,
+      bodyDrawsAfterBadge,
+      prevHeadSig,
+      nextHeadSig,
+      railAttrs: railEl._attrs,
+      navAttrs: navEl._attrs,
+      patched,
+      touchedScrollCalls,
+    };
+  })())`) as string) as {
+    leafErr: Record<string, string>;
+    railHtml: string;
+    navHtml: string;
+    panelHtml: string;
+    railLocalOk: boolean;
+    navLocalOk: boolean;
+    panelHeadLocalOk: boolean;
+    bodyDrawsBeforeBadge: number;
+    bodyDrawsAfterBadge: number;
+    prevHeadSig: string;
+    nextHeadSig: string;
+    railAttrs: Record<string, string>;
+    navAttrs: Record<string, string>;
+    patched: Array<{ pv: string; c: string | null; layer: string | null; raw: string }>;
+    touchedScrollCalls: number[];
+  };
+
+  assert.deepEqual(res.leafErr, {}, 'no leaf errors during initial render');
+  assert.match(res.railHtml, /data-pv="view:rail"/);
+  assert.match(res.navHtml, /data-pv="view:nav:workspace"/);
+  assert.match(res.panelHtml, /data-pv="view:panel:head"/);
+  assert.equal(res.railLocalOk, true, 'rail badge change stays in renderLocal');
+  assert.equal(res.navLocalOk, true, 'nav bare-view change stays in renderLocal');
+  assert.equal(res.panelHeadLocalOk, true, 'panel tab badge change stays in renderLocal');
+  assert.equal(res.bodyDrawsAfterBadge, res.bodyDrawsBeforeBadge, 'panel tab badge change does not redraw panel body');
+  assert.notEqual(res.nextHeadSig, res.prevHeadSig, 'panel header sig updates when topic changes');
+  assert.equal(res.railAttrs['data-c'], 'rail', 'rail keeps projection data-c');
+  assert.equal(res.railAttrs['data-layer'], 'win0', 'rail keeps projection data-layer');
+  assert.equal(res.navAttrs['data-c'], 'nav', 'nav keeps projection data-c');
+  assert.equal(res.navAttrs['data-layer'], 'win0', 'nav keeps projection data-layer');
+  assert.deepEqual(res.patched.map(p => p.pv), ['view:rail', 'view:nav:workspace', 'view:panel:head']);
+  assert.match(res.patched[0].raw, />5</, 'rail patch contains updated badge count');
+  assert.match(res.patched[1].raw, /data-n="9"/, 'nav patch contains updated bare-view attr');
+  assert.deepEqual(res.touchedScrollCalls, [0, 0, 0], 'rail, nav, and panel header local redraws touch zero unrelated scroll containers');
+});

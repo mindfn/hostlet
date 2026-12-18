@@ -982,8 +982,9 @@ function readsHit(reads, changed) {
    比对时对上了原来那个就整个留着；对不上（外面那层是新的）由 keptFill 按键换回完整的 HTML。键只在这一次渲染里有效 */
 let KEPT_HTML = {};
 function keptStub(k, html) {
+  const m = typeof html === 'string' ? /^<(\w+)[^>]*/.exec(html) : null;
+  if (!m) return html;
   KEPT_HTML[k] = html;
-  const m = /^<(\w+)[^>]*/.exec(html);
   return m[0].replace(/^<\w+/, '$& data-kept="' + h(k) + '"') + '></' + m[1] + '>';
 }
 const KEPT_RE = /<(\w+) data-kept="([^"]*)"[^>]*><\/\1>/g;
@@ -1049,7 +1050,7 @@ function ctLeaf(k, sig, draw, localRoot) {
     return typeof was.piece === 'string' ? was.piece : Object.assign({}, was.piece);
   }
   READ_SCOPES.pop(); READ_OWN = own0; CT_UP.pop();
-  if (typeof x === 'string' && (localRoot || k.indexOf('view:') === 0) && !/^<[a-zA-Z][^>]* data-pv="/.test(x)) x = x.replace(/^(<[a-zA-Z][^>]*)>/, '$1 data-pv="' + h(k) + '">');   /* 子块的根带上自己的键，局部重画时按键找到它 */
+  if (typeof x === 'string' && (localRoot ?? k.indexOf('view:') === 0) && !/^<[a-zA-Z][^>]* data-pv="/.test(x)) x = x.replace(/^(<[a-zA-Z][^>]*)>/, '$1 data-pv="' + h(k) + '">');   /* 子块的根带上自己的键，局部重画时按键找到它 */
   const focus = PROJ_FOCUS; PROJ_FOCUS = focus0 || focus;
   reads.forEach(function (r) { for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add(r); });
   const took = ['page', 'detail'].filter(function (r) { return ctx.back[r] && !BACK[r]; });
