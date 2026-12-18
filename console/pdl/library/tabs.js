@@ -70,7 +70,7 @@ function panelHtml() {
   const cur = navTabCur(r); rtEnsure(r, cur);
   if (b.before) b.before();
   return '<aside class="panel ws" data-okey="panel" data-c="' + r + '"' + rtToolsAttr(r) + (S.editLayout ? ' data-edit="region"' : '') + ' aria-label="' + h(tc('frame.workbench')) + '">' + resizeHandle({ which: 'panel', side: pdlLayout().order.indexOf('panel') < pdlLayout().order.indexOf('main') ? 'end' : 'start', label: tc('frame.panelDivider'), tip: tc('frame.navResizeTip') }) +
-    wsHeadHtml() + rtNotice(b.notice ? b.notice() : null) + rtPanes(r) + '</aside>';
+    ctLeaf('view:panel:head', (S.route || '') + '|' + (S.thread || '') + '|' + (VIEWPORT.narrow ? 1 : 0), wsHeadHtml, true) + rtNotice(b.notice ? b.notice() : null) + rtPanes(r) + '</aside>';
 }
 /* 区域的框架提示（绑定方给 { tone, text, act }）：组件库的提示条，“知道了”执行 act */
 function rtNotice(n) { return n ? '<div class="ws-fnotice">' + notice({ tone: n.tone, text: n.text, action: btn(tc('common.gotIt'), { sm: true, act: n.act, data: ' data-v=""' }) }) + '</div>' : '';

@@ -1049,7 +1049,7 @@ function ctLeaf(k, sig, draw, localRoot) {
     return typeof was.piece === 'string' ? was.piece : Object.assign({}, was.piece);
   }
   READ_SCOPES.pop(); READ_OWN = own0; CT_UP.pop();
-  if (typeof x === 'string' && (localRoot || k.indexOf('view:') === 0) && !/^<[a-zA-Z][^>]* data-pv="/.test(x)) x = x.replace(/^(<[a-zA-Z][^>]*)>/, '$1 data-pv="' + h(k) + '">');   /* 子块的根带上自己的键，局部重画时按键找到它 */
+  if (typeof x === 'string' && (localRoot ?? k.indexOf('view:') === 0) && !/^<[a-zA-Z][^>]* data-pv="/.test(x)) x = x.replace(/^(<[a-zA-Z][^>]*)>/, '$1 data-pv="' + h(k) + '">');   /* 子块的根带上自己的键，局部重画时按键找到它 */
   const focus = PROJ_FOCUS; PROJ_FOCUS = focus0 || focus;
   reads.forEach(function (r) { for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add(r); });
   const took = ['page', 'detail'].filter(function (r) { return ctx.back[r] && !BACK[r]; });
