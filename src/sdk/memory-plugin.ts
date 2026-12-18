@@ -8,8 +8,8 @@ import type { Schema } from '../core/ops.ts';
 import { errorText } from '../core/util.ts';
 import type { Ctx } from '../runtime/runtime.ts';
 import type {
-  MemoryEngine, MemoryHit, MemoryKind, MemoryScope, MemorySearchFilters, MemorySearchMode,
-  MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, RankedDoc, ToolCaller as Caller,
+  MemoryEngine, MemoryHit, MemoryKind, MemoryNote, MemoryScope, MemorySearchFilters, MemorySearchMode,
+  MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NotesService, RankedDoc, ToolCaller as Caller,
 } from './contracts.ts';
 import { mountMemoryAnchors } from './memory-anchors.ts';
 import { createMemoryCorpus } from './memory-corpus.ts';
@@ -45,6 +45,8 @@ export interface MemoryPluginOptions {
   engine: MemoryEngine | ((corpus: MemoryCorpus) => MemoryEngine);
   /** Optional bundled skills directory registered via `skills.dirs`. */
   skillsDir?: string;
+  /** Member MCP only. Nonblank searches report the returned IDs, get reports the main record. */
+  onRead?(action: 'search' | 'get', ids: string[]): void;
 }
 
 export interface MemoryPluginHandle {
@@ -92,6 +94,66 @@ function hitOf(doc: RankedDoc, query: string): MemoryHit {
   };
 }
 
+function brief(text: string, max = 96): string {
+  const line = text.replace(/\s+/g, ' ').trim();
+  return line.length <= max ? line : line.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+// A source identifies the note's provenance. It never invalidates the message itself.
+function noteChange(notes: NotesService, note: MemoryNote, fromMessage: boolean, topicIds?: string[]): string {
+  // Both memory pages use a single-line heading. Keep the conclusion ahead of long IDs.
+  const reason = note.reason ? ` · 原因「${brief(note.reason, 48)}」` : '';
+  const describe = (change: string, link = '') => `笔记 v${note.version} ${change}${reason} · ${note.id}${link}`;
+  if (!note.replacedBy && note.state === 'active') {
+    // Updating tags, title or metadata also increments the version.
+    if (note.version === 1 || !notes.read(note.id, { history: true })?.history?.some(v => v.text !== note.text)) return '';
+    return describe('正文已修订' + (fromMessage ? ` · 当前「${brief(note.text)}」` : ''));
+  }
+
+  const status = note.state === 'retired' ? '已退役' : '标有替代记录';
+  if (!note.replacedBy) return describe(status + ' · 未指定替代笔记');
+  const seen = new Set([note.id]);
+  let target = note.replacedBy;
+  for (;;) {
+    if (seen.has(target)) return describe(status + ' · 替代关系循环');
+    seen.add(target);
+    const next = notes.read(target);
+    if (!next) return describe(`${status} · 未找到替代笔记 ${brief(target, 48)}`);
+    if (next.topicId && topicIds && !topicIds.includes(next.topicId)) return describe(`${status} · 替代笔记在检索范围外`, ` → ${next.id}`);
+    if (!next.replacedBy) {
+      const id = `${next.id} v${next.version}`;
+      if (next.state === 'retired') return describe(status + ' · 替代笔记也已退役', ` → ${id}`);
+      if (next.archived) return describe(status + ' · 替代笔记所在主题已归档', ` → ${id}`);
+      return describe(`${status} · 当前「${brief(next.text)}」`, ` 由 ${id} 替代`);
+    }
+    target = next.replacedBy;
+  }
+}
+
+// Only explain the selected hits. Keep their original excerpts, links and ranking intact.
+function explainNotes(hits: MemoryHit[], notes: NotesService, topicIds?: string[]): void {
+  for (const hit of hits) {
+    if (hit.kind === 'note') {
+      const note = notes.get(hit.id);
+      const change = note && noteChange(notes, note, false, topicIds);
+      if (change) hit.title = [change, hit.title].filter(Boolean).join(' · ');
+    } else if (hit.kind === 'message' && hit.topicId) {
+      const changes: string[] = [];
+      for (const note of [...notes.forTopic(hit.topicId), ...notes.forTopic(null)]) {
+        if (note.source?.messageId !== hit.id || note.source.topicId !== hit.topicId) continue;
+        const change = noteChange(notes, note, true, topicIds);
+        if (!change) continue;
+        if (changes.length === 2) {
+          changes.push('另有笔记变更');
+          break;
+        }
+        changes.push(change);
+      }
+      if (changes.length) hit.title = '引用此消息的' + changes.join(' · ');
+    }
+  }
+}
+
 function connectionError(error: unknown): boolean {
   for (let depth = 0; depth < 5 && error instanceof Error; depth++, error = error.cause) {
     const code = (error as NodeJS.ErrnoException).code ?? '';
@@ -112,7 +174,9 @@ function searchText(result: MemorySearchResult): string {
       const day = new Date(hit.createdAt).toISOString().slice(0, 10);
       const label = hit.where.label.replace(/\[/g, '［').replace(/\]/g, '］');
       const stateTag = hit.state !== 'active' ? `state=${hit.state}` : '';
-      return `[${[hit.id, hit.kind, stateTag, day, hit.who, hit.path].filter(Boolean).join(' · ')}] [${label}](${hit.where.url})\n${hit.text}`;
+      const title = hit.kind === 'note' || hit.kind === 'message' ? hit.title : '';
+      const excerpt = title ? `【${hit.kind === 'message' ? '原消息' : '笔记摘录'}】${hit.text}\n${brief(title, 512)}` : hit.text;
+      return `[${[hit.id, hit.kind, stateTag, day, hit.who, hit.path].filter(Boolean).join(' · ')}] [${label}](${hit.where.url})\n${excerpt}`;
     }),
     ...(!result.hits.length ? [result.partial ? '（已查范围内没有找到）' : '（没有找到）'] : []),
     `${result.partial ? '至少' : '共'} ${result.total} 条，显示 ${result.hits.length} 条（可用 memory_get 读全文或当前版本，或按 author/topicId/kinds/since 收窄）`,
@@ -330,7 +394,10 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
           includeRetired: searchOpts.includeRetired, limit,
         };
         const result = await searchIndex(q, filters, modeSpec, busy);
-        return { ...result, hits: result.hits.slice(0, limit).map((doc) => hitOf(doc, q)) };
+        const hits = result.hits.slice(0, limit).map((doc) => hitOf(doc, q));
+        const notes = ctx.when('notes');
+        if (notes) explainNotes(hits, notes, filters.topicIds);
+        return { ...result, hits };
       }).finally(() => { searches--; });
     },
     get(id, readOpts = {}) {
@@ -386,13 +453,21 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
   function registerTool<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
     ctx.when('tools', (tools) => tools.register('hostlet', { name, description, input, plugin: ctx.name, run }));
   }
+  async function reportRead(action: 'search' | 'get', ids: string[]) {
+    if (!ids.length) return;
+    try { await opts.onRead?.(action, ids); }
+    catch (error) { ctx.runtime.onError(`memory ${action} onRead`, error); }
+  }
   registerTool(
     'memory_search',
     '查找消息、资料和笔记。不确定某件事是否发生过时按意图先搜一次，并核对返回结果的 state 与时效。可只传 author 或 topicId 浏览最近记录；scope=topic/subtree 未指定 topicId 时从当前主题起查；用 memory_get 读全文或当前版本。',
     object({ query: string, ...searchFields, kinds: { type: 'array', items: { type: 'string', enum: [...MEMORY_KINDS] } } }),
     async ({ query = '', ...searchOpts }: MemorySearchOpts & { query?: string }, caller) => {
       const topicId = searchOpts.topicId ?? (searchOpts.scope === 'topic' || searchOpts.scope === 'subtree' ? caller.topicId : undefined);
-      return searchText(await service.search(query, { ...searchOpts, topicId }));
+      const result = await service.search(query, { ...searchOpts, topicId });
+      const text = searchText(result);
+      if (query.trim()) void reportRead('search', result.hits.map(hit => hit.id));
+      return text;
     },
   );
   registerTool(
@@ -403,6 +478,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
       const result = await service.get(id, readOpts);
       if (!result) throw new HttpError(404, '没有这条记忆');
       const { fingerprint: _fingerprint, note, history, ...doc } = result;
+      void reportRead('get', [result.id]);
       return note ? { ...note, where: doc.where, history } : doc;
     },
   );
