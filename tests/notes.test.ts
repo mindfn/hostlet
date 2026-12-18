@@ -1,13 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import type { MemoryNote, MemoryService, NoteRead } from 'hostlet/sdk';
 import { plainFetch, testDirectory, testHost } from './helpers.ts';
-
-const SCRIPT = fileURLToPath(new URL('../scripts/migrate-global-notes.mjs', import.meta.url));
 
 async function waitReady(memory: MemoryService, timeoutMs = 10_000) {
   const end = Date.now() + timeoutMs;
@@ -16,15 +12,6 @@ async function waitReady(memory: MemoryService, timeoutMs = 10_000) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error('memory did not become ready in time');
-}
-
-function runMigrate(home: string, ...extra: string[]) {
-  return JSON.parse(execFileSync(process.execPath, [SCRIPT, '--home', home, ...extra], { encoding: 'utf8' })) as {
-    home: string;
-    dryRun: boolean;
-    status: string;
-    files: { name: string; action: string; lines: number; sha256: string }[];
-  };
 }
 
 async function req(t: Awaited<ReturnType<typeof testHost>>, path: string, method = 'GET', body?: unknown) {
@@ -179,16 +166,16 @@ test('notes keeps working while memory plugin is disabled and memory reconciles 
   assert.equal((await memory.search('live_event_marker_v3')).total, 0);
 });
 
-test('runtime does not read legacy plugins/memory/notes.jsonl; migration script moves file + archives safely', async (t) => {
-  const home = testDirectory('notes-migrate-');
+test('runtime does not read legacy plugins/memory/notes.jsonl and reads home-root notes with archived history', async (t) => {
+  const home = testDirectory('notes-home-root-');
   const legacyDir = join(home, 'plugins', 'memory');
   mkdirSync(legacyDir, { recursive: true });
   const v1 = JSON.stringify({ id: 'note_legacy1', text: 'old version', tags: ['mig'], who: 'Owner', at: 1000, updatedAt: 1000, version: 1, state: 'active' }) + '\n';
-  const v2 = JSON.stringify({ id: 'note_legacy1', text: 'migrated global note', tags: ['mig'], who: 'Owner', at: 1000, updatedAt: 2000, version: 2, state: 'active' }) + '\n';
+  const v2 = JSON.stringify({ id: 'note_legacy1', text: 'home root global note', tags: ['mig'], who: 'Owner', at: 1000, updatedAt: 2000, version: 2, state: 'active' }) + '\n';
   writeFileSync(join(legacyDir, 'notes.archive-1000-a.jsonl'), v1, 'utf8');
   writeFileSync(join(legacyDir, 'notes.jsonl'), v2, 'utf8');
 
-  // Before migration: runtime ignores legacy plugins/memory/notes.jsonl (no fallback branch).
+  // The runtime has no fallback to the legacy plugins/memory/notes.jsonl.
   const before = await testHost(home);
   try {
     assert.equal(before.host.runtime.get('notes').get('note_legacy1'), undefined);
@@ -197,44 +184,15 @@ test('runtime does not read legacy plugins/memory/notes.jsonl; migration script 
     await before.host.stop();
   }
 
-  // --dry-run does not modify disk.
-  const dryOut = runMigrate(home, '--dry-run');
-  assert.equal(dryOut.status, 'dry_run');
-  assert.deepEqual(dryOut.files.map((f) => [f.name, f.action, f.lines]), [
-    ['notes.archive-1000-a.jsonl', 'move', 1],
-    ['notes.jsonl', 'move', 1],
-  ]);
-  assert.equal(existsSync(join(home, 'notes.jsonl')), false);
-  assert.equal(existsSync(join(legacyDir, 'notes.jsonl')), true);
-
-  // Real migration moves notes.jsonl and archive files with SHA-256 verification.
-  const migrated = runMigrate(home);
-  assert.equal(migrated.status, 'migrated');
-  assert.equal(existsSync(join(home, 'notes.jsonl')), true);
-  assert.equal(existsSync(join(home, 'notes.archive-1000-a.jsonl')), true);
-  assert.equal(existsSync(join(legacyDir, 'notes.jsonl')), false);
-  assert.equal(existsSync(join(legacyDir, 'notes.archive-1000-a.jsonl')), false);
-
-  // Re-running is idempotent.
-  const rerun = runMigrate(home);
-  assert.equal(rerun.status, 'already_migrated');
-  assert.deepEqual(rerun.files, []);
-
-  // Conflict: if both legacy and new exist with different contents, script refuses cleanly.
-  writeFileSync(join(legacyDir, 'notes.jsonl'), v1, 'utf8');
-  assert.throws(() => runMigrate(home), /Conflict:/);
-  // Restore clean state before booting host.
-  writeFileSync(join(legacyDir, 'notes.jsonl'), v2, 'utf8');
-  assert.equal(runMigrate(home).files[0]?.action, 'remove_duplicate_source');
-  assert.equal(existsSync(join(legacyDir, 'notes.jsonl')), false);
-
-  // After migration: host boots, reads migrated global note + archived history, and indexes it in memory.
+  // Global notes and their archives at <home>/ are read with history and indexed by memory.
+  writeFileSync(join(home, 'notes.archive-1000-a.jsonl'), v1, 'utf8');
+  writeFileSync(join(home, 'notes.jsonl'), v2, 'utf8');
   const after = await testHost(home);
   t.after(() => after.close());
   const read = after.host.runtime.get('notes').read('note_legacy1', { history: true });
-  assert.equal(read?.text, 'migrated global note');
+  assert.equal(read?.text, 'home root global note');
   assert.deepEqual(read?.history?.map((n) => n.version), [1, 2]);
   const memory = after.host.runtime.implementations('memory')[0]!.value;
   await waitReady(memory);
-  assert.equal((await memory.search('migrated global note')).hits[0]?.id, 'note_legacy1');
+  assert.equal((await memory.search('home root global note')).hits[0]?.id, 'note_legacy1');
 });
