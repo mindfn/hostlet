@@ -118,16 +118,47 @@ async function events(url: string) {
     request(url + '/api/console/view/watch', 'PUT', { client: id, topicId }) };
 }
 
+test('leaving a viewless topic skips the watcher and a view created during setup is discovered', async (test) => {
+  const t = await testHost();
+  const first = t.topics.create({ title: '路过' }), second = t.topics.create({ title: '停留' });
+  const client = await events(t.host.url);
+  const follow = (topicId: string | null) => t.host.runtime.get('entry').invoke('topic_view.watch', { client: client.id, topicId });
+  const watch = test.mock.method(fs, 'watch');
+  syncBuiltinESMExports();
+  test.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await follow(first.id);
+    await follow(second.id);
+    assert.equal(watch.mock.callCount(), 0, 'neither PUT opens a watcher');
+    const change = client.next('topic.view.changed');
+    write(second.dir, 'view.json', basic('新视图'));
+    test.mock.timers.tick(200);
+    assert.deepEqual(watch.mock.calls.map(c => c.arguments[0]), [fs.realpathSync(second.dir)]);
+    assert.equal((await change).topicId, second.id);
+    await follow(null);
+  } finally {
+    client.close();
+    test.mock.timers.reset();
+    test.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test('view watches share directories across open consoles and close on switch and disconnect', async (test) => {
   const t = await testHost();
   const topic = t.topics.create({ title: '正在查看' }), next = t.topics.create({ title: '另一个主题' });
   fs.mkdirSync(join(topic.dir, 'data'));
-  write(topic.dir, 'data/board.json', { version: 1 });
+  write(topic.dir, 'data/board.json', { version: 0 });
+  write(topic.dir, 'data/next.json', { version: 1 });
   write(topic.dir, 'view.json', { ...basic(), data: { board: { file: 'data/board.json' } } });
   t.members.save({ name: '回声', handle: 'echo', adapter: 'echo' });
   const watched = new Map<FSWatcher, { path: string; notify: WatchListener<string> }>();
+  const opens = test.mock.method(fs, 'openSync');
   const original = fs.watch;
+  const dir = fs.realpathSync(topic.dir);
   test.mock.method(fs, 'watch', (path: string, options: WatchOptionsWithStringEncoding, fn: WatchListener<string>) => {
+    // Simulate an external edit while fs.watch is opening, before it can deliver any events.
+    if (path === join(dir, 'data')) fs.renameSync(join(path, 'next.json'), join(path, 'board.json'));
     const watcher = original(path, options);
     watched.set(watcher, { path, notify: fn });
     watcher.once('close', () => watched.delete(watcher));
@@ -135,32 +166,42 @@ test('view watches share directories across open consoles and close on switch an
   });
   syncBuiltinESMExports();
   const one = await events(t.host.url), two = await events(t.host.url);
+  const reads = (path: string) => opens.mock.calls.filter(c => c.arguments[0] === join(dir, path)).length;
   try {
     assert.equal(watched.size, 0);
     const current = (await one.follow(topic.id)).body.snapshot;
-    await two.follow(topic.id);
-    assert.equal(watched.size, 2, 'topic and data directory, shared by both connections');
-    const incoming = two.next('topic.view.changed');
+    assert.deepEqual([reads('view.json'), reads('data/board.json')], [1, 1], 'one inspection for the watch and its snapshot');
+    assert.deepEqual(current.data.board, { version: 1 });
+    assert.equal(current.canUndo, false);
+    assert.equal('paths' in current || 'snap' in current, false);
     write(topic.dir, 'data/board.json', { version: 2 });
+    const another = (await two.follow(topic.id)).body.snapshot;
+    assert.deepEqual(another.data.board, { version: 2 }, 'a second client reads fresh data before the queued refresh');
+    assert.notEqual(another.revision, current.revision);
+    assert.equal(watched.size, 2, 'topic and data directory, shared by both connections');
+    const incoming = one.next('topic.view.changed');
     const dataWatch = Array.from(watched.values()).find(({ path }) => path === fs.realpathSync(join(topic.dir, 'data')))!;
     dataWatch.notify('change', 'board.json');
     const changed = await incoming;
     assert.deepEqual([changed.topicId, changed.kind], [topic.id, 'data']);
-    assert.notEqual(changed.revision, current.revision);
+    assert.equal(changed.revision, another.revision, 'the first client still receives the change');
+    assert.deepEqual(await two.next('topic.view.changed'), changed);
     const afterTurn = two.next('topic.view.changed');
     write(topic.dir, 'view.json', basic('回合补查'));
     t.say(topic.id, '@echo 看看文件');
     const fromTurn = await afterTurn;
     assert.deepEqual([fromTurn.topicId, fromTurn.kind], [topic.id, 'view']);
     await until(() => watched.size === 1, 'the data directory is no longer referenced');
-    await one.follow(next.id);
-    assert.equal(watched.size, 2, 'the other connection still holds the first topic');
+    assert.equal((await one.follow(next.id)).body.snapshot.exists, false);
+    await until(() => watched.size === 2, 'the other connection still holds the first topic');
     two.close();
     await until(() => watched.size === 1, 'old topic watches released on disconnect');
     assert.equal(Array.from(watched.values())[0]?.path, fs.realpathSync(next.dir));
     await one.follow(null);
     await until(() => watched.size === 0, 'no watches remain after leaving the topic page');
-    assert.equal((await two.follow(topic.id)).body.watching, false, 'a closed connection cannot acquire a watch');
+    const before = reads('view.json');
+    assert.deepEqual((await two.follow(topic.id)).body, { watching: false, snapshot: null });
+    assert.equal(reads('view.json'), before, 'a disconnected client does no disk work');
   } finally {
     one.close();
     two.close();
