@@ -129,10 +129,21 @@ export function noticesPlugin(home: Home): Plugin {
       let all = readJson<Notice[]>(file, []);
       let muted = readJson<NoticeMute[]>(mutedFile, []);
       const isMuted = (key?: string) => !!key && muted.some((rule) => noticeKeyMatchesMute(key, rule.key));
+      /** One notice as the console reads it; the query and every push use this same shape. */
+      const shown = (notice: Notice): Notice & { muteCategory?: string } => {
+        const muteCategory = notice.key ? noticeMuteCategory(notice.key) : undefined;
+        return muteCategory ? { ...notice, muteCategory } : notice;
+      };
+      const pushed = ctx.get('push').collection('notices', { list: () => all.map(shown) });
+      const pushedMuted = ctx.get('push').collection('notices.muted', { list: () => muted });
+      /** Store the list and push only what changed: notices that are new or replaced, and ids that are gone. */
       const write = (next: Notice[]) => {
+        const before = new Map(all.map((n) => [n.id, n]));
         all = next;
         writeJson(file, all);
-        ctx.get('push').send('notices.changed', {});
+        const kept = new Set(all.map((n) => n.id));
+        pushed.remove([...before.keys()].filter((id) => !kept.has(id)));
+        pushed.upsert(all.filter((n) => before.get(n.id) !== n).map(shown));
       };
       const notices: Notices = {
         add(input) {
@@ -191,11 +202,8 @@ export function noticesPlugin(home: Home): Plugin {
             writeJson(mutedFile, muted);
           }
           const removed = all.filter((n) => n.key !== undefined && noticeKeyMatchesMute(n.key, ruleKey));
-          if (removed.length) {
-            all = all.filter((n) => !removed.includes(n));
-            writeJson(file, all);
-          }
-          ctx.get('push').send('notices.changed', {});
+          if (removed.length) write(all.filter((n) => !removed.includes(n)));
+          pushedMuted.replace();
           if (removed.length) ctx.runtime.emit('notice.dismissed', { notices: removed });
           return rule;
         },
@@ -204,7 +212,7 @@ export function noticesPlugin(home: Home): Plugin {
           if (next.length === muted.length) return;
           muted = next;
           writeJson(mutedFile, muted);
-          ctx.get('push').send('notices.changed', {});
+          pushedMuted.replace();
         },
       };
       ctx.provide('notices', notices);
@@ -212,12 +220,9 @@ export function noticesPlugin(home: Home): Plugin {
       const entry = ctx.get('entry');
       ctx.effect(entry.op({
         name: 'channel.notices', about: '查看宿主的通知。', http: ['GET', '/api/notices'], agent: true,
-        run: () => notices.list().map((notice) => {
-          const muteCategory = notice.key ? noticeMuteCategory(notice.key) : undefined;
-          return muteCategory ? { ...notice, muteCategory } : notice;
-        }),
+        run: () => pushed.list(),
       }));
-      ctx.effect(entry.op({ name: 'channel.notices_muted', about: '查看收件箱已屏蔽的通知规则。', http: ['GET', '/api/notices/muted'], agent: true, run: () => notices.muted() }));
+      ctx.effect(entry.op({ name: 'channel.notices_muted', about: '查看收件箱已屏蔽的通知规则。', http: ['GET', '/api/notices/muted'], agent: true, run: () => pushedMuted.list() }));
       ctx.effect(entry.op({
         name: 'channel.notice_mute', about: '按通知编号屏蔽同类或单条通知，并清掉当前匹配的通知。',
         input: object({

@@ -1,5 +1,5 @@
 export default function (ui) {
-  let mentions = [], notices = [], mutedNotices = [], mentionHydrated = false, noticeRead = 0;
+  let mentions = [], notices = [], mutedNotices = [], mentionHydrated = false;
   const ROW = ui.keyed('row'), EDIT = ui.keyed('edit'), SENDING = ui.keyed('sending'), SNAP = new Map();
 
   function plain(text, n) {
@@ -125,17 +125,18 @@ export default function (ui) {
     syncRows();
     ui.drawSoon();
   }
+  /* Notices and mute rules are pushed collections: read once, then each push carries the changed notices themselves. */
+  const noticeList = ui.collection('notices', {
+    read: () => ui.request('GET', '/api/notices'),
+    changed(items) { notices = items; syncRows(); ui.drawSoon(); },
+  });
+  const mutedList = ui.collection('notices.muted', {
+    read: () => ui.request('GET', '/api/notices/muted'),
+    changed(items) { mutedNotices = items; syncRows(); ui.drawSoon(); },
+  });
   function readNotices() {
-    const read = ++noticeRead;
-    let reading;
-    try { reading = Promise.all([ui.request('GET', '/api/notices'), ui.request('GET', '/api/notices/muted')]); } catch (error) { return; }
-    reading.then(function (result) {
-      if (read !== noticeRead || ui.signal.aborted) return;
-      notices = result[0] || [];
-      mutedNotices = result[1] || [];
-      syncRows();
-      ui.drawSoon();
-    }, function () {});
+    noticeList.read();
+    mutedList.read();
   }
   function refreshDrafts() {
     let refreshing;
@@ -390,11 +391,9 @@ export default function (ui) {
           syncRows();
           ui.drawSoon();
         }
-        readNotices();
         refreshDrafts();
       },
       'inbox.changed'(list) { setMentions(list); },
-      'notices.changed'() { readNotices(); },
       'drafts.changed'() { refreshDrafts(); },
       'message.deleted'(d) {
         if (!d?.id) return;

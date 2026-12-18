@@ -133,3 +133,37 @@ test('muting notices clears open matches, emits notice.dismissed, blocks future 
   const inbox = await (await fetch(t.host.url + '/api/inbox')).json() as { messageId: string }[];
   assert.equal(inbox.some((item) => item.messageId === mention.id), true);
 });
+
+test('notices push the changed notices in the query shape instead of a bare changed signal', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const notices = t.host.runtime.get('notices');
+  const pushed: unknown[] = [], muted: unknown[] = [];
+  t.watchPush('notices', (change) => pushed.push(change));
+  t.watchPush('notices.muted', (change) => muted.push(change));
+  let signals = 0;
+  t.watchPush('notices.changed', () => void signals++);
+
+  const added = notices.add({ from: githubSender, key: 'github:pr:o/r#1', text: 'PR #1' });
+  const listed = await (await fetch(`${t.host.url}/api/notices`)).json() as (Notice & { muteCategory?: string })[];
+  const row = listed.find((n) => n.id === added.id)!;
+  assert.equal(row.muteCategory, 'github:pr:');
+  assert.deepEqual(pushed, [{ op: 'upsert', items: [row] }], 'the pushed notice is exactly the row the query returns');
+
+  notices.add({ from: githubSender, key: 'github:pr:o/r#1', text: 'PR #1 again' });
+  const again = pushed.at(-1) as { op: string; items: Notice[] };
+  assert.equal(again.op, 'upsert');
+  assert.equal(again.items.length, 1, 'replacing a keyed notice pushes only that notice');
+  assert.equal(again.items[0]!.id, added.id);
+
+  notices.remove(added.id);
+  assert.deepEqual(pushed.at(-1), { op: 'remove', ids: [added.id] });
+
+  const other = notices.add({ from: systemSender, key: 'github:pr:o/r#2', text: 'PR #2' });
+  const rule = notices.mute(other.id);
+  assert.deepEqual(pushed.at(-1), { op: 'remove', ids: [other.id] });
+  assert.deepEqual(muted.at(-1), { op: 'replace', items: [rule] });
+  notices.unmute(rule.id);
+  assert.deepEqual(muted.at(-1), { op: 'replace', items: [] });
+  assert.equal(signals, 0, 'no notices.changed signal is sent any more');
+});

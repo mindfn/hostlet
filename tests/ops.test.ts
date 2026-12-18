@@ -1696,7 +1696,7 @@ test('removing a topic already in Trash keeps its original batch, undo and notic
   let noticeWrites = 0;
   t.host.runtime._listen('topic.updated', (event) => { updates.push((event as Events['topic.updated']).topic.id); });
   t.host.runtime._listen('topic.tidied', (event) => { tidies.push((event as Events['topic.tidied']).change.id); });
-  t.watchPush('notices.changed', () => { noticeWrites++; });
+  t.watchPush('notices', () => { noticeWrites++; });
 
   const firstResult = { id: root.id, title: root.title, under: 1 };
   assert.deepEqual(await entry.invoke('topics.remove', { id: root.id }, caller), firstResult);
@@ -2540,7 +2540,7 @@ test('the inbox subscribes once to member tree changes independently of topic-to
   const notice = () => notices.list().find((item) => item.key === `tree:${child.id}`)!;
   const language = t.host.runtime.get('i18n');
   let writes = 0;
-  t.watchPush('notices.changed', () => { writes++; });
+  t.watchPush('notices', () => { writes++; });
 
   assert.equal((await t.post('/api/plugins/topic-tools/switch', { action: 'disable' })).status, 200);
   assert.equal((await t.invoke('topics.archive', { id: child.id })).isError, false);
