@@ -453,7 +453,7 @@ function hlPluginBind(pk, registration, module) {
   const pendingEvents = [];
   const collection = function (name, spec) {
     const keyOf = spec.key || function (item) { return item.id; };
-    let items = [], ready = false, reading = 0, queued = [];
+    let items = [], ready = false, reading = 0, inFlight = false, queued = [];
     const changed = function () {
       if (controller.signal.aborted) return;
       if (spec.changed) spec.changed(items); else uiApi.drawSoon();
@@ -472,23 +472,29 @@ function hlPluginBind(pk, registration, module) {
         next.forEach(function (item) { items.push(item); });
       }
     };
+    /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a
+       read never wipes out a change pushed meanwhile. A page that already holds rows also applies them at once. */
     const read = function () {
       const mine = ++reading;
+      inFlight = true;
       queued = [];
+      const settle = function () { if (mine === reading) { inFlight = false; queued = []; } };
       return new Promise(function (resolve) { resolve(spec.read()); }).then(function (list) {
-        if (mine !== reading || controller.signal.aborted) return;
+        if (mine !== reading || controller.signal.aborted) return settle();
         items = Array.isArray(list) ? list.slice() : [];
-        queued.forEach(apply); queued = [];   /* changes pushed while the read was on its way */
+        queued.forEach(apply);
+        settle();
         ready = true;
         changed();
-      }, function () { /* a failed read keeps what the page holds; the next reconnect reads again */ });
+      }, settle);   /* a failed read keeps what the page holds; the next reconnect reads again */
     };
     listen(name, function (change) {
-      if (!ready) { if (reading) queued.push(change); return; }   /* nothing read yet: the first read brings it */
+      if (inFlight) queued.push(change);
+      if (!ready) return;   /* nothing shown yet: the read on its way (or the first one) brings it */
       apply(change);
       changed();
     });
-    listen('push.connected', function () { if (ready || reading) read(); });
+    listen('push.connected', function () { if (ready || inFlight) read(); });
     return {
       items: function () { return items; },
       ready: function () { return ready; },

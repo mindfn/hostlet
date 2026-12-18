@@ -6357,6 +6357,44 @@ test('a pushed collection reads once, then applies pushed changes without fetchi
   assert.equal(titles(), '["n1"]');
 });
 
+test('a pushed collection keeps changes pushed while a read is on its way, on the first read and after a reconnect', async () => {
+  const nav = messageNavigation();
+  const { run } = nav;
+  run(`
+    globalThis.__pending = [];
+    hlFetch = (method, path) => path === '/api/notices'
+      ? new Promise(resolve => globalThis.__pending.push(resolve))
+      : Promise.resolve([]);
+    globalThis.__answer = list => { const pending = globalThis.__pending.splice(0); pending.forEach(resolve => resolve(list)); };
+  `);
+  const ids = () => run("JSON.stringify(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices')?.items.map(i => i.id).sort() || [])");
+  const n = (id: string, at: number) => ({ id, from: { kind: 'system', id: 'host' }, text: id, at });
+
+  // A read is on its way (reconnect); a notice is pushed meanwhile; the read returns a snapshot taken before it.
+  noticesReread(nav);
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [n('n2', 2)] });
+  run(`__answer(${JSON.stringify([n('n1', 1)])})`);
+  await flushConsolePromises();
+  assert.equal(ids(), '["n1","n2"]', 'the pushed notice survives the older snapshot');
+
+  // While the page already shows rows, a reread is on its way and a removal is pushed: shown at once, kept after.
+  noticesReread(nav);
+  pluginPush(nav, 'inbox', 'notices', { op: 'remove', ids: ['n1'] });
+  await flushConsolePromises();
+  assert.equal(ids(), '["n2"]', 'a page that already holds rows applies the push at once');
+  run(`__answer(${JSON.stringify([n('n1', 1), n('n2', 2)])})`);
+  await flushConsolePromises();
+  assert.equal(ids(), '["n2"]', 'the removal is replayed on the snapshot');
+
+  // A failed read drops its queue and leaves the rows; later pushes still apply.
+  run("hlFetch = (method, path) => path === '/api/notices' ? Promise.reject(new Error('offline')) : Promise.resolve([])");
+  noticesReread(nav);
+  await flushConsolePromises();
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [n('n3', 3)] });
+  await flushConsolePromises();
+  assert.equal(ids(), '["n2","n3"]');
+});
+
 test('the inbox reads everything at once through one host operation and leaves notices alone', async () => {
   const nav = messageNavigation();
   const { run } = nav;

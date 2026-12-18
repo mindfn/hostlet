@@ -57,7 +57,7 @@ export { mentions } from '../../console/sdk-browser/mentions.mjs';
 export type { MentionCandidate, MentionParse } from '../../console/sdk-browser/mentions.mjs';
 export type { Notice, NoticeAction, NoticeField, Notices } from '../core/notices.ts';
 export type { FromSchema, Schema } from '../core/ops.ts';
-export type { Push } from '../core/push.ts';
+export type { Collection, CollectionChange, Push } from '../core/push.ts';
 export type { Locator, ResourceChange, ResourceLocation, ResourceRef } from '../core/resource.ts';
 export type { Child } from '../core/spawn.ts';
 export type { TempDirectory } from '../core/storage.ts';
