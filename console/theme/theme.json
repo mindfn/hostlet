@@ -1568,6 +1568,13 @@
      "switchToNpm": "改为从 npm 安装",
      "checkUpdate": "检查更新",
      "upToDate": "已安装 {0}，没有可用更新。",
+     "jobResolve": "正在向 npm Registry 查询版本…",
+     "jobDownload": "正在下载并校验 SHA-512…",
+     "jobInstall": "正在安装并加载…",
+     "jobDone": "已装好 {0}。",
+     "jobLost": "宿主上已没有这个任务（可能重启过），结果以已安装列表为准。",
+     "jobOpen": "查看",
+     "jobReplace": "覆盖安装",
      "upgradeTitle": "升级 npm 插件？",
      "upgradeText": "{0}：{1} → {2}。升级会保留插件配置和密钥。",
      "upgradeOk": "升级",
@@ -3163,6 +3170,13 @@
      "switchToNpm": "Switch to npm",
      "checkUpdate": "Check for updates",
      "upToDate": "{0} is installed. No update available.",
+     "jobResolve": "Looking up the version in the npm registry…",
+     "jobDownload": "Downloading and verifying SHA-512…",
+     "jobInstall": "Installing and loading…",
+     "jobDone": "{0} is ready.",
+     "jobLost": "The host no longer has this job (it may have restarted). See the installed list for the result.",
+     "jobOpen": "Open",
+     "jobReplace": "Overwrite",
      "upgradeTitle": "Upgrade npm plugin?",
      "upgradeText": "{0}: {1} → {2}. Settings and secrets will be kept.",
      "upgradeOk": "Upgrade",
@@ -5802,6 +5816,51 @@
         "placeholder": "t:hl.ext.searchPlaceholder",
         "value": "$.q",
         "input": "hlExtQ"
+       },
+       {
+        "type": "notice",
+        "from": "$.jobs",
+        "busy": "@busy",
+        "tone": "@tone",
+        "strong": "@strong",
+        "text": "@text",
+        "action": [
+         {
+          "type": "button",
+          "sm": true,
+          "when": "@canOpen",
+          "label": "t:hl.ext.jobOpen",
+          "act": "hlPluginJobOpen",
+          "args": {
+           "id": "@id",
+           "name": "@name"
+          }
+         },
+         {
+          "type": "button",
+          "sm": true,
+          "when": "@canReplace",
+          "label": "t:hl.ext.jobReplace",
+          "act": "hlPluginJobReplace",
+          "args": {
+           "id": "@id",
+           "package": "@package"
+          }
+         },
+         {
+          "type": "button",
+          "when": "@canDismiss",
+          "iconOnly": true,
+          "size": "xs",
+          "icon": "close",
+          "label": "t:notice.dismiss",
+          "tip": "t:notice.dismiss",
+          "act": "hlPluginJobDismiss",
+          "args": {
+           "id": "@id"
+          }
+         }
+        ]
        },
        {
         "type": "box",

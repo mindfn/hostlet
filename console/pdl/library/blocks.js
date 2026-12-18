@@ -135,7 +135,7 @@ Object.assign(PDL_SCHEMA, {
   markdown: { annotations: 1, clamp: 1, empty: 1, from: 1, more: 1, text: 1, when: 1 },
   more: { args: 1, items: 1, k: 1, label: 1, menu: 1, size: ['s', 'm'], variant: R('more'), when: 1 },   /* items：菜单项在这里声明（pvMenu）；menu：老的按名字登记的菜单 */
   picture: { alt: 1, src: 1, when: 1 },
-  notice: { action: 1, each: 1, from: 1, items: 1, note: 1, num: 1, parts: 1, strong: 1, text: 1, tone: ['$', 'info', 'ok', 'warn', 'danger'], when: 1 },
+  notice: { action: 1, busy: 1, each: 1, from: 1, items: 1, note: 1, num: 1, parts: 1, strong: 1, text: 1, tone: ['$', 'info', 'ok', 'warn', 'danger'], when: 1 },
   ordered: { blocks: 1, order: 1, when: 1 },
   picker: { act: 1, args: 1, items: 1, auto: 1, autoTip: 1, check: 1, disabled: 1, icon: 1, label: 1, parts: 1, prefix: 1, tip: 1, when: 1, who: 1 },
   pre: { annotations: 1, rows: 1, text: 1, when: 1 },
@@ -219,7 +219,7 @@ const PDL_CATALOG = {
   markdown: { g: 'message', ex: [{ type: 'markdown', text: '$.md' }] },
   more: { g: 'basics', ex: [{ type: 'more', menu: 'work', label: '$.more' }] },
   picture: { g: 'basics', ex: [{ type: 'picture', src: '$.lightbox.src', alt: '$.label' }] },
-  notice: { g: 'alerts', ex: [{ type: 'notice', text: '$.sub' }, { type: 'notice', tone: 'warn', text: '$.toneText.warn' }],
+  notice: { g: 'alerts', ex: [{ type: 'notice', text: '$.sub' }, { type: 'notice', tone: 'warn', text: '$.toneText.warn' }, { type: 'notice', busy: true, text: '$.label' }],
     tones: [{ type: 'notice', tone: '%tone', text: '$.toneText.%tone' }],
     banner: [{ type: 'notice', tone: '%tone', strong: '$.bannerStrong.%tone', text: '$.toneText.%tone', action: [{ type: 'button', sm: true, label: '$.more', act: 'noop' }, { type: 'button', sm: true, label: '$.save', act: 'noop' }] }] },
   ordered: { g: 'structure', ex: [{ type: 'ordered', order: '$.order', blocks: { a: { type: 'notice', text: '$.label' }, b: { type: 'notice', text: '$.label2' } } }] },
@@ -1344,7 +1344,7 @@ Object.assign(PDL_BLOCKS, {
 
   /* 提示：粗体开头 + 正文 + 操作；from 时一项一条（撤销不在这里：可撤回的动作给撤销提示，core.js undoShow） */
   notice: function (b, sc, root) {
-    const one = function (x) { const st = pv(b.strong, x, root); if (pvSaidInHead(st, pv(b.text, x, root))) return ''; return notice({ tone: pv(b.tone, x, root), note: b.note, text: (st ? '<b>' + h(st) + '</b>' : '') + (b.parts ? pvParts(b.parts, x, root) : pvText(b.text, x, root)) + (b.num ? ' <span class="num">' + pvText(b.num, x, root) + '</span>' : '') + (function () { const it = pvList(b.items, x, root); return it.length ? '<ul class="pdl-bullets">' + it.map(function (t) { return '<li>' + (b.each ? pvParts(b.each, t, root) : h(t)) + '</li>'; }).join('') + '</ul>' : '';   /* each：每一项怎么画（@ 是这一项） */ })(), action: pvControls(b.action, x, root) }); };
+    const one = function (x) { const st = pv(b.strong, x, root); if (pvSaidInHead(st, pv(b.text, x, root))) return ''; return notice({ tone: pv(b.tone, x, root), busy: !!pv(b.busy, x, root), note: b.note, text: (st ? '<b>' + h(st) + '</b>' : '') + (b.parts ? pvParts(b.parts, x, root) : pvText(b.text, x, root)) + (b.num ? ' <span class="num">' + pvText(b.num, x, root) + '</span>' : '') + (function () { const it = pvList(b.items, x, root); return it.length ? '<ul class="pdl-bullets">' + it.map(function (t) { return '<li>' + (b.each ? pvParts(b.each, t, root) : h(t)) + '</li>'; }).join('') + '</ul>' : '';   /* each：每一项怎么画（@ 是这一项） */ })(), action: pvControls(b.action, x, root) }); };
     return b.from ? pvList(b.from, sc, root).map(one).join('') : one(sc);
   },
 

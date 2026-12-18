@@ -16,6 +16,22 @@ const json = (method: string, body: unknown) => ({
 });
 const sum = (file: Uint8Array) => 'sha512-' + createHash('sha512').update(file).digest('base64');
 
+/** An npm install or upgrade is accepted at once; this follows the job and answers with how it ended. */
+async function settled(base: string, accepted: Response): Promise<{ status: number; ok: boolean; text: () => Promise<string> }> {
+  if (!accepted.ok) return { status: accepted.status, ok: false, text: () => accepted.text() };
+  const job = await accepted.json() as { id: string; status: string };
+  assert.equal(job.status, 'running');
+  for (;;) {
+    const jobs = await (await fetch(base + '/api/plugin-jobs')).json() as { id: string; status: string; error?: { status: number; message: string } }[];
+    const now = jobs.find((one) => one.id === job.id)!;
+    if (now.status !== 'running') {
+      const status = now.error?.status ?? 200;
+      return { status, ok: status === 200, text: async () => JSON.stringify(now) };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 function npmFixture(version: string, { throws = false, manifestId = pluginId, includeVersion = true } = {}) {
   return tarArchive([
     ['package/package.json', JSON.stringify({ name, version, scripts: { preinstall: 'exit 2', prepare: 'exit 2' } })],
@@ -78,21 +94,23 @@ test('npm plugins use the configured scope registry, verify archives and keep da
   const api = (path: string, init?: RequestInit) => fetch(lab.host.url + '/api/plugins' + path, init);
   const detail = async () => (await api('/' + pluginId)).json();
   const state = async () => (await api('/' + pluginId + '/state')).json();
-  const install = (pkg = name) => api('/install', json('POST', { source: { kind: 'npm', package: pkg } }));
+  const install = async (pkg = name) => settled(lab.host.url, await api('/install', json('POST', { source: { kind: 'npm', package: pkg } })));
   const url = '/' + pluginId + '/update';
   const check = async () => {
     const res = await api(url);
     assert.equal(res.status, 200, await res.clone().text());
     return res.json();
   };
-  const upgrade = (data: { version?: string; integrity?: string }) => api(url, json('POST', data));
+  const upgrade = async (data: { version?: string; integrity?: string }) => settled(lab.host.url, await api(url, json('POST', data)));
 
   assert.equal((await install('https://example.invalid/plugin.tgz')).status, 400);
   assert.equal(requests.length, 0);
   const installed = await install();
-  assert.equal(installed.status, 200, await installed.clone().text());
+  assert.equal(installed.status, 200, await installed.text());
   assert.deepEqual((await detail()).source, { kind: 'npm', package: name });
   assert.equal((await detail()).version, first);
+  const again = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
+  assert.equal(again.status, 409, 'installing the same package again is refused before it is accepted');
   assert.deepEqual(await check(), { installed: first, available: null });
   assert.ok(requests.length > 0 && requests.every((path) => path.startsWith('/scoped/')));
 
@@ -302,10 +320,10 @@ configuration:
   assert.deepEqual(await state(), { version: '0.1.0-local', note: 'kept across switches', hasToken: true });
 
   // 2. Switch to npm: without replace returns 409, with replace:true switches source and keeps config & secret.
-  const npmConflict = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
-  assert.equal(npmConflict.status, 409);
-  const npmOverwrite = await api('/install', json('POST', { source: { kind: 'npm', package: name }, replace: true }));
-  assert.equal(npmOverwrite.status, 200, await npmOverwrite.clone().text());
+  const npmConflict = await settled(lab.host.url, await api('/install', json('POST', { source: { kind: 'npm', package: name } })));
+  assert.equal(npmConflict.status, 409, 'a plugin ID taken by another source is found once the package is downloaded');
+  const npmOverwrite = await settled(lab.host.url, await api('/install', json('POST', { source: { kind: 'npm', package: name }, replace: true })));
+  assert.equal(npmOverwrite.status, 200, await npmOverwrite.text());
   assert.deepEqual((await detail()).source, { kind: 'npm', package: name });
   assert.equal((await detail()).version, first);
   assert.deepEqual(await state(), { version: first, note: 'kept across switches', hasToken: true });
@@ -320,4 +338,79 @@ configuration:
   assert.equal((await detail()).version, '0.2.0-local-again');
   assert.deepEqual(await state(), { version: '0.2.0-local-again', note: 'kept across switches', hasToken: true });
   assert.equal(JSON.parse(readFileSync(join(lab.home, 'secrets', pluginId + '.json'), 'utf8')).token, 'secret-roundtrip-token');
+
+  // 4. A member's call waits for the install and answers with the plugin, as before; the console still hears every step.
+  const heard: string[] = [];
+  lab.host.runtime._listen('plugin.job.changed', (payload) => { const job = payload as { status: string; phase: string }; heard.push(`${job.status}:${job.phase}`); });
+  const entry = lab.host.runtime.get('entry');
+  const member = { id: 'mem_test', handle: 'tester', name: 'Tester' } as never;
+  const viaMember = await entry.invoke('host.plugin_install', { source: { kind: 'npm', package: name }, replace: true },
+    { member, approved: 'owner' }) as { name: string; version: string };
+  assert.equal(viaMember.name, pluginId);
+  assert.equal(viaMember.version, first);
+  assert.deepEqual(heard, ['running:resolve', 'running:download', 'running:install', 'done:install']);
 });
+
+for (const change of ['uninstall', 'replace'] as const) {
+  test(`an upgrade accepted before the plugin was ${change === 'uninstall' ? 'uninstalled' : 'replaced'} stops instead of putting its package back`, async (t) => {
+    const files = new Map([[first, npmFixture(first)], [next, npmFixture(next)]]);
+    let latest = first;
+    const paused = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    let registry: string;
+    const server = createServer((request, response) => {
+      const path = decodeURIComponent(new URL(request.url!, 'http://127.0.0.1').pathname);
+      if (path === '/scoped/' + name) {
+        response.setHeader('content-type', 'application/json');
+        const versions = Object.fromEntries(Array.from(files, ([version, archive]) => [version, { name, version, dist: {
+          tarball: `${registry}/scoped/fixture-${version}.tgz`, integrity: sum(archive),
+        } }]));
+        response.end(JSON.stringify({ name, 'dist-tags': { latest }, versions }));
+        return;
+      }
+      const version = /^\/scoped\/fixture-(.+)\.tgz$/.exec(path)?.[1];
+      const archive = version && files.get(version);
+      if (!archive) { response.statusCode = 404; response.end('missing'); return; }
+      if (version !== next) { response.end(archive); return; }
+      paused.resolve();
+      void resume.promise.then(() => response.end(archive));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    t.after(() => { resume.resolve(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+    const settings = testDirectory('plugin-npm-race-rc-');
+    const rc = join(settings, 'npmrc');
+    writeFileSync(rc, `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/\ncache=${join(settings, 'cache')}\n`);
+    const oldConfig = process.env.npm_config_userconfig;
+    process.env.npm_config_userconfig = rc;
+    t.after(() => { if (oldConfig === undefined) delete process.env.npm_config_userconfig; else process.env.npm_config_userconfig = oldConfig; });
+
+    const lab = await testHost();
+    t.after(() => lab.close());
+    const api = (path: string, init?: RequestInit) => fetch(lab.host.url + '/api/plugins' + path, init);
+    const url = '/' + pluginId + '/update';
+    assert.equal((await settled(lab.host.url, await api('/install', json('POST', { source: { kind: 'npm', package: name } })))).status, 200);
+    latest = next;
+    const offer = (await (await api(url)).json()).available;
+    const accepted = await api(url, json('POST', { version: next, integrity: offer.integrity }));
+    assert.equal(accepted.status, 200);
+    await paused.promise;
+    const twin = await api(url, json('POST', { version: next, integrity: offer.integrity }));
+    assert.equal(twin.status, 409, 'the same package is busy');
+    assert.ok((await twin.json()).running, 'busy is told apart from a conflict to overwrite');
+    const viaInstall = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
+    assert.equal(viaInstall.status, 409);
+    assert.ok((await viaInstall.json()).running, 'installing a package being upgraded is busy, not a question of overwriting');
+    const local = testDirectory('plugin-npm-race-local-');
+    writeFileSync(join(local, 'plugin.yaml'), `pluginId: ${pluginId}\nversion: 2.0.0\n`);
+    writeFileSync(join(local, 'index.mjs'), `export default () => ({ name: '${pluginId}', start() {} });`);
+    const changed = change === 'uninstall' ? await api('/' + pluginId, { method: 'DELETE' })
+      : await api('/install', json('POST', { source: { kind: 'local-directory', path: local }, replace: true }));
+    assert.equal(changed.status, 200, await changed.clone().text());
+    resume.resolve();
+    const result = await settled(lab.host.url, accepted);
+    assert.equal(result.status, 409, await result.text());
+    const after = await api('/' + pluginId);
+    if (change === 'uninstall') assert.equal(after.status, 404, 'the uninstalled plugin stays removed');
+    else assert.deepEqual([(await after.json()).source.kind, (await (await api('/' + pluginId)).json()).version], ['local-directory', '2.0.0']);
+  });
+}

@@ -15736,7 +15736,9 @@ test('extensions page inlines installed and recommended catalog disclosures with
   const leftBlocks = pdl.views['page.ext'].blocks[1].left;
   assert.equal(leftBlocks[0].actions.length, 1);
   assert.deepEqual(leftBlocks[0].actions[0].items.map((x: { act: string }) => x.act), ['hlPluginNpm', 'hlPluginDirectory', 'hlPluginArchive']);
-  const scrollBox = leftBlocks[2];
+  assert.equal(leftBlocks[2].type, 'notice');
+  assert.equal(leftBlocks[2].from, '$.jobs', 'npm install and upgrade jobs show above the lists');
+  const scrollBox = leftBlocks[3];
   assert.equal(scrollBox.type, 'box');
   assert.equal(scrollBox.variant, 'scroll');
   assert.deepEqual(scrollBox.blocks.map((b: { type: string; key: string }) => [b.type, b.key]), [
@@ -15803,16 +15805,16 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(vm1.catalogError, '');
 
   // Verify installed rows render lead glyph (local file URL, catalog icon fallback, built-in icon) and unknown icon falls back to puzzle.
-  const installedImgRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[0].blocks[0].row, VM.hlExt().installedItems[0], VM.hlExt(), 'hl-ext')`) as string;
+  const installedImgRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[3].blocks[0].blocks[0].row, VM.hlExt().installedItems[0], VM.hlExt(), 'hl-ext')`) as string;
   assert.match(installedImgRowHtml, /<span class="glyph"><img src="\/api\/plugins\/github\/icon\?v=1"/);
-  const installedBuiltInRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[0].blocks[0].row, VM.hlExt().installedItems[2], VM.hlExt(), 'hl-ext')`) as string;
+  const installedBuiltInRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[3].blocks[0].blocks[0].row, VM.hlExt().installedItems[2], VM.hlExt(), 'hl-ext')`) as string;
   assert.match(installedBuiltInRowHtml, /<span class="glyph"><svg[^>]*data-i="inbox"/);
   assert.match(nav.run(`glyph('plugin:stopped/custom')`) as string, /<svg[^>]*data-i="puzzle"/);
 
   // Verify PDL row HTML renders <img> for icon URL and <svg data-i="puzzle"> fallback without icon.
-  const iconRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[1].blocks[2].row, VM.hlExt().catalogItems[0], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
+  const iconRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[3].blocks[1].blocks[2].row, VM.hlExt().catalogItems[0], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
   assert.match(iconRowHtml, /<span class="glyph"><img src="https:\/\/hostlet\.dev\/plugin-icons\/icon-ext-01\.svg"/);
-  const fallbackRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[1].blocks[2].row, VM.hlExt().catalogItems[1], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
+  const fallbackRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[3].blocks[1].blocks[2].row, VM.hlExt().catalogItems[1], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
   assert.match(fallbackRowHtml, /<span class="glyph"><svg[^>]*data-i="puzzle"/);
 
   // Load next page via A.hlExtCatalogMore().
@@ -15931,6 +15933,79 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogError, '');
   assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
   assert.equal(noCatVm.catalogCount, 0);
+  // npm jobs: the ones this console saw running stay until dismissed; a 409 offers to overwrite, a finished one to open.
+  nav.run(`
+    globalThis.hlReloadReal = hlReload;
+    hlReload = () => Promise.resolve();
+    HLP.pluginJobs = [{ id: 'pjob_old', package: '@x/old', replace: false, status: 'done', phase: 'install', name: 'old', startedAt: 1, endedAt: 2 }];
+    hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'download', version: '1.0.0', startedAt: 3 });
+    hlPluginJobHeard({ id: 'pjob_b', package: '@x/b', replace: false, status: 'running', phase: 'resolve', startedAt: 4 });
+  `);
+  const running = json('VM.hlExt().jobs');
+  assert.deepEqual(running.map((x: { id: string; busy: boolean; strong: string }) => [x.id, x.busy, x.strong]),
+    [['pjob_b', true, '@x/b · '], ['pjob_a', true, '@x/a@1.0.0 · ']], 'a job that ended before this console saw it is not shown');
+  const runningHtml = nav.run(`PDL_BLOCKS.notice(pdl.views['page.ext'].blocks[1].left[2], VM.hlExt(), VM.hlExt())`) as string;
+  assert.match(runningHtml, /aria-busy="true"/);
+  assert.doesNotMatch(runningHtml, /hlPluginJobDismiss/, 'a running job cannot be dismissed');
+  nav.run(`
+    hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 });
+    hlPluginJobHeard({ id: 'pjob_b', package: '@x/b', replace: false, status: 'failed', phase: 'install', startedAt: 4, endedAt: 6, error: { status: 409, message: '插件 b 已有安装记录或目录，确认后可以覆盖更新' } });
+  `);
+  const ended = json('VM.hlExt().jobs');
+  assert.deepEqual(ended.map((x: { id: string; tone: string; canOpen: boolean; canReplace: boolean; canDismiss: boolean }) => [x.id, x.tone, x.canOpen, x.canReplace, x.canDismiss]),
+    [['pjob_b', 'danger', false, true, true], ['pjob_a', 'ok', true, false, true]]);
+  const endedHtml = nav.run(`PDL_BLOCKS.notice(pdl.views['page.ext'].blocks[1].left[2], VM.hlExt(), VM.hlExt())`) as string;
+  assert.match(endedHtml, /hlPluginJobReplace/);
+  assert.match(endedHtml, /hlPluginJobOpen/);
+  nav.run(`hlPluginJobAccepted({ id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'resolve', startedAt: 3 })`);
+  assert.equal(json('VM.hlExt().jobs.find(x => x.id === "pjob_a").tone'), 'ok', 'a late accepted reply does not take a finished job back');
+  nav.run(`A.hlPluginJobDismiss({ id: 'pjob_b' })`);
+  assert.deepEqual(json('VM.hlExt().jobs.map(x => x.id)'), ['pjob_a']);
+
+  // A list read that left before a job was accepted, or before its later steps were pushed, does not take them back.
+  const late = nav.run(`(() => {
+    const realFetch = hlFetch, realDialog = dialog;
+    const snapshot = Promise.withResolvers();
+    hlFetch = (method, path) => path === '/api/plugin-jobs' ? snapshot.promise : realFetch(method, path);
+    const reading = hlReloadReal('pluginJobs');
+    hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 });
+    hlPluginJobHeard({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 });
+    snapshot.resolve([{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', name: 'a', startedAt: 3, endedAt: 5 }]);
+    return reading.then(() => {
+      let asked = 0;
+      dialog = () => { asked++; };
+      hlFetch = () => Promise.reject(Object.assign(new Error('@x/c 已有安装任务在进行'), { status: 409, data: { running: 'pjob_c' } }));
+      return hlInstallNpm('@x/c').then(() => 'resolved', (error) => error.message).then((outcome) => {
+        hlFetch = realFetch; dialog = realDialog;
+        return JSON.stringify({ jobs: VM.hlExt().jobs.map((x) => x.id + ':' + x.text), asked, outcome });
+      });
+    });
+  })()`) as Promise<string>;
+  assert.deepEqual(JSON.parse(await late), {
+    jobs: ['pjob_c:正在下载并校验 SHA-512…', 'pjob_a:已装好 a。'], asked: 0, outcome: '@x/c 已有安装任务在进行',
+  }, 'a busy package is told in place and is not offered for overwrite');
+
+  // The host restarted: a job running when the list was asked for, unheard since and not listed, stops spinning;
+  // one accepted while the list was on its way stays; an older read that answers after a newer one is dropped.
+  const restarted = nav.run(`(() => {
+    const realFetch = hlFetch;
+    const reads = [Promise.withResolvers(), Promise.withResolvers()];
+    let n = 0;
+    hlFetch = () => reads[n++].promise;
+    HLP.pluginJobs = [{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'download', startedAt: 20 }];
+    HL_PLUGIN_JOBS.live.add('pjob_r');
+    const older = hlReloadReal('pluginJobs'), newer = hlReloadReal('pluginJobs');
+    hlPluginJobAccepted({ id: 'pjob_n', package: '@x/n', replace: false, status: 'running', phase: 'resolve', startedAt: 21 });
+    reads[1].resolve([]);
+    return newer.then(() => {
+      reads[0].resolve([{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'install', startedAt: 20 }]);
+      return older;
+    }).then(() => {
+      hlFetch = realFetch;
+      return JSON.stringify(VM.hlExt().jobs.filter((x) => x.id === 'pjob_r' || x.id === 'pjob_n').map((x) => [x.id, x.busy, x.tone, x.canDismiss]));
+    });
+  })()`) as Promise<string>;
+  assert.deepEqual(JSON.parse(await restarted), [['pjob_n', true, 'info', false], ['pjob_r', false, 'warn', true]]);
 });
 
 test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {
