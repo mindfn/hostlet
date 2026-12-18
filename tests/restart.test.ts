@@ -814,6 +814,36 @@ test('restart: code that changed since it was tried is tried again before the ho
   await t.close();
 });
 
+test('restart: not waiting is answered at once; code that changed is tried in the background before the host goes', trialOptions, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const restarted = Promise.withResolvers<void>();
+  const t = await testHost(undefined, [{
+    name: 'busy-during-restart',
+    start(ctx) {
+      ctx.hook('restart.busy', () => 'pending work');
+      ctx.on('restart.changed', ({ waiting }) => {
+        if (waiting?.problem) restarted.reject(new Error(waiting.problem));
+      });
+      ctx.on('host.restart', () => restarted.resolve());
+    },
+  }]);
+  const { call, choose, asked } = setup(t);
+  assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('now')).status, 200);
+  const source = fileURLToPath(new URL('../src/plugins/ops/restart.ts', import.meta.url));
+  utimesSync(source, new Date(), new Date());
+  const answer = await call('POST', { force: true });
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.now, false);
+  assert.equal(asked(), 0, 'answered before the code was tried');
+  const status = (await call('GET')).body;
+  assert.equal(status.checking, true);
+  assert.equal(status.waiting.phase, 'checking');
+  await restarted.promise;
+  assert.equal(asked(), 1, 'the host goes once the code came up, without waiting for the pending work');
+  await t.close();
+});
+
 test('restart: asked for by a member with its tool, the code is tried first; the member is woken when the host is back', trialOptions, async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();

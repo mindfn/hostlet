@@ -54,6 +54,8 @@ interface Queue {
   noticed?: Phase;
   viewKey?: string;
   going?: boolean;
+  /** A person said not to wait for what runs. Holds until the host goes or the code it would go with does not come up. */
+  forced?: true;
 }
 
 const waitingNotice = 'restart.waiting';
@@ -383,7 +385,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       changed();
     });
     changed();
-    const problem = await run;
+    const problem = await run.catch((error) => `没能试新代码：${errorText(error)}`);
     if (problem) return { code, problem };
     passed = code;
     return { code };
@@ -429,7 +431,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     a2a.hold(false);
   };
   /** The host goes, unless the code changed since it was tried and no longer comes up, or something started meanwhile. */
-  const go = async (q: Queue, force = false) => {
+  const go = async (q: Queue) => {
     if (q.going) return false;
     q.going = true;
     delete q.refused;
@@ -441,6 +443,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     const closing = q.stage.phase === 'holding' ? q.stage : undefined;
     if (problem) {
       q.going = false;
+      delete q.forced;
       if (!closing) q.stage = { phase: 'idle' };
       q.refused = { code, problem };
       lift(q, '还不能重启：现在的代码起不来。');
@@ -451,7 +454,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
         .map(({ topicId, memberId }) => ({ topicId, memberId, text: failedText })));
       return false;
     }
-    if (still.length && !force) {
+    if (still.length && !q.forced) {
       q.going = false;
       if (!closing) a2a.hold(false);
       publishQueue(q, still);
@@ -530,7 +533,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const request = async (input: { by?: { topicId: string; memberId: string }; note?: string; force?: boolean; check?: boolean }): Promise<{ now: boolean; waitingFor: string[]; with: string[] }> => {
     if (!supervised) throw new Error('这个宿主不是用 bin/hostlet.js（npm start）起的，退出后没有人把它拉起来。先在终端里用它重新起一次，之后才能从里面重启。');
     if (input.check === false) passed = stamp();
-    else {
+    else if (!input.force) {
       const { problem } = await tried();
       if (problem) throw new Error(`没有重启，现在跑着的宿主没动。${problem}`);
     }
@@ -550,7 +553,18 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     const q = queue;
     const others = q.askers.filter((a) => a.topicId !== input.by?.topicId || a.memberId !== input.by?.memberId);
     q.askers = [...others, { ...input.by, note: input.note ?? '', askedAt: Date.now() }];
-    const now = input.force ? await go(q, true) : false;
+    let now = false;
+    if (input.force) {
+      q.forced = true;
+      const going = go(q);
+      // go() has started trying the code if it changed since it last came up. Not waiting for that: the restart
+      // panel shows the check, and what went wrong if the code does not come up.
+      if (trying) {
+        void going.catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
+        return { now, waitingFor: (await busy()).map((b) => b.text), with: others.map(by) };
+      }
+      now = await going;
+    }
     const still = queue === q ? await look(q) : [];
     return { now, waitingFor: still.map((b) => b.text), with: others.map(by) };
   };
