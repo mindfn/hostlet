@@ -86,6 +86,26 @@ test('local account rows keep resolved login identities without exposing the env
   assert.deepEqual(await list(h.host.url), rows);
 });
 
+test('local default rows follow loaded clients, not members', async (t) => {
+  const h = await testHost(undefined, [quotaFixture({ calls: [] })]);
+  t.after(() => h.close());
+  const list = async () => {
+    const response = await fetch(h.host.url + '/api/keys/accounts/local');
+    assert.equal(response.status, 200);
+    return await response.json() as { adapter: string; key: string; rep: string | null; members: string[] }[];
+  };
+  const fixtureRows = async () => (await list()).filter((row) => row.adapter === 'quota-fixture');
+  assert.deepEqual((await fixtureRows()).map(({ key, rep, members }) => [key, rep, members]), [['quota-fixture', null, []]],
+    'a loaded client has its local default row before any member uses it');
+  const stopped = h.members.save({ name: 'Stopped', adapter: 'quota-fixture', options: {}, env: { PROFILE: '/stopped' }, enabled: false });
+  h.members.save({ name: 'Orphan', adapter: 'not-loaded', options: { command: 'not-loaded' }, env: {} });
+  assert.deepEqual((await fixtureRows()).map(({ key }) => key), ['quota-fixture'], 'a stopped member\'s own login does not add a row');
+  assert.equal((await list()).some((row) => row.adapter === 'not-loaded'), false, 'a client whose plugin is off shows no row');
+  const running = h.members.save({ name: 'Running', adapter: 'quota-fixture', options: {}, env: { PROFILE: '/stopped' } });
+  assert.deepEqual((await fixtureRows()).map(({ rep, members }) => [rep, members]), [[null, []], [running.id, [stopped.id, running.id]]],
+    'an enabled member\'s own login adds its row, and members sharing it are listed');
+});
+
 test('subscription tiers remain owner-managed account notes', async (t) => {
   const h = await testHost(undefined, [quotaFixture({ calls: [] })]);
   t.after(() => h.close());

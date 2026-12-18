@@ -282,19 +282,23 @@ export default function keysPlugin(home: Home): Plugin {
           return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : item);
         },
       }));
+      /** Each loaded client started by its own command has its local default row, whoever uses it; a member's own launch
+       * command or login environment adds a row while that member is enabled. Clients whose plugin is off show nothing. */
       function listLocalAccounts() {
-        const order = new Map(instances.adapters().map(({ name }, index) => [name, index]));
+        const loaded = instances.adapters();
+        const order = new Map(loaded.map(({ name }, index) => [name, index]));
         const groups = new Map<string, { key: string; adapter: string; customCmd: string; configured: boolean; members: Member[] }>();
-        for (const member of members.list()) {
-          const account = instances.localQuotaAccount(member.id);
-          if (!account) continue;
-          let group = groups.get(account.key);
-          if (!group) {
-            group = { ...account, adapter: member.adapter, members: [] };
-            groups.set(account.key, group);
-          }
-          group.members.push(member);
+        for (const { name, adapter } of loaded) {
+          if (adapter.command?.trim()) groups.set(name, { key: name, adapter: name, customCmd: '', configured: false, members: [] });
         }
+        const used = members.list().flatMap((member) => {
+          const account = order.has(member.adapter) ? instances.localQuotaAccount(member.id) : undefined;
+          return account ? [{ member, account }] : [];
+        });
+        for (const { member, account } of used) {
+          if (member.enabled && !groups.has(account.key)) groups.set(account.key, { ...account, adapter: member.adapter, members: [] });
+        }
+        for (const { member, account } of used) groups.get(account.key)?.members.push(member);
         return [...groups.values()].sort((a, b) =>
           (order.get(a.adapter) ?? order.size) - (order.get(b.adapter) ?? order.size) ||
           a.adapter.localeCompare(b.adapter) || Number(a.configured) - Number(b.configured) || a.customCmd.localeCompare(b.customCmd)
@@ -307,7 +311,7 @@ export default function keysPlugin(home: Home): Plugin {
             ...(adapter?.icon ? { icon: adapter.icon } : {}),
             ...(typeof color === 'string' ? { color } : color?.primary ? { color: color.primary } : {}),
             quota: !!adapter?.quota,
-            rep: (group.members.find((member) => member.enabled) ?? group.members[0]!).id,
+            rep: (group.members.find((member) => member.enabled) ?? group.members[0])?.id ?? null,
             members: group.members.map((member) => member.id),
           };
         });
