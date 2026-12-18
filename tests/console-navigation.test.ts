@@ -15929,6 +15929,7 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogCount, 0);
   // npm jobs: the ones this console saw running stay until dismissed; a 409 offers to overwrite, a finished one to open.
   nav.run(`
+    globalThis.hlReloadReal = hlReload;
     hlReload = () => Promise.resolve();
     HLP.pluginJobs = [{ id: 'pjob_old', package: '@x/old', replace: false, status: 'done', phase: 'install', name: 'old', startedAt: 1, endedAt: 2 }];
     hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'download', version: '1.0.0', startedAt: 3 });
@@ -15957,11 +15958,10 @@ test('extensions page inlines installed and recommended catalog disclosures with
 
   // A list read that left before a job was accepted, or before its later steps were pushed, does not take them back.
   const late = nav.run(`(() => {
-    const realFetch = hlFetch, realReload = hlReload, realDialog = dialog;
+    const realFetch = hlFetch, realDialog = dialog;
     const snapshot = Promise.withResolvers();
     hlFetch = (method, path) => path === '/api/plugin-jobs' ? snapshot.promise : realFetch(method, path);
-    hlReload = realReload;
-    const reading = hlReload('pluginJobs');
+    const reading = hlReloadReal('pluginJobs');
     hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 });
     hlPluginJobHeard({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 });
     snapshot.resolve([{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', name: 'a', startedAt: 3, endedAt: 5 }]);
@@ -15978,6 +15978,28 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.deepEqual(JSON.parse(await late), {
     jobs: ['pjob_c:正在下载并校验 SHA-512…', 'pjob_a:已装好 a。'], asked: 0, outcome: '@x/c 已有安装任务在进行',
   }, 'a busy package is told in place and is not offered for overwrite');
+
+  // The host restarted: a job running when the list was asked for, unheard since and not listed, stops spinning;
+  // one accepted while the list was on its way stays; an older read that answers after a newer one is dropped.
+  const restarted = nav.run(`(() => {
+    const realFetch = hlFetch;
+    const reads = [Promise.withResolvers(), Promise.withResolvers()];
+    let n = 0;
+    hlFetch = () => reads[n++].promise;
+    HLP.pluginJobs = [{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'download', startedAt: 20 }];
+    HL_PLUGIN_JOBS.live.add('pjob_r');
+    const older = hlReloadReal('pluginJobs'), newer = hlReloadReal('pluginJobs');
+    hlPluginJobAccepted({ id: 'pjob_n', package: '@x/n', replace: false, status: 'running', phase: 'resolve', startedAt: 21 });
+    reads[1].resolve([]);
+    return newer.then(() => {
+      reads[0].resolve([{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'install', startedAt: 20 }]);
+      return older;
+    }).then(() => {
+      hlFetch = realFetch;
+      return JSON.stringify(VM.hlExt().jobs.filter((x) => x.id === 'pjob_r' || x.id === 'pjob_n').map((x) => [x.id, x.busy, x.tone, x.canDismiss]));
+    });
+  })()`) as Promise<string>;
+  assert.deepEqual(JSON.parse(await restarted), [['pjob_n', true, 'info', false], ['pjob_r', false, 'warn', true]]);
 });
 
 test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {

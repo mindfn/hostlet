@@ -4918,9 +4918,18 @@ function hlReload(what) {
       });
     },
     pluginJobs: function () {
-      return hlFetch('GET', '/api/plugin-jobs').then(function (jobs) {
-        /* Steps pushed while the list was on its way are newer than it, and so are jobs accepted meanwhile. */
-        const merged = new Map((HLP.pluginJobs || []).map(function (job) { return [job.id, job]; }));
+      const asked = new Map((HLP.pluginJobs || []).map(function (job) { return [job.id, job]; }));
+      const request = HLP.pluginJobsRequest = hlFetch('GET', '/api/plugin-jobs');
+      return request.then(function (jobs) {
+        if (HLP.pluginJobsRequest !== request) return;   /* A later read answers instead. */
+        /* Steps pushed while the list was on its way are newer than it, and so are jobs accepted meanwhile. A job that
+           was running when the list was asked for, heard nothing since and is not in it is gone from the host
+           (it restarted): it stops spinning. */
+        const listed = new Set(jobs.map(function (job) { return job.id; }));
+        const merged = new Map((HLP.pluginJobs || []).map(function (job) {
+          const gone = job.status === 'running' && asked.get(job.id) === job && !listed.has(job.id);
+          return [job.id, gone ? Object.assign({}, job, { status: 'lost' }) : job];
+        }));
         jobs.forEach(function (job) {
           const had = merged.get(job.id);
           if (!had || hlPluginJobStep(job) > hlPluginJobStep(had)) merged.set(job.id, job);
@@ -5388,10 +5397,11 @@ function hlPluginJobItems() {
     return {
       id: job.id, name: job.name || '', package: job.package,
       busy: job.status === 'running',
-      tone: job.status === 'done' ? 'ok' : job.status === 'failed' ? 'danger' : 'info',
+      tone: job.status === 'done' ? 'ok' : job.status === 'failed' ? 'danger' : job.status === 'lost' ? 'warn' : 'info',
       strong: target + ' · ',
       text: job.status === 'running' ? tc({ resolve: 'hl.ext.jobResolve', download: 'hl.ext.jobDownload', install: 'hl.ext.jobInstall' }[job.phase])
         : job.status === 'done' ? tc('hl.ext.jobDone', job.name || '')
+        : job.status === 'lost' ? tc('hl.ext.jobLost')
         : job.error ? job.error.message : '',
       canOpen: job.status === 'done' && !!job.name,
       canReplace: job.status === 'failed' && job.error?.status === 409 && !job.replace,
