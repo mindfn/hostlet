@@ -1139,3 +1139,76 @@ test('restart: when not waiting starts a check, the inbox shows the check and no
   assert.equal((await call('DELETE')).status, 200);
   await t.close();
 });
+
+/** A host whose next `restart.busy` read, once armed, waits for `release` and then answers or fails. */
+async function gatedBusy() {
+  let armed = false;
+  let fail = false;
+  const arrived = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let phase: string | undefined;
+  const t = await testHost(undefined, [{
+    name: 'gated-busy',
+    start(ctx) {
+      ctx.hook('restart.busy', async () => {
+        if (armed) {
+          armed = false;
+          arrived.resolve();
+          await gate.promise;
+          if (fail) throw new Error('busy read failed once');
+        }
+        return 'pending work';
+      });
+      ctx.on('restart.changed', ({ waiting }) => { phase = waiting?.phase; });
+    },
+  }]);
+  const helpers = setup(t);
+  assert.equal((await helpers.call('POST', { check: false, note: 'first' })).status, 200);
+  assert.equal((await helpers.choose('now')).status, 200);
+  armed = true;
+  assert.equal((await helpers.call('POST', { force: true })).status, 200);
+  await arrived.promise;
+  return { t, ...helpers, phase: () => phase, release: (failing = false) => { fail = failing; gate.resolve(); } };
+}
+
+test('restart: not waiting, code that changes while what runs is read is tried again before the host goes', trialOptions, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, call, asked, phase, release } = await gatedBusy();
+  onTrial(t, () => { throw new Error('the code changed after the check does not come up'); });
+  utimesSync(restartSource, new Date(), new Date());
+  release();
+  await until(() => phase() === 'refused', 'the changed code is tried and refused', 140_000);
+  assert.equal(asked(), 0, 'the host did not go with code that changed after it was tried');
+  assert.match((await call('GET')).body.waiting.problem, /does not come up/);
+  assert.equal(t.a2a.held(), false);
+  await t.close();
+});
+
+test('restart: not waiting, a failed read of what runs withdraws it, resumes delivery and says why', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, call, asked, phase, release } = await gatedBusy();
+  release(true);
+  await until(() => phase() === 'refused', 'the failed read is shown');
+  const status = (await call('GET')).body;
+  assert.match(status.waiting.problem, /busy read failed once/);
+  assert.equal(status.checking, false);
+  assert.equal(status.waiting.askers.length, 1, 'the request stays');
+  assert.equal(asked(), 0);
+  assert.equal(t.a2a.held(), false, 'delivery resumes');
+  await t.close();
+});
+
+test('restart: not waiting, a request canceled and asked again while what runs is read is left to the new request', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, call, asked, release } = await gatedBusy();
+  assert.equal((await call('DELETE')).status, 200);
+  assert.equal((await call('POST', { check: false, note: 'replacement' })).status, 200);
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const status = (await call('GET')).body;
+  assert.equal(asked(), 0);
+  assert.equal(status.waiting.phase, 'pending');
+  assert.equal(status.waiting.askers[0].note, 'replacement');
+  assert.equal(t.a2a.held(), false);
+  await t.close();
+});

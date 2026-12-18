@@ -446,18 +446,36 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     delete q.refused;
     a2a.hold(true);
     publishQueue(q, q.shown ?? []);
-    const { code, problem } = await tried();
-    const still = await busy();
-    if (queue !== q) return false;
+    // Whether to go is decided on the code that is on disk once what runs has been read: code that changed meanwhile
+    // is tried again, and a read that fails stops this attempt like code that does not come up.
+    let code: string;
+    let problem: string | undefined;
+    let still: Busy[] = [];
+    let unreadable = false;
+    for (;;) {
+      ({ code, problem } = await tried());
+      if (queue !== q) return false;
+      if (problem) break;
+      try {
+        still = await busy();
+      } catch (error) {
+        problem = `没能读出在跑的工作：${errorText(error)}`;
+        unreadable = true;
+      }
+      if (queue !== q) return false;
+      if (problem || stamp() === code) break;
+    }
     const closing = q.stage.phase === 'holding' ? q.stage : undefined;
     if (problem) {
       q.going = false;
       delete q.forced;
       if (!closing) q.stage = { phase: 'idle' };
       q.refused = { code, problem };
-      lift(q, '还不能重启：现在的代码起不来。');
+      lift(q, unreadable ? '还不能重启：没能读出在跑的工作。' : '还不能重启：现在的代码起不来。');
       publishQueue(q, still);
-      const failedText = `还没有重启：你发起之后代码又变了，现在的代码起不来，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，不用重新发起。`;
+      const failedText = unreadable
+        ? `还没有重启：没能读出在跑的工作，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，机主也可以取消。`
+        : `还没有重启：你发起之后代码又变了，现在的代码起不来，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，不用重新发起。`;
       sayGrouped(q.askers
         .filter((asker): asker is Asker & { topicId: string; memberId: string } => !!(asker.topicId && asker.memberId))
         .map(({ topicId, memberId }) => ({ topicId, memberId, text: failedText })));
