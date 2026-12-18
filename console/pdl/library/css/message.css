@@ -45,7 +45,7 @@
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
 }
-.msg:has(> .author-row > .avatar:is([data-kind="plugin"], [data-kind="system"])) > .peer-bubble pre:last-child {
+.msg:has(> .author-row > .avatar:is([data-kind="plugin"], [data-kind="system"])) > .peer-bubble :is(pre, .md-code):last-child {
   margin-bottom: 0;
 }
 

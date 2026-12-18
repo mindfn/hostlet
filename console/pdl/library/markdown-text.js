@@ -217,13 +217,17 @@ function renderMarkdownText(src, options = {}) {
     else out.push(...table.map((line) => '<p>' + inline(line) + '</p>'));
     table = null;
   };
+  const codeBlock = (source, lang) => {
+    const html = lang ? mdCode(source, lang) : mdEscape(source);
+    return options.codeBlock ? options.codeBlock(html, lang, source) : '<pre><code>' + html + '</code></pre>';
+  };
   body.split('\n').forEach(function (line) {
     if (math) { if (/^\s*\$\$\s*$/.test(line)) { out.push(options.rich('math', math.join('\n'))); math = null; } else math.push(line); return; }
     if (code) {
       const close = /^\s*(`{3,})\s*$/.exec(line);
       if (close && close[1].length >= code.fence) {
         const source = code.join('\n');
-        out.push(code.lang === 'mermaid' && options.rich ? options.rich('mermaid', source) : '<pre><code>' + mdCode(source, code.lang) + '</code></pre>');
+        out.push(code.lang === 'mermaid' && options.rich ? options.rich('mermaid', source) : codeBlock(source, code.lang));
         code = null;
       } else code.push(line);
       return;
@@ -246,7 +250,7 @@ function renderMarkdownText(src, options = {}) {
     else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) out.push('<div class="divider" role="separator"></div>');
     else if (line.trim()) out.push('<p>' + inline(line) + '</p>');
   });
-  if (code) out.push('<pre><code>' + mdEscape(code.join('\n')) + '</code></pre>');
+  if (code) out.push(codeBlock(code.join('\n'), ''));
   if (math) out.push(options.rich('math', math.join('\n')));
   flush();
   return fm + '<div class="md">' + out.join('') + '</div>';
