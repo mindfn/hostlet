@@ -117,9 +117,14 @@ function annotationHtml(html, annotations, markdown) {
   });
   return root.innerHTML;
 }
+function mdCodeBlock(html) {
+  return '<div class="md-code"><pre><code>' + html + '</code></pre>' +
+    btn(tc('common.copy'), { iconOnly: true, icon: 'copy', sm: true, act: 'mdCodeCopy', cls: 'md-code-copy' }) + '</div>';
+}
 function mdLite(src, links) {
   return renderMarkdownText(src, {
     code: (literal) => mdRef(literal, true),
+    codeBlock: mdCodeBlock,
     tokens: links && { pattern: links.pattern, render(mark) {
       const link = links.resolve(mark);
       return '<button type="button" class="pdl-inline-link"' + actAttrs(link.act, link.args) + '>' + h(link.text) + '</button>';
@@ -129,6 +134,10 @@ function mdLite(src, links) {
     decorate: mdMentions,
   });
 }
+A.mdCodeCopy = function (d, el) {
+  const code = el && el.closest && el.closest('.md-code')?.querySelector('pre > code');
+  if (code) copyText(code.textContent, el);
+};
 
 /* 正文里的公式和 Mermaid 图（同一个正文组件）：组件只认语法；真正的绘制交给平台层 PLATFORM.richRender(kind, src, inline) → Promise<html>
    （网页版按需加载渲染库）。画好的结果按源文本缓存：重画时直接放进去，不闪；还没画好或画不了时显示源文本 */

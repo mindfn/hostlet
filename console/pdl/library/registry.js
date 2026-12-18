@@ -79,7 +79,7 @@ const LIB_ACTIONS = {
 /* 动作 → 含义：通用动词按参数分；功能动作只登记含义名（它们有自己的流程，表现仍然从上面那张表取） */
 const LIB_ACT_OF = {
   close: 'close', back: function (d) { return d.exit === 'x' ? 'close' : 'back'; },   /* 层的 ✕ 退出也走 back（回到被盖住的那一层），含义是关闭；带标题的 ‹ 才是返回 */ forward: 'forward', copy: 'copy', refresh: 'refresh', rename: 'edit', send: 'reply', stop: 'stop',   /* 改名就是就地编辑（同一支笔）；⋯ 只由 moreBtn 画，菜单触发（下拉、目标选择）的图标画的是东西，不是动作 */
-  add: 'add', chipDel: 'close', searchGo: 'search', openUrl: 'openExternal',
+  add: 'add', chipDel: 'close', searchGo: 'search', openUrl: 'openExternal', mdCodeCopy: 'copy',
   pdlQueueSend: 'send', pdlRunStop: 'stop', opLiveStop: 'stop', pdlThemeExport: 'download', pdlConnectionClose: 'close',
   open: function (d) { return { msg: 'jump', traceMsg: 'jump' }[d.kind] || ''; },   /* 回到原处（回复引用、跳到原文）：全站只有这一个动作和字形 */
   tab: function (d) { return { close: 'close', split: 'close' }[d.op] || ''; },   /* 关标签、结束并排（并排头上的 ×） */

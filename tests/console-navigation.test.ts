@@ -66,7 +66,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
   load('pdl/library/registry.js', 'pdl/library/fold.js');
   if (withTopicViews) {
     load(...early);
-    load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+    load('pdl/library/icons.js', 'pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
     run('ENGINE_PARTS.md = mdLite');
     run('ENGINE_PARTS.openTab = () => {};');
     load('pdl/library/label-search.js');
@@ -4434,10 +4434,12 @@ test('Markdown recognizes one-line and multiline display math while preserving f
 
 test('Markdown closes backtick blocks only with sufficiently long bare fences', () => {
   const nav = consoleNav(true);
-  const render = (text: string) => nav.run('mdLite(' + JSON.stringify(text) + ')');
+  const render = (text: string) => nav.run('mdLite(' + JSON.stringify(text) + ')') as string;
   const code = ['first', '```', '```sh', '```` still code', 'last'].join('\n');
-  assert.equal(render('````\n' + code + '\n`````  \nafter fence'),
-    '<div class="md"><pre><code>' + code + '</code></pre><p>after fence</p></div>');
+  const html = render('````\n' + code + '\n`````  \nafter fence');
+  assert.ok(html.startsWith('<div class="md"><div class="md-code"><pre><code>' + code + '</code></pre><button '));
+  assert.ok(html.endsWith('</button></div><p>after fence</p></div>'));
+  assert.match(html, /class="btn btn-sm btn-icon md-code-copy"[^>]*data-act="mdCodeCopy"/);
   assert.doesNotMatch(render('```sh `literal`\nordinary line'), /<pre>/);
 });
 
@@ -4447,9 +4449,88 @@ test('Markdown keeps a multiline background report in literal command and output
   const command = ['  set -eu', '# heading', '- list item', '> quote', '* bullet', '$var and $x^2$'].join('\n');
   const output = '```\n```sh\nhttps://example.net/output';
   const content = [title, '```', command, '```', '', '输出（末尾部分）：', '````', output, '````'].join('\n');
-  const html = nav.run('hlMdMsg(' + JSON.stringify({ from: { kind: 'member', id: 'background' }, content }) + ')');
-  assert.equal(html, '<div class="md"><p>' + title + '</p><pre><code>' + command.replace('>', '&gt;') +
-    '</code></pre><p>输出（末尾部分）：</p><pre><code>' + output + '</code></pre></div>');
+  const html = nav.run('hlMdMsg(' + JSON.stringify({ from: { kind: 'member', id: 'background' }, content }) + ')') as string;
+  const blocks = [...html.matchAll(/<div class="md-code"><pre><code>([\s\S]*?)<\/code><\/pre><button [^>]*data-act="mdCodeCopy"[^>]*>[\s\S]*?<\/button><\/div>/g)];
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0][1], command.replace('>', '&gt;'));
+  assert.equal(blocks[1][1], output);
+  assert.equal(html.replace(/<div class="md-code">[\s\S]*?<\/div>/g, '<CODE>'),
+    '<div class="md"><p>' + title + '</p><CODE><p>输出（末尾部分）：</p><CODE></div>');
+});
+
+test('Markdown fenced code blocks render an icon-only hover copy button and copy plain text with resilient flash feedback', () => {
+  const nav = consoleNav(true);
+  const htmlZh = nav.run('mdLite("```ts\\nconst x = a < b && \\"ok\\";\\n```\\n\\n```mermaid\\ngraph TD\\nA-->B\\n```\\n\\n```\\nunclosed line")') as string;
+  const buttons = [...htmlZh.matchAll(/<button [^>]*data-act="mdCodeCopy"[^>]*>([\s\S]*?)<\/button>/g)];
+  assert.equal(buttons.length, 2, 'closed and streaming fenced code blocks get copy buttons while mermaid uses rich render');
+  assert.match(htmlZh, /<div class="md-rich" data-rich="mermaid"/);
+  for (const [full, inner] of buttons) {
+    assert.match(full, /class="btn btn-sm btn-icon md-code-copy"/);
+    assert.match(full, /aria-label="复制"/);
+    assert.match(full, /data-tip="复制"/);
+    assert.match(full, /data-mean="copy"/);
+    assert.equal(inner.replace(/<svg[\s\S]*?<\/svg>/g, ''), '', 'copy button must stay icon-only with zero text nodes so selection offsets are unaffected');
+  }
+
+  nav.run('S.lang = "en";');
+  const htmlEn = nav.run('mdLite("```\\nhello\\n```")') as string;
+  assert.match(htmlEn, /aria-label="Copy" data-tip="Copy"/);
+
+  nav.load('pdl/engine/platform.js');
+  const copied = nav.run(`(() => {
+    const writes = [];
+    const timers = [];
+    PLATFORM.clipboard = (text) => writes.push(text);
+    ENGINE_PARTS.copied = copyFlash;
+    document.documentElement = {};
+    globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => name === '--hold-copied' ? '1.2s' : '' });
+    globalThis.setTimeout = (fn, delay) => { const entry = { fn, delay, cleared: false }; timers.push(entry); return entry; };
+    globalThis.clearTimeout = (entry) => { if (entry) entry.cleared = true; };
+
+    const svg = { outerHTML: '<svg width="14" class="orig"></svg>', getAttribute: (k) => k === 'width' ? '14' : null };
+    const attrs = new Map();
+    const button = {
+      nodeType: 1,
+      isConnected: true,
+      querySelector: (sel) => sel === 'svg' ? svg : null,
+      setAttribute: (k, v) => attrs.set(k, v),
+      removeAttribute: (k) => attrs.delete(k),
+      closest: (sel) => sel === '.md-code'
+        ? { querySelector: (q) => q === 'pre > code' ? { textContent: 'const x = a < b && "ok";\\nline 2' } : null }
+        : null,
+    };
+
+    A.mdCodeCopy({}, button);
+    const firstSvg = svg.outerHTML;
+    const firstCopied = attrs.has('data-copied');
+    A.mdCodeCopy({}, button);
+    const firstTimerCleared = timers[0].cleared;
+    timers[1].fn();
+    return {
+      writes,
+      firstSvg,
+      firstCopied,
+      firstTimerCleared,
+      restoredSvg: svg.outerHTML,
+      copiedAfterRestore: attrs.has('data-copied'),
+      delay: timers[1].delay,
+    };
+  })()`) as {
+    writes: string[];
+    firstSvg: string;
+    firstCopied: boolean;
+    firstTimerCleared: boolean;
+    restoredSvg: string;
+    copiedAfterRestore: boolean;
+    delay: number;
+  };
+  assert.deepEqual([...copied.writes], ['const x = a < b && "ok";\nline 2', 'const x = a < b && "ok";\nline 2']);
+  assert.equal(copied.firstCopied, true);
+  assert.notEqual(copied.firstSvg, '<svg width="14" class="orig"></svg>');
+  assert.equal(copied.firstTimerCleared, true);
+  assert.equal(copied.restoredSvg, '<svg width="14" class="orig"></svg>');
+  assert.equal(copied.copiedAfterRestore, false);
+  assert.equal(copied.delay, 1200);
 });
 
 test('Markdown keeps link labels and follows the host topic for absolute paths and resource links', async () => {

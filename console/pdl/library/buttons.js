@@ -74,11 +74,23 @@ function dropBtn(label, menu, o) { o = o || {}; return '<button type="button" cl
 /* 现有筛选下拉按钮的 PDL 入口；菜单和文案声明在主题里。 */
 PDL_COMPONENTS.dropBtn = function (p, sc, root) { return dropBtn(pv(p.label, sc, root), menuLive(pvMenu(p.items, sc, root)), { tip: pv(p.tip, sc, root), pressed: pv(p.pressed, sc, root) }); };
 PDL_COMPONENTS.dropBtn.catalog = { g: 'basics', props: { label: '$.label', items: [{ label: '$.title', act: 'noop' }] } };
+const COPY_FLASH = new WeakMap();
 function copyFlash(el) {
   const g = el && el.querySelector && el.querySelector('svg'); if (!g) return;
-  const was = g.outerHTML, sz = g.getAttribute('width') || 14;
+  const prev = COPY_FLASH.get(el);
+  if (prev) clearTimeout(prev.t);
+  const was = prev ? prev.was : g.outerHTML, sz = g.getAttribute('width') || 14;
   el.setAttribute('data-copied', ''); g.outerHTML = icon('check', +sz);
-  setTimeout(function () { if (!el.isConnected) return; el.removeAttribute('data-copied'); const c = el.querySelector('svg'); if (c) c.outerHTML = was; }, ms('--hold-copied'));
+  COPY_FLASH.set(el, {
+    was: was,
+    t: setTimeout(function () {
+      COPY_FLASH.delete(el);
+      if (!el.isConnected) return;
+      el.removeAttribute('data-copied');
+      const c = el.querySelector('svg');
+      if (c) c.outerHTML = was;
+    }, ms('--hold-copied')),
+  });
 }
 
 /* { act, args } → data-act + data-*（操作的统一写法） */

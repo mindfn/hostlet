@@ -31,6 +31,13 @@
 :is(.msg-body, .md) li > ul, :is(.msg-body, .md) li > ol { margin: var(--sp-hair) 0 0; }
 :is(.msg-body, .md) li::marker { color: var(--fg-faint); }
 :is(.msg-body, .md) pre { margin: 0 0 var(--sp-m); padding: var(--sp-s) var(--sp-m); border-radius: var(--r-m); background: var(--bg-group); overflow-x: auto; font: var(--fs-m)/1.65 var(--font-mono); color: var(--fg-strong); }
+:is(.msg-body, .md) .md-code { position: relative; margin: 0 0 var(--sp-m); }
+:is(.msg-body, .md) .md-code:last-child { margin-bottom: 0; }
+:is(.msg-body, .md) .md-code > pre { margin: 0; }
+.md-code > .md-code-copy { position: absolute; top: var(--sp-xs); inset-inline-end: var(--sp-xs); border-radius: var(--r-s); background: var(--surf-float); box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--fg-muted); opacity: 0; user-select: none; }
+.md-code > .md-code-copy:is(:hover, :focus-visible, :active) { background: var(--surf-float); color: var(--accent-fg); }
+.md-code > .md-code-copy[data-copied],
+.md-code > .md-code-copy[data-copied]:is(:hover, :focus-visible, :active) { color: var(--ok); }
 :is(.msg-body, .md) pre code { font-size: inherit; color: inherit; }
 :is(.msg-body, .md) pre .k { color: var(--accent-fg); }
 :is(.msg-body, .md) pre .s { color: var(--ok); }
