@@ -26,44 +26,45 @@ declare module '../../runtime/runtime.ts' {
 
 type Progress = Partial<Pick<PluginJob, 'phase' | 'version'>>;
 
+/** Ended jobs kept for the console, by when they ended. Running ones are always kept. */
 const KEEP = 20;
 
 /** Accepts npm installs at once and runs them in the background; every change of a job is emitted. */
 export function pluginJobs(emit: (job: PluginJob) => void) {
   const jobs = new Map<string, { job: PluginJob; done: Promise<{ name: string }> }>();
+  /** Ended job IDs, oldest end first. */
+  const ended: string[] = [];
   const copy = (job: PluginJob): PluginJob => ({ ...job, ...(job.error ? { error: { ...job.error } } : {}) });
-  const forget = () => {
-    for (const [id, { job }] of jobs) {
-      if (jobs.size <= KEEP) return;
-      if (job.status !== 'running') jobs.delete(id);
-    }
+  const end = (job: PluginJob, change: Partial<PluginJob>) => {
+    Object.assign(job, change, { endedAt: Date.now() });
+    ended.push(job.id);
+    for (const id of ended.splice(0, Math.max(0, ended.length - KEEP))) jobs.delete(id);
+    emit(copy(job));
   };
 
   return {
     start<T extends { name: string }>(init: Pick<PluginJob, 'package' | 'version' | 'name' | 'replace'>,
       work: (progress: (change: Progress) => void) => Promise<T>): PluginJob {
-      if ([...jobs.values()].some(({ job }) => job.status === 'running' && job.package === init.package)) {
-        throw new HttpError(409, `${init.package} 已有安装任务在进行`);
-      }
+      const busy = [...jobs.values()].find(({ job }) => job.status === 'running' && job.package === init.package);
+      if (busy) throw new HttpError(409, `${init.package} 已有安装任务在进行`, undefined, undefined, { running: busy.job.id });
       const job: PluginJob = { id: newId('pjob'), ...init, status: 'running', phase: 'resolve', startedAt: Date.now() };
       const progress = (change: Progress) => {
+        if (job.status !== 'running') return;
         Object.assign(job, change);
         emit(copy(job));
       };
-      const done = work(progress).then((result) => {
-        Object.assign(job, { status: 'done', name: result.name, endedAt: Date.now() });
-        emit(copy(job));
+      const entry = { job, done: Promise.resolve({ name: '' }) };
+      jobs.set(job.id, entry);
+      emit(copy(job));
+      entry.done = work(progress).then((result) => {
+        end(job, { status: 'done', name: result.name });
         return result;
       }, (error: unknown) => {
         const status = error instanceof HttpError ? error.status : 500;
-        Object.assign(job, { status: 'failed', endedAt: Date.now(), error: { status, message: errorText(error) } });
-        emit(copy(job));
+        end(job, { status: 'failed', error: { status, message: errorText(error) } });
         throw error;
       });
-      done.catch(() => {});
-      jobs.set(job.id, { job, done });
-      forget();
-      emit(copy(job));
+      entry.done.catch(() => {});
       return copy(job);
     },
     /** Newest first. */

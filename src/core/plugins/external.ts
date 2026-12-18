@@ -641,7 +641,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   }
 
   async function install(source: Source, populate: (dir: string) => Promise<void>, replace: boolean,
-    { expectedId, version }: { expectedId?: string; version?: string } = {}) {
+    { expectedId, version, basis }: { expectedId?: string; version?: string; basis?: Map<string, string> } = {}) {
     const stage = home.storage.temporary('plugin-install');
     const candidate = join(stage.path, 'package'), backup = join(stage.path, 'before');
     let committed = false;
@@ -666,6 +666,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         throw new HttpError(400, errorText(error));
       }
       const before = registered.get(id);
+      // Accepted earlier and downloaded outside the change queue: the plugin may have been uninstalled or replaced since.
+      if (basis && stampOf(before) !== basis.get(id)) {
+        throw new HttpError(409, `插件 ${id} 在下载期间被卸载或重装过，这次安装已停止，没有改动它。需要的话请重新发起`);
+      }
       const running = runtime.list().find((info) => info.name === id);
       let attempted: Installation | undefined;
       if (running && (!before || running.core)) {
@@ -903,10 +907,11 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   }
 
   const jobs = pluginJobs((job) => runtime.emit('plugin.job.changed', job));
+  const stampOf = (item?: Installation) => item && `${JSON.stringify(item.record.source)}@${item.record.updatedAt}`;
 
   /** Resolving and downloading wait for npm, not for other plugin changes; only the install itself takes its turn. */
   async function installNpm(pkg: string, replace: boolean, expected: { id: string; version: string; integrity: string } | undefined,
-    progress: (change: Partial<Pick<PluginJob, 'phase' | 'version'>>) => void) {
+    basis: Map<string, string>, progress: (change: Partial<Pick<PluginJob, 'phase' | 'version'>>) => void) {
     const release = await npmRelease(pkg, expected?.version);
     if (expected && release.integrity !== expected.integrity) throw new HttpError(409, 'npm 版本的完整性记录已变，请重新检查更新');
     progress({ phase: 'download', version: release.version });
@@ -917,7 +922,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const archive = await npmArchive(release, downloads);
       progress({ phase: 'install' });
       return await changePlugin(() => install({ kind: 'npm', package: pkg }, (dir) => extractPluginArchive(archive, dir), replace,
-        { expectedId: expected?.id, version: release.version }));
+        { expectedId: expected?.id, version: release.version, basis }));
     } finally {
       stage.release();
     }
@@ -929,7 +934,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
    */
   function npmJob(init: Pick<PluginJob, 'package' | 'version' | 'name' | 'replace'>, caller: Caller,
     expected?: { id: string; version: string; integrity: string }) {
-    const job = jobs.start(init, (progress) => installNpm(init.package, init.replace, expected, progress));
+    // What is installed when the job is accepted; the install itself goes ahead only if its plugin is still that.
+    const basis = new Map([...registered].flatMap(([id, item]) => { const stamp = stampOf(item); return stamp ? [[id, stamp] as const] : []; }));
+    const job = jobs.start(init, (progress) => installNpm(init.package, init.replace, expected, basis, progress));
     return caller.member ? jobs.wait(job.id) : job;
   }
 

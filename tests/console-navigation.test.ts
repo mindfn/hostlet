@@ -15954,6 +15954,30 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(json('VM.hlExt().jobs.find(x => x.id === "pjob_a").tone'), 'ok', 'a late accepted reply does not take a finished job back');
   nav.run(`A.hlPluginJobDismiss({ id: 'pjob_b' })`);
   assert.deepEqual(json('VM.hlExt().jobs.map(x => x.id)'), ['pjob_a']);
+
+  // A list read that left before a job was accepted, or before its later steps were pushed, does not take them back.
+  const late = nav.run(`(() => {
+    const realFetch = hlFetch, realReload = hlReload, realDialog = dialog;
+    const snapshot = Promise.withResolvers();
+    hlFetch = (method, path) => path === '/api/plugin-jobs' ? snapshot.promise : realFetch(method, path);
+    hlReload = realReload;
+    const reading = hlReload('pluginJobs');
+    hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 });
+    hlPluginJobHeard({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 });
+    snapshot.resolve([{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', name: 'a', startedAt: 3, endedAt: 5 }]);
+    return reading.then(() => {
+      let asked = 0;
+      dialog = () => { asked++; };
+      hlFetch = () => Promise.reject(Object.assign(new Error('@x/c 已有安装任务在进行'), { status: 409, data: { running: 'pjob_c' } }));
+      return hlInstallNpm('@x/c').then(() => 'resolved', (error) => error.message).then((outcome) => {
+        hlFetch = realFetch; dialog = realDialog;
+        return JSON.stringify({ jobs: VM.hlExt().jobs.map((x) => x.id + ':' + x.text), asked, outcome });
+      });
+    });
+  })()`) as Promise<string>;
+  assert.deepEqual(JSON.parse(await late), {
+    jobs: ['pjob_c:正在下载并校验 SHA-512…', 'pjob_a:已装好 a。'], asked: 0, outcome: '@x/c 已有安装任务在进行',
+  }, 'a busy package is told in place and is not offered for overwrite');
 });
 
 test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {

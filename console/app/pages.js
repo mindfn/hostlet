@@ -4919,11 +4919,13 @@ function hlReload(what) {
     },
     pluginJobs: function () {
       return hlFetch('GET', '/api/plugin-jobs').then(function (jobs) {
-        const known = new Map((HLP.pluginJobs || []).map(function (job) { return [job.id, job]; }));
-        HLP.pluginJobs = jobs.map(function (job) {
-          const had = known.get(job.id);
-          return had && hlPluginJobStep(had) > hlPluginJobStep(job) ? had : job;
+        /* Steps pushed while the list was on its way are newer than it, and so are jobs accepted meanwhile. */
+        const merged = new Map((HLP.pluginJobs || []).map(function (job) { return [job.id, job]; }));
+        jobs.forEach(function (job) {
+          const had = merged.get(job.id);
+          if (!had || hlPluginJobStep(job) > hlPluginJobStep(had)) merged.set(job.id, job);
         });
+        HLP.pluginJobs = Array.from(merged.values()).sort(function (a, b) { return b.startedAt - a.startedAt; });
         jobs.forEach(function (job) { if (job.status === 'running') HL_PLUGIN_JOBS.live.add(job.id); });
       });
     },
@@ -5407,7 +5409,7 @@ function hlInstallNpm(name) {
     return hlFetch('POST', '/api/plugins/install', { source: { kind: 'npm', package: name }, replace: replace }).then(hlPluginJobAccepted);
   };
   return send(false).catch(function (error) {
-    if (error.status !== 409) throw error;
+    if (error.status !== 409 || error.data?.running) throw error;   /* Busy with this package: nothing to overwrite yet. */
     dialog({ title: tc('hl.ext.overwriteTitle'), text: h(error.message), ok: tc('hl.ext.overwriteOk'), danger: false, on: function () { return send(true); } });
   });
 }
