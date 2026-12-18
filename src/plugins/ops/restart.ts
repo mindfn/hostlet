@@ -53,6 +53,8 @@ interface Queue {
   reminderStep: number;
   noticed?: Phase;
   viewKey?: string;
+  /** What was last shown as running, so the check that starts before the next look can be shown with it. */
+  shown?: Busy[];
   going?: boolean;
   /** A person said not to wait for what runs. Holds until the host goes or the code it would go with does not come up. */
   forced?: true;
@@ -361,6 +363,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   ]);
   const publishQueue = (q: Queue, still: Busy[], reissue = false) => {
     q.viewKey = viewKey(q, still);
+    q.shown = still;
     const current = snapshot(q, still);
     const { phase, detail } = current.waiting!;
     if (detail) {
@@ -374,21 +377,27 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   };
   const unread = (one: { topicId: string; memberId: string; messageId: string }) => a2a.unread(one.topicId).some((u) => u.messageId === one.messageId && u.memberId === one.memberId);
 
-  /** The code as it is now is tried, unless it is what came up last time. One trial at a time. */
+  /**
+   * The code as it is now is tried, unless it is what came up last time. One trial at a time. Code that changed while
+   * it was being tried is tried again, so what came up is what is on disk.
+   */
   const tried = async (): Promise<{ code: string; problem?: string }> => {
-    while (trying) await trying;
-    const code = stamp();
-    if (code === passed) return { code };
-    const run = trial(home);
-    trying = run.catch(() => undefined).finally(() => {
-      trying = undefined;
+    for (;;) {
+      while (trying) await trying;
+      const code = stamp();
+      if (code === passed) return { code };
+      const run = trial(home);
+      trying = run.catch(() => undefined).finally(() => {
+        trying = undefined;
+        changed();
+      });
       changed();
-    });
-    changed();
-    const problem = await run.catch((error) => `没能试新代码：${errorText(error)}`);
-    if (problem) return { code, problem };
-    passed = code;
-    return { code };
+      const problem = await run.catch((error) => `没能试新代码：${errorText(error)}`);
+      if (problem) return { code, problem };
+      if (stamp() !== code) continue;
+      passed = code;
+      return { code };
+    }
   };
 
   const hold = (q: Queue) => {
@@ -436,7 +445,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     q.going = true;
     delete q.refused;
     a2a.hold(true);
-    changed();
+    publishQueue(q, q.shown ?? []);
     const { code, problem } = await tried();
     const still = await busy();
     if (queue !== q) return false;
@@ -553,20 +562,15 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     const q = queue;
     const others = q.askers.filter((a) => a.topicId !== input.by?.topicId || a.memberId !== input.by?.memberId);
     q.askers = [...others, { ...input.by, note: input.note ?? '', askedAt: Date.now() }];
-    let now = false;
     if (input.force) {
+      // Accepted here; trying changed code and reading what runs happen afterwards. The restart panel and the inbox
+      // show the check, and what went wrong if the code does not come up.
       q.forced = true;
-      const going = go(q);
-      // go() has started trying the code if it changed since it last came up. Not waiting for that: the restart
-      // panel shows the check, and what went wrong if the code does not come up.
-      if (trying) {
-        void going.catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
-        return { now, waitingFor: (await busy()).map((b) => b.text), with: others.map(by) };
-      }
-      now = await going;
+      void go(q).catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
+      return { now: false, waitingFor: (q.shown ?? []).map((b) => b.text), with: others.map(by) };
     }
     const still = queue === q ? await look(q) : [];
-    return { now, waitingFor: still.map((b) => b.text), with: others.map(by) };
+    return { now: false, waitingFor: still.map((b) => b.text), with: others.map(by) };
   };
   const choose = async ({ choice }: { choice: Choice }) => {
     const q = queue;
