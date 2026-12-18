@@ -45,40 +45,14 @@ return function (ui) {
   const searchKey = context => context?.topicId ? topicSearch : globalSearch;
   const state = key => ui.search.value(key, { defaultScope: false });
   let groupBy = 'client', period = 'last7', range = { period }, draft = { from: '', to: '' };
-  let active, result, error = '', loading = true, request = 0, lastQuery = '', filterTopic = '', refreshTimer = 0;
+  let active, result, error = '', loading = true, request = 0, lastQuery = '', filterTopic = '';
 
   const label = (dimension, option) => option.label || (dimension === 'member'
     ? ui.identity(option.id)?.name || ui.t('deletedMember') : ui.t(dimension === 'client' ? 'unknownClient' : 'unknownModel'));
   const validDates = () => Boolean(draft.from && draft.to && draft.from <= draft.to);
-  function clearRefreshTimer() {
-    if (!refreshTimer) return;
-    clearTimeout(refreshTimer);
-    refreshTimer = 0;
-  }
-  function turnAffectsFilter(event) {
-    if (!active) return false;
-    const turn = event?.turn;
-    if (!turn) return true;
-    for (const cond of state(searchKey(active)).conds) {
-      if (cond.type === 'member' && turn.memberId && turn.memberId !== cond.id) return false;
-      if (cond.type === 'topic' && turn.topicId) {
-        if (cond.id === 'topic') {
-          if (turn.topicId !== active.topicId) return false;
-        } else if (cond.id === 'subtree') {
-          if (turn.topicId !== active.topicId) {
-            const path = ui.topicPath(turn.topicId);
-            if (path.length && !path.some(t => t.id === active.topicId)) return false;
-          }
-        } else if (turn.topicId !== cond.id) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-  function read(force = false, silent = false) {
+  /* Usage is read when the page opens, when a filter changes, or on an explicit reload; host activity never redraws it. */
+  function read(force = false) {
     if (!active) return;
-    clearRefreshTimer();
     const query = new URLSearchParams({ groupBy, ...range });
     for (const cond of state(searchKey(active)).conds) {
       if (relativeTopic(cond)) {
@@ -90,26 +64,19 @@ return function (ui) {
     if (!force && queryString === lastQuery) { ui.render('summary'); return; }
     lastQuery = queryString;
     const reading = ++request;
-    const keepVisible = silent && result !== undefined && !error;
-    if (!keepVisible) {
-      loading = true;
-      error = '';
-      ui.render('summary');
-    }
+    loading = true;
+    error = '';
+    ui.render('summary');
     void ui.request('GET', '/api/ops/usage?' + queryString).then(data => {
       if (reading !== request || ui.signal.aborted) return;
-      const unchanged = keepVisible && JSON.stringify(data) === JSON.stringify(result);
       result = data;
-      error = '';
-      loading = false;
-      if (!unchanged) ui.render('summary');
     }, failure => {
       if (reading !== request || ui.signal.aborted) return;
+      error = failure.message;
+    }).finally(() => {
+      if (reading !== request || ui.signal.aborted) return;
       loading = false;
-      if (!keepVisible) {
-        error = failure.message;
-        ui.render('summary');
-      }
+      ui.render('summary');
     });
   }
 
@@ -124,20 +91,10 @@ return function (ui) {
       }
       const next = context?.tab === 'usage' ? context : null;
       if (next?.key === active?.key) return;
-      clearRefreshTimer();
       active = next;
       result = undefined;
       if (active) read(true);
       else request++;
-    },
-    events: {
-      'turn.ended'(event) {
-        if (!turnAffectsFilter(event) || refreshTimer) return;
-        refreshTimer = setTimeout(() => {
-          refreshTimer = 0;
-          read(true, true);
-        }, 250);
-      },
     },
     changes: {
       group(event) {
@@ -263,7 +220,7 @@ return function (ui) {
         };
       },
     },
-    dispose() { clearRefreshTimer(); ui.search.clear(globalSearch); ui.search.clear(topicSearch); },
+    dispose() { ui.search.clear(globalSearch); ui.search.clear(topicSearch); },
   };
 }
 

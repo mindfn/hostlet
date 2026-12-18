@@ -20639,7 +20639,7 @@ test('a waiting dialog locks its fields so nothing typed after OK is lost, and u
   assert.doesNotMatch(nav.run('dialogHtml(S.dialog)') as string, locked, 'a failed save gives the fields back for a retry');
 });
 
-test('ops usage view refreshes silently on debounced turn.ended without clearing table or chart, and filters scoped topics', async () => {
+test('ops usage view reads on open and on reload only, never on host turn activity', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/label-search.js', 'pdl/library/shell.js');
   nav.run(`
@@ -20667,16 +20667,12 @@ test('ops usage view refreshes silently on debounced turn.ended without clearing
     globalThis.__summaryRenders = summaryRenders;
     const usageRequests = [];
     globalThis.__usageRequests = usageRequests;
-    let nextPayload = {
+    const payload = {
       range: { from: '2026-12-12', to: '2026-12-18', timeZone: 'America/Los_Angeles' },
       choices: { client: [], model: [], member: [], topic: [], day: [] },
       total: { turns: 10, coverage: { any: 10, inputTokens: 10, outputTokens: 10, cachedReadTokens: 10, cachedWriteTokens: 0, cacheHitRate: 10 }, inputTokens: 1000, outputTokens: 200, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.5 },
       groups: [{ id: 'codex', turns: 10, coverage: { any: 10, inputTokens: 10, outputTokens: 10, cachedReadTokens: 10, cachedWriteTokens: 0, cacheHitRate: 10 }, inputTokens: 1000, outputTokens: 200, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.5 }],
     };
-    let deferResolve = null;
-    globalThis.__setUsagePayload = (p) => { nextPayload = p; };
-    globalThis.__setUsageDeferred = (on) => { deferResolve = on ? 'defer' : null; };
-    globalThis.__resolveUsage = () => { if (typeof deferResolve === 'function') { const fn = deferResolve; deferResolve = null; fn(nextPayload); } };
     globalThis.setInterval = () => 1;
     globalThis.clearInterval = () => {};
     globalThis.performance = { now: () => 0, timeOrigin: 0 };
@@ -20684,8 +20680,7 @@ test('ops usage view refreshes silently on debounced turn.ended without clearing
       if (path === '/api/config?scope=plugin:ops') return Promise.resolve({ groups: [{ fields: [] }] });
       if (path.startsWith('/api/ops/usage')) {
         usageRequests.push(path);
-        if (deferResolve === 'defer') return new Promise(resolve => { deferResolve = resolve; });
-        return Promise.resolve(nextPayload);
+        return Promise.resolve(payload);
       }
       return Promise.resolve({});
     };
@@ -20696,63 +20691,15 @@ test('ops usage view refreshes silently on debounced turn.ended without clearing
   assert.equal(nav.run("VM['plugin:ops/summary']().loading"), false);
   assert.equal(nav.run("Boolean(VM['plugin:ops/summary']().table)"), true);
 
-  // 1. Burst of turn.ended events coalesces to 1 silent background read; existing table stays visible throughout.
-  nav.run('__summaryRenders.length = 0; __setUsageDeferred(true);');
-  nav.run(`{
-    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
-    ev({ data: JSON.stringify({ turn: { topicId: 'top_other', memberId: 'm1' } }) });
-    ev({ data: JSON.stringify({ turn: { topicId: 'top_other', memberId: 'm2' } }) });
-  }`);
-  await nav.run('new Promise(r => setTimeout(r, 300))');
-  assert.equal(nav.run('__usageRequests.length'), 2, 'burst of turn.ended coalesces to a single background request');
-  assert.equal(nav.run("VM['plugin:ops/summary']().loading"), false, 'background refresh never flips loading=true while data is shown');
-  assert.equal(nav.run("Boolean(VM['plugin:ops/summary']().table)"), true, 'existing table stays visible while refreshing');
-  assert.equal(nav.run('__summaryRenders.length'), 0, 'no redundant pre-fetch render before response arrives');
-
-  // Identical payload triggers zero redraws.
-  nav.run('__resolveUsage()');
-  await nav.run('new Promise(r => setTimeout(r, 20))');
-  assert.equal(nav.run('__summaryRenders.length'), 0, 'identical usage payload skips redundant render');
-
-  // Changed payload updates in-place once without ever showing loading.
-  nav.run(`{
-    __setUsagePayload({
-      range: { from: '2026-12-12', to: '2026-12-18', timeZone: 'America/Los_Angeles' },
-      choices: { client: [], model: [], member: [], topic: [], day: [] },
-      total: { turns: 11, coverage: { any: 11, inputTokens: 11, outputTokens: 11, cachedReadTokens: 11, cachedWriteTokens: 0, cacheHitRate: 11 }, inputTokens: 1200, outputTokens: 250, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.45 },
-      groups: [{ id: 'codex', turns: 11, coverage: { any: 11, inputTokens: 11, outputTokens: 11, cachedReadTokens: 11, cachedWriteTokens: 0, cacheHitRate: 11 }, inputTokens: 1200, outputTokens: 250, cachedReadTokens: 500, cachedWriteTokens: null, cacheHitRate: 0.45 }],
-    });
-    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
-    ev({ data: JSON.stringify({ turn: { topicId: 'top_cur', memberId: 'm1' } }) });
-  }`);
-  await nav.run('new Promise(r => setTimeout(r, 300))');
-  assert.equal(nav.run('__usageRequests.length'), 3);
-  assert.equal(nav.run('__summaryRenders.length'), 1);
-  assert.equal(nav.run('__summaryRenders[0].loading'), false);
-  assert.equal(nav.run('__summaryRenders[0].hasTable'), true);
-  assert.equal(nav.run('__summaryRenders[0].turns'), '11');
-
-  // 2. Scoped to current topic: unrelated topic turn.ended triggers zero requests.
-  nav.run(`
-    labelSearchValue('plugin:ops/topicFilters', { defaultScope: false }).conds.push({ type: 'topic', id: 'topic' });
-    A['plugin:ops/filters']();
-  `);
-  await nav.run('new Promise(r => setTimeout(r, 20))');
-  assert.equal(nav.run('__usageRequests.length'), 4);
-  nav.run(`{
-    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
-    ev({ data: JSON.stringify({ turn: { topicId: 'top_other', memberId: 'm1' } }) });
-  }`);
-  await nav.run('new Promise(r => setTimeout(r, 300))');
-  assert.equal(nav.run('__usageRequests.length'), 4, 'turn.ended from unrelated topic is ignored when scoped to current topic');
-
-  // Same-topic turn.ended still refreshes silently.
-  nav.run(`{
-    const ev = PLUG_INDEX.get('ops').events.find(([k]) => k === 'turn.ended')[1];
-    ev({ data: JSON.stringify({ turn: { topicId: 'top_cur', memberId: 'm1' } }) });
-  }`);
-  await nav.run('new Promise(r => setTimeout(r, 300))');
-  assert.equal(nav.run('__usageRequests.length'), 5, 'same-topic turn.ended still refreshes scoped view');
+  // Host activity never reads or redraws usage: it is read on open, on filter changes and on an explicit reload.
+  assert.equal(nav.run("(PLUG_INDEX.get('ops').events || []).some(([k]) => k === 'turn.ended')"), false);
+  nav.run('__summaryRenders.length = 0');
+  await nav.run("(PLUG_INDEX.get('ops').ui.update(), new Promise(r => setTimeout(r, 20)))");
+  assert.equal(nav.run('__usageRequests.length'), 1, 'redrawing the open page does not read again');
+  assert.equal(nav.run('__summaryRenders.length'), 0, 'and does not flip the page to loading');
+  await nav.run("(PLUG_INDEX.get('ops').ui.actions.reload(), new Promise(r => setTimeout(r, 20)))");
+  assert.equal(nav.run('__usageRequests.length'), 2, 'reload reads again');
+  assert.equal(nav.run("Boolean(VM['plugin:ops/summary']().table)"), true);
 });
 
 test('placeKids moves only out-of-order nodes via LIS/moveBefore, patchKids keeps duplicate keys, and stream kept avoids redundant arrive removal', () => {
