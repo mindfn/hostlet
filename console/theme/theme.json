@@ -595,7 +595,6 @@
      "s002": " 暂不可用。",
      "s003": "15（默认）",
      "s006": "http://localhost:5173",
-     "s008": "不再由这个主题自己定：跟随上级主题，上级也没说就用默认",
      "s009": "不带这个文件",
      "s010": "不引用了",
      "s011": "不限制（所有成员）",
@@ -777,7 +776,6 @@
      "s195": "设置",
      "s196": "设置菜单",
      "s197": "试一下",
-     "s198": "跟随上级",
      "s199": "跟随系统",
      "s201": "跳到最新的消息",
      "s202": "轨迹",
@@ -1388,6 +1386,9 @@
      "capPlugins": "插件",
      "capInherited": "沿用上级",
      "capPluginOff": "所属插件已在本主题关闭",
+     "capReset": "重置",
+     "capResetTip": "收回当前页签在本主题的 {0} 项设置，恢复跟随上级或默认",
+     "capResetEmpty": "当前页签没有本主题单独设置",
      "parentRoot": "（顶层）",
      "loadEarlier": "加载更早的消息",
      "searchMsgPh": "搜索消息…",
@@ -2192,7 +2193,6 @@
      "s002": " is currently unavailable.",
      "s003": "15 (Default)",
      "s006": "http://localhost:5173",
-     "s008": "Stop overriding on this topic: inherit from parent topic, or fall back to default",
      "s009": "Remove file",
      "s010": "Remove reference",
      "s011": "Unrestricted (all members)",
@@ -2374,7 +2374,6 @@
      "s195": "Settings",
      "s196": "Settings menu",
      "s197": "Test",
-     "s198": "Inherit",
      "s199": "System",
      "s201": "Jump to latest message",
      "s202": "Trajectory",
@@ -2985,6 +2984,9 @@
      "capPlugins": "Plugins",
      "capInherited": "Inherited",
      "capPluginOff": "Its plugin is off in this topic",
+     "capReset": "Reset",
+     "capResetTip": "Clear this tab’s overrides ({0}) and inherit from parent or default",
+     "capResetEmpty": "No overrides set for this topic in this tab",
      "parentRoot": "(Top level)",
      "loadEarlier": "Load earlier messages",
      "searchMsgPh": "Search messages…",
@@ -6792,6 +6794,17 @@
         "value": "$.tab",
         "from": "$.tabs",
         "act": "hlTsTab"
+       },
+       {
+        "type": "grow"
+       },
+       {
+        "type": "button",
+        "label": "t:hl.chat.capReset",
+        "act": "hlCapReset",
+        "when": "!$.basic",
+        "disabled": "$.capResetDisabled",
+        "tip": "$.capResetTip"
        }
       ]
      },
@@ -6910,19 +6923,6 @@
            "sub": "@sub",
            "disabled": "@blocked",
            "cols": [
-            {
-             "control": {
-              "type": "button",
-              "label": "t:hl.pdl.s198",
-              "act": "hlCapReset",
-              "args": {
-               "id": "@id"
-              },
-              "tip": "t:hl.pdl.s008"
-             },
-             "w": "ctl",
-             "when": "@reset"
-            },
             {
              "control": {
               "type": "switch",

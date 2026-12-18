@@ -256,3 +256,67 @@ test('topic plugin switches are inherited and apply to all registered contributi
   assert.equal((await invoke('fixture_api.read')).error, true);
   assert.ok(runtime.list().filter(({ name }) => switches.includes(`plugin:${name}`)).every(({ state }) => state === 'started'));
 });
+
+test('topics.cap_set supports batch ids updates and full reset in a single atomic update', async (test) => {
+  const events: { topicId: string; capsChanged?: { id: string; on: boolean | null }[] }[] = [];
+  const t = await testHost(undefined, [{
+    name: 'cap-reset-observer',
+    start(ctx) {
+      ctx.on('topic.updated', (event) => {
+        if (event.capsChanged) events.push({ topicId: event.topic.id, capsChanged: event.capsChanged });
+      });
+    },
+  }]);
+  test.after(() => t.close());
+  const parent = t.topics.create({ title: 'Parent' });
+  const child = t.topics.create({ title: 'Child', parentId: parent.id });
+  const capPath = `${t.host.url}/api/topics/${child.id}/caps`;
+  const put = (body: object) => fetch(capPath, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  // Batch set multiple capabilities in one call (deduplicating repeated ids).
+  const batchSet = await put({ ids: ['plugin:signals', 'plugin:turn-budget', 'skill:review', 'plugin:signals'], on: false });
+  assert.equal(batchSet.status, 200);
+  assert.deepEqual(t.topics.get(child.id)!.caps, {
+    'plugin:signals': false,
+    'plugin:turn-budget': false,
+    'skill:review': false,
+  });
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.topicId, child.id);
+  assert.deepEqual(events[0]!.capsChanged?.map((c) => c.id).sort(), ['plugin:signals', 'plugin:turn-budget', 'skill:review']);
+
+  // Batch clear a subset (simulating resetting a single tab) leaves other overrides untouched.
+  const logBefore = t.topics.log(50).length;
+  const batchClear = await put({ ids: ['plugin:signals', 'plugin:turn-budget'], on: null });
+  assert.equal(batchClear.status, 200);
+  assert.deepEqual(t.topics.get(child.id)!.caps, { 'skill:review': false });
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1]!.capsChanged, [
+    { id: 'plugin:signals', on: null },
+    { id: 'plugin:turn-budget', on: null },
+  ]);
+  assert.equal(t.topics.log(50).length, logBefore + 1);
+
+  // Omitting both id and ids with on: null clears all remaining overrides atomically.
+  assert.equal((await put({ id: 'tools:schedule', on: true })).status, 200);
+  const fullReset = await put({ on: null });
+  assert.equal(fullReset.status, 200);
+  assert.deepEqual(t.topics.get(child.id)!.caps, {});
+  assert.equal(events.length, 4);
+  assert.deepEqual(events[3]!.capsChanged?.map((c) => c.id).sort(), ['skill:review', 'tools:schedule']);
+
+  // Calling full reset again when already empty is a no-op with no redundant event.
+  assert.equal((await put({ on: null })).status, 200);
+  assert.equal(events.length, 4);
+
+  // Validation boundaries.
+  assert.equal((await put({ id: 'skill:review', ids: ['tools:schedule'], on: null })).status, 400);
+  assert.equal((await put({ ids: [], on: null })).status, 400);
+  assert.equal((await put({ ids: ['   '], on: null })).status, 400);
+  assert.equal((await put({ on: true })).status, 400);
+  assert.equal((await put({ on: false })).status, 400);
+  assert.equal((await put({ ids: ['plugin:signals', 'plugin:topic-tools'], on: false })).status, 400);
+  assert.deepEqual(t.topics.get(child.id)!.caps, {});
+});

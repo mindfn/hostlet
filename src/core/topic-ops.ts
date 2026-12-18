@@ -497,17 +497,41 @@ export function topicOps(ctx: Ctx): void {
     },
   });
   op({
-    name: 'topics.cap_set', about: '在一个主题里启用或停用一项能力（id 用 topics.caps 里列的），它下面的主题跟着。on 填 null 是收回这个主题自己说的，重新跟着上面的主题。',
-    input: object({ topic: id, id: { type: 'string', description: '能力的编号，比如 plugin:travel、skill:review、tools:topics' }, on: { type: ['boolean', 'null'] } }, ['topic', 'id']),
+    name: 'topics.cap_set', about: '在一个主题里启用或停用一项或多项能力（编号用 topics.caps 里列的），它下面的主题跟着。on 填 null 是收回本主题覆写、恢复跟随上级或默认；省略 id 和 ids 且 on 为 null（或省略）时收回本主题全部能力覆写。',
+    input: object({
+      topic: id,
+      id: { type: 'string', description: '单个能力编号，比如 plugin:travel、skill:review、tools:topics（与 ids 二选一）' },
+      ids: strings('批量设置或收回的多个能力编号（与 id 二选一）'),
+      on: { type: ['boolean', 'null'] },
+    }, ['topic']),
     output: topicOutput, sdk: true,
     http: ['PUT', '/api/topics/:topic/caps'], agent: true, topic: 'topic',
-    run(args: { topic: string; id: string; on?: boolean | null }, caller) {
+    run(args: { topic: string; id?: string; ids?: string[]; on?: boolean | null }, caller) {
       const found = need(args.topic);
-      if (args.id.startsWith('plugin:') && !topics.pluginCaps().some((cap) => cap.id === args.id)) {
-        throw new HttpError(400, '这个插件没有声明按主题开关');
+      const clear = args.on === null || args.on === undefined;
+      if (args.id !== undefined && args.ids !== undefined) {
+        throw new HttpError(400, 'id 和 ids 不能同时提供');
       }
-      const { [args.id]: _old, ...rest } = found.caps;
-      return topics.update(found.id, { caps: args.on === null || args.on === undefined ? rest : { ...rest, [args.id]: args.on } }, caller.member?.id);
+      if (args.id === undefined && args.ids === undefined) {
+        if (!clear) throw new HttpError(400, '未指定能力编号时只能传入 on: null 以收回本主题全部设置');
+        return topics.update(found.id, { caps: {} }, caller.member?.id);
+      }
+      const targets = args.ids !== undefined ? [...new Set(args.ids)] : [args.id!];
+      if (!targets.length || targets.some((capId) => !capId.trim())) {
+        throw new HttpError(400, '能力编号不能为空');
+      }
+      const allowedPlugins = new Set(topics.pluginCaps().map((cap) => cap.id));
+      for (const capId of targets) {
+        if (capId.startsWith('plugin:') && !allowedPlugins.has(capId)) {
+          throw new HttpError(400, '这个插件没有声明按主题开关');
+        }
+      }
+      const next = { ...found.caps };
+      for (const capId of targets) {
+        if (clear) delete next[capId];
+        else next[capId] = args.on!;
+      }
+      return topics.update(found.id, { caps: next }, caller.member?.id);
     },
   });
   const refFields = { id, path: { type: 'string' as const, description: '目录的完整路径' }, topicId: id, note: stringValue };

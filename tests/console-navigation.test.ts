@@ -8418,8 +8418,8 @@ test('topic plugin switches hide registered views and keep blocked skill control
   assert.deepEqual(nav.json("viewAvailability('child')"), [false, false]);
   assert.equal(nav.run("capRow(switchId, 'g:插件').sub"), '本主题设置');
   assert.equal(nav.run("capRow(switchId, 'g:插件').reset"), true);
-  await nav.run("A.hlCapReset({ id: switchId });");
-  assert.deepEqual(nav.json("requests.find(r => r.method === 'PUT').body"), { id: 'plugin:travel', on: null });
+  await nav.run("A.hlCapReset();");
+  assert.deepEqual(nav.json("requests.find(r => r.method === 'PUT').body"), { ids: ['plugin:travel'], on: null });
 });
 
 test('the restart plugin declares its waiting inserts and the shell stays generic', () => {
@@ -15325,7 +15325,23 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
   const setItem = rowItems.find((item) => item.act === 'hlTopicSet');
   assert.deepEqual(setItem, { label: 't:hl.pdl.s195', act: 'hlTopicSet', args: { id: '@id' }, when: '!@archived' });
 
+  // Topic settings capability list keeps only the switch per row and exposes one unified Reset button in the top toolbar.
+  const topToolbarItems = pdl.views['dlg.hlTopicSet'].blocks[0].items as { type?: string; act?: string; when?: string; disabled?: string }[];
+  assert.equal(topToolbarItems[0]?.type, 'seg');
+  const resetBtn = topToolbarItems.find((item) => item.act === 'hlCapReset');
+  assert.deepEqual(resetBtn, {
+    type: 'button',
+    label: 't:hl.chat.capReset',
+    act: 'hlCapReset',
+    when: '!$.basic',
+    disabled: '$.capResetDisabled',
+    tip: '$.capResetTip',
+  });
+  const capRowCols = pdl.views['dlg.hlTopicSet'].blocks[2].blocks[0].blocks[0].row.cols as { control?: { type?: string; act?: string } }[];
+  assert.deepEqual(capRowCols.map((col) => [col.control?.type, col.control?.act]), [['switch', 'hlCapToggle']]);
+
   const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js');
   nav.run(`
     const cur = { id: 'top_cur', title: '当前', tags: [], members: [], archivedAt: null };
     const other = { id: 'top_other', title: '别的父题', tags: ['ops'], members: [], archivedAt: null };
@@ -15333,16 +15349,25 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
     HL.topic = { id: cur.id };
     HL.about = { id: cur.id, about: { topic: cur, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, caps: [{ id: 'skill:cur', title: 'cur', group: 'Skill', on: true, own: null }], roots: [] };
     globalThis.__capCalls = [];
-    let otherCaps = [{ id: 'skill:travel', title: 'travel', about: '旅行', group: 'Skill', on: true, own: null }];
+    let otherCaps = [
+      { id: 'skill:travel', title: 'travel', about: '旅行', group: 'Skill', on: true, own: null },
+      { id: 'skill:docs', title: 'docs', about: '文档', group: 'Skill', on: false, own: false },
+      { id: 'skill:blocked', title: 'blocked', about: '被插件阻断', group: 'Skill', on: false, own: true, blockedByPlugin: true },
+      { id: 'plugin:signals', title: '信号', about: '信号', group: '插件', on: false, own: false },
+    ];
     globalThis.hlFetch = (method, path, body) => {
       __capCalls.push([method, path, body ?? null]);
       if (method === 'GET' && path === '/api/topics/top_other/caps') return Promise.resolve(otherCaps.slice());
       if (method === 'PUT' && path === '/api/topics/top_other/caps') {
-        otherCaps = [{ ...otherCaps[0], on: body.on === null ? true : body.on, own: body.on }];
+        const targets = Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : otherCaps.map((c) => c.id);
+        otherCaps = otherCaps.map((c) => targets.includes(c.id)
+          ? { ...c, on: body.on === null ? true : body.on, own: body.on }
+          : c);
         return Promise.resolve({ ok: true });
       }
       return Promise.resolve({});
     };
+    globalThis.__topBar = ${JSON.stringify(pdl.views['dlg.hlTopicSet'].blocks[0])};
     A.hlTopicSet({ id: 'top_other' });
   `);
   await new Promise((r) => setTimeout(r, 10));
@@ -15350,7 +15375,10 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlTopicSet().tabs)')), [
     { v: 'basic', label: '基本' },
     { v: 'g:Skill', label: 'Skill' },
+    { v: 'g:插件', label: '插件' },
   ]);
+  assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), true);
+  assert.doesNotMatch(nav.run('pvBlocks([__topBar], {}, VM.hlTopicSet())') as string, /data-act="hlCapReset"|重置/);
 
   nav.run("A.hlTsTab({ v: 'g:Skill' }); A.hlCapToggle({ id: 'skill:travel' });");
   await new Promise((r) => setTimeout(r, 10));
@@ -15360,14 +15388,42 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
   ]);
   assert.equal(nav.run('VM.hlTopicSet().capGroups[0].items[0].on'), false);
   assert.equal(nav.run('VM.hlTopicSet().capGroups[0].items[0].reset'), true);
+  assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), false);
+  assert.match(String(nav.run('VM.hlTopicSet().capResetTip')), /2/);
+  const enabledBarHtml = nav.run('pvBlocks([__topBar], {}, VM.hlTopicSet())') as string;
+  assert.match(enabledBarHtml, /data-act="hlCapReset"[^>]*>重置<\/button>/);
+  assert.doesNotMatch(enabledBarHtml, /aria-disabled="true"/);
 
-  nav.run("A.hlCapReset({ id: 'skill:travel' });");
+  // Unified reset sends one batch PUT for all resettable overrides in the current tab, skipping blocked items and other tabs.
+  nav.run("A.hlCapReset();");
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__capCalls.slice(3))')), [
-    ['PUT', '/api/topics/top_other/caps', { id: 'skill:travel', on: null }],
+    ['PUT', '/api/topics/top_other/caps', { ids: ['skill:travel', 'skill:docs'], on: null }],
     ['GET', '/api/topics/top_other/caps', null],
   ]);
+  assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), true);
+  const disabledBarHtml = nav.run('pvBlocks([__topBar], {}, VM.hlTopicSet())') as string;
+  assert.match(disabledBarHtml, /aria-disabled="true"[^>]*>重置<\/button>/);
+  assert.doesNotMatch(disabledBarHtml, /data-act="hlCapReset"/);
   assert.equal(nav.run('VM.hlTopicSet().capGroups[0].items[0].reset'), false);
+  assert.equal(nav.run('VM.hlTopicSet().capGroups[0].items[1].reset'), false);
+  assert.equal(nav.run('VM.hlTopicSet().capGroups[0].items[2].blocked'), true);
+
+  // Calling reset again when nothing is resettable is a no-op.
+  const callsBefore = nav.run('__capCalls.length');
+  nav.run("A.hlCapReset();");
+  assert.equal(nav.run('__capCalls.length'), callsBefore);
+
+  // Other tabs keep their own overrides until reset on that tab.
+  nav.run("A.hlTsTab({ v: 'g:插件' });");
+  assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), false);
+  nav.run("A.hlCapReset();");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__capCalls.slice(5))')), [
+    ['PUT', '/api/topics/top_other/caps', { ids: ['plugin:signals'], on: null }],
+    ['GET', '/api/topics/top_other/caps', null],
+  ]);
+  assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), true);
 });
 
 test('multi-select member picker renders removable chips and an add trigger without losing empty hint', () => {

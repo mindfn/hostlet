@@ -3746,14 +3746,16 @@ VM.hlTopicConfig = function (topicId) {
   capGroups.sort(function (a, b) { return rank(a) - rank(b); });
   const tabs = capGroups.map(function (g) { return { v: 'g:' + g.title, label: g.title }; });
   const tab = tabs.some(function (x) { return x.v === HU.capTab; }) ? HU.capTab : (tabs[0] || {}).v || '';
-  return { tabs: tabs, tab: tab, capGroups: capGroups.filter(function (g) { return 'g:' + g.title === tab; }) };
+  const shown = capGroups.filter(function (g) { return 'g:' + g.title === tab; });
+  const resetIds = shown.flatMap(function (g) { return g.items.filter(function (it) { return it.reset; }).map(function (it) { return it.id; }); });
+  return { tabs: tabs, tab: tab, capGroups: shown, resetIds: resetIds };
 };
 /* 扩展能力 lives in the topic's settings now: a tab of the same dialog. */
 A.hlCaps = function () { const id = HL.topic && HL.topic.id; if (!id) return; return A.hlTopicSet({ id: id, tab: 'caps' }); };
 /* 主题的设置: what the topic is, in one place — its name, where it sits, its tags, who works in it (nobody chosen: anyone)
    and who it falls to when something is said there for nobody by name. Saved together. */
 VM.hlTopicSet = function () {
-  const s = HU.topicSet, t = s && hlTopic(s.id); if (!t) return { parents: [], pool: [], members: [], defaults: [], tabs: [], hasTabs: false, basic: true };
+  const s = HU.topicSet, t = s && hlTopic(s.id); if (!t) return { parents: [], pool: [], members: [], defaults: [], tabs: [], hasTabs: false, basic: true, capResetDisabled: true, capResetTip: '' };
   const caps = VM.hlTopicConfig(s.id);
   const basic = s.tab !== 'caps' || !caps.tabs.length;
   const tabs = caps.tabs.length ? [{ v: 'basic', label: tc('hl.head.settingsBasic') }].concat(caps.tabs) : [];
@@ -3761,7 +3763,9 @@ VM.hlTopicSet = function () {
   const pool = hlRecipients().map(function (m) { return m.id; });
   return { title: s.title ?? t.title, parents: parents, parentId: s.parentId ?? (t.parentId || ''), tags: s.tags ?? t.tags.join(' '), pool: pool, members: s.members,
     defaults: s.members.length ? pool.filter(function (id) { return s.members.indexOf(id) >= 0; }) : pool, defaultMember: s.defaultMember,
-    tabs: tabs, hasTabs: tabs.length > 0, tab: basic ? 'basic' : caps.tab, basic: basic, capGroups: basic ? [] : caps.capGroups };
+    tabs: tabs, hasTabs: tabs.length > 0, tab: basic ? 'basic' : caps.tab, basic: basic, capGroups: basic ? [] : caps.capGroups,
+    capResetDisabled: basic || !caps.resetIds.length,
+    capResetTip: caps.resetIds.length ? tc('hl.chat.capResetTip', caps.resetIds.length) : tc('hl.chat.capResetEmpty') };
 };
 /* Typed fields outlive a switch to another tab: what the inputs hold is kept before they leave the page. */
 function hlTsKeep() {
@@ -4272,15 +4276,20 @@ function hlCapRefresh(id) {
     ? hlAboutRead(id).then(function () { if (HU.topicSet && HU.topicSet.id === id && HL.about && HL.about.id === id) HU.topicSet.caps = HL.about.caps; render(true); })
     : hlTopicSetCapsRead(id);
 }
-function hlCapSet(cap, reset) {
+function hlCapToggle(cap) {
   const id = hlCapTargetId(); if (!id) return;
   const c = hlTopicSetCaps(id).find(function (x) { return x.id === cap; });
   if (c && !c.blockedByPlugin) {
-    return hlFetch('PUT', '/api/topics/' + id + '/caps', { id: c.id, on: reset ? null : !c.on }).then(function () { return hlCapRefresh(id); }, hlFail);
+    return hlFetch('PUT', '/api/topics/' + id + '/caps', { id: c.id, on: !c.on }).then(function () { return hlCapRefresh(id); }, hlFail);
   }
 }
-A.hlCapToggle = function (d) { return hlCapSet(d.id, false); };
-A.hlCapReset = function (d) { return hlCapSet(d.id, true); };
+A.hlCapToggle = function (d) { return hlCapToggle(d.id); };
+A.hlCapReset = function () {
+  const id = hlCapTargetId(); if (!id) return;
+  const ids = VM.hlTopicConfig(id).resetIds;
+  if (!ids.length) return;
+  return hlFetch('PUT', '/api/topics/' + id + '/caps', { ids: ids, on: null }).then(function () { return hlCapRefresh(id); }, hlFail);
+};
 A.hlTagAdd = function (d) {
   const id = HL.topic?.id; if (!id) return false;
   const raw = d && d.v != null ? String(d.v) : val('hl-tag-in');
