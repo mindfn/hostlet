@@ -10,7 +10,7 @@ import type { TurnInit } from '../src/core/a2a-types.ts';
 import type { Member, Message } from '../src/core/types.ts';
 import { NoteStore } from '../src/plugins/notes/store.ts';
 import { MEMORY_SESSION_HINT, mountMemoryPlugin, resolveSource } from 'hostlet/sdk';
-import type { MemoryDoc, MemoryEngine, MemoryNote, MemoryRead, MemorySearchResult, MemoryService, MemoryStatus } from 'hostlet/sdk';
+import type { MemoryDoc, MemoryEngine, MemoryNote, MemoryPluginOptions, MemoryRead, MemorySearchResult, MemoryService, MemoryStatus } from 'hostlet/sdk';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { consumeCards, mention, registerTestNotifier, testDirectory, testHost, until } from './helpers.ts';
 
@@ -39,15 +39,14 @@ async function waitMemoryState(mem: MemoryService, target: 'settled' | 'ready' =
   throw new Error(`timed out waiting for memory state: ${target}`);
 }
 
-async function mountCustomMemory(t: Host, name: string, engine: MemoryEngine, extra?: (ctx: Parameters<Plugin['start']>[0], handle: ReturnType<typeof mountMemoryPlugin>) => void): Promise<MemoryService> {
+async function mountCustomMemory(t: Host, name: string, engine: MemoryEngine, onRead?: MemoryPluginOptions['onRead']): Promise<MemoryService> {
   if (t.host.runtime.list().some((info) => info.name === 'fts-tree' && info.state === 'started')) {
     await t.host.runtime.disable('fts-tree');
   }
   await t.host.runtime.load({
     name,
     start(ctx) {
-      const handle = mountMemoryPlugin(ctx, { dir: join(t.home, 'data', name, 'index'), engine });
-      extra?.(ctx, handle);
+      mountMemoryPlugin(ctx, { dir: join(t.home, 'data', name, 'index'), engine, onRead });
     },
   });
   const mem = memoryOf(t);
@@ -1010,6 +1009,159 @@ test('the corpus follows topic moves, formal references, archive, soft delete an
   assert.equal((await memory.search('LifeCycleMarker', options)).total, beforeArchive.total);
   assert.equal((await memory.get(message.id))?.text, 'LifeCycleMarker message');
   await t.close();
+});
+
+test('a source message alone shows a revised note without turning references or metadata edits into corrections', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  h.a2a.hold(true);
+  const topic = h.topics.create({ title: 'Runbook' });
+  const original = h.messages.publish({ topicId: topic.id, from: owner, content: 'oldroute use port 4080' });
+  const link = `#chat-${topic.id}/${original.id}`;
+  const reply = h.messages.publish({ topicId: topic.id, from: owner, replyTo: original.id, content: `oldroute see ${link}` });
+  const notes = notesOf(h);
+  const source = { topicId: topic.id, messageId: original.id };
+  const note = notes.add({ topicId: null, source, who: 'Ops', text: 'privateoldtoken use port 4080' });
+  const ref = notes.add({ topicId: topic.id, who: 'Ops', text: `A reference ${link}` });
+  notes.update(ref.id, { text: `Updated reference ${link}` });
+  const rpc = await mcp(h, topic.id, h.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }));
+  const call = async (name: string, args: object) => (await rpc('tools/call', { name, arguments: args })).content![0]!.text;
+  const query = { query: original.id, kinds: ['message'], limit: 1 };
+  const before = await call('memory_search', query);
+  assert.ok(before.includes(link) && before.includes(original.content));
+  assert.ok(!before.includes(note.id) && !before.includes(ref.id));
+  notes.update(note.id, { tags: ['ops'] });
+  assert.equal(await call('memory_search', query), before);
+  notes.update(note.id, { text: 'Use port 9090', reason: 'probe failed' });
+  const after = await call('memory_search', query);
+  for (const expected of [link, original.content, note.id, '修订', 'v3', 'Use port 9090', 'probe failed']) {
+    assert.ok(after.includes(expected), after);
+  }
+  assert.ok(!after.includes(ref.id));
+  assert.match(after, /【原消息】oldroute use port 4080\n引用此消息的笔记.*当前「Use port 9090」/);
+  const direct = await call('memory_search', { query: note.id });
+  assert.match(direct, /【笔记摘录】Use port 9090\n笔记 v3 正文已修订/);
+  const results = await search(h, 'oldroute', { kinds: 'message', mode: 'lexical' });
+  assert.equal(results.total, 2);
+  const hit = results.hits.find(x => x.id === original.id)!;
+  assert.equal(hit.text, original.content);
+  assert.equal(hit.where.url, link);
+  assert.ok(hit.title.includes('Use port 9090'));
+  assert.equal(results.hits.find(x => x.id === reply.id)!.title, '');
+  assert.equal((await search(h, 'privateoldtoken', { kinds: 'note', mode: 'lexical' })).total, 0);
+  const read = JSON.parse(await call('memory_get', { id: note.id, history: true }));
+  assert.equal(read.history[0].text, 'privateoldtoken use port 4080');
+  assert.equal(read.text, 'Use port 9090');
+  assert.equal(read.where.url, link);
+  assert.equal((await memoryOf(h).get(original.id))?.text, original.content);
+  notes.remove(note.id);
+  assert.equal(await call('memory_search', query), before);
+  for (let i = 0; i < 3; i++) {
+    const related = notes.add({ topicId: topic.id, source, who: 'Ops', text: 'first' });
+    notes.update(related.id, { text: 'revised ' + '长'.repeat(500) });
+  }
+  const many = await call('memory_search', query);
+  assert.equal(many.match(/正文已修订/g)?.length, 2);
+  assert.match(many, /另有笔记变更/);
+  assert.ok(!many.includes('长'.repeat(100)));
+});
+
+test('only explicit retirement and replacement records explain the current conclusion, even outside the hit list', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const topic = h.topics.create({ title: 'Runbook' });
+  const msg = h.messages.publish({ topicId: topic.id, from: owner, content: 'retiremarker use alpha' });
+  const notes = notesOf(h);
+  const base = { topicId: topic.id, who: 'Ops' };
+  const old = notes.add({ ...base, source: { topicId: topic.id, messageId: msg.id }, text: 'alpha threshold' });
+  const next = notes.add({ ...base, text: 'beta threshold' });
+  const latest = notes.add({ ...base, text: 'gamma threshold' });
+  const fromMessage = async () => (await search(h, msg.id, { kinds: 'message', limit: '1' })).hits[0]!;
+  notes.update(old.id, { state: 'retired', reason: 'expired' });
+  assert.equal((await search(h, old.id)).total, 0);
+  const retired = (await search(h, old.id, { includeRetired: 'true' })).hits[0]!;
+  assert.equal(retired.state, 'retired');
+  assert.match(retired.title, /已退役.*未指定替代.*expired/);
+  assert.equal(retired.text, old.text);
+  assert.match((await fromMessage()).title, /已退役.*未指定替代.*expired/);
+  notes.update(old.id, { replacedBy: next.id });
+  const hit = await fromMessage();
+  for (const expected of [old.id, 'expired', next.id, '当前', next.text]) assert.ok(hit.title.includes(expected), hit.title);
+  assert.ok(hit.title.indexOf(next.text) < hit.title.indexOf(old.id));
+  assert.equal(hit.state, 'active');
+  assert.equal(hit.text, msg.content);
+  notes.update(next.id, { replacedBy: latest.id });
+  const chain = await fromMessage();
+  assert.ok(chain.title.includes(latest.id) && chain.title.includes(latest.text));
+  assert.ok(!chain.title.includes(next.text));
+  notes.update(latest.id, { replacedBy: old.id });
+  assert.doesNotMatch((await fromMessage()).title, /当前/);
+  notes.remove(next.id);
+  const missing = await fromMessage();
+  assert.ok(missing.title.includes(next.id) && missing.title.includes('未找到'));
+  assert.doesNotMatch(missing.title, /当前/);
+  const other = h.topics.create({ title: 'Other' });
+  const outside = notes.add({ ...base, topicId: other.id, text: 'delta threshold' });
+  notes.update(old.id, { replacedBy: outside.id });
+  const scoped = (await search(h, msg.id, { topicId: topic.id })).hits[0]!;
+  assert.match(scoped.title, /范围外/);
+  assert.ok(!scoped.title.includes(outside.text));
+  h.topics.archive(other.id);
+  assert.match((await fromMessage()).title, /已归档/);
+  h.topics.unarchive(other.id);
+  notes.update(outside.id, { state: 'retired' });
+  assert.match((await fromMessage()).title, /也已退役/);
+});
+
+test('onRead reports only final member MCP search and get IDs, never browsing, hints or related records', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  h.a2a.hold(true);
+  const member = h.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = h.topics.create({ title: 'Read reporting' });
+  const thread = h.messages.publish({ topicId: topic.id, from: owner, content: 'checks' });
+  const root = h.messages.publish({ topicId: topic.id, from: owner, replyTo: thread.id, content: 'old probe' });
+  const reply = h.messages.publish({ topicId: topic.id, from: owner, replyTo: root.id, content: 'check `probe_mech`' });
+  const note = notesOf(h).add({ topicId: topic.id, who: 'Ops', text: 'first', source: { topicId: topic.id, messageId: root.id } });
+  notesOf(h).update(note.id, { text: 'corrected' });
+  const rt = h.host.runtime;
+  const reads: [string, string[]][] = [];
+  const errors: string[] = [];
+  const documents = [(await memoryOf(h).get(root.id))!, (await memoryOf(h).get(reply.id))!];
+  const memory = await mountCustomMemory(h, 'read-probe', {
+    id: 'probe', title: 'Probe', about: 'Report returned hits',
+    open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+    modes: () => [{ id: 'lexical', label: 'Lexical' }], status: () => ({ state: 'ready', label: 'Ready' }),
+    async search(q) {
+      const hits = q === 'probe' ? documents : [];
+      return { by: 'lexical', total: hits.length, hits };
+    },
+  }, (action, ids) => {
+    reads.push([action, ids]);
+    if (action === 'get') throw new Error('observer failed');
+  });
+  rt.onError = (_where, error) => { errors.push(String(error)); };
+  await search(h, 'probe');
+  await memory.search('probe');
+  await memory.get(root.id);
+  await rt.serialBy('turn.context', { topicId: topic.id, turnId: 'read-hint', member, messages: [reply],
+    addressed: [reply.id], append: false }, 'read-probe');
+  const rpc = await mcp(h, topic.id, member);
+  const call = (name: string, args: object) => rpc('tools/call', { name, arguments: args });
+  assert.ok((await call('memory_search', { topicId: topic.id })).content![0]!.text.includes(root.id));
+  assert.ok((await call('memory_search', { query: '  ', author: 'owner' })).content![0]!.text.includes(root.id));
+  await call('memory_search', { query: 'nothing' });
+  assert.ok((await call('memory_search', { query: 'probe', mode: 'bad' })).isError);
+  assert.ok((await call('memory_get', { id: 'msg_missing' })).isError);
+  assert.equal(reads.length, 0);
+  const result = await call('memory_search', { query: 'probe', limit: 1 });
+  assert.ok(result.content![0]!.text.includes(note.id));
+  await call('memory_search', { query: reply.id });
+  const got = await call('memory_get', { id: root.id, context: true });
+  assert.equal(JSON.parse(got.content![0]!.text).context.after.id, reply.id);
+  assert.deepEqual(reads, [['search', [root.id]], ['search', [reply.id]], ['get', [root.id]]]);
+  assert.ok(errors.some(error => error.includes('observer failed')));
 });
 
 test('memory MCP results are bounded and link to current sources without advancing read cursors', async () => {
