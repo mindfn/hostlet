@@ -28,6 +28,13 @@ const CACHE_NAME = /^hostlet-[a-z0-9-]+-[a-f0-9]{64}\.json$/;
 const ARCHIVE_NAME = /^host\.log\.(\d{13})\.[a-f0-9]{12}$/;
 const CACHE_DAYS = 'storage.cacheIdleDays';
 const LOG_DAYS = 'storage.logKeepDays';
+const TOPIC_WHITELIST = 'storage.topicWhitelist';
+/** A custom topic-root whitelist entry: a file or folder name, with optional simple `*` prefix/suffix glob. */
+const whitelistEntryValid = (entry: string) => {
+  if (!entry || entry === '.' || entry === '..' || /[/\\\0]/.test(entry)) return false;
+  const literal = entry.replace(/^\*/, '').replace(/\*$/, '');
+  return literal.length > 0 && !literal.includes('*');
+};
 const managedKinds = ['tmp', 'cache', 'logs'] as const;
 type Kind = typeof managedKinds[number];
 const storageChanged = () => new HttpError(409, '可清理项已变化，请重新盘点后确认。');
@@ -488,13 +495,14 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           let timedOut = false;
           const scanWork = (async () => {
             const all = topics.all();
-            const [candidates, accounts] = await Promise.all([
+            const [candidates, accounts, systemRecords] = await Promise.all([
               trace('candidates', async () => await topicResources()?.candidates(all.map(({ id }) => id), controller.signal) ?? []),
               trace('accounts', async () => await accountStorage()?.inventory(controller.signal) ?? []),
+              trace('records', async () => await topicResources()?.systemRecords() ?? []),
             ]);
             controller.signal.throwIfAborted();
             const report = await trace('inventory', () =>
-              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace }),
+              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace, systemRecords }),
             );
             if (!timedOut) {
               cleaner.rememberInventory(report);
@@ -589,6 +597,26 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         run: () => ({ job: cleaner.cancel() }),
       }));
 
+      ctx.effect(entry.op({
+        name: 'host.storage_whitelist_set',
+        about: '保存全局自定义保留白名单（对每个主题根目录的 other 生效）。每项是文件或目录名称，支持精确名称和简单 * 前后缀通配（如 .venv-*、*.local）。',
+        input: object({ entries: { type: 'array', items: { type: 'string' } } }, ['entries']),
+        http: ['PUT', '/api/host/storage/whitelist'],
+        run({ entries }) {
+          const list = [...new Set(entries.map((entry) => entry.trim()))];
+          const invalid = list.find((entry) => !whitelistEntryValid(entry));
+          if (invalid !== undefined) {
+            throw new HttpError(400, `白名单项无效：${JSON.stringify(invalid)}（不能为空，不能含 /、\\ 或 ..，* 只能出现在开头或结尾）`);
+          }
+          config.set('settings', TOPIC_WHITELIST, list);
+          return { entries: list };
+        },
+      }));
+      ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
+        key: TOPIC_WHITELIST, kind: 'list', default: [], hidden: true,
+        label: { default: '主题根目录保留白名单', translations: { zh: '主题根目录保留白名单', en: 'Topic root retention whitelist' } },
+        description: { default: '存储盘点清理主题根目录 other 时忽略的文件或目录名称；支持简单 * 前后缀通配。在「存储空间 → 白名单」里管理。', translations: { zh: '存储盘点清理主题根目录 other 时忽略的文件或目录名称；支持简单 * 前后缀通配。在「存储空间 → 白名单」里管理。', en: 'File or folder names ignored by storage cleanup at each topic root (other); simple * prefix/suffix globs are allowed. Managed in Storage → Whitelist.' } },
+      }] }));
       ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
         key: CACHE_DAYS, kind: 'number', default: 7, minimum: 0, maximum: 365, unit: 'days', presets: [0, 1, 3, 7, 14, 30, 90], section: 'storage',
         label: { default: '缓存闲置保留', translations: { zh: '缓存闲置保留', en: 'Cache idle retention' } },

@@ -10,6 +10,18 @@ const folders = ['artifacts', 'attachments', 'tmp'] as const;
 /** Topic-root entries the host itself writes; plugins add theirs through the `topic.records` hook. */
 export const coreRecords = ['topic.json', 'channel.jsonl', 'summary.md', '.git'];
 
+/** Whether `name` is a root record: an exact name, or a simple `*` prefix/suffix glob such as `.venv-*` or `*.local`. */
+export function isRecordName(name: string, records: readonly string[]): boolean {
+  return records.some((record) => {
+    if (!record.includes('*')) return record === name;
+    const starts = record.startsWith('*'), ends = record.endsWith('*');
+    const middle = record.slice(starts ? 1 : 0, ends ? record.length - 1 : record.length);
+    if (!middle || middle.includes('*')) return false;
+    if (starts && ends) return name.includes(middle);
+    return starts ? name.endsWith(middle) : name.startsWith(middle);
+  });
+}
+
 const IMAGE_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif', '.heic', '.heif', '.tif', '.tiff',
 ]);
@@ -112,8 +124,8 @@ type Policy = {
   activeTmp: boolean;
   mounted: readonly string[];
   marks: RetentionMarks;
-  /** Topic-root names that are records (the host's and those plugins declare); never `other`. */
-  records?: ReadonlySet<string>;
+  /** Topic-root names that are records (the host's, declared by plugins, or the owner's whitelist); never `other`. */
+  records?: readonly string[];
   /** Abort scanning promptly when the enclosing storage scan times out. */
   signal?: AbortSignal;
 };
@@ -208,9 +220,9 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
 
   for (const zone of policy.zones) {
     if (zone === 'other') {
-      const records = policy.records ?? new Set(coreRecords);
+      const records = policy.records ?? coreRecords;
       for (const entry of await directoryEntries(base)) {
-        if ((folders as readonly string[]).includes(entry.name) || records.has(entry.name) || entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
+        if ((folders as readonly string[]).includes(entry.name) || isRecordName(entry.name, records) || entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
         const st = await fileStat(join(base, entry.name));
         if (st) await walkUnits(entry.name, 'other', st);
       }
@@ -258,8 +270,8 @@ export async function removeVerifiedTarget(
     if (policy.activeTmp) return;
     zone = 'tmp';
   } else {
-    const records = policy.records ?? new Set(coreRecords);
-    if (records.has(top)) return;
+    const records = policy.records ?? coreRecords;
+    if (isRecordName(top, records)) return;
     zone = 'other';
   }
   const resource = topicPathResource(topic.id, path);

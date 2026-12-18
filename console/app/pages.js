@@ -5511,7 +5511,7 @@ const HL_STORAGE_ZONE_KEYS = { tmp: 'storageZoneTmp', attachments: 'storageZoneA
 function hlStorageSize(bytes) { return bytes < 1024 ? hlSize(bytes) : FORMATS.bytes(bytes); }
 function hlStorageState() {
   return HLP.storageUi || (HLP.storageUi = { view: 'overview', topicId: '', cats: ['image', 'media', 'file'], picked: new Set(), itemUnchecked: new Set(),
-    backupPicked: new Set(), accountPicked: null, confirm: null });
+    backupPicked: new Set(), accountPicked: null, confirm: null, whitelistDirty: false });
 }
 /* Backups are rollback points: none is ticked until the owner ticks it. */
 function hlStorageBackups(report, ui) {
@@ -5575,6 +5575,28 @@ function hlStorageSelection(report, ui) {
 function hlStorageTopicItems(row, ui) {
   return (row && row.items || []).filter(function (item) { return ui.cats.includes(item.category); });
 }
+function hlStorageWhitelistEntries() {
+  const value = hlConfigField('settings', 'storage.topicWhitelist')?.value;
+  return Array.isArray(value) ? value.filter(function (entry) { return typeof entry === 'string'; }) : [];
+}
+function hlStorageWhitelistSave(entries) {
+  if (HLP.storageWhitelistBusy) return false;
+  HLP.storageWhitelistBusy = true;
+  render(true);
+  return hlFetch('PUT', '/api/host/storage/whitelist', { entries: entries }).then(function () {
+    return hlConfigRefresh();
+  }).then(function () {
+    HLP.storageWhitelistBusy = false;
+    hlStorageState().whitelistDirty = true;
+    render(true);
+    return true;
+  }, function (error) {
+    HLP.storageWhitelistBusy = false;
+    render(true);
+    hlFail(error);
+    return false;
+  });
+}
 function hlStorageCatChips(ui) {
   return HL_STORAGE_CATS.map(function (c) {
     return { cat: c[0], label: tc('hl.system.' + c[1]), on: ui.cats.includes(c[0]) };
@@ -5589,6 +5611,7 @@ if (typeof onRender === 'function') onRender(function () {
   if (HLP.storageScanAbort && (!S.dialog || (S.dialog.kind !== 'hlStorage' && S.dialog.kind !== 'hlStorageConfirm'))) {
     HLP.storageScanAbort.abort();
     HLP.storageScanAbort = null;
+    HLP.storageScanning = false;
   }
 });
 function hlStorageCleanActive(job) {
@@ -5739,7 +5762,20 @@ VM.hlStorage = function () {
         row('database', 'storageDatabase', tc('hl.system.storageDatabaseSub'), c.database.bytes),
         row('other', 'storageOther', tc('hl.system.storageOtherSub'), c.other.bytes)
       ]),
+      refreshBusy: !!HLP.storageScanning,
       bar: false
+    };
+  }
+  if (ui.view === 'whitelist') {
+    const entries = hlStorageWhitelistEntries();
+    return {
+      subPage: true,
+      storageCleanRows: cleanRows,
+      subTitle: tc('hl.system.storageWhitelist'),
+      whitelistPage: true,
+      whitelistEmpty: !entries.length,
+      systemRecords: (report.systemRecords || []).map(function (name) { return { label: name }; }),
+      whitelist: entries.map(function (entry) { return { label: entry, entry: entry }; })
     };
   }
   if (ui.view === 'backups') {
@@ -5878,9 +5914,12 @@ A.hlStorageScan = function () {
   if (HLP.storageScanAbort) HLP.storageScanAbort.abort();
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   HLP.storageScanAbort = ac;
+  HLP.storageScanning = true;
+  render(true);
   return hlFetch('GET', '/api/host/storage', undefined, ac ? ac.signal : undefined).then(function (report) {
     if (ac && HLP.storageScanAbort !== ac) return;
     HLP.storageScanAbort = null;
+    HLP.storageScanning = false;
     HLP.storageReport = report;
     const ui = hlStorageState(), ids = new Set(hlStorageTopics(report).rows.map(function (row) { return row.id; }));
     ui.picked.forEach(function (id) { if (!ids.has(id)) ui.picked.delete(id); });
@@ -5894,11 +5933,13 @@ A.hlStorageScan = function () {
     }
     render(true);
   }, function (error) {
-    if (ac && HLP.storageScanAbort === ac) HLP.storageScanAbort = null;
+    if (ac && HLP.storageScanAbort === ac) { HLP.storageScanAbort = null; HLP.storageScanning = false; }
     if ((ac && ac.signal.aborted) || (error && error.name === 'AbortError')) return;
+    render(true);
     hlFail(error);
   });
 };
+A.hlStorageRefresh = function () { return A.hlStorageScan(); };
 /* Opening the dialog and scanning are one step: the dialog shows the unified PDL loading skeleton as it runs. */
 A.hlStorageOpen = function () {
   HLP.storageReport = null;
@@ -5909,6 +5950,24 @@ A.hlStorageOpen = function () {
 A.hlStorageManage = function () { const ui = hlStorageState(); ui.view = 'topics'; ui.topicId = ''; render(true); };
 A.hlStorageManageBackups = function () { const ui = hlStorageState(); ui.view = 'backups'; ui.topicId = ''; render(true); };
 A.hlStorageManageAccounts = function () { const ui = hlStorageState(); ui.view = 'accounts'; ui.topicId = ''; render(true); };
+A.hlStorageWhitelist = function () {
+  const ui = hlStorageState(); ui.view = 'whitelist'; ui.topicId = ''; render(true);
+  return hlConfigRefresh().then(function () { render(true); }, function () {});
+};
+A.hlStorageWhitelistAdd = function (d) {
+  const entry = String(d && d.v != null ? d.v : '').trim();
+  if (!entry) return false;
+  const cur = hlStorageWhitelistEntries();
+  if (cur.indexOf(entry) >= 0) return true;
+  return hlStorageWhitelistSave(cur.concat([entry]));
+};
+A.hlStorageWhitelistRemove = function (d) {
+  const entry = d && d.entry;
+  if (!entry) return;
+  const cur = hlStorageWhitelistEntries();
+  if (cur.indexOf(entry) < 0) return;
+  return hlStorageWhitelistSave(cur.filter(function (one) { return one !== entry; }));
+};
 A.hlStorageBackupTick = function (d) {
   const ui = hlStorageState();
   if (!d.name) return;
@@ -5927,9 +5986,14 @@ A.hlStorageAccountTick = function (d) {
 A.hlStorageInspect = function (d) { const ui = hlStorageState(); ui.view = 'topic'; ui.topicId = d.id || ''; ui.itemUnchecked = new Set(); render(true); };
 A.hlStorageBack = function () {
   const ui = hlStorageState();
-  if (ui.view === 'topic') { ui.view = 'topics'; ui.topicId = ''; }
-  else { ui.view = 'overview'; ui.topicId = ''; }
-  render(true);
+  if (ui.view === 'topic') { ui.view = 'topics'; ui.topicId = ''; render(true); }
+  else if (ui.view === 'whitelist') {
+    ui.view = 'overview'; ui.topicId = '';
+    const dirty = !!ui.whitelistDirty; ui.whitelistDirty = false;
+    render(true);
+    if (dirty) A.hlStorageScan();
+  }
+  else { ui.view = 'overview'; ui.topicId = ''; render(true); }
 };
 A.hlStorageCat = function (d) {
   const ui = hlStorageState(), on = ui.cats.includes(d.cat);
