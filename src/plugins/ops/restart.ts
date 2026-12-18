@@ -53,7 +53,11 @@ interface Queue {
   reminderStep: number;
   noticed?: Phase;
   viewKey?: string;
+  /** What was last shown as running, so the check that starts before the next look can be shown with it. */
+  shown?: Busy[];
   going?: boolean;
+  /** A person said not to wait for what runs. Holds until the host goes or the code it would go with does not come up. */
+  forced?: true;
 }
 
 const waitingNotice = 'restart.waiting';
@@ -359,6 +363,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   ]);
   const publishQueue = (q: Queue, still: Busy[], reissue = false) => {
     q.viewKey = viewKey(q, still);
+    q.shown = still;
     const current = snapshot(q, still);
     const { phase, detail } = current.waiting!;
     if (detail) {
@@ -372,21 +377,27 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   };
   const unread = (one: { topicId: string; memberId: string; messageId: string }) => a2a.unread(one.topicId).some((u) => u.messageId === one.messageId && u.memberId === one.memberId);
 
-  /** The code as it is now is tried, unless it is what came up last time. One trial at a time. */
+  /**
+   * The code as it is now is tried, unless it is what came up last time. One trial at a time. Code that changed while
+   * it was being tried is tried again, so what came up is what is on disk.
+   */
   const tried = async (): Promise<{ code: string; problem?: string }> => {
-    while (trying) await trying;
-    const code = stamp();
-    if (code === passed) return { code };
-    const run = trial(home);
-    trying = run.catch(() => undefined).finally(() => {
-      trying = undefined;
+    for (;;) {
+      while (trying) await trying;
+      const code = stamp();
+      if (code === passed) return { code };
+      const run = trial(home);
+      trying = run.catch(() => undefined).finally(() => {
+        trying = undefined;
+        changed();
+      });
       changed();
-    });
-    changed();
-    const problem = await run;
-    if (problem) return { code, problem };
-    passed = code;
-    return { code };
+      const problem = await run.catch((error) => `没能试新代码：${errorText(error)}`);
+      if (problem) return { code, problem };
+      if (stamp() !== code) continue;
+      passed = code;
+      return { code };
+    }
   };
 
   const hold = (q: Queue) => {
@@ -429,29 +440,48 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     a2a.hold(false);
   };
   /** The host goes, unless the code changed since it was tried and no longer comes up, or something started meanwhile. */
-  const go = async (q: Queue, force = false) => {
+  const go = async (q: Queue) => {
     if (q.going) return false;
     q.going = true;
     delete q.refused;
     a2a.hold(true);
-    changed();
-    const { code, problem } = await tried();
-    const still = await busy();
-    if (queue !== q) return false;
+    publishQueue(q, q.shown ?? []);
+    // Whether to go is decided on the code that is on disk once what runs has been read: code that changed meanwhile
+    // is tried again, and a read that fails stops this attempt like code that does not come up.
+    let code: string;
+    let problem: string | undefined;
+    let still: Busy[] = [];
+    let unreadable = false;
+    for (;;) {
+      ({ code, problem } = await tried());
+      if (queue !== q) return false;
+      if (problem) break;
+      try {
+        still = await busy();
+      } catch (error) {
+        problem = `没能读出在跑的工作：${errorText(error)}`;
+        unreadable = true;
+      }
+      if (queue !== q) return false;
+      if (problem || stamp() === code) break;
+    }
     const closing = q.stage.phase === 'holding' ? q.stage : undefined;
     if (problem) {
       q.going = false;
+      delete q.forced;
       if (!closing) q.stage = { phase: 'idle' };
       q.refused = { code, problem };
-      lift(q, '还不能重启：现在的代码起不来。');
+      lift(q, unreadable ? '还不能重启：没能读出在跑的工作。' : '还不能重启：现在的代码起不来。');
       publishQueue(q, still);
-      const failedText = `还没有重启：你发起之后代码又变了，现在的代码起不来，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，不用重新发起。`;
+      const failedText = unreadable
+        ? `还没有重启：没能读出在跑的工作，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，机主也可以取消。`
+        : `还没有重启：你发起之后代码又变了，现在的代码起不来，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，不用重新发起。`;
       sayGrouped(q.askers
         .filter((asker): asker is Asker & { topicId: string; memberId: string } => !!(asker.topicId && asker.memberId))
         .map(({ topicId, memberId }) => ({ topicId, memberId, text: failedText })));
       return false;
     }
-    if (still.length && !force) {
+    if (still.length && !q.forced) {
       q.going = false;
       if (!closing) a2a.hold(false);
       publishQueue(q, still);
@@ -530,7 +560,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const request = async (input: { by?: { topicId: string; memberId: string }; note?: string; force?: boolean; check?: boolean }): Promise<{ now: boolean; waitingFor: string[]; with: string[] }> => {
     if (!supervised) throw new Error('这个宿主不是用 bin/hostlet.js（npm start）起的，退出后没有人把它拉起来。先在终端里用它重新起一次，之后才能从里面重启。');
     if (input.check === false) passed = stamp();
-    else {
+    else if (!input.force) {
       const { problem } = await tried();
       if (problem) throw new Error(`没有重启，现在跑着的宿主没动。${problem}`);
     }
@@ -550,9 +580,15 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     const q = queue;
     const others = q.askers.filter((a) => a.topicId !== input.by?.topicId || a.memberId !== input.by?.memberId);
     q.askers = [...others, { ...input.by, note: input.note ?? '', askedAt: Date.now() }];
-    const now = input.force ? await go(q, true) : false;
+    if (input.force) {
+      // Accepted here; trying changed code and reading what runs happen afterwards. The restart panel and the inbox
+      // show the check, and what went wrong if the code does not come up.
+      q.forced = true;
+      void go(q).catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
+      return { now: false, waitingFor: (q.shown ?? []).map((b) => b.text), with: others.map(by) };
+    }
     const still = queue === q ? await look(q) : [];
-    return { now, waitingFor: still.map((b) => b.text), with: others.map(by) };
+    return { now: false, waitingFor: still.map((b) => b.text), with: others.map(by) };
   };
   const choose = async ({ choice }: { choice: Choice }) => {
     const q = queue;

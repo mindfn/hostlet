@@ -168,7 +168,7 @@ test('restart: a missing receipt file does not block the next restart', async ()
   unlinkSync(pending);
   const second = await call('POST', { check: false, force: true, note: 'second restart' });
   assert.equal(second.status, 200);
-  assert.equal(asked(), 1);
+  await until(() => asked() === 1, 'the forced restart goes');
   assert.equal(JSON.parse(readFileSync(pending, 'utf8')).askers[0].note, 'second restart');
   const notices = back.host.runtime.get('notices').list();
   assert.equal(notices.filter((notice) => notice.text.startsWith('宿主重启好了') && notice.text.includes('first restart')).length, 1);
@@ -327,8 +327,8 @@ test('restart: a person can say not to wait, also for a request that is waiting;
   const live = t.a2a.live(topic.id)[0]!;
   assert.equal((await call('POST', { check: false })).body.now, false);
   assert.equal(asked(), 0);
-  assert.equal((await call('POST', { check: false, force: true })).body.now, true);
-  assert.equal(asked(), 1);
+  assert.equal((await call('POST', { check: false, force: true })).status, 200);
+  await until(() => asked() === 1, 'the forced restart goes without waiting for ann');
   await t.close(true);
 
   const back = await testHost(t.home);
@@ -814,6 +814,36 @@ test('restart: code that changed since it was tried is tried again before the ho
   await t.close();
 });
 
+test('restart: not waiting is answered at once; code that changed is tried in the background before the host goes', trialOptions, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const restarted = Promise.withResolvers<void>();
+  const t = await testHost(undefined, [{
+    name: 'busy-during-restart',
+    start(ctx) {
+      ctx.hook('restart.busy', () => 'pending work');
+      ctx.on('restart.changed', ({ waiting }) => {
+        if (waiting?.problem) restarted.reject(new Error(waiting.problem));
+      });
+      ctx.on('host.restart', () => restarted.resolve());
+    },
+  }]);
+  const { call, choose, asked } = setup(t);
+  assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('now')).status, 200);
+  const source = fileURLToPath(new URL('../src/plugins/ops/restart.ts', import.meta.url));
+  utimesSync(source, new Date(), new Date());
+  const answer = await call('POST', { force: true });
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.now, false);
+  assert.equal(asked(), 0, 'answered before the code was tried');
+  const status = (await call('GET')).body;
+  assert.equal(status.checking, true);
+  assert.equal(status.waiting.phase, 'checking');
+  await restarted.promise;
+  assert.equal(asked(), 1, 'the host goes once the code came up, without waiting for the pending work');
+  await t.close();
+});
+
 test('restart: asked for by a member with its tool, the code is tried first; the member is woken when the host is back', trialOptions, async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
@@ -1021,4 +1051,164 @@ test('restart: canceling a hold before an undispatched turn dispatches never sen
   await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).some((line) => line.startsWith('ann: ')), 'ann completes after cancel', 8000);
   assert.equal(t.messages.page(topic.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
   assert.equal(t.messages.page(topic.id).filter(({ content }) => content.includes('刚才请你为重启结束那一轮')).length, 0);
+});
+
+/** A source file whose time is touched to make the code count as changed. */
+const restartSource = fileURLToPath(new URL('../src/plugins/ops/restart.ts', import.meta.url));
+/** Calls `each` with the trial's number each time the code is tried, between its type check and its start. */
+function onTrial(t: T, each: (n: number) => void) {
+  const storage = t.host.home.storage;
+  const temporary = storage.temporary.bind(storage);
+  let n = 0;
+  storage.temporary = (purpose: string) => {
+    if (purpose === 'restart-trial') each(++n);
+    return temporary(purpose);
+  };
+}
+
+test('restart: not waiting, code that changes while it is tried is tried again; when that fails, nothing goes and delivery resumes', trialOptions, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  let phase: string | undefined;
+  const t = await testHost(undefined, [{
+    name: 'busy-review',
+    start(ctx) {
+      ctx.hook('restart.busy', () => 'pending work');
+      ctx.on('restart.changed', ({ waiting }) => { phase = waiting?.phase; });
+    },
+  }]);
+  const { call, choose, asked } = setup(t);
+  assert.equal((await call('POST', { check: false })).status, 200);
+  assert.equal((await choose('now')).status, 200);
+  onTrial(t, (n) => {
+    if (n === 1) utimesSync(restartSource, new Date(Date.now() + 2000), new Date(Date.now() + 2000));
+    else throw new Error('the changed code does not come up');
+  });
+  utimesSync(restartSource, new Date(), new Date());
+  assert.equal((await call('POST', { force: true })).status, 200);
+  await until(() => phase === 'refused', 'the code changed during the first trial is tried again and refused', 140_000);
+  const status = (await call('GET')).body;
+  assert.match(status.waiting.problem, /the changed code does not come up/);
+  assert.equal(asked(), 0, 'the host did not go with code that was never tried');
+  assert.equal(t.a2a.held(), false, 'delivery resumes when the code does not come up');
+  assert.ok(!status.waiting.detail.actions.some((a: { body?: { force?: boolean } }) => a.body?.force), 'not waiting is withdrawn with the refusal');
+  await t.close();
+});
+
+test('restart: not waiting is answered while a busy hook has not answered', { timeout: 30_000 }, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const gate = Promise.withResolvers<void>();
+  let slow = false;
+  let reads = 0;
+  const t = await testHost(undefined, [{
+    name: 'slow-busy',
+    start(ctx) {
+      ctx.hook('restart.busy', async () => {
+        if (slow) { reads++; await gate.promise; }
+        return 'pending work';
+      });
+    },
+  }]);
+  const { call, choose, asked } = setup(t);
+  assert.equal((await call('POST', { check: false })).status, 200);
+  assert.equal((await choose('now')).status, 200);
+  slow = true;
+  const answer = await call('POST', { force: true });
+  assert.equal(answer.status, 200);
+  await until(() => reads > 0, 'the host reads what runs after answering');
+  assert.equal(asked(), 0);
+  slow = false;
+  gate.resolve();
+  await until(() => asked() === 1, 'the host goes once the hook answers');
+  await t.close();
+});
+
+test('restart: when not waiting starts a check, the inbox shows the check and no second not-waiting button', trialOptions, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost(undefined, [{ name: 'busy-review', start(ctx) { ctx.hook('restart.busy', () => 'pending work'); } }]);
+  const { call, choose } = setup(t);
+  assert.equal((await call('POST', { check: false })).status, 200);
+  assert.equal((await choose('now')).status, 200);
+  const inbox = () => t.host.runtime.get('notices').list().find((n) => n.key === 'restart.waiting');
+  assert.ok(inbox()!.actions!.some((a) => a.body?.force), 'wrap-up offers not waiting');
+  utimesSync(restartSource, new Date(), new Date());
+  assert.equal((await call('POST', { force: true })).status, 200);
+  const status = (await call('GET')).body;
+  assert.equal(status.waiting.phase, 'checking');
+  assert.equal(inbox()!.text, status.waiting.detail.text, 'the inbox and the panel show the same check');
+  assert.ok(!inbox()!.actions!.some((a) => a.body?.force), 'no second not-waiting while checking');
+  assert.equal((await call('DELETE')).status, 200);
+  await t.close();
+});
+
+/** A host whose next `restart.busy` read, once armed, waits for `release` and then answers or fails. */
+async function gatedBusy() {
+  let armed = false;
+  let fail = false;
+  const arrived = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let phase: string | undefined;
+  const t = await testHost(undefined, [{
+    name: 'gated-busy',
+    start(ctx) {
+      ctx.hook('restart.busy', async () => {
+        if (armed) {
+          armed = false;
+          arrived.resolve();
+          await gate.promise;
+          if (fail) throw new Error('busy read failed once');
+        }
+        return 'pending work';
+      });
+      ctx.on('restart.changed', ({ waiting }) => { phase = waiting?.phase; });
+    },
+  }]);
+  const helpers = setup(t);
+  assert.equal((await helpers.call('POST', { check: false, note: 'first' })).status, 200);
+  assert.equal((await helpers.choose('now')).status, 200);
+  armed = true;
+  assert.equal((await helpers.call('POST', { force: true })).status, 200);
+  await arrived.promise;
+  return { t, ...helpers, phase: () => phase, release: (failing = false) => { fail = failing; gate.resolve(); } };
+}
+
+test('restart: not waiting, code that changes while what runs is read is tried again before the host goes', trialOptions, async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, call, asked, phase, release } = await gatedBusy();
+  onTrial(t, () => { throw new Error('the code changed after the check does not come up'); });
+  utimesSync(restartSource, new Date(), new Date());
+  release();
+  await until(() => phase() === 'refused', 'the changed code is tried and refused', 140_000);
+  assert.equal(asked(), 0, 'the host did not go with code that changed after it was tried');
+  assert.match((await call('GET')).body.waiting.problem, /does not come up/);
+  assert.equal(t.a2a.held(), false);
+  await t.close();
+});
+
+test('restart: not waiting, a failed read of what runs withdraws it, resumes delivery and says why', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, call, asked, phase, release } = await gatedBusy();
+  release(true);
+  await until(() => phase() === 'refused', 'the failed read is shown');
+  const status = (await call('GET')).body;
+  assert.match(status.waiting.problem, /busy read failed once/);
+  assert.equal(status.checking, false);
+  assert.equal(status.waiting.askers.length, 1, 'the request stays');
+  assert.equal(asked(), 0);
+  assert.equal(t.a2a.held(), false, 'delivery resumes');
+  await t.close();
+});
+
+test('restart: not waiting, a request canceled and asked again while what runs is read is left to the new request', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, call, asked, release } = await gatedBusy();
+  assert.equal((await call('DELETE')).status, 200);
+  assert.equal((await call('POST', { check: false, note: 'replacement' })).status, 200);
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const status = (await call('GET')).body;
+  assert.equal(asked(), 0);
+  assert.equal(status.waiting.phase, 'pending');
+  assert.equal(status.waiting.askers[0].note, 'replacement');
+  assert.equal(t.a2a.held(), false);
+  await t.close();
 });
