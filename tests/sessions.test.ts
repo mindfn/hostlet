@@ -483,7 +483,6 @@ test('agy retries a startup diagnostic in the live session, while Kimi can reply
 
 test('ACP reports the failure reason on the finished turn and reply', async () => {
   const reason = 'Client could not run';
-  const retryAt = Date.now() + 3_600_000;
   type Evidence = WatchedFailure | undefined | (() => Promise<WatchedFailure | undefined>);
   let evidence: Evidence;
   scene(() => ({}));
@@ -500,11 +499,11 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
   const topic = t.topics.create({ title: 'Turn outcome' }).id;
   const finished: Events['turn.ended'][] = [];
   const off = t.host.runtime._listen('turn.ended', (event) => finished.push(event as Events['turn.ended']));
-  const cases: readonly (readonly [string, Evidence, 'completed' | 'failed' | 'canceled', string | null, sdk.TurnFailure | undefined, number?])[] = [
+  const cases: readonly (readonly [string, Evidence, 'completed' | 'failed' | 'canceled', string | null, sdk.TurnFailure | undefined])[] = [
     ['!acp-no-usage', reason, 'failed', reason, undefined],
-    ['!acp-no-usage', { error: reason, failure: 'provider' }, 'failed', reason, 'provider'],
+    ['!acp-no-usage', { error: reason, failure: 'session' }, 'failed', reason + '\n宿主已自动封存原会话，重试或继续发送消息将开启新会话。', 'session'],
     // A check that answers later holds the turn open until it does.
-    ['!acp-no-usage', async () => ({ error: reason, failure: 'account', retryAt }), 'failed', reason, 'account', retryAt],
+    ['!acp-no-usage', async () => ({ error: reason }), 'failed', reason, undefined],
     ['!acp-no-usage', async () => undefined, 'completed', null, undefined],
     ['!acp-no-usage', async () => { throw new Error('record unreadable'); }, 'completed', null, undefined],
     ['!acp-429', undefined, 'failed', 'Too many requests', undefined],
@@ -513,7 +512,7 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
     ['!slow', reason, 'canceled', reason, undefined],
   ];
   try {
-    for (const [input, observed, status, error, failure, expectedRetryAt] of cases) {
+    for (const [input, observed, status, error, failure] of cases) {
       const count = finished.length;
       evidence = observed;
       t.say(topic, `${mention(agent.handle)}\n${input}`);
@@ -526,7 +525,7 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
       assert.equal(turn.status, status, input);
       assert.equal(turn.error, error, input);
       assert.equal(turn.failure, failure, input);
-      assert.equal(turn.retryAt, expectedRetryAt, input);
+      assert.equal('retryAt' in turn, false, input);
       assert.deepEqual(message?.terminal, status === 'completed' ? undefined : { status, reason: error }, input);
       assert.deepEqual(reported, {}, input);
     }
@@ -1110,7 +1109,7 @@ test('sessions found cache scopes in-flight lookups and adoption cleanup to the 
   }
 });
 
-test('agy preserves executor reports on the failed turn and offers a retry without a member-health card', async () => {
+test('agy preserves executor reports on the failed turn and raises one member-health notice with a retry', async () => {
   scene(() => ({}));
   const t = await testHost();
   t.members.save({ name: 'Backup', handle: 'backup', adapter: 'echo' });
@@ -1136,18 +1135,17 @@ test('agy preserves executor reports on the failed turn and offers a retry witho
       const [turn] = t.a2a.turns(topic.id);
       assert.equal(turn!.error, report, label);
       assert.equal(turn!.failure, undefined, label);
-      assert.equal(turn!.retryAt, undefined, label);
       assert.equal(t.messages.get(turn!.replyId)!.terminal?.reason, report, label);
       assert.equal(t.a2a.turns(topic.id).length, 1, label);
       assert.equal(t.host.runtime.get('recovery').waiting(turn!.replyId, turn!.id), false, label);
-      assert.equal(healthCard(member.id), undefined, label);
-      const recoveryCard = notices.list().find((notice) => notice.key === `recovery.fail:${turn!.replyId}`);
-      assert.equal(recoveryCard?.open, `chat-${topic.id}/${turn!.replyId}`, label);
-      assert.deepEqual(recoveryCard?.actions?.[0]?.body, { turnId: turn!.id }, label);
+      const card = healthCard(member.id);
+      assert.equal(card?.open, `chat-${topic.id}/${turn!.replyId}`, label);
+      assert.ok(card?.text.replace(/\\/g, '').includes(report), label);
+      assert.deepEqual(card?.actions?.at(-1)?.body, { attempts: [{ replyId: turn!.replyId, turnId: turn!.id }] }, label);
     }
     assert.equal(notices.list().some((notice) => notice.key === 'recovery.outage'), false);
 
-    // Shared / explicit log files cannot safely attribute log lines to one instance, so they stay unclassified.
+    // Shared / explicit log files cannot safely attribute log lines to one instance, so only the generic reason is kept.
     const shared = t.members.save({
       name: 'Gemini shared', handle: 'gemini-shared', adapter: 'agy',
       options: { command: `${fakeAgyCommand()} --log-file shared.log` },
@@ -1159,8 +1157,7 @@ test('agy preserves executor reports on the failed turn and offers a retry witho
     const [sharedTurn] = t.a2a.turns(sharedTopic.id);
     assert.equal(sharedTurn!.error, 'Gemini 本轮执行失败');
     assert.equal(sharedTurn!.failure, undefined);
-    assert.equal(healthCard(shared.id), undefined);
-    assert.ok(notices.list().some((notice) => notice.key === `recovery.fail:${sharedTurn!.replyId}`));
+    assert.equal(healthCard(shared.id)?.key, `member-health:${sharedTurn!.replyId}`);
   } finally {
     await t.close();
   }

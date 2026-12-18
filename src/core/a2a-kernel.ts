@@ -17,7 +17,7 @@ import { errorText, log, newId } from './util.ts';
 import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
-  processMessages, replyVisibility, revisedReply, stopReason, textMessage, validRetryAt,
+  processMessages, replyVisibility, revisedReply, stopReason, textMessage,
 } from './a2a-types.ts';
 
 function paragraphEnd(text: string, from: number): number {
@@ -160,8 +160,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       deferred: parsed.deferred,
       replies: parsed.replies,
       ...(parsed.preview ? { preview: parsed.preview } : {}),
-      ...(parsed.failure ? { failure: parsed.failure } : {}),
-      ...(validRetryAt(parsed.retryAt) ? { retryAt: validRetryAt(parsed.retryAt) } : {}),
+      // Traces written before failure classes were removed can still carry other values; only the session boundary remains.
+      ...(parsed.failure === 'session' ? { failure: parsed.failure } : {}),
       ...(parsed.modelMismatch ? { modelMismatch: parsed.modelMismatch } : {}),
       ...(parsed.prior ? { prior: parsed.prior } : {}),
       ...(parsed.followUpOf ? { followUpOf: parsed.followUpOf } : {}),
@@ -331,7 +331,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return {
       ...readTurnSummary(row),
       ...(meta.failure ? { failure: meta.failure } : {}),
-      ...(meta.retryAt ? { retryAt: meta.retryAt } : {}),
       ...(meta.modelMismatch ? { modelMismatch: meta.modelMismatch } : {}),
       ...(row.status === 'interrupted' ? { interrupted: true as const } : {}),
       ...(meta.followUpOf ? { followUpOf: meta.followUpOf } : {}),
@@ -494,13 +493,13 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return live;
   };
 
-  const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number, sessionId?: string) => {
+  const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, sessionId?: string) => {
     const k = key(live.topicId, live.memberId);
     if (stopped || running.get(k) !== live || settling.has(k)) return;
     settling.set(k, { turnId: live.turnId });
     let replyStatus: Message['status'] | undefined;
     try {
-      replyStatus = settleTurn(live, outcome, error, failure, retryAt, sessionId);
+      replyStatus = settleTurn(live, outcome, error, failure, sessionId);
     } finally {
       settling.delete(k);
     }
@@ -517,7 +516,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return found;
   };
 
-  const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number, sessionId?: string) => {
+  const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, sessionId?: string) => {
     const { topicId, memberId, turnId } = live;
     const k = key(topicId, memberId);
     const pendingStart = pendingStarts.get(live);
@@ -566,7 +565,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
             read: trace.read,
             modelMismatch,
             ...(outcome === 'failed' && failure ? { failure } : {}),
-            ...(outcome === 'failed' && validRetryAt(retryAt) ? { retryAt: validRetryAt(retryAt) } : {}),
           })), live.turnId);
     };
     let message: Message;
@@ -688,7 +686,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         if (current()) finalize(
           live, 'failed', errorText(error),
           error instanceof TurnFailureError ? error.failure : undefined,
-          error instanceof TurnFailureError ? error.retryAt : undefined,
           error instanceof TurnFailureError ? error.sessionId : undefined,
         );
       });
@@ -764,7 +761,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const outcome = live.stopping && event.outcome === 'failed' ? 'canceled' : event.outcome;
       const reason = (outcome === 'canceled' ? live[stopReason] : undefined)
         ?? event.error ?? (live.stopping && outcome === 'canceled' ? '被手动停止' : undefined);
-      finalize(live, outcome, reason, event.failure, event.retryAt);
+      finalize(live, outcome, reason, event.failure);
       return;
     }
     const before = live.parts.length;
@@ -975,7 +972,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     *settledUsage(from: number, until: number) {
       for (const row of settledBills.iterate(from, until) as Iterable<Row>) {
-        const failure = row.trace_failure as TurnFailure | null;
+        const failure = row.trace_failure === 'session' ? 'session' as const : undefined;
         const modelMismatch = row.trace_model_mismatch as string | null;
         yield {
           ...readBill(row),

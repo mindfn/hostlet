@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, readJson, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -184,23 +184,23 @@ export default function keysPlugin(home: Home): Plugin {
         if (!item) return;
         if (!('adapter' in item)) return apiKeyOf(item);
         const client = capability(item.adapter);
-        if (!client) throw new TurnFailureError('account', new Error(`账号「${item.name}」的客户端「${item.adapterTitle || item.adapter}」未加载账号支持，请启用适配器或到成员设置换用账号`));
+        if (!client) throw new Error(`账号「${item.name}」的客户端「${item.adapterTitle || item.adapter}」未加载账号支持，请启用适配器或到成员设置换用账号`);
         const directory = dir(item);
         const method = methodOf(item, client);
-        if (!method) throw new TurnFailureError('account', new Error(`账号「${item.name}」${methodProblem(item, client)}`));
+        if (!method) throw new Error(`账号「${item.name}」${methodProblem(item, client)}`);
         if (method.token) {
           const token = secrets()[item.id];
           if (changing.has(id) || !token) {
-            throw new TurnFailureError('account', new Error(`账号「${item.name}」未配置订阅 Token 或已清除，请到密钥页重新配置`));
+            throw new Error(`账号「${item.name}」未配置订阅 Token 或已清除，请到密钥页重新配置`);
           }
           const env = await method.token.env(directory, token);
           return { adapter: item.adapter, env };
         }
         const env = await client.env(directory);
         const saved = await accountSignedIn(item, client, directory, env);
-        if (saved === null) throw new TurnFailureError('account', new Error(`无法读取账号「${item.name}」的登录状态，请检查 ${directory} 的访问权限或客户端安装`));
+        if (saved === null) throw new Error(`无法读取账号「${item.name}」的登录状态，请检查 ${directory} 的访问权限或客户端安装`);
         if (changing.has(id) || !saved) {
-          throw new TurnFailureError('account', new Error(`账号「${item.name}」未登录或登录已失效，请到密钥页重新登录`));
+          throw new Error(`账号「${item.name}」未登录或登录已失效，请到密钥页重新登录`);
         }
         return { adapter: item.adapter, env };
       });

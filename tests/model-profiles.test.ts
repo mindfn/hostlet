@@ -34,7 +34,7 @@ function seedTurn(
     startedAt: number;
     endedAt: number;
     client?: string;
-    failure?: 'network' | 'account' | 'provider';
+    failure?: 'session';
     modelMismatch?: string;
   },
 ) {
@@ -103,7 +103,7 @@ test('model families come solely from verified runtime profile tags with no hard
     const now = Date.now();
     seedTurn(t, {
       id: 'turn_m1', topicId: topic.id, memberId: agent.id, replyId: 'msg_r1',
-      model: 'gpt-6.2-sol', status: 'failed', failure: 'provider', modelMismatch: 'alias-not-used',
+      model: 'gpt-6.2-sol', status: 'failed', failure: 'session', modelMismatch: 'alias-not-used',
       startedAt: now - 5000, endedAt: now - 1000, client: 'codex',
     });
     seedTurn(t, {
@@ -124,7 +124,7 @@ test('model families come solely from verified runtime profile tags with no hard
     const bill = bills.find((b) => b.id === 'turn_m1');
     assert.ok(bill);
     assert.equal(bill.status, 'failed');
-    assert.equal(bill.failure, 'provider');
+    assert.equal(bill.failure, 'session');
     assert.equal(bill.replyId, 'msg_r1');
     assert.equal(bill.startedAt, now - 5000);
     assert.equal(bill.modelMismatch, 'alias-not-used');
@@ -251,7 +251,7 @@ test('model-profiles works without a review provider, and rebuild matches live t
     });
     seedTurn(t, {
       id: 't_fail1', topicId: leafTopic.id, memberId: dev.id, replyId: msg1.id,
-      model: 'gpt-6.2-sol', status: 'failed', failure: 'network', modelMismatch: 'gpt-alias',
+      model: 'gpt-6.2-sol', status: 'failed', failure: 'session', modelMismatch: 'gpt-alias',
       startedAt: now - 34_000, endedAt: now - 30_000, client: 'codex',
     });
     seedTurn(t, {

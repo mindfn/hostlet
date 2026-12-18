@@ -261,7 +261,7 @@ test('usage batches cooperate, hold one snapshot and omit diagnostics while fres
   const db = t.host.runtime.get('store').db;
   const at = Date.now();
   const usage = JSON.stringify({ inputTokens: 1, model: 'fallback-model' });
-  const trace = JSON.stringify({ read: [], delivered: [], deferred: [], failure: 'network', modelMismatch: 'configured-model' });
+  const trace = JSON.stringify({ read: [], delivered: [], deferred: [], failure: 'session', modelMismatch: 'configured-model' });
   const insert = db.prepare(`INSERT INTO a2a_turns
     (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at, session_id, model, trace, usage)
     VALUES (?, ?, ?, 'completed', 'host', ?, ?, ?, ?, NULL, ?, ?)`);
@@ -304,6 +304,6 @@ test('usage batches cooperate, hold one snapshot and omit diagnostics while fres
   assert.equal(fresh.total.inputTokens, 1027);
   const settled = [...t.a2a.settledUsage(at, at + 1)];
   const diagnostic = settled.find((row) => row.id === 'bill-1');
-  assert.equal(diagnostic?.failure, 'network');
+  assert.equal(diagnostic?.failure, 'session');
   assert.equal(diagnostic?.modelMismatch, 'configured-model');
 });

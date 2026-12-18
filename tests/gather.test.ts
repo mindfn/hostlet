@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate as turnOfLoop } from 'node:timers/promises';
-import type { Adapter, InstanceContext, Member, Message, TurnFailure, TurnInput } from '../src/core/types.ts';
+import type { Adapter, InstanceContext, Member, Message, TurnInput } from '../src/core/types.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
@@ -13,8 +13,19 @@ const from = (member: Member) => ({ kind: 'member' as const, id: member.id });
 interface Attempt {
   member: string;
   input: TurnInput;
-  finish(text?: string, outcome?: 'completed' | 'failed' | 'canceled', failure?: TurnFailure, retryAt?: number): void;
+  finish(text?: string, outcome?: 'completed' | 'failed' | 'canceled'): void;
 }
+
+// A closed local port: recovery's probe fails fast, so a failed reply waits in an outage until retried.
+function offline(home = testDirectory('gather-offline-')) {
+  writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/gather'] });
+  return home;
+}
+const retryAll = async (lab: Awaited<ReturnType<typeof testHost>>, replyId: string, waiting: (replyId: string) => boolean) => {
+  await until(() => waiting(replyId) && lab.host.runtime.get('notices').list().some(({ key }) => key === 'recovery.outage'), 'the failure to wait in an outage');
+  const response = await fetch(lab.host.url + '/api/recovery/retry-all', { method: 'POST' });
+  assert.equal(response.status, 200, await response.text());
+};
 
 async function fixture(home = testDirectory('gather-')) {
   const attempts: Attempt[] = [];
@@ -29,9 +40,9 @@ async function fixture(home = testDirectory('gather-')) {
       return {
         async start({ sessionId }) { return sessionId ?? `gather-${ctx.member.id}`; },
         send(input) {
-          attempts.push({ member: ctx.member.id, input, finish(text, outcome = 'completed', failure, retryAt) {
+          attempts.push({ member: ctx.member.id, input, finish(text, outcome = 'completed') {
             if (text) ctx.emit({ type: 'text', turn: input.turnId, delta: text });
-            ctx.emit({ type: 'turn_end', turn: input.turnId, outcome, failure, retryAt, ...(outcome === 'failed' ? { error: 'fixture failed' } : {}) });
+            ctx.emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: 'fixture failed' } : {}) });
           } });
         },
         async append(input) { appends.push({ member: ctx.member.id, input }); },
@@ -150,20 +161,21 @@ test('a limited gather inside a public floor keeps its summary and final reply l
   assert.match(detail.text, new RegExp(`${reply.id}[^）]*仅 ANN、BEN 可见`));
 });
 
-test('three recipients wake the sender once after a directed answer, silence, and cooldown retry', async (t) => {
-  const f = await fixture();
+test('three recipients wake the sender once after a directed answer, silence, and an outage retry', async (t) => {
+  const f = await fixture(offline());
   t.after(() => f.lab.close());
   const s = await f.post('three recipients', ['ben', f.c.id, '@dee']);
   const [b, c, d] = await Promise.all([f.next(f.b), f.next(f.c), f.next(f.d)]);
   const dReply = f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.d.id)!.messageId;
   b.finish('@ann answered');
   c.finish('NO_REPLY');
-  d.finish(undefined, 'failed', 'account', Date.now() + 150);
+  d.finish(undefined, 'failed');
   assert.ok(f.runtime.get('recovery').waiting(dReply, d.input.turnId));
   await turnOfLoop();
   assert.equal(f.wakeups().length, 0);
   assert.equal(f.receipts(s).length, 0);
   assert.ok(!f.addressed(f.a).includes(f.turns(f.b)[0]!.replyId));
+  await retryAll(f.lab, dReply, (replyId) => f.runtime.get('recovery').waiting(replyId, d.input.turnId));
   const retry = await f.next(f.d, 2);
   assert.equal(f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.d.id)?.messageId, dReply);
   assert.equal(f.wakeups().length, 0);
@@ -184,7 +196,7 @@ test('three recipients wake the sender once after a directed answer, silence, an
 
 test('recovery abandonment is durable and the canceled attempt waits for its reserved cleanup', async (t) => {
   const home = testDirectory('gather-abandon-');
-  writePluginSettings(home, 'recovery', { maxWaitMinutes: 0 });
+  writePluginSettings(home, 'recovery', { endpoints: [] });
   const f = await fixture(home);
   t.after(() => f.lab.close());
   const s = await f.post('no more retries', [f.b.id, f.c.id]);
@@ -195,7 +207,7 @@ test('recovery abandonment is durable and the canceled attempt waits for its res
     const { turn } = event as Events['turn.ended'];
     if (turn.id === c.input.turnId) assert.equal(f.lab.a2a.reserveFollowUp(turn, 'cleanup only'), true);
   });
-  b.finish(undefined, 'failed', 'account', Date.now() + 10_000);
+  b.finish(undefined, 'failed');
   c.finish(undefined, 'canceled');
   const cleanup = await f.next(f.c, 2);
   const [failed] = f.turns(f.b);
@@ -534,18 +546,19 @@ test('an unsolicited mention wakes the author immediately while an unanswered cr
 });
 
 test('a failed callback to another trigger stays held until the gathered source recovers', async (t) => {
-  const f = await fixture();
+  const f = await fixture(offline());
   t.after(() => f.lab.close());
   const first = f.send('trigger', { targets: [f.b.id] });
   const b = await f.next(f.b);
   const s = await f.post('gather on another floor', [f.b.id], f.send('second head').id);
   await until(() => !!f.turns(f.b)[0]?.trace?.delivered.includes(s.id), 'source appended');
-  b.finish(undefined, 'failed', 'account', Date.now() + 250);
+  b.finish(undefined, 'failed');
   const failed = f.turns(f.b)[0]!;
   const callback = f.lab.messages.get(failed.replyId)!;
   assert.equal(callback.replyTo, first.id);
   assert.deepEqual(callback.read, []);
   assert.deepEqual(f.addressed(f.a), []);
+  await retryAll(f.lab, failed.replyId, (replyId) => f.runtime.get('recovery').waiting(replyId, failed.id));
   const retry = await f.next(f.b, 2);
   assert.equal(f.wakeups().length, 0);
   f.send('exact result', { from: from(f.b), replyTo: s.id, targets: [f.a.id] });

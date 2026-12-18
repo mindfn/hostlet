@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { Adapter, Instance, InstanceContext, InstanceEvent, Member } from 'hostlet/sdk';
 import { OWNER_ID, TurnFailureError } from 'hostlet/sdk';
 import {
-  AGY_INLINE_MEDIA_BUDGET_ERROR, agyExperimentsFailure, agyRpcFailure, isAgyInlineMediaBudgetError,
+  AGY_INLINE_MEDIA_BUDGET_ERROR, agyExperimentsFailure, agySessionFailure, isAgyInlineMediaBudgetError,
   needsAgyInstanceRestart, withAgyExecutorRecovery,
 } from '../src/plugins/adapter-agy/terminal.ts';
 import { sessionStore } from './fixtures/acp-sessions.ts';
@@ -101,7 +101,6 @@ test('agy reloads the same session once and reports the second EOF before dispat
     const [failed] = turns();
     assert.equal(failed!.error, second);
     assert.equal(failed!.failure, undefined);
-    assert.equal(failed!.retryAt, undefined);
     assert.equal(failed!.dispatchedAt, null);
     assert.equal(host.instances.session(topic.id, member.id), sessionId);
     assert.equal(store.read()[sessionId]!.heard.length, 2);
@@ -154,7 +153,6 @@ test('agy retries MCP discovery once for a new session and reports the second i/
     const [failed] = turns();
     assert.equal(failed!.error, second);
     assert.equal(failed!.failure, undefined);
-    assert.equal(failed!.retryAt, undefined);
     assert.equal(failed!.dispatchedAt, null);
     assert.equal(host.instances.session(topic.id, member.id), undefined);
     const failedStarts = agyStartups(storeFile).slice(2);
@@ -417,11 +415,11 @@ test('agy classifies inline media budget exceeded as a session failure across lo
   assert.equal(isAgyInlineMediaBudgetError('agent executor error: transport error (Unavailable, HTTP 503)'), false);
   assert.equal(isAgyInlineMediaBudgetError(undefined), false);
 
-  assert.equal(agyRpcFailure({}, { code: -32603, message: realError }), 'session');
-  assert.equal(agyRpcFailure({ details: realError }, { code: -32603, message: 'Internal error' }), 'session');
-  assert.equal(agyRpcFailure({ error: { message: realError } }, { code: -32603, message: 'Internal error' }), 'session');
-  assert.equal(agyRpcFailure({ details: quoted404 }, { code: -32603, message: 'Internal error' }), undefined);
-  assert.equal(agyRpcFailure({ details: 'HTTP 503 unavailable' }, { code: -32603, message: 'service unavailable' }), undefined);
+  assert.equal(agySessionFailure({}, { code: -32603, message: realError }), true);
+  assert.equal(agySessionFailure({ details: realError }, { code: -32603, message: 'Internal error' }), true);
+  assert.equal(agySessionFailure({ error: { message: realError } }, { code: -32603, message: 'Internal error' }), true);
+  assert.equal(agySessionFailure({ details: quoted404 }, { code: -32603, message: 'Internal error' }), false);
+  assert.equal(agySessionFailure({ details: 'HTTP 503 unavailable' }, { code: -32603, message: 'service unavailable' }), false);
 
   // Wrapper formats confirmed failure: 'session' (even when RPC message is generic 'Internal error')
   // and never overrides ACP's unclassified (command) or account (-32000) classifications.
@@ -433,12 +431,12 @@ test('agy classifies inline media budget exceeded as a session failure across lo
   wrapped.open(fakeContext(events, logs));
   emit({ type: 'turn_end', turn: 'turn_media', outcome: 'failed', error: 'Internal error', failure: 'session' });
   emit({ type: 'turn_end', turn: 'turn_cmd', outcome: 'failed', error: `command returned: ${media}` });
-  emit({ type: 'turn_end', turn: 'turn_auth', outcome: 'failed', error: `Authentication required. Diagnostic: ${media}`, failure: 'account' });
+  emit({ type: 'turn_end', turn: 'turn_auth', outcome: 'failed', error: `Authentication required. Diagnostic: ${media}` });
   assert.equal(recycled.length, 0);
   assert.deepEqual(events, [
     { type: 'turn_end', turn: 'turn_media', outcome: 'failed', error: AGY_INLINE_MEDIA_BUDGET_ERROR, failure: 'session' },
     { type: 'turn_end', turn: 'turn_cmd', outcome: 'failed', error: `command returned: ${media}` },
-    { type: 'turn_end', turn: 'turn_auth', outcome: 'failed', error: `Authentication required. Diagnostic: ${media}`, failure: 'account' },
+    { type: 'turn_end', turn: 'turn_auth', outcome: 'failed', error: `Authentication required. Diagnostic: ${media}` },
   ]);
 
   // Start-time TurnFailureError('session') with generic 'Internal error' is also rewritten to the 24 MiB explanation.
@@ -515,9 +513,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       const [turn] = t.a2a.turns(topic);
       const sid = seed ?? turn!.sessionId!;
       const notices = await (await fetch(`${t.host.url}/api/notices`)).json() as { key?: string; text?: string }[];
-      const notice = notices.find((n) => n.key === `recovery.fail:${turn!.replyId}`)?.text;
+      const notice = notices.find((n) => n.key === `member-health:${turn!.replyId}`)?.text;
       if (mode === 'log-quoted' || mode === 'command' || mode === 'auth') {
-        assert.equal(turn!.failure, mode === 'auth' ? 'account' : undefined, mode);
+        assert.equal(turn!.failure, undefined, mode);
         assert.equal(t.instances.session(topic, m.id), sid, `${mode} must keep session binding`);
         assert.deepEqual(t.instances.sessionEnds(topic), [], `${mode} must not seal`);
       } else {
@@ -537,7 +535,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 });
 
-test('agy inline media budget exceeded auto-seals the session, alerts inbox, ignores member-health, and retries in a new session', async () => {
+test('agy inline media budget exceeded auto-seals the session, raises one member-health notice, and retries in a new session', async () => {
   const storeFile = join(testDirectory('hostlet-agy-media-budget-store-'), 'sessions.db');
   const store = sessionStore(storeFile);
   process.env.FAKE_ACP_STORE = storeFile;
@@ -576,14 +574,15 @@ test('agy inline media budget exceeded auto-seals the session, alerts inbox, ign
     assert.equal(participant!.sessionId, null);
     assert.equal(participant!.sessions.find((s) => s.sessionId === oldSessionId)?.reason, 'session');
 
-    // Inbox gets a failure notice with Retry; member-health stays healthy.
-    const notices = await (await fetch(`${t.host.url}/api/notices`)).json() as { key?: string; text?: string; actions?: { method?: string; path?: string; body?: { turnId?: string } }[] }[];
-    const failureNotice = notices.find((notice) => notice.key === `recovery.fail:${failed!.replyId}`);
-    assert.ok(failureNotice, 'recovery should send an inbox notice for session failure');
-    assert.ok(failureNotice!.text?.includes(AGY_INLINE_MEDIA_BUDGET_ERROR));
-    assert.ok(failureNotice!.actions?.some((item) => item.method === 'POST' && item.path?.endsWith(`/turns/${failed!.replyId}/retry`) && item.body?.turnId === failed!.id), 'notice should offer Retry action');
+    // A session failure is a failed turn like any other: one member-health notice with Retry.
+    const notices = await (await fetch(`${t.host.url}/api/notices`)).json() as { key?: string; text?: string; actions?: { method?: string; path?: string; body?: { attempts?: { replyId: string; turnId: string }[] } }[] }[];
+    const failureNotice = notices.find((notice) => notice.key === `member-health:${failed!.replyId}`);
+    assert.ok(failureNotice, 'member-health should send an inbox notice for the session failure');
+    assert.ok(failureNotice!.text?.replace(/\\/g, '').includes(AGY_INLINE_MEDIA_BUDGET_ERROR));
+    assert.ok(failureNotice!.actions?.some((item) => item.method === 'POST' && item.path?.endsWith('/retry')
+      && item.body?.attempts?.[0]?.replyId === failed!.replyId && item.body.attempts[0].turnId === failed!.id), 'notice should offer Retry action');
     const health = t.host.runtime.get('memberHealth').status(member.id, OWNER_ID);
-    assert.equal(health.state, 'ok', 'session failure must not mark member account/provider unhealthy');
+    assert.equal(health.state, 'failed');
 
     // Retrying enters a brand-new session with opening ④ referencing the sealed session and reason.
     assert.equal(t.a2a.retry(topic.id, failed!.replyId, failed!.id).mode, 'replay');

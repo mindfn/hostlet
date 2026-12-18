@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { acpClientPlugin, windowTokens, upstreamCode } from 'hostlet/adapter-kit';
+import { acpClientPlugin, windowTokens } from 'hostlet/adapter-kit';
 import type { ClientLoginMethod, Home } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { OPENCODE_COMMAND, opencodeQuota, opencodeQuotaOptionsKey } from './quota.ts';
@@ -114,7 +114,6 @@ export function opencodeAdapterPlugin(home: Home) {
       icon: '/clients/opencode.svg',
       inputExcludesCache: true,
       outputExcludesThought: true,
-      failure: (data) => upstreamCode(data.errorName),
       async modelWindows(env) {
         // The CLI prints each provider/model ID followed by one JSON object. v2 removed `--verbose`; only that one
         // case means "no windows", so any other failure still surfaces instead of hiding a real problem.

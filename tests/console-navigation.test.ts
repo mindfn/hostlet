@@ -14896,7 +14896,7 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
   ]);
 });
 
-test('inbox folds notices sharing Notice.group into expandable groups while preserving single-item flat rows and per-group clear', async () => {
+test('inbox folds notices sharing Notice.group into expandable groups with group actions from the newest notice, single-item flat rows and per-group clear', async () => {
   const nav = consoleNav(true);
   mountConsolePlugin(nav, 'inbox');
   nav.run(`
@@ -14916,7 +14916,7 @@ test('inbox folds notices sharing Notice.group into expandable groups while pres
     globalThis.__notices = [
       { id: 'ntc_a1', key: 'member-health:r1', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 A：额度不足', open: 'chat-topA/r1', actions: [{ label: '重试 A', method: 'POST', path: '/api/retry/a' }], group: 'member-health:ann', at: 1770000001000 },
       { id: 'ntc_b1', key: 'member-health:r2', muteCategory: 'member-health:', from: { kind: 'member', id: 'bob' }, text: '主题 B：超时', open: 'chat-topB/r2', actions: [{ label: '重试 B', method: 'POST', path: '/api/retry/b' }], group: 'member-health:bob', at: 1770000002000 },
-      { id: 'ntc_a2', key: 'member-health:r3', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 C：额度不足', open: 'chat-topC/r3', actions: [{ label: '重试 C', method: 'POST', path: '/api/retry/c' }], group: 'member-health:ann', at: 1770000003000 },
+      { id: 'ntc_a2', key: 'member-health:r3', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 C：额度不足', open: 'chat-topC/r3', actions: [{ label: '重试 C', method: 'POST', path: '/api/retry/c' }], groupActions: [{ label: '全部重试', method: 'POST', path: '/api/retry/all', body: { attempts: ['r1', 'r3'] } }], group: 'member-health:ann', at: 1770000003000 },
       { id: 'ntc_m1', key: 'github:pr:r#1', muteCategory: 'github:pr:', from: { kind: 'member', id: 'ann' }, text: 'PR #1 评论', open: 'chat-topG/m1', group: 'repo:r', at: 1770000004000 },
       { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: 'repo:r', at: 1770000005000 },
     ];
@@ -14950,6 +14950,14 @@ test('inbox folds notices sharing Notice.group into expandable groups while pres
   assert.equal(annRow.canMuteCategory, true);
   assert.equal(annRow.canMuteItem, false);
   assert.equal(annRow.muteId, 'ntc_a2');
+  assert.deepEqual(annRow.actions.map((a: { label: string; noticeId: string; groupAction: boolean }) => [a.label, a.noticeId, a.groupAction]), [
+    ['全部重试', 'ntc_a2', true],
+  ]);
+  assert.deepEqual(annRow.items.map((c: { actions: { label: string; groupAction: boolean }[] }) => c.actions.map((a) => [a.label, a.groupAction])), [
+    [['重试 C', false]],
+    [['重试 A', false]],
+  ]);
+  assert.equal(items[2].actions, undefined, 'a group without group actions shows none');
   assert.deepEqual(annRow.items.map((c: { id: string; title: string }) => [c.id, c.title]), [
     ['ntc_a2', '主题 C：额度不足'],
     ['ntc_a1', '主题 A：额度不足'],
@@ -14973,11 +14981,13 @@ test('inbox folds notices sharing Notice.group into expandable groups while pres
   assert.match(enAnn.sub, /2 notices/);
 
   // Child actions, group clear, and child clear all hit their exact endpoints.
-  await nav.run("A['plugin:inbox/noticeAct']({ id: 'ntc_a1', i: 0 })");
+  await nav.run("A['plugin:inbox/noticeAct']({ id: 'ntc_a1', i: 0, group: false })");
+  await nav.run("A['plugin:inbox/noticeAct']({ id: 'ntc_a2', i: 0, group: true })");
   await nav.run("A['plugin:inbox/noticeClear']({ id: '', group: 'member-health:ann' })");
   await nav.run("A['plugin:inbox/noticeClear']({ id: 'ntc_m1', group: '' })");
   assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__groupCalls.filter(c => c.method !== 'GET'))") as string), [
     { method: 'POST', path: '/api/retry/a', body: {} },
+    { method: 'POST', path: '/api/retry/all', body: { attempts: ['r1', 'r3'] } },
     { method: 'DELETE', path: '/api/notices?group=member-health%3Aann' },
     { method: 'DELETE', path: '/api/notices/ntc_m1' },
   ]);
@@ -14989,7 +14999,7 @@ test('inbox folds notices sharing Notice.group into expandable groups while pres
   const afterDrop = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const annSingle = afterDrop.groups.find((g: { key: string }) => g.key === 'notices').items.find((x: { id?: string }) => x.id === 'ntc_a2');
   assert.equal(annSingle.isGroup, undefined);
-  assert.deepEqual(annSingle.actions.map((a: { label: string }) => a.label), ['重试 C']);
+  assert.deepEqual(annSingle.actions.map((a: { label: string }) => a.label), ['重试 C'], 'a lone notice shows only its own actions');
 });
 
 test('PDL control containers support plugin view inserts, keyed capsule stacks, message body anchors, and explicit plugin ui contract', async () => {

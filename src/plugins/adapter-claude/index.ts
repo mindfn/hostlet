@@ -3,12 +3,10 @@ import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
   commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, readTurnImages, windowTokens,
-  upstreamCode, upstreamRetryAt, upstreamStatus,
 } from '@hostlet/adapter-kit';
 import { firstLine, onPath, startChild } from 'hostlet/sdk';
 import type {
-  Adapter, Child, Instance, InstanceContext, InstanceEvent, McpServer, Plugin, StartInput, TurnFailure,
-  Usage,
+  Adapter, Child, Instance, InstanceContext, InstanceEvent, McpServer, Plugin, StartInput, Usage,
 } from 'hostlet/sdk';
 import { claudeQuota } from './quota.ts';
 
@@ -42,30 +40,10 @@ interface ClaudeMessage {
 interface ClaudeOutput {
   message?: ClaudeMessage;
   reportedModel?: string;
-  failure?: TurnFailure;
-  rateLimited?: boolean;
-  retryAt?: number;
-}
-
-function claudeFailure(frame: { api_error?: unknown; api_error_status?: unknown; error?: unknown; startup_failure_reason?: unknown }): TurnFailure | undefined {
-  if (frame.api_error === 'connection_failed' || frame.api_error === 'connection_timeout') return 'network';
-  switch (frame.startup_failure_reason) {
-    case 'gateway_signin_required': case 'org_config_refused': case 'org_pin_mismatch':
-      return 'account';
-    case 'provider_not_allowed':
-      return 'provider';
-  }
-  switch (frame.error) {
-    case 'authentication_failed': case 'oauth_org_not_allowed': case 'account_on_hold': case 'rate_limit':
-      return 'account';
-    case 'overloaded':
-      return 'provider';
-  }
-  return upstreamCode(frame.api_error) ?? upstreamCode(frame.error) ?? upstreamStatus(frame.api_error_status);
 }
 
 /** Turn one line of Claude's stream-json output into instance events. Kept apart from the process so it can be tested. */
-export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now = Date.now()): InstanceEvent[] {
+export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): InstanceEvent[] {
   const out: InstanceEvent[] = [];
   const reportModel = (model: string | undefined) => {
     if (line.parent_tool_use_id != null || !model || model === state.reportedModel) return;
@@ -92,31 +70,12 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
     message.streamed.set(index, block);
     write(message, type, delta);
   };
-  if (line.type === 'rate_limit_event' && line.parent_tool_use_id == null) {
-    const info = line.rate_limit_info;
-    const reset = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value * 1000) : undefined;
-    const resets: number[] = [];
-    if (info?.status === 'rejected') {
-      const at = reset(info.resetsAt);
-      if (at !== undefined) resets.push(at);
-    }
-    if (info?.unifiedWindows && typeof info.unifiedWindows === 'object') {
-      for (const window of Object.values(info.unifiedWindows) as any[]) {
-        const rejected = window?.status === 'rejected' || (typeof window?.utilization === 'number' && window.utilization >= 1);
-        const at = rejected ? reset(window?.resetsAt) : undefined;
-        if (at !== undefined) resets.push(at);
-      }
-    }
-    if (resets.length) state.retryAt = Math.max(...resets);
-    else if (info?.status === 'allowed') state.retryAt = undefined;
-  } else if (line.type === 'system' && line.subtype === 'init') {
+  if (line.type === 'system' && line.subtype === 'init') {
     if (typeof line.session_id === 'string') out.push({ type: 'session', id: line.session_id });
     reportModel(reportedModel(line.model));
   } else if (line.type === 'stream_event' && line.parent_tool_use_id == null) {
     const event = line.event ?? {};
     if (event.type === 'message_start') {
-      state.failure = undefined;
-      state.rateLimited = false;
       reportModel(reportedModel(event.message?.model));
       startMessage(event.message?.id);
       return out;
@@ -148,10 +107,6 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
       }
     }
   } else if (line.type === 'assistant') {
-    if (line.parent_tool_use_id == null) {
-      state.failure = claudeFailure(line);
-      if (line.error === 'rate_limit') state.rateLimited = true;
-    }
     reportModel(reportedModel(line.message?.model));
     const id = line.message?.id;
     const message = line.parent_tool_use_id != null ? undefined
@@ -196,16 +151,8 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
     };
     out.push({ type: 'usage', turn, usage });
     const failed = line.is_error === true || line.subtype !== 'success';
-    // The CLI emits this fixed terminal diagnostic for a client timeout before an HTTP response.
-    const timedOut = line.terminal_reason === 'api_error' && line.api_error_status === null && line.result === 'Request timed out';
-    const failure = failed ? (timedOut ? 'network' : claudeFailure(line) ?? state.failure) : undefined;
     const reason = line.result ?? (Array.isArray(line.errors) ? line.errors.join('\n') : line.subtype);
-    const rateLimited = line.error === 'rate_limit' || state.rateLimited === true;
-    const retryAt = failed && rateLimited
-      ? upstreamRetryAt(line, now) ?? state.retryAt
-      : undefined;
-    out.push({ type: 'turn_end', turn, outcome: failed ? 'failed' : 'completed',
-      ...(failed ? { error: String(reason) } : {}), ...(failure ? { failure } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
+    out.push({ type: 'turn_end', turn, outcome: failed ? 'failed' : 'completed', ...(failed ? { error: String(reason) } : {}) });
   }
   return out;
 }
@@ -342,12 +289,11 @@ function open(ctx: InstanceContext): Instance {
   let turn: string | undefined;
   let stopped = false;
 
-  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string) => {
     if (!turn) return;
     const id = turn;
     turn = undefined;
-    ctx.emit({ type: 'turn_end', turn: id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}),
-        ...(retryAt !== undefined ? { retryAt } : {}) });
+    ctx.emit({ type: 'turn_end', turn: id, outcome, ...(error ? { error } : {}) });
   };
 
   return {
@@ -413,7 +359,7 @@ function open(ctx: InstanceContext): Instance {
               if (turn !== id) continue;
               if (stopped) end('canceled');
               else if (quiet) prelude = event;
-              else end(event.outcome, event.error, event.failure, event.retryAt);
+              else end(event.outcome, event.error);
               continue;
             }
             // The held frame's usage belongs to the turn only if it turns out to be the answer; keep it for that.
@@ -441,7 +387,7 @@ function open(ctx: InstanceContext): Instance {
         // A clean exit that never got past the replayed notification is the empty turn it looks like; its usage is real.
         else if (prelude && code === 0 && !answered) {
           if (preludeUsage) ctx.emit(preludeUsage);
-          end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+          end(prelude.outcome, prelude.error);
         }
         // Anything else lost the rest of the answer: keep the partial text, the exit code and the diagnostic.
         else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);

@@ -3,13 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption, keyedModel,
-  keyedOptions, modelWindowFill, windowTokens, RpcFailure, startRpc, stopRpc, type RpcPeer, classifiedError,
-  upstreamCode, upstreamRateLimited, upstreamRetryAt, upstreamStatus,
+  keyedOptions, modelWindowFill, windowTokens, RpcFailure, startRpc, stopRpc, type RpcPeer,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, onPath, SessionGoneError, startChild, TurnFailureError } from 'hostlet/sdk';
+import { errorText, firstLine, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
 import type {
   Adapter, ApiKey, AskOption, ClientSession, Instance, InstanceContext, McpServer, ConfigField, Plugin, QuotaContext,
-  QuotaWindow, TurnFailure, TurnInput, Usage,
+  QuotaWindow, TurnInput, Usage,
 } from 'hostlet/sdk';
 import { ResponsesModels, responsesTracing } from './responses-model.ts';
 
@@ -67,41 +66,6 @@ const MODEL_EVIDENCE_GRACE_MS = 200;
 const FOLLOW_DEFAULT = { value: '', label: '跟随默认' };
 const SESSION_LIMIT = 200;
 type Command = ReturnType<typeof commandLine>;
-
-export function codexFailure(info: unknown): TurnFailure | undefined {
-  switch (info) {
-    case 'usageLimitExceeded': case 'apiKeySpendLimitExceeded': case 'projectSpendLimitExceeded':
-    case 'organizationSpendLimitExceeded': case 'unauthorized':
-      return 'account';
-    case 'serverOverloaded': case 'internalServerError': case 'modelNotFound': case 'flexUnavailable':
-      return 'provider';
-  }
-  if (!info || typeof info !== 'object') return;
-  const variants = info as Record<string, { httpStatusCode?: unknown }>;
-  for (const name of ['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected']) {
-    const detail = variants[name];
-    if (detail && typeof detail === 'object') {
-      return upstreamStatus(detail.httpStatusCode) ?? (detail.httpStatusCode == null ? 'network' : undefined);
-    }
-  }
-  return upstreamStatus(variants.responseTooManyFailedAttempts?.httpStatusCode);
-}
-
-export function rpcFailure(error: unknown): TurnFailure | undefined {
-  if (error instanceof RpcFailure) {
-    return codexFailure(error.data?.codexErrorInfo)
-      ?? upstreamCode(error.data?.code) ?? upstreamStatus(error.data?.httpStatusCode);
-  }
-}
-
-function codexRateLimited(error: any): boolean {
-  return error?.codexErrorInfo === 'usageLimitExceeded' || upstreamRateLimited(error) || upstreamRateLimited(error?.additionalDetails);
-}
-
-function codexStructuredRetryAt(error: any, now = Date.now()): number | undefined {
-  if (!codexRateLimited(error)) return;
-  return upstreamRetryAt(error, now) ?? upstreamRetryAt(error?.additionalDetails, now);
-}
 
 async function connect(
   cwd: string,
@@ -203,7 +167,6 @@ function open(ctx: InstanceContext): Instance {
   let turnSettings: { effort?: string; serviceTier?: string } = {};
   let stopping = false;
   let turn: CodexTurn | undefined;
-  let exhaustedResetAt: number | undefined;
   let checkModelEvidence: (() => void) | undefined;
   const asks = new Map<string, number | string>();
 
@@ -255,13 +218,8 @@ function open(ctx: InstanceContext): Instance {
       .catch(() => undefined);
   };
 
-  const codexRetryAt = (error: any, now = Date.now()): number | undefined => {
-    const direct = codexStructuredRetryAt(error, now);
-    if (direct !== undefined) return direct;
-    if (error?.codexErrorInfo === 'usageLimitExceeded' && exhaustedResetAt && exhaustedResetAt > now) return exhaustedResetAt;
-  };
 
-  const end = async (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+  const end = async (outcome: 'completed' | 'failed' | 'canceled', error?: string) => {
     const current = turn;
     if (!current || current.afterEnd) return;
     current.afterEnd = [];
@@ -274,11 +232,9 @@ function open(ctx: InstanceContext): Instance {
       reportModel(current, model, expected);
     }
     turn = undefined;
-    if (outcome === 'completed') exhaustedResetAt = undefined;
     asks.clear();
     flushMessages(current);
-    ctx.emit({ type: 'turn_end', turn: current.id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}),
-      ...(retryAt !== undefined ? { retryAt } : {}) });
+    ctx.emit({ type: 'turn_end', turn: current.id, outcome, ...(error ? { error } : {}) });
     for (const [method, params, receivedAt] of current.afterEnd) onNotification(method, params, receivedAt);
   };
 
@@ -309,17 +265,7 @@ function open(ctx: InstanceContext): Instance {
   };
 
   const onNotification = (method: string, params: any, receivedAt = Date.now()) => {
-    if (method === 'account/rateLimits/updated') {
-      const found: number[] = [];
-      for (const window of [params?.rateLimits?.primary, params?.rateLimits?.secondary]) {
-        if (typeof window?.usedPercent === 'number' && window.usedPercent >= 100
-          && typeof window?.resetsAt === 'number' && Number.isFinite(window.resetsAt) && window.resetsAt > 0) {
-          found.push(Math.trunc(window.resetsAt * 1000));
-        }
-      }
-      exhaustedResetAt = found.length ? Math.max(...found) : undefined;
-      return;
-    }
+    if (method === 'account/rateLimits/updated') return;
     if (turn?.afterEnd && !(method === 'model/rerouted' && params.turnId === turn.codexId)) {
       turn.afterEnd.push([method, params, receivedAt]);
       return;
@@ -437,8 +383,7 @@ function open(ctx: InstanceContext): Instance {
           || (current.codexId && params.turn?.id && params.turn.id !== current.codexId)) return;
         const error = params.turn?.error;
         void end(status === 'completed' ? 'completed' : status === 'interrupted' ? 'canceled' : 'failed',
-          error?.message, status === 'failed' ? codexFailure(error?.codexErrorInfo) : undefined,
-          status === 'failed' ? codexRetryAt(error) : undefined);
+          error?.message);
         return;
       }
       default:
@@ -479,9 +424,6 @@ function open(ctx: InstanceContext): Instance {
         ...(typeof effort === 'string' && effort ? { effort } : {}),
         ...(typeof serviceTier === 'string' && serviceTier ? { serviceTier } : {}),
       };
-      const classify = (error: unknown): never => {
-        throw classifiedError(error, rpcFailure(error), TurnFailureError, error instanceof RpcFailure ? codexStructuredRetryAt(error.data) : undefined);
-      };
       const started = await connect(input.cwd, {
         onNotification, onRequest, member: ctx.member,
         onStderrLine(line) {
@@ -489,7 +431,7 @@ function open(ctx: InstanceContext): Instance {
           if (consumed) checkModelEvidence?.();
           return consumed;
         },
-      }, input.mcpServers, input.key, windowOverride, commandLine(options.command, COMMAND), input.env, input.memberEnv).catch(classify);
+      }, input.mcpServers, input.key, windowOverride, commandLine(options.command, COMMAND), input.env, input.memberEnv);
       peer = started;
       void started.child.exited.then(({ code, stderr }) => {
         if (stopping) return;
@@ -514,13 +456,13 @@ function open(ctx: InstanceContext): Instance {
       };
       const result = await (input.sessionId
         ? started.request('thread/resume', { threadId: input.sessionId, ...params }, 60_000).catch((error) => {
-            if (error instanceof RpcFailure && !rpcFailure(error)
+            if (error instanceof RpcFailure
               && /\b(?:thread|session|rollout)\b.*\bnot found\b|\bno rollout found\b/i.test(error.message)) {
               throw new SessionGoneError(error.message, { cause: error });
             }
             throw error;
           })
-        : started.request('thread/start', params, 60_000)).catch(classify);
+        : started.request('thread/start', params, 60_000));
       threadId = result.thread.id;
       threadTotal = input.sessionId ? undefined : { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
       if (input.sessionId && (input.opening || input.changed?.includes('prompt'))) {
@@ -531,7 +473,7 @@ function open(ctx: InstanceContext): Instance {
           : 'Hostlet 已撤回此前提供的说明，当前没有新的 Hostlet 说明。';
         await started.request(RESUME_INSTRUCTIONS_METHOD, {
           threadId, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: instructions }] }],
-        }, 60_000).catch(classify);
+        }, 60_000);
       }
       configuredModel = params.model;
       return threadId;
@@ -552,7 +494,7 @@ function open(ctx: InstanceContext): Instance {
           else if (!current.codexId) void end('failed', 'Codex 没有返回回合编号');
         },
         (error) => {
-          if (turn === current) void end('failed', errorText(error), rpcFailure(error));
+          if (turn === current) void end('failed', errorText(error));
         },
       );
     },

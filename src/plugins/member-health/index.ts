@@ -10,6 +10,8 @@ import type {
 const id = 'member-health';
 const api = '/api/' + id;
 const noticePrefix = id + ':';
+/** Failure notices the recovery plugin sent before every failed turn came here; adopted once on start. */
+const legacyPrefix = 'recovery.fail:';
 const string = { type: 'string' } as const;
 const boolean = { type: 'boolean' } as const;
 const attemptFields = { replyId: string, turnId: string };
@@ -20,8 +22,7 @@ const handoffInput = object({ memberId: memberRef, attempts: array(attemptInput)
 
 const packs = {
   zh: {
-    account: '账号或额度',
-    provider: '服务商或模型',
+    failed: '回复失败',
     modelMismatch: '配置模型：{configured} · 实际模型：{actual}',
     pause: '暂停这个成员',
     pauseTitle: '暂停 {member}？',
@@ -37,14 +38,16 @@ const packs = {
     handoffPause: '同时暂停 {member}',
     handoffResult: '已交给 {member} {handed} 项，跳过 {skipped} 项。',
     restart: '再试一次',
+    handoffAll: '全部换成员接手',
+    handoffAllText: '一次交接这一组全部待处置工作；接手成员无法接手的条目会跳过。',
+    restartAll: '全部再试一次',
     retryResult: '已开始 {started} 条，已排队 {queued} 条，跳过 {skipped} 条。',
     original: '原楼的任务',
     stale: '这次失败已处理或已有新的尝试。请刷新后再操作。',
     ineligible: '这个成员无法接手该任务，或无法查看原任务出处。',
   },
   en: {
-    account: 'Account or quota',
-    provider: 'Provider or model',
+    failed: 'Reply failed',
     modelMismatch: 'Configured model: {configured} · Actual model: {actual}',
     pause: 'Pause member',
     pauseTitle: 'Pause {member}?',
@@ -60,6 +63,9 @@ const packs = {
     handoffPause: 'Also pause {member}',
     handoffResult: 'Handed {handed} items to {member}; skipped {skipped}.',
     restart: 'Try again',
+    handoffAll: 'Reassign all',
+    handoffAllText: 'Hands over all pending work in this group at once. Entries the member cannot take are skipped.',
+    restartAll: 'Try all again',
     retryResult: 'Started {started}, queued {queued}, skipped {skipped}.',
     original: 'Original work',
     stale: 'This failure was handled or has a newer attempt. Refresh before continuing.',
@@ -79,7 +85,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
   return {
     name: id,
     title: '成员异常',
-    about: '检测成员的账号、服务商与模型偏差，按成员分组发出通知提示机主处理。',
+    about: '成员回合失败时逐条发通知，按成员分组，提示机主重试、换人或暂停。',
     group: '成员',
     start(ctx) {
       const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
@@ -103,10 +109,9 @@ export default function memberHealthPlugin(home: Home): Plugin {
           || !a2a.worksIn(ref.topicId, ref.memberId) || !a2a.worksIn(ref.topicId, viewerId)) return;
         const turn = a2a.turns(ref.topicId, { turnId: ref.turnId })[0];
         if (!turn) return;
-        const failure = reply.terminal?.status === 'failed' && (turn.failure === 'account' || turn.failure === 'provider') ? turn.failure : undefined;
-        if (!failure) return;
+        if (reply.terminal?.status !== 'failed') return;
         const { dismissed: _dismissed, ...baseRef } = ref;
-        return { ref, issue: { ...baseRef, failure, reason: turn.error, failedAt: turn.endedAt ?? turn.startedAt }, turn, reply, member };
+        return { ref, issue: { ...baseRef, reason: turn.error, failedAt: turn.endedAt ?? turn.startedAt }, turn, reply, member };
       }
       const hasQueuedRetry = ({ topicId, replyId, turnId }: PendingRef) =>
         a2a.queuedRetries(topicId, OWNER_ID).some((retry) => retry.replyId === replyId && retry.turnId === turnId);
@@ -202,8 +207,26 @@ export default function memberHealthPlugin(home: Home): Plugin {
         const groupKey = noticePrefix + memberId;
         const shown = active.filter(({ one: { ref } }) => !ref.dismissed);
         const allAttempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
-        const pauseBody = { attempts: allAttempts };
         const base = api + '/' + encodeURIComponent(memberId);
+        const pause = (member: Member): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body: { attempts: allAttempts }, danger: true, confirm: {
+          title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
+          text: text('pauseText'), textI18n: msg('pauseText'),
+        } });
+        // Offer handoff only when someone can take at least one of the listed attempts.
+        const handoff = (member: Member, refs: PendingRef[], body: { attempts: Attempt[] }, labelKey: 'handoff' | 'handoffAll', textKey: 'handoffText' | 'handoffAllText'): NoticeAction[] => {
+          const selections = selectionsFor(refs);
+          const candidates = members.list().filter((candidate) => selections.some((selection) => canTake(selection, candidate.id)))
+            .map(({ id: value, name: label }) => ({ value, label }));
+          if (!candidates.length) return [];
+          const fields: NoticeField[] = [
+            { name: 'to', label: text('handoffTo'), labelI18n: msg('handoffTo'), options: candidates },
+            { name: 'pause', label: text('handoffPause', { member: member.name }), labelI18n: msg('handoffPause', { member: member.name }), check: true },
+          ];
+          return [{ ...label(labelKey), method: 'POST', path: base + '/handoff', body, confirm: {
+            title: text('handoffTitle', { member: member.name }), titleI18n: msg('handoffTitle', { member: member.name }),
+            text: text(textKey), textI18n: msg(textKey), ok: text('handoffOk'), okI18n: msg('handoffOk'), fields,
+          } }];
+        };
         const desiredKeys = new Set<string>();
         for (const { one: { ref, issue, turn, member }, plans } of shown) {
           const key = noticePrefix + ref.replyId;
@@ -212,29 +235,14 @@ export default function memberHealthPlugin(home: Home): Plugin {
           const itemBody = { attempts: [{ replyId: ref.replyId, turnId: ref.turnId }] };
           const i18nText = ljoin([
             link(topics.get(ref.topicId)!.title, open),
-            msg(issue.failure),
+            msg('failed'),
             ...(issue.reason ? [md(issue.reason)] : []),
             ...(turn.modelMismatch && turn.model ? [msg('modelMismatch', { configured: md(turn.modelMismatch), actual: md(turn.model) })] : []),
             ...plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
           ], ' · ');
-          const selections = selectionsFor([ref]);
-          const candidates = members.list().filter((candidate) => selections.some((selection) => canTake(selection, candidate.id)))
-            .map(({ id: value, name: label }) => ({ value, label }));
-          const handoffFields: NoticeField[] = [
-            { name: 'to', label: text('handoffTo'), labelI18n: msg('handoffTo'), options: candidates },
-            { name: 'pause', label: text('handoffPause', { member: member.name }), labelI18n: msg('handoffPause', { member: member.name }), check: true },
-          ];
           const actions: NoticeAction[] = [
-            { ...label('pause'), method: 'POST', path: base + '/pause', body: pauseBody, danger: true, confirm: {
-              title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
-              text: text('pauseText'), textI18n: msg('pauseText'),
-            } },
-            ...(candidates.length ? [{ ...label('handoff'), method: 'POST', path: base + '/handoff', body: itemBody, confirm: {
-              title: text('handoffTitle', { member: member.name }), titleI18n: msg('handoffTitle', { member: member.name }),
-              text: text('handoffText'), textI18n: msg('handoffText'),
-              ok: text('handoffOk'), okI18n: msg('handoffOk'),
-              fields: handoffFields,
-            } } satisfies NoticeAction] : []),
+            pause(member),
+            ...handoff(member, [ref], itemBody, 'handoff', 'handoffText'),
             { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
           const rendered = i18n.render(i18nText);
@@ -248,6 +256,22 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (!notice.key?.startsWith(noticePrefix)) continue;
           if (notice.group === groupKey && !desiredKeys.has(notice.key)) {
             notices.removeKey(notice.key);
+          }
+        }
+        // The inbox shows group actions from the newest notice in the group, so only that one needs to stay current.
+        // Re-adding it moves its time forward, which keeps it the newest and leaves the older notices' times alone.
+        if (shown.length > 1) {
+          const { member } = shown[0]!.one;
+          const all = { attempts: allAttempts };
+          const groupActions: NoticeAction[] = [
+            pause(member),
+            ...handoff(member, shown.map(({ one: { ref } }) => ref), all, 'handoffAll', 'handoffAllText'),
+            { ...label('restartAll'), method: 'POST', path: base + '/retry', body: all },
+          ];
+          const newest = notices.list().filter((notice) => notice.group === groupKey).reduce<Notice | undefined>((a, b) => !a || b.at > a.at ? b : a, undefined);
+          if (newest && JSON.stringify(newest.groupActions ?? []) !== JSON.stringify(groupActions)) {
+            const { id: _id, at: _at, ...rest } = newest;
+            notices.add({ ...rest, groupActions });
           }
         }
         ctx.runtime.emit('memberHealth.changed', { memberId });
@@ -306,10 +330,10 @@ export default function memberHealthPlugin(home: Home): Plugin {
           }
           failures.sort((a, b) => b.failedAt - a.failedAt);
           const latest = failures[0];
-          return latest ? { state: latest.failure, since: latest.failedAt, failures } : { state: 'ok' as const, failures };
+          return latest ? { state: 'failed' as const, since: latest.failedAt, failures } : { state: 'ok' as const, failures };
         },
       });
-      ctx.effect(entry.group('member_health', '处理成员的账号和服务商异常'));
+      ctx.effect(entry.group('member_health', '处理成员的回合失败'));
       ctx.effect(entry.op({
         name: 'member_health.pause', about: '确认后在所有主题停用该成员。',
         input: batchInput, http: ['POST', api + '/:memberId/pause'],
@@ -402,9 +426,9 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (shuttingDown) return;
         for (const notice of notices.list()) if (notice.key?.startsWith(noticePrefix)) notices.removeKey(notice.key);
       });
-      ctx.note('turn.ended', { title: '发现账号或服务商异常时按成员分组发通知', when: '发现账号或服务商异常时' });
+      ctx.note('turn.ended', { title: '回合失败时发一条通知，按成员分组，带重试、换成员和暂停', when: '成员回合以失败结束时' });
       ctx.on('turn.ended', ({ turn, message }) => {
-        if (!message || (turn.failure !== 'account' && turn.failure !== 'provider')) return;
+        if (!message || turn.status !== 'failed') return;
         const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
         if (!resolve(ref)) return;
         pending.set(ref.replyId, ref);
@@ -444,6 +468,22 @@ export default function memberHealthPlugin(home: Home): Plugin {
       ctx.on('plans.changed', ({ topicIds }) => checkTopics(topicIds));
       const refresh = () => {
         const ids = new Set(saved.map(({ memberId }) => memberId));
+        for (const notice of notices.list()) {
+          if (!notice.key?.startsWith(legacyPrefix)) continue;
+          const replyId = notice.key.slice(legacyPrefix.length);
+          const turnId = notice.actions?.[0]?.body?.turnId, from = notice.from;
+          const topicId = ownerHistory.get(replyId)?.topicId;
+          if (typeof turnId === 'string' && topicId && from.kind === 'member' && !pending.has(replyId)) {
+            const ref = { topicId, memberId: from.id, replyId, turnId };
+            if (resolve(ref)) {
+              pending.set(replyId, ref);
+              ids.add(from.id);
+            }
+          }
+          // A notice this plugin cannot take over keeps its own retry action and stays for the owner to handle.
+          if (pending.has(replyId)) notices.removeKey(notice.key);
+        }
+        if (pending.size !== saved.length) save();
         for (const notice of notices.list()) {
           if (notice.key?.startsWith(noticePrefix)) ids.add((notice.from as { kind: 'member'; id: string }).id);
         }

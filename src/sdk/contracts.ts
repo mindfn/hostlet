@@ -410,7 +410,6 @@ export interface MemberHealthReference extends MemberHealthAttempt {
   planned?: true;
 }
 export interface MemberHealthIssue extends MemberHealthReference {
-  failure: 'account' | 'provider';
   reason: string | null;
   failedAt: number;
 }
@@ -419,7 +418,7 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     memberHealth: {
       /** Pending actionable failures visible to the viewer, newest first. `state`/`since` follow the most recent one. */
-      status(memberId: string, viewerId: string): { state: 'ok' | 'account' | 'provider'; since?: number; failures: MemberHealthIssue[] };
+      status(memberId: string, viewerId: string): { state: 'ok' | 'failed'; since?: number; failures: MemberHealthIssue[] };
     };
   }
   interface Events {

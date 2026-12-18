@@ -68,15 +68,10 @@ export type SavedTurnMeta = {
   replies?: TurnReply[];
   preview?: TurnPreview;
   failure?: TurnFailure;
-  retryAt?: number;
   modelMismatch?: string;
   prior?: PriorBaseline;
   followUpOf?: string;
 };
-
-export function validRetryAt(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
-}
 
 export interface TurnRecord {
   id: string;
@@ -93,10 +88,8 @@ export interface TurnRecord {
   modelMismatch?: string;
   usage: Usage | null;
   error: string | null;
-  /** A class reported by the adapter for this failed attempt. */
+  /** Set when the adapter reported that this attempt's client session cannot continue. */
   failure?: TurnFailure;
-  /** Earliest time (Unix ms) the adapter reported this failed attempt can be retried. */
-  retryAt?: number;
   depth: number;
   startedAt: number;
   endedAt: number | null;

@@ -288,7 +288,7 @@ test('manual seal during first adopted turn does not report kept-binding hint on
     assert.deepEqual(t.instances.sessionEnds(topic.id).map((e) => e.reason), ['sealed']);
     assert.doesNotMatch(turn!.error!, /保留绑定|请手动封存/);
     const notices = await (await fetch(`${t.host.url}/api/notices`)).json() as { key?: string; text?: string }[];
-    const notice = notices.find((n) => n.key === `recovery.fail:${turn!.replyId}`)?.text ?? '';
+    const notice = notices.find((n) => n.key === `member-health:${turn!.replyId}`)?.text ?? '';
     assert.doesNotMatch(notice, /保留绑定|请手动封存/);
   } finally {
     await t.close();

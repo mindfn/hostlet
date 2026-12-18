@@ -703,7 +703,7 @@ test('native logins stay separate through terminal login, model discovery, turns
     assert.equal((await json<Account>(`/api/keys/${one.id}/logout`, {})).loggedIn, false);
     assert.equal(h.members.get(members[0].id)?.key, one.id);
     const failed = await ask(members[0], 'failed');
-    assert.equal(failed.failure, 'account');
+    assert.equal(failed.failure, undefined);
     assert.match(failed.error!, /未登录或登录已失效/);
     const survivor = await ask(members[1], 'completed');
     assert.equal(h.messages.get(survivor.replyId)!.content, two.name);
@@ -715,7 +715,7 @@ test('native logins stay separate through terminal login, model discovery, turns
     assert.equal(existsSync(one.dir), false);
     assert.equal(h.members.get(members[0].id)?.key, one.id);
     const removedFailure = await ask(members[0], 'failed');
-    assert.equal(removedFailure.failure, 'account');
+    assert.equal(removedFailure.failure, undefined);
     assert.match(removedFailure.error!, /所选密钥或账号不在了/);
     assert.equal((await ask(members[1], 'completed')).memberId, members[1].id);
   }
@@ -873,7 +873,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   const cleared = await json<{ loggedIn: boolean }>(`/api/keys/${claudeTokA.id}/logout`, {});
   assert.equal(cleared.loggedIn, false);
   const failedTok = await ask(mTokA, 'failed');
-  assert.equal(failedTok.failure, 'account');
+  assert.equal(failedTok.failure, undefined);
   assert.match(failedTok.error!, /订阅 Token/);
 
   await json(`/api/keys/${claudeTokA.id}/token`, { token: 'sk-ant-oat01-token-A3' });
@@ -881,7 +881,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
 
   // Claude interactive logout clears login status via claude auth logout + checkLogin.
   assert.equal((await json<{ loggedIn: boolean }>(`/api/keys/${claudeLogin.id}/logout`, {})).loggedIn, false);
-  assert.equal((await ask(mLogin, 'failed')).failure, 'account');
+  assert.equal((await ask(mLogin, 'failed')).failure, undefined);
 
   // Remove unused token account cleans secret entry from secrets/keys.json.
   const tempTok = await json<{ id: string }>('/api/keys/accounts', { name: 'TempTok', adapter: 'claude', method: 'token', token: 'sk-ant-temp-delete' });

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Notice } from '../src/core/notices.ts';
-import type { Member, Message, Topic, TurnFailure } from '../src/core/types.ts';
+import type { Member, Message, Topic } from '../src/core/types.ts';
 import { pauseTurnInput, registerTestNotifier, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
@@ -63,11 +63,11 @@ test('a managed account whose adapter was unloaded reports the account remedy on
 
   say(t, topic, missing);
   const failedTurn = await failure(t, topic, missing);
-  assert.equal(failedTurn.failure, 'account');
+  assert.equal(failedTurn.failure, undefined);
   assert.match(failedTurn.error || '', /Missing account/);
   assert.match(failedTurn.error || '', /启用适配器|换用账号/);
   const card = healthCard(t, missing);
-  assert.ok(card, 'the classified credential failure creates a member health card');
+  assert.ok(card, 'the credential failure creates a member health card');
   assert.match(card!.text, /Missing account/);
   assert.match(card!.text, /启用适配器|换用账号/);
 
@@ -101,80 +101,78 @@ test('deleting a credential still referenced by a member reports an account fail
 
   say(t, topic, user);
   const failedTurn = await failure(t, topic, user);
-  assert.equal(failedTurn.failure, 'account');
+  assert.equal(failedTurn.failure, undefined);
   assert.match(failedTurn.error || '', /所选密钥或账号不在了/);
   const card = healthCard(t, user);
   assert.ok(card, 'the dangling credential failure creates a member health card');
   assert.match(card!.text, /所选密钥或账号不在了/);
 });
 
-const pipeCases: ['codex' | 'claude' | 'acp', string, string, TurnFailure | undefined][] = [
-  ['codex', 'codex', 'network', 'network'], ['codex', 'codex', 'account', 'account'],
-  ['codex', 'codex', 'provider', 'provider'], ['codex', 'codex', 'startup-auth', 'account'],
-  ['codex', 'codex', 'unknown', undefined], ['codex', 'codex', 'canceled', undefined],
-  ['claude', 'claude', 'network', 'network'], ['claude', 'claude', 'network-timeout', 'network'], ['claude', 'claude', 'provider', 'provider'],
-  ['claude', 'claude', 'account', 'account'], ['claude', 'claude', 'startup-auth', 'account'],
-  ['claude', 'claude', 'unknown', undefined], ['claude', 'claude', 'success', undefined],
-  ['acp', 'kimi', 'network', 'network'], ['acp', 'opencode', 'provider', 'provider'],
-  ['acp', 'kimi', 'startup-auth', 'account'], ['acp', 'kimi', 'unknown', undefined],
-  ['acp', 'devin', 'devin-rate-limit', 'account'], ['acp', 'devin', 'devin-unavailable', 'provider'],
-  ['acp', 'devin', 'devin-permission', 'account'], ['acp', 'devin', 'devin-unknown', undefined],
+// Whatever the client says about its failure, the host records only that the attempt failed and its wording.
+const pipeCases: ['codex' | 'claude' | 'acp', string, string][] = [
+  ['codex', 'codex', 'network'], ['codex', 'codex', 'account'], ['codex', 'codex', 'provider'], ['codex', 'codex', 'startup-auth'],
+  ['codex', 'codex', 'unknown'], ['codex', 'codex', 'canceled'],
+  ['claude', 'claude', 'network'], ['claude', 'claude', 'network-timeout'], ['claude', 'claude', 'provider'],
+  ['claude', 'claude', 'account'], ['claude', 'claude', 'startup-auth'], ['claude', 'claude', 'unknown'], ['claude', 'claude', 'success'],
+  ['acp', 'kimi', 'network'], ['acp', 'opencode', 'provider'], ['acp', 'kimi', 'startup-auth'], ['acp', 'kimi', 'unknown'],
+  ['acp', 'devin', 'devin-rate-limit'], ['acp', 'devin', 'devin-unavailable'], ['acp', 'devin', 'devin-permission'], ['acp', 'devin', 'devin-unknown'],
 ];
 
 // Keep real pipes sequential, but don't charge every protocol to one test deadline.
-for (const [protocol, expectedRecoveries] of [['codex', 1], ['claude', 1], ['acp', 2]] as const) {
-  test(`real adapter pipes report structured network, account and provider failures including before dispatch: ${protocol}`, async (ctx) => {
+for (const protocol of ['codex', 'claude', 'acp'] as const) {
+  test(`real adapter pipes turn every client failure, including before dispatch, into one member-health notice: ${protocol}`, async (ctx) => {
     const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
     ctx.after(() => t.close());
     await noProbes(t);
-    for (const [index, [wire, adapter, scenario, category]] of pipeCases.entries()) {
+    for (const [index, [wire, adapter, scenario]] of pipeCases.entries()) {
       if (wire !== protocol) continue;
       const member = save(t, 'Client ' + index, protocol, scenario, adapter);
       const topic = t.topics.create({ title: 'Test ' + index });
       say(t, topic, member);
       const turn = await failure(t, topic, member, scenario === 'success' ? 'completed' : scenario === 'canceled' ? 'canceled' : 'failed');
-      assert.equal(turn.failure, category, protocol + '/' + scenario);
+      assert.equal(turn.failure, undefined, protocol + '/' + scenario);
       assert.equal(t.messages.get(turn.replyId)?.turnId, turn.id);
       assert.equal(t.members.get(member.id)?.enabled, true);
       if (scenario === 'startup-auth' && protocol !== 'claude') assert.equal(turn.dispatchedAt, null);
-      assert.equal(!!healthCard(t, member), category === 'account' || category === 'provider');
-      const recoveryCard = cards(t).find((card) => card.key === 'recovery.fail:' + turn.replyId);
-      assert.equal(!!recoveryCard, turn.status === 'failed' && category === undefined, protocol + '/' + scenario);
-      if (recoveryCard) {
-        assert.equal(recoveryCard.open, 'chat-' + topic.id + '/' + turn.replyId);
-        assert.deepEqual(recoveryCard.actions?.[0]?.body, { turnId: turn.id });
+      const card = healthCard(t, member, turn.replyId);
+      assert.equal(!!card, turn.status === 'failed', protocol + '/' + scenario);
+      if (card) {
+        assert.equal(card.group, 'member-health:' + member.id);
+        assert.equal(card.open, 'chat-' + topic.id + '/' + turn.replyId);
+        if (turn.error) assert.ok(card.text.includes(turn.error.split('\n')[0]!), protocol + '/' + scenario + ' keeps the original wording');
+        assert.deepEqual(card.actions!.at(-1)!.body, { attempts: [{ replyId: turn.replyId, turnId: turn.id }] });
       }
     }
-    assert.equal(cards(t).some((card) => card.key === 'recovery.outage'), false);
-    assert.equal(cards(t).filter((card) => card.key?.startsWith('recovery.')).length, expectedRecoveries);
+    assert.equal(cards(t).some((card) => card.key?.startsWith('recovery.')), false);
     const hostLog = readFileSync(join(t.home, 'logs', 'host.log'), 'utf8');
-    if (protocol === 'acp') assert.match(hostLog, /unclassified prompt rpc error \(code=-32603 data=\{"cognition\.ai\/errorKind":"unknown"\}\)/);
-    assert.doesNotMatch(hostLog, /unclassified prompt rpc error.*resource_exhausted/);
+    if (protocol === 'acp') assert.match(hostLog, /prompt rpc error \(code=-32603 data=\{"cognition\.ai\/errorKind":"unknown"\}\)/);
   });
 }
 
-test('adapter rate-limit metadata reaches turn records end to end', async (ctx) => {
-  const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
+test('legacy recovery failure notices are taken over on restart; ones that cannot be taken over stay as they were', async (ctx) => {
+  let t = await testHost();
   ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]', maxWaitMinutes: '0' } });
-
-  const codex = save(t, 'Codex', 'codex', 'account-cooldown');
-  const codexTopic = t.topics.create({ title: 'Codex cooldown metadata' });
-  const codexStarted = Date.now();
-  say(t, codexTopic, codex);
-  const codexTurn = await failure(t, codexTopic, codex);
-  assert.equal(codexTurn.failure, 'account');
-  assert.ok(codexTurn.retryAt !== undefined && codexTurn.retryAt >= codexStarted + 55_000 && codexTurn.retryAt <= Date.now() + 61_000,
-    'codex reset-at metadata becomes a millisecond retryAt: ' + codexTurn.retryAt);
-
-  const devin = save(t, 'Devin', 'acp', 'devin-rate-limit-cooldown', 'devin');
-  const devinTopic = t.topics.create({ title: 'ACP cooldown metadata' });
-  const devinStarted = Date.now();
-  say(t, devinTopic, devin);
-  const devinTurn = await failure(t, devinTopic, devin);
-  assert.equal(devinTurn.failure, 'account');
-  assert.ok(devinTurn.retryAt !== undefined && devinTurn.retryAt >= devinStarted + 55_000 && devinTurn.retryAt <= Date.now() + 61_000,
-    'the AcpClient retryAt hook reaches the turn record: ' + devinTurn.retryAt);
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'unknown');
+  const topic = t.topics.create({ title: 'Legacy floor' });
+  say(t, topic, ann);
+  const failed = await failure(t, topic, ann);
+  const home = t.home;
+  await t.close(true);
+  // Rewind to what the previous version left behind: no member-health record, a recovery card per failure.
+  writeFileSync(join(home, 'plugins', 'member-health', 'pending.json'), '[]');
+  const noticesFile = join(home, 'plugins', 'notices', 'notices.json');
+  const legacy = (replyId: string, turnId: string) => ({
+    id: 'ntc_legacy_' + replyId, key: 'recovery.fail:' + replyId, from: { kind: 'member', id: ann.id }, text: 'old card ' + replyId,
+    actions: [{ label: '重试', method: 'POST', path: '/api/topics/' + topic.id + '/turns/' + replyId + '/retry', body: { turnId } }], at: 1,
+  });
+  writeFileSync(noticesFile, JSON.stringify([legacy(failed.replyId, failed.id), legacy('msg_gone', 'turn_gone')]));
+  t = await testHost(home);
+  const card = healthCard(t, ann, failed.replyId);
+  assert.ok(card, 'the adoptable legacy failure becomes a member-health notice');
+  assert.equal(card.group, 'member-health:' + ann.id);
+  assert.equal(cards(t).some(({ key }) => key === 'recovery.fail:' + failed.replyId), false);
+  assert.ok(cards(t).find(({ key }) => key === 'recovery.fail:msg_gone'), 'a legacy notice that cannot be taken over is kept');
 });
 
 test('member cards, the real plan board and batch handoff share the settled attempts', async (ctx) => {
@@ -209,6 +207,11 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.equal(annCards.length, 2, 'each visible failure emits its own notice sharing the member group');
   assert.deepEqual(annCards.map((card) => card.key), ['member-health:' + first.replyId, 'member-health:' + second.replyId]);
   assert.deepEqual(annCards.map((card) => card.group), ['member-health:' + ann.id, 'member-health:' + ann.id]);
+  const [olderCard, newestCard] = [...annCards].sort((x, y) => x.at - y.at);
+  assert.equal(olderCard!.groupActions, undefined, 'only the newest notice in a group carries the group actions');
+  assert.deepEqual(newestCard!.groupActions!.map(({ label }) => label), ['暂停这个成员', '全部换成员接手', '全部再试一次']);
+  const bothAttempts = { attempts: [first, second].map((turn) => ({ replyId: turn.replyId, turnId: turn.id })) };
+  assert.deepEqual(newestCard!.groupActions!.map(({ body }) => body), [bothAttempts, bothAttempts, bothAttempts]);
   const firstCard = healthCard(t, ann, first.replyId)!;
   const secondCard = healthCard(t, ann, second.replyId)!;
   assert.equal(firstCard.open, `chat-${a.id}/${first.replyId}`);
@@ -221,7 +224,7 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.deepEqual(health.status(pat.id, owner.id), { state: 'ok', failures: [] }, 'no pending failures is a plain ok status');
   const annStatus = health.status(ann.id, owner.id);
   assert.deepEqual(annStatus.failures.map((one) => one.replyId), [second.replyId, first.replyId], 'failures are newest first');
-  assert.equal(annStatus.state, annStatus.failures[0]!.failure, 'state follows the most recent visible failure');
+  assert.equal(annStatus.state, 'failed');
   assert.equal(annStatus.since, annStatus.failures[0]!.failedAt, 'since is the most recent visible failure time');
   assert.equal(health.status(ann.id, excluded.id).failures.find((one) => one.replyId === second.replyId), undefined,
     'a viewer outside the topic does not see its failure');
@@ -802,7 +805,7 @@ test('a member health issue blocks the member\'s other idle plans, suppresses re
   await new Promise((resolve) => setTimeout(resolve, 150));
 
   const health = t.host.runtime.get('memberHealth');
-  assert.equal(health.status(ann.id, owner.id).state, 'account');
+  assert.equal(health.status(ann.id, owner.id).state, 'failed');
   assert.equal(health.status(ann.id, excluded.id).failures[0]?.topicId, topicA.id);
 
   const board = await api<(Plan & { state: string; reminder?: string })[]>(t, 'GET', '/api/plans');
@@ -848,8 +851,8 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(healthCard(t, ann), undefined);
 
   // Dismissing the inbox notice must NOT clear the underlying health fact or let due plans auto-start on a failing member.
-  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider');
-  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).failures.find((one) => one.topicId === topic.id && one.replyId === first.replyId && one.turnId === first.id)?.failure, 'provider',
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed');
+  assert.ok(t.host.runtime.get('memberHealth').status(ann.id, owner.id).failures.find((one) => one.topicId === topic.id && one.replyId === first.replyId && one.turnId === first.id),
     'dismissing the notice keeps the failure blocking');
   await api(t, 'PATCH', '/api/plans/' + duePlan.id, { title: 'Due auto-start edited' });
   await new Promise((resolve) => setTimeout(resolve, 150));
@@ -865,13 +868,13 @@ test('manually deleting or clearing a member-health notice hides the card withou
 
   await api(t, 'POST', '/api/plugins/member-health/reload');
   assert.equal(healthCard(t, ann), undefined);
-  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed');
 
   const home = t.home;
   await t.close(true);
   t = await testHost(home);
   assert.equal(healthCard(t, ann), undefined);
-  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed');
   await api(t, 'PATCH', '/api/plans/' + duePlan.id, { title: 'Due auto-start after restart' });
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal((await api<(Plan & { state: string })[]>(t, 'GET', '/api/plans')).find((entry) => entry.id === duePlan.id)?.state, 'later');
@@ -891,7 +894,7 @@ test('manually deleting or clearing a member-health notice hides the card withou
   const clearGroup = await fetch(t.host.url + '/api/notices?group=' + encodeURIComponent('member-health:' + ann.id), { method: 'DELETE' });
   assert.equal(clearGroup.status, 200);
   assert.equal(healthCards(t, ann).length, 0, 'group delete hides all open failures for Ann');
-  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider', 'group delete preserves member health status');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed', 'group delete preserves member health status');
 
   // Clear-all (DELETE /api/notices) also permanently dismisses every active member-health notice while preserving memberIssue.
   say(t, topic, bob);
@@ -901,7 +904,7 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(clear.status, 200);
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(healthCard(t, bob), undefined);
-  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, owner.id).state, 'account');
+  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, owner.id).state, 'failed');
   t.topics.update(topic.id, { title: 'After clear all' });
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(healthCard(t, bob), undefined);

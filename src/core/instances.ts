@@ -790,10 +790,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const pieces = await ctx.runtime.serialBy('session.init', { topicId, member });
       const servers = await ctx.runtime.serialBy('session.mcp', { topicId, member });
       const extras = await ctx.runtime.serialBy('session.input', { topicId, member });
-      const keyInput = await keyOf(member.adapter, member.key).catch((error) => {
-        if (error instanceof HttpError && error.status === 404) throw new TurnFailureError('account', error);
-        throw error;
-      });
+      const keyInput = await keyOf(member.adapter, member.key);
       const resolvedMemberEnv = config.resolveMemberEnv(member.env ?? {});
       const memberEnv = resolvedMemberEnv.env;
       const redactions = [...new Set(resolvedMemberEnv.redactions)];
@@ -992,7 +989,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const open = async (sessionId: string | undefined, opening: boolean): Promise<Handle> => {
           const adapter = adapterOf(member.adapter);
           if (!adapter) {
-            // A missing member adapter can hide the credential's own classified failure; resolve a named credential first.
+            // A missing member adapter can hide the credential's own failure; resolve a named credential first.
             if (member.key) await resolveKey(member.key);
             throw new Error(`成员 ${member.name} 用的适配器 ${member.adapter} 没有加载`);
           }
@@ -1086,11 +1083,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
             const currentSaved = sessionRow(topicId, memberId);
             if (currentSaved?.session_id !== sessionId) throw error;
             if (adopted) {
-              throw new TurnFailureError('session', new Error(appendSessionFailureHint(error.message, ADOPTED_SESSION_FAILURE_HINT), { cause: error }), error.retryAt, sessionId);
+              throw new TurnFailureError('session', new Error(appendSessionFailureHint(error.message, ADOPTED_SESSION_FAILURE_HINT), { cause: error }), sessionId);
             }
             clearSession(topicId, memberId);
             recordSessionEnd(topicId, memberId, sessionId, 'session', saved?.adapter ?? member.adapter);
-            throw new TurnFailureError('session', new Error(appendSessionFailureHint(error.message, AUTO_SEALED_SESSION_HINT), { cause: error }), error.retryAt, sessionId);
+            throw new TurnFailureError('session', new Error(appendSessionFailureHint(error.message, AUTO_SEALED_SESSION_HINT), { cause: error }), sessionId);
           }
           // A session taken in from outside that cannot be continued is said so, not quietly replaced by a new one.
           if (!(error instanceof SessionGoneError) || !sessionId || adopted || topic.deletedAt || topic.archivedAt !== null

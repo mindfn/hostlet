@@ -51,6 +51,11 @@ export interface Notice {
   key?: string;
   /** Optional grouping key so the inbox automatically folds notices sharing the same group together. */
   group?: string;
+  /**
+   * Actions for the whole group, shown on the folded group row when 2+ notices share `group`. The inbox reads them
+   * from the newest notice that carries them, so the sender keeps that notice current. A lone notice shows only `actions`.
+   */
+  groupActions?: NoticeAction[];
   at: number;
 }
 

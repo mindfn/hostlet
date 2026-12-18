@@ -17,7 +17,7 @@ import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import { recoveryPlugin } from '../src/plugins/recovery/index.ts';
 import { networkReachable, parseEndpoints } from '../src/plugins/recovery/probe.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { testDirectory, testHost, until } from './helpers.ts';
+import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 // Exercise the process/home precedence without sending requests through the developer's real proxy.
 const proxyVars = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'];
@@ -127,9 +127,9 @@ test('probes stop slow sources on the first HTTP response and time out when all 
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type Call = { topicId: string; input: TurnInput; emit: InstanceContext['emit'] };
-type Status = { outage: boolean; lastProbeAt: number | null; nextProbeAt: number | null; items: { replyId: string; turnId: string }[]; cooldowns: { replyId: string; turnId: string; retryAt?: number }[] };
+type Status = { outage: boolean; lastProbeAt: number | null; nextProbeAt: number | null; items: { replyId: string; turnId: string }[] };
 const owner = { kind: 'member', id: 'owner' } as const;
-const failKey = (id: string) => 'recovery.fail:' + id;
+const failKey = (id: string) => 'member-health:' + id;
 const manifestDir = fileURLToPath(new URL('../src/plugins/recovery', import.meta.url));
 const api = async <T>(host: Host, method: string, path: string, body?: Record<string, unknown>): Promise<T> => {
   const response = await fetch(host.host.url + path, { method, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
@@ -141,9 +141,10 @@ const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.js
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
   t.host.runtime.get('notices').list().find((item) => item.group === 'member-health:' + memberId);
+const retryAction = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/retry'))!;
 const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'completed') => {
   emit({ type: 'text', turn: input.turnId, delta: 'partial reply' });
-  emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: 'network timeout', failure: 'network' } : {}) });
+  emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: 'network timeout' } : {}) });
 };
 function controlled(calls: Call[]): Plugin {
   return {
@@ -161,6 +162,10 @@ function controlled(calls: Call[]): Plugin {
 async function fixture(options: NonNullable<Parameters<typeof recoveryPlugin>[2]>, home = testDirectory('recovery-fixture-')) {
   const calls: Call[] = [];
   writeJson(join(home, 'settings.json'), { 'plugins.disabled': ['recovery'] });
+  // The probe is injected; endpoints only need to be present so that probing is on.
+  if (!readJson<{ endpoints?: unknown }>(join(home, 'plugins', 'recovery', 'settings.json'), {}).endpoints) {
+    writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/injected'] });
+  }
   const t = await testHost(home, [controlled(calls)]);
   await t.host.runtime.unload('recovery');
   const { manifest } = readPluginPackage(manifestDir);
@@ -222,18 +227,22 @@ test('plans observe the exact attempt waiting for network recovery and leave unc
   const { emit, input } = calls[2]!;
   const secondReplyId = t.a2a.live(home.id)[0]!.messageId;
   emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: 'provider quota exceeded' });
-  await until(() => !!notice(t, 'plans.item:' + second), 'the unclassified failure to appear as blocked');
+  // The network answers, so this failure is not recovery's: it stays with the member-health notice for the owner.
+  await until(() => !t.host.runtime.get('recovery').waiting(secondReplyId, input.turnId), 'the reachable probe to release the failure');
+  for (let tries = 0; (await plan(second)).activity?.kind !== 'blocked'; tries++) {
+    if (tries > 300) throw new Error('timed out waiting for the failure to appear as blocked');
+    await sleep(10);
+  }
   assert.deepEqual((await plan(second)).activity, { kind: 'blocked', reason: 'failure', detail: 'provider quota exceeded' });
-  assert.equal((await plan(first)).activity, undefined, 'the recovered assignment remains in progress after its acknowledgment');
-  assert.match(notice(t, 'plans.item:' + second)!.text, /Provider quota/);
+  assert.notEqual((await plan(first)).activity?.kind, 'recovering', 'the recovered assignment is no longer waiting for the network');
   const failCard = notice(t, failKey(secondReplyId));
-  assert.ok(failCard, 'the unclassified failure also notifies the inbox');
+  assert.ok(failCard, 'the failure notifies the inbox through member health');
   assert.equal(failCard.open, 'chat-' + home.id + '/' + secondReplyId);
-  assert.deepEqual(failCard.actions?.[0]?.body, { turnId: input.turnId });
-  assert.equal(t.host.runtime.get('recovery').waiting(secondReplyId, input.turnId), false);
+  assert.equal(failCard.group, 'member-health:' + ann.id);
+  assert.equal(calls.length, 3, 'a failure with the network up is not retried automatically');
 });
 
-test('one reachable probe retries lightweight network failures on their original replies without an inbox alert', async (ctx) => {
+test('a reachable probe leaves failures to member health: no automatic retry, no recovery card', async (ctx) => {
   const checked = Promise.withResolvers<boolean>();
   const signals: AbortSignal[] = [];
   const { t, calls } = await fixture({ probe({ signal }) { signals.push(signal); return checked.promise; } });
@@ -244,27 +253,22 @@ test('one reachable probe retries lightweight network failures on their original
   const second = await reply(t, calls, b.id, ann, 'failed');
   const credential = { member: ann, topicId: a.id };
   const entry = t.host.runtime.get('entry');
-  assert.deepEqual(await entry.invoke('recovery.status', {}, credential), { outage: false, lastProbeAt: null, nextProbeAt: null, items: [], cooldowns: [] });
+  assert.deepEqual(await entry.invoke('recovery.status', {}, credential), { outage: false, lastProbeAt: null, nextProbeAt: null, items: [] });
   await assert.rejects(entry.invoke('recovery.probe', {}, credential), { status: 403 });
-  const checking = entry.invoke('recovery.probe', {}) as Promise<{ reachable: boolean }>;
-  assert.equal(signals.length, 1);
-  assert.equal(notice(t, failKey(first.messageId)), undefined);
+  assert.equal(signals.length, 1, 'concurrent failures share one probe');
+  assert.ok(t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'the failure waits for the probe');
   checked.resolve(true);
-  assert.equal((await checking).reachable, true);
-  await until(() => calls.length === 4, 'both retries to start in their original replies');
+  await until(() => !t.host.runtime.get('recovery').waiting(second.messageId, second.turnId), 'the reachable probe to release both');
+  assert.equal(t.host.runtime.get('recovery').gaveUp(first.messageId, first.turnId), true);
   assert.deepEqual((await status(t)).items, []);
-  assert.equal(signals.length, 1);
   assert.equal(notice(t, 'recovery.outage'), undefined);
-  assert.equal(notice(t, failKey(second.messageId)), undefined);
-  assert.equal(t.a2a.live(a.id)[0]?.messageId, first.messageId);
-  assert.equal(t.a2a.live(b.id)[0]?.messageId, second.messageId);
-  finish(calls[2]!, 'failed');
-  finish(calls[3]!, 'completed');
+  await sleep(40);
+  assert.equal(calls.length, 2, 'nothing is retried automatically');
+  assert.ok(notice(t, failKey(first.messageId)), 'the first failure keeps its member-health notice');
+  assert.ok(notice(t, failKey(second.messageId)), 'the second failure keeps its member-health notice');
+  assert.equal(t.host.runtime.get('notices').list().filter((item) => item.key?.startsWith('recovery.')).length, 0);
   const canceled = await reply(t, calls, a.id, ann, 'canceled');
-  const hidden = await reply(t, calls, a.id, ann, 'failed', [ann.id]);
   assert.equal(notice(t, failKey(canceled.messageId)), undefined);
-  assert.equal(notice(t, failKey(hidden.messageId)), undefined);
-  assert.equal(signals.length, 1);
   assert.equal(t.messages.get(first.messageId)?.terminal?.status, 'failed');
 });
 
@@ -301,8 +305,8 @@ test('a confirmed outage polls and retries each reply once across staggered memb
   finish(calls[3]!, 'failed');
   await until(() => calls.length === 6, 'the queued second reply to start');
   assert.equal(t.a2a.live(a.id)[0]?.messageId, second.messageId);
-  assert.equal(notice(t, failKey(first.messageId)), undefined);
-  assert.equal(checks, countAtRecovery, 'the exhausted attempt retains manual retry in its original reply');
+  assert.ok(notice(t, failKey(first.messageId)), 'the failed retry is left to member health for manual handling');
+  assert.equal(checks, countAtRecovery, 'the exhausted attempt is not probed again');
   finish(calls[4]!, 'completed');
   finish(calls[5]!, 'completed');
   assert.deepEqual(readJson<{ retryCounts: object }>(pendingFile(t), { retryCounts: {} }).retryCounts, { [first.messageId]: 1 });
@@ -400,7 +404,7 @@ test('a recovery probe notifies connected consoles when the last probe time chan
   assert.equal((await status(t)).lastProbeAt, probe.lastProbeAt);
 });
 
-test('the bundled configuration reload replaces endpoints and turns pending alerts back into individual cards', async (test) => {
+test('the bundled configuration reload replaces endpoints and leaves pending replies to member health', async (test) => {
   const calls: Call[] = [];
   let reachable = false, visits = 0;
   const port = await listen(test, createServer((req, res) => {
@@ -426,7 +430,7 @@ test('the bundled configuration reload replaces endpoints and turns pending aler
   assert.equal(notice(t, 'recovery.outage'), undefined);
   assert.deepEqual((await status(t)).items, []);
   const next = await reply(t, calls, topic.id, ann, 'failed');
-  assert.equal(notice(t, failKey(next.messageId)), undefined);
+  assert.ok(notice(t, failKey(next.messageId)), 'with automatic retry off, member health still notifies');
   assert.equal(t.messages.get(next.messageId)?.terminal?.status, 'failed');
   assert.equal(visits, 1);
 
@@ -439,9 +443,8 @@ test('the bundled configuration reload replaces endpoints and turns pending aler
   await t.close();
 });
 
-test('unclassified failures alert the inbox without probing and clear on retry, queue, delete, archive, roster or disable', async (ctx) => {
-  let probes = 0;
-  const { t, calls } = await fixture({ probe: async () => { probes++; return false; }, backoffMs: [10_000] });
+test('every failure gets one member-health notice that clears on retry, queue, delete, archive, roster or disable', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => true, backoffMs: [10_000] });
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'recovery-test' });
@@ -454,26 +457,28 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
     const live = t.a2a.live(topicId).find((item) => item.memberId === member.id)!;
     return { call: calls[start]!, messageId: live.messageId, turnId: live.turnId };
   };
+  const released = (replyId: string, turnId: string) =>
+    until(() => !t.host.runtime.get('recovery').waiting(replyId, turnId), 'the reachable probe to release the failure');
 
-  // 1. An explicit unclassified failure -> inbox notice with jump + retry, no probe.
+  // 1. Any failure -> one notice grouped by member, with jump, pause and retry; no recovery card when the network is up.
   const emptyTurn = await startTurn(topic.id, ann);
   emptyTurn.call.emit({ type: 'turn_end', turn: emptyTurn.turnId, outcome: 'failed', error: 'client stopped' });
   const emptyCard = notice(t, failKey(emptyTurn.messageId));
   assert.ok(emptyCard);
   assert.deepEqual(emptyCard.from, { kind: 'member', id: ann.id });
+  assert.equal(emptyCard.group, 'member-health:' + ann.id);
   assert.equal(emptyCard.open, 'chat-' + topic.id + '/' + emptyTurn.messageId);
   assert.match(emptyCard.text, /client stopped/);
-  assert.equal(emptyCard.actions?.length, 1);
-  assert.equal(emptyCard.actions![0]!.method, 'POST');
-  assert.equal(emptyCard.actions![0]!.path, '/api/topics/' + encodeURIComponent(topic.id) + '/turns/' + encodeURIComponent(emptyTurn.messageId) + '/retry');
-  assert.deepEqual(emptyCard.actions![0]!.body, { turnId: emptyTurn.turnId });
-  assert.equal(probes, 0);
+  const retry = retryAction(emptyCard);
+  assert.equal(retry.path, '/api/member-health/' + encodeURIComponent(ann.id) + '/retry');
+  assert.deepEqual(retry.body, { attempts: [{ replyId: emptyTurn.messageId, turnId: emptyTurn.turnId }] });
+  assert.ok(emptyCard.actions!.some((action) => action.path?.endsWith('/pause')));
+  await released(emptyTurn.messageId, emptyTurn.turnId);
   assert.deepEqual((await status(t)).items, []);
   assert.equal(notice(t, 'recovery.outage'), undefined);
-  assert.equal(t.host.runtime.get('recovery').waiting(emptyTurn.messageId, emptyTurn.turnId), false);
 
   // Clicking the retry action starts a retry and clears the notice; failing again replaces it with the new turnId.
-  await api(t, 'POST', emptyCard.actions![0]!.path!, emptyCard.actions![0]!.body);
+  await api(t, 'POST', retry.path!, retry.body);
   await until(() => calls.length === 2, 'manual retry to dispatch');
   assert.equal(notice(t, failKey(emptyTurn.messageId)), undefined);
   const retriedTurnId = calls[1]!.input.turnId;
@@ -481,12 +486,13 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
   const replacedCard = notice(t, failKey(emptyTurn.messageId));
   assert.ok(replacedCard);
   assert.match(replacedCard.text, /unknown crash/);
-  assert.deepEqual(replacedCard.actions?.[0]?.body, { turnId: retriedTurnId });
+  assert.deepEqual(retryAction(replacedCard).body, { attempts: [{ replyId: emptyTurn.messageId, turnId: retriedTurnId }] });
+  await released(emptyTurn.messageId, retriedTurnId);
 
   // While the member is busy on another turn, retrying queues the attempt and immediately clears the notice.
   const busyTurn = await startTurn(topic.id, ann);
-  const queued = await api<{ queued?: { replyId: string; turnId: string } }>(t, 'POST', replacedCard.actions![0]!.path!, replacedCard.actions![0]!.body);
-  assert.equal(queued.queued?.replyId, emptyTurn.messageId);
+  const queued = await api<{ queued: string[] }>(t, 'POST', retryAction(replacedCard).path!, retryAction(replacedCard).body);
+  assert.deepEqual(queued.queued, [emptyTurn.messageId]);
   assert.equal(notice(t, failKey(emptyTurn.messageId)), undefined);
   finish(busyTurn.call, 'completed');
   await until(() => calls.length === 4, 'queued retry to run after busy turn finishes');
@@ -494,7 +500,7 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
   await until(() => t.a2a.live(topic.id).length === 0, 'queued retry to complete');
   assert.equal(notice(t, failKey(emptyTurn.messageId)), undefined);
 
-  // 2. Hidden & canceled turns never produce a notice; account/provider stay with member-health only.
+  // 2. Hidden & canceled turns never produce a notice.
   const hidden = await startTurn(topic.id, ann, [ann.id]);
   hidden.call.emit({ type: 'turn_end', turn: hidden.turnId, outcome: 'failed', error: 'secret error' });
   assert.equal(notice(t, failKey(hidden.messageId)), undefined);
@@ -502,14 +508,6 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
   const canceled = await startTurn(topic.id, ann);
   canceled.call.emit({ type: 'turn_end', turn: canceled.turnId, outcome: 'canceled' });
   assert.equal(notice(t, failKey(canceled.messageId)), undefined);
-
-  const providerFail = await startTurn(topic.id, ann);
-  providerFail.call.emit({ type: 'turn_end', turn: providerFail.turnId, outcome: 'failed', error: 'model missing', failure: 'provider' });
-  assert.equal(notice(t, failKey(providerFail.messageId)), undefined);
-
-  const accountFail = await startTurn(topic.id, ann);
-  accountFail.call.emit({ type: 'turn_end', turn: accountFail.turnId, outcome: 'failed', error: 'quota exhausted', failure: 'account' });
-  assert.equal(notice(t, failKey(accountFail.messageId)), undefined);
 
   // 3. Deleting the failed message clears the notice.
   const deletedTurn = await startTurn(topic.id, ann);
@@ -547,11 +545,9 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
   assert.ok(notice(t, failKey(disableTurn.messageId)));
   t.members.save({ id: bob.id, name: bob.name, handle: bob.handle, adapter: bob.adapter, enabled: false });
   assert.equal(notice(t, failKey(disableTurn.messageId)), undefined);
-
-  assert.equal(probes, 0, 'unclassified failures never trigger connectivity probes');
 });
 
-test('unclassified failure alerts still appear when autoRetry is off and survive plugin reload', async (ctx) => {
+test('failure notices still appear when autoRetry is off and survive a recovery reload', async (ctx) => {
   const calls: Call[] = [];
   const t = await testHost(undefined, [controlled(calls)]);
   ctx.after(() => t.close());
@@ -567,36 +563,32 @@ test('unclassified failure alerts still appear when autoRetry is off and survive
   // Reloading recovery preserves the valid notice.
   await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { probeTimeoutSeconds: '3' } });
   assert.ok(notice(t, failKey(messageId)));
-  assert.deepEqual(notice(t, failKey(messageId))!.actions?.[0]?.body, { turnId });
+  assert.deepEqual(retryAction(notice(t, failKey(messageId))!).body, { attempts: [{ replyId: messageId, turnId }] });
 });
 
-test('unclassified failures during an active network outage stay separate from outage recovery', async (ctx) => {
+test('a failure during an active outage joins the wait without another probe and retries when the network returns', async (ctx) => {
   let reachable = false, probes = 0;
   const { t, calls } = await fixture({ probe: async () => { probes++; return reachable; }, backoffMs: [60_000] });
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const topic = t.topics.create({ title: 'Outage mix' });
+  const other = t.topics.create({ title: 'Outage mix 2' });
 
   const netTurn = await reply(t, calls, topic.id, ann, 'failed');
   await until(() => !!notice(t, 'recovery.outage'), 'network outage to be confirmed');
   const probesBefore = probes;
+  const later = await reply(t, calls, other.id, ann, 'failed');
+  await untilStatus(t, (value) => value.items.length === 2, 'the later failure to join the outage');
+  assert.equal(probes, probesBefore, 'the outage polls on its own schedule');
+  assert.ok(notice(t, failKey(later.messageId)), 'member health notifies while recovery waits');
 
-  // An unclassified failure during outage gets its own inbox card and does not join outage pending or trigger probes.
-  t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'unclassified during outage' });
-  await until(() => calls.length === 2, 'second turn to reach client');
-  const unclassLive = t.a2a.live(topic.id)[0]!;
-  calls[1]!.emit({ type: 'turn_end', turn: unclassLive.turnId, outcome: 'failed', error: 'tool crash' });
-  assert.ok(notice(t, failKey(unclassLive.messageId)));
-  assert.equal(probes, probesBefore);
-  assert.deepEqual((await status(t)).items.map((item) => item.replyId), [netTurn.messageId]);
-
-  // When connectivity returns, only the network failure is auto-retried; the unclassified card remains untouched.
   reachable = true;
   await api(t, 'POST', '/api/recovery/probe');
-  await until(() => calls.length === 3, 'network failure to auto-retry');
-  assert.equal(t.a2a.live(topic.id)[0]?.messageId, netTurn.messageId);
-  assert.ok(notice(t, failKey(unclassLive.messageId)));
+  await until(() => calls.length === 4, 'both failures to retry in place');
+  assert.equal(notice(t, failKey(netTurn.messageId)), undefined, 'the automatic retry clears the notice');
+  assert.equal(notice(t, failKey(later.messageId)), undefined);
   finish(calls[2]!, 'completed');
+  finish(calls[3]!, 'completed');
 });
 
 test('manually deleting recovery outage notice survives polls, plugin reload, and host restart until a new failure joins', async (ctx) => {
@@ -661,8 +653,8 @@ const untilStatus = async (t: Host, check: (value: Status) => boolean, message: 
     await sleep(10);
   }
 };
-const failTurn = ({ input, emit }: Call, failure: 'network' | 'account' | 'provider' | undefined, error: string, retryAt?: number) => {
-  emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error, ...(failure ? { failure } : {}), ...(retryAt ? { retryAt } : {}) });
+const failTurn = ({ input, emit }: Call, error: string) => {
+  emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error });
 };
 async function startInThread(t: Host, calls: Call[], topicId: string, member: Member, content = 'work in a floor') {
   const start = calls.length;
@@ -672,101 +664,7 @@ async function startInThread(t: Host, calls: Call[], topicId: string, member: Me
   return { root, call: calls[start]!, messageId: live.messageId, turnId: live.turnId };
 }
 
-test('a rate-limit cooldown survives reload and restart, retries once at retryAt, and does not loop', async (ctx) => {
-  const calls: Call[] = [];
-  let t = await testHost(undefined, [controlled(calls)]);
-  let closeCurrent = async () => { await t.close(); };
-  ctx.after(() => closeCurrent());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Cooldown lifecycle' });
-  const source = t.messages.publish({ topicId: topic.id, from: owner, content: 'Assigned cooldown work' });
-  type PlanView = { id: string; activity?: { kind: string; reason: string } };
-  const plan = await api<PlanView>(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Cooldown work', message: source.id });
-  await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: topic.id, member: ann.id });
-  await until(() => calls.length === 1, 'the assigned turn to start');
-  const live = t.a2a.live(topic.id)[0]!;
-  const retryAt = Date.now() + 1200;
-  failTurn(calls[0]!, 'account', 'quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(live.messageId, live.turnId), 'cooldown to be registered');
-  const cooling = (await status(t)).cooldowns;
-  assert.equal(cooling.length, 1);
-  assert.equal(cooling[0]!.replyId, live.messageId);
-  assert.equal(cooling[0]!.retryAt, retryAt);
-  assert.deepEqual((await status(t)).items, []);
-  assert.equal(notice(t, failKey(live.messageId)), undefined);
-  assert.equal(t.a2a.turns(topic.id, { turnId: live.turnId })[0]?.retryAt, retryAt);
-  const board = async () => (await api<PlanView[]>(t, 'GET', '/api/plans')).find((item) => item.id === plan.id)!;
-  assert.deepEqual((await board()).activity, { kind: 'recovering', reason: 'recovery' });
-  assert.equal(readJson<{ cooldowns?: unknown[] }>(pendingFile(t), { cooldowns: [] }).cooldowns?.length, 1);
-
-  await api(t, 'POST', '/api/plugins/recovery/reload');
-  await until(() => t.host.runtime.get('recovery').waiting(live.messageId, live.turnId), 'cooldown to survive plugin reload');
-  assert.equal((await status(t)).cooldowns.length, 1);
-
-  assert.equal(calls.length, 1, 'the cooldown does not fire before restart');
-  const home = t.home;
-  await t.close(true);
-  t = await testHost(home, [controlled(calls)]);
-  closeCurrent = async () => { await t.close(); };
-  await until(() => calls.length === 2, 'the cooled-down attempt to retry after restart', 8000);
-  assert.equal(t.a2a.live(topic.id)[0]?.messageId, live.messageId);
-  assert.equal(t.host.runtime.get('recovery').gaveUp(live.messageId, live.turnId), false);
-  const retried = t.a2a.live(topic.id)[0]!;
-  await until(() => !memberNotice(t, ann.id), 'member-health card to clear when the retry starts');
-
-  failTurn(calls[1]!, 'account', 'quota still exhausted', Date.now() + 100);
-  await until(() => !!memberNotice(t, ann.id), 'the second failure to return to member-health');
-  await sleep(150);
-  assert.equal(calls.length, 2, 'the exhausted automatic retry count does not loop');
-  assert.deepEqual((await status(t)).cooldowns, []);
-  assert.equal(t.host.runtime.get('recovery').gaveUp(retried.messageId, retried.turnId), true);
-});
-
-test('rate-limit cooldown is skipped beyond maxWaitMinutes, when timed waits are off, or when autoRetry is off', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]', maxWaitMinutes: '1' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Cooldown eligibility' });
-  const one = await startInThread(t, calls, topic.id, ann, 'too far ahead');
-  failTurn(one.call, 'account', 'far reset', Date.now() + 120_000);
-  await sleep(30);
-  assert.deepEqual((await status(t)).cooldowns, []);
-
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { maxWaitMinutes: '0' } });
-  const two = await startInThread(t, calls, topic.id, ann, 'timed waits off');
-  failTurn(two.call, 'account', 'reset soon', Date.now() + 100);
-  await sleep(30);
-  assert.deepEqual((await status(t)).cooldowns, []);
-
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { autoRetry: 'false', maxWaitMinutes: '360' } });
-  const three = await startInThread(t, calls, topic.id, ann, 'auto retry off');
-  failTurn(three.call, 'account', 'reset soon', Date.now() + 100);
-  await sleep(30);
-  assert.deepEqual((await status(t)).cooldowns, []);
-  assert.equal(calls.length, 3);
-  assert.ok(memberNotice(t, ann.id), 'account failures remain with member-health');
-});
-
-test('lowering maxWaitMinutes drops a saved cooldown beyond the new limit on reload', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]', maxWaitMinutes: '10' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Lowered cooldown limit' });
-  const first = await startInThread(t, calls, topic.id, ann);
-  failTurn(first.call, 'account', 'quota exhausted', Date.now() + 120_000);
-  await untilStatus(t, (value) => value.cooldowns.length === 1, 'cooldown to be saved');
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { maxWaitMinutes: '1' } });
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'the lowered limit to drop the cooldown');
-  assert.equal(calls.length, 1, 'the dropped cooldown does not retry');
-  assert.ok(memberNotice(t, ann.id), 'the account failure remains with member-health');
-});
-
-test('new floor progress cancels cooldown and outage recovery, while unrelated or non-progress messages do not', async (ctx) => {
+test('new floor progress cancels outage recovery, while unrelated or non-progress messages do not', async (ctx) => {
   let reachable = false;
   const { t, calls } = await fixture({ probe: async () => reachable, backoffMs: [20, 20], maxWaitMs: 60_000 });
   ctx.after(() => t.close());
@@ -775,38 +673,39 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   const carol = t.members.save({ name: 'Carol', handle: 'carol', adapter: 'recovery-test' });
   const topic = t.topics.create({ title: 'Floor guards' });
 
-  // Different-floor progress, system notes and failed replies do not cancel the cooldown.
+  // Different-floor progress, system notes and failed replies do not cancel the wait.
   const first = await startInThread(t, calls, topic.id, ann);
-  failTurn(first.call, 'account', 'quota exhausted', Date.now() + 60_000);
-  await until(() => (t.host.runtime.get('recovery').waiting(first.messageId, first.turnId)), 'first cooldown');
+  failTurn(first.call, 'quota exhausted');
+  await untilStatus(t, (value) => value.items.some((item) => item.replyId === first.messageId), 'first outage wait');
   t.a2a.send({ topicId: topic.id, from: owner, content: 'another floor', threadable: true });
   t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'test' }, content: 'system note', replyTo: first.root.id });
   t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'test' }, targets: [bob.id], content: 'bob tries in the floor', replyTo: first.root.id, visibility: [bob.id, owner.id] });
   await until(() => t.a2a.live(topic.id).some((item) => item.memberId === bob.id), 'bob failure turn to start');
   const failedBobTurn = t.a2a.live(topic.id).find((item) => item.memberId === bob.id)!;
   await until(() => calls.some((call) => call.input.turnId === failedBobTurn.turnId), 'bob turn to reach the client');
-  failTurn(calls.find((call) => call.input.turnId === failedBobTurn.turnId)!, 'account', 'bob quota');
-  assert.equal((await status(t)).cooldowns.length, 1);
+  failTurn(calls.find((call) => call.input.turnId === failedBobTurn.turnId)!, 'bob quota');
+  await untilStatus(t, (value) => value.items.length === 2, 'bob failure to join the wait');
+  assert.ok((await status(t)).items.some((item) => item.replyId === first.messageId));
   t.messages.publish({ topicId: topic.id, from: owner, content: 'human progress', replyTo: first.root.id });
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'human progress in the floor to cancel cooldown');
+  await untilStatus(t, (value) => !value.items.some((item) => item.replyId === first.messageId), 'human progress in the floor to cancel the wait');
 
-  // A completed member reply in the same floor also cancels the cooldown.
+  // A completed member reply in the same floor also cancels the wait.
   const completedTopic = t.topics.create({ title: 'Completed floor guard' });
   const second = await startInThread(t, calls, completedTopic.id, ann);
-  failTurn(second.call, 'account', 'quota exhausted', Date.now() + 60_000);
-  await until(() => (t.host.runtime.get('recovery').waiting(second.messageId, second.turnId)), 'second cooldown');
+  failTurn(second.call, 'quota exhausted');
+  await untilStatus(t, (value) => value.items.some((item) => item.replyId === second.messageId), 'second outage wait');
   t.a2a.send({ topicId: completedTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol please answer', replyTo: second.root.id, visibility: [carol.id, owner.id] });
   await until(() => t.a2a.live(completedTopic.id).some((item) => item.memberId === carol.id), 'carol completion turn to start');
   const bobTurn = t.a2a.live(completedTopic.id).find((item) => item.memberId === carol.id)!;
   await until(() => calls.some((call) => call.input.turnId === bobTurn.turnId), 'carol turn to reach the client');
   finish(calls.find((call) => call.input.turnId === bobTurn.turnId)!, 'completed');
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'completed member reply to cancel cooldown');
+  await untilStatus(t, (value) => !value.items.some((item) => item.replyId === second.messageId), 'completed member reply to cancel the wait');
 
-  // A member that reads the floor and says nothing leaves an empty reply. That is not progress: the cooldown stays.
+  // A member that reads the floor and says nothing leaves an empty reply. That is not progress: the wait stays.
   const quietTopic = t.topics.create({ title: 'Quiet floor guard' });
   const quiet = await startInThread(t, calls, quietTopic.id, ann);
-  failTurn(quiet.call, 'account', 'quota exhausted', Date.now() + 60_000);
-  await until(() => (t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId)), 'quiet cooldown');
+  failTurn(quiet.call, 'quota exhausted');
+  await untilStatus(t, (value) => value.items.some((item) => item.replyId === quiet.messageId), 'quiet outage wait');
   t.a2a.send({ topicId: quietTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol, only if needed', replyTo: quiet.root.id, visibility: [carol.id, owner.id] });
   await until(() => t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to start');
   const quietTurn = t.a2a.live(quietTopic.id).find((item) => item.memberId === carol.id)!;
@@ -814,9 +713,9 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   calls.find((call) => call.input.turnId === quietTurn.turnId)!.emit({ type: 'turn_end', turn: quietTurn.turnId, outcome: 'completed' });
   await until(() => !t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to settle');
   await sleep(40);
-  assert.equal(t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId), true, 'an empty reply does not cancel the cooldown');
+  assert.equal(t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId), true, 'an empty reply does not cancel the wait');
   t.messages.publish({ topicId: quietTopic.id, from: owner, content: 'handled', replyTo: quiet.root.id });
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'owner progress to cancel the quiet cooldown');
+  await untilStatus(t, (value) => !value.items.some((item) => item.replyId === quiet.messageId), 'owner progress to cancel the quiet wait');
 
   // Network outage recovery is pruned by the same floor progress and does not retry when connectivity returns.
   const beforeNetwork = calls.length;
@@ -825,210 +724,15 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   finish(network.call, 'failed');
   await untilStatus(t, (value) => value.items.some((item) => item.replyId === network.messageId), 'network failure to enter outage recovery');
   t.messages.publish({ topicId: networkTopic.id, from: owner, content: 'handled in the floor', replyTo: network.root.id });
-  await untilStatus(t, (value) => value.items.length === 0, 'floor progress to prune outage pending');
+  await untilStatus(t, (value) => !value.items.some((item) => item.replyId === network.messageId), 'floor progress to prune outage pending');
   assert.equal(t.host.runtime.get('recovery').gaveUp(network.messageId, network.turnId), true);
   reachable = true;
   await api(t, 'POST', '/api/recovery/probe');
   await sleep(80);
-  assert.equal(calls.length, beforeNetwork + 1, 'the progressed network failure is not retried');
+  assert.ok(!calls.slice(beforeNetwork + 1).some((call) => call.topicId === networkTopic.id), 'the progressed network failure is not retried');
 });
 
-test('a follow-up deeper in a main-line reply floor cancels the cooldown', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Main-line floor guard' });
-  t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'non-threadable assignment', threadable: false });
-  await until(() => calls.length === 1, 'the main-line turn to reach the client');
-  const live = t.a2a.live(topic.id).find((item) => item.memberId === ann.id)!;
-  const beforeFailure = t.a2a.send({ topicId: topic.id, from: owner, targets: [], content: 'pre-failure floor reply', replyTo: live.messageId }).message;
-  assert.equal(beforeFailure.thread, live.messageId, 'the pre-failure reply opens the failed reply floor');
-  const retryAt = Date.now() + 250;
-  failTurn(calls[0]!, 'account', 'quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(live.messageId, live.turnId), 'cooldown to be registered');
-
-  const follow = t.a2a.send({ topicId: topic.id, from: owner, targets: [], content: 'post-failure floor reply', replyTo: beforeFailure.id }).message;
-  assert.equal(follow.thread, live.messageId, 'the follow-up remains in the failed reply floor without naming it directly');
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'floor progress to cancel the cooldown');
-  assert.equal(t.host.runtime.get('recovery').waiting(live.messageId, live.turnId), false);
-  await sleep(Math.max(0, retryAt - Date.now()) + 100);
-  assert.equal(calls.length, 1, 'the canceled cooldown does not retry at reset');
-});
-
-test('floor progress can still cancel an automatic retry deferred behind a busy member', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Busy member cooldown' });
-  const first = await startInThread(t, calls, topic.id, ann, 'Original task');
-  const retryAt = Date.now() + 600;
-  failTurn(first.call, 'account', 'Quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'quota cooldown is scheduled');
-
-  const busy = await startInThread(t, calls, topic.id, ann, 'Separate, long-running task');
-  assert.notEqual(busy.root.id, first.root.id);
-  await sleep(Math.max(0, retryAt - Date.now()) + 100);
-  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).some((retry) => retry.replyId === first.messageId), false,
-    'the reset does not queue a retry while the member is busy');
-  let timerRan = false;
-  setTimeout(() => { timerRan = true; }, 30);
-  await sleep(80);
-  assert.equal(timerRan, true, 'a deferred due cooldown does not busy-loop the timer queue');
-
-  const progress = t.a2a.send({ topicId: topic.id, from: owner, targets: [], replyTo: first.root.id, content: 'Already handled in this floor' }).message;
-  assert.equal(progress.thread, first.root.id);
-  finish(busy.call, 'completed');
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'floor progress to cancel the deferred cooldown');
-  await sleep(150);
-  assert.equal(calls.length, 2, 'the deferred cooldown does not retry after the floor advanced');
-  assert.equal(t.a2a.live(topic.id).some((turn) => turn.messageId === first.messageId), false);
-});
-
-test('a deferred cooldown retries once the busy member becomes idle', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Deferred cooldown retry' });
-  const first = await startInThread(t, calls, topic.id, ann, 'Original task');
-  const retryAt = Date.now() + 500;
-  failTurn(first.call, 'account', 'Quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'quota cooldown is scheduled');
-
-  const busy = await startInThread(t, calls, topic.id, ann, 'Separate, long-running task');
-  await sleep(Math.max(0, retryAt - Date.now()) + 100);
-  assert.equal(calls.length, 2, 'the reset does not retry while the member is busy');
-  finish(busy.call, 'completed');
-  await until(() => calls.length === 3, 'the deferred cooldown to retry when the member becomes idle');
-  assert.equal(t.a2a.live(topic.id).some((turn) => turn.messageId === first.messageId), true);
-  finish(calls[2]!, 'completed');
-});
-
-test('a same-floor owner reply after 200 system notes cancels the cooldown', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Paginated floor guard' });
-  const first = await startInThread(t, calls, topic.id, ann, 'Original task');
-  const retryAt = Date.now() + 700;
-  failTurn(first.call, 'account', 'Quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'quota cooldown is scheduled');
-  for (let index = 0; index < 200; index++) {
-    t.messages.publish({ topicId: topic.id, replyTo: first.root.id, from: { kind: 'system', id: 'review' }, content: `System note ${index + 1}` });
-  }
-
-  const progress = t.a2a.send({ topicId: topic.id, from: owner, targets: [], replyTo: first.root.id, content: 'Already handled in this floor' }).message;
-  assert.equal(progress.thread, first.root.id);
-  await untilStatus(t, (value) => value.cooldowns.length === 0, 'owner progress beyond the first page to cancel the cooldown');
-  await sleep(Math.max(0, retryAt - Date.now()) + 100);
-  assert.equal(calls.length, 1, 'the automatic retry notices progress beyond the first page');
-});
-
-test('an ACP provider 503 stays in manual handling with a Retry-After header', async (ctx) => {
-  const t = await testHost();
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const client = fileURLToPath(new URL('./fixtures/provider-retry-after-client.mjs', import.meta.url));
-  const member = t.members.save({ name: 'Provider fixture', adapter: 'opencode', options: { command: `"${process.execPath}" "${client}"` } });
-  const topic = t.topics.create({ title: 'Provider failure is a manual decision' });
-  t.a2a.send({ topicId: topic.id, from: owner, targets: [member.id], content: 'Original task', threadable: true });
-  await until(() => t.a2a.turns(topic.id, { memberId: member.id })[0]?.status === 'failed', 'provider failure is recorded');
-  const first = t.a2a.turns(topic.id, { memberId: member.id })[0]!;
-  assert.equal(first.failure, 'provider');
-  assert.equal(first.retryAt, undefined, 'a provider failure does not carry retryAt even with a Retry-After header');
-  assert.equal(t.host.runtime.get('recovery').waiting(first.replyId, first.id), false);
-  assert.ok(memberNotice(t, member.id), 'provider failures remain with member-health');
-  await sleep(1550);
-  assert.equal(t.a2a.turns(topic.id, { memberId: member.id }).length, 1, 'a provider failure is not automatically retried');
-});
-
-test('an ACP invalid-key 401 does not turn Retry-After into a cooldown', async (ctx) => {
-  const t = await testHost();
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const client = fileURLToPath(new URL('./fixtures/authentication-retry-after-client.mjs', import.meta.url));
-  const member = t.members.save({ name: 'Authentication fixture', adapter: 'opencode', options: { command: `"${process.execPath}" "${client}"` } });
-  const topic = t.topics.create({ title: 'Authentication failure is a manual decision' });
-  t.a2a.send({ topicId: topic.id, from: owner, targets: [member.id], content: 'Original task', threadable: true });
-  await until(() => t.a2a.turns(topic.id, { memberId: member.id })[0]?.status === 'failed', 'authentication failure is recorded');
-  const first = t.a2a.turns(topic.id, { memberId: member.id })[0]!;
-  assert.equal(first.failure, 'account');
-  assert.equal(first.retryAt, undefined, 'a non-rate-limit account failure does not carry retryAt');
-  assert.equal(t.host.runtime.get('recovery').waiting(first.replyId, first.id), false);
-  assert.ok(memberNotice(t, member.id), 'authentication failures remain with member-health');
-  await sleep(1550);
-  assert.equal(t.a2a.turns(topic.id, { memberId: member.id }).length, 1, 'an invalid key is not automatically retried');
-});
-
-test('a due cooldown waits out a delivery hold and retries when the hold lifts', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  ctx.after(() => t.close());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Held cooldown' });
-  const first = await startInThread(t, calls, topic.id, ann, 'Original task');
-  const retryAt = Date.now() + 500;
-  failTurn(first.call, 'account', 'Quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'quota cooldown is scheduled');
-
-  t.a2a.hold(true);
-  await sleep(Math.max(0, retryAt - Date.now()) + 100);
-  assert.equal(calls.length, 1, 'the reset does not retry while delivery is held');
-  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).some((retry) => retry.replyId === first.messageId), false,
-    'the held cooldown stays out of the durable retry queue');
-  assert.equal(t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), true);
-  t.a2a.hold(false);
-  await until(() => calls.length === 2, 'the deferred cooldown to retry when delivery resumes');
-  assert.equal(t.a2a.live(topic.id).some((turn) => turn.messageId === first.messageId), true);
-  finish(calls[1]!, 'completed');
-});
-
-test('floor progress during a delivery hold cancels the cooldown across restart', async (ctx) => {
-  const calls: Call[] = [];
-  let t = await testHost(undefined, [controlled(calls)]);
-  let closeCurrent = async () => { await t.close(); };
-  ctx.after(() => closeCurrent());
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Held restart cooldown' });
-  const first = await startInThread(t, calls, topic.id, ann, 'Original task');
-  const retryAt = Date.now() + 700;
-  failTurn(first.call, 'account', 'Quota exhausted', retryAt);
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'quota cooldown is scheduled');
-
-  const other = t.topics.create({ title: 'Another topic holds the host open' });
-  const busy = await startInThread(t, calls, other.id, ann, 'Long unrelated turn');
-  assert.equal(t.a2a.live(topic.id).length, 0, 'the failed reply has no busy turn in its topic');
-  t.a2a.hold(true);
-  await sleep(Math.max(0, retryAt - Date.now()) + 120);
-  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).some((retry) => retry.replyId === first.messageId), false,
-    'the reset does not enter the durable retry queue during the hold');
-  const progress = t.a2a.send({ topicId: topic.id, from: owner, targets: [], replyTo: first.root.id, content: 'Already handled in this floor' }).message;
-  assert.equal(progress.thread, first.root.id);
-
-  const home = t.home;
-  await t.close(true);
-  t = await testHost(home, [controlled(calls)]);
-  closeCurrent = async () => { await t.close(); };
-  assert.equal(t.messages.stored(progress.id)?.thread, first.root.id);
-  assert.equal(t.host.runtime.get('recovery').gaveUp(first.messageId, first.turnId), true);
-  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).some((retry) => retry.replyId === first.messageId), false,
-    'no durable retry is restored for the stale floor');
-  await until(() => t.a2a.live(other.id).some((turn) => turn.messageId === busy.messageId), 'startup catch-up resumes the unrelated turn', 8000);
-  await sleep(200);
-  const attempts = t.a2a.turns(topic.id, { memberId: ann.id }).filter((turn) => turn.replyId === first.messageId);
-  assert.equal(attempts.length, 1, 'the stale cooldown does not retry after restart');
-});
-
-test('an outage item that is both expired and floor-advanced is dropped without an inbox card', async (ctx) => {
+test('an outage item that is expired or floor-advanced is dropped without an automatic retry', async (ctx) => {
   let reachable = false;
   const { t, calls } = await fixture({ probe: async () => reachable, backoffMs: [60_000], staggerMs: 500, maxWaitMs: 50 });
   ctx.after(() => t.close());
@@ -1048,19 +752,16 @@ test('an outage item that is both expired and floor-advanced is dropped without 
   await until(() => t.a2a.live(secondTopic.id).some((item) => item.memberId === carol.id), 'carol failure turn to start');
   const carolTurn = t.a2a.live(secondTopic.id).find((item) => item.memberId === carol.id)!;
   await until(() => calls.some((call) => call.input.turnId === carolTurn.turnId), 'carol turn to reach the client');
-  failTurn(calls.find((call) => call.input.turnId === carolTurn.turnId)!, 'account', 'carol quota');
+  finish(calls.find((call) => call.input.turnId === carolTurn.turnId)!, 'completed');
 
   await sleep(70);
   reachable = true;
-  const beforeProgress = calls.length;
+  const beforeProbe = calls.length;
   await api(t, 'POST', '/api/recovery/probe');
-  t.a2a.retry(secondTopic.id, carolTurn.messageId, carolTurn.turnId);
-  await until(() => calls.length === beforeProgress + 1, 'carol in-place retry to start');
-  finish(calls[beforeProgress]!, 'completed');
   await sleep(650);
-  assert.equal(calls.length, beforeProgress + 1, 'the floor-advanced expired outage item is not retried');
-  assert.equal(notice(t, failKey(second.messageId)), undefined, 'floor progress does not produce a manual failure card');
+  assert.equal(calls.length, beforeProbe, 'neither the expired nor the floor-advanced outage item is retried automatically');
   assert.deepEqual((await status(t)).items, []);
+  assert.ok(notice(t, failKey(first.messageId)), 'the expired failure stays with its member-health notice for manual handling');
 });
 
 test('afterSeq ignores floor messages predating an in-place second failure', async (ctx) => {
@@ -1069,58 +770,15 @@ test('afterSeq ignores floor messages predating an in-place second failure', asy
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
   const topic = t.topics.create({ title: 'Reused sequence' });
   const first = await startInThread(t, calls, topic.id, ann);
-  failTurn(first.call, 'account', 'first quota failure');
-  t.a2a.send({ topicId: topic.id, from: owner, content: 'context before the second attempt', replyTo: first.root.id });
+  failTurn(first.call, 'first quota failure');
+  await untilStatus(t, (value) => value.items.some((item) => item.replyId === first.messageId), 'first failure to wait for the network');
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'context before the second attempt', replyTo: first.root.id });
   t.a2a.retry(topic.id, first.messageId, first.turnId);
   await until(() => calls.length === 2, 'the in-place retry to start');
   const secondTurnId = calls[1]!.input.turnId;
-  failTurn(calls[1]!, 'account', 'second quota failure', Date.now() + 60_000);
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, secondTurnId), 'second failure cooldown');
-  assert.equal((await status(t)).cooldowns.length, 1, 'the older human message does not block the second failure');
-});
-
-test('an expired cooldown after restart is skipped instead of retried', async (ctx) => {
-  const maxWaitMs = 50;
-  let { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000], maxWaitMs });
-  ctx.after(() => t.close());
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Expired cooldown' });
-  const first = await startInThread(t, calls, topic.id, ann);
-  failTurn(first.call, 'account', 'quota exhausted', Date.now() + 20);
-  await until(() => (t.host.runtime.get('recovery').waiting(first.messageId, first.turnId)), 'cooldown before restart');
-  const home = t.home;
-  await t.close(true);
-  await sleep(maxWaitMs + 30);
-  ({ t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000], maxWaitMs }, home));
-  await sleep(80);
-  assert.equal(calls.length, 0, 'the expired cooldown does not retry');
-  assert.deepEqual((await status(t)).cooldowns, []);
-  assert.equal(t.host.runtime.get('recovery').gaveUp(first.messageId, first.turnId), true);
-});
-
-test('a restored non-account cooldown is dropped instead of retried', async (ctx) => {
-  const calls: Call[] = [];
-  const t = await testHost(undefined, [controlled(calls)]);
-  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const topic = t.topics.create({ title: 'Legacy cooldown restore' });
-  const first = await startInThread(t, calls, topic.id, ann, 'Original task');
-  failTurn(first.call, 'account', 'Quota exhausted', Date.now() + 60_000);
-  await untilStatus(t, (value) => value.cooldowns.length === 1, 'cooldown to be saved');
-  type Saved = { cooldowns?: { failure?: string }[] };
-  const saved = readJson<Saved>(pendingFile(t), { cooldowns: [] });
-  assert.equal(saved.cooldowns?.length, 1);
-  saved.cooldowns![0]!.failure = 'provider';
-  writeJson(pendingFile(t), saved);
-  const home = t.home;
-  await t.close(true);
-
-  const back = await testHost(home, [controlled(calls)]);
-  ctx.after(() => back.close());
-  assert.deepEqual((await status(back)).cooldowns, []);
-  assert.equal(readJson<Saved>(pendingFile(back), { cooldowns: [] }).cooldowns?.length ?? 0, 0);
-  await sleep(100);
-  assert.equal(calls.length, 1, 'the dropped provider cooldown does not retry');
+  failTurn(calls[1]!, 'second quota failure');
+  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, secondTurnId), 'second failure to wait for the network');
+  assert.equal((await status(t)).items.length, 1, 'the older human message does not block the second failure');
 });
 
 test('expired automatic outage waits fall back to manual handling, while manual retry-all still retries pending items', async (ctx) => {

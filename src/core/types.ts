@@ -359,23 +359,20 @@ export interface TurnInput {
 }
 
 /**
- * Failure classes an adapter can attach to a failed turn or start error:
- * - `network` / `account` / `provider`: upstream or credential faults handled by recovery / health;
- * - `session`: the current client session itself cannot continue (e.g. accumulated media or context limits),
- *   so the host seals ordinary sessions automatically while keeping first-delivery adopted sessions for manual handling.
+ * The only failure an adapter reports beyond the error text: `session` means the current client session itself
+ * cannot continue (e.g. accumulated media or context limits), so the host seals ordinary sessions automatically while
+ * keeping first-delivery adopted sessions for manual handling. Every other failure is just a failed turn with its error.
  */
-export type TurnFailure = 'network' | 'account' | 'provider' | 'session';
+export type TurnFailure = 'session';
 
 /** An adapter can report the same failure when opening a session as at turn end. */
 export class TurnFailureError extends Error {
   readonly failure: TurnFailure;
-  readonly retryAt?: number;
   readonly sessionId?: string;
 
-  constructor(failure: TurnFailure, cause: Error, retryAt?: number, sessionId?: string) {
+  constructor(failure: TurnFailure, cause: Error, sessionId?: string) {
     super(cause.message, { cause });
     this.failure = failure;
-    this.retryAt = retryAt;
     this.sessionId = sessionId;
   }
 }
@@ -399,7 +396,7 @@ export type InstanceEvent =
   | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean; message?: string }
   | { type: 'ask'; turn: string; askId: string; title: string; options: AskOption[]; details?: Pick<CardItem, 'fields' | 'code'> }
   | { type: 'usage'; turn?: string; usage: Usage; turnOutputTokens?: number }
-  | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure; retryAt?: number }
+  | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure }
   | { type: 'session'; id: string }
   | { type: 'exit'; reason: string };
 

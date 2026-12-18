@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AcpRpcError, WatchedFailure } from '@hostlet/adapter-kit';
 import { TurnFailureError } from 'hostlet/sdk';
-import type { Adapter, Instance, InstanceContext, InstanceEvent, TurnFailure } from 'hostlet/sdk';
+import type { Adapter, Instance, InstanceContext, InstanceEvent } from 'hostlet/sdk';
 
 const executorReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (agent executor error: .+|failed to construct executor(?:: .+)?)$/;
 const oauthReady = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server_oauth\.go:\d+\] OAuth: authenticated successfully\b/m;
@@ -30,9 +30,9 @@ function rpcTextCandidates(data: Record<string, unknown>, error?: AcpRpcError): 
     .filter((value): value is string => typeof value === 'string' && value.length > 0);
 }
 
-/** Classify ACP JSON-RPC errors that render the current agy session unresumable. */
-export function agyRpcFailure(data: Record<string, unknown>, error?: AcpRpcError): TurnFailure | undefined {
-  return rpcTextCandidates(data, error).some((text) => isAgyInlineMediaBudgetError(text)) ? 'session' : undefined;
+/** ACP JSON-RPC errors that render the current agy session unresumable. */
+export function agySessionFailure(data: Record<string, unknown>, error?: AcpRpcError): boolean {
+  return rpcTextCandidates(data, error).some((text) => isAgyInlineMediaBudgetError(text));
 }
 
 export function configuredLog(args: string[]): string | undefined {
@@ -182,7 +182,7 @@ export function withAgyExecutorRecovery(
         },
         start: (input) => inner.start(input).catch((error) => {
           if (error instanceof TurnFailureError && error.failure === 'session') {
-            throw new TurnFailureError('session', new Error(AGY_INLINE_MEDIA_BUDGET_ERROR, { cause: error }), error.retryAt, error.sessionId);
+            throw new TurnFailureError('session', new Error(AGY_INLINE_MEDIA_BUDGET_ERROR, { cause: error }), error.sessionId);
           }
           throw error;
         }),

@@ -8,7 +8,7 @@ import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
 import { openAgyWithMcpRecovery } from './mcp-recovery.ts';
 import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
-import { agyExperimentsFailure, agyRpcFailure, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
+import { agyExperimentsFailure, agySessionFailure, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
 const AGY_CLEAN_AUTH_ENV = {
   ANTIGRAVITY_GEMINI_DIR: undefined, ANTIGRAVITY_APP_DATA_DIR: undefined, ANTIGRAVITY_CONFIG_REL_DIR: undefined,
@@ -47,7 +47,7 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
       }],
     },
     inputExcludesCache: true,
-    failure: agyRpcFailure,
+    sessionFailure: agySessionFailure,
     quota: createAgyQuota(home.storage.temporary),
   };
   const adapter = {

@@ -5,14 +5,14 @@ import { commandLine, commandText, detectCommand } from './command.ts';
 import { readTurnImages } from './images.ts';
 import { configuredContextWindow, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens } from './models.ts';
 import { RpcFailure, startRpc, stopRpc, type RpcPeer } from './rpc.ts';
-import { classifiedError, upstreamCode, upstreamRateLimited, upstreamRetryAt, upstreamStatus } from './upstream-failure.ts';
 
 /** Host services stay with the calling adapter, including process-tree supervision and failure identity. */
 type AcpHost = Pick<typeof import('hostlet/sdk'), 'startChild' | 'firstLine' | 'onPath' | 'TurnFailureError' | 'SessionGoneError' | 'errorText'>;
 
 // ACP adapter creation.
 export type AcpCommand = ReturnType<typeof commandLine>;
-export type WatchedFailure = string | { error: string; failure?: TurnFailure; retryAt?: number };
+/** `failure: 'session'` says the client session cannot continue; any other failure is just its error text. */
+export type WatchedFailure = string | { error: string; failure?: TurnFailure };
 /**
  * Armed before a turn's first prompt with the variables the client process was started with (over the host's own);
  * asked once the client reports `end_turn`. An answer may be pending while the client's own record of the turn is
@@ -55,10 +55,8 @@ export interface AcpClient {
   sessionMeta?(meta: AcpMeta): Pick<ClientSession, 'held'> | false;
   /** An explanation of a session/load or session/resume RPC error the client recognizes from its data or RPC envelope. */
   loadError?(data: AcpMeta, error?: AcpRpcError): string | SessionGoneError | undefined;
-  /** A provider failure from this client's ACP error data (empty when the error has none), with its RPC envelope. */
-  failure?(data: AcpMeta, error?: AcpRpcError): TurnFailure | undefined;
-  /** Earliest retry time from this client's structured ACP error data. */
-  retryAt?(error: AcpRpcError, now: number): number | undefined;
+  /** Says the client session cannot continue, from this client's ACP error data and RPC envelope. */
+  sessionFailure?(data: AcpMeta, error?: AcpRpcError): boolean;
   /** A count from usage metadata when the corresponding standard field is absent. */
   tokenFromMeta?(meta: AcpMeta, field: TokenField): unknown;
   /** An optional, read-only account quota lookup supplied by this client. */
@@ -142,18 +140,10 @@ function clientError({ code, message, data }: WireError): AcpRpcError {
   return { code, message: typeof message === 'string' ? message : undefined, data };
 }
 
+/** The session boundary is the only failure the host acts on; everything else is the client's error as it said it. */
 export function acpFailure(client: AcpClient, error: WireError): TurnFailure | undefined {
-  if (error.code === -32000) return 'account'; // ACP AuthRequired
-  const data = error.data;
-  if (data?.service === 'command') return;
-  return client.failure?.(data ?? {}, clientError(error)) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status)
-    ?? (upstreamRateLimited(data) ? 'account' : undefined);
-}
-
-export function acpRetryAt(client: AcpClient, error: WireError, now = Date.now()): number | undefined {
-  if (error.data?.service === 'command') return undefined;
-  return client.retryAt?.(clientError(error), now)
-    ?? (upstreamRateLimited(error.data) ? upstreamRetryAt(error.data, now) : undefined);
+  if (error.data?.service === 'command') return;
+  return client.sessionFailure?.(error.data ?? {}, clientError(error)) ? 'session' : undefined;
 }
 
 function describeRpcError(error: { code?: unknown; data?: unknown }): string {
@@ -273,7 +263,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     ctx.log(`ACP supersede turn=${id} ${event} owner=${prompts.owner} pending=${prompts.pending}`);
   };
 
-  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
     if (!turn) return;
     turn.reply?.flush(ctx, turn.id, true);
     clearTimeout(turn.retry);
@@ -289,7 +279,6 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       type: 'turn_end', turn: id, outcome,
       ...(error !== undefined ? { error } : {}),
       ...(failure ? { failure } : {}),
-      ...(retryAt !== undefined ? { retryAt } : {}),
     });
   };
 
@@ -454,9 +443,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       const { error } = outcome;
       if (error instanceof RpcFailure && error.code === -32800) end('canceled');
       else {
-        const failure = error instanceof RpcFailure ? acpFailure(client, error) : undefined;
-        if (error instanceof RpcFailure && !failure) ctx.log(`unclassified prompt rpc error (${describeRpcError(error)})`);
-        end('failed', host.errorText(error), failure, error instanceof RpcFailure ? acpRetryAt(client, error) : undefined);
+        if (error instanceof RpcFailure) ctx.log(`prompt rpc error (${describeRpcError(error)})`);
+        end('failed', host.errorText(error), error instanceof RpcFailure ? acpFailure(client, error) : undefined);
       }
       return;
     }
@@ -465,7 +453,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       const judge = (observed: WatchedFailure | undefined) => {
         if (observed) {
           if (typeof observed === 'string') end('failed', observed);
-          else end('failed', observed.error, observed.failure, observed.retryAt);
+          else end('failed', observed.error, observed.failure);
           return;
         }
         // Ended with nothing said, nothing spent and no reason given. Nothing here says why.
@@ -487,9 +475,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     } else if (reason === 'cancelled') end('canceled');
     else {
       const error = reason === 'error' ? outcome.result?.error : undefined;
-      const failure = error ? acpFailure(client, error) : undefined;
-      if (error && !failure) ctx.log(`unclassified prompt result error (${describeRpcError(error)})`);
-      end('failed', typeof error?.message === 'string' ? error.message : `client stopped: ${reason}`, failure, error ? acpRetryAt(client, error) : undefined);
+      if (error) ctx.log(`prompt result error (${describeRpcError(error)})`);
+      end('failed', typeof error?.message === 'string' ? error.message : `client stopped: ${reason}`, error ? acpFailure(client, error) : undefined);
     }
   };
 
@@ -600,8 +587,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     },
     async start(input) {
       const classify = (error: unknown): never => {
-        throw classifiedError(error, error instanceof RpcFailure ? acpFailure(client, error) : undefined, host.TurnFailureError,
-          error instanceof RpcFailure ? acpRetryAt(client, error) : undefined);
+        const failure = error instanceof RpcFailure ? acpFailure(client, error) : undefined;
+        throw failure && error instanceof Error ? new host.TurnFailureError(failure, error) : error;
       };
       const command = clientCommand(client, input.options.command, input.env);
       const selected = input.key ? {
@@ -643,7 +630,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       const reopen = continueMethod(started.can);
       const opened = await (input.sessionId
         ? started.request(reopen, { sessionId: input.sessionId, cwd: input.cwd, mcpServers }, 120_000).catch((error) => {
-            if (error instanceof RpcFailure && acpFailure(client, error)) throw error;
+            if (error instanceof RpcFailure && acpFailure(client, error)) classify(error);
             const mapped = error instanceof RpcFailure ? client.loadError?.(error.data ?? {}, clientError(error)) : undefined;
             if (mapped instanceof Error) throw mapped;
             if (typeof mapped === 'string') throw new Error(mapped);

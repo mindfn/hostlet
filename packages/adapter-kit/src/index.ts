@@ -9,4 +9,3 @@ export {
 } from './models.ts';
 export { RpcFailure, startRpc, stopRpc } from './rpc.ts';
 export type { RpcError, RpcPeer } from './rpc.ts';
-export { classifiedError, upstreamCode, upstreamRateLimited, upstreamRetryAt, upstreamStatus } from './upstream-failure.ts';

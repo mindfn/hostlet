@@ -111,6 +111,9 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
       ctx.implement('adapter', { name: 'plain', adapter: plainAdapter });
     },
   };
+  // Every failed turn makes recovery probe its endpoints. Tests never reach the public defaults; a test that wants
+  // probing names its own endpoints (or injects a probe) before the host starts.
+  if (!('endpoints' in readPluginSettings(home, 'recovery'))) writePluginSettings(home, 'recovery', { endpoints: [] });
   const host = await startHost(['--home', home], [echoAdapterPlugin, plainPlugin, ...extra]);
   const get = host.runtime.get.bind(host.runtime);
   const listeners = new Set<{ name: string; read: (payload: unknown) => void }>();

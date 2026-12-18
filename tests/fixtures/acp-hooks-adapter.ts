@@ -61,15 +61,6 @@ export function acpHooksAdapterPlugin(id = 'devin') {
           return `这个会话在别的进程里开着${pid ? `（pid ${pid}）` : ''}，先把那边关掉再接`;
         }
       },
-      failure(data) {
-        const kind = data['cognition.ai/errorKind'];
-        if (kind === 'resource_exhausted' || kind === 'permission_denied') return 'account';
-        if (kind === 'unavailable') return 'provider';
-      },
-      retryAt(error, now) {
-        const ms = error.data?.['cognition.ai/resetAfterMs'];
-        return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? now + ms : undefined;
-      },
       tokenFromMeta(meta, field) {
         return meta[`cognition.ai/${field}`];
       },

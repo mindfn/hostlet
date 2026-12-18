@@ -743,7 +743,7 @@ export function planProgress(
         signals: stateSignals,
         roundKey,
         ...(failedTurn ? { failedTurn } : {}),
-        ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员账号或服务商异常', workedAt),
+        ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员回合失败', workedAt),
       };
     };
 

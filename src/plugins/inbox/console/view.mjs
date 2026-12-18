@@ -41,12 +41,12 @@ export default function (ui) {
     const text = n.i18n ? ui.tText(n.i18n, n.text) : n.text;
     return { ...n, key: 'n:' + n.id, canMute: !!n.key, resolvedText: text, sig: [ui.lang(), whoOf(n.from)] };
   }
-  function mapNoticeActions(actions, noticeId) {
+  function mapNoticeActions(actions, noticeId, groupAction) {
     if (!actions?.length) return [];
     return actions.map(function (action, i) {
       return {
         label: action.labelI18n ? ui.tText(action.labelI18n, action.label) : action.label,
-        danger: action.danger, noticeId: noticeId, i: i,
+        danger: action.danger, noticeId: noticeId, i: i, groupAction: !!groupAction,
       };
     });
   }
@@ -179,6 +179,8 @@ export default function (ui) {
       const sameSender = children.every(function (c) { return c.from?.kind === latest.from?.kind && c.from?.id === latest.from?.id; });
       const m = sameSender ? memberOf(latest.from) : null;
       const title = (sameSender ? whoOf(latest.from) + ' · ' : '') + plain(latest.resolvedText, 48);
+      const actionOwner = children.find(function (c) { return c.groupActions?.length; });
+      const groupActions = actionOwner ? mapNoticeActions(actionOwner.groupActions, actionOwner.id, true) : [];
       const sharedMuteCategory = latest.muteCategory && children.every(function (c) { return c.muteCategory === latest.muteCategory; }) ? latest.muteCategory : '';
       const childRows = children.map(function (c) {
         const cActions = mapNoticeActions(c.actions, c.id);
@@ -199,6 +201,7 @@ export default function (ui) {
         title: title,
         sub: [ui.t('groupNoticeCount', children.length), ui.formatHm(latest.at)].join(' · '),
         clear: true, clearId: '', clearGroup: n.groupKey, clearLabel: ui.t('deleteNoticeGroup'),
+        actions: groupActions.length ? groupActions : undefined,
         items: childRows,
         muteId: sharedMuteCategory ? latest.id : '',
         canMute: !!sharedMuteCategory, canMuteCategory: !!sharedMuteCategory, canMuteItem: false,
@@ -322,7 +325,7 @@ export default function (ui) {
       noticeAct(d) {
         const getAction = function () {
           const notice = notices.find(function (n) { return n.id === d.id; });
-          return notice?.actions?.[d.i];
+          return (d.group === true || d.group === 'true' ? notice?.groupActions : notice?.actions)?.[d.i];
         };
         const action = getAction();
         if (!action) return;

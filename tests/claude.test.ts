@@ -181,26 +181,12 @@ test('the opening names the common tools of the mounted servers so a deferred se
   assert.ok(hintedOnly[hintedOnly.indexOf('--append-system-prompt') + 1].startsWith('常用工具'));
 });
 
-test('Claude rate-limit events produce retryAt only for rate-limit failures', () => {
-  const now = Date.parse('2026-12-05T09:00:00Z');
+test('Claude failures carry their error text only, with no class or retry time', () => {
   const state = {};
-  assert.deepEqual(readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_796_466_600 } }, 't1', state, now), []);
-  const rejected = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'rate_limit', result: 'quota exhausted' }, 't1', state, now).at(-1);
-  assert.deepEqual(rejected, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'quota exhausted', failure: 'account', retryAt: 1_796_466_600_000 });
-
-  // A reset written only in the error text is not read: the turn fails with that text and no retryAt.
-  const proseState = {};
-  readClaudeLine({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { content: [] } }, 't1', proseState, now);
-  const prose = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'limit reached; resets 2:30am (America/Los_Angeles)' }, 't1', proseState, now).at(-1);
-  assert.deepEqual(prose, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'limit reached; resets 2:30am (America/Los_Angeles)', failure: 'account' });
-
-  const windows = {};
-  readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: {
-    fiveHour: { status: 'rejected', resetsAt: 1000 }, weekly: { utilization: 1, resetsAt: 2000 },
-  } } }, 't1', windows, now);
-  assert.equal((windows as { retryAt?: number }).retryAt, 2_000_000);
-  readClaudeLine({ type: 'stream_event', event: { type: 'message_start', message: { id: 'next' } } }, 't1', windows, now);
-  assert.equal((windows as { rateLimited?: boolean }).rateLimited, false);
-  readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 3000 } }, 't1', windows, now);
-  assert.equal((windows as { retryAt?: number }).retryAt, undefined, 'an allowed event clears a stale rejected reset');
+  assert.deepEqual(readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_796_466_600 } }, 't1', state), []);
+  readClaudeLine({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { content: [] } }, 't1', state);
+  const rejected = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'rate_limit', result: 'quota exhausted' }, 't1', state).at(-1);
+  assert.deepEqual(rejected, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'quota exhausted' });
+  const timeout = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'api_error', api_error_status: null, result: 'Request timed out' }, 't1', {}).at(-1);
+  assert.deepEqual(timeout, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'Request timed out' });
 });

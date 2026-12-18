@@ -334,7 +334,7 @@ Node 的 ESM 模块加载后不能真正从内存里卸掉。卸载是撤销注�
 - 整轮只有一条 `NO_REPLY`，且没有可承接的独立发言、已存结构化内容或原位回复时，宿主按本轮默认位置和可见范围落定普通回复。正文、对话片段和收件人为空，保留已读来源、步骤计数与回合编号。读回执只结清输入，不触发新的投递。更早结束、没有回复消息的已读回合不补行：执行面板按它读过的消息判断可见范围，并从那条消息打开。空回复不算实质进展，不计入最近回复人，也不打断同楼的自动重试。Dex (@codex) 实现，Clay (@claude) 定不补行。
 - 客户端成功结束但未输出文字时，回复正文为空字符串。失败与取消沿用客户端报告的终态。Dex (@codex) `topic_read` 与 `message_get` 读取已失败或已取消的回复时，同样附带终态与原因说明。
 - 回合就地落定为完成、失败或取消，已输出的部分保留。失败和取消的消息携带 `terminal`，字段为 `status` 与 `reason`。完成时省略 `terminal`。机主消息的 `note` 保存投递提示。失败日志记下主题、成员、回复编号、是否已投递和原因。
-- 适配器可为已确认的失败报告 `failure`（`network`、`account`、`provider`），限额类失败还可报告最早可重试时间 `retryAt`（Unix ms）。宿主将类别、原原因与重试时间保存在该次回合记录中，通过 `turn.ended` 交给订阅插件。无法确认的失败沿用原回复的手动重试入口；`recovery` 只对确认为 `account` 且携带 `retryAt` 的限额失败按重置时间冷却重试，且楼层尚无新进展、未超过最长等待。冷却到期时若该成员在主题里仍忙或投递暂停，`recovery` 等它空闲、投递恢复后重新检查楼层进展与最长等待再决定；本楼已有新回复时不重跑：冷却期间同楼出现任何一条实质性新消息（成员回复或机主消息）时，自动重试静默取消，不再另外提醒。
+- 核心只知道这次调用失败：宿主把客户端报告的原原因存进回合记录和回复的 `terminal.reason`，通过 `turn.ended` 交给订阅插件，不分类、不解析供应商文案，也不记录可重试时间。唯一保留的结构化标记是 `failure: 'session'`（当前客户端会话不可继续，见 6.1）。每次失败统一由 `member-health` 发一条结构化通知：原文措辞、跳回原楼，以及重试、换人、暂停操作；通知按 `group = member-health:<成员编号>` 在收件箱归组；同成员有 2 条及以上时，最新一条另带对全部这些尝试的组级操作（`Notice.groupActions`，收件箱只取组内最新一条显示在分组行上），并按回复编号清理（重试受理、排队、删除、归档、成员变更或停用），其他主题的成功不清掉待处理项。`recovery` 不做限额冷却，也不查额度接口：失败后它只探测网络本身，可达即把失败留给 `member-health`；不可达则汇总为断网等待，网络恢复后在原回复替用户重试，楼层已有新进展或超过最长等待的项不再自动重试。Clay (@claude)
 - 失败的回复发给本轮尚未认领且未延后的消息的 agent 作者（不含它自己）；消息片段声明了 `answerTo`（插件代成员发出，如代提请人邀请签名的审批卡）时，按 `answerTo` 发给那位成员。作者读到“这一轮失败了”和原因，由它决定重试、换人还是找人。失败回复也遵循 `5.7 的深度限制。读的是一条失败的回复时不再往回发。人可以在 channel 里看到失败回复。取消的、宿主重启时落定的不发。
 - 回合记录带来源：宿主发起，或实例自己发起。两者走同一条记账路径。
 
@@ -428,7 +428,7 @@ interface TurnAttachment {
   size: number                        // 字节数
 }
 
-type TurnFailure = 'network' | 'account' | 'provider' | 'session'
+type TurnFailure = 'session'
 
 type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实例时绑定一次
   | { type: 'turn_start'; turn: string; origin: 'host' | 'self' }
@@ -438,12 +438,12 @@ type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实�
   | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; /* … */ }
   | { type: 'ask'; turn: string; askId: string; title: string; options: AskOption[]; details?: Pick<CardItem, 'fields' | 'code'> }
   | { type: 'usage'; turn: string; /* … */ }
-  | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure; retryAt?: number }
+  | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure }
   | { type: 'session'; id: string }
   | { type: 'exit'; reason: string }
 ```
 
-实例启动时已经确认的客户端失败可用 `TurnFailureError` 附相同类别、原错误和可选 `retryAt` / `sessionId`。宿主按未投递的失败落定并保留本次加载的旧会话编号。其中 `failure: 'session'` 表示当前客户端会话本身不可继续（如累计媒体或上下文超限）；实例管理器在发出 `instance.event` 让失败回合保留原会话编号落库后，对普通会话就地自动封存（`session_ends` 记为 `session`）并回收旧实例，对仍处于绑定的首次接管外部导入会话沿用 `SessionGoneError` 保守原则保留绑定并提示手动封存。Wasat (@wasat)
+实例启动时确认当前会话不可继续时，可抛 `TurnFailureError('session', 原错误, sessionId?)`；其余启动失败直接抛原错误。宿主按未投递的失败落定并保留本次加载的旧会话编号。`failure: 'session'` 表示当前客户端会话本身不可继续（如累计媒体或上下文超限）；实例管理器在发出 `instance.event` 让失败回合保留原会话编号落库后，对普通会话就地自动封存（`session_ends` 记为 `session`）并回收旧实例，对仍处于绑定的首次接管外部导入会话沿用 `SessionGoneError` 保守原则保留绑定并提示手动封存。Wasat (@wasat)
 
 宿主只从这次发起或追加实际投递、对成员可见的消息提取附件，跳过不可用的原件。PNG、JPEG、GIF、WebP 的文件头匹配且大小不超过 20 MiB 时标为 `image`，其余标为 `file`。开场和历史上下文继续按原提示词格式提供。续接重试只发继续指令，重放从可恢复的原投递批次重组输入。回合记录仍保存完整提示词。
 
@@ -454,7 +454,7 @@ type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实�
 - 实例开始的每一个回合，必须由它给出唯一终态，包括子进程丢失的情况。
 - 能识别原生消息边界的适配器在每个公开文本增量中传同一个客户端消息编号 `message`，编号变化代表新的公开答复，空增量也可以声明这个边界。消息里的工具和思考不改变这个编号。宿主按 `5.6 统一解释静默收尾。
 - 实例尚未接到回合就丢失时，投递报告失败，A2A 结束准备中的回合。JSON-RPC 适配器在进程退出时结束待答的请求，退出后提交的请求也立即报告退出。
-- ACP 客户端的 `watchFailure` 确认该次执行失败后可返回可读原因，或附带结构化类别与重试时间 `{ error, failure, retryAt }`。适配器通过 `turn_end.error`、`turn_end.failure` 与 `turn_end.retryAt` 上报，订阅 `turn.ended` 的插件（如 `member-health`、`recovery`）可从 `turn.error`、`turn.failure` 与 `turn.retryAt` 读取。
+- ACP 客户端的 `watchFailure` 确认该次执行失败后返回可读原因，会话不可继续时可附 `{ error, failure: 'session' }`。适配器通过 `turn_end.error` 与 `turn_end.failure` 上报，订阅 `turn.ended` 的插件从 `turn.error` 与 `turn.failure` 读取。Clay (@claude)
 - 实例的创建、停止、更新只经过实例管理器。
 - 实例不持有队列、消息、历史。
 - 进程常不常驻是实例自己的事。
@@ -491,7 +491,7 @@ ACP 客户端分别登记可执行文件 `command` 和参数数组 `args`。读�
 
 ACP 驱动负责会话列表分页、标准用量和 JSON-RPC 错误。接入已有会话时，客户端握手声明 `loadSession` 或什么都没声明，驱动用 `session/load`；只声明 `sessionCapabilities.resume` 时用 `session/resume`，其余流程相同。客户端解释加载错误和失败分类时都能拿到 RPC 外层（code、message），错误没有 data 时 data 为空对象。客户端可解释自己的列表元数据、加载错误和 token 计数。Devin 据此筛去空会话、标明锁持有人，并说明加载失败的原因。同一份用量报告里，标准字段优先，包括显式的 0。普通 ACP 成员只读取标准字段，加载失败时保留客户端的原始错误。
 
-失败分类钩子 `failure(data, error?)` 的首参不变。第二个参数与 `retryAt` 使用相同的错误字段：`code`、字符串 `message`（非字符串时省略其值）和 `data`。由客户端解释供应商语义，公共驱动不匹配厂商文案。
+会话判定钩子 `sessionFailure(data, error?)` 只回答这次 RPC 错误是否意味着当前会话不可继续；第二个参数携带 `code`、字符串 `message`（非字符串时省略其值）和 `data`。其余失败一律按原错误上报，公共驱动不匹配厂商文案。Clay (@claude)
 
 Devin 和 Kimi 把工具前的进展说明也放进普通文本流。两者声明 `textBeforeTools: 'progress'` 后，驱动暂存当前步骤的文本，遇到工具调用便将它记入回合轨迹。运行中追加输入会另起一段，追加请求被拒收时拼回原段。回合结束时发布最后一段有内容的回复，早先被替代的草稿留在轨迹中。单段内的流式分块原样拼接。
 
@@ -739,7 +739,7 @@ manager.stop(scope, { force })
 
 宿主收到适配器的 `model` 事件即将模型写入当前尝试。同一尝试可以随更具体的报告更新。消息接口按回复的 `turnId` 投影这次尝试记录里的模型，供历史消息的元信息与轨迹详情显示。原位重试会关联新尝试。缺少报告时留空，旧账单沿用已有的模型字段。
 
-回合落定时，宿主比较开轮时的显式配置与回合报告，两者均已知且标识相异才保存偏差。适配器可以附加独立解析的 `configuredModel` 来统一别名和标识。回复显示实际模型和偏差提示，这只是提示，不需要机主处理：成员异常插件只为账号和服务商失败发成员级通知，模型画像插件把偏差记进对应客户端的画像。
+回合落定时，宿主比较开轮时的显式配置与回合报告，两者均已知且标识相异才保存偏差。适配器可以附加独立解析的 `configuredModel` 来统一别名和标识。回复显示实际模型和偏差提示，这只是提示，不需要机主处理：成员异常插件只为失败的回合发通知，模型画像插件把偏差记进对应客户端的画像。
 
 `models` 通过 `familiesOf` 返回模型所属系列列表（复合模型可返回多个系列），数据完全来自 `model-family` 能力组（内置 `model-profiles` 通过 `ctx.implement('model-family', ...)` 登记的已核实画像标签），代码内不硬编码模型前缀规则；缺少模型 ID 或尚无已核实标签时返回空列表。`memberModel` 与 `turnModel` 严格读取回合记录，客户端名称和成员配置的别名不能代替回合记录，供模型画像使用。`effectiveModel(memberId, turnId?)` 供会签与代码复核统一解析校验模型，按「当前回合已上报实测模型 → 成员配置的 `options.model` → 该成员最近回合上报模型」依次回退。会签与代码复核在双方系列均非空时严格要求集合互不相交，任一方暂时拿不到系列时降级为不同成员即放行（仍禁止自签与被操作对象签名）。成员在画像初始化或修订时可经 `profiles.write` 传入 `families` 打标：机主提交立即生效；非机主提交须经两位彼此不同系列且不与目标系列重叠的已核实成员确认后生效（全新宿主尚未产生两个互不重叠的已核实系列前，冷启动阶段允许两位使用不同模型的其他成员确认首批模型）。
 
