@@ -31,9 +31,21 @@ export interface Host {
 
 /** Start the host: the core first, then the selected plugin packages. Enabled plugins start together. */
 export async function startHost(argv: readonly string[] = process.argv.slice(2), extra: Plugin[] = [], migrationOptions?: MigrationOptions): Promise<Host> {
-  const home = await prepareHome(argv, migrationOptions);
+  const { home, release } = await prepareHome(argv, migrationOptions);
   const stopLogging = setLogWriter(home.storage.writeLog);
   const runtime = new Runtime();
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= runtime.shutdown(true).finally(stopLogging).finally(release);
+  try {
+    const problems = await startServices(home, runtime, extra);
+    return { runtime, home, url: runtime.get('entry').url, problems, stop };
+  } catch (error) {
+    await stop().catch(() => {});
+    throw error;
+  }
+}
+
+async function startServices(home: Home, runtime: Runtime, extra: Plugin[]) {
   // While the core comes up, a failure goes to the host log in full and to the terminal once, as the error startHost throws.
   let coreStarting = true;
   runtime.onError = (where, error) => log('runtime', where, error, { terminal: !coreStarting });
@@ -47,8 +59,6 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   // A core part that did not come up leaves nothing to run on; say which and why instead of failing later on a missing service.
   const broken = runtime.list().find((p) => p.state === 'failed');
   if (broken) {
-    await runtime.shutdown(true).catch(() => {});
-    stopLogging();
     throw new Error(`${broken.error ?? `${broken.name} did not start`}\n(details / 详细信息: ${join(home.root, 'logs', 'host.log')})`);
   }
   const problems = await packages.load(extra);
@@ -59,7 +69,7 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
     log('host', `plugin ${plugin.name} is ${plugin.state}`, plugin.error);
     problems.push(`插件 ${plugin.name} 没起来：${plugin.error ?? '启动失败'}`);
   }
-  return { runtime, home, url: runtime.get('entry').url, problems, stop: () => runtime.shutdown(true).finally(stopLogging) };
+  return problems;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

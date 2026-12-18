@@ -71,8 +71,7 @@ function answers(path) {
 
 function startHost() {
   const env = { ...process.env, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
-  // The shell keeps its own home (<userData>/home): ~/.hostlet may already be served by a host started from a terminal,
-  // and the host does not refuse a second one on the same home yet (plan_mxgahqepa74ff68e). HOSTLET_HOME overrides it.
+  // Keep the desktop default separate. An explicit HOSTLET_HOME uses the same exclusive lock as the CLI.
   if (!env.HOSTLET_HOME) env.HOSTLET_HOME = join(app.getPath('userData'), 'home');
   delete env.HOSTLET_HOST;
   delete env.HOSTLET_PORT;
