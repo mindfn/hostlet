@@ -4917,6 +4917,16 @@ function hlReload(what) {
         HLP.hooks = hooks;
       });
     },
+    pluginJobs: function () {
+      return hlFetch('GET', '/api/plugin-jobs').then(function (jobs) {
+        const known = new Map((HLP.pluginJobs || []).map(function (job) { return [job.id, job]; }));
+        HLP.pluginJobs = jobs.map(function (job) {
+          const had = known.get(job.id);
+          return had && hlPluginJobStep(had) > hlPluginJobStep(job) ? had : job;
+        });
+        jobs.forEach(function (job) { if (job.status === 'running') HL_PLUGIN_JOBS.live.add(job.id); });
+      });
+    },
     pluginCatalog: function () {
       HLP.pluginCatalogPending = true;
       render(true);
@@ -5153,7 +5163,7 @@ function hlExtCatalogEntries(installedByPkg, installedById) {
   return { report: report, sources: sources, failed: failed, entries: entries, byId: byId, byPkg: byPkg };
 }
 VM.hlExt = function () {
-  hlEnsure('settings'); hlEnsure('hooks'); hlEnsure('pluginCatalog');
+  hlEnsure('settings'); hlEnsure('hooks'); hlEnsure('pluginCatalog'); hlEnsure('pluginJobs');
   const q = HU.extQ.plugins.trim().toLowerCase(), all = hlExtItems(), want = HU.extSel.plugins;
   const installedByPkg = new Map(), installedById = new Map();
   all.forEach(function (x) {
@@ -5281,6 +5291,7 @@ VM.hlExt = function () {
     catalogCount: catalog.report && !catalogError ? catalogMatches.length : null,
     catalogMore: catalogMore,
     none: !hasInstalled && !showCatalog,
+    jobs: hlPluginJobItems(),
     picked: !!sel,
     sel: sel,
   };
@@ -5353,11 +5364,65 @@ A.hlPluginNpm = function () {
     },
   });
 };
-function hlInstallNpm(name) {
-  return hlPluginInstall(function (replace) {
-    return hlFetch('POST', '/api/plugins/install', { source: { kind: 'npm', package: name }, replace: replace });
+/* npm installs and upgrades are accepted at once and run on the host; the plugins page follows them. Jobs shown are the
+   ones this console saw running, until they are dismissed. */
+const HL_PLUGIN_JOBS = { live: new Set(), dismissed: new Set() };
+const HL_PLUGIN_JOB_STEP = { resolve: 0, download: 1, install: 2 };
+function hlPluginJobStep(job) { return job.status === 'running' ? HL_PLUGIN_JOB_STEP[job.phase] : 3; }
+function hlPluginJobHeard(job) {
+  const jobs = HLP.pluginJobs || [], known = jobs.find(function (one) { return one.id === job.id; });
+  /* The accepted reply and the pushed steps can arrive in any order; a job only moves forward. */
+  if (known && hlPluginJobStep(known) >= hlPluginJobStep(job)) return false;
+  HLP.pluginJobs = known ? jobs.map(function (one) { return one.id === job.id ? job : one; }) : [job].concat(jobs);
+  if (job.status === 'running') HL_PLUGIN_JOBS.live.add(job.id);
+  else if (job.status === 'done' && S.route === 'plugins') hlReload('settings').catch(hlFail);
+  return S.route === 'plugins';
+}
+function hlPluginJobItems() {
+  return (HLP.pluginJobs || []).filter(function (job) {
+    return HL_PLUGIN_JOBS.live.has(job.id) && !HL_PLUGIN_JOBS.dismissed.has(job.id);
+  }).map(function (job) {
+    const target = job.package + (job.version ? '@' + job.version : '');
+    return {
+      id: job.id, name: job.name || '', package: job.package,
+      busy: job.status === 'running',
+      tone: job.status === 'done' ? 'ok' : job.status === 'failed' ? 'danger' : 'info',
+      strong: target + ' · ',
+      text: job.status === 'running' ? tc({ resolve: 'hl.ext.jobResolve', download: 'hl.ext.jobDownload', install: 'hl.ext.jobInstall' }[job.phase])
+        : job.status === 'done' ? tc('hl.ext.jobDone', job.name || '')
+        : job.error ? job.error.message : '',
+      canOpen: job.status === 'done' && !!job.name,
+      canReplace: job.status === 'failed' && job.error?.status === 409 && !job.replace,
+      canDismiss: job.status !== 'running',
+    };
   });
 }
+function hlPluginJobAccepted(job) {
+  HL_PLUGIN_JOBS.live.add(job.id);   /* Started here: shown even when it ended before the reply came back. */
+  hlPluginJobHeard(job);
+  render(true);
+}
+function hlInstallNpm(name) {
+  const send = function (replace) {
+    return hlFetch('POST', '/api/plugins/install', { source: { kind: 'npm', package: name }, replace: replace }).then(hlPluginJobAccepted);
+  };
+  return send(false).catch(function (error) {
+    if (error.status !== 409) throw error;
+    dialog({ title: tc('hl.ext.overwriteTitle'), text: h(error.message), ok: tc('hl.ext.overwriteOk'), danger: false, on: function () { return send(true); } });
+  });
+}
+A.hlPluginJobOpen = function (d) {
+  HL_PLUGIN_JOBS.dismissed.add(d.id);
+  return A.hlExtPick({ k: 'p:' + d.name });
+};
+A.hlPluginJobReplace = function (d) {
+  HL_PLUGIN_JOBS.dismissed.add(d.id);
+  return hlFetch('POST', '/api/plugins/install', { source: { kind: 'npm', package: d.package }, replace: true }).then(hlPluginJobAccepted, hlFail);
+};
+A.hlPluginJobDismiss = function (d) {
+  HL_PLUGIN_JOBS.dismissed.add(d.id);
+  render(true);
+};
 A.hlCatalogInstall = function (d) {
   dialog({ title: tc('hl.ext.installNpmTitle'), text: h(d.package + '@latest'), ok: tc('hl.ext.installNpmOk'), danger: false,
     on: function () { return hlInstallNpm(d.package); },
@@ -5374,7 +5439,7 @@ A.hlPluginCheckUpdate = function (d) {
     if (!next) return toast(tc('hl.ext.upToDate', check.installed));
     dialog({ title: tc('hl.ext.upgradeTitle'), text: h(tc('hl.ext.upgradeText', next.package, check.installed, next.version)),
       ok: tc('hl.ext.upgradeOk'), danger: false, on: function () {
-        return hlFetch('POST', path, { version: next.version, integrity: next.integrity }).then(function () { return hlReload('settings'); });
+        return hlFetch('POST', path, { version: next.version, integrity: next.integrity }).then(hlPluginJobAccepted);
       },
     });
   }).catch(hlFail);

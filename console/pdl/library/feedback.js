@@ -10,8 +10,8 @@ const TONES = ['info', 'ok', 'warn', 'danger'];
 function toneAttr(t) { return TONES.indexOf(t) >= 0 ? ' data-tone="' + t + '"' : ''; }
 function status(kind, text, strong) { return '<span class="status"' + toneAttr(kind) + '>' + (strong ? '<b>' + h(strong) + '</b>' : '') + '<span class="status-t">' + h(text) + '</span></span>'; }   /* 放不下时省略（被截断的字悬停看全文：引擎的通用规则） */
 const TONE_ICON = { info: 'info', ok: 'check', warn: 'alert', danger: 'alert' };
-function notice(o) { return '<div class="notice"' + toneAttr(o.tone) + (o.note ? ' data-note="' + o.note + '"' : '') + '>' + icon(TONE_ICON[o.tone] || 'info', 18) + '<div class="grow">' + o.text + '</div>' + (o.action || '') + '</div>'; }
-/* 一句提示（可带一个操作） */
+function notice(o) { return '<div class="notice"' + toneAttr(o.tone) + (o.note ? ' data-note="' + o.note + '"' : '') + (o.busy ? ' aria-busy="true"' : '') + '>' + (o.busy ? icon('refresh', 18, 'hl-spin') : icon(TONE_ICON[o.tone] || 'info', 18)) + '<div class="grow">' + o.text + '</div>' + (o.action ? '<span class="notice-acts">' + o.action + '</span>' : '') + '</div>'; }   /* 几个操作排在一起，窄时整组换行 */
+/* 一句提示（可带一个操作）；busy 时图标换成转圈，表示这件事还在进行 */
 /* 轻提示：唯一的画法。a 是一个或几个操作 { label, act, data（属性串或参数对象） }，操作是文字按钮 */
 function toastHtml(t, a, o) { o = o || {}; const acts = [].concat(a || []).map(function (x) { return btn(x.label, { link: true, act: x.act, data: typeof x.data === 'string' ? x.data : argAttrs(x.data) }); }).join(''); return '<div class="toast' + (o.cls ? ' ' + o.cls : '') + '"' + toneAttr(o.tone) + (o.attrs || '') + ' role="status"><span>' + h(t) + '</span>' + acts + '</div>'; }
 /* 色调点：标签颜色这类 */

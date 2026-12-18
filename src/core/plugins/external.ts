@@ -13,6 +13,7 @@ import { errorText, log, readJson } from '../util.ts';
 import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtime.ts';
 import { readPlugin } from './index.ts';
 import { isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmRelease, sha512Integrity } from './npm.ts';
+import { pluginJobs, type PluginJob } from './npm-jobs.ts';
 import { pluginCatalog, type CatalogEntry } from './catalog.ts';
 import type { ExternalPluginContext, PluginManifest } from 'hostlet/sdk';
 import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../../sdk/capability-groups.ts';
@@ -901,19 +902,42 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     }
   }
 
-  async function installNpm(pkg: string, replace: boolean, expected?: { id: string; version: string; integrity: string }) {
+  const jobs = pluginJobs((job) => runtime.emit('plugin.job.changed', job));
+
+  /** Resolving and downloading wait for npm, not for other plugin changes; only the install itself takes its turn. */
+  async function installNpm(pkg: string, replace: boolean, expected: { id: string; version: string; integrity: string } | undefined,
+    progress: (change: Partial<Pick<PluginJob, 'phase' | 'version'>>) => void) {
     const release = await npmRelease(pkg, expected?.version);
     if (expected && release.integrity !== expected.integrity) throw new HttpError(409, 'npm 版本的完整性记录已变，请重新检查更新');
+    progress({ phase: 'download', version: release.version });
     const stage = home.storage.temporary('plugin-npm');
     try {
       const downloads = join(stage.path, 'download');
       mkdirSync(downloads);
       const archive = await npmArchive(release, downloads);
-      return await install({ kind: 'npm', package: pkg }, (dir) => extractPluginArchive(archive, dir), replace,
-        { expectedId: expected?.id, version: release.version });
+      progress({ phase: 'install' });
+      return await changePlugin(() => install({ kind: 'npm', package: pkg }, (dir) => extractPluginArchive(archive, dir), replace,
+        { expectedId: expected?.id, version: release.version }));
     } finally {
       stage.release();
     }
+  }
+
+  /**
+   * npm work takes seconds to half a minute. A person gets the accepted job at once and follows it on the plugins page;
+   * a member's call waits for the result, as before.
+   */
+  function npmJob(init: Pick<PluginJob, 'package' | 'version' | 'name' | 'replace'>, caller: Caller,
+    expected?: { id: string; version: string; integrity: string }) {
+    const job = jobs.start(init, (progress) => installNpm(init.package, init.replace, expected, progress));
+    return caller.member ? jobs.wait(job.id) : job;
+  }
+
+  function installNpmPackage(pkg: string, replace: boolean, caller: Caller) {
+    if (!isNpmPackage(pkg)) throw new HttpError(400, '请提供 npm 包名');
+    const installed = [...registered.values()].find(({ record: { source } }) => source.kind === 'npm' && source.package === pkg);
+    if (installed && !replace) throw new HttpError(409, `插件 ${installed.record.id} 已从 ${pkg} 安装，确认后可以覆盖更新`);
+    return npmJob({ package: pkg, replace }, caller);
   }
 
   async function checkUpdate(name: string) {
@@ -923,17 +947,17 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return { installed: version, available: newerNpmVersion(release.version, version) ? release : null };
   }
 
-  function update(name: string, version?: string, integrity?: string) {
+  function update(name: string, caller: Caller, version?: string, integrity?: string) {
     const { source, version: installed } = external(name).record;
     if (source.kind === 'npm') {
       if (!isNpmVersion(version) || !integrity || sha512Integrity(integrity) !== integrity) {
         throw new HttpError(400, '请先检查 npm 更新，确认具体版本和 SHA-512 后升级');
       }
       if (!isNpmVersion(installed) || !newerNpmVersion(version, installed)) throw new HttpError(409, '所选版本没有比已安装的版本新');
-      return installNpm(source.package, true, { id: name, version, integrity });
+      return npmJob({ package: source.package, version, name, replace: true }, caller, { id: name, version, integrity });
     }
     if (version !== undefined || integrity !== undefined) throw new HttpError(409, '插件的安装来源已变，请重新确认');
-    if (source.kind === 'local-directory') return installDirectory(source.path, true, name);
+    if (source.kind === 'local-directory') return changePlugin(() => installDirectory(source.path, true, name));
     throw new HttpError(400, '离线包插件需要上传新版安装包来更新');
   }
 
@@ -1611,7 +1635,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         }),
       }));
       ctx.effect(entry.op({
-        name: 'host.plugin_install', about: '按 npm 包名、本地目录或本机离线包安装插件。传 replace: true 可覆盖，保留现有配置和密钥。',
+        name: 'host.plugin_install', about: '按 npm 包名、本地目录或本机离线包安装插件。传 replace: true 可覆盖，保留现有配置和密钥。npm 来源由人调用时先受理并返回任务（进度见 host.plugin_jobs），成员调用等到装完再返回。',
         input: object({ source: object({
           kind: { type: 'string', enum: ['local-directory', 'local-archive', 'npm'] },
           package: { type: 'string', description: 'kind 为 npm 时提供的 npm 包名' },
@@ -1632,10 +1656,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
             source.kind === 'local-archive' ? '将离线包解到宿主的插件目录，按插件的启用状态加载' : '将本地代码复制到宿主的插件目录，按插件的启用状态加载',
           ...(replace ? { risk: '已有同名插件时会替换其代码，保留现有配置和密钥' } : {}),
         }),
-        run: ({ source, replace = false }) => changePlugin(() => {
-          if (source.kind === 'npm') return installNpm(source.package ?? '', replace);
-          return source.kind === 'local-archive' ? installArchiveFile(source.path ?? '', replace) : installDirectory(source.path ?? '', replace);
-        }),
+        run: ({ source, replace = false }, caller) => {
+          if (source.kind === 'npm') return installNpmPackage(source.package ?? '', replace, caller);
+          return changePlugin(() => source.kind === 'local-archive' ? installArchiveFile(source.path ?? '', replace) : installDirectory(source.path ?? '', replace));
+        },
       }));
       ctx.effect(entry.route('POST', '/api/plugins/install/archive', ({ query, body }) => {
         const filename = query.get('filename'), replace = query.get('replace');
@@ -1649,7 +1673,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         input: pluginName, http: ['GET', '/api/plugins/:name/update'], agent: true, run: ({ name }) => checkUpdate(name),
       }));
       ctx.effect(entry.op({
-        name: 'host.plugin_update', about: '从登记的本地目录更新插件，或按检查结果指定 version 和 integrity 升级 npm 插件。保留配置与密钥。',
+        name: 'host.plugin_update', about: '从登记的本地目录更新插件，或按检查结果指定 version 和 integrity 升级 npm 插件。保留配置与密钥。npm 升级由人调用时先受理并返回任务，成员调用等到升级完再返回。',
         input: object({ name: stringValue, version: stringValue, integrity: stringValue }, ['name']),
         http: ['POST', '/api/plugins/:name/update'], agent: 'approve',
         approval: ({ name, version }) => registered.get(name)?.record.source.kind === 'npm' ? {
@@ -1657,7 +1681,11 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         } : {
           title: '更新插件', target: name, impact: '重新同步原本地目录的代码，保留配置和密钥',
         },
-        run: ({ name, version, integrity }) => changePlugin(() => update(name, version, integrity)),
+        run: ({ name, version, integrity }, caller) => update(name, caller, version, integrity),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_jobs', about: '列出 npm 插件安装与升级任务：进行中的和最近结束的，新的在前。',
+        http: ['GET', '/api/plugin-jobs'], run: () => jobs.list(),
       }));
       ctx.effect(entry.op({
         name: 'host.plugin_uninstall', about: '卸载外部插件，或将覆盖过的内置插件切回随包版。卸载时 purgeData: true 会同时清除密钥，切回时保留配置与密钥。',

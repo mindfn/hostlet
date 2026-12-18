@@ -1173,6 +1173,8 @@ function hlConnect() {
     }, function () {});
     return false;
   });
+  on('plugin.job.changed', hlPluginJobHeard);
+  on('push.connected', function () { if (HLP.pluginJobs) hlReload('pluginJobs').catch(hlFail); return false; });   /* Catch steps missed while disconnected. */
   on('plugin.changed', function () {
     hlConfigRefresh().then(hlDrawSoon, hlFail);
     if (S.route === 'members' || S.route === 'member' || S.dialog?.kind === 'hlClients') {
