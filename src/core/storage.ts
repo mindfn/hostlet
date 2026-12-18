@@ -431,11 +431,11 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
             throw new HttpError(400, '当前主题目录由环境变量 HOSTLET_TOPICS_DIR 指定，无法在界面修改', undefined, ltext('host.err.pathEnvLocked', { name: 'HOSTLET_TOPICS_DIR' }));
           }
           const active = target === 'home' ? home.root : home.topicsDir;
-          const check = validateMigrationTarget(active, path);
+          const check = validateMigrationTarget(active, path, target);
           if (!check.ok) {
             throw new HttpError(400, validationMessages[check.code], undefined, ltext(`host.err.${check.code}`));
           }
-          const updated = home.setLocation(target as 'home' | 'topics', check.resolved);
+          const updated = home.setLocation(target, check.resolved);
           ctx.runtime.emit('config.changed', { scope: 'env', key: target === 'home' ? 'HOSTLET_HOME' : 'HOSTLET_TOPICS_DIR' });
           return { ...updated, paths: currentPaths() };
         },

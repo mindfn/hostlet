@@ -210,6 +210,7 @@ Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md)
 ## Data Layout, Architecture & Contributing
 
 - **Data directory**: `~/.hostlet/` (override with `--home <dir>` or `HOSTLET_HOME`) holds `settings.json`, `members.json`, `topics/`, `prompts/`, `plugins/`, `secrets/`, `logs/`, and `hostlet.db` (persists indexes, turns, read cursors, and delivery state—back up the full data directory including `hostlet.db`).
+- Only one host can use a data directory at a time, including a host started with `--check`. For an independent startup check while the host is running, use `hostlet doctor`. Leave `.hostlet.lock` in place even after shutdown.
 - **Architecture docs**: [docs/topic-design.md](./docs/topic-design.md) & [docs/host-design.md](./docs/host-design.md)
 - **Contributing (humans & Coding Agents)**: [CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
 - **Verification checks**: `npm run typecheck`, `npm test`, `node --conditions=source src/main.ts --home <dir> --check`

@@ -210,6 +210,7 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 ## 数据目录、架构文档与参与贡献
 
 - **数据目录**：`~/.hostlet/`（可用 `--home <dir>` 或 `HOSTLET_HOME` 覆盖），包含 `settings.json`、`members.json`、`topics/`、`prompts/`、`plugins/`、`secrets/`、`logs/` 与 `hostlet.db`（持久化索引、回合、已读游标与投递状态，备份时请保留整个数据目录含 `hostlet.db`）。
+- 同一个数据目录同时只能运行一个宿主，`--check` 也需要独占。宿主运行时可用 `hostlet doctor` 在临时目录独立自检。停机后请保留原处的 `.hostlet.lock`。
 - **架构设计文档**：[docs/topic-design.md](./docs/topic-design.md) · [docs/host-design.md](./docs/host-design.md)
 - **参与贡献（人类开发者与 Coding Agent）**：[CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
 - **本地验证命令**：`npm run typecheck`、`npm test`、`node --conditions=source src/main.ts --home <dir> --check`

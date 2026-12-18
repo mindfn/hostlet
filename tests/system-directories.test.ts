@@ -30,12 +30,19 @@ test('prepareHome migrates topics on next startup, preserves data, skips --check
     assert.equal(putBody.restartRequired, true);
     assert.equal(putBody.configured.topics, resolve(nextTopics));
 
-    // `--check` must NOT execute the pending migration.
-    const checked = await prepareHome(['--home', homeDir, '--check']);
-    assert.equal(checked.topicsDir, resolve(homeDir, 'topics'));
+    await assert.rejects(startHost(['--home', homeDir, '--check']), /already running/);
     assert.ok(existsSync(join(homeDir, 'pending-migration.json')));
   } finally {
     await t1.host.stop();
+  }
+
+  // An offline check takes the same lock but must NOT execute the pending migration.
+  const checked = await prepareHome(['--home', homeDir, '--check']);
+  try {
+    assert.equal(checked.home.topicsDir, resolve(homeDir, 'topics'));
+    assert.ok(existsSync(join(homeDir, 'pending-migration.json')));
+  } finally {
+    checked.release();
   }
 
   // Next real start executes migration before booting services.
@@ -110,9 +117,13 @@ test('cross-device copy path succeeds and timeout aborts cleanly without blockin
   initialOk.setLocation('topics', okDst);
 
   const migrated = await prepareHome(['--home', okHome], { forceCopy: true, timeoutMs: 10_000 });
-  assert.equal(migrated.topicsDir, resolve(okDst));
-  assert.equal(readFileSync(join(okDst, 'top_demo', 'artifacts', 'doc.md'), 'utf8'), 'hello copy');
-  assert.equal(migrated.migrations[0]?.ok, true);
+  try {
+    assert.equal(migrated.home.topicsDir, resolve(okDst));
+    assert.equal(readFileSync(join(okDst, 'top_demo', 'artifacts', 'doc.md'), 'utf8'), 'hello copy');
+    assert.equal(migrated.home.migrations[0]?.ok, true);
+  } finally {
+    migrated.release();
+  }
 
   // 2) Timeout during streaming copy preserves original data, cleans partial target, boots normally, and notifies owner.
   const slowHome = testDirectory('hostlet-copy-slow-home-');

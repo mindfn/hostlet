@@ -1,17 +1,19 @@
 import {
   chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync,
-  readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, symlinkSync,
+  readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { openStorage } from './storage.ts';
 import { errorText, log } from './util.ts';
 
 const PENDING_FILE = 'pending-migration.json';
+const HOME_LOCK = '.hostlet.lock';
 export const DEFAULT_MIGRATION_TIMEOUT_MS = 60_000;
 
 export interface PendingMigration {
@@ -74,20 +76,29 @@ export type PathValidationError = 'pathAbsolute' | 'pathNotDir' | 'pathOverlap' 
 
 function isSubpath(parent: string, child: string): boolean {
   const rel = relative(parent, child);
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
+/** Resolve existing ancestors too: a not-yet-created destination may be under a link back into the source. */
+function physicalPath(path: string): string {
+  if (existsSync(path) || dirname(path) === path) return realpathSync.native(path);
+  return join(physicalPath(dirname(path)), basename(path));
 }
 
 /** Validate a directory move destination. Same path as `from` is allowed (cancels any pending move). */
-export function validateMigrationTarget(from: string, to: string): { ok: true; resolved: string; same: boolean } | { ok: false; code: PathValidationError } {
+export function validateMigrationTarget(from: string, to: string, kind: 'home' | 'topics'): { ok: true; resolved: string; same: boolean } | { ok: false; code: PathValidationError } {
   const trimmed = to.trim();
   if (!trimmed || !isAbsolute(trimmed)) return { ok: false, code: 'pathAbsolute' };
-  const resolvedFrom = resolve(from);
   const resolved = resolve(trimmed);
-  if (resolved === resolvedFrom) return { ok: true, resolved, same: true };
-  if (isSubpath(resolvedFrom, resolved) || isSubpath(resolved, resolvedFrom)) return { ok: false, code: 'pathOverlap' };
+  const resolvedFrom = resolve(from);
+  const source = physicalPath(resolvedFrom);
+  const destination = physicalPath(resolved);
+  if (source === destination) return { ok: true, resolved: resolvedFrom, same: true };
+  if (isSubpath(resolvedFrom, resolved) || isSubpath(resolved, resolvedFrom)
+    || isSubpath(source, destination) || isSubpath(destination, source)) return { ok: false, code: 'pathOverlap' };
   const info = lstatSync(resolved, { throwIfNoEntry: false });
   if (info && !info.isDirectory()) return { ok: false, code: 'pathNotDir' };
-  if (info && readdirSync(resolved).length > 0) return { ok: false, code: 'pathNotEmpty' };
+  if (info && readdirSync(resolved).some(name => kind !== 'home' || name !== HOME_LOCK)) return { ok: false, code: 'pathNotEmpty' };
   return { ok: true, resolved, same: false };
 }
 
@@ -228,7 +239,7 @@ async function copyTreeAbortable(
   }
 }
 
-function cleanupTarget(to: string, existedBefore: boolean): void {
+function cleanupTarget(to: string, existedBefore: boolean, keep?: string): void {
   try {
     if (!existsSync(to)) return;
     if (!existedBefore) {
@@ -236,6 +247,7 @@ function cleanupTarget(to: string, existedBefore: boolean): void {
       return;
     }
     for (const entry of readdirSync(to)) {
+      if (entry === keep) continue;
       rmSync(join(to, entry), { recursive: true, force: true });
     }
   } catch (error) {
@@ -257,7 +269,7 @@ function copyNonHomeEnvEntries(fromEnvFile: string, toEnvFile: string): void {
 }
 
 async function migrateTopics(from: string, to: string, activeRoot: string, opts: Required<Pick<MigrationOptions, 'timeoutMs'>> & MigrationOptions): Promise<MigrationOutcome> {
-  const check = validateMigrationTarget(from, to);
+  const check = validateMigrationTarget(from, to, 'topics');
   if (!check.ok) return { target: 'topics', from, to, ok: false, error: check.code };
   if (check.same) return { target: 'topics', from, to: check.resolved, ok: true };
   if (!existsSync(from)) return { target: 'topics', from, to: check.resolved, ok: false, error: 'sourceMissing' };
@@ -305,14 +317,15 @@ async function migrateTopics(from: string, to: string, activeRoot: string, opts:
 }
 
 async function migrateHome(from: string, to: string, bootstrapRoot: string, opts: Required<Pick<MigrationOptions, 'timeoutMs'>> & MigrationOptions): Promise<MigrationOutcome> {
-  const check = validateMigrationTarget(from, to);
+  const check = validateMigrationTarget(from, to, 'home');
   if (!check.ok) return { target: 'home', from, to, ok: false, error: check.code };
   if (check.same) return { target: 'home', from, to: check.resolved, ok: true };
   if (!existsSync(from)) return { target: 'home', from, to: check.resolved, ok: false, error: 'sourceMissing' };
 
   const target = check.resolved;
-  const existedBefore = existsSync(target);
-  const skip = new Set(['.env', PENDING_FILE]);
+  // The two lock files belong to the directories. Neither moving data nor rollback may replace either inode.
+  const skip = new Set(['.env', PENDING_FILE, HOME_LOCK]);
+  const keepBootstrap = physicalPath(from) === physicalPath(bootstrapRoot);
 
   const commitEnv = () => {
     const fromEnv = join(from, '.env');
@@ -320,22 +333,21 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
     if (existsSync(fromEnv)) copyNonHomeEnvEntries(fromEnv, toEnv);
     mkdirSync(bootstrapRoot, { recursive: true });
     updateEnvFile(join(bootstrapRoot, '.env'), 'HOSTLET_HOME', target === bootstrapRoot ? null : target);
+    if (!keepBootstrap) {
+      try { rmSync(fromEnv, { force: true }); } catch (error) { log('storage', `清理旧配置失败：${fromEnv}`, errorText(error)); }
+    }
   };
 
   if (!opts.forceCopy) {
     const moved: string[] = [];
     let crossDevice = false;
     try {
-      mkdirSync(target, { recursive: true });
       for (const entry of readdirSync(from, { withFileTypes: true })) {
         if (skip.has(entry.name)) continue;
         renameSync(join(from, entry.name), join(target, entry.name));
         moved.push(entry.name);
       }
       commitEnv();
-      if (from !== bootstrapRoot) {
-        try { rmSync(from, { recursive: true, force: true }); } catch (error) { log('storage', `移除旧数据目录失败：${from}`, errorText(error)); }
-      }
       return { target: 'home', from, to: target, ok: true };
     } catch (error) {
       for (const name of moved.reverse()) {
@@ -344,7 +356,7 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
       if ((error as NodeJS.ErrnoException).code === 'EXDEV') {
         crossDevice = true;
       } else {
-        cleanupTarget(target, existedBefore);
+        cleanupTarget(target, true, HOME_LOCK);
         return { target: 'home', from, to: target, ok: false, error: errorText(error) };
       }
     }
@@ -361,12 +373,9 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
       if (skip.has(entry.name)) continue;
       try { rmSync(join(from, entry.name), { recursive: true, force: true }); } catch (error) { log('storage', `清理旧数据项失败：${entry.name}`, errorText(error)); }
     }
-    if (from !== bootstrapRoot) {
-      try { rmSync(from, { recursive: true, force: true }); } catch { /* ignore */ }
-    }
     return { target: 'home', from, to: target, ok: true };
   } catch (error) {
-    cleanupTarget(target, existedBefore);
+    cleanupTarget(target, true, HOME_LOCK);
     const timedOut = error instanceof MigrationTimeoutError || controller.signal.aborted;
     return { target: 'home', from, to: target, ok: false, timedOut, error: timedOut ? 'timeout' : errorText(error) };
   } finally {
@@ -374,32 +383,93 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
   }
 }
 
-/** Execute any scheduled directory migration before opening SQLite/plugins; failure or timeout never blocks startup. */
-export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}): Promise<Home> {
-  const initial = resolveRoots(argv);
-  if (initial.checkOnly) return openHome(argv);
-  const pending = readPending(initial.root);
-  if (!pending) return openHome(argv);
+class HomeInUse extends Error {}
 
-  // Consume the pending marker immediately so a crash during migration never loops on subsequent boots.
-  writePending(initial.root, null);
-
-  const timeoutMs = options.timeoutMs ?? parseTimeout(process.env.HOSTLET_MIGRATION_TIMEOUT_MS, DEFAULT_MIGRATION_TIMEOUT_MS);
-  const runOpts = { ...options, timeoutMs };
-  const outcomes: MigrationOutcome[] = [];
-
-  if (pending.topics && !initial.topicsLocked) {
-    const outcome = await migrateTopics(initial.topicsDir, pending.topics, initial.root, runOpts);
-    outcomes.push(outcome);
-    if (!outcome.ok) log('storage', `主题目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+/** The file stays in its directory for good. The exclusive transaction, never its presence, denotes ownership. */
+function lockHome(path: string) {
+  mkdirSync(path, { recursive: true });
+  const root = realpathSync.native(path);
+  const file = join(root, HOME_LOCK);
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (info && (!info.isFile() || info.size !== 0 || info.nlink !== 1 || !readdirSync(root).includes(HOME_LOCK))) {
+    throw new Error(`Invalid hostlet lock file: ${file}`);
   }
-  if (pending.home && !initial.homeLocked) {
-    const outcome = await migrateHome(initial.root, pending.home, initial.bootstrapRoot, runOpts);
-    outcomes.push(outcome);
-    if (!outcome.ok) log('storage', `数据目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+  const db = new DatabaseSync(file);
+  try {
+    // No writes and no on-disk journal to move. A process exit also releases the OS lock.
+    db.exec('PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE;');
+  } catch (error) {
+    db.close();
+    if ((error as { errcode?: number }).errcode !== 5) throw error; // SQLITE_BUSY
+    throw new HomeInUse(`another hostlet is already running on ${root} / 数据目录已被另一个宿主占用：${root}`, { cause: error });
   }
+  return { root, release: () => db.close() };
+}
 
-  return openHome(argv, outcomes);
+type HomeLock = ReturnType<typeof lockHome>;
+
+/** Contention keeps the request pending. Other invalid destinations follow the normal migration failure path. */
+function reserveDestination(from: string, to: string): HomeLock | MigrationOutcome {
+  const move = { target: 'home' as const, from, to };
+  try {
+    const check = validateMigrationTarget(from, to, 'home');
+    if (check.ok) return check.same ? { ...move, ok: true } : lockHome(to);
+    // An in-use home usually already contains data. Check for a live owner before rejecting it as nonempty.
+    if (existsSync(join(to, HOME_LOCK))) lockHome(to).release();
+    return { ...move, ok: false, error: check.code };
+  } catch (error) {
+    if (error instanceof HomeInUse) throw error;
+    return { ...move, ok: false, error: errorText(error) };
+  }
+}
+
+/** Take the source before reading pending work, and both ends before consuming it or moving any files. */
+export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}) {
+  const source = lockHome(resolveRoots(argv).root);
+  let destination: HomeLock | undefined;
+  let keep: HomeLock | undefined;
+  try {
+    // A different process may have committed a redirect between reading .env and acquiring the source.
+    const initial = resolveRoots(argv);
+    if (realpathSync.native(initial.root) !== source.root) throw new Error('Hostlet home changed during startup');
+    const pending = initial.checkOnly ? null : readPending(initial.root);
+    const outcomes: MigrationOutcome[] = [];
+    if (pending) {
+      const to = initial.homeLocked ? undefined : pending.home;
+      const move = to ? reserveDestination(initial.root, to) : undefined;
+      if (move && 'release' in move) destination = move;
+
+      // Consume once so a crash mid-migration never loops on subsequent boots.
+      writePending(initial.root, null);
+      const timeoutMs = options.timeoutMs ?? parseTimeout(process.env.HOSTLET_MIGRATION_TIMEOUT_MS, DEFAULT_MIGRATION_TIMEOUT_MS);
+      const runOpts = { ...options, timeoutMs };
+      if (pending.topics && !initial.topicsLocked) {
+        // A separately configured topics tree must never carry a locked home along with it.
+        const tree = physicalPath(initial.topicsDir);
+        const containsHome = (root: string) => tree === root || isSubpath(tree, root);
+        const outcome: MigrationOutcome = containsHome(source.root) || (destination && containsHome(destination.root))
+          ? { target: 'topics', from: initial.topicsDir, to: pending.topics, ok: false, error: 'pathOverlap' }
+          : await migrateTopics(initial.topicsDir, pending.topics, initial.root, runOpts);
+        outcomes.push(outcome);
+        if (!outcome.ok) log('storage', `主题目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+      }
+      if (to && move) {
+        const outcome = 'ok' in move ? move : await migrateHome(initial.root, to, initial.bootstrapRoot, runOpts);
+        outcomes.push(outcome);
+        if (!outcome.ok) log('storage', `数据目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+      }
+    }
+
+    const roots = pending ? resolveRoots(argv) : initial;
+    const held = destination && outcomes.some(outcome => outcome.target === 'home' && outcome.ok) ? destination : source;
+    if (realpathSync.native(roots.root) !== held.root) throw new Error('Hostlet home changed during migration');
+    const home = openResolvedHome(roots, outcomes);
+    keep = held;
+    return { home, release: held.release };
+  } finally {
+    if (keep !== source) source.release();
+    if (keep !== destination) destination?.release();
+  }
 }
 
 /** Read with the startup modules, before a data migration can wait on I/O. */
@@ -424,7 +494,11 @@ const bootCode = readBootCode();
 
 /** `--home <dir>` wins over `HOSTLET_HOME`; the default is `~/.hostlet`. */
 export function openHome(argv: readonly string[] = process.argv.slice(2), migrations: readonly MigrationOutcome[] = []): Home {
-  const { bootstrapRoot, root, env, topicsDir, homeLocked, topicsLocked, checkOnly } = resolveRoots(argv);
+  return openResolvedHome(resolveRoots(argv), migrations);
+}
+
+function openResolvedHome(roots: ReturnType<typeof resolveRoots>, migrations: readonly MigrationOutcome[]): Home {
+  const { bootstrapRoot, root, env, topicsDir, homeLocked, topicsLocked, checkOnly } = roots;
 
   for (const dir of ['', 'plugins', 'secrets']) {
     mkdirSync(join(root, dir), { recursive: true, ...(dir === 'secrets' ? { mode: 0o700 } : {}) });
