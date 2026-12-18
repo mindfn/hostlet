@@ -826,7 +826,7 @@ manager.stop(scope, { force })
 - **报错**：参数不对、`run` 抛出普通的 `Error`（“这件事现在做不了”，用话说的）是 400；`HttpError` 照它的状态码；别的是 bug，500 并记日志。
 - **谁在调**。成员经 MCP 携带令牌，`Caller` 带 `member`、`topicId`。本机和配对浏览器都代表机主，插件自己关联当前设备。本机进程和成员有 shell 权限，属于同一台机器的信任边界。
 - **入口与来源**。core 默认监听 `127.0.0.1:4170`。TCP 只支持回环，非回环的 `HOSTLET_HOST` 回退到 127.0.0.1 并记录提示。回环对端、回环 Host、无转发头三项同时成立才接受。修改 API 要求本机 Origin，标记 `localPage` 的路由要求同源。已认证插件请求经 `entry.dispatch(raw, res)` 在进程内使用同一套控制台路由和机主权限。插件负责在调用前做身份和来源校验，core 不需要额外的 TCP 端口。Vela (@astra)
-- **远程接入插件**。内置 `remote-access` 独立监听回环端口（默认 4180）。Cloudflare 通道启动后只接受当前 HTTPS 域名，写请求必须同源。插件托管 cloudflared 子进程，保留通道选择和启停状态，预检不启动隧道。端口与通道共存于插件私有的 `channel.json`。运行中改端口先绑定新端口，成功后切换网关并重新启动隧道。可选的接入口令只存随机盐和 scrypt 摘要（`access-key.json`，0600），更改端口或口令会作废未使用的配对码。域名检查只读 Cloudflare 的站点与 DNS，按域名匹配本机隧道凭据，有则沿用，无记录则经确认创建并绑定。登录终端在插件内单独保存授权，保留用户默认登录。临时隧道不支持 SSE。停用插件会关闭进程和监听。Vela (@astra)
+- **远程接入插件**。官方外部插件 `remote-access` 从 `hostlet-plugins` 按需安装。已有内置版的用户先在本机覆盖安装，确认通道恢复和已有配对有效后再升级宿主。沿用原插件 ID 和数据目录。网关独立监听端口（默认 4180），公网通道使用回环地址，局域网直连使用选定的网卡地址。Cloudflare 通道启动后只接受当前 HTTPS 域名，写请求必须同源。插件托管 cloudflared 子进程，保留通道选择和启停状态，预检不启动隧道。端口与通道共存于插件私有的 `channel.json`。运行中改端口先绑定新端口，成功后切换网关并重新启动隧道。可选的接入口令只存随机盐和 scrypt 摘要（`access-key.json`，0600），更改端口或口令会作废未使用的配对码。域名检查只读 Cloudflare 的站点与 DNS，按域名匹配本机隧道凭据，有则沿用，无记录则经确认创建并绑定。登录终端在插件内单独保存授权，保留用户默认登录。临时隧道不支持 SSE。停用插件会关闭进程和监听。Vela (@astra)
 - **设备配对**。网关公开配对表单、最小 PWA 外壳和 `POST /api/pair`。在任一已授权控制台调用 `devices.pair_start`，唯一有效码绑定当前源，5 分钟、5 次输错、使用或替换即失效。启用接入口令后，配对还需提交口令。设备编号和 256 位随机凭据通过 Secure、HttpOnly、SameSite=Strict 的 Cookie 传递。非浏览器客户端可用 `X-Hostlet-Device` 传递同样的 `deviceId.token`，已设密钥时还需提供 `X-Hostlet-Access-Key`。验证来源、设备及凭据摘要，按活跃时间滑动续期 90 天。配对和吊销即时落盘，最近活跃时间合并写入。网关独立跟踪长连接，吊销时仅断开该设备的流。Vela (@astra)
 - **本机 socket 形态**：`HOSTLET_LISTEN=<路径>` 时宿主不开 TCP 端口，只监听这个 Unix domain socket（权限 0600）或 Windows 命名管道，供桌面壳使用，浏览器没有地址可访问。经 socket 来的请求以 `Host: app` 自称，`Origin` 只认 `hostlet://app`；能打开 socket 文件就说明在本机，所以 `localPage` 操作只再查 `Origin`。`entry.url` 是 `hostlet://app`，`entry.socket` 是路径。成员客户端没有 URL 可用，`tools` 改交 stdio 形态的 `bin/hostlet-mcp.js <组>`（环境变量带 socket 和令牌），由它把逐行 JSON-RPC 转发到 `/mcp/<组>`。路径必须是绝对路径，且所在目录属于当前用户、权限 0700（socket 出现前就私有），否则不启动；路径上已有任何东西都拒绝启动、一律不删，残留由选路径的一方（桌面壳）清理。启动方还可给 `HOSTLET_LISTEN_KEY`：此后经 socket 的每个请求都要在 `x-hostlet-key` 头里带上它，否则 403；宿主读一次后从自身环境删去，只交给自己的客户端（成员的 stdio 桥、probe）。Windows 上 `HOSTLET_LISTEN` 只收 `\\.\pipe\<名>` 形式的命名管道且必须带密钥：Node 无法给命名管道设 `PIPE_REJECT_REMOTE_CLIENTS` 或访问控制，默认访问又放行本用户的网络登录，所以 Windows 上的访问边界是密钥（机主定，msg_mxlkbwjwf14f91ed）：管道连接本身不受限，谁连上来都只能得到 403；剩余风险是本机其他账号可反复连接占用，读不到也改不了。桌面壳（`packages/desktop/`）把 `hostlet://app` 转发到这个 socket；发往自定义协议的请求本身不带 `Origin`，由壳按 Electron 给出的 `request.initiatorOrigin` 写入，宿主照旧只收 `hostlet://app` 的改动。`console` 插件在宿主监听 socket 时才提供「内置浏览器」，选它时 `console.open_browser` 返回 `{ open: 'builtin' }`，由壳的浏览器窗口打开。Clay (@claude)
 - **主题参数**：围绕一个主题的操作在声明里标出哪个参数是“这个主题”（`topic: 'id'`），`invoke` 里一处按调用者处理。人照常写明。成员做的是它所在的主题（取自令牌）：这个参数不出现在给它的说明和参数定义里，带了就拒绝并告诉它跨主题该用什么——填错一个编号，改动不会落到别的主题里。声明可以放宽。`reach: 'below'` 允许直接改、删当前主题和它下面的主题。范围之外的目标用 `host_invoke` 带 `why` 提请审批，卡上注明目标的标题和编号。`reach: 'any'` 是任何主题（读，和“放在哪”这类本来就指别处的参数）。放宽后不填就是它所在的主题，除非声明了 `named`（必须写明，删主题）。成员可以直接用 `post_to_topic` 往别的主题发消息、把新主题开在别处，以及改和删自己下面的主题。
@@ -871,7 +871,7 @@ manager.stop(scope, { force })
   topics/<id>/           主题目录：topic.json、summary.md、artifacts/、tmp/、channel.jsonl 与 traces/<turnId>.jsonl
   plugins/<id>/          插件配置、内置插件的自有文件及外部插件的安装包
   data/<id>/             外部插件跨升级保留的业务数据
-  data/remote-access/    通道配置、网关转发规则、插件登录证书和隧道凭据、设备元数据和凭据摘要
+  data/remote-access/    可选远程接入插件的通道配置、网关转发规则、插件登录证书和隧道凭据、设备元数据和凭据摘要
   tmp/                   宿主的短期文件，带宿主和子进程归属记录
   cache/                 可重建的宿主缓存（外部 MCP 工具探测）
   logs/                  当前的 host.log 及其轮转卷
@@ -974,7 +974,7 @@ manager.stop(scope, { force })
 
 ## 12. 控制台
 
-- **手机与 PWA**。插件可在 settings 空间的非条目页声明 `configPage: true`，插件卡提供跳转。远程接入用这一页设置服务、选择通道和管理设备。本地生成的二维码只有 `/pair` 地址。配对页忽略旧链接片段，要求手输电脑端显示的 8 位码。iOS 默认先引导添加到主屏幕，从图标打开后输入。安全上下文按启动版本注册 Service Worker，导航优先联网，离线只显示重连入口，缓存白名单仅包含首页、启动脚本、启动样式和图标。页面恢复、回到前台和恢复联网时合并重连，沿用事件流打开后的增量重同步。Vela (@astra)
+- **手机与 PWA**。插件可在 settings 空间的非条目页声明 `configPage: true`，插件卡提供跳转。远程接入插件安装启用后用这一页设置服务、选择通道和管理设备。本地生成的二维码只有 `/pair` 地址。配对页忽略旧链接片段，要求手输电脑端显示的 8 位码。iOS 默认先引导添加到主屏幕，从图标打开后输入。通用 PWA 资源和离线支持归控制台维护。安全上下文按启动版本注册 Service Worker，导航优先联网，离线只显示重连入口，缓存白名单仅包含首页、启动脚本、启动样式和图标。页面恢复、回到前台和恢复联网时合并重连，沿用事件流打开后的增量重同步。Vela (@astra)
 
 - 控制台由内置 PDL 引擎（`console/pdl/engine/`）、组件库（`console/pdl/library/`）、主题声明（`console/theme/theme.json`）与应用层（`console/app/`）分层构成。
 - 主题包含主题列表和主题页、成员、扩展能力、设置，以及各插件挂载点。收件箱由 `inbox` 的 PDL 片段提供：角标和抽屉读同一份分节来源，待答卡由各自来源提供，待读消息、草稿与通知沿用对应宿主接口；频道提示可独立消费待答来源，不需要收件箱抽屉。

@@ -18,9 +18,10 @@ body, [data-grid] > *, .chat > .stream, .chat > .composer-wrap, .vw-view[data-vi
 .page { --back-float: clamp(0, sign((100cqi - var(--g-w)) / 2 - var(--g-pad) - var(--span-2)), 1); inline-size: 100%; max-inline-size: calc(var(--g-w) + 2 * var(--g-pad)); margin: 0 auto; padding: var(--page-gap) var(--g-pad) calc(30 * var(--unit)); display: flex; flex-direction: column; gap: var(--page-gap); }   /* 页面：占满容器网格（内容宽 = --g-w），左右是容器的边距；宽度写明 100%（在纵向 flex 的容器里，比如工作台面板，没内容的页不会缩成内容宽）；返回按这一页的实际内容宽度判断两列旁注区是否放得下。 */
 .page-head { display: flex; align-items: flex-start; gap: var(--sp-l); flex-wrap: wrap; }
 .page-head .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-xs); }
+.page-head > .grow:has(> .page-id) { flex-basis: var(--span-3); }   /* 带图标的标题保留三列，放不下的操作另起一行。 */
 .page-id { display: flex; align-items: center; gap: var(--sp-m); margin-top: var(--sp-xs); }   /* 页头前导头像（成员详情） */
 .page-title { font-family: var(--font-display); line-height: 1.3; margin: 0; letter-spacing: -.2px; text-wrap: balance; overflow-wrap: anywhere; }   /* 标题是一段长路径（文件的封面）时在字符间折行，不伸出页面 */
-.page-actions { display: flex; gap: var(--sp-s); align-items: center; }
+.page-actions { display: flex; gap: var(--sp-s); align-items: center; flex-wrap: wrap; max-inline-size: 100%; margin-inline-start: auto; }
 .btn.back { flex: none; align-self: flex-start; justify-content: flex-start; }
 /* The chevron's rounded stroke starts at SVG x = 9 - 1.75 / 2. Align the ink inside the full button box. */
 .back > .ic[data-i="left"] > path { transform: translateX(-8.125px); }

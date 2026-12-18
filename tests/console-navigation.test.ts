@@ -136,12 +136,22 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
   return { run, load, state, click, dirtyMain };
 }
 
-const consolePluginMounts = new WeakMap<object, Map<string, { fragment: string; factory: string }>>();
-function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string) {
+type ConsolePluginFixture = { fragment: string; factory: string };
+const consolePluginMounts = new WeakMap<object, Map<string, ConsolePluginFixture>>();
+const settingsExtension: ConsolePluginFixture = {
+  fragment: JSON.stringify({
+    views: { 'sample.main': { page: true, route: 'sample-settings', space: 'settings', configPage: true, blocks: [] } },
+    inserts: [{ id: 'settings', anchor: 'nav.settings', part: 'kids', at: 'inside', after: 'system',
+      node: { title: 'Sample', open: { page: 'sample-settings' } } }],
+  }),
+  factory: '() => ({})',
+};
+
+function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string, fixture?: ConsolePluginFixture) {
   nav.load('pdl/engine/pdl-doc.js');
   let mounted = consolePluginMounts.get(nav);
   if (!mounted) consolePluginMounts.set(nav, mounted = new Map());
-  mounted.set(id, {
+  mounted.set(id, fixture ?? {
     fragment: readPlugin(id + '/console/pdl.json'),
     factory: `(() => {\n${readPlugin(id + '/console/view.mjs').replace(/^export function /gm, 'function ').replace('export default ', 'return ')}\n})()`,
   });
@@ -5201,10 +5211,10 @@ test('the settings sidebar keeps hook injection in the prompt fragment after app
     'members', 'plugin:keys/settings', 'theme', 'ext', 'approvals', 'system', 'about',
   ]);
   mountConsolePlugin(nav, 'prompt');
-  mountConsolePlugin(nav, 'remote-access');
+  mountConsolePlugin(nav, 'sample', settingsExtension);
   assert.equal(nav.run("PDL_VIEWS['nav.settings'].blocks.length"), 1);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
-    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'plugin:remote-access/remote', 'about',
+    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'plugin:sample/settings', 'about',
   ]);
 });
 
@@ -13901,16 +13911,22 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   );
 });
 
+test('page headers with an icon reserve title space and let actions wrap on a narrow screen', () => {
+  const css = read('pdl/library/css/page.css');
+  assert.match(css, /\.page-head\s*>\s*\.grow:has\(>\s*\.page-id\)\s*\{[^}]*flex-basis:\s*var\(--span-3\)/);
+  assert.match(css, /\.page-actions\s*\{[^}]*flex-wrap:\s*wrap;[^}]*max-inline-size:\s*100%/);
+});
+
 test('a plugin card links to its settings page without a manifest configuration form', () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');
-  mountConsolePlugin(nav, 'remote-access');
+  mountConsolePlugin(nav, 'sample', settingsExtension);
   nav.run(`
-    HLP.plugins = [{name:'remote-access',title:'Remote',state:'started',provides:[]}];
+    HLP.plugins = [{name:'sample',title:'Sample',state:'started',provides:[]}];
     HLP.config = {env:{},groups:[]};
-    HLP.hooks = []; hlEnsure = () => {}; HU.extSel.plugins = 'p:remote-access';
+    HLP.hooks = []; hlEnsure = () => {}; HU.extSel.plugins = 'p:sample';
   `);
-  assert.equal(nav.run('VM.hlExt().sel.configAddress'), 'remote-access');
+  assert.equal(nav.run('VM.hlExt().sel.configAddress'), 'sample-settings');
   assert.equal(nav.run('VM.hlExt().sel.configGroup'), null);
   nav.run("hlPluginIndexApply(HLP.plugins.map(p => ({...p, state:'disabled'})), {})");
   assert.equal(nav.run('VM.hlExt().sel.configAddress'), '');

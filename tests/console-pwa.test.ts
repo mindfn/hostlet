@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext, Script } from 'node:vm';
+import { plainFetch, testHost } from './helpers.ts';
 
 const asset = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url));
 const origin = 'https://pair.test';
@@ -211,6 +212,31 @@ test('startup recovery redirects an expired session and merges offline wakeups w
   for (const name of ['online', 'pageshow', 'visibilitychange']) offline.window.dispatchEvent(new Event(name));
   assert.deepEqual(offline.actions, ['/api/console/about', '/api/console/about']);
   assert.equal(offline.status.hidden || offline.button.hidden, false);
+});
+
+test('the local console serves versioned private assets and a raw page without a gateway', async t => {
+  const f = await testHost();
+  t.after(() => f.close());
+  const get = (path: string, headers?: Record<string, string>) => plainFetch(f.host.url + path, { headers });
+  const page = await get('/');
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('cache-control'), 'no-cache');
+  const paths = (await page.text()).match(/\/assets\/console\.[0-9a-f]{12}\.(?:css|js)/g);
+  assert.equal(paths?.length, 2);
+  for (const path of paths!) {
+    const headers = { 'accept-encoding': 'br' };
+    const response = await get(path, headers);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-encoding'), 'br');
+    assert.equal(response.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+    const etag = response.headers.get('etag');
+    assert.ok(etag);
+    assert.ok((await response.text()).length > 0);
+    assert.equal((await get(path, { ...headers, 'if-none-match': etag })).status, 304);
+  }
+  const raw = await get('/?raw=1');
+  assert.equal(raw.status, 200);
+  assert.match(await raw.text(), /\/pdl\/engine\/core\.js/);
 });
 
 test('console static bundle collapses template CSS and JS into content-hashed assets and preserves syntax and preamble', async () => {
