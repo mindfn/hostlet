@@ -22,6 +22,7 @@ import { pushPlugin } from '../src/core/push.ts';
 import { storePlugin } from '../src/core/store.ts';
 import { topicsPlugin } from '../src/core/topics.ts';
 import { setLogWriter } from '../src/core/util.ts';
+import { isRecordName } from '../src/plugins/works/retention.ts';
 import { Runtime } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost, until } from './helpers.ts';
 
@@ -809,6 +810,7 @@ test('host.storage logs phase timings, emits spans, times out a stuck single-fli
             };
           });
         },
+        async systemRecords() { return []; },
         async clean() { return []; },
         async protection() { return undefined; },
         marks() { return undefined; },
@@ -983,5 +985,101 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
   } finally {
     off();
   }
+  await t.close();
+});
+
+test('global topic-root whitelist protects exact names and simple * globs, rejects invalid entries, and is reported once', async () => {
+  const t = await testHost();
+  const url = t.host.url;
+  const one = t.topics.create({ title: 'One' });
+  const two = t.topics.create({ title: 'Two' });
+  mkdirSync(join(one.dir, '.venv-a'), { recursive: true });
+  writeFileSync(join(one.dir, '.venv-a', 'pyvenv.cfg'), 'home = x\n');
+  writeFileSync(join(one.dir, 'keep.local'), 'keep');
+  writeFileSync(join(one.dir, 'foo..bar'), 'keep');
+  writeFileSync(join(one.dir, 'drop.log'), 'drop');
+  writeFileSync(join(two.dir, '.venv-b'), 'file named venv');
+  writeFileSync(join(two.dir, 'other.txt'), 'drop');
+  const put = (entries: unknown) => fetch(`${url}/api/host/storage/whitelist`, json('PUT', { entries }));
+  const scan = async () => await inventory(url);
+  const row = (report: Awaited<ReturnType<typeof scan>>, id: string) => report.topics.find((entry) => entry.id === id)!;
+  let report = await scan();
+  for (const name of ['topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces', 'works.json', 'plans.json', 'mcp.json', 'notes.jsonl', 'skills', 'view.json']) {
+    assert.ok(report.systemRecords.includes(name), `systemRecords should include ${name}`);
+  }
+  assert.equal(new Set(report.systemRecords).size, report.systemRecords.length);
+  assert.deepEqual(row(report, one.id).items.map((item) => item.path).sort(), ['.venv-a', 'drop.log', 'foo..bar', 'keep.local']);
+  assert.equal(isRecordName('.venv-a', ['.venv-*']), true);
+  assert.equal(isRecordName('keep.local', ['*.local']), true);
+  assert.equal(isRecordName('foo..bar', ['foo..bar']), true);
+  assert.equal(isRecordName('anything', ['*']), false, 'empty literal * must never match');
+  assert.equal(isRecordName('anything', ['**']), false, 'empty literal ** must never match');
+  assert.equal(isRecordName('a*b', ['a*b']), false);
+  assert.equal((await put(['.venv-*', '*.local', 'foo..bar'])).status, 200);
+  const settings = () => JSON.parse(readFileSync(join(t.home, 'settings.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(settings()['storage.topicWhitelist'], ['.venv-*', '*.local', 'foo..bar']);
+  report = await scan();
+  assert.deepEqual(row(report, one.id).items.map((item) => item.path), ['drop.log']);
+  assert.deepEqual(row(report, two.id).items.map((item) => item.path), ['other.txt']);
+  for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'a*b', '*', '**']) {
+    assert.equal((await put([bad])).status, 400, `invalid whitelist entry should be rejected: ${JSON.stringify(bad)}`);
+  }
+  assert.deepEqual(settings()['storage.topicWhitelist'], ['.venv-*', '*.local', 'foo..bar'], 'invalid saves leave the stored list unchanged');
+  // Direct removal (the cleanup recheck path) also keeps a whitelisted file at its scanned version.
+  const resources = t.host.runtime.get('storage.topicResources');
+  const stat = lstatSync(join(one.dir, 'keep.local'));
+  const version = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+  assert.deepEqual(await resources.clean(one.id, [{ resource: topicPathResource(one.id, 'keep.local'), version }]), []);
+  assert.ok(existsSync(join(one.dir, 'keep.local')));
+  const cleaned = await runClean(url, { topics: [{ topicId: one.id, category: 'file', revision: row(report, one.id).categories.file.revision }] });
+  assert.equal(cleaned.status, 200);
+  assert.equal(existsSync(join(one.dir, 'drop.log')), false);
+  assert.equal(existsSync(join(one.dir, 'keep.local')), true);
+  assert.equal(existsSync(join(one.dir, 'foo..bar')), true);
+  assert.equal(existsSync(join(one.dir, '.venv-a', 'pyvenv.cfg')), true);
+  // Removing a pattern makes the matching entries cleanable again in every topic.
+  assert.equal((await put(['*.local'])).status, 200);
+  report = await scan();
+  assert.ok(row(report, one.id).items.some((item) => item.path === '.venv-a'));
+  assert.ok(row(report, one.id).items.some((item) => item.path === 'foo..bar'));
+  assert.ok(row(report, two.id).items.some((item) => item.path === '.venv-b'));
+  // The hidden setting is readable for the storage dialog but not writable through the generic config route.
+  const config = await (await fetch(`${url}/api/config?scope=settings&key=storage.topicWhitelist`)).json() as {
+    groups: { fields: { hidden?: boolean; value: unknown }[] }[];
+  };
+  const field = config.groups[0]!.fields[0]!;
+  assert.equal(field.hidden, true);
+  assert.deepEqual(field.value, ['*.local']);
+  assert.equal((await fetch(`${url}/api/config`, json('PUT', { scope: 'settings', updates: { 'storage.topicWhitelist': [] } }))).status, 403);
+  await t.close();
+});
+
+test('builtin plugins write topic-root records that are all declared in systemRecords and never offered as other', async () => {
+  const t = await testHost();
+  const url = t.host.url;
+  const topic = t.topics.create({ title: 'Record audit' });
+  assert.equal((await fetch(`${url}/api/topics/${topic.id}/works`, json('POST', { title: 'ref', url: 'https://example.test' }))).status, 200);
+  assert.equal((await fetch(`${url}/api/notes`, json('POST', { topicId: topic.id, text: 'note' }))).status, 200);
+  assert.equal((await fetch(`${url}/api/topics/${topic.id}/plans`, json('POST', { title: 'plan', doc: { resource: `res:topic/${topic.id}/summary.md` } }))).status, 200);
+  assert.equal((await fetch(`${url}/api/mcp`, json('POST', { name: 'audit', target: 'https://upstream.example.test/mcp' }))).status, 200);
+  assert.equal((await fetch(`${url}/api/topics/${topic.id}/mcp`, json('POST', { name: 'local-audit', target: 'https://local.example.test/mcp' }))).status, 200);
+  // Keys only writes under the home directory; driving it still leaves the topic root free of undeclared entries.
+  assert.equal((await fetch(`${url}/api/keys`, json('POST', { name: 'Audit key', protocol: 'openai', apiKey: 'fixture-key' }))).status, 200);
+  assert.equal((await fetch(`${url}/api/keys`)).status, 200);
+  const report = await inventory(url);
+  const system = new Set(report.systemRecords);
+  for (const expected of [
+    'topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces',
+    'background.jsonl', 'plans.json', 'handoff', 'signals.json', 'signals',
+    'mcp.json', 'mcp-sources.json', '.mcp.json', 'annotations.json', 'notes.jsonl',
+    'works.json', 'works.jsonl', 'skills', 'skill-sources.json', 'data', 'view.json', '.view-history.jsonl',
+  ]) {
+    assert.ok(system.has(expected), `systemRecords is missing the declaration for ${expected}`);
+  }
+  const root = readdirSync(topic.dir);
+  assert.ok(['works.json', 'plans.json', 'notes.jsonl', 'mcp.json'].every((name) => root.includes(name)));
+  assert.deepEqual(root.filter((name) => !['artifacts', 'attachments', 'tmp'].includes(name) && !system.has(name)), [],
+    'every topic-root entry written by a builtin plugin is declared');
+  assert.deepEqual(report.topics.find((entry) => entry.id === topic.id)!.items, []);
   await t.close();
 });

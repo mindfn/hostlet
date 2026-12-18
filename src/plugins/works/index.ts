@@ -849,10 +849,17 @@ export default function worksPlugin(home: Home): Plugin {
         .flatMap((topic) => topic.refs.filter(isDirRef).map(({ path }) => path)))]
         .filter((path) => existsSync(path)).map((path) => realpathSync.native(path));
       /** What sits at a topic's root and belongs to someone: the host's records and what plugins declare. */
-      const records = async () => new Set([...coreRecords, ...(await ctx.runtime.serial('topic.records', {})).flat()]);
+      const systemRecords = async () => [...new Set([...coreRecords, ...(await ctx.runtime.serial('topic.records', {})).flat()])];
+      const whitelist = () => {
+        const entries = ctx.get('config').get<unknown>('settings', 'storage.topicWhitelist');
+        return Array.isArray(entries) ? entries.filter((entry): entry is string => typeof entry === 'string') : [];
+      };
+      /** Everything cleanup never treats as undeclared `other`: system records plus the owner's global whitelist. */
+      const records = async () => [...new Set([...await systemRecords(), ...whitelist()])];
       const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
         (!!ctx.when('background')?.running(topicId).length);
       ctx.provide('storage.topicResources', {
+        systemRecords,
         async candidates(topicIds, signal) {
           signal?.throwIfAborted();
           const mounted = mountedRoots(), kept = await records();

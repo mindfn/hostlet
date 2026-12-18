@@ -859,6 +859,8 @@ declare module '../runtime/runtime.ts' {
     'storage.topicResources': {
       /** Unprotected cleanup units in `tmp/`, `attachments/` and undeclared `other`. Never scans `artifacts/`. */
       candidates(topicIds: readonly string[], signal?: AbortSignal): Promise<TopicCleanupEntry[]>;
+      /** The host's and the running plugins' topic-root records: read-only, always kept. */
+      systemRecords(): Promise<string[]>;
       /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */
       clean(
         topicId: string,
