@@ -880,3 +880,22 @@ for (const via of ['pause', 'handoff-and-pause'] as const) {
     assert.deepEqual((await status(t)).items, []);
   });
 }
+
+test('a handoff that also pauses hands over only the confirmed attempts, not a failure the owner dismissed', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => true });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const carol = t.members.save({ name: 'Carol', handle: 'carol', adapter: 'echo' });
+  t.config.set('settings', 'a2a.defaultMember', carol.id);
+  const scopes = ['A', 'B', 'C'].map((title) => t.topics.create({ title }));
+  const failed = [];
+  for (const topic of scopes) failed.push(await reply(t, calls, topic.id, ann, 'failed'));
+  await api(t, 'DELETE', '/api/notices/' + notice(t, failKey(failed[2]!.messageId))!.id);
+  const handoff = notice(t, failKey(failed[0]!.messageId))!.actions!.find((action) => action.path!.endsWith('/handoff'))!;
+  assert.equal((handoff.body!.current as unknown[]).length, 2);
+  await api(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id, pause: true });
+  const handed = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'member-health')
+    .map((message) => message.to.map((id) => t.members.get(id)?.name)));
+  assert.deepEqual(handed, [[['Bob']], [['Carol']], []]);
+});

@@ -90,8 +90,9 @@ function muteLabel(text: string): string {
 
 export interface Notices {
   /**
-   * With a key, replaces the notice that has that key, keeping its id. Its time moves only when what it says changes
-   * (`text`, `i18n`, `open`), so refreshing its actions leaves its place in the inbox. Muted keys are dropped silently.
+   * With a key, replaces the notice that has that key, keeping its id. The time is also the version a removal can
+   * name, so it moves with every change, except when an actionable notice only refreshes its actions: what it says
+   * (`text`, `i18n`, `open`) stays, so it keeps its time and place. Muted keys are dropped silently.
    */
   add(input: Omit<Notice, 'id' | 'at'>): Notice;
   list(): Notice[];
@@ -135,9 +136,15 @@ export function noticesPlugin(home: Home): Plugin {
         add(input) {
           if (isMuted(input.key)) return { ...input, id: newId('ntc'), at: Date.now() };
           const previous = input.key ? all.find((n) => n.key === input.key) : undefined;
-          const same = previous && previous.text === input.text && previous.open === input.open
-            && JSON.stringify(previous.i18n) === JSON.stringify(input.i18n);
-          const notice: Notice = { ...input, id: previous?.id ?? newId('ntc'), at: same ? previous.at : Math.max(Date.now(), (previous?.at ?? 0) + 1) };
+          const actionable = (notice: Pick<Notice, 'actions' | 'groupActions'>) => !!(notice.actions?.length || notice.groupActions?.length);
+          const refresh = previous && actionable(previous) && actionable(input) && previous.text === input.text
+            && previous.open === input.open && JSON.stringify(previous.i18n) === JSON.stringify(input.i18n);
+          if (refresh) {
+            const notice: Notice = { ...input, id: previous.id, at: previous.at };
+            write(all.map((n) => n === previous ? notice : n));
+            return notice;
+          }
+          const notice: Notice = { ...input, id: previous?.id ?? newId('ntc'), at: Math.max(Date.now(), (previous?.at ?? 0) + 1) };
           write([...all.filter((n) => !input.key || n.key !== input.key), notice]);
           return notice;
         },

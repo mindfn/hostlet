@@ -415,7 +415,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
           }
           publish(memberId, true);
           let feedback = text('handoffResult', { member: members.get(to)?.name ?? to, handed: handed.length, skipped: skipped.length });
-          if (pause) feedback += ' ' + pauseMember(memberId).feedback;
+          // Pause hands over only what the owner confirmed, never a failure they had already dismissed.
+          if (pause) feedback += ' ' + pauseMember(memberId, current ?? attempts).feedback;
           return { handed, skipped, feedback };
         },
       }));

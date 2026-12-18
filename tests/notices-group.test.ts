@@ -97,3 +97,24 @@ test('Notice.group persists across restart, supports atomic per-group clear with
   const g3 = t.host.runtime.get('notices').add({ key: 'github:pr:r#3', group: 'github:r', from: sysSender, text: 'PR #3' });
   assert.deepEqual(t.host.runtime.get('notices').list().map((n) => n.id), [g2.id, g3.id]);
 });
+
+test('refreshing only an actionable notice\'s actions keeps its time and place; any other change is a new version', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const notices = t.host.runtime.get('notices');
+  const base = { from: sysSender, text: 'Check progress', open: 'members' };
+  const keys = () => notices.list().map(({ key }) => key).filter((key) => key?.startsWith('sample:'));
+
+  const a = notices.add({ ...base, key: 'sample:A', actions: [{ label: 'open A', open: 'system' }] });
+  notices.add({ ...base, key: 'sample:B', text: 'Newer B' });
+  const refreshed = notices.add({ ...base, key: 'sample:A', actions: [{ label: 'open A again', open: 'system' }] });
+  assert.equal(refreshed.at, a.at);
+  assert.deepEqual(keys(), ['sample:A', 'sample:B'], 'the refreshed notice stays where it was');
+
+  // An informational notice that gains actions is a new version: removing the version that was shown leaves it.
+  const shown = notices.add({ ...base, key: 'sample:info' });
+  const current = notices.add({ ...base, key: 'sample:info', actions: [{ label: 'Open settings', open: 'system' }] });
+  assert.ok(current.at > shown.at);
+  assert.equal((await fetch(`${t.host.url}/api/notices/${shown.id}?at=${shown.at}`, { method: 'DELETE' })).status, 200);
+  assert.equal(notices.list().find(({ id }) => id === current.id)?.actions?.length, 1);
+});
