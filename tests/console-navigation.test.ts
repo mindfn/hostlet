@@ -13704,13 +13704,16 @@ test('ops quotas uses the credential list and keeps editable subscription notes'
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
+  mountConsolePlugin(nav, 'ops');
   mountConsolePlugin(nav, 'keys');
   await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 5)))");
+  const quotaSlotHtml = nav.run("pdlViewOf('ops.contents', { tab: 'quota', panels: { quota: true } })") as string;
+  assert.match(quotaSlotHtml, /class="vw-scrollbox vw-scroll scroll"[^>]*data-key="ops\.panels\.quota"/, 'ops quota panel slot owns the unified scroll container for accounts and API keys');
   const quotaHtml = nav.run("pdlViewOf('ops.quotas', VM['plugin:keys/quotas']())") as string;
   assert.match(quotaHtml, /客户端账号/);
   assert.match(quotaHtml, /还没有客户端账号/);
   assert.doesNotMatch(quotaHtml, /额度消耗速度|立即采样/);
-  assert.match(quotaHtml, /class="group lr-list vw-scroll scroll"/, 'quota panel with only accounts lets the account list fill the panel');
+  assert.doesNotMatch(quotaHtml, /vw-scroll/, 'credential lists flow inside the quota scroll container without nested list scrolling');
   const keysPageHtml = nav.run("pdlViewOf('keys.credentials', VM['plugin:keys/page']())") as string;
   assert.doesNotMatch(keysPageHtml, /vw-scroll/, 'keys settings page keeps flowing with the page');
   assert.equal(nav.run("PDL_VIEWS['ops.quotaHistory']"), undefined);
@@ -13921,6 +13924,12 @@ test('primary list views declare inner list scrolling backed by shared container
   const ftsPdl = JSON.parse(readPlugin('fts-tree/console/pdl.json'));
   assert.equal(ftsPdl.views['fts.search'].blocks[0].blocks.find((b: { id?: string }) => b.id === 'hl-mem-hits')?.scroll, true);
   assert.equal(ftsPdl.views['fts.notes'].blocks[0].blocks.find((b: { id?: string }) => b.id === 'hl-mem-notes')?.scroll, true);
+  const opsPdl = JSON.parse(readPlugin('ops/console/pdl.json'));
+  assert.equal(opsPdl.views['ops.contents'].blocks.find((b: { key?: string }) => b.key === 'ops.panels.quota')?.variant, 'scroll');
+  const keysPdl = JSON.parse(readPlugin('keys/console/pdl.json'));
+  const keysAccountList = keysPdl.views['keys.credentials'].blocks[2]?.blocks?.[0];
+  assert.equal(keysAccountList?.scroll, undefined);
+  assert.match(readFileSync(new URL('../console/pdl/library/css/roles.css', import.meta.url), 'utf8'), /\.vw-scrollbox:has\(\.section\)\s*\{[^}]*padding:\s*0/);
   assert.match(readPlugin('annotations/console/view.mjs'), /class="annotation-groups vw-scroll scroll"/);
 
   const blocksCss = readFileSync(new URL('../console/pdl/library/css/blocks.css', import.meta.url), 'utf8');
