@@ -120,6 +120,8 @@ export const topicSchema = object({
   plugin: stringValue,
   /** Marks the host-maintained system container topic. Written only by the host, not by topic edits. */
   system: { type: 'boolean', const: true },
+  /** True while the title is still a host-generated placeholder (untitled or first-message excerpt), cleared on explicit rename. */
+  autoTitle: { type: 'boolean', const: true },
   /** A topic may limit which members are woken. An empty or absent list allows anyone. */
   members: strings,
   /** Who a message that names nobody is for when nobody has been talked to here yet. */

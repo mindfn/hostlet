@@ -17,6 +17,7 @@ import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
 import { relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, withExcerpts } from './parts.ts';
+import { topicOwnership } from './topics.ts';
 import type { Member, Message, Part, Sender, SessionRefresh, Topic } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 import type { TurnKernel } from './a2a-kernel.ts';
@@ -840,11 +841,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }, liveScope);
       throw depthError(id);
     }
-    if (person && topic.title === '新主题') {
+    if (person && topic.autoTitle && topic.title === '新主题') {
       // Only an accepted message can name the topic.
       const line = content.trim().split(/\r?\n/)[0]!;
       const called = stripMentionMarks(line.replace(/^(?:@[^\s\u2063]+\u2063\s*)+/, '')).slice(0, 40);
-      if (called) topics.update(topicId, { title: called });
+      if (called) topicOwnership(topics).autoTitle(topicId, called);
     }
     const current = live && sameVisibility(visibility, liveScope) ? live : undefined;
     // A new cross-topic task (omitting replyTo without an explicit fromThread) opens its own main-line floor in the
