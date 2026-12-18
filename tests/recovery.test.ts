@@ -854,3 +854,29 @@ test('a new failure in a member group leaves the older notices and their times a
   assert.equal(newest.key, failKey(third.messageId));
   assert.equal((newest.groupActions!.at(-1)!.body!.attempts as unknown[]).length, 3);
 });
+
+for (const via of ['pause', 'handoff-and-pause'] as const) {
+  test(`pausing from one failure notice covers every topic and refuses a stale view: ${via}`, async (ctx) => {
+    const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+    ctx.after(() => t.close());
+    const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+    const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+    t.config.set('settings', 'a2a.defaultMember', bob.id);
+    const scopes = ['A', 'B', 'C'].map((title) => t.topics.create({ title }));
+    const card = (replyId: string) => t.host.runtime.get('notices').list().find((notice) => notice.key === failKey(replyId))!;
+    const action = (replyId: string) => card(replyId).actions!.find((one) => one.path!.endsWith(via === 'pause' ? '/pause' : '/handoff'))!;
+    const body = (replyId: string) => ({ ...action(replyId).body, ...(via === 'pause' ? {} : { to: bob.id, pause: true }) });
+    const first = await reply(t, calls, scopes[0]!.id, ann, 'failed');
+    await reply(t, calls, scopes[1]!.id, ann, 'failed');
+    const seenBeforeC = body(first.messageId);
+    await reply(t, calls, scopes[2]!.id, ann, 'failed');
+    const stale = await fetch(t.host.url + action(first.messageId).path!, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(seenBeforeC) });
+    assert.equal(stale.status, 409, 'a view that missed the third failure is refused');
+    assert.equal(t.members.get(ann.id)?.enabled, true);
+    await api(t, 'POST', action(first.messageId).path!, body(first.messageId));
+    assert.equal(t.members.get(ann.id)?.enabled, false);
+    const handoffs = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'member-health' && message.to.includes(bob.id)).length);
+    assert.deepEqual(handoffs, [1, 1, 1], 'every topic\'s work is handed over');
+    assert.deepEqual((await status(t)).items, []);
+  });
+}

@@ -16,7 +16,8 @@ const attemptFields = { replyId: string, turnId: string };
 const attemptInput = object(attemptFields, ['replyId', 'turnId']);
 const memberRef = { ...string, member: true } as const;
 const batchInput = object({ memberId: memberRef, attempts: array(attemptInput) }, ['memberId', 'attempts']);
-const handoffInput = object({ memberId: memberRef, attempts: array(attemptInput), to: memberRef, pause: boolean }, ['memberId', 'attempts', 'to']);
+// `current` is every attempt the owner saw for the member; pausing in the same step checks it like a pause does.
+const handoffInput = object({ memberId: memberRef, attempts: array(attemptInput), current: array(attemptInput), to: memberRef, pause: boolean }, ['memberId', 'attempts', 'to']);
 
 const packs = {
   zh: {
@@ -215,7 +216,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           text: text('pauseText'), textI18n: msg('pauseText'),
         } });
         // Offer handoff only when someone can take at least one of the listed attempts.
-        const handoff = (member: Member, refs: PendingRef[], body: { attempts: Attempt[] }, labelKey: 'handoff' | 'handoffAll', textKey: 'handoffText' | 'handoffAllText'): NoticeAction[] => {
+        const handoff = (member: Member, refs: PendingRef[], body: { attempts: Attempt[]; current?: Attempt[] }, labelKey: 'handoff' | 'handoffAll', textKey: 'handoffText' | 'handoffAllText'): NoticeAction[] => {
           const selections = selectionsFor(refs);
           const candidates = members.list().filter((candidate) => selections.some((selection) => canTake(selection, candidate.id)))
             .map(({ id: value, name: label }) => ({ value, label }));
@@ -252,7 +253,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           ], ' · ');
           const actions: NoticeAction[] = [
             pause(member, all),
-            ...handoff(member, [ref], itemBody, 'handoff', 'handoffText'),
+            ...handoff(member, [ref], { ...itemBody, current: allAttempts }, 'handoff', 'handoffText'),
             { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
           const rendered = i18n.render(i18nText);
@@ -363,11 +364,11 @@ export default function memberHealthPlugin(home: Home): Plugin {
         name: 'member_health.handoff', about: '把卡上的规划或原楼任务批量交给另一位可接手的成员。',
         input: handoffInput,
         http: ['POST', api + '/:memberId/handoff'],
-        async run({ memberId, attempts, to, pause }) {
+        async run({ memberId, attempts, current, to, pause }) {
           const unique = [...new Map(attempts.map((one) => [one.replyId, one])).values()];
           if (pause) {
-            const member = members.get(memberId);
-            if (!member?.adapter || !unique.length || unique.some((attempt) => !forAttempt(memberId, attempt))) throw stale();
+            requireCurrentAttempts(memberId, current ?? attempts);
+            if (!unique.length || unique.some((attempt) => !forAttempt(memberId, attempt))) throw stale();
           }
           const skipped: { replyId: string; reason: string }[] = [];
           const refs: Reference[] = [];

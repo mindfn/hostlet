@@ -646,8 +646,8 @@ test('a handoff with pause is stale when any listed attempt is already queued', 
     { replyId: first.replyId, turnId: first.id },
     { replyId: second.replyId, turnId: second.id },
   ];
-  assert.deepEqual(actionBody(healthCard(t, ann, first.replyId)!, 1), { attempts: [attempts[0]] });
-  assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 1), { attempts: [attempts[1]] });
+  assert.deepEqual(actionBody(healthCard(t, ann, first.replyId)!, 1), { attempts: [attempts[0]], current: attempts });
+  assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 1), { attempts: [attempts[1]], current: attempts });
 
   release = pauseTurnInput(t);
   say(t, firstTopic, ann);
