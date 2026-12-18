@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, readSync, realpathSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { TextDecoder } from 'node:util';
@@ -11,6 +11,7 @@ const HISTORY = '.view-history.jsonl';
 const VIEW_LIMIT = 256 * 1024;
 const DATA_LIMIT = 1024 * 1024;
 const HISTORY_COUNT = 20;
+const WATCH_DELAY = 200;
 const HISTORY_LIMIT = (2 * VIEW_LIMIT + 128) * HISTORY_COUNT;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -142,22 +143,25 @@ interface Disk {
   spec?: Record<string, unknown>;
   data?: Record<string, unknown>;
   error?: ViewError;
-  paths: Set<string>;
   snap?: Snapshot;
 }
 
-function inspect(dir: string, proposed?: string): Disk {
+function inspect(dir: string, proposed?: string, observe?: (path: string) => void): Disk {
   let text: string | undefined, file = VIEW, exists = true;
-  const paths = new Set([VIEW]);
   try {
-    text = proposed ?? readBounded(localFile(dir, VIEW), VIEW, VIEW_LIMIT);
+    if (proposed === undefined) {
+      const path = localFile(dir, VIEW);
+      observe?.(VIEW);
+      text = readBounded(path, VIEW, VIEW_LIMIT);
+    } else text = proposed;
     const { spec, data: files, frames } = parseSpec(text);
-    files.forEach(([, path]) => paths.add(path));
+    // Watch the declared paths even if one of the files is missing or invalid.
+    if (observe) for (const [, path] of files) observe(path);
     const fingerprints = [digest(text)];
     const data = Object.fromEntries(files.map(([key, path]) => {
       file = path;
       const actual = localFile(dir, path);
-      paths.add(relative(dir, actual).split(sep).join('/'));
+      if (observe && actual !== join(dir, path)) observe(relative(dir, actual).split(sep).join('/'));
       const json = readBounded(actual, path, DATA_LIMIT);
       fingerprints.push(digest(json));
       return [key, parseJSON(json, path)];
@@ -166,12 +170,12 @@ function inspect(dir: string, proposed?: string): Disk {
       file = ref;
       localFile(dir, ref, true);
     }
-    return { paths, exists, spec, data, viewRevision: fingerprints[0]!, revision: digest(fingerprints.join(' ')), snap: { revision: fingerprints[0]!, text } };
+    return { exists, spec, data, viewRevision: fingerprints[0]!, revision: digest(fingerprints.join(' ')), snap: { revision: fingerprints[0]!, text } };
   } catch (error) {
     exists = text !== undefined || !!lstatSync(join(dir, VIEW), { throwIfNoEntry: false });
     const problem = exists ? describe(error, file) : undefined;
     const viewRevision = text === undefined ? null : digest(text);
-    return { paths, exists, viewRevision, revision: digest(JSON.stringify([viewRevision, problem])), error: problem };
+    return { exists, viewRevision, revision: digest(JSON.stringify([viewRevision, problem])), error: problem };
   }
 }
 
@@ -182,8 +186,8 @@ function older(history: Snapshot[], current: Pick<Disk, 'viewRevision'>) {
 interface Watched {
   users: number;
   dir: string;
-  revision: string;
-  viewRevision: string | null;
+  revision?: string;
+  viewRevision?: string | null;
   timer?: NodeJS.Timeout;
   dirs: Map<string, { names: Set<string>; identity: string; watcher: FSWatcher }>;
 }
@@ -206,79 +210,92 @@ export function registerTopicViews(ctx: Ctx): void {
     watching.delete(id);
   }
 
-  function watchedDirs(root: string, paths: Set<string>) {
-    const wanted = new Map<string, { names: Set<string>; identity: string }>();
-    for (const path of paths) {
-      let dir = root;
-      for (const segment of path.split('/')) {
-        // Walk down from the topic root. Missing folders are discovered through their nearest existing parent.
-        let info;
-        try { info = lstatSync(dir, { throwIfNoEntry: false }); }
-        catch { break; }  // A higher directory still notices a replacement.
-        if (!info?.isDirectory()) break;
-        let target = wanted.get(dir);
-        if (!target) wanted.set(dir, target = { names: new Set(), identity: info.dev + ':' + info.ino });
-        target.names.add(segment);
-        dir = join(dir, segment);
-      }
-    }
-    return wanted;
+  function watchDir(id: string, active: Watched, path: string) {
+    let info;
+    try { info = lstatSync(path, { throwIfNoEntry: false }); }
+    catch { return; } // An existing parent still notices replacement.
+    if (!info?.isDirectory()) return;
+    const identity = info.dev + ':' + info.ino;
+    const names = new Set<string>();
+    const held = active.dirs.get(path);
+    if (held?.identity === identity) { held.names = names; return names; }
+    if (held) { held.watcher.close(); active.dirs.delete(path); }
+    try {
+      const watcher = watch(path, { persistent: false }, (_, name) => {
+        if (watching.get(id) === active && (!name || active.dirs.get(path)?.names.has(name))) {
+          clearTimeout(active.timer);
+          active.timer = setTimeout(() => refresh(id, active), WATCH_DELAY).unref();
+        }
+      });
+      watcher.on('error', () => {
+        watcher.close();
+        if (active.dirs.get(path)?.watcher === watcher) active.dirs.delete(path);
+      });
+      active.dirs.set(path, { names, identity, watcher });
+    } catch { /* Some file systems cannot watch. turn.ended still reconciles a viewed topic. */ }
+    return names;
   }
 
   function refresh(id: string, active: Watched) {
-    if (watching.get(id) !== active) return;
-    const disk = inspect(active.dir);
-    updateWatchers(id, active, disk.paths);
-    if (disk.revision === active.revision) return;
+    clearTimeout(active.timer);
+    const wanted = new Map<string, Set<string>>();
+    // Arm each directory before reading its files. A replacement during setup must not go unnoticed.
+    const observe = (path: string) => {
+      let dir = active.dir;
+      for (const segment of path.split('/')) {
+        let names = wanted.get(dir);
+        if (!names) {
+          names = watchDir(id, active, dir);
+          if (!names) break; // Never descend through missing folders or directory symlinks.
+          wanted.set(dir, names);
+        }
+        names.add(segment);
+        dir = join(dir, segment);
+      }
+    };
+    const disk = inspect(active.dir, undefined, observe);
+    if (!disk.exists && active.revision === undefined) {
+      // A brief visit to a topic with no view needs no OS watcher. Check for creation after arming.
+      active.timer = setTimeout(() => {
+        watchDir(id, active, active.dir)?.add(VIEW);
+        if (existsSync(join(active.dir, VIEW))) refresh(id, active);
+      }, WATCH_DELAY).unref();
+    } else observe(VIEW);
+    for (const [path, held] of active.dirs) {
+      if (!wanted.has(path)) { held.watcher.close(); active.dirs.delete(path); }
+    }
+    const previous = active.revision;
     const kind = disk.viewRevision !== active.viewRevision ? 'view' : 'data';
     active.revision = disk.revision;
     active.viewRevision = disk.viewRevision;
-    ctx.runtime.emit('topic.view.changed', { topicId: id, kind, revision: disk.revision });
-  }
-
-  function updateWatchers(id: string, active: Watched, paths: Set<string>) {
-    const wanted = watchedDirs(active.dir, paths);
-    for (const [path, held] of active.dirs) {
-      if (wanted.get(path)?.identity !== held.identity) { held.watcher.close(); active.dirs.delete(path); }
+    if (previous !== undefined && previous !== disk.revision) {
+      ctx.runtime.emit('topic.view.changed', { topicId: id, kind, revision: disk.revision });
     }
-    const queue = () => {
-      clearTimeout(active.timer);
-      active.timer = setTimeout(() => refresh(id, active), 200);
-      active.timer.unref();
-    };
-    for (const [path, { names, identity }] of wanted) {
-      const held = active.dirs.get(path);
-      if (held) { held.names = names; continue; }
-      try {
-        const watcher = watch(path, { persistent: false }, (_, name) => {
-          if (!name || active.dirs.get(path)?.names.has(name)) queue();
-        });
-        watcher.on('error', () => {
-          watcher.close();
-          if (active.dirs.get(path)?.watcher === watcher) active.dirs.delete(path);
-        });
-        active.dirs.set(path, { names, identity, watcher });
-      } catch { /* Some file systems cannot watch. turn.ended still reconciles a viewed topic. */ }
-    }
+    return disk;
   }
 
   function follow(topic: Topic) {
     const id = topic.id;
     let active = watching.get(id);
+    let disk: Disk;
     if (!active) {
-      const dir = realpathSync(topic.dir);
-      const disk = inspect(dir);
-      active = { users: 0, dir, revision: disk.revision, viewRevision: disk.viewRevision, dirs: new Map() };
+      active = { users: 0, dir: realpathSync(topic.dir), dirs: new Map() };
+      disk = refresh(id, active);
       watching.set(id, active);
-      updateWatchers(id, active, disk.paths);
+    } else {
+      // A fresh snapshot for this client must not consume a pending change for other clients.
+      disk = inspect(active.dir);
     }
     const tracked = active;
     tracked.users++;
-    return () => { if (--tracked.users === 0 && watching.get(id) === tracked) close(id, tracked); };
+    return {
+      snapshot: get(tracked.dir, false, disk),
+      release: () => { if (--tracked.users === 0 && watching.get(id) === tracked) close(id, tracked); },
+    };
   }
 
-  function get(dir: string, historyRequested = false) {
-    const { paths: _paths, snap, ...disk } = inspect(dir);
+  function get(dir: string, historyRequested = false, current = inspect(dir)) {
+    const { snap, ...disk } = current;
     try {
       const history = readHistory(dir);
       if (snap && history.at(-1)?.revision !== snap.revision) {
@@ -348,8 +365,13 @@ export function registerTopicViews(ctx: Ctx): void {
     http: ['PUT', '/api/console/view/watch'],
     run({ client, topicId }) {
       const topic = topicId ? resolveTopic(topicId) : null;
-      const watching = push.follow(client, 'topic.view', topic ? () => follow(topic) : undefined);
-      return { watching, snapshot: watching && topic ? get(realpathSync(topic.dir)) : null };
+      let snapshot: ReturnType<typeof get> | null = null;
+      const watching = push.follow(client, 'topic.view', topic ? () => {
+        const subscription = follow(topic);
+        snapshot = subscription.snapshot;
+        return subscription.release;
+      } : undefined);
+      return { watching, snapshot };
     },
   }));
   ctx.effect(entry.route('GET', '/api/topics/:id/view/files/:path', ({ params, raw, res }) => {
