@@ -1592,3 +1592,52 @@ test('job_start from a floor turn lands on main line with source floor link by d
   assert.deepEqual([floorCard.thread, floorCard.replyTo, floorCard.threadable], [root.id, root.id, false]);
   assert.match(floorCard.content, /floor-ok/);
 });
+
+test('instances.job_get returns live and historical job status with member topic isolation', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topicA = t.topics.create({ title: 'job_get A' });
+  const topicB = t.topics.create({ title: 'job_get B' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+  const marker = join(topicA.dir, 'done.flag');
+
+  const { id: jobId } = (await entry.invoke('instances.job_start', {
+    watch: true, checkEvery: 60,
+    command: `node -e "process.exit(require('node:fs').existsSync(${JSON.stringify(marker)}) ? 0 : 1)"`,
+  }, { topicId: topicA.id, member: t.members.get(ann.id)! })) as { id: string };
+
+  // Live query by owner (HTTP) and by agent in topicA.
+  const ownerLiveRes = await fetch(`${t.host.url}/api/jobs/${jobId}`);
+  assert.equal(ownerLiveRes.status, 200);
+  const ownerLive = (await ownerLiveRes.json()) as { id: string; status: string; watch?: boolean };
+  assert.equal(ownerLive.id, jobId);
+  assert.equal(ownerLive.status, 'running');
+  assert.equal(ownerLive.watch, true);
+
+  const memberLive = (await entry.invoke('instances.job_get', { id: jobId }, { topicId: topicA.id, member: t.members.get(ann.id)! })) as { status: string };
+  assert.equal(memberLive.status, 'running');
+
+  // Agent in topicB cannot read topicA's job.
+  await assert.rejects(
+    () => Promise.resolve(entry.invoke('instances.job_get', { id: jobId }, { topicId: topicB.id, member: t.members.get(ann.id)! })),
+    /没有这个任务/,
+  );
+
+  // Stop the watch and confirm historical read via both owner (without topic) and member in topicA.
+  await entry.invoke('instances.job_stop', { id: jobId }, { topicId: topicA.id, member: t.members.get(ann.id)! });
+  await until(() => !background.get(jobId), 'watch to settle into history');
+
+  const ownerHistRes = await fetch(`${t.host.url}/api/jobs/${jobId}`);
+  assert.equal(ownerHistRes.status, 200);
+  const ownerHist = (await ownerHistRes.json()) as { id: string; status: string };
+  assert.equal(ownerHist.id, jobId);
+  assert.equal(ownerHist.status, 'canceled');
+
+  const memberHist = (await entry.invoke('instances.job_get', { id: jobId }, { topicId: topicA.id, member: t.members.get(ann.id)! })) as { status: string };
+  assert.equal(memberHist.status, 'canceled');
+
+  const missingRes = await fetch(`${t.host.url}/api/jobs/job_missing`);
+  assert.equal(missingRes.status, 404);
+});

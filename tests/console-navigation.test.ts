@@ -13351,6 +13351,35 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   await nav.run("S.dialog.on()");
   const clearDispatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
   assert.deepEqual([clearDispatch.path, clearDispatch.body], ['/api/plans/plan_auto', { dispatch: null }]);
+
+  // External condition wait groups into `st:external` ("等外部"), never `st:owner`, and editor supports clearing it.
+  nav.run(`
+    __plans.push({
+      id: 'plan_ext', title: 'Wait for PR #2453', state: 'doing', topicId: 'top_p', topic: '规划',
+      at: 'top_p', assignee: 'mem_ann', source: 'lang：「等合入」', from: { message: 'chat-top_p/msg_ext' },
+      jump: { kind: 'handoff', url: 'chat-top_p/msg_ext' }, prerequisites: [], createdBy: 'mem_ann',
+      waiting: {
+        check: { op: 'github.item_get', args: { subjectKey: 'pr:org/repo#2453' }, when: { path: 'item.state', equals: 'merged' }, onMet: 'done', everyMinutes: 5, label: 'PR org/repo#2453', url: 'https://github.com/org/repo/pull/2453', by: 'mem_ann' },
+        why: '等上游合入后结项', since: 1733000000000, seq: 1
+      },
+      activity: { kind: 'waiting', reason: 'external', detail: 'PR org/repo#2453' },
+      trail: [{ at: 1733000000000, by: 'mem_ann', what: 'noted' }, { at: 1733000000000, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
+    });
+    CHANGES['plugin:plans/hlPlansGroupBy']({ target: { value: 'status' } });
+    A['plugin:plans/hlPlansState']({ v: 'doing' });
+  `);
+  const extGroups = JSON.parse(nav.run(`JSON.stringify(${model}.groups.map((g) => [g.key, g.title, g.items.map((r) => r.id)]))`));
+  assert.deepEqual(extGroups.find((g: unknown[]) => g[0] === 'st:external'), ['st:external', '等外部', ['plan_ext']]);
+  assert.equal(extGroups.find((g: unknown[]) => g[0] === 'st:owner')[2].includes('plan_ext'), false);
+  const extDoingHtml = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
+  assert.match(extDoingHtml, /等外部（PR org\/repo#2453）/);
+  assert.match(extDoingHtml, /满足后自动结项/);
+  nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_ext' });");
+  assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-clearWait')"), true);
+  nav.run("S.dialog.fields.find((f) => f.id === 'plan-clearWait').value = true;");
+  await nav.run("S.dialog.on()");
+  const clearWaitPatch = JSON.parse(nav.run("JSON.stringify(__patches.at(-1))"));
+  assert.deepEqual([clearWaitPatch.path, clearWaitPatch.body], ['/api/plans/plan_ext', { waiting: null }]);
 });
 
 test('plans row-tail quick jump separates pending acceptance cards from topic jump with composer reference prefill', async () => {

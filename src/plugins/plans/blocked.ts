@@ -22,7 +22,7 @@ export function blockedPlanWaits(ctx: Ctx, books: () => Book[]) {
         || !!fact.turnId && request.turnId === fact.turnId);
   };
   const forWait = (plan: Plan): BlockedWait | undefined => {
-    if (!plan.waiting) return;
+    if (!plan.waiting || !('on' in plan.waiting)) return;
     const step = plan.trail.findLast((s) => s.what === 'waiting');
     const topicId = requestTopic(plan.waiting.where ?? step?.where);
     if (!step || !topicId) return;

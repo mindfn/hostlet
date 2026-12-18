@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { address } from '../src/core/address.ts';
+import { HttpError } from '../src/core/entry.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Plan } from '../src/plugins/plans/index.ts';
 import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.ts';
@@ -4044,4 +4045,313 @@ test('v2 patrol baselineAt suppresses immediate startup bursts even for doing pl
     beforeNudges + 1,
     'after baselineAt + stallMinutes elapses, Tier 1 nudge fires cleanly',
   );
+});
+
+test('waiting.check polls read-only op with condition, suppresses owner confirmation card & stall nudges, frees autoStart slot, and auto-closes on match', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1', autoStartPerMember: '1' } });
+  const entry = t.host.runtime.get('entry');
+  let prState: 'open' | 'merged' | 'closed' = 'open';
+  let pollCount = 0;
+  const offOp = entry.op({
+    name: 'demo.pr_get',
+    about: 'Read simulated PR state',
+    input: { type: 'object', properties: { subjectKey: { type: 'string' } }, required: ['subjectKey'], additionalProperties: false },
+    http: ['GET', '/api/demo/pr'],
+    agent: true,
+    run: ({ subjectKey }: { subjectKey: string }) => {
+      pollCount++;
+      return { item: { subjectKey, state: prState, url: 'https://github.com/org/repo/pull/2453' } };
+    },
+  });
+  ctx.after(offOp);
+
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'PR Feature' });
+  const nextTopic = t.topics.create({ title: 'Follow-up' });
+
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Ship PR #2453', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+
+  // A downstream plan waiting on `plan` + another ready plan for the same member (autoStartPerMember=1).
+  const downstream = (await api(t, 'POST', `/api/topics/${work.id}/plans`, {
+    title: 'After PR merged', doc: summaryDoc(work), prerequisites: [plan.id],
+    dispatch: { mode: 'existing', topic: nextTopic.id, member: ann.id },
+  })).body;
+  const siblingReady = (await api(t, 'POST', `/api/topics/${work.id}/plans`, {
+    title: 'Sibling task', doc: summaryDoc(work), when: new Date(Date.now() - 1000).toISOString(),
+    dispatch: { mode: 'existing', topic: nextTopic.id, member: ann.id },
+  })).body;
+
+  // Bind external check as Ann via plan_set tool.
+  const bindText = await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: plan.id,
+    waiting: {
+      check: {
+        op: 'demo.pr_get',
+        args: { subjectKey: 'pr:org/repo#2453' },
+        when: { path: 'item.state', equals: 'merged' },
+        failWhen: { path: 'item.state', equals: 'closed' },
+        urlPath: 'item.url',
+        label: 'PR org/repo#2453',
+        everyMinutes: 2,
+      },
+      why: 'PR #2453 已开，等上游合入后结项',
+    },
+  });
+  assert.match(bindText, /等外部条件（PR org\/repo#2453）/);
+  assert.equal(pollCount, 1, 'initial bind runs one validation probe');
+
+  const waitingView = (await api(t, 'GET', `/api/plans/${plan.id}`)).body;
+  assert.equal(waitingView.handler, undefined, 'external wait leaves handler empty (not owner, not member)');
+  assert.equal(waitingView.waiting.check.url, 'https://github.com/org/repo/pull/2453');
+  assert.deepEqual(waitingView.activity, { kind: 'waiting', reason: 'external', detail: 'PR org/repo#2453' });
+
+  // Zero confirmation cards sent to owner, zero inbox notices.
+  const cards = t.messages.page(work.id, { limit: 50 }).filter((m) => m.parts.some((p) => p.type === 'card'));
+  assert.equal(cards.length, 0, 'external wait must NOT send an owner confirmation card');
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${plan.id}`), false);
+
+  // Even after stallMinutes passes, no stall nudge fires AND siblingReady auto-started because external wait freed the concurrency slot!
+  ctx.mock.timers.tick(90_000);
+  await Promise.resolve();
+  const nudges = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id));
+  assert.equal(nudges.length, 0, 'external wait without until must NOT stall-nudge');
+  const siblingNow = (await api(t, 'GET', `/api/plans/${siblingReady.id}`)).body;
+  assert.equal(siblingNow.state, 'doing', 'external wait releases assignee autoStartPerMember slot');
+
+  // At 2 minutes, PR is still open -> poll runs and stays doing.
+  ctx.mock.timers.tick(30_000);
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(pollCount, 2);
+  assert.equal((await api(t, 'GET', `/api/plans/${plan.id}`)).body.state, 'doing');
+
+  // Merge PR -> next tick at +2 min auto-closes plan with a quiet receipt and triggers downstream plan!
+  prState = 'merged';
+  ctx.mock.timers.tick(120_000);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  const closed = (await api(t, 'GET', `/api/plans/${plan.id}`)).body;
+  assert.equal(closed.state, 'done');
+  assert.equal(closed.waiting, undefined);
+  const doneStep = closed.trail.at(-1);
+  assert.equal(doneStep.what, 'done');
+  assert.ok(doneStep.where?.startsWith(`chat-${work.id}/`));
+  assert.match(doneStep.why, /外部条件满足，自动结项/);
+  const receiptMsg = t.messages.get(doneStep.where.split('/')[1])!;
+  assert.deepEqual(receiptMsg.to, [], 'auto-close receipt is quiet and does not wake anyone');
+  assert.match(receiptMsg.content, /https:\/\/github\.com\/org\/repo\/pull\/2453/);
+
+  // Downstream plan becomes ready (and would auto-start once slot is available).
+  const downView = (await api(t, 'GET', `/api/plans/${downstream.id}`)).body;
+  assert.equal(downView.ready, true);
+});
+
+test('waiting.check handles failWhen, onMet=wake, acceptance gate preservation, G1 permissions, and error limits', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  let mode: 'open' | 'closed' | 'merged' | 'transient_err' | 'perm_err' = 'open';
+  const offRead = entry.op({
+    name: 'demo.check_read',
+    about: 'Read external status',
+    input: { type: 'object', properties: {}, additionalProperties: false },
+    http: ['GET', '/api/demo/check-read'],
+    agent: true,
+    run: () => {
+      if (mode === 'transient_err') throw new Error('network timeout');
+      if (mode === 'perm_err') throw new HttpError(403, 'forbidden');
+      return { state: mode, url: 'https://example.com/pr/1' };
+    },
+  });
+  const offWrite = entry.op({
+    name: 'demo.check_write',
+    about: 'Write op',
+    input: { type: 'object', properties: {}, additionalProperties: false },
+    http: ['POST', '/api/demo/check-write'],
+    agent: true,
+    run: () => ({ ok: true }),
+  });
+  const offApprove = entry.op({
+    name: 'demo.check_approve',
+    about: 'Approve-only read op',
+    input: { type: 'object', properties: {}, additionalProperties: false },
+    http: ['GET', '/api/demo/check-approve'],
+    agent: 'approve',
+    run: () => ({ ok: true }),
+  });
+  ctx.after(() => { offRead(); offWrite(); offApprove(); });
+
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Edge Cases' });
+  const mkStarted = async (title: string, extra: Record<string, unknown> = {}) => {
+    const p = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title, doc: summaryDoc(work), ...extra })).body;
+    await api(t, 'POST', `/api/plans/${p.id}/start`, { topic: work.id, member: ann.id });
+    return p.id as string;
+  };
+
+  // 1. Validation & G1 security guards.
+  const p1 = await mkStarted('Guards');
+  assert.match(await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p1, waiting: { on: '@me', check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' } }, why: 'both' },
+  }), /二选一/);
+  assert.match(await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p1, waiting: { check: { op: 'demo.check_write', when: { path: 'ok', equals: true } }, why: 'write op' },
+  }), /仅支持只读查询操作/);
+  assert.match(await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p1, waiting: { check: { op: 'demo.check_approve', when: { path: 'ok', equals: true } }, why: 'approve op' },
+  }), /不支持成员免审批调用/);
+
+  // 2. Rejects already-met condition at bind time.
+  mode = 'merged';
+  assert.match(await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p1, waiting: { check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' } }, why: 'already merged' },
+  }), /当前已满足/);
+  mode = 'open';
+
+  // 3. failWhen clears wait and wakes assignee.
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p1,
+    waiting: {
+      check: {
+        op: 'demo.check_read', when: { path: 'state', equals: 'merged' }, failWhen: { path: 'state', equals: 'closed' },
+        everyMinutes: 1, urlPath: 'url', label: 'PR #1',
+      },
+      why: '等 PR #1 合入',
+    },
+  });
+  mode = 'closed';
+  ctx.mock.timers.tick(60_000);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const p1After = (await api(t, 'GET', `/api/plans/${p1}`)).body;
+  assert.equal(p1After.state, 'doing');
+  assert.equal(p1After.waiting, undefined);
+  assert.match(p1After.trail.at(-1).why, /外部条件未满足/);
+  assert.ok(t.messages.page(work.id, { limit: 30 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(p1)));
+
+  // 4. onMet: "wake" clears wait and wakes assignee without closing.
+  mode = 'open';
+  const p2 = await mkStarted('Wake on met');
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p2,
+    waiting: {
+      check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' }, onMet: 'wake', everyMinutes: 1, label: 'PR #2' },
+      why: '合入后需要部署',
+    },
+  });
+  mode = 'merged';
+  ctx.mock.timers.tick(60_000);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const p2After = (await api(t, 'GET', `/api/plans/${p2}`)).body;
+  assert.equal(p2After.state, 'doing');
+  assert.equal(p2After.waiting, undefined);
+  assert.match(p2After.trail.at(-1).why, /交回负责人继续推进/);
+
+  // 5. Acceptance gate: blocks onMet=done when unmet at bind time, and never bypasses if invalidated later.
+  mode = 'open';
+  const p3 = await mkStarted('With acceptance', {
+    acceptance: [{ entry: '页面', action: '检查', result: '正常', by: 'self' }],
+  });
+  assert.match(await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p3,
+    waiting: { check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' }, everyMinutes: 1 }, why: '等合入' },
+  }), /未通过的验收项/);
+  const accId = (await api(t, 'GET', `/api/plans/${p3}`)).body.acceptance[0].id;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: p3, check: { id: accId, state: 'passed' } });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p3,
+    waiting: { check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' }, everyMinutes: 1 }, why: '等合入' },
+  });
+  // Invalidate acceptance back to pending before PR merges.
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: p3, check: { id: accId, state: 'pending' } });
+  mode = 'merged';
+  ctx.mock.timers.tick(60_000);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const p3After = (await api(t, 'GET', `/api/plans/${p3}`)).body;
+  assert.equal(p3After.state, 'doing', 'must NOT auto-close when acceptance items are unmet');
+  assert.equal(p3After.waiting, undefined);
+  assert.match(p3After.trail.at(-1).why, /未通过/);
+
+  // 6. Permanent check error immediately wakes assignee; transient errors retry up to 5 times then wake.
+  mode = 'open';
+  const p4 = await mkStarted('Perm error');
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p4,
+    waiting: { check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' }, everyMinutes: 1 }, why: '等合入' },
+  });
+  mode = 'perm_err';
+  ctx.mock.timers.tick(60_000);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  const p4After = (await api(t, 'GET', `/api/plans/${p4}`)).body;
+  assert.equal(p4After.waiting, undefined);
+  assert.match(p4After.trail.at(-1).why, /外部条件检查失败/);
+
+  mode = 'open';
+  const p5 = await mkStarted('Transient error');
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: p5,
+    waiting: { check: { op: 'demo.check_read', when: { path: 'state', equals: 'merged' }, everyMinutes: 1 }, why: '等合入' },
+  });
+  mode = 'transient_err';
+  // Failures 1..4 back off by 1, 2, 3, 4 minutes; failure 5 clears wait.
+  for (const mins of [1, 1, 2, 3, 4]) {
+    ctx.mock.timers.tick(mins * 60_000);
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  }
+  const p5After = (await api(t, 'GET', `/api/plans/${p5}`)).body;
+  assert.equal(p5After.waiting, undefined);
+  assert.match(p5After.trail.at(-1).why, /连续失败 5 次/);
+});
+
+test('waiting.check composes with background instances.job_get and reconciles across plans reload', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Watch Composition' });
+  const marker = join(work.dir, 'ready.ok');
+
+  const entry = t.host.runtime.get('entry');
+  const { id: jobId } = (await entry.invoke('instances.job_start', {
+    watch: true, checkEvery: 60,
+    command: `node -e "process.exit(require('node:fs').existsSync(${JSON.stringify(marker)}) ? 0 : 1)"`,
+  }, { topicId: work.id, member: t.members.get(ann.id)! })) as { id: string };
+
+  t.a2a.hold(true);
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Wait for watch job', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: plan.id,
+    waiting: {
+      check: {
+        op: 'instances.job_get',
+        args: { id: jobId },
+        when: { path: 'status', equals: 'completed' },
+        failWhen: { any: [{ path: 'status', equals: 'failed' }, { path: 'status', equals: 'canceled' }] },
+        label: `watch ${jobId}`,
+        everyMinutes: 10,
+      },
+      why: '等外部探测命令成功',
+    },
+  });
+
+  // Complete the watch job while plans is reloaded (simulating restart/reload reconciliation).
+  writeFileSync(marker, 'ok');
+  await api(t, 'POST', `/api/jobs/${jobId}/stop`, {});
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Reload plans: migration must preserve waiting.check intact, and 2s reconcile timer sees status === 'canceled' -> wakes assignee!
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  const immediatelyAfterReload = (await api(t, 'GET', `/api/plans/${plan.id}`)).body;
+  assert.equal(immediatelyAfterReload.waiting?.check?.op, 'instances.job_get', 'reload migration preserves waiting.check');
+
+  await new Promise((r) => setTimeout(r, 2300));
+  const reconciled = (await api(t, 'GET', `/api/plans/${plan.id}`)).body;
+  assert.equal(reconciled.state, 'doing');
+  assert.equal(reconciled.waiting, undefined, 'reconcile clears wait when job canceled during reload');
+  assert.match(reconciled.trail.at(-1).why, /外部条件未满足/);
 });

@@ -556,6 +556,7 @@ test('channel, instances and files declare the console routes and member access'
     'DELETE /api/topics/{id}/sessions/found': ['instances.session_found_clear', null],
     'POST /api/topics/{id}/seal': ['instances.seal', null],
     'GET /api/jobs': ['instances.jobs', true],
+    'GET /api/jobs/{id}': ['instances.job_get', true],
     'POST /api/jobs': ['instances.job_start', true],
     'POST /api/jobs/{id}/stop': ['instances.job_stop', true],
     'POST /api/jobs/{jobId}/check': ['instances.job_check', null],

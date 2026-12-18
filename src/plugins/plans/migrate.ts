@@ -170,10 +170,11 @@ export function migratePlansV2OnStart(deps: {
         delete plan.resumeAt;
       }
 
-      // 3. Normalize active `waiting` objects (seq, remove legacy after/requestAfter, strip 404 where).
-      if (plan.state === 'doing' && plan.waiting) {
+      // 3. Normalize active member `waiting` objects (seq, remove legacy after/requestAfter, strip 404 where).
+      if (plan.state === 'doing' && plan.waiting && typeof plan.waiting.on === 'string') {
         const w = plan.waiting;
-        const waitStep = [...trail].reverse().find((s) => s?.what === 'waiting' && s.at === w.since && s.waitingOn === w.on);
+        const waitOn = w.on;
+        const waitStep = [...trail].reverse().find((s) => s?.what === 'waiting' && s.at === w.since && s.waitingOn === waitOn);
         const seq = typeof w.seq === 'number' && w.seq >= 1 ? w.seq : (plan.waitSeq ?? 1);
         const candidateWhere = w.where ?? (w.seq === undefined ? waitStep?.where : undefined);
         let validWhere: string | undefined;
@@ -191,7 +192,7 @@ export function migratePlansV2OnStart(deps: {
         if (hadLegacy) {
           plan.waitSeq = seq;
           plan.waiting = {
-            on: w.on,
+            on: waitOn,
             why: w.why,
             since: w.since,
             seq,

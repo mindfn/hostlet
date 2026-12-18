@@ -739,6 +739,43 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         },
       }));
       ctx.effect(entry.op({
+        name: 'instances.job_get', about: '按任务编号查询单条后台任务的状态与结果（含运行中与已记录历史）。成员只看当前主题。',
+        input: object({
+          id: { type: 'string', minLength: 1, description: '任务编号' },
+          topic: { type: 'string', description: '主题编号；省略时成员取当前主题，机主按运行中任务或已记录历史定位' },
+        }, ['id']),
+        http: ['GET', '/api/jobs/:id'], topic: 'topic', agent: true,
+        async run({ id, topic: topicId }: { id: string; topic?: string }) {
+          const live = jobs.get(id);
+          if (live) {
+            if (topicId !== undefined && live.topicId !== topicId) throw new HttpError(404, '没有这个任务');
+            return runningView(live);
+          }
+          if (topicId !== undefined) {
+            const topic = topics.get(topicId);
+            if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
+            const journal = await historyFor(topic.dir).load();
+            if (active) prune(journal);
+            const record = journal.get(id);
+            if (!record || record.topicId !== topic.id) throw new HttpError(404, '没有这个任务');
+            return historyView(record);
+          }
+          const openTopicId = openJobs.get(id)?.topicId;
+          const candidateTopics = openTopicId
+            ? [topics.get(openTopicId), ...topics.list().filter((topic) => topic.id !== openTopicId)]
+            : topics.list();
+          for (const topic of candidateTopics) {
+            if (!topic || topic.deletedAt) continue;
+            const file = historyFile(topic.dir);
+            if (!existsSync(file)) continue;
+            const journal = await historyFor(topic.dir).load();
+            const record = journal.get(id);
+            if (record && record.topicId === topic.id) return historyView(record);
+          }
+          throw new HttpError(404, '没有这个任务');
+        },
+      }));
+      ctx.effect(entry.op({
         name: 'instances.job_stop', about: '停止一个后台任务。成员可以停止当前主题里的任务。',
         input: object({ id: { type: 'string', description: '任务编号' } }, ['id']),
         http: ['POST', '/api/jobs/:id/stop'], agent: true,

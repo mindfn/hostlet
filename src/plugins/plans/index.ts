@@ -3,7 +3,7 @@ import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
 import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, requestTopic, resolveDeliveryPlace, sharedVisibility, topicAudience, watchPlanProgress, type EscalationAction, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { PatrolStore } from './patrol.ts';
@@ -12,6 +12,25 @@ import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.t
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
 import { PlanLedger, readBookFile } from './ledger.ts';
+import {
+  checkIntervalMs,
+  externalCheckInputSchema,
+  externalCheckOutputSchema,
+  formatCheckError,
+  isExternalWaiting,
+  isMemberWaiting,
+  isPermanentCheckError,
+  MAX_CONSECUTIVE_CHECK_FAILURES,
+  parseExternalCheck,
+  runExternalCheckOp,
+  type ExternalCheckInput,
+  type ExternalCheckSpec,
+  type ExternalWaiting,
+  type MemberWaiting,
+  type Waiting,
+} from './external-check.ts';
+export { isExternalWaiting, isMemberWaiting };
+export type { ExternalWaiting, MemberWaiting, Waiting };
 
 const execFileAsync = promisify(execFile);
 const CLEAN_COMMIT = /^[0-9a-f]{7,40}$/;
@@ -24,6 +43,7 @@ export interface Step {
   what: typeof stepKinds[number];
   assignee?: string;
   waitingOn?: string;
+  waitingCheck?: string;
   where?: string;
   why?: string;
   check?: CheckReceipt;
@@ -40,7 +60,6 @@ type AutoHold = { reason: 'quota' | 'busy' | 'memberIssue' | 'unavailable' | 're
 type AutoTurn = { home: Topic; plan: Plan; memberId: string; rule: 'ready' | 'due'; quotaPercent: number };
 type StartOptions = { topic?: string; title?: string; member?: string; parent?: string };
 type DocumentSource = { resource: string; section?: string };
-type Waiting = { on: string; why: string; since: number; seq: number; until?: number; where?: string };
 
 /**
  * A deferred task or an accepted change. The original request, handoff and receipt stay in their
@@ -105,12 +124,13 @@ const docField = {
 };
 const waitingInput = {
   ...object({
-    on: { type: 'string', member: true, description: '在等的成员或机主' },
-    why: { type: 'string', description: '在等什么，一句话。等机主时写清要机主验什么、在哪验，这句会原样出现在机主的确认卡上' },
-    until: { type: 'string', description: '预期恢复时间（ISO 日期时间）；省略且对方额度受限时自动取其重置时间' },
-  }, ['on', 'why']),
+    on: { type: 'string', member: true, description: '在等的成员或机主（与 check 二选一）' },
+    check: externalCheckInputSchema,
+    why: { type: 'string', description: '在等什么，一句话。等机主时写清要验什么，原样显示在确认卡上' },
+    until: { type: 'string', description: '预期恢复或超时时间（ISO）；等外部条件省略不催办' },
+  }, ['why']),
   type: ['object', 'null'],
-  description: '声明当前卡点；null 清除',
+  description: '声明卡点（等人 on / 等外部条件 check 二选一）；null 清除',
 } satisfies Schema;
 type Details = Pick<Plan, typeof textDetails[number]> & { prerequisites?: string[] };
 function editDetails(plan: Plan, input: Details) {
@@ -133,11 +153,11 @@ const planFields = {
   state: { type: 'string', enum: Object.keys(LABEL) },
   at: stringValue, pinned: { type: 'boolean' },
   trail: array(object({
-    at: numberValue, by: stringValue, where: stringValue, why: stringValue, assignee: stringValue, waitingOn: stringValue,
+    at: numberValue, by: stringValue, where: stringValue, why: stringValue, assignee: stringValue, waitingOn: stringValue, waitingCheck: stringValue,
     what: { type: 'string', enum: stepKinds },
   }, ['at', 'by', 'what'])),
   topicId: stringValue, topic: stringValue, source: stringValue,
-  waiting: object({ on: stringValue, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['on', 'why', 'since']),
+  waiting: object({ on: stringValue, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
   reminder: { type: ['string', 'null'] },
   acceptance: acceptanceOutput, statement: stringValue,
   statementSource: object({ label: stringValue, url: stringValue }, ['label']),
@@ -873,7 +893,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       // A declared wait points where it was asked, even in another topic; nothing said later in passing moves it.
       if (waitWhere && availableMessage(waitWhere, viewer)) return { what: 'waiting' as const, where: waitWhere };
       // Whoever declared the wait asked the question there: their word on it counts too.
-      const holders = new Set([assignee, plan.waiting?.on, waited?.by].filter(Boolean));
+      const holders = new Set([assignee, isMemberWaiting(plan.waiting) ? plan.waiting.on : undefined, waited?.by].filter(Boolean));
       const here = address.topic(working.id) + '/';
       const steps = plan.trail.filter((s) => s.at >= since && s.where?.startsWith(here) && (
         s.what === 'started' || s.what === 'continued' || s.what === 'reminded' || (s.what === 'mentioned' && holders.has(s.by))));
@@ -887,7 +907,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (plan.state === 'doing' && working?.deletedAt === null) {
         const cardId = card?.split('/')[1];
         const cardMeta = cardId ? messageMeta(cardId) : null;
-        if (plan.waiting?.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
+        if (isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
           && availableMessage(card, viewer) && cardMeta?.pendingAcceptance) return { kind: 'acceptance', url: card };
         const now = currentPlace(plan, working, assignee, viewer);
         if (now && now.what !== 'started') return { kind: now.where === card ? 'acceptance' : 'current', url: now.where! };
@@ -991,7 +1011,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           };
           const filterStep = (step: Step): Step => {
             if (step.where && !permits(step.where)) {
-              const { check, where, why, waitingOn, ...metadata } = step;
+              const { check, where, why, waitingOn, waitingCheck, ...metadata } = step;
               return metadata;
             }
             if (!step.check) return step;
@@ -1097,6 +1117,35 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             return true;
           };
           const visibleWaitWhere = waiting?.where && permits(waiting.where) ? waiting.where : undefined;
+          const exposedWaiting: Waiting | undefined = !waiting ? undefined
+            : isExternalWaiting(waiting)
+              ? {
+                  check: {
+                    op: waiting.check.op,
+                    ...(waiting.check.args ? { args: waiting.check.args } : {}),
+                    when: waiting.check.when,
+                    ...(waiting.check.failWhen ? { failWhen: waiting.check.failWhen } : {}),
+                    onMet: waiting.check.onMet ?? 'done',
+                    everyMinutes: waiting.check.everyMinutes ?? 5,
+                    ...(waiting.check.label ? { label: waiting.check.label } : {}),
+                    ...(waiting.check.urlPath ? { urlPath: waiting.check.urlPath } : {}),
+                    ...(waiting.check.url ? { url: waiting.check.url } : {}),
+                    by: waiting.check.by,
+                  },
+                  why: waiting.why,
+                  since: waiting.since,
+                  seq: waiting.seq ?? 1,
+                  ...(waiting.until !== undefined ? { until: waiting.until } : {}),
+                  ...(visibleWaitWhere ? { where: visibleWaitWhere } : {}),
+                }
+              : {
+                  on: waiting.on,
+                  why: waiting.why,
+                  since: waiting.since,
+                  seq: waiting.seq ?? 1,
+                  ...(waiting.until !== undefined ? { until: waiting.until } : {}),
+                  ...(visibleWaitWhere ? { where: visibleWaitWhere } : {}),
+                };
           const base = {
             ...savedBase,
             createdBy: noted(plan).by,
@@ -1105,7 +1154,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             prerequisites: planRefs(plan.dependencies ?? ''),
             // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
             ...(exposeAcceptance ? { acceptance: visibleAcceptance(acceptance, stored.trail, running, permits, visibleEvidence) } : {}),
-            ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, seq: waiting.seq ?? 1, ...(waiting.until !== undefined ? { until: waiting.until } : {}), ...(visibleWaitWhere ? { where: visibleWaitWhere } : {}) } } : {}),
+            ...(exposedWaiting ? { waiting: exposedWaiting } : {}),
             topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
             ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
             ...(plan.from.message && (!visibleSource || visibleSource.deleted) ? { sourceDeleted: true } : {}),
@@ -1116,7 +1165,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const placeView = place ? { topicId: place.id, title: place.title, busy: isBusy(place.id), lastActiveAt: place.lastActiveAt } : undefined;
           const laterFallback = plan.state === 'later' && !signals?.laterBucket
             ? laterReadiness(plan, ledger.doneIds()) : undefined;
-          const handler = plan.state === 'doing' ? (plan.waiting?.on ?? assignee) : undefined;
+          const handler = plan.state === 'doing'
+            ? (plan.waiting ? (isMemberWaiting(plan.waiting) ? plan.waiting.on : undefined) : assignee)
+            : undefined;
           const fullView = {
             ...base,
             ...signals,
@@ -1171,7 +1222,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     // The channel card is the handoff and receipt. The plan only keeps its address and the results of its checks.
     const acceptanceCard = (home: Topic, plan: Plan): NewCard | undefined => {
-      if (plan.state !== 'doing' || plan.waiting?.on !== OWNER_ID || !plan.at) return;
+      if (plan.state !== 'doing' || !isMemberWaiting(plan.waiting) || plan.waiting.on !== OWNER_ID || !plan.at) return;
       const work = topics.get(plan.at);
       if (home.archivedAt !== null || home.deletedAt !== null || work?.archivedAt !== null || work.deletedAt !== null) return;
       const pending = unmet(plan.acceptance, running);
@@ -1320,7 +1371,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const home = topics.get(id);
           if (!home) continue;
           for (const plan of bookOf(home)) {
-            if (!acceptancePlace(plan) && plan.waiting?.on !== OWNER_ID) continue;
+            if (!acceptancePlace(plan) && !(isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID)) continue;
             try { syncAcceptanceCard(home, plan); } catch (error) { ctx.runtime.onError('plans acceptance card ' + plan.id, error); }
           }
         }
@@ -1649,8 +1700,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             plan.assignee ? `${nameOf(plan.assignee)} 跟进` : '',
             plan.ready ? '依赖就绪' : '', plan.due ? '已到期' : '',
             plan.prerequisites.length ? '前置：' + plan.prerequisites.map((id) => '#plans/' + id).join('、') : '',
-            status && status.kind !== 'waiting' && status.reason !== 'declared' ? activity[status.kind] + (status.detail ? `（${status.detail}）` : '') : '',
-            plan.waiting ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}` : '',
+            status && status.kind !== 'waiting' && status.reason !== 'declared' && status.reason !== 'external' ? activity[status.kind] + (status.detail ? `（${status.detail}）` : '') : '',
+            plan.waiting
+              ? (isExternalWaiting(plan.waiting)
+                ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}`
+                : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}`)
+              : '',
             status?.kind === 'stalled' && ['idle', 'unstarted'].includes(status.reason) ? '无人推进' : '',
             status?.reason === 'unstarted' ? '登记在做后没有新的工作' : '',
             plan.source && `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${plan.source}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
@@ -1691,6 +1746,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         return view(home, plan, signals, viewer);
       },
     });
+    const externalCheckSchedule = new Map<string, { seq: number; nextAt: number; failures: number; inFlight: boolean }>();
+    let externalCheckTimer: NodeJS.Timeout | undefined;
+    let externalCheckStopped = false;
+    const seedExternalCheck = (planId: string, seq: number, delayMs: number) => {
+      externalCheckSchedule.set(planId, { seq, nextAt: Date.now() + delayMs, failures: 0, inFlight: false });
+    };
     const wakeAssigneeOnReturn = (plan: Plan, byId: string, reason?: string) => {
       const assignee = assigneeOf(plan);
       if (!assignee || assignee === byId || !plan.at) return;
@@ -1734,7 +1795,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     });
     op({
       name: 'plans.set',
-      about: '改规划状态或元信息：waiting 声明等谁和为什么（null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派负责成员，done 用原编号标完（where 指向验收回执），暂缓退回 later 并写原因（可填 when 定时开工，dispatch: null 清空自动安排），dropped 写原因放弃。',
+      about: '改规划状态或元信息：waiting 声明等谁（on）或等外部条件（check：周期调用免审批只读操作并用条件求值，满足自动结项或唤醒，null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派负责成员，done 用原编号标完（where 指向验收回执），暂缓退回 later 并写原因（可填 when 定时开工，dispatch: null 清空自动安排），dropped 写原因放弃。',
       input: object({
         id: { type: 'string', description: '规划的编号（plan_…）' },
         ...detailFields,
@@ -1754,8 +1815,62 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }, ['id']),
       output: planOutput, sdk: true,
       http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
-      run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null; waiting?: { on: string; why: string; until?: string } | null;
+      async run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null; waiting?: { on?: string; check?: ExternalCheckInput; why: string; until?: string } | null;
         acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
+        // Pre-validate and run initial probe for external condition waits before mutating state.
+        let probedExternal: { spec: ExternalCheckSpec; why: string; until?: number } | undefined;
+        if (args.waiting && args.waiting.check !== undefined) {
+          if (args.waiting.on !== undefined) {
+            throw new HttpError(400, '声明等待时 on（成员/机主）与 check（外部条件）只能二选一');
+          }
+          const pre = find(args.id);
+          const prePlan = pre.plan;
+          const preActor = who(caller);
+          const preAssignee = assigneeOf(prePlan);
+          if (preActor !== OWNER_ID && preActor !== preAssignee
+            && !(isMemberWaiting(prePlan.waiting) && preActor === prePlan.waiting.on)
+            && !(caller.member && caller.topicId === prePlan.at)) {
+            throw new HttpError(403, '由负责成员、当前处理人或在承接主题里工作的成员声明或清除卡点');
+          }
+          const preState = args.state ?? prePlan.state;
+          const preReassigned = (args.at && (args.at !== prePlan.at || (args.dispatch !== undefined && args.dispatch?.member !== prePlan.dispatch?.member)))
+            || (args.member && args.member !== preAssignee);
+          if (prePlan.state !== 'doing' || preState !== 'doing' || preReassigned) {
+            throw new HttpError(409, '请在承接规划后声明卡点');
+          }
+          const waitWhy = args.waiting.why.trim();
+          if (!waitWhy) throw new HttpError(400, '请填写等待外部条件的原因');
+          const rawUntil = args.waiting.until?.trim();
+          const until = rawUntil ? parseIsoTime(rawUntil) : undefined;
+          if (rawUntil && until === undefined) throw new HttpError(400, '等待到期时间请填写有效的 ISO 日期时间');
+          const work = active(need(prePlan.at));
+          const { spec } = parseExternalCheck(ctx, args.waiting.check, work.id, caller, preActor);
+          if (args.acceptance === undefined && (spec.onMet ?? 'done') === 'done') {
+            if (hasConsoleTarget(prePlan.acceptance)) syncConsoleVersion(true);
+            const openPre = unmet(prePlan.acceptance, running);
+            if (openPre.length) {
+              throw new HttpError(409, '规划仍有未通过的验收项，不能设为外部条件满足后自动结项；请先通过验收项，或将 onMet 设为 "wake" 在条件满足后唤醒负责人继续验收');
+            }
+          }
+          let probe: Awaited<ReturnType<typeof runExternalCheckOp>>;
+          try {
+            probe = await runExternalCheckOp(ctx, spec, work.id);
+          } catch (error) {
+            if (error instanceof HttpError) throw error;
+            throw new HttpError(400, `外部条件初检失败（${spec.op}）：${formatCheckError(error)}`);
+          }
+          if (probe.met) {
+            throw new HttpError(409, '外部条件当前已满足，无需进入等待，请直接结项或继续推进');
+          }
+          if (probe.failed) {
+            throw new HttpError(409, '外部条件当前已命中失败/中止条件，无法绑定等待');
+          }
+          probedExternal = {
+            spec: { ...spec, ...(probe.url ? { url: probe.url } : {}) },
+            why: waitWhy,
+            ...(until !== undefined ? { until } : {}),
+          };
+        }
         let found = find(args.id);
         if ((hasConsoleTarget(args.acceptance ?? undefined) || hasConsoleTarget(found.plan.acceptance)) && syncConsoleVersion(true)) {
           found = find(args.id);
@@ -1845,6 +1960,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const explicitWaitWhere = args.where ? messageAt(args.where, who(caller)) : undefined;
         let where: string | undefined;
         let checkWaitQuota: { id: string; on: string; since: number } | undefined;
+        let seededCheck: { id: string; seq: number; delayMs: number } | undefined;
         let wakeReturnedAssignee = false;
         const previousAssignee = assigneeOf(plan);
         const reassigned = (args.at && (args.at !== plan.at || next.dispatch?.member !== plan.dispatch?.member))
@@ -1852,47 +1968,86 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (args.waiting !== undefined) {
           const assignee = assigneeOf(plan);
           // The owner, the assignee, the current handler, or a member working in the plan's topic may update waiting.
-          if (step.by !== OWNER_ID && step.by !== assignee && step.by !== plan.waiting?.on && !(caller.member && caller.topicId === plan.at)) {
+          if (step.by !== OWNER_ID && step.by !== assignee
+            && !(isMemberWaiting(plan.waiting) && step.by === plan.waiting.on)
+            && !(caller.member && caller.topicId === plan.at)) {
             throw new HttpError(403, '由负责成员、当前处理人或在承接主题里工作的成员声明或清除卡点');
           }
           if (args.waiting) {
             if (plan.state !== 'doing' || state !== 'doing' || reassigned) throw new HttpError(409, '请在承接规划后声明卡点');
-            const { on } = args.waiting, waitWhy = args.waiting.why.trim();
-            if (!waitWhy || on === assignee) throw new HttpError(400, '请填写正在等的其他成员与原因');
-            const rawUntil = args.waiting.until?.trim();
-            const until = rawUntil ? parseIsoTime(rawUntil) : undefined;
-            if (rawUntil && until === undefined) throw new HttpError(400, '等待到期时间请填写有效的 ISO 日期时间');
-            const work = active(need(plan.at));
-            if (on !== OWNER_ID) {
-              const targetMember = members.get(on);
-              if (!targetMember) throw new Error(`成员已经不在了：${on}`);
-              if (!members.acceptsDelivery(on)) throw new Error(`成员 ${targetMember.name} 未声明接收消息`);
-              if (!a2a.worksIn(work.id, on)) throw new Error(`成员 ${targetMember.name} 不在这个主题的成员里`);
-            }
-            const sameWait = plan.waiting?.on === on && plan.waiting.why === waitWhy;
-            if (!sameWait) {
-              const seq = (plan.waitSeq ?? 0) + 1;
-              next.waitSeq = seq;
-              next.waiting = {
-                on, why: waitWhy, since: step.at, seq,
-                ...(until !== undefined ? { until } : {}),
-                ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}),
-              };
-              next.trail.push({ ...step, what: 'waiting', waitingOn: on, why: waitWhy, ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}) });
-              delete next.reminder;
-              delete next.reminderSeq;
-            } else if (until !== undefined && plan.waiting!.until !== until) {
-              next.waiting = { ...plan.waiting!, until };
-              delete next.reminder;
-              delete next.reminderSeq;
-            } else if (args.waiting.until !== undefined && !rawUntil && plan.waiting!.until !== undefined) {
-              const { until: _cleared, ...rest } = plan.waiting!;
-              next.waiting = rest;
-              delete next.reminder;
-              delete next.reminderSeq;
-            }
-            if (next.waiting && next.waiting.until === undefined && on !== OWNER_ID) {
-              checkWaitQuota = { id: next.id, on, since: next.waiting.since };
+            if (probedExternal) {
+              if ((probedExternal.spec.onMet ?? 'done') === 'done' && unmet(next.acceptance, running).length) {
+                throw new HttpError(409, '规划仍有未通过的验收项，不能设为外部条件满足后自动结项；请先通过验收项，或将 onMet 设为 "wake" 在条件满足后唤醒负责人继续验收');
+              }
+              const { spec, why: waitWhy, until } = probedExternal;
+              const rawUntil = args.waiting.until?.trim();
+              const sameWait = isExternalWaiting(plan.waiting)
+                && isDeepStrictEqual(plan.waiting.check, spec)
+                && plan.waiting.why === waitWhy;
+              if (!sameWait) {
+                const seq = (plan.waitSeq ?? 0) + 1;
+                next.waitSeq = seq;
+                next.waiting = {
+                  check: spec, why: waitWhy, since: step.at, seq,
+                  ...(until !== undefined ? { until } : {}),
+                  ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}),
+                };
+                next.trail.push({
+                  ...step, what: 'waiting', waitingCheck: spec.label || spec.op, why: waitWhy,
+                  ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}),
+                });
+                delete next.reminder;
+                delete next.reminderSeq;
+                seededCheck = { id: next.id, seq, delayMs: checkIntervalMs(spec) };
+              } else if (until !== undefined && plan.waiting!.until !== until) {
+                next.waiting = { ...plan.waiting!, until };
+                delete next.reminder;
+                delete next.reminderSeq;
+              } else if (args.waiting.until !== undefined && !rawUntil && plan.waiting!.until !== undefined) {
+                const { until: _cleared, ...rest } = plan.waiting!;
+                next.waiting = rest;
+                delete next.reminder;
+                delete next.reminderSeq;
+              }
+            } else {
+              const on = args.waiting.on, waitWhy = args.waiting.why.trim();
+              if (!on) throw new HttpError(400, '声明等待时请二选一提供 on（成员/机主）或 check（外部条件）');
+              if (!waitWhy || on === assignee) throw new HttpError(400, '请填写正在等的其他成员与原因');
+              const rawUntil = args.waiting.until?.trim();
+              const until = rawUntil ? parseIsoTime(rawUntil) : undefined;
+              if (rawUntil && until === undefined) throw new HttpError(400, '等待到期时间请填写有效的 ISO 日期时间');
+              const work = active(need(plan.at));
+              if (on !== OWNER_ID) {
+                const targetMember = members.get(on);
+                if (!targetMember) throw new Error(`成员已经不在了：${on}`);
+                if (!members.acceptsDelivery(on)) throw new Error(`成员 ${targetMember.name} 未声明接收消息`);
+                if (!a2a.worksIn(work.id, on)) throw new Error(`成员 ${targetMember.name} 不在这个主题的成员里`);
+              }
+              const sameWait = isMemberWaiting(plan.waiting) && plan.waiting.on === on && plan.waiting.why === waitWhy;
+              if (!sameWait) {
+                const seq = (plan.waitSeq ?? 0) + 1;
+                next.waitSeq = seq;
+                next.waiting = {
+                  on, why: waitWhy, since: step.at, seq,
+                  ...(until !== undefined ? { until } : {}),
+                  ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}),
+                };
+                next.trail.push({ ...step, what: 'waiting', waitingOn: on, why: waitWhy, ...(explicitWaitWhere ? { where: explicitWaitWhere } : {}) });
+                delete next.reminder;
+                delete next.reminderSeq;
+              } else if (until !== undefined && plan.waiting!.until !== until) {
+                next.waiting = { ...plan.waiting!, until };
+                delete next.reminder;
+                delete next.reminderSeq;
+              } else if (args.waiting.until !== undefined && !rawUntil && plan.waiting!.until !== undefined) {
+                const { until: _cleared, ...rest } = plan.waiting!;
+                next.waiting = rest;
+                delete next.reminder;
+                delete next.reminderSeq;
+              }
+              if (next.waiting && isMemberWaiting(next.waiting) && next.waiting.until === undefined && on !== OWNER_ID) {
+                checkWaitQuota = { id: next.id, on, since: next.waiting.since };
+              }
             }
           } else if (plan.waiting) {
             delete next.waiting;
@@ -1955,6 +2110,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (checkWaitQuota) syncWaitingReset(checkWaitQuota.id, checkWaitQuota.on, checkWaitQuota.since);
           return view(home, plan, undefined, who(caller));
         }
+        if (seededCheck) seedExternalCheck(seededCheck.id, seededCheck.seq, seededCheck.delayMs);
         replace(home, plan, next, target);
         if (wakeReturnedAssignee) wakeAssigneeOnReturn(next, step.by, why);
         if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(next)
@@ -1976,7 +2132,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         return view(target, next, undefined, who(caller));
       },
-      text: (plan: View) => `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${plan.waiting ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。` : ''}`,
+      text: (plan: View) => {
+        const waitText = !plan.waiting ? ''
+          : isExternalWaiting(plan.waiting)
+            ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}（每 ${plan.waiting.check.everyMinutes ?? 5} 分钟检查，满足后${(plan.waiting.check.onMet ?? 'done') === 'wake' ? '唤醒负责人' : '自动结项'}）${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
+            : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
+        return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${waitText}`;
+      },
     });
     op({
       name: 'plans.start',
@@ -2079,9 +2241,19 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return [
         ...(mine.length ? [{
           section: 'pickup' as const, title: '我名下的规划', keep: true, more: `用 plan_list(topic: "${topicId}") 查看`,
-          lines: mine.map((row) => `${line(row)}${row.waiting ? `　· 在等 ${nameOf(row.waiting.on)}：${clip(row.waiting.why, 160)}` : ''}`),
+          lines: mine.map((row) => {
+            if (!row.waiting) return line(row);
+            const targetText = isExternalWaiting(row.waiting)
+              ? `外部条件（${row.waiting.check.label || row.waiting.check.op}）`
+              : nameOf(row.waiting.on);
+            return `${line(row)}　· 在等 ${targetText}：${clip(row.waiting.why, 160)}`;
+          }),
           compact: mine.map((row) => {
-            const wait = row.waiting ? `　· 在等 ${nameOf(row.waiting.on)}${row.waiting.why.trim() ? `：${clip(row.waiting.why, 24)}` : ''}` : '';
+            const targetText = !row.waiting ? ''
+              : isExternalWaiting(row.waiting)
+                ? `外部条件(${clip(row.waiting.check.label || row.waiting.check.op, 20)})`
+                : nameOf(row.waiting.on);
+            const wait = row.waiting ? `　· 在等 ${targetText}${row.waiting.why.trim() ? `：${clip(row.waiting.why, 24)}` : ''}` : '';
             return `- ${row.id}${wait}　· ${clip(row.title, 24)}`;
           }),
         }] : []),
@@ -2159,7 +2331,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       else enabledAgents.delete(id);
       if (!hostHome.checkOnly && reenabled) {
         for (const { topic, plan } of ledger.openEntries()) {
-          if (planArchived(topics, topic, plan) || plan.state !== 'doing' || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
+          if (planArchived(topics, topic, plan) || plan.state !== 'doing' || !isMemberWaiting(plan.waiting) || plan.waiting.on !== id || plan.reminder !== undefined) continue;
           void handleWaitingWake(plan.id, 'enabled');
         }
         void startReady();
@@ -2204,7 +2376,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if ((ctx.when('memberHealth')?.status(member.id, OWNER_ID).state ?? 'ok') !== 'ok') return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
       const open = ledger.openEntries();
-      const working = open.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && assigneeOf(item.plan) === member.id).length
+      const working = open.filter((item) => !planArchived(topics, item.topic, item.plan)
+        && item.plan.state === 'doing'
+        && !isExternalWaiting(item.plan.waiting)
+        && assigneeOf(item.plan) === member.id).length
         + receipts().filter((item) => {
           if (item.step?.assignee !== member.id) return false;
           const hit = ledger.get(item.plan);
@@ -2255,7 +2430,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const found = ledger.get(planId);
         if (!found) return;
         const { topic: home, plan } = found;
-        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !plan.waiting) return;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !isMemberWaiting(plan.waiting)) return;
         if (plan.waiting.on !== memberId || plan.waiting.since !== since || plan.waiting.until !== undefined) return;
         replace(home, plan, { ...plan, waiting: { ...plan.waiting, until: status.retryAt } });
       }).catch((error) => {
@@ -2268,7 +2443,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
       const health = ctx.when('memberHealth');
       if (!health || health.status(memberId, OWNER_ID).state === 'ok') {
-        return resolveDeliveryPlace(ctx.runtime, plan, memberId, plan.waiting?.on === memberId ? 'wait' : 'escalate').place;
+        return resolveDeliveryPlace(ctx.runtime, plan, memberId, isMemberWaiting(plan.waiting) && plan.waiting.on === memberId ? 'wait' : 'escalate').place;
       }
     };
     const blockedWaits = blockedPlanWaits(ctx, everywhere);
@@ -2276,7 +2451,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const receipt = a2a.returnBlockedHandoff(fact.id, step.by);
       if (!receipt) return;
       const current = ledger.get(planId);
-      if (!current || current.plan.waiting?.since !== step.at || current.plan.waiting.on !== step.waitingOn) return;
+      if (!current || !isMemberWaiting(current.plan.waiting) || current.plan.waiting.since !== step.at || current.plan.waiting.on !== step.waitingOn) return;
       const assignee = assigneeOf(current.plan);
       const returned = assignee && messages.forMember(assignee).get(receipt.messageId);
       if (!assignee || !returned || returned.topicId !== receipt.topicId || !returned.to.includes(assignee)) return;
@@ -2356,7 +2531,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const initial = ledger.get(planId);
         if (!initial) return;
         const { topic: initialHome, plan: snap } = initial;
-        if (planArchived(topics, initialHome, snap) || snap.state !== 'doing' || !snap.waiting || !snap.at) return;
+        if (planArchived(topics, initialHome, snap) || snap.state !== 'doing' || !isMemberWaiting(snap.waiting) || !snap.at) return;
         const { on, since, until } = snap.waiting;
         if (on === OWNER_ID || mode === 'blocked' && until !== undefined && until > Date.now()) return;
         if (deliveryPlace(snap, on)) {
@@ -2365,7 +2540,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const fresh = ledger.get(planId);
           if (!fresh) return;
           const { topic: home, plan } = fresh;
-          if (planArchived(topics, home, plan) || plan.state !== 'doing' || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+          if (planArchived(topics, home, plan) || plan.state !== 'doing' || !isMemberWaiting(plan.waiting) || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
           const evidence = blockedWaits.forWait(plan);
           if (mode === 'blocked' && !evidence) return;
           if (evidence && status.unknown) {
@@ -2403,7 +2578,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const fresh = ledger.get(planId);
         if (!fresh) return;
         const { topic: home, plan } = fresh;
-        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !isMemberWaiting(plan.waiting) || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
         const blocked = blockedWaits.forWait(plan);
         if (blocked) {
           returnUndelivered(plan.id, blocked);
@@ -2589,7 +2764,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const { topic: home, plan, step, fact } = match, on = step.waitingOn!;
       if (fact.state !== 'pending' || !fact.remaining.includes(on)) return false;
       if (planArchived(topics, home, plan)) return false;
-      const active = plan.state === 'doing' && plan.waiting?.since === step.at && plan.waiting.on === on;
+      const active = plan.state === 'doing' && isMemberWaiting(plan.waiting) && plan.waiting.since === step.at && plan.waiting.on === on;
       if (!active) {
         // An old approval, assignment or completed job cannot be revived by replaying its event.
         blockedWaits.resolve(match);
@@ -2684,6 +2859,197 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (assignee && !replyMsg?.to.includes(assignee)) wakeAssigneeOnReturn(next, reply.from.id);
       },
     });
+    const wakeAssigneeForExternal = (plan: Plan, reason: string, externalUrl?: string) => {
+      const assignee = assigneeOf(plan);
+      if (!assignee || !plan.at) return;
+      const work = topics.get(plan.at);
+      if (!work || work.archivedAt !== null || work.deletedAt !== null) return;
+      const member = members.get(assignee);
+      if (!member?.enabled || !members.acceptsDelivery(assignee) || !a2a.worksIn(work.id, assignee)) return;
+      const urlNote = externalUrl ? `（[查看外部对象](${externalUrl})）` : '';
+      try {
+        quietly(() => a2a.send({
+          topicId: work.id, from: sender, targets: [assignee], requireRecipient: true,
+          content: `@${member.handle} 规划${planLink(plan)}的外部条件等待已结束${urlNote}：${reason}。请继续推进或更新规划状态。`,
+        }));
+      } catch (error) {
+        ctx.runtime.onError('plans external wake ' + plan.id, error);
+      }
+    };
+    const runOneExternalCheck = async (planId: string, seq: number) => {
+      const slot = externalCheckSchedule.get(planId);
+      if (!slot || slot.seq !== seq || slot.inFlight || externalCheckStopped) return;
+      const initial = ledger.get(planId);
+      if (!initial) { externalCheckSchedule.delete(planId); return; }
+      const { topic: initHome, plan: initPlan } = initial;
+      if (planArchived(topics, initHome, initPlan) || initPlan.state !== 'doing'
+        || !isExternalWaiting(initPlan.waiting) || (initPlan.waiting.seq ?? 1) !== seq || !initPlan.at) {
+        externalCheckSchedule.delete(planId);
+        return;
+      }
+      const checkSpec = initPlan.waiting.check;
+      slot.inFlight = true;
+      try {
+        const result = await runExternalCheckOp(ctx, checkSpec, initPlan.at);
+        if (externalCheckStopped) return;
+        const fresh = ledger.get(planId);
+        if (!fresh) { externalCheckSchedule.delete(planId); return; }
+        const { topic: home, plan } = fresh;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing'
+          || !isExternalWaiting(plan.waiting) || (plan.waiting.seq ?? 1) !== seq || !plan.at) {
+          externalCheckSchedule.delete(planId);
+          return;
+        }
+        const check = plan.waiting.check;
+        const waitWhy = plan.waiting.why;
+        const label = check.label || check.op;
+        const resolvedUrl = result.url ?? check.url;
+        const now = Date.now();
+        if (result.met) {
+          if (hasConsoleTarget(plan.acceptance)) syncConsoleVersion(true);
+          const onMet = check.onMet ?? 'done';
+          const openAcc = onMet === 'done' ? unmet(plan.acceptance, running) : [];
+          const condText = describeCondition(check.when);
+          const next: Plan = { ...plan, trail: [...plan.trail] };
+          delete next.waiting;
+          delete next.reminder;
+          delete next.reminderSeq;
+          if (onMet === 'done' && !openAcc.length) {
+            let receiptWhere: string | undefined;
+            const work = topics.get(plan.at);
+            if (work && work.archivedAt === null && work.deletedAt === null) {
+              const labelLink = resolvedUrl ? `[${label}](${resolvedUrl})` : label;
+              const sent = quietly(() => messages.publish({
+                topicId: work.id, from: sender, threadable: false,
+                content: `外部条件已满足，规划${planLink(plan)}已自动结项（${labelLink}，条件：${condText}）：${waitWhy}`,
+              }));
+              receiptWhere = address.message(sent.topicId, sent.id);
+            }
+            next.state = 'done';
+            next.trail.push({
+              at: now, by: sender.id, what: 'done',
+              ...(receiptWhere ? { where: receiptWhere } : {}),
+              why: `外部条件满足，自动结项（${label}：${condText}）`,
+            });
+            externalCheckSchedule.delete(planId);
+            replace(home, plan, next);
+          } else {
+            const reason = onMet === 'done'
+              ? `外部条件已满足（${label}：${condText}），但仍有 ${openAcc.length} 项验收未通过，交回负责人完成验收后结项`
+              : `外部条件已满足（${label}：${condText}），交回负责人继续推进`;
+            next.trail.push({ at: now, by: sender.id, what: 'continued', why: reason });
+            externalCheckSchedule.delete(planId);
+            replace(home, plan, next);
+            wakeAssigneeForExternal(next, reason, resolvedUrl);
+          }
+          return;
+        }
+        if (result.failed) {
+          const failText = check.failWhen ? describeCondition(check.failWhen) : '命中失败条件';
+          const reason = `外部条件未满足（${label}：${failText}），交回负责人处理`;
+          const next: Plan = {
+            ...plan,
+            trail: [...plan.trail, { at: now, by: sender.id, what: 'continued', why: reason }],
+          };
+          delete next.waiting;
+          delete next.reminder;
+          delete next.reminderSeq;
+          externalCheckSchedule.delete(planId);
+          replace(home, plan, next);
+          wakeAssigneeForExternal(next, reason, resolvedUrl);
+          return;
+        }
+        // Still pending: refresh URL if newly discovered and schedule next check.
+        slot.failures = 0;
+        slot.nextAt = now + checkIntervalMs(check);
+        if (resolvedUrl && resolvedUrl !== check.url) {
+          replace(home, plan, { ...plan, waiting: { ...plan.waiting, check: { ...check, url: resolvedUrl } } });
+        }
+      } catch (error) {
+        if (externalCheckStopped) return;
+        const fresh = ledger.get(planId);
+        if (!fresh) { externalCheckSchedule.delete(planId); return; }
+        const { topic: home, plan } = fresh;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing'
+          || !isExternalWaiting(plan.waiting) || (plan.waiting.seq ?? 1) !== seq || !plan.at) {
+          externalCheckSchedule.delete(planId);
+          return;
+        }
+        slot.failures += 1;
+        const permanent = isPermanentCheckError(error);
+        const detail = formatCheckError(error);
+        const label = plan.waiting.check.label || plan.waiting.check.op;
+        if (permanent || slot.failures >= MAX_CONSECUTIVE_CHECK_FAILURES) {
+          const reason = `外部条件检查${permanent ? '失败' : `连续失败 ${MAX_CONSECUTIVE_CHECK_FAILURES} 次`}（${label}）：${detail}`;
+          const next: Plan = {
+            ...plan,
+            trail: [...plan.trail, { at: Date.now(), by: sender.id, what: 'continued', why: reason }],
+          };
+          delete next.waiting;
+          delete next.reminder;
+          delete next.reminderSeq;
+          externalCheckSchedule.delete(planId);
+          replace(home, plan, next);
+          wakeAssigneeForExternal(next, reason, plan.waiting.check.url);
+        } else {
+          slot.nextAt = Date.now() + Math.max(checkIntervalMs(plan.waiting.check), 60_000 * slot.failures);
+        }
+      } finally {
+        slot.inFlight = false;
+        if (!externalCheckStopped) scheduleExternalChecks();
+      }
+    };
+    const scheduleExternalChecks = () => {
+      clearTimeout(externalCheckTimer);
+      externalCheckTimer = undefined;
+      if (externalCheckStopped || hostHome.checkOnly || !ctx.runtime.ready) return;
+      const now = Date.now();
+      const activeIds = new Set<string>();
+      for (const { topic: home, plan } of ledger.openEntries()) {
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || !isExternalWaiting(plan.waiting) || !plan.at) continue;
+        const seq = plan.waiting.seq ?? 1;
+        activeIds.add(plan.id);
+        const existing = externalCheckSchedule.get(plan.id);
+        if (!existing || existing.seq !== seq) {
+          // Existing external wait restored on startup/reload reconciles quickly (2s) without delaying full check interval.
+          externalCheckSchedule.set(plan.id, { seq, nextAt: now + 2_000, failures: 0, inFlight: false });
+        }
+      }
+      for (const id of externalCheckSchedule.keys()) {
+        if (!activeIds.has(id)) externalCheckSchedule.delete(id);
+      }
+      let earliest = Infinity;
+      for (const [id, slot] of externalCheckSchedule) {
+        if (slot.inFlight) continue;
+        if (slot.nextAt <= now) {
+          void runOneExternalCheck(id, slot.seq);
+          continue;
+        }
+        if (slot.nextAt < earliest) earliest = slot.nextAt;
+      }
+      if (Number.isFinite(earliest)) {
+        externalCheckTimer = setTimeout(() => {
+          externalCheckTimer = undefined;
+          scheduleExternalChecks();
+        }, Math.min(2 ** 31 - 1, Math.max(1, earliest - Date.now()))).unref();
+      }
+    };
+    const stopExternalChecks = () => {
+      externalCheckStopped = true;
+      clearTimeout(externalCheckTimer);
+      externalCheckTimer = undefined;
+      externalCheckSchedule.clear();
+    };
+    if (!hostHome.checkOnly) {
+      ctx.on('plans.changed', () => scheduleExternalChecks());
+      ctx.on('topic.updated', ({ tree, trashChanged }) => {
+        if (tree?.archiveDelta || trashChanged?.length) scheduleExternalChecks();
+      });
+      ctx.on('host.stopping', stopExternalChecks);
+      ctx.effect(stopExternalChecks);
+      if (ctx.runtime.ready) scheduleExternalChecks();
+      else ctx.hook('host.ready', () => scheduleExternalChecks());
+    }
   },
 });
 

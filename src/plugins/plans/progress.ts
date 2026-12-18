@@ -1,11 +1,12 @@
 import { address, hasContent, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Ctx, LText, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
+import { isExternalWaiting, isMemberWaiting } from './external-check.ts';
 import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
 import type { EscalationLevel, PatrolStore } from './patrol.ts';
 
 export const activityKinds = ['advancing', 'recovering', 'waiting', 'stalled', 'blocked'] as const;
-export const activityReasons = ['turn', 'unread', 'background', 'retry', 'recovery', 'silent', 'idle', 'unstarted', 'declared', 'failure', 'unavailable'] as const;
+export const activityReasons = ['turn', 'unread', 'background', 'retry', 'recovery', 'silent', 'idle', 'unstarted', 'declared', 'external', 'failure', 'unavailable'] as const;
 export type LaterBucket = 'ready' | 'conditions' | 'parked';
 
 export interface PlanSignals {
@@ -145,6 +146,7 @@ export const waitRequest = (plan: Plan) => {
   if (!plan.waiting) return undefined;
   if (plan.waiting.where) return plan.waiting.where;
   if (plan.waiting.seq !== undefined) return undefined;
+  if (!isMemberWaiting(plan.waiting)) return undefined;
   const step = plan.trail.findLast((s) => s.what === 'waiting');
   return step && step.at === plan.waiting.since && step.waitingOn === plan.waiting.on ? step.where : undefined;
 };
@@ -464,7 +466,9 @@ export function planProgress(
 
   const evaluate = (plan: Plan, homeTopicId?: string): Observation => {
     const assignee = assigneeOf(plan);
-    const handler = plan.state === 'doing' ? (plan.waiting?.on ?? assignee) : undefined;
+    const handler = plan.state === 'doing'
+      ? (plan.waiting ? (isMemberWaiting(plan.waiting) ? plan.waiting.on : undefined) : assignee)
+      : undefined;
     const signals: PlanSignals = { ...(assignee ? { assignee } : {}), ...(handler ? { handler } : {}) };
     if (plan.at && topicArchived(topics.get(plan.at))) return { signals };
 
@@ -523,11 +527,13 @@ export function planProgress(
       skipMemberHealthOwner = false,
     ): Pick<Observation, 'escalate' | 'ownerNotice' | 'nextAt'> => {
       const elapsed = formatElapsed(Math.max(0, now - displaySince));
-      const handlerName = handler ? nameOf(handler) : '未指定成员';
+      const handlerName = handler
+        ? nameOf(handler)
+        : (isExternalWaiting(plan.waiting) ? (plan.waiting.check.label || plan.waiting.check.op) : '未指定成员');
       const ownerWaitPrivate = !!plan.waiting && !!resolveDeliveryPlace(runtime, plan, OWNER_ID, 'wait').privateOrigin;
       const safeOwnerWhy = ownerWaitPrivate ? '存在受限可见的等待交办' : waitWhy;
       const ownerNoticeSpec = (): OwnerNoticeSpec => {
-        if (plan.waiting?.on === OWNER_ID) {
+        if (isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID) {
           return makeNotice(plan, ltext('plansAttention.ownerWaitNotice', {
             title: plan.title, elapsed, why: safeOwnerWhy,
           }));
@@ -640,6 +646,39 @@ export function planProgress(
       const waiting = plan.waiting;
       const waitSeq = waiting.seq ?? 1;
       const roundKey = `wait:${waitSeq}`;
+      if (isExternalWaiting(waiting)) {
+        const label = waiting.check.label || waiting.check.op;
+        if (waiting.until !== undefined) {
+          if (waiting.until > now) {
+            return {
+              signals: { ...signals, activity: { kind: 'waiting', reason: 'external', detail: label } },
+              nextAt: waiting.until,
+              roundKey,
+            };
+          }
+          const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, waiting.until);
+          const dueNow = curLevel >= 4;
+          const clockBase = curLevel === 0 ? Math.max(waiting.until, baselineAt ?? 0) : curLastAt;
+          const deadline = clockBase + attentionMs;
+          if (!dueNow && curLevel > 0 && deadline > now) {
+            return {
+              signals: { ...signals, activity: { kind: 'stalled', reason: 'external', detail: label } },
+              nextAt: deadline,
+              roundKey,
+            };
+          }
+          const detailRef = waiting.check.url ? `${label}（${waiting.check.url}）` : label;
+          return {
+            signals: { ...signals, activity: { kind: 'stalled', reason: 'external', detail: label } },
+            roundKey,
+            ...resolveEscalation(roundKey, curLevel, waiting.since, `外部条件等待已超预计时间（${detailRef}）：${waiting.why}`),
+          };
+        }
+        return {
+          signals: { ...signals, activity: { kind: 'waiting', reason: 'external', detail: label } },
+          roundKey,
+        };
+      }
       const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, waiting.until ?? waiting.since);
 
       // 1a. Explicit direct reply to THIS plan's own reminder message for THIS handoff seq.
@@ -894,7 +933,7 @@ export function watchPlanProgress(
     let hit = false;
     for (const [planId, { plan, obs }] of observations) {
       if (plan.state !== 'doing') continue;
-      if (obs.signals.assignee === memberId || plan.waiting?.on === memberId
+      if (obs.signals.assignee === memberId || (isMemberWaiting(plan.waiting) && plan.waiting.on === memberId)
         || plan.trail[0]?.by === memberId || !obs.signals.assignee) {
         dirtyPlans.add(planId);
         hit = true;

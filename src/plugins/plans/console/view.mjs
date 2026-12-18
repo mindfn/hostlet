@@ -95,7 +95,11 @@ export default function (ui) {
     return hlPlanResolved(hlPlansFresh() ? board || overview : overview || board);
   }
   function hlPlanTabOf(state) { return state === 'later' ? 'later' : state === 'doing' ? 'doing' : 'closed'; }
-  function hlPlanHandler(p) { return p.state === 'doing' ? (p.handler || p.waiting?.on || p.assignee || '') : ''; }
+  function hlPlanHandler(p) {
+    if (p.state !== 'doing') return '';
+    if (p.waiting && p.waiting.check) return '';
+    return p.handler || p.waiting?.on || p.assignee || '';
+  }
   function hlPlanLaterBucket(p) {
     if (p.laterBucket) return p.laterBucket;
     if (p.ready || p.due) return 'ready';
@@ -106,6 +110,7 @@ export default function (ui) {
     if (hlPlanHandler(p) === 'owner') return 'owner';
     if (p.activity?.kind === 'blocked' || p.activity?.kind === 'stalled' || (p.escalation?.level >= 2)) return 'stuck';
     if (p.activity?.kind === 'advancing' || p.activity?.kind === 'recovering') return 'running';
+    if (p.waiting && p.waiting.check) return 'external';
     return 'member';
   }
   function canIntervene(p) { return hlPlanHandler(p) === 'owner' || p.activity?.kind === 'stalled' || p.activity?.kind === 'blocked' || (p.escalation?.level >= 2); }
@@ -481,14 +486,25 @@ export default function (ui) {
     const reason = p.activity && activityDetails[p.activity.reason];
     const stalled = p.activity?.kind === 'stalled' && ['idle', 'unstarted'].includes(p.activity.reason);
     const handler = hlPlanHandler(p);
-    const waitingWho = p.waiting
+    const externalCheck = p.waiting?.check || null;
+    const waitingWho = p.waiting && !externalCheck
       ? (!rowReads.enabled(p.waiting.on) ? t('memberDisabled', rowReads.name(p.waiting.on)) : rowReads.name(p.waiting.on)) : '';
     const waitingWhy = p.waiting
       ? [p.waiting.why, p.waiting.until ? t('waitUntil', hlPlanTime(p.waiting.until)) : ''].filter(Boolean).join(' · ') : '';
-    const declared = p.waiting ? t('handlerWaiting', waitingWho, waitingWhy) : '';
+    const externalLabel = externalCheck ? (externalCheck.label || externalCheck.op) : '';
+    const externalAction = externalCheck ? t(externalCheck.onMet === 'wake' ? 'externalOnMetWake' : 'externalOnMetDone') : '';
+    const declared = externalCheck
+      ? t('externalWaiting', externalLabel, [waitingWhy, externalAction].filter(Boolean).join(' · '))
+      : p.waiting ? t('handlerWaiting', waitingWho, waitingWhy) : '';
     const escalated = p.escalation && p.escalation.level >= 2 ? t('escalatedBadge') : '';
     const detail = [declared || p.activity?.detail || (reason && t(reason)), escalated].filter(Boolean).join(' · ');
-    const activity = p.activity && t(p.activity.reason === 'declared' ? (p.activity.kind === 'stalled' ? 'stalled' : 'waiting') : activityLabels[p.activity.kind]);
+    const activity = p.activity && t(
+      p.activity.reason === 'external'
+        ? (p.activity.kind === 'stalled' ? 'stalled' : 'waitingExternal')
+        : p.activity.reason === 'declared'
+          ? (p.activity.kind === 'stalled' ? 'stalled' : 'waiting')
+          : activityLabels[p.activity.kind]
+    );
     const workSummary = stalled ? t('attentionIdle') : declared || activity;
     const attention = attentionMode ? hlPlanAttention(p, declared ? '' : detail, workSummary) : null;
     const conditions = [p.ready && !attention && t('dependencyReady'), p.due && !attention && t('due'), activity].filter(Boolean).join(' · ');
@@ -510,12 +526,17 @@ export default function (ui) {
       sub.push(t(HL_PLAN_STATE_KEYS[p.state]) + ' ' + hlPlanTime(latest.at));
     }
     const facts = attention?.facts.concat(declared || []) ?? [stalled && t('attentionIdle'), detail].filter(Boolean);
+    if (open && externalCheck?.url) {
+      facts.push({ control: { type: 'button', link: true, label: { lit: externalLabel }, tip: { lit: externalCheck.url }, act: ui.key('hlPlanOpenExternal'), args: { url: externalCheck.url } } });
+    }
     if (open && p.dependencies) facts.unshift({ parts: [t('dependencies'), hlPlanReason(p.dependencies, p.prerequisites)], sep: ' · ' });
     function record(step) {
       const go = step.what === 'noted' && !corrected ? source : step.where;
       const action = step.what === 'reminded' && !step.where ? 'stepReminderFailed' : HL_PLAN_STEP_KEYS[step.what];
       const text = [hlPlanTime(step.at), rowReads.name(step.by), t(action), step.what === 'started' && go ? ui.topicTitle(go.split('/')[0].slice(5)) : '', step.assignee && t('followUp', rowReads.name(step.assignee))].filter(Boolean).join(' · ');
-      const why = step.waitingOn ? t('workDeclared', rowReads.name(step.waitingOn), step.why) : step.why;
+      const why = step.waitingCheck
+        ? t('workExternalDeclared', step.waitingCheck, step.why)
+        : step.waitingOn ? t('workDeclared', rowReads.name(step.waitingOn), step.why) : step.why;
       return { parts: [text, hlPlanReason(why)].filter(Boolean), go: go, hasGo: !!go };
     }
     const mentions = open ? p.trail.filter(function (step) { return step.what === 'mentioned'; }).map(record) : [];
@@ -635,10 +656,10 @@ export default function (ui) {
     const specs = tabState === 'later'
       ? [['ready', 'grpReady'], ['conditions', 'grpConditions'], ['parked', 'grpParked']]
       : tabState === 'doing'
-        ? [['owner', 'grpOwnerWait'], ['stuck', 'grpStuck'], ['running', 'grpRunning'], ['member', 'grpMemberWait']]
+        ? [['owner', 'grpOwnerWait'], ['stuck', 'grpStuck'], ['running', 'grpRunning'], ['member', 'grpMemberWait'], ['external', 'grpExternalWait']]
         : tabState === 'closed'
           ? [['done', 'grpDone'], ['dropped', 'grpDropped']]
-          : [['owner', 'grpOwnerWait'], ['stuck', 'grpStuck'], ['ready', 'grpReady'], ['member', 'grpMemberWait']];
+          : [['owner', 'grpOwnerWait'], ['stuck', 'grpStuck'], ['ready', 'grpReady'], ['member', 'grpMemberWait'], ['external', 'grpExternalWait']];
     const buckets = new Map(specs.map(function ([k, labelKey]) { return [k, { key: 'st:' + k, title: t(labelKey), ids: [] }]; }));
     for (const plan of visible) {
       let k;
@@ -1040,6 +1061,17 @@ export default function (ui) {
       { id: 'plan-state', label: t('state'), change: ui.key('hlPlanEditState'), options: Object.entries(HL_PLAN_STATE_KEYS).map(function ([v, key]) { return [v, t(key)]; }), value: plan.state },
       ...(plan.state === 'doing' ? [
         ...(handler && handler !== plan.assignee ? [{ label: t('currentHandler'), text: hlPlanName(handler) }] : []),
+        ...(plan.waiting?.check ? [
+          {
+            label: t('externalCondition'),
+            text: [plan.waiting.check.label || plan.waiting.check.op, plan.waiting.why, t(plan.waiting.check.onMet === 'wake' ? 'externalOnMetWake' : 'externalOnMetDone')].filter(Boolean).join(' · '),
+            ...(plan.waiting.check.url ? {
+              url: plan.waiting.check.url,
+              control: { type: 'button', link: true, label: '@text', act: ui.key('hlPlanOpenExternal'), args: { url: '@url' } }
+            } : {})
+          },
+          switchField('clearWait', false)
+        ] : []),
         { id: 'plan-work', label: t('workTopic'), options: work, value: plan.at || '', change: ui.key('hlPlanWork') },
         hlPlanAssignee(plan.at, plan.assignee, true)
       ] : []),
@@ -1087,12 +1119,17 @@ export default function (ui) {
       if (dependencyDraft.value !== (plan.dependencies || '')) body.dependencies = dependencyDraft.value;
       const pinnedOn = fields.find(function (f) { return f.id === 'plan-pinned'; })?.value === true;
       if (pinnedOn !== !!plan.pinned) body.pinned = pinnedOn;
+      const clearWaitOn = fields.find(function (f) { return f.id === 'plan-clearWait'; })?.value === true;
+      if (clearWaitOn && plan.waiting?.check && state === 'doing') body.waiting = null;
       if (why && (why !== initialWhy || state !== plan.state)) { body.why = why; body.state = state; }
       const where = ui.val('plan-where');
       if (where && (where !== initialWhere || state !== plan.state)) { body.where = where; body.state = state; }
       if (Object.keys(body).length) return ui.request('PATCH', '/api/plans/' + id, body);
       ui.render();
     } });
+  };
+  actions.hlPlanOpenExternal = function ({ url }) {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer');
   };
   actions.hlPlanDrop = function ({ id }) {
     ui.dialog({ title: t('dlgDropTitle', hlPlan(id).title), text: t('dropHelp'), ok: t('drop'), danger: true,
