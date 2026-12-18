@@ -970,3 +970,112 @@ test('localRoot=false omits data-pv so enclosing container localRoot owns local 
     'data-trash': '2',
   });
 });
+
+test('keptStub returns empty localRoot pieces unchanged on cache reuse, equal recompute, and restore', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const pvNodes = new Map();
+    function makeEl(initial = {}, tagName = 'DIV') {
+      const attrs = { ...initial };
+      return {
+        nodeType: 1, tagName, isConnected: true, style: { cursor: '' }, _attrs: attrs,
+        get attributes() { return Object.keys(attrs).map(name => ({ name, value: attrs[name] })); },
+        hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+        setAttribute(name, value) { attrs[name] = String(value); },
+        removeAttribute(name) { delete attrs[name]; },
+        closest() { return null; },
+        querySelectorAll() { return []; },
+      };
+    }
+    const origCreate = document.createElement, origQsa = document.querySelectorAll;
+    document.createElement = (tag) => {
+      if (tag !== 'template') return origCreate.call(document, tag);
+      let raw = '';
+      return {
+        set innerHTML(html) { raw = String(html || ''); },
+        get innerHTML() { return raw; },
+        get content() {
+          const m = /^\\s*<([a-zA-Z0-9-]+)([^>]*)>/.exec(raw);
+          if (!m) return { childElementCount: 0, firstElementChild: null };
+          const attrs = {};
+          for (const a of m[2].matchAll(/([\\w:-]+)="([^"]*)"/g)) attrs[a[1]] = a[2];
+          return { childElementCount: 1, firstElementChild: makeEl(attrs, m[1].toUpperCase()) };
+        },
+      };
+    };
+    document.body = { classList: { toggle() {} } };
+    document.querySelectorAll = (selector) => {
+      const match = /^\\[data-pv="(.*)"\\]$/.exec(selector);
+      if (match && pvNodes.has(match[1])) return [pvNodes.get(match[1])];
+      return origQsa.call(document, selector);
+    };
+    patchEl = (cur, next) => { syncAttrs(cur, next); return true; };
+    popFieldsTake = () => ({});
+    popFieldsPut = () => {};
+    reuseNodes = () => new Map();
+    reuseApply = () => {};
+    scrimSync = () => {};
+    applyTheme = () => {};
+    treeFlush = () => {};
+    SHELL_OWN = new Set();
+
+    let empty = true;
+    let label = 'v1';
+    const navRootKey = 'view:nav:workspace';
+    const drawNav = () => ctLeaf('leaf:nav', '', () => {
+      const html = ctLeaf(navRootKey, 'workspace', () => {
+        readNote('~vm:hlTrashNav');
+        return empty ? '' : '<aside class="nav" data-label="' + label + '"></aside>';
+      }, true);
+      return html ? { key: 'nav', html } : null;
+    });
+
+    // 1. Initial projection while empty
+    RENDER_CHANGED = null;
+    ctBegin();
+    const first = drawNav();
+    ctEnd();
+
+    // 2. Repeated projection hitting cache reuse path (RENDER_CHANGED = [])
+    RENDER_CHANGED = [];
+    ctBegin();
+    const cached = drawNav();
+    ctEnd();
+
+    // 3. Recompute hitting equal-output path (RENDER_CHANGED = ['~vm:hlTrashNav'], still empty)
+    RENDER_CHANGED = ['~vm:hlTrashNav'];
+    ctBegin();
+    const recomputed = drawNav();
+    ctEnd();
+
+    // 4. Subsequent renderLocal with no hit must stay local (no LEAF_ERR blocking renderLocal)
+    const errWhileEmpty = { ...LEAF_ERR };
+    const localWhileEmpty = renderLocal(true, []);
+
+    // 5. Restore non-empty nav and verify subsequent renderLocal works
+    empty = false;
+    RENDER_CHANGED = ['~vm:hlTrashNav'];
+    ctBegin();
+    const restored = drawNav();
+    ctEnd();
+    const navEl = makeEl({ class: 'nav', 'data-c': 'nav', 'data-layer': 'L1', 'data-pv': navRootKey, 'data-label': 'v1' }, 'ASIDE');
+    pvNodes.set(navRootKey, navEl);
+    label = 'v2';
+    const localAfterRestore = renderLocal(true, ['~vm:hlTrashNav']);
+    const errAfterRestore = { ...LEAF_ERR };
+
+    RENDER_CHANGED = null;
+    document.createElement = origCreate;
+    document.querySelectorAll = origQsa;
+  `);
+  assert.equal(run('first'), null);
+  assert.equal(run('cached'), null);
+  assert.equal(run('recomputed'), null);
+  assert.deepEqual(value('errWhileEmpty'), {});
+  assert.equal(run('localWhileEmpty'), true);
+  assert.match(run('restored.html') as string, /data-pv="view:nav:workspace"/);
+  assert.equal(run('localAfterRestore'), true);
+  assert.deepEqual(value('errAfterRestore'), {});
+  assert.equal(run('navEl.getAttribute("data-label")'), 'v2');
+});

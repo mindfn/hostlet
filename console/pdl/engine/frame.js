@@ -982,8 +982,9 @@ function readsHit(reads, changed) {
    比对时对上了原来那个就整个留着；对不上（外面那层是新的）由 keptFill 按键换回完整的 HTML。键只在这一次渲染里有效 */
 let KEPT_HTML = {};
 function keptStub(k, html) {
+  const m = typeof html === 'string' ? /^<(\w+)[^>]*/.exec(html) : null;
+  if (!m) return html;
   KEPT_HTML[k] = html;
-  const m = /^<(\w+)[^>]*/.exec(html);
   return m[0].replace(/^<\w+/, '$& data-kept="' + h(k) + '"') + '></' + m[1] + '>';
 }
 const KEPT_RE = /<(\w+) data-kept="([^"]*)"[^>]*><\/\1>/g;
