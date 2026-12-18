@@ -2,13 +2,14 @@ import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption, keyedModel,
-  keyedOptions, modelWindowFill, windowTokens, RpcFailure, startRpc, stopRpc, type RpcPeer,
+  attachClientSetup, commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption,
+  keyedModel, keyedOptions, modelWindowFill, npmLatestVersion, windowTokens, RpcFailure, startRpc, stopRpc,
+  type ClientSetup, type RpcPeer,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
 import type {
-  Adapter, ApiKey, AskOption, ClientSession, Instance, InstanceContext, McpServer, ConfigField, Plugin, QuotaContext,
-  QuotaWindow, TurnInput, Usage,
+  Adapter, ApiKey, AskOption, ClientSession, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
+  ConfigField, Plugin, QuotaContext, QuotaWindow, TurnInput, Usage,
 } from 'hostlet/sdk';
 import { ResponsesModels, responsesTracing } from './responses-model.ts';
 
@@ -742,6 +743,26 @@ export const codexAdapter: Adapter = {
   open,
 };
 
+export const codexClientSetup: ClientSetup = {
+  command: 'codex',
+  install() {
+    return { command: ['npm', 'install', '-g', '@openai/codex'], summary: 'npm install -g @openai/codex' };
+  },
+  upgrade({ source }) {
+    if (source?.kind === 'homebrew-cask') {
+      const pkg = source.packageName ?? 'codex';
+      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
+    }
+    if (source?.kind === 'homebrew-formula') {
+      const pkg = source.packageName ?? 'codex';
+      return { command: ['brew', 'upgrade', pkg], summary: `brew upgrade ${pkg}` };
+    }
+    const pkg = source?.kind === 'npm' ? (source.packageName ?? '@openai/codex') : '@openai/codex';
+    return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
+  },
+  checkUpdate: ({ currentVersion, signal }) => npmLatestVersion('@openai/codex', { currentVersion, signal }),
+};
+
 export const codexAdapterPlugin: Plugin = {
   name: 'adapter-codex',
   title: 'Codex',
@@ -757,4 +778,21 @@ export const codexAdapterPlugin: Plugin = {
   },
 };
 
-export default codexAdapterPlugin;
+export default function createCodexAdapterPlugin(home?: Home, ext?: ExternalPluginContext): Plugin {
+  return {
+    ...codexAdapterPlugin,
+    start(ctx) {
+      codexAdapterPlugin.start(ctx);
+      attachClientSetup(ctx, {
+        host: { errorText, HttpError },
+        home,
+        ext,
+        id: 'codex',
+        title: codexAdapter.title,
+        command: 'codex',
+        detect: codexAdapter.detect!,
+        setup: codexClientSetup,
+      });
+    },
+  };
+}

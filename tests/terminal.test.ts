@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { plainFetch, testHost, until } from './helpers.ts';
@@ -147,4 +148,26 @@ test('a topic keeps its PTY through detach and cleans it up on exit, deletion, p
   await t.close();
   await final.drained;
   assert.ok(gone(finalPid));
+});
+
+test('command terminal resolves exited with exit code and ANSI-stripped tail output even after viewer detaches', { skip: process.platform === 'win32' }, async () => {
+  const t = await testHost();
+  try {
+    const svc = t.host.runtime.get('terminal');
+    const cmd = svc.command(
+      [process.execPath, '-e', 'console.log("\\x1b[31mLINE_ONE\\x1b[0m"); setTimeout(() => { console.error("LINE_TWO"); process.exit(5); }, 150);'],
+      tmpdir(),
+      {},
+    );
+    const view = await attach(`${t.host.url}${cmd.path}`);
+    await until(() => view.output.includes('LINE_ONE'), 'first output before detach');
+    await view.detach();
+    const exit = await cmd.exited;
+    assert.equal(exit.code, 5);
+    assert.match(exit.tail, /LINE_ONE/);
+    assert.match(exit.tail, /LINE_TWO/);
+    assert.doesNotMatch(exit.tail, /\x1b\[/);
+  } finally {
+    await t.close();
+  }
 });

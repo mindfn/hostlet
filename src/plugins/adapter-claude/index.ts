@@ -2,11 +2,13 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
-  commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, readTurnImages, windowTokens,
+  attachClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
+  npmLatestVersion, readTurnImages, shellCommand, windowTokens, type ClientSetup,
 } from '@hostlet/adapter-kit';
-import { firstLine, onPath, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, startChild } from 'hostlet/sdk';
 import type {
-  Adapter, Child, Instance, InstanceContext, InstanceEvent, McpServer, Plugin, StartInput, Usage,
+  Adapter, Child, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
+  StartInput, Usage,
 } from 'hostlet/sdk';
 import { claudeQuota } from './quota.ts';
 
@@ -469,6 +471,34 @@ export const claudeAdapter: Adapter = {
   open,
 };
 
+export const claudeClientSetup: ClientSetup = {
+  command: 'claude',
+  install({ platform }) {
+    if (platform === 'win32') {
+      const script = 'irm https://claude.ai/install.ps1 | iex';
+      return { command: shellCommand(platform, script), summary: script };
+    }
+    const script = 'curl -fsSL https://claude.ai/install.sh | bash';
+    return { command: shellCommand(platform, script), summary: script };
+  },
+  upgrade({ source }) {
+    if (source?.kind === 'homebrew-cask') {
+      const pkg = source.packageName ?? 'claude-code';
+      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
+    }
+    if (source?.kind === 'homebrew-formula') {
+      const pkg = source.packageName ?? 'claude-code';
+      return { command: ['brew', 'upgrade', pkg], summary: `brew upgrade ${pkg}` };
+    }
+    if (source?.kind === 'npm') {
+      const pkg = source.packageName ?? '@anthropic-ai/claude-code';
+      return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
+    }
+    return { command: ['claude', 'update'], summary: 'claude update' };
+  },
+  checkUpdate: ({ currentVersion, signal }) => npmLatestVersion('@anthropic-ai/claude-code', { currentVersion, signal }),
+};
+
 export const claudeAdapterPlugin: Plugin = {
   name: 'adapter-claude',
   title: 'Claude Code',
@@ -481,4 +511,21 @@ export const claudeAdapterPlugin: Plugin = {
   },
 };
 
-export default claudeAdapterPlugin;
+export default function createClaudeAdapterPlugin(home?: Home, ext?: ExternalPluginContext): Plugin {
+  return {
+    ...claudeAdapterPlugin,
+    start(ctx) {
+      claudeAdapterPlugin.start(ctx);
+      attachClientSetup(ctx, {
+        host: { errorText, HttpError },
+        home,
+        ext,
+        id: 'claude',
+        title: claudeAdapter.title,
+        command: 'claude',
+        detect: claudeAdapter.detect!,
+        setup: claudeClientSetup,
+      });
+    },
+  };
+}

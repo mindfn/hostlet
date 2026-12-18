@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  compareSemver, githubLatestRelease, inspectInstallSource, isUpdateAvailable,
+  npmLatestVersion, parseSemver, shellCommand,
+} from '@hostlet/adapter-kit';
+import { agyClientSetup } from '../src/plugins/adapter-agy/index.ts';
+import { claudeClientSetup } from '../src/plugins/adapter-claude/index.ts';
+import { codexClientSetup } from '../src/plugins/adapter-codex/index.ts';
+import { kimiClientSetup } from '../src/plugins/adapter-kimi/index.ts';
+import { opencodeClientSetup } from '../src/plugins/adapter-opencode/index.ts';
+import { plainFetch, testHost, until } from './helpers.ts';
+
+function post(url: string, body = {}) {
+  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+}
+
+test('semver comparison, prerelease gating, and install-source detection handle real CLI formats', async (t) => {
+  assert.equal(parseSemver('codex-cli 0.177.4')?.normalized, '0.177.4');
+  assert.equal(parseSemver('2.1.347 (Claude Code)')?.normalized, '2.1.347');
+  assert.equal(parseSemver('opencode v2.5.1')?.normalized, '2.5.1');
+  assert.equal(parseSemver('0.2.2-rc.5')?.normalized, '0.2.2-rc.5');
+
+  assert.ok((compareSemver('0.178.0', '0.177.4') ?? 0) > 0);
+  assert.ok((compareSemver('0.2.2', '0.2.2-rc.5') ?? 0) > 0);
+  assert.ok((compareSemver('0.2.2-rc.6', '0.2.2-rc.5') ?? 0) > 0);
+
+  assert.equal(isUpdateAvailable('codex-cli 0.177.4', '0.178.0'), true);
+  assert.equal(isUpdateAvailable('2.1.347 (Claude Code)', '2.1.347'), false);
+  assert.equal(isUpdateAvailable('0.2.2', '0.2.3-rc.1'), false, 'stable installs ignore prerelease updates');
+  assert.equal(isUpdateAvailable('0.2.2-rc.5', '0.2.2-rc.6'), true, 'prerelease installs catch newer prereleases');
+  assert.equal(isUpdateAvailable('0.2.2-rc.5', '0.2.2'), true, 'prerelease installs catch promoted stable releases');
+
+  const dir = mkdtempSync(join(tmpdir(), 'client-setup-src-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const caskBin = join(dir, 'Caskroom', 'claude-code@latest', '2.1.347', 'claude');
+  const cellarBin = join(dir, 'Cellar', 'opencode', '2.5.1', 'bin', 'opencode');
+  const npmBin = join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'bin.js');
+  const binDir = join(dir, 'bin');
+  mkdirSync(join(dir, 'Caskroom', 'claude-code@latest', '2.1.347'), { recursive: true });
+  mkdirSync(join(dir, 'Cellar', 'opencode', '2.5.1', 'bin'), { recursive: true });
+  mkdirSync(join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(caskBin, '');
+  writeFileSync(cellarBin, '');
+  writeFileSync(npmBin, '');
+  symlinkSync(caskBin, join(binDir, 'claude'));
+  symlinkSync(cellarBin, join(binDir, 'opencode'));
+  symlinkSync(npmBin, join(binDir, 'dsh'));
+
+  assert.equal(inspectInstallSource('claude', () => join(binDir, 'claude'))?.kind, 'homebrew-cask');
+  assert.equal(inspectInstallSource('claude', () => join(binDir, 'claude'))?.packageName, 'claude-code@latest');
+  assert.equal(inspectInstallSource('opencode', () => join(binDir, 'opencode'))?.kind, 'homebrew-formula');
+  assert.equal(inspectInstallSource('opencode', () => join(binDir, 'opencode'))?.packageName, 'opencode');
+  assert.equal(inspectInstallSource('dsh', () => join(binDir, 'dsh'))?.kind, 'npm');
+  assert.equal(inspectInstallSource('dsh', () => join(binDir, 'dsh'))?.packageName, '@deepseek-ai/dsh');
+
+  // Verify built-in adapter install/upgrade declarations respect install source and OS.
+  assert.deepEqual(
+    (await codexClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'homebrew-cask', binaryPath: '/opt/homebrew/bin/codex', realPath: '/opt/homebrew/Caskroom/codex/0.177.4/bin/codex', packageName: 'codex' } }))?.command,
+    ['brew', 'upgrade', '--cask', 'codex'],
+  );
+  assert.deepEqual(
+    (await claudeClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'homebrew-cask', binaryPath: '/opt/homebrew/bin/claude', realPath: caskBin, packageName: 'claude-code@latest' } }))?.command,
+    ['brew', 'upgrade', '--cask', 'claude-code@latest'],
+  );
+  assert.deepEqual(
+    (await claudeClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'other', binaryPath: '/usr/local/bin/claude', realPath: '/usr/local/bin/claude' } }))?.command,
+    ['claude', 'update'],
+  );
+  assert.deepEqual(
+    (await opencodeClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'homebrew-formula', binaryPath: '/opt/homebrew/bin/opencode', realPath: cellarBin, packageName: 'opencode' } }))?.command,
+    ['brew', 'upgrade', 'opencode'],
+  );
+  assert.deepEqual(
+    (await agyClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'homebrew-cask', binaryPath: '/opt/homebrew/bin/agy', realPath: '/opt/homebrew/Caskroom/antigravity-cli/1.5.30/agy', packageName: 'antigravity-cli' } }))?.command,
+    ['brew', 'upgrade', '--cask', 'antigravity-cli'],
+  );
+  assert.deepEqual(
+    (await agyClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'other', binaryPath: '/Users/x/.local/bin/agy', realPath: '/Users/x/.local/bin/agy' } }))?.command,
+    ['agy', 'update'],
+  );
+  assert.match((await agyClientSetup.install!({ platform: 'darwin' }))?.summary ?? '', /antigravity\.google\/cli\/install\.sh/);
+  assert.match((await agyClientSetup.install!({ platform: 'win32' }))?.summary ?? '', /antigravity\.google\/cli\/install\.ps1/);
+  assert.deepEqual(
+    (await kimiClientSetup.upgrade!({ platform: 'darwin', source: { kind: 'other', binaryPath: '/Users/x/.kimi-code/bin/kimi', realPath: '/Users/x/.kimi-code/bin/kimi' } }))?.command,
+    ['kimi', 'upgrade'],
+  );
+  assert.deepEqual(shellCommand('linux', 'echo hi'), ['bash', '-lc', 'echo hi']);
+  assert.equal(shellCommand('win32', 'echo hi')[0], 'powershell');
+});
+
+test('npmLatestVersion and githubLatestRelease parse mock registry responses cleanly', async (t) => {
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/%40demo%2Fcli/latest') {
+      res.end(JSON.stringify({ version: '1.2.0' }));
+      return;
+    }
+    if (req.url === '/-/package/%40demo%2Fcli/dist-tags') {
+      res.end(JSON.stringify({ latest: '1.1.0', next: '1.2.0-rc.4' }));
+      return;
+    }
+    if (req.url === '/repos/demo/cli/releases/latest') {
+      res.end(JSON.stringify({ tag_name: 'v2.4.0', html_url: 'https://github.com/demo/cli/releases/tag/v2.4.0' }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address() as { port: number };
+  const base = `http://127.0.0.1:${port}`;
+
+  assert.deepEqual(
+    await npmLatestVersion('@demo/cli', { currentVersion: '1.1.0', registry: base }),
+    { current: '1.1.0', latest: '1.2.0', releaseUrl: 'https://www.npmjs.com/package/@demo/cli' },
+  );
+  assert.deepEqual(
+    await npmLatestVersion('@demo/cli', { currentVersion: '1.2.0-rc.2', registry: base }),
+    { current: '1.2.0-rc.2', latest: '1.2.0-rc.4', releaseUrl: 'https://www.npmjs.com/package/@demo/cli' },
+  );
+  assert.deepEqual(
+    await githubLatestRelease('demo/cli', { currentVersion: 'opencode v2.3.9', apiBase: base }),
+    { current: '2.3.9', latest: '2.4.0', releaseUrl: 'https://github.com/demo/cli/releases/tag/v2.4.0' },
+  );
+});
+
+test('built-in adapters expose clientSetup and clientCheckUpdate operations in unified config projection', async () => {
+  const t = await testHost();
+  try {
+    for (const id of ['adapter-codex', 'adapter-claude', 'adapter-opencode', 'adapter-agy', 'adapter-kimi']) {
+      const res = await fetch(`${t.host.url}/api/config?scope=plugin:${id}`);
+      assert.equal(res.status, 200);
+      const body = await res.json() as { groups: { scope: string; fields: { key: string; kind: string; available?: boolean; actions?: { id: string; resultRender?: string }[] }[] }[] };
+      const fields = body.groups.find((g) => g.scope === `plugin:${id}`)?.fields ?? [];
+      const setup = fields.find((f) => f.key === 'clientSetup');
+      const check = fields.find((f) => f.key === 'clientCheckUpdate');
+      assert.equal(setup?.kind, 'operation', `${id} declares clientSetup`);
+      assert.equal(setup?.available, true, `${id} clientSetup is available`);
+      assert.equal(setup?.actions?.find((a) => a.id === 'upgrade')?.resultRender, 'terminal');
+      assert.equal(check?.kind, 'operation', `${id} declares clientCheckUpdate`);
+      assert.equal(check?.available, true, `${id} clientCheckUpdate is available`);
+    }
+  } finally {
+    await t.close();
+  }
+});
+
+test('client-setup probes silently with cooldown, keeps PTY running after dialog detach, and posts completion/failure notices', { skip: process.platform === 'win32' }, async () => {
+  const t = await testHost();
+  const dir = mkdtempSync(join(tmpdir(), 'client-setup-e2e-'));
+  const stateFile = join(dir, 'state.json');
+  const pkgDir = join(dir, 'adapter-demo');
+  mkdirSync(pkgDir, { recursive: true });
+  const writeState = (s: { installed: boolean; version: string; latest: string | null; failCheck?: boolean; script: string }) => {
+    writeFileSync(stateFile, JSON.stringify(s));
+  };
+  const okScript = join(dir, 'ok.mjs');
+  const failScript = join(dir, 'fail.mjs');
+  const marker = join(dir, 'upgraded.txt');
+  writeFileSync(okScript, `
+    import { writeFileSync } from 'node:fs';
+    console.log('UPGRADE_STARTED');
+    setTimeout(() => {
+      writeFileSync(${JSON.stringify(marker)}, 'done');
+      console.log('UPGRADE_FINISHED');
+      process.exit(0);
+    }, 300);
+  `);
+  writeFileSync(failScript, `
+    console.error('UPGRADE_BOOM_LINE');
+    process.exit(3);
+  `);
+  const checkLog = join(dir, 'checks.log');
+  writeState({ installed: true, version: '1.0.0', latest: '1.1.0', script: okScript });
+
+  writeFileSync(join(pkgDir, 'plugin.yaml'), `pluginId: adapter-demo\nversion: 0.1.0\nname: DemoCLI\nruntime:\n  entrypoint: index.ts\n`);
+  writeFileSync(join(pkgDir, 'index.ts'), `
+    import { appendFileSync, readFileSync } from 'node:fs';
+    import { attachClientSetup, isUpdateAvailable } from 'hostlet/adapter-kit';
+    import * as sdk from 'hostlet/sdk';
+    const stateFile = ${JSON.stringify(stateFile)};
+    const checkLog = ${JSON.stringify(checkLog)};
+    const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'));
+    export default function (home, ext) {
+      return {
+        name: 'adapter-demo',
+        title: 'DemoCLI',
+        start(ctx) {
+          attachClientSetup(ctx, {
+            host: sdk,
+            home,
+            ext,
+            id: 'demo',
+            title: 'DemoCLI',
+            command: 'demo-cli',
+            detect: async () => {
+              const s = readState();
+              return s.installed ? { installed: true, version: s.version } : { installed: false, note: '没有找到 demo-cli 命令' };
+            },
+            setup: {
+              startupDelayMs: 10,
+              cooldownMs: 60_000,
+              install: () => ({ command: [process.execPath, readState().script], summary: 'install demo-cli' }),
+              upgrade: () => ({ command: [process.execPath, readState().script], summary: 'upgrade demo-cli' }),
+              async checkUpdate({ currentVersion }) {
+                appendFileSync(checkLog, '1\\n');
+                const s = readState();
+                if (s.failCheck) throw new Error('offline');
+                if (s.latest && isUpdateAvailable(currentVersion, s.latest)) {
+                  return { current: currentVersion, latest: s.latest };
+                }
+                return undefined;
+              },
+            },
+          });
+        },
+      };
+    }
+  `);
+
+  const checkCount = () => {
+    try { return readFileSync(checkLog, 'utf8').trim().split('\n').filter(Boolean).length; }
+    catch { return 0; }
+  };
+
+  try {
+    const entry = t.host.runtime.get('entry');
+    await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: pkgDir } });
+
+    // 1. Passive startup check fires once and emits grouped inbox notice.
+    await until(() => checkCount() === 1, 'initial passive update check');
+    const notices = t.host.runtime.get('notices');
+    await until(() => notices.list().some((n) => n.key === 'client-update:demo'), 'client-update notice');
+    const updateNotice = notices.list().find((n) => n.key === 'client-update:demo')!;
+    assert.equal(updateNotice.group, 'client-update');
+    assert.equal(updateNotice.open, 'system/adapter-demo');
+    assert.match(updateNotice.text, /1\.0\.0 → 1\.1\.0/);
+
+    // 2. Reload within cooldown window must NOT trigger another network check.
+    await entry.invoke('host.plugin_reload', { name: 'adapter-demo' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(checkCount(), 1, 'reload inside cooldown skips redundant probe');
+
+    // 3. Manual check bypasses cooldown; errors are swallowed cleanly.
+    writeState({ installed: true, version: '1.0.0', latest: '1.1.0', failCheck: true, script: okScript });
+    const manualErrRes = await post(`${t.host.url}/api/plugins/adapter-demo/client/check`);
+    assert.equal(manualErrRes.status, 200);
+    assert.equal(checkCount(), 2);
+    assert.match(((await manualErrRes.json()) as { label: string }).label, /未能获取最新版本/);
+    writeState({ installed: true, version: '1.0.0', latest: '1.1.0', script: okScript });
+
+    // 4. Owner-only & localPage guard blocks non-local origin and agent callers.
+    assert.equal((await plainFetch(`${t.host.url}/api/plugins/adapter-demo/client/upgrade`, { method: 'POST', headers: { origin: 'http://elsewhere.example' } })).status, 403);
+    const member = t.members.save({ name: 'Agent', handle: 'agent', adapter: 'echo' });
+    const topic = t.topics.create({ title: 'Guard' });
+    await assert.rejects(
+      entry.invoke('adapter_demo.client_upgrade', {}, { member, topicId: topic.id }),
+      { status: 403 },
+    );
+
+    // 5. Launch upgrade -> returns terminal render; duplicate click returns same path; detaching stream leaves PTY running!
+    const upRes1 = await post(`${t.host.url}/api/plugins/adapter-demo/client/upgrade`);
+    assert.equal(upRes1.status, 200);
+    const up1 = await upRes1.json() as { state: string; step: string; render: string; data: { path: string; title: string; note: string } };
+    assert.equal(up1.render, 'terminal');
+    assert.match(up1.data.path, /^\/api\/terminals\//);
+
+    const upRes2 = await post(`${t.host.url}/api/plugins/adapter-demo/client/progress`);
+    assert.equal(upRes2.status, 200);
+    const up2 = await upRes2.json() as { data: { path: string } };
+    assert.equal(up2.data.path, up1.data.path, 're-clicking while running re-attaches to same terminal');
+
+    // Attach to start the PTY, wait for first output, then detach (closing the dialog) before exit!
+    const streamRes = await post(`${t.host.url}${up1.data.path}/stream`);
+    assert.equal(streamRes.status, 200);
+    const reader = streamRes.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    while (!buf.includes('UPGRADE_STARTED')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+    }
+    assert.match(buf, /UPGRADE_STARTED/);
+    // Simulate closing the modal while upgrade is still running!
+    await reader.cancel();
+    writeState({ installed: true, version: '1.1.0', latest: '1.1.0', script: okScript });
+
+    // Background process finishes, withdraws update notice, and posts completion receipt notice.
+    await until(() => notices.list().some((n) => n.key === 'client-setup:demo' && n.text.includes('升级完成')), 'background completion notice');
+    assert.equal(notices.list().some((n) => n.key === 'client-update:demo'), false, 'stale update notice is withdrawn after upgrade');
+
+    // 6. Failure after detaching posts failure notice with stripped tail output.
+    writeState({ installed: true, version: '1.1.0', latest: '1.1.0', script: failScript });
+    const failRes = await post(`${t.host.url}/api/plugins/adapter-demo/client/upgrade`);
+    const failBody = await failRes.json() as { data: { path: string } };
+    const failStream = await post(`${t.host.url}${failBody.data.path}/stream`);
+    assert.equal(failStream.status, 200);
+    await failStream.body!.cancel();
+    await until(() => notices.list().some((n) => n.key === 'client-setup:demo' && n.text.includes('退出码 3')), 'background failure notice');
+    const failNotice = notices.list().find((n) => n.key === 'client-setup:demo')!;
+    assert.match(failNotice.text, /UPGRADE_BOOM_LINE/);
+
+    // 7. Missing client shows install step.
+    writeState({ installed: false, version: '', latest: null, script: okScript });
+    const statusRes = await post(`${t.host.url}/api/plugins/adapter-demo/client/status`);
+    const statusBody = await statusRes.json() as { step: string; label: string };
+    assert.equal(statusBody.step, 'install');
+    assert.match(statusBody.label, /install demo-cli/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await t.close();
+  }
+});

@@ -3,9 +3,11 @@ import type { ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { errorText, HANDLED, HttpError, interactiveShell, object, packageRoot } from 'hostlet/sdk';
-import type { CommandOutput, Plugin } from 'hostlet/sdk';
+import type { CommandExit, CommandOutput, Plugin } from 'hostlet/sdk';
 
 const REPLAY_LIMIT = 256 * 1024;
+const TAIL_LIMIT = 1200;
+const TAIL_LINES = 10;
 const OUTPUT_QUEUE_LIMIT = 1024 * 1024;
 const INPUT_LIMIT = 64 * 1024;
 const OWNER_PAGE = { localPage: true, maxBody: 128 * 1024 } as const;
@@ -20,12 +22,26 @@ interface Pty {
   onData(listener: (data: string) => void): void;
   onExit(listener: (event: { exitCode: number; signal?: number }) => void): void;
 }
-type Session = { pty: Pty; output: string; exited: Promise<void>; closing: boolean; viewer?: Viewer };
+type Session = { pty: Pty; output: string; exited: Promise<CommandExit>; closing: boolean; viewer?: Viewer };
 type Attached = { id: string; attachment: string };
 
 const line = (frame: object) => `${JSON.stringify(frame)}\n`;
+const ANSI_ESCAPE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g;
 
-function close(session: Session): Promise<void> {
+function terminalTail(output: string): string {
+  const plain = output.replace(ANSI_ESCAPE, '').replace(/\r\n/g, '\n');
+  const lines = plain
+    .split('\n')
+    .map((entry) => {
+      const overwritten = entry.split('\r');
+      return (overwritten.at(-1) ?? '').trimEnd();
+    })
+    .filter((entry) => entry.trim().length > 0);
+  const joined = lines.slice(-TAIL_LINES).join('\n').trim();
+  return joined.length > TAIL_LIMIT ? `…${joined.slice(-(TAIL_LIMIT - 1))}` : joined;
+}
+
+function close(session: Session): Promise<CommandExit> {
   if (!session.closing) {
     session.closing = true;
     session.pty.kill();
@@ -45,7 +61,7 @@ function start(command: [string, ...string[]], cwd: string, env?: NodeJS.Process
   catch (error) {
     throw new HttpError(503, `工作台终端无法启动。请检查命令路径和 npm 可选依赖 node-pty 的安装。\n${errorText(error)}`);
   }
-  const done = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<CommandExit>();
   const session: Session = { pty, output: '', exited: done.promise, closing: false };
   const display = (data: string) => {
     session.output = (session.output + data).slice(-REPLAY_LIMIT);
@@ -66,7 +82,7 @@ function start(command: [string, ...string[]], cwd: string, env?: NodeJS.Process
   pty.onExit(({ exitCode, signal }) => {
     session.closing = true;
     session.viewer?.res.end(line({ type: 'exit', code: exitCode, signal }));
-    done.resolve();
+    done.resolve({ code: exitCode, ...(signal !== undefined ? { signal } : {}), tail: terminalTail(session.output) });
   });
   return session;
 }
@@ -165,8 +181,8 @@ const terminal: Plugin = {
     ctx.provide('terminal', {
       command(command, cwd, env, onOutput) {
         const id = randomUUID();
-        const done = Promise.withResolvers<void>();
-        const finished = () => { commands.delete(id); done.resolve(); };
+        const done = Promise.withResolvers<CommandExit>();
+        const finished = (exit: CommandExit) => { commands.delete(id); done.resolve(exit); };
         const entry = {
           session: undefined as Session | undefined,
           attach() {
@@ -174,7 +190,7 @@ const terminal: Plugin = {
               try {
                 entry.session = start(command, cwd, env, onOutput);
               } catch (error) {
-                finished();
+                finished({ code: null, tail: errorText(error) });
                 throw error;
               }
               void entry.session.exited.then(finished);
@@ -183,7 +199,7 @@ const terminal: Plugin = {
           },
           async close() {
             if (entry.session) await close(entry.session);
-            else finished();
+            else finished({ code: null, tail: '' });
           },
         };
         commands.set(id, entry);
