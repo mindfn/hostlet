@@ -988,7 +988,7 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
   await t.close();
 });
 
-test('global topic-root whitelist protects exact names and simple * globs, rejects invalid entries, and is reported once', async () => {
+test('global topic-root whitelist protects exact names and simple * globs, rejects invalid entries, and is served live by its own route', async () => {
   const t = await testHost();
   const url = t.host.url;
   const one = t.topics.create({ title: 'One' });
@@ -1000,14 +1000,19 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   writeFileSync(join(one.dir, 'drop.log'), 'drop');
   writeFileSync(join(two.dir, '.venv-b'), 'file named venv');
   writeFileSync(join(two.dir, 'other.txt'), 'drop');
+  const getWhitelist = async () => await (await fetch(`${url}/api/host/storage/whitelist`)).json() as { system: string[]; entries: string[] };
   const put = (entries: unknown) => fetch(`${url}/api/host/storage/whitelist`, json('PUT', { entries }));
   const scan = async () => await inventory(url);
   const row = (report: Awaited<ReturnType<typeof scan>>, id: string) => report.topics.find((entry) => entry.id === id)!;
-  let report = await scan();
+  // Whitelist route works immediately without running a full storage inventory scan.
+  const initialWl = await getWhitelist();
   for (const name of ['topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces', 'works.json', 'plans.json', 'mcp.json', 'notes.jsonl', 'skills', 'view.json']) {
-    assert.ok(report.systemRecords.includes(name), `systemRecords should include ${name}`);
+    assert.ok(initialWl.system.includes(name), `whitelist.system should include ${name}`);
   }
-  assert.equal(new Set(report.systemRecords).size, report.systemRecords.length);
+  assert.equal(new Set(initialWl.system).size, initialWl.system.length);
+  assert.deepEqual(initialWl.entries, []);
+  let report = await scan();
+  assert.equal('systemRecords' in report, false, 'GET /api/host/storage no longer duplicates systemRecords');
   assert.deepEqual(row(report, one.id).items.map((item) => item.path).sort(), ['.venv-a', 'drop.log', 'foo..bar', 'keep.local']);
   assert.equal(isRecordName('.venv-a', ['.venv-*']), true);
   assert.equal(isRecordName('keep.local', ['*.local']), true);
@@ -1015,7 +1020,12 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   assert.equal(isRecordName('anything', ['*']), false, 'empty literal * must never match');
   assert.equal(isRecordName('anything', ['**']), false, 'empty literal ** must never match');
   assert.equal(isRecordName('a*b', ['a*b']), false);
-  assert.equal((await put(['.venv-*', '*.local', 'foo..bar'])).status, 200);
+  const savedRes = await put(['.venv-*', '*.local', 'foo..bar']);
+  assert.equal(savedRes.status, 200);
+  const saved = await savedRes.json() as { system: string[]; entries: string[] };
+  assert.deepEqual(saved.entries, ['.venv-*', '*.local', 'foo..bar']);
+  assert.deepEqual(saved.system, initialWl.system);
+  assert.deepEqual((await getWhitelist()).entries, ['.venv-*', '*.local', 'foo..bar']);
   const settings = () => JSON.parse(readFileSync(join(t.home, 'settings.json'), 'utf8')) as Record<string, unknown>;
   assert.deepEqual(settings()['storage.topicWhitelist'], ['.venv-*', '*.local', 'foo..bar']);
   report = await scan();
@@ -1066,15 +1076,16 @@ test('builtin plugins write topic-root records that are all declared in systemRe
   // Keys only writes under the home directory; driving it still leaves the topic root free of undeclared entries.
   assert.equal((await fetch(`${url}/api/keys`, json('POST', { name: 'Audit key', protocol: 'openai', apiKey: 'fixture-key' }))).status, 200);
   assert.equal((await fetch(`${url}/api/keys`)).status, 200);
+  const wl = await (await fetch(`${url}/api/host/storage/whitelist`)).json() as { system: string[]; entries: string[] };
   const report = await inventory(url);
-  const system = new Set(report.systemRecords);
+  const system = new Set(wl.system);
   for (const expected of [
     'topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces',
     'background.jsonl', 'plans.json', 'handoff', 'signals.json', 'signals',
     'mcp.json', 'mcp-sources.json', '.mcp.json', 'annotations.json', 'notes.jsonl',
     'works.json', 'works.jsonl', 'skills', 'skill-sources.json', 'data', 'view.json', '.view-history.jsonl',
   ]) {
-    assert.ok(system.has(expected), `systemRecords is missing the declaration for ${expected}`);
+    assert.ok(system.has(expected), `whitelist.system is missing the declaration for ${expected}`);
   }
   const root = readdirSync(topic.dir);
   assert.ok(['works.json', 'plans.json', 'notes.jsonl', 'mcp.json'].every((name) => root.includes(name)));

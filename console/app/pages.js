@@ -5652,17 +5652,32 @@ function hlStorageSelection(report, ui) {
 function hlStorageTopicItems(row, ui) {
   return (row && row.items || []).filter(function (item) { return ui.cats.includes(item.category); });
 }
-function hlStorageWhitelistEntries() {
-  const value = hlConfigField('settings', 'storage.topicWhitelist')?.value;
-  return Array.isArray(value) ? value.filter(function (entry) { return typeof entry === 'string'; }) : [];
+function hlStorageWhitelistData(data) {
+  return {
+    system: Array.isArray(data && data.system) ? data.system : [],
+    entries: Array.isArray(data && data.entries) ? data.entries : []
+  };
+}
+function hlStorageWhitelistLoad() {
+  HLP.storageWhitelistLoading = true;
+  render(true);
+  return hlFetch('GET', '/api/host/storage/whitelist').then(function (data) {
+    HLP.storageWhitelistLoading = false;
+    HLP.storageWhitelist = hlStorageWhitelistData(data);
+    render(true);
+    return HLP.storageWhitelist;
+  }, function (error) {
+    HLP.storageWhitelistLoading = false;
+    render(true);
+    hlFail(error);
+  });
 }
 function hlStorageWhitelistSave(entries) {
   if (HLP.storageWhitelistBusy) return false;
   HLP.storageWhitelistBusy = true;
   render(true);
-  return hlFetch('PUT', '/api/host/storage/whitelist', { entries: entries }).then(function () {
-    return hlConfigRefresh();
-  }).then(function () {
+  return hlFetch('PUT', '/api/host/storage/whitelist', { entries: entries }).then(function (data) {
+    HLP.storageWhitelist = hlStorageWhitelistData(data);
     HLP.storageWhitelistBusy = false;
     hlStorageState().whitelistDirty = true;
     render(true);
@@ -5803,6 +5818,18 @@ VM.hlStorage = function () {
   const report = HLP.storageReport, ui = hlStorageState();
   const cleanRows = hlStorageCleanRows(true);
   const cleanBusy = hlStorageCleanActive(HLP.storageClean) || !!HLP.storageBusy;
+  if (ui.view === 'whitelist') {
+    const wl = HLP.storageWhitelist;
+    return {
+      subPage: true,
+      storageCleanRows: cleanRows,
+      subTitle: tc('hl.system.storageWhitelist'),
+      loading: !wl && !!HLP.storageWhitelistLoading,
+      whitelistPage: !!wl,
+      systemRecords: (wl ? wl.system : []).map(function (name) { return { label: name }; }),
+      whitelist: (wl ? wl.entries : []).map(function (entry) { return { label: entry, entry: entry }; })
+    };
+  }
   if (!report) return { loading: true, storageCleanRows: cleanRows };
   const c = report.categories;
   if (ui.view === 'overview') {
@@ -5841,18 +5868,6 @@ VM.hlStorage = function () {
       ]),
       refreshBusy: !!HLP.storageScanning,
       bar: false
-    };
-  }
-  if (ui.view === 'whitelist') {
-    const entries = hlStorageWhitelistEntries();
-    return {
-      subPage: true,
-      storageCleanRows: cleanRows,
-      subTitle: tc('hl.system.storageWhitelist'),
-      whitelistPage: true,
-      whitelistEmpty: !entries.length,
-      systemRecords: (report.systemRecords || []).map(function (name) { return { label: name }; }),
-      whitelist: entries.map(function (entry) { return { label: entry, entry: entry }; })
     };
   }
   if (ui.view === 'backups') {
@@ -6021,6 +6036,7 @@ A.hlStorageRefresh = function () { return A.hlStorageScan(); };
 A.hlStorageOpen = function () {
   HLP.storageReport = null;
   HLP.storageUi = null;
+  HLP.storageWhitelist = null;
   dialog({ kind: 'hlStorage' });
   return A.hlStorageScan();
 };
@@ -6028,20 +6044,20 @@ A.hlStorageManage = function () { const ui = hlStorageState(); ui.view = 'topics
 A.hlStorageManageBackups = function () { const ui = hlStorageState(); ui.view = 'backups'; ui.topicId = ''; render(true); };
 A.hlStorageManageAccounts = function () { const ui = hlStorageState(); ui.view = 'accounts'; ui.topicId = ''; render(true); };
 A.hlStorageWhitelist = function () {
-  const ui = hlStorageState(); ui.view = 'whitelist'; ui.topicId = ''; render(true);
-  return hlConfigRefresh().then(function () { render(true); }, function () {});
+  const ui = hlStorageState(); ui.view = 'whitelist'; ui.topicId = '';
+  return hlStorageWhitelistLoad();
 };
 A.hlStorageWhitelistAdd = function (d) {
   const entry = String(d && d.v != null ? d.v : '').trim();
-  if (!entry) return false;
-  const cur = hlStorageWhitelistEntries();
-  if (cur.indexOf(entry) >= 0) return true;
+  if (!entry || !HLP.storageWhitelist) return false;
+  const cur = HLP.storageWhitelist.entries, sys = HLP.storageWhitelist.system;
+  if (cur.indexOf(entry) >= 0 || sys.indexOf(entry) >= 0) return true;
   return hlStorageWhitelistSave(cur.concat([entry]));
 };
 A.hlStorageWhitelistRemove = function (d) {
   const entry = d && d.entry;
-  if (!entry) return;
-  const cur = hlStorageWhitelistEntries();
+  if (!entry || !HLP.storageWhitelist) return;
+  const cur = HLP.storageWhitelist.entries;
   if (cur.indexOf(entry) < 0) return;
   return hlStorageWhitelistSave(cur.filter(function (one) { return one !== entry; }));
 };
