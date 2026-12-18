@@ -37,7 +37,7 @@ function pcfOpHtml(o) {
   const current = o.step;
   const feedback = o.polling ? (o.label || current.label) + ' · ' + tc('pcf.left', o.seconds) :
     o.busy ? tc('pcf.ui.pending', current.label) : o.label;
-  const run = current.render === 'button' ? btn(current.label, { sm: true, data: A(current.id), disabled: o.busy, icon: current.resultRender === 'img' ? 'grid' : '' }) : '';
+  const run = current.render === 'button' ? btn(current.label, { sm: true, data: A(current.id), disabled: o.busy, icon: current.resultRender === 'img' ? 'grid' : current.resultRender === 'terminal' ? 'terminal' : '' }) : '';
   const cancel = current.cancel ? btn(tc('common.cancel'), { sm: true, data: A(current.cancel), disabled: o.busy && !o.polling }) : '';
   return '<div class="pcf-op">' + err +
     (run || cancel ? '<div class="pcf-acts">' + run + cancel + '</div>' : '') +

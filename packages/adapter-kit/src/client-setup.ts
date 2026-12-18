@@ -1,0 +1,592 @@
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import type {
+  CommandTerminal, ConfigField, ConfigurationOperationResult, Ctx, ExternalPluginContext, Home,
+} from 'hostlet/sdk';
+
+export interface ClientCommandPlan {
+  /** Executable and arguments launched inside the console's local CommandTerminal. */
+  command: [string, ...string[]];
+  /** Human-readable command summary shown before and during execution. */
+  summary: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface ClientUpdateInfo {
+  current: string;
+  latest: string;
+  releaseUrl?: string;
+}
+
+export interface ClientInstallSource {
+  kind: 'homebrew-cask' | 'homebrew-formula' | 'npm' | 'other';
+  binaryPath: string;
+  realPath: string;
+  /** Cask name, formula name, or npm package name inferred from realPath when available. */
+  packageName?: string;
+}
+
+export interface ClientSetup {
+  /** Primary executable name used to locate the installed binary (defaults to adapter command). */
+  command?: string;
+  /** Install command plan when the client is not installed on the current OS. */
+  install?(ctx: { platform: NodeJS.Platform }): ClientCommandPlan | Promise<ClientCommandPlan | undefined>;
+  /** Upgrade command plan when the client is already installed. */
+  upgrade?(ctx: {
+    platform: NodeJS.Platform;
+    source?: ClientInstallSource;
+    currentVersion?: string;
+  }): ClientCommandPlan | Promise<ClientCommandPlan | undefined>;
+  /** Optional version probe for startup passive check (24h cooldown) and manual check. */
+  checkUpdate?(ctx: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined>;
+  /** Override passive check cooldown in ms (default 24h). */
+  cooldownMs?: number;
+  /** Override startup probe delay in ms (default 4000ms). */
+  startupDelayMs?: number;
+}
+
+export type ClientSetupHost = Pick<typeof import('hostlet/sdk'), 'errorText' | 'HttpError'>;
+
+interface Detection {
+  installed: boolean;
+  version?: string;
+  note?: string;
+}
+
+interface UpdateCache {
+  checkedAt?: number;
+  current?: string;
+  latest?: string;
+  releaseUrl?: string;
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+  normalized: string;
+}
+
+const DEFAULT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_STARTUP_DELAY_MS = 30_000;
+const PROBE_TIMEOUT_MS = 8000;
+const SEMVER_RE = /(?:^|[^\d.])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?/;
+
+export function parseSemver(raw: string): ParsedSemver | undefined {
+  const match = SEMVER_RE.exec(raw);
+  if (!match) return undefined;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  const pre = match[4] ? match[4].split('.').filter(Boolean) : [];
+  return {
+    major,
+    minor,
+    patch,
+    prerelease: pre,
+    normalized: `${major}.${minor}.${patch}${pre.length ? `-${pre.join('.')}` : ''}`,
+  };
+}
+
+export function compareSemver(a: string, b: string): number | undefined {
+  const left = parseSemver(a);
+  const right = parseSemver(b);
+  if (!left || !right) return undefined;
+  if (left.major !== right.major) return left.major - right.major;
+  if (left.minor !== right.minor) return left.minor - right.minor;
+  if (left.patch !== right.patch) return left.patch - right.patch;
+  if (!left.prerelease.length && !right.prerelease.length) return 0;
+  if (!left.prerelease.length) return 1;
+  if (!right.prerelease.length) return -1;
+  const len = Math.max(left.prerelease.length, right.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const l = left.prerelease[i];
+    const r = right.prerelease[i];
+    if (l === undefined) return -1;
+    if (r === undefined) return 1;
+    if (l === r) continue;
+    const ln = /^\d+$/.test(l) ? Number(l) : undefined;
+    const rn = /^\d+$/.test(r) ? Number(r) : undefined;
+    if (ln !== undefined && rn !== undefined) return ln - rn;
+    if (ln !== undefined) return -1;
+    if (rn !== undefined) return 1;
+    return l < r ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Stable installs only notify on stable updates; prerelease installs notify on both newer prereleases and stable releases. */
+export function isUpdateAvailable(current: string, latest: string): boolean {
+  const cur = parseSemver(current);
+  const next = parseSemver(latest);
+  if (!cur || !next) return false;
+  if (!cur.prerelease.length && next.prerelease.length) return false;
+  return (compareSemver(next.normalized, cur.normalized) ?? 0) > 0;
+}
+
+export function shellCommand(platform: NodeJS.Platform, script: string): [string, ...string[]] {
+  return platform === 'win32'
+    ? ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script]
+    : ['bash', '-lc', script];
+}
+
+function resolveExecutableOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+  const exts = process.platform === 'win32'
+    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : [''];
+  const check = (candidate: string): string | undefined => {
+    for (const ext of exts) {
+      const full = ext && !candidate.toLowerCase().endsWith(ext.toLowerCase()) ? `${candidate}${ext}` : candidate;
+      try {
+        accessSync(full, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
+        return full;
+      } catch { /* try next */ }
+    }
+    return undefined;
+  };
+  if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) return check(trimmed);
+  for (const dir of (env.PATH ?? '').split(delimiter).filter(Boolean)) {
+    const found = check(join(dir, trimmed));
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export function inspectInstallSource(
+  command: string,
+  resolvePath: (cmd: string) => string | undefined = resolveExecutableOnPath,
+): ClientInstallSource | undefined {
+  const binaryPath = resolvePath(command);
+  if (!binaryPath) return undefined;
+  let realPath = binaryPath;
+  try { realPath = realpathSync(binaryPath); } catch { /* keep unresolved path */ }
+  const normalized = realPath.replace(/\\/g, '/');
+  const cask = /\/Caskroom\/([^/]+)\//i.exec(normalized);
+  if (cask?.[1]) return { kind: 'homebrew-cask', binaryPath, realPath, packageName: cask[1] };
+  const cellar = /\/Cellar\/([^/]+)\//i.exec(normalized);
+  if (cellar?.[1]) return { kind: 'homebrew-formula', binaryPath, realPath, packageName: cellar[1] };
+  const npm = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\//i.exec(normalized);
+  if (npm?.[1]) return { kind: 'npm', binaryPath, realPath, packageName: npm[1] };
+  return { kind: 'other', binaryPath, realPath };
+}
+
+export async function npmLatestVersion(
+  pkg: string,
+  opts: { currentVersion: string; signal?: AbortSignal; registry?: string },
+): Promise<ClientUpdateInfo | undefined> {
+  const registry = (opts.registry ?? 'https://registry.npmjs.org').replace(/\/+$/, '');
+  const current = parseSemver(opts.currentVersion);
+  if (!current) return undefined;
+  // Prerelease installs inspect dist-tags to catch newer prereleases as well as a promoted stable release.
+  const url = current.prerelease.length
+    ? `${registry}/-/package/${encodeURIComponent(pkg)}/dist-tags`
+    : `${registry}/${encodeURIComponent(pkg)}/latest`;
+  const response = await fetch(url, { headers: { accept: 'application/json' }, signal: opts.signal });
+  if (!response.ok) return undefined;
+  const payload = await response.json() as Record<string, unknown>;
+  const candidates = current.prerelease.length
+    ? Object.values(payload).filter((value): value is string => typeof value === 'string')
+    : typeof payload.version === 'string' ? [payload.version] : [];
+  let best: string | undefined;
+  for (const candidate of candidates) {
+    if (!isUpdateAvailable(current.normalized, candidate)) continue;
+    if (!best || (compareSemver(candidate, best) ?? 0) > 0) best = parseSemver(candidate)?.normalized;
+  }
+  if (!best) return undefined;
+  return { current: current.normalized, latest: best, releaseUrl: `https://www.npmjs.com/package/${pkg}` };
+}
+
+export async function githubLatestRelease(
+  repo: string,
+  opts: { currentVersion: string; signal?: AbortSignal; apiBase?: string },
+): Promise<ClientUpdateInfo | undefined> {
+  const apiBase = (opts.apiBase ?? 'https://api.github.com').replace(/\/+$/, '');
+  const current = parseSemver(opts.currentVersion);
+  if (!current) return undefined;
+  const response = await fetch(`${apiBase}/repos/${repo}/releases/latest`, {
+    headers: { accept: 'application/vnd.github+json', 'user-agent': 'hostlet' },
+    signal: opts.signal,
+  });
+  if (!response.ok) return undefined;
+  const payload = await response.json() as { tag_name?: unknown; html_url?: unknown };
+  const tag = typeof payload.tag_name === 'string' ? payload.tag_name : undefined;
+  const latest = tag ? parseSemver(tag)?.normalized : undefined;
+  if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+  return {
+    current: current.normalized,
+    latest,
+    releaseUrl: typeof payload.html_url === 'string' ? payload.html_url : `https://github.com/${repo}/releases`,
+  };
+}
+
+function readCache(file: string): UpdateCache {
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed as UpdateCache : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCache(file: string, cache: UpdateCache): void {
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(cache, null, 2)}\n`);
+  } catch { /* ignore cache write errors */ }
+}
+
+/**
+ * Wires install, upgrade, passive 24h update probing, inbox notices, and console terminal operations
+ * into an adapter plugin's own configuration scope (`#plugins/<pluginId>`).
+ */
+export function attachClientSetup(
+  ctx: Ctx,
+  opts: {
+    host: ClientSetupHost;
+    home?: Home;
+    ext?: ExternalPluginContext;
+    id: string;
+    title: string;
+    command?: string;
+    detect: () => Promise<Detection>;
+    setup: ClientSetup;
+  },
+): void {
+  const { host, home, ext, id, title, setup } = opts;
+  if (!home || !ext) return;
+  const entry = ctx.when('entry');
+  if (!entry) return;
+
+  const pluginId = ext.id;
+  const opPrefix = pluginId.replace(/[^a-z0-9_]/gi, '_').toLowerCase();
+  const basePath = `/api/plugins/${pluginId}/client`;
+  const commandName = setup.command ?? opts.command;
+  const cacheFile = home.path('data', pluginId, 'client-update.json');
+  const updateNoticeKey = `client-update:${id}`;
+  const resultNoticeKey = `client-setup:${id}`;
+  const cooldownMs = setup.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+  const startupDelayMs = setup.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS;
+
+  let disposed = false;
+  let activeProbe: AbortController | undefined;
+  let lastOutcome: { ok: boolean; text: string } | undefined;
+  let activeRun: {
+    mode: 'install' | 'upgrade';
+    terminal: CommandTerminal;
+    title: string;
+    note: string;
+    summary: string;
+  } | undefined;
+
+  const notices = () => ctx.when('notices');
+  const publishUpdateNotice = (info: ClientUpdateInfo) => {
+    notices()?.add({
+      key: updateNoticeKey,
+      group: 'client-update',
+      from: { kind: 'system', id: pluginId },
+      text: `${title} 有新版本：${info.current} → ${info.latest}`,
+      open: `system/${pluginId}`,
+    });
+  };
+  const clearUpdateNotice = () => { notices()?.removeKey(updateNoticeKey); };
+
+  const resolveSource = () => commandName ? inspectInstallSource(commandName) : undefined;
+  const safeDetect = (): Promise<Detection> => opts.detect().catch((error): Detection => ({ installed: false, note: host.errorText(error) }));
+
+  async function probeUpdate(force: boolean, detected?: Detection): Promise<{ detected: Detection; update?: ClientUpdateInfo; checked: boolean }> {
+    const current = detected ?? await safeDetect();
+    if (!setup.checkUpdate || !current.installed || !current.version) {
+      return { detected: current, checked: false };
+    }
+    const curVer = parseSemver(current.version)?.normalized ?? current.version;
+    const cached = readCache(cacheFile);
+    if (cached.latest && !isUpdateAvailable(curVer, cached.latest)) {
+      delete cached.latest;
+      delete cached.releaseUrl;
+      cached.current = curVer;
+      writeCache(cacheFile, cached);
+      clearUpdateNotice();
+    }
+    const fresh = !force && cached.checkedAt !== undefined && Date.now() - cached.checkedAt < cooldownMs && cached.current === curVer;
+    if (fresh) {
+      if (cached.latest && isUpdateAvailable(curVer, cached.latest)) {
+        const info: ClientUpdateInfo = { current: curVer, latest: cached.latest, releaseUrl: cached.releaseUrl };
+        publishUpdateNotice(info);
+        return { detected: current, update: info, checked: false };
+      }
+      return { detected: current, checked: false };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    timer.unref?.();
+    activeProbe?.abort();
+    activeProbe = controller;
+    try {
+      const info = await setup.checkUpdate({ currentVersion: current.version, signal: controller.signal });
+      if (disposed) return { detected: current, checked: true };
+      const next: UpdateCache = { checkedAt: Date.now(), current: curVer };
+      if (info && isUpdateAvailable(curVer, info.latest)) {
+        next.latest = parseSemver(info.latest)?.normalized ?? info.latest;
+        next.releaseUrl = info.releaseUrl;
+        writeCache(cacheFile, next);
+        publishUpdateNotice({ current: curVer, latest: next.latest, releaseUrl: next.releaseUrl });
+        return { detected: current, update: { current: curVer, latest: next.latest, releaseUrl: next.releaseUrl }, checked: true };
+      }
+      writeCache(cacheFile, next);
+      clearUpdateNotice();
+      return { detected: current, checked: true };
+    } catch {
+      return { detected: current, checked: false };
+    } finally {
+      clearTimeout(timer);
+      if (activeProbe === controller) activeProbe = undefined;
+    }
+  }
+
+  async function buildStatus(): Promise<ConfigurationOperationResult> {
+    if (activeRun) {
+      return {
+        state: 'pending',
+        step: 'progress',
+        label: `${activeRun.mode === 'install' ? '正在安装' : '正在升级'} ${title}（${activeRun.summary}，关闭弹窗不会中断后台任务）`,
+      };
+    }
+    const detected = await safeDetect();
+    const platform = process.platform;
+    if (!detected.installed) {
+      const plan = setup.install ? await setup.install({ platform }) : undefined;
+      if (!plan) {
+        return {
+          state: 'done',
+          step: 'unavailable',
+          label: `${detected.note || '未检测到默认命令'}（当前系统暂未配置自动安装命令）`,
+        };
+      }
+      const prefix = lastOutcome && !lastOutcome.ok ? `${lastOutcome.text} · ` : '';
+      return {
+        state: 'done',
+        step: 'install',
+        label: `${prefix}${detected.note || '未检测到默认命令'} · 将执行：${plan.summary}`,
+      };
+    }
+    const curVer = detected.version ? (parseSemver(detected.version)?.normalized ?? detected.version) : undefined;
+    const cached = readCache(cacheFile);
+    if (curVer && cached.latest && !isUpdateAvailable(curVer, cached.latest)) {
+      delete cached.latest;
+      delete cached.releaseUrl;
+      cached.current = curVer;
+      writeCache(cacheFile, cached);
+      clearUpdateNotice();
+    }
+    const update = curVer && cached.latest && isUpdateAvailable(curVer, cached.latest) ? cached.latest : undefined;
+    const source = resolveSource();
+    const plan = setup.upgrade ? await setup.upgrade({ platform, source, currentVersion: detected.version }) : undefined;
+    const displayVer = curVer ?? detected.version;
+    const versionText = update
+      ? `发现新版本：${displayVer} → ${update}`
+      : displayVer ? `当前版本：${displayVer}` : '已安装默认命令';
+    const suffix = lastOutcome ? `（${lastOutcome.text}）` : '';
+    if (!plan) {
+      return { state: 'done', step: 'unavailable', label: `${versionText}${suffix}` };
+    }
+    return {
+      state: 'done',
+      step: 'upgrade',
+      label: `${versionText} · 将执行：${plan.summary}${suffix}`,
+    };
+  }
+
+  async function launch(mode: 'install' | 'upgrade'): Promise<ConfigurationOperationResult> {
+    if (activeRun) {
+      return {
+        state: 'pending',
+        step: 'progress',
+        render: 'terminal',
+        label: `${activeRun.mode === 'install' ? '正在安装' : '正在升级'} ${title}…`,
+        data: { path: activeRun.terminal.path, title: activeRun.title, note: activeRun.note },
+      };
+    }
+    const terminalService = ctx.when('terminal');
+    if (!terminalService) throw new host.HttpError(409, '请先启用工作台终端插件（terminal）');
+    const detected = await safeDetect();
+    const platform = process.platform;
+    const source = mode === 'upgrade' ? resolveSource() : undefined;
+    const plan = mode === 'install'
+      ? (setup.install ? await setup.install({ platform }) : undefined)
+      : (setup.upgrade ? await setup.upgrade({ platform, source, currentVersion: detected.version }) : undefined);
+    if (!plan) {
+      throw new host.HttpError(409, `当前系统暂未配置 ${title} 的${mode === 'install' ? '安装' : '升级'}命令`);
+    }
+    const verb = mode === 'install' ? '安装' : '升级';
+    const beforeVersion = detected.version;
+    const dialogTitle = `${verb} ${title}`;
+    const note = `将执行：${plan.summary}（关闭窗口不会中断后台${verb}；运行中的成员会在下次重启实例后生效）`;
+    const terminal = terminalService.command(plan.command, plan.cwd ?? homedir(), plan.env ?? {});
+    const run = { mode, terminal, title: dialogTitle, note, summary: plan.summary };
+    activeRun = run;
+    lastOutcome = undefined;
+
+    void terminal.exited.then(async (exit) => {
+      if (activeRun === run) activeRun = undefined;
+      if (disposed) return;
+      const after = await opts.detect().catch(() => ({ installed: false } as Detection));
+      const succeeded = exit.code === 0 && !exit.signal;
+      if (succeeded) {
+        const afterVer = after.version ? (parseSemver(after.version)?.normalized ?? after.version) : undefined;
+        const cached = readCache(cacheFile);
+        if (afterVer) {
+          cached.current = afterVer;
+          if (cached.latest && !isUpdateAvailable(afterVer, cached.latest)) {
+            delete cached.latest;
+            delete cached.releaseUrl;
+          }
+          writeCache(cacheFile, cached);
+        }
+        clearUpdateNotice();
+        const detail = after.version
+          ? (beforeVersion && beforeVersion !== after.version ? `${beforeVersion} → ${after.version}` : after.version)
+          : '已执行完成';
+        lastOutcome = { ok: true, text: `${verb}完成：${detail}` };
+        notices()?.add({
+          key: resultNoticeKey,
+          from: { kind: 'system', id: pluginId },
+          text: `${title} ${verb}完成（${detail}）。在跑成员将在下次实例重启后使用新版本。`,
+          open: `system/${pluginId}`,
+        });
+      } else {
+        const reason = exit.signal ? `信号 ${exit.signal}` : exit.code !== null ? `退出码 ${exit.code}` : '已中止';
+        const tail = exit.tail ? `\n${exit.tail.split('\n').slice(-4).join('\n')}` : '';
+        lastOutcome = { ok: false, text: `上次${verb}失败（${reason}）` };
+        notices()?.add({
+          key: resultNoticeKey,
+          from: { kind: 'system', id: pluginId },
+          text: `${title} ${verb}未完成（${reason}）${tail}`,
+          open: `system/${pluginId}`,
+        });
+      }
+    });
+
+    return {
+      state: 'pending',
+      step: 'progress',
+      render: 'terminal',
+      label: `正在${verb} ${title}…`,
+      data: { path: terminal.path, title: dialogTitle, note },
+    };
+  }
+
+  ctx.effect(entry.op({
+    name: `${opPrefix}.client_status`,
+    about: `读取 ${title} 客户端的安装、版本和升级任务状态。`,
+    http: ['POST', `${basePath}/status`],
+    run: () => buildStatus(),
+  }));
+  ctx.effect(entry.op({
+    name: `${opPrefix}.client_install`,
+    about: `在本地控制台终端安装 ${title} 客户端。`,
+    http: ['POST', `${basePath}/install`],
+    localPage: true,
+    run: () => launch('install'),
+  }));
+  ctx.effect(entry.op({
+    name: `${opPrefix}.client_upgrade`,
+    about: `在本地控制台终端升级 ${title} 客户端。`,
+    http: ['POST', `${basePath}/upgrade`],
+    localPage: true,
+    run: () => launch('upgrade'),
+  }));
+  ctx.effect(entry.op({
+    name: `${opPrefix}.client_progress`,
+    about: `重新打开正在运行的 ${title} 安装/升级终端。`,
+    http: ['POST', `${basePath}/progress`],
+    localPage: true,
+    run: () => activeRun ? launch(activeRun.mode) : buildStatus(),
+  }));
+
+  const fields: ConfigField[] = [{
+    key: 'clientSetup',
+    kind: 'operation',
+    label: { default: '客户端安装与升级', translations: { zh: '客户端安装与升级', en: 'Client install & upgrade' } },
+    description: {
+      default: '在本机内嵌终端执行官方安装或升级命令。关闭弹窗不会中断后台任务，重新点击可接回输出；升级不打断运行中的成员。',
+      translations: {
+        zh: '在本机内嵌终端执行官方安装或升级命令。关闭弹窗不会中断后台任务，重新点击可接回输出；升级不打断运行中的成员。',
+        en: 'Runs official install or upgrade commands in an embedded local terminal. Closing the dialog keeps the background job running.',
+      },
+    },
+    target: [],
+    status: { method: `${opPrefix}.client_status` },
+    actions: [
+      { id: 'install', label: '安装客户端', render: 'button', resultRender: 'terminal', action: { method: `${opPrefix}.client_install` } },
+      { id: 'upgrade', label: '升级客户端', render: 'button', resultRender: 'terminal', action: { method: `${opPrefix}.client_upgrade` } },
+      { id: 'progress', label: '查看终端进度', render: 'button', resultRender: 'terminal', action: { method: `${opPrefix}.client_progress` } },
+      { id: 'unavailable', label: '重新检测', render: 'button', resultRender: 'status', action: { method: `${opPrefix}.client_status` } },
+    ],
+  }];
+
+  if (setup.checkUpdate) {
+    ctx.effect(entry.op({
+      name: `${opPrefix}.client_check`,
+      about: `立即检查 ${title} 客户端是否有新版本。`,
+      http: ['POST', `${basePath}/check`],
+      async run(): Promise<ConfigurationOperationResult> {
+        const result = await probeUpdate(true);
+        if (!result.detected.installed) {
+          return { state: 'done', saved: true, label: result.detected.note || '未检测到默认命令' };
+        }
+        if (result.update) {
+          return { state: 'done', saved: true, label: `发现新版本：${result.update.current} → ${result.update.latest}（可点击上方「升级客户端」）` };
+        }
+        if (!result.checked) {
+          return { state: 'done', saved: true, label: `未能获取最新版本信息（当前 ${result.detected.version ?? '已安装'}）` };
+        }
+        return { state: 'done', saved: true, label: `已是最新（${result.detected.version ?? '已安装'}）` };
+      },
+    }));
+    fields.push({
+      key: 'clientCheckUpdate',
+      kind: 'operation',
+      label: { default: '版本检查', translations: { zh: '版本检查', en: 'Check for updates' } },
+      description: {
+        default: '插件启动时每 24 小时自动静默检查一次；点击可立即检查。',
+        translations: {
+          zh: '插件启动时每 24 小时自动静默检查一次；点击可立即检查。',
+          en: 'Automatically checks silently once every 24 hours on plugin startup; click to check immediately.',
+        },
+      },
+      target: [],
+      actions: [
+        { id: 'check', label: '检查更新', render: 'button', resultRender: 'status', action: { method: `${opPrefix}.client_check` } },
+      ],
+    });
+  }
+
+  ctx.effect(ext.config.declare(fields));
+
+  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  if (setup.checkUpdate && !home.checkOnly) {
+    startupTimer = setTimeout(() => {
+      startupTimer = undefined;
+      if (disposed) return;
+      void probeUpdate(false);
+    }, startupDelayMs);
+    startupTimer.unref?.();
+  }
+
+  ctx.effect(async () => {
+    disposed = true;
+    if (startupTimer) clearTimeout(startupTimer);
+    activeProbe?.abort();
+    if (activeRun) {
+      const running = activeRun;
+      activeRun = undefined;
+      await running.terminal.close();
+    }
+  });
+}

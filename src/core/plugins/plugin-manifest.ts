@@ -47,7 +47,7 @@ const { visibility: _nestedVisibility, ...recordFieldProps } = fieldProps;
 const valueField = object({ ...recordFieldProps, kind: { type: 'string', enum: [...VALUE_KINDS] } }, ['key', 'kind']);
 const operationRef = object({ method: str }, ['method']);
 const configurationStep = object({
-  id: str, label: str, render: { enum: ['button', 'polling'] }, resultRender: { enum: ['img', 'text', 'status'] },
+  id: str, label: str, render: { enum: ['button', 'polling'] }, resultRender: { enum: ['img', 'text', 'status', 'terminal'] },
   action: operationRef, next: str, rollback: str, cancel: str, timeout: num,
 }, ['id', 'label', 'render', 'action']);
 const configField = object({

@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { acpClientPlugin, windowTokens } from 'hostlet/adapter-kit';
-import type { ClientLoginMethod, Home } from 'hostlet/sdk';
+import { acpClientPlugin, githubLatestRelease, shellCommand, windowTokens, type ClientSetup } from 'hostlet/adapter-kit';
+import type { ClientLoginMethod, ExternalPluginContext, Home } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { OPENCODE_COMMAND, opencodeQuota, opencodeQuotaOptionsKey } from './quota.ts';
 
@@ -99,11 +99,39 @@ function loginMethod(spec: {
  * removed when the instance stops. Its default model can be one that answers nothing; the member's model option
  * picks another. Appending during a turn has not been measured, so it is not declared.
  */
-export function opencodeAdapterPlugin(home: Home) {
+export const opencodeClientSetup: ClientSetup = {
+  command: OPENCODE_COMMAND,
+  install({ platform }) {
+    if (platform === 'win32') {
+      return { command: ['npm', 'install', '-g', 'opencode-ai'], summary: 'npm install -g opencode-ai' };
+    }
+    const script = 'curl -fsSL https://opencode.ai/install | bash';
+    return { command: shellCommand(platform, script), summary: script };
+  },
+  upgrade({ source }) {
+    if (source?.kind === 'homebrew-formula') {
+      const pkg = source.packageName ?? 'opencode';
+      return { command: ['brew', 'upgrade', pkg], summary: `brew upgrade ${pkg}` };
+    }
+    if (source?.kind === 'homebrew-cask') {
+      const pkg = source.packageName ?? 'opencode';
+      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
+    }
+    if (source?.kind === 'npm') {
+      const pkg = source.packageName ?? 'opencode-ai';
+      return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
+    }
+    return { command: [OPENCODE_COMMAND, 'upgrade'], summary: `${OPENCODE_COMMAND} upgrade` };
+  },
+  checkUpdate: ({ currentVersion, signal }) => githubLatestRelease('anomalyco/opencode', { currentVersion, signal }),
+};
+
+export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext) {
   return acpClientPlugin(
     sdk,
     {
       id: 'opencode', title: 'opencode', command: OPENCODE_COMMAND, args: ['acp'],
+      setup: opencodeClientSetup,
       quotaAccountEnv: [
         'HOME', 'USERPROFILE', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME',
         'OPENCODE_DB', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_API_KEY',
@@ -204,6 +232,7 @@ export function opencodeAdapterPlugin(home: Home) {
       },
     },
     '通过 opencode acp 接 opencode。系统提示经它自己的配置文件给（OPENCODE_CONFIG 指向一份带 instructions 的 opencode.json，和你自己的 opencode 配置合并）。它默认的模型可能什么都不回，在成员的「编辑」里选一个你有凭据的模型。回合进行中的追加没有实测过，新消息由宿主排队。',
+    { home, ext },
   );
 }
 

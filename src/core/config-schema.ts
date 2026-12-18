@@ -24,7 +24,7 @@ export interface ConfigurationStep {
   id: string;
   label: string;
   render: 'button' | 'polling';
-  resultRender?: 'img' | 'text' | 'status';
+  resultRender?: 'img' | 'text' | 'status' | 'terminal';
   action: OperationRef;
   next?: string;
   rollback?: string;

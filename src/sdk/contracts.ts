@@ -31,7 +31,7 @@ export interface ConfigurationOperationResult {
   expiresAt?: number;
   pollAfter?: number;
   render?: ConfigurationStep['resultRender'];
-  data?: string | { url: string };
+  data?: string | { url: string } | { path: string; title?: string; note?: string };
 }
 
 export interface PluginManifest {
@@ -139,10 +139,18 @@ export interface ConsoleRegistry {
   register(plugin: string, fragment: ConsoleFragment): Disposer;
 }
 
+/** Exit summary reported when a plugin-started CommandTerminal finishes. */
+export interface CommandExit {
+  code: number | null;
+  signal?: number;
+  /** Last lines of plain-text output (ANSI stripped, bounded) for background completion notices. */
+  tail: string;
+}
+
 /** A plugin-selected command that an owner can open in the local console. */
 export interface CommandTerminal {
   path: string;
-  exited: Promise<void>;
+  exited: Promise<CommandExit>;
   close(): Promise<void>;
 }
 

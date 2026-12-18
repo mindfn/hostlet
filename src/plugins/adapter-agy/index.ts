@@ -1,7 +1,10 @@
 import { writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { acpAdapter, acpClientPlugin, type AcpClient } from '@hostlet/adapter-kit';
-import type { Home, Plugin } from 'hostlet/sdk';
+import {
+  acpAdapter, acpClientPlugin, attachClientSetup, isUpdateAvailable, parseSemver, shellCommand,
+  type AcpClient, type ClientSetup,
+} from '@hostlet/adapter-kit';
+import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
@@ -17,10 +20,48 @@ const AGY_CLEAN_AUTH_ENV = {
   GOOGLE_APPLICATION_CREDENTIALS: undefined, GOOGLE_GENAI_USE_VERTEXAI: undefined,
 };
 
+const AGY_RELEASES_URL = 'https://antigravity.google/api/releases.json';
+
+export const agyClientSetup: ClientSetup = {
+  command: 'agy',
+  install({ platform }) {
+    if (platform === 'win32') {
+      const script = 'irm https://antigravity.google/cli/install.ps1 | iex';
+      return { command: shellCommand(platform, script), summary: script };
+    }
+    const script = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+    return { command: shellCommand(platform, script), summary: script };
+  },
+  upgrade({ source }) {
+    if (source?.kind === 'homebrew-cask') {
+      const pkg = source.packageName ?? 'antigravity-cli';
+      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
+    }
+    return { command: ['agy', 'update'], summary: 'agy update' };
+  },
+  async checkUpdate({ currentVersion, signal }) {
+    const current = parseSemver(currentVersion);
+    if (!current) return undefined;
+    const response = await fetch(AGY_RELEASES_URL, { headers: { accept: 'application/json' }, signal });
+    if (!response.ok) return undefined;
+    const payload = await response.json() as { latest?: { cli?: { version?: unknown; url?: unknown } } };
+    const latestRaw = typeof payload.latest?.cli?.version === 'string' ? payload.latest.cli.version : undefined;
+    const latest = latestRaw ? parseSemver(latestRaw)?.normalized : undefined;
+    if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+    const relUrl = typeof payload.latest?.cli?.url === 'string' ? payload.latest.cli.url : '/docs/changelog/?tab=cli';
+    return {
+      current: current.normalized,
+      latest,
+      releaseUrl: relUrl.startsWith('http') ? relUrl : `https://antigravity.google${relUrl}`,
+    };
+  },
+};
+
 /** A prompt sent during an agy turn takes over its remaining output and final result (verified on 1.5.16 and 1.5.20). */
-export const agyAdapterPlugin = (home: Home): Plugin => {
+export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugin => {
   const client: AcpClient = {
     id: 'agy', title: 'Gemini', command: 'agy', args: ['acp'],
+    setup: agyClientSetup,
     quotaAccountEnv: ['HOME', 'USERPROFILE', 'GEMINI_HOME', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...Object.keys(AGY_CLEAN_AUTH_ENV)],
     quotaOptionsKey: agyQuotaOptionsKey,
     append: 'supersede',
@@ -103,6 +144,16 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
           withAgyAppendSilence(adapter),
           (scope, reason) => instances.stop(scope, { force: false, reason }),
         ),
+      });
+      attachClientSetup(ctx, {
+        host: sdk,
+        home,
+        ext,
+        id: client.id,
+        title: client.title,
+        command: client.command,
+        detect: adapter.detect!,
+        setup: agyClientSetup,
       });
     },
   };

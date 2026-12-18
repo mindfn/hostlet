@@ -282,6 +282,69 @@ test('plugin configuration buttons advance to polling, roll back on timeout and 
   ]);
 });
 
+test('plugin configuration operations with terminal resultRender open ws.terminal dialog and refresh status on exit', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  await nav.run(`
+    const opened = [], sent = [];
+    let adapterReads = 0;
+    render = () => {};
+    dialog = (d) => { opened.push(d); };
+    hlAdaptersRead = async () => { adapterReads++; };
+    go('plugins', { address: true });
+    HU.extSel.plugins = 'p:adapter-demo';
+    const call = (path) => ({ path, ask: [] });
+    const setupOp = {
+      key: 'clientSetup', kind: 'operation', label: '客户端安装与升级', available: true, target: [], statusCall: call('/status'),
+      actions: [
+        { id: 'upgrade', label: '升级客户端', render: 'button', resultRender: 'terminal', call: call('/upgrade') },
+        { id: 'progress', label: '查看终端进度', render: 'button', resultRender: 'terminal', call: call('/progress') },
+      ],
+    };
+    const checkOp = {
+      key: 'clientCheckUpdate', kind: 'operation', label: '版本检查', available: true, target: [],
+      actions: [{ id: 'check', label: '检查更新', render: 'button', resultRender: 'status', call: call('/check') }],
+    };
+    const info = { name: 'adapter-demo', steps: [], configFields: [setupOp, checkOp] };
+    const draw = () => configForm(pcfModel(info));
+    hlFetch = async (method, path) => {
+      sent.push([method, path]);
+      if (path === '/status') return { state: 'done', step: 'upgrade', label: '当前版本：1.0.0' };
+      if (path === '/upgrade') return {
+        state: 'pending', step: 'progress', render: 'terminal', label: '正在升级…',
+        data: { path: '/api/terminals/term-1', title: '升级 Demo', note: '关闭窗口不会中断后台升级' },
+      };
+      if (path === '/check') return { state: 'done', saved: true, label: '发现新版本：1.0.0 → 1.1.0' };
+      return { state: 'done' };
+    };
+    draw();
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const initialHtml = nav.run('draw()') as string;
+  assert.match(initialHtml, /data-a="upgrade"/);
+  assert.match(initialHtml, /当前版本：1\.0\.0/);
+
+  await nav.run("A.pcfOp({ p: 'adapter-demo', f: 'clientSetup', a: 'upgrade' })");
+  assert.equal(nav.run('opened.length'), 1);
+  assert.equal(nav.run('opened[0].layout'), 'viewport');
+  assert.equal(nav.run('opened[0].body.id'), 'ws.terminal');
+  assert.equal(nav.run('opened[0].commandTerminal.path'), '/api/terminals/term-1');
+  assert.equal(nav.run('opened[0].text'), '关闭窗口不会中断后台升级');
+
+  // Exiting the terminal triggers adapter refresh and status re-read.
+  await nav.run('opened[0].commandTerminal.onExit()');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run('adapterReads'), 1);
+
+  // Manual check with saved:true refreshes sibling statusCall.
+  await nav.run("A.pcfOp({ p: 'adapter-demo', f: 'clientCheckUpdate', a: 'check' })");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(sent)')), [
+    ['POST', '/status'], ['POST', '/upgrade'], ['POST', '/status'], ['POST', '/check'], ['POST', '/status'],
+  ]);
+});
+
 test('unified config restores operation status once and unlocks its button on repaint', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
