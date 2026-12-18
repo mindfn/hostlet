@@ -91,8 +91,8 @@ function muteLabel(text: string): string {
 export interface Notices {
   /**
    * With a key, replaces the notice that has that key, keeping its id. The time is also the version a removal can
-   * name, so it moves with every change, except when an actionable notice only refreshes its actions: what it says
-   * (`text`, `i18n`, `open`) stays, so it keeps its time and place. Muted keys are dropped silently.
+   * name, so it moves with every change, except when a notice with its own `actions` only refreshes its actions:
+   * what it says (`text`, `i18n`, `open`) stays, so it keeps its time and place. Muted keys are dropped silently.
    */
   add(input: Omit<Notice, 'id' | 'at'>): Notice;
   list(): Notice[];
@@ -102,6 +102,8 @@ export interface Notices {
   /** Clear all notices, or only notices belonging to the specified `group` key. */
   clear(group?: string): void;
   muted(): NoticeMute[];
+  /** Whether the owner's mutes would drop a notice with this key, so a sender can tell what the owner sees. */
+  hides(key: string): boolean;
   /** Mute a currently open keyed notice by its category prefix (default) or exact key. */
   mute(id: string, scope?: NoticeMuteScope): NoticeMute;
   unmute(id: string): void;
@@ -136,7 +138,8 @@ export function noticesPlugin(home: Home): Plugin {
         add(input) {
           if (isMuted(input.key)) return { ...input, id: newId('ntc'), at: Date.now() };
           const previous = input.key ? all.find((n) => n.key === input.key) : undefined;
-          const actionable = (notice: Pick<Notice, 'actions' | 'groupActions'>) => !!(notice.actions?.length || notice.groupActions?.length);
+          // Only a notice's own actions make it a task; the inbox clears one without them after it is opened.
+          const actionable = (notice: Pick<Notice, 'actions'>) => !!notice.actions?.length;
           const refresh = previous && actionable(previous) && actionable(input) && previous.text === input.text
             && previous.open === input.open && JSON.stringify(previous.i18n) === JSON.stringify(input.i18n);
           if (refresh) {
@@ -165,6 +168,7 @@ export function noticesPlugin(home: Home): Plugin {
           ctx.runtime.emit('notice.dismissed', { notices: removed });
         },
         muted: () => muted,
+        hides: (key) => isMuted(key),
         mute(id, scope = 'category') {
           const notice = all.find((n) => n.id === id);
           if (!notice) throw new HttpError(404, '找不到这条通知。');

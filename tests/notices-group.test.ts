@@ -117,4 +117,13 @@ test('refreshing only an actionable notice\'s actions keeps its time and place; 
   assert.ok(current.at > shown.at);
   assert.equal((await fetch(`${t.host.url}/api/notices/${shown.id}?at=${shown.at}`, { method: 'DELETE' })).status, 200);
   assert.equal(notices.list().find(({ id }) => id === current.id)?.actions?.length, 1);
+
+  // Group actions alone do not make a notice a task (the inbox still clears it once opened): gaining its own
+  // actions is a new version too.
+  const grouped = notices.add({ ...base, key: 'sample:grouped', group: 'sample', groupActions: [{ label: 'Open all', open: 'system' }] });
+  const task = notices.add({ ...base, key: 'sample:grouped', group: 'sample', groupActions: [{ label: 'Open all', open: 'system' }],
+    actions: [{ label: 'Open one', open: 'system' }] });
+  assert.ok(task.at > grouped.at);
+  notices.remove(grouped.id, grouped.at);
+  assert.ok(notices.list().some(({ id }) => id === task.id));
 });

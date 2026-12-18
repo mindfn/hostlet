@@ -120,9 +120,11 @@ export default function memberHealthPlugin(home: Home): Plugin {
       };
       const refsOf = (memberId: string) => [...pending.values()].filter((ref) => ref.memberId === memberId);
       const related = ({ turn, reply }: Active) => ctx.when('plans')?.affectedWork(turn, reply);
+      // What the owner can act on is what the inbox shows: not dismissed, and not hidden by a mute.
+      const visible = (ref: PendingRef) => !ref.dismissed && !notices.hides(noticePrefix + ref.replyId);
       const forAttempt = (memberId: string, attempt: Attempt) => {
         const ref = pending.get(attempt.replyId);
-        if (ref?.memberId === memberId && ref.turnId === attempt.turnId) return actionable(ref);
+        if (ref?.memberId === memberId && ref.turnId === attempt.turnId && visible(ref)) return actionable(ref);
       };
       const label = (key: keyof typeof packs.zh) => ({ label: text(key), labelI18n: msg(key) });
       const save = () => writeDocuments(home, [{ path: file, value: [...pending.values()] }]);
@@ -182,7 +184,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
 
       // Pausing stops the member everywhere, so it needs the owner to have seen every current attempt, and hands all of them over.
       function requireCurrentAttempts(memberId: string, attempts: Attempt[]) {
-        const refs = refsOf(memberId).filter((ref) => !ref.dismissed && actionable(ref));
+        const refs = refsOf(memberId).filter((ref) => visible(ref) && actionable(ref));
         const member = members.get(memberId);
         const versions = new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId]));
         if (!member?.adapter || !refs.length || versions.size !== refs.length || versions.size !== attempts.length
@@ -208,7 +210,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         }
         if (changed) save();
         const groupKey = noticePrefix + memberId;
-        const shown = active.filter(({ one: { ref } }) => !ref.dismissed);
+        const shown = active.filter(({ one: { ref } }) => visible(ref));
         const allAttempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
         const base = api + '/' + encodeURIComponent(memberId);
         const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
