@@ -72,6 +72,7 @@
     {
      "type": "box",
      "key": "ops.panels.quota",
+     "variant": "scroll",
      "when": "$.panels.quota",
      "blocks": []
     },

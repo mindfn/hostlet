@@ -55,7 +55,6 @@
             {
               "type": "list",
               "id": "$.accountListId",
-              "scroll": "$.fillAccounts",
               "from": "$.accounts",
               "empty": "t:keys.emptyAccounts",
               "row": {

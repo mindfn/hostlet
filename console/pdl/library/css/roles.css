@@ -8,6 +8,7 @@
 .vw-log { flex: 1 1 auto; min-height: 0; max-height: var(--log-max); border-radius: var(--r-l); min-width: 0; }   /* 跟随最新的滚动区：贴底（stick-end） */
 .vw-log[data-open="false"] { display: none; }
 .vw-scrollbox { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: var(--sp-xs); padding: var(--sp-xs); }
+.vw-scrollbox:has(.section) { gap: var(--sp-l); padding: 0; }
 .vw-expand { display: flex; flex-direction: column; gap: var(--sp-s); padding: var(--sp-xs) var(--sp-m) var(--sp-m) var(--sp-xl); }   /* 展开出来的详情：缩进在主人下面 */
 .vw-expand p { margin: 0; }
 .vw-dock { position: fixed; z-index: var(--z-float-top); anchor-name: --dock; position-anchor: --ct-box; bottom: calc(anchor(bottom) + var(--sp-m)); left: anchor(left); right: anchor(right); width: min(100% - 2 * var(--sp-xl), var(--span-10) - 2 * var(--sp-xl)); margin-inline: auto; }   /* 停靠在内容盒底部的一块（落地页的输入框在预览打开时沉到底部，和对话页一样） */
