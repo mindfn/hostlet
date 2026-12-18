@@ -2929,11 +2929,20 @@ test('an item address whose route is not registered names the missing plugin', (
   assert.equal(nav.run('S.toastAct'), null);
 });
 
-test('sending waits for autosave and uses the receipt revision for edits made during send', async () => {
+test('sending waits for autosave, locks composer edits until settled, clears on receipt, and uses the receipt revision next', async () => {
   const nav = consoleNav(true);
   nav.run(`
-    HL.topic = { id: 't', text: '', attach: [], draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
-    render = hlComposerLoad = () => {};
+    const editor = { id: 'hl-input', value: '', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '', attach: [], topicRefs: new Map(), live: {}, messages: [{ id: 'm_a', thread: null }, { id: 'm_b', thread: null }],
+      draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    HU.floor = { thread: 'm_a', mid: 'm_a' };
+    HU.quote = '';
+    HU.composeRefs.t = [{ id: 'ref_1', kind: 'selection', label: '消息选区', excerpt: '选中的句子' }];
+    const focused = [];
+    render = hlPaintDraftMarks = hlCheckComposerPicker = () => {};
+    focusField = id => focused.push([id, !!HL.topic?.draft?.sending]);
     hlEffectiveMain = () => HL_CONVERSATION.id;
     let releaseSave, releaseSend;
     const requests = [];
@@ -2943,24 +2952,1157 @@ test('sending waits for autosave and uses the receipt revision for edits made du
       if (method === 'POST') return new Promise(resolve => { releaseSend = resolve; });
       return Promise.resolve({ revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs });
     };
+    editor.value = '原稿';
     hlSaveComposerText('hl-input', '原稿');
     hlDraftFlush();
     const sent = A.send();
   `);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(nav.run('requests.length'), 1);
-  nav.run("releaseSave({ revision: 1, text: '原稿', replyTo: null, quote: null, refs: [] })");
+  assert.equal(nav.run('VM.hlComposer().input.disabled'), true);
+  nav.run("releaseSave({ revision: 1, text: '原稿', replyTo: 'm_a', quote: null, refs: HU.composeRefs.t })");
   await new Promise<void>(resolve => setImmediate(resolve));
-  nav.run("hlSaveComposerText('hl-input', '新稿'); hlDraftFlush()");
+  // Attempts to mutate text, refs, or target while POST is in flight are blocked.
+  nav.run(`
+    editor.value = '原稿 ';
+    hlComposerTyped({ target: editor });
+    hlSaveComposerText('hl-input', '原稿 ');
+    hlInsert('hl-input', '追加', null);
+    A.hlReply({ mid: 'm_b' });
+    A.hlQuote({ mid: 'm_b' });
+    A.hlFloorClear();
+    A.hlRemoveComposeRef({ id: 'ref_1' });
+    A.composeQuote({ topicId: 't', sourceTopicId: 't', kind: 'selection', label: '选区2', excerpt: '忽略', source: { surface: 'message', target: 'm_b' } });
+    hlDraftFlush();
+  `);
+  assert.equal(nav.run('editor.value'), '原稿');
+  assert.equal(nav.run('HL.topic.text'), '原稿');
+  assert.equal(nav.run('HU.floor.mid'), 'm_a');
+  assert.equal(nav.run("hlComposeRefs('t').length"), 1);
+
   nav.run("releaseSend({ draft: { revision: 2, text: '', replyTo: null, quote: null, refs: [] } })");
   await nav.run('sent');
   await nav.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify([editor.value, HL.topic.text, HU.floor, hlComposeRefs('t'), VM.hlComposer().input.disabled, focused.at(-1)])")),
+    ['', '', null, [], false, ['hl-input', false]]);
+
+  // Editing after send settles uses the cleared receipt revision 2.
+  nav.run("editor.value = '新稿'; hlSaveComposerText('hl-input', '新稿'); hlDraftFlush()");
+  await nav.run('Promise.all(hlDraftWrites.values())');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(requests)')), [
-    ['PUT', { revision: 0, text: '原稿', replyTo: null, quote: null, refs: [] }],
-    ['POST', { content: '原稿', draftRevision: 1 }],
+    ['PUT', { revision: 0, text: '原稿', replyTo: 'm_a', quote: null, refs: [{ id: 'ref_1', kind: 'selection', label: '消息选区', excerpt: '选中的句子' }] }],
+    ['POST', { content: '> 消息选区\n> 选中的句子\n\n原稿', replyTo: 'm_a', draftRevision: 1 }],
     ['PUT', { revision: 2, text: '新稿', replyTo: null, quote: null, refs: [] }],
   ]);
   assert.equal(nav.run('HL.topic.text'), '新稿');
+});
+
+test('failed send unlocks composer with original text, attachments, refs and target untouched for exact retry', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const editor = { id: 'hl-input', value: '待发正文 [a.txt]', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    const att = { name: 'a.txt', path: 'attachments/a.txt', size: 12, pendingRevision: 3 };
+    const ref = { id: 'ref_keep', kind: 'selection', label: '消息选区', excerpt: '原文' };
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: editor.value, attach: [att], topicRefs: new Map([['#专题', 'top_x']]), live: { turn_1: { parts: [] } }, messages: [{ id: 'm_a', thread: null }, { id: 'm_b', thread: null }],
+      draft: { revision: 3, text: editor.value, replyTo: 'm_a', quote: null, refs: [ref] } };
+    HU.floor = { thread: 'm_a', mid: 'm_a' };
+    HU.quote = '';
+    HU.composeRefs.t = [ref];
+    hlAttachKeep('t', [att]);
+    const focused = [], errors = [], posts = [];
+    render = hlPaintDraftMarks = hlCheckComposerPicker = () => {};
+    focusField = id => focused.push([id, !!HL.topic?.draft?.sending]);
+    hlFail = error => errors.push(error.message);
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let rejectSend;
+    hlFetch = (method, path, body) => {
+      if (method === 'POST') {
+        posts.push(body);
+        if (posts.length === 1) return new Promise((_, reject) => { rejectSend = reject; });
+        return Promise.resolve({ draft: { revision: body.draftRevision + 1, text: '', replyTo: null, quote: null, refs: [] } });
+      }
+      return Promise.resolve({ revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs });
+    };
+    globalThis.__failed = A.send();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify([VM.hlComposer().input.disabled, VM.hlComposer().stop])')), [true, false]);
+  nav.run(`
+    A.hlAttachDrop({ input: 'hl-input', path: 'attachments/a.txt' });
+    A.hlReply({ mid: 'm_b' });
+    rejectSend(new Error('network down'));
+  `);
+  await nav.run('globalThis.__failed');
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify([editor.value, HL.topic.text, HL.topic.attach.map(a => a.path), hlReadCachedAttachments('t').map(a => a.path), HL.topic.topicRefs.get('#专题'), hlComposeRefs('t').map(r => r.id), HU.floor.mid, VM.hlComposer().input.disabled, errors, focused.at(-1)])")),
+    ['待发正文 [a.txt]', '待发正文 [a.txt]', ['attachments/a.txt'], ['attachments/a.txt'], 'top_x', ['ref_keep'], 'm_a', false, ['network down'], ['hl-input', false]]);
+
+  // Retrying sends the exact same payload with attachments, selection quote, and floor target, then clears cleanly.
+  await nav.run('A.send()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(posts)')), [
+    { content: '> 消息选区\n> 原文\n\n待发正文 [a.txt]', attachments: ['attachments/a.txt'], replyTo: 'm_a', draftRevision: 3 },
+    { content: '> 消息选区\n> 原文\n\n待发正文 [a.txt]', attachments: ['attachments/a.txt'], replyTo: 'm_a', draftRevision: 3 },
+  ]);
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify([editor.value, HL.topic.text, HL.topic.attach, hlReadCachedAttachments('t'), hlComposeRefs('t'), HU.floor])")),
+    ['', '', [], [], [], null]);
+});
+
+test('target deletion during in-flight send does not rewrite cleared draft on success and drops invalid target on failure', async () => {
+  // Success path: server committed rev 4, hlMsgRemoved arrives before receipt — must not PUT rev 4 -> 5.
+  const ok = consoleNav(true);
+  ok.run(`
+    const editor = { id: 'hl-input', value: '已发正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    const ref = { id: 'ref_del', kind: 'selection', label: '消息选区', excerpt: '选区原文' };
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '已发正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [],
+      messages: [{ id: 'm_del', thread: null }],
+      draft: { revision: 3, text: '已发正文', replyTo: 'm_del', quote: null, refs: [ref] } };
+    HU.floor = { thread: 'm_del', mid: 'm_del' };
+    HU.quote = '';
+    HU.composeRefs.t = [ref];
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = () => {};
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseSend;
+    const requests = [];
+    hlFetch = (method, path, body) => {
+      requests.push([method, path, body]);
+      if (method === 'POST') return new Promise(resolve => { releaseSend = resolve; });
+      return Promise.resolve({ revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs });
+    };
+    globalThis.__sendOk = A.send();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  ok.run(`
+    hlMsgRemoved({ id: 'm_del', topicId: 't' });
+    releaseSend({ draft: { revision: 4, text: '', replyTo: null, quote: null, refs: [] } });
+  `);
+  await ok.run('globalThis.__sendOk');
+  await ok.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(ok.run("JSON.stringify([requests.map(r => r[0]), editor.value, HL.topic.text, HL.topic.draft.revision, HU.floor, hlComposeRefs('t')])")),
+    [['POST'], '', '', 4, null, []]);
+
+  // Failure path: POST fails after hlMsgRemoved — must clear invalid replyTo and persist draft without replyTo.
+  const fail = consoleNav(true);
+  fail.run(`
+    const editor = { id: 'hl-input', value: '保留正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    const ref = { id: 'ref_keep', kind: 'selection', label: '消息选区', excerpt: '选区原文' };
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '保留正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [],
+      messages: [{ id: 'm_del', thread: null }],
+      draft: { revision: 3, text: '保留正文', replyTo: 'm_del', quote: null, refs: [ref] } };
+    HU.floor = { thread: 'm_del', mid: 'm_del' };
+    HU.quote = '';
+    HU.composeRefs.t = [ref];
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlFail = () => {};
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let rejectSend;
+    const requests = [];
+    hlFetch = (method, path, body) => {
+      requests.push([method, path, body]);
+      if (method === 'POST') return new Promise((_, reject) => { rejectSend = reject; });
+      return Promise.resolve({ revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs });
+    };
+    globalThis.__sendFail = A.send();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  fail.run(`
+    hlMsgRemoved({ id: 'm_del', topicId: 't' });
+    rejectSend(new Error('target deleted'));
+  `);
+  await fail.run('globalThis.__sendFail');
+  await fail.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(fail.run("JSON.stringify([requests, editor.value, HL.topic.text, HL.topic.draft.revision, HL.topic.draft.replyTo, HU.floor, hlComposeRefs('t').map(r => r.id)])")), [
+    [
+      ['POST', '/api/topics/t/messages', { content: '> 消息选区\n> 选区原文\n\n保留正文', replyTo: 'm_del', draftRevision: 3 }],
+      ['PUT', '/api/topics/t/draft', { revision: 3, text: '保留正文', replyTo: null, quote: null, refs: [{ id: 'ref_keep', kind: 'selection', label: '消息选区', excerpt: '选区原文' }] }],
+    ],
+    '保留正文', '保留正文', 4, null, null, ['ref_keep'],
+  ]);
+
+  // Failure-recovery PUT in flight when target is deleted: queued target drop runs after PUT and clears replyTo to null before reopen.
+  const recoveryRace = consoleNav(true);
+  recoveryRace.run(`
+    const editor = { id: 'hl-input', value: '原始正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '其他', archivedAt: null });
+    HL.topic = { id: 't', text: '原始正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [],
+      messages: [{ id: 'm_target', thread: null }],
+      draft: { revision: 3, text: '原始正文', replyTo: 'm_target', quote: null, refs: [] } };
+    HU.floor = { thread: 'm_target', mid: 'm_target' };
+    HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlFail = hlPanelRemember = hlNavEnsure = hlQueueTopicDetails = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let serverDraft = { revision: 3, text: '原始正文', replyTo: 'm_target', quote: null, refs: [] };
+    let releaseFirstPut;
+    const ops = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        ops.push(['POST', body.draftRevision, body.replyTo]);
+        return Promise.reject(new Error('500'));
+      }
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        ops.push(['PUT', body.revision, body.text, body.replyTo]);
+        const commit = () => {
+          serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+          return { ...serverDraft };
+        };
+        if (ops.filter(o => o[0] === 'PUT').length === 1) {
+          return new Promise(resolve => { releaseFirstPut = () => resolve(commit()); });
+        }
+        return Promise.resolve(commit());
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      return Promise.resolve({});
+    };
+    editor.value = '未保存的新楼内编辑';
+    hlSaveComposerText('hl-input', '未保存的新楼内编辑');
+    globalThis.__recSend = A.send();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  // Failure-recovery PUT (rev 3, replyTo: m_target) is now in flight; target message gets deleted!
+  recoveryRace.run("hlMsgRemoved({ id: 'm_target', topicId: 't' }); releaseFirstPut();");
+  await recoveryRace.run('globalThis.__recSend');
+  await recoveryRace.run('Promise.all(hlDraftWrites.values())');
+  await recoveryRace.run("hlOpenTopic('t')");
+  assert.deepEqual(JSON.parse(recoveryRace.run('JSON.stringify([ops, serverDraft, HL.topic.draft.revision, HL.topic.text, HL.topic.draft.replyTo, HU.floor])')), [
+    [
+      ['POST', 3, 'm_target'],
+      ['PUT', 3, '未保存的新楼内编辑', 'm_target'],
+      ['PUT', 4, '未保存的新楼内编辑', null],
+    ],
+    { revision: 5, text: '未保存的新楼内编辑', replyTo: null, quote: null, refs: [] },
+    5, '未保存的新楼内编辑', null, null,
+  ]);
+
+  // Autosave PUT in flight when target is deleted, then user clicks Send before PUT finishes:
+  // queued target drop runs PUT 4 (advancing slot.edit) before POST 5, and POST 5 must still clear composer cleanly.
+  const preSendQueue = consoleNav(true);
+  preSendQueue.run(`
+    const editor = { id: 'hl-input', value: '待发正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '待发正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [],
+      messages: [{ id: 'm_target', thread: null }],
+      draft: { revision: 3, text: '待发正文', replyTo: 'm_target', quote: null, refs: [] } };
+    HU.floor = { thread: 'm_target', mid: 'm_target' };
+    HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlFail = () => {};
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let serverDraft = { revision: 3, text: '待发正文', replyTo: 'm_target', quote: null, refs: [] };
+    let releaseAutosave;
+    const ops = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        ops.push(['PUT', body.revision, body.text, body.replyTo]);
+        const commit = () => {
+          serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+          return { ...serverDraft };
+        };
+        if (ops.length === 1) return new Promise(resolve => { releaseAutosave = () => resolve(commit()); });
+        return Promise.resolve(commit());
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        ops.push(['POST', body.draftRevision, body.content, body.replyTo ?? null]);
+        serverDraft = { revision: body.draftRevision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      return Promise.resolve({});
+    };
+    hlSaveComposerText('hl-input', '待发正文');
+    hlDraftFlush();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  // Autosave PUT 3 is in flight -> delete target (queues drop) -> click Send (queues send after drop) -> release PUT 3.
+  preSendQueue.run(`
+    hlMsgRemoved({ id: 'm_target', topicId: 't' });
+    globalThis.__qSend = A.send();
+    releaseAutosave();
+  `);
+  await preSendQueue.run('globalThis.__qSend');
+  await preSendQueue.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(preSendQueue.run('JSON.stringify([ops, editor.value, HL.topic.text, HL.topic.draft.revision, HU.floor, serverDraft])')), [
+    [
+      ['PUT', 3, '待发正文', 'm_target'],
+      ['PUT', 4, '待发正文', null],
+      ['POST', 5, '待发正文', null],
+    ],
+    '', '', 6, null,
+    { revision: 6, text: '', replyTo: null, quote: null, refs: [] },
+  ]);
+  // Typing a trailing space after settle must NOT resurrect the sent text.
+  preSendQueue.run("editor.value = ' '; hlComposerTyped({ target: editor }); hlDraftFlush();");
+  await preSendQueue.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(preSendQueue.run('JSON.stringify([ops.at(-1), serverDraft])')), [
+    ['PUT', 6, ' ', null],
+    { revision: 7, text: ' ', replyTo: null, quote: null, refs: [] },
+  ]);
+});
+
+test('upload completing during send drains before hlOpenTopic reloads and does not concatenate onto cleared input', async () => {
+  // Case 1: switch away and reopen before send receipt — hlOpenTopic must wait for queued attachment PUT before GET /draft.
+  const reopen = consoleNav(true);
+  reopen.run(`
+    const editor = { id: 'hl-input', value: '已有正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '已有正文', attach: [], topicRefs: new Map(), live: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '已有正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUpload, releaseSend;
+    let serverDraft = { revision: 3, text: '已有正文', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlStoreDraftFile = () => new Promise(resolve => { releaseUpload = resolve; });
+    hlFetch = (method, path, body) => {
+      log.push([method, path, body?.revision ?? body?.draftRevision ?? null]);
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        return new Promise(resolve => {
+          releaseSend = () => {
+            serverDraft = { revision: 4, text: '', replyTo: null, quote: null, refs: [] };
+            resolve({ draft: { ...serverDraft } });
+          };
+        });
+      }
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      if (method === 'GET' && path === '/api/topics/t/participants') return Promise.resolve([]);
+      if (method === 'GET' && path.startsWith('/api/topics/t/turns')) return Promise.resolve([]);
+      return Promise.resolve({});
+    };
+    const upload = hlAddComposerFiles('hl-input', [{ file: { name: 'late.txt' } }]);
+    const sent = A.send();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  reopen.run(`
+    releaseUpload({ name: 'late.txt', path: 'attachments/late.txt', size: 9 });
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  reopen.run(`
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, unread: [], messages: [], draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    globalThis.__reopened = hlOpenTopic('t');
+    releaseSend();
+  `);
+  await reopen.run('globalThis.__reopened');
+  await reopen.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(reopen.run("JSON.stringify([HL.topic.id, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path), serverDraft.revision])")),
+    ['t', 5, '[late.txt] ', ['attachments/late.txt'], 5]);
+  const calls = JSON.parse(reopen.run('JSON.stringify(log)')) as [string, string, number | null][];
+  const putIdx = calls.findIndex(([m, p]) => m === 'PUT' && p === '/api/topics/t/draft');
+  const lastGetIdx = calls.map(([m, p], i) => (m === 'GET' && p === '/api/topics/t/draft' ? i : -1)).filter(i => i >= 0).at(-1) ?? -1;
+  assert.ok(putIdx >= 0 && lastGetIdx > putIdx, `expected reload GET /draft after PUT, got ${JSON.stringify(calls)}`);
+
+  // Case 2: staying on the same topic when upload finishes during send inserts only into the cleared input.
+  const stay = consoleNav(true);
+  stay.run(`
+    const editor = { id: 'hl-input', value: '已有正文', selectionStart: 4, selectionEnd: 4, focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '已有正文', attach: [], topicRefs: new Map(), live: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '已有正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = () => {};
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUpload, releaseSend;
+    hlStoreDraftFile = () => new Promise(resolve => { releaseUpload = resolve; });
+    hlFetch = (method, path, body) => {
+      if (method === 'POST') return new Promise(resolve => { releaseSend = () => resolve({ draft: { revision: 4, text: '', replyTo: null, quote: null, refs: [] } }); });
+      return Promise.resolve({ revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs });
+    };
+    hlAddComposerFiles('hl-input', [{ file: { name: 'stay.txt' } }]);
+    globalThis.__staySend = A.send();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  stay.run("releaseUpload({ name: 'stay.txt', path: 'attachments/stay.txt', size: 5 });");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  stay.run('releaseSend();');
+  await stay.run('globalThis.__staySend');
+  await stay.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(stay.run("JSON.stringify([editor.value, HL.topic.text, HL.topic.attach.map(a => a.path)])")),
+    ['[stay.txt] ', '[stay.txt] ', ['attachments/stay.txt']]);
+
+  // Case 3: upload resolves while hlOpenTopic GET /draft is already in flight — hlOpenTopic drains the new PUT and re-reads rev 5.
+  const midRead = consoleNav(true);
+  midRead.run(`
+    const editor = { id: 'hl-input', value: '已有正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '已有正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '已有正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUpload, releaseFirstDraftGet;
+    let serverDraft = { revision: 4, text: '', replyTo: null, quote: null, refs: [] };
+    let draftGets = 0;
+    hlStoreDraftFile = () => new Promise(resolve => { releaseUpload = resolve; });
+    hlFetch = (method, path, body) => {
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') {
+        draftGets++;
+        if (draftGets === 1) {
+          const snapshot = { ...serverDraft };
+          return new Promise(resolve => { releaseFirstDraftGet = () => resolve(snapshot); });
+        }
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      if (method === 'GET' && path === '/api/topics/t/participants') return Promise.resolve([]);
+      if (method === 'GET' && path.startsWith('/api/topics/t/turns')) return Promise.resolve([]);
+      return Promise.resolve({});
+    };
+    hlAddComposerFiles('hl-input', [{ file: { name: 'mid.txt' } }]);
+    globalThis.__midSend = A.send();
+  `);
+  await midRead.run('globalThis.__midSend');
+  midRead.run(`
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [], draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    globalThis.__midReopen = hlOpenTopic('t');
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  midRead.run(`
+    releaseUpload({ name: 'mid.txt', path: 'attachments/mid.txt', size: 7 });
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  midRead.run('releaseFirstDraftGet();');
+  await midRead.run('globalThis.__midReopen');
+  await midRead.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(midRead.run("JSON.stringify([draftGets, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path)])")),
+    [3, 5, '[mid.txt] ', ['attachments/mid.txt']]);
+
+  // Case 4: GET /draft finishes at rev 4 while /view is still pending; background upload advances server to rev 5 before /view resolves.
+  const viewRace = consoleNav(true);
+  viewRace.run(`
+    const editor = { id: 'hl-input', value: '已有正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '已有正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '已有正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = () => {};
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUpload, releaseView;
+    let serverDraft = { revision: 4, text: '', replyTo: null, quote: null, refs: [] };
+    hlTopicLocalRead = () => new Promise(resolve => { releaseView = () => resolve({ exists: false, canUndo: false }); });
+    hlStoreDraftFile = () => new Promise(resolve => { releaseUpload = resolve; });
+    hlFetch = (method, path, body) => {
+      if (method === 'POST' && path === '/api/topics/t/messages') return Promise.resolve({ draft: { ...serverDraft } });
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        if (body.revision !== serverDraft.revision) return Promise.resolve({ conflict: true, ...serverDraft });
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      if (method === 'GET' && path === '/api/topics/t/participants') return Promise.resolve([]);
+      if (method === 'GET' && path.startsWith('/api/topics/t/turns')) return Promise.resolve([]);
+      return Promise.resolve({});
+    };
+    hlAddComposerFiles('hl-input', [{ file: { name: 'view-race.txt' } }]);
+    globalThis.__vrSend = A.send();
+  `);
+  await viewRace.run('globalThis.__vrSend');
+  viewRace.run(`
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [], draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    globalThis.__vrOpen = hlOpenTopic('t');
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  // Channel GET /draft already resolved at rev 4, while /view is still pending.
+  viewRace.run("releaseUpload({ name: 'view-race.txt', path: 'attachments/view-race.txt', size: 6 });");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await viewRace.run('Promise.all(hlDraftWrites.values())');
+  viewRace.run('releaseView();');
+  await viewRace.run('globalThis.__vrOpen');
+  assert.deepEqual(JSON.parse(viewRace.run("JSON.stringify([HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path), serverDraft.revision])")),
+    [5, '[view-race.txt] ', ['attachments/view-race.txt'], 5]);
+
+  // Case 5: upload starts on initial topic object, user sends (rev 4), reopens & edits to rev 5, switches away, then upload finishes.
+  const staleObj = consoleNav(true);
+  staleObj.run(`
+    const editor = { id: 'hl-input', value: '旧正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '旧正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '旧正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUpload;
+    let serverDraft = { revision: 3, text: '旧正文', replyTo: null, quote: null, refs: [] };
+    let conflicts = 0;
+    hlStoreDraftFile = () => new Promise(resolve => { releaseUpload = resolve; });
+    hlFetch = (method, path, body) => {
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        serverDraft = { revision: 4, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        if (body.revision !== serverDraft.revision) { conflicts++; return Promise.resolve({ conflict: true, ...serverDraft }); }
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      if (method === 'GET' && path === '/api/topics/t/participants') return Promise.resolve([]);
+      if (method === 'GET' && path.startsWith('/api/topics/t/turns')) return Promise.resolve([]);
+      return Promise.resolve({});
+    };
+    hlAddComposerFiles('hl-input', [{ file: { name: 'slow.txt' } }]);
+    globalThis.__soSend = A.send();
+  `);
+  await staleObj.run('globalThis.__soSend');
+  // Reopen topic A (creates a fresh topic instance), write new draft to rev 5, then switch away to other.
+  await staleObj.run("hlOpenTopic('t')");
+  staleObj.run("editor.value = '新稿'; hlSaveComposerText('hl-input', '新稿'); hlDraftFlush();");
+  await staleObj.run('Promise.all(hlDraftWrites.values())');
+  staleObj.run("HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [], draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };");
+  // Now the slow upload from the first topic instance finishes!
+  staleObj.run("releaseUpload({ name: 'slow.txt', path: 'attachments/slow.txt', size: 11 });");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await staleObj.run('Promise.all(hlDraftWrites.values())');
+  await staleObj.run("hlOpenTopic('t')");
+  assert.deepEqual(JSON.parse(staleObj.run("JSON.stringify([conflicts, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path), serverDraft.text])")),
+    [0, 6, '新稿[slow.txt] ', ['attachments/slow.txt'], '新稿[slow.txt] ']);
+
+  // Case 6: autosave PUT 3 is in flight -> upload finishes and queues -> user clicks Send -> switches away to another topic.
+  // Queued upload must yield behind the pending topic send even after leaving, so POST clears rev 4 -> 5 and attachment lands alone on rev 6.
+  const uploadBeforeSendLeave = consoleNav(true);
+  uploadBeforeSendLeave.run(`
+    const editor = { id: 'hl-input', value: '待发正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '待发正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '待发正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = hlQueueTopicDetails = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseAutosave, releaseUpload;
+    let serverDraft = { revision: 3, text: '待发正文', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlStoreDraftFile = () => new Promise(resolve => { releaseUpload = () => resolve({ name: 'late.txt', path: 'attachments/late.txt', size: 8 }); });
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        const commit = () => {
+          if (body.revision !== serverDraft.revision) return { ...serverDraft, conflict: true };
+          serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+          return { ...serverDraft };
+        };
+        if (log.length === 1) return new Promise(resolve => { releaseAutosave = () => resolve(commit()); });
+        return Promise.resolve(commit());
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        log.push(['POST', body.draftRevision, body.content]);
+        if (body.draftRevision !== serverDraft.revision) return Promise.resolve({ message: { id: 'm_1' } });
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      return Promise.resolve({});
+    };
+    hlAddComposerFiles('hl-input', [{ file: { name: 'late.txt' } }]);
+    hlSaveComposerText('hl-input', '待发正文');
+    hlDraftFlush();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  uploadBeforeSendLeave.run(`
+    releaseUpload();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  uploadBeforeSendLeave.run(`
+    globalThis.__ulSend = A.send();
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [], draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    releaseAutosave();
+  `);
+  await uploadBeforeSendLeave.run('globalThis.__ulSend');
+  await uploadBeforeSendLeave.run('Promise.all(hlDraftWrites.values())');
+  await uploadBeforeSendLeave.run("hlOpenTopic('t')");
+  assert.deepEqual(JSON.parse(uploadBeforeSendLeave.run("JSON.stringify([log, serverDraft, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path)])")), [
+    [
+      ['PUT', 3, '待发正文'],
+      ['POST', 4, '待发正文'],
+      ['PUT', 5, '[late.txt] '],
+    ],
+    { revision: 6, text: '[late.txt] ', replyTo: null, quote: null, refs: [] },
+    6, '[late.txt] ', ['attachments/late.txt'],
+  ]);
+
+  // Case 7: inbox unedited snapshot send while autosave PUT 3 -> 4 of the exact same draft is in flight still clears rev 4 -> 5.
+  const inboxAutosave = consoleNav(true);
+  inboxAutosave.run(`
+    const editor = { id: 'hl-input', value: '同稿正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topic = { id: 't', text: '同稿正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '同稿正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = () => {};
+    let releaseAutosave;
+    let serverDraft = { revision: 3, text: '同稿正文', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        return new Promise(resolve => {
+          releaseAutosave = () => {
+            serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+            resolve({ ...serverDraft });
+          };
+        });
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        log.push(['POST', body.draftRevision, body.content]);
+        if (body.draftRevision !== serverDraft.revision) return Promise.resolve({ message: { id: 'm_1' } });
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      return Promise.resolve({});
+    };
+    hlSaveComposerText('hl-input', '同稿正文');
+    hlDraftFlush();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  inboxAutosave.run(`
+    const source = { revision: 3, text: '同稿正文', replyTo: null, quote: null, refs: [], attachments: [] };
+    globalThis.__ibSend = hlSendDraftSnapshot('t', source, '同稿正文', false);
+    releaseAutosave();
+  `);
+  await inboxAutosave.run('globalThis.__ibSend');
+  await inboxAutosave.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(inboxAutosave.run('JSON.stringify([log, serverDraft, editor.value, HL.topic.text, HL.topic.draft.revision])')), [
+    [
+      ['PUT', 3, '同稿正文'],
+      ['POST', 4, '同稿正文'],
+    ],
+    { revision: 5, text: '', replyTo: null, quote: null, refs: [] },
+    '', '', 5,
+  ]);
+
+  // Case 8: background direct inbox send after switching away while autosave PUT 3 is in flight (with and without queued upload),
+  // while a stale inbox card still protects a newer draft.
+  for (const withUpload of [false, true]) {
+    const bgInbox = consoleNav(true);
+    bgInbox.run(`
+      const editor = { id: 'hl-input', value: '后台直发', focus() {} };
+      document.getElementById = id => id === 'hl-input' ? editor : null;
+      HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+      HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+      HL.topic = { id: 't', text: '旧稿', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+        draft: { revision: 3, text: '旧稿', replyTo: null, quote: null, refs: [] } };
+      HU.floor = null; HU.quote = '';
+      render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = hlQueueTopicDetails = () => {};
+      hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+      hlEffectiveMain = () => HL_CONVERSATION.id;
+      let releaseAutosave;
+      let serverDraft = { revision: 3, text: '旧稿', replyTo: null, quote: null, refs: [] };
+      const log = [];
+      hlFetch = (method, path, body) => {
+        if (method === 'PUT' && path === '/api/topics/t/draft') {
+          log.push(['PUT', body.revision, body.text]);
+          const commit = () => {
+            if (body.revision !== serverDraft.revision) return { ...serverDraft, conflict: true };
+            serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+            return { ...serverDraft };
+          };
+          if (log.length === 1) return new Promise(resolve => { releaseAutosave = () => resolve(commit()); });
+          return Promise.resolve(commit());
+        }
+        if (method === 'POST' && path === '/api/topics/t/messages') {
+          log.push(['POST', body.draftRevision, body.content]);
+          if (body.draftRevision !== serverDraft.revision) return Promise.resolve({ message: { id: 'm_1' } });
+          serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+          return Promise.resolve({ draft: { ...serverDraft } });
+        }
+        if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+        if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+        if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+        return Promise.resolve({});
+      };
+      hlSaveComposerText('hl-input', '后台直发');
+      hlDraftFlush();
+    `);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    bgInbox.run(`
+      if (${withUpload}) hlAddDraftAttachment('t', 'hl-input', { name: 'late.txt', path: 'attachments/late.txt', size: 9 });
+      HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+        draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+      const entry = hlDraftEntries().find(d => d.topicId === 't');
+      const source = { text: entry.text, revision: entry.revision, replyTo: entry.replyTo, quote: entry.quote, refs: entry.refs, attachments: [] };
+      globalThis.__bgSent = hlSendDraftSnapshot('t', source, source.text, false);
+      releaseAutosave();
+    `);
+    await bgInbox.run('globalThis.__bgSent');
+    await bgInbox.run('Promise.all(hlDraftWrites.values())');
+    await bgInbox.run("hlOpenTopic('t')");
+    assert.deepEqual(JSON.parse(bgInbox.run("JSON.stringify([log, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path)])")),
+      withUpload
+        ? [[['PUT', 3, '后台直发'], ['POST', 4, '后台直发'], ['PUT', 5, '[late.txt] ']], 6, '[late.txt] ', ['attachments/late.txt']]
+        : [[['PUT', 3, '后台直发'], ['POST', 4, '后台直发']], 5, '', []]);
+  }
+
+  // Case 9: inbox clear clicked while composer send is queued behind autosave must not strip selection refs before POST runs.
+  const clearDuringSend = consoleNav(true);
+  clearDuringSend.run(`
+    const editor = { id: 'hl-input', value: '带选区发送', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '旧稿', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '旧稿', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = () => {};
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseAutosave;
+    let serverDraft = { revision: 3, text: '旧稿', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        const commit = () => {
+          serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+          return { ...serverDraft };
+        };
+        if (log.length === 1) return new Promise(resolve => { releaseAutosave = () => resolve(commit()); });
+        return Promise.resolve(commit());
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        log.push(['POST', body.draftRevision, body.content]);
+        serverDraft = { revision: body.draftRevision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'DELETE' && path === '/api/topics/t/draft') {
+        log.push(['DELETE', serverDraft.revision]);
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ ...serverDraft });
+      }
+      return Promise.resolve({});
+    };
+    hlSaveComposerText('hl-input', '带选区发送');
+    hlDraftFlush();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  clearDuringSend.run(`
+    HU.composeRefs.t = [{ id: 'ref_keep', kind: 'selection', label: '消息选区', excerpt: '必须随消息发出' }];
+    hlDraftSchedule(HL.topic, HL.topic.text, { immediate: true });
+    globalThis.__csSent = A.send();
+    globalThis.__csCleared = hlDraftClearNow('t');
+    releaseAutosave();
+  `);
+  await clearDuringSend.run('Promise.all([globalThis.__csSent, globalThis.__csCleared])');
+  const csPost = JSON.parse(clearDuringSend.run("JSON.stringify(log.filter(op => op[0] === 'POST'))")) as [string, number, string][];
+  assert.equal(csPost.length, 1);
+  assert.match(csPost[0][2], /必须随消息发出/);
+
+  // Case 10: saved draft on rev 4, switched to B, background attachment reading GET /draft when inbox direct send runs ->
+  // attachment yields behind POST 4 -> 5 and saves alone on rev 6.
+  const bgSavedUpload = consoleNav(true);
+  bgSavedUpload.run(`
+    const editor = { id: 'hl-input', value: '已保存正文', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '已保存正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '已保存正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = hlQueueTopicDetails = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUploadRead;
+    let serverDraft = { revision: 3, text: '已保存正文', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        if (body.revision !== serverDraft.revision) return Promise.resolve({ ...serverDraft, conflict: true });
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        log.push(['POST', body.draftRevision, body.content]);
+        if (body.draftRevision !== serverDraft.revision) return Promise.resolve({ message: { id: 'm_1' } });
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') {
+        if (!releaseUploadRead && HL.topic?.id === 'other') {
+          return new Promise(resolve => { releaseUploadRead = () => resolve({ ...serverDraft }); });
+        }
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      return Promise.resolve({});
+    };
+    hlSaveComposerText('hl-input', '已保存正文');
+    hlDraftFlush();
+  `);
+  await bgSavedUpload.run('Promise.all(hlDraftWrites.values())');
+  bgSavedUpload.run(`
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    globalThis.__bsAdded = hlAddDraftAttachment('t', 'hl-input', { name: 'late.txt', path: 'attachments/late.txt', size: 9 });
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  bgSavedUpload.run(`
+    const entry = hlDraftEntries().find(d => d.topicId === 't');
+    const source = { text: entry.text, revision: entry.revision, replyTo: entry.replyTo, quote: entry.quote, refs: entry.refs, attachments: [] };
+    globalThis.__bsSent = hlSendDraftSnapshot('t', source, source.text, false);
+    releaseUploadRead();
+  `);
+  await bgSavedUpload.run('globalThis.__bsSent');
+  await bgSavedUpload.run('globalThis.__bsAdded');
+  await bgSavedUpload.run("hlOpenTopic('t')");
+  assert.deepEqual(JSON.parse(bgSavedUpload.run("JSON.stringify([log, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path)])")), [
+    [
+      ['PUT', 3, '已保存正文'],
+      ['POST', 4, '已保存正文'],
+      ['PUT', 5, '[late.txt] '],
+    ],
+    6, '[late.txt] ', ['attachments/late.txt'],
+  ]);
+
+  // Case 11: queued clear while autosave is in flight must not erase new text typed right after clicking clear.
+  const typeAfterClear = consoleNav(true);
+  typeAfterClear.run(`
+    const editor = { id: 'hl-input', value: '旧草稿', focus() {} };
+    document.getElementById = id => id === 'hl-input' ? editor : null;
+    HL.topics.set('t', { id: 't', title: '测试', archivedAt: null });
+    HL.topic = { id: 't', text: '旧草稿', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '旧草稿', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    render = hlPaintDraftMarks = hlCheckComposerPicker = focusField = () => {};
+    let releaseAutosave;
+    let serverDraft = { revision: 3, text: '旧草稿', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        const commit = () => {
+          serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+          return { ...serverDraft };
+        };
+        if (log.length === 1) return new Promise(resolve => { releaseAutosave = () => resolve(commit()); });
+        return Promise.resolve(commit());
+      }
+      if (method === 'DELETE' && path === '/api/topics/t/draft') {
+        log.push(['DELETE', serverDraft.revision]);
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({});
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      return Promise.resolve({});
+    };
+    hlSaveComposerText('hl-input', '旧草稿');
+    hlDraftFlush();
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  typeAfterClear.run(`
+    globalThis.__tacCleared = hlDraftClearNow('t');
+    editor.value = '清除后新稿';
+    hlSaveComposerText('hl-input', editor.value);
+    releaseAutosave();
+  `);
+  await typeAfterClear.run('globalThis.__tacCleared');
+  typeAfterClear.run('hlDraftFlush()');
+  await typeAfterClear.run('Promise.all(hlDraftWrites.values())');
+  assert.deepEqual(JSON.parse(typeAfterClear.run('JSON.stringify([serverDraft.text, editor.value, HL.topic.text])')),
+    ['清除后新稿', '清除后新稿', '清除后新稿']);
+
+  // Case 12: background attachment PUT 4 -> 5 already on the wire when unedited inbox card is clicked ->
+  // first click returns false with 0 POSTs, keeps rev 5 + late.txt intact, refreshes the card and toasts;
+  // second click confirms the updated card, sends one POST with late.txt, and clears rev 5 -> 6.
+  const putOnWire = consoleNav(true);
+  mountConsolePlugin(putOnWire, 'inbox');
+  putOnWire.load('pdl/library/rows.js');
+  putOnWire.run(`
+    const editor = { id: 'hl-input', value: '已保存正文', focus() {} };
+    const card = { key: 'd:t', topic: 't' };
+    let cardInput = null;
+    document.getElementById = id => id === 'hl-input' ? editor : id === 'hl-inb-d:t' ? cardInput : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 't', text: '已保存正文', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 3, text: '已保存正文', replyTo: null, quote: null, refs: [] } };
+    HU.floor = null; HU.quote = '';
+    const toasts = [];
+    toast = msg => toasts.push(msg);
+    const syncCard = () => {
+      const group = VM['plugin:inbox/drawer']().groups.find(g => g.key === 'drafts');
+      const item = group && group.items.find(i => i.key === card.key);
+      cardInput = item ? { value: item.inputVal, dataset: { ...card, kind: 'draft', draftSource: JSON.stringify(item.draftSource) } } : null;
+      return item || null;
+    };
+    render = () => { syncCard(); };
+    hlPaintDraftMarks = hlCheckComposerPicker = focusField = hlPanelRemember = hlNavEnsure = hlQueueTopicDetails = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlEffectiveMain = () => HL_CONVERSATION.id;
+    let releaseUploadWrite;
+    let serverDraft = { revision: 3, text: '已保存正文', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        if (body.revision !== serverDraft.revision) return Promise.resolve({ ...serverDraft, conflict: true });
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        const res = { ...serverDraft };
+        if (HL.topic?.id === 'other' && !releaseUploadWrite) {
+          return new Promise(resolve => { releaseUploadWrite = () => resolve(res); });
+        }
+        return Promise.resolve(res);
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        log.push(['POST', body.draftRevision, body.content, body.attachments || []]);
+        if (body.draftRevision !== serverDraft.revision) return Promise.resolve({ message: { id: 'm_1' } });
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      return Promise.resolve({});
+    };
+    hlSaveComposerText('hl-input', '已保存正文');
+    hlDraftFlush();
+  `);
+  await putOnWire.run('Promise.all(hlDraftWrites.values())');
+  putOnWire.run(`
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    foldRow({ l: 'hl-inbox', k: card.key });
+    syncCard();
+    globalThis.__powAdded = hlAddDraftAttachment('t', 'hl-input', { name: 'late.txt', path: 'attachments/late.txt', size: 9 });
+  `);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  putOnWire.run(`
+    const staleSource = JSON.parse(cardInput.dataset.draftSource);
+    globalThis.__powFirst = hlSendDraftSnapshot('t', staleSource, staleSource.text.trim(), false);
+    releaseUploadWrite();
+  `);
+  const firstResult = await putOnWire.run('globalThis.__powFirst');
+  await putOnWire.run('globalThis.__powAdded');
+  assert.equal(firstResult, false);
+  assert.deepEqual(JSON.parse(putOnWire.run("JSON.stringify([log, serverDraft, toasts, cardInput.value, JSON.parse(cardInput.dataset.draftSource)])")), [
+    [
+      ['PUT', 3, '已保存正文'],
+      ['PUT', 4, '已保存正文[late.txt] '],
+    ],
+    { revision: 5, text: '已保存正文[late.txt] ', replyTo: null, quote: null, refs: [] },
+    ['草稿已更新，本次未发送，请确认后重发'],
+    '已保存正文[late.txt] ',
+    {
+      text: '已保存正文[late.txt] ',
+      revision: 5,
+      replyTo: null,
+      quote: null,
+      refs: [],
+      attachments: [{ path: 'attachments/late.txt' }],
+    },
+  ]);
+
+  // Second click on the refreshed inbox card sends once with late.txt and clears revision 5 -> 6.
+  await putOnWire.run("A['plugin:inbox/draftSend'](card)");
+  await putOnWire.run("hlOpenTopic('t')");
+  assert.deepEqual(JSON.parse(putOnWire.run("JSON.stringify([log, serverDraft, cardInput, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path)])")), [
+    [
+      ['PUT', 3, '已保存正文'],
+      ['PUT', 4, '已保存正文[late.txt] '],
+      ['POST', 5, '已保存正文[late.txt]', ['attachments/late.txt']],
+    ],
+    { revision: 6, text: '', replyTo: null, quote: null, refs: [] },
+    null,
+    6, '', [],
+  ]);
+
+  // Case 13: edited inbox card keeps its original snapshot revision and never clears a newer rev 5 attachment draft.
+  const editedOldCard = consoleNav(true);
+  mountConsolePlugin(editedOldCard, 'inbox');
+  editedOldCard.load('pdl/library/rows.js');
+  editedOldCard.run(`
+    const card = { key: 'd:t', topic: 't' };
+    let cardInput = null;
+    document.getElementById = id => id === 'hl-inb-d:t' ? cardInput : null;
+    HL.topics.set('t', { id: 't', title: '测试A', archivedAt: null });
+    HL.topics.set('other', { id: 'other', title: '测试B', archivedAt: null });
+    HL.topic = { id: 'other', text: '', attach: [], topicRefs: new Map(), live: {}, turns: {}, unread: [], messages: [],
+      draft: { revision: 0, text: '', replyTo: null, quote: null, refs: [] } };
+    HL.drafts = [{ topicId: 't', revision: 4, text: '已保存正文', replyTo: null, quote: null, refs: [] }];
+    let serverDraft = { revision: 4, text: '已保存正文', replyTo: null, quote: null, refs: [] };
+    const log = [];
+    const syncCard = () => {
+      const group = VM['plugin:inbox/drawer']().groups.find(g => g.key === 'drafts');
+      const item = group && group.items.find(i => i.key === card.key);
+      cardInput = item ? { value: item.inputVal, dataset: { ...card, kind: 'draft', draftSource: JSON.stringify(item.draftSource) } } : null;
+    };
+    render = syncCard;
+    hlPanelRemember = hlNavEnsure = hlQueueTopicDetails = () => {};
+    hlTopicLocalRead = async () => ({ exists: false, canUndo: false });
+    hlFetch = (method, path, body) => {
+      if (method === 'PUT' && path === '/api/topics/t/draft') {
+        log.push(['PUT', body.revision, body.text]);
+        serverDraft = { revision: body.revision + 1, text: body.text, replyTo: body.replyTo, quote: body.quote, refs: body.refs };
+        return Promise.resolve({ ...serverDraft });
+      }
+      if (method === 'POST' && path === '/api/topics/t/messages') {
+        log.push(['POST', body.draftRevision, body.content, body.attachments || []]);
+        if (body.draftRevision !== serverDraft.revision) return Promise.resolve({ message: { id: 'm_1' } });
+        serverDraft = { revision: serverDraft.revision + 1, text: '', replyTo: null, quote: null, refs: [] };
+        return Promise.resolve({ draft: { ...serverDraft } });
+      }
+      if (method === 'GET' && path === '/api/topics/t/draft') return Promise.resolve({ ...serverDraft });
+      if (method === 'GET' && path.startsWith('/api/topics/t/messages')) return Promise.resolve([]);
+      if (method === 'GET' && path === '/api/topics/t/state') return Promise.resolve({ live: [], unread: [], queuedRetries: [] });
+      return Promise.resolve({});
+    };
+    foldRow({ l: 'hl-inbox', k: card.key });
+    syncCard();
+    INPUTS['plugin:inbox/type']({ target: { ...cardInput, value: '手动修改后的正文' } });
+  `);
+  await editedOldCard.run("hlAddDraftAttachment('t', 'hl-input', { name: 'late.txt', path: 'attachments/late.txt', size: 9 })");
+  await editedOldCard.run("A['plugin:inbox/draftSend'](card)");
+  await editedOldCard.run("hlOpenTopic('t')");
+  assert.deepEqual(JSON.parse(editedOldCard.run("JSON.stringify([log, HL.topic.draft.revision, HL.topic.text, HL.topic.attach.map(a => a.path)])")), [
+    [
+      ['PUT', 4, '已保存正文[late.txt] '],
+      ['POST', 4, '手动修改后的正文', []],
+    ],
+    5, '已保存正文[late.txt] ', ['attachments/late.txt'],
+  ]);
+});
+
+test('older autosave receipt advances acknowledged revision without overwriting newer targets, refs, or pending inbox draft sends', async () => {
+  async function holdPreviousSave() {
+    const nav = consoleNav(true);
+    nav.load('pdl/engine/platform.js');
+    nav.run(`
+      S.route = 'chat';
+      const editor = { id: 'hl-input', value: '第一版', focus() {} };
+      document.getElementById = id => id === editor.id ? editor : null;
+      const id = 'top_here', mid = 'msg_target';
+      HL.topics.set(id, { id, title: 'A', archivedAt: null });
+      const blank = { text: '', revision: 0, replyTo: null, quote: null, refs: [] };
+      const t = HL.topic = { id, text: '', draft: { ...blank }, attach: [], live: {}, topicRefs: new Map(), messages: [{ id: mid, thread: null }] };
+      HU.floor = null; HU.quote = '';
+      PLATFORM.uuid = () => 'ref_1';
+      render = toast = focusField = hlPaintDraftMarks = hlCheckComposerPicker = () => {};
+      hlEffectiveMain = () => HL_CONVERSATION.id;
+      const posts = [];
+      let server = { ...blank }, release;
+      hlFetch = async (method, path, body) => {
+        if (method === 'GET' && path.endsWith('/draft')) return { ...server };
+        if (method === 'PUT' && path.endsWith('/draft')) {
+          if (body.revision !== server.revision) return { ...server, conflict: true };
+          const saved = server = { ...body, revision: body.revision + 1 };
+          if (saved.revision === 1) await new Promise(r => { release = r; });
+          return { ...saved };
+        }
+        if (method === 'POST' && path.endsWith('/messages')) {
+          posts.push(body);
+          if (body.draftRevision !== server.revision) return { message: { id: 'sent' } };
+          server = { ...blank, revision: server.revision + 1 };
+          return { message: { id: 'sent' }, draft: { ...server } };
+        }
+        throw Error('Unexpected ' + method + ' ' + path);
+      };
+      const append = () => hlSaveComposerText(editor.id, editor.value = '第一版，补充说明');
+      const sendCard = (overrideSource) => {
+        const source = overrideSource || { ...hlDraftEntries().find(d => d.topicId === id), attachments: [] };
+        return hlSendDraftSnapshot(id, source, source.text, false);
+      };
+      hlSaveComposerText(editor.id, editor.value);
+      hlDraftFlush();
+    `);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(nav.run('typeof release'), 'function');
+    return nav;
+  }
+
+  // Unedited inbox card sends latest appended edit and clears revision cleanly regardless of whether prior PUT settles after or before click.
+  for (const after of [true, false]) {
+    const { run } = await holdPreviousSave();
+    run('append()');
+    if (!after) await run('release(); hlDraftWrites.get(id)');
+    const first = run('sendCard()');
+    if (after) run('release()');
+    if (!(await first)) {
+      await run('hlDraftFlush(); Promise.all(hlDraftWrites.values())');
+      assert.equal(run('server.text'), '第一版，补充说明');
+      await run('sendCard()');
+    }
+    await run('hlDraftFlush(); Promise.all(hlDraftWrites.values())');
+    assert.deepEqual(JSON.parse(run('JSON.stringify([posts.map(p => p.content), server.text, t.text, editor.value, hlDraftEntries().length])')),
+      [['第一版，补充说明'], '', '', '', 0]);
+  }
+
+  // Stale card snapshot (rev 0) clicked after prior PUT already advanced slot to rev 1 blocks POST without cancelling the pending autosave.
+  {
+    const { run } = await holdPreviousSave();
+    run('append()');
+    run('globalThis.__staleSource = { ...hlDraftEntries().find(d => d.topicId === id), attachments: [] }');
+    await run('release(); hlDraftWrites.get(id)');
+    const blocked = await run('sendCard(globalThis.__staleSource)');
+    assert.equal(blocked, false);
+    assert.equal(run('posts.length'), 0);
+    await run('hlDraftFlush(); Promise.all(hlDraftWrites.values())');
+    assert.equal(run('server.text'), '第一版，补充说明');
+    const second = await run('sendCard()');
+    assert.equal(second, true);
+    assert.deepEqual(JSON.parse(run('JSON.stringify([posts.map(p => [p.content, p.draftRevision]), server.text, t.text, editor.value, hlDraftEntries().length])')),
+      [[['第一版，补充说明', 2]], '', '', '', 0]);
+  }
+
+  // Reply, quote, and selection targets set while an older PUT is in flight survive the stale PUT receipt both when staying and when leaving the topic.
+  for (const action of ['reply', 'quote', 'selection'] as const) {
+    for (const leave of [false, true]) {
+      const { run } = await holdPreviousSave();
+      if (action === 'reply') run('A.hlReply({ mid })');
+      if (action === 'quote') run('A.hlQuote({ mid })');
+      if (action === 'selection') run("A.composeQuote({ topicId: id, kind: 'selection', label: '选区', excerpt: '选中的段落', source: { surface: 'message', target: mid } })");
+      run('append()');
+      const expected = run('hlComposeBody(t.text, hlComposeRefs(id))');
+      const key = action === 'quote' ? 'quote' : 'replyTo';
+      assert.equal(run('t.draft.' + key), 'msg_target');
+      const sent = run('A.send()');
+      if (leave) run("HL.topic = { id: 'top_other', text: '', draft: { ...blank }, attach: [] }; HU.floor = null; HU.quote = '';");
+      run('release()');
+      await sent;
+      assert.deepEqual(JSON.parse(run('JSON.stringify([posts.length, posts[0].' + key + ', posts[0].content, server.text])')),
+        [1, 'msg_target', expected, '']);
+    }
+  }
 });
 
 test('render reports the original frame error, recovers on the next paint and returns to the action', () => {

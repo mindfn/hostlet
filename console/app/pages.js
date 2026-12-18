@@ -2757,9 +2757,26 @@ A.stop = function () { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/'
 /* There is one composer and one draft per channel. Selecting a reply or quote only sets the delivery target. */
 function hlIsComposer(id) { return id === HL_COMPOSE_INPUT; }
 function hlComposerDraft() { return HL.topic; }
+const hlSendingTopics = new Map();
+function hlTopicSending(topicId) {
+  return !!(topicId && (hlSendingTopics.get(topicId) || 0) > 0);
+}
+function hlMarkTopicSending(topicId, on) {
+  if (!topicId) return;
+  const next = (hlSendingTopics.get(topicId) || 0) + (on ? 1 : -1);
+  if (next > 0) hlSendingTopics.set(topicId, next);
+  else hlSendingTopics.delete(topicId);
+}
+function hlComposerSending(topic) {
+  return !!(topic ? (topic.draft?.sending || hlTopicSending(topic.id)) : HU.newSending);
+}
 function hlComposerSyncInput() {
   const el = document.getElementById(HL_COMPOSE_INPUT), draft = hlComposerDraft();
-  if (el && draft) { el.value = draft.text || ''; hlPaintDraftMarks(el); }
+  if (el && draft) {
+    const text = draft.text || '';
+    if (el.value !== text) el.value = text;
+    hlPaintDraftMarks(el);
+  }
 }
 function hlComposerLoad() {
   hlComposerSyncInput();
@@ -2773,13 +2790,13 @@ function hlComposerModel(o) {
     composerKey: o.key || '', inputId: o.inputId, inputLabel: o.label, inputAct: o.inputAct, sendAct: o.sendAct,
     on: o.on, lanes: !!o.lanes, running: !!o.running,
     /* The button turns into stop only while a turn runs and there is nothing to send. */
-    stop: !!o.running && !hasDraft,
+    stop: !!o.running && !hasDraft && !o.sending,
     hasReferences: !!o.hasReferences, composeRefs: o.refs || [],
     hasQuote: !!o.hasQuote, quoteLabel: o.quoteLabel || '',
     hasFloor: !!o.hasFloor, floorLabel: o.floorLabel || '',
     attach: draft ? hlAttachmentRow(draft, o.inputId) : (o.attach || null),
     placeholder: tc('hl.composer.topicHint', o.placeholder),
-    input: { value: text, sending: !!o.sending, disabled: !draft && !!o.sending },
+    input: { value: text, sending: !!o.sending, disabled: !!o.sending },
     value: text, sending: !!o.sending
   };
 }
@@ -2807,6 +2824,21 @@ async function hlSendDraftPayload(topicId, body, revision, directories) {
   const draft = await hlFetch('PUT', path + '/draft', { revision: revision });
   return draft.conflict ? {} : { draft: draft };
 }
+function hlDraftAttachmentPaths(attachments, text) {
+  return hlAttachmentsInText(attachments || [], text || '').map(function (file) { return file.path; });
+}
+function hlDraftMatchesSource(d, source, refs, attachments) {
+  if (!d) return false;
+  if ((d.text || '') !== (source.text || '')) return false;
+  if ((d.replyTo || null) !== (source.replyTo || null)) return false;
+  if ((d.quote || null) !== (source.quote || null)) return false;
+  if (JSON.stringify(d.refs || []) !== JSON.stringify(refs)) return false;
+  if (attachments !== undefined
+    && JSON.stringify(hlDraftAttachmentPaths(attachments, d.text)) !== JSON.stringify(hlDraftAttachmentPaths(source.attachments, source.text))) {
+    return false;
+  }
+  return true;
+}
 /* Send one already snapshotted draft through the same serialized revision transaction as the composer. */
 async function hlSendDraftSnapshot(topicId, source, text, edited) {
   if (!source) return false;
@@ -2815,112 +2847,207 @@ async function hlSendDraftSnapshot(topicId, source, text, edited) {
   const refs = source.refs || [];
   if (!raw && !refs.length) return false;
   const t = HL.topic?.id === topicId ? HL.topic : null, slot = t && hlDraftSlot(t);
-  const sameDraft = !!slot
-    && slot.text === source.text
-    && (slot.revision ?? 0) === source.revision
-    && (slot.replyTo || null) === (source.replyTo || null)
-    && (slot.quote || null) === (source.quote || null)
-    && JSON.stringify(slot.refs || []) === JSON.stringify(refs);
-  if (sameDraft && slot.sending) return false;
-  const edit = slot?.edit, scheduled = sameDraft && hlCancelDraftSave(topicId);
-  if (sameDraft) slot.sending = true;
+  const sameSlot = !!slot && (slot.revision ?? 0) === source.revision && hlDraftMatchesSource(slot, source, refs, t.attach);
+  const localEntry = HL.drafts.find(function (d) { return typeof d !== 'string' && d.topicId === topicId; }) || null;
+  const sameEntry = !sameSlot && !edited && localEntry && localEntry.revision === source.revision
+    && hlDraftMatchesSource(localEntry, source, refs, hlReadCachedAttachments(topicId))
+    ? localEntry : null;
+  const trackSending = Boolean(sameSlot || sameEntry);
+  if (trackSending && (slot?.sending || hlTopicSending(topicId))) return false;
+  const scheduled = trackSending && hlCancelDraftSave(topicId);
+  if (sameSlot) slot.sending = true;
+  if (trackSending) hlMarkTopicSending(topicId, true);
   const body = { content: hlComposeBody(picked.content.trim(), refs) };
   const files = hlAttachmentsInText(source.attachments, raw);
   if (files.length) body.attachments = files.map(function (file) { return file.path; });
   if (source.replyTo) body.replyTo = source.replyTo;
   else if (source.quote) body.quote = source.quote;
-  return hlDraftWrite(topicId, async function () {
-    let sent, revision;
-    try {
-      revision = sameDraft && !edited ? await hlDraftRevision(t, slot) : source.revision;
-      sent = await hlSendDraftPayload(topicId, body, revision, picked.directories);
-    } catch (error) {
-      if (scheduled && slot.edit === edit) scheduled();
-      throw error;
-    }
-    const sameRevision = slot && (slot.revision ?? 0) === (revision ?? 0);
-    if (sent.draft) {
-      hlRestoreDraftAttachments(topicId, sent.draft);
-      if (sameRevision) {
-        slot.revision = sent.draft.revision;
-        slot.replyTo = null;
-        slot.quote = null;
-        slot.refs = [];
+  const editBeforeQueue = slot?.edit;
+  try {
+    return hlDraftWrite(topicId, async function () {
+      try {
+        const edit = slot?.edit;
+        const currentTopic = HL.topic?.id === topicId ? HL.topic : null;
+        const currentSlot = currentTopic && hlDraftSlot(currentTopic);
+        const currentEntry = HL.drafts.find(function (d) { return typeof d !== 'string' && d.topicId === topicId; }) || null;
+        const currentSameSlot = Boolean(sameSlot && hlDraftMatchesSource(slot, source, refs, t.attach)
+          && (!currentEntry || (currentEntry.revision === (slot.revision ?? 0) && hlDraftMatchesSource(currentEntry, source, refs))));
+        const currentSameEntry = Boolean(sameEntry && currentEntry === sameEntry
+          && hlDraftMatchesSource(sameEntry, source, refs, hlReadCachedAttachments(topicId)));
+        if (!edited && !currentSameSlot && !currentSameEntry) {
+          const activeTopic = currentTopic || t;
+          const activeSlot = currentSlot || slot;
+          const activeMatches = Boolean(activeSlot && (activeSlot.revision ?? 0) === source.revision
+            && hlDraftMatchesSource(activeSlot, source, refs, activeTopic.attach)
+            && (!currentEntry || (currentEntry.revision === (activeSlot.revision ?? 0) && hlDraftMatchesSource(currentEntry, source, refs))));
+          const entryMatches = Boolean(currentEntry && currentEntry.revision === source.revision
+            && hlDraftMatchesSource(currentEntry, source, refs, hlReadCachedAttachments(topicId)));
+          if (!(activeSlot ? activeMatches : entryMatches)) {
+            if (scheduled) {
+              if (slot && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
+              else if (!slot) scheduled();
+            }
+            if (typeof toast === 'function') toast(tc('hl.composer.draftUpdated'));
+            render(true);
+            return false;
+          }
+        }
+        let sent, revision;
+        try {
+          if (currentSameSlot && !edited) revision = await hlDraftRevision(t, slot);
+          else if (currentSameEntry) revision = sameEntry.revision;
+          else revision = source.revision;
+          sent = await hlSendDraftPayload(topicId, body, revision, picked.directories);
+        } catch (error) {
+          if (currentSameSlot && hlClearDeletedDraftTarget(t, slot, null)) await hlDraftSchedule(t, t.text, { inQueue: true });
+          else if (scheduled) {
+            if (slot && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
+            else if (!slot) scheduled();
+          }
+          throw error;
+        }
+        const sameRevision = slot && (slot.revision ?? 0) === (revision ?? 0);
+        if (sent.draft) {
+          hlRestoreDraftAttachments(topicId, sent.draft);
+          if (sameRevision) {
+            slot.revision = sent.draft.revision;
+            if (slot.edit === edit) {
+              slot.replyTo = null;
+              slot.quote = null;
+              slot.refs = [];
+            }
+          }
+          if (!slot || slot.edit === edit) hlDraftUpsertLocal(topicId, '', sent.draft.revision, null, null, []);
+          if (!slot || (currentSameSlot && sameRevision && slot.edit === edit)) {
+            hlDropComposeRefs(topicId, refs.map(function (ref) { return ref.id; }));
+          }
+        } else if (currentSameSlot && sameRevision) {
+          delete slot.revision;
+        }
+        if (currentSameSlot && sameRevision && slot.edit === edit) {
+          slot.text = '';
+          t.text = '';
+          t.attach = [];
+          t.topicRefs?.clear();
+          if (HL.topic === t) {
+            HU.floor = null;
+            HU.quote = '';
+            hlComposerSyncInput();
+          }
+        }
+        return true;
+      } finally {
+        if (sameSlot) slot.sending = false;
+        if (trackSending) hlMarkTopicSending(topicId, false);
       }
-      if (!slot || slot.edit === edit) hlDraftUpsertLocal(topicId, '', sent.draft.revision, null, null, []);
-      if (!slot || (sameDraft && sameRevision && slot.edit === edit)) {
-        hlDropComposeRefs(topicId, refs.map(function (ref) { return ref.id; }));
-      }
-    } else if (sameDraft && sameRevision) {
-      delete slot.revision;
-    }
-    if (sameDraft && sameRevision && slot.edit === edit) {
-      slot.text = '';
-      t.text = '';
-      t.attach = [];
-      t.topicRefs?.clear();
-      if (HL.topic === t) {
-        HU.floor = null;
-        HU.quote = '';
-        hlComposerSyncInput();
-      }
-    }
-    return true;
-  }).finally(function () {
-    if (sameDraft) slot.sending = false;
-  });
+    });
+  } catch (error) {
+    if (sameSlot) slot.sending = false;
+    if (trackSending) hlMarkTopicSending(topicId, false);
+    throw error;
+  }
+}
+function hlClearDeletedDraftTarget(t, slot, floor) {
+  let cleared = false;
+  if (slot.replyTo && (HL_DELETED.has(slot.replyTo) || (floor?.thread && HL_DELETED.has(floor.thread)))) {
+    slot.replyTo = null;
+    if (HL.topic === t && HU.floor && (HL_DELETED.has(HU.floor.mid) || HL_DELETED.has(HU.floor.thread))) HU.floor = null;
+    cleared = true;
+  }
+  if (slot.quote && HL_DELETED.has(slot.quote)) {
+    slot.quote = null;
+    if (HL.topic === t && HU.quote && HL_DELETED.has(HU.quote)) HU.quote = '';
+    cleared = true;
+  }
+  if (HL.topic === t) {
+    const nextReply = HU.floor ? (HU.floor.mid || HU.floor.thread || null) : null;
+    const nextQuote = !nextReply && HU.quote ? HU.quote : null;
+    if ((slot.replyTo || null) !== nextReply || (slot.quote || null) !== nextQuote) cleared = true;
+  }
+  return cleared;
 }
 function hlComposerSend(t, floor, quote, refs, source) {
   const slot = hlDraftSlot(t);
   if (slot.sending) return;
-  const el = document.getElementById(HL_COMPOSE_INPUT);
-  const raw = source ?? el?.value ?? t.text ?? '';
-  const picked = hlTakeDirectories(raw);
-  const content = hlSerializeTopicMarks(picked.content.trim(), t, false);
-  const files = (t.attach || []).map(function (a) { return a.path; });
-  if (!content && !files.length && !refs.length && !picked.directories.length) return;
-  const body = { content: hlComposeBody(content, refs) };
-  if (files.length) body.attachments = files;
-  if (floor) body.replyTo = floor.mid || floor.thread;
-  else if (quote) body.quote = quote;
+  const checkRaw = source ?? document.getElementById(HL_COMPOSE_INPUT)?.value ?? t.text ?? '';
+  const checkPicked = hlTakeDirectories(checkRaw);
+  const checkContent = hlSerializeTopicMarks(checkPicked.content.trim(), t, false);
+  const checkFiles = (t.attach || []).map(function (a) { return a.path; });
+  if (!checkContent && !checkFiles.length && !(refs || []).length && !checkPicked.directories.length) return;
   hlComposerPickerClose(HL_COMPOSE_INPUT);
-  const edit = slot.edit, scheduled = hlCancelDraftSave(t.id);
-  return hlWithSendLock(slot, 'sending', () => hlDraftWrite(t.id, async function () {
-    let sent;
+  const editBeforeQueue = slot.edit, scheduled = hlCancelDraftSave(t.id);
+  let shouldLoad = false;
+  return hlWithSendLock(slot, 'sending', () => {
+    hlMarkTopicSending(t.id, true);
     try {
-      const revision = await hlDraftRevision(t, slot);
-      sent = await hlSendDraftPayload(t.id, body, revision, picked.directories);
+      return hlDraftWrite(t.id, async function () {
+        try {
+          const active = HL.topic === t;
+          const sendFloor = active ? HU.floor : (slot.replyTo ? { thread: floor?.thread || slot.replyTo, mid: slot.replyTo } : null);
+          const sendQuote = !sendFloor ? (active ? HU.quote : (slot.quote || '')) : '';
+          const sendRefs = (active ? hlComposeRefs(t.id) : (slot.refs || refs || [])).slice();
+          const raw = source ?? (active ? document.getElementById(HL_COMPOSE_INPUT)?.value : undefined) ?? t.text ?? '';
+          const picked = hlTakeDirectories(raw);
+          const content = hlSerializeTopicMarks(picked.content.trim(), t, false);
+          const files = (t.attach || []).map(function (a) { return a.path; });
+          if (!content && !files.length && !sendRefs.length && !picked.directories.length) return;
+          const body = { content: hlComposeBody(content, sendRefs) };
+          if (files.length) body.attachments = files;
+          if (sendFloor) body.replyTo = sendFloor.mid || sendFloor.thread;
+          else if (sendQuote) body.quote = sendQuote;
+          const edit = slot.edit;
+          let sent;
+          try {
+            const revision = await hlDraftRevision(t, slot);
+            sent = await hlSendDraftPayload(t.id, body, revision, picked.directories);
+          } catch (error) {
+            if (hlClearDeletedDraftTarget(t, slot, sendFloor)) await hlDraftSchedule(t, t.text, { inQueue: true });
+            else if (scheduled && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
+            if (HL.topic === t) shouldLoad = true;
+            hlFail(error);
+            return;
+          }
+          if (sent.draft) {
+            slot.revision = sent.draft.revision;
+            if (slot.edit === edit) {
+              slot.replyTo = null;
+              slot.quote = null;
+              slot.refs = [];
+            }
+          } else delete slot.revision;
+          if (slot.edit === edit) {
+            hlDropComposeRefs(t.id, sendRefs.map(function (ref) { return ref.id; }));
+            slot.text = t.text = '';
+            t.attach = [];
+            t.topicRefs?.clear();
+            if (sent.draft) {
+              hlRestoreDraftAttachments(t.id, sent.draft);
+              hlDraftUpsertLocal(t.id, '', sent.draft.revision, null, null, []);
+            }
+            if (HL.topic === t) {
+              if (sendFloor && (HU.floor?.mid || HU.floor?.thread) === body.replyTo) HU.floor = null;
+              else if (sendQuote && HU.quote === sendQuote) HU.quote = '';
+              hlComposerLoad();
+              shouldLoad = true;
+            }
+          }
+          if (HL.topic === t && hlEffectiveMain(t.id) !== HL_CONVERSATION.id) hlRevealStream(t.id);
+        } finally {
+          slot.sending = false;
+          hlMarkTopicSending(t.id, false);
+        }
+      });
     } catch (error) {
-      if (scheduled && slot.edit === edit) scheduled();
-      hlFail(error);
-      return;
+      hlMarkTopicSending(t.id, false);
+      throw error;
     }
-    if (sent.draft) {
-      slot.revision = sent.draft.revision;
-      slot.replyTo = null;
-      slot.quote = null;
-      slot.refs = [];
-    } else delete slot.revision;
-    hlDropComposeRefs(t.id, refs.map(function (ref) { return ref.id; }));
-    if (slot.edit === edit) {
-      slot.text = t.text = '';
-      t.attach = [];
-      t.topicRefs?.clear();
-      if (sent.draft) {
-        hlRestoreDraftAttachments(t.id, sent.draft);
-        hlDraftUpsertLocal(t.id, '', sent.draft.revision, null, null, []);
-      }
-      if (HL.topic === t) {
-        if (floor && (HU.floor?.mid || HU.floor?.thread) === body.replyTo) HU.floor = null;
-        else if (quote && HU.quote === quote) HU.quote = '';
-        hlComposerLoad();
-      }
-    }
-    if (HL.topic === t && hlEffectiveMain(t.id) !== HL_CONVERSATION.id) hlRevealStream(t.id);
-  }));
+  }).finally(function () {
+    if (shouldLoad && HL.topic === t) hlComposerLoad();
+  });
 }
 function hlSaveComposerText(input, text) {
   const draft = hlComposerDraft();
+  if (hlComposerSending(draft)) return;
   if (draft) {
     draft.text = text;
     hlDraftSchedule(draft, text);
@@ -2929,15 +3056,56 @@ function hlSaveComposerText(input, text) {
     localStorage.setItem('hostlet.newDraft', hlSerializeTopicMarks(text, null, true));
   }
 }
-function hlAddDraftAttachment(topic, input, attachment) {
-  topic.attach.push(attachment);
-  hlStageDraftAttachments(topic.id, [attachment], (hlDraftSlot(topic).revision ?? 0) + 1);
-  const mark = hlFileMark(attachment.name) + ' ';
-  if (HL.topic === topic) hlInsert(input, mark, null);
-  else {
-    topic.text += mark;
-    hlDraftSchedule(topic, topic.text);
+function hlAddDraftAttachment(topicOrId, input, attachment) {
+  const topicId = typeof topicOrId === 'string' ? topicOrId : topicOrId?.id;
+  if (!topicId) return;
+  const live = HL.topic?.id === topicId ? HL.topic : null;
+  if (live && !hlComposerSending(live) && !hlDraftWrites.has(topicId)) {
+    live.attach.push(attachment);
+    hlStageDraftAttachments(topicId, [attachment], (hlDraftSlot(live).revision ?? 0) + 1);
+    hlInsert(input, hlFileMark(attachment.name) + ' ', null);
+    return;
   }
+  hlDraftFlushTopic(topicId);
+  return hlDraftWrite(topicId, async function () {
+    if (hlTopicSending(topicId)) {
+      hlAddDraftAttachment(topicId, input, attachment);
+      return;
+    }
+    const active = HL.topic?.id === topicId ? HL.topic : null;
+    if (active) {
+      active.attach.push(attachment);
+      hlStageDraftAttachments(topicId, [attachment], (hlDraftSlot(active).revision ?? 0) + 1);
+      hlInsert(input, hlFileMark(attachment.name) + ' ', null);
+      return;
+    }
+    const mark = hlFileMark(attachment.name) + ' ';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (hlTopicSending(topicId)) {
+        hlAddDraftAttachment(topicId, input, attachment);
+        return;
+      }
+      const latest = await hlFetch('GET', '/api/topics/' + topicId + '/draft');
+      if (hlTopicSending(topicId)) {
+        hlAddDraftAttachment(topicId, input, attachment);
+        return;
+      }
+      const revision = latest?.revision ?? 0;
+      const nextText = (latest?.text || '') + mark;
+      const replyTo = latest?.replyTo && !HL_DELETED.has(latest.replyTo) ? latest.replyTo : null;
+      const quote = !replyTo && latest?.quote && !HL_DELETED.has(latest.quote) ? latest.quote : null;
+      const refs = Array.isArray(latest?.refs) ? latest.refs.slice() : [];
+      hlStageDraftAttachments(topicId, [attachment], revision + 1);
+      const saved = await hlFetch('PUT', '/api/topics/' + topicId + '/draft', {
+        revision: revision, text: nextText, replyTo: replyTo, quote: quote, refs: refs,
+      });
+      if (!saved?.conflict) {
+        hlDraftUpsertLocal(topicId, nextText, saved.revision, saved.replyTo ?? replyTo, saved.quote ?? quote, Array.isArray(saved.refs) ? saved.refs : refs);
+        render(true);
+        return;
+      }
+    }
+  }).catch(hlFail);
 }
 async function hlStoreDraftFile(topicId, source) {
   const path = '/api/topics/' + topicId + '/attachments';
@@ -2954,10 +3122,13 @@ async function hlStoreDraftFile(topicId, source) {
     { headers: { 'content-type': 'application/octet-stream' }, body: file });
 }
 function hlAddComposerFiles(input, sources) {
-  if (!sources.length) return;
+  if (!sources.length || hlComposerSending(HL.topic)) return;
   const put = function (t) {
+    const topicId = t.id;
     return Promise.all(sources.map(function (source) {
-      return hlStoreDraftFile(t.id, source).then(function (attachment) { hlAddDraftAttachment(t, input, attachment); });
+      return hlStoreDraftFile(topicId, source).then(function (attachment) {
+        return hlAddDraftAttachment(topicId, input, attachment);
+      });
     })).catch(hlFail);
   };
   if (HL.topic) return put(HL.topic);
@@ -2966,9 +3137,10 @@ function hlAddComposerFiles(input, sources) {
 }
 A.hlAttach = async function (d) {
   const draft = hlComposerDraft(), parent = HU.newParent, from = HU.newFrom;
+  if (hlComposerSending(draft)) return;
   try {
     const sources = await hlPickFileSources({ title: tc('hl.pdl.s163'), multiple: true });
-    if (hlComposerDraft() !== draft || (!draft && (HU.newParent !== parent || HU.newFrom !== from))) return;
+    if (hlComposerDraft() !== draft || hlComposerSending(draft) || (!draft && (HU.newParent !== parent || HU.newFrom !== from))) return;
     return hlAddComposerFiles(d.input, sources);
   } catch (error) { hlFail(error); }
 };
@@ -2981,9 +3153,10 @@ function hlTransferredFileSources(transfer, trusted) {
 }
 A.hlComposerDir = function (d) {
   const draft = hlComposerDraft(), parent = HU.newParent, from = HU.newFrom;
+  if (hlComposerSending(draft)) return;
   return hlDirPick(tc('hl.composer.pickDir'), function (path) {
     const el = document.getElementById(d.input);
-    if (!el || el.disabled || hlComposerDraft() !== draft) return;
+    if (!el || el.disabled || hlComposerDraft() !== draft || hlComposerSending(draft)) return;
     if (!draft && (HU.newParent !== parent || HU.newFrom !== from)) return;
     if (hlDirectoryMarks(el.value).some(function (mark) { return mark.path === path; })) {
       focusField(d.input);
@@ -3004,6 +3177,7 @@ function hlDraftMarks(draft, text) {
 }
 /* Remove references to dropped files. Text just inserted into the selection is kept literally. */
 function hlRemoveAttachments(draft, el, removed, text, caret, insertedFrom = caret) {
+  if (hlComposerSending(draft)) return;
   const files = draft.attach.map(function (a) { return a.path; });
   let from = 0, nextCaret = caret, result = '';
   for (const mark of hlDraftMarks(draft, text)) {
@@ -3064,6 +3238,7 @@ function hlReplaceComposerRange(el, from, to, insert, removed) {
 function hlComposerCopy(e) {
   const el = e.target;
   if (!hlIsComposer(el.id)) return;
+  if (e.type === 'cut' && hlComposerSending(hlComposerDraft(el.id))) { e.preventDefault(); return; }
   const marks = hlDraftMarkSelection(el);
   const start = el.selectionStart, end = el.selectionEnd, text = el.value.slice(start, end);
   if (!e.clipboardData) return;
@@ -3085,6 +3260,7 @@ function hlReplaceDraftSelection(e, text, marks, stripMentionMarks) {
 function hlComposerBeforeInput(e) {
   const el = e.target;
   if (!hlIsComposer(el.id) || e.isComposing) return;
+  if (hlComposerSending(hlComposerDraft(el.id))) { if (e.cancelable) e.preventDefault(); return; }
   if (e.inputType.startsWith('insert')) {
     const marks = hlDraftMarkSelection(el), text = e.inputType === 'insertLineBreak' ? '\n' : e.data;
     if (e.cancelable && text != null) hlReplaceDraftSelection(e, text, marks);
@@ -3157,6 +3333,7 @@ document.addEventListener('scroll', function (e) {
 function hlComposerPaste(e) {
   const el = e.target, clip = e.clipboardData;
   if (!hlIsComposer(el.id) || !clip) return;
+  if (hlComposerSending(hlComposerDraft(el.id))) { e.preventDefault(); return; }
   if (clip.files.length) { e.preventDefault(); hlAddComposerFiles(el.id, hlTransferredFileSources(clip, e.isTrusted)); return; }
   const text = clip.getData('text/plain');
   if (text) hlReplaceDraftSelection(e, text, hlDraftMarkSelection(el), text.includes(HL_MENTION_MARK));
@@ -3166,11 +3343,12 @@ document.addEventListener('dragover', function (e) { if (S.route === 'chat' && e
 document.addEventListener('drop', function (e) {
   if (S.route !== 'chat' || !e.dataTransfer || !e.dataTransfer.files.length) return;
   e.preventDefault();
+  if (hlComposerSending(HL.topic)) return;
   hlAddComposerFiles(HL_COMPOSE_INPUT, hlTransferredFileSources(e.dataTransfer, e.isTrusted));
 });
 /* Two ways to answer a message. Both edit the same channel draft and only update its delivery target. */
 function hlSyncDraftTarget(t) {
-  if (!t) return;
+  if (!t || hlComposerSending(t)) return;
   const slot = hlDraftSlot(t);
   const nextReply = HU.floor ? (HU.floor.mid || HU.floor.thread || null) : null;
   const nextQuote = !nextReply && HU.quote ? HU.quote : null;
@@ -3179,9 +3357,60 @@ function hlSyncDraftTarget(t) {
   if (!t.text && !refs.length && !slot.replyTo && !slot.quote) return;
   hlDraftSchedule(t, t.text, { immediate: true });
 }
+function hlDropDeletedDraftTarget(topicOrId) {
+  const topic = topicOrId && typeof topicOrId === 'object' ? topicOrId : null;
+  const topicId = topic ? topic.id : topicOrId;
+  if (!topicId) return;
+  const initialSlot = topic && hlDraftSlot(topic);
+  const initialEdit = initialSlot?.edit;
+  const clearedReply = initialSlot?.replyTo || null;
+  const clearedQuote = initialSlot?.quote || null;
+  if (topic && !hlComposerSending(topic) && !hlDraftWrites.has(topicId)) {
+    hlSyncDraftTarget(topic);
+    return;
+  }
+  return hlDraftWrite(topicId, async function () {
+    const active = HL.topic?.id === topicId ? HL.topic : null;
+    if (active) {
+      const slot = hlDraftSlot(active);
+      if (hlClearDeletedDraftTarget(active, slot, null)) {
+        await hlDraftSchedule(active, active.text, { inQueue: true });
+      }
+      return;
+    }
+    if (initialSlot && !initialSlot.replyTo && !initialSlot.quote) return;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const latest = await hlFetch('GET', '/api/topics/' + topicId + '/draft');
+      const hasReply = Boolean(latest?.replyTo && (HL_DELETED.has(latest.replyTo) || (clearedReply && latest.replyTo === clearedReply)));
+      const hasQuote = Boolean(!latest?.replyTo && latest?.quote && (HL_DELETED.has(latest.quote) || (clearedQuote && latest.quote === clearedQuote)));
+      if (!hasReply && !hasQuote) return;
+      const revision = latest?.revision ?? 0;
+      const text = latest?.text || '';
+      const replyTo = hasReply ? null : (latest?.replyTo || null);
+      const quote = hasQuote ? null : (!replyTo && latest?.quote ? latest.quote : null);
+      const refs = Array.isArray(latest?.refs) ? latest.refs.slice() : [];
+      const saved = await hlFetch('PUT', '/api/topics/' + topicId + '/draft', {
+        revision: revision, text: text, replyTo: replyTo, quote: quote, refs: refs,
+      });
+      if (!saved?.conflict) {
+        if (initialSlot && (initialSlot.revision ?? 0) <= saved.revision) {
+          initialSlot.revision = saved.revision;
+          if (initialSlot.edit === initialEdit) {
+            initialSlot.replyTo = saved.replyTo ?? null;
+            initialSlot.quote = saved.quote ?? null;
+            initialSlot.refs = Array.isArray(saved.refs) ? saved.refs.slice() : refs;
+          }
+        }
+        hlDraftUpsertLocal(topicId, text, saved.revision, saved.replyTo ?? replyTo, saved.quote ?? quote, Array.isArray(saved.refs) ? saved.refs : refs);
+        render(true);
+        return;
+      }
+    }
+  }).catch(function () {});
+}
 function hlSetReplyTarget(mid) {
   const t = HL.topic, m = t && t.messages.find(function (x) { return x.id === mid; });
-  if (!t || !m || hlTopicViewSpec(t.id)?.composer === false) return;
+  if (!t || !m || hlComposerSending(t) || hlTopicViewSpec(t.id)?.composer === false) return;
   hlComposerPickerClose();
   HU.quote = '';
   HU.floor = { thread: hlFloorKeyOf(m), mid: mid };
@@ -3196,6 +3425,7 @@ function hlOpenReply(mid) {
 }
 A.hlReply = function (d) { hlOpenReply(d.mid); };
 A.hlFloorClear = function () {
+  if (hlComposerSending(HL.topic)) return;
   HU.floor = null;
   hlComposerPickerClose();
   hlSyncDraftTarget(HL.topic);
@@ -3203,6 +3433,7 @@ A.hlFloorClear = function () {
   focusField(HL_COMPOSE_INPUT);
 };
 A.hlQuote = function (d) {
+  if (hlComposerSending(HL.topic)) return;
   hlComposerPickerClose();
   HU.floor = null;
   HU.quote = d.mid;
@@ -3211,6 +3442,7 @@ A.hlQuote = function (d) {
   focusField(HL_COMPOSE_INPUT);
 };
 A.hlQuoteClear = function () {
+  if (hlComposerSending(HL.topic)) return;
   HU.quote = '';
   hlSyncDraftTarget(HL.topic);
   render(true);
@@ -4348,6 +4580,7 @@ function hlComposerPickerClose(input) {
 /* An attachment or a candidate goes at the caret. Picking replaces the @… or #… being typed. */
 function hlInsert(input, text, from) {
   const draft = hlComposerDraft(input), el = document.getElementById(input);
+  if (hlComposerSending(draft)) return;
   if (el && from == null) hlDraftMarkSelection(el);
   const v = el ? el.value : draft ? draft.text : HU.newText, caret = el && el.selectionStart != null ? el.selectionStart : v.length, start = from == null ? caret : from;
   if (text.includes(HL_MENTION_MARK) && /[a-z0-9_]/i.test(v.charAt(start - 1))) text = ' ' + text;
@@ -4509,31 +4742,44 @@ function hlDraftSchedule(topic, text, opts) {
   const entry = hlDraftUpsertLocal(topic.id, stored, slot.revision ?? 0, replyTo, quote, refs);
   if (entry) entry.pending = true;
   hlCancelDraftSave(topic.id);
-  const save = function () {
-    hlCancelDraftSave(topic.id);
-    return hlDraftWrite(topic.id, async function () {
-      if (slot.edit !== edit) return;
-      const revision = await hlDraftRevision(topic, slot);
-      if (revision === undefined || slot.edit !== edit) return;
-      if (topic.attach?.length) {
-        hlStageDraftAttachments(topic.id, hlAttachmentsInText(topic.attach, stored), revision + 1);
-      }
-      const saved = await hlFetch('PUT', '/api/topics/' + topic.id + '/draft', {
-        revision: revision, text: stored, replyTo: replyTo, quote: quote, refs: refs,
-      });
-      if (saved.conflict) return;
-      slot.revision = saved.revision;
+  const write = async function () {
+    if (slot.edit !== edit) return;
+    const revision = await hlDraftRevision(topic, slot);
+    if (revision === undefined || slot.edit !== edit) return;
+    if (topic.attach?.length) {
+      hlStageDraftAttachments(topic.id, hlAttachmentsInText(topic.attach, stored), revision + 1);
+    }
+    const saved = await hlFetch('PUT', '/api/topics/' + topic.id + '/draft', {
+      revision: revision, text: stored, replyTo: replyTo, quote: quote, refs: refs,
+    });
+    if (saved.conflict) return;
+    slot.revision = saved.revision;
+    if (slot.edit === edit) {
       slot.replyTo = saved.replyTo ?? null;
       slot.quote = saved.quote ?? null;
       slot.refs = Array.isArray(saved.refs) ? saved.refs.slice() : refs;
-      if (entry) entry.revision = saved.revision;
-    }).finally(function () { if (entry) delete entry.pending; }).catch(function () {});
+    }
+    if (entry && entry.revision < saved.revision) entry.revision = saved.revision;
+    const currentEntry = HL.drafts.find(function (d) { return typeof d !== 'string' && d.topicId === topic.id; });
+    if (currentEntry && currentEntry.pending && currentEntry.revision < saved.revision) {
+      currentEntry.revision = saved.revision;
+    }
   };
-  if (opts?.immediate) {
-    save();
-    return;
-  }
+  const run = function () {
+    return (opts?.inQueue ? write() : hlDraftWrite(topic.id, write))
+      .finally(function () { if (entry) delete entry.pending; })
+      .catch(function () {});
+  };
+  if (opts?.inQueue) return run();
+  const save = function () {
+    hlCancelDraftSave(topic.id);
+    return run();
+  };
+  if (opts?.immediate) return save();
   hlDraftSaves.set(topic.id, { save: save, timer: setTimeout(save, 600) });
+}
+function hlDraftHasPendingSave(topicId) {
+  return hlDraftSaves.has(topicId);
 }
 function hlDraftFlushTopic(topicId) {
   hlDraftSaves.get(topicId)?.save();
@@ -4566,16 +4812,28 @@ function hlRefreshDraftEntries(signal) {
   });
 }
 function hlDraftClearNow(topicId) {
-  hlCancelDraftSave(topicId);
-  hlDraftUpsertLocal(topicId, '', Infinity, null, null, []);
-  hlAttachKeep(topicId, []);
-  delete HU.composeRefs[topicId];
-  const t = HL.topic?.id === topicId ? HL.topic : null, slot = t && hlDraftSlot(t), edit = slot?.edit;
+  const wasSending = hlTopicSending(topicId);
+  const initialTopic = !wasSending && HL.topic?.id === topicId ? HL.topic : null;
+  const initialSlot = initialTopic && hlDraftSlot(initialTopic);
+  const initialEdit = initialSlot?.edit;
+  if (!wasSending) {
+    hlCancelDraftSave(topicId);
+    hlDraftUpsertLocal(topicId, '', Infinity, null, null, []);
+    hlAttachKeep(topicId, []);
+    delete HU.composeRefs[topicId];
+  }
   return hlDraftWrite(topicId, async function () {
+    const t = wasSending ? (HL.topic?.id === topicId ? HL.topic : null) : initialTopic;
+    const slot = wasSending ? (t && hlDraftSlot(t)) : initialSlot;
+    const edit = wasSending ? slot?.edit : initialEdit;
+    if (wasSending) hlCancelDraftSave(topicId);
     await hlFetch('DELETE', '/api/topics/' + topicId + '/draft');
-    if (slot) {
-      delete slot.revision;
-      if (slot.edit === edit) {
+    if (slot) delete slot.revision;
+    if (!slot || slot.edit === edit) {
+      hlDraftUpsertLocal(topicId, '', Infinity, null, null, []);
+      hlAttachKeep(topicId, []);
+      delete HU.composeRefs[topicId];
+      if (slot) {
         slot.text = '';
         slot.replyTo = null;
         slot.quote = null;
@@ -4601,7 +4859,12 @@ function hlRunners(live, name) {
 }
 A.hlStopOne = function (d) { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + t.id + '/stop', { memberId: d.id }).catch(hlFail); };
 function hlComposerTyped(e) {
-  const ta = e.target;
+  const ta = e.target, draft = hlComposerDraft();
+  if (hlComposerSending(draft)) {
+    ta.value = draft ? (draft.text || '') : HU.newText;
+    hlPaintDraftMarks(ta);
+    return;
+  }
   hlSaveComposerText(ta.id, ta.value);
   hlPaintDraftMarks(ta);
   hlCheckComposerPicker(ta, e);

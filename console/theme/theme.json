@@ -1120,7 +1120,8 @@
      "usingTool": "正在用 {0}",
      "thinking": "正在想",
      "replying": "正在回复",
-     "stopWho": "停下 {0}"
+     "stopWho": "停下 {0}",
+     "draftUpdated": "草稿已更新，本次未发送，请确认后重发"
     },
     "theme": {
      "mode": "明暗模式",
@@ -2703,7 +2704,8 @@
      "usingTool": "using {0}",
      "thinking": "thinking",
      "replying": "replying",
-     "stopWho": "Stop {0}"
+     "stopWho": "Stop {0}",
+     "draftUpdated": "Draft updated. Nothing was sent; review and send again."
     },
     "theme": {
      "mode": "Color mode",
