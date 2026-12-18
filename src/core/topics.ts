@@ -227,6 +227,8 @@ export interface TopicOwnership {
   bind(id: string, plugin: string | null): Topic;
   /** `by` of the change that produced the topic's current archive, if archived. */
   archivedBy(id: string): string | undefined;
+  /** Replace a host-generated placeholder title with an auto-extracted excerpt, keeping `autoTitle: true`. */
+  autoTitle(id: string, title: string): Topic;
 }
 const ownerships = new WeakMap<Topics, TopicOwnership>();
 export const topicOwnership = (topics: Topics): TopicOwnership => {
@@ -355,10 +357,13 @@ export function topicsPlugin(home: Home): Plugin {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         const file = join(root, entry.name, 'topic.json');
         if (entry.isDirectory() && existsSync(file)) {
-          const { trashChangeId, plugin, system, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string };
+          const { trashChangeId, plugin, system, autoTitle, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string };
           if (trashChangeId) trashChanges.set(entry.name, trashChangeId);
-          all.set(entry.name, ownedTopic({ ...stored, caps: stored.caps ?? {}, view: stored.view ?? null, archivedAt: stored.archivedAt ?? null,
-            deletedAt: stored.deletedAt ?? null, id: entry.name, dir: dirOf(entry.name) }, { plugin, system: system === true }));
+          all.set(entry.name, ownedTopic({
+            ...stored, ...(autoTitle === true ? { autoTitle: true as const } : {}),
+            caps: stored.caps ?? {}, view: stored.view ?? null, archivedAt: stored.archivedAt ?? null,
+            deletedAt: stored.deletedAt ?? null, id: entry.name, dir: dirOf(entry.name),
+          }, { plugin, system: system === true }));
         }
       }
       const index = makeTopicIndex(store, all.values());
@@ -450,7 +455,7 @@ export function topicsPlugin(home: Home): Plugin {
         if (parent.archivedAt !== null) throw new HttpError(409, `父主题「${parent.title}」已归档`);
       };
       /** Apply a change to one topic and return the resulting log entry. */
-      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string) => {
+      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string, opts?: { keepAutoTitle?: boolean }) => {
         const patch: Partial<Editable> = rawPatch.view !== undefined ? { ...rawPatch, view: normalizeView(rawPatch.view) } : rawPatch;
         if (patch.parentId !== undefined && patch.parentId !== null) {
           checkParent(patch.parentId);
@@ -464,13 +469,18 @@ export function topicsPlugin(home: Home): Plugin {
           (before as Record<string, unknown>)[key] = topic[key] ?? null;
           (after as Record<string, unknown>)[key] = patch[key];
         }
-        if (!Object.keys(after).length) return;
+        const clearAutoTitle = !opts?.keepAutoTitle && patch.title !== undefined && topic.autoTitle === true;
+        if (!Object.keys(after).length && !clearAutoTitle) return;
         const orderChanged = ['title', 'tags', 'parentId', 'pinned'].some((key) => key in after);
         const prior = orderChanged ? ownedTopic({ ...topic }) : undefined;
         const commit = () => {
-          save(ownedTopic({ ...topic, ...after }));
+          const next = clearAutoTitle
+            ? (() => { const { autoTitle: _drop, ...rest } = topic; return ownedTopic({ ...rest, ...after }); })()
+            : ownedTopic({ ...topic, ...after });
+          save(next);
           Object.assign(topic, after);
-          const entry = record(topic.id, before, after, by);
+          if (clearAutoTitle) delete topic.autoTitle;
+          const entry = Object.keys(after).length ? record(topic.id, before, after, by) : undefined;
           announce(topic, { before, prior });
           if ('title' in after) ctx.runtime.emit('address.changed', { addresses: [address.topic(topic.id)] });
           return entry;
@@ -681,7 +691,7 @@ export function topicsPlugin(home: Home): Plugin {
         const title = input.title?.trim() ?? '';
         const refs = normalizeRefs(id, input.refs ?? [], []);
         const topic: Topic = {
-          id, title: title || UNTITLED, parentId: null, tags: input.tags ?? [], refs,
+          id, title: title || UNTITLED, ...(title ? {} : { autoTitle: true as const }), parentId: null, tags: input.tags ?? [], refs,
           pinned: input.pinned ?? false, caps: {}, view: input.view ? normalizeView(input.view) : null, dir: dirOf(id), createdAt: now, lastActiveAt: now, archivedAt: null, deletedAt: null,
           ...(input.defaultMember ? { defaultMember: input.defaultMember } : {}),
         };
@@ -765,8 +775,8 @@ export function topicsPlugin(home: Home): Plugin {
           const source = input as Record<string, unknown>;
           const picked: Record<string, unknown> = {};
           for (const key of TOPIC_PATCH_KEYS) if (Object.hasOwn(source, key)) picked[key] = source[key];
-          const { refs, ...patch } = picked as TopicPatch;
-          const title = patch.title?.trim();
+          const { refs, title: rawTitle, ...patch } = picked as TopicPatch;
+          const title = rawTitle?.trim();
           const who = { ...(patch.members !== undefined ? { members: [...new Set((patch.members ?? []).map(String))] } : {}), ...(patch.defaultMember !== undefined ? { defaultMember: String(patch.defaultMember ?? '') } : {}) };
           const edited = change(topic, {
             ...patch, ...who, ...(title ? { title } : {}),
@@ -970,6 +980,13 @@ export function topicsPlugin(home: Home): Plugin {
           const topic = all.get(id);
           if (!topic || topic.archivedAt === null) return undefined;
           return currentArchives().get(id)?.by;
+        },
+        autoTitle(id, title) {
+          const topic = needActive(id);
+          const trimmed = title.trim();
+          if (!trimmed || topic.autoTitle !== true) return topic;
+          change(topic, { title: trimmed }, 'owner', { keepAutoTitle: true });
+          return topic;
         },
       });
       ctx.hook('address.labels', ({ addresses }) => {

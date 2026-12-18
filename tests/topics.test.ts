@@ -539,3 +539,84 @@ test('removing a topic removes what is under it, and undoing brings all of it ba
   void side;
   await t.close();
 });
+
+test('untitled topics keep autoTitle through first-message naming, prompt topic-tidy only on opening turns, and clear on explicit rename', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const parent = t.topics.create({ title: '父主题' });
+  const explicitUntitled = t.topics.create({ title: '新主题' });
+  assert.equal(parent.autoTitle, undefined);
+  assert.equal(explicitUntitled.autoTitle, undefined);
+  assert.equal('autoTitle' in JSON.parse(readFileSync(join(parent.dir, 'topic.json'), 'utf8')), false);
+
+  // Explicit title "新主题" is not overwritten by a person's message.
+  t.say(explicitUntitled.id, `${mention('ann')} 不应覆盖显式标题`);
+  await until(() => t.a2a.turns(explicitUntitled.id).some((turn) => turn.status === 'completed'), 'explicit title turn');
+  assert.equal(t.topics.get(explicitUntitled.id)?.title, '新主题');
+  assert.doesNotMatch(t.a2a.turns(explicitUntitled.id)[0]!.inputText, /标题提示：/);
+
+  // Untitled topic starts with autoTitle: true, keeps it after first-sentence auto naming and non-title updates.
+  const fresh = t.topics.create({});
+  assert.equal(fresh.title, '新主题');
+  assert.equal(fresh.autoTitle, true);
+  assert.equal(JSON.parse(readFileSync(join(fresh.dir, 'topic.json'), 'utf8')).autoTitle, true);
+
+  const sentence = '帮我看下新建主题标题没有自动改名的问题以及是否应该先查相似主题和归属父主题再处理后续';
+  t.say(fresh.id, `${mention('ann')} ${sentence}`);
+  await until(() => t.a2a.turns(fresh.id).some((turn) => turn.status === 'completed'), 'first auto-titled turn');
+  const expectedAutoTitle = sentence.slice(0, 40);
+  assert.equal(t.topics.get(fresh.id)?.title, expectedAutoTitle);
+  assert.equal(t.topics.get(fresh.id)?.autoTitle, true);
+
+  const firstInput = t.a2a.turns(fresh.id)[0]!.inputText;
+  assert.match(firstInput, /标题提示：当前标题为自动生成的临时标题，请先读 `topic-tidy` 完成新主题首轮整理/);
+
+  // topic_about (opening !== true) does not include the opening-only autoTitle hint.
+  const aboutText = await t.host.runtime.get('entry').say('topics.about', { id: fresh.id }, { member: ann });
+  assert.doesNotMatch(String(aboutText), /标题提示：/);
+
+  // Second turn in the same session does not repeat the opening hint.
+  t.say(fresh.id, `${mention('ann')} 继续`);
+  await until(() => t.a2a.turns(fresh.id).filter((turn) => turn.status === 'completed').length === 2, 'second turn');
+  assert.doesNotMatch(t.a2a.turns(fresh.id)[0]!.inputText, /标题提示：/);
+
+  // Updating other fields or passing blank title preserves autoTitle.
+  t.topics.update(fresh.id, { parentId: parent.id, tags: ['rfc'] });
+  t.topics.update(fresh.id, { title: '   ' });
+  assert.equal(t.topics.get(fresh.id)?.title, expectedAutoTitle);
+  assert.equal(t.topics.get(fresh.id)?.autoTitle, true);
+
+  // Confirming the exact same title explicitly still clears autoTitle without logging an empty tree entry.
+  const logBeforeConfirm = t.topics.log(1)[0]?.id;
+  t.topics.update(fresh.id, { title: expectedAutoTitle });
+  assert.equal(t.topics.get(fresh.id)?.autoTitle, undefined);
+  assert.equal('autoTitle' in JSON.parse(readFileSync(join(fresh.dir, 'topic.json'), 'utf8')), false);
+  assert.equal(t.topics.log(1)[0]?.id, logBeforeConfirm);
+
+  // After clearing autoTitle, a fresh session opening no longer gets the hint.
+  const seed = t.messages.publish({ topicId: fresh.id, from: { kind: 'member', id: 'owner' }, content: '新会话' });
+  const afterClear = (await t.host.runtime.serial('turn.init', {
+    topicId: fresh.id, turnId: 'turn_after_clear', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false,
+  })).join('\n\n');
+  assert.doesNotMatch(afterClear, /标题提示：/);
+
+  // English mode emits the English opening hint, and autoTitle survives host restart until renamed.
+  const enTopic = t.topics.create({});
+  await t.close(true);
+  const again = await testHost(t.home);
+  assert.equal(again.topics.get(enTopic.id)?.autoTitle, true);
+  assert.equal(again.topics.get(fresh.id)?.autoTitle, undefined);
+  again.config.set('settings', 'host.lang', 'en');
+  const annAgain = again.members.get(ann.id)!;
+  const enSeed = again.messages.publish({ topicId: enTopic.id, from: { kind: 'member', id: 'owner' }, content: 'hello' });
+  const enOpening = (await again.host.runtime.serial('turn.init', {
+    topicId: enTopic.id, turnId: 'turn_en_auto_title', member: annAgain, opening: true, trigger: enSeed, messages: [enSeed], addressed: [enSeed.id], append: false,
+  })).join('\n\n');
+  assert.match(enOpening, /Title note: this title was auto-generated as a placeholder; read `topic-tidy` first/);
+
+  // Explicit rename to a new title clears autoTitle and persists across disk.
+  again.topics.update(enTopic.id, { title: 'Proper English Title' });
+  assert.equal(again.topics.get(enTopic.id)?.autoTitle, undefined);
+  assert.equal('autoTitle' in JSON.parse(readFileSync(join(enTopic.dir, 'topic.json'), 'utf8')), false);
+  await again.close();
+});

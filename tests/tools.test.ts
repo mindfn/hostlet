@@ -442,16 +442,23 @@ test('a member is told which topic it is in and can move it, write the summary a
   assert.match(opening, /topic-tidy/);
   const first = await told();
   assert.match(first, /层级：第 1 层/);
+  assert.match(first, /标题提示：.*topic-tidy/);
   assert.ok(first.includes(top.dir), 'it is told where it works');
 
   const client = await mcp(t, top.id, ann.id);
+  const tidySkill = await client.tool('hostlet', 'skill_read', { name: 'topic-tidy' });
+  assert.match(tidySkill.text, /一句话新开主题的首轮整理/);
+  assert.match(tidySkill.text, /查找相似\/重合主题/);
+  assert.match(tidySkill.text, /确认并调整主题归属/);
+  assert.match(tidySkill.text, /优先改掉占位标题/);
   assert.match((await client.tool('hostlet', 'topic_tree')).text, new RegExp(`^- 新主题（${top.id}）$`, 'm'));
   await client.tool('hostlet', 'topic_update', { title: '从哪看产物', parentId: dev.id });
   const moved = t.topics.get(top.id)!;
-  assert.deepEqual([moved.title, moved.parentId], ['从哪看产物', dev.id]);
+  assert.deepEqual([moved.title, moved.parentId, moved.autoTitle], ['从哪看产物', dev.id, undefined]);
   assert.equal(t.topics.log(1)[0]?.by, ann.id, 'the change log says who did it');
   const now = await told();
   assert.match(now, /hostlet 开发 › 从哪看产物/);
+  assert.doesNotMatch(now, /标题提示：/);
   assert.ok(now.includes(`res:topic/${dev.id}/summary.md`), 'the opening points to the parent summary');
   assert.doesNotMatch(now, /做一个以主题为第一对象的宿主/, 'the opening does not inline the parent summary');
   const parentAbout = (await client.tool('hostlet', 'topic_about', { id: dev.id })).text;

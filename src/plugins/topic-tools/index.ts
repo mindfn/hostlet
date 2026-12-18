@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import type { Plugin } from 'hostlet/sdk';
+import type { ContextBlock, Plugin } from 'hostlet/sdk';
 
 /**
  * What makes a topic something members work in rather than a chat: a member is told how topics are used when its
@@ -13,6 +13,7 @@ export const topicToolsPlugin: Plugin = {
   about: '告诉成员主题怎么用：看和改主题树、写摘要、把事情交给别的主题；自带 skill topic-tidy。（主题工具在核心工具组 hostlet 里。）',
   group: '给成员的工具',
   start(ctx) {
+    const topics = ctx.get('topics');
     // How to organise something with topics, as a skill that comes with these tools.
     ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
 
@@ -26,6 +27,23 @@ export const topicToolsPlugin: Plugin = {
       }
       return '`summary.md` 是主题当前状态的快照，用 `topic_summary` 整段替换。\n'
         + '`artifacts/` 放正式产物，`attachments/` 放聊天附件，`tmp/` 放临时文件（整理见 `topic-tidy`）。';
+    });
+
+    ctx.note('topic.context', { title: '自动占位标题的首轮整理提示', when: '新会话首轮，且主题尚未显式命名时' });
+    ctx.hook('topic.context', ({ topicId, opening }): ContextBlock | undefined => {
+      if (opening !== true || topics.get(topicId)?.autoTitle !== true) return;
+      if (ctx.runtime.has('i18n') && ctx.get('i18n').lang() === 'en') {
+        return {
+          section: 'topic',
+          keep: true,
+          lines: ['Title note: this title was auto-generated as a placeholder; read `topic-tidy` first to tidy the new topic (check similar topics, confirm placement, rename with `topic_update`, and write an initial summary).'],
+        };
+      }
+      return {
+        section: 'topic',
+        keep: true,
+        lines: ['标题提示：当前标题为自动生成的临时标题，请先读 `topic-tidy` 完成新主题首轮整理（查相似主题、确认归属、用 `topic_update` 改名并补齐首版摘要）。'],
+      };
     });
   },
 };
