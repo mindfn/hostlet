@@ -201,8 +201,8 @@ export default function (ui) {
     const rep = job.rep;
     try {
       const resource = '/api/adapters/' + encodeURIComponent(rep.adapter) + '/quota';
-      const query = '?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id);
-      const statePath = resource + '/state' + query + (job.force ? '&fresh=true' : '');
+      const query = rep.localDefault ? '' : '?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id);
+      const statePath = resource + '/state' + query + (job.force ? (query ? '&' : '?') + 'fresh=true' : '');
       const request = (path) => ui.request('GET', path, undefined, job.controller.signal);
       let snapshot = await request(statePath);
       // Hold the queue slot while the cold probe runs. Ordinary quota reads share the existing
@@ -439,8 +439,11 @@ function hlLocalAccountGroups() {
       return m && !m.key && m.adapter === group.adapter;
     });
     const repMember = members.find(function (m) { return m.id === group.rep; });
-    return { ...group, adapterName: group.adapter, members, rep: repMember ? Object.assign({}, repMember, { quotaCapable: group.quota }) : null };
-  }).filter(function (group) { return group.members.length > 0; });
+    const own = !group.customCmd && !group.configured;   /* 客户端自己的本机默认登录：没有成员在用时按适配器默认登录取额度 */
+    const rep = repMember ? Object.assign({}, repMember, { quotaCapable: group.quota })
+      : own ? { id: 'local:' + group.adapter, adapter: group.adapter, quotaCapable: group.quota, localDefault: true } : null;
+    return { ...group, adapterName: group.adapter, members, rep: rep };
+  }).filter(function (group) { return group.members.length > 0 || (!group.customCmd && !group.configured); });
 }
 function hlKeyQuotaRep(keyId) {
   return apiKeyQuotaRep(keyId);
@@ -494,7 +497,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     return {
       key: g.key, id: account?.id, title: account ? account.name : client,
       identity: { name: client, avatarPath: account?.icon || g.icon, color: account?.color || g.color },
-      sub: [account ? client : t(g.configured ? 'configuredAccount' : 'localAccount'),
+      sub: [account ? client : t(g.configured || g.customCmd ? 'configuredAccount' : 'localAccount'),
         account?.methodName || '',
         isToken ? t('authToken') : '',
         tier,

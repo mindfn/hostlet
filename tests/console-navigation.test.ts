@@ -12991,6 +12991,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
         { key: 'codex:/opt/codex-work', adapter: 'codex', adapterTitle: 'Codex', icon: '/clients/codex.svg', color: '#123C34', quota: true, customCmd: '/opt/codex-work', members: ['m_codex_custom'], rep: 'm_codex_custom' },
         { key: 'local-env:fixture', adapter: 'codex', adapterTitle: 'Codex', icon: '/clients/codex.svg', color: '#123C34', quota: true, configured: true, customCmd: '', members: ['m_codex_env'], rep: 'm_codex_env' },
         { key: 'claude', adapter: 'claude', adapterTitle: 'Claude', icon: '/clients/claude.svg', color: '#C96A4B', quota: false, customCmd: '', members: ['m_claude'], rep: 'm_claude' },
+        { key: 'kimi', adapter: 'kimi', adapterTitle: 'Kimi', quota: true, customCmd: '', members: [], rep: null },
       ]);
       if (path === '/api/keys/key_kimi/status') return Promise.resolve({ quotaMember: 'm_kimi_key' });
       if (path === '/api/keys/key_openai/status') return Promise.resolve({ quotaMember: 'm_codex_key' });
@@ -13017,6 +13018,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
       if (path === '/api/adapters/codex/quota/state?member=m_codex_env') {
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 63 }], failure: { message: 'Codex 暂时无法读取账号额度' } });
       }
+      if (path === '/api/adapters/kimi/quota/state') return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 12 }] });
       if (path === '/api/adapters/kimi/quota/state?member=m_kimi_key') {
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 25, resetsAt: Date.now() + 7200_000 }] });
       }
@@ -13046,13 +13048,17 @@ test('keys page shows local defaults and managed accounts together with deduplic
   await new Promise((r) => setTimeout(r, 10));
 
   const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
-  assert.deepEqual(vm.accounts.map((s: any) => s.key), ['codex', 'codex:/opt/codex-work', 'local-env:fixture', 'claude']);
+  assert.deepEqual(vm.accounts.map((s: any) => s.key), ['codex', 'codex:/opt/codex-work', 'local-env:fixture', 'claude', 'kimi']);
+  assert.match(vm.accounts[4].sub, /本机默认 · 还没有成员用它/, 'a loaded client keeps its local default row with no member');
+  assert.equal(vm.accounts[4].quota.id, 'local:kimi');
+  assert.deepEqual(vm.accounts[4].quota.rings.map((r: any) => r.num), [12], 'with no member, quota comes from the client\'s own default login');
   assert.equal(vm.accounts[0].title, 'Codex');
   assert.match(vm.accounts[0].sub, /本机默认 · Dex Backup、Dex 在用/);
   assert.equal(vm.accounts[0].supportsQuota, true);
   assert.equal(vm.accounts[0].quota.id, 'm_codex_on');
   assert.deepEqual(vm.accounts[0].quota.rings.map((r: any) => r.num), [18, 42]);
   assert.equal(vm.accounts[0].quotaNote, '');
+  assert.match(vm.accounts[1].sub, /^成员配置 · \/opt\/codex-work · Dex Work 在用/, 'a member\'s own launch command is a member configuration, not the local default');
   assert.equal(vm.accounts[1].quota.id, 'm_codex_custom');
   assert.deepEqual(vm.accounts[1].quota.rings.map((r: any) => r.num), [7]);
   assert.match(vm.accounts[2].sub, /成员配置 · Dex Other Login 在用/);
