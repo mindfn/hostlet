@@ -38,13 +38,43 @@ function snapTokens(palette, mode) {
   if (sv.st == null) de.removeAttribute('style'); else de.setAttribute('style', sv.st);
   return out;
 }
+function syncThemeColor() {
+  if (typeof document === 'undefined' || !document.head || typeof getComputedStyle !== 'function') return;
+  const de = document.documentElement;
+  let raw = getComputedStyle(de).getPropertyValue('--bg-page').trim();
+  if (!raw || !/^(#[0-9a-f]{3,6}|rgba?\()/i.test(raw)) {
+    const bg = document.body ? getComputedStyle(document.body).backgroundColor : '';
+    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') raw = bg;
+  }
+  if (!raw) return;
+  const color = /^(#[0-9a-f]{3,6}|rgba?\()/i.test(raw) ? toHex(raw) : raw;
+  const metas = document.querySelectorAll ? Array.prototype.slice.call(document.querySelectorAll('meta[name="theme-color"]')) : [];
+  let meta = metas[0];
+  for (let i = 1; i < metas.length; i++) if (metas[i].remove) metas[i].remove();
+  if (!meta) {
+    meta = document.createElement('meta');
+    meta.setAttribute('name', 'theme-color');
+    document.head.appendChild(meta);
+  } else if (meta.removeAttribute) {
+    meta.removeAttribute('media');
+  }
+  if (!meta.getAttribute || meta.getAttribute('content') !== color) meta.setAttribute('content', color);
+}
 function applyThemeVals() {
   const de = document.documentElement; TOKENS.forEach(function (t) { de.style.removeProperty('--' + t); });
   const v = themeVals(S.pdlPalette)[stMode()] || {}; Object.keys(v).forEach(function (k) { if (LAYER_DERIVED.indexOf(k) < 0) de.style.setProperty('--' + k, v[k]); });
   applyStyle();   /* 字体、圆角、缩放在主题值之上（主题值里可能带 font-display） */
   if (typeof applyAssets === 'function') applyAssets();   /* 换皮肤可能换素材 */
+  syncThemeColor();   /* 浏览器外壳（PWA 顶栏等）不读 CSS 变量，从生效的语义底色 token 桥接同步 */
 }
+function themeSync() { PDL_THEME_SYNC.forEach(function (f) { f(); }); }
 PDL_THEME_SYNC.push(applyTheme, applyThemeVals);
+if (typeof matchMedia === 'function') {
+  const mq = matchMedia('(prefers-color-scheme: dark)');
+  if (mq && mq.addEventListener) mq.addEventListener('change', function () {
+    if (typeof S !== 'undefined' && S.tweaks && S.tweaks.theme === 'system') themeSync();
+  });
+}
 function toHex(c) { if (/^#[0-9a-f]{6}$/i.test(c)) return c; if (/^#[0-9a-f]{3}$/i.test(c)) return '#' + c.slice(1).split('').map(function (x) { return x + x; }).join(''); const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c); return m ? '#' + [m[1], m[2], m[3]].map(function (x) { return (+x).toString(16).padStart(2, '0'); }).join('') : '#000000'; }
 /* ───────── 字体、字号、圆角、密度 ───────── */
 /* 字体组：[名字, 正文, 标题, 等宽]；空 = 用系统那一组。bundled 用内置字体素材（font.inter / font.sc / font.mono，见 font-assets.js），是默认；

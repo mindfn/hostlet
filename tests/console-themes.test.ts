@@ -482,3 +482,174 @@ test('boot THEME_DOCS.read migrates existing browser pdl-themes-v1 into host onc
   assert.deepEqual(JSON.parse(JSON.stringify(second)), existing);
   assert.equal(putCalls, 1);
 });
+
+test('theme engine bridges --bg-page to meta[name="theme-color"], reacts to system color-scheme changes, and refreshes Mermaid diagrams', async () => {
+  const repoRoot = new URL('../', import.meta.url);
+  const read = (rel: string) => fs.readFileSync(new URL(rel, repoRoot), 'utf8');
+  const tokens = JSON.parse(read('console/theme/tokens.json')).tokens;
+
+  // Static fallbacks align with tokens.json default page backgrounds instead of hardcoding accent orange.
+  const indexHtml = read('console/index.html');
+  assert.match(indexHtml, new RegExp(`<meta name="theme-color" media="\\(prefers-color-scheme: light\\)" content="${tokens.base['--bg-page']}">`));
+  assert.match(indexHtml, new RegExp(`<meta name="theme-color" media="\\(prefers-color-scheme: dark\\)" content="${tokens.dark['--bg-page']}">`));
+  const manifest = JSON.parse(read('console/manifest.webmanifest'));
+  assert.equal(manifest.theme_color, tokens.base['--bg-page']);
+  assert.equal(manifest.background_color, tokens.base['--bg-page']);
+  assert.match(read('console/pdl/library/css/access.css'), /background:\s*var\(--accent\)/);
+  assert.match(read('src/plugins/annotations/console/cards.css'), /box-shadow:\s*var\(--shadow-low,/);
+  assert.match(read('src/plugins/annotations/console/cards.css'), /box-shadow:\s*var\(--shadow-raised,/);
+  const viewHtml = read('src/plugins/works/web/view.html');
+  assert.match(viewHtml, /'--warn',\s*'--shadow-raised'/);
+  assert.match(viewHtml, /::highlight\(work-location\)\s*\{\s*background:\s*color-mix\(in srgb,\s*var\(--warn\)/);
+
+  // Build lightweight DOM & matchMedia harness to exercise console/pdl/engine/theme.js + library/markdown.js.
+  let systemDark = false;
+  const mqListeners: Array<() => void> = [];
+  const attrs = new Map<string, string>();
+  const inlineVars = new Map<string, string>();
+  const makeMeta = (initial: Record<string, string>) => {
+    const map = new Map(Object.entries(initial));
+    let removed = false;
+    return {
+      get removed() { return removed; },
+      getAttribute: (k: string) => map.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { map.set(k, v); },
+      removeAttribute: (k: string) => { map.delete(k); },
+      remove: () => { removed = true; },
+    };
+  };
+  const metas = [
+    makeMeta({ name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#f5f1ea' }),
+    makeMeta({ name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#1c1914' }),
+  ];
+
+  // Mock Mermaid DOM element to verify theme-driven re-render.
+  const mermaidAttrs = new Map<string, string>([['data-rich', 'mermaid'], ['data-src', 'graph TD; A-->B'], ['data-done', '']]);
+  const mermaidEl = {
+    dataset: { rich: 'mermaid', src: 'graph TD; A-->B' },
+    innerHTML: '<svg>initial-light</svg>',
+    hasAttribute: (k: string) => mermaidAttrs.has(k),
+    setAttribute: (k: string, v: string) => { mermaidAttrs.set(k, v); },
+    removeAttribute: (k: string) => { mermaidAttrs.delete(k); },
+  };
+  const richCalls: Array<{ kind: string; mode: string }> = [];
+
+  const computedBgPage = () => {
+    const inline = inlineVars.get('--bg-page');
+    if (inline) return inline;
+    const skin = attrs.get('data-skin');
+    const themeAttr = attrs.get('data-theme');
+    const isDark = themeAttr === 'dark' || (!themeAttr && systemDark);
+    if (skin === 'graphite') return isDark ? tokens.skins.graphite.dark['--bg-page'] : tokens.skins.graphite.light['--bg-page'];
+    return isDark ? tokens.dark['--bg-page'] : tokens.base['--bg-page'];
+  };
+
+  const ctx = createContext({
+    console,
+    Object,
+    Array,
+    Map,
+    Set,
+    RegExp,
+    Math,
+    JSON,
+    Promise,
+    S: {
+      tweaks: { theme: 'system' },
+      pdlPalette: 'graphite',
+      pdlSkin: 'default',
+      pdlDoc: {
+        full: {
+          tokens: {
+            graphite: {
+              light: {},
+              dark: { 'bg-page': '#112233' },
+            },
+          },
+        },
+      },
+    },
+    A: {},
+    PDL_THEME_SYNC: [] as Array<() => void>,
+    PDL_FRAGS: {},
+    MD_REF: {},
+    WHO_DATA: { members: () => [], handleWho: () => null },
+    PLATFORM: {
+      richRender: async (kind: string) => {
+        const mode = attrs.get('data-theme') === 'dark' || (!attrs.get('data-theme') && systemDark) ? 'dark' : 'light';
+        richCalls.push({ kind, mode });
+        return `<svg data-mode="${mode}"></svg>`;
+      },
+    },
+    settleHold: <T>(p: Promise<T>) => p,
+    treeIn: () => {},
+    tc: (k: string) => k,
+    h: (s: string) => String(s),
+    pdlClone: <T>(x: T): T => JSON.parse(JSON.stringify(x)),
+    store: { get: () => ({}), set: () => {} },
+    matchMedia: (q: string) => ({
+      get matches() { return q.includes('dark') ? systemDark : false; },
+      addEventListener: (_ev: string, fn: () => void) => { if (q.includes('dark')) mqListeners.push(fn); },
+    }),
+    getComputedStyle: () => ({
+      getPropertyValue: (prop: string) => (prop === '--bg-page' ? computedBgPage() : ''),
+      backgroundColor: '',
+    }),
+    document: {
+      documentElement: {
+        dataset: {},
+        style: {
+          setProperty: (k: string, v: string) => { inlineVars.set(k, v); },
+          removeProperty: (k: string) => { inlineVars.delete(k); },
+        },
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        removeAttribute: (k: string) => { attrs.delete(k); },
+      },
+      body: {},
+      head: { appendChild: (el: ReturnType<typeof makeMeta>) => { metas.push(el); } },
+      createElement: () => makeMeta({}),
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === 'meta[name="theme-color"]') return metas.filter((m) => !m.removed);
+        if (sel === '.md-rich[data-rich="mermaid"]') return [mermaidEl];
+        if (sel === '.md-rich:not([data-done])') return mermaidAttrs.has('data-done') ? [] : [mermaidEl];
+        return [];
+      },
+    },
+  });
+
+  new Script(read('console/pdl/engine/theme.js'), { filename: 'theme.js' }).runInContext(ctx);
+  new Script(read('console/pdl/library/markdown.js'), { filename: 'markdown.js' }).runInContext(ctx);
+  new Script(`
+    TOKENS.push('bg-page');
+    BUILTIN_PALETTES.push({ id: 'cream', default: true }, { id: 'graphite' });
+    themeSync();
+  `).runInContext(ctx);
+
+  // 1. Initial light graphite: collapses static media metas into one dynamic meta with graphite light --bg-page.
+  const activeMetas1 = metas.filter((m) => !m.removed);
+  assert.equal(activeMetas1.length, 1);
+  assert.equal(activeMetas1[0]!.getAttribute('media'), null);
+  assert.equal(activeMetas1[0]!.getAttribute('content'), tokens.skins.graphite.light['--bg-page']);
+
+  // 2. System switches to dark while theme='system': custom dark override (#112233) applies to meta[name="theme-color"] and Mermaid redraws.
+  systemDark = true;
+  for (const fn of mqListeners) fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(activeMetas1[0]!.getAttribute('content'), '#112233');
+  assert.deepEqual(richCalls, [{ kind: 'mermaid', mode: 'dark' }]);
+  assert.equal(mermaidEl.innerHTML, '<svg data-mode="dark"></svg>');
+
+  // 3. Explicit light mode ignores subsequent system dark toggle and restores graphite light --bg-page.
+  new Script(`S.tweaks.theme = 'light'; themeSync();`).runInContext(ctx);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(activeMetas1[0]!.getAttribute('content'), tokens.skins.graphite.light['--bg-page']);
+  assert.equal(mermaidEl.innerHTML, '<svg data-mode="light"></svg>');
+
+  systemDark = false;
+  for (const fn of mqListeners) fn();
+  systemDark = true;
+  for (const fn of mqListeners) fn();
+  assert.equal(activeMetas1[0]!.getAttribute('content'), tokens.skins.graphite.light['--bg-page']);
+});

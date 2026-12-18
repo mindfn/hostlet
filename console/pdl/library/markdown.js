@@ -142,25 +142,50 @@ A.mdCodeCopy = function (d, el) {
 /* 正文里的公式和 Mermaid 图（同一个正文组件）：组件只认语法；真正的绘制交给平台层 PLATFORM.richRender(kind, src, inline) → Promise<html>
    （网页版按需加载渲染库）。画好的结果按源文本缓存：重画时直接放进去，不闪；还没画好或画不了时显示源文本 */
 const MD_RICH = {};
+let MD_RICH_DARK = null;
+function mdRichMode() { return typeof stIsDark === 'function' && stIsDark() ? 'dark' : 'light'; }
+function mdRichKey(kind, src, inline, mode) { return kind + (kind === 'mermaid' ? ':' + (mode || mdRichMode()) : '') + (inline ? ':i:' : ':b:') + src; }
 function mdRichSource(src, inline) { return inline ? '<code>' + h(src) + '</code>' : '<pre><code>' + h(src) + '</code></pre>'; }
 function mdRich(kind, src, inline) {
-  const k = kind + (inline ? ':i:' : ':b:') + src, done = MD_RICH[k], tag = inline ? 'span' : 'div';
+  const k = mdRichKey(kind, src, inline), done = MD_RICH[k], tag = inline ? 'span' : 'div';
   return '<' + tag + ' class="md-rich" data-rich="' + kind + '"' + (inline ? ' data-inline' : '') + ' data-src="' + h(src) + '"' + (done ? ' data-done' : '') + '>' + (done || mdRichSource(src, inline)) + '</' + tag + '>';
 }
+function mdRichMount(el) {
+  if (el.hasAttribute('data-done') || el.hasAttribute('data-busy')) return;
+  const kind = el.dataset.rich, src = el.dataset.src, inline = el.hasAttribute('data-inline'), mode = mdRichMode(), k = mdRichKey(kind, src, inline, mode);
+  if (MD_RICH[k]) {
+    el.innerHTML = MD_RICH[k];
+    el.setAttribute('data-done', '');
+    return;
+  }
+  el.setAttribute('data-busy', '');
+  settleHold(PLATFORM.richRender(kind, src, inline)).then(function (html) {
+    MD_RICH[k] = html;
+    if (kind === 'mermaid' && mdRichMode() !== mode) return;
+    /* 重画会重置临时的 data-busy，结果仍按当前节点对应的公式或图更新。 */
+    document.querySelectorAll('.md-rich:not([data-done])').forEach(function (x) {
+      if (x.dataset.src !== src || x.dataset.rich !== kind || x.hasAttribute('data-inline') !== inline) return;
+      x.innerHTML = html;
+      x.removeAttribute('data-busy');
+      x.setAttribute('data-done', '');
+    });
+  },
+    function () { el.removeAttribute('data-busy'); el.setAttribute('data-done', ''); });   /* 画不了：留源文本 */
+}
 treeIn(function (ns) {   /* 进树就画（整页重画、只重画一条消息、弹窗局部更新都一样） */
-  ns.forEach(function (n) { (n.matches('.md-rich') ? [n] : Array.prototype.slice.call(n.querySelectorAll('.md-rich'))).filter(function (el) { return !el.hasAttribute('data-done') && !el.hasAttribute('data-busy'); }).forEach(function (el) {
-    const kind = el.dataset.rich, src = el.dataset.src, inline = el.hasAttribute('data-inline'), k = kind + (inline ? ':i:' : ':b:') + src;
-    el.setAttribute('data-busy', '');
-    settleHold(PLATFORM.richRender(kind, src, inline)).then(function (html) {
-      MD_RICH[k] = html;
-      /* 重画会重置临时的 data-busy，结果仍按当前节点对应的公式或图更新。 */
-      document.querySelectorAll('.md-rich:not([data-done])').forEach(function (x) {
-        if (x.dataset.src !== src || x.dataset.rich !== kind || x.hasAttribute('data-inline') !== inline) return;
-        x.innerHTML = html;
-        x.removeAttribute('data-busy');
-        x.setAttribute('data-done', '');
-      });
-    },
-      function () { el.removeAttribute('data-busy'); el.setAttribute('data-done', ''); });   /* 画不了：留源文本 */
-  }); });
+  ns.forEach(function (n) { (n.matches('.md-rich') ? [n] : Array.prototype.slice.call(n.querySelectorAll('.md-rich'))).forEach(mdRichMount); });
 });
+if (typeof PDL_THEME_SYNC !== 'undefined') {
+  PDL_THEME_SYNC.push(function () {
+    const mode = mdRichMode();
+    if (MD_RICH_DARK === mode) return;
+    const had = MD_RICH_DARK !== null;
+    MD_RICH_DARK = mode;
+    if (!had || typeof document === 'undefined' || !document.querySelectorAll) return;
+    document.querySelectorAll('.md-rich[data-rich="mermaid"]').forEach(function (el) {
+      el.removeAttribute('data-done');
+      el.removeAttribute('data-busy');
+      mdRichMount(el);
+    });
+  });
+}

@@ -9,7 +9,7 @@
     color-scheme: light;
     --bg-page: #f6f1ea; --bg-raised: #fff; --bg-code: #eee7dd;
     --fg: #2b2622; --fg-muted: #75695d; --line: #e3dbcf; --line-strong: #cfc5b6;
-    --accent: #175e8a; --accent-soft: #ece3d6;
+    --accent: #175e8a; --accent-soft: #ece3d6; --warn: #a37734; --shadow-raised: 0 8px 20px #0002;
     --font-text: system-ui, sans-serif; --font-mono: ui-monospace, monospace;
   }
   @media (prefers-color-scheme: dark) {
@@ -17,7 +17,7 @@
       color-scheme: dark;
       --bg-page: #1c1914; --bg-raised: #24211c; --bg-code: #2d2821;
       --fg: #d6d4d1; --fg-muted: #a3a19e; --line: #3a342c; --line-strong: #564c40;
-      --accent: #7fb0d0; --accent-soft: #303b44;
+      --accent: #7fb0d0; --accent-soft: #303b44; --warn: #d4a657; --shadow-raised: 0 8px 24px #0008;
     }
   }
   html, body { margin: 0; height: 100%; font: 14px/1.6 var(--font-text); color: var(--fg); background: var(--bg-page); }
@@ -33,7 +33,7 @@
   #file-actions summary { display: grid; place-items: center; list-style: none; box-sizing: border-box; width: 30px; height: 28px; border-radius: 5px; color: var(--fg-muted); cursor: pointer; }
   #file-actions[open] summary, #file-actions summary:hover { background: var(--accent-soft); color: var(--fg); }
   #file-actions summary::-webkit-details-marker { display: none; }
-  #file-actions > div { position: absolute; inset: calc(100% + 5px) 0 auto auto; z-index: 6; min-inline-size: 9rem; padding: 4px; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 7px; box-shadow: 0 8px 20px #0002; }
+  #file-actions > div { position: absolute; inset: calc(100% + 5px) 0 auto auto; z-index: 6; min-inline-size: 9rem; padding: 4px; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 7px; box-shadow: var(--shadow-raised); }
   #file-actions button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; text-align: start; border: 0; white-space: nowrap; }
   #file-actions button:disabled { opacity: .5; cursor: default; }
   #file-status { flex: none; padding: 5px 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
@@ -90,7 +90,7 @@
   #selection-actions button:is(:hover, :focus-visible) { color: var(--accent); }
   #reference-status { overflow-wrap: anywhere; white-space: pre-wrap; }
   #reference-status { flex: none; padding: 5px 12px; max-height: 6rem; overflow: auto; color: var(--fg-muted); background: var(--bg-raised); }
-  ::highlight(work-location) { background: #e4b950aa; }
+  ::highlight(work-location) { background: color-mix(in srgb, var(--warn) 42%, transparent); }
 </style>
 </head>
 <body>
@@ -195,18 +195,28 @@ const mediaCommands = new Set();
 const standalone = window.parent === window;
 let canQuote = standalone;
 
+function refreshMermaidDiagrams() {
+  for (const host of document.querySelectorAll('.md-rich[data-rich="mermaid"]')) {
+    renderMdRich(host, 'mermaid', host.dataset.src || '', false);
+  }
+}
+
 if (!standalone) {
   let parentRoot;
   try { parentRoot = window.parent.document.documentElement; }
   catch { /* A cross-origin embed uses the system palette. */ }
   if (parentRoot) {
     canQuote = true;
-    const tokens = ['--bg-page', '--bg-raised', '--bg-code', '--fg', '--fg-muted', '--line', '--line-strong', '--accent', '--accent-soft', '--font-text', '--font-mono'];
+    const tokens = ['--bg-page', '--bg-raised', '--bg-code', '--fg', '--fg-muted', '--line', '--line-strong', '--accent', '--accent-soft', '--warn', '--shadow-raised', '--font-text', '--font-mono'];
     const rootStyle = document.documentElement.style;
+    let lastScheme = '';
     const sync = () => {
       const parentStyle = window.parent.getComputedStyle(parentRoot);
       for (const token of tokens) rootStyle.setProperty(token, parentStyle.getPropertyValue(token));
-      rootStyle.colorScheme = parentStyle.colorScheme;
+      const nextScheme = parentStyle.colorScheme;
+      rootStyle.colorScheme = nextScheme;
+      if (lastScheme && lastScheme !== nextScheme) refreshMermaidDiagrams();
+      lastScheme = nextScheme;
     };
     const observer = new MutationObserver(sync);
     const scheme = window.parent.matchMedia('(prefers-color-scheme: dark)');
@@ -218,6 +228,10 @@ if (!standalone) {
     }, { once: true });
     sync();
   }
+} else {
+  const scheme = matchMedia('(prefers-color-scheme: dark)');
+  scheme.addEventListener('change', refreshMermaidDiagrams);
+  window.addEventListener('pagehide', () => scheme.removeEventListener('change', refreshMermaidDiagrams), { once: true });
 }
 
 const draftOwner = canQuote ? window.parent : window;
@@ -346,15 +360,24 @@ function element(parent, tag, text = '') {
   return node;
 }
 
+function renderMdRich(host, kind, source, inline) {
+  const seq = String((Number(host.dataset.richSeq) || 0) + 1);
+  host.dataset.richSeq = seq;
+  void renderRichMarkdown(kind, source, inline).then((html) => {
+    if (host.dataset.richSeq !== seq) return;
+    // Keep the source in the document's text so drawing cannot shift saved selection offsets.
+    (host.shadowRoot || host.attachShadow({ mode: 'open' })).innerHTML = html;
+  }, () => { /* Keep the source visible if drawing fails. */ });
+}
+
 function mdRich(parent, kind, source, original = source, inline = false) {
   const host = element(parent, inline ? 'span' : 'div');
   host.className = 'md-rich';
+  host.dataset.rich = kind;
+  host.dataset.src = source;
   if (inline) host.textContent = original;
   else element(element(host, 'pre'), 'code', original);
-  void renderRichMarkdown(kind, source, inline).then((html) => {
-    // Keep the source in the document's text so drawing cannot shift saved selection offsets.
-    host.attachShadow({ mode: 'open' }).innerHTML = html;
-  }, () => { /* Keep the source visible if drawing fails. */ });
+  renderMdRich(host, kind, source, inline);
 }
 
 function mdRelativeImage(address, previewUrl) {

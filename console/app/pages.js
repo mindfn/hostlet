@@ -6646,7 +6646,7 @@ VM.hlTheme = function () {
     themes: palettes.concat(packs, customs), themeGroups: themeGroups,
     style: Object.assign({}, st, { motion: st.motion || 'system' }), density: S.tweaks.compact ? 'compact' : 'comfort' };
 };
-A.hlThemeMode = function (d) { S.tweaks.theme = d.v; store.set('tweaks', S.tweaks); applyTheme(); applyThemeVals(); render(true); };
+A.hlThemeMode = function (d) { S.tweaks.theme = d.v; store.set('tweaks', S.tweaks); themeSync(); render(true); };
 A.themeFlip = function () { const dark = S.tweaks.theme === 'dark' || (S.tweaks.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches); A.hlThemeMode({ v: dark ? 'light' : 'dark' }); };
 A.hlThemeStyle = function (d) { const p = {}; p[d.k] = d.v; styleSet(p); };
 CHANGES.stylePick = function (e) { const p = {}; p[e.target.dataset.k] = e.target.value; styleSet(p); };

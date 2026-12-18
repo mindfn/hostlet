@@ -30,7 +30,7 @@ body:has(> .access) { margin: 0; }
 .access input[type="password"] { font: inherit; letter-spacing: normal; text-align: start; text-transform: none; }
 .access button.secondary { background: transparent; color: var(--accent); padding: 8px; }
 .access :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.access button { margin-top: 16px; padding: 13px; background: #965038; color: white; font-weight: 600; border: none; cursor: pointer; }
+.access button { margin-top: 16px; padding: 13px; background: var(--accent); color: white; font-weight: 600; border: none; cursor: pointer; }
 .access button:disabled { opacity: .6; }
 .access small { display: block; margin-top: 18px; font-size: 14px; opacity: .75; }
 .access [role="alert"] { color: light-dark(#9d3019, #ffb59f); margin-top: 12px; }

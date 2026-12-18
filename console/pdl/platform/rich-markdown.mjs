@@ -1,4 +1,4 @@
-let katex, mermaid, diagramId = 0;
+let katex, mermaid, mermaidTheme, diagramId = 0;
 
 export async function renderRichMarkdown(kind, source, inline) {
   if (kind === 'math') {
@@ -6,12 +6,13 @@ export async function renderRichMarkdown(kind, source, inline) {
     // Native MathML uses the page's fonts and needs no KaTeX stylesheet.
     return (await katex).renderToString(source, { displayMode: !inline, throwOnError: true, output: 'mathml' });
   }
-  mermaid ??= import('https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs').then(({ default: library }) => {
-    const dark = getComputedStyle(document.documentElement).colorScheme === 'dark';
-    library.initialize({ startOnLoad: false, suppressErrorRendering: true, theme: dark ? 'dark' : 'neutral' });
-    return library;
-  });
+  mermaid ??= import('https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs').then(({ default: library }) => library);
   const library = await mermaid;
+  const theme = getComputedStyle(document.documentElement).colorScheme === 'dark' ? 'dark' : 'neutral';
+  if (mermaidTheme !== theme) {
+    library.initialize({ startOnLoad: false, suppressErrorRendering: true, theme });
+    mermaidTheme = theme;
+  }
   const { svg } = await library.render('md-mermaid-' + ++diagramId, source);
   return svg;
 }

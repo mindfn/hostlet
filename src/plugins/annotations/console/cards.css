@@ -23,7 +23,7 @@
   position: absolute;
   inset-inline-end: 12px;
   inset-block-start: 8px;
-  box-shadow: 0 1px 4px #21190f20;
+  box-shadow: var(--shadow-low, 0 1px 4px #21190f20);
 }
 .annotation-popover {
   width: 23rem;
@@ -33,7 +33,7 @@
   border-radius: 12px;
   background: var(--an-bg);
   color: var(--an-ink);
-  box-shadow: 0 10px 34px #21190f29;
+  box-shadow: var(--shadow-raised, 0 10px 34px #21190f29);
 }
 .annotation-window-head {
   border-block-end: 1px solid var(--an-line);
