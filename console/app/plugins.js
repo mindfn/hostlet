@@ -494,7 +494,7 @@ function hlPluginBind(pk, registration, module) {
       apply(change);
       changed();
     });
-    listen('push.connected', function () { if (ready || inFlight) read(); });
+    listen('push.connected', function () { if (reading) read(); });   /* read before (even if that read failed): read again */
     return {
       items: function () { return items; },
       ready: function () { return ready; },

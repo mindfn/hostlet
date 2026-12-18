@@ -6393,6 +6393,12 @@ test('a pushed collection keeps changes pushed while a read is on its way, on th
   pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [n('n3', 3)] });
   await flushConsolePromises();
   assert.equal(ids(), '["n2","n3"]');
+
+  // The next reconnect reads again after a failed read.
+  run(`hlFetch = (method, path) => Promise.resolve(path === '/api/notices' ? ${JSON.stringify([n('n4', 4)])} : [])`);
+  noticesReread(nav);
+  await flushConsolePromises();
+  assert.equal(ids(), '["n4"]');
 });
 
 test('the inbox reads everything at once through one host operation and leaves notices alone', async () => {
