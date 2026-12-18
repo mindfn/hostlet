@@ -4,7 +4,7 @@ import {
 } from 'hostlet/sdk';
 import type {
   Home, Member, MemberHealthAttempt as Attempt, MemberHealthIssue as Issue,
-  MemberHealthReference as Reference, Message, Notice, NoticeAction, NoticeField, Plugin, Services, TurnRecord,
+  MemberHealthReference as Reference, Message, NoticeAction, NoticeField, Plugin, Services, TurnRecord,
 } from 'hostlet/sdk';
 
 const id = 'member-health';
@@ -179,12 +179,13 @@ export default function memberHealthPlugin(home: Home): Plugin {
       // Work the owner handed over or paused must not also come back through an automatic network retry.
       const settled = ({ replyId, turnId }: Reference) => ctx.when('recovery')?.withdraw(replyId, turnId);
 
-      // Pause acts on exactly the attempts the owner saw: one notice's, or the whole group's. Each must still be current.
+      // Pausing stops the member everywhere, so it needs the owner to have seen every current attempt, and hands all of them over.
       function requireCurrentAttempts(memberId: string, attempts: Attempt[]) {
+        const refs = refsOf(memberId).filter((ref) => !ref.dismissed && actionable(ref));
         const member = members.get(memberId);
         const versions = new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId]));
-        if (!member?.adapter || !versions.size || versions.size !== attempts.length
-          || attempts.some((attempt) => !forAttempt(memberId, attempt))) throw stale();
+        if (!member?.adapter || !refs.length || versions.size !== refs.length || versions.size !== attempts.length
+          || refs.some((ref) => versions.get(ref.replyId) !== ref.turnId)) throw stale();
       }
 
       function publish(memberId: string, changed = false) {
@@ -209,7 +210,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
         const shown = active.filter(({ one: { ref } }) => !ref.dismissed);
         const allAttempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
         const base = api + '/' + encodeURIComponent(memberId);
-        // Each notice's own actions name only its attempt, so a new failure in the group never rewrites older notices.
         const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
           title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
           text: text('pauseText'), textI18n: msg('pauseText'),
@@ -229,6 +229,14 @@ export default function memberHealthPlugin(home: Home): Plugin {
             text: text(textKey), textI18n: msg(textKey), ok: text('handoffOk'), okI18n: msg('handoffOk'), fields,
           } }];
         };
+        const all = { attempts: allAttempts };
+        // Pause covers every current attempt, so it and the group actions change on every notice when the group
+        // changes; refreshing only actions keeps each notice's time and place.
+        const groupActions: NoticeAction[] | undefined = shown.length > 1 ? [
+          pause(shown[0]!.one.member, all),
+          ...handoff(shown[0]!.one.member, shown.map(({ one: { ref } }) => ref), all, 'handoffAll', 'handoffAllText'),
+          { ...label('restartAll'), method: 'POST', path: base + '/retry', body: all },
+        ] : undefined;
         const desiredKeys = new Set<string>();
         for (const { one: { ref, issue, turn, member }, plans } of shown) {
           const key = noticePrefix + ref.replyId;
@@ -243,37 +251,23 @@ export default function memberHealthPlugin(home: Home): Plugin {
             ...plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
           ], ' · ');
           const actions: NoticeAction[] = [
-            pause(member, itemBody),
+            pause(member, all),
             ...handoff(member, [ref], itemBody, 'handoff', 'handoffText'),
             { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
           const rendered = i18n.render(i18nText);
           const existing = notices.list().find((notice) => notice.key === key);
           if (!existing || existing.text !== rendered || existing.open !== open || existing.group !== groupKey
-            || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions)) {
-            notices.add({ key, group: groupKey, open, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
+            || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions)
+            || JSON.stringify(existing.groupActions) !== JSON.stringify(groupActions)) {
+            notices.add({ key, group: groupKey, open, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions,
+              ...(groupActions ? { groupActions } : {}) });
           }
         }
         for (const notice of notices.list()) {
           if (!notice.key?.startsWith(noticePrefix)) continue;
           if (notice.group === groupKey && !desiredKeys.has(notice.key)) {
             notices.removeKey(notice.key);
-          }
-        }
-        // The inbox shows group actions from the newest notice in the group, so only that one needs to stay current.
-        // Re-adding it moves its time forward, which keeps it the newest and leaves the older notices' times alone.
-        if (shown.length > 1) {
-          const { member } = shown[0]!.one;
-          const all = { attempts: allAttempts };
-          const groupActions: NoticeAction[] = [
-            pause(member, all),
-            ...handoff(member, shown.map(({ one: { ref } }) => ref), all, 'handoffAll', 'handoffAllText'),
-            { ...label('restartAll'), method: 'POST', path: base + '/retry', body: all },
-          ];
-          const newest = notices.list().filter((notice) => notice.group === groupKey).reduce<Notice | undefined>((a, b) => !a || b.at >= a.at ? b : a, undefined); // the inbox's order: same time, later wins
-          if (newest && JSON.stringify(newest.groupActions ?? []) !== JSON.stringify(groupActions)) {
-            const { id: _id, at: _at, ...rest } = newest;
-            notices.add({ ...rest, groupActions });
           }
         }
         ctx.runtime.emit('memberHealth.changed', { memberId });

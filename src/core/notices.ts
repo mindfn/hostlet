@@ -53,7 +53,7 @@ export interface Notice {
   group?: string;
   /**
    * Actions for the whole group, shown on the folded group row when 2+ notices share `group`. The inbox reads them
-   * from the newest notice that carries them, so the sender keeps that notice current. A lone notice shows only `actions`.
+   * from the newest notice that carries them. A lone notice shows only `actions`.
    */
   groupActions?: NoticeAction[];
   at: number;
@@ -89,7 +89,10 @@ function muteLabel(text: string): string {
 }
 
 export interface Notices {
-  /** With a key, replaces the notice that has that key, keeping its id. Muted keys are dropped silently. */
+  /**
+   * With a key, replaces the notice that has that key, keeping its id. Its time moves only when what it says changes
+   * (`text`, `i18n`, `open`), so refreshing its actions leaves its place in the inbox. Muted keys are dropped silently.
+   */
   add(input: Omit<Notice, 'id' | 'at'>): Notice;
   list(): Notice[];
   /** With an observed timestamp, clears only the version that was shown. */
@@ -132,7 +135,9 @@ export function noticesPlugin(home: Home): Plugin {
         add(input) {
           if (isMuted(input.key)) return { ...input, id: newId('ntc'), at: Date.now() };
           const previous = input.key ? all.find((n) => n.key === input.key) : undefined;
-          const notice: Notice = { ...input, id: previous?.id ?? newId('ntc'), at: Math.max(Date.now(), (previous?.at ?? 0) + 1) };
+          const same = previous && previous.text === input.text && previous.open === input.open
+            && JSON.stringify(previous.i18n) === JSON.stringify(input.i18n);
+          const notice: Notice = { ...input, id: previous?.id ?? newId('ntc'), at: same ? previous.at : Math.max(Date.now(), (previous?.at ?? 0) + 1) };
           write([...all.filter((n) => !input.key || n.key !== input.key), notice]);
           return notice;
         },

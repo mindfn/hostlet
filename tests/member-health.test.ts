@@ -181,11 +181,12 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.equal(annCards.length, 2, 'each visible failure emits its own notice sharing the member group');
   assert.deepEqual(annCards.map((card) => card.key), ['member-health:' + first.replyId, 'member-health:' + second.replyId]);
   assert.deepEqual(annCards.map((card) => card.group), ['member-health:' + ann.id, 'member-health:' + ann.id]);
-  const [olderCard, newestCard] = [...annCards].sort((x, y) => x.at - y.at);
-  assert.equal(olderCard!.groupActions, undefined, 'only the newest notice in a group carries the group actions');
-  assert.deepEqual(newestCard!.groupActions!.map(({ label }) => label), ['暂停这个成员', '全部换成员接手', '全部再试一次']);
   const bothAttempts = { attempts: [first, second].map((turn) => ({ replyId: turn.replyId, turnId: turn.id })) };
-  assert.deepEqual(newestCard!.groupActions!.map(({ body }) => body), [bothAttempts, bothAttempts, bothAttempts]);
+  for (const card of annCards) {
+    assert.deepEqual(card.groupActions!.map(({ label }) => label), ['暂停这个成员', '全部换成员接手', '全部再试一次']);
+    assert.deepEqual(card.groupActions!.map(({ body }) => body), [bothAttempts, bothAttempts, bothAttempts]);
+    assert.deepEqual(card.actions![0]!.body, bothAttempts, 'pausing from one notice still covers every current attempt');
+  }
   const firstCard = healthCard(t, ann, first.replyId)!;
   const secondCard = healthCard(t, ann, second.replyId)!;
   assert.equal(firstCard.open, `chat-${a.id}/${first.replyId}`);
@@ -315,7 +316,7 @@ for (const restart of [false, true]) {
     const oldSecondCard = healthCard(t, ann, second.replyId)!;
     const path = workPath(ann);
     const handoff = { attempts: [attempt], to: pat.id };
-    assert.deepEqual(actionBody(oldFirstCard, 0), { attempts: [attempt] }, 'a notice\'s pause names only its own attempt');
+    assert.deepEqual(actionBody(oldFirstCard, 0), { attempts: [attempt, otherAttempt] });
     assert.deepEqual(actionBody(oldFirstCard, 2), { attempts: [attempt] });
     assert.deepEqual(actionBody(oldSecondCard, 2), { attempts: [otherAttempt] });
 

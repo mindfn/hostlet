@@ -32,7 +32,7 @@ test('the offline migration moves old recovery failure notices into member-healt
   });
   const unreadable = { ...legacy('msg_odd', 'turn_odd'), open: undefined, actions: [] };
   const other = { id: 'ntc_other', key: 'github:pr:1', from: owner, text: 'unrelated', at: 2 };
-  const before = JSON.stringify([legacy(failed.replyId, failed.id), unreadable, other]);
+  const before = JSON.stringify([legacy(failed.replyId, failed.id), unreadable, legacy('msg_gone', 'turn_gone'), legacy('msg_x', 'turn_x', 'top_gone'), other]);
   writeFileSync(noticesFile, before);
   const recoveryFile = join(home, 'plugins', 'recovery', 'pending.json');
   const waiting = { outage: false, lastProbeAt: 5, items: [], retryCounts: { msg_x: 1 } };
@@ -40,13 +40,17 @@ test('the offline migration moves old recovery failure notices into member-healt
 
   const preview = migrateRecoveryFailNotices(home);
   assert.deepEqual(preview.moved, [{ topicId: topic.id, memberId: ann.id, replyId: failed.replyId, turnId: failed.id }]);
-  assert.deepEqual(preview.kept, [{ key: 'recovery.fail:msg_odd', reason: 'no attempt on the retry action' }]);
+  assert.deepEqual(preview.kept, [
+    { key: 'recovery.fail:msg_odd', reason: 'no attempt on the retry action' },
+    { key: 'recovery.fail:msg_gone', reason: 'reply not found' },
+    { key: 'recovery.fail:msg_x', reason: 'topic not found' },
+  ]);
   assert.equal(preview.cooldowns, 1);
   assert.equal(readFileSync(noticesFile, 'utf8'), before, 'a preview changes nothing');
 
   const applied = migrateRecoveryFailNotices(home, true);
   assert.equal(readFileSync(join(applied.backup!, 'notices.json'), 'utf8'), before);
-  assert.deepEqual(JSON.parse(readFileSync(noticesFile, 'utf8')).map(({ key }: { key: string }) => key), ['recovery.fail:msg_odd', 'github:pr:1']);
+  assert.deepEqual(JSON.parse(readFileSync(noticesFile, 'utf8')).map(({ key }: { key: string }) => key), ['recovery.fail:msg_odd', 'recovery.fail:msg_gone', 'recovery.fail:msg_x', 'github:pr:1']);
   assert.deepEqual(JSON.parse(readFileSync(recoveryFile, 'utf8')), waiting, 'only the saved cooldowns are dropped');
   assert.deepEqual(migrateRecoveryFailNotices(home), { moved: [], kept: preview.kept, cooldowns: 0 }, 'running it again changes nothing');
   assert.equal(migrateRecoveryFailNotices(home, true).backup, undefined);
@@ -55,7 +59,9 @@ test('the offline migration moves old recovery failure notices into member-healt
   const card = t.host.runtime.get('notices').list().find(({ key }) => key === 'member-health:' + failed.replyId);
   assert.ok(card, 'the moved failure shows as a member-health notice');
   assert.equal(card.group, 'member-health:' + ann.id);
-  assert.ok(t.host.runtime.get('notices').list().some(({ key }) => key === 'recovery.fail:msg_odd'));
+  for (const kept of ['msg_odd', 'msg_gone', 'msg_x']) {
+    assert.ok(t.host.runtime.get('notices').list().some(({ key }) => key === 'recovery.fail:' + kept), kept + ' stays after restart');
+  }
 });
 
 test('the offline migration leaves old notices alone while member-health notices are muted', () => {

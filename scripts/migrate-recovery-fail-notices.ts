@@ -1,7 +1,9 @@
 // One-time offline migration. See docs/host-design.md, "回合失败" (failed turns go to member-health).
 // Older hosts sent one `recovery.fail:<replyId>` notice per unclassified failure. This moves each of them into
 // member-health's pending list, so the next start shows it as a grouped member-health notice, and takes the old
-// notice away. A notice whose reply, attempt, topic or member cannot be read is left exactly as it was.
+// notice away. A notice is left exactly as it was when its reply, attempt, topic or member cannot be read, or when
+// the topic's own records no longer show that attempt as the reply's failed end (archived or deleted topic, deleted
+// or retried reply): member-health would not take it over, and the old notice is the only place it still shows.
 // Quota cooldowns saved by recovery are gone with the cooldown itself; their failures already have member-health
 // notices, so the saved list is only dropped from recovery's state.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -46,6 +48,25 @@ function referenceOf(notice: RecordData, replyId: string): Reference | string {
   return { topicId, memberId, replyId, turnId };
 }
 
+// The topic's channel is the record of its messages: the last full line of a reply is its current state.
+function stillFailed(topicsDir: string, { topicId, replyId, turnId }: Reference): string | undefined {
+  const dir = join(topicsDir, topicId);
+  const topic = existsSync(join(dir, 'topic.json')) ? JSON.parse(readFileSync(join(dir, 'topic.json'), 'utf8')) as unknown : undefined;
+  if (!record(topic)) return 'topic not found';
+  if (topic.archivedAt != null || topic.deletedAt != null) return 'topic archived or deleted';
+  let last: RecordData | undefined;
+  if (existsSync(join(dir, 'channel.jsonl'))) {
+    for (const line of readFileSync(join(dir, 'channel.jsonl'), 'utf8').split('\n')) {
+      if (!line.includes(replyId)) continue;
+      const entry: unknown = JSON.parse(line);
+      if (record(entry) && entry.id === replyId) last = entry;
+    }
+  }
+  if (!last) return 'reply not found';
+  if (last.op === 'delete') return 'reply deleted';
+  if (last.turnId !== turnId || !record(last.terminal) || last.terminal.status !== 'failed') return 'reply has moved past this attempt';
+}
+
 type Result = { moved: Reference[]; kept: Kept[]; cooldowns: number; backup?: string };
 
 function readRecord(file: string): { source?: string; value?: RecordData } {
@@ -56,7 +77,7 @@ function readRecord(file: string): { source?: string; value?: RecordData } {
   return { source, value };
 }
 
-export function migrateRecoveryFailNotices(home: string, apply = false): Result {
+export function migrateRecoveryFailNotices(home: string, apply = false, topicsDir = join(home, 'topics')): Result {
   const recoveryFile = join(home, 'plugins', 'recovery', 'pending.json');
   const recovery = readRecord(recoveryFile);
   const cooldowns = recovery.value && 'cooldowns' in recovery.value
@@ -79,6 +100,11 @@ export function migrateRecoveryFailNotices(home: string, apply = false): Result 
     }
     if (silenced('member-health:' + replyId)) {
       kept.push({ key, reason: 'member-health notices are muted' });
+      continue;
+    }
+    const stale = stillFailed(topicsDir, ref);
+    if (stale) {
+      kept.push({ key, reason: stale });
       continue;
     }
     const existing = known.get(replyId);
@@ -132,8 +158,10 @@ export function migrateRecoveryFailNotices(home: string, apply = false): Result 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [home, ...extra] = process.argv.slice(2);
   const apply = extra.length === 1 && extra[0] === '--apply';
-  if (!home || (extra.length && !apply)) throw new Error('Usage: node scripts/migrate-recovery-fail-notices.ts HOME [--apply]');
-  const result = migrateRecoveryFailNotices(resolve(home), apply);
+  if (!home || (extra.length && !apply)) throw new Error('Usage: [HOSTLET_TOPICS_DIR=DIR] node scripts/migrate-recovery-fail-notices.ts HOME [--apply]');
+  // Hosts that keep topics elsewhere name the folder with HOSTLET_TOPICS_DIR, as when starting the host.
+  const topics = process.env.HOSTLET_TOPICS_DIR?.trim();
+  const result = migrateRecoveryFailNotices(resolve(home), apply, topics ? resolve(topics) : undefined);
   console.log(JSON.stringify(result, null, 2));
   if (!apply && (result.moved.length || result.cooldowns)) console.log('Preview only. Stop the host before repeating with --apply.');
 }
