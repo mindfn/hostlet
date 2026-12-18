@@ -22,7 +22,7 @@ export function storePlugin(home: Home, file = home.path('hostlet.db')): Plugin 
     core: true,
     start(ctx) {
       db = new DatabaseSync(file);
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
       const opened = db;
       ctx.provide('store', {
         db: opened,

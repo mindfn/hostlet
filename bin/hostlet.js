@@ -42,9 +42,10 @@ if (args.length === 1 && args[0] === 'doctor') {
   process.exit(process.exitCode);
 }
 
+let hasHome = false, checkOnly = false;
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === '--check') continue;
-  if (args[i] === '--home' && args[i + 1] && !args[i + 1].startsWith('--')) { i++; continue; }
+  if (args[i] === '--check' && !checkOnly) { checkOnly = true; continue; }
+  if (args[i] === '--home' && !hasHome && args[i + 1]?.trim() && !args[i + 1].startsWith('--')) { hasHome = true; i++; continue; }
   console.error(usage);
   process.exit(1);
 }
