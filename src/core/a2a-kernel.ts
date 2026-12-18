@@ -987,6 +987,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       // Keep a stable WAL snapshot across event-loop turns without retaining a cursor on the writer.
       const reader = new DatabaseSync(db.location()!, { readOnly: true });
       try {
+        reader.exec('PRAGMA busy_timeout = 5000;');
         const rows = reader.prepare(`SELECT ${billColumns} ${billRange}`);
         let batch: ReturnType<typeof readBill>[] = [];
         for (const row of rows.iterate(from, until) as Iterable<Row>) {

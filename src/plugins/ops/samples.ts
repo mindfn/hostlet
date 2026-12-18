@@ -23,6 +23,7 @@ export function sampleStore(directory: string) {
   mkdirSync(directory, { recursive: true });
   const db = new DatabaseSync(join(directory, 'observations.sqlite'));
   db.exec(`PRAGMA journal_mode=WAL;
+    PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS observations (
       id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, workload TEXT NOT NULL,
       at REAL NOT NULL, ms REAL NOT NULL, redrawn INTEGER NOT NULL, status INTEGER, trace TEXT);

@@ -91,9 +91,34 @@ export function validateMigrationTarget(from: string, to: string): { ok: true; r
   return { ok: true, resolved, same: false };
 }
 
+const CLI_USAGE = 'Usage: hostlet [--home <dir>] [--check]';
+
+/** Strictly parse the host entry arguments before resolving or touching any data directory. */
+function parseCliArgs(argv: readonly string[]): { home?: string; checkOnly: boolean } {
+  let home: string | undefined;
+  let checkOnly = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--check') {
+      if (checkOnly) throw new Error(`duplicate argument: --check\n${CLI_USAGE}`);
+      checkOnly = true;
+      continue;
+    }
+    if (arg === '--home') {
+      if (home !== undefined) throw new Error(`duplicate argument: --home\n${CLI_USAGE}`);
+      const value = argv[i + 1];
+      if (value === undefined || !value.trim() || value.startsWith('--')) throw new Error(`--home requires a directory\n${CLI_USAGE}`);
+      home = value;
+      i++;
+      continue;
+    }
+    throw new Error(`unknown argument: ${arg}\n${CLI_USAGE}`);
+  }
+  return { home, checkOnly };
+}
+
 function resolveRoots(argv: readonly string[]) {
-  const flag = argv.indexOf('--home');
-  const cliHome = flag >= 0 && argv[flag + 1] ? argv[flag + 1]! : undefined;
+  const { home: cliHome, checkOnly } = parseCliArgs(argv);
   const envHome = !cliHome && process.env.HOSTLET_HOME?.trim() ? process.env.HOSTLET_HOME.trim() : undefined;
   const bootstrapRoot = resolve(cliHome ?? envHome ?? join(homedir(), '.hostlet'));
   const bootstrapEnv = readEnv(join(bootstrapRoot, '.env'));
@@ -111,6 +136,7 @@ function resolveRoots(argv: readonly string[]) {
     topicsDir,
     homeLocked: envHome ? ('env' as const) : undefined,
     topicsLocked: envTopics ? ('env' as const) : undefined,
+    checkOnly,
   };
 }
 
@@ -350,8 +376,8 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
 
 /** Execute any scheduled directory migration before opening SQLite/plugins; failure or timeout never blocks startup. */
 export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}): Promise<Home> {
-  if (argv.includes('--check')) return openHome(argv);
   const initial = resolveRoots(argv);
+  if (initial.checkOnly) return openHome(argv);
   const pending = readPending(initial.root);
   if (!pending) return openHome(argv);
 
@@ -398,7 +424,7 @@ const bootCode = readBootCode();
 
 /** `--home <dir>` wins over `HOSTLET_HOME`; the default is `~/.hostlet`. */
 export function openHome(argv: readonly string[] = process.argv.slice(2), migrations: readonly MigrationOutcome[] = []): Home {
-  const { bootstrapRoot, root, env, topicsDir, homeLocked, topicsLocked } = resolveRoots(argv);
+  const { bootstrapRoot, root, env, topicsDir, homeLocked, topicsLocked, checkOnly } = resolveRoots(argv);
 
   for (const dir of ['', 'plugins', 'secrets']) {
     mkdirSync(join(root, dir), { recursive: true, ...(dir === 'secrets' ? { mode: 0o700 } : {}) });
@@ -439,7 +465,7 @@ export function openHome(argv: readonly string[] = process.argv.slice(2), migrat
     root,
     bootstrapRoot,
     topicsDir,
-    checkOnly: argv.includes('--check'),
+    checkOnly,
     path: (...parts) => join(root, ...parts),
     topicsPath: (...parts) => join(topicsDir, ...parts),
     env,

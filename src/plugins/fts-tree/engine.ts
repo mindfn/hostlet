@@ -478,7 +478,7 @@ export function createFtsTreeEngine(ctx: Ctx, fallback: TreeFallback) {
     open({ dir }) {
       filename = join(dir, 'index.db');
       db = new DatabaseSync(filename);
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
       db.exec(SCHEMA);
     },
     close() { db.close(); },
