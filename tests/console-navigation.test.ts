@@ -15267,6 +15267,56 @@ test('ops panels omit explanatory prose and redundant filter labels, and align w
   assert.doesNotMatch(widgetsCss, /\.waterfall-label\s*\{[^}]*overflow-wrap:\s*anywhere/);
 });
 
+test('recovery console view applies recovery pushes in place without refetching /api/recovery and rereads once on reconnect', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {};');
+  mountConsolePlugin(nav, 'recovery');
+  nav.run(`
+    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', kind: 'member', enabled: true }];
+    fixtureTopicAdd({ id: 'top_r', title: 'Recover Topic', archivedAt: null, deletedAt: null });
+    globalThis.__recTab = 'performance';
+    VM['plugin:ops/dashboard'] = () => ({ tab: globalThis.__recTab });
+    globalThis.__recReads = 0;
+    globalThis.__recPayload = { outage: false, lastProbeAt: 1000, nextProbeAt: null, items: [] };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/recovery') {
+        globalThis.__recReads++;
+        return Promise.resolve(globalThis.__recPayload);
+      }
+      return Promise.resolve({});
+    };
+  `);
+  nav.run("PLUG_INDEX.get('recovery').ui.update()");
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__recReads'), 1);
+  assert.equal(nav.run("PLUG_INDEX.get('recovery').ui.models.status().hasItems"), false);
+
+  pluginPush(nav, 'recovery', 'recovery', {
+    op: 'replace',
+    items: [{
+      outage: true,
+      lastProbeAt: 2000,
+      nextProbeAt: 5000,
+      items: [{ replyId: 'msg_1', topicId: 'top_r', memberId: 'ann', turnId: 't_1', failedAt: 1500, reason: 'offline' }],
+    }],
+  });
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__recReads'), 1, 'recovery push updates view in place without refetching /api/recovery');
+  const pushed = JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.status())") as string) as {
+    hasItems: boolean; items: Array<{ id: string; topic: string }>; status: Array<{ tone?: string }>;
+  };
+  assert.equal(pushed.hasItems, true);
+  assert.equal(pushed.items[0]?.id, 'msg_1');
+  assert.equal(pushed.items[0]?.topic, 'Recover Topic');
+  assert.equal(pushed.status[0]?.tone, 'warn');
+
+  nav.run('globalThis.__recPayload = { outage: false, lastProbeAt: 6000, nextProbeAt: null, items: [] }');
+  pluginPush(nav, 'recovery', 'push.connected', { id: 'sse_re' });
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__recReads'), 2, 'reconnect rereads /api/recovery once');
+  assert.equal(nav.run("PLUG_INDEX.get('recovery').ui.models.status().hasItems"), false);
+});
+
 test('core pages fold instructional copy into help tips, keep section heads valid, and give standalone kv blocks the group surface', async () => {
   // 1. Core views move instructional text(meta) into help tips rather than bare body copy.
   const systemDataDir = pdl.views['page.system'].blocks[2];

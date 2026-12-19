@@ -400,8 +400,11 @@ test('a recovery probe notifies connected consoles when the last probe time chan
     assert.equal(chunk.done, false);
     frames += chunk.value;
   }
-  assert.equal(frames.match(/^event: recovery\.changed\ndata: \{\}\n\n/gm)?.length ?? 0, 1);
-  assert.equal((await status(t)).lastProbeAt, probe.lastProbeAt);
+  const current = await status(t);
+  assert.equal(current.lastProbeAt, probe.lastProbeAt);
+  const expectedFrame = `event: recovery\ndata: ${JSON.stringify({ op: 'replace', items: [current] })}\n\n`;
+  assert.ok(frames.includes(expectedFrame), 'probe pushes the GET /api/recovery status directly');
+  assert.doesNotMatch(frames, /^event: recovery\.changed$/m);
 });
 
 test('the bundled configuration reload replaces endpoints and leaves pending replies to member health', async (test) => {
@@ -898,4 +901,30 @@ test('a handoff that also pauses hands over only the confirmed attempts, not a f
   const handed = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'member-health')
     .map((message) => message.to.map((id) => t.members.get(id)?.name)));
   assert.deepEqual(handed, [[['Bob']], [['Carol']], []]);
+});
+
+test('recovery pushes its GET /api/recovery status directly without forwarding recovery.changed to consoles', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const topic = t.topics.create({ title: 'recovery push' });
+  const pushes: Array<{ op: string; items?: Status[] }> = [];
+  let legacyConsolePushes = 0;
+  let internalEvents = 0;
+  t.watchPush('recovery', (payload) => pushes.push(payload as { op: string; items?: Status[] }));
+  t.watchPush('recovery.changed', () => void legacyConsolePushes++);
+  t.host.runtime._listen('recovery.changed', () => void internalEvents++);
+
+  await reply(t, calls, topic.id, ann, 'failed');
+  await untilStatus(t, (value) => value.outage && value.items.length === 1, 'outage state recorded');
+  const outageSnapshot = await status(t);
+  assert.deepEqual(pushes.at(-1), { op: 'replace', items: [outageSnapshot] });
+  assert.ok(internalEvents > 0, 'host-internal recovery.changed event still emits for plugins such as plans');
+
+  await api(t, 'POST', '/api/recovery/cancel');
+  const clearedSnapshot = await status(t);
+  assert.deepEqual(pushes.at(-1), { op: 'replace', items: [clearedSnapshot] });
+  assert.equal(clearedSnapshot.outage, false);
+  assert.deepEqual(clearedSnapshot.items, []);
+  assert.equal(legacyConsolePushes, 0, 'legacy recovery.changed signal is no longer forwarded to consoles');
 });
