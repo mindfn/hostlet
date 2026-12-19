@@ -45,6 +45,67 @@ test('annotations push upsert, remove, and replace in GET /api/annotations shape
   assert.equal(legacy, 0, 'legacy annotations.changed signal is no longer emitted');
 });
 
+test('topic.updated and members.changed push scoped incremental upsert/remove instead of whole-host replace', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topicA = t.topics.create({ title: 'Topic A' });
+  const topicB = t.topics.create({ title: 'Topic B' });
+  const topicEmpty = t.topics.create({ title: 'Empty Topic' });
+  const entry = t.host.runtime.get('entry');
+  for (const topic of [topicA, topicB]) {
+    const dir = join(topic.dir, 'artifacts');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'doc.md'), 'hello\n');
+  }
+  const cardA = await entry.invoke('annotations.create', {
+    id: topicA.id, resource: topicResource(topicA.id, 'doc.md'), body: 'A note',
+  }) as { id: string };
+  const cardB = await entry.invoke('annotations.create', {
+    id: topicB.id, resource: topicResource(topicB.id, 'doc.md'), body: 'B note',
+  }) as { id: string };
+
+  type AnnotationPush = { op: string; items?: Array<{ id: string; topicId: string; readOnly?: boolean }>; ids?: string[] };
+  const pushes: AnnotationPush[] = [];
+  const snapshot = () => pushes.slice();
+  t.watchPush('annotations', (change) => pushes.push(change as AnnotationPush));
+
+  // Archive / unarchive Topic A: only Topic A's card is upserted, never Topic B, never replace
+  t.topics.archive(topicA.id);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0]!.op, 'upsert');
+  assert.deepEqual(pushes[0]!.items?.map((c) => [c.id, c.readOnly]), [[cardA.id, true]]);
+
+  pushes.length = 0;
+  t.topics.unarchive(topicA.id);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0]!.op, 'upsert');
+  assert.deepEqual(pushes[0]!.items?.map((c) => [c.id, c.readOnly]), [[cardA.id, false]]);
+
+  // Soft-delete Topic A -> remove only Topic A's card; restore -> upsert only Topic A's card
+  pushes.length = 0;
+  t.topics.remove(topicA.id);
+  assert.deepEqual(snapshot(), [{ op: 'remove', ids: [cardA.id] }]);
+
+  pushes.length = 0;
+  t.topics.restore(topicA.id);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0]!.op, 'upsert');
+  assert.deepEqual(pushes[0]!.items?.map((c) => c.id), [cardA.id]);
+
+  // Structural update on an empty topic emits zero pushes
+  pushes.length = 0;
+  t.topics.archive(topicEmpty.id);
+  t.topics.remove(topicEmpty.id);
+  assert.deepEqual(snapshot(), [], 'structural updates on topics without annotations push nothing');
+
+  // members.changed pushes per-topic upsert (no whole-host replace)
+  pushes.length = 0;
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  assert.ok(pushes.length >= 2);
+  assert.ok(pushes.every((p) => p.op === 'upsert'), 'members.changed uses per-topic upsert, never replace');
+  assert.deepEqual(pushes.flatMap((p) => p.items?.map((c) => c.id) ?? []).sort(), [cardA.id, cardB.id].sort());
+});
+
 test('watchList applies annotations pushes in place with zero refetches, queues during in-flight reads, and rereads on open', async () => {
   const listeners = new Map<string, Set<(data: unknown) => void>>();
   const listen = (event: string, fn: (data: unknown) => void, signal?: AbortSignal) => {
