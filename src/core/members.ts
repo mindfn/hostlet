@@ -466,13 +466,18 @@ export function membersPlugin(home: Home): Plugin {
       return member ? `${member.name}（@${member.handle}）` : id;
     };
     type MemberRow = Member & { canReceive: boolean; quota?: QuotaSummary };
+    const memberRows = (): MemberRow[] => service.list().map((member) => ({ ...member, canReceive: service.canReceive(member.id) }));
+    /* The member list is a pushed collection in the shape GET /api/members returns (without quota, which is its own
+       data): any change to a member sends only the rows that differ. */
+    const pushed = ctx.get('push').collection<MemberRow>('members', { list: memberRows, key: (member) => member.id });
+    ctx.on('members.changed', () => pushed.sync());
     ctx.effect(entry.op({
       name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回现有额度快照。',
       input: object({ includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' } }),
       output: array(memberOutput), sdk: true,
       http: ['GET', '/api/members'], agent: true,
       async run({ includeQuota = false }: { includeQuota?: boolean }): Promise<MemberRow[]> {
-        const list: MemberRow[] = service.list().map((member) => ({ ...member, canReceive: service.canReceive(member.id) }));
+        const list = memberRows();
         if (!includeQuota) return list;
         const quota: Record<string, QuotaSummary> = {};
         const contributions = await ctx.runtime.serial('member.quota', { memberIds: list.map((member) => member.id) });

@@ -1,5 +1,5 @@
 import { OWNER_ID } from 'hostlet/sdk';
-import type { ContextMark, InstanceInfo, Runtime, SessionEndReason, TurnSummary, Usage } from 'hostlet/sdk';
+import type { ContextMark, Runtime, SessionEndReason, TurnSummary, Usage } from 'hostlet/sdk';
 
 export type TopicParticipantState = 'running' | 'idle' | 'ended' | 'sealed';
 
@@ -15,12 +15,10 @@ export interface ParticipantSession {
 export interface TopicParticipant {
   memberId: string;
   state: TopicParticipantState;
-  enabled: boolean;
+  /** Whether the host would hand this member a turn here now (enabled, and at work in the topic). */
   eligible: boolean;
-  removed?: boolean;
   sessionId: string | null;
   adopted: boolean;
-  instance: Pick<InstanceInfo, 'adapter' | 'pid' | 'startedAt' | 'lastUsedAt' | 'busy' | 'canAppend'> | null;
   turnCount: number;
   unreadCount: number;
   usage: Usage | null;
@@ -85,12 +83,8 @@ export function topicParticipants(runtime: Runtime, topicId: string): TopicParti
         ?? (context ? { contextUsed: context.used, contextSize: context.size } : null);
     }
     return {
-      memberId, state, enabled, eligible: enabled && a2a.worksIn(topicId, memberId), ...(!member ? { removed: true } : {}),
+      memberId, state, eligible: enabled && a2a.worksIn(topicId, memberId),
       sessionId, adopted: session?.adopted ?? false,
-      instance: current ? {
-        adapter: current.adapter, ...(current.pid !== undefined ? { pid: current.pid } : {}),
-        startedAt: current.startedAt, lastUsedAt: current.lastUsedAt, busy: current.busy, canAppend: current.canAppend,
-      } : null,
       turnCount: memberSessions.reduce((total, s) => total + s.turnCount, 0),
       unreadCount: unread.get(memberId) ?? 0, usage, lastTurn, sessions: memberSessions,
       lastActiveAt: Math.max(lastTurn?.endedAt ?? lastTurn?.startedAt ?? 0, live?.startedAt ?? 0,

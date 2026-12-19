@@ -4,7 +4,7 @@ import { errorText, log, newId } from './util.ts';
 
 /** Forwards console updates as server-sent events. */
 const FORWARDED: (keyof Events & string)[] = [
-  'topic.updated', 'topic.purged', 'members.changed', 'config.changed', 'plugin.changed', 'plugin.job.changed', 'address.changed',
+  'topic.updated', 'topic.purged', 'config.changed', 'plugin.changed', 'plugin.job.changed', 'address.changed',
 ];
 
 /**
@@ -58,6 +58,13 @@ export interface ScopedCollection<T> {
   replace(scope: string, client?: string): Promise<void>;
   upsert(scope: string, items: T[]): void;
   remove(scope: string, ids: string[]): void;
+  /**
+   * Something the lists are built from may have changed in every scope (a member, a setting): at the end of this
+   * tick, push again each scope it last sent a whole list for; one that has not changed is not sent.
+   */
+  sync(): void;
+  /** The query answered over HTTP to a console: the list it now holds counts as sent there, so `sync` keeps it in step. */
+  read(scope: string): Promise<T[]>;
 }
 
 /** Plugins name the events of their own that the console should hear about. */
@@ -109,7 +116,10 @@ export const pushPlugin: Plugin = {
       ctx.note(name, { title: '把这件事推给控制台，页面跟着更新（不往成员的上下文里加东西）' });
     }
     let active = true;
-    const push: Push & { collection<T>(name: string, spec: CollectionSpec<T>, live?: () => boolean): Collection<T> } = {
+    const push: Push & {
+      collection<T>(name: string, spec: CollectionSpec<T>, live?: () => boolean): Collection<T>;
+      scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live?: () => boolean): ScopedCollection<T>;
+    } = {
       send,
       collection<T>(name: string, spec: CollectionSpec<T>, live: () => boolean = () => active): Collection<T> {
         const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client);
@@ -168,7 +178,7 @@ export const pushPlugin: Plugin = {
           },
         };
       },
-      scoped(name, spec) {
+      scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live: () => boolean = () => active): ScopedCollection<T> {
         const change = <T>(data: CollectionChange<T>, client?: string) => push.send(name, data, client);
         /* Per scope: the latest whole list being read for everyone (an older read that returns later is dropped), and
            what was last sent to everyone (the same list is not sent again). Kept for the most recent scopes only. */
@@ -181,11 +191,16 @@ export const pushPlugin: Plugin = {
           sent.set(scope, json);
           if (sent.size > SCOPES_KEPT) sent.delete(sent.keys().next().value!);
         };
-        return {
+        let syncing = false;
+        const collection: ScopedCollection<T> = {
           name,
           list: spec.list,
           async replace(scope, client) {
-            if (client !== undefined) return change({ op: 'replace', scope, items: await spec.list(scope) }, client);
+            if (client !== undefined) {
+              const items = await spec.list(scope);
+              if (live()) change({ op: 'replace', scope, items }, client);
+              return;
+            }
             const mine = ++readSeq;
             reading.set(scope, mine);
             let items;
@@ -197,6 +212,7 @@ export const pushPlugin: Plugin = {
             }
             if (reading.get(scope) !== mine) return;   /* a newer read for this scope is on its way */
             reading.delete(scope);
+            if (!live()) return;   /* the plugin stopped while the list was read */
             const json = JSON.stringify(items);
             if (sent.get(scope) === json) return;
             remember(scope, json);
@@ -204,7 +220,24 @@ export const pushPlugin: Plugin = {
           },
           upsert: (scope, items) => { if (items.length) { remember(scope, undefined); change({ op: 'upsert', scope, items }); } },
           remove: (scope, ids) => { if (ids.length) { remember(scope, undefined); change({ op: 'remove', scope, ids }); } },
+          async read(scope) {
+            const items = await spec.list(scope);
+            if (live() && !reading.has(scope)) remember(scope, JSON.stringify(items));
+            return items;
+          },
+          sync() {
+            if (syncing) return;
+            syncing = true;
+            queueMicrotask(() => {
+              syncing = false;
+              if (!live()) return;
+              for (const scope of [...sent.keys()]) {
+                collection.replace(scope).catch((error) => log('push', `${name} 同步失败：${scope}`, errorText(error)));
+              }
+            });
+          },
         };
+        return collection;
       },
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),
       connect(res) {
@@ -232,6 +265,7 @@ export const pushPlugin: Plugin = {
     /* Each plugin's collections are tied to that plugin's run, and all of them to the host's. */
     ctx.provide('push', push, (caller) => Object.assign(Object.create(push) as Push, {   /* the rest reads through to push */
       collection: <T>(name: string, spec: CollectionSpec<T>) => push.collection(name, spec, () => active && caller.live()),
+      scoped: <T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }) => push.scoped(name, spec, () => active && caller.live()),
     }));
     const beat = setInterval(() => clients.forEach(({ res }) => write(res, ': beat\n\n')), 25_000);
     beat.unref();

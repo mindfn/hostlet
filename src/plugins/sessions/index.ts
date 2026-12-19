@@ -32,7 +32,7 @@ export const sessionsPlugin: Plugin = {
       const history = messages.forMember(viewerId);
       return Promise.all(topicParticipants(ctx.runtime, topicId).map(async (participant) => {
         const last = participant.lastTurn;
-        const member = !participant.removed ? members.get(participant.memberId) : undefined;
+        const member = members.get(participant.memberId);
         const contextMark = member ? (await ctx.runtime.serial('member.contextMark', { member })).find(Boolean) : undefined;
         return {
           ...participant,
@@ -44,12 +44,25 @@ export const sessionsPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'channel.participants', about: '查看在一个主题里参与过的成员、会话与执行状态。',
       input: object({ id: { type: 'string', description: '主题编号' } }, ['id']), http: ['GET', '/api/topics/:id/participants'], agent: true, topic: 'id', reach: 'any',
-      run: ({ id }, caller) => participantsAs(requireTopic(topics, id).id, caller.member?.id ?? OWNER_ID),
+      run: ({ id }, caller) => {
+        const topicId = requireTopic(topics, id).id, viewerId = caller.member?.id ?? OWNER_ID;
+        return viewerId === OWNER_ID ? participants.read(topicId) : participantsAs(topicId, viewerId);
+      },
     }));
     /* The console's participants are pushed in the query's shape: whenever what they show changes in a topic (its
        sessions, its unread messages, a turn starting or ending), its list is read again as the owner sees it and sent
        whole (it is short, and its order follows each member's state). Changes within a tick are read once. */
-    const participants = ctx.get('push').scoped('participants', { list: (topicId) => participantsAs(topicId, OWNER_ID) });
+    /* What of a topic its participants depend on (who may take a turn there), as last read for a console. */
+    const shapeOf = (topic: { members?: string[]; deletedAt?: number | null }) => JSON.stringify([topic.members ?? null, topic.deletedAt ?? null]);
+    const shapes = new Map<string, string>();
+    const participants = ctx.get('push').scoped('participants', {
+      list: (topicId) => {
+        const topic = topics.get(topicId);
+        if (!topic || topic.deletedAt) { shapes.delete(topicId); return []; }
+        shapes.set(topicId, shapeOf(topic));
+        return participantsAs(topicId, OWNER_ID);
+      },
+    });
     const touched = new Set<string>();
     let flushing = false, active = true;
     ctx.effect(() => { active = false; });
@@ -72,6 +85,15 @@ export const sessionsPlugin: Plugin = {
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
     ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
+    /* Who may take a turn here and their context marks follow members, settings and plugins: every topic a list was
+       last sent for is checked again (an unchanged one is not sent). A topic's own update matters only when its member
+       list changed or it was deleted, for a topic a console holds; a touch (a new message) does not. */
+    for (const event of ['members.changed', 'config.changed', 'plugin.changed'] as const) ctx.on(event, () => participants.sync());
+    ctx.on('topic.updated', ({ topic }) => {
+      const before = shapes.get(topic.id);
+      if (before !== undefined && before !== shapeOf(topic)) touch(topic.id);
+    });
+    ctx.on('topic.purged', ({ topicIds }) => { for (const id of topicIds) shapes.delete(id); });
     /** Per topic: the sessions last looked for there, until one is taken or they are put away. */
     const found = new Map<string, { memberId: string; cwd: string; at: number; sessions: Found[] }>();
     const latestFind = new Map<string, { seq: number; memberId: string }>();

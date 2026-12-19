@@ -134,10 +134,7 @@ test('an imported session participates before a turn and survives reclamation, r
   assert.deepEqual(idle!.sessions, [{
     sessionId: 'imported', kind: 'current', turnCount: 0, firstAt: session!.updatedAt, lastAt: session!.updatedAt,
   }]);
-  assert.deepEqual(idle!.instance, {
-    adapter: 'participant-test', pid: 1234,
-    startedAt: session!.instance!.startedAt, lastUsedAt: session!.instance!.lastUsedAt, busy: false, canAppend: false,
-  });
+  assert.equal('instance' in idle!, false, 'the instance is its own data (GET /api/instances), not copied in');
   assert.deepEqual(session!.instance?.context, { used: 42, size: 1000 });
 
   t.config.set('settings', 'instances.max', 1);
@@ -145,7 +142,7 @@ test('an imported session participates before a turn and survives reclamation, r
   await until(() => t.a2a.turns(other.id)[0]?.status === 'completed', 'Ann to finish');
   assert.deepEqual(t.instances.list().map((i) => i.memberId), [ann.id]);
   const [ended] = await participants(t, topic.id);
-  assert.deepEqual(ended, { ...idle, state: 'ended', instance: null, usage: null });
+  assert.deepEqual(ended, { ...idle, state: 'ended', usage: null });
 
   const db = t.host.runtime.get('store').db;
   const select = db.prepare('SELECT session_id, adapter, adopted, updated_at FROM sessions WHERE topic_id = ? AND member_id = ?');
@@ -243,10 +240,10 @@ test('state changes and session notifications expose only the current session\'s
   const usage = { inputTokens: 40, contextUsed: 300, contextSize: 2000 };
   initial.emit({ type: 'usage', turn: initial.turn!, usage });
   const [running] = await participants(t, topic.id);
-  assert.deepEqual([running!.state, running!.instance?.busy, running!.usage], ['running', true, usage]);
+  assert.deepEqual([running!.state, running!.usage], ['running', usage]);
   client.finish(topic.id);
   const [idle] = await participants(t, topic.id);
-  assert.deepEqual([idle!.state, idle!.instance?.busy, idle!.usage], ['idle', false, usage]);
+  assert.deepEqual([idle!.state, idle!.usage], ['idle', usage]);
   await t.instances.stop({ topicId: topic.id, memberId: dev.id }, { force: false });
   const [ended] = await participants(t, topic.id);
   assert.deepEqual([ended!.state, ended!.sessionId, ended!.usage], ['ended', initialSession, usage]);
@@ -519,11 +516,11 @@ test('history retains disabled, ineligible and removed members through a channel
   t.members.save({ ...disabled, enabled: false });
   t.topics.update(topic.id, { members: [eligible.id] });
   t.members.remove(removed.id);
-  const flags = (rows: TopicParticipant[]) => new Map(rows.map((p) => [p.memberId, [p.enabled, p.eligible, p.removed]]));
+  const flags = (rows: TopicParticipant[]) => new Map(rows.map((p) => [p.memberId, [p.eligible]]));
   const expected = new Map([
-    [removed.id, [false, false, true]],
-    [disabled.id, [false, false, undefined]],
-    [excluded.id, [true, false, undefined]],
+    [removed.id, [false]],
+    [disabled.id, [false]],
+    [excluded.id, [false]],
   ]);
   const before = await participants(t, topic.id);
   assert.deepEqual(flags(before), expected);
@@ -595,5 +592,63 @@ test('participants queries use SQLite covering indexes and match empty/deleted r
   );
   assert.match(repliersPlan, /INDEX messages_topic_repliers/);
   assert.doesNotMatch(repliersPlan, /TEMP B-TREE FOR GROUP BY/);
+  await t.close();
+});
+
+test('a member change pushes again the participants a console holds, without it reading them again', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'participants follow members' });
+  t.say(topic.id, `${mention('ann')} hello`);
+  await until(() => t.a2a.live(topic.id).length === 0 && t.a2a.turns(topic.id).length > 0, 'the turn to end');
+  const held = await participants(t, topic.id);
+  assert.equal(held.find((p) => p.memberId === ann.id)?.eligible, true);
+  const pushed: unknown[] = [];
+  const off = t.watchPush('participants', (data) => pushed.push(data));
+  t.members.save({ ...t.members.get(ann.id)!, enabled: false });
+  await until(() => pushed.length > 0, 'the participants push');
+  off();
+  const change = pushed.at(-1) as { op: string; scope: string; items: TopicParticipant[] };
+  assert.equal(change.op, 'replace');
+  assert.equal(change.scope, topic.id);
+  assert.equal(change.items.find((p) => p.memberId === ann.id)?.eligible, false);
+  assert.deepEqual(change.items, await participants(t, topic.id), 'the push is the query data');
+  await t.close();
+});
+
+test('a topic\'s member list moves its participants; a new message touching it does not read them again', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'participants follow the member list' });
+  t.say(topic.id, `${mention('ann')} hello`);
+  await until(() => t.a2a.live(topic.id).length === 0 && t.a2a.turns(topic.id).length > 0, 'the turn to end');
+  await participants(t, topic.id);
+  const pushed: { scope: string; items: TopicParticipant[] }[] = [];
+  const off = t.watchPush('participants', (data) => pushed.push(data as { scope: string; items: TopicParticipant[] }));
+  t.topics.touch(topic.id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pushed.length, 0, 'a touch leaves the participants alone');
+  t.topics.update(topic.id, { members: [bob.id] });
+  await until(() => pushed.length > 0, 'the participants push');
+  off();
+  assert.equal(pushed.at(-1)!.items.find((p) => p.memberId === ann.id)?.eligible, false);
+  await t.close();
+});
+
+test('members are a pushed collection in the shape GET /api/members returns, and members.changed is not forwarded', async () => {
+  const t = await testHost();
+  const seen: unknown[] = [], raw: unknown[] = [];
+  const offs = [t.watchPush('members', (data) => seen.push(data)), t.watchPush('members.changed', (data) => raw.push(data))];
+  await (await fetch(`${t.host.url}/api/members`)).json();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  await until(() => seen.length > 0, 'the members push');
+  const listed = (await (await fetch(`${t.host.url}/api/members`)).json()) as { id: string }[];
+  assert.deepEqual(JSON.parse(JSON.stringify(seen.at(-1))), { op: 'upsert', items: [listed.find((m) => m.id === ann.id)] }, 'the row is the query data');
+  t.members.remove(ann.id);
+  await until(() => (seen.at(-1) as { op: string }).op === 'remove', 'the removal push');
+  assert.deepEqual(seen.at(-1), { op: 'remove', ids: [ann.id] });
+  for (const off of offs) off();
+  assert.deepEqual(raw, []);
   await t.close();
 });

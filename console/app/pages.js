@@ -4416,9 +4416,10 @@ A.hlRunSessionToggle = function (d) {
   render(true);
 };
 function hlParticipantDoing(p) {
+  const member = hlMember(p.memberId);
   return [
     tc(HL_RUN_MEMBER_STATE_KEYS[p.state]),
-    p.removed ? tc('hl.run.pRemoved') : !p.enabled ? tc('hl.common.disabled') : !p.eligible ? tc('hl.run.pNotEligible') : '',
+    !member ? tc('hl.run.pRemoved') : !member.enabled ? tc('hl.common.disabled') : !p.eligible ? tc('hl.run.pNotEligible') : '',
     p.adopted ? tc('hl.run.pAdopted') : '',
   ].filter(Boolean).join(' · ');
 }
@@ -4441,7 +4442,7 @@ function hlTopicParticipants(t) {
 }
 function hlRunMember(topic, p, messages, archived) {
   const id = p.memberId, member = hlMember(id), u = p.state === 'sealed' ? {} : p.usage || {}, us = hlUsage(u), gauge = hlContextGauge(u, p.contextMark);
-  const running = p.state === 'running', canAct = !archived && p.enabled && !p.removed;
+  const running = p.state === 'running', canAct = !archived && !!member?.enabled;
   const groups = hlRunTurnsBySession(topic, p);
   const numbered = p.sessions.filter(function (s) { return s.sessionId != null; }).sort(function (a, b) {
     return ((a.firstAt ?? Infinity) - (b.firstAt ?? Infinity)) || a.sessionId.localeCompare(b.sessionId);
@@ -4452,7 +4453,7 @@ function hlRunMember(topic, p, messages, archived) {
   });
   const doing = hlParticipantDoing(p);
   return {
-    key: 'm:' + id, id: id, removed: !!p.removed, who: id, title: member?.name || id, handle: member ? '@' + member.handle : '',
+    key: 'm:' + id, id: id, removed: !member, who: id, title: member?.name || id, handle: member ? '@' + member.handle : '',
     live: running, doing: doing, gauge: gauge.badge, pct: gauge.pct,
     sessions: sessions,
     canStop: canAct && running, canSeal: canAct && p.eligible && (running || p.state === 'idle' || !!p.sessionId),
@@ -4518,7 +4519,7 @@ function hlMentionAllMembers(topic, available) {
     m.to.forEach(function (id) { seen.add(id); });
   });
   if (Array.isArray(topic.participants)) {
-    topic.participants.forEach(function (p) { if (!p.removed) participants.add(p.memberId); });
+    topic.participants.forEach(function (p) { if (hlMember(p.memberId)) participants.add(p.memberId); });
   } else {
     topic.messages.forEach(function (m) { if (m.from.kind === 'member') participants.add(m.from.id); });
     Object.values(topic.live).forEach(function (turn) { participants.add(turn.memberId); });

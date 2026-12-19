@@ -498,6 +498,19 @@ HL_INSTANCES.on(function (list) {
   if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
 });
 function hlBusy() { return HL_INSTANCES.load(); }
+/* The members, pushed as a collection in the shape GET /api/members returns. Everything that shows a member (names,
+   avatars, the side column, the open topic) is drawn again when one changes. */
+const HL_MEMBERS = hlResource('members', { read: function () { return hlFetch('GET', '/api/members'); }, resident: true });
+HL_MEMBERS.on(function (list, change) {
+  HL.members = list;
+  if (change.op === 'replace' && !HL.ready) return;   /* the first read: the page is drawn once everything shared is in */
+  HL_MEMBERS_VER++;
+  if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
+  hlRunTouchAll();
+  hlStreamTouchAll();
+  hlMdInvalidate();
+  render(true);
+});
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
 function hlConfigGroup(scope) { return HLP.config?.groups?.find(function (group) { return group.scope === scope; }) || null; }
 function hlRegistrationGroup(group, registration) {
@@ -651,8 +664,8 @@ function hlApplyI18n(data) {
   if (data.lang) hlApplyLang(data.lang);
 }
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
-    .then(function ([, members, config, owner, i18nData]) { Object.assign(HL, { members, ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
+  return Promise.all([hlNavStart(), HL_MEMBERS.load(), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+    .then(function ([, , config, owner, i18nData]) { Object.assign(HL, { members: HL_MEMBERS.list(), ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
@@ -1324,7 +1337,6 @@ function hlPushStream(url) {
 }
 function hlConnect() {
   if (HL_EVENTS) return;
-  let membersRead = 0;
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
   HL_CORE_LISTENERS.forEach(function ([event, listener]) { es.addEventListener(event, listener); });
@@ -1373,7 +1385,6 @@ function hlConnect() {
           hlComposerPickerClose();
         } else hlRevealTopic(d.topic.id);
       }
-      hlParticipantsReadSoon(HL.topic);
     }
     if (views !== null && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
     if (upstream || (here && (d.capsChanged?.length || d.refsBefore || d.tree))) hlAboutRead(id);
@@ -1395,21 +1406,6 @@ function hlConnect() {
     else hlWorkbenchShow(d.url, d.title, d.frame, d.initialUrl);
     return false;
   });
-  on('members.changed', function () {
-    const reading = ++membersRead;
-    hlFetch('GET', '/api/members').then(function (m) {
-      if (reading !== membersRead) return;
-      HL.members = m;
-      HL_MEMBERS_VER++;
-      if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
-      hlRunTouchAll();
-      hlStreamTouchAll();
-      if (HL.topic) hlParticipantsReadSoon(HL.topic);
-      hlMdInvalidate();
-      render(true);
-    });
-    return false;
-  });
   on('turn.started', function (d) {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
     const active = t?.live[d.turn.messageId];
@@ -1429,7 +1425,6 @@ function hlConnect() {
       hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]);
       if (d.scope === 'settings' && (!d.key || d.key === 'chat.floorFoldAt' || d.key === 'chat.floorTail')) hlStreamMarkDirty();
       render(true);
-      if (HL.topic) hlParticipantsReadSoon(HL.topic);
       if (d.scope === 'settings' && (!d.key || d.key === HL_TRASH_KEEP)) trashChanged();
       if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();
     }, function () {});
@@ -1443,7 +1438,6 @@ function hlConnect() {
       hlAdaptersRead(true).then(hlDrawSoon, hlFail);
     }
     if (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps) hlApprovalOpsRead();
-    if (HL.topic) hlParticipantsReadSoon(HL.topic);
     return false;
   });
   on('storage.clean.changed', function (d) {

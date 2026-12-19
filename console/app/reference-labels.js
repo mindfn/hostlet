@@ -142,8 +142,12 @@ function referenceLabelsListen(stream) {
     const changed = new Set(addresses || []);
     if (changed.size) referenceLabelsRefresh((href) => changed.has(href));
   });
-  on('members.changed', () => {
-    referenceLabelsRefresh((href) => /^member[-/]/.test(href));
+  on('members', (change) => {
+    const ids = new Set(change.op === 'remove' ? change.ids : change.op === 'upsert' ? change.items.map((member) => member.id) : []);
+    referenceLabelsRefresh((href) => {
+      const member = /^member[-/]([^/?]+)/.exec(href);
+      return !!member && (change.op === 'replace' || ids.has(member[1]));
+    });
   });
   on('topic.updated', ({ topic, trashChanged }) => {
     if (!trashChanged) return;

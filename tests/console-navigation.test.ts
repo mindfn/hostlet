@@ -8311,8 +8311,8 @@ function runPanel(withSchedule = false) {
     const tasksPath = (id) => '/api/schedule/tasks?topic=' + id;
     const quotaPath = (id) => '/api/adapters/echo/quota/state?member=' + id;
     const participant = (id, extra) => Object.assign({
-      memberId: id, enabled: true, eligible: true, adopted: false, state: 'ended', sessionId: null,
-      instance: null, turnCount: 0, unreadCount: 0, usage: null, sessions: [],
+      memberId: id, eligible: true, adopted: false, state: 'ended', sessionId: null,
+      turnCount: 0, unreadCount: 0, usage: null, sessions: [],
     }, extra);
     const member = (id, extra) => Object.assign({ id, name: id, handle: id, adapter: 'echo', options: {}, enabled: true, canReceive: true, kind: 'agent' }, extra);
     const reply = (path, value) => replies.set(path, () => value);
@@ -8444,7 +8444,7 @@ test('opening a session reads its steps and choosing the input row reads just th
 const settlePanel = () => new Promise<void>((resolve) => setImmediate(resolve));
 const settleParticipants = () => new Promise<void>((resolve) => setTimeout(resolve, 110));
 
-test('execution context gauge renders plugin-supplied threshold marks and refreshes on member and plugin changes', async () => {
+test('execution context gauge renders plugin-supplied threshold marks and follows the participants the host pushes', async () => {
   const { run, json } = runPanel();
   await run(`
     HL.members = [member('a'), member('b')];
@@ -8466,20 +8466,15 @@ test('execution context gauge renders plugin-supplied threshold marks and refres
   };
   assert.deepEqual(gauge('a'), checks(85));
 
-  for (const [at, event] of [
-    [50, "emit('members.changed', { id: 'a' })"],
-    [50.5, "emit('members.changed', { id: 'a' })"],
-    [null, "emit('members.changed', { id: 'a' })"],
-    [70, "emit('plugin.changed', { name: 'handoff', kind: 'reloaded' })"],
-    [null, "emit('plugin.changed', { name: 'handoff', kind: 'disabled' })"],
-  ] as const) {
-    run(`reply('/api/members', [member('a'), member('b')]);
-         reply(topicPath('first', 'participants'), [
+  /* A member or plugin change makes the host push the topic's participants again; the page reads nothing. */
+  for (const at of [50, 50.5, null, 70, null] as const) {
+    run(`globalThis.__participantReads = requested(topicPath('first', 'participants'));
+         emit('participants', { op: 'replace', scope: 'first', items: [
            participant('a', { usage: { contextUsed: 120, contextSize: 200 }, ${at == null ? '' : `contextMark: { at: ${at}, note: '（到 ${at}% 提醒记录进度）' }`} }),
            participant('b', { usage: { contextUsed: 120, contextSize: 200 }, contextMark: { at: 85, note: '（到 85% 提醒记录进度）' } }),
-         ]);
-         ${event};`);
+         ] });`);
     await settleParticipants();
+    assert.equal(run(`requested(topicPath('first', 'participants')) - globalThis.__participantReads`), 0);
     assert.deepEqual(gauge('a'), checks(at));
     assert.deepEqual(gauge('b'), checks(85));
   }
@@ -9137,7 +9132,7 @@ test('the all-mention shortcut uses eligible participants in the current topic',
   assert.deepEqual(group('alligator'), []);
   run("HL.members.find(m => m.id === 'bob').canReceive = false");
   assert.deepEqual(group('all'), ['ann', 'pat']);
-  run("HL.topic.participants.find(p => p.memberId === 'pat').removed = true");
+  run("HL.members = HL.members.filter(m => m.id !== 'pat')");
   assert.deepEqual(group('all'), []);
 });
 
