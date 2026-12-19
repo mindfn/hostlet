@@ -290,7 +290,7 @@ export default function (ui) {
 
   const filesState = {
     topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
-    dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
+    dirs: {}, dirReads: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
     preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
     filesLast: '', compare: '', compareBack: [], side: 'left', link: false, linkOffset: {}, linkViewers: {}, linkReady: {}, linkMuted: null, linkDeclined: false,
   };
@@ -304,6 +304,7 @@ export default function (ui) {
     filesState.rootsPromise = null;
     filesState.rootsSeq++;
     filesState.dirs = {};
+    filesState.dirReads = {};
     filesState.files = {};
     filesState.fileVer = {};
     filesState.problem = '';
@@ -353,20 +354,22 @@ export default function (ui) {
     return path ? root + ':' + path.slice(0, Math.max(0, path.lastIndexOf('/'))) : '';
   }
 
-  function dirRead(dir, quiet) {
+  function dirRead(dir, quiet, force) {
     const current = ensureTopic();
-    if (!current || filesState.dirs[dir]) return;
-    const { root, path } = parseKey(dir), dirs = filesState.dirs;
+    if (!current || (!force && (filesState.dirs[dir] || filesState.dirReads[dir]))) return;
+    const { root, path } = parseKey(dir), dirs = filesState.dirs, dirReads = filesState.dirReads;
     const read = dir === ''
       ? fetchRoots(current.id).then(function (roots) {
           return roots.map(function (r) { return { ...r, path: r.root + ':', fullPath: r.dir, dir: true }; });
         })
       : ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/files?' + new URLSearchParams({ root, dir: path }))
           .then(function (list) { return list.map(function (e) { return { ...e, path: root + ':' + e.path }; }); });
-    dirs[dir] = read;
-    const isCurrent = function () { return filesState.dirs === dirs && dirs[dir] === read; };
+    dirReads[dir] = read;
+    if (!Array.isArray(dirs[dir])) dirs[dir] = read;
+    const isCurrent = function () { return filesState.dirs === dirs && dirReads[dir] === read; };
     read.then(function (list) {
       if (!isCurrent()) return;
+      delete dirReads[dir];
       dirs[dir] = list;
       filesState.problem = '';
       const loaded = ui.tree.loaded('hl-files');
@@ -374,7 +377,8 @@ export default function (ui) {
       ui.render();
     }, function (e) {
       if (!isCurrent()) return;
-      dirs[dir] = 'failed';
+      delete dirReads[dir];
+      if (!Array.isArray(dirs[dir])) dirs[dir] = 'failed';
       if (!dir) filesState.problem = String(e.message || e);
       else if (quiet) { const folds = ui.tree.folds('hl-files'); if (folds) delete folds[dir]; }
       else ui.fail(e);
@@ -385,6 +389,7 @@ export default function (ui) {
   ui.tree.onFold('hl-files', function (_open, path, isOpen) {
     if (isOpen) return;
     delete filesState.dirs[path];
+    delete filesState.dirReads[path];
     const loaded = ui.tree.loaded('hl-files');
     if (loaded) delete loaded[path];
   });
@@ -874,6 +879,7 @@ export default function (ui) {
     for (const key of Object.keys(dirs)) {
       if (parents.has(key) || relocate(key) !== undefined || (change.kind === 'retention' && affected(key))) {
         delete dirs[key];
+        delete filesState.dirReads[key];
         delete loaded[key];
       }
     }
@@ -1146,12 +1152,17 @@ export default function (ui) {
         markOverviewDirty();
         const current = ui.topic();
         if (current && ui.route().route === 'chat') {
-          filesState.files = {};
-          filesState.dirs = {};
+          const openFiles = new Set([filesState.filesPick, filesState.compare].filter(Boolean));
+          for (const key of Object.keys(filesState.files)) {
+            if (!openFiles.has(key)) delete filesState.files[key];
+          }
+          for (const key of openFiles) fileRead(key, true);
           filesState.rootsPromise = null;
+          const loadedDirs = Object.keys(filesState.dirs).filter(function (k) { return k !== ''; });
           ui.refreshTopicAbout(current.id, { defer: true });
-          fetchRoots(current.id).catch(function () {});
-          ui.drawSoon();
+          if (filesState.dirs[''] !== undefined) dirRead('', true, true);
+          else fetchRoots(current.id).catch(function () {});
+          loadedDirs.forEach(function (dir) { dirRead(dir, true, true); });
         }
       },
       'topic.updated': function (d) {
