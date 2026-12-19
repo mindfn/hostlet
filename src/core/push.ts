@@ -36,7 +36,10 @@ export interface Collection<T> {
 export interface ScopedCollection<T> {
   readonly name: string;
   list(scope: string): T[] | Promise<T[]>;
-  /** Push the scope's whole list (a short list, or one whose order follows its contents). */
+  /**
+   * Push the scope's whole list (a short list, or one whose order follows its contents). To everyone, an older read
+   * that returns after a newer one is dropped, and a list equal to the one last sent there is not sent again.
+   */
   replace(scope: string, client?: string): Promise<void>;
   upsert(scope: string, items: T[]): void;
   remove(scope: string, ids: string[]): void;
@@ -64,6 +67,9 @@ declare module '../runtime/runtime.ts' {
     'push.connected': { id: string };
   }
 }
+
+/** How many scopes a scoped collection remembers what it last sent for. */
+const SCOPES_KEPT = 500;
 
 export const pushPlugin: Plugin = {
   name: 'push',
@@ -101,12 +107,40 @@ export const pushPlugin: Plugin = {
       },
       scoped(name, spec) {
         const change = <T>(data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        /* Per scope: the latest whole list being read for everyone (an older read that returns later is dropped), and
+           what was last sent to everyone (the same list is not sent again). Kept for the most recent scopes only. */
+        const reading = new Map<string, number>();
+        const sent = new Map<string, string>();
+        let readSeq = 0;
+        const remember = (scope: string, json: string | undefined) => {
+          sent.delete(scope);
+          if (json === undefined) return;
+          sent.set(scope, json);
+          if (sent.size > SCOPES_KEPT) sent.delete(sent.keys().next().value!);
+        };
         return {
           name,
           list: spec.list,
-          replace: async (scope, client) => change({ op: 'replace', scope, items: await spec.list(scope) }, client),
-          upsert: (scope, items) => { if (items.length) change({ op: 'upsert', scope, items }); },
-          remove: (scope, ids) => { if (ids.length) change({ op: 'remove', scope, ids }); },
+          async replace(scope, client) {
+            if (client !== undefined) return change({ op: 'replace', scope, items: await spec.list(scope) }, client);
+            const mine = ++readSeq;
+            reading.set(scope, mine);
+            let items;
+            try {
+              items = await spec.list(scope);
+            } catch (error) {
+              if (reading.get(scope) === mine) reading.delete(scope);
+              throw error;
+            }
+            if (reading.get(scope) !== mine) return;   /* a newer read for this scope is on its way */
+            reading.delete(scope);
+            const json = JSON.stringify(items);
+            if (sent.get(scope) === json) return;
+            remember(scope, json);
+            change({ op: 'replace', scope, items });
+          },
+          upsert: (scope, items) => { if (items.length) { remember(scope, undefined); change({ op: 'upsert', scope, items }); } },
+          remove: (scope, ids) => { if (ids.length) { remember(scope, undefined); change({ op: 'remove', scope, ids }); } },
         };
       },
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),

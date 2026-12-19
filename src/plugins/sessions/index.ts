@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { HttpError, object, OWNER_ID, requireTopic } from 'hostlet/sdk';
+import { HttpError, log, object, OWNER_ID, requireTopic } from 'hostlet/sdk';
 import type { ClientSession, Plugin } from 'hostlet/sdk';
 import { topicParticipants } from './participants.ts';
 
@@ -47,21 +47,11 @@ export const sessionsPlugin: Plugin = {
       run: ({ id }, caller) => participantsAs(requireTopic(topics, id).id, caller.member?.id ?? OWNER_ID),
     }));
     /* The console's participants are pushed in the query's shape: whenever a topic's sessions change, its list is
-       read again as the owner sees it and sent whole (it is short, and its order follows each member's state), unless
-       it is what was last sent there. */
+       read again as the owner sees it and sent whole (it is short, and its order follows each member's state). */
     const participants = ctx.get('push').scoped('participants', { list: (topicId) => participantsAs(topicId, OWNER_ID) });
-    const lastSent = new Map<string, string>();
-    const SENT_KEEP = 500;
-    ctx.on('sessions.changed', async ({ topicId }) => {
+    ctx.on('sessions.changed', ({ topicId }) => {
       const topic = topics.get(topicId);
-      if (!topic || topic.deletedAt) { lastSent.delete(topicId); return; }
-      const list = await participants.list(topicId);
-      const json = JSON.stringify(list);
-      if (lastSent.get(topicId) === json) return;
-      lastSent.delete(topicId);
-      lastSent.set(topicId, json);
-      if (lastSent.size > SENT_KEEP) lastSent.delete(lastSent.keys().next().value!);
-      ctx.get('push').send(participants.name, { op: 'replace', scope: topicId, items: list });
+      if (topic && !topic.deletedAt) void participants.replace(topicId).catch((error) => log('sessions', `参与者推送失败：${topicId}`, error));
     });
     /** Per topic: the sessions last looked for there, until one is taken or they are put away. */
     const found = new Map<string, { memberId: string; cwd: string; at: number; sessions: Found[] }>();

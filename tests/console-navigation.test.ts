@@ -20329,13 +20329,23 @@ test('participants SSE burst coalesces to one request, skips unchanged redraws, 
     await new Promise(r => setTimeout(r, 120));
     const afterPushed = { participantsAdded: partCount() - beforePushed, states: HL.topic.participants.map(p => p.memberId + ':' + p.state) };
 
+    // 6. A push that arrives while a read is on its way is applied; the read's result is set aside and read once more.
+    reply(topicPath('first', 'participants'), [participant('a', { state: 'idle' })]);
+    const beforeOvertaken = partCount();
+    hlParticipantsRead(HL.topic);
+    emit('participants', { op: 'replace', scope: 'first', items: [participant('a', { state: 'running' })] });
+    const pushedState = HL.topic.participants[0].state;
+    await new Promise(r => setTimeout(r, 200));
+    const afterOvertaken = { reads: partCount() - beforeOvertaken, pushedState, final: HL.topic.participants[0].state };
+
     hlDrawSoon = origDrawSoon;
-    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged, afterRemove, afterPushed, instanceReads: instanceReads() - baseInstanceReads });
+    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged, afterRemove, afterPushed, afterOvertaken, instanceReads: instanceReads() - baseInstanceReads });
   })()`));
   assert.deepEqual(res.afterBg, { participantsAdded: 0, draws: 0 }, 'unrelated background topic SSE must not fetch /participants or redraw');
   assert.equal(res.afterUnchangedBurst.participantsAdded, 1, 'burst of 4 SSE events must coalesce into 1 /participants request');
   assert.equal(res.afterChanged.participantsAdded, 0, 'an instance push does not read the participants again');
   assert.deepEqual(res.afterRemove, { instances: ['first:a'], otherBusy: false });
+  assert.deepEqual(res.afterOvertaken, { reads: 2, pushedState: 'running', final: 'idle' }, 'a read overtaken by a push is not applied, and is read again');
   assert.deepEqual(res.afterPushed, { participantsAdded: 0, states: ['a:sealed'] }, 'a pushed participant list for the open topic is applied; another topic\'s is ignored');
   assert.equal(res.instanceReads, 0, 'pushed instance changes are applied without reading /api/instances again');
 });

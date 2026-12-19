@@ -34,3 +34,36 @@ test('instances push only the rows that changed, in the shape GET /api/instances
   assert.deepEqual(listed, t.instances.list());
   await t.close();
 });
+
+test('a scoped collection sends the newest whole list per scope, drops an older read that returns later, and skips a repeat', async () => {
+  const t = await testHost();
+  const push = t.host.runtime.get('push');
+  const pending: Array<{ scope: string; resolve: (items: string[]) => void }> = [];
+  const lists = push.scoped<string>('scoped.test', {
+    list: (scope) => new Promise<string[]>((resolve) => pending.push({ scope, resolve })),
+  });
+  const sent: unknown[] = [];
+  const off = t.watchPush('scoped.test', (data) => sent.push(data));
+  const older = lists.replace('a');
+  const newer = lists.replace('a');
+  const other = lists.replace('b');
+  pending[1]!.resolve(['new']);
+  pending[2]!.resolve(['b']);
+  pending[0]!.resolve(['old']);
+  await Promise.all([older, newer, other]);
+  const again = lists.replace('a');
+  pending[3]!.resolve(['new']);
+  await again;
+  lists.upsert('a', ['x']);
+  const after = lists.replace('a');
+  pending[4]!.resolve(['new']);
+  await after;
+  off();
+  assert.deepEqual(sent, [
+    { op: 'replace', scope: 'a', items: ['new'] },
+    { op: 'replace', scope: 'b', items: ['b'] },
+    { op: 'upsert', scope: 'a', items: ['x'] },
+    { op: 'replace', scope: 'a', items: ['new'] },
+  ]);
+  await t.close();
+});

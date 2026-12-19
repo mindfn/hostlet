@@ -550,6 +550,8 @@ function hlParticipantsRead(topic) {
     .then(function (participants) {
       if (HL.topic !== topic || topic.participantsReading !== reading) return;
       delete topic.participantsReading;
+      /* A push came while this read was on its way: which is newer is unknown, so keep the push and read again. */
+      if (reading.overtaken) { topic.participantsDirty = false; hlParticipantsReadSoon(topic); return; }
       hlParticipantsApply(topic, participants);
       if (topic.participantsDirty && HL.topic === topic) {
         topic.participantsDirty = false;
@@ -570,14 +572,11 @@ function hlParticipantsApply(topic, participants) {
   }
 }
 /* The host pushes the open topic's whole participant list (in the query's shape) when its sessions change. It is
-   newer than a read still on its way, which is dropped; a change that read was asked for is read again after it. */
+   applied at once; a read still on its way may be older or newer, so its result is set aside and read once more. */
 HL_CORE_PUSH.listen('participants', function (change) {
   const topic = HL.topic;
-  if (!topic || !change || change.scope !== topic.id || change.op !== 'replace' || topic.participants === undefined) return;
-  if (topic.participantsReading) {
-    delete topic.participantsReading;
-    if (topic.participantsDirty) { topic.participantsDirty = false; hlParticipantsReadSoon(topic); }
-  }
+  if (!topic || !change || change.scope !== topic.id || change.op !== 'replace') return;
+  if (topic.participantsReading) topic.participantsReading.overtaken = true;
   hlParticipantsApply(topic, change.items || []);
 });
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
