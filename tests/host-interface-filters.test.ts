@@ -127,7 +127,7 @@ test('topic_read can read another topic read-only and refuses a floor from a dif
   assert.match(ownFloor.text, /内容来自另一个主题/);
 });
 
-test('members.list(includeQuota) returns enabled, busy and the cached quota snapshot in one read', async (t) => {
+test('members.list(includeQuota) returns enabled and the cached quota snapshot without a global busy flag', async (t) => {
   const host = await testHost(undefined, [quotaAdapterPlugin]);
   t.after(() => host.close());
 
@@ -145,13 +145,14 @@ test('members.list(includeQuota) returns enabled, busy and the cached quota snap
   for (const handle of ['quota-a', 'quota-b']) {
     const member = listed.body.find((one: { handle: string }) => one.handle === handle);
     assert.equal(member.enabled, true, handle);
-    assert.equal(member.busy, false, handle);
+    assert.equal('busy' in member, false, handle);
     assert.equal(member.quota.status, 'low', handle);
     assert.equal(member.quota.windows.find((window: { label: string }) => window.label === '5 小时').usedPercent, 95, handle);
     assert.ok(member.quota.windows.every((window: { observedAt: number | null }) => typeof window.observedAt === 'number'), handle);
   }
   const off = listed.body.find((member: { handle: string }) => member.handle === 'off');
   assert.equal(off.enabled, false);
+  assert.equal('busy' in off, false);
   assert.equal(off.quota.status, 'unknown');
   assert.equal(quotaCalls.count, afterProbe, 'reading the summary never pulls the adapters again');
 
@@ -159,10 +160,13 @@ test('members.list(includeQuota) returns enabled, busy and the cached quota snap
   const tool = await hostletTool(host, topic.id, a.id);
   const said = await tool('host_invoke', { name: 'members.list', args: { includeQuota: true } });
   assert.equal(said.isError, false, said.text);
-  assert.match(said.text, /@quota-a（Quota A）· quota-echo · 闲 · 5 小时 95%/);
+  assert.match(said.text, /@quota-a（Quota A）· quota-echo · 5 小时 95%/);
+  assert.doesNotMatch(said.text, / · [忙闲](?:$| ·)/);
 
   const plain = await get(host, '/api/members');
-  assert.equal(plain.body.find((member: { handle: string }) => member.handle === 'quota-a').quota, undefined);
+  const plainA = plain.body.find((member: { handle: string }) => member.handle === 'quota-a');
+  assert.equal(plainA.quota, undefined);
+  assert.equal('busy' in plainA, false);
 
   const disabled = await fetch(`${host.host.url}/api/plugins/keys/switch`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),

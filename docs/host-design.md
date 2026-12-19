@@ -549,7 +549,7 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步
 
 本机账号通过 `keys.local_accounts` 分组。客户端和启动命令相同的成员，按适配器声明的认证环境变量的实际解析值区分登录。沿用宿主默认认证环境时保留原账号编号。成员配置的认证环境用宿主保存的 HMAC 密钥生成稳定编号，账号列表只携带编号。托管账号沿用登记编号。
 
-密钥插件从同一份账号快照为 `members.list(includeQuota=true)` 提供最近一次用量、观测时间与重置时间。窗口已过重置时间时，摘要等待新读数才给出百分比。订阅档位由机主通过 `keys.tiers` / `keys.tier_set`（`GET/POST /api/keys/tiers`）登记为账号备注。Dex (@codex)。
+密钥插件从同一份账号快照为 `members.list(includeQuota=true)` 提供最近一次用量、观测时间与重置时间。窗口已过重置时间时，摘要等待新读数才给出百分比。订阅档位由机主通过 `keys.tiers` / `keys.tier_set`（`GET/POST /api/keys/tiers`）登记为账号备注。Dex (@codex)。`members.list(includeQuota=true)` 只补充额度快照，不返回成员级全局忙闲标记；按主题查看运行态统一使用 `instances.list`。Wasat (@wasat)。
 
 「设置 → 成员」管理机主资料和本机配置的客户端成员。客户端成员按适配器、配置的模型和名字排列，沿用客户端默认模型的成员排在该客户端组内前面。快捷添加成员时采用适配器的身份模板。修改头像与代表色后，成员设置、收件箱和对话使用同一份身份。`members.list` 提供客户端和插件登记的身份，供频道与收件箱查署名，其中 `canReceive` 表示当前接收能力。主题名单进一步约束 @ 候选和实际投递。
 
