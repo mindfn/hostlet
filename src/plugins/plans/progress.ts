@@ -920,7 +920,7 @@ export function watchPlanProgress(
     /** Plans whose turn has come: noted, with an arrangement, and ready/due. */
     ready?(plans: { topic: Topic; plan: Plan; rule: 'ready' | 'due' }[]): void;
     /** Plans whose live progress signals changed (added, updated, or cleared). */
-    onSignalsChanged?(planIds: string[]): void;
+    onSignalsChanged?(): void;
   },
 ): ProgressTracker {
   const notices = ctx.get('notices'), i18n = ctx.get('i18n');
@@ -1114,7 +1114,7 @@ export function watchPlanProgress(
       if (!nextSignalById.has(id)) changedIds.push(id);
     }
     lastSignalById = nextSignalById;
-    if (changedIds.length) update.onSignalsChanged?.(changedIds);
+    if (changedIds.length) update.onSignalsChanged?.();
     const ready = items.flatMap(({ topic, plan, signals }) => plan.state === 'later' && plan.dispatch
       && !dispatchTargetArchived(topics, topic, plan.dispatch) && signals.laterBucket === 'ready'
       ? [{ topic, plan, rule: signals.ready ? 'ready' as const : 'due' as const }] : []);

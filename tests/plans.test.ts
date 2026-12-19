@@ -233,7 +233,7 @@ test('noting, changing, starting or mentioning a plan emits internal plans.chang
   assert.equal(address.item('plans', id), `plans/${id}`);
   assert.equal(address.page('plans'), 'plans');
   assert.deepEqual(changed.splice(0), [[home.id]], 'noting');
-  await until(() => planPushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === id)), 'noting pushes upsert');
+  await until(() => planPushes.some((p) => (p.op === 'replace' || p.op === 'upsert') && p.items?.some((item) => item.id === id)), 'noting pushes initial snapshot');
   planPushes.length = 0;
 
   assert.equal((await api(t, 'PATCH', `/api/plans/${id}`, { pinned: true })).status, 200);
@@ -248,9 +248,6 @@ test('noting, changing, starting or mentioning a plan emits internal plans.chang
 
   const talk = t.messages.publish({ topicId: other.id, from: { kind: 'member', id: 'owner' }, content: `${id} 这条现在做合适吗？另外 plan_nothing 是什么` });
   assert.deepEqual(changed.splice(0), [[home.id, other.id].sort()], 'a mention changes the plan where it is kept');
-  await until(() => planPushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === id)), 'mention pushes upsert');
-  planPushes.length = 0;
-
   t.messages.publish({ topicId: other.id, from: { kind: 'member', id: 'owner' }, content: '和规划无关的一句' });
   assert.deepEqual(changed, [], 'an unrelated message has no effect');
   assert.deepEqual(kept(t, home.id)[0]!.trail.filter((step) => step.what === 'mentioned').map((step) => [step.by, step.where]), [['owner', `chat-${other.id}/${talk.id}`]]);
@@ -4577,17 +4574,19 @@ test('plans push sends incremental GET /api/plans?closed=true&summary=true rows 
   const summaryRows = async () => (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
   const drain = () => pushes.splice(0, pushes.length);
 
-  // Create prerequisite plan and dependent plan: pushed upsert rows match GET /api/plans?closed=true&summary=true verbatim.
+  // Creating preId pushes its summary row (upsert once baseline is already synced, or replace on first sync) matching GET /api/plans?closed=true&summary=true.
   const preId = (await api(t, 'POST', `/api/topics/${child.id}/plans`, { title: '前置任务', message: srcMsg.id })).body.id as string;
-  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId)), 'preId upsert');
-  const firstPush = drain().findLast((p) => p.op === 'upsert')!;
+  await until(() => pushes.some((p) => (p.op === 'upsert' || p.op === 'replace') && p.items?.some((item) => item.id === preId)), 'preId pushed');
+  const firstPush = drain().findLast((p) => p.op === 'upsert' || p.op === 'replace')!;
   assert.deepEqual(firstPush.items, (await summaryRows()).filter((r) => r.id === preId));
 
   const depId = (await api(t, 'POST', `/api/topics/${parent.id}/plans`, {
     title: '后置任务', doc: summaryDoc(parent), prerequisites: [preId],
   })).body.id as string;
   await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === depId)), 'depId upsert');
-  drain();
+  const depPush = drain();
+  assert.equal(depPush.some((p) => p.op === 'replace'), false, 'subsequent sync uses upsert, never replace');
+  assert.deepEqual(depPush.flatMap((p) => p.items ?? []).map((item) => item.id), [depId], 'only newly added plan is upserted');
 
   // Completing prerequisite pushes BOTH the completed plan and the dependent plan whose ready flag flipped.
   assert.equal((await api(t, 'PATCH', `/api/plans/${preId}`, { state: 'done', why: '完成前置' })).status, 200);

@@ -140,34 +140,20 @@ export class PlanLedger {
     if (doneChanged) this.doneRevision++;
   }
 
-  /** Synchronize trashed/restored topics with disk, returning detached and restored plan IDs. */
-  syncTrash(ids: readonly string[]): { removed: string[]; restored: string[] } {
-    const removed: string[] = [];
-    const restored: string[] = [];
+  /** Synchronize trashed/restored topics with disk. */
+  syncTrash(ids: readonly string[]): void {
+    if (!this.hydrated) return;
     for (const id of ids) {
       const topic = this.topics.get(id);
-      if (topic && topic.deletedAt === null) {
-        const items = readBookFile(topic);
-        if (this.hydrated) this.indexBook(id, items);
-        for (const plan of items) restored.push(plan.id);
-      } else {
-        const prior = this.hydrated ? (this.books.get(id) ?? []) : (topic ? readBookFile(topic) : []);
-        for (const plan of prior) removed.push(plan.id);
-        if (this.hydrated) this.detachBook(id);
-      }
+      if (topic && topic.deletedAt === null) this.indexBook(id, readBookFile(topic));
+      else this.detachBook(id);
     }
-    return { removed, restored };
   }
 
-  /** Remove permanently purged topics from memory, returning detached plan IDs. */
-  purgeTopics(ids: readonly string[]): string[] {
-    const removed: string[] = [];
-    if (!this.hydrated) return removed;
-    for (const id of ids) {
-      for (const plan of this.books.get(id) ?? []) removed.push(plan.id);
-      this.detachBook(id);
-    }
-    return removed;
+  /** Remove permanently purged topics from memory. */
+  purgeTopics(ids: readonly string[]): void {
+    if (!this.hydrated) return;
+    for (const id of ids) this.detachBook(id);
   }
 
   /** Read a topic's plans (active topics from memory; trashed topics directly from disk). */
