@@ -20,22 +20,64 @@ export default function (ui) {
     const controller = new AbortController(), { signal } = controller;
     const read = noteRead = { ...target, controller };
     const query = new URLSearchParams({ topicId: read.topicId, resource: read.resource });
-    let latest = 0;
+    let latest = 0, ready = false, inFlight = false, queued = [];
+    const matchesNote = (card) => !!card && card.topicId === read.topicId && card.resource === read.resource
+      && card.kind === 'comment' && !card.locator;
+    const sortNotes = (cards) => cards.slice().sort((a, b) => (b.entries?.[0]?.at ?? 0) - (a.entries?.[0]?.at ?? 0));
+    const applyNoteChange = (cards, change) => {
+      if (!change) return null;
+      if (change.op === 'replace') return sortNotes((change.items || []).filter(matchesNote));
+      if (change.op === 'remove') {
+        const gone = new Set(change.ids || []);
+        if (!gone.size) return null;
+        const next = cards.filter((card) => !gone.has(card.id));
+        return next.length === cards.length ? null : next;
+      }
+      if (change.op === 'upsert') {
+        const items = change.items || [];
+        if (!items.length) return null;
+        const byId = new Map(cards.map((card) => [card.id, card]));
+        let touched = false;
+        for (const card of items) {
+          if (!card?.id) continue;
+          if (matchesNote(card)) { byId.set(card.id, card); touched = true; }
+          else if (byId.delete(card.id)) touched = true;
+        }
+        return touched ? sortNotes([...byId.values()]) : null;
+      }
+      return null;
+    };
     async function reload() {
       const request = ++latest;
+      inFlight = true;
+      queued = [];
       let result;
       try {
         const { cards } = await ui.request('GET', '/api/annotations?' + query, undefined, signal);
-        result = { cards: cards.filter((card) => card.kind === 'comment' && !card.locator), error: undefined };
+        let next = cards.filter((card) => card.kind === 'comment' && !card.locator);
+        for (const change of queued) {
+          const applied = applyNoteChange(next, change);
+          if (applied) next = applied;
+        }
+        result = { cards: next, error: undefined };
       } catch (error) {
         result = { error: error.message };
       }
+      if (request === latest) { inFlight = false; queued = []; }
       if (signal.aborted || request !== latest) return;
+      if (!result.error) ready = true;
       Object.assign(read, result);
       ui.render();
     }
-    ui.documents.listen('annotations.changed', ({ topicId }) => {
-      if (!topicId || topicId === read.topicId) reload();
+    ui.documents.listen('annotations', (change) => {
+      if (inFlight) queued.push(change);
+      if (!ready) return;
+      const next = applyNoteChange(read.cards || [], change);
+      if (next) {
+        read.cards = next;
+        read.error = undefined;
+        ui.render();
+      }
     }, signal);
     ui.documents.listen('open', reload, signal);
     reload();

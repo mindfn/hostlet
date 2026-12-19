@@ -237,8 +237,10 @@ test('consumers relocate exact moved pairs only, and one aggregated root update 
   writeFileSync(join(folder, 'other.txt'), 'unrelated document');
 
   /* Real annotations on real artifacts: one batch turn must publish the topic's availability once. */
-  const pushed: unknown[] = [];
-  const off = t.watchPush('annotations.changed', (change) => pushed.push(change));
+  const pushed: Array<{ op: string; items?: Array<{ topicId?: string }> }> = [];
+  let legacySignals = 0;
+  const off = t.watchPush('annotations', (change) => pushed.push(change as { op: string; items?: Array<{ topicId?: string }> }));
+  const offLegacy = t.watchPush('annotations.changed', () => void legacySignals++);
   const aResource = topicResource(topic.id, 'a.txt');
   const otherResource = topicResource(topic.id, 'other.txt');
   const aCard = await entry.invoke('annotations.create', { id: topic.id, resource: aResource, body: 'note on a' }) as { id: string; resource: string };
@@ -252,8 +254,10 @@ test('consumers relocate exact moved pairs only, and one aggregated root update 
     writeFileSync(join(folder, 'x3.txt'), 'x3');
   });
   await entry.invoke('works.list', { id: topic.id, scope: 'own' });
-  assert.ok(pushed.some((change) => (change as { topicId?: string }).topicId === topic.id),
+  assert.ok(pushed.some((change) => change.op === 'upsert' && change.items?.some((card) => card.topicId === topic.id)),
     'the aggregated invalidation refreshes annotations availability for the topic');
+  assert.equal(legacySignals, 0, 'legacy annotations.changed signal is no longer emitted');
+  offLegacy();
 
   /* Two files moving into a subdirectory are exact pairs: the unrelated annotation never follows them. */
   await cliTurn(t, topic.id, ann.id, 'ann', () => {

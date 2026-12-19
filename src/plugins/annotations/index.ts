@@ -58,9 +58,58 @@ const annotations: Plugin = {
     ctx.effect(entry.files('/annotations/ui/', fileURLToPath(new URL('./console', import.meta.url))));
     const books = new Map<string, Map<string, Card>>();
     const structures = new Map<string, string>();
-    const publish = (topicId?: string) => push.send('annotations.changed', topicId ? { topicId } : {});
-    const followups = annotationFollowups(ctx, publish);
+    const followups = annotationFollowups(ctx, (topicId, cardIds) => publish(topicId, cardIds));
     const author = (id: string) => members.get(id)?.name || id;
+    const hasCards = () => {
+      for (const records of books.values()) if (records.size) return true;
+      return false;
+    };
+    const present = (topic: Topic, card: Card, candidates = followups.candidates(topic)) => {
+      const view = works().open(topic, card.resource);
+      const address = !view ? parseResource(card.resource) : undefined;
+      const delivery = followups.present(topic.id, card.id);
+      const defaultId = followups.defaultTarget(card.entries, candidates);
+      return {
+        ...card, available: !!view, title: view?.title ?? (address && address.kind !== 'work' ? basename(address.path) : card.resource),
+        readOnly: topic.archivedAt !== null,
+        ...(card.kind === 'review' && card.decision ? { decision: { ...card.decision, author: author(card.decision.by) } } : {}),
+        entries: card.entries.map((one) => ({
+          ...one, author: author(one.by),
+          ...(one.editedBy ? { editedByName: author(one.editedBy) } : {}),
+          ...(one.history ? { history: one.history.map((revision) => ({ ...revision, author: author(revision.by) })) } : {}),
+        })),
+        followup: { options: candidates.options, ...(defaultId !== undefined ? { defaultId } : {}) },
+        ...(delivery ? { delivery } : {}),
+      };
+    };
+    const listScope = (topicIds: string[], resource?: string) => topicIds.flatMap((id) => {
+      const records = books.get(id);
+      if (!records?.size) return [];
+      const owner = topics.get(id);
+      if (!owner || owner.deletedAt !== null) return [];
+      const candidates = followups.candidates(owner);
+      return [...records.values()]
+        .filter((card) => resource === undefined || card.resource === resource)
+        .map((card) => present(owner, card, candidates));
+    }).sort((a, b) => b.entries[0]!.at - a.entries[0]!.at);
+    const pushed = push.collection('annotations', {
+      list: () => (ctx.when('works') ? listScope(topics.all().filter((t) => t.deletedAt === null).map((t) => t.id)) : []),
+    });
+    const publishUpsert = (topic: Topic | undefined, cards: Card[]) => {
+      if (!topic || topic.deletedAt !== null || !cards.length || !ctx.when('works')) return;
+      const candidates = followups.candidates(topic);
+      pushed.upsert(cards.map((card) => present(topic, card, candidates)));
+    };
+    const publish = (topicId?: string, cardIds?: string[]) => {
+      if (!ctx.when('works')) return;
+      if (!topicId) { pushed.replace(); return; }
+      const topic = topics.get(topicId);
+      if (!topic || topic.deletedAt !== null) return;
+      const records = books.get(topicId);
+      if (!records?.size) return;
+      const cards = cardIds ? cardIds.map((id) => records.get(id)).filter((c): c is Card => !!c) : [...records.values()];
+      publishUpsert(topic, cards);
+    };
 
     const need = (id: string, writable = false) => {
       const topic = topics.get(id);
@@ -84,7 +133,7 @@ const annotations: Plugin = {
       const next = new Map(cardsOf(topic)).set(card.id, card);
       save(topic, next);
       if (writer) followups.wrote(card.id, writer);
-      publish(topic.id);
+      publishUpsert(topic, [card]);
       return card;
     };
     const erase = (topic: Topic, id: string) => {
@@ -92,7 +141,7 @@ const annotations: Plugin = {
       if (!next.delete(id)) return;
       save(topic, next);
       followups.remove(id);
-      publish(topic.id);
+      pushed.remove([id]);
     };
     for (const topic of topics.all()) {
       structures.set(topic.id, structural(topic));
@@ -107,31 +156,37 @@ const annotations: Plugin = {
       for (const [topicId, cards] of books) {
         const matches = [...cards.values()].filter(({ resource }) => resourceWithin(resource, event.resource));
         if (!matches.length) continue;
+        let updated = matches;
         if (event.kind === 'moved') {
           const next = new Map(cards);
-          for (const card of matches) {
+          updated = matches.map((card) => {
             const resource = (event.nextResource + card.resource.slice(event.resource.length)) as ResourceRef;
-            next.set(card.id, { ...card, resource });
-          }
+            const moved = { ...card, resource };
+            next.set(card.id, moved);
+            return moved;
+          });
           save(topics.get(topicId)!, next);
         }
-        publish(topicId);
+        publishUpsert(topics.get(topicId), updated);
       }
     });
     ctx.on('topic.updated', ({ topic }) => {
       const prior = structures.get(topic.id), next = structural(topic);
       structures.set(topic.id, next);
-      if (prior !== undefined && prior !== next) publish();
+      if (prior !== undefined && prior !== next && hasCards()) publish();
     });
     ctx.on('topic.purged', ({ topicIds }) => {
+      const removed: string[] = [];
       for (const id of topicIds) {
+        const records = books.get(id);
+        if (records?.size) removed.push(...records.keys());
         books.delete(id);
         structures.delete(id);
       }
-      publish();
+      if (removed.length) pushed.remove(removed);
     });
-    ctx.on('members.changed', () => publish());
-    ctx.on('config.changed', ({ scope, key }) => { if (scope === 'settings' && key === 'a2a.defaultMember') publish(); });
+    ctx.on('members.changed', () => { if (hasCards()) publish(); });
+    ctx.on('config.changed', ({ scope, key }) => { if (scope === 'settings' && key === 'a2a.defaultMember' && hasCards()) publish(); });
 
     const read = (topic: Topic, id: string) => {
       const card = cardsOf(topic).get(id);
@@ -142,23 +197,6 @@ const annotations: Plugin = {
       const at = card.entries.findIndex((entry) => entry.id === id);
       if (at < 0) throw new HttpError(404, '这个批注条目不在了');
       return at;
-    };
-    const present = (topic: Topic, card: Card, candidates = followups.candidates(topic)) => {
-      const view = works().open(topic, card.resource);
-      const address = !view ? parseResource(card.resource) : undefined;
-      const delivery = followups.present(topic.id, card.id);
-      return {
-        ...card, available: !!view, title: view?.title ?? (address && address.kind !== 'work' ? basename(address.path) : card.resource),
-        readOnly: topic.archivedAt !== null,
-        ...(card.kind === 'review' && card.decision ? { decision: { ...card.decision, author: author(card.decision.by) } } : {}),
-        entries: card.entries.map((one) => ({
-          ...one, author: author(one.by),
-          ...(one.editedBy ? { editedByName: author(one.editedBy) } : {}),
-          ...(one.history ? { history: one.history.map((revision) => ({ ...revision, author: author(revision.by) })) } : {}),
-        })),
-        followup: { options: candidates.options, defaultId: followups.defaultTarget(card.entries, candidates) },
-        ...(delivery ? { delivery } : {}),
-      };
     };
     const askFor = (topic: Topic, card: Card, actor: Member, to?: string[]) => {
       const discussion = present(topic, card);
@@ -180,15 +218,7 @@ const annotations: Plugin = {
         const topic = need(topicId);
         const view = resource === undefined ? undefined : works().open(topic, resource);
         const document = view && { id: view.resource, label: view.title };
-        const cards = topics.scopeIds(topicId, scope).flatMap((id) => {
-          const records = books.get(id);
-          if (!records?.size) return [];
-          const owner = topics.get(id)!;
-          const candidates = followups.candidates(owner);
-          return [...records.values()]
-            .filter((card) => resource === undefined || card.resource === resource)
-            .map((card) => present(owner, card, candidates));
-        }).sort((a, b) => b.entries[0]!.at - a.entries[0]!.at);
+        const cards = listScope(topics.scopeIds(topicId, scope), resource);
         return { cards, document };
       },
     }));
