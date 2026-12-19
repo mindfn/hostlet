@@ -21167,3 +21167,25 @@ test('a plugin loaded again asks a read on its way once more, and its old listen
   })()`);
   assert.deepEqual(nav.json('r.list()'), [{ id: 'new' }], 'the late answer of the old read writes nothing');
 });
+
+test('only the definer of a resource may define it again; others use it as defined', () => {
+  const nav = resourceNav();
+  const out = nav.json(`(() => {
+    const read = () => Promise.resolve([]);
+    const shell = hlResource('t.owned', { read, resident: true });
+    hlResource('t.plugged', { read }, 'p1');
+    const tries = [
+      () => hlResource('t.owned', { read }, 'p1'),
+      () => hlResource('t.plugged', { read }, 'p2'),
+      () => hlResource('t.plugged', { read }),
+    ].map((fn) => { try { fn(); return 'ok'; } catch (error) { return error.message; } });
+    return {
+      tries,
+      sameShell: hlResource('t.owned', undefined, 'p1') === shell,
+      reload: (() => { try { hlResource('t.plugged', { read }, 'p1'); return 'ok'; } catch (error) { return error.message; } })(),
+    };
+  })()`);
+  assert.deepEqual(out.tries, ['resource t.owned is defined by the console', 'resource t.plugged is defined by plugin p1', 'resource t.plugged is defined by plugin p1']);
+  assert.equal(out.sameShell, true, 'a plugin uses the console resource without a spec');
+  assert.equal(out.reload, 'ok', 'the plugin loaded again defines its own resource again');
+});

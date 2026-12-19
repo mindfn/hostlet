@@ -447,7 +447,7 @@ function hlPluginBind(pk, registration, module) {
   /* A resource shared by the whole page (see hlResource). What this plugin listens to or holds is let go when the
      plugin stops. `hold(viewId)` keeps it while that view is shown; a function `hold(scope => …)` says so itself. */
   const resource = function (name, spec) {
-    const shared = hlResource(name, spec);
+    const shared = hlResource(name, spec, pk);
     const track = function (off) {
       if (controller.signal.aborted) { off(); return off; }
       controller.signal.addEventListener('abort', off, { once: true });

@@ -269,10 +269,13 @@ function hlRunner(byTopic, topicId, memberId, running) {
    neither holds for a while, the next push or reconnect drops it instead of keeping it in step. */
 const HL_RESOURCES = new Map();
 const HL_RESOURCE_GRACE_MS = 30000;
-function hlResource(name, spec) {
+/* `owner` is the plugin that defines it ('' for the console itself). Only its owner may define it again (a plugin
+   loaded again brings its read function again); anyone else uses it as defined. */
+function hlResource(name, spec, owner = '') {
   const known = HL_RESOURCES.get(name);
   if (known) {
-    if (spec) known.define(spec);   /* a plugin loaded again brings its read function again */
+    if (spec && known.owner !== owner) throw new Error('resource ' + name + ' is defined by ' + (known.owner ? 'plugin ' + known.owner : 'the console'));
+    if (spec) known.define(spec);
     return known;
   }
   if (!spec) throw new Error('unknown resource: ' + name);
@@ -393,6 +396,7 @@ function hlResource(name, spec) {
   });
   const resource = {
     name: name,
+    owner: owner,
     /* A plugin loaded again: reads still on their way were asked by the old one and are asked again. */
     define: function (next) {
       def = next;
