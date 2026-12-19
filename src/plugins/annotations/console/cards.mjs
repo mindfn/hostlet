@@ -418,22 +418,4 @@ export function cardsView(container, options) {
   } };
 }
 
-export function watchList(api, options) {
-  const { filters, apply, error, signal, listen } = options;
-  let latest = 0;
-  const reload = async () => {
-    const request = ++latest, query = filters();
-    try {
-      const rows = query ? await api.list(query) : [];
-      if (!signal.aborted && request === latest) apply(rows);
-    } catch (reason) {
-      if (!signal.aborted && request === latest) error(reason);
-    }
-  };
-  listen('annotations.changed', ({ topicId }) => {
-    const scope = filters()?.scope;
-    if (!topicId || topicId === options.topicId || scope === 'lineage' || scope === 'all') reload();
-  }, signal);
-  listen('open', reload, signal);
-  return reload;
-}
+export { applyAnnotationChange, watchList } from './watch.mjs';

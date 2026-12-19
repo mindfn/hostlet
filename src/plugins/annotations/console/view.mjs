@@ -33,7 +33,8 @@ export default function (ui) {
       const controller = new AbortController(), { signal } = controller;
       const state = { topicId, controller };
       state.reload = library.watchList(library.apiFor(topicId, signal), {
-        topicId, filters: () => ({ scope: state.scope }), signal, listen: ui.documents.listen,
+        topicId, filters: () => ({ scope: state.scope }), lineageIds: () => ui.topicPath(topicId).map((t) => t.id),
+        signal, listen: ui.documents.listen,
         apply(cards) {
           state.cards = cards;
           state.error = undefined;
@@ -136,8 +137,22 @@ export default function (ui) {
     show(card);
     frame.show(anchor);
     panel.focus({ preventScroll: true });
-    ui.documents.listen('annotations.changed', ({ topicId }) => {
-      if (!topicId || topicId === card.topicId) reload();
+    ui.documents.listen('annotations', (change) => {
+      if (!change) return;
+      if (change.op === 'remove') {
+        if ((change.ids || []).includes(card.id)) close();
+        return;
+      }
+      if (change.op === 'upsert') {
+        const updated = (change.items || []).find((item) => item?.id === card.id);
+        if (updated) { error.textContent = ''; show(updated); }
+        return;
+      }
+      if (change.op === 'replace') {
+        const updated = (change.items || []).find((item) => item?.id === card.id);
+        if (updated) { error.textContent = ''; show(updated); }
+        else close();
+      }
     }, signal);
     ui.documents.listen('open', reload, signal);
   }

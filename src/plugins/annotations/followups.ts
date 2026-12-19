@@ -11,7 +11,7 @@ type Delivery = { topicId: string; attempts: Map<string, Attempt> };
 const statusOrder: State[] = ['running', 'pending', 'failed', 'unwritten'];
 const active = (attempt: Attempt | undefined) => attempt?.status === 'pending' || attempt?.status === 'running';
 
-export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => void) {
+export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardIds?: string[]) => void) {
   const a2a = ctx.get('a2a'), members = ctx.get('members'), config = ctx.get('config');
   const deliveries = new Map<string, Delivery>();
   const name = (id: string) => members.get(id)?.name || id;
@@ -34,15 +34,15 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
     entries.findLast(({ by, role }) => role === 'agent' && eligible.has(by))?.by ?? fallback;
 
   function forInputs(topicId: string, memberId: string, ids: string[], update: (attempt: Attempt) => Attempt) {
-    let changed = false;
-    for (const { topicId: owner, attempts } of deliveries.values()) {
+    const changed: string[] = [];
+    for (const [cardId, { topicId: owner, attempts }] of deliveries) {
       if (owner !== topicId) continue;
       const attempt = attempts.get(memberId);
       if (!attempt?.messageId || !ids.includes(attempt.messageId)) continue;
       attempts.set(memberId, update(attempt));
-      changed = true;
+      changed.push(cardId);
     }
-    if (changed) publish(topicId);
+    if (changed.length) publish(topicId, changed);
   }
   const running = (attempt: Attempt, turn: LiveTurn): Attempt =>
     ({ status: 'running', messageId: attempt.messageId, turnId: turn.turnId });
@@ -107,7 +107,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
       const result = a2a.retry(topic.id, previous.replyId, previous.id);
       if ('queued' in result) delivery.attempts.set(id, { status: 'pending', messageId: attempt.messageId });
     }
-    if (!fresh.length) return publish(topic.id);
+    if (!fresh.length) return publish(topic.id, [card.id]);
     const content = [
       `批注追问 · ${card.title}`,
       `资源 ${card.resource}\n批注编号 ${card.id}\n原文摘录：${card.excerpt}`,
@@ -128,7 +128,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
       for (const id of fresh) delivery.attempts.set(id, { status: 'failed', error: errorText(error) });
     }
     deliveries.set(card.id, delivery);
-    publish(topic.id);
+    publish(topic.id, [card.id]);
   }
   function wrote(id: string, actor: Member) {
     const delivery = deliveries.get(id);

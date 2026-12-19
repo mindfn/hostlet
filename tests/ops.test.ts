@@ -1187,8 +1187,10 @@ test('annotation subscriptions follow source and topic lifecycle by their origin
   const list = async () => (await entry.invoke('annotations.list', { topicId: topic.id }) as { cards: { id: string }[] }).cards;
   const relocated = await run('create', { resource: refKey, locator: { text: 'review this' }, body: 'A project file' }) as { id: string };
 
-  const changes: unknown[] = [];
-  const stop = t.watchPush('annotations.changed', (change) => changes.push(change));
+  const changes: Array<{ op: string; items?: unknown[]; ids?: string[] }> = [];
+  let legacySignals = 0;
+  const stop = t.watchPush('annotations', (change) => changes.push(change as { op: string; items?: unknown[]; ids?: string[] }));
+  const stopLegacy = t.watchPush('annotations.changed', () => void legacySignals++);
   t.topics.update(topic.id, { parentId: destination.id });
   assert.equal((await read(ref)).available, false);
   assert.equal((await read({ annotationId: relocated.id })).available, false, 'an independent directory reference has a different identity');
@@ -1245,7 +1247,10 @@ test('annotation subscriptions follow source and topic lifecycle by their origin
   assert.deepEqual(t.topics.purge(topic.id), [topic.id]);
   await assert.rejects(read(ref), /没有这个主题/);
   assert.ok(changes.length >= 6);
+  assert.equal(legacySignals, 0, 'legacy annotations.changed signal is no longer emitted');
+  assert.ok(changes.some((c) => c.op === 'remove' && c.ids?.includes(original.id)), 'purging a topic removes its annotations via push');
   stop();
+  stopLegacy();
   await t.close();
 });
 
