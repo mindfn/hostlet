@@ -777,7 +777,8 @@ test('sealing on request: the session is closed quietly and the next one opens w
   assert.equal(t.history(topic.id).length, 2, 'sealing adds nothing to public history');
   assert.equal(t.instances.list().length, 0);
   const told = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
-  assert.match(told, /各主题中使用同一个成员身份/, 'the member works under one identity across topics');
+  assert.match(told, /你是 Hostlet 成员 Ann \(@ann\)。文档与摘要短署名是「Ann \(@ann\)」。/, 'the member receives its identity and short signature');
+  assert.doesNotMatch(told, /各主题中使用同一个成员身份/, 'redundant cross-topic identity wording is removed');
   assert.doesNotMatch(told, /post_to_topic 写成交办/, 'self-handoff details belong in the tool description');
   assert.doesNotMatch(told, /\[续接/, 'the last session is not part of static session.init');
   const background = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [], content: 'recent public note' }).message;
