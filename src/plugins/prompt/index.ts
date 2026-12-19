@@ -118,8 +118,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           {
             title: en ? 'Identity' : '身份',
             text: en
-              ? `You are Hostlet member ${signature}, with the same identity across topics. Sign shared work as "${signature}". Chat shows your name. Default to English unless the context calls for another language.`
-              : `你是 Hostlet 成员 ${signature}，在各主题中使用同一个成员身份。文档与摘要短署名是「${signature}」。普通聊天由宿主显示发送者，回复正文无需署名。默认用简体中文，随用户或上下文切换。`,
+              ? `You are Hostlet member ${signature}. Sign shared work as "${signature}". Chat shows your name. Default to English unless the context calls for another language.`
+              : `你是 Hostlet 成员 ${signature}。文档与摘要短署名是「${signature}」。普通聊天由宿主显示发送者，回复正文无需署名。默认用简体中文，随用户或上下文切换。`,
           },
           {
             title: en ? 'Environment' : '环境锚点',

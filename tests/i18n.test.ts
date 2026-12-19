@@ -96,6 +96,8 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     const sessionParts = () => t.host.runtime.serialBy('session.init', { topicId: topic.id, member: b });
     const zhParts = await sessionParts();
     const promptZh = zhParts.find(p => p.plugin === 'prompt')!.value;
+    assert.match(String(promptZh), /你是 Hostlet 成员 Beta \(@beta\)。文档与摘要短署名是「Beta \(@beta\)」。/);
+    assert.doesNotMatch(String(promptZh), /各主题中使用同一个成员身份/);
     assert.match(String(promptZh), /默认用简体中文/);
     assert.match(String(promptZh), /环境锚点：/);
     assert.match(String(promptZh), /先读归属主题的 summary\.md（无本地文件工具用 topic_about\(\{id\}\)）和现行设计或约定/);
@@ -116,6 +118,8 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
 
     const enParts = await sessionParts();
     const promptEn = enParts.find(p => p.plugin === 'prompt')!.value;
+    assert.match(String(promptEn), /You are Hostlet member Beta \(@beta\)\. Sign shared work as "Beta \(@beta\)"\./);
+    assert.doesNotMatch(String(promptEn), /same identity across topics/i);
     assert.match(String(promptEn), /Default to English/);
     assert.match(String(promptEn), /Environment:/);
     assert.match(String(promptEn), /Platform Guide:/);
