@@ -138,15 +138,27 @@ export default function (ui) {
     noticeList.read();
     mutedList.read();
   }
+  let draftReadSeq = 0, draftReadSnap = null;
+  const draftList = ui.collection('drafts', {
+    key: (d) => d.topicId,
+    read() {
+      const seq = ++draftReadSeq;
+      const snap = ui.drafts.snapshot();
+      return ui.request('GET', '/api/drafts').then(function (list) {
+        if (seq === draftReadSeq) draftReadSnap = snap;
+        return list;
+      });
+    },
+    changed(items) {
+      const snap = draftReadSnap;
+      draftReadSnap = null;
+      ui.drafts.sync(items, snap);
+      syncRows();
+      ui.drawSoon();
+    },
+  });
   function refreshDrafts() {
-    let refreshing;
-    try { refreshing = ui.drafts.refresh(); } catch (error) { return Promise.resolve(); }
-    return refreshing.then(function () {
-      if (!ui.signal.aborted) {
-        syncRows();
-        ui.drawSoon();
-      }
-    }, function () {});
+    return draftList.read();
   }
   function draftSourceAt(el, key) {
     if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
@@ -391,10 +403,8 @@ export default function (ui) {
           syncRows();
           ui.drawSoon();
         }
-        refreshDrafts();
       },
       'inbox.changed'(list) { setMentions(list); },
-      'drafts.changed'() { refreshDrafts(); },
       'message.deleted'(d) {
         if (!d?.id) return;
         const next = mentions.filter(item => item.messageId !== d.id);

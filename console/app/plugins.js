@@ -516,6 +516,8 @@ function hlPluginBind(pk, registration, module) {
     drafts: {
       entries: function () { return hlDraftEntries(); },
       refresh: function () { return hlRefreshDraftEntries(controller.signal); },
+      snapshot: function () { return hlDraftSnapshot(); },
+      sync: function (items, snap) { return hlDraftReconcile(items, snap); },
       send: function (topicId, source, text, edited) { return hlSendDraftSnapshot(topicId, source, text, edited); },
       clear: function (topicId) { return hlDraftClearNow(topicId); },
     },

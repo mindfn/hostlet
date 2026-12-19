@@ -162,6 +162,51 @@ test('a topic keeps one channel draft whose delivery target and quoted refs trav
   await t.close();
 });
 
+test('drafts push upsert and remove in GET /api/drafts shape across save, clear, trash, restore, and purge without drafts.changed', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'draft push' });
+  const base = t.host.url;
+  const pushed: unknown[] = [];
+  let legacySignals = 0;
+  t.watchPush('drafts', (change) => pushed.push(change));
+  t.watchPush('drafts.changed', () => void legacySignals++);
+
+  t.topics.saveDraft(topic.id, 0, '第一版草稿', { replyTo: 'msg_1' });
+  const listed1 = (await (await fetch(`${base}/api/drafts`)).json()) as unknown[];
+  assert.equal(listed1.length, 1);
+  assert.deepEqual(pushed.at(-1), { op: 'upsert', items: listed1 }, 'upsert payload matches GET /api/drafts row exactly');
+
+  t.topics.saveDraft(topic.id, 1, '第二版草稿');
+  const listed2 = (await (await fetch(`${base}/api/drafts`)).json()) as unknown[];
+  assert.deepEqual(pushed.at(-1), { op: 'upsert', items: listed2 });
+
+  // Soft-deleting a topic with a draft removes it from the live drafts list; restoring brings it back.
+  t.topics.remove(topic.id);
+  assert.deepEqual(await (await fetch(`${base}/api/drafts`)).json(), []);
+  assert.deepEqual(pushed.at(-1), { op: 'remove', ids: [topic.id] });
+
+  t.topics.restore(topic.id);
+  const listedRestored = (await (await fetch(`${base}/api/drafts`)).json()) as unknown[];
+  assert.deepEqual(pushed.at(-1), { op: 'upsert', items: listedRestored });
+
+  // Clearing pushes remove; clearing an already-empty draft pushes nothing extra.
+  const beforeClear = pushed.length;
+  t.topics.clearDraft(topic.id);
+  assert.deepEqual(pushed.at(-1), { op: 'remove', ids: [topic.id] });
+  assert.equal(pushed.length, beforeClear + 1);
+  t.topics.clearDraft(topic.id);
+  assert.equal(pushed.length, beforeClear + 1, 'clearing an already-empty draft emits no redundant push');
+
+  // Emptying via saveDraft also pushes remove.
+  t.topics.saveDraft(topic.id, 4, '待清空');
+  assert.equal((pushed.at(-1) as { op: string }).op, 'upsert');
+  t.topics.saveDraft(topic.id, 5, '');
+  assert.deepEqual(pushed.at(-1), { op: 'remove', ids: [topic.id] });
+
+  assert.equal(legacySignals, 0, 'legacy drafts.changed signal is no longer emitted');
+});
+
 test('sending clears the channel draft only when draftRevision matches and leaves other topics untouched', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'Draft scopes' });

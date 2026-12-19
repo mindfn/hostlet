@@ -4802,22 +4802,35 @@ function hlDraftEntries() {
   });
 }
 let HL_DRAFT_ENTRIES_READ = 0;
+function hlDraftSnapshot() {
+  return {
+    before: new Map(HL.drafts.map(function (d) { return [d.topicId, [d, d.revision]]; })),
+    writing: new Set([...hlDraftWrites.keys(), ...hlDraftSaves.keys()]),
+  };
+}
+function hlDraftReconcile(drafts, snap) {
+  const local = new Map(HL.drafts.map(function (d) { return [d.topicId, d]; }));
+  const byTopic = new Map((drafts || []).map(function (d) { return [d.topicId, d]; }));
+  const writing = new Set(snap ? snap.writing : []);
+  for (const id of hlDraftWrites.keys()) writing.add(id);
+  for (const id of hlDraftSaves.keys()) writing.add(id);
+  // A server snapshot or push must not overwrite a local edit, send, clear, or higher revision.
+  for (const id of new Set([...(snap ? snap.before.keys() : []), ...local.keys(), ...writing])) {
+    const old = snap?.before.get(id), d = local.get(id), server = byTopic.get(id);
+    const localMoved = snap ? (old?.[0] !== d || old?.[1] !== d?.revision) : false;
+    const localNewer = !!(d && server && d.revision > server.revision);
+    if (!writing.has(id) && !d?.pending && !localMoved && !localNewer) continue;
+    if (d) byTopic.set(id, d); else byTopic.delete(id);
+  }
+  HL.drafts = Array.from(byTopic.values()).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+  return HL.drafts;
+}
 function hlRefreshDraftEntries(signal) {
   const read = ++HL_DRAFT_ENTRIES_READ;
-  const before = new Map(HL.drafts.map(d => [d.topicId, [d, d.revision]]));
-  const writing = new Set(hlDraftWrites.keys());
+  const snap = hlDraftSnapshot();
   return hlFetch('GET', '/api/drafts', undefined, signal).then(function (drafts) {
     if (read !== HL_DRAFT_ENTRIES_READ || signal.aborted) return;
-    const local = new Map(HL.drafts.map(d => [d.topicId, d]));
-    const byTopic = new Map(drafts.map(d => [d.topicId, d]));
-    for (const id of hlDraftWrites.keys()) writing.add(id);
-    // A list response may predate a local edit, send, or clear.
-    for (const id of new Set([...before.keys(), ...local.keys(), ...writing])) {
-      const old = before.get(id), d = local.get(id);
-      if (!writing.has(id) && !d?.pending && old?.[0] === d && old?.[1] === d?.revision) continue;
-      if (d) byTopic.set(id, d); else byTopic.delete(id);
-    }
-    HL.drafts = Array.from(byTopic.values());
+    hlDraftReconcile(drafts, snap);
   });
 }
 function hlDraftClearNow(topicId) {

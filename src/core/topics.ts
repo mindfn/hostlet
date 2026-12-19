@@ -579,6 +579,20 @@ export function topicsPlugin(home: Home): Plugin {
         }
       };
 
+      const draftRow = (r: Row): DraftEntry => ({
+        topicId: r.topic_id as string,
+        revision: r.revision as number,
+        text: r.text as string,
+        replyTo: (r.reply_to as string | null) || null,
+        quote: (r.quote as string | null) || null,
+        refs: JSON.parse((r.refs as string) || '[]') as DraftRef[],
+        updatedAt: (r.updated_at as number) || 0,
+      });
+      const selectAllDrafts = db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE text <> '' OR refs <> '[]' ORDER BY updated_at DESC");
+      const selectDraftsFor = db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE (text <> '' OR refs <> '[]') AND topic_id IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC");
+      const pushedDrafts = push.collection<DraftEntry>('drafts', {
+        list: () => (selectAllDrafts.all() as Row[]).filter((r) => live(all.get(r.topic_id as string))).map(draftRow),
+      });
       const sameDeletion = (topic: Topic, other: Topic) =>
         other.deletedAt !== null && trashChanges.get(topic.id) === trashChanges.get(other.id);
       const deletionBatch = (root: Topic) => [root, ...under(root.id, true).filter((t) => sameDeletion(root, t))];
@@ -597,6 +611,11 @@ export function topicsPlugin(home: Home): Plugin {
             trashChanges.set(item.id, changeId);
           }
           const ids = affected.map((t) => t.id);
+          const affectedDrafts = (selectDraftsFor.all(JSON.stringify(ids)) as Row[]).map(draftRow);
+          if (affectedDrafts.length) {
+            if (deletedAt === null) pushedDrafts.upsert(affectedDrafts);
+            else pushedDrafts.remove(affectedDrafts.map((d) => d.topicId));
+          }
           const entry = record(topic.id, before, after, by, ids, changeId);
           for (const item of affected) announce(item, { prior: prior.get(item.id)!, ...(item === topic ? { trashChanged: ids } : {}) });
           return entry;
@@ -880,27 +899,8 @@ export function topicsPlugin(home: Home): Plugin {
           else if (entry.before.deletedAt != null) applyDeletion(topic, affected, Date.now(), by);
           else change(needActive(topic.id), entry.before, by);
         },
-        drafts: () => (db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE text <> '' OR refs <> '[]' ORDER BY updated_at DESC").all() as Row[])
-          .filter((r) => live(all.get(r.topic_id as string)))
-          .map((r): DraftEntry => ({
-            topicId: r.topic_id as string,
-            revision: r.revision as number,
-            text: r.text as string,
-            replyTo: (r.reply_to as string | null) || null,
-            quote: (r.quote as string | null) || null,
-            refs: JSON.parse((r.refs as string) || '[]') as DraftRef[],
-            updatedAt: (r.updated_at as number) || 0,
-          })),
-        draftsOf: (id) => (db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE topic_id = ? AND (text <> '' OR refs <> '[]')").all(id) as Row[])
-          .map((r): DraftEntry => ({
-            topicId: r.topic_id as string,
-            revision: r.revision as number,
-            text: r.text as string,
-            replyTo: (r.reply_to as string | null) || null,
-            quote: (r.quote as string | null) || null,
-            refs: JSON.parse((r.refs as string) || '[]') as DraftRef[],
-            updatedAt: (r.updated_at as number) || 0,
-          })),
+        drafts: () => pushedDrafts.list(),
+        draftsOf: (id) => (db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE topic_id = ? AND (text <> '' OR refs <> '[]')").all(id) as Row[]).map(draftRow),
         draft(id) {
           const row = db.prepare('SELECT revision, text, reply_to, quote, refs FROM drafts WHERE topic_id = ?').get(id) as Row | undefined;
           return row
@@ -921,22 +921,37 @@ export function topicsPlugin(home: Home): Plugin {
           const stored = topics.draft(id);
           if (stored.revision !== revision) return { ...stored, conflict: true };
           const now = Date.now();
+          const nextRevision = revision + 1;
+          const refsJson = JSON.stringify(refs);
           db.prepare('INSERT INTO drafts (topic_id, revision, text, reply_to, quote, refs, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(topic_id) DO UPDATE SET revision = excluded.revision, text = excluded.text, reply_to = excluded.reply_to, quote = excluded.quote, refs = excluded.refs, updated_at = excluded.updated_at')
-            .run(id, revision + 1, text, replyTo, quote, JSON.stringify(refs), now);
+            .run(id, nextRevision, text, replyTo, quote, refsJson, now);
+          const hadContent = stored.text !== '' || stored.refs.length > 0;
+          const hasContent = text !== '' || refs.length > 0;
+          const entry: DraftEntry = {
+            topicId: id,
+            revision: nextRevision,
+            text,
+            replyTo,
+            quote,
+            refs: JSON.parse(refsJson) as DraftRef[],
+            updatedAt: now,
+          };
           const notify = () => {
-            push.send('drafts.changed', { topicId: id });
+            if (hasContent && live(all.get(id))) pushedDrafts.upsert([entry]);
+            else if (hadContent) pushedDrafts.remove([id]);
             status.refresh('drafts', id);
           };
           if (opts.afterCommit) opts.afterCommit(notify);
           else notify();
-          return { revision: revision + 1, text, replyTo, quote, refs };
+          return { revision: nextRevision, text, replyTo, quote, refs };
         },
         clearDraft(id) {
           const stored = topics.draft(id);
           if (!stored.text && !stored.replyTo && !stored.quote && !stored.refs.length && stored.revision === 0) return;
+          const hadContent = stored.text !== '' || stored.refs.length > 0;
           db.prepare('INSERT INTO drafts (topic_id, revision, text, reply_to, quote, refs, updated_at) VALUES (?, ?, ?, NULL, NULL, ?, ?) ON CONFLICT(topic_id) DO UPDATE SET revision = excluded.revision, text = excluded.text, reply_to = NULL, quote = NULL, refs = excluded.refs, updated_at = excluded.updated_at')
             .run(id, stored.revision + 1, '', '[]', Date.now());
-          push.send('drafts.changed', { topicId: id });
+          if (hadContent) pushedDrafts.remove([id]);
           status.refresh('drafts', id);
         },
       };
@@ -949,7 +964,13 @@ export function topicsPlugin(home: Home): Plugin {
         return new Map(rows.map(({ topic_id, count }) => [topic_id, count]));
       }));
       const deleteDrafts = db.prepare('DELETE FROM drafts WHERE topic_id IN (SELECT value FROM json_each(?))');
-      ctx.on('topic.purged', ({ topicIds }) => { deleteDrafts.run(JSON.stringify(topicIds)); });
+      ctx.on('topic.purged', ({ topicIds }) => {
+        if (!topicIds.length) return;
+        const idsJson = JSON.stringify(topicIds);
+        const removed = (selectDraftsFor.all(idsJson) as Row[]).map((r) => r.topic_id as string);
+        deleteDrafts.run(idsJson);
+        pushedDrafts.remove(removed);
+      });
       const sweep = setInterval(topics.purgeExpired, 15 * 60_000).unref();
       ctx.effect(() => clearInterval(sweep));
       ctx.point('topic.context', { title: '主题说明的补充上下文', group: '主题页', about: '供成员查看主题说明和进入主题首轮时附加的纯文本上下文（如产物、规划）。', order: 90 });
