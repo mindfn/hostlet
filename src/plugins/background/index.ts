@@ -165,7 +165,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             scanning = histories.get(file) ?? new JobHistory(file);
             try {
               const history = await scanning.load();
-              if (active && topics.get(topic.id)?.deletedAt === null && prune(history)) push.send('background.changed', { topicId: topic.id });
+              if (active && topics.get(topic.id)?.deletedAt === null) {
+                const removed = prune(history);
+                if (removed.length) pushedJobs.remove(topic.id, removed);
+              }
             } catch (error) {
               log('background', `could not prune history for ${topic.id}`, error);
             } finally {
@@ -245,6 +248,13 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         if (message?.topicId !== record.topicId) return view;
         return message.deletedAt !== undefined ? { ...view, messageDeleted: true } : { ...view, address: address.message(record.topicId, message.id) };
       };
+      type JobView = ReturnType<typeof runningView> | ReturnType<typeof historyView>;
+      /* Background jobs are pushed per topic in GET /api/jobs's row shape: running rows on start/ready/check,
+         history rows on completion, and removed ids when history is pruned or the plugin stops. */
+      const pushedJobs = push.scoped<JobView>('background', {
+        list: (topicId) => [...jobs.values()].filter((job) => job.topicId === topicId)
+          .sort((a, b) => b.startedAt - a.startedAt).map(runningView),
+      });
 
       // A running turn may still disappear on NO_REPLY. Its positioned, public input is a stable reference.
       const triggerMessage = (topicId: string, id?: string | null) => {
@@ -323,19 +333,20 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const { messageId } = finished;
         try {
           if (existsSync(dir)) {
-            historyFor(dir).append({
+            const done: JobRecord = {
               ...record, checkTaskId: open.checkTaskId,
               endedAt, code, signal, stopped, timedOut, messageId, error: finished.error,
-            });
-            push.send('background.changed', {
-              ...identity, status: resultStatus({ ...result, service: record.service }), ...(messageId ? { messageId } : {}),
-              ...(record.readyAt !== undefined ? { readyAt: record.readyAt } : {}),
-            });
+            };
+            historyFor(dir).append(done);
+            pushedJobs.upsert(record.topicId, [historyView(done)]);
+          } else {
+            pushedJobs.remove(record.topicId, [record.id]);
           }
           await clearCheck(open);
           if (existsSync(dir)) {
             const history = await historyFor(dir).load();
-            if (active) prune(history);
+            const removed = active ? prune(history) : [];
+            if (removed.length) pushedJobs.remove(record.topicId, removed);
           }
         } catch (error) {
           log('background', `could not finalize ${record.id}`, error);
@@ -461,7 +472,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           return;
         }
         if (job.watch) probe(job);
-        else push.send('background.changed', { jobId: job.id, topicId: job.topicId, memberId: job.memberId, status: 'running' });
+        else pushedJobs.upsert(job.topicId, [runningView(job)]);
       };
 
       const reconcile = async (open: OpenJob) => {
@@ -488,8 +499,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         if (jobs.has(open.jobId)) return;
         const job = { ...record, output: '' } as LiveJob;
         jobs.set(job.id, job);
+        pushedJobs.upsert(topic.id, [runningView(job)]);
         topics.status.refresh('runningJobs', topic.id);
-        push.send('background.changed', { jobId: job.id, topicId: topic.id, memberId: job.memberId, status: 'running' });
         ctx.runtime.emit('background.started', { topicId: topic.id });
         armDeadline(job);
         if (jobs.get(job.id) === job) checkJob(job);
@@ -601,7 +612,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
               } catch (error) {
                 log('background', `could not report readiness for ${job.id}`, error);
               }
-              push.send('background.changed', { jobId: job.id, topicId, memberId, status: 'running', readyAt, messageId: job.messageId });
+              pushedJobs.upsert(topicId, [runningView(job)]);
             }, () => {
               job.timedOut = true;
               stop(job);
@@ -618,8 +629,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             await settle(job, { code, signal, stopped: job.stopped === true, timedOut: job.timedOut, error });
           });
           ctx.runtime.emit('background.started', { topicId });
+          pushedJobs.upsert(topicId, [runningView(job)]);
           topics.status.refresh('runningJobs', topicId);
-          push.send('background.changed', { jobId: job.id, topicId, memberId, status: readiness ? 'starting' : 'running' });
           if (job.watch) {
             armDeadline(job);
             probe(job);
@@ -729,12 +740,14 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           }
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
-          if (!history) return [...jobs.values()].filter((job) => job.topicId === topic.id).map(runningView);
+          if (!history) return pushedJobs.list(topic.id);
           const journal = await historyFor(topic.dir).load();
-          if (active) prune(journal);
+          if (active) {
+            const removed = prune(journal);
+            if (removed.length) pushedJobs.remove(topic.id, removed);
+          }
           const records = journal.page(topic.id, limit ?? 20, before, jobs);
-          const live = before === undefined ? [...jobs.values()].filter((job) => job.topicId === topic.id)
-            .sort((a, b) => b.startedAt - a.startedAt).map(runningView) : [];
+          const live = before === undefined ? await pushedJobs.list(topic.id) : [];
           return [...live, ...records.map(historyView)];
         },
       }));
@@ -797,15 +810,18 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       }));
       ctx.effect(() => {
         active = false;
-        const affected = new Set([...jobs.values()].map((job) => job.topicId));
+        const affected = new Map<string, string[]>();
         for (const job of jobs.values()) {
+          const ids = affected.get(job.topicId) ?? [];
+          ids.push(job.id);
+          affected.set(job.topicId, ids);
           job.cancelReadiness?.();
           clearTimeout(job.timer);
           clearTimeout(job.deadline);
           job.child?.kill(true);
         }
         jobs.clear();
-        for (const topicId of affected) push.send('background.changed', { topicId });
+        for (const [topicId, ids] of affected) pushedJobs.remove(topicId, ids);
       });
       ctx.effect(topics.status.source('runningJobs', (ids) => {
         const counts = new Map<string, number>();

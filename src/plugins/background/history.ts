@@ -89,16 +89,19 @@ export class JobHistory {
     return page;
   }
 
-  prune(days: number, maxJobs: number, isOpen: (id: string) => boolean): boolean {
+  prune(days: number, maxJobs: number, isOpen: (id: string) => boolean): string[] {
     const rows = this.newest(), oldest = rows.at(-1), cutoff = Date.now() - days * 86_400_000;
-    if (!oldest || ((!maxJobs || rows.length <= maxJobs) && (!days || historyTime(oldest) > cutoff))) return false;
+    if (!oldest || ((!maxJobs || rows.length <= maxJobs) && (!days || historyTime(oldest) > cutoff))) return [];
     let count = 0;
-    const keep = rows.filter((row) => {
-      if (isOpen(row.id)) return true;
-      if (days && historyTime(row) <= cutoff) return false;
-      return !maxJobs || ++count <= maxJobs;
-    });
-    if (keep.length === rows.length) return false;
+    const keep: JobRecord[] = [];
+    const removed: string[] = [];
+    for (const row of rows) {
+      if (isOpen(row.id)) { keep.push(row); continue; }
+      if (days && historyTime(row) <= cutoff) { removed.push(row.id); continue; }
+      if (!maxJobs || ++count <= maxJobs) keep.push(row);
+      else removed.push(row.id);
+    }
+    if (!removed.length) return [];
     // Write and rename in one event-loop turn. An append cannot land between the snapshot and replacement.
     const temporary = this.file + '.' + newId('tmp');
     try {
@@ -109,6 +112,6 @@ export class JobHistory {
     }
     this.latest = new Map(keep.map((row) => [row.id, row]));
     this.sorted = keep;
-    return true;
+    return removed;
   }
 }

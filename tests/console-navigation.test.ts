@@ -8831,7 +8831,7 @@ test('execution reads topic-scoped background commands and schedules only while 
       showPanel('overview');
       await hlOpenTopic('second');
       hlRunViewChanged();
-      emit('background.changed', { topicId: 'second' });
+      emit('background', { op: 'upsert', scope: 'first', items: [{ id: 'other', topicId: 'first', status: 'running', command: 'noop' }] });
       emit('schedule.changed', {});
     })();
   `);
@@ -8848,26 +8848,27 @@ test('execution reads topic-scoped background commands and schedules only while 
   assert.match(run('bgRun().jobs[2].sub'), /宿主重启，命令中断/);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks.map(t => t.id)'), ['due']);
 
-  run("emit('background.changed', { topicId: 'first' }); emit('message.deleted', { id: 'job-reply', topicId: 'second' })");
+  run("emit('background', { op: 'upsert', scope: 'first', items: [{ id: 'other', topicId: 'first', status: 'completed', command: 'noop' }] }); emit('message.deleted', { id: 'job-reply', topicId: 'second' })");
   assert.equal(run("requested(jobsPath('second'))"), 1);
   assert.equal(run('bgRun().jobs[1].go'), '');
   assert.match(run('bgRun().jobs[1].sub'), /完成消息已删除/);
-  run("emit('background.changed', { topicId: 'second' })");
+  run("emit('background', { op: 'upsert', scope: 'second', items: [{ id: 'complete', status: 'completed', topicId: 'second', memberId: 'a', command: 'npm test', durationMs: 4000, code: 0, messageId: 'job-reply', address: 'chat-second/job-reply' }] })");
   await settlePanel();
-  assert.equal(run('bgRun().jobs[1].go'), '', 'a read that still contains the deleted address cannot restore it');
+  assert.equal(run('bgRun().jobs[1].go'), '', 'a push that still contains the deleted address cannot restore it');
+  assert.equal(run("requested(jobsPath('second'))"), 1, 'a background push updates in place without re-reading /api/jobs');
   assert.equal(run("requested(tasksPath('second'))"), 1);
 
   run("unavailable(tasksPath('second')); emit('schedule.changed', {})");
   await settlePanel();
   assert.equal(run('bgRun().jobs.length'), 3);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks'), []);
-  run("reply(tasksPath('second'), [task]); emit('schedule.changed', {}); unavailable(jobsPath('second')); emit('background.changed', { topicId: 'second' })");
+  run("reply(tasksPath('second'), [task]); emit('schedule.changed', {}); unavailable(jobsPath('second')); emit('push.connected', {})");
   await settlePanel();
   assert.deepEqual(json('bgRun().jobs'), []);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks.map(t => t.id)'), ['due']);
 
-  run("showPanel(null, { left: 'overview', right: 'run' }); emit('background.changed', { topicId: 'second' }); emit('schedule.changed', {})");
-  assert.equal(run("requested(jobsPath('second'))"), 3);
+  run("showPanel(null, { left: 'overview', right: 'run' }); emit('background', { op: 'remove', scope: 'second', ids: ['running'] }); emit('schedule.changed', {})");
+  assert.equal(run("requested(jobsPath('second'))"), 2);
   assert.equal(run("requested(tasksPath('second'))"), 3);
 });
 
@@ -8890,13 +8891,13 @@ test('the composer discovers every running job without history and discards supe
   run(`
     const stale = Promise.withResolvers();
     replies.set(livePath, () => stale.promise);
-    emit('background.changed', { topicId: 'first', status: 'running' });
-    reply(livePath, [service]);
-    emit('background.changed', { topicId: 'first', status: 'completed' });
+    emit('push.connected', {});
+    emit('background', { op: 'upsert', scope: 'first', items: [{ ...work, status: 'completed', endedAt: 50 }] });
     stale.resolve([work, service]);
   `);
   await settlePanel();
   assert.deepEqual(json('bgComposer().map(j => j.mid)'), ['msg2']);
+  assert.equal(run("requested(livePath)"), 2, 'only initial open and reconnect read /api/jobs, not the push');
   await run("hlOpenTopic('second')");
   assert.deepEqual(json('bgComposer()'), []);
 });
@@ -8929,8 +8930,9 @@ test('service readiness stays live in the composer and execution history until t
   assert.equal(run('bgRun().jobs.length'), 21);
   assert.equal(run('bgRun().moreJobs'), true);
   assert.equal(run("bgRun().jobs[0].sub.includes(tc('wsBackground.jStarting')) && bgRun().jobs[0].canStop"), true);
-  run("service = { ...service, status: 'running', readyAt: 3000 }; emit('background.changed', {topicId:'first', status:'running', readyAt:3000})");
+  run("service = { ...service, status: 'running', readyAt: 3000 }; emit('background', { op: 'upsert', scope: 'first', items: [service] })");
   await settlePanel();
+  assert.equal(run("requested(jobsPath('first'))"), 1, 'readiness push applies in place without refetching /api/jobs');
   assert.equal(run("bgComposer()[0].live"), 'streaming');
   assert.equal(run("bgComposer()[0].label.includes(tc('wsBackground.jReady'))"), true);
   const runningHtml = run(`pvControl({ type: 'capsules', from: [bgFrag.inserts[0].node] }, {}, {})`) as string;
@@ -8941,10 +8943,11 @@ test('service readiness stays live in the composer and execution history until t
   assert.doesNotMatch(staticPluginHtml, /data-status=/);
   assert.equal(run("bgRun().jobs[0].sub.includes(tc('wsBackground.readyIn', hlTook(2000)))"), true);
   assert.equal(run("bgRun().jobs[0].go"), 'chat-first/card');
-  run("service = { ...service, status: 'failed' }; emit('background.changed', {topicId:'first', status:'failed'})");
+  run("service = { ...service, status: 'failed', endedAt: 5000 }; emit('background', { op: 'upsert', scope: 'first', items: [service] })");
   await settlePanel();
   assert.deepEqual(json('bgComposer()'), []);
   assert.equal(run('bgRun().jobs[0].canStop'), false);
+  assert.equal(run("requested(jobsPath('first'))"), 1, 'terminal push applies in place without refetching /api/jobs');
 });
 
 test('execution fetches job history on demand, retries a failed page and preserves opened pages across a push', async () => {
@@ -8977,15 +8980,15 @@ test('execution fetches job history on demand, retries a failed page and preserv
   assert.equal(run('bgRun().jobs.length'), 46);
   run(`
     liveJob.status = 'completed';
-    reply(jobsPath('first'), [liveJob, ...historyJobs.slice(0, 20)]);
-    reply(jobsPath('first', 'j18'), historyJobs.slice(19, 40));
-    reply(jobsPath('first', 'j38'), historyJobs.slice(39));
-    emit('background.changed', { topicId: 'first' });
+    emit('background', { op: 'upsert', scope: 'first', items: [liveJob] });
   `);
   await settlePanel();
   assert.deepEqual(json('bgRun().jobs.map(j => j.id)'), ['active', ...Array.from({ length: 45 }, (_, i) => 'j' + i)]);
   assert.equal(run('bgRun().moreJobs'), false);
   assert.equal(run('bgRun().jobs[0].canStop'), false);
+  assert.equal(run("requested(jobsPath('first'))"), 1, 'completion push updates opened pages in place without refetching');
+  assert.equal(run("requested(jobsPath('first', 'j19'))"), 1);
+  assert.equal(run("requested(jobsPath('first', 'j39'))"), 2);
 });
 
 test('execution ignores a late history page after switching topics and can locate an older job on demand', async () => {
@@ -16939,18 +16942,15 @@ test('background console frontend is fully decoupled into src/plugins/background
     return pdlViewOf('chat.composer', VM.hlComposer());
   })()`) as string;
   assert.match(emptyComposerHtml, /class="rstack m" style="--n:1"/, 'job capsule alone renders single visible .rstack');
-  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.events['background.changed']({ topicId: 'top_c' }); await new Promise(r => setTimeout(r, 15)); })()`);
+  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.events.background({ op: 'remove', scope: 'top_c', ids: ['j_live'] }); await new Promise(r => setTimeout(r, 15)); })()`);
   const bothEmptyHtml = nav.run(`pdlViewOf('chat.composer', VM.hlComposer())`) as string;
   assert.match(bothEmptyHtml, /<span class="rstack m" style="--n:0" hidden[^>]*data-pv="capsules:composer\.run\.capsules@[^"]*"><span class="rstack-in"><\/span><\/span>/, 'empty stack keeps hidden single-root anchor');
 
   // Restore live job + member before disable check
   nav.run(`
     HL.topic.live = { ann: { memberId: 'ann', status: 'streaming', startedAt: 2000, mid: 'msg_live', parts: [] } };
-    hlFetch = (m, p) => p.startsWith('/api/jobs')
-      ? Promise.resolve([{ id: 'j_live', topicId: 'top_c', messageId: 'msg_job', memberId: 'ann', status: 'starting', command: 'serve', note: 'Dev server', startedAt: 5000 }])
-      : Promise.resolve([]);
   `);
-  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.events['background.changed']({ topicId: 'top_c' }); await new Promise(r => setTimeout(r, 15)); })()`);
+  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.events.background({ op: 'upsert', scope: 'top_c', items: [{ id: 'j_live', topicId: 'top_c', messageId: 'msg_job', memberId: 'ann', status: 'starting', command: 'serve', note: 'Dev server', startedAt: 5000 }] }); await new Promise(r => setTimeout(r, 15)); })()`);
 
   // Custom theme upgraded from pre-composer.run.capsules base (saved composer.lanes.order + { ref: 'plugin:background/composer-jobs' } inside composer.run.items)
   // must preserve saved lane order AND migrate the stale ref into composer.run.capsules.from with zero console.error noise.

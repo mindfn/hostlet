@@ -150,7 +150,7 @@ test('opening and compacting an existing journal preserves concurrent appends an
   const finished = { ...base, id: 'recent', endedAt: Date.now(), code: 0 };
   history.append(finished);
   await loading;
-  assert.equal(history.prune(1, 1, (id) => id === open.id), true);
+  assert.deepEqual(history.prune(1, 1, (id) => id === open.id), ['old']);
   assert.equal(history.get('old'), undefined);
   const restored = await new JobHistory(file).load();
   assert.deepEqual(restored.get(open.id), open);
@@ -176,6 +176,11 @@ test('retention compacts finished history by age and count, protects a service, 
   const file = seed(topic, [1, 2, 3, 40]), otherFile = seed(cold, [4, 40]);
   const raw = (path: string): JobRow[] => readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
   const entry = t.host.runtime.get('entry');
+  const removedPushes: Array<{ scope: string; ids: string[] }> = [];
+  t.watchPush('background', (payload) => {
+    const change = payload as { op: string; scope: string; ids?: string[] };
+    if (change.op === 'remove') removedPushes.push({ scope: change.scope, ids: change.ids ?? [] });
+  });
   const { id: service } = await entry.invoke('instances.job_start', { topicId: topic.id, command: longCommand, service: true }) as { id: string };
   async function configure(updates: Record<string, number>) {
     const response = await fetch(t.host.url + '/api/config', {
@@ -186,6 +191,8 @@ test('retention compacts finished history by age and count, protects a service, 
   }
   await configure({ historyMaxJobs: 2 });
   await until(() => raw(otherFile).length === 1 && raw(file).length === 3, 'configuration sweep without opening either topic');
+  assert.deepEqual(removedPushes.find((p) => p.scope === topic.id)?.ids.slice().sort(), ['job_2', 'job_3']);
+  assert.deepEqual(removedPushes.find((p) => p.scope === cold.id)?.ids, ['job_1']);
   assert.deepEqual(raw(file).map((row) => row.id).sort(), [service, 'job_0', 'job_1'].sort());
   assert.equal(raw(otherFile)[0]!.id, 'job_0');
   assert.equal(t.messages.get(message.id)?.content, 'original report');
@@ -523,7 +530,12 @@ test('readiness waits for a usable HTTP service and wakes the recipient again on
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const entry = t.host.runtime.get('entry');
   const events: { status: string; readyAt?: number }[] = [];
-  t.watchPush('background.changed', payload => events.push(payload as typeof events[number]));
+  let legacyEvents = 0;
+  t.watchPush('background', (payload) => {
+    const change = payload as { op: string; scope: string; items?: { status: string; readyAt?: number }[] };
+    if (change.op === 'upsert' && change.scope === topic.id) events.push(...(change.items ?? []));
+  });
+  t.watchPush('background.changed', () => void legacyEvents++);
   const file = (name: string) => join(topic.dir, name);
   writeFileSync(file('server.cjs'), `
     const fs = require('node:fs'), http = require('node:http');
@@ -574,6 +586,7 @@ test('readiness waits for a usable HTTP service and wakes the recipient again on
   assert.match(final.content, /服务已停止/);
   assert.equal(t.messages.page(topic.id).filter(m => m.from.id === 'background').length, 1);
   assert.deepEqual(events.map(e => [e.status, e.readyAt]), [['starting', undefined], ['running', ready!.readyAt], ['canceled', ready!.readyAt]]);
+  assert.equal(legacyEvents, 0, 'legacy background.changed signal is no longer emitted');
 });
 
 test('readiness accepts split stdout or stderr text and cancels the competing probe tree', async (test) => {
@@ -713,8 +726,8 @@ test('a recurring check refreshes job progress silently and reports the timeout 
   const { runtime } = t.host;
   const entry = runtime.get('entry');
   const background = runtime.get('background');
-  const changes: unknown[] = [];
-  t.watchPush('background.changed', (payload) => changes.push(payload));
+  const changes: { op: string; scope: string; items?: Record<string, unknown>[] }[] = [];
+  t.watchPush('background', (payload) => changes.push(payload as typeof changes[number]));
   t.a2a.hold(true);
   writePluginSettings(t.home, 'background', { checkEvery: 1, timeout: 0 });
   const thread = t.messages.publish({
@@ -725,13 +738,13 @@ test('a recurring check refreshes job progress silently and reports the timeout 
   try {
     const jobId = background.start({ topicId: topic.id, memberId: ann.id, thread: thread.id, command, note: 'check the build' });
     const job = background.get(jobId)!;
-    const running = { jobId, topicId: topic.id, memberId: ann.id, status: 'running' };
     const [start] = await jobs(t, topic.id);
     const initial = structuredClone(t.messages.page(topic.id));
     const card = initial.find(({ id }) => id === start?.messageId);
     assert.equal(card?.thread, thread.id);
     assert.deepEqual(card?.to, []);
-    assert.deepEqual(changes, [running]);
+    const { checkTaskId: _checkTaskId, ...startRow } = start!;
+    assert.deepEqual(changes, [{ op: 'upsert', scope: topic.id, items: [startRow] }]);
     const [task] = await checks(t, topic.id);
     assert.equal(task?.op, 'instances.job_check');
     assert.deepEqual(task?.args, { jobId });
@@ -745,11 +758,11 @@ test('a recurring check refreshes job progress silently and reports the timeout 
       mock.timers.tick(60_000);
       await checks(t, topic.id);
       assert.equal(changes.length, n + 1);
-      assert.deepEqual(changes.at(-1), running);
       assert.deepEqual(t.messages.page(topic.id), initial);
       assert.deepEqual(t.inbox(ann.id), []);
       const [row] = await jobs(t, topic.id);
       assert.equal(row?.runningFor, `${60 * n}s`);
+      assert.deepEqual(changes.at(-1), { op: 'upsert', scope: topic.id, items: [row] });
     }
     const limited = await entry.invoke('instances.job_start', {
       topicId: topic.id, memberId: ann.id, command: longCommand, checkEvery: 30, timeout: 1,
@@ -811,10 +824,10 @@ test('background changes reach SSE and disabling the plugin withdraws its regist
   const stream = await fetch(`${url}/api/events`, { signal: AbortSignal.timeout(10000) });
   const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
   try {
-    const frame = (payload: object) => `event: background.changed\ndata: ${JSON.stringify(payload)}\n\n`;
+    const frame = (payload: object) => `event: background\ndata: ${JSON.stringify(payload)}\n\n`;
     let events = '';
-    const readUntil = async (text: string) => {
-      while (!events.includes(text)) {
+    const readUntil = async (match: string | RegExp) => {
+      while (typeof match === 'string' ? !events.includes(match) : !match.test(events)) {
         const next = await reader.read();
         assert.equal(next.done, false);
         events += next.value;
@@ -823,15 +836,16 @@ test('background changes reach SSE and disabling the plugin withdraws its regist
     const run = async () => {
       const background = runtime.get('background');
       const jobId = background.start({ topicId: topic.id, memberId: ann.id, command: 'exit 0' });
-      const identity = { jobId, topicId: topic.id, memberId: ann.id };
-      const started = frame({ ...identity, status: 'running' });
-      await readUntil(started);
+      const startedPattern = new RegExp(`event: background\\ndata: \\{"op":"upsert","scope":"${topic.id}","items":\\[\\{[^\\n]*"id":"${jobId}"[^\\n]*"status":"running"[^\\n]*\\}\\]\\}\\n\\n`);
+      await readUntil(startedPattern);
+      const startedIndex = events.search(startedPattern);
       await until(() => !background.get(jobId), 'the command to finish');
       const result = (await jobs(t, topic.id, true)).find(({ id }) => id === jobId)!;
       assert.ok(result.messageId);
-      const finished = frame({ ...identity, status: 'completed', messageId: result.messageId });
+      const finished = frame({ op: 'upsert', scope: topic.id, items: [result] });
       await readUntil(finished);
-      assert.ok(events.indexOf(started) < events.indexOf(finished));
+      assert.ok(startedIndex >= 0 && startedIndex < events.indexOf(finished));
+      assert.doesNotMatch(events, /event: background\.changed/);
       return result;
     };
 
