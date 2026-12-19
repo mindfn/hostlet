@@ -7251,32 +7251,42 @@ test('signal tabs keep independent label searches and reuse the inbox read as co
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalRead.query)')), { topicId: 'top_inbox', scope: 'all', filter: 'all', q: '', manage: true });
 });
 
-test('plugin reads without their own invalidation list also refresh on appended messages', async () => {
+test('plugin reads default to no automatic invalidation and only refresh on declared events for their topic', async () => {
   const nav = consoleNav();
   nav.run(`
     HL.topic = { id: 'top_here' };
-    PDL_PLUGIN_REQ.board = { tasks: { path: 'tasks' } };
+    PDL_PLUGIN_REQ.board = {
+      tasks: { path: 'tasks' },
+      feed: { path: 'feed', invalidateOn: ['message.appended'] },
+    };
     let version = 0;
     const requests = [];
     hlFetch = async (_method, path) => { requests.push(path); return { version }; };
-    const model = () => VM.plugin('board', { board: 'tasks' }, {}).board;
+    const model = () => VM.plugin('board', { board: 'tasks', feed: 'feed' }, {});
     model();
     __paintPlugins();
   `);
   await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
   const state = () => JSON.parse(nav.run(`JSON.stringify({
-    events: [...PLUG_CACHE.values()][0].events,
-    requests: requests.length,
-    dirty: [...PLUG_CACHE.values()][0].dirty,
-  })`));
-  assert.deepEqual(state(), { events: ['topic.updated', 'message.appended'], requests: 1, dirty: false });
+    reads: [...PLUG_CACHE.values()].map(r => ({ path: r.request.path, events: r.events, dirty: r.dirty })),
+    requests: requests.slice(),
+  })`) as string) as { reads: Array<{ path: string; events: string[]; dirty: boolean }>; requests: string[] };
+  assert.deepEqual(state(), {
+    reads: [
+      { path: 'tasks', events: [], dirty: false },
+      { path: 'feed', events: ['message.appended'], dirty: false },
+    ],
+    requests: ['/api/plugins/board/tasks', '/api/plugins/board/feed'],
+  });
+  nav.run("plugInvalidate('topic.updated', { topic: { id: 'top_here' } })");
   nav.run("plugInvalidate('message.appended', { message: { topicId: 'top_other', id: 'm1' } })");
-  assert.equal(state().dirty, false, 'another topic\'s message does not invalidate this read');
+  assert.deepEqual(state().reads.map(r => r.dirty), [false, false], 'undeclared events and other topics do not invalidate');
   nav.run("plugInvalidate('message.appended', { message: { topicId: 'top_here', id: 'm2' } })");
-  assert.equal(state().dirty, true);
+  assert.deepEqual(state().reads.map(r => r.dirty), [false, true], 'only the read declaring message.appended becomes dirty');
   nav.run('version = 1; __paintPlugins()');
   await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
-  assert.deepEqual(state(), { events: ['topic.updated', 'message.appended'], requests: 2, dirty: false });
+  assert.deepEqual(state().requests, ['/api/plugins/board/tasks', '/api/plugins/board/feed', '/api/plugins/board/feed']);
+  assert.deepEqual(state().reads.map(r => r.dirty), [false, false]);
 });
 
 test('the file tree carries no refresh button, roots caption or empty hint', () => {
@@ -21298,4 +21308,102 @@ test('CT_DRAW.rail, CT_DRAW.nav, and panelHtml wsHead redraw via renderLocal ins
   assert.match(res.patched[0].raw, />5</, 'rail patch contains updated badge count');
   assert.match(res.patched[1].raw, /data-n="9"/, 'nav patch contains updated bare-view attr');
   assert.deepEqual(res.touchedScrollCalls, [0, 0, 0], 'rail, nav, and panel header local redraws touch zero unrelated scroll containers');
+});
+
+test('prompt rules and works file tree refresh in place on plugin.changed and works.viewers without clearing visible state', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {};');
+  mountConsolePlugin(nav, 'prompt');
+  mountConsolePlugin(nav, 'works');
+  const res = JSON.parse(await nav.run(`(async () => {
+    HL.topic = { id: 'top_files', title: 'Files', archivedAt: null, deletedAt: null };
+    fixtureTopicAdd(HL.topic);
+    let hooksDeferred = null;
+    let rootsDeferred = null;
+    let filesDeferred = null;
+    let fileDeferred = null;
+    let hookTitle = 'Initial Hook';
+    let fileViewer = 'md-v1';
+    hlFetch = (method, path) => {
+      if (path === '/api/hooks') {
+        if (hooksDeferred) return hooksDeferred.promise;
+        return Promise.resolve([{ name: 'session.init', group: 'Core', title: hookTitle, about: 'init', by: [{ plugin: 'p1', pluginTitle: 'P1', title: hookTitle }] }]);
+      }
+      if (path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      if (path === '/api/topics/top_files/roots') {
+        if (rootsDeferred) return rootsDeferred.promise;
+        return Promise.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
+      }
+      if (path.startsWith('/api/topics/top_files/files?')) {
+        if (filesDeferred) return filesDeferred.promise;
+        return Promise.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, viewer: fileViewer }]);
+      }
+      if (path.startsWith('/api/topics/top_files/file?')) {
+        if (fileDeferred) return fileDeferred.promise;
+        return Promise.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
+      }
+      return Promise.resolve([]);
+    };
+
+    const promptUi = PLUG_INDEX.get('prompt').ui;
+    const worksUi = PLUG_INDEX.get('works').ui;
+
+    // 1. Works file tree: stay on chat route, load root + dir + file, then trigger works.viewers with in-flight reads
+    S.route = 'chat';
+    worksUi.models.hlFiles();
+    await new Promise(r => setTimeout(r, 20));
+    await worksUi.actions.hlFileOpen({ p: '0:notes.md', here: true });
+    worksUi.models.hlFiles();
+    await new Promise(r => setTimeout(r, 20));
+    const beforeFiles = worksUi.models.hlFiles();
+    rootsDeferred = Promise.withResolvers();
+    filesDeferred = Promise.withResolvers();
+    fileDeferred = Promise.withResolvers();
+    worksUi.events['works.viewers']();
+    const duringFiles = worksUi.models.hlFiles();
+    fileViewer = 'md-v2';
+    rootsDeferred.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
+    filesDeferred.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, viewer: fileViewer }]);
+    fileDeferred.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
+    await new Promise(r => setTimeout(r, 20));
+    const afterFiles = worksUi.models.hlFiles();
+
+    // 2. Prompt rules page: load initial hooks, then trigger plugin.changed with an in-flight read
+    openAddress('rules');
+    globalThis.__paintPlugins();
+    await new Promise(r => setTimeout(r, 20));
+    const beforeRules = VM['plugin:prompt/rules']();
+    hooksDeferred = Promise.withResolvers();
+    promptUi.events['plugin.changed']();
+    const duringRules = VM['plugin:prompt/rules']();
+    hookTitle = 'Updated Hook';
+    hooksDeferred.resolve([{ name: 'session.init', group: 'Core', title: hookTitle, about: 'init', by: [{ plugin: 'p1', pluginTitle: 'P1', title: hookTitle }] }]);
+    await new Promise(r => setTimeout(r, 20));
+    const afterRules = VM['plugin:prompt/rules']();
+
+    return JSON.stringify({
+      beforeRulesStage: beforeRules.stage?.name,
+      duringRulesStage: duringRules.stage?.name,
+      afterRulesStage: afterRules.stage?.name,
+      beforeRootCount: beforeFiles.tree['']?.length ?? 0,
+      duringRootCount: duringFiles.tree['']?.length ?? 0,
+      afterRootCount: afterFiles.tree['']?.length ?? 0,
+      beforeViewer: beforeFiles.file?.viewer,
+      duringViewer: duringFiles.file?.viewer,
+      afterViewer: afterFiles.file?.viewer,
+    });
+  })()`) as string) as {
+    beforeRulesStage: string; duringRulesStage: string; afterRulesStage: string;
+    beforeRootCount: number; duringRootCount: number; afterRootCount: number;
+    beforeViewer: string; duringViewer: string; afterViewer: string;
+  };
+  assert.equal(res.beforeRulesStage, 'Initial Hook');
+  assert.equal(res.duringRulesStage, 'Initial Hook', 'prompt rules must not clear hooks while plugin.changed refresh is in flight');
+  assert.equal(res.afterRulesStage, 'Updated Hook');
+  assert.equal(res.beforeRootCount, 1);
+  assert.equal(res.duringRootCount, 1, 'works file tree must not clear roots while works.viewers refresh is in flight');
+  assert.equal(res.afterRootCount, 1);
+  assert.equal(res.beforeViewer, 'md-v1');
+  assert.equal(res.duringViewer, 'md-v1', 'open file viewer must not clear while works.viewers refresh is in flight');
+  assert.equal(res.afterViewer, 'md-v2');
 });

@@ -1128,8 +1128,8 @@ VM.plugin = function (pk, sources, input) {
     if (!request || (request.method && request.method !== 'GET')) { out.load = 'error'; return; }
     const args = Object.values(request.query || {}).filter(function (v) { return typeof v === 'string' && v[0] === '@'; });
     const key = JSON.stringify([pk, topicId, name, args.map(function (v) { return plugValue(v, state, input); })]);
-    /* Appended messages no longer announce topic.updated; reads without their own list still follow activity changes. */
-    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: request.invalidateOn ?? ['topic.updated', 'message.appended'] });
+    /* Plugin reads only invalidate on the events they declare; an omitted list never refetches on chat activity. */
+    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: request.invalidateOn ?? [] });
     const read = PLUG_CACHE.get(key);
     read.query = plugParams(request.query, state, input);
     plugReads.add(key);

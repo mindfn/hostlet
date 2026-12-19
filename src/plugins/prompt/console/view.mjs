@@ -8,8 +8,6 @@ export default function (ui) {
 
   function refresh() {
     if (ui.signal.aborted || !ui.shown('rules')) return;
-    const hadHooks = !!hooks;
-    hooks = null;
     const next = Promise.all([
       ui.request('GET', '/api/hooks'),
       ui.request('GET', '/api/instances/start-input'),
@@ -25,7 +23,6 @@ export default function (ui) {
       if (reading === done) reading = null;
     });
     reading = done;
-    if (hadHooks) ui.drawSoon();
     return done;
   }
 
