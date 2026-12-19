@@ -563,81 +563,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (entry.resource === resource || ctx.when('works')?.resourceWithin(entry.resource, resource as Parameters<ReturnType<typeof works>['resourceWithin']>[1])) docSourceCache.delete(key);
       }
     };
-    let pushStopped = false;
-    let pushQueued = false;
-    let flushingPush = false;
-    const pendingUpsertIds = new Set<string>();
-    const pendingRemoveIds = new Set<string>();
-    let flushPlanPush = () => {};
-    const queuePlanPush = (upserts?: Iterable<string>, removes?: Iterable<string>) => {
-      if (pushStopped) return;
-      let added = false;
-      if (upserts) {
-        for (const id of upserts) {
-          pendingUpsertIds.add(id);
-          pendingRemoveIds.delete(id);
-          added = true;
-        }
-      }
-      if (removes) {
-        for (const id of removes) {
-          pendingRemoveIds.add(id);
-          pendingUpsertIds.delete(id);
-          added = true;
-        }
-      }
-      if (!added || pushQueued || flushingPush) return;
-      pushQueued = true;
-      queueMicrotask(() => flushPlanPush());
-    };
-    const plansReferencingTopics = (topicIds: ReadonlySet<string>) => {
-      const ids = new Set<string>();
-      const worksApi = ctx.when('works');
-      for (const { topic: home, plan } of ledger.all()) {
-        if (topicIds.has(home.id) || (plan.at && topicIds.has(plan.at))) {
-          ids.add(plan.id);
-          continue;
-        }
-        const msgTopic = plan.from.message?.split('/')[0]?.slice(5);
-        if (msgTopic && topicIds.has(msgTopic)) {
-          ids.add(plan.id);
-          continue;
-        }
-        const docRef = plan.from.doc ? worksApi?.parseResource(plan.from.doc.resource) : undefined;
-        if (docRef?.kind === 'topic' && topicIds.has(docRef.topicId)) {
-          ids.add(plan.id);
-          continue;
-        }
-        const stmtRef = plan.statement ? worksApi?.parseResource(plan.statement) : undefined;
-        if (stmtRef?.kind === 'topic' && topicIds.has(stmtRef.topicId)) {
-          ids.add(plan.id);
-        }
-      }
-      return ids;
-    };
-    const plansReferencingMessage = (msgId: string, topicId?: string) => {
-      const hits = new Set<string>(viewsByMessageId.get(msgId) ?? []);
-      const addr = topicId ? address.message(topicId, msgId) : undefined;
-      for (const { plan } of ledger.all()) {
-        if (plan.from.message?.split('/')[1] === msgId) {
-          hits.add(plan.id);
-          continue;
-        }
-        if (addr && (plan.waiting?.where === addr || acceptancePlace(plan) === addr)) {
-          hits.add(plan.id);
-          continue;
-        }
-        if (plan.waiting?.where?.split('/')[1] === msgId) hits.add(plan.id);
-      }
-      return [...hits];
-    };
+    let syncPlans = () => {};
     ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
       const nextSig = topicMetaSig(topic);
       const prevSig = topicMetaSigs.get(topic.id);
       if (prevSig !== nextSig) topicMetaSigs.set(topic.id, nextSig);
       if (trashChanged?.length) {
-        const set = new Set(trashChanged);
-        const { removed, restored } = ledger.syncTrash(trashChanged);
+        ledger.syncTrash(trashChanged);
         for (const id of trashChanged) {
           const t = topics.get(id);
           if (t) topicMetaSigs.set(id, topicMetaSig(t));
@@ -645,27 +577,23 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         topicEpoch++;
         docEpoch++;
+        const set = new Set(trashChanged);
         for (const [key, entry] of docSourceCache) if (set.has(entry.topicId)) docSourceCache.delete(key);
-        const upserted = plansReferencingTopics(set);
-        for (const id of restored) upserted.add(id);
-        if (upserted.size || removed.length) queuePlanPush(upserted, removed);
+        syncPlans();
       } else if ((prevSig !== undefined && prevSig !== nextSig) || (tree && (tree.archiveDelta !== 0 || tree.oldParent !== null))) {
         topicEpoch++;
         if (tree?.archiveDelta) {
           docEpoch++;
           for (const [key, entry] of docSourceCache) if (entry.topicId === topic.id) docSourceCache.delete(key);
         }
-        const subtree = new Set(topics.scopeIds(topic.id, 'subtree'));
-        const upserted = plansReferencingTopics(subtree);
-        if (upserted.size) queuePlanPush(upserted);
+        syncPlans();
       } else if (tree?.archiveDelta) {
         docEpoch++;
         for (const [key, entry] of docSourceCache) if (entry.topicId === topic.id) docSourceCache.delete(key);
       }
     });
     ctx.on('topic.purged', ({ topicIds }) => {
-      const set = new Set(topicIds);
-      const removed = ledger.purgeTopics(topicIds);
+      ledger.purgeTopics(topicIds);
       for (const id of topicIds) topicMetaSigs.delete(id);
       topicEpoch++;
       docEpoch++;
@@ -673,21 +601,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       messageMetaCache.clear();
       docSourceCache.clear();
       clearAllViewCaches();
-      const upserted = plansReferencingTopics(set);
-      if (upserted.size || removed.length) queuePlanPush(upserted, removed);
+      syncPlans();
     });
-    ctx.on('members.changed', (event) => {
+    ctx.on('members.changed', () => {
       const next = computeMemberNamesSig();
       if (next !== memberNamesSig) {
         memberNamesSig = next;
         memberEpoch++;
-        const upserted: string[] = [];
-        for (const { plan } of ledger.all()) {
-          const msgId = plan.from.message?.split('/')[1];
-          if (!msgId) continue;
-          if (!event?.id || messages.stored(msgId, { includeDeleted: true })?.from.id === event.id) upserted.push(plan.id);
-        }
-        if (upserted.length) queuePlanPush(upserted);
+        syncPlans();
       }
     });
     ctx.on('message.appended', ({ message }) => {
@@ -698,16 +619,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     ctx.on('message.changed', ({ message }) => {
       routingCache.delete(message.id);
       messageMetaCache.delete(message.id);
-      const affected = plansReferencingMessage(message.id, message.topicId);
       evictViewsByMessage(message.id);
-      if (affected.length) queuePlanPush(affected);
+      syncPlans();
     });
-    ctx.on('message.deleted', ({ topicId, id }) => {
+    ctx.on('message.deleted', ({ id }) => {
       routingCache.delete(id);
       messageMetaCache.delete(id);
-      const affected = plansReferencingMessage(id, topicId);
       evictViewsByMessage(id);
-      if (affected.length) queuePlanPush(affected);
+      syncPlans();
     });
     /**
      * Start receipts, kept apart from the books. An intent ({ plan, since }) is written before anything is created or sent;
@@ -774,36 +693,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const save = (books: [Topic, Plan[]][], workTopics: (string | undefined)[] = []) => {
       const affected = new Set(workTopics.filter((id): id is string => !!id));
-      const beforeById = new Map<string, { topicId: string; plan: Plan }>();
-      const nextById = new Map<string, { topicId: string; plan: Plan }>();
-      for (const [topic, nextItems] of books) {
-        for (const plan of bookOf(topic)) beforeById.set(plan.id, { topicId: topic.id, plan });
-        for (const plan of nextItems) nextById.set(plan.id, { topicId: topic.id, plan });
-      }
-      const changedPlanIds = new Set<string>();
-      const removedPlanIds = new Set<string>();
-      const doneToggledIds = new Set<string>();
-      for (const [id, next] of nextById) {
-        const before = beforeById.get(id);
-        if (!before || before.plan !== next.plan || before.topicId !== next.topicId) {
-          changedPlanIds.add(id);
-          if ((before?.plan.state === 'done') !== (next.plan.state === 'done')) doneToggledIds.add(id);
-        }
-      }
-      for (const [id, before] of beforeById) {
-        if (!nextById.has(id)) {
-          removedPlanIds.add(id);
-          if (before.plan.state === 'done') doneToggledIds.add(id);
-        }
-      }
       ledger.writeBooks(books);
       for (const [topic] of books) affected.add(topic.id);
-      if (doneToggledIds.size) {
-        for (const { plan } of ledger.openEntries()) {
-          if (plan.state !== 'later' || !plan.dependencies) continue;
-          if (planRefs(plan.dependencies).some((ref) => doneToggledIds.has(ref))) changedPlanIds.add(plan.id);
-        }
-      }
       const pending = receipts();
       if (pending.length) {
         const kept = pending.filter((item) => !item.step || !books.some(([, items]) => items.some((plan) => plan.id === item.plan
@@ -811,7 +702,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (kept.length !== pending.length) writeReceipts(kept);
       }
       ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
-      if (changedPlanIds.size || removedPlanIds.size) queuePlanPush(changedPlanIds, removedPlanIds);
+      syncPlans();
     };
     const replace = (home: Topic, before: Plan, next: Plan, target = home) => {
       if (next.state !== 'doing' || before.assignee !== next.assignee || before.at !== next.at
@@ -1574,9 +1465,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       });
     };
     ctx.effect(() => {
-      pushStopped = true;
-      pendingUpsertIds.clear();
-      pendingRemoveIds.clear();
       cardsStopped = true;
       stopConsoleWatcher();
       clearAllViewCaches();
@@ -1651,7 +1539,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (change.kind === 'updated') return;
       const books: [Topic, Plan[]][] = [];
       const affected = new Set<string>();
-      const affectedPlanIds = new Set<string>();
       for (const topic of topics.all()) {
         const items = topic.deletedAt === null ? bookOf(topic) : readBookFile(topic);
         let moved = false;
@@ -1662,7 +1549,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (!matchesDoc && !matchesStatement) return plan;
           affected.add(topic.id);
           if (plan.at) affected.add(plan.at);
-          if (topic.deletedAt === null) affectedPlanIds.add(plan.id);
           if (change.kind === 'moved' && matchesDoc && doc) {
             moved = true;
             return { ...plan, from: { ...plan.from, doc: { ...doc, resource: change.nextResource + doc.resource.slice(change.resource.length) } } };
@@ -1674,7 +1560,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (books.length) save(books, [...affected]);
       else if (affected.size) {
         ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
-        if (affectedPlanIds.size) queuePlanPush(affectedPlanIds);
+        syncPlans();
       }
     });
 
@@ -1888,67 +1774,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const pushed = ctx.get('push').collection('plans', {
       list: () => listPlans({ closed: true, summary: true }, OWNER_ID),
+      key: (item) => item.id,
     });
-    flushPlanPush = () => {
-      pushQueued = false;
-      if (pushStopped) {
-        pendingUpsertIds.clear();
-        pendingRemoveIds.clear();
-        return;
-      }
-      flushingPush = true;
-      try {
-        if (progressTracker && ctx.runtime.ready) progressTracker.flush();
-        const upsertIds = [...pendingUpsertIds];
-        const removeSet = new Set(pendingRemoveIds);
-        pendingUpsertIds.clear();
-        pendingRemoveIds.clear();
-        for (const id of upsertIds) removeSet.delete(id);
-        const busyCache = new Map<string, boolean>();
-        const upserts: View[] = [];
-        let read: ReturnType<typeof planProgress> | undefined;
-        const ensureRead = () => {
-          if (read) return read;
-          const openPlans: Plan[] = [];
-          for (const id of upsertIds) {
-            const found = ledger.get(id);
-            if (found && OPEN.includes(found.plan.state) && !planArchived(topics, found.topic, found.plan)) {
-              openPlans.push(found.plan);
-            }
-          }
-          if (openPlans.length) {
-            read = planProgress(ctx, openPlans, attentionMs, Date.now(), OWNER_ID, {
-              doneIds: ledger.doneIds(), patrol, isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
-            });
-          }
-          return read;
-        };
-        try {
-          for (const id of upsertIds) {
-            const found = ledger.get(id);
-            if (!found) {
-              removeSet.add(id);
-              continue;
-            }
-            const { topic: home, plan } = found;
-            const signals = OPEN.includes(plan.state) && !planArchived(topics, home, plan)
-              ? (progressTracker?.initialized() ? progressTracker.signalsFor(plan) : ensureRead()?.(plan).signals)
-              : undefined;
-            upserts.push(view(home, plan, signals, OWNER_ID, { summary: true, busyCache }));
-          }
-        } finally {
-          read?.close();
-        }
-        if (removeSet.size) pushed.remove([...removeSet]);
-        if (upserts.length) pushed.upsert(upserts);
-      } finally {
-        flushingPush = false;
-        if (!pushStopped && (pendingUpsertIds.size || pendingRemoveIds.size) && !pushQueued) {
-          pushQueued = true;
-          queueMicrotask(() => flushPlanPush());
-        }
-      }
-    };
+    syncPlans = () => pushed.sync();
     op({
       name: 'plans.list',
       about: '列出规划的标题、状态、归属、出处和承接主题。不带参数只列未了结项。用 host_invoke 调 plans.get，传 id 可读单条详情。',
@@ -2584,7 +2412,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const before = autoHeld.get(id);
       if (hold) autoHeld.set(id, hold);
       else autoHeld.delete(id);
-      if (!isDeepStrictEqual(before, hold)) queuePlanPush([id]);
+      if (!isDeepStrictEqual(before, hold)) syncPlans();
     };
     /** Wake for the earliest retry or quota reset, or soon while a receipt waits to be recorded. */
     const autoWake = () => {
@@ -3031,12 +2859,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         reading = reading.then(() => readRunning(consoleReloaded)).then(() => {
           if (cardsStopped) return;
           resetStale();
-          if (runningEpoch !== beforeEpoch) {
-            const withAcceptance = ledger.openEntries()
-              .filter(({ plan }) => !!plan.acceptance?.length)
-              .map(({ plan }) => plan.id);
-            if (withAcceptance.length) queuePlanPush(withAcceptance);
-          }
+          if (runningEpoch !== beforeEpoch) syncPlans();
           versionsRead = true;
           queueAcceptanceCards(ledger.bookIds());
         });
@@ -3121,7 +2944,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       isOwnerAcceptance,
       hasPendingWaitCard: (plan) => hasPendingWaitCard(plan, OWNER_ID),
       ready() { void startReady(); },
-      onSignalsChanged(ids) { queuePlanPush(ids); },
+      onSignalsChanged() { syncPlans(); },
       waitDue(_home, plan) { void handleWaitingWake(plan.id, 'due'); },
       hasSeparateNotice(plan) {
         if (acceptancePart(messages.get(acceptancePlace(plan)?.split('/')[1] ?? ''))?.state === 'pending') return true;

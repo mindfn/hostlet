@@ -1170,7 +1170,12 @@ export default function (ui) {
       if (why && (why !== initialWhy || state !== plan.state)) { body.why = why; body.state = state; }
       const where = ui.val('plan-where');
       if (where && (where !== initialWhere || state !== plan.state)) { body.where = where; body.state = state; }
-      if (Object.keys(body).length) return ui.request('PATCH', '/api/plans/' + id, body);
+      if (Object.keys(body).length) {
+        return ui.request('PATCH', '/api/plans/' + id, body).then(function (updated) {
+          invalidatePlanDetail({ op: 'upsert', items: [{ id: id }] });
+          return updated;
+        });
+      }
       ui.render();
     } });
   };
