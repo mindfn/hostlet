@@ -95,6 +95,13 @@ export interface PluginInfo {
   error?: string;
 }
 
+/** Who asked for a service. `live` stays true while the plugin run that asked is still on (false once it stops or reloads). */
+export interface ServiceCaller {
+  name: string;
+  core: boolean;
+  live: () => boolean;
+}
+
 interface Entry {
   plugin: Plugin;
   /** Reads the plugin's code again and gives the plugin as it is now: used each time the plugin is switched on. */
@@ -127,7 +134,7 @@ export class Ctx {
   provide<K extends keyof Services & string>(
     name: K,
     service: Services[K],
-    view?: (caller: { name: string; core: boolean }) => Services[K],
+    view?: (caller: ServiceCaller) => Services[K],
   ): void {
     if (!this.active) throw new Error(`plugin no longer active: ${this.name}`);
     this.effect(this.runtime._provide(name, service, this.entry, view));
@@ -251,7 +258,7 @@ export class Runtime {
   private started = false;
   private readonly watches = new Map<string, Set<Watch>>();
   private readonly entries = new Map<string, Entry>();
-  private readonly services = new Map<string, { value: unknown; owner: Entry; view?: (caller: { name: string; core: boolean }) => unknown }>();
+  private readonly services = new Map<string, { value: unknown; owner: Entry; view?: (caller: ServiceCaller) => unknown }>();
   private readonly capabilities = new Map<string, { plugin: string; value: unknown }[]>();
   private readonly capabilityGuards = new Map<string, ((value: unknown, plugin: string) => void)[]>();
   private capabilityGroups: Readonly<Record<string, CapabilityGroup>> = CAPABILITY_GROUPS;
@@ -547,10 +554,13 @@ export class Runtime {
     const found = this.services.get(name);
     if (!found) throw new Error(`service not available: ${name}`);
     if (coreOnly && !found.owner.plugin.core) throw new Error(`use ctx.when for plugin service: ${name}`);
-    return (found.view ? found.view({ name: caller.plugin.name, core: caller.plugin.core ?? false }) : found.value) as Services[K];
+    if (!found.view) return found.value as Services[K];
+    const ctx = caller.ctx;
+    const live = () => caller.ctx === ctx && (caller.state === 'starting' || caller.state === 'started');
+    return found.view({ name: caller.plugin.name, core: caller.plugin.core ?? false, live }) as Services[K];
   }
 
-  _provide(name: string, value: unknown, owner: Entry, view?: (caller: { name: string; core: boolean }) => unknown): Disposer {
+  _provide(name: string, value: unknown, owner: Entry, view?: (caller: ServiceCaller) => unknown): Disposer {
     if (this.services.has(name)) throw new Error(`service already provided: ${name}`);
     this.services.set(name, { value, owner, ...(view ? { view } : {}) });
     owner.provides.push(name);

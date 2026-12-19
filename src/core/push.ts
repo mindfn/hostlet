@@ -31,6 +31,7 @@ export interface Collection<T> {
    * Something the list is built from may have changed: at the end of this tick, read `list()` again and send only the
    * difference from what was last sent (changed or new items as `upsert`, missing keys as `remove`; nothing if equal).
    * Calls within one tick read once. The caller never works out which items a change touched. Needs `spec.key`.
+   * A sync still queued when the plugin that made the collection stops or reloads reads and sends nothing.
    */
   sync(): void;
 }
@@ -90,7 +91,6 @@ export const pushPlugin: Plugin = {
   core: true,
   start(ctx) {
     const clients = new Map<string, { res: ServerResponse; held: Map<string, Disposer> }>();
-    let active = true;   /* a sync still queued when the host stops reads nothing */
     // A transport can end an event stream before Node delivers its close event.
     const write = (res: ServerResponse | undefined, frame: string) => {
       if (res && !res.writableEnded && !res.destroyed) res.write(frame);
@@ -108,9 +108,10 @@ export const pushPlugin: Plugin = {
       ctx.on(name, (payload) => send(name, payload));
       ctx.note(name, { title: '把这件事推给控制台，页面跟着更新（不往成员的上下文里加东西）' });
     }
-    const push: Push = {
+    let active = true;
+    const push: Push & { collection<T>(name: string, spec: CollectionSpec<T>, live?: () => boolean): Collection<T> } = {
       send,
-      collection<T>(name: string, spec: CollectionSpec<T>): Collection<T> {
+      collection<T>(name: string, spec: CollectionSpec<T>, live: () => boolean = () => active): Collection<T> {
         const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client);
         const { key } = spec;
         /* With a key: what every console was last sent, by key. Unknown until the first whole list goes out. */
@@ -119,7 +120,7 @@ export const pushPlugin: Plugin = {
         let queued = false;
         const flush = () => {
           queued = false;
-          if (!active) return;
+          if (!live()) return;
           let items: T[];
           try {
             items = spec.list();
@@ -228,7 +229,10 @@ export const pushPlugin: Plugin = {
         return true;
       },
     };
-    ctx.provide('push', push);
+    /* Each plugin's collections are tied to that plugin's run, and all of them to the host's. */
+    ctx.provide('push', push, (caller) => Object.assign(Object.create(push) as Push, {   /* the rest reads through to push */
+      collection: <T>(name: string, spec: CollectionSpec<T>) => push.collection(name, spec, () => active && caller.live()),
+    }));
     const beat = setInterval(() => clients.forEach(({ res }) => write(res, ': beat\n\n')), 25_000);
     beat.unref();
     ctx.effect(() => {
