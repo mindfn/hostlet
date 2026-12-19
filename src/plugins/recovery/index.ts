@@ -107,9 +107,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       ]));
       const a2a = ctx.get('a2a'), members = ctx.get('members'), topics = ctx.get('topics');
       const messages = ctx.get('messages'), history = messages.forMember(OWNER_ID);
-      const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n');
+      const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n'), push = ctx.get('push');
       ctx.effect(i18n.register(id, packs));
-      ctx.effect(ctx.get('push').forward('recovery.changed'));
 
       ctx.on('config.changed', ({ scope }) => { if (scope === 'plugin:recovery') plugin.reload(); });
       const settings = plugin.config.all();
@@ -148,6 +147,22 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           abandon(item);
         },
       });
+      const status = (viewerId = OWNER_ID) => {
+        const visible = messages.forMember(viewerId);
+        return {
+          outage, lastProbeAt, nextProbeAt,
+          items: [...pending.values()].filter((item) => visible.get(item.replyId)),
+        };
+      };
+      let lastPushed = '';
+      const pushed = push.collection('recovery', { list: () => [status(OWNER_ID)] });
+      const pushStatus = () => {
+        if (home.checkOnly || stopped) return;
+        const json = JSON.stringify(status(OWNER_ID));
+        if (json === lastPushed) return;
+        lastPushed = json;
+        pushed.replace();
+      };
       const save = () => {
         if (home.checkOnly) return;
         writeDocuments(home, [{ path: file, value: {
@@ -155,13 +170,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           ...(candidates.size ? { candidates: [...candidates.values()] } : {}), retryCounts: Object.fromEntries(retryCounts),
         } satisfies SavedRecovery }]);
         ctx.runtime.emit('recovery.changed', {});
-      };
-      const status = (viewerId = OWNER_ID) => {
-        const visible = messages.forMember(viewerId);
-        return {
-          outage, lastProbeAt, nextProbeAt,
-          items: [...pending.values()].filter((item) => visible.get(item.replyId)),
-        };
+        pushStatus();
       };
       const mayRetry = (replyId: string) => detects && (retryCounts.get(replyId) ?? 0) < maxRetries;
       const isFloorProgress = (message: Message) => message.from.kind === 'member' && hasContent(message)
@@ -222,9 +231,11 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         notices.add({ key: outageKey, from: { kind: 'system', id }, text, i18n: i18nText, actions: outageActions });
       };
       const clearPoll = () => {
+        const hadNext = nextProbeAt !== null;
         clearTimeout(poll);
         poll = undefined;
         nextProbeAt = null;
+        if (hadNext) pushStatus();
       };
       const leaveOutage = () => {
         outage = false;
@@ -282,6 +293,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           poll = undefined;
           background(check());
         }, delay).unref();
+        pushStatus();
       };
 
       const retryAll = (automatic = false): Promise<void> => {
@@ -399,7 +411,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       ctx.effect(entry.group(id, '异常失败与网络恢复'));
       ctx.effect(entry.op({
         name: 'recovery.status', about: '查看网络恢复与等待重试的回复。',
-        http: ['GET', api], agent: true, run: (_args, caller) => status(caller.member?.id),
+        http: ['GET', api], agent: true, run: (_args, caller) => caller.member?.id ? status(caller.member.id) : pushed.list()[0]!,
       }));
       ctx.effect(entry.op({
         name: 'recovery.probe', about: '立即检测配置中的网络探测地址。',

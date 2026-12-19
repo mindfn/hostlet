@@ -1,17 +1,28 @@
 export default function (ui) {
   let shown = false, status, error = '', request = 0;
-  function read() {
-    const reading = ++request;
-    void ui.request('GET', '/api/recovery').then(result => {
-      if (reading !== request) return;
-      status = result;
+  const recoveryList = ui.collection('recovery', {
+    key: () => 'status',
+    read() {
+      const reading = ++request;
+      return ui.request('GET', '/api/recovery').then(
+        (result) => [result],
+        (failure) => {
+          if (reading === request && !ui.signal.aborted) {
+            error = failure.message;
+            if (shown) ui.render();
+          }
+          throw failure;
+        },
+      );
+    },
+    changed(items) {
+      status = items[0] ?? null;
       error = '';
-      ui.render();
-    }, failure => {
-      if (reading !== request || ui.signal.aborted) return;
-      error = failure.message;
-      ui.render();
-    });
+      if (shown) ui.render();
+    },
+  });
+  function read() {
+    return recoveryList.read();
   }
   return {
     update() {
@@ -20,7 +31,6 @@ export default function (ui) {
       shown = active;
       if (active) read();
     },
-    events: { 'recovery.changed'() { if (shown) read(); } },
     actions: { reload: read },
     models: {
       status() {
