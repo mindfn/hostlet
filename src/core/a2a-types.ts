@@ -12,6 +12,9 @@ export interface Unread {
   deferred?: boolean;
 }
 
+/** What a running turn has been handed and has read so far: the part of a LiveTurn that moves as messages arrive. */
+export type LiveCursors = Pick<LiveTurn, 'messageId' | 'turnId' | 'delivered' | 'read' | 'unclaimed'>;
+
 /** A turn that is running now. Its content lives here until the turn ends. */
 export interface LiveTurn {
   turnId: string;

@@ -46,13 +46,32 @@ export const sessionsPlugin: Plugin = {
       input: object({ id: { type: 'string', description: '主题编号' } }, ['id']), http: ['GET', '/api/topics/:id/participants'], agent: true, topic: 'id', reach: 'any',
       run: ({ id }, caller) => participantsAs(requireTopic(topics, id).id, caller.member?.id ?? OWNER_ID),
     }));
-    /* The console's participants are pushed in the query's shape: whenever a topic's sessions change, its list is
-       read again as the owner sees it and sent whole (it is short, and its order follows each member's state). */
+    /* The console's participants are pushed in the query's shape: whenever what they show changes in a topic (its
+       sessions, its unread messages, a turn starting or ending), its list is read again as the owner sees it and sent
+       whole (it is short, and its order follows each member's state). Changes within a tick are read once. */
     const participants = ctx.get('push').scoped('participants', { list: (topicId) => participantsAs(topicId, OWNER_ID) });
-    ctx.on('sessions.changed', ({ topicId }) => {
-      const topic = topics.get(topicId);
-      if (topic && !topic.deletedAt) void participants.replace(topicId).catch((error) => log('sessions', `参与者推送失败：${topicId}`, error));
-    });
+    const touched = new Set<string>();
+    let flushing = false, active = true;
+    ctx.effect(() => { active = false; });
+    const touch = (topicId: string) => {
+      touched.add(topicId);
+      if (flushing) return;
+      flushing = true;
+      queueMicrotask(() => {
+        flushing = false;
+        const ids = [...touched];
+        touched.clear();
+        if (!active) return;
+        for (const topicId of ids) {
+          const topic = topics.get(topicId);
+          if (topic && !topic.deletedAt) participants.replace(topicId).catch((error) => log('sessions', `参与者推送失败：${topicId}`, error));
+        }
+      });
+    };
+    ctx.on('sessions.changed', ({ topicId }) => touch(topicId));
+    ctx.on('channel.updated', ({ topicId }) => touch(topicId));
+    ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
+    ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
     /** Per topic: the sessions last looked for there, until one is taken or they are put away. */
     const found = new Map<string, { memberId: string; cwd: string; at: number; sessions: Found[] }>();
     const latestFind = new Map<string, { seq: number; memberId: string }>();

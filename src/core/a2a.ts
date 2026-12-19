@@ -4,7 +4,7 @@ import type { Plugin } from '../runtime/runtime.ts';
 import { address } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
-import type { A2A, LiveTurn, TurnKernelHooks, TurnRecord } from './a2a-types.ts';
+import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord } from './a2a-types.ts';
 import { turnPreview } from './a2a-types.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HttpError } from './entry.ts';
@@ -14,6 +14,7 @@ import { array, object } from './ops.ts';
 import { partsSchema, senderSchema, usageSchema } from './types.ts';
 import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { TRACE_DIR } from './turn-traces.ts';
+import { errorText, log } from './util.ts';
 
 export type { A2A, LiveTurn, QueuedRetry, SettledUsage, TurnInit, TurnRecord, TurnSummary, Unread } from './a2a-types.ts';
 
@@ -56,7 +57,6 @@ export const a2aPlugin: Plugin = {
       { key: 'a2a.maxDepth', kind: 'number' as const, default: 0, minimum: 0, integer: true, unit: 'levels' as const, presets: [0, 5, 10, 20, 50], section: 'runtime', label: { default: '成员接力上限', translations: { zh: '成员接力上限', en: 'Max member relay depth' } }, description: { default: '成员之间连续 @ 接力的最大深度；0 表示不限，找人不受此限制。', translations: { zh: '成员之间连续 @ 接力的最大深度；0 表示不限，找人不受此限制。', en: 'Maximum relay depth between members; 0 means unlimited, and mentioning the owner is not limited.' } } },
       { key: 'a2a.defaultMember', kind: 'member' as const, default: '', section: 'members', label: { default: '默认回复成员', translations: { zh: '默认回复成员', en: 'Default member' } }, description: { default: '新主题里没有指定成员时默认回复的成员。', translations: { zh: '新主题里没有指定成员时默认回复的成员。', en: 'Default member that replies when a new topic does not mention anyone.' } } },
     ]) ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [declaration] }));
-    ctx.effect(push.forward('channel.updated'));
 
     let delivery!: DeliveryModule;
     const hooks: TurnKernelHooks = {
@@ -197,6 +197,48 @@ export const a2aPlugin: Plugin = {
         return { ...result, ...(draft && { draft }), open: address.message(id, result.message.id) };
       },
     }));
+    /* What channel.state shows a viewer, part by part: the running turns and the unread messages they can see. */
+    const visibleLive = (topicId: string, viewerId: string) => {
+      const history = messages.forMember(viewerId);
+      return a2a.live(topicId).filter(({ messageId }) => history.get(messageId));
+    };
+    const visibleUnread = (topicId: string, viewerId: string) => {
+      const history = messages.forMember(viewerId);
+      return a2a.unread(topicId).filter(({ messageId }) => history.get(messageId));
+    };
+    /* The parts of channel.state that move with each read and delivery are pushed per topic, as the owner sees them,
+       in the shape that query returns: its unread messages, its queued retries, and each running turn's delivery
+       cursors (the turn's content comes with turn.started / turn.stream / turn.ended). Changes within a tick go together. */
+    const cursorsOf = (turn: LiveTurn): LiveCursors => ({
+      messageId: turn.messageId, turnId: turn.turnId, delivered: turn.delivered, read: turn.read, unclaimed: turn.unclaimed,
+    });
+    const pushed = [
+      push.scoped('channel.unread', { list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
+      push.scoped('channel.retries', { list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
+      push.scoped('channel.live', { list: (topicId) => visibleLive(topicId, OWNER_ID).map(cursorsOf) }),
+    ];
+    const touched = new Set<string>();
+    let flushing = false, active = true;
+    ctx.effect(() => { active = false; });
+    const touch = (topicId: string) => {
+      touched.add(topicId);
+      if (flushing) return;
+      flushing = true;
+      queueMicrotask(() => {
+        flushing = false;
+        const ids = [...touched];
+        touched.clear();
+        if (!active) return;
+        for (const topicId of ids) {
+          const topic = topics.get(topicId);
+          if (!topic || topic.deletedAt) continue;
+          for (const collection of pushed) collection.replace(topicId).catch((error) => log('a2a', `${collection.name} 推送失败：${topicId}`, errorText(error)));
+        }
+      });
+    };
+    ctx.on('channel.updated', ({ topicId }) => touch(topicId));
+    ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
+    ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
     ctx.effect(entry.op({
       name: 'channel.state', workload: 'local', about: '查看一个主题正在运行的回合及其当前内容、排队重试的回复和等成员读的消息。',
       input: object({
@@ -210,8 +252,8 @@ export const a2aPlugin: Plugin = {
         const memberId = caller.member?.id ?? OWNER_ID;
         const history = messages.forMember(memberId);
         return {
-          live: withDeletedRefs(messages, a2a.live(topic.id).filter(({ messageId }) => history.get(messageId))),
-          unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
+          live: withDeletedRefs(messages, visibleLive(topic.id, memberId)),
+          unread: visibleUnread(topic.id, memberId),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
             messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode), memberId))

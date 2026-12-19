@@ -632,7 +632,7 @@ test('queued retries are removed when their reply, topic or member becomes ineli
       await until(() => calls.length === 2, 'blocking turn');
       assert.ok('queued' in t.a2a.retry(topic.id, failed.replyId, failed.id));
       const refreshes: unknown[] = [];
-      const unwatch = t.watchPush('channel.updated', (payload) => refreshes.push(payload));
+      const unwatch = t.host.runtime._listen('channel.updated', (payload) => { refreshes.push(payload); });
       if (reason === 'deleted reply') t.messages.remove(failed.replyId, owner.id);
       if (reason === 'disabled member') t.members.save({ ...ann, enabled: false });
       if (reason === 'removed member') t.members.remove(ann.id);

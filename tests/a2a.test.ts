@@ -547,7 +547,7 @@ test('resuming dispatch wakes topics with pending work and leaves idle topics al
   t.a2a.hold(true);
   const { message } = t.say(topic.id, `${mention('ann')} deliver on resume`);
   const updated = new Set<string>();
-  t.watchPush('channel.updated', (payload) => updated.add((payload as { topicId: string }).topicId));
+  t.host.runtime._listen('channel.updated', (payload) => { updated.add((payload as { topicId: string }).topicId); });
   t.a2a.hold(false);
   await until(idle, 'Ann to answer the waiting message');
   assert.ok(t.messages.page(topic.id).some((m) => m.from.id === a.id && m.replyTo === message.id));

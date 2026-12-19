@@ -579,6 +579,41 @@ HL_CORE_PUSH.listen('participants', function (change) {
   if (topic.participantsReading) topic.participantsReading.overtaken = true;
   hlParticipantsApply(topic, change.items || []);
 });
+/* Who has not read what yet, the replies queued to retry, and what each running turn has read so far: the parts of
+   the channel state the host pushes for a topic as they move, in that query's shape. The open topic takes them in
+   place and redraws only when something changed. */
+function hlChannelPush(name, apply) {
+  HL_CORE_PUSH.listen(name, function (change) {
+    const t = HL.topic;
+    if (!t || !change || change.scope !== t.id || change.op !== 'replace') return;
+    if (apply(t, change.items || [])) { hlStreamMarkDirty(); hlDrawSoon(); }
+  });
+}
+hlChannelPush('channel.unread', function (t, items) {
+  const next = hlVisibleUnread(items);
+  if (JSON.stringify(next) === JSON.stringify(t.unread || [])) return false;
+  t.unread = next;
+  return true;
+});
+hlChannelPush('channel.retries', function (t, items) {
+  const next = hlQueuedRetries(items, t.live);
+  if (JSON.stringify(next) === JSON.stringify(t.queuedRetries || {})) return false;
+  t.queuedRetries = next;
+  return true;
+});
+hlChannelPush('channel.live', function (t, items) {
+  let changed = false;
+  items.forEach(function (cursor) {
+    const live = t.live?.[cursor.messageId];
+    if (!live || live.turnId !== cursor.turnId) return;
+    ['delivered', 'read', 'unclaimed'].forEach(function (field) {
+      if (JSON.stringify(live[field]) === JSON.stringify(cursor[field])) return;
+      live[field] = cursor[field];
+      changed = true;
+    });
+  });
+  return changed;
+});
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }
 function hlRunSessionFoldKey(topic, memberId, key) { return hlRunMembersId(topic) + '-' + memberId + '-' + encodeURIComponent(key); }
@@ -1131,7 +1166,7 @@ function hlPushStream(url) {
 let HL_EVENTS = null;
 function hlConnect() {
   if (HL_EVENTS) return;
-  let membersRead = 0, stateRead = 0;
+  let membersRead = 0;
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
   HL_CORE_LISTENERS.forEach(function ([event, listener]) { es.addEventListener(event, listener); });
@@ -1230,7 +1265,6 @@ function hlConnect() {
     if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
     hlRunTouchMember(d.turn.memberId);
     hlStreamMarkDirty();
-    hlParticipantsReadSoon(t);
   });
   on('config.changed', function (d) {
     Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/owner'), d.scope === 'env' && HLP.hostPaths ? hlFetch('GET', '/api/host/paths') : null]).then(function (r) {
@@ -1311,7 +1345,6 @@ function hlConnect() {
     else t.turns = { [tid]: d.turn, ...t.turns };
     hlRunTouchMember(d.turn.memberId);
     hlStreamMarkDirty();
-    hlParticipantsReadSoon(t);
   });
   on('message.appended', function (d) {
     const m = d.message, t = HL.topic?.id === m.topicId ? HL.topic : null;
@@ -1371,26 +1404,6 @@ function hlConnect() {
     }
     if (changed) hlStreamMarkDirty();
     return changed;
-  });
-  /* Who has not read what yet; and what each turn that runs has read so far (a message taken in mid-turn is read by that turn). */
-  on('channel.updated', function (d) {
-    const t = HL.topic;
-    if (t?.id === d.topicId) {
-      hlParticipantsReadSoon(t);
-      const read = ++stateRead;
-      hlFetch('GET', '/api/topics/' + d.topicId + '/state').then(function (s) {
-        if (HL.topic !== t || read !== stateRead) return;
-        t.unread = hlVisibleUnread(s.unread);
-        t.queuedRetries = hlQueuedRetries(s.queuedRetries, t.live);
-        s.live.forEach(function (turn) {
-          const live = t.live[turn.messageId];
-          if (live && live.turnId === turn.turnId) { live.delivered = turn.delivered; live.read = turn.read; live.unclaimed = turn.unclaimed; }
-        });
-        hlStreamMarkDirty();
-        render(true);
-      });
-    }
-    return false;
   });
 }
 

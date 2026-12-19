@@ -1056,8 +1056,8 @@ test('the owner sees all unread channel messages and advances the position only 
   const topic = t.topics.create({ title: 'Unread' });
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const events: number[] = [];
-  t.watchPush('channel.updated', (event) => {
-    const { topicId, ownerUnread } = event as { topicId: string; ownerUnread: number };
+  t.host.runtime._listen('channel.updated', (payload) => {
+    const { topicId, ownerUnread } = payload as { topicId: string; ownerUnread: number };
     if (topicId === topic.id) events.push(ownerUnread);
   });
   const count = async () => (await topicList(t)).find((row) => row.id === topic.id)!.unreadCount;
@@ -1509,13 +1509,15 @@ test('only the owner can delete history; deletion clears delivery and is pushed 
   try {
     const deleted = await remove(t, queued.id);
     const frame = `event: message.deleted\ndata: ${JSON.stringify({ topicId: topic.id, id: queued.id, by: owner.id, at: deleted.deletedAt })}\n\n`;
+    // The console's unread list for the topic is pushed in channel.state's shape: the deleted message is gone from it.
+    const unread = `event: channel.unread\ndata: ${JSON.stringify({ op: 'replace', scope: topic.id, items: t.a2a.unread(topic.id) })}\n\n`;
     let events = '';
-    while (!events.includes(frame)) {
+    while (!events.includes(frame) || !events.includes(unread)) {
       const next = await reader.read();
       assert.equal(next.done, false);
       events += next.value;
     }
-    assert.match(events, /event: channel\.updated/);
+    assert.doesNotMatch(events, /event: channel\.updated/);
   } finally {
     await reader.cancel();
   }

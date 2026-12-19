@@ -203,8 +203,9 @@ export function mount(container, adapter) {
     },
     error(error) { message.textContent = error.message; },
   });
-  adapter.listen('channel.updated', (update) => {
-    if (update.topicId === topicId && rows.some((card) => card.delivery?.targets.some((target) => target.status === 'pending'))) reload();
+  /* A pending delivery settles when its member reads it: the topic's pushed unread list changed. */
+  adapter.listen('channel.unread', (update) => {
+    if (update?.scope === topicId && rows.some((card) => card.delivery?.targets.some((target) => target.status === 'pending'))) reload();
   }, signal);
   style.then(() => {
     if (signal.aborted) return;

@@ -8442,7 +8442,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   run(`
     emit('open', {});
     emit('console.pdl.changed', { plugin: 'cards' });
-    emit('channel.updated', { topicId: 'first', ownerUnread: 1 });
+    emit('channel.unread', { op: 'replace', scope: 'first', items: [] });
   `);
   await settlePanel();
   assert.equal(run("requested('/api/inbox')"), 0);
@@ -8661,9 +8661,8 @@ test('the restart console fragment reads its status once and waits on restart ev
 
   run(`
     const next = { ...pending, messageId: 'next-owner-message' };
-    reply(path, { live: [], unread: [next] });
     reply(path + '?from=1&view=floors&summary=true', { live: [], unread: [next], messages: [], through: 0, turns: [] });
-    emit('channel.updated', { topicId: 'first', ownerUnread: 0 });
+    emit('channel.unread', { op: 'replace', scope: 'first', items: [next] });
   `);
   await settlePanel();
   assert.equal(run('shows()'), true);
@@ -9041,7 +9040,7 @@ test('execution distinguishes unavailable participants from an empty list and di
   await settlePanel();
   assert.match(run('vm().participantsMessage'), /暂时无法读取/);
   assert.deepEqual(json('vm().members'), []);
-  run("reply(topicPath('second', 'participants'), []); emit('channel.updated', { topicId: 'second', ownerUnread: 0 })");
+  run("emit('participants', { op: 'replace', scope: 'second', items: [] })");
   await settleParticipants();
   assert.match(run('vm().participantsMessage'), /还没有成员参与/);
   assert.deepEqual(json('vm().members'), []);
@@ -20274,7 +20273,7 @@ test('ops restartView diffs status and scopes ui.render calls so background rest
   assert.deepEqual(res.afterHolding, [['composer', 'waiting'], ['waiting'], ['delivery']], 'holding flip only renders delivery scope');
 });
 
-test('participants SSE burst coalesces to one request, skips unchanged redraws, and ignores unrelated background topics', async () => {
+test('participants and instances follow their pushes: host activity reads neither, and other topics are ignored', async () => {
   const { run } = runPanel();
   await run(`
     HL.members = [member('a'), member('b')];
@@ -20293,19 +20292,19 @@ test('participants SSE burst coalesces to one request, skips unchanged redraws, 
 
     const instanceReads = () => requests.filter(r => r.path === '/api/instances').length;
     const baseInstanceReads = instanceReads();
-    // 1. Background topic instance push + turn.started + turn.ended + channel.updated -> 0 /participants & 0 redraws
+    // 1. Background topic instance push + turn.started + turn.ended + channel pushes -> 0 /participants & 0 redraws
     emit('instances', { op: 'upsert', items: [{ topicId: 'other', memberId: 'b', busy: true }] });
     emit('turn.started', { turn: { turnId: 't-bg', messageId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, parts: [] } });
     emit('turn.ended', { turn: { turnId: 't-bg', replyId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, endedAt: 2 } });
-    emit('channel.updated', { topicId: 'other', ownerUnread: 1 });
+    emit('channel.unread', { op: 'replace', scope: 'other', items: [{ messageId: 'm-bg', memberId: 'b', from: { kind: 'member', id: 'owner' } }] });
     await new Promise(r => setTimeout(r, 120));
     const afterBg = { participantsAdded: partCount() - baseParticipants, draws };
 
-    // 2. Burst for open topic with UNCHANGED participants -> coalesces to 1 request
+    // 2. Turn, channel and instance events for the open topic read no participants
     const beforeBurst = partCount();
     draws = 0;
     emit('turn.started', { turn: { turnId: 't-open', messageId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, parts: [] } });
-    emit('channel.updated', { topicId: 'first', ownerUnread: 0 });
+    emit('channel.unread', { op: 'replace', scope: 'first', items: [] });
     emit('instances', { op: 'upsert', items: [{ topicId: 'first', memberId: 'a', busy: true }] });
     emit('turn.ended', { turn: { turnId: 't-open', replyId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, endedAt: 12 } });
     await new Promise(r => setTimeout(r, 120));
@@ -20338,13 +20337,29 @@ test('participants SSE burst coalesces to one request, skips unchanged redraws, 
     await new Promise(r => setTimeout(r, 200));
     const afterOvertaken = { reads: partCount() - beforeOvertaken, pushedState, final: HL.topic.participants[0].state };
 
+    // 7. The channel's unread list, queued retries and running turns' cursors come from their pushes, with no /state read.
+    const stateReads = () => requests.filter(r => r.path.startsWith(topicPath('first', 'state'))).length;
+    const beforeState = stateReads();
+    emit('turn.started', { turn: { turnId: 't-live', messageId: 'm-live', topicId: 'first', memberId: 'a', startedAt: 20, parts: [], delivered: [], read: [], unclaimed: [] } });
+    emit('channel.live', { op: 'replace', scope: 'first', items: [{ messageId: 'm-live', turnId: 't-live', delivered: ['q1'], read: ['q1'], unclaimed: [] }] });
+    emit('channel.live', { op: 'replace', scope: 'other', items: [{ messageId: 'm-live', turnId: 't-live', delivered: ['x'], read: ['x'], unclaimed: ['x'] }] });
+    emit('channel.retries', { op: 'replace', scope: 'first', items: [{ topicId: 'first', memberId: 'a', replyId: 'r1', turnId: 't-old', queuedAt: 5, waitingOnTurnId: 't-live' }] });
+    emit('channel.unread', { op: 'replace', scope: 'first', items: [{ messageId: 'q2', memberId: 'a', from: { kind: 'member', id: 'owner' } }] });
+    await new Promise(r => setTimeout(r, 120));
+    const live = HL.topic.live['m-live'];
+    const afterChannel = {
+      cursors: [live.delivered, live.read, live.unclaimed], retries: Object.keys(HL.topic.queuedRetries),
+      unread: HL.topic.unread.map(u => u.messageId), stateReads: stateReads() - beforeState,
+    };
+
     hlDrawSoon = origDrawSoon;
-    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged, afterRemove, afterPushed, afterOvertaken, instanceReads: instanceReads() - baseInstanceReads });
+    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged, afterRemove, afterPushed, afterOvertaken, afterChannel, instanceReads: instanceReads() - baseInstanceReads });
   })()`));
   assert.deepEqual(res.afterBg, { participantsAdded: 0, draws: 0 }, 'unrelated background topic SSE must not fetch /participants or redraw');
-  assert.equal(res.afterUnchangedBurst.participantsAdded, 1, 'burst of 4 SSE events must coalesce into 1 /participants request');
+  assert.equal(res.afterUnchangedBurst.participantsAdded, 0, 'turn, channel and instance events read no participants: they are pushed');
   assert.equal(res.afterChanged.participantsAdded, 0, 'an instance push does not read the participants again');
   assert.deepEqual(res.afterRemove, { instances: ['first:a'], otherBusy: false });
+  assert.deepEqual(res.afterChannel, { cursors: [['q1'], ['q1'], []], retries: ['r1'], unread: ['q2'], stateReads: 0 }, 'channel pushes apply in place without reading /state');
   assert.deepEqual(res.afterOvertaken, { reads: 2, pushedState: 'running', final: 'idle' }, 'a read overtaken by a push is not applied, and is read again');
   assert.deepEqual(res.afterPushed, { participantsAdded: 0, states: ['a:sealed'] }, 'a pushed participant list for the open topic is applied; another topic\'s is ignored');
   assert.equal(res.instanceReads, 0, 'pushed instance changes are applied without reading /api/instances again');
