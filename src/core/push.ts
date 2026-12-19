@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
-import { newId } from './util.ts';
+import { errorText, log, newId } from './util.ts';
 
 /** Forwards console updates as server-sent events. */
 const FORWARDED: (keyof Events & string)[] = [
@@ -27,6 +27,20 @@ export interface Collection<T> {
   replace(client?: string): void;
   upsert(items: T[]): void;
   remove(ids: string[]): void;
+  /**
+   * Something the list is built from may have changed: at the end of this tick, read `list()` again and send only the
+   * difference from what was last sent (changed or new items as `upsert`, missing keys as `remove`; nothing if equal).
+   * Calls within one tick read once. The caller never works out which items a change touched. Needs `spec.key`.
+   */
+  sync(): void;
+}
+
+/** What a collection is built on. `key` names an item (the id `remove` sends) and enables `sync`. */
+export interface CollectionSpec<T> {
+  list: () => T[];
+  key?: (item: T) => string;
+  /** After `sync` sends a difference: the items it upserted, and the items (as last sent) it removed. */
+  synced?: (diff: { upserted: T[]; removed: T[] }) => void;
 }
 
 /**
@@ -48,7 +62,7 @@ export interface ScopedCollection<T> {
 /** Plugins name the events of their own that the console should hear about. */
 export interface Push {
   /** Register a pushed collection: the event is `name`, its data a CollectionChange of `list()` items. */
-  collection<T>(name: string, spec: { list: () => T[] }): Collection<T>;
+  collection<T>(name: string, spec: CollectionSpec<T>): Collection<T>;
   /** Register a collection read per scope: the event is `name`, its data a CollectionChange that names the scope. */
   scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }): ScopedCollection<T>;
   /** Send to all consoles, or to one connection identified by push.connected. */
@@ -76,6 +90,7 @@ export const pushPlugin: Plugin = {
   core: true,
   start(ctx) {
     const clients = new Map<string, { res: ServerResponse; held: Map<string, Disposer> }>();
+    let active = true;   /* a sync still queued when the host stops reads nothing */
     // A transport can end an event stream before Node delivers its close event.
     const write = (res: ServerResponse | undefined, frame: string) => {
       if (res && !res.writableEnded && !res.destroyed) res.write(frame);
@@ -95,14 +110,61 @@ export const pushPlugin: Plugin = {
     }
     const push: Push = {
       send,
-      collection(name, spec) {
-        const change = <T>(data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+      collection<T>(name: string, spec: CollectionSpec<T>): Collection<T> {
+        const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        const { key } = spec;
+        /* With a key: what every console was last sent, by key. Unknown until the first whole list goes out. */
+        let sent: Map<string, { json: string; item: T }> | undefined;
+        const snapshot = (items: T[]) => new Map(items.map((item) => [key!(item), { json: JSON.stringify(item), item }] as const));
+        let queued = false;
+        const flush = () => {
+          queued = false;
+          if (!active) return;
+          let items: T[];
+          try {
+            items = spec.list();
+          } catch (error) {
+            log('push', `${name} 同步失败`, errorText(error));
+            return;
+          }
+          const next = snapshot(items);
+          if (!sent) {
+            sent = next;
+            change({ op: 'replace', items });
+            spec.synced?.({ upserted: items, removed: [] });
+            return;
+          }
+          const removed = [...sent].filter(([k]) => !next.has(k));
+          const upserted = [...next].filter(([k, row]) => sent!.get(k)?.json !== row.json).map(([, row]) => row.item);
+          sent = next;
+          if (removed.length) change({ op: 'remove', ids: removed.map(([k]) => k) });
+          if (upserted.length) change({ op: 'upsert', items: upserted });
+          if (removed.length || upserted.length) spec.synced?.({ upserted, removed: removed.map(([, row]) => row.item) });
+        };
         return {
           name,
           list: spec.list,
-          replace: (client) => change({ op: 'replace', items: spec.list() }, client),
-          upsert: (items) => { if (items.length) change({ op: 'upsert', items }); },
-          remove: (ids) => { if (ids.length) change({ op: 'remove', ids }); },
+          replace: (client) => {
+            const items = spec.list();
+            if (key && client === undefined) sent = snapshot(items);
+            change({ op: 'replace', items }, client);
+          },
+          upsert: (items) => {
+            if (!items.length) return;
+            if (key && sent) for (const item of items) sent.set(key(item), { json: JSON.stringify(item), item });
+            change({ op: 'upsert', items });
+          },
+          remove: (ids) => {
+            if (!ids.length) return;
+            if (sent) for (const id of ids) sent.delete(id);
+            change({ op: 'remove', ids });
+          },
+          sync: () => {
+            if (!key) throw new Error(`集合 ${name} 没有 key，不能 sync`);
+            if (queued) return;
+            queued = true;
+            queueMicrotask(flush);
+          },
         };
       },
       scoped(name, spec) {
@@ -170,6 +232,7 @@ export const pushPlugin: Plugin = {
     const beat = setInterval(() => clients.forEach(({ res }) => write(res, ': beat\n\n')), 25_000);
     beat.unref();
     ctx.effect(() => {
+      active = false;
       clearInterval(beat);
       clients.forEach(({ res }) => res.end());
     });
