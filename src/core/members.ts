@@ -34,10 +34,9 @@ const memberOutput = object({
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
   canReceive: { type: 'boolean' },
-  busy: { type: 'boolean', description: '是否有正在跑的回合或实例；只在 includeQuota 时返回' },
   quota: { ...quotaSummaryOutput, description: '额度摘要，读已有采样快照，不现场拉适配器；只在 includeQuota 时返回' },
 }, [...memberSchema.required, 'canReceive']);
-type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'busy' | 'quota'>;
+type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'quota'>;
 
 /** The person the host belongs to: a name members see, and the @ name they address. */
 const ownerOutput = object({ name, handle, avatarPath }, ['name', 'handle']);
@@ -466,23 +465,20 @@ export function membersPlugin(home: Home): Plugin {
       const member = service.get(id);
       return member ? `${member.name}（@${member.handle}）` : id;
     };
-    type MemberRow = Member & { canReceive: boolean; busy?: boolean; quota?: QuotaSummary };
+    type MemberRow = Member & { canReceive: boolean; quota?: QuotaSummary };
     ctx.effect(entry.op({
-      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回忙闲和现有额度快照。',
-      input: object({ includeQuota: { type: 'boolean', description: '一并返回忙闲和额度摘要，默认否' } }),
+      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回现有额度快照。',
+      input: object({ includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' } }),
       output: array(memberOutput), sdk: true,
       http: ['GET', '/api/members'], agent: true,
       async run({ includeQuota = false }: { includeQuota?: boolean }): Promise<MemberRow[]> {
         const list: MemberRow[] = service.list().map((member) => ({ ...member, canReceive: service.canReceive(member.id) }));
         if (!includeQuota) return list;
-        const instances = ctx.runtime.has('instances') ? ctx.runtime.get('instances') : undefined;
-        const busy = new Set<string>(instances ? instances.list().filter((instance) => instance.busy).map((instance) => instance.memberId) : []);
         const quota: Record<string, QuotaSummary> = {};
         const contributions = await ctx.runtime.serial('member.quota', { memberIds: list.map((member) => member.id) });
         for (const contribution of contributions) Object.assign(quota, contribution);
         return list.map((member) => ({
           ...member,
-          busy: busy.has(member.id),
           quota: quota[member.id] ?? { status: 'unknown', windows: [] },
         }));
       },
@@ -492,7 +488,7 @@ export function membersPlugin(home: Home): Plugin {
         const windows = m.quota.windows.length
           ? ' · ' + m.quota.windows.map((window) => `${window.label} ${window.usedPercent ?? '?'}%`).join('、')
           : ' · 额度未知';
-        return `${base} · ${m.busy ? '忙' : '闲'}${windows}`;
+        return `${base}${windows}`;
       }).join('\n'),
     }));
     ctx.effect(entry.op({
