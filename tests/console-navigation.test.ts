@@ -15217,8 +15217,8 @@ test('ops panels omit explanatory prose and redundant filter labels, and align w
     globalThis.clearInterval = () => {};
     globalThis.performance = { now: () => 0, timeOrigin: 0 };
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/config?scope=plugin:ops') return Promise.resolve({
-        groups: [{ fields: [{ key: 'metrics', value: true }, { key: 'trace', value: true }, { key: 'otlpEndpoint', value: '' }] }],
+      if (path === '/api/config') return Promise.resolve({
+        groups: [{ scope: 'plugin:ops', fields: [{ key: 'metrics', value: true }, { key: 'trace', value: true }, { key: 'otlpEndpoint', value: '' }] }],
       });
       if (path.startsWith('/api/ops/usage')) return Promise.resolve({
         range: { from: '2026-11-26', to: '2026-12-02', timeZone: 'America/Los_Angeles' },
@@ -20568,7 +20568,7 @@ test('ops usage view reads on open and on reload only, never on host turn activi
     globalThis.clearInterval = () => {};
     globalThis.performance = { now: () => 0, timeOrigin: 0 };
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/config?scope=plugin:ops') return Promise.resolve({ groups: [{ fields: [] }] });
+      if (path === '/api/config') return Promise.resolve({ groups: [{ scope: 'plugin:ops', fields: [] }] });
       if (path.startsWith('/api/ops/usage')) {
         usageRequests.push(path);
         return Promise.resolve(payload);

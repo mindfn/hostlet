@@ -36,7 +36,7 @@
       "path": "book",
       "invalidateOn": [
         "profiles.changed",
-        "plugin.changed"
+        "plugins"
       ]
     }
   },

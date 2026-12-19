@@ -175,8 +175,10 @@ function documentIndexPushed(change) {
   documentIndex = { ...documentIndex };
   return true;
 }
+let shownLang = null;   /* the language the page shows (host.lang) */
 async function documentLanguage() {
   const { lang, packs } = await (await fetch('/api/i18n')).json();
+  shownLang = lang;
   document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
   referenceLabelFallback = () => packs[lang].host.reference.open;
   void referenceLabelsIn(stage);
@@ -1301,9 +1303,14 @@ function connectViewer() {
     }).catch((error) => { $('notice').textContent = error.message; });
   });
   stream.addEventListener('console.pdl', (event) => { if (documentIndexPushed(JSON.parse(event.data))) readTools(); });
-  stream.addEventListener('config.changed', (event) => {
-    const { scope, key } = JSON.parse(event.data);
-    if (scope === 'settings' && (!key || key === 'host.lang')) documentLanguage()
+  stream.addEventListener('config', (event) => {
+    /* The settings group as pushed: only a change of the console language translates the editor again. */
+    const change = JSON.parse(event.data);
+    const group = change.op !== 'remove' && change.items.find((one) => one.scope === 'settings');
+    const lang = group?.fields?.find((field) => field.key === 'host.lang')?.value;
+    if (lang === undefined || shownLang === null || lang === shownLang) return;
+    shownLang = lang;
+    documentLanguage()
       .then((words) => { if (stream === viewerEvents) fileEditor?.translate(words); })
       .catch((error) => { $('notice').textContent = error.message; });
   });
