@@ -306,6 +306,7 @@ export function topicsPlugin(home: Home): Plugin {
       const { db } = store;
       const config = configOwnership(ctx.get('config'));
       const push = ctx.get('push');
+      const pushedTopics = push.collection<Topic>('topics', { list: () => [...all.values()] });
       ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
         key: 'topics.maxDepth', kind: 'number', default: 5, minimum: 1, maximum: 20, unit: 'levels', presets: [2, 3, 4, 5, 6, 8, 10], section: 'runtime',
         label: { default: '主题树最大层级', translations: { zh: '主题树最大层级', en: 'Max topic depth' } },
@@ -436,6 +437,10 @@ export function topicsPlugin(home: Home): Plugin {
           topic, ...(capsChanged?.length ? { capsChanged } : {}), ...(refsBefore ? { refsBefore } : {}), ...(trashChanged ? { trashChanged } : {}),
           ...(tree ? { tree } : {}),
         });
+        /* The console's topics: the changed row in the shape GET /api/topics/:id returns, then how the tree it hangs in
+           moved (counts and which parents have children), which the side column applies in order. */
+        pushedTopics.upsert([topic]);
+        if (tree) push.send('topics.tree', { topicId: topic.id, ...tree });
         return topic;
       };
       const record = (topicId: string, before: Partial<Editable>, after: Partial<Editable>, by: string, affected?: string[], id = newId('chg')): TreeChange => {
@@ -677,7 +682,10 @@ export function topicsPlugin(home: Home): Plugin {
             removed.push(item.id);
           }
         } finally {
-          if (removed.length) ctx.runtime.emit('topic.purged', { topicIds: removed });
+          if (removed.length) {
+            ctx.runtime.emit('topic.purged', { topicIds: removed });
+            pushedTopics.remove(removed);
+          }
         }
         return removed;
       };

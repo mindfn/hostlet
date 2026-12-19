@@ -630,16 +630,16 @@ function hlApprovalOpsRead() {
   });
 }
 function hlTrashDays() { return hlConfigField('settings', HL_TRASH_KEEP)?.value; }
-let HL_TRASH_READ = 0;
+/* The trash, pushed as a collection in the shape GET /api/trash returns. */
+const HL_TRASH = hlResource('trash', { read: function () { return hlFetch('GET', '/api/trash'); }, resident: true });
+HL_TRASH.on(function (rows) {
+  HL.trash = rows;
+  hlDrawSoon();
+});
 function hlTrashRead() {
   // Static console files can be refreshed before the host has restarted with its new routes.
   if (hlTrashDays() === undefined) return;
-  const read = ++HL_TRASH_READ;
-  return hlFetch('GET', '/api/trash').then(function (rows) {
-    if (read !== HL_TRASH_READ) return;
-    HL.trash = rows;
-    hlDrawSoon();
-  }, function (error) { if (read === HL_TRASH_READ) hlFail(error); });
+  return HL_TRASH.load().catch(hlFail);
 }
 function hlApplyLang(lang) {
   const next = lang === 'en' ? 'en' : 'zh';
@@ -673,34 +673,31 @@ function hlTopicViewAvailability(id) {
   const views = hlViewEntries('panel', id).map(function (view) { return view.id; });
   return JSON.stringify([main, hlTopicViewSpec(id)?.panel, views]);
 }
-function hlAboutReadSoon(id) {
-  const topic = HL.topic;
-  if (topic?.id !== id) return;
-  clearTimeout(topic.aboutTimer);
-  topic.aboutTimer = setTimeout(function () {
-    if (HL.topic === topic) hlAboutRead(id);
-  }, 80);
+/* What the open topic shows beyond itself: its overview and its capabilities, each pushed per topic in the query's
+   shape and held while that topic is the one open. */
+const HL_TOPIC_ABOUT = hlResource('topic.about', {
+  scoped: true, key: function (about) { return about.topic.id; },
+  read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/about').then(function (about) { return [about]; }); },
+});
+const HL_TOPIC_CAPS = hlResource('topic.caps', {
+  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/caps'); },
+});
+[HL_TOPIC_ABOUT, HL_TOPIC_CAPS].forEach(function (resource) {
+  resource.hold(function (id) { return HL.topic?.id === id; });
+  resource.on(function (items, change, id) { if (HL.topic?.id === id) hlAboutApply(id); });
+});
+function hlAboutApply(id) {
+  if (!HL_TOPIC_ABOUT.ready(id) || !HL_TOPIC_CAPS.ready(id)) return;
+  const views = hlTopicViewAvailability(id);
+  HL.about = { id: id, about: HL_TOPIC_ABOUT.list(id)[0], caps: HL_TOPIC_CAPS.list(id) };
+  if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
+  render(true);
 }
 function hlAboutRead(id) {
-  const topic = HL.topic;
-  if (topic?.id !== id) return Promise.resolve();
-  clearTimeout(topic.aboutTimer);
-  // Direct callers (including initial navigation) and debounced events share one trailing read.
-  const reading = topic.aboutReading ||= {};
-  if (reading.pending) {
-    return reading.next ||= reading.pending.then(function () {
-      reading.next = null;
-      if (HL.topic === topic) return hlAboutRead(id);
-    });
-  }
-  return reading.pending = Promise.all([hlFetch('GET', '/api/topics/' + id + '/about'), hlFetch('GET', '/api/topics/' + id + '/caps')])
-    .then(function (r) {
-      if (HL.topic !== topic || topic.aboutReading !== reading) return;
-      const views = hlTopicViewAvailability(id);
-      HL.about = { id: id, about: r[0], caps: r[1] };
-      if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
-      render(true);
-    }, function () {}).finally(function () { reading.pending = null; });
+  if (HL.topic?.id !== id) return Promise.resolve();
+  return Promise.all([HL_TOPIC_ABOUT.load(id), HL_TOPIC_CAPS.load(id)]).then(function () {
+    if (HL.topic?.id === id) hlAboutApply(id);
+  }, function () {});
 }
 function hlParticipantsReadSoon(topic) {
   if (!topic || HL.topic !== topic) return;
@@ -1040,7 +1037,7 @@ function hlEnsureDraftTarget(t, mid, kind) {
 function hlQueueTopicDetails(topic) {
   const read = bindSpan(function () {
     if (HL.topic !== topic) return;
-    if (!topic.aboutReading) hlAboutRead(topic.id);
+    hlAboutRead(topic.id);
     if (topic.participants === undefined && !topic.participantsReading) hlParticipantsRead(topic);
     hlFetch('GET', '/api/topics/' + topic.id + '/turns?summary=true').then(function (recent) {
       if (HL.topic !== topic || !recent.length) return;
@@ -1358,47 +1355,46 @@ function hlConnect() {
     const data = e.data ? JSON.parse(e.data) : {};
     THEME_PACKS.list().then(function (list) { pdlPacksRefresh(list, data.id); }).catch(function () {});
   });
-  let trashRefresh;
-  const trashChanged = function () {
-    clearTimeout(trashRefresh);
-    trashRefresh = setTimeout(hlTrashRead, 40);
-  };
-  es.addEventListener('open', trashChanged);
-  on('topic.updated', function (d) {
-    const previous = hlTopic(d.topic.id);
-    if (d.trashChanged || d.topic.deletedAt !== null) trashChanged();
-    const here = HL.topic?.id === d.topic.id && d.topic.deletedAt === null;
+  /* Topics are pushed as rows in the shape GET /api/topics/:id returns; how the tree moved follows a row's change on
+     its own (counts, which parents have children, the pages it leaves or joins). */
+  const topicChanged = function (topic) {
+    const previous = hlTopic(topic.id);
+    const here = HL.topic?.id === topic.id && topic.deletedAt === null;
     const id = HL.topic?.id;
     const path = id && ((HL.about?.id === id && HL.about.about?.path) || hlTopicPath(id));
-    const upstream = !here && path && path.some(function (topic) { return topic.id === d.topic.id; })
-      && (d.capsChanged?.length || previous?.parentId !== d.topic.parentId);
+    const upstream = !here && path && path.some(function (t) { return t.id === topic.id; })
+      && (previous?.parentId !== topic.parentId || JSON.stringify(previous?.caps) !== JSON.stringify(topic.caps));
     const views = (here || upstream) && S.route === 'chat' ? hlTopicViewAvailability(id) : null;
-    if (previous || here || upstream || HL_TOPIC_CATALOG || hlNavAcceptTopic(d.topic, d.tree)) hlRememberTopic(d.topic);
-    hlNavTopicPatched(d.topic, d.tree);
+    if (previous || here || upstream || HL_TOPIC_CATALOG || hlNavAcceptTopic(topic)) hlRememberTopic(topic);
+    hlNavTopicPatched(topic);
     if (here) {
       hlStreamMarkDirty();
-      if (previous?.archivedAt !== d.topic.archivedAt) {
+      if (previous?.archivedAt !== topic.archivedAt) {
         hlRunTouchAll();
-        if (d.topic.archivedAt != null) {
+        if (topic.archivedAt != null) {
           HU.floor = null;
           HU.quote = '';
           hlComposerPickerClose();
-        } else hlRevealTopic(d.topic.id);
+        } else hlRevealTopic(topic.id);
       }
     }
     if (views !== null && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
-    if (upstream || (here && (d.capsChanged?.length || d.refsBefore || d.tree))) hlAboutRead(id);
-    else if (here) hlAboutReadSoon(id);
-  });
-  on('topic.purged', function (d) {
-    const gone = new Set(d.topicIds);
+  };
+  on('topics', function (change) {
+    if (change.op === 'upsert') {
+      change.items.forEach(topicChanged);
+      return;
+    }
+    if (change.op !== 'remove') return false;
+    const gone = new Set(change.ids);
     for (const id of gone) {
+      HL.topics.delete(id);
       delete HU.composeRefs[id];
       hlAttachKeep(id, []);
     }
     HL.drafts = HL.drafts.filter(function (draft) { return !gone.has(draft.topicId); });
-    trashChanged();
   });
+  on('topics.tree', hlNavTreePatched);
   /* A plugin asks for an address to be shown beside the topic it belongs to (a work a member opened): shown when that topic is the one open. */
   on('console.open', function (d) {
     if (HL.topic?.id !== d.topicId || S.route !== 'chat') return false;
@@ -1425,7 +1421,6 @@ function hlConnect() {
       hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]);
       if (d.scope === 'settings' && (!d.key || d.key === 'chat.floorFoldAt' || d.key === 'chat.floorTail')) hlStreamMarkDirty();
       render(true);
-      if (d.scope === 'settings' && (!d.key || d.key === HL_TRASH_KEEP)) trashChanged();
       if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();
     }, function () {});
     return false;

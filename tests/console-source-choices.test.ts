@@ -257,7 +257,7 @@ test('source panels stay on their own capability group tabs and warning-only MCP
   assert.equal(panel(nav, 'mcpCtl.models.hlMcpSources().panel'), null);
 
   nav.run('openTopic("top_one", "", [])');
-  nav.run('mcpCtl.events["topic.updated"]()');
+  nav.run('mcpCtl.events.topics()');
   await flush();
   nav.run('resolveGet(0, { warning: "upstream unavailable", sources: [] })');
   await flush();
@@ -291,7 +291,7 @@ test('loads on demand, clears data across topics, ignores stale responses, and r
   const next = panel(nav, 'skillCtl.models.hlSkillSources().panel');
   assert.equal(next.rows[0].title, 'two-skill');
 
-  nav.run('skillCtl.events["topic.updated"]()');
+  nav.run('skillCtl.events.topics()');
   assert.equal(nav.run('sent.length'), 4);
   nav.run('resolveGet(0, [{ ...skillConflict, name: "two-skill" }])');
   await flush();

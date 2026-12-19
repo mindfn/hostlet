@@ -6,7 +6,7 @@ export default function (ui) {
     pickAction: 'hlMcpPick',
     listId: 'hl-sec-mcp-sources',
     capPrefix: 'mcp:',
-    events: ['mcp.changed', 'topic.updated'],
+    events: ['mcp.changed', 'topics'],
     readPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/mcp/sources'; },
     pickPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/mcp/conflict'; },
     normalize(raw) {
@@ -175,10 +175,6 @@ export default function (ui) {
     d = d || {};
     sourceEvents['mcp.changed']?.(d);
     if (ui.shown?.('mcp')) readMcp().catch(ui.fail);
-    const id = ui.topic()?.id;
-    if (id && (!d.topicId || ui.topicPath(id).some(function (topic) { return topic.id === d.topicId; }))) {
-      if (d.kind !== 'overridden' || id !== d.topicId) ui.refreshTopicAbout(id);
-    }
   }
   return {
     models: Object.assign({}, source.models, { page: page }),

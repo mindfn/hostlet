@@ -643,8 +643,8 @@ export default function (ui) {
       'message.deleted'(d) {
         if (d?.id) removeMessage(d.id);
       },
-      'topic.purged'(d) {
-        const gone = new Set(d?.topicIds || []);
+      topics(change) {
+        const gone = new Set(change?.op === 'remove' ? change.ids : []);
         if (!gone.size) return;
         const removed = pendingCards.filter((m) => gone.has(m.topicId));
         if (!removed.length) return;

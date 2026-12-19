@@ -329,7 +329,7 @@ export default function (ui) {
   return {
     models, actions, inputs, changes,
     events: {
-      'topic.updated': markDirty,
+      topics: markDirty,
       /* The pushed participants carry each member's current session: patch it into what this page holds. */
       participants(change) {
         const id = ui.topic()?.id;

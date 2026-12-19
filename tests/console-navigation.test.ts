@@ -4865,7 +4865,7 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
   assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.file.canLink, sent.map(([name, m]) => [name, m.muted])]`),
     ['0:artifacts/d.md', '0:artifacts/w.mp4', false, [['w.mp4', false]]], 'when the link ends, the video it muted gets its sound back');
 });
-test('works console filters sources and coalesces visible overview and about requests', async () => {
+test('works console filters sources and coalesces visible overview requests', async () => {
   const nav = consoleNav(true);
   nav.run(`
     fixtureTopics([
@@ -4903,7 +4903,7 @@ test('works console filters sources and coalesces visible overview and about req
     return JSON.parse(nav.run('JSON.stringify(gets.splice(0).sort())'));
   };
   assert.deepEqual(await requests(), ['roots', 'works']);
-  nav.run(`burst('top_elsewhere', 50, '/elsewhere/a'); worksUI.events['topic.updated']({topic:{id:'top_elsewhere'}})`);
+  nav.run(`burst('top_elsewhere', 50, '/elsewhere/a'); worksUI.events.topics({ op: 'upsert', items: [{ id: 'top_elsewhere' }] })`);
   assert.deepEqual(await requests(), []);
   for (const id of ['top_here', 'top_parent', 'top_ref']) {
     nav.run(`burst('${id}', 10000); worksUI.update()`);
@@ -4912,26 +4912,26 @@ test('works console filters sources and coalesces visible overview and about req
   }
 
   const mounted = `burst('top_here', 10, '/h/artifacts/a.txt')`;
+  /* The topic's overview is pushed by the host: a change under a mounted root reads only the works list. */
   nav.run(`hold = Promise.withResolvers(); ${mounted}`);
-  assert.deepEqual(await requests(), ['about', 'caps', 'works']);
+  assert.deepEqual(await requests(), ['works']);
   nav.run(mounted);
-  assert.deepEqual(await requests(), [], 'both reads are single-flight');
+  assert.deepEqual(await requests(), [], 'the read is single-flight');
   nav.run('hold.resolve(); hold = null;');
-  assert.deepEqual(await requests(), ['about', 'caps', 'works'], 'one trailing refresh each');
+  assert.deepEqual(await requests(), ['works'], 'one trailing refresh');
 
   nav.run(`visible = false; burst('top_here', 10); worksUI.update()`);
   assert.deepEqual(await requests(), []);
   nav.run('visible = true; worksUI.update()');
   assert.deepEqual(await requests(), ['works']);
-  nav.run(`worksUI.events['topic.updated']({topic:hlTopic('top_here')})`);
+  nav.run(`worksUI.events.topics({ op: 'upsert', items: [hlTopic('top_here')] })`);
   assert.deepEqual(await requests(), ['works'], 'ordinary touches do not refetch roots');
-  nav.run(`worksUI.events['topic.updated']({topic:hlTopic('top_parent'), refsBefore:[]})`);
-  assert.deepEqual(await requests(), ['roots', 'works']);
+  nav.run(`worksUI.events.topics({ op: 'upsert', items: [{ ...hlTopic('top_parent'), refs: [{ path: '/p/extra' }] }] })`);
+  assert.deepEqual(await requests(), ['roots', 'works'], 'a directory reference swap in the lineage refetches roots');
   nav.run(`hold = Promise.withResolvers(); ${mounted}`);
-  assert.deepEqual(await requests(), ['about', 'caps', 'works']);
-  nav.run(`HL.topic = hlTopic('top_elsewhere'); HL.about = null; hold.resolve(); hold = null; worksUI.update()`);
   assert.deepEqual(await requests(), ['works']);
-  assert.equal(nav.run('HL.about'), null, 'old about response cannot land after navigation');
+  nav.run(`HL.topic = hlTopic('top_elsewhere'); hold.resolve(); hold = null; worksUI.update()`);
+  assert.deepEqual(await requests(), ['works']);
   nav.run(`burst('top_elsewhere', 10); worksUI.dispose()`);
   assert.deepEqual(await requests(), []);
 });
@@ -5222,23 +5222,21 @@ test('a trash update reloads references batched by topic, including cached misse
         await referenceLabelsIn(document);
         return nodes.map(node => node.textContent);
       };
-      const update = (id, deletedAt, trashChanged) =>
-        handlers.get('topic.updated')({ data: JSON.stringify({ topic: { id, deletedAt }, trashChanged }) });
+      /* A batch moved to or out of the trash comes as one pushed row per topic. */
+      const update = (...rows) =>
+        handlers.get('topics')({ data: JSON.stringify({ op: 'upsert', items: rows.map(([id, deletedAt]) => ({ id, deletedAt })) }) });
       const initial = await snapshot();
-      update('top_child', null);
       delete visible[live];
       delete visible[plan];
-      update('top_root', 1, ['top_root', 'top_child']);
-      update('top_child', 1);
+      update(['top_root', 1], ['top_child', 1]);
       const deleted = await snapshot();
-      update('top_child', 1);
       Object.assign(visible, { [live]: 'Review message', [plan]: 'Review plan' });
-      update('top_root', null, ['top_root', 'top_child']);
+      update(['top_root', null], ['top_child', null]);
       const restored = await snapshot();
       visible[missing] = 'Originally in the trash';
-      update('top_trashed', null, ['top_trashed']);
+      update(['top_trashed', null]);
       const initiallyTrashed = await snapshot();
-      update('top_root', null);
+      update(['top_root', null]);
       await snapshot();
       return JSON.stringify({ requests, initial, deleted, restored, initiallyTrashed });
     })()
@@ -8538,7 +8536,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   assert.equal(run("typeof HLC"), 'undefined');
 });
 
-test('extension events refresh the installed list and the affected topic configuration', async () => {
+test('extension events refresh the installed list and leave the topic configuration to its pushes', async () => {
   const nav = runPanel();
   const { run, json } = nav;
   mountConsolePlugin(nav, 'skills');
@@ -8566,7 +8564,7 @@ test('extension events refresh the installed list and the affected topic configu
   await settlePanel();
   assert.equal(run("requested('/api/plugins')"), 1);
   assert.equal(run("requested('/api/mcp')"), (beforeMcpReads as number) + 1);
-  assert.deepEqual(json('about'), ['second', 'second'], 'only changes in the open topic or its sources refresh it');
+  assert.deepEqual(json('about'), [], 'the host pushes the open topic\'s overview and capabilities: nothing reads them again');
 });
 
 test('topic plugin switches hide registered views and keep blocked skill controls inactive', async () => {
@@ -8595,15 +8593,16 @@ test('topic plugin switches hide registered views and keep blocked skill control
       HU.capTab = group;
       return VM.hlTopicConfig().capGroups[0].items.find(item => item.id === id);
     };
-    reply('/api/topics/child/about', { path: [{ id: 'parent' }, { id: 'child' }] });
+    reply('/api/topics/child/about', { topic: { id: 'child' }, path: [{ id: 'parent' }, { id: 'child' }] });
     reply('/api/topics/child/caps', caps(false, null));
   `);
   assert.deepEqual(nav.json("viewAvailability('child')"), [true, true]);
+  /* The open topic's overview and capabilities are read once; then the parent switches the plugin off: its row and
+     the child's capabilities are pushed, and nothing is read again. */
+  await nav.run("hlAboutRead('child')");
   nav.run(`
-    emit('topic.updated', {
-      topic: { ...hlTopic('parent'), caps: { 'view:route': true, [switchId]: false } },
-      capsChanged: [{ id: switchId, on: false }],
-    });
+    emit('topics', { op: 'upsert', items: [{ ...hlTopic('parent'), caps: { 'view:route': true, [switchId]: false } }] });
+    emit('topic.caps', { op: 'replace', scope: 'child', items: caps(false, null) });
   `);
   await settlePanel();
   assert.equal(nav.run("requested('/api/topics/child/caps')"), 1);
@@ -18925,7 +18924,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
       const afterRename = nodes.map((n) => n.textContent);
       delete store[topicAddr];
       delete store[workAddr];
-      handlers.get('topic.updated')({ data: JSON.stringify({ topic: { id: 'top_live', deletedAt: 1 }, trashChanged: ['top_live'] }) });
+      handlers.get('topics')({ data: JSON.stringify({ op: 'upsert', items: [{ id: 'top_live', deletedAt: 1 }] }) });
       await referenceLabelsIn(document);
       const afterTrash = nodes.map((n) => n.textContent);
       return JSON.stringify({ requests, afterRename, afterTrash });

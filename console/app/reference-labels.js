@@ -149,15 +149,23 @@ function referenceLabelsListen(stream) {
       return !!member && (change.op === 'replace' || ids.has(member[1]));
     });
   });
-  on('topic.updated', ({ topic, trashChanged }) => {
-    if (!trashChanged) return;
-    const ids = new Set(trashChanged);
-    referenceLabelsRefresh((href) => {
-      const chat = /^chat-([^/?]+)/.exec(href);
-      if (chat) return ids.has(chat[1]);
-      const res = /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href);
-      return !!res && ids.has(res[1]);
-    }, topic.deletedAt !== null);
+  /* A topic renamed or moved to or out of the trash: the labels of addresses in it are read again; a topic now in the
+     trash shows no stale label meanwhile. */
+  const titled = new Map();   /* per topic pushed: the title and trash state its labels were last read for */
+  on('topics', (change) => {
+    const rows = (change.op === 'upsert' ? change.items : []).filter((topic) => {
+      const shape = JSON.stringify([topic.title, topic.deletedAt]);
+      if (titled.get(topic.id) === shape) return false;   /* a touch or another field: the labels stand */
+      titled.set(topic.id, shape);
+      return true;
+    });
+    if (change.op === 'remove') change.ids.forEach((id) => titled.delete(id));
+    const ids = new Set(change.op === 'remove' ? change.ids : rows.map((topic) => topic.id));
+    const deleted = new Set(change.op === 'remove' ? change.ids : rows.filter((topic) => topic.deletedAt !== null).map((topic) => topic.id));
+    if (!ids.size) return;
+    const topicOf = (href) => /^chat-([^/?]+)/.exec(href)?.[1] ?? /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href)?.[1];
+    if (deleted.size) referenceLabelsRefresh((href) => deleted.has(topicOf(href)), true);
+    referenceLabelsRefresh((href) => ids.has(topicOf(href)) && !deleted.has(topicOf(href)));
   });
   let connected = false;
   stream.addEventListener('open', () => {

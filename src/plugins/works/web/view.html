@@ -1287,16 +1287,17 @@ function connectViewer() {
       if (viewerEvents === stream) updateTopicState(state);
     }).catch((error) => { $('notice').textContent = error.message; });
   });
-  stream.addEventListener('console.pdl.changed', readTools);
+  stream.addEventListener('console.pdl', (event) => { if (documentIndexPushed(JSON.parse(event.data))) readTools(); });
   stream.addEventListener('config.changed', (event) => {
     const { scope, key } = JSON.parse(event.data);
     if (scope === 'settings' && (!key || key === 'host.lang')) documentLanguage()
       .then((words) => { if (stream === viewerEvents) fileEditor?.translate(words); })
       .catch((error) => { $('notice').textContent = error.message; });
   });
-  stream.addEventListener('topic.updated', (event) => {
-    const { topic: state } = JSON.parse(event.data);
-    if (state.id === topic) updateTopicState(state);
+  stream.addEventListener('topics', (event) => {
+    const change = JSON.parse(event.data);
+    const state = change.op === 'upsert' && change.items.find((one) => one.id === topic);
+    if (state) updateTopicState(state);
   });
   stream.addEventListener('resource.changed', (event) => {
     const change = JSON.parse(event.data);

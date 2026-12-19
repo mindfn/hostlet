@@ -6,7 +6,7 @@ export default function (ui) {
     pickAction: 'hlSkillPick',
     listId: 'hl-sec-skill-sources',
     capPrefix: 'skill:',
-    events: ['skills.changed', 'topic.updated'],
+    events: ['skills.changed', 'topics'],
     readPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/skills/conflicts'; },
     pickPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/skills/conflict'; },
     normalize(raw) { return { items: Array.isArray(raw) ? raw : [] }; },
@@ -172,10 +172,6 @@ export default function (ui) {
     d = d || {};
     sourceEvents['skills.changed']?.(d);
     if (ui.shown?.('skills')) readSkills().catch(ui.fail);
-    const id = ui.topic()?.id;
-    if (id && (!d.topicId || ui.topicPath(id).some(function (topic) { return topic.id === d.topicId; }))) {
-      if (d.kind !== 'overridden' || id !== d.topicId) ui.refreshTopicAbout(id);
-    }
   }
   return {
     models: Object.assign({}, source.models, { page: page }),

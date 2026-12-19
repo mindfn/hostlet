@@ -4,7 +4,7 @@ import { errorText, log, newId } from './util.ts';
 
 /** Forwards console updates as server-sent events. */
 const FORWARDED: (keyof Events & string)[] = [
-  'topic.updated', 'topic.purged', 'config.changed', 'plugin.changed', 'plugin.job.changed', 'address.changed',
+  'config.changed', 'plugin.changed', 'plugin.job.changed', 'address.changed',
 ];
 
 /**

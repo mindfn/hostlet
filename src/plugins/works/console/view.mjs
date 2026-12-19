@@ -38,6 +38,23 @@ export default function (ui) {
       if (s === overviewState && s.dirty) markOverviewDirty();
     });
   }
+  /* Which directory references each topic had when last seen, to tell a reference swap from a plain change. */
+  const seenRefs = new Map();
+  const refsKey = (topic) => JSON.stringify((topic.refs || []).filter((ref) => ref && ref.path));
+  function topicMoved(topic, structural) {
+    seenRefs.set(topic.id, refsKey(topic));
+    const current = ui.topic();
+    if (!current || !affects(topic.id, current)) return;
+    markOverviewDirty();
+    const lineage = topic.id === current.id || ui.topicPath(current.id).some(function (t) { return t.id === topic.id; });
+    if (lineage && structural && filesState.topic === current.id) {
+      filesState.rootsPromise = null;
+      delete filesState.dirs[''];
+      const loaded = ui.tree.loaded('hl-files');
+      if (loaded) delete loaded[''];
+      fetchRoots(current.id).then(function () { ui.render(); }, function () {});
+    }
+  }
   function markOverviewDirty() {
     const id = ui.topic()?.id;
     if (!id) return;
@@ -873,9 +890,6 @@ export default function (ui) {
       if (match) return match.next ? match.next + key.slice(match.key.length) : '';
     };
     if (!changed.length && !Object.keys(filesState.files).some((key) => relocate(key) !== undefined)) return false;
-    /* Only a change that actually touches a mounted root refreshes the description, and even then
-       through the console's coalesced path rather than one GET per event. */
-    ui.refreshTopicAbout(current.id, { defer: true });
     for (const key of Object.keys(dirs)) {
       if (parents.has(key) || relocate(key) !== undefined || (change.kind === 'retention' && affected(key))) {
         delete dirs[key];
@@ -1159,30 +1173,29 @@ export default function (ui) {
           for (const key of openFiles) fileRead(key, true);
           filesState.rootsPromise = null;
           const loadedDirs = Object.keys(filesState.dirs).filter(function (k) { return k !== ''; });
-          ui.refreshTopicAbout(current.id, { defer: true });
           if (filesState.dirs[''] !== undefined) dirRead('', true, true);
           else fetchRoots(current.id).catch(function () {});
           loadedDirs.forEach(function (dir) { dirRead(dir, true, true); });
         }
       },
-      'topic.updated': function (d) {
-        const current = ui.topic();
-        if (!current || !affects(d?.topic?.id, current)) return;
-        markOverviewDirty();
-        /* Root listings change only with the structure of this topic or an ancestor: a reference swap
-           (refsBefore) or a reparenting tree change. Direct references and plain touches never storm roots. */
-        const lineage = d.topic.id === current.id || ui.topicPath(current.id).some(function (t) { return t.id === d.topic.id; });
-        const structural = !!d.refsBefore || (!!d.tree && d.tree.oldParent !== d.topic.parentId);
-        if (lineage && structural && filesState.topic === current.id) {
-          filesState.rootsPromise = null;
-          delete filesState.dirs[''];
-          const loaded = ui.tree.loaded('hl-files');
-          if (loaded) delete loaded[''];
-          fetchRoots(current.id).then(function () { ui.render(); }, function () {});
-        }
+      /* A topic row that changed (see the topics resource): the overview of the open topic follows its lineage. Root
+         listings change only with the structure of this topic or an ancestor: its directory references, or where it
+         hangs in the tree. Direct references and plain touches never storm roots. */
+      topics(change) {
+        if (change?.op !== 'upsert') return;
+        for (const topic of change.items) topicMoved(topic, seenRefs.has(topic.id) && refsKey(topic) !== seenRefs.get(topic.id));
+      },
+      'topics.tree'(tree) {
+        const topic = ui.topicById(tree?.topicId);
+        if (topic && tree.oldParent !== topic.parentId) topicMoved(topic, true);
       },
     },
     update() {
+      const shown = ui.topic();
+      if (shown) for (const id of [shown.id, ...ui.topicPath(shown.id).map((t) => t.id)]) {
+        const topic = ui.topicById(id);
+        if (topic && !seenRefs.has(id)) seenRefs.set(id, refsKey(topic));
+      }
       for (const frame of previewPages.keys()) if (!frame.isConnected) previewDetach(frame);
       flushOverview();
     },

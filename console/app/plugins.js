@@ -643,7 +643,6 @@ function hlPluginBind(pk, registration, module) {
     moveDocumentDrafts: function (change) { if (typeof documentDraftStore === 'function') documentDraftStore(window).move(change); },
     dialogError: function (message) { if (!controller.signal.aborted && typeof dlgError === 'function') dlgError(message); },
     composeQuote: function (ref) { if (!controller.signal.aborted && typeof A.composeQuote === 'function') return A.composeQuote(ref); },
-    refreshTopicAbout: function (topicId, options) { if (!controller.signal.aborted && typeof hlAboutRead === 'function') return options?.defer && typeof hlAboutReadSoon === 'function' ? hlAboutReadSoon(topicId) : hlAboutRead(topicId); },
     pickDirectory: function (title, cb) { if (!controller.signal.aborted && typeof hlDirPick === 'function') return hlDirPick(title, cb); },
     icon: function (name, size) { return icon(name, size); },
     keyed: function (name) { return pdlKeyed('plugin:' + pk + ':' + String(name || 'item')); },

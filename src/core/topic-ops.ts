@@ -136,6 +136,41 @@ export function topicOps(ctx: Ctx): void {
     !cap.blockedByPlugin && topics.uses(id, cap.id, cap.default);
   const enableOf = (cap: Awaited<ReturnType<typeof capsOf>>[number]) => cap.enable
     ?? (!cap.blockedByPlugin ? { op: 'topics.cap_set', args: { id: cap.id, on: true } } : undefined);
+  /** A topic's capabilities as GET /api/topics/:id/caps lists them: each one, whether it is on, and its own word. */
+  const capRows = async (id: string) => {
+    const found = topics.get(id);
+    if (!found || found.deletedAt !== null) return [];
+    return (await capsOf(id)).map((cap) => {
+      const { labels: _labels, installed: _installed, enable: _enable, ...base } = cap;
+      return { ...base, on: capOn(id, cap), own: found.caps[cap.id] ?? null };
+    });
+  };
+  /* What the console shows of a topic beyond the topic itself, pushed per topic in the queries' shape: its overview
+     (path, summaries, children, directories, links) and its capabilities, and the trash. Any topic change can move
+     another topic's overview (a child renamed, an ancestor's summary), so each topic a console holds is checked again;
+     an unchanged one is not sent. */
+  const push = ctx.get('push');
+  const aboutPush = push.scoped<TopicAbout>('topic.about', {
+    list: (id) => { const found = topics.get(id); return found && found.deletedAt === null ? [topics.describe(id)] : []; },
+  });
+  const capsPush = push.scoped('topic.caps', { list: capRows });
+  const trashPush = push.collection('trash', { list: () => topics.trash(), key: (item) => item.id });
+  /* An overview follows every update of a topic on its path; capabilities only a switch, a move or a reference
+     change; the trash only topics going in or out of it. */
+  ctx.on('topic.updated', ({ topic, capsChanged, tree, refsBefore, trashChanged }) => {
+    aboutPush.sync();
+    if (capsChanged?.length || tree || refsBefore) capsPush.sync();
+    if (trashChanged?.length || topic.deletedAt != null) trashPush.sync();
+  });
+  ctx.on('topic.purged', () => trashPush.sync());
+  /* A summary.md edited on disk (not through topics.setSummary) moves the overviews that show it. */
+  ctx.on('resource.changed', ({ resource }) => { if (/^res:topic\/[^/]+\/summary\.md$/.test(resource)) aboutPush.sync(); });
+  for (const event of ['plugin.changed', 'config.changed', 'skills.changed', 'mcp.changed'] as const) ctx.on(event, () => capsPush.sync());
+  ctx.on('config.changed', ({ scope, key }) => {
+    if (scope !== 'settings') return;
+    if (!key || key === 'topics.trashKeepDays') trashPush.sync();   /* how long the trash keeps them */
+    if (!key || key === 'topics.maxDepth') aboutPush.sync();
+  });
   /** What a topic has from where it sits in the tree: the directories it can work in and the capabilities that are on. */
   const given = async (id: string) => new Map([
     ...topics.refsOf(id).map((ref) => [`dir:${ref.path}`, `目录 ${ref.path}`] as const),
@@ -430,7 +465,7 @@ export function topicOps(ctx: Ctx): void {
   });
   op({
     name: 'topics.trash', about: '列出垃圾桶里的主题，含原路径、同批删除的子主题数及到期时间。',
-    http: ['GET', '/api/trash'], agent: true, run: () => topics.trash(),
+    http: ['GET', '/api/trash'], agent: true, run: () => trashPush.list(),
   });
   op({
     name: 'topics.trash_preview', about: '在垃圾桶里只读预览主题的摘要和最近消息。',
@@ -470,7 +505,7 @@ export function topicOps(ctx: Ctx): void {
     input: object({ id }, ['id']),
     output: topicAboutOutput, sdk: true,
     http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about', true),
-    run: (args: { id: string }) => topics.describe(need(args.id).id),
+    run: async (args: { id: string }) => (await aboutPush.read(need(args.id).id))[0]!,
     text: async (about: TopicAbout) => topicText(about, contextBlocks(await ctx.runtime.serial('topic.context', { topicId: about.topic.id }))
       .filter((block) => block.section === 'topic').map((block) => blockText(block))),
   });
@@ -482,6 +517,7 @@ export function topicOps(ctx: Ctx): void {
     async run(args: { id: string; query?: string }) {
       const found = need(args.id);
       const query = args.query?.trim() || undefined;
+      if (!query) return capsPush.read(found.id);
       const caps = await capsOf(found.id, query);
       return caps.map((cap) => {
         const { labels, installed, enable, ...base } = cap;
