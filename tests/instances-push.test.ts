@@ -21,8 +21,9 @@ test('instances push only the rows that changed, in the shape GET /api/instances
 
   assert.ok(changes.length > 0);
   for (const [n, change] of changes.entries()) {
-    assert.ok(change.op === 'upsert' || change.op === 'remove', `change ${n} is ${change.op}`);
-    if (change.op === 'upsert') {
+    assert.ok(change.op === 'upsert' || change.op === 'remove' || (n === 0 && change.op === 'replace'), `change ${n} is ${change.op}`);
+    if (change.op === 'replace') assert.deepEqual(change.items, shown[n]);
+    else if (change.op === 'upsert') {
       assert.ok(change.items.length > 0, 'an upsert is never empty');
       for (const item of change.items) assert.deepEqual(item, shown[n]!.find((i) => i.topicId === item.topicId && i.memberId === item.memberId));
     } else assert.ok(change.ids.length > 0, 'a remove is never empty');
@@ -32,6 +33,44 @@ test('instances push only the rows that changed, in the shape GET /api/instances
   assert.deepEqual(changes.at(-1), { op: 'remove', ids: [`${topic.id}:${ann.id}`] });
   const listed = await (await fetch(`${t.host.url}/api/instances`)).json();
   assert.deepEqual(listed, t.instances.list());
+  await t.close();
+});
+
+test('sync sends only what differs from the last push, once per tick, starting from a whole list', async () => {
+  const t = await testHost();
+  const push = t.host.runtime.get('push');
+  let rows = [{ id: 'a', n: 1 }, { id: 'b', n: 1 }];
+  let reads = 0;
+  const diffs: unknown[] = [];
+  const pushed = push.collection<{ id: string; n: number }>('sync.test', {
+    list: () => { reads++; return rows.map((row) => ({ ...row })); },
+    key: (row) => row.id,
+    synced: (diff) => diffs.push(diff),
+  });
+  const sent: unknown[] = [];
+  const off = t.watchPush('sync.test', (data) => sent.push(data));
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  pushed.sync();
+  await tick();
+  assert.deepEqual(sent, [{ op: 'replace', items: rows }], 'nothing is known to be sent yet, so the whole list goes');
+  sent.length = 0; reads = 0;
+  rows = [{ id: 'a', n: 2 }, { id: 'c', n: 1 }];
+  pushed.sync(); pushed.sync(); pushed.sync();
+  await tick();
+  assert.equal(reads, 1, 'calls within one tick read once');
+  assert.deepEqual(sent, [{ op: 'remove', ids: ['b'] }, { op: 'upsert', items: [{ id: 'a', n: 2 }, { id: 'c', n: 1 }] }]);
+  assert.deepEqual(diffs.at(-1), { upserted: [{ id: 'a', n: 2 }, { id: 'c', n: 1 }], removed: [{ id: 'b', n: 1 }] });
+  sent.length = 0;
+  pushed.sync();
+  await tick();
+  assert.deepEqual(sent, [], 'an equal list sends nothing');
+  pushed.upsert([{ id: 'd', n: 1 }]);
+  rows = [...rows, { id: 'd', n: 1 }];
+  pushed.sync();
+  await tick();
+  assert.deepEqual(sent, [{ op: 'upsert', items: [{ id: 'd', n: 1 }] }], 'a direct upsert counts as sent');
+  assert.throws(() => push.collection('sync.nokey', { list: () => [] }).sync());
+  off();
   await t.close();
 });
 

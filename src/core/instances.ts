@@ -555,32 +555,26 @@ export const instancesPlugin = (home: Home): Plugin => ({
       canAppend: handle.canAppend,
     });
     /* The instance list is a pushed collection keyed `${topicId}:${memberId}`: each change sends only the rows that
-       differ from what was last sent, in the shape GET /api/instances returns. */
-    const pushed = push.collection<InstanceInfo>('instances', { list: () => [...handles.values()].map(info) });
-    let sent = new Map<string, { json: string; topicId: string }>();
-    /* Changes made within one tick are sent together: the instance rows that differ, then which topics' sessions changed
-       (a topic whose instance row changed, or whose saved session was written). */
+       differ from what was last sent, in the shape GET /api/instances returns. Then, once per tick, which topics' sessions
+       changed (a topic whose instance row changed, or whose saved session was written). */
     const touchedTopics = new Set<string>();
+    const pushed = push.collection<InstanceInfo>('instances', {
+      list: () => [...handles.values()].map(info),
+      key: (item) => key(item.topicId, item.memberId),
+      synced: ({ upserted, removed }) => { for (const item of [...upserted, ...removed]) touchedTopics.add(item.topicId); },
+    });
     let flushing = false, active = true;
     ctx.effect(() => { active = false; });   /* a flush still queued when the host stops sends nothing */
     const flush = () => {
       flushing = false;
       if (!active) return;
-      const now = new Map(pushed.list().map((item) => [key(item.topicId, item.memberId), item] as const));
-      const next = new Map([...now].map(([k, item]) => [k, { json: JSON.stringify(item), topicId: item.topicId }] as const));
-      const gone = [...sent].filter(([k]) => !now.has(k));
-      const differ = [...now].filter(([k]) => sent.get(k)?.json !== next.get(k)!.json).map(([, item]) => item);
-      sent = next;
-      pushed.remove(gone.map(([k]) => k));
-      pushed.upsert(differ);
-      for (const [, row] of gone) touchedTopics.add(row.topicId);
-      for (const item of differ) touchedTopics.add(item.topicId);
       const topicIds = [...touchedTopics];
       touchedTopics.clear();
       for (const topicId of topicIds) ctx.runtime.emit('sessions.changed', { topicId });
     };
     const changed = (topicId?: string) => {
       if (topicId) touchedTopics.add(topicId);
+      pushed.sync();   /* queued first, so its rows go out (and add their topics) before the flush below */
       if (flushing) return;
       flushing = true;
       queueMicrotask(flush);
