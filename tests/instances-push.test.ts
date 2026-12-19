@@ -74,6 +74,35 @@ test('sync sends only what differs from the last push, once per tick, starting f
   await t.close();
 });
 
+test('a sync still queued from a plugin run that has stopped or reloaded reads and sends nothing', async () => {
+  const t = await testHost();
+  const runtime = t.host.runtime;
+  const runs: Array<{ pushed: import('../src/core/push.ts').Collection<{ id: string }>; reads: number }> = [];
+  await runtime.load({
+    name: 'sync-owner',
+    start(ctx) {
+      const run = { reads: 0 } as (typeof runs)[number];
+      run.pushed = ctx.get('push').collection('sync.owner', { list: () => { run.reads++; return [{ id: String(runs.length) }]; }, key: (row) => row.id });
+      runs.push(run);
+    },
+  });
+  const sent: unknown[] = [];
+  const off = t.watchPush('sync.owner', (data) => sent.push(data));
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await runtime.reload('sync-owner');
+  runs[0]!.pushed.sync();
+  runs[1]!.pushed.sync();
+  await tick();
+  assert.equal(runs[0]!.reads, 0, 'the stopped run is not read');
+  assert.deepEqual(sent, [{ op: 'replace', items: [{ id: '2' }] }]);
+  await runtime.disable('sync-owner');
+  runs[1]!.pushed.sync();
+  await tick();
+  assert.equal(sent.length, 1, 'a disabled plugin sends nothing');
+  off();
+  await t.close();
+});
+
 test('a scoped collection sends the newest whole list per scope, drops an older read that returns later, and skips a repeat', async () => {
   const t = await testHost();
   const push = t.host.runtime.get('push');
