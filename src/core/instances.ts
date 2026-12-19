@@ -448,6 +448,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const delivering = new Map<string, string>();
     const stopping = new Map<string, Promise<void>>();
     const key = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
+    /* The latest start input and each plugin's share of it, one row pushed in the shape GET
+       /api/instances/start-input returns to the console. */
+    const startInput = () => ({
+      latest: latestMetrics ?? null,
+      byPlugin: Object.fromEntries(metricsByPlugin.entries()),
+    });
+    const pushedStartInput = ctx.get('push').collection('instances.start_input', { list: () => [startInput()], key: () => 'start' });
     const push = ctx.get('push');
     const selectSession = db.prepare('SELECT topic_id, member_id, session_id, adapter, adopted, updated_at FROM sessions WHERE topic_id = ? AND member_id = ?');
     const selectAdopted = db.prepare('SELECT 1 FROM sessions WHERE member_id = ? AND adopted = 1 AND session_id IS NOT NULL LIMIT 1');
@@ -855,6 +862,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         metricsByPair.set(key(topicId, member.id), metrics);
         latestMetrics = metrics;
         for (const item of byPlugin) metricsByPlugin.set(item.plugin, { ...item, at: now });
+        pushedStartInput.sync();
       }
 
       const extraFor = (dim: ApplyDimension) => extras
@@ -1463,10 +1471,14 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const memberId = { type: 'string', member: true } as const;
     const topicId = { type: 'string', description: '主题编号' } as const;
     const memberKey = { type: 'string', description: '成员编号' } as const;
-    ctx.effect(entry.op({
-      name: 'members.adapters', about: '列出宿主支持的客户端、安装情况和适配器能力。',
-      http: ['GET', '/api/adapters'], agent: true,
-      run: () => Promise.all(instances.adapters().map(async ({ name, adapter }) => ({
+    /* The clients the host supports, pushed as a collection in the shape GET /api/adapters returns. Whether a client
+       is installed is probed: the latest probe is part of its row, and asking for the list probes again. */
+    type Detected = { installed: boolean; note?: string; [key: string]: unknown };
+    const detected = new Map<string, Detected>();
+    const probe = (name: string, adapter: Adapter) => adapter.detect
+      ? adapter.detect().catch((error) => ({ installed: false, note: String(error) })).then((found) => { detected.set(name, found as Detected); })
+      : Promise.resolve();
+    const adapterRow = (name: string, adapter: Adapter) => ({
         name,
         title: adapter.title,
         memberTemplate: adapter.memberTemplate,
@@ -1491,8 +1503,22 @@ export const instancesPlugin = (home: Home): Plugin => ({
           } : {}),
           command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
         },
-        detected: adapter.detect ? await adapter.detect().catch((error) => ({ installed: false, note: String(error) })) : { installed: true },
-      }))),
+        detected: adapter.detect ? detected.get(name) ?? { installed: false } : { installed: true },
+      });
+    const pushedAdapters = push.collection('adapters', {
+      list: () => instances.adapters().map(({ name, adapter }) => adapterRow(name, adapter)),
+      key: (row) => row.name,
+    });
+    const probeAll = () => Promise.all(instances.adapters().map(({ name, adapter }) => probe(name, adapter)));
+    ctx.on('plugin.changed', () => { void probeAll().then(() => pushedAdapters.sync()); });
+    ctx.effect(entry.op({
+      name: 'members.adapters', about: '列出宿主支持的客户端、安装情况和适配器能力。',
+      http: ['GET', '/api/adapters'], agent: true,
+      run: async () => {
+        await probeAll();
+        pushedAdapters.sync();
+        return pushedAdapters.list();
+      },
     }));
     const OPTIONS_CACHE_TTL_MS = 600_000;
     const OPTIONS_CACHE_MAX = 32;

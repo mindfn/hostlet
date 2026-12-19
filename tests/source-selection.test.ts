@@ -204,7 +204,7 @@ test('native Skill and skill_read agree for the same member, including after an 
   assert.ok(question(nativeCard).body!.includes(native));
   assert.match(question(nativeCard).body!, /宿主接口[\s\S]*host-ops[\\/]SKILL\.md/);
   assert.match(question(nativeCard).body!, /先移走客户端目录/);
-  const pdl = await request<Record<string, { inserts?: { anchor: string }[] }>>(t, '/api/console/pdl');
+  const pdl = Object.fromEntries((await request<{ plugin: string; inserts?: { anchor: string }[] }[]>(t, '/api/console/pdl')).map((row) => [row.plugin, row]));
   assert.equal(pdl.skills?.inserts?.[0]?.anchor, 'topic.config.sections');
   assert.equal((await request<{ name: string; text: string }[]>(t, at(first, 'skills/conflicts'))).find((c) => c.name === skill)?.name, skill);
   await request(t, at(first, 'skills/conflict'), 'POST', { place, name: skill, choice: 'use-upstream' }, 400);
@@ -787,7 +787,7 @@ test('topic MCP definitions use separate credentials and choices, and children r
   assert.equal(upstream.path, join(parent.dir, 'mcp.json'));
   assert.equal(upstream.target, parentTarget);
   await request(t, at(parent, 'mcp'), 'POST', { name, target: upstream.target });
-  const pdl = await request<Record<string, { inserts?: { anchor: string }[] }>>(t, '/api/console/pdl');
+  const pdl = Object.fromEntries((await request<{ plugin: string; inserts?: { anchor: string }[] }[]>(t, '/api/console/pdl')).map((row) => [row.plugin, row]));
   assert.equal(pdl.mcp?.inserts?.[0]?.anchor, 'topic.config.sections');
   const oneSource = (await request<{ sources: { name: string; text?: string }[] }>(t, at(one, 'mcp/sources'))).sources.find((s) => s.name === name);
   assert.match(oneSource?.text ?? '', /example\.test\/one[\s\S]*catalog-parent/);

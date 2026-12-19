@@ -553,6 +553,10 @@ export function membersPlugin(home: Home): Plugin {
       }),
       run: ({ id }) => service.remove(id),
     }));
+    /* The owner, one row pushed in the shape GET /api/owner returns. */
+    const pushedOwner = ctx.get('push').collection('owner', { list: () => [service.owner()], key: () => 'owner' });
+    ctx.on('members.changed', () => pushedOwner.sync());
+    ctx.on('config.changed', () => pushedOwner.sync());
     ctx.effect(entry.op({
       name: 'members.owner', about: '查看宿主所属人的名字、@ 名和头像。',
       output: ownerOutput, sdk: true,

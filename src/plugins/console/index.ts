@@ -66,26 +66,30 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
     registerTopicViews(ctx);
 
     const fragments = new Map<string, { revision: string; fragment: ConsoleFragment }>();
-    const changed = (plugin: string) => ctx.runtime.emit('console.pdl.changed', { plugin });
-    ctx.effect(ctx.get('push').forward('console.pdl.changed'));
+    /* Each plugin's console index, pushed as a collection in the shape GET /api/console/pdl returns (one row per
+       plugin): a new revision is new code for the console to load. */
+    const pdlIndex = () => {
+      const switches = new Set(topics.pluginCaps().map(({ id }) => id));
+      return [...fragments].map(([plugin, { revision, fragment }]) => {
+        const cap = `plugin:${plugin}`;
+        return { plugin, revision, ...indexOf(fragment, switches.has(cap) ? cap : undefined) };
+      });
+    };
+    const pushedPdl = ctx.get('push').collection('console.pdl', { list: pdlIndex, key: (row) => row.plugin });
+    const changed = () => pushedPdl.sync();
+    ctx.on('plugin.changed', () => pushedPdl.sync());
     const console: ConsoleRegistry = {
       register(plugin, fragment) {
         if (fragments.has(plugin)) throw new Error(`console PDL already registered: ${plugin}`);
         fragments.set(plugin, { revision: newId('pdl'), fragment });
-        changed(plugin);
+        changed();
         return () => {
-          if (fragments.delete(plugin)) changed(plugin);
+          if (fragments.delete(plugin)) changed();
         };
       },
     };
     ctx.provide('console', console);
-    ctx.effect(entry.route('GET', '/api/console/pdl', () => {
-      const switches = new Set(topics.pluginCaps().map(({ id }) => id));
-      return Object.fromEntries([...fragments].map(([plugin, { revision, fragment }]) => {
-        const cap = `plugin:${plugin}`;
-        return [plugin, { revision, ...indexOf(fragment, switches.has(cap) ? cap : undefined) }];
-      }));
-    }));
+    ctx.effect(entry.route('GET', '/api/console/pdl', () => pdlIndex()));
     ctx.effect(entry.route('GET', '/api/console/pdl/:plugin', ({ params }) => {
       const registered = fragments.get(params.plugin!);
       if (!registered) throw new HttpError(404, '这个插件没有控制台片段');

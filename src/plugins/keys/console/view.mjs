@@ -6,31 +6,21 @@ export default function (ui) {
   let accountsActive = false, memberSurfaceActive = false, keysLoading = true, keysError = '';
   let localAccounts = [], localRead = 0, listedMembers = membersSig();
 
-  let adapterRows = null, keys = [], tiers = null, adaptersRead = null, adaptersReadGen = -1, adaptersGen = 0, adaptersFailed = false;
-  function loadAdapters() {
-    if (adapterRows) return Promise.resolve(adapterRows);
-    if (!adaptersRead || adaptersReadGen !== adaptersGen) {
-      const gen = adaptersGen;
-      adaptersReadGen = gen;
-      adaptersRead = ui.request('GET', '/api/adapters').then(function (value) {
-        if (gen === adaptersGen) {
-          adapterRows = value;
-          adaptersFailed = false;
-        }
-        return value;
-      }, function (error) {
-        if (gen === adaptersGen) adaptersFailed = true;
-        throw error;
-      }).finally(function () {
-        if (adaptersReadGen === gen) adaptersRead = null;
-      });
-    }
-    return adaptersRead;
-  }
-  function invalidateAdapters() {
-    adapterRows = null;
+  let adapterRows = null, keys = [], tiers = null, adaptersFailed = false;
+  /* The clients the host supports: the console's shared resource, pushed when they change. */
+  const adapterList = ui.resource('adapters');
+  adapterList.on(function (items) {
+    if (!adapterList.ready()) return;
+    const known = !!adapterRows;
+    adapterRows = items;
     adaptersFailed = false;
-    adaptersGen++;
+    if (known) syncQuotaTargets();
+  });
+  function loadAdapters() {
+    return adapterList.load().then(function () { return adapterRows; }, function (error) {
+      adaptersFailed = true;
+      throw error;
+    });
   }
 
   const quotaStore = ui.keyed('quota'), wanted = new Map(), pending = new Map(), observed = new Map();
@@ -847,7 +837,6 @@ actions.hlKeyRemove = function (d) {
       'push.connected': () => quotaChanged(),
       'config.changed': () => void refreshLocalAccounts().catch(ui.fail),
       'plugin.changed': function () {
-        invalidateAdapters();
         cancelAllCredentialStatuses(true);
         if (showingAccounts()) void readKeys().catch(ui.fail);
         else syncQuotaTargets();

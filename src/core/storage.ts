@@ -407,6 +407,9 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           };
         },
       }));
+      /* The host's data and topic directories, one row pushed in the shape GET /api/host/paths returns. */
+      const pushedPaths = ctx.get('push').collection('host.paths', { list: () => [home.locations()], key: () => 'paths' });
+      ctx.on('config.changed', () => pushedPaths.sync());
       ctx.effect(entry.op({
         name: 'host.paths',
         about: '读取当前运行与已配置的宿主数据目录和主题目录路径。',

@@ -194,7 +194,7 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 - 内置模块和插件用同一个 `pdlRegister(片段, 插件)` 登记，写进同一批视图、入口、弹窗、插槽表。
 - `pdlUnregister(插件)` 按片段逐项撤掉。
 - 插件管理器按 `plugin.yaml` 的 `console` 目录登记 PDL 片段。控制台恢复时，管理器为已启动的插件重新登记。运行时组合片段的插件可使用 `console.register(pluginId, fragment)`，将注销函数交给 `ctx.effect`，并在 `console.ready` 时重新登记。
-- `GET /api/console/pdl` 取索引，包括 `topicViews`、视图壳、图标、文案、行模板、插入点、模板和替换宿主块所需的组件。`GET /api/console/pdl/:plugin` 取完整视图、弹窗、请求和延迟加载的组件。装卸和重载发 `console.pdl.changed { plugin }`，浏览器按登记版本更新。
+- `GET /api/console/pdl` 取索引：每个启用插件一行 `{ plugin, revision, ... }`，包括 `topicViews`、视图壳、图标、文案、行模板、插入点、模板和替换宿主块所需的组件。`GET /api/console/pdl/:plugin` 取完整视图、弹窗、请求和延迟加载的组件。索引按集合 `console.pdl` 推送（装卸和重载时 upsert/remove 对应的行），浏览器按行里的版本更新。
 - `topicViews` 声明视图 ID 和可放的位置，供主题呈现选择器和工作台工具菜单使用。片段的整页视图可声明 `route`、`space` 和 `item: true`，以 `#<route>/<item>` 打开条目。声明式请求走 `/api/plugins/<plugin>/<path>`。浏览器按主题保留视图状态，声明 `invalidateOn` 可让读取跟随 SSE 更新。
 - 可按主题关闭的插件所登记的 `topicViews`，在控制台索引里带有宿主生成的 `pluginCap`。主窗口和工作台按当前主题同时判断这个开关与视图自身的 `cap`。
 - 内置与插件主题视图通过同一个 `registerView` 登记标识、PDL 视图、标题、图标及放置位置。工作台视图可声明 `defaultPanelTab: true` 加入默认布局，个人已选择的布局按原选择打开。主窗口和工作台查询这份登记。文件及网页临时页签也登记在此，主题切换时撤下。栏宽与滚动由 `panes` 组件声明，文档能力与选区地址由原件查看器提供。

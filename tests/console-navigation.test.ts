@@ -191,11 +191,8 @@ function openConsoleAddress(nav: ReturnType<typeof consoleNav>, address: string)
   nav.run(`openAddress(${JSON.stringify(address)}); globalThis.__paintPlugins();`);
 }
 
-function firePromptPluginChanged(nav: ReturnType<typeof consoleNav>) {
-  nav.run(`(() => {
-    const entry = (PLUG_INDEX.get('prompt').events || []).find(([name]) => name === 'plugin.changed');
-    if (entry) entry[1]({ data: '{}' });
-  })()`);
+function corePush(nav: ReturnType<typeof consoleNav>, name: string, change: unknown) {
+  nav.run(`HL_CORE_LISTENERS.filter(([event]) => event === ${JSON.stringify(name)}).forEach(([, fn]) => fn({ data: ${JSON.stringify(JSON.stringify(change))} }))`);
 }
 
 async function flushConsolePromises() {
@@ -1386,25 +1383,30 @@ test('plugin forms render read-only controls and save only the editable fields',
     method: 'PUT',
     path: '/api/config',
     body: { scope: 'config-fixture', updates: { endpoint: 'https://example.test/edited', token: 'test-plugin-token', targets: '[{"name":"Edited","policy":"static"}]' } },
-  }, {
-    method: 'GET',
-    path: '/api/config',
-  }]);
+  }], 'the stored settings are pushed after a save, not read again');
   assert.equal(nav.run('pcfDirty(name)'), false);
 });
 
-test('plugin changes refresh the plugin index without a detail singleton', () => {
+test('pushed plugins and console indexes apply the plugin index without reading it again', async () => {
   const nav = consoleNav(true);
-  assert.deepEqual(JSON.parse(nav.run(`
-    const listeners = new Map();
-    let refreshes = 0;
-    hlPluginIndexRefresh = () => { refreshes++; };
-    hlPluginListen({ addEventListener: (event, fn) => listeners.set(event, fn) });
-    const changed = (name) => listeners.get('plugin.changed')({ data: JSON.stringify({ name, kind: 'reloaded' }) });
-    changed('other-plugin');
-    changed('config-fixture');
-    JSON.stringify({ detail: HLP.pluginDetail || null, refreshes });
-  `)), { detail: null, refreshes: 2 });
+  nav.run(`
+    globalThis.gets = []; globalThis.applied = [];
+    hlFetch = (method, path) => { gets.push(path); return Promise.resolve(path === '/api/plugins' ? [{ name: 'a', state: 'started' }] : [{ plugin: 'a', revision: 'r1' }]); };
+    hlPluginIndexApply = (plugins, index) => { applied.push([plugins.map((p) => p.name), index]); };
+    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+  `);
+  await nav.run('hlPluginIndexStart()');
+  await nav.run("Promise.all(START.pdl.map((fn) => fn()))");
+  nav.run(`push('console.pdl', { op: 'upsert', items: [{ plugin: 'a', revision: 'r2' }, { plugin: 'b', revision: 'r1' }] })`);
+  nav.run(`push('plugins', { op: 'remove', ids: ['a'] })`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify({ gets, applied })')), {
+    gets: ['/api/plugins', '/api/console/pdl'],
+    applied: [
+      [['a'], { a: { revision: 'r1' } }],
+      [['a'], { a: { revision: 'r2' }, b: { revision: 'r1' } }],
+      [[], { a: { revision: 'r2' }, b: { revision: 'r1' } }],
+    ],
+  });
 });
 
 function cardNav() {
@@ -1764,23 +1766,25 @@ for (const scenario of ['result-first', 'answer-first', 'failure', 'observer'] a
   });
 }
 
-test('adapter changes during discovery read the current registry after the pending response', async () => {
+test('adapters are read once, kept in step by pushes, and probed again on request', async () => {
   const { run } = consoleNav(true);
   run(`
     globalThis.requests = [];
     hlFetch = () => new Promise(resolve => requests.push(resolve));
-    hlRefreshVisibleMemberQuotas = () => {};
+    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
   `);
-  const initial = run('hlAdaptersRead()');
-  const firstChange = run('hlAdaptersRead(true)');
-  const secondChange = run('hlAdaptersRead(true)');
+  const first = run('hlAdaptersRead()');
+  run('hlAdaptersRead()');
   assert.equal(run('requests.length'), 1);
   run("requests[0]([{name:'old'}])");
-  await initial;
+  await first;
+  run("push('adapters', { op: 'upsert', items: [{ name: 'new' }] })");
+  assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'old,new');
+  const probe = run('hlAdaptersRead(true)');
   assert.equal(run('requests.length'), 2);
   run("requests[1]([{name:'new'}])");
-  await Promise.all([firstChange, secondChange]);
-  assert.equal(run('HLP.adapters[0].name'), 'new');
+  await probe;
+  assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'new');
 });
 
 test('adding a client opens a pre-filled new member form, creates only on save, and leaves no member on cancel', async () => {
@@ -5458,77 +5462,46 @@ test('prompt rules use real navigation edges: failed reads do not spin and re-en
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Recovered');
 });
 
-test('prompt rules re-entry, plugin changes, and post-save reads supersede stale results and hide stale actions', async () => {
+test('prompt rules read hooks and start input once, then follow their pushes', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {}; areaValue = (value) => value;');
   mountConsolePlugin(nav, 'prompt');
-  const hook = (title: string, text: string) => [{ name: 'session.init', group: 'Session', title, by: [
+  const hook = (title: string, text: string) => ({ name: 'session.init', group: 'Session', title, order: 1, by: [
     { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true, value: text }], call: { method: 'POST', path: '/api/hooks/save' } }] },
-  ] }];
+  ] });
   nav.run(`
-    const initialHooks = ${JSON.stringify(hook('Initial', 'initial text'))};
-    const revisitedHooks = ${JSON.stringify(hook('Revisited', 'revisited text'))};
-    const postSaveHooks = ${JSON.stringify(hook('Post save', 'post-save text'))};
-    const eventHooks = ${JSON.stringify(hook('Event new', 'event text'))};
-    globalThis.__hookReads = [];
-    globalThis.__inputReads = [];
-    globalThis.__postResolve = null;
+    globalThis.__reads = [];
+    globalThis.__posts = 0;
     hlFetch = (method, path) => {
-      if (method === 'GET' && path === '/api/hooks') return new Promise((resolve) => globalThis.__hookReads.push(resolve));
-      if (method === 'GET' && path === '/api/instances/start-input') return new Promise((resolve) => globalThis.__inputReads.push(resolve));
-      if (method === 'POST' && path === '/api/hooks/save') return new Promise((resolve) => { globalThis.__postResolve = resolve; });
+      if (method === 'GET' && path === '/api/hooks') { __reads.push(path); return Promise.resolve([${JSON.stringify(hook('Initial', 'initial text'))}]); }
+      if (method === 'GET' && path === '/api/instances/start-input') { __reads.push(path); return Promise.resolve({ latest: null, byPlugin: {} }); }
+      if (method === 'POST' && path === '/api/hooks/save') { __posts++; return Promise.resolve({ ok: true }); }
       return Promise.resolve({});
     };
-    globalThis.__settleRead = (index, hooks, measured) => {
-      globalThis.__inputReads[index](measured || { byPlugin: {} });
-      globalThis.__hookReads[index](hooks);
-    };
   `);
 
   openConsoleAddress(nav, 'rules');
-  assert.equal(nav.run('globalThis.__hookReads.length'), 1);
-  nav.run('globalThis.__settleRead(0, initialHooks)');
   await flushConsolePromises();
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Initial');
+  assert.equal(nav.run('__reads.length'), 2);
 
   openConsoleAddress(nav, 'members');
   openConsoleAddress(nav, 'rules');
-  assert.equal(nav.run('globalThis.__hookReads.length'), 2);
-  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
-  assert.equal(nav.run('S.dialog'), null, 'a pending re-entry read cannot open stale hook content');
-
-  firePromptPluginChanged(nav);
-  assert.equal(nav.run('globalThis.__hookReads.length'), 3, 'a visible plugin change always starts a superseding read');
-  nav.run(`
-    globalThis.__settleRead(1, initialHooks);
-    globalThis.__settleRead(2, revisitedHooks, { byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } });
-  `);
   await flushConsolePromises();
-  const revisited = nav.run("VM['plugin:prompt/rules']().stage") as any;
-  assert.equal(revisited.name, 'Revisited', 'the newer re-entry/plugin-change result wins over the late older read');
-  assert.match(revisited.groups[0].items[0].sub, /4321/);
+  assert.equal(nav.run('__reads.length'), 2, 'coming back within the grace period reads nothing again');
+
+  corePush(nav, 'hooks', { op: 'upsert', items: [hook('Pushed', 'pushed text')] });
+  corePush(nav, 'instances.start_input', { op: 'upsert', items: [{ latest: null, byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } }] });
+  const pushed = nav.run("VM['plugin:prompt/rules']().stage") as any;
+  assert.equal(pushed.name, 'Pushed');
+  assert.match(pushed.groups[0].items[0].sub, /4321/);
 
   nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
-  assert.equal(nav.run('S.dialog.fields[0].value'), 'revisited text', 'the real pencil dialog uses the newly read hook value');
+  assert.equal(nav.run('S.dialog.fields[0].value'), 'pushed text', 'the dialog uses the pushed hook value');
   nav.run('dialogSubmit()');
-  assert.ok(nav.run('globalThis.__postResolve'), 'the hook write is pending');
-  nav.run('globalThis.__postResolve({ ok: true })');
   await flushConsolePromises();
-  assert.equal(nav.run('globalThis.__hookReads.length'), 4, 'the write completion starts its own refresh');
-
-  firePromptPluginChanged(nav);
-  assert.equal(nav.run('globalThis.__hookReads.length'), 5, 'a plugin change supersedes the post-save refresh');
-  nav.run(`
-    globalThis.__settleRead(3, postSaveHooks);
-    globalThis.__settleRead(4, eventHooks);
-  `);
-  await flushConsolePromises();
-  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Event new', 'the newer plugin-change read wins over the post-save read');
-
-  openConsoleAddress(nav, 'members');
-  const readsWhenHidden = nav.run('globalThis.__hookReads.length') as number;
-  firePromptPluginChanged(nav);
-  assert.equal(nav.run('globalThis.__hookReads.length'), readsWhenHidden, 'plugin.changed does not read while rules is hidden');
+  assert.equal(nav.run('__posts'), 1);
+  assert.equal(nav.run('__reads.length'), 2, 'a save is followed by the push, not a read');
 });
 
 test('unmounting prompt removes the rules route, nav insert, and plugin-owned dialog', async () => {
@@ -8494,13 +8467,13 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     reply('/api/i18n', null);
     reply('/api/instances', []);
     reply('/api/plugins', [{ name: 'cards', state: 'started' }, { name: 'inbox', state: 'started' }]);
-    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag), inbox: Object.assign({ revision: 'test' }, inboxFrag) });
+    reply('/api/console/pdl', [Object.assign({ plugin: 'cards', revision: 'test' }, cardsFrag), Object.assign({ plugin: 'inbox', revision: 'test' }, inboxFrag)]);
     reply('/api/topics/navigation', { epoch: 'e1', treeVersion: 1, ancestors: [], pages: [{ parent: '', items: [], next: null }], total: 0, archiveCount: 0 });
   `);
   await run('hlLoadShared()');
+  await run('Promise.all(START.pdl.map((fn) => fn()))');
   run(`
     emit('open', {});
-    emit('console.pdl.changed', { plugin: 'cards' });
     emit('channel.unread', { op: 'replace', scope: 'first', items: [] });
   `);
   await settlePanel();
@@ -8523,7 +8496,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   assert.equal(run("BADGES[pdlEntry('plugin:inbox/open').badge]()"), 2);
 
   // Reconnecting after plugins were disabled while offline clears stale state without any GET.
-  run("reply('/api/plugins', []); reply('/api/console/pdl', {}); emit('open', {})");
+  run("reply('/api/plugins', []); reply('/api/console/pdl', []); emit('open', {}); emit('push.connected', { id: 'again' })");
   await settlePanel();
   assert.deepEqual(json('hlAttentionItems()'), []);
   assert.equal(run("typeof VM['plugin:inbox/drawer']"), 'undefined');
@@ -8536,12 +8509,12 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   assert.equal(run("typeof HLC"), 'undefined');
 });
 
-test('extension events refresh the installed list and leave the topic configuration to its pushes', async () => {
+test('extension pushes keep the installed list without reading it and leave the topic configuration to its pushes', async () => {
   const nav = runPanel();
   const { run, json } = nav;
   mountConsolePlugin(nav, 'skills');
   mountConsolePlugin(nav, 'mcp');
-  const fragments = Object.fromEntries(['skills', 'mcp'].map((id) => [id, { ...JSON.parse(readPlugin(id + '/console/pdl.json')), revision: 'test' }]));
+  const fragments = ['skills', 'mcp'].map((id) => ({ plugin: id, ...JSON.parse(readPlugin(id + '/console/pdl.json')), revision: 'test' }));
   run(`
     const about = [];
     hlAboutRead = id => about.push(id);
@@ -8556,13 +8529,13 @@ test('extension events refresh the installed list and leave the topic configurat
   await settlePanel();
   const beforeMcpReads = run("requested('/api/mcp')") as number;
   run(`
-    emit('plugin.changed', { name: 'backend-only', kind: 'installed' });
+    emit('plugins', { op: 'upsert', items: [{ name: 'backend-only', state: 'started' }] });
     emit('mcp.changed', { name: 'docs', kind: 'added' });
     emit('skills.changed', { name: 'handbook', topicId: 'first', kind: 'selected' });
     emit('mcp.changed', { name: 'other', topicId: 'unrelated', kind: 'selected' });
   `);
   await settlePanel();
-  assert.equal(run("requested('/api/plugins')"), 1);
+  assert.equal(run("requested('/api/plugins')"), 0, 'the plugins list is pushed');
   assert.equal(run("requested('/api/mcp')"), (beforeMcpReads as number) + 1);
   assert.deepEqual(json('about'), [], 'the host pushes the open topic\'s overview and capabilities: nothing reads them again');
 });
@@ -16397,23 +16370,28 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
   assert.equal(noCatVm.catalogCount, 0);
   // npm jobs: the ones this console saw running stay until dismissed; a 409 offers to overwrite, a finished one to open.
-  nav.run(`
-    globalThis.hlReloadReal = hlReload;
-    hlReload = () => Promise.resolve();
-    HLP.pluginJobs = [{ id: 'pjob_old', package: '@x/old', replace: false, status: 'done', phase: 'install', name: 'old', startedAt: 1, endedAt: 2 }];
-    hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'download', version: '1.0.0', startedAt: 3 });
-    hlPluginJobHeard({ id: 'pjob_b', package: '@x/b', replace: false, status: 'running', phase: 'resolve', startedAt: 4 });
-  `);
+  const jobsPushed = (change: unknown) => nav.run(`HL_CORE_LISTENERS.filter(([event]) => event === 'plugin.jobs').forEach(([, fn]) => fn({ data: ${JSON.stringify(JSON.stringify(change))} }))`);
+  await nav.run(`(() => {
+    const realFetch = hlFetch;
+    hlFetch = (method, path) => path === '/api/plugin-jobs'
+      ? Promise.resolve([{ id: 'pjob_old', package: '@x/old', replace: false, status: 'done', phase: 'install', name: 'old', startedAt: 1, endedAt: 2 }])
+      : realFetch(method, path);
+    return hlReload('pluginJobs').finally(() => { hlFetch = realFetch; });
+  })()`);
+  jobsPushed({ op: 'upsert', items: [
+    { id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'download', version: '1.0.0', startedAt: 3 },
+    { id: 'pjob_b', package: '@x/b', replace: false, status: 'running', phase: 'resolve', startedAt: 4 },
+  ] });
   const running = json('VM.hlExt().jobs');
   assert.deepEqual(running.map((x: { id: string; busy: boolean; strong: string }) => [x.id, x.busy, x.strong]),
     [['pjob_b', true, '@x/b · '], ['pjob_a', true, '@x/a@1.0.0 · ']], 'a job that ended before this console saw it is not shown');
   const runningHtml = nav.run(`PDL_BLOCKS.notice(pdl.views['page.ext'].blocks[1].left[2], VM.hlExt(), VM.hlExt())`) as string;
   assert.match(runningHtml, /aria-busy="true"/);
   assert.doesNotMatch(runningHtml, /hlPluginJobDismiss/, 'a running job cannot be dismissed');
-  nav.run(`
-    hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 });
-    hlPluginJobHeard({ id: 'pjob_b', package: '@x/b', replace: false, status: 'failed', phase: 'install', startedAt: 4, endedAt: 6, error: { status: 409, message: '插件 b 已有安装记录或目录，确认后可以覆盖更新' } });
-  `);
+  jobsPushed({ op: 'upsert', items: [
+    { id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 },
+    { id: 'pjob_b', package: '@x/b', replace: false, status: 'failed', phase: 'install', startedAt: 4, endedAt: 6, error: { status: 409, message: '插件 b 已有安装记录或目录，确认后可以覆盖更新' } },
+  ] });
   const ended = json('VM.hlExt().jobs');
   assert.deepEqual(ended.map((x: { id: string; tone: string; canOpen: boolean; canReplace: boolean; canDismiss: boolean }) => [x.id, x.tone, x.canOpen, x.canReplace, x.canDismiss]),
     [['pjob_b', 'danger', false, true, true], ['pjob_a', 'ok', true, false, true]]);
@@ -16425,50 +16403,26 @@ test('extensions page inlines installed and recommended catalog disclosures with
   nav.run(`A.hlPluginJobDismiss({ id: 'pjob_b' })`);
   assert.deepEqual(json('VM.hlExt().jobs.map(x => x.id)'), ['pjob_a']);
 
-  // A list read that left before a job was accepted, or before its later steps were pushed, does not take them back.
+  // A job accepted here shows at once; its pushed steps move it on. A busy package is told in place.
+  nav.run(`hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 })`);
+  jobsPushed({ op: 'upsert', items: [{ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 }] });
   const late = nav.run(`(() => {
     const realFetch = hlFetch, realDialog = dialog;
-    const snapshot = Promise.withResolvers();
-    hlFetch = (method, path) => path === '/api/plugin-jobs' ? snapshot.promise : realFetch(method, path);
-    const reading = hlReloadReal('pluginJobs');
-    hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 });
-    hlPluginJobHeard({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 });
-    snapshot.resolve([{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', name: 'a', startedAt: 3, endedAt: 5 }]);
-    return reading.then(() => {
-      let asked = 0;
-      dialog = () => { asked++; };
-      hlFetch = () => Promise.reject(Object.assign(new Error('@x/c 已有安装任务在进行'), { status: 409, data: { running: 'pjob_c' } }));
-      return hlInstallNpm('@x/c').then(() => 'resolved', (error) => error.message).then((outcome) => {
-        hlFetch = realFetch; dialog = realDialog;
-        return JSON.stringify({ jobs: VM.hlExt().jobs.map((x) => x.id + ':' + x.text), asked, outcome });
-      });
+    let asked = 0;
+    dialog = () => { asked++; };
+    hlFetch = () => Promise.reject(Object.assign(new Error('@x/c 已有安装任务在进行'), { status: 409, data: { running: 'pjob_c' } }));
+    return hlInstallNpm('@x/c').then(() => 'resolved', (error) => error.message).then((outcome) => {
+      hlFetch = realFetch; dialog = realDialog;
+      return JSON.stringify({ jobs: VM.hlExt().jobs.map((x) => x.id + ':' + x.text), asked, outcome });
     });
   })()`) as Promise<string>;
   assert.deepEqual(JSON.parse(await late), {
     jobs: ['pjob_c:正在下载并校验 SHA-512…', 'pjob_a:已装好 a。'], asked: 0, outcome: '@x/c 已有安装任务在进行',
   }, 'a busy package is told in place and is not offered for overwrite');
 
-  // The host restarted: a job running when the list was asked for, unheard since and not listed, stops spinning;
-  // one accepted while the list was on its way stays; an older read that answers after a newer one is dropped.
-  const restarted = nav.run(`(() => {
-    const realFetch = hlFetch;
-    const reads = [Promise.withResolvers(), Promise.withResolvers()];
-    let n = 0;
-    hlFetch = () => reads[n++].promise;
-    HLP.pluginJobs = [{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'download', startedAt: 20 }];
-    HL_PLUGIN_JOBS.live.add('pjob_r');
-    const older = hlReloadReal('pluginJobs'), newer = hlReloadReal('pluginJobs');
-    hlPluginJobAccepted({ id: 'pjob_n', package: '@x/n', replace: false, status: 'running', phase: 'resolve', startedAt: 21 });
-    reads[1].resolve([]);
-    return newer.then(() => {
-      reads[0].resolve([{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'install', startedAt: 20 }]);
-      return older;
-    }).then(() => {
-      hlFetch = realFetch;
-      return JSON.stringify(VM.hlExt().jobs.filter((x) => x.id === 'pjob_r' || x.id === 'pjob_n').map((x) => [x.id, x.busy, x.tone, x.canDismiss]));
-    });
-  })()`) as Promise<string>;
-  assert.deepEqual(JSON.parse(await restarted), [['pjob_n', true, 'info', false], ['pjob_r', false, 'warn', true]]);
+  // The host restarted: the list it gives on reconnect no longer has a job this console saw running, which stops spinning.
+  jobsPushed({ op: 'replace', items: [{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 }] });
+  assert.deepEqual(json("VM.hlExt().jobs.filter((x) => x.id === 'pjob_c').map((x) => [x.id, x.busy, x.tone, x.canDismiss])"), [['pjob_c', false, 'warn', true]]);
 });
 
 test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {
@@ -17587,8 +17541,8 @@ test('instant config controls show saving state, guard beforeunload while in fli
 
   // First settles (still 1 in-flight -> beforeunload remains active), second fails -> rolls back only second field.
   nav.run(`
-    hlConfigRefresh = async () => { multi.fields[0].value = true; };
     pending.shift().resolve({ saved: true });
+    multi.fields[0].value = true;   // the stored settings, pushed after the save
   `);
   await new Promise<void>((resolve) => setImmediate(resolve));
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -17739,197 +17693,6 @@ test('patchEl syncs controlled select value including newly added selected optio
   ]);
 });
 
-test('out-of-order /api/config reads never overwrite newer parallel instant config saves', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeConfig(foldAt, tail) {
-      return {
-        groups: [{
-          scope: 'settings',
-          title: '系统配置',
-          fields: [
-            { key: 'chat.floorFoldAt', kind: 'select', label: '楼内回复折叠条数', value: foldAt,
-              options: [{ value: '3', label: '3' }, { value: '6', label: '6' }, { value: '7', label: '7' }] },
-            { key: 'chat.floorTail', kind: 'select', label: '折叠后保留最新回复', value: tail,
-              options: [{ value: '2', label: '2' }, { value: '3', label: '3' }, { value: '4', label: '4' }] },
-          ],
-        }],
-      };
-    }
-    hlConfigApply(makeConfig('3', '2'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const readValues = () => {
-      const m = cfModel(hlConfigGroup('settings'));
-      return Object.fromEntries(m.rows.map((r) => [r.key, { value: r.value, saving: r.saving }]));
-    };
-    cfModel(hlConfigGroup('settings'));
-
-    // Write 1: floorFoldAt 3 -> 6, then Write 2: floorTail 2 -> 3
-    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
-    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
-    puts.shift().resolve({ saved: true });
-    puts.shift().resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // Both PUTs completed and issued GET /api/config (#0 for write 1, #1 for write 2).
-  // Also simulate an earlier SSE config.changed read (#0b) vs newer read (#2).
-  assert.equal(nav.run('gets.length'), 2);
-  nav.run(`
-    const staleSseRead = hlConfigRefresh();
-    const freshSseRead = hlConfigRefresh();
-    globalThis.__sseReads = [staleSseRead, freshSseRead];
-    // Newest read (#3) resolves first with 6 / 3
-    gets[3].resolve(makeConfig('6', '3'));
-    gets[1].resolve(makeConfig('6', '3'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // Now resolve the earlier delayed reads (#0 and #2) with stale snapshot 6 / 2
-  nav.run(`
-    gets[0].resolve(makeConfig('6', '2'));
-    gets[2].resolve(makeConfig('6', '2'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const afterLateReads = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    configFoldAt: hlConfigField('settings', 'chat.floorFoldAt').value,
-    configTail: hlConfigField('settings', 'chat.floorTail').value,
-    draft: CF_STATES.get('settings').draft,
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.deepEqual(afterLateReads.rows, {
-    'chat.floorFoldAt': { value: '6', saving: false },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.equal(afterLateReads.configFoldAt, '6');
-  assert.equal(afterLateReads.configTail, '3');
-  assert.deepEqual(afterLateReads.draft, {});
-  assert.equal(afterLateReads.anySaving, false);
-
-  // Reverse order: earlier read resolves while a newer read is still pending -> earlier caller waits for newer snapshot.
-  nav.run(`
-    gets.length = 0;
-    let firstDone = null;
-    const r1 = hlConfigRefresh().then((cfg) => { firstDone = cfg.groups[0].fields[1].value; });
-    const r2 = hlConfigRefresh();
-    globalThis.__rev = { r1, r2, getFirstDone: () => firstDone };
-    gets[0].resolve(makeConfig('7', '3'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('globalThis.__rev.getFirstDone()'), null);
-  assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '6');
-  nav.run(`gets[1].resolve(makeConfig('7', '4'));`);
-  await nav.run('Promise.all([globalThis.__rev.r1, globalThis.__rev.r2])');
-  assert.equal(nav.run('globalThis.__rev.getFirstDone()'), '4');
-  assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '7');
-  assert.equal(nav.run("hlConfigField('settings', 'chat.floorTail').value"), '4');
-});
-
-test('failed later /api/config read still adopts an earlier successful snapshot in either completion order', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeBrowserConfig(browser) {
-      return {
-        groups: [{
-          scope: 'plugin:console',
-          title: 'Console',
-          fields: [{
-            key: 'browser',
-            kind: 'select',
-            label: '外部链接浏览器',
-            value: browser,
-            default: 'system',
-            managedBy: 'console.browser_set',
-            managedCall: { method: 'PUT', path: '/api/console/browser', key: 'browser' },
-            options: [
-              { value: 'system', label: '跟随系统' },
-              { value: 'com.google.Chrome', label: 'Google Chrome' },
-              { value: 'org.mozilla.firefox', label: 'Firefox' },
-            ],
-          }],
-        }],
-      };
-    }
-    hlConfigApply(makeBrowserConfig('system'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/console/browser') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const browserForm = () => cfModel({
-      scope: 'plugin:console',
-      stateKey: 'plugin:console:browser',
-      fields: hlConfigGroup('plugin:console').fields,
-    });
-    browserForm();
-
-    // Case A: managed write succeeds; later read (#2) rejects 503 BEFORE earlier read (#1) returns 200 Chrome.
-    CHANGES.cfSel({ target: { value: 'com.google.Chrome', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
-    puts.shift().resolve({ ok: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('gets.length'), 1);
-  nav.run(`
-    const failedLater = hlConfigRefresh().catch((e) => ({ err: e.message }));
-    globalThis.__failedLater = failedLater;
-    // Later read fails first with 503
-    gets[1].reject(new Error('503 Service Unavailable'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // Now earlier read returns 200 Chrome -> must be applied instead of inheriting the 503 rejection
-  nav.run(`gets[0].resolve(makeBrowserConfig('com.google.Chrome'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const afterCaseA = JSON.parse(nav.run(`JSON.stringify({
-    config: hlConfigField('plugin:console', 'browser').value,
-    row: browserForm().rows[0],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.equal(afterCaseA.config, 'com.google.Chrome');
-  assert.equal(afterCaseA.row.value, 'com.google.Chrome');
-  assert.equal(afterCaseA.row.saving, false);
-  assert.equal(afterCaseA.anySaving, false);
-
-  // Case B: earlier read resolves 200 Firefox WHILE later read is still pending, then later read fails 503.
-  nav.run(`
-    gets.length = 0;
-    const p1 = hlConfigRefresh();
-    const p2 = hlConfigRefresh().catch((e) => ({ err: e.message }));
-    globalThis.__caseB = { p1, p2 };
-    gets[0].resolve(makeBrowserConfig('org.mozilla.firefox'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run("hlConfigField('plugin:console', 'browser').value"), 'com.google.Chrome');
-  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
-  const caseBRes = await nav.run('globalThis.__caseB.p1.then((cfg) => cfg.groups[0].fields[0].value)');
-  assert.equal(caseBRes, 'org.mozilla.firefox');
-  assert.equal(nav.run("hlConfigField('plugin:console', 'browser').value"), 'org.mozilla.firefox');
-});
-
 test('formDraft drop during an in-flight batch save discards unsubmitted drafts while keeping active save tracking', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
@@ -17986,12 +17749,10 @@ test('formDraft drop during an in-flight batch save discards unsubmitted drafts 
   assert.equal(afterDrop.hasMapDraft, false);
   assert.deepEqual(afterDrop.sentBody, { scope: 'plugin:prompt', updates: { floorWarnAt: '26' } });
 
-  // Complete the in-flight save and refresh config.
+  // Complete the in-flight save; the stored settings are pushed after it and nothing is read again.
   nav.run(`puts.shift().resolve({ saved: true });`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`gets.shift().resolve(makeCfg('26', ''));`);
   await nav.run('globalThis.__saveP');
+  assert.equal(nav.run('gets.length'), 0);
 
   const reopened = JSON.parse(nav.run(`JSON.stringify({
     model: promptModel(),
@@ -18005,233 +17766,6 @@ test('formDraft drop during an in-flight batch save discards unsubmitted drafts 
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').value, '26');
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').saving, false);
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnText').value, '');
-});
-
-test('successful instant save whose own refresh returns 503 keeps the saved value and allows immediate re-selection before held SSE read lands', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeBrowserConfig(browser) {
-      return {
-        groups: [{
-          scope: 'plugin:console',
-          title: 'Console',
-          fields: [{
-            key: 'browser',
-            kind: 'select',
-            label: '外部链接浏览器',
-            value: browser,
-            default: 'system',
-            managedBy: 'console.browser_set',
-            managedCall: { method: 'PUT', path: '/api/console/browser', key: 'browser' },
-            options: [
-              { value: 'system', label: '跟随系统' },
-              { value: 'com.google.Chrome', label: 'Google Chrome' },
-            ],
-          }],
-        }],
-      };
-    }
-    hlConfigApply(makeBrowserConfig('system'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/console/browser') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const browserForm = () => cfModel({
-      scope: 'plugin:console',
-      stateKey: 'plugin:console:browser',
-      fields: hlConfigGroup('plugin:console').fields,
-    });
-    browserForm();
-
-    // User picks Chrome -> write succeeds (200); SSE starts read #1 (held), save starts read #2 (503).
-    CHANGES.cfSel({ target: { value: 'com.google.Chrome', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
-    globalThis.__sseRead1 = hlConfigRefresh();
-    puts[0].resolve({ ok: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('gets.length'), 2);
-  // Reject save's own read (#1, index 1) with 503 while SSE read (#0, index 0) is STILL HELD.
-  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  // Assert BEFORE releasing the held SSE read: UI must stay on Chrome, unlocked, with HLP.config committed locally.
-  const windowBeforeRelease = JSON.parse(nav.run(`JSON.stringify({
-    config: hlConfigField('plugin:console', 'browser').value,
-    row: browserForm().rows[0],
-    html: configForm(browserForm()),
-    anySaving: pcfAnySaving(),
-    writes: puts.length,
-  })`)) as any;
-  assert.equal(windowBeforeRelease.config, 'com.google.Chrome');
-  assert.equal(windowBeforeRelease.row.value, 'com.google.Chrome');
-  assert.equal(windowBeforeRelease.row.saving, false);
-  assert.doesNotMatch(windowBeforeRelease.html, /<button type="button" class="select"[^>]*disabled/);
-  assert.equal(windowBeforeRelease.anySaving, false);
-  assert.equal(windowBeforeRelease.writes, 1);
-
-  // Immediately re-selecting "跟随系统" during that window must issue a 2nd write back to system.
-  nav.run(`
-    CHANGES.cfSel({ target: { value: 'system', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
-  `);
-  assert.equal(nav.run('puts.length'), 2);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(puts[1].body)')), { browser: 'system' });
-
-  // Complete 2nd write + its refresh (#2), then finally release the held stale SSE read (#0 = Chrome).
-  nav.run(`puts[1].resolve({ ok: true });`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`
-    gets[2].resolve(makeBrowserConfig('system'));
-    gets[0].resolve(makeBrowserConfig('com.google.Chrome'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  const finalState = JSON.parse(nav.run(`JSON.stringify({
-    config: hlConfigField('plugin:console', 'browser').value,
-    row: browserForm().rows[0],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.equal(finalState.config, 'system');
-  assert.equal(finalState.row.value, 'system');
-  assert.equal(finalState.row.saving, false);
-  assert.equal(finalState.anySaving, false);
-});
-
-test('per-field local commit on failed refresh protects only its field while allowing earlier full snapshots to update sibling parallel writes', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeConfig(foldAt, tail) {
-      return {
-        groups: [{
-          scope: 'settings',
-          title: '系统配置',
-          fields: [
-            { key: 'chat.floorFoldAt', kind: 'select', label: '楼内回复折叠条数', value: foldAt,
-              options: [{ value: '3', label: '3' }, { value: '6', label: '6' }] },
-            { key: 'chat.floorTail', kind: 'select', label: '折叠后保留最新回复', value: tail,
-              options: [{ value: '2', label: '2' }, { value: '3', label: '3' }] },
-          ],
-        }],
-      };
-    }
-    hlConfigApply(makeConfig('3', '2'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const readValues = () => {
-      const m = cfModel(hlConfigGroup('settings'));
-      return Object.fromEntries(m.rows.map((r) => [r.key, { value: r.value, saving: r.saving }]));
-    };
-    cfModel(hlConfigGroup('settings'));
-
-    // Write 1: fold 3 -> 6 (200), SSE read #0 (6/2, held) & save read #1 (6/2, held)
-    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
-    hlConfigRefresh();
-    puts[0].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`
-    // Write 2: tail 2 -> 3 (200), SSE read #2 (6/3, held) & save read #3 (503!)
-    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
-    hlConfigRefresh();
-    puts[1].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('gets.length'), 4);
-
-  // Only the last save read (#3) returns 503; reads #0, #1 (6/2) and #2 (6/3) are still held.
-  nav.run(`gets[3].reject(new Error('503 Service Unavailable'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  const whileHeld = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
-  })`)) as any;
-  assert.deepEqual(whileHeld.rows, {
-    'chat.floorFoldAt': { value: '6', saving: true },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.deepEqual(whileHeld.config, ['3', '3']);
-
-  // Release the three earlier 200 reads (#0 = 6/2, #1 = 6/2, #2 = 6/3):
-  // Global applied seq was NOT bumped by tail's local commit, so fold updates to 6 while tail stays 3.
-  nav.run(`
-    gets[0].resolve(makeConfig('6', '2'));
-    gets[1].resolve(makeConfig('6', '2'));
-    gets[2].resolve(makeConfig('6', '3'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  const afterRelease = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.deepEqual(afterRelease.rows, {
-    'chat.floorFoldAt': { value: '6', saving: false },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.deepEqual(afterRelease.config, ['6', '3']);
-  assert.equal(afterRelease.anySaving, false);
-
-  // Even if an earlier snapshot only had 6/2 (without a 6/3 snapshot), tail's per-field local override still keeps 3 while fold updates to 6.
-  nav.run(`
-    gets.length = 0;
-    puts.length = 0;
-    hlConfigApply(makeConfig('3', '2'));
-    cfModel(hlConfigGroup('settings'));
-    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
-    puts[0].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`
-    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
-    puts[1].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`gets[0].resolve(makeConfig('6', '2'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const staleOverlay = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.deepEqual(staleOverlay.rows, {
-    'chat.floorFoldAt': { value: '6', saving: false },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.deepEqual(staleOverlay.config, ['6', '3']);
-  assert.equal(staleOverlay.anySaving, false);
 });
 
 test('disabling cards plugin leaves console shell error-free with readable historical cards and clean inbox teardown', () => {
@@ -18334,7 +17868,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
       parts: [{ type: 'card', kind: 'approval', title: '热重载审批', rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
     };
     reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
-    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag) });
+    reply('/api/console/pdl', [Object.assign({ plugin: 'cards', revision: 'test' }, cardsFrag)]);
     reply('/api/cards', [card]);
     emit('open', {});
   `);
@@ -21380,7 +20914,7 @@ test('CT_DRAW.rail, CT_DRAW.nav, and panelHtml wsHead redraw via renderLocal ins
   assert.deepEqual(res.touchedScrollCalls, [0, 0, 0], 'rail, nav, and panel header local redraws touch zero unrelated scroll containers');
 });
 
-test('prompt rules and works file tree refresh in place on plugin.changed and works.viewers without clearing visible state', async () => {
+test('prompt rules and works file tree refresh in place on reconnect and works.viewers without clearing visible state', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {};');
   mountConsolePlugin(nav, 'prompt');
@@ -21415,7 +20949,6 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
       return Promise.resolve([]);
     };
 
-    const promptUi = PLUG_INDEX.get('prompt').ui;
     const worksUi = PLUG_INDEX.get('works').ui;
 
     // 1. Works file tree: stay on chat route, load root + dir + file, then trigger works.viewers with in-flight reads
@@ -21438,13 +20971,13 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
     await new Promise(r => setTimeout(r, 20));
     const afterFiles = worksUi.models.hlFiles();
 
-    // 2. Prompt rules page: load initial hooks, then trigger plugin.changed with an in-flight read
+    // 2. Prompt rules page: load initial hooks, then reconnect with the read again in flight
     openAddress('rules');
     globalThis.__paintPlugins();
     await new Promise(r => setTimeout(r, 20));
     const beforeRules = VM['plugin:prompt/rules']();
     hooksDeferred = Promise.withResolvers();
-    promptUi.events['plugin.changed']();
+    HL_CORE_LISTENERS.filter(([event]) => event === 'push.connected').forEach(([, fn]) => fn({ data: '{}' }));
     const duringRules = VM['plugin:prompt/rules']();
     hookTitle = 'Updated Hook';
     hooksDeferred.resolve([{ name: 'session.init', group: 'Core', title: hookTitle, about: 'init', by: [{ plugin: 'p1', pluginTitle: 'P1', title: hookTitle }] }]);
@@ -21468,7 +21001,7 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
     beforeViewer: string; duringViewer: string; afterViewer: string;
   };
   assert.equal(res.beforeRulesStage, 'Initial Hook');
-  assert.equal(res.duringRulesStage, 'Initial Hook', 'prompt rules must not clear hooks while plugin.changed refresh is in flight');
+  assert.equal(res.duringRulesStage, 'Initial Hook', 'prompt rules must not clear hooks while the reconnect read is in flight');
   assert.equal(res.afterRulesStage, 'Updated Hook');
   assert.equal(res.beforeRootCount, 1);
   assert.equal(res.duringRootCount, 1, 'works file tree must not clear roots while works.viewers refresh is in flight');

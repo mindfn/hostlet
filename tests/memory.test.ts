@@ -612,7 +612,7 @@ export default function altMemory(home, ext) {
   const servers = async () => (await rt.serial('session.mcp', session)).flat();
   const rpc = await mcp(t, topic.id, member);
   const readSkill = (name: string) => rpc('tools/call', { name: 'skill_read', arguments: { name } });
-  const fragments = () => json<Record<string, { views: Record<string, unknown> }>>(t, '/api/console/pdl');
+  const fragments = async () => Object.fromEntries((await json<{ plugin: string; views: Record<string, unknown> }[]>(t, '/api/console/pdl')).map((row) => [row.plugin, row]));
 
   // Default boot: fts-tree is active, exposes its inspect op, skill, console fragment, and one-sentence session.init hint.
   await waitMemoryState(memoryOf(t), 'ready');

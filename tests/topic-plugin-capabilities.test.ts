@@ -182,8 +182,8 @@ test('topic plugin switches are inherited and apply to all registered contributi
   assert.equal((await capSet(parent.id, 'plugin:fixture-empty', false)).status, 200);
   assert.equal((await capSet(parent.id, 'plugin:fixture-empty', null)).status, 200);
   assert.equal((await capSet(parent.id, 'plugin:fixture-core', false)).status, 400);
-  const pdl = await (await fetch(`${t.host.url}/api/console/pdl`)).json();
-  assert.deepEqual(pdl['fixture-view'].topicViews[0], {
+  const pdl = await (await fetch(`${t.host.url}/api/console/pdl`)).json() as { plugin: string; topicViews: unknown[] }[];
+  assert.deepEqual(pdl.find((row) => row.plugin === 'fixture-view')!.topicViews[0], {
     id: 'fixture-view.panel', title: 'Fixture', places: ['main', 'panel'], cap: 'fixture:view', pluginCap: 'plugin:fixture-view',
   });
   const initialFingerprint = await fingerprint(child.id);

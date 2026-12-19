@@ -153,8 +153,8 @@ test('model-profiles auto-creates plugin topic with board view, exposes skill, s
     // Verify plugin PDL console index & fragment register model-profiles.board and book request.
     const pdlIndexRes = await fetch(`${t.host.url}/api/console/pdl`);
     assert.equal(pdlIndexRes.status, 200);
-    const pdlIndex = await pdlIndexRes.json() as Record<string, { topicViews?: { id: string }[] }>;
-    assert.equal(pdlIndex['model-profiles']?.topicViews?.[0]?.id, 'model-profiles.board');
+    const pdlIndex = await pdlIndexRes.json() as { plugin: string; topicViews?: { id: string }[] }[];
+    assert.equal(pdlIndex.find((row) => row.plugin === 'model-profiles')?.topicViews?.[0]?.id, 'model-profiles.board');
 
     const pdlRes = await fetch(`${t.host.url}/api/console/pdl/model-profiles`);
     assert.equal(pdlRes.status, 200);

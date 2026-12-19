@@ -1562,6 +1562,13 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           throw new HttpError(409, '批准的对象已经变了（插件重装、代码或状态变化），这次没有执行。请重新提请，让机主按现在的对象确认');
         }
       };
+      /* Every plugin with its state, pushed as a collection in the shape GET /api/plugins returns. */
+      const pushedPlugins = ctx.get('push').collection('plugins', { list, key: (row) => row.name });
+      ctx.on('plugin.changed', () => pushedPlugins.sync());
+      ctx.on('config.changed', () => pushedPlugins.sync());
+      /* npm install jobs, pushed as a collection in the shape GET /api/plugin-jobs returns; ended ones drop out of it. */
+      const pushedJobs = ctx.get('push').collection('plugin.jobs', { list: () => jobs.list(), key: (job) => job.id });
+      ctx.on('plugin.job.changed', () => pushedJobs.sync());
       ctx.effect(entry.op({ name: 'host.plugins', about: '列出核心、内置和已安装的外部插件，以及它们的状态、来源、提供的服务与启动失败原因。', http: ['GET', '/api/plugins'], agent: true, run: list }));
       ctx.effect(entry.op({
         name: 'host.plugin_catalog', about: '读取配置的插件目录源。控制台按源返回地址、包清单或错误；成员仅返回去重后的可安装包清单与不可用源数量。',

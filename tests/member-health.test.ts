@@ -328,7 +328,7 @@ for (const restart of [false, true]) {
     const blocker = t.a2a.live(a.id)[0]!;
     assert.notEqual(blocker.messageId, first.replyId);
     const changes: unknown[] = [];
-    const unwatch = t.watchPush('memberHealth.changed', (change) => changes.push(change));
+    const unwatch = t.host.runtime._listen('memberHealth.changed', (change) => changes.push(change));
     if (restart) {
       const result = await api(t, 'POST', '/api/topics/' + a.id + '/turns/' + first.replyId + '/retry', { turnId: first.id });
       assert.equal(result.queued.turnId, first.id);

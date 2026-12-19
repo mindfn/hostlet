@@ -523,29 +523,8 @@ function hlRegistrationGroup(group, registration) {
     stateKey: runtime ? group.scope + ':runtime' : group.scope });
 }
 function hlConfigField(scope, key) { return hlConfigGroup(scope)?.fields?.find(function (field) { return field.key === key; }) || null; }
-function hlConfigWriteField(field, entry) {
-  if (field.kind === 'secret') {
-    field.hasValue = !!entry.hasValue;
-    field.value = '';
-    return;
-  }
-  field.value = entry.value && typeof entry.value === 'object' ? JSON.parse(JSON.stringify(entry.value)) : entry.value;
-  field.hasValue = !!entry.hasValue;
-}
-function hlConfigApply(config, seq) {
+function hlConfigApply(config) {
   HLP.config = config;
-  if (seq === undefined) {
-    HL_CONFIG_LOCAL.clear();
-  } else if (HL_CONFIG_LOCAL.size) {
-    HL_CONFIG_LOCAL.forEach(function (entry, id) {
-      if (seq >= entry.seq) {
-        HL_CONFIG_LOCAL.delete(id);
-        return;
-      }
-      const field = hlConfigField(entry.scope, entry.key);
-      if (field) hlConfigWriteField(field, entry);
-    });
-  }
   if (typeof CF_STATES !== 'undefined') {
     CF_STATES.forEach(function (state, scope) {
       const group = hlConfigGroup(state.detail?.scope || scope);
@@ -569,64 +548,51 @@ function hlConfigApply(config, seq) {
     });
   }
 }
-let HL_CONFIG_READ = 0;
-let HL_CONFIG_APPLIED = 0;
-const HL_CONFIG_PENDING = new Map();
-const HL_CONFIG_LOCAL = new Map();
-function hlConfigRefreshSeq() { return HL_CONFIG_READ; }
-function hlConfigCommitLocal(scope, key, entry) {
-  const field = hlConfigField(scope, key);
-  if (field) hlConfigWriteField(field, entry);
-  if (entry.seq) HL_CONFIG_LOCAL.set(scope + '\0' + key, Object.assign({ scope: scope, key: key }, entry));
+/* The settings: groups keyed by scope and the public start-up environment, each pushed as a collection in the shape
+   GET /api/config returns. A save shows its value at once; the push that follows is what the host stored. */
+const HL_CONFIG_GROUPS = hlResource('config', {
+  read: function () { return hlFetch('GET', '/api/config').then(function (config) { return config.groups; }); },
+  key: function (group) { return group.scope; }, resident: true,
+});
+const HL_CONFIG_ENV = hlResource('config.env', {
+  read: function () { return hlFetch('GET', '/api/config').then(function (config) { return [{ id: 'env', values: config.env }]; }); },
+  resident: true,
+});
+function hlConfigHeld() {
+  return { groups: HL_CONFIG_GROUPS.list(), env: HL_CONFIG_ENV.list()[0]?.values || {} };
 }
-function hlConfigNewerPending(read) {
-  let latest = null;
-  HL_CONFIG_PENDING.forEach(function (req, seq) {
-    if (seq > read && (!latest || seq > latest.seq)) latest = { seq: seq, req: req };
+[HL_CONFIG_GROUPS, HL_CONFIG_ENV].forEach(function (resource) {
+  resource.on(function (items, change) {
+    if (!HL_CONFIG_GROUPS.ready() || !HL_CONFIG_ENV.ready()) return;
+    hlConfigApply(hlConfigHeld());
+    if (change.op === 'replace' && !HL.ready) return;
+    hlSyncLang(HLP.config);
+    hlConfigChanged(change);
   });
-  return latest;
+});
+/* What follows a settings change beyond the settings pages themselves (the chat's fold limits). */
+function hlConfigChanged(change) {
+  const scopes = change.op === 'remove' ? change.ids : (change.items || []).map(function (group) { return group.scope; });
+  if (scopes.includes('settings')) hlStreamMarkDirty();
+  render(true);
 }
+/* The settings as held (read once; pushes keep them in step). */
 function hlConfigRefresh() {
-  const read = ++HL_CONFIG_READ;
-  const req = hlFetch('GET', '/api/config').then(function (config) {
-    HL_CONFIG_PENDING.delete(read);
-    const newer = hlConfigNewerPending(read);
-    if (newer) {
-      return newer.req.then(function (latest) {
-        return latest;
-      }, function () {
-        if (read > HL_CONFIG_APPLIED) {
-          HL_CONFIG_APPLIED = read;
-          hlConfigApply(config, read);
-        }
-        return HLP.config;
-      });
-    }
-    if (read > HL_CONFIG_APPLIED) {
-      HL_CONFIG_APPLIED = read;
-      hlConfigApply(config, read);
-    }
+  return Promise.all([HL_CONFIG_GROUPS.load(), HL_CONFIG_ENV.load()]).then(function () {
+    hlConfigApply(hlConfigHeld());
     return HLP.config;
-  }, function (error) {
-    HL_CONFIG_PENDING.delete(read);
-    const newer = hlConfigNewerPending(read);
-    if (newer) return newer.req;
-    if (HL_CONFIG_APPLIED > read) return HLP.config;
-    throw error;
   });
-  HL_CONFIG_PENDING.set(read, req);
-  return req;
 }
-let HL_APPROVAL_OPS_READ = 0;
+/* The approval table (ops members may call, and the problems of the current exceptions), one row pushed in the
+   query's shape; read when the approvals page first needs it. */
+const HL_APPROVAL_OPS = hlResource('approvals.ops', {
+  key: function () { return 'ops'; }, resident: true,
+  read: function () { return hlFetch('GET', '/api/approvals/ops').then(function (data) { return [data]; }); },
+});
+HL_APPROVAL_OPS.on(function (items) { HLP.approvalOps = items[0] || null; hlDrawSoon(); });
 function hlApprovalOpsRead() {
-  const read = ++HL_APPROVAL_OPS_READ;
-  return hlFetch('GET', '/api/approvals/ops').then(function (data) {
-    if (read !== HL_APPROVAL_OPS_READ) return;
-    HLP.approvalOps = data;
-    hlDrawSoon();
-    return data;
-  }, function (error) {
-    if (read === HL_APPROVAL_OPS_READ && error && error.status !== 404) hlFail(error);
+  return HL_APPROVAL_OPS.load().then(function () { return HLP.approvalOps; }, function (error) {
+    if (error && error.status !== 404) hlFail(error);
   });
 }
 function hlTrashDays() { return hlConfigField('settings', HL_TRASH_KEEP)?.value; }
@@ -663,9 +629,19 @@ function hlApplyI18n(data) {
   }
   if (data.lang) hlApplyLang(data.lang);
 }
+/* The owner, one row pushed in the shape GET /api/owner returns. */
+const HL_OWNER = hlResource('owner', {
+  key: function () { return 'owner'; }, resident: true,
+  read: function () { return hlFetch('GET', '/api/owner').then(function (owner) { return [owner]; }); },
+});
+HL_OWNER.on(function (items) {
+  if (!items[0]) return;
+  hlSetOwner(items[0]);
+  if (HL.ready) render(true);
+});
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), HL_MEMBERS.load(), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
-    .then(function ([, , config, owner, i18nData]) { Object.assign(HL, { members: HL_MEMBERS.list(), ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
+  return Promise.all([hlNavStart(), HL_MEMBERS.load(), hlConfigRefresh(), HL_OWNER.load(), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+    .then(function ([, , config, , i18nData]) { Object.assign(HL, { members: HL_MEMBERS.list(), ready: true }); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
@@ -1415,25 +1391,6 @@ function hlConnect() {
     if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
     hlRunTouchMember(d.turn.memberId);
     hlStreamMarkDirty();
-  });
-  on('config.changed', function (d) {
-    Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/owner'), d.scope === 'env' && HLP.hostPaths ? hlFetch('GET', '/api/host/paths') : null]).then(function (r) {
-      hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]);
-      if (d.scope === 'settings' && (!d.key || d.key === 'chat.floorFoldAt' || d.key === 'chat.floorTail')) hlStreamMarkDirty();
-      render(true);
-      if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();
-    }, function () {});
-    return false;
-  });
-  on('plugin.job.changed', hlPluginJobHeard);
-  on('push.connected', function () { if (HLP.pluginJobs) hlReload('pluginJobs').catch(hlFail); return false; });   /* Catch steps missed while disconnected. */
-  on('plugin.changed', function () {
-    hlConfigRefresh().then(hlDrawSoon, hlFail);
-    if (S.route === 'members' || S.route === 'member' || S.dialog?.kind === 'hlClients') {
-      hlAdaptersRead(true).then(hlDrawSoon, hlFail);
-    }
-    if (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps) hlApprovalOpsRead();
-    return false;
   });
   on('storage.clean.changed', function (d) {
     return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;

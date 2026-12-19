@@ -976,7 +976,12 @@ export function entryPlugin(home: Home): Plugin {
         name: 'host.approval_ops',
         about: '列出所有允许成员调用的操作的默认审批档位、可放宽上限、会签与授权对象要求，以及当前审批例外里每条不生效的原因。',
         http: ['GET', '/api/approvals/ops'], agent: true,
-        run: () => ({
+        run: () => approvalOps(),
+      }, { plugin: 'entry', core: true }));
+      /* What GET /api/approvals/ops returns: every op members may call with its approval tiers, and the problems of
+         the current exceptions. */
+      function approvalOps() {
+        return {
           ops: [...table.values()].filter((op) => !!op.agent).map((op) => ({
             name: op.name,
             group: op.name.split('.')[0]!,
@@ -990,10 +995,16 @@ export function entryPlugin(home: Home): Plugin {
             ...(op.grantKey ? { grantKey: op.grantKey.source } : {}),
           })),
           problems: (policy?.read() ?? []).map((item) => problemOf(item) ?? null),
-        }),
-      }, { plugin: 'entry', core: true }));
+        };
+      }
       const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
       const push = ctx.get('push');
+      /* The approval table (one row) and the injection points (one row each), pushed in their queries' shape: ops and
+         what plugins inject come and go with plugins, exceptions with the settings. */
+      const pushedApprovalOps = push.collection('approvals.ops', { list: () => [approvalOps()], key: () => 'ops' });
+      const pushedHooks = push.collection('hooks', { list: () => ctx.runtime.injections(), key: (point) => point.name });
+      ctx.on('plugin.changed', () => { pushedApprovalOps.sync(); pushedHooks.sync(); });
+      ctx.on('config.changed', () => pushedApprovalOps.sync());
       route('GET', '/api/events', ({ res }) => {
         push.connect(res);
         return HANDLED;

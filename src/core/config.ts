@@ -583,6 +583,13 @@ export function configPlugin(home: Home): Plugin {
         if (caller.core) ownerships.set(view, config);
         return view;
       });
+      /* The settings groups keyed by scope and the public start-up environment, pushed as collections in the shape
+         GET /api/config returns. Groups come and go with plugins; values change with every save. */
+      const push = ctx.get('push');
+      const pushedGroups = push.collection('config', { list: () => config.project().groups, key: (group) => group.scope });
+      push.collection('config.env', { list: () => [{ id: 'env', values: publicEnv }], key: (row) => row.id });
+      ctx.on('config.changed', () => pushedGroups.sync());
+      ctx.on('plugin.changed', () => pushedGroups.sync());
       const entry = ctx.get('entry');
       ctx.effect(entry.op({
         name: 'host.config',

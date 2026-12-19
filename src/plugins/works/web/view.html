@@ -159,9 +159,21 @@ async function workLog(filter) {
   if (!response.ok) throw new Error(data.error);
   return data;
 }
+/* The plugins' console indexes by plugin: read once per connection, then kept from the console.pdl pushes. */
+let documentIndex = null;
 async function readDocumentIndex() {
+  if (documentIndex) return documentIndex;
   const response = await fetch('/api/console/pdl');
-  return response.ok ? response.json() : {};
+  if (!response.ok) return {};
+  return documentIndex = Object.fromEntries((await response.json()).map((row) => [row.plugin, row]));
+}
+function documentIndexPushed(change) {
+  if (!documentIndex) return false;
+  if (change.op === 'replace') documentIndex = {};
+  if (change.op === 'remove') for (const id of change.ids) delete documentIndex[id];
+  else for (const row of change.items) documentIndex[row.plugin] = row;
+  documentIndex = { ...documentIndex };
+  return true;
 }
 async function documentLanguage() {
   const { lang, packs } = await (await fetch('/api/i18n')).json();
@@ -1280,6 +1292,7 @@ function connectViewer() {
   if (receiveCommand) stream.addEventListener('works.op', receiveCommand);
   const readTools = () => syncDocumentTools(stream).catch((error) => { $('notice').textContent = error.message; });
   stream.addEventListener('open', () => {
+    documentIndex = null;   /* a reconnect may have missed changes */
     readTools();
     fetch('/api/topics/' + encodeURIComponent(topic)).then(async (response) => {
       if (!response.ok) return;

@@ -165,7 +165,6 @@ declare module '../runtime/runtime.ts' {
   interface Events {
     /** The console registry is available; optional contributors can register again on enable. */
     'console.ready': Record<string, never>;
-    'console.pdl.changed': { plugin: string };
     'console.theme.changed': { revision: string; active: string };
     'console.theme_packs.changed': { revision: string; id?: string };
     'topic.view.changed': { topicId: string; kind: 'view' | 'data'; revision: string };

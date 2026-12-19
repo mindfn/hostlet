@@ -3,27 +3,18 @@ export default function (ui) {
   let startInput = null;
   let stage = 0;
   let visible = false;
-  let reading = null;
   const personaReads = new WeakMap();
-
+  /* The injection points and the latest start input, each pushed in its query's shape; kept while the rules tab
+     shows them. */
+  const hookList = ui.resource('hooks', { key: (point) => point.name, read: () => ui.request('GET', '/api/hooks') });
+  const startList = ui.resource('instances.start_input', {
+    key: () => 'start', read: () => ui.request('GET', '/api/instances/start-input').then((row) => [row]),
+  });
+  for (const list of [hookList, startList]) list.hold(() => visible);
+  hookList.on((items) => { hooks = items.slice().sort((a, b) => a.order - b.order); if (visible) ui.render(); });
+  startList.on((items) => { startInput = items[0] ?? null; if (visible) ui.render(); });
   function refresh() {
-    if (ui.signal.aborted || !ui.shown('rules')) return;
-    const next = Promise.all([
-      ui.request('GET', '/api/hooks'),
-      ui.request('GET', '/api/instances/start-input'),
-    ]);
-    const done = next.then(function (r) {
-      if (reading !== done || ui.signal.aborted) return;
-      hooks = r[0];
-      startInput = r[1];
-      ui.render();
-    }, function (error) {
-      if (reading === done && !ui.signal.aborted) ui.fail(error);
-    }).finally(function () {
-      if (reading === done) reading = null;
-    });
-    reading = done;
-    return done;
+    return Promise.all([hookList.load(), startList.load()]).catch(ui.fail);
   }
 
   function rules() {
@@ -114,12 +105,6 @@ export default function (ui) {
       if (visible === shown) return;
       visible = shown;
       if (shown) return refresh();
-      reading = null;
-      hooks = null;
-      startInput = null;
-    },
-    events: {
-      'plugin.changed': refresh,
     },
   };
 }

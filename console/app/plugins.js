@@ -13,46 +13,48 @@ S.plug = Object.create(null);
 
 const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), PLUG_PENDING = new Map();
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
-let plugIndexRead = 0, plugBootIndex, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false, plugIndexTimer = null;
+let plugBootIndex, plugIndexStarted = false, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false;
 const PLUG_EVENTS = new Map();
 const HL_RESOURCE_OPENERS = new Map();
 let hlDocumentPlugins = {};
 
-function hlPluginIndexRead() {
-  return Promise.all([hlFetch('GET', '/api/plugins'), hlFetch('GET', '/api/console/pdl')]);
+/* Every plugin with its state, and each enabled plugin's console index: both pushed as collections in their
+   queries' shape. The page applies them together once both are held. */
+const HL_PLUGIN_LIST = hlResource('plugins', { key: function (p) { return p.name; }, resident: true, read: function () { return hlFetch('GET', '/api/plugins'); } });
+const HL_PDL_INDEX = hlResource('console.pdl', { key: function (row) { return row.plugin; }, resident: true, read: function () { return hlFetch('GET', '/api/console/pdl'); } });
+function hlPluginIndexHeld() {
+  const index = {};
+  HL_PDL_INDEX.list().forEach(function (row) {
+    const frag = Object.assign({}, row);
+    delete frag.plugin;
+    index[row.plugin] = frag;
+  });
+  return [HL_PLUGIN_LIST.list(), index];
 }
+function hlPluginIndexRead() {
+  return Promise.all([HL_PLUGIN_LIST.load(), HL_PDL_INDEX.load()]).then(hlPluginIndexHeld);
+}
+[HL_PLUGIN_LIST, HL_PDL_INDEX].forEach(function (resource) {
+  resource.on(function () {
+    if (plugIndexStarted && HL_PLUGIN_LIST.ready() && HL_PDL_INDEX.ready()) hlPluginIndexApply(...hlPluginIndexHeld());
+  });
+});
 function hlPluginIndexStart() {
   return hlPluginIndexRead().then(function (snapshot) { plugBootIndex = snapshot; }, hlFail);
 }
 onStart('pdl', function () {
   const snapshot = plugBootIndex;
   plugBootIndex = null;
+  plugIndexStarted = true;
   if (snapshot) return hlPluginIndexApply(...snapshot);
 });
-function hlPluginIndexRefresh() {
-  const read = ++plugIndexRead;
-  return hlPluginIndexRead().then(function (snapshot) {
-    if (read === plugIndexRead) return hlPluginIndexApply(...snapshot);
-  }, hlFail);
-}
-function hlPluginIndexRefreshSoon() {
-  if (plugIndexTimer) return;
-  plugIndexTimer = setTimeout(function () { plugIndexTimer = null; hlPluginIndexRefresh(); }, 100);
-}
 function hlPluginListen(es) {
   plugEvents = es;
   plugEventsOpen = false;
   PLUG_INDEX.forEach(function (registration) {
     for (const [event, listener] of registration.events || []) es.addEventListener(event, listener);
   });
-  es.addEventListener('open', function () {
-    plugEventsOpen = true;
-    hlPluginIndexRefresh();
-  });   /* Catch changes made while disconnected. */
-  es.addEventListener('plugin.changed', function (event) {
-    hlPluginIndexRefresh();
-  });
-  es.addEventListener('console.pdl.changed', hlPluginIndexRefreshSoon);
+  es.addEventListener('open', function () { plugEventsOpen = true; });
 }
 function hlPluginRejected(pk) {
   return (PDL_SLOT_REJECTS[pk] || []).some(function (r) { return r.reason !== 'host'; });
