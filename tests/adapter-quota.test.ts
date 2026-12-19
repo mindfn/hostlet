@@ -32,8 +32,9 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
     assert.equal(res.status, 200);
     return res.json();
   };
-  const events: unknown[] = [];
-  h.watchPush('members.quota_changed', data => events.push(data));
+  const events: { op: string; items?: { id: string }[]; ids?: string[] }[] = [];
+  h.watchPush('adapters.quota', data => events.push(data as typeof events[number]));
+  const pushed = (id: string) => events.flatMap(e => e.items ?? []).filter(row => row.id === id).at(-1);
   const empty = await read();
   assert.deepEqual(empty, { id: empty.id, windows: [], refreshing: false });
   assert.equal(calls, 0);
@@ -43,6 +44,8 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
   assert.deepEqual(same, active);
   assert.deepEqual(await read(), active);
   assert.equal(calls, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(pushed(active.id), active, 'a probe starting is pushed');
   const waitForProbe = () => h.host.runtime.get('entry').invoke('members.adapter_quota', { name: 'snapshot-test', key, fresh: true });
   const result = waitForProbe();
   const windows = [{ label: 'Week', usedPercent: 0 }];
@@ -51,7 +54,8 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
   const good = await read();
   assert.deepEqual(good.windows, windows);
   assert.ok(good.updatedAt > 0);
-  assert.deepEqual(events.at(-1), { name: 'snapshot-test', id: good.id });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(pushed(good.id), good, 'the pushed row is the state the query returns');
 
   gate = Promise.withResolvers<QuotaWindow[]>();
   assert.equal((await read(byKey + '&fresh=true')).refreshing, true);
@@ -69,6 +73,8 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
 
   const entry = h.host.runtime.get('entry');
   await entry.invoke('keys.save', { id: key, apiKey: 'second-fixture-secret' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(events.some(e => e.op === 'remove' && e.ids?.includes(good.id)), 'a result dropped by a credential edit is pushed as removed');
   assert.deepEqual(await read(), empty);
   gate = Promise.withResolvers<QuotaWindow[]>();
   const obsolete = waitForProbe();

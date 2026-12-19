@@ -9298,12 +9298,17 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   assert.doesNotMatch(modelText, /Replaced ordinary read/);
   assert.match(modelText, /Zero/);
 
-  const event = "PLUG_INDEX.get('keys').ui.events['members.quota_changed']";
-  nav.run(event + "({ name: 'echo', id: 'other-account' })");
+  const event = "PLUG_INDEX.get('keys').ui.events['adapters.quota']";
+  nav.run(event + "({ op: 'upsert', items: [{ id: 'other-account', windows: [{ label: 'Other', usedPercent: 50 }], refreshing: false }] })");
+  nav.run(event + "({ op: 'remove', ids: ['other-account'] })");
   assert.equal(nav.run('__quotaCalls.length'), 3, 'an unrelated account does not make the row reload');
-  nav.run(event + "({ name: 'echo', id: 'acct0' })");
-  assert.equal(nav.run('__quotaCalls[3].path'), '/api/adapters/echo/quota/state?member=m0');
-  nav.run(event + "({ name: 'echo', id: 'acct0' })");
+  assert.doesNotMatch(nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string, /Other/);
+  nav.run(event + "({ op: 'upsert', items: [{ id: 'acct0', windows: [{ label: 'Pushed', usedPercent: 40 }], updatedAt: 1000, refreshing: false }] })");
+  assert.equal(nav.run('__quotaCalls.length'), 3, 'a pushed row is shown as it comes');
+  assert.match(nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string, /Pushed/);
+  nav.run(event + "({ op: 'remove', ids: ['acct0'] })");
+  assert.equal(nav.run('__quotaCalls[3].path'), '/api/adapters/echo/quota/state?member=m0', 'a dropped result is asked for again');
+  nav.run(event + "({ op: 'remove', ids: ['acct0'] })");
   nav.run("__quotaCalls[3].resolve({ id:'acct0', windows: [], refreshing:true })");
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   assert.equal(nav.run('__quotaCalls.length'), 5, 'a notification during a state read is reconciled once');

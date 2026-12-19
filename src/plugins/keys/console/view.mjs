@@ -203,7 +203,9 @@ export default function (ui) {
         snapshot = await request(statePath);
       }
       const target = wanted.get(rep.id);
-      if (!job.changed && pending.get(rep.id) === job && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) {
+      const held = quotaStore.peek(rep.id);
+      const older = held?.fingerprint === job.fingerprint && held.updatedAt != null && snapshot.updatedAt != null && snapshot.updatedAt < held.updatedAt;   /* a push already showed newer */
+      if (!older && !job.changed && pending.get(rep.id) === job && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) {
         setQuotaEntry(rep, job.fingerprint, { id: snapshot.id, windows: snapshot.windows, updatedAt: snapshot.updatedAt, failure: snapshot.failure, refreshing: snapshot.refreshing, pending: false });
       }
       settleJob(job, snapshot.windows);
@@ -225,14 +227,31 @@ export default function (ui) {
       pumpQuota();
     }
   }
-  function quotaChanged(data) {
-    wanted.forEach(function (target, id) {
-      if (data?.name && data.name !== target.rep.adapter) return;
+  /* Read again everything shown (after a reconnect, which may have missed pushes). */
+  function quotaChanged() { wanted.forEach(function (target) { rereadQuota(target.rep); }); }
+  /* A read already sent may answer from before the change: it is sent again once it returns. */
+  function rereadQuota(rep) {
+    const job = pending.get(rep.id);
+    if (job) job.changed = job.started;
+    else enqueueQuota(rep);
+  }
+  /* The host pushes each account's quota state in the shape the state query returns: a probe starting or settling
+     is shown as it comes; a result it dropped (a credential or provider changed) is asked for again; an account it
+     has nothing for and nothing is shown for needs no read. */
+  function quotaPushed(change) {
+    const rows = change?.op === 'upsert' || change?.op === 'replace' ? change.items : [];
+    const gone = new Set(change?.op === 'remove' ? change.ids : []);
+    wanted.forEach(function (target) {
       const known = quotaState(target.rep);
-      if (data?.id && known?.id && data.id !== known.id) return;
-      const job = pending.get(id);
-      if (job) job.changed = job.started;
-      else enqueueQuota(target.rep);
+      if (!known?.id) return;
+      const row = rows.find(function (one) { return one.id === known.id; });
+      if (row) {
+        if (row.updatedAt != null && known.updatedAt != null && row.updatedAt < known.updatedAt) return;
+        setQuotaEntry(target.rep, known.fingerprint, { windows: row.windows, updatedAt: row.updatedAt, failure: row.failure, refreshing: row.refreshing });
+        ui.drawSoon();
+      } else if (gone.has(known.id) || (change?.op === 'replace' && (known.updatedAt != null || known.refreshing))) {
+        rereadQuota(target.rep);   /* what is shown is no longer held by the host */
+      }
     });
   }
   function clearQuota(id) { quotaStore.delete(id); wanted.delete(id); cancelJob(pending.get(id)); }
@@ -833,7 +852,7 @@ actions.hlKeyRemove = function (d) {
       cancelAllCredentialStatuses(true);
     },
     events: {
-      'members.quota_changed': quotaChanged,
+      'adapters.quota': quotaPushed,
       'push.connected': () => quotaChanged(),
       'config.changed': () => void refreshLocalAccounts().catch(ui.fail),
       'plugin.changed': function () {

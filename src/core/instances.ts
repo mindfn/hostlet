@@ -1609,12 +1609,20 @@ export const instancesPlugin = (home: Home): Plugin => ({
     // A console can match aliases without receiving the cache key or a reusable digest of the login environment.
     const quotaNotificationsKey = randomBytes(32);
     const quotaId = (key: string) => createHmac('sha256', quotaNotificationsKey).update(key).digest('base64url');
-    const notifyQuota = (name?: string, id?: string) => push.send('members.quota_changed', { name, id });
     const quotaReads = createReadCache({
       ttlMs: 60_000, staleWhileRevalidate: 60_000,
       backoff: { initialMs: 30_000, maxMs: 600_000 },
-      onSettled: (key) => notifyQuota(JSON.parse(key)[0], quotaId(key)),
+      onSettled: () => notifyQuota(),
     });
+    /* Each account's latest quota, read time, probe state and last error, pushed as a collection in the shape GET
+       /api/adapters/:name/quota/state returns: a probe starting or settling is pushed as its row, an invalidated
+       result as its removal (whoever shows it asks again). */
+    const quotaRow = (key: string) => {
+      const { value, ...status } = quotaReads.peek<QuotaWindow[]>(key);
+      return { id: quotaId(key), windows: value ?? [], ...status };
+    };
+    const pushedQuota = push.collection('adapters.quota', { list: () => quotaReads.keys().map(quotaRow), key: (row) => row.id });
+    function notifyQuota(_name?: string) { pushedQuota.sync(); }
     // Member changes resolve to the new identity on the next read. Only an in-place edit of a credential or
     // replacement of its provider can make a result for the same identity unsafe to share.
     ctx.on('key.changed', ({ id }) => {
@@ -1670,7 +1678,9 @@ export const instancesPlugin = (home: Home): Plugin => ({
       http: ['GET', '/api/adapters/:name/quota'], agent: true,
       run(args) {
         const target = quotaTarget(args);
-        return quotaReads.read(quotaCacheKey(args.name, target), args.fresh === true, () => probeQuota(args.name, target));
+        const read = quotaReads.read(quotaCacheKey(args.name, target), args.fresh === true, () => probeQuota(args.name, target));
+        notifyQuota();   /* a probe may have started */
+        return read;
       },
     }));
     ctx.effect(entry.op({
@@ -1683,9 +1693,9 @@ export const instancesPlugin = (home: Home): Plugin => ({
         if (args.fresh) {
           // The cache records the redacted failure and notifies consoles on settlement.
           void quotaReads.read(key, true, () => probeQuota(args.name, target)).catch(() => {});
+          notifyQuota();
         }
-        const { value, ...status } = quotaReads.peek<QuotaWindow[]>(key);
-        return { id: quotaId(key), windows: value ?? [], ...status };
+        return quotaRow(key);
       },
     }));
 
