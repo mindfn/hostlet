@@ -561,9 +561,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
     /* Changes made within one tick are sent together: the instance rows that differ, then which topics' sessions changed
        (a topic whose instance row changed, or whose saved session was written). */
     const touchedTopics = new Set<string>();
-    let flushing = false;
+    let flushing = false, active = true;
+    ctx.effect(() => { active = false; });   /* a flush still queued when the host stops sends nothing */
     const flush = () => {
       flushing = false;
+      if (!active) return;
       const now = new Map(pushed.list().map((item) => [key(item.topicId, item.memberId), item] as const));
       const next = new Map([...now].map(([k, item]) => [k, { json: JSON.stringify(item), topicId: item.topicId }] as const));
       const gone = [...sent].filter(([k]) => !now.has(k));
