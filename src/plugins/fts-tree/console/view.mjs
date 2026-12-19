@@ -21,10 +21,15 @@ export default function (ui) {
       score: x.score == null ? '' : Math.round(x.score * 100) + '%',
       url: x.where.url === '#memory' ? '' : x.where.url,
     }));
-    const notes = (state.notes || []).filter((x) => !x.topicId || ui.topicRef(x.topicId)).map((x) => ({
-      key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: !x.archived,
-      sub: [x.path || t('global'), x.who, 'v' + x.version, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.updatedAt)].filter(Boolean).join(' · '),
-    }));
+    /* A note names its topic only by id: where it sits and whether it is archived come from the topics. */
+    const notes = (state.notes || []).filter((x) => !x.topicId || ui.topicRef(x.topicId)).map((x) => {
+      const path = x.topicId ? ui.topicPath(x.topicId) : [];
+      const place = path.map((topic) => topic.title).join(' › ') || (x.topicId ? ui.topicTitle(x.topicId) : '');
+      return {
+        key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: path.at(-1)?.archivedAt == null,
+        sub: [place || t('global'), x.who, 'v' + x.version, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.updatedAt)].filter(Boolean).join(' · '),
+      };
+    });
     const engineRows = (e?.rows || []).map((row) => Object.assign({ key: 'row:' + row.label }, row));
     const degradedKeys = { broad: 'degradedBroad', busy: 'degradedBusy', connection: 'degradedConnection', author: 'degradedAuthor' };
     const byLabel = f && (f.degraded ? t('byDegraded', f.by, degradedKeys[f.degraded] ? t(degradedKeys[f.degraded]) : f.degraded) : f.by);
@@ -116,16 +121,33 @@ export default function (ui) {
     };
   }
 
-  let visible = false, statusRead = 0, notesRead = 0, inspectRead = 0;
+  let visible = false, inspectRead = 0;
 
-  function readNotes() {
-    const read = ++notesRead;
-    return ui.request('GET', '/api/notes?scope=all').then((items) => {
-      if (read !== notesRead) return;
-      state.notes = items;
-      ui.render();
-    });
-  }
+  /* The engine's status and the notes, each pushed in its query's shape; kept while the memory page shows them. */
+  const memoryList = ui.resource('memory', {
+    key: () => 'status',
+    read: () => ui.request('GET', '/api/memory').then((value) => [value]),
+  });
+  memoryList.hold('memory');
+  memoryList.on((items) => {
+      const value = items[0];
+      if (!value) return;
+      const oldMode = modeOf();
+      state.status = value;
+      if (value.sync.state === 'ready' && state.mode && !value.modes.some((entry) => entry.id === state.mode)) state.mode = undefined;
+      if (ui.shown('memory')) ui.render();
+      if (value.sync.state !== 'ready') return;
+      const refresh = state.refresh || oldMode !== modeOf();
+      state.refresh = false;
+      if (refresh && state.submitted) void find(state.submitted).catch(ui.fail);
+  });
+
+  const noteList = ui.resource('notes', { read: () => ui.request('GET', '/api/notes?scope=all') });
+  noteList.hold('memory');
+  noteList.on((items) => {
+    state.notes = items.slice().sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    if (ui.shown('memory')) ui.render();
+  });
 
   function readInspect(q) {
     const read = ++inspectRead;
@@ -165,31 +187,11 @@ export default function (ui) {
     });
   }
 
-  function readMemory() {
-    const read = ++statusRead;
-    return ui.request('GET', '/api/memory').then((value) => {
-      if (read !== statusRead) return;
-      const previous = state.status, oldMode = modeOf();
-      state.status = value;
-      if (value.sync.state === 'ready' && state.mode && !value.modes.some((entry) => entry.id === state.mode)) state.mode = undefined;
-      ui.render();
-      if (state.tab === 'notes') void readNotes().catch(ui.fail);
-      if (state.tab === 'inspect' && value.sync.state === 'ready') {
-        const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
-        void readInspect(q);
-      }
-      if (value.sync.state !== 'ready') return;
-      const refresh = state.refresh || oldMode !== modeOf() || previous?.sync.syncedAt !== value.sync.syncedAt;
-      state.refresh = false;
-      if (refresh && state.submitted) return find(state.submitted);
-    });
-  }
-
   actions.tab = ({ v }) => {
     if (!tabKeys.some(([id]) => id === v)) return;
     state.tab = v;
     ui.render();
-    if (v === 'notes') return readNotes().catch(ui.fail);
+    if (v === 'notes') return noteList.load().catch(ui.fail);
     if (v === 'inspect') {
       const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
       return readInspect(q);
@@ -200,7 +202,16 @@ export default function (ui) {
     state.busy = true; ui.render();
     return ui.request('POST', '/api/memory/rebuild').then(() => {
       state.refresh = true;
-      return readMemory();
+      const followups = [];
+      if (state.tab === 'inspect') {
+        const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
+        followups.push(readInspect(q));
+      }
+      if (state.submitted) {
+        state.refresh = false;
+        followups.push(find(state.submitted));
+      }
+      return Promise.all(followups);
     }).catch(ui.fail).finally(() => { state.busy = false; ui.render(); });
   };
 
@@ -246,10 +257,11 @@ export default function (ui) {
         const body = { text, title: ui.val('hl-mem-title'), tags: ui.val('hl-mem-tags').split(/[，,]/).map((s) => s.trim()).filter(Boolean) };
         if (note) { body.state = ui.val('hl-mem-state'); body.baseVersion = note.version; }
         else if (ui.val('hl-mem-scope')) body.topicId = ui.val('hl-mem-scope');
-        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) =>
-          Promise.all([readNotes(), readMemory()]).then(() => {
-            if (r.conflict) throw new Error(t('noteConflict', r.note.version));
-          }));
+        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) => {
+          if (r.conflict) {
+            throw new Error(t('noteConflict', r.note.version));   /* the stored note is pushed */
+          }
+        });
       },
     });
   };
@@ -257,24 +269,21 @@ export default function (ui) {
   actions.forget = (d) => {
     ui.dialog({
       title: t('noteDeleteTitle'), text: t('noteDeleteText'), ok: t('delete'), danger: true,
-      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)).then(() => Promise.all([readNotes(), readMemory()])),
+      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)),
     });
   };
 
-  function changed(event) {
-    if (event?.indexed) state.refresh = true;
-    if (ui.shown('memory')) return readMemory().catch(ui.fail);
-  }
-
   return {
     models: { view }, actions, changes,
-    events: { 'memory.changed': changed },
     dispose() {
       ui.search.clear('fts-inspect');
     },
     update() {
       const shown = ui.shown('memory');
-      if (shown && !visible) changed();
+      if (shown && !visible) {
+        void memoryList.load().catch(ui.fail);
+        if (state.tab === 'notes') void noteList.load().catch(ui.fail);
+      }
       visible = shown;
     },
   };

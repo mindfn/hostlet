@@ -1097,7 +1097,8 @@ export interface MemoryNote extends NoteInput {
   replacedBy?: string;
 }
 
-export type NoteItem = MemoryNote & { where: MemoryWhere; path: string; archived: boolean };
+/** A note as listed: its own fields and where it came from. Its topic's title and state come from the topic. */
+export type NoteItem = MemoryNote & { where: MemoryWhere };
 export type NoteRead = NoteItem & { history?: MemoryNote[] };
 
 export type NotePatch = Partial<NoteInput & Pick<MemoryNote, 'state' | 'reason' | 'replacedBy'>> & { baseVersion?: number };

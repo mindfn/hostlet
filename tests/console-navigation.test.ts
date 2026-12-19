@@ -10682,6 +10682,7 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
       engine: { state: 'ready', label: '零模型', tone: 'ok', rows: [{ label: '文档数', value: '17' }] },
     });
     let searchOverride = null;
+    const emitPush = (name, data) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(data) }));
     render = () => {};
     const memory = mountFtsTree({
       shown: () => true, key: id => id, dialog: () => {}, fail: error => { throw error; },
@@ -10694,10 +10695,16 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
       formatTime: hlMsgTime,
       search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
       val,
+      topicPath: hlTopicPath,
+      topicTitle: () => undefined,
+      resource(name, spec) {
+        const shared = hlResource(name, spec);
+        return Object.assign(Object.create(shared), { hold: (inUse) => shared.hold(typeof inUse === 'function' ? inUse : () => true) });
+      },
       async request(method, path, body) {
         calls.push({ method, path, body });
         if (path === '/api/memory') return engineStatus();
-        if (path.startsWith('/api/notes')) return [{ id: 'note_1', title: 'Rule', text: 'Keep it clean', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740000000, archived: false, path: '' }];
+        if (path.startsWith('/api/notes')) return [{ id: 'note_1', title: 'Rule', text: 'Keep it clean', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740000000 }];
         if (path.startsWith('/api/memory/engines/fts-tree/inspect')) {
           return { documents: 17, passages: 20, entities: 5, indexBytes: 4096, edges: { total: 3, byKind: { parent: 1, topic_ref: 0, thread: 2, chat_link: 0 } } };
         }
@@ -10711,14 +10718,20 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
     });
   `);
   const vm = () => JSON.parse(nav.run('JSON.stringify(memory.models.view())'));
-  const tick = () => nav.run('memory.events["memory.changed"]()');
-  await tick();
+  assert.equal(nav.run('Boolean(memory.events?.["memory.changed"])'), false, 'fts-tree no longer listens to legacy memory.changed');
+  nav.run('memory.update()');
+  await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(vm().tabs.map((x: { v: string }) => x.v), ['overview', 'search', 'notes', 'inspect']);
   assert.equal(vm().tab, 'overview');
   assert.equal(vm().showOverview, true);
   assert.ok(vm().syncedAt && vm().syncedAt !== '—');
   assert.ok(vm().rebuiltAt && vm().rebuiltAt !== '—');
   assert.equal(vm().engineRows[0].value, '17');
+
+  // Pushed memory status updates overview in place with ZERO /api/memory refetches.
+  nav.run(`calls.length = 0; emitPush('memory', { op: 'upsert', items: [{ ...engineStatus(), engine: { state: 'ready', label: '零模型', tone: 'ok', rows: [{ label: '文档数', value: '23' }] } }] });`);
+  assert.equal(vm().engineRows[0].value, '23');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), [], 'memory push triggers zero HTTP requests');
 
   await nav.run('memory.actions.tab({ v: "search" })');
   assert.equal(vm().showSearch, true);
@@ -10744,6 +10757,13 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
   assert.equal(vm().showNotes, true);
   assert.equal(vm().notes.length, 1);
   assert.equal(vm().notes[0].title, 'Rule');
+
+  // Pushed notes upsert/remove updates notes tab in place with ZERO /api/notes refetches.
+  nav.run(`calls.length = 0; emitPush('notes', { op: 'upsert', items: [{ id: 'note_2', title: 'New Note', text: 'Fresh', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740005000 }] });`);
+  assert.deepEqual(vm().notes.map((n: { title: string }) => n.title), ['New Note', 'Rule']);
+  nav.run(`emitPush('notes', { op: 'remove', ids: ['note_1'] });`);
+  assert.deepEqual(vm().notes.map((n: { title: string }) => n.title), ['New Note']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), [], 'notes push triggers zero HTTP requests');
 
   await nav.run('memory.actions.tab({ v: "inspect" })');
   assert.equal(vm().showInspect, true);
