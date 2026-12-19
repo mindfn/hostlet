@@ -6464,6 +6464,59 @@ test('a pushed collection keeps changes pushed while a read is on its way, on th
   assert.equal(ids(), '["n4"]');
 });
 
+test('inbox drafts collection applies pushed upsert and remove without refetching, keeps local edits, and rereads on reconnect', async () => {
+  const nav = messageNavigation();
+  const { run } = nav;
+  run(`
+    globalThis.__draftReads = 0;
+    globalThis.__draftList = [{ topicId: 'top_1', revision: 1, text: 'initial', replyTo: null, quote: null, refs: [], updatedAt: 10 }];
+    hlFetch = async (method, path) => {
+      if (path === '/api/drafts') { globalThis.__draftReads++; return globalThis.__draftList; }
+      return [];
+    };
+  `);
+  const draftIds = () => run("JSON.stringify(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'drafts')?.items.map(i => i.topicId) || [])");
+  const draftText = (id: string) => run(`HL.drafts.find(d => d.topicId === ${JSON.stringify(id)})?.text ?? null`);
+
+  // Initial reconnect read hydrates the collection once.
+  noticesReread(nav);
+  await flushConsolePromises();
+  const reads = run('globalThis.__draftReads') as number;
+  assert.equal(draftIds(), '["top_1"]');
+  assert.equal(draftText('top_1'), 'initial');
+
+  // Pushed upsert and remove update inbox drafts with zero additional /api/drafts fetches.
+  pluginPush(nav, 'inbox', 'drafts', {
+    op: 'upsert',
+    items: [{ topicId: 'top_2', revision: 1, text: 'remote draft', replyTo: null, quote: null, refs: [], updatedAt: 20 }],
+  });
+  await flushConsolePromises();
+  assert.equal(draftIds(), '["top_2","top_1"]');
+  assert.equal(run('globalThis.__draftReads'), reads, 'upsert push must not fetch /api/drafts');
+
+  // Local pending edit on top_1 survives an older/unrelated push.
+  run(`HL.drafts.find(d => d.topicId === 'top_1').text = 'local typing'; HL.drafts.find(d => d.topicId === 'top_1').pending = true;`);
+  pluginPush(nav, 'inbox', 'drafts', {
+    op: 'upsert',
+    items: [{ topicId: 'top_1', revision: 1, text: 'older server copy', replyTo: null, quote: null, refs: [], updatedAt: 15 }],
+  });
+  await flushConsolePromises();
+  assert.equal(draftText('top_1'), 'local typing', 'pending local edit is preserved over server push');
+
+  // Removing top_2 via push clears it without fetching.
+  pluginPush(nav, 'inbox', 'drafts', { op: 'remove', ids: ['top_2'] });
+  await flushConsolePromises();
+  assert.equal(draftIds(), '["top_1"]');
+  assert.equal(run('globalThis.__draftReads'), reads, 'remove push must not fetch /api/drafts');
+
+  // Reconnect rereads /api/drafts once.
+  run(`delete HL.drafts.find(d => d.topicId === 'top_1').pending; globalThis.__draftList = [{ topicId: 'top_3', revision: 1, text: 'after reconnect', replyTo: null, quote: null, refs: [], updatedAt: 30 }];`);
+  noticesReread(nav);
+  await flushConsolePromises();
+  assert.equal(run('globalThis.__draftReads'), reads + 1, 'reconnect reads /api/drafts once');
+  assert.equal(draftIds(), '["top_3"]');
+});
+
 test('the inbox reads everything at once through one host operation and leaves notices alone', async () => {
   const nav = messageNavigation();
   const { run } = nav;
