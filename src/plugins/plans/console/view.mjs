@@ -30,31 +30,23 @@ export default function (ui) {
   const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'status', lineage: false, seen: '', dirty: true, jump: null };
   const HL_PLAN_LIST = 'hl-plans';
   const HL_OVERVIEW_LIST = 'hl-sec-plans';
-  const HL_OVERVIEW = { topicId: '', items: null, dirty: true, seq: 0, timer: null };
+  const HL_OVERVIEW = { topicId: '', items: null, dirty: true, seq: 0, timer: null, inflight: null };
   const HL_PLAN_ROW = ui.keyed('hlPlansRow');
   const HL_OVERVIEW_ROW = ui.keyed('hlPlansOverviewRow');
   const HL_PLAN_FULL = new Map();
-  const HL_PLAN_FULL_MARK = new Map();
-  const HL_PLAN_FULL_STRUCT = new Map();
+  const HL_PLAN_FULL_REV = new Map();
   const HL_PLAN_FULL_INFLIGHT = new Map();
   const HL_PLAN_FULL_FAILED = new Map();
-  const HL_TOPIC_TITLES = new Map();
+  const HL_PLAN_REV = new Map();
+  let HL_PLAN_EPOCH = 0;
   const rowSigs = new WeakMap();
-  function syncTopicTitles() {
-    HL_TOPIC_TITLES.clear();
-    for (const tp of ui.topicCatalog()) HL_TOPIC_TITLES.set(tp.id, tp.title);
-  }
-  syncTopicTitles();
   const rowReads = ui.reads('plansRow', {
     name: hlPlanName, path: hlPlanPath,
     enabled: function (id) { return id === 'owner' ? true : ui.member(id)?.enabled !== false; },
   });
+  function planRev(id) { return HL_PLAN_EPOCH + ':' + (HL_PLAN_REV.get(id) || 0); }
   function hlPlanFullFresh(id) {
-    const full = HL_PLAN_FULL.get(id);
-    if (!full) return false;
-    return openState(full.state)
-      ? HL_PLAN_FULL_MARK.get(id) === HL_PLANS_CHANGES
-      : HL_PLAN_FULL_STRUCT.get(id) === HL_PLANS_STRUCT;
+    return HL_PLAN_FULL.has(id) && HL_PLAN_FULL_REV.get(id) === planRev(id);
   }
   function hlPlanResolved(p) { return p && p.summary && hlPlanFullFresh(p.id) ? HL_PLAN_FULL.get(p.id) : p; }
   function rowSigMap(store) {
@@ -63,13 +55,17 @@ export default function (ui) {
     return map;
   }
   function syncOneRow(store, p) {
-    const val = store === HL_PLAN_ROW ? hlPlanResolved(p) : p;
+    const val = hlPlanResolved(p);
     const sigs = rowSigMap(store);
     const sig = JSON.stringify(val);
     if (sigs.get(val.id) !== sig) {
       sigs.set(val.id, sig);
       store.set(val.id, val);
     }
+  }
+  function deleteRow(store, id) {
+    rowSigMap(store).delete(id);
+    store.delete(id);
   }
   function syncRows(store, items) {
     const seen = new Set();
@@ -129,66 +125,123 @@ export default function (ui) {
     return { limited: true, includes: function (p) { return ids.has(p.topicId) || ids.has(p.at); } };
   }
 
-  /* The board fetches the whole list on initial load and structural changes; progress-only pushes refresh only open plans. */
-  let HL_PLANS_TIMER = null, HL_PLANS_READ = 0;
-  /* One rule for the whole list, for the board and everything outside it: a snapshot is current only once a read that
-     began after the latest change has been written. Changes are counted; a read remembers the count it began at. */
-  let HL_PLANS_CHANGES = 0, HL_PLANS_STRUCT = 0, HL_PLANS_SNAPSHOT = -1, HL_PLANS_FULL_DIRTY = true, HL_PLANS_INFLIGHT = null;
-  function hlPlansFresh() { return !!HL_PLANS.items && HL_PLANS_SNAPSHOT === HL_PLANS_CHANGES && !HL_PLANS_FULL_DIRTY; }
-  function hlPlansRead() {
-    const openOnly = !!HL_PLANS.items && !HL_PLANS_FULL_DIRTY;
-    if (HL_PLANS_INFLIGHT && HL_PLANS_INFLIGHT.mark === HL_PLANS_CHANGES && (!HL_PLANS_INFLIGHT.openOnly || openOnly)) {
-      return HL_PLANS_INFLIGHT.promise;
+  /* The board fetches the summary list once on initial load (and on reconnect); host pushes merge incremental rows in place. */
+  let HL_PLANS_TIMER = null, HL_PLANS_READ = 0, HL_PLANS_STALE = true, HL_PLANS_INFLIGHT = null;
+  function hlPlansFresh() { return Array.isArray(HL_PLANS.items) && !HL_PLANS_STALE; }
+  function comparePlans(a, b) {
+    return Number(!!b.pinned) - Number(!!a.pinned) || ((a.trail?.[0]?.at || 0) - (b.trail?.[0]?.at || 0));
+  }
+  function matchesOverview(p, topicId) {
+    return !!topicId && p.state === 'doing' && (p.topicId === topicId || p.at === topicId);
+  }
+  function applyBoardChange(change) {
+    if (!change || !Array.isArray(HL_PLANS.items)) return false;
+    if (change.op === 'replace') {
+      HL_PLANS.items = Array.isArray(change.items) ? change.items.slice() : [];
+      syncRows(HL_PLAN_ROW, HL_PLANS.items);
+      return true;
     }
-    const mark = HL_PLANS_CHANGES, struct = HL_PLANS_STRUCT, read = ++HL_PLANS_READ;
-    const url = openOnly ? '/api/plans?summary=true' : '/api/plans?closed=true&summary=true';
-    const promise = ui.request('GET', url).then(function (items) {
-      if (HL_PLANS_INFLIGHT?.promise === promise) HL_PLANS_INFLIGHT = null;
+    if (change.op === 'remove') {
+      const gone = new Set(change.ids || []);
+      if (!gone.size) return false;
+      const before = HL_PLANS.items.length;
+      HL_PLANS.items = HL_PLANS.items.filter(function (item) { return !gone.has(item.id); });
+      for (const id of gone) deleteRow(HL_PLAN_ROW, id);
+      return HL_PLANS.items.length !== before;
+    }
+    if (change.op === 'upsert') {
+      const incoming = change.items || [];
+      if (!incoming.length) return false;
+      const next = new Map(incoming.map(function (item) { return [item.id, item]; }));
+      HL_PLANS.items = HL_PLANS.items.map(function (item) {
+        const updated = next.get(item.id);
+        if (updated) next.delete(item.id);
+        return updated || item;
+      });
+      for (const item of next.values()) HL_PLANS.items.push(item);
+      for (const item of incoming) syncOneRow(HL_PLAN_ROW, item);
+      return true;
+    }
+    return false;
+  }
+  function applyOverviewChange(change) {
+    const topicId = HL_OVERVIEW.topicId;
+    if (!change || !topicId || !Array.isArray(HL_OVERVIEW.items)) return false;
+    if (change.op === 'replace') {
+      HL_OVERVIEW.items = (change.items || []).filter(function (p) { return matchesOverview(p, topicId); }).sort(comparePlans);
+      syncRows(HL_OVERVIEW_ROW, HL_OVERVIEW.items);
+      return true;
+    }
+    if (change.op === 'remove') {
+      const gone = new Set(change.ids || []);
+      if (!gone.size) return false;
+      const before = HL_OVERVIEW.items.length;
+      HL_OVERVIEW.items = HL_OVERVIEW.items.filter(function (item) { return !gone.has(item.id); });
+      for (const id of gone) deleteRow(HL_OVERVIEW_ROW, id);
+      return HL_OVERVIEW.items.length !== before;
+    }
+    if (change.op === 'upsert') {
+      const incoming = change.items || [];
+      if (!incoming.length) return false;
+      let changed = false;
+      const byId = new Map(HL_OVERVIEW.items.map(function (item) { return [item.id, item]; }));
+      for (const item of incoming) {
+        if (matchesOverview(item, topicId)) {
+          byId.set(item.id, item);
+          syncOneRow(HL_OVERVIEW_ROW, item);
+          changed = true;
+        } else if (byId.delete(item.id)) {
+          deleteRow(HL_OVERVIEW_ROW, item.id);
+          changed = true;
+        }
+      }
+      if (changed) HL_OVERVIEW.items = [...byId.values()].sort(comparePlans);
+      return changed;
+    }
+    return false;
+  }
+  function invalidatePlanDetail(change) {
+    if (!change) return;
+    if (change.op === 'replace') {
+      HL_PLAN_EPOCH++;
+      HL_PLAN_REV.clear();
+      HL_PLAN_FULL.clear();
+      HL_PLAN_FULL_REV.clear();
+      HL_PLAN_FULL_FAILED.clear();
+      return;
+    }
+    const ids = change.op === 'remove'
+      ? (change.ids || [])
+      : change.op === 'upsert'
+        ? (change.items || []).map(function (item) { return item.id; })
+        : [];
+    for (const id of ids) {
+      HL_PLAN_REV.set(id, (HL_PLAN_REV.get(id) || 0) + 1);
+      HL_PLAN_FULL.delete(id);
+      HL_PLAN_FULL_REV.delete(id);
+      HL_PLAN_FULL_FAILED.delete(id);
+    }
+  }
+  function hlPlansRead() {
+    if (HL_PLANS_INFLIGHT && !HL_PLANS_INFLIGHT.stale) return HL_PLANS_INFLIGHT.promise;
+    const read = ++HL_PLANS_READ;
+    const queued = [];
+    const inflight = { read: read, stale: false, queued: queued, promise: null };
+    HL_PLANS_INFLIGHT = inflight;
+    const promise = ui.request('GET', '/api/plans?closed=true&summary=true').then(function (items) {
+      if (HL_PLANS_INFLIGHT === inflight) HL_PLANS_INFLIGHT = null;
       if (read !== HL_PLANS_READ) return HL_PLANS.items;
-      if (openOnly) {
-        if (HL_PLANS_FULL_DIRTY || struct !== HL_PLANS_STRUCT) return hlPlansRead();
-        const prevOpenIds = new Set(), closedItems = [];
-        for (const p of (HL_PLANS.items || [])) {
-          if (openState(p.state)) prevOpenIds.add(p.id);
-          else closedItems.push(p);
-        }
-        const sameOpenSet = items.length === prevOpenIds.size && items.every(function (p) { return prevOpenIds.has(p.id); });
-        if (!sameOpenSet) {
-          HL_PLANS_FULL_DIRTY = true;
-          return hlPlansRead();
-        }
-        HL_PLANS.items = items.concat(closedItems);
-        HL_PLANS_SNAPSHOT = mark;
-        for (const [id, full] of HL_PLAN_FULL) {
-          if (openState(full.state) && HL_PLAN_FULL_MARK.get(id) !== mark) {
-            HL_PLAN_FULL.delete(id);
-            HL_PLAN_FULL_MARK.delete(id);
-            HL_PLAN_FULL_STRUCT.delete(id);
-          }
-        }
-        for (const p of items) syncOneRow(HL_PLAN_ROW, p);
-        return HL_PLANS.items;
-      }
-      HL_PLANS.items = items;
-      HL_PLANS_SNAPSHOT = mark;
-      if (struct === HL_PLANS_STRUCT) HL_PLANS_FULL_DIRTY = false;
-      for (const [id, cachedMark] of HL_PLAN_FULL_MARK) {
-        const full = HL_PLAN_FULL.get(id);
-        const keep = full && (openState(full.state) ? cachedMark === mark : HL_PLAN_FULL_STRUCT.get(id) === struct);
-        if (!keep) {
-          HL_PLAN_FULL.delete(id);
-          HL_PLAN_FULL_MARK.delete(id);
-          HL_PLAN_FULL_STRUCT.delete(id);
-        }
-      }
-      syncRows(HL_PLAN_ROW, items);
-      syncTopicTitles();
+      HL_PLANS.items = Array.isArray(items) ? items : [];
+      for (const change of queued) applyBoardChange(change);
+      HL_PLANS_STALE = false;
+      HL_PLANS.dirty = false;
+      syncRows(HL_PLAN_ROW, HL_PLANS.items);
       return HL_PLANS.items;
     }, function (error) {
-      if (HL_PLANS_INFLIGHT?.promise === promise) HL_PLANS_INFLIGHT = null;
+      if (HL_PLANS_INFLIGHT === inflight) HL_PLANS_INFLIGHT = null;
       throw error;
     });
-    HL_PLANS_INFLIGHT = { mark: mark, openOnly: openOnly, promise: promise };
+    inflight.promise = promise;
     return promise;
   }
   function hlPlanEnsureFull(id, { render = false } = {}) {
@@ -196,26 +249,28 @@ export default function (ui) {
     if (!current) return Promise.resolve(null);
     if (!current.summary) return Promise.resolve(current);
     if (hlPlanFullFresh(id)) return Promise.resolve(HL_PLAN_FULL.get(id));
-    const mark = HL_PLANS_CHANGES, struct = HL_PLANS_STRUCT;
+    const rev = planRev(id);
     const inflight = HL_PLAN_FULL_INFLIGHT.get(id);
-    if (inflight && inflight.mark === mark) return inflight.promise;
+    if (inflight && inflight.rev === rev) return inflight.promise;
     const promise = ui.request('GET', '/api/plans/' + encodeURIComponent(id)).then(function (full) {
       if (HL_PLAN_FULL_INFLIGHT.get(id)?.promise === promise) HL_PLAN_FULL_INFLIGHT.delete(id);
-      if (openState(full.state) ? mark === HL_PLANS_CHANGES : struct === HL_PLANS_STRUCT) {
+      if (planRev(id) === rev) {
         HL_PLAN_FULL.set(id, full);
-        HL_PLAN_FULL_MARK.set(id, mark);
-        HL_PLAN_FULL_STRUCT.set(id, struct);
+        HL_PLAN_FULL_REV.set(id, rev);
         HL_PLAN_FULL_FAILED.delete(id);
         if (HL_PLAN_ROW.peek(id)) syncOneRow(HL_PLAN_ROW, full);
+        if (HL_OVERVIEW_ROW.peek(id)) syncOneRow(HL_OVERVIEW_ROW, full);
         if (render) ui.render();
+      } else if (render && (ui.rowOpen(HL_PLAN_LIST, id) || ui.rowOpen(HL_OVERVIEW_LIST, id))) {
+        return hlPlanEnsureFull(id, { render: true });
       }
       return full;
     }, function (error) {
       if (HL_PLAN_FULL_INFLIGHT.get(id)?.promise === promise) HL_PLAN_FULL_INFLIGHT.delete(id);
-      HL_PLAN_FULL_FAILED.set(id, mark);
+      HL_PLAN_FULL_FAILED.set(id, rev);
       throw error;
     });
-    HL_PLAN_FULL_INFLIGHT.set(id, { mark: mark, promise: promise });
+    HL_PLAN_FULL_INFLIGHT.set(id, { rev: rev, promise: promise });
     return promise;
   }
   function scheduleJumpScroll(jump) {
@@ -230,13 +285,12 @@ export default function (ui) {
       jump.after?.();
     });
   }
-  /* The whole list as it is now, for the editor and prerequisite titles outside the board: waits for the read under way,
-     and reads once more if a change came during it. */
-  function hlPlansEnsureAll(tries = 8) {
+  /* The whole list as it is now, for the editor and prerequisite titles outside the board. */
+  function hlPlansEnsureAll() {
     if (hlPlansFresh()) return Promise.resolve(HL_PLANS.items);
     return hlPlansRead().then(function () {
-      if (hlPlansFresh() || tries <= 1) { ui.render(); return hlPlansFresh() ? HL_PLANS.items : null; }
-      return hlPlansEnsureAll(tries - 1);   // changed again during the read: read again until a snapshot is current
+      ui.render();
+      return hlPlansFresh() ? HL_PLANS.items : null;
     });
   }
   function hlPlansQueue(delay) {
@@ -249,7 +303,6 @@ export default function (ui) {
       if (!ui.shown('plans')) return;
       HL_PLANS.dirty = false;
       hlPlansRead().then(function () {
-        // A read that was superseded, or a snapshot a later change already outdates, leaves revealing to the read after it.
         if (!hlPlansFresh()) return;
         const jump = hlPlansReveal();
         ui.render();
@@ -268,71 +321,54 @@ export default function (ui) {
       if (!topicId || ui.topic()?.id !== topicId || !ui.shown('overview')) return;
       HL_OVERVIEW.dirty = false;
       const seq = ++HL_OVERVIEW.seq;
+      const inflight = { seq: seq, topicId: topicId, queued: [] };
+      HL_OVERVIEW.inflight = inflight;
       ui.request('GET', '/api/plans?topic=' + encodeURIComponent(topicId) + '&state=doing').then(function (items) {
+        if (HL_OVERVIEW.inflight === inflight) HL_OVERVIEW.inflight = null;
         if (seq !== HL_OVERVIEW.seq || ui.topic()?.id !== topicId) return;
-        HL_OVERVIEW.items = items;
-        syncRows(HL_OVERVIEW_ROW, items);
+        HL_OVERVIEW.items = Array.isArray(items) ? items.slice() : [];
+        for (const change of inflight.queued) applyOverviewChange(change);
+        syncRows(HL_OVERVIEW_ROW, HL_OVERVIEW.items);
         ui.render();
-      }, ui.fail);
+      }, function (error) {
+        if (HL_OVERVIEW.inflight === inflight) HL_OVERVIEW.inflight = null;
+        ui.fail(error);
+      });
     }, delay);
   }
-  /* An expanded overview row names prerequisites from the whole list: a change to the plans reads it again (once per burst),
-     not only a redraw of the row. Topic activity alone never reads the whole list for it. */
-  let HL_PLANS_EXPANDED_TIMER = null;
-  function hlPlansExpandedRefresh() {
-    if (HL_PLANS_EXPANDED_TIMER !== null) return;
-    HL_PLANS_EXPANDED_TIMER = setTimeout(function () {
-      HL_PLANS_EXPANDED_TIMER = null;
-      if (ui.shown('plans') || !ui.shown('overview') || !HL_OVERVIEW.items?.some(function (p) {
-        return p.prerequisites?.length && ui.rowOpen(HL_OVERVIEW_LIST, p.id);
-      })) return;
-      hlPlansEnsureAll().catch(ui.fail);
-    }, 250);
-  }
-  function hlPlansChanged() {
-    HL_PLANS_STRUCT++;
-    HL_PLANS_FULL_DIRTY = true;
-    hlListsChanged(true);
-    hlPlansExpandedRefresh();
-  }
-  function hlPlansProgressChanged() {
-    hlListsChanged(true);
-    hlPlansExpandedRefresh();
-  }
-  /* A topic moved into or out of the trash, archived or moved changes which plans are listed: the snapshot is outdated and
-     expanded rows read again. A title rename refreshes what is shown. Plain activity (topics.touch) does nothing. */
-  function hlTopicsChanged(d) {
-    if (!d) { HL_PLANS_STRUCT++; HL_PLANS_FULL_DIRTY = true; hlListsChanged(false); return; }
-    const visibility = !!(d.trashChanged?.length || d.tree);
-    if (visibility) {
-      syncTopicTitles();
-      HL_PLANS_STRUCT++;
-      HL_PLANS_FULL_DIRTY = true;
-      hlListsChanged(true);
-      hlPlansExpandedRefresh();
-      return;
+  function hlPlansPush(change) {
+    if (!change) return;
+    invalidatePlanDetail(change);
+    if (HL_PLANS_INFLIGHT) HL_PLANS_INFLIGHT.queued.push(change);
+    const boardTouched = applyBoardChange(change);
+    if (HL_OVERVIEW.inflight) HL_OVERVIEW.inflight.queued.push(change);
+    const overviewTouched = applyOverviewChange(change);
+    const overviewNeedsPrereqRender = !overviewTouched && boardTouched && ui.shown('overview') && !!HL_OVERVIEW.items?.some(function (p) {
+      return p.prerequisites?.length && ui.rowOpen(HL_OVERVIEW_LIST, p.id);
+    });
+    if ((boardTouched && ui.shown('plans')) || ((overviewTouched || overviewNeedsPrereqRender) && ui.shown('overview'))) {
+      ui.render();
     }
-    if (d.topic?.id) {
-      if (!HL_TOPIC_TITLES.size) syncTopicTitles();
-      const prev = HL_TOPIC_TITLES.get(d.topic.id);
-      HL_TOPIC_TITLES.set(d.topic.id, d.topic.title);
-      if (prev !== undefined && prev !== d.topic.title) {
-        HL_PLANS_STRUCT++;
-        HL_PLANS_FULL_DIRTY = true;
-        hlListsChanged(false);
+  }
+  function hlPlansReconnected() {
+    if (HL_PLANS_READ > 0) {
+      HL_PLANS_STALE = true;
+      HL_PLANS.dirty = true;
+      if (HL_PLANS_INFLIGHT) HL_PLANS_INFLIGHT.stale = true;
+      HL_PLAN_EPOCH++;
+      HL_PLAN_REV.clear();
+      HL_PLAN_FULL.clear();
+      HL_PLAN_FULL_REV.clear();
+      HL_PLAN_FULL_FAILED.clear();
+      if (ui.shown('plans')) hlPlansQueue(0);
+    }
+    if (HL_OVERVIEW.seq > 0) {
+      HL_OVERVIEW.dirty = true;
+      HL_OVERVIEW.inflight = null;
+      if (HL_OVERVIEW.topicId && ui.topic()?.id === HL_OVERVIEW.topicId && ui.shown('overview')) {
+        hlOverviewQueue(HL_OVERVIEW.topicId, 0);
       }
     }
-  }
-  function hlListsChanged(outdated) {
-    if (outdated) {
-      HL_PLANS_CHANGES++;
-      HL_PLAN_FULL_FAILED.clear();
-    }
-    HL_PLANS.dirty = true;
-    HL_OVERVIEW.dirty = true;
-    if (ui.shown('plans')) hlPlansQueue(200);
-    const id = ui.topic()?.id;
-    if (id && ui.shown('overview')) hlOverviewQueue(id, 200);
   }
   function hlPlansReveal() {
     const jump = HL_PLANS.jump;
@@ -482,7 +518,7 @@ export default function (ui) {
     const open = ui.rowOpen(listId, p.id);
     if (open && p.summary) {
       if (hlPlanFullFresh(p.id)) p = HL_PLAN_FULL.get(p.id);
-      else if (HL_PLAN_FULL_FAILED.get(p.id) !== HL_PLANS_CHANGES) hlPlanEnsureFull(p.id, { render: true }).catch(ui.fail);
+      else if (HL_PLAN_FULL_FAILED.get(p.id) !== planRev(p.id)) hlPlanEnsureFull(p.id, { render: true }).catch(ui.fail);
     }
     const progress = p.trail.filter(function (step) { return progressSteps.has(step.what); });
     const latest = progress.at(-1), place = ui.topicTitle(p.at) ?? p.place?.title;
@@ -723,7 +759,6 @@ export default function (ui) {
   }
 
   models.hlPlans = function () {
-    if (!HL_TOPIC_TITLES.size) syncTopicTitles();
     const curRoute = ui.route();
     const topic = curRoute.route === 'chat' && ui.topic(), ls = ui.search.value('plans', { defaultScope: false });
     const detail = curRoute.route === 'plans' ? curRoute.param : null;
@@ -733,7 +768,7 @@ export default function (ui) {
       HL_PLANS.seen = seen;
       if (curRoute.route === 'plans' && HL_PLANS.jump?.id !== detail) HL_PLANS.jump = detail ? { id: detail } : null;
     }
-    const needRead = !hlPlansFresh() || HL_PLANS.dirty;
+    const needRead = (!hlPlansFresh() || HL_PLANS.dirty) && (!HL_PLANS_INFLIGHT || HL_PLANS_INFLIGHT.stale);
     if (needRead && (moved || HL_PLANS_TIMER === null)) {
       hlPlansQueue(0);
     } else if (!needRead && HL_PLANS.jump) {
@@ -795,9 +830,10 @@ export default function (ui) {
     const current = ui.topic();
     const topic = current && ui.topicById(current.id);
     if (!topic) return { visible: false, items: [] };
-    if (HL_OVERVIEW.topicId !== topic.id || (HL_OVERVIEW.dirty && HL_OVERVIEW.timer === null && ui.shown('overview'))) {
+    if (HL_OVERVIEW.topicId !== topic.id || (HL_OVERVIEW.dirty && HL_OVERVIEW.timer === null && !HL_OVERVIEW.inflight && ui.shown('overview'))) {
       if (HL_OVERVIEW.topicId !== topic.id) {
         HL_OVERVIEW.items = null;
+        HL_OVERVIEW.inflight = null;
         syncRows(HL_OVERVIEW_ROW, []);
       }
       hlOverviewQueue(topic.id, 0);
@@ -1151,11 +1187,6 @@ export default function (ui) {
       } });
   };
 
-  function sourceChanged(topicId, id, deleted) {
-    const source = 'chat-' + topicId + '/' + id;
-    const affects = function (items) { return items?.some(function (plan) { return plan.from.message === source; }); };
-    if (deleted || affects(HL_PLANS.items) || affects(HL_OVERVIEW.items)) hlPlansChanged();
-  }
   return {
     models, actions, inputs, changes,
     /* An item address beside a conversation asks the workbench panel to reveal that plan. */
@@ -1171,7 +1202,10 @@ export default function (ui) {
         }
         return;
       }
-      if (item !== 'attention' && !hlPlan(item)) HL_PLANS_FULL_DIRTY = true;
+      if (item !== 'attention' && !hlPlan(item)) {
+        HL_PLANS_STALE = true;
+        if (HL_PLANS_INFLIGHT) HL_PLANS_INFLIGHT.stale = true;
+      }
       HL_PLANS.dirty = true;
       if (ui.shown('plans')) hlPlansQueue(0);
     },
@@ -1180,22 +1214,19 @@ export default function (ui) {
       if (id && ui.shown('overview') && (HL_OVERVIEW.topicId !== id || (HL_OVERVIEW.dirty && HL_OVERVIEW.timer === null))) {
         if (HL_OVERVIEW.topicId !== id) {
           HL_OVERVIEW.items = null;
+          HL_OVERVIEW.inflight = null;
           syncRows(HL_OVERVIEW_ROW, []);
         }
         hlOverviewQueue(id, 0);
       }
     },
     events: {
-      'plans.changed': hlPlansChanged,
-      'message.changed'({ message }) { sourceChanged(message.topicId, message.id); },
-      'message.deleted'({ topicId, id }) { sourceChanged(topicId, id, true); },
-      'topic.updated': hlTopicsChanged,
-      'plans.progress': hlPlansProgressChanged
+      plans: hlPlansPush,
+      'push.connected': hlPlansReconnected,
     },
     dispose() {
       clearTimeout(HL_PLANS_TIMER);
       clearTimeout(HL_OVERVIEW.timer);
-      clearTimeout(HL_PLANS_EXPANDED_TIMER);
     }
   };
 }

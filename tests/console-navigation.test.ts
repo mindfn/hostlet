@@ -19121,10 +19121,10 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'topic switch on fresh snapshot must not refetch /api/plans');
 
-  // Plain topic.updated (topics.touch) with unchanged title triggers ZERO refetches.
-  nav.run("PLUG_INDEX.get('plans').ui.events['topic.updated']({ topic: { id: 'top_b', title: '主题乙' } });");
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'topics.touch must not refetch /api/plans');
+  // Plain topic.updated is ignored by plans view (no refetch); plans pushes update renamed rows in place with zero fetches.
+  assert.equal(nav.run("Boolean(PLUG_INDEX.get('plans').ui.events['topic.updated'])"), false, 'plans no longer refetches on topic.updated');
+  assert.equal(nav.run("Boolean(PLUG_INDEX.get('plans').ui.events['plans.changed'])"), false, 'plans no longer listens to legacy plans.changed');
+  assert.equal(nav.run("Boolean(PLUG_INDEX.get('plans').ui.events['plans.progress'])"), false, 'plans no longer listens to legacy plans.progress');
 
   // Deep-jumping to plan #43 opens its row (the shared list always draws its open row) and lazy-loads only its detail.
   nav.run("PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_43' });");
@@ -19145,13 +19145,18 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_02']);
   assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'plan-description')?.value"), '详细正文 #2');
 
-  // Renaming a topic DOES refresh the board.
-  nav.run("__fetches.length = 0; PLUG_INDEX.get('plans').ui.events['topic.updated']({ topic: { id: 'top_b', title: '主题乙（改名）' } });");
-  await new Promise((resolve) => setTimeout(resolve, 260));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+  // A pushed upsert updates the row in place with ZERO /api/plans refetches.
+  nav.run(`__fetches.length = 0; PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{
+    id: 'plan_43', title: '规划项 #43（已更名）', state: 'done', topicId: 'top_b', topic: '主题乙（改名）',
+    source: '出处 #43', from: { message: 'chat-top_b/msg_43' }, jump: { kind: 'receipt', url: 'chat-top_b/msg_43' },
+    prerequisites: [], summary: true, trail: [{ at: 1043, by: 'mem_ann', what: 'noted' }, { at: 2043, by: 'mem_ann', what: 'done', why: '完成 #43' }],
+  }] });`);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'plans push updates board in place without refetching /api/plans');
+  assert.equal(nav.run("VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === 'plan_43')?.title"), '规划项 #43（已更名）');
 });
 
-test('ws.plans refreshes only open plans on plans.progress while preserving closed plans and cached closed details', async () => {
+test('ws.plans and overview merge incremental plans pushes in place, preserve untouched full caches, replay in-flight pushes, and reread on reconnect', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
@@ -19164,7 +19169,7 @@ test('ws.plans refreshes only open plans on plans.progress while preserving clos
     const openPlan = {
       id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', topic: '主题甲', at: 'top_a',
       source: '出处', from: { message: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
-      prerequisites: [], assignee: 'mem_ann', activity: { kind: 'advancing', reason: 'unread' }, summary: true,
+      prerequisites: [], assignee: 'mem_ann', activity: { kind: 'waiting', reason: 'unread' }, summary: true,
       trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
     };
     const closedPlan = {
@@ -19175,12 +19180,17 @@ test('ws.plans refreshes only open plans on plans.progress while preserving clos
     };
     const closedFull = { ...closedPlan, summary: undefined, description: '已结项完整正文' };
     globalThis.__openState = openPlan;
+    globalThis.__closedState = closedPlan;
     globalThis.__openList = [openPlan];
     globalThis.__fetches = [];
+    globalThis.__holdBoard = null;
     hlFetch = (method, path) => {
       globalThis.__fetches.push(method + ' ' + path);
-      if (method === 'GET' && path === '/api/plans?closed=true&summary=true') return Promise.resolve([...globalThis.__openList, closedPlan]);
-      if (method === 'GET' && path === '/api/plans?summary=true') return Promise.resolve([...globalThis.__openList]);
+      if (method === 'GET' && path === '/api/plans?closed=true&summary=true') {
+        if (globalThis.__holdBoard) return new Promise((resolve) => { globalThis.__holdBoard = () => resolve([...globalThis.__openList, closedPlan]); });
+        return Promise.resolve([...globalThis.__openList, closedPlan]);
+      }
+      if (method === 'GET' && path === '/api/plans?topic=top_a&state=doing') return Promise.resolve([...globalThis.__openList]);
       if (method === 'GET' && path === '/api/plans/plan_closed') return Promise.resolve(closedFull);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
@@ -19197,11 +19207,11 @@ test('ws.plans refreshes only open plans on plans.progress while preserving clos
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_closed']);
 
-  // plans.progress fetches ONLY GET /api/plans?summary=true (no closed=true!), updates open signal, and preserves closed plan & its full detail cache!
-  nav.run("__fetches.length = 0; __openList = [{ ...__openState, activity: { kind: 'advancing', reason: 'turn' } }]; PLUG_INDEX.get('plans').ui.events['plans.progress']({});");
-  await new Promise((r) => setTimeout(r, 260));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true']);
-  const afterProgress = JSON.parse(nav.run(`JSON.stringify((() => {
+  // Incremental upsert updates openPlan in place with ZERO HTTP fetches, preserving closedPlan & its full detail cache!
+  nav.run("__fetches.length = 0; PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{ ...__openState, activity: { kind: 'advancing', reason: 'turn' } }] });");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'plans upsert triggers zero GET requests');
+  const afterUpsert = JSON.parse(nav.run(`JSON.stringify((() => {
     const vmClosed = VM['plugin:plans/hlPlans']();
     A['plugin:plans/hlPlansState']({ v: 'doing' });
     const vmDoing = VM['plugin:plans/hlPlans']();
@@ -19210,23 +19220,36 @@ test('ws.plans refreshes only open plans on plans.progress while preserving clos
       doingRunning: vmDoing.groups[0]?.items[0]?.running,
     };
   })())`));
-  assert.equal(afterProgress.closedCount, 1, 'closed plans stay intact after open-only progress refresh');
-  assert.equal(afterProgress.doingRunning, true, 'open plan live signal updated from open-only refresh');
+  assert.equal(afterUpsert.closedCount, 1, 'closed plans stay intact after open upsert');
+  assert.equal(afterUpsert.doingRunning, true, 'open plan live signal updated in place from upsert');
 
-  // Re-reading expanded closed plan does NOT re-fetch GET /api/plans/plan_closed after plans.progress.
+  // Re-reading expanded closed plan does NOT re-fetch GET /api/plans/plan_closed after unrelated plan upsert.
   nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); VM['plugin:plans/hlPlans']().groups[0].items[0];");
   await new Promise((r) => setTimeout(r, 30));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'expanded closed plan detail stays cached across plans.progress');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'untouched expanded closed plan stays cached');
 
-  // If the open set changed before plans.changed arrived, plans.progress falls back cleanly to a full refresh.
-  nav.run("__fetches.length = 0; __openList = []; PLUG_INDEX.get('plans').ui.events['plans.progress']({});");
-  await new Promise((r) => setTimeout(r, 260));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true', 'GET /api/plans?closed=true&summary=true']);
+  // Topic overview merges incremental upsert/remove in place with zero refetches.
+  nav.run("__fetches.length = 0; S.panel = 'overview'; VM['plugin:plans/hlPlansOverview']();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?topic=top_a&state=doing']);
+  nav.run("__fetches.length = 0; PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{ ...__openState, title: '概览热更标题' }] });");
+  assert.equal(nav.run("VM['plugin:plans/hlPlansOverview']().items[0]?.title"), '概览热更标题');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'overview upsert triggers zero GET requests');
 
-  // Structural plans.changed always performs a full refresh.
-  nav.run("__fetches.length = 0; __openList = [__openState]; PLUG_INDEX.get('plans').ui.events['plans.changed']({ topicIds: ['top_a'] });");
-  await new Promise((r) => setTimeout(r, 260));
+  // Removing openPlan via push clears it from both overview and board without fetching.
+  nav.run("PLUG_INDEX.get('plans').ui.events.plans({ op: 'remove', ids: ['plan_open'] });");
+  assert.equal(nav.run("VM['plugin:plans/hlPlansOverview']().visible"), false, 'removed plan leaves overview');
+  nav.run("S.panel = 'plans'; A['plugin:plans/hlPlansState']({ v: 'doing' });");
+  assert.equal(nav.run("VM['plugin:plans/hlPlans']().groups.length"), 0, 'removed plan leaves board');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'plans remove triggers zero GET requests');
+
+  // Reconnect triggers a single fresh board read and replays any push that arrived while the read was in flight.
+  nav.run("__fetches.length = 0; __holdBoard = true; PLUG_INDEX.get('plans').ui.events['push.connected']();");
+  await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+  nav.run("PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{ ...__openState, title: '在途重放标题' }] }); __holdBoard();");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nav.run("VM['plugin:plans/hlPlans']().groups[0]?.items[0]?.title"), '在途重放标题', 'in-flight push replayed over reconnect snapshot');
 });
 
 test('empty replies keep ordinary message actions, their address and a zero-step link in both views', () => {

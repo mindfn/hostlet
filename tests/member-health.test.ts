@@ -163,10 +163,13 @@ test('member cards, the real plan board and batch handoff share the settled atte
   const planPath = '/api/topics/' + a.id + '/plans';
   const plan = await api<Plan>(t, 'POST', planPath, { title: 'Assigned work', message: source.id });
   const pushes: unknown[] = [];
-  const watch = t.watchPush('plans.progress', (event) => pushes.push(event));
+  const watch = t.watchPush('plans', (event) => pushes.push(event));
   await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: a.id, member: ann.id });
   const first = await failure(t, a, ann);
-  assert.ok(pushes.length, 'the board was invalidated by real member and turn events');
+  await until(() => pushes.some((event) => {
+    const change = event as { op?: string; items?: { id: string; activity?: { kind?: string } }[] };
+    return change.op === 'upsert' && change.items?.some((item) => item.id === plan.id && item.activity?.kind === 'blocked');
+  }), 'the board received incremental blocked plan push from real member and turn events');
   const board = async () => (await api<Plan[]>(t, 'GET', '/api/plans')).find((entry) => entry.id === plan.id)!;
   assert.equal((await board()).activity?.kind, 'blocked');
   assert.equal((await board()).activity?.detail, first.error);

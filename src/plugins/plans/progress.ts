@@ -919,9 +919,11 @@ export function watchPlanProgress(
     hasPendingWaitCard?(plan: Plan): boolean;
     /** Plans whose turn has come: noted, with an arrangement, and ready/due. */
     ready?(plans: { topic: Topic; plan: Plan; rule: 'ready' | 'due' }[]): void;
+    /** Plans whose live progress signals changed (added, updated, or cleared). */
+    onSignalsChanged?(planIds: string[]): void;
   },
 ): ProgressTracker {
-  const notices = ctx.get('notices'), push = ctx.get('push'), i18n = ctx.get('i18n');
+  const notices = ctx.get('notices'), i18n = ctx.get('i18n');
   const members = ctx.get('members'), topics = ctx.get('topics'), a2a = ctx.get('a2a');
   ctx.effect(i18n.register('plansAttention', noticePacks));
 
@@ -931,7 +933,7 @@ export function watchPlanProgress(
   const topicChannelSig = new Map<string, string>();
   let clock: NodeJS.Timeout | undefined;
   let pendingImmediate: NodeJS.Immediate | undefined;
-  let lastSignals: string | undefined;
+  let lastSignalById = new Map<string, string>();
   let lastDoneVersion = -1;
   let dirtyAll = true;
   const dirtyTopics = new Set<string>();
@@ -1100,11 +1102,19 @@ export function watchPlanProgress(
 
     const items = active.map(({ topic, plan }) => ({ topic, plan, ...observations.get(plan.id)!.obs }));
     hasInitialized = true;
-    const signals = JSON.stringify(items.map(({ plan, signals }) => [plan.id, signals]));
-    if (signals !== lastSignals) {
-      lastSignals = signals;
-      push.send('plans.progress', {});
+    const nextSignalById = new Map<string, string>();
+    for (const { plan, signals } of items) {
+      nextSignalById.set(plan.id, JSON.stringify(signals));
     }
+    const changedIds: string[] = [];
+    for (const [id, sig] of nextSignalById) {
+      if (lastSignalById.get(id) !== sig) changedIds.push(id);
+    }
+    for (const id of lastSignalById.keys()) {
+      if (!nextSignalById.has(id)) changedIds.push(id);
+    }
+    lastSignalById = nextSignalById;
+    if (changedIds.length) update.onSignalsChanged?.(changedIds);
     const ready = items.flatMap(({ topic, plan, signals }) => plan.state === 'later' && plan.dispatch
       && !dispatchTargetArchived(topics, topic, plan.dispatch) && signals.laterBucket === 'ready'
       ? [{ topic, plan, rule: signals.ready ? 'ready' as const : 'due' as const }] : []);

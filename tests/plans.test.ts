@@ -217,28 +217,48 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
   await t.close();
 });
 
-test('noting, changing, starting or mentioning a plan tells the console its topic’s plans changed', async () => {
+test('noting, changing, starting or mentioning a plan emits internal plans.changed and pushes incremental summary rows', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.a2a.hold(true);
   const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处', defaultMember: ann.id })];
   const changed: string[][] = [];
-  t.watchPush('plans.changed', (event) => changed.push((event as { topicIds: string[] }).topicIds.sort()));
+  const legacyPushes: string[] = [];
+  const planPushes: { op: string; items?: { id: string; pinned?: boolean; state?: string; at?: string }[]; ids?: string[] }[] = [];
+  const offInternal = t.host.runtime._listen('plans.changed', (event) => changed.push((event as { topicIds: string[] }).topicIds.slice().sort()));
+  const offLegacyChanged = t.watchPush('plans.changed', () => legacyPushes.push('plans.changed'));
+  const offLegacyProgress = t.watchPush('plans.progress', () => legacyPushes.push('plans.progress'));
+  const offPlans = t.watchPush('plans', (event) => planPushes.push(event as typeof planPushes[number]));
   const id = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '一件事', doc: summaryDoc(home) })).body.id as string;
   assert.equal(address.item('plans', id), `plans/${id}`);
   assert.equal(address.page('plans'), 'plans');
   assert.deepEqual(changed.splice(0), [[home.id]], 'noting');
+  await until(() => planPushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === id)), 'noting pushes upsert');
+  planPushes.length = 0;
 
   assert.equal((await api(t, 'PATCH', `/api/plans/${id}`, { pinned: true })).status, 200);
   assert.deepEqual(changed.splice(0), [[home.id]], 'changing');
+  await until(() => planPushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === id && item.pinned)), 'changing pushes upsert');
+  planPushes.length = 0;
+
   assert.equal((await api(t, 'POST', `/api/plans/${id}/start`, { topic: other.id })).status, 200);
   assert.deepEqual(changed.splice(0), [[home.id, other.id].sort()], 'starting, without counting the hand-off or the plugin line as mentions');
+  await until(() => planPushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === id && item.state === 'doing' && item.at === other.id)), 'starting pushes upsert');
+  planPushes.length = 0;
 
   const talk = t.messages.publish({ topicId: other.id, from: { kind: 'member', id: 'owner' }, content: `${id} 这条现在做合适吗？另外 plan_nothing 是什么` });
   assert.deepEqual(changed.splice(0), [[home.id, other.id].sort()], 'a mention changes the plan where it is kept');
+  await until(() => planPushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === id)), 'mention pushes upsert');
+  planPushes.length = 0;
+
   t.messages.publish({ topicId: other.id, from: { kind: 'member', id: 'owner' }, content: '和规划无关的一句' });
   assert.deepEqual(changed, [], 'an unrelated message has no effect');
   assert.deepEqual(kept(t, home.id)[0]!.trail.filter((step) => step.what === 'mentioned').map((step) => [step.by, step.where]), [['owner', `chat-${other.id}/${talk.id}`]]);
+  assert.deepEqual(legacyPushes, [], 'legacy plans.changed and plans.progress are not sent to consoles');
+  offInternal();
+  offLegacyChanged();
+  offLegacyProgress();
+  offPlans();
   await t.close();
 });
 
@@ -395,7 +415,7 @@ test('one edit starts a plan on the selected arrangement and a new child links b
   const second = (await note('新建子题执行')).body.id;
   const changes: string[][] = [];
   t.a2a.hold(true);
-  ctx.after(t.watchPush('plans.changed', (event) => changes.push((event as { topicIds: string[] }).topicIds.sort())));
+  ctx.after(t.host.runtime._listen('plans.changed', (event) => changes.push((event as { topicIds: string[] }).topicIds.slice().sort())));
   const count = t.topics.list().length;
 
   const startExisting = await api(t, 'PATCH', `/api/plans/${first}`, {
@@ -3070,9 +3090,10 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   const externalWork = t.topics.create({ title: 'Separate Branch Work' });
   const push = t.host.runtime.get('push');
   const origSend = push.send.bind(push);
-  let progressPushes = 0;
+  let planPushes = 0;
   ctx.mock.method(push, 'send', (event: string, data: unknown, client?: string) => {
-    if (event === 'plans.progress') progressPushes++;
+    if (event === 'plans') planPushes++;
+    assert.notEqual(event, 'plans.progress', 'legacy plans.progress must not be pushed');
     return origSend(event, data, client);
   });
   const notices = t.host.runtime.get('notices');
@@ -3097,12 +3118,12 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   await api(t, 'PATCH', `/api/plans/${planB.id}`, { state: 'later', why: '暂缓', when: resumeAt });
 
   const workMsgsBefore = t.messages.page(work.id, { limit: 50 }).length;
-  const pushesBefore = progressPushes;
+  const pushesBefore = planPushes;
 
   // Archive ONLY the work topic while home remains active.
   t.topics.archive(work.id);
-  await until(() => progressPushes > pushesBefore && !attentionFor(planA.id),
-    'archiving work topic immediately pushes plans.progress and clears inbox attention');
+  await until(() => planPushes > pushesBefore && !attentionFor(planA.id),
+    'archiving work topic immediately pushes plans update and clears inbox attention');
 
   // History remains readable from both home and archived work, without false blocked/unavailable signal.
   const archivedAFromHome = await read(planA.id, `?topic=${home.id}`);
@@ -3120,9 +3141,9 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   assert.equal(attentionFor(planA.id), undefined, 'no inbox attention recreated while work is archived');
 
   // Unarchiving work restores normal evaluation: Plan B auto-starts and notifies Ann.
-  const pushesBeforeUnarchive = progressPushes;
+  const pushesBeforeUnarchive = planPushes;
   t.topics.unarchive(work.id);
-  await until(() => progressPushes > pushesBeforeUnarchive, 'unarchiving pushes plans.progress');
+  await until(() => planPushes > pushesBeforeUnarchive, 'unarchiving pushes plans update');
   await until(() => kept(t, home.id).find((p) => p.id === planB.id)?.state === 'doing', 'scheduled plan auto-starts after work is unarchived');
   assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(planB.id)),
     'restarted plan hands off to assignee after work is unarchived');
@@ -3132,9 +3153,9 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   await api(t, 'POST', `/api/plans/${planC.id}/start`, { topic: externalWork.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
   await until(() => !!attentionFor(planC.id)?.text.includes('Home-archived plan'), 'attention shown while home is active');
-  const pushesBeforeHomeArchive = progressPushes;
+  const pushesBeforeHomeArchive = planPushes;
   t.topics.archive(home.id);
-  await until(() => progressPushes > pushesBeforeHomeArchive && !attentionFor(planC.id),
+  await until(() => planPushes > pushesBeforeHomeArchive && !attentionFor(planC.id),
     'archiving home silences plan working in another active topic and clears attention');
   const archivedC = await read(planC.id, `?topic=${externalWork.id}`);
   assert.ok(archivedC, 'plan history remains readable when home is archived');
@@ -3360,14 +3381,20 @@ test('scoped progress evaluation ignores unrelated topic read/touch churn and as
   assert.equal(initial.activity?.kind, 'advancing');
   assert.equal(initial.activity?.reason, 'unread');
 
-  let progressBroadcasts = 0;
+  let planBroadcasts = 0;
+  let lastUpsert: { id: string; activity?: { kind?: string; reason?: string } } | undefined;
   const origSend = t.host.runtime.get('push').send.bind(t.host.runtime.get('push'));
   t.host.runtime.get('push').send = ((event: string, payload: unknown) => {
-    if (event === 'plans.progress') progressBroadcasts++;
+    assert.notEqual(event, 'plans.progress', 'legacy plans.progress must not be pushed');
+    if (event === 'plans') {
+      planBroadcasts++;
+      const change = payload as { op?: string; items?: { id: string; activity?: { kind?: string; reason?: string } }[] };
+      if (change.op === 'upsert') lastUpsert = change.items?.find((item) => item.id === created.id);
+    }
     return origSend(event, payload);
   }) as typeof origSend;
 
-  // Unrelated topic message, mark-read, and touch must not broadcast plans.progress.
+  // Unrelated topic message, mark-read, and touch must not broadcast plans updates.
   const chat = t.messages.publish({ topicId: unrelated.id, from: byOwner, content: '普通消息' });
   assert.ok(chat.id);
   const readRes = await api(t, 'POST', `/api/topics/${unrelated.id}/read`, {});
@@ -3375,11 +3402,13 @@ test('scoped progress evaluation ignores unrelated topic read/touch churn and as
   t.topics.touch(unrelated.id);
   t.topics.touch(home.id);
   await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(progressBroadcasts, 0, 'unrelated channel/touch events must not emit redundant plans.progress');
+  assert.equal(planBroadcasts, 0, 'unrelated channel/touch events must not emit redundant plans pushes');
 
-  // Marking the work topic message read by Ann changes the work topic's unread state -> incremental evaluation updates immediately.
+  // Marking the work topic message read by Ann changes the work topic's unread state -> incremental evaluation pushes updated summary row immediately.
   t.a2a.markRead(home.id, ann.id);
-  await until(() => progressBroadcasts >= 1, 'work topic unread change broadcasts plans.progress incrementally');
+  await until(() => planBroadcasts >= 1, 'work topic unread change broadcasts plans upsert incrementally');
+  assert.equal(lastUpsert?.id, created.id);
+  assert.notEqual(lastUpsert?.activity?.reason, 'unread', 'pushed summary row reflects updated live signals');
   const updated = (await api(t, 'GET', `/api/plans/${created.id}`)).body;
   assert.notEqual(updated.activity?.reason, 'unread', 'GET /api/plans/:id reflects updated live signals');
 
@@ -4527,4 +4556,74 @@ test('legacy pending confirmation card without waiting.accept is auto-closed on 
   const afterStructured = (await api(t, 'GET', `/api/plans/${structuredId}`)).body;
   assert.equal(afterStructured.handler, 'owner');
   assert.equal(afterStructured.waiting?.on, 'owner');
+});
+
+test('plans push sends incremental GET /api/plans?closed=true&summary=true rows without whole-board replace or legacy signals', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const parent = t.topics.create({ title: '父主题' });
+  const child = t.topics.create({ title: '子主题', parentId: parent.id });
+  const emptyTopic = t.topics.create({ title: '无规划主题' });
+  const srcMsg = t.messages.publish({ topicId: child.id, from: { kind: 'member', id: ann.id }, content: '原始需求消息' });
+
+  type PlanPush = { op: 'replace' | 'upsert' | 'remove'; items?: Record<string, unknown>[]; ids?: string[] };
+  const pushes: PlanPush[] = [];
+  const legacy: string[] = [];
+  ctx.after(t.watchPush('plans', (event) => pushes.push(JSON.parse(JSON.stringify(event)) as PlanPush)));
+  ctx.after(t.watchPush('plans.changed', () => legacy.push('plans.changed')));
+  ctx.after(t.watchPush('plans.progress', () => legacy.push('plans.progress')));
+  const summaryRows = async () => (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
+  const drain = () => pushes.splice(0, pushes.length);
+
+  // Create prerequisite plan and dependent plan: pushed upsert rows match GET /api/plans?closed=true&summary=true verbatim.
+  const preId = (await api(t, 'POST', `/api/topics/${child.id}/plans`, { title: '前置任务', message: srcMsg.id })).body.id as string;
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId)), 'preId upsert');
+  const firstPush = drain().findLast((p) => p.op === 'upsert')!;
+  assert.deepEqual(firstPush.items, (await summaryRows()).filter((r) => r.id === preId));
+
+  const depId = (await api(t, 'POST', `/api/topics/${parent.id}/plans`, {
+    title: '后置任务', doc: summaryDoc(parent), prerequisites: [preId],
+  })).body.id as string;
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === depId)), 'depId upsert');
+  drain();
+
+  // Completing prerequisite pushes BOTH the completed plan and the dependent plan whose ready flag flipped.
+  assert.equal((await api(t, 'PATCH', `/api/plans/${preId}`, { state: 'done', why: '完成前置' })).status, 200);
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === depId && item.ready === true)),
+    'completing prerequisite pushes ready dependent plan');
+  const doneBatch = drain().flatMap((p) => (p.op === 'upsert' ? p.items ?? [] : []));
+  assert.ok(doneBatch.some((item) => item.id === preId && item.state === 'done'));
+  assert.ok(doneBatch.some((item) => item.id === depId && item.ready === true));
+  const afterDoneRows = await summaryRows();
+  assert.deepEqual(doneBatch.findLast((item) => item.id === depId), afterDoneRows.find((r) => r.id === depId));
+
+  // Renaming an empty topic emits zero pushes; renaming parent upserts only plans in its subtree.
+  t.topics.update(emptyTopic.id, { title: '无规划主题改名' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(drain(), [], 'renaming topic without plans emits zero pushes');
+
+  t.topics.update(parent.id, { title: '父主题改名' });
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId)), 'subtree rename pushes');
+  const renameItems = drain().flatMap((p) => (p.op === 'upsert' ? p.items ?? [] : []));
+  assert.equal(renameItems.find((item) => item.id === preId)?.topic, '父主题改名 › 子主题');
+  assert.equal(renameItems.find((item) => item.id === depId)?.topic, '父主题改名');
+
+  // Deleting a plan's source message pushes an upsert with sourceDeleted: true.
+  assert.equal((await api(t, 'DELETE', `/api/messages/${srcMsg.id}`)).status, 200);
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId && item.sourceDeleted === true)),
+    'deleting source message pushes updated plan row');
+  drain();
+
+  // Trashing child removes preId; restoring child upserts preId back (never whole-board replace).
+  t.topics.remove(child.id);
+  await until(() => pushes.some((p) => p.op === 'remove' && p.ids?.includes(preId)), 'trashing home topic removes its plans');
+  drain();
+
+  t.topics.restore(child.id);
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId)), 'restoring home topic upserts its plans');
+  const restoreBatch = drain();
+  assert.equal(restoreBatch.some((p) => p.op === 'replace'), false, 'never pushes whole-board replace');
+  assert.deepEqual(legacy, [], 'no legacy plans.changed or plans.progress sent to consoles');
 });
