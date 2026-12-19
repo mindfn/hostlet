@@ -13221,7 +13221,7 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
     const confirmation = pendingStatus;
     pendingStatus = null;
     deferStatus = false;
-    PLUG_INDEX.get('keys').ui.events['keys.login_changed']({ id: 'account_a' });
+    PLUG_INDEX.get('keys').ui.events['keys.status']({ op: 'upsert', items: [{ id: 'account_a', loggedIn: true, quota: false, canLogin: true }] });
     confirmation.resolve({ loggedIn: true, quota: false, canLogin: true });
     await done;
   })()`);
@@ -13302,7 +13302,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
       if (path === '/api/keys/key_openai/status') return Promise.resolve({ quotaMember: 'm_codex_key' });
       if (path === '/api/keys/account_w/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: true });
       if (path === '/api/keys/account_c/status') return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
-      if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
+      if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
       if (path === '/api/adapters') {
         return Promise.resolve([
           { name: 'codex', title: 'Codex', memberTemplate: { name: 'Dex', avatarPath: '/avatars/codex.svg' }, capabilities: { detect: true, quota: true, command: 'codex', keys: ['openai-responses'] }, detected: { installed: true, version: 'codex-cli 0.42.0' } },
@@ -13433,8 +13433,9 @@ test('keys page shows local defaults and managed accounts together with deduplic
       { id: 'account_w', name: 'Work', adapter: 'claude', adapterTitle: 'Claude', method: 'login', methodName: '浏览器登录', dir: '/profiles/work', icon: '/clients/claude.svg', color: '#C96A4B' },
       { id: 'account_c', name: 'Codex Work', adapter: 'codex', adapterTitle: 'Codex', method: 'login', methodName: '浏览器登录', dir: '/profiles/codex-work', icon: '/clients/codex.svg', color: '#123C34' }
     );
-    S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';`);
-  await nav.run("A['plugin:keys/readQuotaAccounts']()");
+    S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';
+    for (const [e, l] of HL_CORE_LISTENERS) if (e === 'keys') l({ data: JSON.stringify({ op: 'upsert', items: __extraKeys }) });`);
+  await new Promise((r) => setTimeout(r, 10));
   await new Promise((r) => setTimeout(r, 10));
   const together = nav.run("pdlView('page.keys')") as string;
   assert.match(together, /Work/);
@@ -13512,7 +13513,7 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path.endsWith('/status') && statusRows[path.split('/')[3]]) return Promise.resolve({ ...statusRows[path.split('/')[3]] });
       if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve({});
+      if (path === '/api/keys/tiers') return Promise.resolve([]);
       if (path === '/api/keys/accounts/clients') return Promise.resolve([
         { name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] },
         { name: 'claude', title: 'Claude Code', methods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] },
@@ -13610,7 +13611,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (path === '/api/adapters') return Promise.reject(new Error('aggregate unavailable'));
       if (path === '/api/keys') return Promise.resolve(keys.slice());
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
+      if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
       if (path === '/api/keys/account_good/status') {
         if (goodReleased) return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
         return new Promise((resolve) => { releaseGood = () => resolve({ loggedIn: true, quota: true, canLogin: true }); });
@@ -13658,7 +13659,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.equal(ready.accounts[0].remove, true, 'managed accounts keep the delete button even when members reference them');
   assert.equal(ready.accounts[1].quotaNote, '这一行暂不可用：bad probe');
   assert.match(ready.accounts[0].sub, /Pro/);
-  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.tiers_changed']({ key: 'account_good', tier: '' })`);
+  corePush(nav, 'keys.tiers', { op: 'remove', ids: ['account_good'] });
   const clearedTier = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.doesNotMatch(clearedTier.accounts[0].sub, /Pro/);
 
@@ -13712,6 +13713,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.deepEqual(deleting, { pending: true, busy: true }, 'the confirm dialog stays open with a busy OK button while deleting');
   await nav.run('__deleting');
   assert.equal(nav.run('S.dialog'), null, 'the confirm dialog closes after the delete finishes');
+  corePush(nav, 'keys', { op: 'remove', ids: ['account_good'] });   /* the host pushes the list without the deleted row */
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__toasts)') as string), [
     '客户端注销未成功，已直接清理本地凭据文件',
     '客户端注销未成功，已直接清理本地目录与登记',
@@ -13767,7 +13769,7 @@ test('ops quotas uses the credential list and keeps editable subscription notes'
       if (method === 'POST') __posts.push({ path, body });
       if (path === '/api/keys') return Promise.resolve([]);
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve(method === 'POST' ? { key: body.key, tier: body.tier } : { codex: '5x' });
+      if (path === '/api/keys/tiers') return Promise.resolve(method === 'POST' ? { key: body.key, tier: body.tier } : [{ key: 'codex', tier: '5x' }]);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
@@ -13792,6 +13794,7 @@ test('ops quotas uses the credential list and keeps editable subscription notes'
   await nav.run('(() => { const on = S.dialog.on; S.dialog = null; return on(); })()');
   const tierPost = JSON.parse(nav.run("JSON.stringify(__posts.find((post) => post.path === '/api/keys/tiers'))") as string);
   assert.deepEqual(tierPost.body, { key: 'codex', tier: '20x' });
+  corePush(nav, 'keys.tiers', { op: 'upsert', items: [{ key: 'codex', tier: '20x' }] });
   nav.run("A['plugin:keys/hlAccountTier']({ key: 'codex', title: 'Codex 本机' })");
   assert.equal(nav.run('S.dialog.fields[0].value'), '20x');
   nav.run('S.dialog = null');

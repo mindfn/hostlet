@@ -267,7 +267,9 @@ test('an account whose method the client dropped is unavailable, refuses operati
   assert.equal(listed?.loggedIn, undefined, 'the static list never probes or carries login status');
   assert.equal(listed?.adapterTitle, '回声（不调用模型，用来试用和测试）');
   assert.equal(listed?.methodName, 'Token');
-  assert.equal((await fetch(`${url}/api/keys/${account.id}/status`)).status, 409, 'an unavailable method fails only its row status');
+  const unavailable = await fetch(`${url}/api/keys/${account.id}/status`);
+  assert.equal(unavailable.status, 200);
+  assert.match((await unavailable.json()).error, /登录方式已不可用/, 'an unavailable method is only its row\'s error');
   for (const action of ['login', 'logout', 'token']) {
     const body = action === 'token' ? { token: 'x' } : {};
     const res = await fetch(`${url}/api/keys/${account.id}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -312,8 +314,7 @@ test('an account without a stored method uses the client\'s only method, and sta
   assert.equal(singleStatus.status, 200);
   assert.equal((await singleStatus.json()).loggedIn, true, 'the client\'s only method is the default');
   const twoStatus = await fetch(`${h.host.url}/api/keys/account_two1/status`);
-  assert.equal(twoStatus.status, 409, 'several methods without a choice stay unavailable');
-  assert.match(await twoStatus.text(), /请选择登录方式/);
+  assert.deepEqual(await twoStatus.json(), { id: 'account_two1', error: '该账号未选择登录方式，请选择登录方式' }, 'several methods without a choice stay unavailable');
 
   const login = await fetch(`${h.host.url}/api/keys/account_two1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(login.status, 409);
@@ -462,6 +463,79 @@ test('logout reports the status it decided, not a later re-read', async (t) => {
   assert.equal(result.loggedIn, false, 'the response uses the decided signed-out status');
 });
 
+test('the keys domain is pushed in the shapes its queries return: list, tiers, local logins and asked statuses', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.registerAdapter('pushed-login', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath], credentialFile: (dir) => join(dir, 'credential') }],
+    },
+  }));
+  const held = new Map<string, Map<string, unknown>>();
+  const keyOf: Record<string, string> = { keys: 'id', 'keys.status': 'id', 'keys.tiers': 'key', 'keys.local_accounts': 'key' };
+  for (const name of Object.keys(keyOf)) {
+    held.set(name, new Map());
+    h.watchPush(name, (data) => {
+      const change = data as { op: string; items?: Record<string, unknown>[]; ids?: string[] };
+      const rows = held.get(name)!;
+      if (change.op === 'replace') rows.clear();
+      for (const item of change.items ?? []) rows.set(String(item[keyOf[name]]), item);
+      for (const id of change.ids ?? []) rows.delete(id);
+    });
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const get = async (path: string) => (await fetch(h.host.url + path)).json();
+  const same = async (name: string, path: string) => {
+    await settle();
+    const rows = await get(path) as Record<string, unknown>[];
+    assert.deepEqual(JSON.parse(JSON.stringify([...held.get(name)!.values()])).sort((a: any, b: any) => String(a[keyOf[name]]).localeCompare(String(b[keyOf[name]]))),
+      rows.slice().sort((a: any, b: any) => String(a[keyOf[name]]).localeCompare(String(b[keyOf[name]]))), name + ' as pushed is ' + path);
+  };
+
+  const account = await entry.invoke('keys.account_add', { adapter: 'pushed-login', name: 'Pushed' }) as { id: string };
+  const key = await entry.invoke('keys.save', { name: 'Key', protocol: 'openai', apiKey: 'sk-pushed' }) as { id: string };
+  await same('keys', '/api/keys');
+  await entry.invoke('keys.tier_set', { key: account.id, tier: 'Pro' });
+  await same('keys.tiers', '/api/keys/tiers');
+  await same('keys', '/api/keys');
+  assert.equal((held.get('keys')!.get(account.id) as { tier?: string }).tier, 'Pro');
+
+  assert.equal(held.get('keys.status')!.size, 0, 'no status is worked out before a console asks');
+  const dir = (held.get('keys')!.get(account.id) as { dir: string }).dir;
+  writeFileSync(join(dir, 'credential'), 'signed in');
+  const before = await get('/api/keys/' + account.id + '/status');
+  assert.equal(before.loggedIn, true);
+  await settle();
+  assert.deepEqual(held.get('keys.status')!.get(account.id), before);
+  await entry.invoke('keys.account_logout', { id: account.id });
+  await settle();
+  assert.deepEqual(held.get('keys.status')!.get(account.id), { ...before, loggedIn: false }, 'signing out is pushed as the row\'s new status');
+  const keyStatus = await get('/api/keys/' + key.id + '/status');
+  assert.deepEqual(keyStatus, { id: key.id });
+  await settle();
+  assert.deepEqual(held.get('keys.status')!.get(key.id), keyStatus);
+  await entry.invoke('keys.remove', { id: key.id });
+  await same('keys', '/api/keys');
+  await settle();
+  assert.equal(held.get('keys')!.has(key.id), false);
+  assert.equal(held.get('keys.status')!.has(key.id), false);
+
+  /* What a console holds starts from the query; pushes keep it in step. */
+  for (const row of await get('/api/keys/accounts/local')) held.get('keys.local_accounts')!.set(row.key, row);
+  const unregister = h.registerAdapter('pushed-local', { ...echo, command: 'pushed-local-cli' });
+  await settle();
+  assert.ok(held.get('keys.local_accounts')!.has('pushed-local'), 'a client loaded is pushed as its local login');
+  await same('keys.local_accounts', '/api/keys/accounts/local');
+  unregister();
+  await same('keys.local_accounts', '/api/keys/accounts/local');
+  await entry.invoke('keys.remove', { id: account.id });
+  await settle();
+  assert.equal(held.get('keys.status')!.has(account.id), false, 'a removed credential leaves no status');
+});
+
 test('credential status is row-local while the static account list keeps its registered display snapshot', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
@@ -527,13 +601,14 @@ test('credential status is row-local while the static account list keeps its reg
 
   brokenMode = 'throw';
   const failed = await fetch(h.host.url + `/api/keys/${broken.id}/status`);
-  assert.equal(failed.status, 409);
+  assert.equal(failed.status, 200);
   const failure = await failed.json() as { error?: string; message?: string };
+  assert.match(failure.error!, /无法确认客户端的登录状态/);
   assert.doesNotMatch(JSON.stringify(failure), /raw secret probe detail/);
 
   unregisterSnapshot();
   const afterMissing = await fetch(h.host.url + `/api/keys/${broken.id}/status`);
-  assert.equal(afterMissing.status, 409);
+  assert.match((await afterMissing.json()).error, /当前不可用/);
   const stillStatic = await (await fetch(h.host.url + '/api/keys')).json() as Record<string, unknown>[];
   const stillBroken = stillStatic.find((item) => item.id === broken.id)!;
   assert.equal(stillBroken.adapterTitle, 'Snapshot Client');

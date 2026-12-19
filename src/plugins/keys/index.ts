@@ -10,6 +10,8 @@ import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
 
 /** A key as it is listed: its name, the protocol it speaks and where. The key itself is kept apart and never sent back. */
+/** A credential row's live status (GET /api/keys/:id/status, pushed as keys.status). */
+type CredentialStatus = { id: string; quotaMember?: string; loggedIn?: boolean; quota?: boolean; canLogin?: boolean; token?: { label: string; placeholder?: string; help?: string }; error?: string };
 interface Listed {
   id: string;
   name: string;
@@ -50,6 +52,10 @@ export default function keysPlugin(home: Home): Plugin {
       const listFile = home.path('plugins', 'keys', 'keys.json');
       const secretsFile = home.path('secrets', 'keys.json');
       const list = () => readJson<(Listed | Account)[]>(listFile, []);
+      const writeList = (rows: (Listed | Account)[]) => {
+        writeJson(listFile, rows);
+        pushedKeys.sync();
+      };
       const secrets = (): Record<string, string> => (existsSync(secretsFile) ? JSON.parse(readFileSync(secretsFile, 'utf8')) as Record<string, string> : {});
       const writeSecrets = (all: Record<string, string>) => {
         writeDocuments(home, [{ path: secretsFile, value: all, mode: 0o600 }]);
@@ -81,17 +87,22 @@ export default function keysPlugin(home: Home): Plugin {
         const all = list();
         const rest = all.filter((item) => item.id !== id);
         clearSecret(id);
-        writeJson(listFile, rest);
+        writeList(rest);
         const tiers = readTiers();
         if (id in tiers) {
           delete tiers[id];
           writeTiers(tiers);
         }
+        forgetStatus(id);
         if (rest.length !== all.length) ctx.runtime.emit('key.changed', { id });
       }
       const tiersFile = home.path('plugins', 'keys', 'account-tiers.json');
       const readTiers = () => readJson<Record<string, string>>(tiersFile, {});
-      const writeTiers = (tiers: Record<string, string>) => writeJson(tiersFile, tiers);
+      const writeTiers = (tiers: Record<string, string>) => {
+        writeJson(tiersFile, tiers);
+        pushedTiers.sync();
+        pushedKeys.sync();   /* an account's row carries its tier */
+      };
       const adapterEntry = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter;
       const capability = (adapter: string) => adapterEntry(adapter)?.account;
       const getAccount = (id: string) => {
@@ -275,12 +286,19 @@ export default function keysPlugin(home: Home): Plugin {
         return summaries;
       });
       const id = { type: 'string' as const, description: '密钥的编号' };
+      function listRows() {
+        const tiers = readTiers();
+        return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : item);
+      }
+      const tierRows = () => Object.entries(readTiers()).map(([key, tier]) => ({ key, tier }));
+      /* The keys domain, pushed as collections in the shape each query returns. */
+      const pushedKeys = push.collection('keys', { list: listRows, key: (row) => row.id });
+      const pushedTiers = push.collection('keys.tiers', { list: tierRows, key: (row) => row.key });
+      const pushedLocal = push.collection('keys.local_accounts', { list: () => listLocalAccounts(), key: (group) => group.key });
+      for (const event of ['members.changed', 'config.changed', 'plugin.changed', 'adapter.changed'] as const) ctx.on(event, () => pushedLocal.sync());
       ctx.effect(entry.op({
         name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登记信息。', http: ['GET', '/api/keys'],
-        run: () => {
-          const tiers = readTiers();
-          return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : item);
-        },
+        run: listRows,
       }));
       /** Each loaded client started by its own command has its local default row, whoever uses it; a member's own launch
        * command or login environment adds a row while that member is enabled. Clients whose plugin is off show nothing. */
@@ -332,33 +350,67 @@ export default function keysPlugin(home: Home): Plugin {
         ...(token.placeholder ? { placeholder: token.placeholder } : {}),
         ...(token.help ? { help: token.help } : {}),
       });
+      /** What a credential's row shows now: for an API key the member that can read its quota, for a client account
+       * whether it is signed in and how it signs in. A client that cannot tell is that row's error, not the query's. */
+      async function credentialStatus(id: string): Promise<CredentialStatus | null> {
+        const item = list().find((key) => key.id === id);
+        if (!item) return null;
+        if (!('adapter' in item)) {
+          const target = apiKeyRepresentative(id);
+          return target ? { id, quotaMember: target.rep.id } : { id };
+        }
+        const adapter = adapterEntry(item.adapter);
+        if (!adapter?.account) return { id, error: `客户端「${item.adapterTitle || item.adapter}」当前不可用，请检查客户端适配器后重试` };
+        const method = methodOf(item, adapter.account);
+        if (!method) return { id, error: `该账号${methodProblem(item, adapter.account)}` };
+        const loggedIn = await accountSignedIn(item, adapter.account, dir(item)).catch(() => null);
+        if (loggedIn === null) return { id, error: '无法确认客户端的登录状态，请检查客户端安装或账号目录权限' };
+        return {
+          id,
+          loggedIn,
+          quota: !!adapter.quota,
+          canLogin: !!method.login,
+          ...(method.token ? { token: publicToken(method.token) } : {}),
+        };
+      }
+      /* The statuses some console has asked for, pushed as the collection keys.status: what changes a login, the
+         clients loaded or who uses a key is worked out again here and pushed, so no console asks again. A later
+         check overtakes one still running. */
+      const statuses = new Map<string, CredentialStatus>();
+      const checking = new Map<string, number>();
+      let checks = 0;
+      const pushedStatus = push.collection('keys.status', { list: () => [...statuses.values()], key: (row) => row.id });
+      async function checkStatus(id: string) {
+        const mine = ++checks;
+        checking.set(id, mine);
+        const row = await credentialStatus(id);
+        if (checking.get(id) !== mine) return row;
+        checking.delete(id);
+        if (row) statuses.set(id, row);
+        else statuses.delete(id);
+        pushedStatus.sync();
+        return row;
+      }
+      function refreshStatus(id: string) {
+        return statuses.has(id) || checking.has(id) ? checkStatus(id) : Promise.resolve(null);
+      }
+      function forgetStatus(id: string) {
+        checking.delete(id);
+        if (statuses.delete(id)) pushedStatus.sync();
+      }
+      const refreshStatuses = (which: (row: CredentialStatus) => boolean) => {
+        for (const row of [...statuses.values()]) if (which(row)) void refreshStatus(row.id);
+      };
+      ctx.on('plugin.changed', () => refreshStatuses(() => true));
+      ctx.on('adapter.changed', ({ name }) => refreshStatuses((row) => !!list().find((item) => item.id === row.id && 'adapter' in item && item.adapter === name)));
+      ctx.on('members.changed', () => refreshStatuses((row) => !('loggedIn' in row) && !row.error));
       ctx.effect(entry.op({
-        name: 'keys.credential_status', about: '读取一条凭据当前的登录状态或可读取额度的成员。',
+        name: 'keys.credential_status', about: '读取一条凭据当前的登录状态或可读取额度的成员；客户端无法确认时这一行带 error。',
         input: object({ id }, ['id']), http: ['GET', '/api/keys/:id/status'], workload: 'local',
         async run({ id }) {
-          const item = list().find((key) => key.id === id);
-          if (!item) throw new HttpError(404, '没有这条凭据');
-          if (!('adapter' in item)) {
-            const target = apiKeyRepresentative(id);
-            return target ? { quotaMember: target.rep.id } : {};
-          }
-          const adapter = adapterEntry(item.adapter);
-          if (!adapter?.account) throw new HttpError(409, `客户端「${item.adapterTitle || item.adapter}」当前不可用，请检查客户端适配器后重试`);
-          const method = methodOf(item, adapter.account);
-          if (!method) throw new HttpError(409, `该账号${methodProblem(item, adapter.account)}`);
-          let loggedIn: boolean | null;
-          try {
-            loggedIn = await accountSignedIn(item, adapter.account, dir(item));
-          } catch {
-            throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端安装或账号目录权限');
-          }
-          if (loggedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端安装或账号目录权限');
-          return {
-            loggedIn,
-            quota: !!adapter.quota,
-            canLogin: !!method.login,
-            ...(method.token ? { token: publicToken(method.token) } : {}),
-          };
+          const row = await checkStatus(id);
+          if (!row) throw new HttpError(404, '没有这条凭据');
+          return row;
         },
       }));
       const validCatalogMethod = (method: ClientLoginMethod) => {
@@ -463,7 +515,7 @@ export default function keysPlugin(home: Home): Plugin {
               const current = list();
               if (current.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
               if (method.token) writeSecrets({ ...secrets(), [account.id]: secret });
-              writeJson(listFile, [...current, account]);
+              writeList([...current, account]);
             } catch (error) {
               rollback();
               throw error;
@@ -488,7 +540,7 @@ export default function keysPlugin(home: Home): Plugin {
           writeSecrets({ ...secrets(), [account.id]: secret });
           ctx.runtime.emit('key.changed', { id });   // as soon as it is written: what was read for the old token no longer holds
           await Promise.all(users(id).map((member) => instances.stop({ memberId: member.id }, { force: false, reason: `账号「${account.name}」的订阅 Token 已更新` })));
-          push.send('keys.login_changed', { id });
+          void refreshStatus(id);
           return accountState(account, true);
         }),
       }));
@@ -515,7 +567,7 @@ export default function keysPlugin(home: Home): Plugin {
           void terminal.exited.then(() => {
             terminals.delete(id);
             ctx.runtime.emit('key.changed', { id });
-            push.send('keys.login_changed', { id });
+            void refreshStatus(id);
           });
           return { path: terminal.path };
         }),
@@ -535,7 +587,7 @@ export default function keysPlugin(home: Home): Plugin {
           if (method.token) {
             clearSecret(id);
             ctx.runtime.emit('key.changed', { id });
-            push.send('keys.login_changed', { id });
+            void refreshStatus(id);
             return accountState(account, false);
           }
           let warning: string | undefined;
@@ -569,7 +621,7 @@ export default function keysPlugin(home: Home): Plugin {
             throw new HttpError(409, '客户端仍保存着这个账号的登录凭据，请检查客户端或直接删除账号');
           }
           ctx.runtime.emit('key.changed', { id });
-          push.send('keys.login_changed', { id });
+          void refreshStatus(id);
           // The status decided here is the response's status; do not query the client again for the returned item.
           return warning ? { ...accountState(account, false), warning } : accountState(account, false);
         }),
@@ -603,7 +655,7 @@ export default function keysPlugin(home: Home): Plugin {
           if (!apiKey) throw new Error('填上 API key');
           const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol, ...(endpoint ? { endpoint } : {}) };
           if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return existing;
-          writeJson(listFile, existing ? all.map((k) => (k.id === key.id ? key : k)) : [...all, key]);
+          writeList(existing ? all.map((k) => (k.id === key.id ? key : k)) : [...all, key]);
           writeSecrets({ ...secrets(), [key.id]: apiKey });
           restart(key.id);
           return key;
@@ -668,7 +720,7 @@ export default function keysPlugin(home: Home): Plugin {
       ctx.effect(entry.op({
         name: 'keys.tiers', about: '查看各账号手工登记的订阅档位。',
         http: ['GET', '/api/keys/tiers'], agent: true, workload: 'local',
-        run: () => readTiers(),
+        run: tierRows,
       }));
       ctx.effect(entry.op({
         name: 'keys.tier_set', about: '设置或清除一个账号的订阅档位说明。',
@@ -683,7 +735,6 @@ export default function keysPlugin(home: Home): Plugin {
           if (clean) tiers[key] = clean;
           else delete tiers[key];
           writeTiers(tiers);
-          push.send('keys.tiers_changed', { key, tier: clean || null });
           return { key, tier: clean || null };
         },
       }));

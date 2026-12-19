@@ -6,7 +6,7 @@ export default function (ui) {
   const personaReads = new WeakMap();
   /* The injection points and the latest start input, each pushed in its query's shape; kept while the rules tab
      shows them. */
-  const hookList = ui.resource('hooks', { key: (point) => point.name, read: () => ui.request('GET', '/api/hooks') });
+  const hookList = ui.resource('hooks');   /* the shell's resident list of injection points */
   const startList = ui.resource('instances.start_input', {
     key: () => 'start', read: () => ui.request('GET', '/api/instances/start-input').then((row) => [row]),
   });
