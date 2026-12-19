@@ -330,7 +330,23 @@ export default function (ui) {
     models, actions, inputs, changes,
     events: {
       'topic.updated': markDirty,
-      'instances.changed': markDirty,
+      /* The pushed participants carry each member's current session: patch it into what this page holds. */
+      participants(change) {
+        const id = ui.topic()?.id;
+        if (!id || !change || change.scope !== id || change.op !== 'replace' || !state.data || !sameTopic(id)) return;
+        const current = new Map((change.items || []).map((p) => [p.memberId, p.sessionId ?? null]));
+        let touched = false;
+        const members = state.data.members.map((m) => {
+          const sessionId = current.get(m.id) ?? null;
+          if (sessionId === m.sessionId) return m;
+          touched = true;
+          return { ...m, sessionId };
+        });
+        if (!touched) return;
+        state.data = { ...state.data, members };
+        syncSelection(state.data);
+        ui.render();
+      },
     },
     update() {
       const id = ui.topic()?.id || '';

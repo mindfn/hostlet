@@ -11,7 +11,10 @@ const FORWARDED: (keyof Events & string)[] = [
  * What a collection sends: the same items its query returns, never a separate event shape.
  * `replace` is the whole list, `upsert` adds or updates items by key, `remove` drops keys.
  */
-export type CollectionChange<T> = { op: 'replace'; items: T[] } | { op: 'upsert'; items: T[] } | { op: 'remove'; ids: string[] };
+export type CollectionChange<T> = ({ op: 'replace'; items: T[] } | { op: 'upsert'; items: T[] } | { op: 'remove'; ids: string[] }) & {
+  /** For a query asked within a scope (a topic's participants): which one. A page holding another scope ignores it. */
+  scope?: string;
+};
 
 /**
  * A list the console reads once and then keeps in step from pushes. `list` is the query result: the HTTP route returns
@@ -26,10 +29,25 @@ export interface Collection<T> {
   remove(ids: string[]): void;
 }
 
+/**
+ * A collection whose query is asked within a scope, such as one topic's participants: `list(scope)` is what the query
+ * returns there, and each push names the scope it belongs to.
+ */
+export interface ScopedCollection<T> {
+  readonly name: string;
+  list(scope: string): T[] | Promise<T[]>;
+  /** Push the scope's whole list (a short list, or one whose order follows its contents). */
+  replace(scope: string, client?: string): Promise<void>;
+  upsert(scope: string, items: T[]): void;
+  remove(scope: string, ids: string[]): void;
+}
+
 /** Plugins name the events of their own that the console should hear about. */
 export interface Push {
   /** Register a pushed collection: the event is `name`, its data a CollectionChange of `list()` items. */
   collection<T>(name: string, spec: { list: () => T[] }): Collection<T>;
+  /** Register a collection read per scope: the event is `name`, its data a CollectionChange that names the scope. */
+  scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }): ScopedCollection<T>;
   /** Send to all consoles, or to one connection identified by push.connected. */
   send(event: string, payload: unknown, client?: string): void;
   forward(event: keyof Events & string): Disposer;
@@ -79,6 +97,16 @@ export const pushPlugin: Plugin = {
           replace: (client) => change({ op: 'replace', items: spec.list() }, client),
           upsert: (items) => { if (items.length) change({ op: 'upsert', items }); },
           remove: (ids) => { if (ids.length) change({ op: 'remove', ids }); },
+        };
+      },
+      scoped(name, spec) {
+        const change = <T>(data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        return {
+          name,
+          list: spec.list,
+          replace: async (scope, client) => change({ op: 'replace', scope, items: await spec.list(scope) }, client),
+          upsert: (scope, items) => { if (items.length) change({ op: 'upsert', scope, items }); },
+          remove: (scope, ids) => { if (ids.length) change({ op: 'remove', scope, ids }); },
         };
       },
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),

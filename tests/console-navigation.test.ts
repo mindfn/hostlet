@@ -9817,6 +9817,13 @@ test('sessions execution section collapses into one button and runs search and I
     ui.actions.hlSessOpen();
     assert.match(ui.models.hlSessionsAdopt().memberHint, /ext-1/);
 
+    // Pushed participants carry each member's current session: it is patched in without reading the sessions again.
+    const readsBefore = requests.filter((r) => r.method === 'GET').length;
+    ui.events.participants({ op: 'replace', scope: 'top_two', items: [{ memberId: 'm1', sessionId: 'elsewhere' }] });
+    ui.events.participants({ op: 'replace', scope: 'top_one', items: [{ memberId: 'm1', sessionId: null }, { memberId: 'm2', sessionId: 'sess-existing' }] });
+    assert.doesNotMatch(ui.models.hlSessionsAdopt().memberHint, /ext-1/);
+    assert.equal(requests.filter((r) => r.method === 'GET').length, readsBefore);
+
     // Switching to a topic with no eligible members closes the dialog and hides the execution button.
     HL.topic = { id: 'top_two' };
     ui.update();
@@ -20284,12 +20291,10 @@ test('participants SSE burst coalesces to one request, skips unchanged redraws, 
     const origDrawSoon = hlDrawSoon;
     hlDrawSoon = () => { draws++; };
 
-    // 1. Background topic instances.changed + turn.started + turn.ended + channel.updated -> 0 /participants & 0 redraws
-    reply('/api/instances', [
-      { topicId: 'first', memberId: 'a', busy: false },
-      { topicId: 'other', memberId: 'b', busy: true },
-    ]);
-    emit('instances.changed', {});
+    const instanceReads = () => requests.filter(r => r.path === '/api/instances').length;
+    const baseInstanceReads = instanceReads();
+    // 1. Background topic instance push + turn.started + turn.ended + channel.updated -> 0 /participants & 0 redraws
+    emit('instances', { op: 'upsert', items: [{ topicId: 'other', memberId: 'b', busy: true }] });
     emit('turn.started', { turn: { turnId: 't-bg', messageId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, parts: [] } });
     emit('turn.ended', { turn: { turnId: 't-bg', replyId: 'm-bg', topicId: 'other', memberId: 'b', startedAt: 1, endedAt: 2 } });
     emit('channel.updated', { topicId: 'other', ownerUnread: 1 });
@@ -20299,30 +20304,40 @@ test('participants SSE burst coalesces to one request, skips unchanged redraws, 
     // 2. Burst for open topic with UNCHANGED participants -> coalesces to 1 request
     const beforeBurst = partCount();
     draws = 0;
-    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: true }]);
     emit('turn.started', { turn: { turnId: 't-open', messageId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, parts: [] } });
     emit('channel.updated', { topicId: 'first', ownerUnread: 0 });
-    emit('instances.changed', {});
+    emit('instances', { op: 'upsert', items: [{ topicId: 'first', memberId: 'a', busy: true }] });
     emit('turn.ended', { turn: { turnId: 't-open', replyId: 'm-open', topicId: 'first', memberId: 'a', startedAt: 10, endedAt: 12 } });
     await new Promise(r => setTimeout(r, 120));
     const afterUnchangedBurst = { participantsAdded: partCount() - beforeBurst };
 
-    // 3. Open topic instances.changed with CHANGED participants -> 1 request and triggers hlDrawSoon
+    // 3. An instance push for the open topic reads nothing: its participants are pushed on their own (step 5)
     const beforeChanged = partCount();
     draws = 0;
-    reply('/api/instances', [{ topicId: 'first', memberId: 'a', busy: false }]);
-    reply(topicPath('first', 'participants'), [participant('a', { state: 'ended', turnCount: 1 })]);
-    emit('instances.changed', {});
+    emit('instances', { op: 'upsert', items: [{ topicId: 'first', memberId: 'a', busy: false }] });
     await new Promise(r => setTimeout(r, 120));
     const afterChanged = { participantsAdded: partCount() - beforeChanged, draws };
 
+    // 4. An instance that goes away is removed by key; busy follows the pushed rows, and nothing is read again.
+    emit('instances', { op: 'remove', ids: ['other:b'] });
+    const afterRemove = { instances: HLP.instances.map(i => i.topicId + ':' + i.memberId), otherBusy: !!HL.busy.other };
+
+    // 5. Pushed participants (the query's rows, scoped to a topic) replace the open topic's list without a read.
+    const beforePushed = partCount();
+    emit('participants', { op: 'replace', scope: 'other', items: [participant('b', { state: 'running' })] });
+    emit('participants', { op: 'replace', scope: 'first', items: [participant('a', { state: 'sealed' })] });
+    await new Promise(r => setTimeout(r, 120));
+    const afterPushed = { participantsAdded: partCount() - beforePushed, states: HL.topic.participants.map(p => p.memberId + ':' + p.state) };
+
     hlDrawSoon = origDrawSoon;
-    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged });
+    return JSON.stringify({ afterBg, afterUnchangedBurst, afterChanged, afterRemove, afterPushed, instanceReads: instanceReads() - baseInstanceReads });
   })()`));
   assert.deepEqual(res.afterBg, { participantsAdded: 0, draws: 0 }, 'unrelated background topic SSE must not fetch /participants or redraw');
   assert.equal(res.afterUnchangedBurst.participantsAdded, 1, 'burst of 4 SSE events must coalesce into 1 /participants request');
-  assert.equal(res.afterChanged.participantsAdded, 1);
-  assert.ok(res.afterChanged.draws >= 1, 'changed participants snapshot must schedule redraw');
+  assert.equal(res.afterChanged.participantsAdded, 0, 'an instance push does not read the participants again');
+  assert.deepEqual(res.afterRemove, { instances: ['first:a'], otherBusy: false });
+  assert.deepEqual(res.afterPushed, { participantsAdded: 0, states: ['a:sealed'] }, 'a pushed participant list for the open topic is applied; another topic\'s is ignored');
+  assert.equal(res.instanceReads, 0, 'pushed instance changes are applied without reading /api/instances again');
 });
 
 test('streaming turns float old floors on start, refresh activity on 30s window without timers, settle immediately, and survive resync', async () => {

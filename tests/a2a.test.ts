@@ -1503,7 +1503,7 @@ test('the turn fails when its instance stops between starting and receiving inpu
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'instance stopped before delivery' });
-  const unsubscribe = t.watchPush('instances.changed', () => {
+  const unsubscribe = t.watchPush('instances', () => {
     const ready = t.instances.list().find((instance) => instance.topicId === topic.id && instance.sessionId && !instance.busy);
     if (!ready) return;
     unsubscribe();

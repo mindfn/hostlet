@@ -27,24 +27,42 @@ export const sessionsPlugin: Plugin = {
     const topics = ctx.get('topics');
     const messages = ctx.get('messages');
     const entry = ctx.get('entry');
+    /** A topic's participants as one member sees them: a failed turn whose reply that member cannot see shows no error. */
+    const participantsAs = (topicId: string, viewerId: string) => {
+      const history = messages.forMember(viewerId);
+      return Promise.all(topicParticipants(ctx.runtime, topicId).map(async (participant) => {
+        const last = participant.lastTurn;
+        const member = !participant.removed ? members.get(participant.memberId) : undefined;
+        const contextMark = member ? (await ctx.runtime.serial('member.contextMark', { member })).find(Boolean) : undefined;
+        return {
+          ...participant,
+          ...(last?.error && !history.get(last.replyId, { includeDeleted: true }) ? { lastTurn: { ...last, error: null } } : {}),
+          ...(contextMark ? { contextMark } : {}),
+        };
+      }));
+    };
     ctx.effect(entry.op({
       name: 'channel.participants', about: '查看在一个主题里参与过的成员、会话与执行状态。',
       input: object({ id: { type: 'string', description: '主题编号' } }, ['id']), http: ['GET', '/api/topics/:id/participants'], agent: true, topic: 'id', reach: 'any',
-      async run({ id }, caller) {
-        const history = messages.forMember(caller.member?.id ?? OWNER_ID);
-        const list = topicParticipants(ctx.runtime, requireTopic(topics, id).id);
-        return Promise.all(list.map(async (participant) => {
-          const last = participant.lastTurn;
-          const member = !participant.removed ? members.get(participant.memberId) : undefined;
-          const contextMark = member ? (await ctx.runtime.serial('member.contextMark', { member })).find(Boolean) : undefined;
-          return {
-            ...participant,
-            ...(last?.error && !history.get(last.replyId, { includeDeleted: true }) ? { lastTurn: { ...last, error: null } } : {}),
-            ...(contextMark ? { contextMark } : {}),
-          };
-        }));
-      },
+      run: ({ id }, caller) => participantsAs(requireTopic(topics, id).id, caller.member?.id ?? OWNER_ID),
     }));
+    /* The console's participants are pushed in the query's shape: whenever a topic's sessions change, its list is
+       read again as the owner sees it and sent whole (it is short, and its order follows each member's state), unless
+       it is what was last sent there. */
+    const participants = ctx.get('push').scoped('participants', { list: (topicId) => participantsAs(topicId, OWNER_ID) });
+    const lastSent = new Map<string, string>();
+    const SENT_KEEP = 500;
+    ctx.on('sessions.changed', async ({ topicId }) => {
+      const topic = topics.get(topicId);
+      if (!topic || topic.deletedAt) { lastSent.delete(topicId); return; }
+      const list = await participants.list(topicId);
+      const json = JSON.stringify(list);
+      if (lastSent.get(topicId) === json) return;
+      lastSent.delete(topicId);
+      lastSent.set(topicId, json);
+      if (lastSent.size > SENT_KEEP) lastSent.delete(lastSent.keys().next().value!);
+      ctx.get('push').send(participants.name, { op: 'replace', scope: topicId, items: list });
+    });
     /** Per topic: the sessions last looked for there, until one is taken or they are put away. */
     const found = new Map<string, { memberId: string; cwd: string; at: number; sessions: Found[] }>();
     const latestFind = new Map<string, { seq: number; memberId: string }>();

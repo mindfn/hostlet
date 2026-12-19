@@ -452,54 +452,11 @@ function hlPluginBind(pk, registration, module) {
   };
   const pendingEvents = [];
   const collection = function (name, spec) {
-    const keyOf = spec.key || function (item) { return item.id; };
-    let items = [], ready = false, reading = 0, inFlight = false, queued = [];
-    const changed = function () {
-      if (controller.signal.aborted) return;
-      if (spec.changed) spec.changed(items); else uiApi.drawSoon();
-    };
-    const apply = function (change) {
-      if (!change) return;
-      if (change.op === 'replace') { items = (change.items || []).slice(); return; }
-      if (change.op === 'remove') {
-        const gone = new Set(change.ids || []);
-        items = items.filter(function (item) { return !gone.has(keyOf(item)); });
-        return;
-      }
-      if (change.op === 'upsert') {
-        const next = new Map((change.items || []).map(function (item) { return [keyOf(item), item]; }));
-        items = items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
-        next.forEach(function (item) { items.push(item); });
-      }
-    };
-    /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a
-       read never wipes out a change pushed meanwhile. A page that already holds rows also applies them at once. */
-    const read = function () {
-      const mine = ++reading;
-      inFlight = true;
-      queued = [];
-      const settle = function () { if (mine === reading) { inFlight = false; queued = []; } };
-      return new Promise(function (resolve) { resolve(spec.read()); }).then(function (list) {
-        if (mine !== reading || controller.signal.aborted) return settle();
-        items = Array.isArray(list) ? list.slice() : [];
-        queued.forEach(apply);
-        settle();
-        ready = true;
-        changed();
-      }, settle);   /* a failed read keeps what the page holds; the next reconnect reads again */
-    };
-    listen(name, function (change) {
-      if (inFlight) queued.push(change);
-      if (!ready) return;   /* nothing shown yet: the read on its way (or the first one) brings it */
-      apply(change);
-      changed();
+    return hlCollection(name, spec, {
+      listen: listen,
+      aborted: function () { return controller.signal.aborted; },
+      drawSoon: function () { uiApi.drawSoon(); },
     });
-    listen('push.connected', function () { if (reading) read(); });   /* read before (even if that read failed): read again */
-    return {
-      items: function () { return items; },
-      ready: function () { return ready; },
-      read: read,
-    };
   };
   const uiApi = {
     key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn, collection: collection,

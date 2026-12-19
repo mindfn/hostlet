@@ -259,29 +259,86 @@ function hlRunner(byTopic, topicId, memberId, running) {
     if (rest.length) byTopic[topicId] = rest; else delete byTopic[topicId];
   }
 }
-/* The instance list is read whole when it changes. A slower snapshot must not overwrite newer turn events. */
-let HL_BUSY_N = 0, HL_TURN_N = 0;
-function hlTopicInstancesSig(list, topicId) {
-  if (!topicId) return '';
-  return JSON.stringify((list || []).filter(function (i) { return i.topicId === topicId; }));
-}
-function hlBusy() {
-  const n = ++HL_BUSY_N, turn = HL_TURN_N;
-  return hlFetch('GET', '/api/instances').then(function (list) {
-    if (n !== HL_BUSY_N) return null;
-    const prev = HLP.instances || [];
-    const openId = HL.topic?.id || '';
-    const instancesChanged = JSON.stringify(prev) !== JSON.stringify(list);
-    const topicInstancesChanged = !!openId && hlTopicInstancesSig(prev, openId) !== hlTopicInstancesSig(list, openId);
-    HLP.instances = list;
-    if (turn === HL_TURN_N) {
-      const busy = {};
-      list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
-      HL.busy = busy;
+/* A pushed collection (see Push.collection on the host): read once, then apply each pushed change to the rows the
+   page holds. A push carries items in the query's own shape, so nothing is fetched again; only a reconnect, which may
+   have missed changes, reads the query once more. `host` says where pushes come from: `listen(event, fn)` delivers
+   parsed data, `aborted()` ends a page's collection, `drawSoon()` redraws when `spec.changed` is not given. */
+function hlCollection(name, spec, host) {
+  const keyOf = spec.key || function (item) { return item.id; };
+  let items = [], ready = false, reading = 0, inFlight = false, queued = [];
+  const changed = function () {
+    if (host.aborted()) return;
+    if (spec.changed) spec.changed(items); else host.drawSoon();
+  };
+  const apply = function (change) {
+    if (!change) return;
+    if (change.op === 'replace') { items = (change.items || []).slice(); return; }
+    if (change.op === 'remove') {
+      const gone = new Set(change.ids || []);
+      items = items.filter(function (item) { return !gone.has(keyOf(item)); });
+      return;
     }
-    return { instancesChanged: instancesChanged, topicInstancesChanged: topicInstancesChanged };
+    if (change.op === 'upsert') {
+      const next = new Map((change.items || []).map(function (item) { return [keyOf(item), item]; }));
+      items = items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
+      next.forEach(function (item) { items.push(item); });
+    }
+  };
+  /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a
+     read never wipes out a change pushed meanwhile. A page that already holds rows also applies them at once. */
+  const read = function () {
+    const mine = ++reading;
+    inFlight = true;
+    queued = [];
+    const settle = function () { if (mine === reading) { inFlight = false; queued = []; } };
+    return new Promise(function (resolve) { resolve(spec.read()); }).then(function (list) {
+      if (mine !== reading || host.aborted()) return settle();
+      items = Array.isArray(list) ? list.slice() : [];
+      queued.forEach(apply);
+      settle();
+      ready = true;
+      changed();
+    }, settle);   /* a failed read keeps what the page holds; the next reconnect reads again */
+  };
+  host.listen(name, function (change) {
+    if (inFlight) queued.push(change);
+    if (!ready) return;   /* nothing shown yet: the read on its way (or the first one) brings it */
+    apply(change);
+    changed();
   });
+  /* read before (even if that read failed, or is still on its way and may predate the connection): read again */
+  host.listen('push.connected', function () { if (reading) read(); });
+  return {
+    items: function () { return items; },
+    ready: function () { return ready; },
+    read: read,
+  };
 }
+/* Core collections are made when the console loads and listen on its own push stream, bound each time it opens. */
+const HL_CORE_LISTENERS = [];
+const HL_CORE_PUSH = {
+  listen: function (event, fn) {
+    const listener = function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
+    HL_CORE_LISTENERS.push([event, listener]);
+  },
+  aborted: function () { return false; },
+  drawSoon: function () { hlDrawSoon(); },
+};
+/* The host's instances, keyed by topic and member. Who is busy follows them, and the member pages redraw when any
+   instance changed. (The open topic's participants are pushed on their own.) */
+const HL_INSTANCES = hlCollection('instances', {
+  read: function () { return hlFetch('GET', '/api/instances'); },
+  key: function (i) { return i.topicId + ':' + i.memberId; },
+  changed: function (list) {
+    const instancesChanged = JSON.stringify(HLP.instances || []) !== JSON.stringify(list);
+    HLP.instances = list;
+    const busy = {};
+    list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
+    HL.busy = busy;
+    if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
+  },
+}, HL_CORE_PUSH);
+function hlBusy() { return HL_INSTANCES.read(); }
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
 function hlConfigGroup(scope) { return HLP.config?.groups?.find(function (group) { return group.scope === scope; }) || null; }
 function hlRegistrationGroup(group, registration) {
@@ -493,22 +550,36 @@ function hlParticipantsRead(topic) {
     .then(function (participants) {
       if (HL.topic !== topic || topic.participantsReading !== reading) return;
       delete topic.participantsReading;
-      const first = topic.participants === undefined;
-      const sig = JSON.stringify(participants);
-      const changed = first || topic.participantsSig !== sig;
-      topic.participants = participants;
-      topic.participantsSig = sig;
-      if (changed) {
-        hlRunSyncParticipants(participants);
-        if (first) render(true);
-        else hlDrawSoon();
-      }
+      hlParticipantsApply(topic, participants);
       if (topic.participantsDirty && HL.topic === topic) {
         topic.participantsDirty = false;
         hlParticipantsReadSoon(topic);
       }
     });
 }
+function hlParticipantsApply(topic, participants) {
+  const first = topic.participants === undefined;
+  const sig = JSON.stringify(participants);
+  const changed = first || topic.participantsSig !== sig;
+  topic.participants = participants;
+  topic.participantsSig = sig;
+  if (changed) {
+    hlRunSyncParticipants(participants);
+    if (first) render(true);
+    else hlDrawSoon();
+  }
+}
+/* The host pushes the open topic's whole participant list (in the query's shape) when its sessions change. It is
+   newer than a read still on its way, which is dropped; a change that read was asked for is read again after it. */
+HL_CORE_PUSH.listen('participants', function (change) {
+  const topic = HL.topic;
+  if (!topic || !change || change.scope !== topic.id || change.op !== 'replace' || topic.participants === undefined) return;
+  if (topic.participantsReading) {
+    delete topic.participantsReading;
+    if (topic.participantsDirty) { topic.participantsDirty = false; hlParticipantsReadSoon(topic); }
+  }
+  hlParticipantsApply(topic, change.items || []);
+});
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }
 function hlRunSessionFoldKey(topic, memberId, key) { return hlRunMembersId(topic) + '-' + memberId + '-' + encodeURIComponent(key); }
@@ -1064,6 +1135,7 @@ function hlConnect() {
   let membersRead = 0, stateRead = 0;
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
+  HL_CORE_LISTENERS.forEach(function ([event, listener]) { es.addEventListener(event, listener); });
   es.addEventListener('error', function () {
     // EventSource hides HTTP status. Check the session even if this page is otherwise idle.
     if (HL_EVENTS === es && navigator.onLine) hlFetch('GET', '/api/console/about').catch(function () {});
@@ -1150,7 +1222,6 @@ function hlConnect() {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
     const active = t?.live[d.turn.messageId];
     if (t?.turns[hlTurnId(d.turn)]?.endedAt != null || (active && (active.turnId === d.turn.turnId || active.startedAt > d.turn.startedAt))) return false;
-    HL_TURN_N++;
     hlRunner(HL.busy, d.turn.topicId, d.turn.memberId, true);
     if (!t) return false;
     hlSyncChanged(t);
@@ -1182,18 +1253,6 @@ function hlConnect() {
     }
     if (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps) hlApprovalOpsRead();
     if (HL.topic) hlParticipantsReadSoon(HL.topic);
-    return false;
-  });
-  on('instances.changed', function () {
-    const topic = HL.topic;
-    hlBusy().then(function (diff) {
-      if (!diff) return;
-      if (diff.topicInstancesChanged && topic && HL.topic === topic) {
-        hlParticipantsReadSoon(topic);
-        if (!Array.isArray(topic.participants)) hlDrawSoon();
-      }
-      if (diff.instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
-    });
     return false;
   });
   on('storage.clean.changed', function (d) {
@@ -1235,7 +1294,6 @@ function hlConnect() {
     else hlStreamTouchFast(d.messageId);
   });
   on('turn.ended', function (d) {
-    HL_TURN_N++;
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
     const id = d.turn.replyId, tid = hlTurnId(d.turn), mid = d.discardedReplyId || id;
     const active = t?.live[mid];

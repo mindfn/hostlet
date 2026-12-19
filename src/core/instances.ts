@@ -277,6 +277,8 @@ declare module '../runtime/runtime.ts' {
   }
   interface Events {
     'instances.busy_changed': { topicId: string };
+    /** What a topic's sessions query shows changed: a saved session or a live instance there. Coalesced per tick. */
+    'sessions.changed': { topicId: string };
     'instance.event': { topicId: string; memberId: string; event: InstanceEvent; adapter?: string };
     /** A pair's client session ended (sealed, switched adapter/account, expired, gone, prompt reset, or replaced by adopt). */
     'session.ended': { topicId: string; memberId: string; sessionId: string; reason: SessionEndReason; adapter?: string; at: number };
@@ -447,7 +449,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const stopping = new Map<string, Promise<void>>();
     const key = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
     const push = ctx.get('push');
-    const changed = () => push.send('instances.changed', {});
     const selectSession = db.prepare('SELECT topic_id, member_id, session_id, adapter, adopted, updated_at FROM sessions WHERE topic_id = ? AND member_id = ?');
     const selectAdopted = db.prepare('SELECT 1 FROM sessions WHERE member_id = ? AND adopted = 1 AND session_id IS NOT NULL LIMIT 1');
     const selectTopicSessions = db.prepare('SELECT topic_id, member_id, session_id, adapter, adopted, updated_at FROM sessions WHERE topic_id = ?');
@@ -488,6 +489,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         ? insertSessionEndIfAbsent.run(topicId, memberId, sessionId, reason, at)
         : upsertSessionEnd.run(topicId, memberId, sessionId, reason, at);
       if (ifAbsent && Number(result.changes) === 0) return;
+      changed(topicId);
       ctx.runtime.emit('session.ended', { topicId, memberId, sessionId, reason, ...(adapter ? { adapter } : {}), at });
     };
     const clearSessionEnd = (topicId: string, memberId: string, sessionId: string) => {
@@ -518,6 +520,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       upsertFingerprints.run(topicId, memberId, sessionId, adapterName, fp.prompt, fp.tools, fp.model, fp.options);
     };
     const clearSession = (topicId: string, memberId: string) => {
+      changed(topicId);
       db.prepare('UPDATE sessions SET session_id = NULL, adopted = 0, updated_at = ? WHERE topic_id = ? AND member_id = ?')
         .run(Date.now(), topicId, memberId);
       deleteFingerprints.run(topicId, memberId);
@@ -551,6 +554,35 @@ export const instancesPlugin = (home: Home): Plugin => ({
       busy: handle.busyTurn !== undefined,
       canAppend: handle.canAppend,
     });
+    /* The instance list is a pushed collection keyed `${topicId}:${memberId}`: each change sends only the rows that
+       differ from what was last sent, in the shape GET /api/instances returns. */
+    const pushed = push.collection<InstanceInfo>('instances', { list: () => [...handles.values()].map(info) });
+    let sent = new Map<string, { json: string; topicId: string }>();
+    /* Changes made within one tick are sent together: the instance rows that differ, then which topics' sessions changed
+       (a topic whose instance row changed, or whose saved session was written). */
+    const touchedTopics = new Set<string>();
+    let flushing = false;
+    const flush = () => {
+      flushing = false;
+      const now = new Map(pushed.list().map((item) => [key(item.topicId, item.memberId), item] as const));
+      const next = new Map([...now].map(([k, item]) => [k, { json: JSON.stringify(item), topicId: item.topicId }] as const));
+      const gone = [...sent].filter(([k]) => !now.has(k));
+      const differ = [...now].filter(([k]) => sent.get(k)?.json !== next.get(k)!.json).map(([, item]) => item);
+      sent = next;
+      pushed.remove(gone.map(([k]) => k));
+      pushed.upsert(differ);
+      for (const [, row] of gone) touchedTopics.add(row.topicId);
+      for (const item of differ) touchedTopics.add(item.topicId);
+      const topicIds = [...touchedTopics];
+      touchedTopics.clear();
+      for (const topicId of topicIds) ctx.runtime.emit('sessions.changed', { topicId });
+    };
+    const changed = (topicId?: string) => {
+      if (topicId) touchedTopics.add(topicId);
+      if (flushing) return;
+      flushing = true;
+      queueMicrotask(flush);
+    };
 
     ctx.on('card.answered', ({ message, card, answer }) => {
       if (card.ask === undefined) return;
@@ -575,7 +607,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         }
         const promptPermission = ctx.runtime.implementation('permission-prompt')?.value;
         if (!promptPermission?.(handle.topicId, handle.memberId, event)) {
-          void stopHandle(handle, true, '客户端需要人工确认，但没有权限确认入口').then(changed);
+          void stopHandle(handle, true, '客户端需要人工确认，但没有权限确认入口').then(() => changed());
           return;
         }
       }
@@ -1054,6 +1086,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
             if (existing) await stopHandle(existing, false, '接上另一个会话');
             return await open(id, true);
           } catch (error) {
+            changed(topicId);
             if (previous) {
               db.prepare('UPDATE sessions SET session_id = ?, adapter = ?, adopted = ?, updated_at = ? WHERE topic_id = ? AND member_id = ?')
                 .run(previous.session_id, previous.adapter, previous.adopted, previous.updated_at, topicId, memberId);
@@ -1146,7 +1179,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
 
     /** A retired instance ends as soon as nothing holds it any more: no turn, no start in flight, no delivery. */
     const retireIfSettled = (handle: Handle) => {
-      if (handle.retire && settled(handle)) void stopHandle(handle, false, handle.retire).then(changed);
+      if (handle.retire && settled(handle)) void stopHandle(handle, false, handle.retire).then(() => changed());
     };
 
     /** Idle too long, or more than the limit: reclaim idle instances, least recently used first. */
@@ -1160,7 +1193,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       for (const handle of idle) {
         if (Date.now() - handle.lastUsedAt > idleMs || over > 0) {
           over -= 1;
-          void stopHandle(handle, false, '空闲回收').then(changed);
+          void stopHandle(handle, false, '空闲回收').then(() => changed());
         }
       }
     };
@@ -1293,7 +1326,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         changed();
         return busy;
       },
-      list: () => [...handles.values()].map(info),
+      list: () => pushed.list(),
       startMetrics: (topicId, memberId) => metricsByPair.get(key(topicId, memberId)),
       promptMetrics: () => ({
         ...(latestMetrics ? { latest: latestMetrics } : {}),

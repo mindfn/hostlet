@@ -160,11 +160,15 @@ test('an imported session participates before a turn and survives reclamation, r
 
   const empty = t.topics.create({ title: 'never participated' });
   const snapshots: TopicParticipant[][] = [];
-  const off = t.watchPush('instances.changed', () => snapshots.push(t.participants(empty.id)));
+  const off = t.watchPush('participants', (change) => {
+    const { scope, items } = change as { scope: string; items: TopicParticipant[] };
+    if (scope === empty.id) snapshots.push(items);
+  });
   await assert.rejects(t.instances.adopt(empty.id, dev.id, 'missing'), /session not found/);
   await t.instances.seal(empty.id, dev.id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
   off();
-  assert.deepEqual(snapshots, [[], []], 'failed adoption and sealing an empty pair announce no new participant');
+  assert.ok(snapshots.every((items) => items.length === 0), 'failed adoption and sealing an empty pair announce no new participant');
   assert.deepEqual(t.instances.topicSessions(empty.id), []);
   await t.close(true);
 
@@ -248,9 +252,14 @@ test('state changes and session notifications expose only the current session\'s
   assert.deepEqual([ended!.state, ended!.sessionId, ended!.usage], ['ended', initialSession, usage]);
 
   const updates: TopicParticipant[] = [];
-  const off = t.watchPush('instances.changed', () => updates.push(t.participants(topic.id)[0]!));
+  const off = t.watchPush('participants', (change) => {
+    const { op, scope, items } = change as { op: string; scope: string; items: TopicParticipant[] };
+    if (op === 'replace' && scope === topic.id) updates.push(items[0]!);
+  });
   await t.instances.seal(topic.id, dev.id);
+  await until(() => updates.length > 0, 'the sealed participant to be pushed');
   assert.deepEqual(updates.map((p) => [p.state, p.sessionId, p.usage]), [['sealed', null, null]]);
+  assert.deepEqual(updates[0], (await participants(t, topic.id))[0], 'the pushed participant is the query row');
   const [sealed] = await participants(t, topic.id);
   assert.deepEqual([sealed!.state, sealed!.sessionId, sealed!.usage], ['sealed', null, null]);
 
@@ -264,6 +273,7 @@ test('state changes and session notifications expose only the current session\'s
   fresh.emit({ type: 'usage', turn: fresh.turn!, usage: { contextUsed: 100, contextSize: 4000 } });
   updates.length = 0;
   fresh.emit({ type: 'session', id: 'reported-late' });
+  await until(() => updates.length > 0, 'the late session to be pushed');
   assert.deepEqual(updates.map((p) => [p.sessionId, p.lastTurn?.sessionId, p.usage]), [['reported-late', 'reported-late', null]]);
   off();
   fresh.emit({ type: 'usage', turn: fresh.turn!, usage: { contextUsed: 950 } });
