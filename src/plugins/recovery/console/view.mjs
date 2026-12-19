@@ -1,6 +1,7 @@
 export default function (ui) {
   let shown = false, status, error = '', request = 0;
-  const recoveryList = ui.collection('recovery', {
+  /* The host's recovery status, one document pushed in the query's shape; kept while the performance tab shows it. */
+  const recovery = ui.resource('recovery', {
     key: () => 'status',
     read() {
       const reading = ++request;
@@ -15,21 +16,22 @@ export default function (ui) {
         },
       );
     },
-    changed(items) {
-      status = items[0] ?? null;
-      error = '';
-      if (shown) ui.render();
-    },
+  });
+  recovery.hold(() => shown);
+  recovery.on((items) => {
+    status = items[0] ?? null;
+    error = '';
+    if (shown) ui.render();
   });
   function read() {
-    return recoveryList.read();
+    return recovery.refresh().catch(() => {});
   }
   return {
     update() {
       const active = ui.vm('plugin:ops/dashboard')?.tab === 'performance';
       if (active === shown) return;
       shown = active;
-      if (active) read();
+      if (active) recovery.load().catch(() => {});
     },
     actions: { reload: read },
     models: {

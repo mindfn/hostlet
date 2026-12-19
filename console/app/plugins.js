@@ -442,24 +442,27 @@ function hlPluginBind(pk, registration, module) {
     }
     HL_PLUGIN_VER.touch(scope && typeof scope === 'string' ? pk + ':' + scope : pk);
   };
-  /* A pushed collection (see Push.collection on the host): read once, then apply each pushed change to the rows the
-     page holds. A push carries items in the query's own shape, so nothing is fetched again; only a reconnect, which
-     may have missed changes, reads the query once more. */
-  const listen = function (event, fn) {
-    const listener = function (e) { if (!controller.signal.aborted) fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
-    if (registration.events) { registration.events.push([event, listener]); plugEvents?.addEventListener(event, listener); }
-    else pendingEvents.push([event, listener]);
-  };
-  const pendingEvents = [];
-  const collection = function (name, spec) {
-    return hlCollection(name, spec, {
-      listen: listen,
-      aborted: function () { return controller.signal.aborted; },
-      drawSoon: function () { uiApi.drawSoon(); },
+  /* A resource shared by the whole page (see hlResource). What this plugin listens to or holds is let go when the
+     plugin stops. `hold(viewId)` keeps it while that view is shown; a function `hold(scope => …)` says so itself. */
+  const resource = function (name, spec) {
+    const shared = hlResource(name, spec);
+    const track = function (off) {
+      if (controller.signal.aborted) { off(); return off; }
+      controller.signal.addEventListener('abort', off, { once: true });
+      return off;
+    };
+    const none = function () {};
+    return Object.assign(Object.create(shared), {
+      on: function (fn) { return controller.signal.aborted ? none : track(shared.on(fn)); },
+      hold: function (inUse) {
+        if (controller.signal.aborted) return none;
+        const test = typeof inUse === 'function' ? inUse : function () { return hlViewShown(inUse); };
+        return track(shared.hold(test));
+      },
     });
   };
   const uiApi = {
-    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn, collection: collection,
+    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn, resource: resource,
     emit: function (name, data) { if (!controller.signal.aborted && typeof ioSend === 'function') ioSend(name, data); },
     t: t, tText: tcText, tc: function () { return tc.apply(null, arguments); }, lang: function () { return S.lang; },
     render: function (scope) {
@@ -920,10 +923,6 @@ function hlPluginBind(pk, registration, module) {
     plugEvents?.addEventListener(event, listener);
     return [event, listener];
   });
-  for (const [event, listener] of pendingEvents.splice(0)) {
-    plugEvents?.addEventListener(event, listener);
-    registration.events.push([event, listener]);
-  }
   registration.dispose = function () {
     controller.abort();
     for (const [event, listener] of registration.events) plugEvents?.removeEventListener(event, listener);

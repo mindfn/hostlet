@@ -125,22 +125,16 @@ export default function (ui) {
     syncRows();
     ui.drawSoon();
   }
-  /* Notices and mute rules are pushed collections: read once, then each push carries the changed notices themselves. */
-  const noticeList = ui.collection('notices', {
-    read: () => ui.request('GET', '/api/notices'),
-    changed(items) { notices = items; syncRows(); ui.drawSoon(); },
-  });
-  const mutedList = ui.collection('notices.muted', {
-    read: () => ui.request('GET', '/api/notices/muted'),
-    changed(items) { mutedNotices = items; syncRows(); ui.drawSoon(); },
-  });
-  function readNotices() {
-    noticeList.read();
-    mutedList.read();
-  }
+  /* Notices, mute rules and drafts are resources the shell always holds: read once, then each push carries the
+     changed rows themselves. */
+  const noticeList = ui.resource('notices', { read: () => ui.request('GET', '/api/notices'), resident: true });
+  noticeList.on((items) => { notices = items; syncRows(); ui.drawSoon(); });
+  const mutedList = ui.resource('notices.muted', { read: () => ui.request('GET', '/api/notices/muted'), resident: true });
+  mutedList.on((items) => { mutedNotices = items; syncRows(); ui.drawSoon(); });
   let draftReadSeq = 0, draftReadSnap = null;
-  const draftList = ui.collection('drafts', {
+  const draftList = ui.resource('drafts', {
     key: (d) => d.topicId,
+    resident: true,
     read() {
       const seq = ++draftReadSeq;
       const snap = ui.drafts.snapshot();
@@ -149,17 +143,14 @@ export default function (ui) {
         return list;
       });
     },
-    changed(items) {
-      const snap = draftReadSnap;
-      draftReadSnap = null;
-      ui.drafts.sync(items, snap);
-      syncRows();
-      ui.drawSoon();
-    },
   });
-  function refreshDrafts() {
-    return draftList.read();
-  }
+  draftList.on((items) => {
+    const snap = draftReadSnap;
+    draftReadSnap = null;
+    ui.drafts.sync(items, snap);
+    syncRows();
+    ui.drawSoon();
+  });
   function draftSourceAt(el, key) {
     if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
     return draftSource(ROW.peek(key) || ui.drafts.entries().find(d => 'd:' + d.topicId === key));
@@ -266,8 +257,7 @@ export default function (ui) {
       if (!mentionHydrated && !ui.signal.aborted) setMentions(list);
     }, function () {});
   }
-  readNotices();
-  refreshDrafts();
+  for (const list of [noticeList, mutedList, draftList]) list.load().catch(() => {});
 
   function replySendAction(d) {
     const key = d.key, topicId = d.topic, replyTo = d.replyto || '';

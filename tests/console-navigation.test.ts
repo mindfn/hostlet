@@ -172,8 +172,11 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string, fixt
 }
 
 /** Deliver a push the way the event stream does, to every listener a plugin registered for it (events and collections). */
+/** One event on the push stream, as the plugin's listeners and the page's shared resources both hear it. */
 function pluginPush(nav: ReturnType<typeof consoleNav>, plugin: string, name: string, data?: unknown) {
-  nav.run(`for (const [e, l] of PLUG_INDEX.get(${JSON.stringify(plugin)}).events) if (e === ${JSON.stringify(name)}) l({ data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} })`);
+  const frame = `{ data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} }`;
+  nav.run(`for (const [e, l] of PLUG_INDEX.get(${JSON.stringify(plugin)}).events) if (e === ${JSON.stringify(name)}) l(${frame})`);
+  nav.run(`for (const [e, l] of HL_CORE_LISTENERS) if (e === ${JSON.stringify(name)}) l(${frame})`);
 }
 /** A reconnect: pushed collections read their query again. */
 function noticesReread(nav: ReturnType<typeof consoleNav>) {
@@ -7636,7 +7639,7 @@ test('plugin members use notice avatars unless they declare a conversational per
       { id: 'persona', from: personaSender, text: 'East replied', at: 2 }
     ];
     hlFetch = async (method, path) => path === '/api/notices' ? noticeList : [];
-    for (const [e, l] of PLUG_INDEX.get('inbox').events) if (e === 'push.connected') l({ data: '{}' });
+    for (const [e, l] of HL_CORE_LISTENERS) if (e === 'push.connected') l({ data: '{}' });
     const renderAuthor = from => msgFrame({ frame: 'msg', mid: 'posted', from, body: '<pre>output</pre>' });
     const inboxAvatar = sender => who(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items.find(item => item.who === sender.id).who, 'avatar');
   `);
@@ -21479,4 +21482,133 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
   assert.equal(res.beforeViewer, 'md-v1');
   assert.equal(res.duringViewer, 'md-v1', 'open file viewer must not clear while works.viewers refresh is in flight');
   assert.equal(res.afterViewer, 'md-v2');
+});
+
+/* The shared resource layer (hlResource / ui.resource): one cache per name, kept in step from pushes. */
+function resourceNav() {
+  const nav = consoleNav(true);
+  nav.run(`
+    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    globalThis.deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  `);
+  return { ...nav, json: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')') as string) };
+}
+
+test('a resource is one cache per name: read once, shared, and kept in step by pushes', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.reads = 0;
+    const spec = { read: () => { reads++; return Promise.resolve([{ id: 'a', v: 1 }]); } };
+    globalThis.one = hlResource('t.shared', spec);
+    globalThis.two = hlResource('t.shared', spec);
+    globalThis.heard = [];
+    two.on((items, change) => heard.push(change.op + ':' + items.map((i) => i.id + i.v).join()));
+    await Promise.all([one.load(), two.load()]);
+    push('t.shared', { op: 'upsert', items: [{ id: 'b', v: 1 }, { id: 'a', v: 2 }] });
+    push('t.shared', { op: 'remove', ids: ['b'] });
+  })()`);
+  assert.equal(nav.run('one === two'), true);
+  assert.equal(nav.run('reads'), 1);
+  assert.deepEqual(nav.json('heard'), ['replace:a1', 'upsert:a2,b1', 'remove:a2']);
+  assert.deepEqual(nav.json('one.list()'), [{ id: 'a', v: 2 }]);
+});
+
+test('a push that lands while a read is on its way is replayed on the snapshot it returns', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.answer = deferred();
+    globalThis.r = hlResource('t.race', { read: () => answer.promise });
+    const loading = r.load();
+    push('t.race', { op: 'upsert', items: [{ id: 'b' }] });
+    answer.resolve([{ id: 'a' }]);
+    await loading;
+  })()`);
+  assert.deepEqual(nav.json('r.list().map((i) => i.id)'), ['a', 'b']);
+});
+
+test('scoped resources keep each scope apart', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.r = hlResource('t.scoped', { scoped: true, read: (scope) => Promise.resolve([{ id: scope + '1' }]) });
+    await Promise.all([r.load('x'), r.load('y')]);
+    push('t.scoped', { op: 'upsert', scope: 'x', items: [{ id: 'x2' }] });
+    push('t.scoped', { op: 'replace', scope: 'z', items: [{ id: 'z9' }] });
+  })()`);
+  assert.deepEqual(nav.json("[r.list('x').map((i) => i.id), r.list('y').map((i) => i.id), r.ready('z')]"), [['x1', 'x2'], ['y1'], false]);
+});
+
+test('ensure asks the ids not held in one query, never twice while on its way, and remembers what is missing', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.asked = [];
+    globalThis.answers = [];
+    globalThis.r = hlResource('t.ids', { readIds: (ids) => { asked.push(ids.slice()); const d = deferred(); answers.push(d); return d.promise; } });
+    const first = r.ensure(['a', 'b']);
+    const second = r.ensure(['b', 'c']);
+    await Promise.resolve(); await Promise.resolve();
+    const third = r.ensure(['a', 'c']);   // both on their way
+    globalThis.beforeAnswer = asked.length;
+    answers[0].resolve([{ id: 'a' }, { id: 'c' }]);
+    await Promise.all([first, second, third]);
+    globalThis.afterMissing = asked.length;
+    await r.ensure(['b']);   // missing: not asked again
+  })()`);
+  assert.deepEqual(nav.json('asked'), [['a', 'b', 'c']]);
+  assert.equal(nav.run('beforeAnswer'), 1);
+  assert.deepEqual(nav.json('r.list().map((i) => i.id)'), ['a', 'c']);
+  assert.equal(nav.run("r.get('b')"), undefined);
+  // A push brings a missing id; one never asked for is not taken into a cache filled by ids.
+  nav.run("push('t.ids', { op: 'upsert', items: [{ id: 'b', v: 1 }, { id: 'zz' }] })");
+  assert.deepEqual(nav.json('r.list().map((i) => i.id)'), ['a', 'c', 'b']);
+  nav.run("push('t.ids', { op: 'upsert', items: [{ id: 'a', v: 2 }] }); push('t.ids', { op: 'remove', ids: ['c'] })");
+  assert.deepEqual(nav.json('r.list()'), [{ id: 'a', v: 2 }, { id: 'b', v: 1 }]);
+  // A resource with only a query by ids never calls a list read.
+  assert.equal(nav.run("r.get('q') === undefined && asked.length"), 1);
+});
+
+test('a reconnect reads held lists again, and asks a by-ids cache for what it holds', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.lists = 0; globalThis.idReads = [];
+    globalThis.whole = hlResource('t.whole', { resident: true, read: () => { lists++; return Promise.resolve([{ id: 'w' + lists }]); } });
+    globalThis.byIds = hlResource('t.byids', { resident: true, readIds: (ids) => { idReads.push(ids.slice()); return Promise.resolve(ids.filter((id) => id !== 'gone').map((id) => ({ id, again: idReads.length }))); } });
+    await whole.load();
+    await byIds.ensure(['k', 'gone']);
+    push('push.connected', { id: 'again' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  })()`);
+  assert.deepEqual(nav.json('whole.list()'), [{ id: 'w2' }]);
+  assert.deepEqual(nav.json('idReads'), [['k', 'gone'], ['k']]);
+  assert.deepEqual(nav.json('byIds.list()'), [{ id: 'k', again: 2 }]);
+});
+
+test('what nobody holds is dropped after the grace period at the next push; resident and held data stay', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    globalThis.loose = hlResource('t.loose', { read: () => Promise.resolve([{ id: 'l' }]) });
+    globalThis.held = hlResource('t.held', { read: () => Promise.resolve([{ id: 'h' }]) });
+    globalThis.kept = hlResource('t.kept', { resident: true, read: () => Promise.resolve([{ id: 'k' }]) });
+    held.hold(() => true);
+    await Promise.all([loose.load(), held.load(), kept.load()]);
+    now += HL_RESOURCE_GRACE_MS + 1;
+    for (const name of ['t.loose', 't.held', 't.kept']) push(name, { op: 'upsert', items: [{ id: 'new' }] });
+    Date.now = realNow;
+  })()`);
+  assert.deepEqual(nav.json('[loose.ready(), held.list().length, kept.list().length]'), [false, 2, 2]);
+});
+
+test('a plugin loaded again asks a read on its way once more, and its old listeners and holds are let go', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.oldAnswer = deferred();
+    globalThis.r = hlResource('t.reload', { read: () => oldAnswer.promise });
+    const loading = r.load().catch(() => {});
+    hlResource('t.reload', { read: () => Promise.resolve([{ id: 'new' }]) });   // the plugin loaded again
+    oldAnswer.resolve([]);                                                      // the old plugin's read answers late
+    await loading; await new Promise((resolve) => setTimeout(resolve, 0));
+  })()`);
+  assert.deepEqual(nav.json('r.list()'), [{ id: 'new' }], 'the late answer of the old read writes nothing');
 });

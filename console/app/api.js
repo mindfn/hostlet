@@ -259,86 +259,245 @@ function hlRunner(byTopic, topicId, memberId, running) {
     if (rest.length) byTopic[topicId] = rest; else delete byTopic[topicId];
   }
 }
-/* A pushed collection (see Push.collection on the host): read once, then apply each pushed change to the rows the
-   page holds. A push carries items in the query's own shape, so nothing is fetched again; only a reconnect, which may
-   have missed changes, reads the query once more. `host` says where pushes come from: `listen(event, fn)` delivers
-   parsed data, `aborted()` ends a page's collection, `drawSoon()` redraws when `spec.changed` is not given. */
-function hlCollection(name, spec, host) {
-  const keyOf = spec.key || function (item) { return item.id; };
-  let items = [], ready = false, reading = 0, inFlight = false, queued = [];
-  const changed = function () {
-    if (host.aborted()) return;
-    if (spec.changed) spec.changed(items); else host.drawSoon();
+/* A resource: one kind of data the host serves (see Push.collection / Push.scoped), cached on this page by key and
+   kept in step from pushes. A push carries items in the query's own shape, so nothing is fetched again; only a
+   reconnect, which may have missed changes, reads what is held once more. Every part of the page shares one cache per
+   resource name, and combines resources by id for what it shows.
+   spec: `read(scope)` the query; `key(item)` (default `item.id`); `readIds(ids, scope)` a query by ids, which enables
+   `ensure`; `scoped` when the query is asked within a scope (a topic); `resident` for data the shell always shows.
+   Anything else is kept while some holder says it is in use (a view that is shown) or it was asked for lately; once
+   neither holds for a while, the next push or reconnect drops it instead of keeping it in step. */
+const HL_RESOURCES = new Map();
+const HL_RESOURCE_GRACE_MS = 30000;
+function hlResource(name, spec) {
+  const known = HL_RESOURCES.get(name);
+  if (known) {
+    if (spec) known.define(spec);   /* a plugin loaded again brings its read function again */
+    return known;
+  }
+  if (!spec) throw new Error('unknown resource: ' + name);
+  let def = spec;
+  const keyOf = function (item) { return def.key ? def.key(item) : item.id; };
+  const states = new Map(), listeners = new Set(), holders = new Set();
+  const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
+  const notify = function (state, change) {
+    listeners.forEach(function (fn) {
+      try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
+    });
   };
-  const apply = function (change) {
-    if (!change) return;
-    if (change.op === 'replace') { items = (change.items || []).slice(); return; }
-    if (change.op === 'remove') {
+  const index = function (state) { state.byKey = new Map(state.items.map(function (item) { return [keyOf(item), item]; })); };
+  /* A state that was read whole takes every pushed item; one filled only by ids (ensure) keeps in step what it holds
+     or asked for, and is not filled with the rest of the host's rows. */
+  const apply = function (state, change) {
+    if (change.op === 'replace') {
+      state.items = (change.items || []).slice();
+      state.missing.clear();
+    } else if (change.op === 'remove') {
       const gone = new Set(change.ids || []);
-      items = items.filter(function (item) { return !gone.has(keyOf(item)); });
-      return;
-    }
-    if (change.op === 'upsert') {
-      const next = new Map((change.items || []).map(function (item) { return [keyOf(item), item]; }));
-      items = items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
-      next.forEach(function (item) { items.push(item); });
-    }
+      state.items = state.items.filter(function (item) { return !gone.has(keyOf(item)); });
+    } else if (change.op === 'upsert') {
+      const next = new Map();
+      (change.items || []).forEach(function (item) {
+        const k = keyOf(item);
+        if (state.ready || state.byKey.has(k) || state.missing.has(k) || state.pending.has(k)) next.set(k, item);
+      });
+      if (!next.size) return false;
+      state.items = state.items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
+      next.forEach(function (item) { state.items.push(item); });
+      (change.items || []).forEach(function (item) { state.missing.delete(keyOf(item)); });
+    } else return false;
+    index(state);
+    return true;
   };
-  /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a
-     read never wipes out a change pushed meanwhile. A page that already holds rows also applies them at once. */
-  const read = function () {
-    const mine = ++reading;
-    inFlight = true;
-    queued = [];
-    const settle = function () { if (mine === reading) { inFlight = false; queued = []; } };
-    return new Promise(function (resolve) { resolve(spec.read()); }).then(function (list) {
-      if (mine !== reading || host.aborted()) return settle();
-      items = Array.isArray(list) ? list.slice() : [];
-      queued.forEach(apply);
+  const stateFor = function (scope, create) {
+    const k = scopeOf(scope);
+    let state = states.get(k);
+    if (!state && create) {
+      state = { scope: def.scoped ? k : undefined, items: [], byKey: new Map(), ready: false, reading: 0, inFlight: null, queued: [], missing: new Set(), asking: null, pending: new Map(), byIds: 0, heldAt: Date.now() };
+      states.set(k, state);
+    }
+    return state;
+  };
+  /* Still worth keeping in step: resident, held by something shown, or asked for within the grace period. */
+  const alive = function (k, state) {
+    if (def.resident) return true;
+    const now = Date.now();
+    let held = false;
+    holders.forEach(function (inUse) { try { if (!held && inUse(state.scope)) held = true; } catch (_) {} });
+    if (held) state.heldAt = now;
+    if (now - state.heldAt < HL_RESOURCE_GRACE_MS) return true;
+    states.delete(k);
+    return false;
+  };
+  /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a read
+     never wipes out a change pushed meanwhile. A read overtaken by a later one (or by the plugin that defines the
+     resource being loaded again) writes nothing. */
+  const read = function (state) {
+    const mine = ++state.reading;
+    state.queued = [];
+    const settle = function () { if (mine === state.reading) { state.inFlight = null; state.queued = []; } };
+    state.inFlight = new Promise(function (resolve) { resolve(def.read(state.scope)); }).then(function (list) {
+      if (mine !== state.reading || states.get(scopeOf(state.scope)) !== state) return settle();
+      state.items = Array.isArray(list) ? list.slice() : [];
+      state.missing.clear();
+      state.ready = true;
+      index(state);
+      state.queued.forEach(function (change) { apply(state, change); });
       settle();
-      ready = true;
-      changed();
-    }, settle);   /* a failed read keeps what the page holds; the next reconnect reads again */
+      notify(state, { op: 'replace', items: state.items, scope: state.scope });
+    }, function (error) { settle(); throw error; });   /* a failed read keeps what the page holds; the next reconnect reads again */
+    return state.inFlight;
   };
-  host.listen(name, function (change) {
-    if (inFlight) queued.push(change);
-    if (!ready) return;   /* nothing shown yet: the read on its way (or the first one) brings it */
-    apply(change);
-    changed();
+  /* What a state filled only by ids holds is asked for again by those ids (after a reconnect, or on request). */
+  const reread = function (state) {
+    const mine = ++state.byIds;
+    const ids = [...state.byKey.keys()];
+    state.missing.clear();
+    if (!ids.length) return Promise.resolve();
+    return Promise.resolve(def.readIds(ids, state.scope)).then(function (found) {
+      if (mine !== state.byIds || states.get(scopeOf(state.scope)) !== state) return;
+      state.items = Array.isArray(found) ? found.slice() : [];
+      index(state);
+      ids.forEach(function (id) { if (!state.byKey.has(id)) state.missing.add(id); });
+      notify(state, { op: 'replace', items: state.items, scope: state.scope });
+    });
+  };
+  const load = function (scope) {
+    const state = stateFor(scope, true);
+    state.heldAt = Date.now();
+    if (!def.read) return Promise.resolve();
+    if (state.ready && !state.inFlight) return Promise.resolve();
+    return state.inFlight || read(state);
+  };
+  /* Asked for without waiting: starts the first read when there is a query for the whole list. */
+  const touch = function (scope) {
+    const state = stateFor(scope, true);
+    state.heldAt = Date.now();
+    if (def.read && !state.reading) load(scope).catch(function () {});
+    return state;
+  };
+  HL_CORE_PUSH.listen(name, function (change) {
+    if (!change) return;
+    const state = stateFor(change.scope, false);
+    if (!state || !alive(scopeOf(change.scope), state)) return;   /* nobody on this page holds that list */
+    if (state.inFlight) state.queued.push(change);
+    if (!state.ready && def.read && state.reading) return;   /* the read on its way brings it */
+    if (apply(state, change)) notify(state, change);
   });
-  /* read before (even if that read failed, or is still on its way and may predate the connection): read again */
-  host.listen('push.connected', function () { if (reading) read(); });
-  return {
-    items: function () { return items; },
-    ready: function () { return ready; },
-    read: read,
+  HL_CORE_PUSH.listen('push.connected', function () {
+    states.forEach(function (state, k) {
+      if (!alive(k, state)) return;
+      if (def.read && state.reading) read(state).catch(function () {});
+      else if (def.readIds && state.byKey.size) reread(state).catch(function () {});
+    });
+  });
+  const resource = {
+    name: name,
+    /* A plugin loaded again: reads still on their way were asked by the old one and are asked again. */
+    define: function (next) {
+      def = next;
+      states.forEach(function (state) { if (state.inFlight && def.read) read(state).catch(function () {}); });
+    },
+    /* What is held for the scope (empty until the first read returns; asking starts that read). */
+    list: function (scope) { return touch(scope).items; },
+    ready: function (scope) { return !!stateFor(scope, false)?.ready; },
+    load: load,
+    /* Read again on request (a reload the person asked for, or after a failed read). */
+    refresh: function (scope) {
+      const state = stateFor(scope, true);
+      state.heldAt = Date.now();
+      return def.read ? read(state) : reread(state);
+    },
+    get: function (id, scope) {
+      const state = touch(scope);
+      return id == null ? undefined : state.byKey.get(id);
+    },
+    /* Fetch the ids not held yet in one query by ids (asked together within a tick). An id on its way is not asked
+       again; one the query does not return is remembered as missing until a push or a fresh read brings it. */
+    ensure: function (ids, scope) {
+      if (!def.readIds) return Promise.reject(new Error('resource ' + name + ' has no query by ids'));
+      const state = stateFor(scope, true);
+      state.heldAt = Date.now();
+      const asked = [], want = [];
+      (ids || []).forEach(function (id) {
+        if (id == null || state.byKey.has(id) || state.missing.has(id)) return;
+        if (state.pending.has(id)) asked.push(state.pending.get(id));
+        else if (state.asking?.ids.has(id)) asked.push(state.asking.promise);
+        else want.push(id);
+      });
+      if (want.length && !state.asking) {
+        const asking = state.asking = { ids: new Set(), promise: null };
+        asking.promise = Promise.resolve().then(function () {
+          state.asking = null;
+          const batch = [...asking.ids];
+          const request = Promise.resolve(def.readIds(batch, state.scope)).then(function (found) {
+            if (states.get(scopeOf(state.scope)) !== state) return;
+            const items = (Array.isArray(found) ? found : []).filter(function (item) { return state.pending.get(keyOf(item)) === request; });
+            const got = new Set(items.map(keyOf));
+            batch.forEach(function (id) { if (!got.has(id) && state.pending.get(id) === request && !state.byKey.has(id)) state.missing.add(id); });
+            const fresh = items.filter(function (item) { return !state.byKey.has(keyOf(item)); });
+            if (fresh.length) {
+              fresh.forEach(function (item) { state.items.push(item); });
+              index(state);
+              notify(state, { op: 'upsert', items: fresh, scope: state.scope });
+            }
+          }).finally(function () {
+            batch.forEach(function (id) { if (state.pending.get(id) === request) state.pending.delete(id); });
+          });
+          batch.forEach(function (id) { state.pending.set(id, request); });
+          return request;
+        });
+      }
+      if (want.length) {
+        want.forEach(function (id) { state.asking.ids.add(id); });
+        asked.push(state.asking.promise);
+      }
+      return Promise.all(asked).then(function () {});
+    },
+    /* fn(items, change, scope) after every change to what is held, the first read included. What is already held
+       when it starts listening (a plugin loaded again) comes to it as a replace at once. Returns off(). */
+    on: function (fn) {
+      listeners.add(fn);
+      states.forEach(function (state) {
+        if (state.ready || state.items.length) try { fn(state.items, { op: 'replace', items: state.items, scope: state.scope }, state.scope); } catch (error) { console.error(error); }
+      });
+      return function () { listeners.delete(fn); };
+    },
+    /* `inUse(scope)` says whether something on the page still shows that scope. Returns release(). */
+    hold: function (inUse) {
+      holders.add(inUse);
+      return function () { holders.delete(inUse); };
+    },
   };
+  HL_RESOURCES.set(name, resource);
+  return resource;
 }
-/* Core collections are made when the console loads and listen on its own push stream, bound each time it opens. */
+let HL_EVENTS = null;
+/* Core resources are made when the console loads and listen on its own push stream, bound each time it opens. */
 const HL_CORE_LISTENERS = [];
 const HL_CORE_PUSH = {
   listen: function (event, fn) {
     const listener = function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
     HL_CORE_LISTENERS.push([event, listener]);
+    if (HL_EVENTS) HL_EVENTS.addEventListener(event, listener);
   },
-  aborted: function () { return false; },
-  drawSoon: function () { hlDrawSoon(); },
 };
 /* The host's instances, keyed by topic and member. Who is busy follows them, and the member pages redraw when any
    instance changed. (The open topic's participants are pushed on their own.) */
-const HL_INSTANCES = hlCollection('instances', {
+const HL_INSTANCES = hlResource('instances', {
   read: function () { return hlFetch('GET', '/api/instances'); },
   key: function (i) { return i.topicId + ':' + i.memberId; },
-  changed: function (list) {
-    const instancesChanged = JSON.stringify(HLP.instances || []) !== JSON.stringify(list);
-    HLP.instances = list;
-    const busy = {};
-    list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
-    HL.busy = busy;
-    if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
-  },
-}, HL_CORE_PUSH);
-function hlBusy() { return HL_INSTANCES.read(); }
+  resident: true,
+});
+HL_INSTANCES.on(function (list) {
+  const instancesChanged = JSON.stringify(HLP.instances || []) !== JSON.stringify(list);
+  HLP.instances = list;
+  const busy = {};
+  list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
+  HL.busy = busy;
+  if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
+});
+function hlBusy() { return HL_INSTANCES.load(); }
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
 function hlConfigGroup(scope) { return HLP.config?.groups?.find(function (group) { return group.scope === scope; }) || null; }
 function hlRegistrationGroup(group, registration) {
@@ -1163,7 +1322,6 @@ function hlPushStream(url) {
     close() { source.close(); },
   };
 }
-let HL_EVENTS = null;
 function hlConnect() {
   if (HL_EVENTS) return;
   let membersRead = 0;
