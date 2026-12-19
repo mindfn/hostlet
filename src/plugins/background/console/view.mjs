@@ -26,7 +26,7 @@ export default function (ui) {
     if (!topicId) return null;
     let st = byTopic.get(topicId);
     if (!st && create) {
-      st = { jobs: [], liveByMessage: new Map(), pages: 0, before: null, reading: null };
+      st = { jobs: [], liveByMessage: new Map(), pages: 0, before: null, reading: null, loaded: false };
       byTopic.set(topicId, st);
     }
     return st || null;
@@ -92,6 +92,79 @@ export default function (ui) {
     }
   }
 
+  function syncAndRender(topicId, st, history) {
+    const prevLive = st.liveByMessage;
+    const nextLive = new Map(
+      st.jobs.filter((job) => isActive(job) && job.messageId).map((job) => [job.messageId, job]),
+    );
+    st.liveByMessage = nextLive;
+    syncLiveMessages(topicId, prevLive, nextLive);
+    syncJobRows(st.jobs);
+    ui.render('composer');
+    if (history) ui.render('run');
+  }
+
+  function applyChange(st, topicId, change, history) {
+    if (!change) return false;
+    if (change.op === 'replace') {
+      st.jobs = (change.items || [])
+        .filter((row) => row && row.topicId === topicId && (history || isActive(row)))
+        .map((row) => normalizeJobMessage({ ...row }));
+      st.loaded = true;
+      return true;
+    }
+    if (change.op === 'remove') {
+      const gone = new Set(change.ids || []);
+      if (!gone.size) return false;
+      const prevLen = st.jobs.length;
+      st.jobs = st.jobs.filter((job) => !gone.has(job.id));
+      if (st.before && gone.has(st.before)) st.before = null;
+      return st.jobs.length !== prevLen;
+    }
+    if (change.op !== 'upsert') return false;
+    const active = [], finished = [];
+    for (const row of st.jobs) {
+      if (isActive(row)) active.push(row);
+      else if (history) finished.push(row);
+    }
+    let touched = false;
+    for (const raw of change.items || []) {
+      if (!raw || raw.topicId !== topicId) continue;
+      const job = normalizeJobMessage({ ...raw });
+      const ai = active.findIndex((row) => row.id === job.id);
+      const fi = finished.findIndex((row) => row.id === job.id);
+      if (isActive(job)) {
+        if (fi >= 0) finished.splice(fi, 1);
+        if (ai >= 0) active[ai] = job;
+        else {
+          const at = active.findIndex((row) => (row.startedAt || 0) < (job.startedAt || 0));
+          if (at < 0) active.push(job);
+          else active.splice(at, 0, job);
+        }
+        touched = true;
+      } else {
+        if (ai >= 0) { active.splice(ai, 1); touched = true; }
+        if (!history) {
+          if (fi >= 0) { finished.splice(fi, 1); touched = true; }
+          continue;
+        }
+        if (fi >= 0) {
+          finished[fi] = job;
+        } else {
+          const jobTime = job.endedAt ?? job.startedAt ?? 0;
+          const at = finished.findIndex((row) => (row.endedAt ?? row.startedAt ?? 0) <= jobTime);
+          if (at < 0) finished.push(job);
+          else finished.splice(at, 0, job);
+        }
+        touched = true;
+      }
+    }
+    if (!touched) return false;
+    st.jobs = [...active, ...finished];
+    st.loaded = true;
+    return true;
+  }
+
   function readJobs(topicId, more = false, target = '', targetActive = null) {
     if (!topicId || ui.signal.aborted) return Promise.resolve(false);
     if (currentTopicId() !== topicId) return Promise.resolve(false);
@@ -117,6 +190,7 @@ export default function (ui) {
       runGen: myRunGen,
       target: history ? (target || (carryTarget ? previous.target : '')) : '',
       targetActive: history ? (target ? targetActive : (carryTarget ? previous.targetActive : null)) : null,
+      queued: [],
     };
     if (more) ui.render('run');
     const path = '/api/jobs?topic=' + encodeURIComponent(topicId) + (history ? '&history=true&limit=' + (PAGE_SIZE + 1) : '');
@@ -150,6 +224,8 @@ export default function (ui) {
           st.pages = count;
           st.before = before;
         }
+        st.loaded = true;
+        for (const change of reading.queued) applyChange(st, topicId, change, history);
         return true;
       } catch (error) {
         if (!isCurrent() || st.reading !== reading) return false;
@@ -162,17 +238,7 @@ export default function (ui) {
       } finally {
         if (st.reading === reading) {
           st.reading = null;
-          if (isCurrent()) {
-            const prevLive = st.liveByMessage;
-            const nextLive = new Map(
-              st.jobs.filter((job) => isActive(job) && job.messageId).map((job) => [job.messageId, job]),
-            );
-            st.liveByMessage = nextLive;
-            syncLiveMessages(topicId, prevLive, nextLive);
-            syncJobRows(st.jobs);
-            ui.render('composer');
-            if (history) ui.render('run');
-          }
+          if (isCurrent()) syncAndRender(topicId, st, history);
         }
       }
     })();
@@ -296,8 +362,18 @@ export default function (ui) {
       },
     },
     events: {
-      'background.changed'(d) {
-        if (d?.topicId && d.topicId === currentTopicId()) refreshJobs(d);
+      background(change) {
+        const topicId = currentTopicId();
+        if (!topicId || !change || change.scope !== topicId) return;
+        const history = ui.shown('run');
+        const st = stateOf(topicId, true);
+        if (st.reading) {
+          st.reading.queued.push(change);
+          if (!st.loaded) return;
+        }
+        if (applyChange(st, topicId, change, history)) {
+          syncAndRender(topicId, st, history);
+        }
       },
       'message.deleted'(d) {
         if (!d?.id) return;
@@ -335,10 +411,15 @@ export default function (ui) {
         invalidateTopicRun(topicId, false);
       }
       if (topicId !== prevTopic || history !== prevHistory || runningCount !== lastRunningCount) {
+        const needRead = !!topicId && (
+          topicId !== prevTopic
+          || (history && !prevHistory)
+          || (runningCount > 0 && runningCount !== lastRunningCount && !stateOf(topicId)?.loaded)
+        );
         lastTopic = topicId;
         lastHistory = history;
         lastRunningCount = runningCount;
-        if (topicId) refreshJobs();
+        if (needRead) refreshJobs();
       }
     },
     dispose() {
