@@ -46,6 +46,9 @@ export interface HomeLocations {
 }
 
 export interface Home {
+  /** Host code actually loaded, independent of the data root and plugin installation directories. */
+  readonly codeRoot: string;
+  readonly codeMode: 'source' | 'package';
   /** The data root. Host runtime state lives under it. */
   root: string;
   /** Bootstrap root from `--home` / `HOSTLET_HOME` / default `~/.hostlet` before following `.env` `HOSTLET_HOME`. */
@@ -472,13 +475,15 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
   }
 }
 
+// Both src/core/home.ts and dist/core/home.js live two directories below the host root.
+const codeRoot = resolve(fileURLToPath(new URL('../../', import.meta.url)));
+
 /** Read with the startup modules, before a data migration can wait on I/O. */
 function readBootCode(): Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> {
-  const dir = fileURLToPath(new URL('../../', import.meta.url));
-  if (!existsSync(join(dir, '.git'))) {
-    return { codeVersion: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version };
+  if (!existsSync(join(codeRoot, '.git'))) {
+    return { codeVersion: JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version };
   }
-  const git = (...args: string[]) => execFileSync('git', ['--no-optional-locks', '-C', dir, ...args], {
+  const git = (...args: string[]) => execFileSync('git', ['--no-optional-locks', '-C', codeRoot, ...args], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
   });
   const boot: Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> = {};
@@ -536,6 +541,8 @@ function openResolvedHome(roots: ReturnType<typeof resolveRoots>, migrations: re
   };
 
   return {
+    codeRoot,
+    codeMode: import.meta.filename.endsWith('.ts') ? 'source' : 'package',
     root,
     bootstrapRoot,
     topicsDir,

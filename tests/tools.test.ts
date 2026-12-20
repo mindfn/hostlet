@@ -1256,7 +1256,7 @@ test('the default collaboration rules and new sessions tell members how to attri
   const opening = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
 
   assert.match(opening, /短署名是「Ann Liu \(@ann\)」/);
-  assert.match(opening, /普通聊天由宿主显示发送者，回复正文无需署名/);
+  assert.doesNotMatch(opening, /普通聊天由宿主显示发送者|回复正文无需署名/);
   assert.ok(opening.includes(rules.trim()));
   for (const rule of [/新增或修改的阶段结论旁署名/g, /保留原作者署名和已完成的成果，按实际完成人写明归属/g]) {
     assert.equal(rules.match(rule)?.length, 1);

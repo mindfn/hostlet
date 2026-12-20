@@ -225,7 +225,7 @@ test('a failed turn receipt says the reader received the message and the turn fa
   const failed: Message = { ...raw, terminal: { status: 'failed', reason: 'backend timeout' } };
   const text = await turn({ messages: [failed], addressed: [failed] });
   assert.ok(text.includes('① Bob 读了你发给它的消息，那一轮失败了'), text);
-  assert.ok(text.includes('（这一轮失败了，没有做完：backend timeout）'), text);
+  assert.ok(text.includes('（失败：backend timeout）'), text);
   await t.close();
 
   const english = await scene();
@@ -234,7 +234,66 @@ test('a failed turn receipt says the reader received the message and the turn fa
   const enFailed: Message = { ...enRaw, terminal: { status: 'failed', reason: 'backend timeout' } };
   const enText = await english.turn({ messages: [enFailed], addressed: [enFailed] });
   assert.ok(enText.includes('① Bob read your message, and that turn failed'), enText);
+  assert.match(enText, /\(failed: backend timeout\)/);
   await english.t.close();
+});
+
+test('background lookup starts at the last displayed visible message, directed lookup stays on the request', async (test) => {
+  const { t, topic, ann, owner, say } = await scene();
+  test.after(() => t.close());
+  const root = say({ from: owner, content: 'start' });
+  const reply = say({ from: owner, content: 'next', replyTo: root.id });
+  const last = say({ from: owner, content: 'shown', replyTo: reply.id });
+  const omitted = say({ from: owner, content: 'not projected', replyTo: last.id });
+  const ask = say({ from: owner, content: 'do this', to: [ann.id] });
+  const later = say({ from: owner, content: 'later', replyTo: ask.id });
+  const text = (await t.host.runtime.serial('turn.init', {
+    topicId: topic.id, turnId: 'displayed', member: ann, trigger: ask, addressed: [ask.id],
+    messages: [ask, last, root, reply, later], append: false, reply: { replyTo: ask.id, thread: ask.id },
+    trees: [{ ids: [last.id, omitted.id, reply.id, root.id] }, { anchor: ask.id, ids: [later.id, ask.id] }],
+  })).join('\n');
+  assert.deepEqual(text.match(/topic_read\(thread=\w+\)/g), [`topic_read(thread=${ask.id})`, `topic_read(thread=${last.id})`]);
+  assert.ok(text.includes('replyTo=' + ask.id));
+  assert.ok(!text.includes(omitted.id));
+});
+
+test('terminal markers survive empty replies, use the same budget as rendered and never imply outstanding work', async (test) => {
+  const { t, topic, ann, bob, owner, say, turn } = await scene();
+  test.after(() => t.close());
+  const raw = say({ from: { kind: 'member', id: bob.id }, content: '' });
+  const ask = say({ from: owner, content: 'follow up', to: [ann.id], replyTo: raw.id });
+  const measure = t.host.runtime.get('turnBlocks')(topic.id, ann, ask.visibility, 1);
+  for (const [status, reason, label, english] of [
+    ['failed', 'quota exceeded', '（失败：quota exceeded）', '(failed: quota exceeded)'],
+    ['failed', null, '（失败）', '(failed)'],
+    ['canceled', null, '（已取消）', '(canceled)'],
+  ] as const) {
+    const parent: Message = { ...raw, terminal: { status, reason } };
+    const input = { topicId: topic.id, turnId: 'outcome', member: ann, trigger: ask, messages: [ask, parent],
+      addressed: [ask.id], append: false, trees: [{ anchor: ask.id, ids: [ask.id, parent.id] }] };
+    for (const kind of ['anchor', 'related'] as const) {
+      assert.equal(measure(parent, kind) - measure(raw, kind), [...label].length + 1);
+    }
+    const direct = await turn({ messages: [parent], addressed: [parent] });
+    assert.ok(direct.includes(label), direct);
+    // Failed requests also have a different relationship line. Measure the whole displayed request.
+    const block = direct.slice(direct.indexOf('①'), direct.indexOf(label) + label.length);
+    assert.equal(measure(parent, 'request'), [...block].length + 2);
+    for (const full of [new Set<string>(), new Set([raw.id])]) {
+      const text = (await t.host.runtime.serial('turn.init', { ...input, full })).join('\n');
+      assert.ok(text.includes(label), text);
+      assert.doesNotMatch(text, /没有做完|未办完|未回复/);
+    }
+    t.host.runtime.get('i18n').setLang('en');
+    assert.ok((await t.host.runtime.serial('turn.init', input)).join('\n').includes(english));
+    t.host.runtime.get('i18n').setLang('zh');
+  }
+  const reason = 'quota\n' + '🌱'.repeat(80);
+  const partial: Message = { ...raw, content: 'partial output', terminal: { status: 'failed', reason } };
+  const text = await turn({ messages: [ask, partial], addressed: [ask] });
+  const marker = text.match(/（失败：quota 🌱+…）/u)?.[0];
+  assert.equal([...(marker ?? '')].length, 60);
+  assert.ok((await turn({ messages: [partial], addressed: [partial] })).includes('partial output （失败：' + reason + '）'));
 });
 
 test('opening recent messages join the no-reply background instead of a separate recent section', async () => {

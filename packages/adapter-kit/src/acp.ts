@@ -653,7 +653,10 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       if (!prepared?.system && input.systemPrompt) {
         if (input.opening) preface = input.systemPrompt;
         else if (input.changed?.includes('prompt')) {
-          preface = `以下为更新后的完整规则，替换此前的规则。\n\n${input.systemPrompt}`;
+          const heading = input.lang === 'en'
+            ? 'The following complete set of updated rules replaces the previous rules.'
+            : '以下为更新后的完整规则，替换此前的规则。';
+          preface = `${heading}\n\n${input.systemPrompt}`;
         }
       }
 

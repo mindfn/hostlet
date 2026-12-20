@@ -893,7 +893,7 @@ test('a reply that failed is for the agent whose message its turn had read; a pe
   await until(() => turnsOf(a.id).length === 1 && idle(), 'pat to fail and ann to be told');
   const failed = t.messages.page(topic.id, { limit: 50 }).find((m) => m.replyTo === called.id)!;
   assert.deepEqual([failed.status, failed.to], ['failed', [a.id]], 'the failed reply itself is what ann is woken to read');
-  assert.match(turnsOf(a.id)[0]!.inputText, /Pat 读了你发给它的消息，那一轮失败了[\s\S]*这一轮失败了，没有做完：按要求失败/, 'and she is told that it failed, and why');
+  assert.match(turnsOf(a.id)[0]!.inputText, /Pat 读了你发给它的消息，那一轮失败了[\s\S]*（失败：按要求失败）/, 'and she is told that it failed, and why');
   // Ann's own turn fails as well: the failed reply's visible content is itself the `!fail` command.
   const hers = t.messages.page(topic.id, { limit: 50 }).find((m) => m.replyTo === failed.id)!;
   assert.deepEqual([hers.status, hers.to], ['failed', []], 'a turn that fails on reading a failed reply tells nobody');

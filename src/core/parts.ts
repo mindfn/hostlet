@@ -6,7 +6,7 @@ export function cleanExternalText(text: string): string {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\u200B\u2063\u206A-\u206F\uFEFF]/gu, '');
 }
 
-function shorten(text: string, limit: number): string {
+export function shorten(text: string, limit: number): string {
   const points = [...text.slice(0, limit * 2 + 1)];
   return points.length <= limit ? text : points.slice(0, limit - 1).join('') + '…';
 }

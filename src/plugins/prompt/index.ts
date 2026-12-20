@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   address, ArgsError, contextBlocks, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark,
-  visibleInTurn, withExcerpts, withFiles,
+  shorten, visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type { ContextBlock, ExternalPluginContext, Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
 import { fitOpening, openingText } from './opening.ts';
@@ -33,6 +33,7 @@ const NO_REPLY_RULE: Record<Lang, string> = {
 };
 
 const DEFAULT_FLOOR_WARN_AT = 25;
+const PREVIEW_LIMIT = 60;
 const DEFAULT_OPENING_BUDGET = 6000;
 const OPENING_HEADS: Record<Lang, Record<Section, string>> = {
   zh: { pickup: '[接手点：你在本主题还挂着的事]', topic: '[你所在的主题]', resume: '[续接：你在本主题的上一段会话]' },
@@ -118,12 +119,17 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           {
             title: en ? 'Identity' : '身份',
             text: en
-              ? `You are Hostlet member ${signature}. Sign shared work as "${signature}". Chat shows your name. Default to English unless the context calls for another language.`
-              : `你是 Hostlet 成员 ${signature}。文档与摘要短署名是「${signature}」。普通聊天由宿主显示发送者，回复正文无需署名。默认用简体中文，随用户或上下文切换。`,
+              ? `You are Hostlet member ${signature}. Sign shared work as "${signature}".`
+              : `你是 Hostlet 成员 ${signature}。文档与摘要短署名是「${signature}」。`,
           },
           {
             title: en ? 'Environment' : '环境锚点',
-            text: [en ? 'Environment:' : '环境锚点：', process.platform, entry.url, client, cwd && `cwd ${cwd}`].filter(Boolean).join(' '),
+            text: [
+              en ? 'Environment:' : '环境锚点：', process.platform, entry.url, client,
+              en ? 'lang=en (Default to English unless the user or context calls for another language.)'
+                : 'lang=zh（默认用简体中文回复，随用户或上下文切换）',
+              cwd && `cwd ${cwd}`, `| host ${home.codeRoot} (${home.codeMode})`, `home ${home.root}`, `logs ${home.storage.paths.hostLog}`,
+            ].filter(Boolean).join(' '),
           },
           {
             title: en ? 'Platform Guide' : '平台说明',
@@ -135,6 +141,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               '- Work in the owning topic, continuing the existing thread if there is one. When work spans topics, hand each part to the responsible topic and make the changes there.',
               '- For new work, omit replyTo in post_to_topic. To report back or continue a discussion, set replyTo to the relevant message ID in the destination topic.',
               '- Keep stage conclusions, current agreements, and deliverables in the owning topic. Report the result in the thread where the user made the request.',
+              '- For missing capabilities, check topics.caps first and host.plugin_catalog as needed. See host-self-sense for troubleshooting. Prefer external plugins or overrides for extensions (see hostlet-plugin-dev and host-ops).',
               ...attribution,
               `- Address people who need to act, answer or decide; to wait for addressed client members to finish in this topic before summarizing or continuing, use post_message(targets, gather: true) (plain leading @ and post_to_topic do not register a gather), and only output NO_REPLY once the original request and other default-scope items are answered, deferred, or allowed to stay silent. For ${owner.name}'s decision, address @${owner.handle} and await a reply.`,
               `- ${NO_REPLY_RULE.en}`,
@@ -150,6 +157,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               '- 工作回到归属主题，已有讨论就沿用原楼。跨主题的工作按职责分别交办，在各自主题内修改。',
               '- 用 post_to_topic 开新任务时省略 replyTo，交回结果或继续已有讨论时填目标主题里那条消息的编号。',
               '- 阶段结论、现行约定和产物留在归属主题，在用户发起请求的那一楼回复结果。',
+              '- 缺能力时先查 topics.caps，按需查 host.plugin_catalog；排查宿主见 host-self-sense，扩展能力优先用外部或覆盖插件（见 hostlet-plugin-dev、host-ops）。',
               ...attribution,
               `- 需要接手、答复或决定才点名；在本题要等实际收件的客户端成员全部到终态再由你汇总或继续时，用 post_message(targets, gather: true)（普通行首 @ 与 post_to_topic 不会登记汇聚），确认原交办及其余默认范围项已答、已延后或允许静默后再输出 NO_REPLY。机主决策点名 @${owner.handle} 并等回复。`,
               `- ${NO_REPLY_RULE.zh}`,
@@ -164,17 +172,21 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         ];
       };
       ctx.hook('session.init', ({ topicId, member }) =>
-        parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'));
+        parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'), { order: -40 });
       // Admission and rendering share the exact same message blocks. The host owns ordering and receipts.
       const format = (topicId: string, member: Member, turnVisibility: Message['visibility'], bounded: boolean, messages: Message[] = []) => {
         const lang = currentLang(), en = lang === 'en';
-        // A reply that failed says so in place of what it did not get to say: whoever asked for it is woken to read it.
-        const said = (m: Message) => {
-          const reason = m.terminal?.reason?.slice(0, 300);
-          const failure = m.terminal?.status === 'failed'
-            ? (en ? ` (this turn failed before finishing${reason ? `: ${reason}` : ''})` : `（这一轮失败了，没有做完${reason ? `：${reason}` : ''}）`) : '';
-          return withExcerpts(m, withFiles(m, topics.get(m.topicId)?.dir ?? '') + failure);
+        // Mark only the outcome of this turn. The same text is measured before admission.
+        const terminal = (m: Message, brief = false) => {
+          if (!m.terminal) return '';
+          if (m.terminal.status === 'canceled') return en ? '(canceled)' : '（已取消）';
+          const reason = brief ? m.terminal.reason?.replace(/\s+/g, ' ').trim() : m.terminal.reason;
+          if (!reason) return en ? '(failed)' : '（失败）';
+          const prefix = en ? '(failed: ' : '（失败：';
+          const detail = shorten(reason, brief ? PREVIEW_LIMIT - prefix.length - 1 : 300);
+          return prefix + detail + (en ? ')' : '）');
         };
+        const said = (m: Message) => withExcerpts(m, [withFiles(m, topics.get(m.topicId)?.dir ?? ''), terminal(m)].filter(Boolean).join(' '));
         const byPerson = (m: Message) => m.from.kind === 'member' && members.get(m.from.id)?.kind === 'person';
         // Each message handed over carries its id, the floor it is in and the message it answers. A message that is
         // not among those handed over now is named with a few of its words: the member may no longer have it.
@@ -191,8 +203,9 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const type = m.parts.find((p) => p.type !== 'text')?.type;
           const words = messageGist(m).replace(/\s+/g, ' ').trim() ||
             (type === 'excerpt' ? EXCERPT_MARK : type ? `[${type}]` : m.attachments.length ? '[attachment]' : '');
-          const chars = [...words];
-          return chars.length > 60 ? chars.slice(0, 59).join('') + '…' : words;
+          const mark = terminal(m, true);
+          if (mark && [...mark].length === PREVIEW_LIMIT) return mark;
+          return shorten([mark, words].filter(Boolean).join(' '), PREVIEW_LIMIT);
         };
         const named = (id: string, parent = false) => {
           const m = referenceMessage(id);
@@ -341,7 +354,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const renderTree = (group: Message[], render: (m: Message) => string, key?: string) => {
           const lines: string[] = [];
           if (!group.length) return '';
-          const entry = key ?? group[0]!.id;
+          // topic_read walks backward from its argument. Background nodes are already in display order.
+          const entry = key ?? group.at(-1)!.id;
           if (group.length > 1 || group[0]!.thread) lines.push('topic_read(thread=' + entry + ')');
           const levels = new Map<string, number>();
           for (const m of group) {

@@ -851,6 +851,56 @@ test('topic context lists every formal artifact and gives counts for the other t
   await t.close();
 });
 
+test('session.init order, metrics and fingerprint survive plugin reloads', async (test) => {
+  const t = await fixture();
+  test.after(() => t.close());
+  const runtime = t.host.runtime;
+  const point = () => runtime.injections().find(p => p.name === 'session.init')!.by.map(p => p.plugin);
+  const render = async () => (await runtime.serial('session.init', { topicId: t.child.id, member: t.member })).join('\n\n');
+  for (const name of ['z-last', 'a-first']) {
+    await runtime.load({ name, start(ctx) {
+      ctx.hook('session.init', () => name + '-one');
+      ctx.hook('session.init', () => name + '-two');
+    } });
+  }
+  const before = await t.turn(true);
+  const expected = ['prompt', 'topic-tools', 'plans', 'background', 'a-first', 'z-last', 'fts-tree'];
+  assert.deepEqual(point(), expected);
+  assert.deepEqual(t.instances.startMetrics(t.child.id, t.member.id)!.byPlugin.map(p => p.plugin), expected);
+  assert.match(before.systemPrompt!, /a-first-one\n\na-first-two\n\nz-last-one\n\nz-last-two/);
+  assert.equal(await render(), before.systemPrompt);
+  for (const name of ['a-first', 'background', 'topic-tools', 'prompt']) await runtime.reload(name);
+  assert.deepEqual(point(), expected);
+  assert.equal(await render(), before.systemPrompt);
+  await t.turn(false);
+});
+
+test('session hints follow effective topic tool groups, active plugins and the specific tools they recommend', async (test) => {
+  const t = await fixture();
+  test.after(() => t.close());
+  const rt = t.host.runtime;
+  const parts = async () => (await rt.serialBy('session.init', { topicId: t.child.id, member: t.member })).map(p => p.plugin);
+  const base = ['prompt', 'topic-tools'];
+  const all = [...base, 'plans', 'background', 'fts-tree'];
+  assert.deepEqual(await parts(), all);
+  t.topics.update(t.parent.id, { caps: { 'tools:plans': false, 'tools:hostlet': false } });
+  assert.deepEqual(await parts(), base);
+  t.topics.update(t.child.id, { caps: { 'tools:plans': true } });
+  assert.deepEqual(await parts(), [...base, 'plans']);
+  t.topics.update(t.child.id, { caps: { 'tools:hostlet': true } });
+  assert.deepEqual(await parts(), [...base, 'background', 'fts-tree']);
+  t.topics.update(t.parent.id, { caps: {} });
+  assert.deepEqual(await parts(), all);
+  await rt.disable('notes');
+  assert.deepEqual(await parts(), [...base, 'plans', 'background'], 'search without memory_note cannot support both instructions');
+  await rt.enable('notes');
+  assert.deepEqual(await parts(), all);
+  await rt.disable('tools');
+  assert.deepEqual(await parts(), base);
+  await rt.enable('tools');
+  assert.deepEqual(await parts(), all);
+});
+
 test('the background plugin tells every member that client background tasks do not report back to the topic', async () => {
   // Another tool group may carry a tool of the same name; only the host's own job_start counts.
   const t = await testHost(undefined, [{

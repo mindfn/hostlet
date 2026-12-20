@@ -1,5 +1,5 @@
 /** Shared data types of the core. Storage and behaviour live in the module that owns each of them. */
-import type { LText } from './i18n.ts';
+import type { Lang, LText } from './i18n.ts';
 import type { ConfigField } from './config-schema.ts';
 import { array, object, type FromSchema, type Schema } from './ops.ts';
 
@@ -325,6 +325,8 @@ export interface StartInput {
   dirs?: string[];
   /** Member-level text. An adapter without a system channel puts it in front of the first turn of a session that is `opening`. */
   systemPrompt?: string;
+  /** Language of the host instructions, also used for adapter-supplied framing. */
+  lang?: Lang;
   /** Start-input dimensions whose fingerprints differ from the session being continued. */
   changed?: ApplyDimension[];
   mcpServers: McpServer[];

@@ -115,6 +115,20 @@ export function toolsPlugin(home: Home): Plugin {
       const tools: Tools = {
         register,
         mount,
+        available(topicId, server, ...required) {
+          if (!topics.uses(topicId, `tools:${server}`, true)) return false;
+          const mountedGroup = mounted.get(server);
+          if (mountedGroup) {
+            if (!allowed(topicId, mountedGroup)) return false;
+            const list = mountedGroup.handler.tools?.() ?? [];
+            return required.every((name) => list.some((t) => t.name === name));
+          }
+          const group = groupOf(server);
+          return required.every((name) => {
+            const registered = group.get(name);
+            return registered && allowed(topicId, registered);
+          });
+        },
         servers(topicId) {
           const ops = declared();
           return names(ops).flatMap((server) => {

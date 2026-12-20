@@ -27,7 +27,7 @@ export const topicToolsPlugin: Plugin = {
       }
       return '`summary.md` 是主题当前状态的快照，用 `topic_summary` 整段替换。\n'
         + '`artifacts/` 放正式产物，`attachments/` 放聊天附件，`tmp/` 放临时文件（整理见 `topic-tidy`）。';
-    });
+    }, { order: -30 });
 
     ctx.note('topic.context', { title: '自动占位标题的首轮整理提示', when: '新会话首轮，且主题尚未显式命名时' });
     ctx.hook('topic.context', ({ topicId, opening }): ContextBlock | undefined => {

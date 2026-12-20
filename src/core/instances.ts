@@ -362,6 +362,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
   start(ctx) {
     const { db } = ctx.get('store');
     const config = configOwnership(ctx.get('config'));
+    const currentLang = () => ctx.when('i18n')?.lang() ?? 'zh';
     const members = ctx.get('members');
     const topics = ctx.get('topics');
     db.exec(`CREATE TABLE IF NOT EXISTS sessions (
@@ -822,6 +823,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const collectStartInput = async (topicId: string, member: Member, recordMetrics: boolean) => {
       const topic = topics.get(topicId);
       if (!topic || topic.deletedAt) throw new Error(`没有这个 topic：${topicId}`);
+      const lang = currentLang();
       const pieces = await ctx.runtime.serialBy('session.init', { topicId, member });
       const servers = await ctx.runtime.serialBy('session.mcp', { topicId, member });
       const extras = await ctx.runtime.serialBy('session.input', { topicId, member });
@@ -871,7 +873,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         .sort(([a], [b]) => a.localeCompare(b));
       const dirs = topics.refsOf(topicId).map((ref) => ref.path);
       const { model, ...otherOptions } = member.options;
-      const promptParts = [...grouped].sort((a, b) => a.plugin.localeCompare(b.plugin)).map(({ plugin, text }) => [plugin, text] as const);
+      const promptParts = grouped.map(({ plugin, text }) => [plugin, text] as const);
       const fingerprints: StartFingerprints = {
         prompt: digest({ pieces: promptParts, extra: extraFor('prompt') }),
         tools: digest({ servers: sortServers(mcpServers.map(stableServer)), extra: extraFor('tools') }),
@@ -892,7 +894,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       return {
         startInputBase: {
           cwd: topic.dir, dirs,
-          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+          ...(systemPrompt !== undefined ? { systemPrompt, lang } : {}),
           mcpServers, ...keyInput, ...(Object.keys(memberEnv).length ? { memberEnv } : {}), options: member.options,
         },
         fingerprints, liveToolsFingerprint, liveEnvFingerprint, redactions, errorRedactions, metrics,
@@ -1434,7 +1436,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         await stopped;
       },
     };
-    ctx.point('session.init', { title: '会话开始', group: '一段会话', about: '纯只读的静态提示词片段：汇总后计入 prompt 指纹并统计各插件体量，变更时按适配器能力刷新。', order: 10 });
+    ctx.point('session.init', { title: '会话开始', group: '一段会话', about: '纯只读的静态提示词片段：汇总后计入 prompt 指纹并统计各插件体量，变更时按适配器能力刷新。', order: 10, stable: true });
     ctx.point('session.mcp', { title: '交给客户端的工具', group: '一段会话', about: '纯只读的 MCP 服务清单：实例启动时交给客户端，并计入 tools 指纹。', order: 20 });
     ctx.point('session.input', { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入（如客户端自读 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22 });
     ctx.point('session.prepare', { title: '启动前准备', group: '一段会话', about: '仅在真正拉起或重启实例前执行的准备工作（如同步工作目录软链、对账来源提示），变更检查阶段不触碰磁盘。', order: 25 });
@@ -1584,7 +1586,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         });
         // What a member of this adapter can be set to: how its client is started (when it is a command), what the
         // adapter itself offers, and what plugins add for every member.
-        const language = ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh';
+        const language = currentLang();
         const localized = (field: ConfigField): ConfigField => ({
           ...field,
           label: localizeText(field.label, language, field.key),
