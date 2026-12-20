@@ -111,6 +111,36 @@ const noticePacks = {
     escalateAssignee: '@{handle} 规划 {plan} 当前卡在 {who}（已过 {elapsed}{skip}）：{why}。请介入推进、改派或退回规划。',
     escalateCreator: '@{handle} 你登记的规划 {plan} 当前卡在 {who}（已过 {elapsed}{skip}）：{why}。负责人暂未推进，请协助协调或改派。',
     request: '原交办',
+    floor: '原楼：#{where}',
+    privateWaitWhy: '存在受限可见的等待交办',
+    status: '当前状态：{state}（最近经过：{trail}）',
+    statusOnly: '当前状态：{state}',
+    receipt: '最近可见回执：#{where}（{by}：「{excerpt}」）',
+    recheck: '执行前请先用 plans.get（id: "{id}"）核实当前状态与最近进展，确认仍需处理后再执行。',
+    state: {
+      later: '记着',
+      doing: '在做',
+      done: '做完',
+      dropped: '不做了',
+    },
+    step: {
+      noted: '登记',
+      started: '开工交办',
+      done: '标为做完',
+      dropped: '放弃',
+      reopened: '退回记着',
+      retitled: '改标题',
+      moved: '挪动归属',
+      mentioned: '提到',
+      suspended: '暂挂',
+      resumed: '恢复',
+      waiting: '声明等待',
+      continued: '继续推进',
+      reminded: '催办',
+      checked: '记录验收',
+      acceptanceAsked: '发起验收卡',
+      sourceCorrected: '订正出处',
+    },
     waitReturn: '@{handle} 等 {name} 处理 {plan} 已到期（{why}），但对方当前仍不可用，已交还你继续推进或转派。',
   },
   en: {
@@ -123,6 +153,36 @@ const noticePacks = {
     escalateAssignee: '@{handle} Plan {plan} is stuck with {who} ({elapsed}{skip}): {why}. Please intervene, reassign, or move back to planned.',
     escalateCreator: '@{handle} Plan {plan} (noted by you) is stuck with {who} ({elapsed}{skip}): {why}. Please help coordinate or reassign.',
     request: 'Original handoff',
+    floor: 'Original thread: #{where}',
+    privateWaitWhy: 'A restricted waiting handoff exists',
+    status: 'Current status: {state} (latest trail: {trail})',
+    statusOnly: 'Current status: {state}',
+    receipt: 'Latest visible receipt: #{where} ({by}: "{excerpt}")',
+    recheck: 'Before acting, check plans.get (id: "{id}") and recent progress to confirm this still needs work.',
+    state: {
+      later: 'Planned',
+      doing: 'In progress',
+      done: 'Done',
+      dropped: 'Dropped',
+    },
+    step: {
+      noted: 'noted',
+      started: 'started',
+      done: 'marked done',
+      dropped: 'dropped',
+      reopened: 'reopened',
+      retitled: 'retitled',
+      moved: 'moved',
+      mentioned: 'mentioned',
+      suspended: 'suspended',
+      resumed: 'resumed',
+      waiting: 'declared waiting',
+      continued: 'resumed work',
+      reminded: 'nudged',
+      checked: 'recorded check',
+      acceptanceAsked: 'requested acceptance',
+      sourceCorrected: 'corrected source',
+    },
     waitReturn: '@{handle} The wait on {name} for {plan} is due ({why}), but they are still unavailable. Returned to you to continue or reassign.',
   },
 };
@@ -284,6 +344,160 @@ export function reminderPlace(runtime: Ctx['runtime'], plan: Plan, recipient: st
   return resolveDeliveryPlace(runtime, plan, recipient, plan.waiting ? 'wait' : 'escalate').place;
 }
 
+function excerptText(text: string, max = 48): string {
+  const words = text.replace(/\s+/g, ' ').trim();
+  return words.length > max ? `${words.slice(0, max)}…` : words;
+}
+
+/**
+ * Context lines appended to member nudges and escalations: original handoff/floor, verifiable current plan state,
+ * latest visible receipt, and a reminder to verify current state before acting. Every message reference and excerpt
+ * is strictly gated by both the recipient's access and the delivery place's full audience so restricted floors never leak.
+ */
+function nudgeContextLines(
+  runtime: Ctx['runtime'],
+  plan: Plan,
+  recipientId: string,
+  place: ReminderPlace,
+  whyShown: string,
+  includeRequestLink: boolean,
+  redactWaitWhy: boolean,
+): string[] {
+  const topics = runtime.get('topics'), a2a = runtime.get('a2a'), messages = runtime.get('messages');
+  const members = runtime.get('members'), i18n = runtime.get('i18n');
+  const nameOf = (id: string) => members.get(id)?.name ?? id;
+  const isPerson = (id: string) => id === OWNER_ID || members.get(id)?.kind === 'person';
+  const placeTopicOnly = topics.get(place.topicId)?.members;
+
+  const visibleInPlace = (msg: Pick<Message, 'topicId' | 'visibility' | 'deletedAt'>): boolean => {
+    if (msg.deletedAt !== undefined) return false;
+    const topic = topics.get(msg.topicId);
+    if (!topic || topic.deletedAt !== null) return false;
+    if (!a2a.worksIn(msg.topicId, recipientId) || !visibleTo(msg.visibility, recipientId)) return false;
+    if (place.visibility === 'shadow') return false;
+    if (Array.isArray(place.visibility)) {
+      return place.visibility.every((id) =>
+        visibleTo(msg.visibility, id) && (isPerson(id) || a2a.worksIn(msg.topicId, id)));
+    }
+    if (msg.visibility && msg.visibility !== 'all') return false;
+    const msgTopicOnly = topic.members;
+    if (msgTopicOnly?.length && msg.topicId !== place.topicId) {
+      if (!placeTopicOnly?.length) return false;
+      const allowed = new Set(msgTopicOnly);
+      if (!placeTopicOnly.every((id) => allowed.has(id))) return false;
+    }
+    return true;
+  };
+
+  const resolveSafeMessage = (where?: string) => {
+    if (!where) return undefined;
+    const [chat, msgId] = where.split('/');
+    const topicId = chat?.startsWith('chat-') ? chat.slice(5) : undefined;
+    if (!topicId || !msgId) return undefined;
+    const stored = messages.stored(msgId, { includeDeleted: true });
+    if (!stored || stored.topicId !== topicId || !visibleInPlace(stored)) return undefined;
+    const head = stored.thread ? messages.stored(stored.thread, { includeDeleted: true }) : stored;
+    if (!head || head.topicId !== topicId || !visibleInPlace(head)) return undefined;
+    return {
+      message: stored,
+      head,
+      address: address.message(stored.topicId, stored.id),
+      floorAddress: address.message(head.topicId, head.id),
+    };
+  };
+
+  const lines: string[] = [];
+
+  // 1. Original handoff / floor links (strictly filtered for place audience).
+  const req = includeRequestLink ? resolveSafeMessage(waitRequest(plan)) : undefined;
+  const started = resolveSafeMessage(plan.trail.findLast((s) => s.what === 'started')?.where);
+  const links: string[] = [];
+  if (req) {
+    links.push(`[${i18n.render(ltext('plansAttention.request'))}](#${req.address})`);
+    if (req.floorAddress !== req.address) {
+      links.push(i18n.render(ltext('plansAttention.floor', { where: req.floorAddress })));
+    } else if (started && started.floorAddress !== req.floorAddress) {
+      links.push(i18n.render(ltext('plansAttention.floor', { where: started.floorAddress })));
+    }
+  } else if (started) {
+    links.push(i18n.render(ltext('plansAttention.floor', { where: started.floorAddress })));
+  }
+  if (links.length) lines.push(links.join(' · '));
+
+  // 2. Verifiable current plan state + latest trail step (redacting restricted step details).
+  const stateText = i18n.render(ltext(`plansAttention.state.${plan.state}`));
+  const lastStep = plan.trail.findLast((s) => s.what !== 'reminded') ?? plan.trail.at(-1);
+  if (lastStep) {
+    const actor = nameOf(lastStep.by);
+    const whatText = i18n.render(ltext(`plansAttention.step.${lastStep.what}`));
+    const stepSafe = lastStep.where ? !!resolveSafeMessage(lastStep.where) : !(lastStep.what === 'waiting' && redactWaitWhy);
+    const stepWhy = stepSafe && lastStep.why?.trim() ? excerptText(lastStep.why) : '';
+    const duplicateWhy = !!stepWhy && (stepWhy === whyShown.trim() || whyShown.includes(stepWhy));
+    const sep = i18n.lang() === 'en' ? ': ' : '：';
+    const trailText = `${actor} ${whatText}${stepWhy && !duplicateWhy ? `${sep}${stepWhy}` : ''}`;
+    lines.push(i18n.render(ltext('plansAttention.status', { state: stateText, trail: trailText })));
+  } else {
+    lines.push(i18n.render(ltext('plansAttention.statusOnly', { state: stateText })));
+  }
+
+  // 3. Latest visible receipt across safe anchor floors and non-nudge trail records.
+  const nudgeIds = new Set<string>();
+  for (const s of plan.trail) {
+    if (s.what === 'reminded' && s.where) {
+      const id = s.where.split('/')[1];
+      if (id) nudgeIds.add(id);
+    }
+  }
+  if (plan.reminder) {
+    const id = plan.reminder.split('/')[1];
+    if (id) nudgeIds.add(id);
+  }
+  const candidateFloors = new Map<string, Message>();
+  if (req) candidateFloors.set(req.floorAddress, req.head);
+  if (started) candidateFloors.set(started.floorAddress, started.head);
+
+  let floorReceipt: Message | undefined;
+  const reader = messages.forMember(recipientId);
+  for (const head of candidateFloors.values()) {
+    const msgs = reader.page(head.topicId, { thread: head.id, before: Number.MAX_SAFE_INTEGER, limit: 20 });
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.seq === null || m.status === 'failed' || m.status === 'canceled') continue;
+      if (nudgeIds.has(m.id) || !m.content.trim()) continue;
+      if (!visibleInPlace(m)) continue;
+      if (!floorReceipt || m.createdAt > floorReceipt.createdAt) floorReceipt = m;
+      break;
+    }
+  }
+
+  let trailReceipt: Message | undefined;
+  for (let i = plan.trail.length - 1; i >= 0; i--) {
+    const s = plan.trail[i]!;
+    if (s.what === 'reminded' || !s.where) continue;
+    const info = resolveSafeMessage(s.where);
+    if (!info) continue;
+    const m = info.message;
+    if (m.seq === null || m.status === 'failed' || m.status === 'canceled') continue;
+    if (nudgeIds.has(m.id) || !m.content.trim()) continue;
+    trailReceipt = m;
+    break;
+  }
+
+  const receiptMsg = floorReceipt && trailReceipt
+    ? (floorReceipt.createdAt >= trailReceipt.createdAt ? floorReceipt : trailReceipt)
+    : (floorReceipt ?? trailReceipt);
+  if (receiptMsg && receiptMsg.id !== started?.message.id && receiptMsg.id !== req?.message.id) {
+    const by = receiptMsg.from.kind === 'member' ? nameOf(receiptMsg.from.id) : receiptMsg.from.id;
+    const where = address.message(receiptMsg.topicId, receiptMsg.id);
+    lines.push(i18n.render(ltext('plansAttention.receipt', { where, by, excerpt: excerptText(receiptMsg.content) })));
+  }
+
+  // 4. Short reminder to verify current state before acting (no permanent system rule needed).
+  lines.push(i18n.render(ltext('plansAttention.recheck', { id: plan.id })));
+
+  return lines;
+}
+
 export function planNudge(
   runtime: Ctx['runtime'],
   plan: Plan,
@@ -291,11 +505,12 @@ export function planNudge(
   why: string,
   place: ReminderPlace,
   includeRequestLink = true,
+  redactWaitWhy = false,
 ): Reminder {
-  const i18n = runtime.get('i18n'), request = includeRequestLink ? waitRequest(plan) : undefined;
+  const i18n = runtime.get('i18n');
   const text = i18n.render(ltext('plansAttention.nudge', { handle: recipient.handle, plan: '#' + address.item('plans', plan.id), why }));
-  const content = request ? text + '\n[' + i18n.render(ltext('plansAttention.request')) + '](#' + request + ')' : text;
-  return { ...place, targets: [recipient.id], content };
+  const context = nudgeContextLines(runtime, plan, recipient.id, place, why, includeRequestLink, redactWaitWhy);
+  return { ...place, targets: [recipient.id], content: [text, ...context].join('\n') };
 }
 
 /** The handoff's floor, explicit plan references, and the time of an assignment without a handoff message. */
@@ -612,10 +827,10 @@ export function planProgress(
           skipped.push(`${member.name} 无法安全投递`);
           continue;
         }
-        const safeWhy = delivery.redactWaitWhy ? '存在受限可见的等待交办' : waitWhy;
+        const safeWhy = delivery.redactWaitWhy ? i18n.render(ltext('plansAttention.privateWaitWhy')) : waitWhy;
         let reminder: Reminder;
         if (tier.level === 1) {
-          reminder = planNudge(runtime, plan, member, safeWhy, delivery.place, delivery.includeRequestLink);
+          reminder = planNudge(runtime, plan, member, safeWhy, delivery.place, delivery.includeRequestLink, delivery.redactWaitWhy);
         } else {
           const skipNote = skipped.length ? `，${skipped.join('、')}` : '';
           const key = tier.role === 'assignee' ? 'plansAttention.escalateAssignee' : 'plansAttention.escalateCreator';
@@ -627,9 +842,8 @@ export function planProgress(
             skip: skipNote,
             why: safeWhy,
           }));
-          const req = delivery.includeRequestLink ? waitRequest(plan) : undefined;
-          const content = req ? `${text}\n[${i18n.render(ltext('plansAttention.request'))}](#${req})` : text;
-          reminder = { ...delivery.place, targets: [member.id], content };
+          const context = nudgeContextLines(runtime, plan, member.id, delivery.place, safeWhy, delivery.includeRequestLink, delivery.redactWaitWhy);
+          reminder = { ...delivery.place, targets: [member.id], content: [text, ...context].join('\n') };
         }
         return {
           escalate: {

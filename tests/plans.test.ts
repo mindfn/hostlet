@@ -4617,3 +4617,162 @@ test('plans push sends incremental GET /api/plans?closed=true&summary=true rows 
   assert.equal(restoreBatch.some((p) => p.op === 'replace'), false, 'never pushes whole-board replace');
   assert.deepEqual(legacy, [], 'no legacy plans.changed or plans.progress sent to consoles');
 });
+
+test('plan nudges and escalations include original floor, verifiable state, latest visible receipt and recheck prompt while keeping restricted floors isolated', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-19T06:00:00Z') });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const home = t.topics.create({ title: '催办上下文归属' });
+  const work = t.topics.create({ title: '催办上下文承接' });
+  const plansMsgs = () => t.messages.page(work.id, { limit: 100 }).filter((m) => m.from.id === 'plans');
+
+  // 1) Still pending + processing-window closeout (#432 scenario): waiting.where omitted, teammate replied in handoff floor.
+  const noted = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '跨系列复核任务', doc: summaryDoc(home) })).body;
+  const started = (await api(t, 'POST', `/api/plans/${noted.id}/start`, { topic: work.id, member: ann.id })).body;
+  const startWhere = started.trail.findLast((s: { what: string; where?: string }) => s.what === 'started')?.where as string;
+  const startMsgId = startWhere.split('/')[1]!;
+
+  // Ann declares waiting on Pat without `where`, then a teammate posts a public progress receipt in the handoff floor,
+  // plus a failed empty reply and a restricted reply (both must NOT appear in a public nudge).
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@pat', why: '待跨系列复核合入 416c78e 并热载 prompt' } });
+  const publicReceipt = t.messages.publish({
+    topicId: work.id, replyTo: startMsgId, from: { kind: 'member', id: bob.id },
+    content: '已跑完门禁准备合入 416c78e',
+  });
+  const failedReply = t.messages.openReply({ topicId: work.id, memberId: bob.id, replyTo: startMsgId, turnId: 'turn_bob_fail' });
+  t.messages.closeReply(failedReply.id, { content: '失败输出不应做回执', parts: [], status: 'failed', reason: 'rate limit' });
+  const secretReply = t.messages.publish({
+    topicId: work.id, replyTo: startMsgId, from: { kind: 'member', id: pat.id },
+    visibility: ['owner', pat.id], content: 'SECRET-FLOOR-REPLY 绝不能进公开催办',
+  });
+
+  // Stall timer ticks while plan is still doing -> Tier 1 nudge fires normally (does not auto-settle).
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', `/api/plans/${noted.id}`);
+  const nudge1 = plansMsgs().find((m) => m.to.includes(pat.id) && m.content.includes(noted.id));
+  assert.ok(nudge1, 'Tier 1 nudge is sent while plan is still doing');
+  assert.match(nudge1.content, /待跨系列复核合入 416c78e 并热载 prompt/, 'preserves original waiting reason');
+  assert.match(nudge1.content, new RegExp(`原楼：#${startWhere}`), 'links original handoff floor when waiting.where is omitted');
+  assert.match(nudge1.content, /当前状态：在做（最近经过：Ann 声明等待）/, 'includes verifiable current status and latest trail step');
+  assert.match(nudge1.content, new RegExp(`最近可见回执：#chat-${work.id}/${publicReceipt.id}（Bob：「已跑完门禁准备合入 416c78e」）`), 'includes latest visible receipt');
+  assert.match(nudge1.content, new RegExp(`plans\\.get（id: "${noted.id}"）`), 'prompts recipient to verify current state before acting');
+  assert.equal(nudge1.content.includes('SECRET-FLOOR-REPLY'), false, 'never leaks restricted reply into public nudge');
+  assert.equal(nudge1.content.includes(secretReply.id), false, 'never leaks restricted reply id into public nudge');
+
+  // Plan completes right after nudge was sent (processing-window completion): member rechecking plans.get immediately sees `done`.
+  const doneReceipt = t.messages.publish({
+    topicId: work.id, replyTo: startMsgId, from: { kind: 'member', id: bob.id },
+    content: '已合入 416c78e 并热载 prompt 生效',
+  });
+  assert.equal((await api(t, 'PATCH', `/api/plans/${noted.id}`, { state: 'done', where: doneReceipt.id })).status, 200);
+  const rechecked = JSON.parse(await invoke(t, work.id, pat.id, 'plans.get', { id: noted.id }));
+  assert.equal(rechecked.state, 'done', 'member following recheck prompt immediately sees closed state');
+
+  // 2) Already done BEFORE stall timer fires -> zero stale nudge emitted.
+  const notedDone = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '发出前已完成', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${notedDone.id}/start`, { topic: work.id, member: ann.id });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: notedDone.id, waiting: { on: '@pat', why: '原等待原因' } });
+  assert.equal((await api(t, 'PATCH', `/api/plans/${notedDone.id}`, { state: 'done' })).status, 200);
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', `/api/plans/${notedDone.id}`);
+  assert.equal(plansMsgs().filter((m) => m.content.includes(notedDone.id)).length, 0, 'already-done plan emits zero stale nudges');
+
+  // 3) Restricted waiting origin & restricted floor isolation across Tier 1 (restricted) and Tier 2 (wider escalation).
+  const privMsg = t.messages.publish({
+    topicId: work.id, from: { kind: 'member', id: 'owner' },
+    visibility: ['owner', pat.id], content: 'PRIVATE-WAIT-ORIGIN 仅 Pat 与机主可见',
+  });
+  const privReply = t.messages.publish({
+    topicId: work.id, replyTo: privMsg.id, from: { kind: 'member', id: pat.id },
+    visibility: ['owner', pat.id], content: 'PRIVATE-RECEIPT 仅 Pat 与机主可见回执',
+  });
+  const notedPriv = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '受限等待对照', doc: summaryDoc(home) })).body;
+  const startedPriv = (await api(t, 'POST', `/api/plans/${notedPriv.id}/start`, { topic: work.id, member: ann.id })).body;
+  const startedPrivWhere = startedPriv.trail.findLast((s: { what: string; where?: string }) => s.what === 'started')?.where as string;
+  // Owner sets waiting anchored at privMsg (visibility ['owner', pat.id]).
+  assert.equal((await api(t, 'PATCH', `/api/plans/${notedPriv.id}`, {
+    waiting: { on: pat.id, why: 'SECRET-WAIT-WHY 受限待办原因' },
+    where: privMsg.id,
+  })).status, 200);
+
+  // Tier 1 to Pat: delivered inside the restricted floor with restricted visibility ['owner', pat.id].
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', `/api/plans/${notedPriv.id}`);
+  const patMsgs = t.messages.forMember(pat.id).page(work.id, { limit: 100 }).filter((m) => m.from.id === 'plans' && m.content.includes(notedPriv.id));
+  assert.equal(patMsgs.length, 1);
+  assert.deepEqual(patMsgs[0]!.visibility, ['owner', pat.id]);
+  assert.match(patMsgs[0]!.content, /SECRET-WAIT-WHY/);
+  assert.match(patMsgs[0]!.content, new RegExp(`\\[原交办\\]\\(#chat-${work.id}/${privMsg.id}\\)`));
+  assert.match(patMsgs[0]!.content, new RegExp(`最近可见回执：#chat-${work.id}/${privReply.id}`));
+
+  // Tier 2 escalation to Ann (NOT in ['owner', pat.id]): posted publicly in work, MUST redact restricted why/floor/receipt!
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', `/api/plans/${notedPriv.id}`);
+  const annEsc = t.messages.forMember(ann.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(notedPriv.id));
+  assert.ok(annEsc, 'Tier 2 escalation reaches assignee Ann');
+  assert.match(annEsc.content, /存在受限可见的等待交办/);
+  assert.match(annEsc.content, new RegExp(`原楼：#${startedPrivWhere}`), 'still links public handoff floor when safe');
+  assert.match(annEsc.content, /当前状态：在做（最近经过：.*声明等待）/);
+  assert.equal(annEsc.content.includes('SECRET-WAIT-WHY'), false, 'redacts restricted waiting reason from Tier 2');
+  assert.equal(annEsc.content.includes('PRIVATE-RECEIPT'), false, 'never exposes restricted receipt to Tier 2');
+  assert.equal(annEsc.content.includes(privMsg.id), false, 'never exposes restricted waiting message id to Tier 2');
+  assert.equal(annEsc.content.includes(privReply.id), false, 'never exposes restricted reply id to Tier 2');
+
+  // 3b) Members-only topic waiting origin: when escalated to a wider public topic for Ann (outside Room), Room's floor & reply never leak!
+  const room = t.topics.create({ title: '仅 Pat 可见私密评审室' });
+  t.topics.update(room.id, { members: [pat.id] });
+  const roomMsg = t.messages.publish({
+    topicId: room.id, from: { kind: 'member', id: 'owner' },
+    content: 'ROOM-ORIGIN 私密评审室原交办',
+  });
+  const roomReply = t.messages.publish({
+    topicId: room.id, replyTo: roomMsg.id, from: { kind: 'member', id: pat.id },
+    content: 'ROOM-SECRET-RECEIPT 私密评审室回执',
+  });
+  const notedRoom = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '私密房间等待对照', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${notedRoom.id}/start`, { topic: work.id, member: ann.id });
+  assert.equal((await api(t, 'PATCH', `/api/plans/${notedRoom.id}`, {
+    waiting: { on: pat.id, why: 'ROOM-WAIT-WHY 私密等待理由' },
+    where: roomMsg.id,
+  })).status, 200);
+  ctx.mock.timers.tick(60_000); // Tier 1 -> Pat in Room
+  await api(t, 'GET', `/api/plans/${notedRoom.id}`);
+  ctx.mock.timers.tick(60_000); // Tier 2 -> Ann in public work
+  await api(t, 'GET', `/api/plans/${notedRoom.id}`);
+  const annRoomEsc = t.messages.forMember(ann.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(notedRoom.id));
+  assert.ok(annRoomEsc, 'Tier 2 escalation reaches Ann in public work');
+  assert.equal(annRoomEsc.content.includes(room.id), false, 'never exposes restricted-room topic id');
+  assert.equal(annRoomEsc.content.includes(roomMsg.id), false, 'never exposes restricted-room floor message id');
+  assert.equal(annRoomEsc.content.includes(roomReply.id), false, 'never exposes restricted-room reply id');
+  assert.equal(annRoomEsc.content.includes('ROOM-SECRET-RECEIPT'), false, 'never exposes restricted-room receipt text');
+  assert.equal(annRoomEsc.content.includes('ROOM-WAIT-WHY'), false, 'never exposes restricted-room wait reason');
+
+  // 4) English i18n check: no hardcoded Chinese in nudge context when host lang is 'en'.
+  assert.equal((await api(t, 'PUT', '/api/config', { scope: 'settings', updates: { 'host.lang': 'en' } })).status, 200);
+  const notedEn = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'English Nudge Check', doc: summaryDoc(home) })).body;
+  const startedEn = (await api(t, 'POST', `/api/plans/${notedEn.id}/start`, { topic: work.id, member: ann.id })).body;
+  const enStartWhere = startedEn.trail.findLast((s: { what: string; where?: string }) => s.what === 'started')?.where as string;
+  const enStartId = enStartWhere.split('/')[1]!;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: notedEn.id, waiting: { on: '@pat', why: 'Review PR #42' } });
+  const enReceipt = t.messages.publish({
+    topicId: work.id, replyTo: enStartId, from: { kind: 'member', id: bob.id },
+    content: 'CI passed on PR #42',
+  });
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', `/api/plans/${notedEn.id}`);
+  const nudgeEn = plansMsgs().find((m) => m.to.includes(pat.id) && m.content.includes(notedEn.id));
+  assert.ok(nudgeEn, 'English nudge is sent');
+  assert.match(nudgeEn.content, /Please follow up on #plans\//);
+  assert.match(nudgeEn.content, /Review PR #42/);
+  assert.match(nudgeEn.content, new RegExp(`Original thread: #${enStartWhere}`));
+  assert.match(nudgeEn.content, /Current status: In progress \(latest trail: Ann declared waiting\)/);
+  assert.match(nudgeEn.content, new RegExp(`Latest visible receipt: #chat-${work.id}/${enReceipt.id} \\(Bob: "CI passed on PR #42"\\)`));
+  assert.match(nudgeEn.content, new RegExp(`Before acting, check plans\\.get \\(id: "${notedEn.id}"\\)`));
+  assert.equal(/[\u4e00-\u9fff]/.test(nudgeEn.content), false, 'English nudge contains no hardcoded Chinese');
+});
