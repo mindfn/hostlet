@@ -121,6 +121,9 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
           sourceDetails: '本地 {localPath}\n\nHostlet 上游（{upstreamLabel}） {upstreamFile}\n\n上游版本 {version}',
           nativeDetails: '本地 {localPath}\n\nHostlet 上游（{upstreamLabel}） {upstreamFile}\n\n上游版本 {version}\n\n要改用上游，先移走客户端目录里的这份本地副本。',
         },
+        plugins: {
+          updateAvailable: '插件「{name}」有新版本：{installed} → {latest}',
+        },
         restart: {
           pending: '待重启 · 请选择重启时间',
           idle: '等空闲重启 · 工作照常运行，空闲后重启',
@@ -270,6 +273,9 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
           sourceTitle: 'Which source should this topic use for {name}?',
           sourceDetails: 'Local {localPath}\n\nHostlet upstream ({upstreamLabel}) {upstreamFile}\n\nUpstream version {version}',
           nativeDetails: 'Local {localPath}\n\nHostlet upstream ({upstreamLabel}) {upstreamFile}\n\nUpstream version {version}\n\nTo use upstream, first move this local copy out of the client directory.',
+        },
+        plugins: {
+          updateAvailable: 'Plugin "{name}" has a new version: {installed} → {latest}',
         },
         restart: {
           pending: 'Restart pending · choose when to restart',

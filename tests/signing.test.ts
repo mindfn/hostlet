@@ -193,12 +193,15 @@ test('members of other families co-sign once the owner is quiet; the card is the
   assert.deepEqual([opened.to, opened.quorum!.need, new Set(opened.quorum!.who)], [['owner'], 2, new Set([t.cat.id, t.dan.id])],
     'the requester, the member it is done to and the one of the same family are not asked');
   assert.ok(t.cards.get(sent.id)!.to.includes(t.cat.id) && t.cards.get(sent.id)!.to.includes(t.dan.id), 'the invited members are told');
-  assert.match(t.cards.get(sent.id)!.content, /可签名：Cat、Dan|可签名：Dan、Cat/);
+  assert.match(t.cards.get(sent.id)!.content, new RegExp(`可签名：(Cat、Dan|Dan、Cat)。用 host_invoke 调 cards\\.answer（id=${sent.id}、rev=${opened.rev}、approved、text），每人一票，必须写理由`));
 
   await refused(t.sign(t.eve, sent.id, true), 403, /问的不是你/);
   await t.sign(t.cat, sent.id, true, '确实卡住了');
   assert.deepEqual([t.card(sent.id).state, t.card(sent.id).signs!.map((one) => [one.by, one.approved, !!one.turnId])], ['pending', [[t.cat.id, true, true]]]);
+  assert.equal(t.card(sent.id).rev, opened.rev + 1);
+  assert.match(t.cards.get(sent.id)!.content, new RegExp(`cards\\.answer（id=${sent.id}、rev=${opened.rev + 1}、approved、text）`));
   await refused(t.sign(t.cat, sent.id, true), 409, /签过/);
+  await refused(t.sign(t.dan, sent.id, true, '好', opened.rev), 409, new RegExp(`rev ${opened.rev + 1}；已签：Cat赞成「确实卡住了」`));
   await refused(t.sign(t.dan, sent.id, true, '好', 0), 409, /rev .*已签：Cat赞成「确实卡住了」/);
   assert.throws(() => t.cards.update(sent.id, { title: '别的' }), /已经开放给成员签名/);
 
@@ -209,6 +212,7 @@ test('members of other families co-sign once the owner is quiet; the card is the
   assert.deepEqual(t.done, [{ op: 'demo.poke', args: { memberId: t.bob.id, turn: 't1' },
     approved: `card:${sent.id}`, approvalCard: sent.id }], 'carried out once, on the card');
   assert.match(t.cards.get(sent.id)!.content, /成员会签：通过/);
+  assert.doesNotMatch(t.cards.get(sent.id)!.content, /可签名：/);
   assert.ok(t.host.runtime.get('notices').list().some((one) => one.key === `host-api:quorum:${sent.id}`), 'the owner hears of it');
   assert.equal(settledEvents.length, 1);
   assert.deepEqual([settledEvents[0]!.card, settledEvents[0]!.resolution, settledEvents[0]!.via], [sent.id, 'approved', 'quorum']);
@@ -445,6 +449,11 @@ test('caller-named signers, fields/values validation, onReject: reject, and inbo
   const c = t.card(sent.id);
   assert.deepEqual([sent.to, c.to, c.quorum!.who], [[t.cat.id], ['owner'], [t.cat.id]]);
   assert.equal(t.cards.pending().filter((one) => one.to.includes('owner')).length, 0, 'not in owner inbox');
+  assert.equal(c.rev, 0);
+  assert.match(sent.content, new RegExp(`可签名：Cat。用 host_invoke 调 cards\\.answer（id=${sent.id}、rev=0、approved、text，按下列字段填 values），每人一票，必须写理由`));
+  const historyLines = readFileSync(join(t.topic.dir, 'channel.jsonl'), 'utf8').split('\n').filter(Boolean)
+    .map((line) => JSON.parse(line) as Message).filter((m) => m.id === sent.id);
+  assert.equal(historyLines.length, 1, 'immediately opened card is published once with its own id and rev');
 
   await assert.rejects(t.sign(t.cat, sent.id, false, '不行'), /要填 values\.tests/);
   await assert.rejects(t.sign(t.cat, sent.id, true, '好', c.rev, { tests: 'passed', reason: '缺陷' }), /只在反对时填/);
@@ -453,6 +462,7 @@ test('caller-named signers, fields/values validation, onReject: reject, and inbo
   assert.deepEqual([doneCard.state, doneCard.answer!.approved, doneCard.answer!.via], ['answered', false, 'quorum']);
   assert.deepEqual(doneCard.answer!.signs![0]!.values, { tests: 'failed', reason: '缺陷' });
   assert.ok(doneCard.answer!.signs![0]!.turnId);
+  assert.doesNotMatch(t.cards.get(sent.id)!.content, /可签名：/);
 });
 
 test('choice cards cannot carry quorum and members cannot pass remember', async (test) => {

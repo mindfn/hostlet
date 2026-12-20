@@ -623,3 +623,23 @@ test('the waiting cards are pushed again whenever one is sent, answered or delet
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(pushed, [[first.id, second.id], [second.id], []]);
 });
+
+test('immediately opened quorum card delivers its own id and rev in the invited signer turn input', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { a, topic, cards, idle } = setup(t);
+  const { sender: plugin } = await registerTestNotifier(t, 'tester');
+  const sent = cards.send({
+    topicId: topic.id, from: plugin, inbox: false,
+    card: {
+      kind: 'approval', title: '复核候选提交', items: [{ title: '核对提交' }],
+      quorum: { need: 1, who: [a.id], openedAt: Date.now() },
+    },
+  });
+  const expected = `可签名：Ann。用 host_invoke 调 cards.answer（id=${sent.id}、rev=0、approved、text），每人一票，必须写理由`;
+  assert.ok(sent.content.includes(expected), sent.content);
+  assert.ok(cardText(sent.parts[0] as Card, (id) => t.members.get(id)!.name).includes('cards.answer（id、rev=0、approved、text）'));
+  assert.ok(cardText(sent.parts[0] as Card, (id) => t.members.get(id)!.name, sent.id).includes(`cards.answer（id=${sent.id}、rev=0、approved、text）`));
+  await until(() => t.a2a.turns(topic.id).length === 1 && idle(), 'invited signer turn to run');
+  assert.ok(t.a2a.turns(topic.id)[0]!.inputText.includes(expected), 'delivered turn input carries the exact id and rev');
+});

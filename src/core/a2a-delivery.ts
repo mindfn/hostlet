@@ -889,7 +889,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         : undefined;
       // Said is said: the message is in the channel at once. Who it asks decides who is woken to read it.
       message = messages.publish({
-        ...(returning && { id: returning.replyId }),
+        ...(returning ? { id: returning.replyId } : input.id ? { id: input.id } : {}),
         topicId, from, content: person ? stripMentionMarks(content) : content, to, visibility,
         replyTo: quote ? undefined : replyTo,
         ...(threadable !== undefined ? { threadable } : {}), ...(storedAttachments ? { attachments: storedAttachments } : {}),

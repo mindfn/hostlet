@@ -1,7 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import type { Adapter, ApiKey, ClientSession, Instance, InstanceContext, ConfigField, ExternalPluginContext, Home, Plugin, QuotaContext, QuotaWindow, SessionGoneError, TempDirectory, TurnFailure, TurnInput, Usage } from 'hostlet/sdk';
-import { attachClientSetup, type ClientSetup, type ClientSetupHost } from './client-setup.ts';
+import type { Adapter, ApiKey, ClientSession, Instance, InstanceContext, ConfigField, Plugin, QuotaContext, QuotaWindow, SessionGoneError, TempDirectory, TurnFailure, TurnInput, Usage } from 'hostlet/sdk';
 import { commandLine, commandText, detectCommand } from './command.ts';
 import { readTurnImages } from './images.ts';
 import { configuredContextWindow, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens } from './models.ts';
@@ -33,8 +32,6 @@ export interface AcpClient {
   memberTemplate?: Adapter['memberTemplate'];
   icon?: Adapter['icon'];
   account?: Adapter['account'];
-  /** Optional install/upgrade and passive update-check declarations for this client. */
-  setup?: ClientSetup;
   /** Managed-login flags, or a replacement argument list when the client needs flags in a particular position. */
   accountArgs?: string[] | ((env: NodeJS.ProcessEnv, args: readonly string[]) => string[] | { args: string[] });
   command: string;
@@ -917,12 +914,7 @@ const ACP_CAUTION = '关掉后，用它的成员正在跑的回合会跑完再�
  * One ACP client as its own plugin: the protocol code is shared, what differs per client (how it is started,
  * what it does with input while it works) is stated where the client is declared, from what was measured.
  */
-export function acpClientPlugin(
-  host: AcpHost & Partial<ClientSetupHost>,
-  client: AcpClient,
-  about: string,
-  runtime?: { home?: Home; ext?: ExternalPluginContext },
-): Plugin {
+export function acpClientPlugin(host: AcpHost, client: AcpClient, about: string): Plugin {
   const adapter = acpAdapter(host, client);
   return {
     name: `adapter-${client.id}`,
@@ -933,18 +925,6 @@ export function acpClientPlugin(
     caution: ACP_CAUTION,
     start(ctx) {
       ctx.implement('adapter', { name: client.id, adapter });
-      if (client.setup && runtime?.home && runtime?.ext && host.HttpError) {
-        attachClientSetup(ctx, {
-          host: host as ClientSetupHost,
-          home: runtime.home,
-          ext: runtime.ext,
-          id: client.id,
-          title: client.title,
-          command: client.command,
-          detect: adapter.detect ?? (async () => ({ installed: true })),
-          setup: client.setup,
-        });
-      }
     },
   };
 }

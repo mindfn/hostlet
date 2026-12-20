@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import {
-  address, errorText, HttpError, log, object, OWNER_ID, sendUserFile, visibleInTurn, visibleTo,
+  address, errorText, HttpError, log, newId, object, OWNER_ID, sendUserFile, visibleInTurn, visibleTo,
 } from 'hostlet/sdk';
 import type {
   Answered, Card, CardAnswer, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
@@ -34,7 +34,7 @@ function answerText(card: Card): string {
  * A card in words: what a message's `content` is when the message is a card. Whatever reads text (a member handed
  * the channel, a search, someone looking through the channel file) reads the card as it is now.
  */
-export function cardText(card: Card, name: (memberId: string) => string): string {
+export function cardText(card: Card, name: (memberId: string) => string, id?: string): string {
   const approval = base(card.kind) === 'approval';
   const state = card.state === 'closed' ? '已撤回' : card.state === 'pending' ? (approval ? '等批准' : '等答复') : !approval ? '已答' : card.answer?.approved ? '已同意' : '已拒绝';
   const choice = card.answer?.picked?.[0];
@@ -67,7 +67,8 @@ export function cardText(card: Card, name: (memberId: string) => string): string
   if (card.state === 'pending' && card.quorum?.blocked) lines.push(`成员会签已停止：${card.quorum.blocked}。等机主裁决`);
   else if (card.state === 'pending' && card.quorum?.openedAt !== undefined && card.quorum.who.length) {
     const fields = card.quorum.fields ?? [];
-    lines.push(`可签名：${card.quorum.who.map(name).join('、')}。用 host_invoke 调 cards.answer（id、rev、approved、text${fields.length ? '，按下列字段填 values' : ''}），每人一票，必须写理由`);
+    const target = `${id ? `id=${id}` : 'id'}、rev=${card.rev}`;
+    lines.push(`可签名：${card.quorum.who.map(name).join('、')}。用 host_invoke 调 cards.answer（${target}、approved、text${fields.length ? '，按下列字段填 values' : ''}），每人一票，必须写理由`);
     for (const field of fields) {
       lines.push(under(`- values.${field.key}：${field.label}${field.options ? `（${field.options.join(' / ')}）` : ''}，${whenWords[field.when]}${field.required ? '必填' : '可填'}`));
     }
@@ -231,7 +232,7 @@ const cardsPlugin: Plugin = {
         return reply;
       }
       return messages.revise(message.id, {
-        content: cardText(now, name), parts: [now, ...message.parts.slice(1)],
+        content: cardText(now, name, message.id), parts: [now, ...message.parts.slice(1)],
         tell: tell.filter((id) => members.canReceive(id)),
       });
     };
@@ -374,9 +375,10 @@ const cardsPlugin: Plugin = {
         else if (inbox === false) throw new Error('不进收件箱的卡要有能签名的成员（quorum）');
         const invited = made.quorum?.openedAt !== undefined ? made.quorum.who : [];
         if (invited.some(isPerson)) throw new Error('quorum.who 是成员，不是人');
+        const id = newId('msg');
         const parts: Part[] = [{ type: 'card', ...made }];
         return a2a.send({
-          topicId, from, content: cardText(made, name), targets: [...(inbox === false ? [] : to), ...invited], parts,
+          id, topicId, from, content: cardText(made, name, id), targets: [...(inbox === false ? [] : to), ...invited], parts,
           ...(explicitReply ? { replyTo: explicitReply } : thread ? { replyTo: live?.replyTo ?? thread } : sourceThread ? { fromThread: sourceThread } : {}),
           threadable: true,
         }).message;

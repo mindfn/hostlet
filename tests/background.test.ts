@@ -414,6 +414,7 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   }) as { id: string };
   const running = (await jobs(t)).find(({ id }) => id === interrupted)!;
   const serviceMessage = (await jobs(t)).find(({ id }) => id === serviceId)!.messageId;
+  const later = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'later activity' });
   assert.ok(running.checkTaskId);
   assert.deepEqual(openJobs(t), [
     { jobId: interrupted, topicId: topic.id, checkTaskId: running.checkTaskId },
@@ -438,8 +439,8 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   assert.equal(recovered.messageId, running.messageId);
   const report = next.messages.get(recovered.messageId)!;
   assert.equal(report.thread, thread.id);
-  assert.deepEqual(report.to, [ann.id]);
-  assert.match(report.content, /^备注：restart fixture\n\n后台任务中断（宿主重启）/);
+  assert.deepEqual(report.to, []);
+  assert.match(report.content, /^备注：restart fixture\n\n后台任务中断（宿主重启，用时 \d+ 秒）：/);
   const service = history.find(({ id }) => id === serviceId)!;
   assert.equal(service.service, true);
   assert.equal(service.status, 'failed');
@@ -447,18 +448,58 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   assert.ok(service.messageId);
   assert.equal(service.messageId, serviceMessage);
   const serviceReport = next.messages.get(service.messageId)!;
-  assert.deepEqual(serviceReport.to, [ann.id]);
-  assert.match(serviceReport.content, /^@me 触发了常驻服务\n\n备注：preview service\n\n服务已停止（宿主重启）/);
+  assert.deepEqual(serviceReport.to, []);
+  assert.match(serviceReport.content, /^@me 触发了常驻服务\n\n备注：preview service\n\n服务已停止（宿主重启，用时 \d+ 秒）：/);
   assert.match(serviceReport.content, /原命令再次调用 `job_start`/);
+  const notices = next.messages.page(topic.id).filter(m => m.from.id === 'background' && m.seq! > later.seq!);
+  assert.equal(notices.length, 2);
+  for (const [job, card, title] of [[recovered, report, '后台任务中断'], [service, serviceReport, '服务已停止']] as const) {
+    const notice = notices.find(m => m.content.includes(job.id))!;
+    assert.deepEqual([notice.thread, notice.replyTo, notice.to], [card.thread, card.thread ? card.id : null, [ann.id]]);
+    const seconds = Math.round((job.endedAt! - job.startedAt) / 1000);
+    assert.equal(notice.content, `@ann ${title}（宿主重启，用时 ${seconds} 秒） · [${job.id}](#chat-${topic.id}/${card.id})`);
+    assert.equal(job.address, `chat-${topic.id}/${card.id}`);
+    await until(() => next.messages.page(topic.id).some(({ from, read, status }) =>
+      from.id === ann.id && read?.includes(notice.id) && status === 'completed'), 'the recipient to read the new notice', 6000);
+  }
   assert.deepEqual(openJobs(next), []);
   assert.deepEqual(await checks(next, topic.id), []);
   assert.equal(readFileSync(oldFile, 'utf8'), oldRow);
-  await until(() => next.messages.page(topic.id).some(({ from, read, status }) =>
-    from.id === ann.id && read?.includes(report.id) && status === 'completed'), 'the member to read the interrupted report', 6000);
-  await until(() => next.messages.page(topic.id).some(({ from, read, status }) =>
-    from.id === ann.id && read?.includes(serviceReport.id) && status === 'completed'), 'the member to read the service report', 6000);
+  await next.host.runtime.get('entry').invoke('instances.job_check', { jobId: interrupted });
+  assert.equal(next.messages.page(topic.id).filter(m => m.from.id === 'background' && m.seq! > later.seq!).length, 2);
   assert.deepEqual(history.find(({ id }) => id === completed), result);
   await next.close();
+});
+
+test('restart replaces a deleted job card once and leaves archived topics silent', async (test) => {
+  const t = await testHost();
+  const here = t.topics.create({ title: 'removed card' });
+  const closed = t.topics.create({ title: 'archived during downtime' });
+  const floor = t.say(here.id, 'source floor').message;
+  const background = t.host.runtime.get('background');
+  const id = background.start({ topicId: here.id, memberId: 'owner', fromThread: floor.id, command: longCommand, note: 'work in progress' });
+  const original = t.messages.page(here.id).at(-1)!;
+  t.messages.remove(original.id, 'owner');
+  background.start({ topicId: closed.id, memberId: 'owner', command: longCommand });
+  test.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  await until(() => openJobs(t).every(j => j.checkTaskId), 'the check registrations');
+  await entry.invoke('host.plugin_switch', { name: 'background', action: 'disable' });
+  t.topics.archive(closed.id);
+  await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
+  const replacements = t.messages.page(here.id).filter(m => m.from.id === 'background');
+  assert.equal(replacements.length, 1);
+  const replacement = replacements[0]!;
+  assert.notEqual(replacement.id, original.id);
+  assert.deepEqual([replacement.thread, replacement.to], [null, ['owner']]);
+  assert.ok(replacement.parts.some(p => p.type === 'reference' && p.address === `chat-${here.id}/${floor.id}`));
+  for (const text of ['@me', id, longCommand, 'work in progress', '后台任务中断（宿主重启，用时']) assert.ok(replacement.content.includes(text), text);
+  assert.equal((await jobs(t, here.id, true))[0]!.messageId, replacement.id);
+  const archived = t.messages.page(closed.id);
+  assert.equal(archived.length, 1);
+  assert.match(archived[0]!.content, /后台任务中断（宿主重启，用时/);
+  assert.deepEqual(archived[0]!.to, []);
+  assert.deepEqual(openJobs(t), []);
 });
 
 test('a service skips checks and the restart wait list, and stops through the normal job operation', async () => {
@@ -707,14 +748,18 @@ test('readiness restart reconciliation distinguishes startup from a ready servic
   test.after(() => next.close());
   assert.deepEqual(await jobs(next, topic.id), []);
   const history = await jobs(next, topic.id, true);
-  for (const [id, title] of [[pending.id, '服务启动中断（宿主重启）'], [ready.id, '服务已停止（宿主重启）']] as const) {
+  for (const [id, title] of [[pending.id, '服务启动中断'], [ready.id, '服务已停止']] as const) {
     const before = live.find(j => j.id === id)!;
     const after = history.find(j => j.id === id)!;
     assert.deepEqual([after.status, after.messageId, after.readyAt], ['failed', before.messageId, before.readyAt]);
     assert.equal(typeof after.readyAt, id === ready.id ? 'number' : 'undefined');
     const card = next.messages.get(after.messageId!)!;
-    assert.ok(card.content.includes(title));
-    assert.deepEqual(card.to, ['owner']);
+    assert.ok(card.content.includes(`${title}（宿主重启，用时`));
+    assert.deepEqual(card.to, id === ready.id ? ['owner'] : []);
+    const notices = next.messages.page(topic.id).filter(m => m.from.id === 'background' && m.content.includes(id));
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0]!.content.startsWith(`@me ${title}（宿主重启，用时`));
+    assert.deepEqual(notices[0]!.to, ['owner']);
   }
   assert.deepEqual(openJobs(next), []);
 });
@@ -1294,7 +1339,7 @@ test('stopping a waiting watch clears its timer and leaves no schedule task', as
     assert.equal(timerOf(job), undefined);
     const [row] = await jobs(t, topic.id, true);
     assert.equal(row?.status, 'canceled');
-    assert.match(t.messages.get(row!.messageId!)!.content, /外部等待已停止（已停止，用时 \d+ 秒）/);
+    assert.match(t.messages.get(row!.messageId!)!.content, /外部等待已停止（用时 \d+ 秒）/);
     assert.deepEqual(openJobs(t), []);
     assert.equal((await watchTasks(t, topic.id, id)).length, 0);
   } finally {
@@ -1437,7 +1482,7 @@ test('an archived topic settles a watch without resuming its probe when backgrou
   assert.equal(count(), 1);
   assert.equal(t.host.runtime.get('background').get(id), undefined);
   const card = t.messages.get(cardId)!;
-  assert.match(card.content, /外部等待已停止（已停止/);
+  assert.match(card.content, /外部等待已停止（用时/);
   assert.deepEqual(card.to, []);
   assert.equal(t.messages.page(topic.id).length, 1);
   await t.close();
@@ -1473,7 +1518,7 @@ for (const disabled of [false, true] as const) {
     assert.equal(row?.address, `chat-${topic.id}/${cardId}`);
     assert.equal(row?.error, undefined);
     const card = t.messages.get(cardId)!;
-    assert.match(card.content, /外部等待已停止（已停止/);
+    assert.match(card.content, /外部等待已停止（用时/);
     assert.deepEqual(card.to, []);
     assert.equal(count(), 1);
     assert.equal(t.messages.page(topic.id).length, 1);
@@ -1515,7 +1560,7 @@ for (const action of ['stop', 'timeout'] as const) {
       assert.equal(row?.status, action === 'stop' ? 'canceled' : 'failed');
       assert.equal(row?.messageId, cardId);
       const card = t.messages.get(cardId)!;
-      assert.match(card.content, action === 'stop' ? /外部等待已停止（已停止/ : /外部等待超时（已达等待上限 1 分钟/);
+      assert.match(card.content, action === 'stop' ? /外部等待已停止（用时/ : /外部等待超时（已达等待上限 1 分钟/);
       assert.ok(card.content.includes(marker));
       assert.deepEqual(card.to, [ann.id]);
       assert.equal(t.messages.page(topic.id).length, 1);

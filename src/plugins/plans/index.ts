@@ -2536,13 +2536,15 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         pendingWaitQuota.delete(token);
       });
     }
-    const deliveryPlace = (plan: Plan, memberId: string) => {
+    const deliveryFor = (plan: Plan, memberId: string) => {
       if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
       const health = ctx.when('memberHealth');
       if (!health || health.status(memberId, OWNER_ID).state === 'ok') {
-        return resolveDeliveryPlace(ctx.runtime, plan, memberId, isMemberWaiting(plan.waiting) && plan.waiting.on === memberId ? 'wait' : 'escalate').place;
+        const resolved = resolveDeliveryPlace(ctx.runtime, plan, memberId, isMemberWaiting(plan.waiting) && plan.waiting.on === memberId ? 'wait' : 'escalate');
+        return resolved.place ? resolved : undefined;
       }
     };
+    const deliveryPlace = (plan: Plan, memberId: string) => deliveryFor(plan, memberId)?.place;
     const blockedWaits = blockedPlanWaits(ctx, everywhere);
     function returnUndelivered(planId: string, { fact, step }: BlockedWait) {
       const receipt = a2a.returnBlockedHandoff(fact.id, step.by);
@@ -2560,27 +2562,35 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }] });
     }
     function sendReminder(home: Topic, plan: Plan, input: Reminder, action?: EscalationAction) {
-      if (planArchived(topics, home, plan)) return;
+      const latest = ledger.get(plan.id);
+      if (!latest || latest.plan.state !== 'doing' || planArchived(topics, latest.topic, latest.plan)) return;
+      const freshHome = latest.topic;
+      const freshPlan = latest.plan;
+      const waitNudge = action ? !!action.isWaitNudge : !!plan.waiting;
+      if (waitNudge) {
+        if (!isMemberWaiting(freshPlan.waiting)) return;
+        if (plan.waiting && (freshPlan.waiting.seq ?? 1) !== (plan.waiting.seq ?? 1)) return;
+      }
       const step: Step = { what: 'reminded', at: Date.now(), by: sender.id };
-      const blocked = action?.level === 1 || !action ? blockedWaits.forWait(plan) : undefined;
+      const blocked = action?.level === 1 || !action ? blockedWaits.forWait(freshPlan) : undefined;
       if (blocked) {
         const { fact, step: declared } = blocked, recipient = declared.waitingOn!;
         let where = !fact.remaining.includes(recipient) ? receivedHandoff(ctx, fact, recipient) : undefined;
         if (!where) {
-          if (fact.state !== 'pending' || !fact.remaining.includes(recipient) || blockedWaits.forEvent(fact)?.plan.id !== plan.id) return;
+          if (fact.state !== 'pending' || !fact.remaining.includes(recipient) || blockedWaits.forEvent(fact)?.plan.id !== freshPlan.id) return;
           if (!fact.canResume || fact.contacts?.[recipient]) {
-            returnUndelivered(plan.id, blocked);
+            returnUndelivered(freshPlan.id, blocked);
             return;
           }
           const request = { from: sender, viewerId: declared.by, memberId: recipient, content: input.content, visibility: input.visibility };
           const receipt = quietly(() => a2a.claimBlockedHandoff(fact.id, request));
           where = receipt && receivedHandoff(ctx, fact, recipient, receipt);
           if (!where) {
-            returnUndelivered(plan.id, blocked);
+            returnUndelivered(freshPlan.id, blocked);
             return;
           }
         }
-        if (plan.reminder === where) return;
+        if (freshPlan.reminder === where) return;
         step.where = where;
         const delivered = messages.forMember(recipient).get(where.split('/')[1]!)!;
         step.by = delivered.from.id;
@@ -2591,33 +2601,33 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           step.where = address.message(message.topicId, message.id);
         } catch (error) {
           step.why = errorText(error);
-          ctx.runtime.onError('plans reminder ' + plan.id, error);
+          ctx.runtime.onError('plans reminder ' + freshPlan.id, error);
         }
       }
       if (action) {
-        patrol.set(plan.id, {
+        patrol.set(freshPlan.id, {
           roundKey: action.roundKey,
           level: action.level,
           // If delivery unexpectedly failed, let the next pass advance immediately to the next escalation tier.
           lastAt: step.where ? Date.now() : Date.now() - attentionMs,
           ...(step.where ? { where: step.where } : {}),
         });
-      } else if (plan.waiting) {
-        patrol.set(plan.id, {
-          roundKey: `wait:${plan.waiting.seq ?? 1}`,
+      } else if (freshPlan.waiting) {
+        patrol.set(freshPlan.id, {
+          roundKey: `wait:${freshPlan.waiting.seq ?? 1}`,
           level: 1,
           lastAt: step.where ? Date.now() : Date.now() - attentionMs,
           ...(step.where ? { where: step.where } : {}),
         });
       }
-      const recorded = step.where && plan.trail.some((s) => s.what === 'reminded' && s.where === step.where);
-      const trail = recorded ? plan.trail : [...plan.trail, step];
-      if (!recorded && step.at < plan.trail.at(-1)!.at) trail.sort((a, b) => a.at - b.at);
+      const recorded = step.where && freshPlan.trail.some((s) => s.what === 'reminded' && s.where === step.where);
+      const trail = recorded ? freshPlan.trail : [...freshPlan.trail, step];
+      if (!recorded && step.at < freshPlan.trail.at(-1)!.at) trail.sort((a, b) => a.at - b.at);
       const keepReminder = !action || action.level === 1;
-      replace(home, plan, {
-        ...plan,
+      replace(freshHome, freshPlan, {
+        ...freshPlan,
         trail,
-        ...(keepReminder ? { reminder: step.where ?? null, ...(plan.waiting ? { reminderSeq: plan.waiting.seq ?? 1 } : {}) } : {}),
+        ...(keepReminder ? { reminder: step.where ?? null, ...(freshPlan.waiting ? { reminderSeq: freshPlan.waiting.seq ?? 1 } : {}) } : {}),
       });
     }
     const handlingWait = new Set<string>();
@@ -2654,8 +2664,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             }
             if (mode === 'enabled') return;
           } else {
-            const place = deliveryPlace(plan, on);
-            if (place) {
+            const delivery = deliveryFor(plan, on);
+            if (delivery?.place) {
               if (evidence) {
                 const checkAnswered = planProgress(ctx, [plan], attentionMs, Date.now(), on, {
                   doneIds: ledger.doneIds(), isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
@@ -2668,7 +2678,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 }
               }
               const recipient = members.get(on)!;
-              sendReminder(home, plan, planNudge(ctx.runtime, plan, recipient, plan.waiting.why, place));
+              const safeWhy = delivery.redactWaitWhy ? i18n.render(ltext('plansAttention.privateWaitWhy')) : plan.waiting.why;
+              sendReminder(home, plan, planNudge(ctx.runtime, plan, recipient, safeWhy, delivery.place, delivery.includeRequestLink, delivery.redactWaitWhy));
               return;
             }
           }

@@ -2,12 +2,12 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
-  attachClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
-  npmLatestVersion, readTurnImages, shellCommand, windowTokens, type ClientSetup,
+  createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
+  npmLatestVersion, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, HttpError, onPath, startChild } from 'hostlet/sdk';
 import type {
-  Adapter, Child, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
+  Adapter, Child, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
   StartInput, Usage,
 } from 'hostlet/sdk';
 import { claudeQuota } from './quota.ts';
@@ -511,12 +511,25 @@ export const claudeAdapterPlugin: Plugin = {
   },
 };
 
+/** Wires the client install/upgrade control declared in this plugin's `plugin.yaml` to the shared kit flow. */
+function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string): void {
+  const entry = ctx.when('entry');
+  if (!entry) return;
+  const base = '/api/plugins/adapter-claude/client/';
+  ctx.effect(entry.op({ name: 'adapter_claude.client_status', about: `读取 ${title} 客户端的安装、版本和升级任务状态。`, http: ['POST', base + 'status'], run: client.status }));
+  ctx.effect(entry.op({ name: 'adapter_claude.client_install', about: `在本地控制台终端安装 ${title} 客户端。`, http: ['POST', base + 'install'], localPage: true, run: client.install }));
+  ctx.effect(entry.op({ name: 'adapter_claude.client_upgrade', about: `在本地控制台终端升级 ${title} 客户端。`, http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+  ctx.effect(entry.op({ name: 'adapter_claude.client_progress', about: `重新打开正在运行的 ${title} 安装/升级终端。`, http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+  if (client.check) ctx.effect(entry.op({ name: 'adapter_claude.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
+}
+
 export default function createClaudeAdapterPlugin(home?: Home, ext?: ExternalPluginContext): Plugin {
   return {
     ...claudeAdapterPlugin,
     start(ctx) {
       claudeAdapterPlugin.start(ctx);
-      attachClientSetup(ctx, {
+      if (!home || !ext) return;
+      clientSetupOps(ctx, createClientSetup(ctx, {
         host: { errorText, HttpError },
         home,
         ext,
@@ -525,7 +538,7 @@ export default function createClaudeAdapterPlugin(home?: Home, ext?: ExternalPlu
         command: 'claude',
         detect: claudeAdapter.detect!,
         setup: claudeClientSetup,
-      });
+      }), claudeAdapter.title);
     },
   };
 }
