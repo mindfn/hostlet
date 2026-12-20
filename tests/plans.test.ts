@@ -4753,6 +4753,52 @@ test('plan nudges and escalations include original floor, verifiable state, late
   assert.equal(annRoomEsc.content.includes('ROOM-SECRET-RECEIPT'), false, 'never exposes restricted-room receipt text');
   assert.equal(annRoomEsc.content.includes('ROOM-WAIT-WHY'), false, 'never exposes restricted-room wait reason');
 
+  // 3c) Assignee CAN see restricted waiting origin (`['owner', ann, pat]`), but Tier 2 escalation posts publicly in `work`
+  // where third-party Bob also reads: Tier 2 body, links & excerpts must still redact `waiting.why` and origin id.
+  const sharedPrivReq = t.messages.publish({
+    topicId: work.id, from: { kind: 'member', id: ann.id },
+    visibility: ['owner', ann.id, pat.id], content: 'SHARED-PRIV-REQ 仅 Ann/Pat/机主可见',
+  });
+  const notedSharedPriv = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '负责人可见但升级受众更宽', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${notedSharedPriv.id}/start`, { topic: work.id, member: ann.id });
+  assert.equal((await api(t, 'PATCH', `/api/plans/${notedSharedPriv.id}`, {
+    waiting: { on: pat.id, why: 'SHARED-PRIV-WHY 绝不能进公开升级正文' },
+    where: sharedPrivReq.id,
+  })).status, 200);
+  ctx.mock.timers.tick(60_000); // Tier 1 -> Pat inside restricted visibility ['owner', ann, pat]
+  await api(t, 'GET', `/api/plans/${notedSharedPriv.id}`);
+  const patSharedNudge = t.messages.forMember(pat.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(pat.id) && m.content.includes(notedSharedPriv.id));
+  assert.ok(patSharedNudge && patSharedNudge.content.includes('SHARED-PRIV-WHY'), 'Tier 1 restricted nudge preserves wait reason');
+  ctx.mock.timers.tick(60_000); // Tier 2 -> Ann posted publicly in work
+  await api(t, 'GET', `/api/plans/${notedSharedPriv.id}`);
+  const bobSeesAnnEsc = t.messages.forMember(bob.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(notedSharedPriv.id));
+  assert.ok(bobSeesAnnEsc, 'public Tier 2 escalation is delivered in work');
+  assert.match(bobSeesAnnEsc.content, /存在受限可见的等待交办/);
+  assert.equal(bobSeesAnnEsc.content.includes('SHARED-PRIV-WHY'), false, 'Tier 2 body redacts wait reason when delivery place is wider than origin');
+  assert.equal(bobSeesAnnEsc.content.includes(sharedPrivReq.id), false, 'Tier 2 never exposes restricted origin id to third-party audience');
+
+  // 3d) Backward floor pagination: when >50 newer replies in the floor are audience-restricted, public nudge still finds earlier public receipt.
+  const notedPaged = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '跨页查找公开回执', doc: summaryDoc(home) })).body;
+  const startedPaged = (await api(t, 'POST', `/api/plans/${notedPaged.id}/start`, { topic: work.id, member: ann.id })).body;
+  const pagedRootId = startedPaged.trail.findLast((s: { what: string; where?: string }) => s.what === 'started')?.where.split('/')[1]!;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: notedPaged.id, waiting: { on: '@pat', why: '跨页等待原因' } });
+  const earlierPublicProgress = t.messages.publish({
+    topicId: work.id, replyTo: pagedRootId, from: { kind: 'member', id: ann.id },
+    content: '跨页前的公开进展回执 EARLIER-PUBLIC-RECEIPT',
+  });
+  for (let i = 0; i < 55; i++) {
+    t.messages.publish({
+      topicId: work.id, replyTo: pagedRootId, from: { kind: 'member', id: ann.id },
+      visibility: ['owner', ann.id, pat.id], content: `受限过程记录 ${i}`,
+    });
+  }
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', `/api/plans/${notedPaged.id}`);
+  const pagedNudge = t.messages.forMember(bob.id).page(work.id, { limit: 200 }).find((m) => m.from.id === 'plans' && m.to.includes(pat.id) && m.content.includes(notedPaged.id));
+  assert.ok(pagedNudge, 'public nudge is sent for paged floor');
+  assert.match(pagedNudge.content, new RegExp(`最近可见回执：#chat-${work.id}/${earlierPublicProgress.id}`), 'pages backward past >50 restricted replies to find earlier public receipt');
+  assert.equal(pagedNudge.content.includes('受限过程记录'), false, 'never leaks restricted replies from newer page');
+
   // 4) English i18n check: no hardcoded Chinese in nudge context when host lang is 'en'.
   assert.equal((await api(t, 'PUT', '/api/config', { scope: 'settings', updates: { 'host.lang': 'en' } })).status, 200);
   const notedEn = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'English Nudge Check', doc: summaryDoc(home) })).body;

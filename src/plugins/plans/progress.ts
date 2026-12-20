@@ -251,6 +251,55 @@ export type DeliveryResolution = {
 };
 
 /**
+ * Shared audience-safety guard for a message posted at `place` to `recipientId`.
+ * Ensures no referenced message, floor head, waiting reason or excerpt is narrower than `place`'s actual audience.
+ */
+function createPlaceVisibility(runtime: Ctx['runtime'], recipientId: string, place: ReminderPlace) {
+  const topics = runtime.get('topics'), a2a = runtime.get('a2a'), messages = runtime.get('messages'), members = runtime.get('members');
+  const isPerson = (id: string) => id === OWNER_ID || members.get(id)?.kind === 'person';
+  const placeTopicOnly = topics.get(place.topicId)?.members;
+
+  const visibleInPlace = (msg: Pick<Message, 'topicId' | 'visibility' | 'deletedAt'>): boolean => {
+    if (msg.deletedAt !== undefined) return false;
+    const topic = topics.get(msg.topicId);
+    if (!topic || topic.deletedAt !== null) return false;
+    if (!a2a.worksIn(msg.topicId, recipientId) || !visibleTo(msg.visibility, recipientId)) return false;
+    if (place.visibility === 'shadow') return false;
+    if (Array.isArray(place.visibility)) {
+      return place.visibility.every((id) =>
+        visibleTo(msg.visibility, id) && (isPerson(id) || a2a.worksIn(msg.topicId, id)));
+    }
+    if (msg.visibility && msg.visibility !== 'all') return false;
+    const msgTopicOnly = topic.members;
+    if (msgTopicOnly?.length && msg.topicId !== place.topicId) {
+      if (!placeTopicOnly?.length) return false;
+      const allowed = new Set(msgTopicOnly);
+      if (!placeTopicOnly.every((id) => allowed.has(id))) return false;
+    }
+    return true;
+  };
+
+  const resolveSafeMessage = (where?: string) => {
+    if (!where) return undefined;
+    const [chat, msgId] = where.split('/');
+    const topicId = chat?.startsWith('chat-') ? chat.slice(5) : undefined;
+    if (!topicId || !msgId) return undefined;
+    const stored = messages.stored(msgId, { includeDeleted: true });
+    if (!stored || stored.topicId !== topicId || !visibleInPlace(stored)) return undefined;
+    const head = stored.thread ? messages.stored(stored.thread, { includeDeleted: true }) : stored;
+    if (!head || head.topicId !== topicId || !visibleInPlace(head)) return undefined;
+    return {
+      message: stored,
+      head,
+      address: address.message(stored.topicId, stored.id),
+      floorAddress: address.message(head.topicId, head.id),
+    };
+  };
+
+  return { visibleInPlace, resolveSafeMessage };
+}
+
+/**
  * Determine a safe delivery place for nudging or escalating a plan without ever leaking private messages
  * and without ever silencing the plan when a waiting or starting message is missing (404).
  */
@@ -301,7 +350,8 @@ export function resolveDeliveryPlace(
 
   if (kind === 'wait') {
     if (originKind === 'visible' && originPlace) {
-      return { place: originPlace, includeRequestLink: true, redactWaitWhy: false };
+      const originSafe = !!createPlaceVisibility(runtime, recipient, originPlace).resolveSafeMessage(where);
+      return { place: originPlace, includeRequestLink: originSafe, redactWaitWhy: !originSafe };
     }
     if (originKind === 'private') {
       // Real message exists outside recipient's audience: never fall back to a wider floor; let caller escalate.
@@ -315,9 +365,11 @@ export function resolveDeliveryPlace(
   }
 
   // Escalation to assignee or creator: prefer plan.at, optionally falling back to home topic for creator.
-  const redact = originKind === 'private';
   const targetTopic = topicAllowed(plan.at) ? plan.at : (homeTopicId && topicAllowed(homeTopicId) ? homeTopicId : undefined);
-  if (!targetTopic) return { place: undefined, includeRequestLink: false, redactWaitWhy: redact, privateOrigin: redact };
+  if (!targetTopic) {
+    const redact = originKind === 'private';
+    return { place: undefined, includeRequestLink: false, redactWaitWhy: redact, privateOrigin: redact };
+  }
   let fromThread: string | undefined;
   let visibility: Message['visibility'];
   if (!plan.waiting && targetTopic === plan.at) {
@@ -332,10 +384,15 @@ export function resolveDeliveryPlace(
       }
     }
   }
+  const place: ReminderPlace = { topicId: targetTopic, ...(fromThread ? { fromThread } : {}), ...(visibility ? { visibility } : {}) };
+  // Redact waiting body/link whenever the origin is narrower than the actual delivery place's audience (even if `recipient` can see it).
+  const originSafe = originKind === 'visible' && !!createPlaceVisibility(runtime, recipient, place).resolveSafeMessage(where);
+  const redact = originKind === 'private' || (originKind === 'visible' && !originSafe);
   return {
-    place: { topicId: targetTopic, ...(fromThread ? { fromThread } : {}), ...(visibility ? { visibility } : {}) },
-    includeRequestLink: originKind === 'visible',
+    place,
+    includeRequestLink: originSafe,
     redactWaitWhy: redact,
+    ...(redact ? { privateOrigin: true } : {}),
   };
 }
 
@@ -363,48 +420,9 @@ function nudgeContextLines(
   includeRequestLink: boolean,
   redactWaitWhy: boolean,
 ): string[] {
-  const topics = runtime.get('topics'), a2a = runtime.get('a2a'), messages = runtime.get('messages');
-  const members = runtime.get('members'), i18n = runtime.get('i18n');
+  const messages = runtime.get('messages'), members = runtime.get('members'), i18n = runtime.get('i18n');
   const nameOf = (id: string) => members.get(id)?.name ?? id;
-  const isPerson = (id: string) => id === OWNER_ID || members.get(id)?.kind === 'person';
-  const placeTopicOnly = topics.get(place.topicId)?.members;
-
-  const visibleInPlace = (msg: Pick<Message, 'topicId' | 'visibility' | 'deletedAt'>): boolean => {
-    if (msg.deletedAt !== undefined) return false;
-    const topic = topics.get(msg.topicId);
-    if (!topic || topic.deletedAt !== null) return false;
-    if (!a2a.worksIn(msg.topicId, recipientId) || !visibleTo(msg.visibility, recipientId)) return false;
-    if (place.visibility === 'shadow') return false;
-    if (Array.isArray(place.visibility)) {
-      return place.visibility.every((id) =>
-        visibleTo(msg.visibility, id) && (isPerson(id) || a2a.worksIn(msg.topicId, id)));
-    }
-    if (msg.visibility && msg.visibility !== 'all') return false;
-    const msgTopicOnly = topic.members;
-    if (msgTopicOnly?.length && msg.topicId !== place.topicId) {
-      if (!placeTopicOnly?.length) return false;
-      const allowed = new Set(msgTopicOnly);
-      if (!placeTopicOnly.every((id) => allowed.has(id))) return false;
-    }
-    return true;
-  };
-
-  const resolveSafeMessage = (where?: string) => {
-    if (!where) return undefined;
-    const [chat, msgId] = where.split('/');
-    const topicId = chat?.startsWith('chat-') ? chat.slice(5) : undefined;
-    if (!topicId || !msgId) return undefined;
-    const stored = messages.stored(msgId, { includeDeleted: true });
-    if (!stored || stored.topicId !== topicId || !visibleInPlace(stored)) return undefined;
-    const head = stored.thread ? messages.stored(stored.thread, { includeDeleted: true }) : stored;
-    if (!head || head.topicId !== topicId || !visibleInPlace(head)) return undefined;
-    return {
-      message: stored,
-      head,
-      address: address.message(stored.topicId, stored.id),
-      floorAddress: address.message(head.topicId, head.id),
-    };
-  };
+  const { visibleInPlace, resolveSafeMessage } = createPlaceVisibility(runtime, recipientId, place);
 
   const lines: string[] = [];
 
@@ -459,14 +477,26 @@ function nudgeContextLines(
   let floorReceipt: Message | undefined;
   const reader = messages.forMember(recipientId);
   for (const head of candidateFloors.values()) {
-    const msgs = reader.page(head.topicId, { thread: head.id, before: Number.MAX_SAFE_INTEGER, limit: 20 });
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i]!;
-      if (m.seq === null || m.status === 'failed' || m.status === 'canceled') continue;
-      if (nudgeIds.has(m.id) || !m.content.trim()) continue;
-      if (!visibleInPlace(m)) continue;
-      if (!floorReceipt || m.createdAt > floorReceipt.createdAt) floorReceipt = m;
-      break;
+    let before = Number.MAX_SAFE_INTEGER;
+    while (true) {
+      const msgs = reader.page(head.topicId, { thread: head.id, before, limit: 50 });
+      if (!msgs.length) break;
+      let hit: Message | undefined;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i]!;
+        if (m.seq === null || m.status === 'failed' || m.status === 'canceled') continue;
+        if (nudgeIds.has(m.id) || !m.content.trim()) continue;
+        if (!visibleInPlace(m)) continue;
+        hit = m;
+        break;
+      }
+      if (hit) {
+        if (!floorReceipt || hit.createdAt > floorReceipt.createdAt) floorReceipt = hit;
+        break;
+      }
+      const oldestSeq = msgs[0]!.seq;
+      if (oldestSeq === null || !msgs[0]!.floorEarlier) break;
+      before = oldestSeq;
     }
   }
 
