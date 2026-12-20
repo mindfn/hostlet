@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -446,4 +446,195 @@ test('startup async npm update check posts grouped notices, respects 24h cooldow
   const stopStarted = Date.now();
   await lab.close();
   assert.ok(Date.now() - stopStarted < 5_000, 'shutdown should cancel in-flight startup update check promptly');
+});
+
+test('overlapping slower startup probe cannot overwrite newer manual check or survive reinstall', async (t) => {
+  const pkg = '@overlap/plugin-race';
+  const id = 'plugin-race';
+  const tarballs = new Map<string, Uint8Array>([
+    [`${pkg}@1.0.0`, npmFixture(pkg, id, '1.0.0', 'Race Plugin')],
+    [`${pkg}@1.1.0`, npmFixture(pkg, id, '1.1.0', 'Race Plugin')],
+    [`${pkg}@1.2.0`, npmFixture(pkg, id, '1.2.0', 'Race Plugin')],
+  ]);
+  let holdNext = false;
+  let heldStartupResponse: { end: (body: string) => void; setHeader: (k: string, v: string) => void } | undefined;
+  let registry = '';
+  const replyMetadata = (res: { end: (body: string) => void; setHeader: (k: string, v: string) => void }, latest: string) => {
+    const versions: Record<string, unknown> = {};
+    for (const [key, buf] of tarballs) {
+      const version = key.slice(pkg.length + 1);
+      versions[version] = {
+        name: pkg,
+        version,
+        dist: { tarball: `${registry}/tarball/${version}.tgz`, integrity: sum(buf) },
+      };
+    }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ name: pkg, 'dist-tags': { latest }, versions }));
+  };
+  let latest = '1.0.0';
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent(new URL(request.url!, 'http://127.0.0.1').pathname);
+    if (path === `/scoped/${pkg}`) {
+      if (holdNext) {
+        holdNext = false;
+        heldStartupResponse = response;
+        return;
+      }
+      replyMetadata(response, latest);
+      return;
+    }
+    if (path.startsWith('/tarball/') && path.endsWith('.tgz')) {
+      const version = path.slice('/tarball/'.length, -4);
+      const buf = tarballs.get(`${pkg}@${version}`);
+      response.statusCode = buf ? 200 : 404;
+      response.end(buf ?? 'missing');
+      return;
+    }
+    response.statusCode = 404;
+    response.end('missing');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(() => {
+    heldStartupResponse?.end('');
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const settings = testDirectory('plugin-overlap-rc-');
+  const rc = join(settings, 'npmrc');
+  const cacheDir = join(settings, 'cache');
+  writeFileSync(rc, `registry=${registry}/default/\n@overlap:registry=${registry}/scoped/\ncache=${cacheDir}\n`);
+  const oldUserConfig = process.env.npm_config_userconfig;
+  const oldCache = process.env.npm_config_cache;
+  process.env.npm_config_userconfig = rc;
+  process.env.npm_config_cache = cacheDir;
+  t.after(() => {
+    if (oldUserConfig === undefined) delete process.env.npm_config_userconfig;
+    else process.env.npm_config_userconfig = oldUserConfig;
+    if (oldCache === undefined) delete process.env.npm_config_cache;
+    else process.env.npm_config_cache = oldCache;
+  });
+
+  let lab = await testHost();
+  t.after(() => lab.close());
+  const api = (path: string, init?: RequestInit) => fetch(lab.host.url + path, init);
+  assert.equal((await settled(lab.host.url, await api('/api/plugins/install', json('POST', { source: { kind: 'npm', package: pkg } })))).status, 200);
+  await lab.close(true);
+
+  // Restart: startup probe is held while manual check completes with 1.2.0.
+  latest = '1.2.0';
+  holdNext = true;
+  lab = await testHost(lab.home);
+  await waitFor(() => (heldStartupResponse ? true : undefined));
+  const manual = await (await api(`/api/plugins/${id}/update`)).json() as { available: NpmRelease | null };
+  assert.equal(manual.available?.version, '1.2.0');
+
+  // Now release the slower startup probe with older 1.1.0; it must not downgrade notice or cache.
+  const pending = heldStartupResponse!;
+  heldStartupResponse = undefined;
+  replyMetadata(pending, '1.1.0');
+  await new Promise((resolve) => setTimeout(resolve, 450));
+
+  const notices = (await (await api('/api/notices')).json()) as Notice[];
+  const item = notices.find((n) => n.key === pluginUpdateNoticeKey(id));
+  assert.equal(item?.text, '插件「Race Plugin」有新版本：1.0.0 → 1.2.0');
+  const caches = updateCacheFiles(lab.home).map((file) => JSON.parse(readFileSync(file, 'utf8')) as NpmUpdateCache);
+  assert.equal(caches.length, 1);
+  assert.equal(caches[0]!.available?.version, '1.2.0');
+});
+
+test('read-only notices.json errors are isolated on passive check, manual check, and uninstall', async (t) => {
+  const pkg = '@readonly/plugin-ro';
+  const id = 'plugin-ro';
+  const tarballs = new Map<string, Uint8Array>([
+    [`${pkg}@1.0.0`, npmFixture(pkg, id, '1.0.0', 'RO Plugin')],
+    [`${pkg}@1.1.0`, npmFixture(pkg, id, '1.1.0', 'RO Plugin')],
+  ]);
+  let latest = '1.0.0';
+  let hits = 0;
+  let registry = '';
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent(new URL(request.url!, 'http://127.0.0.1').pathname);
+    if (path === `/scoped/${pkg}`) {
+      hits += 1;
+      const versions: Record<string, unknown> = {};
+      for (const [key, buf] of tarballs) {
+        const version = key.slice(pkg.length + 1);
+        versions[version] = {
+          name: pkg,
+          version,
+          dist: { tarball: `${registry}/tarball/${version}.tgz`, integrity: sum(buf) },
+        };
+      }
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ name: pkg, 'dist-tags': { latest }, versions }));
+      return;
+    }
+    if (path.startsWith('/tarball/') && path.endsWith('.tgz')) {
+      const version = path.slice('/tarball/'.length, -4);
+      const buf = tarballs.get(`${pkg}@${version}`);
+      response.statusCode = buf ? 200 : 404;
+      response.end(buf ?? 'missing');
+      return;
+    }
+    response.statusCode = 404;
+    response.end('missing');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const settings = testDirectory('plugin-ro-rc-');
+  const rc = join(settings, 'npmrc');
+  const cacheDir = join(settings, 'cache');
+  writeFileSync(rc, `registry=${registry}/default/\n@readonly:registry=${registry}/scoped/\ncache=${cacheDir}\n`);
+  const oldUserConfig = process.env.npm_config_userconfig;
+  const oldCache = process.env.npm_config_cache;
+  process.env.npm_config_userconfig = rc;
+  process.env.npm_config_cache = cacheDir;
+  t.after(() => {
+    if (oldUserConfig === undefined) delete process.env.npm_config_userconfig;
+    else process.env.npm_config_userconfig = oldUserConfig;
+    if (oldCache === undefined) delete process.env.npm_config_cache;
+    else process.env.npm_config_cache = oldCache;
+  });
+
+  let lab = await testHost();
+  const noticesFile = join(lab.home, 'plugins', 'notices', 'notices.json');
+  t.after(() => {
+    try { chmodSync(noticesFile, 0o600); } catch { /* ignore */ }
+    return lab.close();
+  });
+  const api = (path: string, init?: RequestInit) => fetch(lab.host.url + path, init);
+  assert.equal((await settled(lab.host.url, await api('/api/plugins/install', json('POST', { source: { kind: 'npm', package: pkg } })))).status, 200);
+  await lab.close(true);
+
+  // Make notices.json read-only before startup passive check discovers 1.1.0.
+  mkdirSync(join(lab.home, 'plugins', 'notices'), { recursive: true });
+  writeFileSync(noticesFile, '[]');
+  chmodSync(noticesFile, 0o400);
+  latest = '1.1.0';
+  hits = 0;
+
+  lab = await testHost(lab.home);
+  await waitFor(() => (hits >= 1 ? true : undefined));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  // Passive notice write failure neither crashes the host nor writes a 24h cooldown cache.
+  assert.equal(updateCacheFiles(lab.home).length, 0);
+  // Manual check still succeeds with 200 despite read-only notices.json.
+  const manualRes = await api(`/api/plugins/${id}/update`);
+  assert.equal(manualRes.status, 200);
+  assert.equal(((await manualRes.json()) as { available: NpmRelease | null }).available?.version, '1.1.0');
+
+  // Restore writability to publish notice, then lock notices.json again and uninstall: DELETE must return 200.
+  chmodSync(noticesFile, 0o600);
+  assert.equal((await api(`/api/plugins/${id}/update`)).status, 200);
+  assert.ok(((await (await api('/api/notices')).json()) as Notice[]).find((n) => n.key === pluginUpdateNoticeKey(id)));
+  chmodSync(noticesFile, 0o400);
+
+  const delRes = await api(`/api/plugins/${id}`, { method: 'DELETE' });
+  assert.equal(delRes.status, 200, await delRes.clone().text());
+  const persisted = JSON.parse(readFileSync(join(lab.home, 'plugins.json'), 'utf8')) as { installed: { id: string }[] };
+  assert.deepEqual(persisted.installed, []);
 });

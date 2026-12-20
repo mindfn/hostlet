@@ -1,6 +1,7 @@
 import type { Home } from '../home.ts';
 import { ltext } from '../i18n.ts';
 import type { Notices } from '../notices.ts';
+import { errorText, log } from '../util.ts';
 import { isNpmVersion, newerNpmVersion, npmRelease, type NpmRelease } from './npm.ts';
 
 export const PLUGIN_UPDATE_NOTICE_GROUP = 'plugin-update';
@@ -47,15 +48,36 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
   const timeoutMs = deps.timeoutMs ?? PASSIVE_UPDATE_TIMEOUT_MS;
   const concurrency = Math.max(1, deps.concurrency ?? PASSIVE_UPDATE_CONCURRENCY);
 
+  // Monotonic per-plugin check generation prevents an older in-flight probe from
+  // overwriting a newer check result or surviving an install/uninstall clear.
+  let seq = 0;
+  const committedSeq = new Map<string, number>();
+  const writeQueue = new Map<string, Promise<void>>();
+
+  const begin = (_id: string): number => ++seq;
+
   const cacheFile = (id: string, pkg: string) =>
     deps.home.storage.cacheFile<NpmUpdateCache>('plugin-update', [id, pkg]);
 
-  const writeCache = (id: string, pkg: string, entry: NpmUpdateCache): Promise<void> =>
-    cacheFile(id, pkg).refresh(() => Promise.resolve(entry)).then(() => {}, () => {});
+  const queueWrite = (id: string, pkg: string, token: number, entry: NpmUpdateCache): Promise<void> => {
+    const cacheKey = `${id}\0${pkg}`;
+    const prev = writeQueue.get(cacheKey) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      if (token < (committedSeq.get(id) ?? 0)) return;
+      await cacheFile(id, pkg).refresh(() => Promise.resolve(entry));
+    }).catch((error: unknown) => {
+      log('plugins', `写入插件 ${id} 更新检查缓存失败`, errorText(error));
+    });
+    const tracked = next.finally(() => {
+      if (writeQueue.get(cacheKey) === tracked) writeQueue.delete(cacheKey);
+    });
+    writeQueue.set(cacheKey, tracked);
+    return tracked;
+  };
 
-  const publishNotice = (target: NpmUpdateTarget, available: NpmRelease) => {
+  const publishNotice = (target: NpmUpdateTarget, available: NpmRelease): boolean => {
     const notices = deps.notices();
-    if (!notices) return;
+    if (!notices) return true;
     const key = pluginUpdateNoticeKey(target.id);
     const text = `插件「${target.title}」有新版本：${target.version} → ${available.version}`;
     const i18n = ltext('host.notice.plugins.updateAvailable', {
@@ -66,35 +88,63 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
     const open = `plugins/${encodeURIComponent(target.id)}`;
     const existing = notices.list().find((item) => item.key === key);
     if (existing && existing.text === text && existing.open === open && JSON.stringify(existing.i18n) === JSON.stringify(i18n)) {
-      return;
+      return true;
     }
-    notices.add({
-      key,
-      group: PLUGIN_UPDATE_NOTICE_GROUP,
-      from: { kind: 'system', id: 'plugins' },
-      text,
-      i18n,
-      open,
-    });
+    try {
+      notices.add({
+        key,
+        group: PLUGIN_UPDATE_NOTICE_GROUP,
+        from: { kind: 'system', id: 'plugins' },
+        text,
+        i18n,
+        open,
+      });
+      return true;
+    } catch (error) {
+      log('plugins', `发布插件 ${target.id} 更新提醒失败`, errorText(error));
+      return false;
+    }
   };
 
-  const clearNotice = (id: string) => {
-    deps.notices()?.removeKey(pluginUpdateNoticeKey(id));
+  const clearNotice = (id: string): boolean => {
+    try {
+      deps.notices()?.removeKey(pluginUpdateNoticeKey(id));
+      return true;
+    } catch (error) {
+      log('plugins', `撤回插件 ${id} 更新提醒失败`, errorText(error));
+      return false;
+    }
   };
 
-  async function record(target: NpmUpdateTarget, available: NpmRelease | null): Promise<void> {
-    await writeCache(target.id, target.package, {
+  async function record(target: NpmUpdateTarget, available: NpmRelease | null, token = begin(target.id)): Promise<void> {
+    if (token < (committedSeq.get(target.id) ?? 0)) return;
+    committedSeq.set(target.id, token);
+    const synced = available ? publishNotice(target, available) : clearNotice(target.id);
+    if (!synced) return;
+    await queueWrite(target.id, target.package, token, {
       checkedAt: Date.now(),
       installed: target.version,
       available,
     });
-    if (available) publishNotice(target, available);
-    else clearNotice(target.id);
   }
 
   function clear(id: string, pkg?: string): void {
+    const token = ++seq;
+    committedSeq.set(id, token);
     clearNotice(id);
-    if (pkg) cacheFile(id, pkg).discard();
+    if (!pkg) return;
+    const cacheKey = `${id}\0${pkg}`;
+    const pending = writeQueue.get(cacheKey);
+    cacheFile(id, pkg).discard();
+    if (pending) {
+      const cleanup = pending.then(() => {
+        if (committedSeq.get(id) === token) cacheFile(id, pkg).discard();
+      }).catch(() => {});
+      const tracked = cleanup.finally(() => {
+        if (writeQueue.get(cacheKey) === tracked) writeQueue.delete(cacheKey);
+      });
+      writeQueue.set(cacheKey, tracked);
+    }
   }
 
   async function reconcileAndCheck(signal: AbortSignal): Promise<void> {
@@ -105,13 +155,13 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
         const id = notice.key.slice(PLUGIN_UPDATE_NOTICE_PREFIX.length);
         const current = deps.getNpm(id);
         if (!current) {
-          notices.removeKey(notice.key);
+          clearNotice(id);
           continue;
         }
         const cached = cacheFile(current.id, current.package).read();
         if (cached?.available && isNpmVersion(cached.available.version)
             && !newerNpmVersion(cached.available.version, current.version)) {
-          notices.removeKey(notice.key);
+          clearNotice(id);
         }
       }
     }
@@ -136,6 +186,7 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
         if (!target) return;
         const before = deps.getNpm(target.id);
         if (!before || before.package !== target.package || before.version !== target.version) continue;
+        const token = begin(target.id);
         let release: NpmRelease;
         try {
           release = await fetchRelease(target.package, undefined, { timeoutMs, signal });
@@ -146,11 +197,11 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
         const after = deps.getNpm(target.id);
         if (!after || after.package !== target.package || after.version !== target.version) continue;
         const available = newerNpmVersion(release.version, after.version) ? release : null;
-        await record(after, available);
+        await record(after, available, token);
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
   }
 
-  return { record, clear, reconcileAndCheck };
+  return { begin, record, clear, reconcileAndCheck };
 }

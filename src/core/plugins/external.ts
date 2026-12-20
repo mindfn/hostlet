@@ -968,11 +968,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   async function checkUpdate(name: string) {
     const { source, version } = external(name).record;
     if (source.kind !== 'npm' || !isNpmVersion(version)) throw new HttpError(400, '只有 npm 安装的插件可检查 Registry 更新');
+    const token = updates.begin(name);
     const release = await npmRelease(source.package);
     const available = newerNpmVersion(release.version, version) ? release : null;
     const current = npmTarget(name);
     if (current && current.package === source.package && current.version === version) {
-      await updates.record(current, available);
+      await updates.record(current, available, token);
     }
     return { installed: version, available };
   }
@@ -1539,7 +1540,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         if (home.checkOnly) return;
         updateCheckAbort?.abort();
         updateCheckAbort = new AbortController();
-        void updates.reconcileAndCheck(updateCheckAbort.signal);
+        void updates.reconcileAndCheck(updateCheckAbort.signal).catch((error: unknown) => {
+          log('plugins', '启动后检查 npm 插件更新失败', errorText(error));
+        });
       });
       config().setPluginLifecycle({
         isOperationAvailable: (pluginId) => runtime.list().some((plugin) => plugin.name === pluginId && plugin.state === 'started'),
