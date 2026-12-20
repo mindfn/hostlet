@@ -4936,6 +4936,11 @@ test('the works overview is read once while shown and then taken from its pushes
   corePush(nav, 'works', { op: 'upsert', scope: 'top_here', items: [{ id: 'w3', title: 'Borrowed', current: false, kind: 'note', detail: 'Body',
     from: { topicId: 'top_elsewhere', via: 'ref', note: 'for reference' }, by: 'nobody' }] });
   assert.match(nav.run("VM['plugin:works/hlWorksOverview']().sections[3].rows[0].sub") as string, /^Body　· 引用自「elsewhere」　· for reference　· nobody$/);
+  // The owner is named too, though it is not in the members list.
+  nav.run("HL.owner = { id: 'owner', name: '机主名', handle: 'me', kind: 'person' };");
+  corePush(nav, 'works', { op: 'upsert', scope: 'top_here', items: [{ id: 'w3', title: 'Borrowed', current: false, kind: 'note', detail: 'Body',
+    from: { topicId: 'top_elsewhere', via: 'ref' }, by: 'owner' }] });
+  assert.match(nav.run("VM['plugin:works/hlWorksOverview']().sections[3].rows[0].sub") as string, /· 机主名$/);
 
   // Removing a work asks the host and waits for the push, without reading the overview again.
   nav.run(`PLUG_INDEX.get('works').ui.actions.hlWorkRemove({ id: 'w2' })`);
@@ -10778,7 +10783,8 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
       topicPath: hlTopicPath,
       topicTitle: () => undefined,
       resource(name, spec) {
-        const shared = hlResource(name, spec);
+        hlFetch = this.request.bind(this);   /* the console defines memory and notes and reads them with hlFetch */
+        const shared = hlResource(name, spec, 'fts-tree');
         return Object.assign(Object.create(shared), { hold: (inUse) => shared.hold(typeof inUse === 'function' ? inUse : () => true) });
       },
       async request(method, path, body) {
@@ -21269,4 +21275,16 @@ test('only the definer of a resource may define it again; others use it as defin
   assert.deepEqual(out.tries, ['resource t.owned is defined by the console', 'resource t.plugged is defined by plugin p1', 'resource t.plugged is defined by plugin p1']);
   assert.equal(out.sameShell, true, 'a plugin uses the console resource without a spec');
   assert.equal(out.reload, 'ok', 'the plugin loaded again defines its own resource again');
+});
+
+test('memory and notes are console resources, so memory plugins taking turns in one page use them by name', () => {
+  const nav = resourceNav();
+  const out = nav.json(`(() => {
+    const first = hlResource('memory', undefined, 'fts-tree'), notes = hlResource('notes', undefined, 'fts-tree');
+    const next = hlResource('memory', undefined, 'memory-atlas');
+    let defining = 'ok';
+    try { hlResource('memory', { read: () => Promise.resolve([]) }, 'memory-atlas'); } catch (error) { defining = error.message; }
+    return { same: first === next, notes: notes === hlResource('notes', undefined, 'memory-atlas'), defining };
+  })()`);
+  assert.deepEqual(out, { same: true, notes: true, defining: 'resource memory is defined by the console' });
 });

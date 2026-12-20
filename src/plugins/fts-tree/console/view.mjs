@@ -123,11 +123,9 @@ export default function (ui) {
 
   let visible = false, inspectRead = 0;
 
-  /* The engine's status and the notes, each pushed in its query's shape; kept while the memory page shows them. */
-  const memoryList = ui.resource('memory', {
-    key: () => 'status',
-    read: () => ui.request('GET', '/api/memory').then((value) => [value]),
-  });
+  /* The engine's status and the notes, defined by the console (whichever memory plugin runs pushes them); kept while
+     the memory page shows them. */
+  const memoryList = ui.resource('memory');
   memoryList.hold('memory');
   memoryList.on((items) => {
       const value = items[0];
@@ -142,7 +140,7 @@ export default function (ui) {
       if (refresh && state.submitted) void find(state.submitted).catch(ui.fail);
   });
 
-  const noteList = ui.resource('notes', { read: () => ui.request('GET', '/api/notes?scope=all') });
+  const noteList = ui.resource('notes');
   noteList.hold('memory');
   noteList.on((items) => {
     state.notes = items.slice().sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));

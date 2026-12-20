@@ -109,7 +109,7 @@ export default function (ui) {
     scroll.append(content, error);
     const anchor = trigger?.getBoundingClientRect();
     const view = cardsView(content, {
-      t, api, locale, location: ui.documents.location, member: ui.member, updated: reload,
+      t, api, locale, location: ui.documents.location, member: ui.identity, updated: reload,
       jump(record) { close(); return jump(record); },
       openRun: (turn) => ui.go(ui.documents.runAddress(card.topicId, turn)),
       link: (record) => '/works/view.html?' + new URLSearchParams({
@@ -135,6 +135,9 @@ export default function (ui) {
       }
     }
     show(card);
+    /* A member or the owner renamed while the card is open: name them again. */
+    const renamed = ['members', 'owner'].map((name) => ui.resource(name).on(() => view.refresh()));
+    signal.addEventListener('abort', () => renamed.forEach((off) => off()), { once: true });
     frame.show(anchor);
     panel.focus({ preventScroll: true });
     ui.documents.listen('annotations', (change) => {

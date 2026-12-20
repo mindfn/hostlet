@@ -84,7 +84,7 @@ function hlDocumentSync() {
         const tools = hlMountDocumentTools(el, {
           ...context, ...placement,
           language: function () { return S.lang; },
-          member: function (id) { return hlMember(id) || null; },
+          member: function (id) { return hlIdentity(id) || null; },
           listen: hlDocumentListen,
           readOnly: function () { return hlTopic(context.topicId)?.archivedAt != null; },
           openRun: function (turn) { hlOpen(hlDocumentRunAddress(context.topicId, turn)); },

@@ -32,7 +32,7 @@ export default function (ui) {
     /* A row's subtitle, composed here: the work's own detail, where it is shared from and who made it (topics and
        members named as they are now), when, and whether it is retained. */
     const name = function (id, basis) {
-      const shown = (id && ui.member(id)?.name) || id || t('unknownAuthor');
+      const shown = (id && ui.identity(id)?.name) || id || t('unknownAuthor');   /* members and the owner */
       return basis === 'turn' ? t('byTurn', shown) : shown;
     };
     const mapRow = function (w) {

@@ -1264,7 +1264,7 @@ async function syncDocumentTools(stream) {
     documentTools = mountDocumentTools($('document-tools'), {
       topicId: topic, resource, reference: annotationId,
       language: () => document.documentElement.lang,
-      member: (id) => viewerMembers.get(id) ?? null,
+      member: (id) => (viewerOwner?.id === id ? viewerOwner : viewerMembers.get(id)) ?? null,
       readOnly: () => documentReadOnly || fileEditor?.active,
       root: () => fileEditor?.active ? null : pdfLayer ? stage : anchorRoot,
       openRun: (standalone || canQuote) ? (turn) => {
@@ -1288,12 +1288,17 @@ async function syncDocumentTools(stream) {
   documentTools?.sync(index);
   positionQuote();
 }
-/* Members as the host pushes them, for the names document tools show beside their ids. */
+/* Members and the owner as the host pushes them, for the names document tools show beside their ids. */
 const viewerMembers = new Map();
+let viewerOwner = null;
 function applyMembers(change) {
   if (change.op === 'replace') viewerMembers.clear();
   if (change.op === 'remove') for (const id of change.ids ?? []) viewerMembers.delete(id);
   else for (const one of change.items ?? []) viewerMembers.set(one.id, one);
+  documentTools?.update();
+}
+function applyOwner(change) {
+  if (change.op !== 'remove' && change.items?.[0]) viewerOwner = change.items[0];
   documentTools?.update();
 }
 function connectViewer() {
@@ -1308,6 +1313,9 @@ function connectViewer() {
     fetch('/api/members').then(async (response) => {
       if (response.ok && viewerEvents === stream) applyMembers({ op: 'replace', items: await response.json() });
     }).catch((error) => { $('notice').textContent = error.message; });
+    fetch('/api/owner').then(async (response) => {
+      if (response.ok && viewerEvents === stream) applyOwner({ op: 'replace', items: [await response.json()] });
+    }).catch((error) => { $('notice').textContent = error.message; });
     fetch('/api/topics/' + encodeURIComponent(topic)).then(async (response) => {
       if (!response.ok) return;
       const state = await response.json();
@@ -1315,6 +1323,7 @@ function connectViewer() {
     }).catch((error) => { $('notice').textContent = error.message; });
   });
   stream.addEventListener('members', (event) => applyMembers(JSON.parse(event.data)));
+  stream.addEventListener('owner', (event) => applyOwner(JSON.parse(event.data)));
   stream.addEventListener('console.pdl', (event) => { if (documentIndexPushed(JSON.parse(event.data))) readTools(); });
   stream.addEventListener('config', (event) => {
     /* The settings group as pushed: only a change of the console language translates the editor again. */
