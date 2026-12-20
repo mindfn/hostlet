@@ -152,20 +152,27 @@ test('a resumed Claude session renders the opening of its turn where the CLI wou
 });
 
 test('the opening names the common tools of the mounted servers so a deferred session loads them first', () => {
-  const all = toolSearchHint([
-    { name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' },
-    { name: 'plans', command: 'node', args: ['plans.js'] },
-  ]);
-  assert.equal(all,
-    '常用工具（若尚未加载，调用前先用 ToolSearch 一次加载）：ToolSearch("select:mcp__hostlet__post_to_topic,mcp__hostlet__post_message,mcp__hostlet__message_get,mcp__plans__plan_note,mcp__plans__plan_list,mcp__plans__plan_set,mcp__plans__plan_start")');
-  assert.match(toolSearchHint([{ name: 'plans', url: 'http://127.0.0.1:4170/mcp/plans' }]), /^常用工具.*mcp__plans__plan_list/);
-  assert.ok(!toolSearchHint([{ name: 'plans', url: 'http://127.0.0.1:4170/mcp/plans' }]).includes('mcp__hostlet__'));
+  const hostlet = { name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet', eager: ['ask_choice', 'host_api_info', 'host_apis', 'host_invoke', 'post_message', 'post_to_topic', 'topic_read'] };
+  const plans = { name: 'plans', command: 'node', args: ['plans.js'], eager: ['plan_list', 'plan_note', 'plan_set', 'plan_start'] };
+  assert.equal(toolSearchHint([hostlet, plans]),
+    '常用工具（若尚未加载，调用前先用 ToolSearch 一次加载）：ToolSearch("select:mcp__hostlet__post_to_topic,mcp__hostlet__post_message,mcp__hostlet__message_get,mcp__hostlet__host_invoke,mcp__hostlet__topic_read,mcp__plans__plan_note,mcp__plans__plan_list,mcp__plans__plan_set,mcp__plans__plan_start")');
+  assert.match(toolSearchHint([plans]), /^常用工具.*mcp__plans__plan_list/);
+  assert.ok(!toolSearchHint([plans]).includes('mcp__hostlet__'));
   assert.equal(toolSearchHint([]), '', 'nothing is asked of a turn that mounts none of them');
   assert.equal(toolSearchHint([{ name: 'github', url: 'https://example.test/mcp', external: true }]), '');
 
+  const noHostApi = toolSearchHint([{ ...hostlet, eager: hostlet.eager.filter((tool) => !tool.startsWith('host_')) }]);
+  assert.ok(!noHostApi.includes('host_invoke'), 'a topic without the host API is not asked to load host_invoke');
+  assert.ok(noHostApi.includes('mcp__hostlet__topic_read') && noHostApi.includes('mcp__hostlet__message_get'));
+  assert.equal(toolSearchHint([{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' }]),
+    '常用工具（若尚未加载，调用前先用 ToolSearch 一次加载）：ToolSearch("select:mcp__hostlet__message_get")',
+    'a server naming none of its eager tools offers only the ones it never lists');
+  assert.ok(!toolSearchHint([{ ...plans, eager: ['plan_list'] }]).includes('plan_note'));
+  assert.match(toolSearchHint([{ ...plans, eager: true }]), /plan_note,mcp__plans__plan_list,mcp__plans__plan_set,mcp__plans__plan_start/, 'a wholly eager group is taken at its mount');
+
   const args = claudeArgs({
     cwd: '/work', sessionId: 's-1', options: {}, systemPrompt: 'opening', freshPrompt: true,
-    mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' }],
+    mcpServers: [hostlet],
   });
   const appended = args[args.indexOf('--append-system-prompt') + 1];
   assert.ok(appended.startsWith('opening\n\n常用工具'), 'the session still gets the host opening, then the tool line');
@@ -174,7 +181,7 @@ test('the opening names the common tools of the mounted servers so a deferred se
 
   const hintedOnly = claudeArgs({
     cwd: '/work', sessionId: 's-1', options: {}, systemPrompt: '', freshPrompt: true,
-    mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' }],
+    mcpServers: [hostlet],
   });
   assert.equal(hintedOnly[hintedOnly.indexOf('--system-prompt-snapshot') + 1], 'off',
     'the tool line alone is an opening, so the switch still follows it');

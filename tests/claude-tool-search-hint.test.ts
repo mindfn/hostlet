@@ -40,8 +40,9 @@ test('a resumed session drops tools of servers that are no longer mounted, even 
   const script = join(dir, 'claude.mjs'), log = join(dir, 'turns.log'), snapshot = join(dir, 'snapshot');
   writeFileSync(script, fixture);
   const command = `"${process.execPath}" "${script}" "${log}" "${snapshot}"`;
-  const hostlet = { name: 'hostlet', url: 'http://127.0.0.1:1/mcp/hostlet' };
-  const plans = { name: 'plans', url: 'http://127.0.0.1:1/mcp/plans' };
+  // Shaped as the host serves them: each names the eager tools the topic can see.
+  const hostlet = { name: 'hostlet', url: 'http://127.0.0.1:1/mcp/hostlet', eager: ['host_invoke', 'post_message', 'post_to_topic', 'topic_read'] };
+  const plans = { name: 'plans', url: 'http://127.0.0.1:1/mcp/plans', eager: ['plan_list', 'plan_note', 'plan_set', 'plan_start'] };
 
   let sessionId = '';
   const waiters = new Map<string, () => void>();
@@ -87,7 +88,7 @@ test('a resumed session drops tools of servers that are no longer mounted, even 
   await run('t3');
 
   const turns = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  assert.deepEqual(turns.map((turn) => turn.tools), [7, 4, 0], 'the system prompt follows the mounted servers, not a snapshot from the first turn');
+  assert.deepEqual(turns.map((turn) => turn.tools), [9, 4, 0], 'the system prompt follows the mounted servers, not a snapshot from the first turn');
   assert.deepEqual(turns.map((turn) => turn.off), [true, true, false], 'the switch follows the opening; the emptied turn only resumes');
   assert.deepEqual(turns.map((turn) => turn.resumed), [false, true, true], 'later turns continue the same session');
   assert.deepEqual(turns.slice(1).map((turn) => turn.session), [sessionId, sessionId]);
