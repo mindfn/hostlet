@@ -25,7 +25,6 @@ import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, remove
 
 type Stored = Omit<Work, 'resource' | 'pinned' | 'current' | 'from'>;
 
-const sourceLine = (from: WorkSource) => (from.via === 'ancestor' ? '继承自' : '引用自') + '「' + from.title + '」';
 const workTimeFormat = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
 });
@@ -238,15 +237,13 @@ export default function worksPlugin(home: Home): Plugin {
       let linkIndex: Map<string, string[]> | undefined;
       const linksIn = (book: Book) => book.items.flatMap((item) => item.kind === 'link' && item.url ? [item.url] : []);
       const ensureLinkIndex = () => linkIndex ??= new Map(topics.list().map((topic) => [topic.id, linksIn(bookOf(topic))]));
-      /* A topic renamed, moved, put in or out of the trash, or given other references: the overviews that show what it
-         holds, and the roots and listings of the topics under it. A plain touch changes none of them. */
-      const titles = new Map(topics.all().map((topic) => [topic.id, topic.title]));
+      /* A topic moved, put in or out of the trash, or given other references: the overviews that show what it holds,
+         and the roots and listings of the topics under it. A rename or plain touch changes none of them (rows name
+         topics and members by id). */
       ctx.on('topic.updated', ({ topic, refsBefore, tree, trashChanged }) => {
-        const renamed = titles.get(topic.id) !== topic.title;
-        titles.set(topic.id, topic.title);
         const moved = new Set([topic.id, ...(trashChanged ?? [])]);
         const structural = !!refsBefore || !!tree || !!trashChanged?.length || topic.deletedAt !== null;
-        if (renamed || structural) worksView?.sync((scope) => [...moved].some((id) => sees(scope, id)));
+        if (structural) worksView?.sync((scope) => [...moved].some((id) => sees(scope, id)));
         if (structural) listings?.topicsMoved((scope) => scope === topic.id || moved.has(scope) || topics.path(scope).some((one) => moved.has(one.id)));
       });
       ctx.on('topic.updated', ({ topic, refsBefore }) => {
@@ -472,7 +469,7 @@ export default function worksPlugin(home: Home): Plugin {
         const inherited = new Set(ancestors);
         const seen = new Set(own.map((work) => work.resource));
         const share = (source: Topic, via: WorkSource['via'], note?: string) => {
-          const from = { topicId: source.id, title: source.title, via, ...(note ? { note } : {}) };
+          const from = { topicId: source.id, via, ...(note ? { note } : {}) };
           return ownList(source).filter((w) => !seen.has(w.resource) && seen.add(w.resource)).map((w) => ({ ...w, from }));
         };
         return [
@@ -542,7 +539,7 @@ export default function worksPlugin(home: Home): Plugin {
         const verifiedFiles = new Set<ResourceRef>();
         const shared: Work[] = [];
         for (const { source, via, note, data } of sources) {
-          const from: WorkSource = { topicId: source.id, title: source.title, via, ...(note ? { note } : {}) };
+          const from: WorkSource = { topicId: source.id, via, ...(note ? { note } : {}) };
           for (const w of data.works) {
             if (seen.has(w.resource)) continue;
             seen.add(w.resource);
@@ -572,9 +569,11 @@ export default function worksPlugin(home: Home): Plugin {
         return [...own, ...sharedList(topic, own)];
       };
       const sourceOf = (topic: Topic, work: Work) => work.from ? topics.get(work.from.topicId)! : topic;
+      /* Where a shared work comes from, named by its topic as it is titled now (the work keeps only the topic id). */
+      const sourceLine = (from: WorkSource) => (from.via === 'ancestor' ? '继承自' : '引用自') + '「' + (topics.get(from.topicId)?.title ?? from.topicId) + '」';
       const requireOwn = (topic: Topic, resource: string, action: string) => {
         const work = findWork(topic, resource);
-        if (work.from) throw new HttpError(403, `共享${work.current ? '产物' : '素材'}来自「${work.from.title}」，请在来源主题${action}`);
+        if (work.from) throw new HttpError(403, `共享${work.current ? '产物' : '素材'}来自「${topics.get(work.from.topicId)?.title ?? work.from.topicId}」，请在来源主题${action}`);
         return work;
       };
       const add = (topic: Topic, input: { title: string; path?: string; url?: string; text?: string }, by: string) => {
@@ -1437,18 +1436,22 @@ export default function worksPlugin(home: Home): Plugin {
           (w.from ? '共享' : '') + (w.current ? '产物' : '素材'), w.pinned && '置顶', w.from && sourceLine(w.from),
         ].filter(Boolean).join(' · ');
       };
-      const workSubtitle = (topic: Topic, w: Work) => {
+      /* What the work is, in its own terms: the file's path in its source, the link, the commit, or the note's text. */
+      const workDetail = (topic: Topic, w: Work) => {
         const path = w.kind === 'file' && w.path ? relativeFile(sourceOf(topic, w).dir, w.path) ?? w.path : w.resource;
-        const detail = w.kind === 'file' ? `文件 ${path}` : w.kind === 'link' ? `链接 ${w.url}` :
+        return w.kind === 'file' ? `文件 ${path}` : w.kind === 'link' ? `链接 ${w.url}` :
           w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(sourceOf(topic, w).id, w) ?? w.repo!)}` : w.text;
-        return [detail, w.from && sourceLine(w.from), w.from?.note,
+      };
+      /* For members reading a list: the detail with where it comes from, who made it and when. */
+      const workSubtitle = (topic: Topic, w: Work) => {
+        return [workDetail(topic, w), w.from && sourceLine(w.from), w.from?.note,
           ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]), workTimeFormat.format(w.at)].filter(Boolean).join('　· ');
       };
       const describeWork = (topic: Topic, w: Work, rootsCache?: Map<string, FileRoot[]>, verifiedFiles?: ReadonlySet<ResourceRef>) => {
         const target = workView(topic, w, rootsCache, verifiedFiles);
         const address = target && registry.openTarget(target, { topicId: topic.id });
         return {
-          sub: workSubtitle(topic, w),
+          detail: workDetail(topic, w),
           ...(address ? { open: { url: address.url, ...(address.frame ? { frame: true } : {}) } } : {}),
         };
       };

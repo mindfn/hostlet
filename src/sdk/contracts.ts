@@ -665,7 +665,6 @@ declare module '../runtime/runtime.ts' {
 // Works and resource views.
 export interface WorkSource {
   topicId: string;
-  title: string;
   via: 'ancestor' | 'ref';
   note?: string;
 }

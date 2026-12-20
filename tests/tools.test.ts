@@ -853,8 +853,9 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   assert.deepEqual(shared.filter((w) => !w.current).map((w) => w.title).sort(), ['Archive link', 'Parent commit', 'Shared movie', 'Shared page']);
   const inherited = topicResource(parent.id, 'same.md');
   const archived = topicResource(archive.id, 'archive.htm');
-  assert.deepEqual(shared.find((w) => w.id === inherited)?.from, { topicId: parent.id, title: 'Parent', via: 'ancestor' });
-  assert.deepEqual(shared.find((w) => w.id === archived)?.from, { topicId: archive.id, title: 'Archived source', via: 'ref', note: '历史素材' });
+  // A shared work names its source topic by id: its title is the topics' own (a rename re-pushes no works).
+  assert.deepEqual(shared.find((w) => w.id === inherited)?.from, { topicId: parent.id, via: 'ancestor' });
+  assert.deepEqual(shared.find((w) => w.id === archived)?.from, { topicId: archive.id, via: 'ref', note: '历史素材' });
   const described = await client.invoke('works.list', { scope: 'shared' });
   assert.match(described.text, /same\.md.*继承自「Parent」/);
   assert.match(described.text, /Archive link.*引用自「Archived source」/);
@@ -863,9 +864,9 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   assert.doesNotMatch(described.text, /excluded/);
   assert.equal((await fetch(url(leaf.id) + '?scope=other')).status, 400);
 
-  const sharedRows = await (await fetch(`${t.host.url}/api/topics/${leaf.id}/works?scope=shared`)).json() as { id: string; sub?: string; open?: { url: string; frame?: boolean } }[];
+  const sharedRows = await (await fetch(`${t.host.url}/api/topics/${leaf.id}/works?scope=shared`)).json() as { id: string; detail?: string; from?: { note?: string }; open?: { url: string; frame?: boolean } }[];
   assert.equal(sharedRows.length, 8);
-  assert.match(sharedRows.find((r) => r.id === archived)?.sub ?? '', /引用自「Archived source」.*历史素材/);
+  assert.deepEqual([sharedRows.find((r) => r.id === archived)?.detail, sharedRows.find((r) => r.id === archived)?.from?.note], ['文件 artifacts/archive.htm', '历史素材']);
   for (const resource of [archived, pageId]) {
     assert.deepEqual(sharedRows.find((r) => r.id === resource)?.open,
       { url: '/works/view.html?' + new URLSearchParams({ topic: leaf.id, resource }), frame: true });

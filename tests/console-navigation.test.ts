@@ -4932,6 +4932,11 @@ test('the works overview is read once while shown and then taken from its pushes
   assert.deepEqual(titles(), ['Renamed', 'Second']);
   assert.deepEqual(await requests(), []);
 
+  // A row names its source topic and its maker by id; the page writes their names as they are now.
+  corePush(nav, 'works', { op: 'upsert', scope: 'top_here', items: [{ id: 'w3', title: 'Borrowed', current: false, kind: 'note', detail: 'Body',
+    from: { topicId: 'top_elsewhere', via: 'ref', note: 'for reference' }, by: 'nobody' }] });
+  assert.match(nav.run("VM['plugin:works/hlWorksOverview']().sections[3].rows[0].sub") as string, /^Body　· 引用自「elsewhere」　· for reference　· nobody$/);
+
   // Removing a work asks the host and waits for the push, without reading the overview again.
   nav.run(`PLUG_INDEX.get('works').ui.actions.hlWorkRemove({ id: 'w2' })`);
   assert.deepEqual(await requests(), ['top_here/works/w2']);
@@ -9841,6 +9846,8 @@ test('sessions execution section collapses into one button and runs search and I
       fail: (err: unknown) => { throw err; },
       render: () => {},
       topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
       popIsOpen: (name: string) => !!S.popOn[name],
       popOpen: (name: string) => { S.popOn[name] = true; },
       closePop: (name: string) => { delete S.popOn[name]; closed++; },
@@ -9957,6 +9964,8 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         fail: (err: unknown) => { throw err; },
         render: () => {},
         topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
         popIsOpen: (name: string) => !!S.popOn[name],
         popOpen: (name: string) => { S.popOn[name] = true; },
         closePop: (name: string) => { delete S.popOn[name]; },
@@ -10025,6 +10034,8 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
           fail: (err: unknown) => { throw err; },
           render: () => {},
           topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
           popIsOpen: (name: string) => !!S.popOn[name],
           popOpen: (name: string) => { S.popOn[name] = true; },
           closePop: (name: string) => { delete S.popOn[name]; },
@@ -10127,6 +10138,8 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         fail: (err: unknown) => { throw err; },
         render: () => {},
         topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
         popIsOpen: (name: string) => !!S.popOn[name],
         popOpen: (name: string) => { S.popOn[name] = true; },
         closePop: (name: string) => { delete S.popOn[name]; },

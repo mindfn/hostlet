@@ -29,8 +29,19 @@ export default function (ui) {
     const query = ui.search.value(searchKey, { defaultScope: false }).q.trim().toLowerCase();
     const items = query ? all.filter(w => [w.title, w.path, w.url].some(value => value?.toLowerCase().includes(query))) : all;
     const archived = topic.archivedAt != null;
+    /* A row's subtitle, composed here: the work's own detail, where it is shared from and who made it (topics and
+       members named as they are now), when, and whether it is retained. */
+    const name = function (id, basis) {
+      const shown = (id && ui.member(id)?.name) || id || t('unknownAuthor');
+      return basis === 'turn' ? t('byTurn', shown) : shown;
+    };
     const mapRow = function (w) {
-      const sub = [w.sub, w.retention?.protected && ui.tc('hl.files.retained')].filter(Boolean).join(' · ');
+      const authors = w.kind === 'file'
+        ? [t('createdBy', name(w.by, w.byBasis)), t('updatedBy', name(w.updatedBy, w.updatedByBasis)), w.registeredBy && t('registeredBy', name(w.registeredBy))]
+        : [w.by && name(w.by)];
+      const from = w.from && t(w.from.via === 'ancestor' ? 'fromAncestor' : 'fromRef', ui.topicById(w.from.topicId)?.title || w.from.topicId);
+      const sub = [w.detail, from, w.from?.note, ...authors, w.at && new Date(w.at).toLocaleString(), w.retention?.protected && ui.tc('hl.files.retained')]
+        .filter(Boolean).join('　· ');
       return {
         id: w.id, title: w.title, sub, canRemove: !w.from && !archived,
         canRetain: !!w.retention && !archived, retainLabel: ui.tc(w.retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),

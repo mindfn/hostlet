@@ -163,7 +163,7 @@ export const sessionsPlugin: Plugin = {
         const looked = found.get(topic.id);
         const fresh = looked && Date.now() - looked.at < FOUND_MS && members.get(looked.memberId) ? looked : undefined;
         return {
-          members: who.map((m) => ({ id: m.id, name: m.name, sessionId: instances.session(topic.id, m.id) ?? null })),
+          members: who.map((m) => ({ id: m.id, sessionId: instances.session(topic.id, m.id) ?? null })),
           dirs: topics.refsOf(topic.id).map((r) => r.path),
           ...(fresh ? {
             found: {
@@ -171,7 +171,7 @@ export const sessionsPlugin: Plugin = {
               cwd: fresh.cwd,
               sessions: fresh.sessions.map((s) => ({
                 id: s.id, title: s.title, cwd: s.cwd, updatedAt: s.updatedAt,
-                topicId: s.topicId, topicTitle: s.topicId ? topics.get(s.topicId)?.title : undefined, held: s.held,
+                topicId: s.topicId, held: s.held,
               })),
             },
           } : {}),

@@ -198,6 +198,7 @@ export default function (ui) {
     const adoptingInput = op?.kind === 'adoptInput';
     const adoptingId = op?.kind === 'adoptRow' ? op.sessionId : '';
     const busy = !!op;
+    const memberName = ui.member(member.id)?.name || member.id;   /* names come from the members resource */
     const foundRows = found ? found.sessions.map(function (s) {
       return {
         id: 's:' + s.id,
@@ -205,7 +206,7 @@ export default function (ui) {
         memberId: found.memberId,
         sessionId: s.id,
         sub: [s.title && s.id, s.cwd, s.updatedAt ? new Date(s.updatedAt).toLocaleString() : ''].filter(Boolean).join('　· '),
-        state: s.topicId ? t('inTopic', s.topicTitle || s.topicId) : s.held ? (s.held.pid ? t('heldPid', s.held.pid) : t('held')) : '',
+        state: s.topicId ? t('inTopic', ui.topicById(s.topicId)?.title || s.topicId) : s.held ? (s.held.pid ? t('heldPid', s.held.pid) : t('held')) : '',
         canAdopt: !s.topicId,
         busy: adoptingId === s.id,
         disabled: busy,
@@ -222,13 +223,13 @@ export default function (ui) {
       memberId: member.id,
       memberHint: member.sessionId ? t('hasSession', member.sessionId) : t('noSession'),
       cwd: state.cwd,
-      cwdHelp: t('cwdHelp', member.name),
+      cwdHelp: t('cwdHelp', memberName),
       hasMultiDirs: dirs.length > 1,
       hasFound: !!found,
       foundRows,
       foundEmpty: found ? t('foundEmpty', found.cwd) : '',
       sessionId: state.sessionId,
-      idHelp: t('idHelp', member.name),
+      idHelp: t('idHelp', memberName),
     };
   };
 

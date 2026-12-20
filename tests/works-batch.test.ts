@@ -339,13 +339,13 @@ test('works.list and topic.context do not read fallback file bytes while files.r
     ctx.after(() => { try { chmodSync(lockedFile, 0o644); } catch {} });
   }
 
-  const listed = await entry.invoke('works.list', { id: topic.id, scope: 'own' }) as (Work & { open?: { url: string; frame?: boolean }; sub?: string })[];
+  const listed = await entry.invoke('works.list', { id: topic.id, scope: 'own' }) as (Work & { open?: { url: string; frame?: boolean }; detail?: string })[];
   const byId = new Map(listed.map((w) => [w.id, w]));
   for (const name of ['script.py', 'payload.dat', 'opaque.customext']) {
     const row = byId.get(topicResource(topic.id, name));
     assert.ok(row?.open?.url.startsWith('/works/view.html?'), `${name} has viewer URL`);
     assert.equal(row?.open?.frame, true, `${name} opens in viewer frame`);
-    assert.ok(row?.sub, `${name} has subtitle`);
+    assert.equal(row?.detail, `文件 artifacts/${name}`, `${name} says what it is`);
   }
 
   const blocks = await t.host.runtime.serial('topic.context', { topicId: topic.id });
