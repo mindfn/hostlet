@@ -114,10 +114,11 @@ function formatSectionLines(items: readonly ProfileLine[], domainLabel: (id: str
   });
 }
 
-function formatCardLines(items: readonly ProfileLine[], domainLabel: (id: string) => string): string[] {
+/* The page names a domain from its topic reference, so a renamed topic shows its new title. */
+function formatCardLines(items: readonly ProfileLine[]): string[] {
   return items.map((line) => {
     const tags = [
-      line.domain ? domainLabel(line.domain) : '',
+      line.domain ? `#chat-${line.domain}` : '',
       line.selfDescribed ? '自述' : '',
       line.reason && !line.selfDescribed ? line.reason : '',
     ].filter(Boolean).join(' · ');
@@ -130,20 +131,19 @@ function formatCardLines(items: readonly ProfileLine[], domainLabel: (id: string
 /** The page card body: measured stats, then 擅长 and 注意 with evidence counts instead of IDs. */
 export function renderProfileCard(
   record: Pick<ProfileRecord, 'kind' | 'measured' | 'lines'>,
-  domainLabel: (id: string) => string,
 ): string {
   const parts: string[] = [];
   const measuredLines = formatMeasuredLines(record.measured, record.kind);
   if (measuredLines.length) parts.push(measuredLines.join('\n'));
-  if (record.lines.strengths.length) parts.push(`**擅长**\n${formatCardLines(record.lines.strengths, domainLabel).join('\n')}`);
-  if (record.lines.cautions.length) parts.push(`**注意**\n${formatCardLines(record.lines.cautions, domainLabel).join('\n')}`);
+  if (record.lines.strengths.length) parts.push(`**擅长**\n${formatCardLines(record.lines.strengths).join('\n')}`);
+  if (record.lines.cautions.length) parts.push(`**注意**\n${formatCardLines(record.lines.cautions).join('\n')}`);
   if (!record.lines.strengths.length && !record.lines.cautions.length) parts.push('_暂无经跨系列确认的结论_');
   return parts.join('\n\n');
 }
 
 /** 待复核 lines for the row's own expand area, one Markdown line each. */
-export function renderProfilePending(record: Pick<ProfileRecord, 'lines'>, domainLabel: (id: string) => string): { text: string }[] {
-  return formatCardLines(record.lines.review, domainLabel).map((text) => ({ text: text.replace(/^- /, '') }));
+export function renderProfilePending(record: Pick<ProfileRecord, 'lines'>): { text: string }[] {
+  return formatCardLines(record.lines.review).map((text) => ({ text: text.replace(/^- /, '') }));
 }
 
 /** Row title: the key, family and how many 待复核 lines the row folds away. */

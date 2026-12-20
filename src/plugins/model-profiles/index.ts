@@ -14,7 +14,7 @@ import {
   EXPIRY_CHECK_MS, RECENT_MODEL_MS, ROLES, SIGNS, WINDOW_DAYS, WINDOW_MS,
   type MemberLatestModel, type Observation, type ProfileLine, type ProfileLines,
   type ProfileRecord, type ProfilesBook, type ProfileRole, type ObservationSign,
-  type SourceKind, type StoredProfileRecord,
+  type SourceKind, type StoredProfileRecord, type BookRecord,
 } from './types.ts';
 import { runWakeupCheck } from './wakeup.ts';
 
@@ -113,10 +113,10 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         }
       };
 
-      const formatRecord = (
+      /* The board row. Its domains are topic references the page names; detail (for members) is rendered on read. */
+      const viewRecord = (
         record: Omit<ProfileRecord, 'meta' | 'summary' | 'detail' | 'caption' | 'card' | 'pending'>,
-        bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel),
-      ): ProfileRecord => {
+      ): BookRecord => {
         const clean: Omit<ProfileRecord, 'meta' | 'summary' | 'detail' | 'caption' | 'card' | 'pending'> = {
           key: record.key,
           kind: record.kind,
@@ -130,23 +130,27 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           measured: record.measured,
           lines: record.lines,
         };
-        const meta = renderProfileMeta(clean);
-        const summary = renderProfileSummary(clean);
-        const detail = renderProfileDetail(clean, domainLabel, bootstrapped);
-        const card = renderProfileCard(clean, domainLabel);
-        return { ...clean, meta, summary, detail, caption: renderProfileCaption(clean), card, pending: renderProfilePending(clean, domainLabel) };
+        return {
+          ...clean, meta: renderProfileMeta(clean), summary: renderProfileSummary(clean),
+          caption: renderProfileCaption(clean), card: renderProfileCard(clean), pending: renderProfilePending(clean),
+        };
       };
+      const describe = (row: BookRecord, bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel)): ProfileRecord =>
+        ({ ...row, detail: renderProfileDetail(row, domainLabel, bootstrapped) });
+      const formatRecord = (
+        record: Omit<ProfileRecord, 'meta' | 'summary' | 'detail' | 'caption' | 'card' | 'pending'>,
+        bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel),
+      ): ProfileRecord => describe(viewRecord(record), bootstrapped);
 
       const hydrateRecord = (
         record: StoredProfileRecord,
         allObs: readonly Observation[],
         now: number,
-        bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel),
-      ): ProfileRecord => formatRecord({
+      ): BookRecord => viewRecord({
         ...record,
         ...(record.kind === 'model' ? { families: familiesOf(record.key) } : {}),
         measured: computeMeasured(allObs, record.key, record.kind, now),
-      }, bootstrapped);
+      });
 
       const readBook = () => store.readBook();
 
@@ -155,12 +159,11 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         const allObs = [...observations.values()];
         const avail = sourcesAvailability();
         const activeSources = Object.entries(avail).filter(([, on]) => on).length;
-        const bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel);
         const hydratedModels = stored.models
-          .map((item) => hydrateRecord(item, allObs, now, bootstrapped))
+          .map((item) => hydrateRecord(item, allObs, now))
           .sort((a, b) => a.key.localeCompare(b.key));
         const hydratedClients = stored.clients
-          .map((item) => hydrateRecord(item, allObs, now, bootstrapped))
+          .map((item) => hydrateRecord(item, allObs, now))
           .sort((a, b) => a.key.localeCompare(b.key));
         return {
           schemaVersion: 1,
@@ -446,17 +449,17 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         topics: () => [pluginTopic.id],
         docs(topicId: string) {
           if (topicId !== pluginTopic.id) return [];
-          const book = buildBook();
+          const book = buildBook(), bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel);
           return [
             ...book.models.map((item) => ({
               id: `model:${item.key}`,
               title: `模型画像：${item.key}`,
-              text: item.detail,
+              text: describe(item, bootstrapped).detail,
             })),
             ...book.clients.map((item) => ({
               id: `client:${item.key}`,
               title: `客户端画像：${item.key}`,
-              text: item.detail,
+              text: describe(item, bootstrapped).detail,
             })),
           ];
         },
