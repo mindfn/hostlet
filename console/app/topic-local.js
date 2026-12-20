@@ -277,7 +277,7 @@ A.hlTopicViewUndo = async function () {
 };
 
 /* Follow one topic on the existing event connection. Serial requests keep rapid navigation ordered. */
-let hlTopicViewClient = '', hlTopicViewFollowing = null, hlTopicViewWatch = Promise.resolve(), hlTopicViewRead, hlTopicViewGeneration = 0;
+let hlTopicViewClient = '', hlTopicViewFollowing = null, hlTopicViewWatch = Promise.resolve(), hlTopicViewGeneration = 0;
 function hlTopicViewFollow() {
   if (!hlTopicViewClient) return;
   const topic = S.route === 'chat' && HL.topic && hlTopic(HL.topic.id) ? HL.topic : null;
@@ -299,15 +299,12 @@ function hlTopicViewListen(es) {
     hlTopicViewFollow();
   });
   es.addEventListener('error', function () { hlTopicViewClient = ''; });
-  es.addEventListener('topic.view.changed', function (e) {
-    const change = JSON.parse(e.data), topic = HL.topic;
-    if (S.route !== 'chat' || topic?.id !== change.topicId || topic.localView?.snapshot.revision === change.revision) return;
-    hlTopicViewRead?.abort();
-    const generation = ++hlTopicViewGeneration;
-    const controller = hlTopicViewRead = new AbortController();
-    hlTopicLocalRead(topic.id, controller.signal).then(function (snapshot) {
-      if (!controller.signal.aborted && generation === hlTopicViewGeneration) hlTopicLocalApply(topic, snapshot);
-    }, function (error) { if (!controller.signal.aborted && HL.topic === topic) hlFail(error); });
+  /* The followed topic's view comes pushed whole when its files change; a watch reply still on its way is older. */
+  es.addEventListener('topic.view', function (e) {
+    const change = JSON.parse(e.data), topic = HL.topic, snapshot = change.items?.[0];
+    if (change.op !== 'replace' || !snapshot || S.route !== 'chat' || topic?.id !== change.scope) return;
+    ++hlTopicViewGeneration;
+    if (topic.localView?.snapshot.revision !== snapshot.revision) hlTopicLocalApply(topic, snapshot);
   });
 }
 onRender(function () {
