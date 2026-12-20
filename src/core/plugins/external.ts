@@ -14,6 +14,7 @@ import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtim
 import { readPlugin } from './index.ts';
 import { isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmRelease, sha512Integrity } from './npm.ts';
 import { pluginJobs, type PluginJob } from './npm-jobs.ts';
+import { pluginUpdateChecker, type NpmUpdateTarget } from './npm-updates.ts';
 import { pluginCatalog, type CatalogEntry } from './catalog.ts';
 import type { ExternalPluginContext, PluginManifest } from 'hostlet/sdk';
 import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../../sdk/capability-groups.ts';
@@ -810,6 +811,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       } catch (recoveryError) {
         log('host', `插件 ${id} 的主题恢复失败，安装已完成`, recoveryError);
       }
+      const oldPkg = before?.record.source.kind === 'npm' ? before.record.source.package : undefined;
+      const newPkg = source.kind === 'npm' ? source.package : undefined;
+      updates.clear(id, oldPkg);
+      if (newPkg && newPkg !== oldPkg) updates.clear(id, newPkg);
       runtime.emit('plugin.changed', { name: id, kind: before ? 'updated' : 'installed' });
       return detail(id);
     } finally {
@@ -948,11 +953,28 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return npmJob({ package: pkg, replace }, caller);
   }
 
+  const npmTarget = (id: string): NpmUpdateTarget | undefined => {
+    const item = registered.get(id);
+    if (!item || item.record.source.kind !== 'npm' || !isNpmVersion(item.record.version)) return undefined;
+    return { id, package: item.record.source.package, version: item.record.version, title: pluginLabel(id) };
+  };
+  const updates = pluginUpdateChecker({
+    home,
+    notices: () => (runtime.has('notices') ? runtime.get('notices') : undefined),
+    listNpm: () => Array.from(registered.keys(), npmTarget).filter((target): target is NpmUpdateTarget => !!target),
+    getNpm: npmTarget,
+  });
+
   async function checkUpdate(name: string) {
     const { source, version } = external(name).record;
     if (source.kind !== 'npm' || !isNpmVersion(version)) throw new HttpError(400, '只有 npm 安装的插件可检查 Registry 更新');
     const release = await npmRelease(source.package);
-    return { installed: version, available: newerNpmVersion(release.version, version) ? release : null };
+    const available = newerNpmVersion(release.version, version) ? release : null;
+    const current = npmTarget(name);
+    if (current && current.package === source.package && current.version === version) {
+      await updates.record(current, available);
+    }
+    return { installed: version, available };
   }
 
   function update(name: string, caller: Caller, version?: string, integrity?: string) {
@@ -1398,6 +1420,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     }
     for (const enabledId of promotedStandbys) runtime.emit('plugin.changed', { name: enabledId, kind: 'enabled' });
     for (const disabledId of disabledStandbys) runtime.emit('plugin.changed', { name: disabledId, kind: 'disabled' });
+    updates.clear(name, item.record.source.kind === 'npm' ? item.record.source.package : undefined);
     runtime.emit('plugin.changed', { name, kind: 'updated' });
     return { name };
   }
@@ -1465,6 +1488,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     }
     for (const enabledId of promotedStandbys) runtime.emit('plugin.changed', { name: enabledId, kind: 'enabled' });
     for (const disabledId of disabledStandbys) runtime.emit('plugin.changed', { name: disabledId, kind: 'disabled' });
+    updates.clear(name, item.record.source.kind === 'npm' ? item.record.source.package : undefined);
     runtime.emit('plugin.changed', { name, kind: 'uninstalled' });
     return { name };
   }
@@ -1504,9 +1528,18 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       ctx.on('config.changed', ({ scope, key }) => {
         if (scope === 'settings' && key === 'plugins.startTimeoutMs') updateTimeout();
       });
+      let updateCheckAbort: AbortController | undefined;
+      ctx.effect(() => {
+        updateCheckAbort?.abort();
+        updateCheckAbort = undefined;
+      });
       ctx.on('host.started', () => {
         const failed = list().filter((p) => p.state === 'failed').map(({ name, error }) => ({ name, error: error ?? '启动失败' }));
         runtime.emit('plugins.settled', { failed });
+        if (home.checkOnly) return;
+        updateCheckAbort?.abort();
+        updateCheckAbort = new AbortController();
+        void updates.reconcileAndCheck(updateCheckAbort.signal);
       });
       config().setPluginLifecycle({
         isOperationAvailable: (pluginId) => runtime.list().some((plugin) => plugin.name === pluginId && plugin.state === 'started'),
