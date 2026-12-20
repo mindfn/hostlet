@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
-  acpClientPlugin, createClientSetup, detectCommand, githubLatestRelease, homebrewLatestVersion, shellCommand, windowTokens,
+  acpClientPlugin, createClientSetup, detectCommand, githubLatestRelease, homebrewUpgrade, npmUpgrade, shellCommand, windowTokens,
   type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import type { ClientLoginMethod, Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
@@ -112,21 +112,12 @@ export const opencodeClientSetup: ClientSetup = {
     return { command: shellCommand(platform, script), summary: script };
   },
   upgrade({ source }) {
-    if (source?.kind === 'homebrew-formula') {
-      const pkg = source.packageName ?? 'opencode';
-      return { command: ['brew', 'upgrade', pkg], summary: `brew upgrade ${pkg}` };
-    }
-    if (source?.kind === 'homebrew-cask') {
-      const pkg = source.packageName ?? 'opencode';
-      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
-    }
-    if (source?.kind === 'npm') {
-      const pkg = source.packageName ?? 'opencode-ai';
-      return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
-    }
-    return { command: [OPENCODE_COMMAND, 'upgrade'], summary: `${OPENCODE_COMMAND} upgrade` };
+    if (source?.kind === 'npm') return npmUpgrade(source.packageName ?? 'opencode-ai');
+    return homebrewUpgrade(source) ?? {
+      command: [OPENCODE_COMMAND, 'upgrade'], summary: `${OPENCODE_COMMAND} upgrade`,
+      latest: (ctx) => githubLatestRelease('anomalyco/opencode', ctx),
+    };
   },
-  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? githubLatestRelease('anomalyco/opencode', ctx),
 };
 
 export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): Plugin {

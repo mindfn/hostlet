@@ -138,16 +138,35 @@ test('npmLatestVersion and githubLatestRelease parse mock registry responses cle
     { current: '2.3.9', latest: '2.4.0', releaseUrl: 'https://github.com/demo/cli/releases/tag/v2.4.0' },
   );
 
-  // A Homebrew install is offered only what Homebrew ships: upstream 2.6.6 is unreachable by `brew upgrade`.
-  const signal = new AbortController().signal;
-  const formula = { kind: 'homebrew-formula' as const, binaryPath: '/b', realPath: '/r', packageName: 'opencode' };
-  assert.equal(await homebrewLatestVersion({ currentVersion: 'opencode v2.5.1', signal, source: formula }, { api: base }), undefined);
+  // Homebrew reports what it ships, not what upstream released (a cask's ",build" suffix dropped).
+  assert.equal(await homebrewLatestVersion({ name: 'opencode' }, { currentVersion: 'opencode v2.5.1', api: base }), undefined);
   assert.deepEqual(
-    await homebrewLatestVersion({ currentVersion: '1.6.1', signal, source: { ...formula, kind: 'homebrew-cask', packageName: 'antigravity-cli' } }, { api: base }),
+    await homebrewLatestVersion({ name: 'antigravity-cli', cask: true }, { currentVersion: '1.6.1', api: base }),
     { current: '1.6.1', latest: '1.6.2', releaseUrl: 'https://formulae.brew.sh/cask/antigravity-cli' },
   );
-  assert.equal(homebrewLatestVersion({ currentVersion: '1.0.0', signal, source: { ...formula, kind: 'npm' } }), undefined, 'other sources fall through synchronously');
-  assert.equal(homebrewLatestVersion({ currentVersion: '1.0.0', signal }), undefined);
+});
+
+test('each built-in upgrade command is checked against its own channel', () => {
+  const at = (kind: 'homebrew-formula' | 'homebrew-cask' | 'npm' | 'other', packageName?: string) =>
+    ({ kind, binaryPath: '/b', realPath: '/r', ...(packageName ? { packageName } : {}) });
+  const platform = 'darwin' as const;
+  const plans = [
+    [opencodeClientSetup, at('homebrew-formula', 'opencode'), 'brew upgrade opencode'],
+    [opencodeClientSetup, at('other'), 'opencode upgrade'],
+    [opencodeClientSetup, at('npm', 'opencode-ai'), 'npm install -g opencode-ai@latest'],
+    [claudeClientSetup, at('homebrew-cask', 'claude-code@latest'), 'brew upgrade --cask claude-code@latest'],
+    [claudeClientSetup, at('other'), 'claude update'],
+    [codexClientSetup, at('homebrew-cask', 'codex'), 'brew upgrade --cask codex'],
+    [codexClientSetup, at('other'), 'npm install -g @openai/codex@latest'],
+    [kimiClientSetup, at('other'), 'kimi upgrade'],
+    [agyClientSetup, at('homebrew-cask', 'antigravity-cli'), 'brew upgrade --cask antigravity-cli'],
+    [agyClientSetup, at('other'), 'agy update'],
+  ] as const;
+  for (const [setup, source, summary] of plans) {
+    const plan = setup.upgrade!({ platform, source }) as { summary: string; latest?: unknown };
+    assert.equal(plan.summary, summary);
+    assert.equal(typeof plan.latest, 'function', `${summary} names where its newest version comes from`);
+  }
 });
 
 test('built-in adapters expose clientSetup and clientCheckUpdate operations in unified config projection', async () => {
@@ -285,16 +304,18 @@ configuration:
               startupDelayMs: 10,
               cooldownMs: 60_000,
               install: () => ({ command: [process.execPath, readState().script], summary: 'install demo-cli' }),
-              upgrade: () => ({ command: [process.execPath, readState().script], summary: 'upgrade demo-cli' }),
-              async checkUpdate({ currentVersion }) {
-                appendFileSync(checkLog, '1\\n');
-                const s = readState();
-                if (s.failCheck) throw new Error('offline');
-                if (s.latest && isUpdateAvailable(currentVersion, s.latest)) {
-                  return { current: currentVersion, latest: s.latest };
-                }
-                return undefined;
-              },
+              upgrade: () => ({
+                command: [process.execPath, readState().script], summary: 'upgrade demo-cli',
+                async latest({ currentVersion }) {
+                  appendFileSync(checkLog, '1\\n');
+                  const s = readState();
+                  if (s.failCheck) throw new Error('offline');
+                  if (s.latest && isUpdateAvailable(currentVersion, s.latest)) {
+                    return { current: currentVersion, latest: s.latest };
+                  }
+                  return undefined;
+                },
+              }),
             },
           });
           // The plugin owns its endpoints: names and paths match its own plugin.yaml, not anything the kit decides.

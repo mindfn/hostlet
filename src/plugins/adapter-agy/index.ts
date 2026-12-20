@@ -1,8 +1,8 @@
 import { writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
-  acpAdapter, acpClientPlugin, createClientSetup, homebrewLatestVersion, isUpdateAvailable, parseSemver, shellCommand,
-  type AcpClient, type ClientSetup, type ClientSetupController,
+  acpAdapter, acpClientPlugin, createClientSetup, homebrewUpgrade, isUpdateAvailable, parseSemver, shellCommand,
+  type AcpClient, type ClientSetup, type ClientSetupController, type ClientUpdateInfo,
 } from '@hostlet/adapter-kit';
 import type { Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
@@ -22,6 +22,24 @@ const AGY_CLEAN_AUTH_ENV = {
 
 const AGY_RELEASES_URL = 'https://antigravity.google/api/releases.json';
 
+/** What `agy update` installs: the CLI entry of Antigravity's release feed. */
+async function agyLatestRelease({ currentVersion, signal }: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined> {
+  const current = parseSemver(currentVersion);
+  if (!current) return undefined;
+  const response = await fetch(AGY_RELEASES_URL, { headers: { accept: 'application/json' }, signal });
+  if (!response.ok) return undefined;
+  const payload = await response.json() as { latest?: { cli?: { version?: unknown; url?: unknown } } };
+  const latestRaw = typeof payload.latest?.cli?.version === 'string' ? payload.latest.cli.version : undefined;
+  const latest = latestRaw ? parseSemver(latestRaw)?.normalized : undefined;
+  if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+  const relUrl = typeof payload.latest?.cli?.url === 'string' ? payload.latest.cli.url : '/docs/changelog/?tab=cli';
+  return {
+    current: current.normalized,
+    latest,
+    releaseUrl: relUrl.startsWith('http') ? relUrl : `https://antigravity.google${relUrl}`,
+  };
+}
+
 export const agyClientSetup: ClientSetup = {
   command: 'agy',
   install({ platform }) {
@@ -33,30 +51,7 @@ export const agyClientSetup: ClientSetup = {
     return { command: shellCommand(platform, script), summary: script };
   },
   upgrade({ source }) {
-    if (source?.kind === 'homebrew-cask') {
-      const pkg = source.packageName ?? 'antigravity-cli';
-      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
-    }
-    return { command: ['agy', 'update'], summary: 'agy update' };
-  },
-  async checkUpdate(ctx) {
-    const brew = homebrewLatestVersion(ctx);
-    if (brew) return brew;
-    const { currentVersion, signal } = ctx;
-    const current = parseSemver(currentVersion);
-    if (!current) return undefined;
-    const response = await fetch(AGY_RELEASES_URL, { headers: { accept: 'application/json' }, signal });
-    if (!response.ok) return undefined;
-    const payload = await response.json() as { latest?: { cli?: { version?: unknown; url?: unknown } } };
-    const latestRaw = typeof payload.latest?.cli?.version === 'string' ? payload.latest.cli.version : undefined;
-    const latest = latestRaw ? parseSemver(latestRaw)?.normalized : undefined;
-    if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
-    const relUrl = typeof payload.latest?.cli?.url === 'string' ? payload.latest.cli.url : '/docs/changelog/?tab=cli';
-    return {
-      current: current.normalized,
-      latest,
-      releaseUrl: relUrl.startsWith('http') ? relUrl : `https://antigravity.google${relUrl}`,
-    };
+    return homebrewUpgrade(source) ?? { command: ['agy', 'update'], summary: 'agy update', latest: agyLatestRelease };
   },
 };
 

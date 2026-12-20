@@ -14,6 +14,14 @@ export interface ClientCommandPlan {
   env?: NodeJS.ProcessEnv;
 }
 
+/**
+ * How an installed client is upgraded, and where that same channel says the newest version is. Pairing them keeps the
+ * check honest: it only offers a version the shown command can actually reach.
+ */
+export interface ClientUpgradePlan extends ClientCommandPlan {
+  latest?(ctx: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined>;
+}
+
 export interface ClientUpdateInfo {
   current: string;
   latest: string;
@@ -28,28 +36,20 @@ export interface ClientInstallSource {
   packageName?: string;
 }
 
-export interface ClientCheckContext {
-  currentVersion: string;
-  signal: AbortSignal;
-  source?: ClientInstallSource;
-}
-
 export interface ClientSetup {
   /** Primary executable name used to locate the installed binary (defaults to adapter command). */
   command?: string;
   /** Install command plan when the client is not installed on the current OS. */
   install?(ctx: { platform: NodeJS.Platform }): ClientCommandPlan | Promise<ClientCommandPlan | undefined>;
-  /** Upgrade command plan when the client is already installed. */
+  /**
+   * Upgrade plan for the installed client, chosen from where it was installed. Its `latest` is what the startup passive
+   * check (24h cooldown) and the manual check ask; a plan without one offers the upgrade without a version check.
+   */
   upgrade?(ctx: {
     platform: NodeJS.Platform;
     source?: ClientInstallSource;
     currentVersion?: string;
-  }): ClientCommandPlan | Promise<ClientCommandPlan | undefined>;
-  /**
-   * Optional version probe for startup passive check (24h cooldown) and manual check. `source` is where the installed
-   * binary came from: the newest version worth offering is the one that source's upgrade command can actually reach.
-   */
-  checkUpdate?(ctx: ClientCheckContext): Promise<ClientUpdateInfo | undefined>;
+  }): ClientUpgradePlan | Promise<ClientUpgradePlan | undefined>;
   /** Override passive check cooldown in ms (default 24h). */
   cooldownMs?: number;
   /** How long after the host is ready the passive check waits, so it stays out of startup (default 30s). */
@@ -69,6 +69,8 @@ interface UpdateCache {
   current?: string;
   latest?: string;
   releaseUrl?: string;
+  /** The upgrade command whose channel reported `latest`; a different command means a different channel. */
+  channel?: string;
 }
 
 interface ParsedSemver {
@@ -184,31 +186,38 @@ export function inspectInstallSource(
   return { kind: 'other', binaryPath, realPath };
 }
 
-/**
- * For a client installed by Homebrew, the version Homebrew currently ships, since `brew upgrade` cannot go past it even
- * when upstream has released newer. Returns `undefined` (not a promise) for any other source, so an adapter can write
- * `homebrewLatestVersion(ctx) ?? npmLatestVersion(pkg, ctx)`.
- */
-export function homebrewLatestVersion(
-  ctx: ClientCheckContext,
-  opts: { api?: string } = {},
-): Promise<ClientUpdateInfo | undefined> | undefined {
-  const { source } = ctx;
+/** The version Homebrew currently ships for a formula or cask (a cask's ",build" suffix dropped). */
+export async function homebrewLatestVersion(
+  pkg: { name: string; cask?: boolean },
+  opts: { currentVersion: string; signal?: AbortSignal; api?: string },
+): Promise<ClientUpdateInfo | undefined> {
+  const current = parseSemver(opts.currentVersion);
+  if (!current) return undefined;
+  const kind = pkg.cask ? 'cask' : 'formula';
+  const api = (opts.api ?? 'https://formulae.brew.sh/api').replace(/\/+$/, '');
+  const response = await fetch(`${api}/${kind}/${encodeURIComponent(pkg.name)}.json`, { headers: { accept: 'application/json' }, signal: opts.signal });
+  if (!response.ok) return undefined;
+  const payload = await response.json() as { version?: unknown; versions?: { stable?: unknown } };
+  const raw = pkg.cask ? payload.version : payload.versions?.stable;
+  const latest = typeof raw === 'string' ? parseSemver(raw.split(',')[0]!)?.normalized : undefined;
+  if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+  return { current: current.normalized, latest, releaseUrl: `https://formulae.brew.sh/${kind}/${pkg.name}` };
+}
+
+/** For a client Homebrew installed: `brew upgrade` paired with what Homebrew ships. Other sources get `undefined`. */
+export function homebrewUpgrade(source: ClientInstallSource | undefined): ClientUpgradePlan | undefined {
   if (!source?.packageName || (source.kind !== 'homebrew-formula' && source.kind !== 'homebrew-cask')) return undefined;
-  const cask = source.kind === 'homebrew-cask', name = source.packageName;
-  return (async () => {
-    const current = parseSemver(ctx.currentVersion);
-    if (!current) return undefined;
-    const api = (opts.api ?? 'https://formulae.brew.sh/api').replace(/\/+$/, '');
-    const response = await fetch(`${api}/${cask ? 'cask' : 'formula'}/${encodeURIComponent(name)}.json`, { headers: { accept: 'application/json' }, signal: ctx.signal });
-    if (!response.ok) return undefined;
-    const payload = await response.json() as { version?: unknown; versions?: { stable?: unknown } };
-    const raw = cask ? payload.version : payload.versions?.stable;
-    // Cask versions may carry a build suffix after a comma ("1.6.1,5833254750781440").
-    const latest = typeof raw === 'string' ? parseSemver(raw.split(',')[0]!)?.normalized : undefined;
-    if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
-    return { current: current.normalized, latest, releaseUrl: `https://formulae.brew.sh/${cask ? 'cask' : 'formula'}/${name}` };
-  })();
+  const name = source.packageName, cask = source.kind === 'homebrew-cask';
+  const command: [string, ...string[]] = cask ? ['brew', 'upgrade', '--cask', name] : ['brew', 'upgrade', name];
+  return { command, summary: command.join(' '), latest: (ctx) => homebrewLatestVersion({ name, cask }, ctx) };
+}
+
+/** `npm install -g <pkg>@latest` paired with npm's version of the same package. */
+export function npmUpgrade(pkg: string): ClientUpgradePlan {
+  return {
+    command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest`,
+    latest: (ctx) => npmLatestVersion(pkg, ctx),
+  };
 }
 
 export async function npmLatestVersion(
@@ -344,23 +353,28 @@ export function createClientSetup(
   const clearUpdateNotice = () => { notices()?.removeKey(updateNoticeKey); };
 
   const resolveSource = () => commandName ? inspectInstallSource(commandName) : undefined;
+  const upgradePlan = async (detected: Detection) => setup.upgrade
+    ? await setup.upgrade({ platform: process.platform, source: resolveSource(), currentVersion: detected.version })
+    : undefined;
   const safeDetect = (): Promise<Detection> => opts.detect().catch((error): Detection => ({ installed: false, note: host.errorText(error) }));
 
   async function probeUpdate(force: boolean, detected?: Detection): Promise<{ detected: Detection; update?: ClientUpdateInfo; checked: boolean }> {
     const current = detected ?? await safeDetect();
-    if (!setup.checkUpdate || !current.installed || !current.version) {
+    const plan = current.installed && current.version ? await upgradePlan(current) : undefined;
+    if (!plan?.latest || !current.version) {
       return { detected: current, checked: false };
     }
     const curVer = parseSemver(current.version)?.normalized ?? current.version;
     const cached = readCache(cacheFile);
-    if (cached.latest && !isUpdateAvailable(curVer, cached.latest)) {
+    if (cached.latest && (cached.channel !== plan.summary || !isUpdateAvailable(curVer, cached.latest))) {
       delete cached.latest;
       delete cached.releaseUrl;
       cached.current = curVer;
       writeCache(cacheFile, cached);
       clearUpdateNotice();
     }
-    const fresh = !force && cached.checkedAt !== undefined && Date.now() - cached.checkedAt < cooldownMs && cached.current === curVer;
+    const fresh = !force && cached.checkedAt !== undefined && Date.now() - cached.checkedAt < cooldownMs && cached.current === curVer
+      && cached.channel === plan.summary;
     if (fresh) {
       if (cached.latest && isUpdateAvailable(curVer, cached.latest)) {
         const info: ClientUpdateInfo = { current: curVer, latest: cached.latest, releaseUrl: cached.releaseUrl };
@@ -375,9 +389,9 @@ export function createClientSetup(
     activeProbe?.abort();
     activeProbe = controller;
     try {
-      const info = await setup.checkUpdate({ currentVersion: current.version, signal: controller.signal, source: resolveSource() });
+      const info = await plan.latest({ currentVersion: current.version, signal: controller.signal });
       if (disposed) return { detected: current, checked: true };
-      const next: UpdateCache = { checkedAt: Date.now(), current: curVer };
+      const next: UpdateCache = { checkedAt: Date.now(), current: curVer, channel: plan.summary };
       if (info && isUpdateAvailable(curVer, info.latest)) {
         next.latest = parseSemver(info.latest)?.normalized ?? info.latest;
         next.releaseUrl = info.releaseUrl;
@@ -424,8 +438,9 @@ export function createClientSetup(
       };
     }
     const curVer = detected.version ? (parseSemver(detected.version)?.normalized ?? detected.version) : undefined;
+    const plan = await upgradePlan(detected);
     const cached = readCache(cacheFile);
-    if (curVer && cached.latest && !isUpdateAvailable(curVer, cached.latest)) {
+    if (curVer && cached.latest && (cached.channel !== plan?.summary || !isUpdateAvailable(curVer, cached.latest))) {
       delete cached.latest;
       delete cached.releaseUrl;
       cached.current = curVer;
@@ -433,19 +448,10 @@ export function createClientSetup(
       clearUpdateNotice();
     }
     const update = curVer && cached.latest && isUpdateAvailable(curVer, cached.latest) ? cached.latest : undefined;
-    const source = resolveSource();
-    const plan = setup.upgrade ? await setup.upgrade({ platform, source, currentVersion: detected.version }) : undefined;
     const displayVer = curVer ?? detected.version;
     const suffix = lastOutcome ? `（${lastOutcome.text}）` : '';
 
-    if (update) {
-      if (!plan) {
-        return {
-          state: 'done',
-          step: setup.checkUpdate ? 'check' : 'unavailable',
-          label: `发现新版本：${displayVer} → ${update}（当前系统暂未配置自动升级命令）${suffix}`,
-        };
-      }
+    if (update && plan) {
       return {
         state: 'done',
         step: 'upgrade',
@@ -454,7 +460,7 @@ export function createClientSetup(
     }
 
     const versionText = displayVer ? `当前版本：${displayVer}` : '已安装默认命令';
-    if (setup.checkUpdate) {
+    if (plan?.latest) {
       return {
         state: 'done',
         step: 'check',
@@ -486,10 +492,9 @@ export function createClientSetup(
     if (!terminalService) throw new host.HttpError(409, '请先启用工作台终端插件（terminal）');
     const detected = await safeDetect();
     const platform = process.platform;
-    const source = mode === 'upgrade' ? resolveSource() : undefined;
     const plan = mode === 'install'
       ? (setup.install ? await setup.install({ platform }) : undefined)
-      : (setup.upgrade ? await setup.upgrade({ platform, source, currentVersion: detected.version }) : undefined);
+      : await upgradePlan(detected);
     if (!plan) {
       throw new host.HttpError(409, `当前系统暂未配置 ${title} 的${mode === 'install' ? '安装' : '升级'}命令`);
     }
@@ -591,22 +596,14 @@ export function createClientSetup(
       ? (parseSemver(result.detected.version)?.normalized ?? result.detected.version)
       : '已安装';
     if (result.update) {
-      const plan = setup.upgrade
-        ? await setup.upgrade({ platform: process.platform, source: resolveSource(), currentVersion: result.detected.version })
-        : undefined;
-      if (plan) {
-        return {
-          state: 'done',
-          step: 'upgrade',
-          label: `发现新版本：${result.update.current} → ${result.update.latest} · 将执行：${plan.summary}`,
-        };
-      }
+      const plan = await upgradePlan(result.detected);
       return {
         state: 'done',
-        step: 'check',
-        label: `发现新版本：${result.update.current} → ${result.update.latest}（当前系统暂未配置自动升级命令）`,
+        step: 'upgrade',
+        label: `发现新版本：${result.update.current} → ${result.update.latest} · 将执行：${plan?.summary ?? ''}`,
       };
     }
+    if (!(await upgradePlan(result.detected))?.latest) return buildStatus();
     if (!result.checked) {
       return { state: 'error', step: 'check', label: `未能获取最新版本信息（当前 ${displayVer}）` };
     }
@@ -614,7 +611,7 @@ export function createClientSetup(
   }
 
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
-  if (setup.checkUpdate && !home.checkOnly) {
+  if (setup.upgrade && !home.checkOnly) {
     const schedule = () => {
       if (disposed) return;
       startupTimer = setTimeout(() => {
@@ -643,6 +640,6 @@ export function createClientSetup(
     install: () => launch('install'),
     upgrade: () => launch('upgrade'),
     progress,
-    ...(setup.checkUpdate ? { check } : {}),
+    ...(setup.upgrade ? { check } : {}),
   };
 }

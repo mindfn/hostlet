@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createClientSetup, commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption,
-  keyedModel, keyedOptions, modelWindowFill, homebrewLatestVersion, npmLatestVersion, windowTokens, RpcFailure, startRpc, stopRpc,
+  keyedModel, keyedOptions, modelWindowFill, homebrewUpgrade, npmUpgrade, windowTokens, RpcFailure, startRpc, stopRpc,
   type ClientSetup, type ClientSetupController, type RpcPeer,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, HttpError, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
@@ -749,18 +749,8 @@ export const codexClientSetup: ClientSetup = {
     return { command: ['npm', 'install', '-g', '@openai/codex'], summary: 'npm install -g @openai/codex' };
   },
   upgrade({ source }) {
-    if (source?.kind === 'homebrew-cask') {
-      const pkg = source.packageName ?? 'codex';
-      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
-    }
-    if (source?.kind === 'homebrew-formula') {
-      const pkg = source.packageName ?? 'codex';
-      return { command: ['brew', 'upgrade', pkg], summary: `brew upgrade ${pkg}` };
-    }
-    const pkg = source?.kind === 'npm' ? (source.packageName ?? '@openai/codex') : '@openai/codex';
-    return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
+    return homebrewUpgrade(source) ?? npmUpgrade(source?.kind === 'npm' ? (source.packageName ?? '@openai/codex') : '@openai/codex');
   },
-  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? npmLatestVersion('@openai/codex', ctx),
 };
 
 export const codexAdapterPlugin: Plugin = {

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
   createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
-  homebrewLatestVersion, npmLatestVersion, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
+  homebrewUpgrade, npmLatestVersion, npmUpgrade, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, HttpError, onPath, startChild } from 'hostlet/sdk';
 import type {
@@ -489,21 +489,11 @@ export const claudeClientSetup: ClientSetup = {
     return { command: shellCommand(platform, script), summary: script };
   },
   upgrade({ source }) {
-    if (source?.kind === 'homebrew-cask') {
-      const pkg = source.packageName ?? 'claude-code';
-      return { command: ['brew', 'upgrade', '--cask', pkg], summary: `brew upgrade --cask ${pkg}` };
-    }
-    if (source?.kind === 'homebrew-formula') {
-      const pkg = source.packageName ?? 'claude-code';
-      return { command: ['brew', 'upgrade', pkg], summary: `brew upgrade ${pkg}` };
-    }
-    if (source?.kind === 'npm') {
-      const pkg = source.packageName ?? '@anthropic-ai/claude-code';
-      return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
-    }
-    return { command: ['claude', 'update'], summary: 'claude update' };
+    if (source?.kind === 'npm') return npmUpgrade(source.packageName ?? '@anthropic-ai/claude-code');
+    // The native installer's `claude update` ships the same releases as the npm package.
+    return homebrewUpgrade(source)
+      ?? { command: ['claude', 'update'], summary: 'claude update', latest: (ctx) => npmLatestVersion('@anthropic-ai/claude-code', ctx) };
   },
-  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? npmLatestVersion('@anthropic-ai/claude-code', ctx),
 };
 
 export const claudeAdapterPlugin: Plugin = {
