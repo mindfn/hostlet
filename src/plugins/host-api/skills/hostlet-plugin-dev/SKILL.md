@@ -45,7 +45,28 @@ my-plugin/
 
 ## 包目录与持久目录
 
-`ext.dir` 是安装包根目录，用于入口、静态资源和随包 Skill。覆盖安装会替换包目录。用工厂收到的 `home.path('data', ext.id)` 保存外部插件的 SQLite、同步状态等业务数据，写入前按需建立目录。配置仍由 `plugin.yaml` 声明并保存到 `plugins/<id>/settings.json`，密钥随宿主管理在 `secrets/<id>.json`，从 `ext.config` 和 `ext.secrets` 读取。保存配置后宿主不会重启插件：每次使用前现读的 key 自然生效；只在启动时读取的 key（连接、子进程参数、注册内容）要在 `start` 里监听 `config.changed`，scope 是 `plugin:<id>` 且 key 属于受影响项时调 `ext.reload()` 请宿主重启自己；插件运行时自己写入的 key 不要触发，避免重启循环。覆盖升级时核对业务记录。
+`ext.dir` 是安装包根目录，用于入口、静态资源和随包 Skill。覆盖安装会替换包目录。用工厂收到的 `home.path('data', ext.id)` 保存外部插件的 SQLite、同步状态等业务数据，写入前按需建立目录。配置统一写入 `plugins/<id>/settings.json`，密钥由宿主管理在 `secrets/<id>.json`（`0600`），通过 `ext.config` 和 `ext.secrets` 读取。覆盖升级时核对业务记录。
+
+## 配置入口与两条路径的选用边界
+
+宿主按字段注册来源自动决定控制台入口，内置与外部插件共用同一套校验与存储；选路必须按边界分流，不要混用：
+
+- **放「插件详情页」（`plugin.yaml` 的 `configuration`，默认首选）**：
+  - 所有外部插件的常规配置（凭据、地址、模型/服务参数、功能开关等）；
+  - 一切面向具体插件的专属配置与交互动作（`kind: operation`），如扫码授权、连接测试、**客户端版本检查/安装与升级**、自定义适配器条目；
+  - 自带控制台页签的内置插件（如 `ops`、`schedule`、`plans`、`signals`、`skills`），在清单声明后既可在 `#plugins/<id>` 修改，也可在插件页签内直接嵌入同一份 `config.group`；
+  - 停用、等依赖或启动失败时仍需可修正的配置（清单随包静态登记，不依赖插件运行）。
+- **放「系统设置」（运行时 `ext.config.declare`，严格收敛）**：
+  - 仅限**属于宿主基础/全局策略、没有独立页签、机主日常基本不会点进插件页去维护的低频内置参数**（例如后台任务 `background`、异常恢复 `recovery`、回合预算 `turn-budget`、本机外部链接浏览器 `console/browser`）；
+  - 或确需在运行期动态生成选项/轮转的系统级公开字段（仅向成员 `${}` 提供引用而不必展示在表单时标 `hidden: true`；仅插件内部读写时标 `visibility: 'private'` 或存 `data/<id>/`）。
+- **插件自管设置（宿主不感知）**：有独立页签的插件也可两条都不走，数据存 `home.path('data', ext.id)`，通过自有 `entry.op` 与页签维护（页签里可复用 `configForm` 的 `commitMode: 'external'`）。
+
+**反例（禁止）**：
+- **不要为了省重复声明，在公共库里用 `ext.config.declare` 把插件专属项塞进「系统设置」**：例如客户端版本检查、安装与升级属于各适配器插件自身，一律写在各自 `plugin.yaml` 呈现在 `#plugins/<id>`，不得注入 `#system`；
+- **不要把面向具体插件的运维动作（`kind: operation`）放进系统设置**：这类动作不是全局系统配置；且像检查更新与升级这类分阶段流程，应合为单个 `kind: operation` 字段，借 `status` 与 `next` 原地切换步骤，不要拆成并列两项；
+- **不要用 `ext.config.declare` 承载外部插件常规配置**：插件停用或启动失败时运行期声明会撤销，用户无法先改错再重启用，还会污染系统设置。
+
+**生效方式**：保存配置后宿主不会自动重启插件，而是在落盘后发出 `config.changed`（`scope: 'plugin:<id>'`）。每次使用前现读的 key 自然生效；只在启动时读取的 key（连接、子进程参数、注册内容）应在 `start` 里监听 `config.changed`，受影响时调 `ext.reload()` 请宿主重启自己；插件运行时自己通过 `ext.config.set` 写入的 key 不要触发重载，避免重启循环。
 
 ## 声明插件主题
 
