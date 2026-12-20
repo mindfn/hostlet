@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
+import { address, array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
 import type { ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { registerBrowserOpening } from './browser.ts';
 import { registerConsoleBundles } from './bundle.ts';
@@ -38,14 +38,76 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: () => ({ version, commit: home.codeCommit }),
     }));
 
+    /* The labels of the addresses consoles asked for (the most recent ones), as last given: when what one names
+       changes, its label is worked out again and pushed as an `address.labels` row if it differs. A page takes the
+       rows for the addresses it shows; none of it is read again. */
+    const LABELS_KEPT = 5000;
+    type Label = { address: string; label: string | null };
+    const shown = new Map<string, string | null>();
+    const titled = new Map<string, string>();   /* per topic with a shown address: the title and trash state seen */
+    const labelsPush = ctx.get('push').collection<Label>('address.labels', {
+      list: () => [...shown].map(([address, label]) => ({ address, label })),
+      key: (row) => row.address,
+    });
+    const topicOf = (href: string) => /^chat-([^/?]+)/.exec(href)?.[1] ?? /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href)?.[1];
+    const topicShape = (id: string) => { const topic = topics.get(id); return JSON.stringify([topic?.title, topic?.deletedAt ?? null]); };
+    const labelsOf = async (addresses: Iterable<string>, memberId: string): Promise<Record<string, string>> =>
+      Object.assign(Object.create(null), ...await ctx.runtime.serial('address.labels', { addresses: new Set(addresses), memberId }));
+    let stale = new Set<string>();
+    const relabel = (addresses: Iterable<string>) => {
+      const first = !stale.size;
+      for (const one of addresses) if (shown.has(one)) stale.add(one);
+      if (!first || !stale.size) return;
+      queueMicrotask(async () => {
+        const asked = stale;
+        stale = new Set();
+        let labels: Record<string, string>;
+        try { labels = await labelsOf(asked, OWNER_ID); } catch (error) { log('console', '链接名称同步失败', String(error)); return; }
+        const changed: Label[] = [];
+        for (const one of asked) {
+          if (!shown.has(one)) continue;
+          const label = labels[one] ?? null;
+          if (shown.get(one) === label) continue;
+          shown.set(one, label);
+          changed.push({ address: one, label });
+        }
+        labelsPush.upsert(changed);
+      });
+    };
+    const relabelWhere = (match: (href: string) => boolean) => relabel([...shown.keys()].filter(match));
+    ctx.on('address.changed', ({ addresses }) => relabel(addresses));
+    ctx.on('message.appended', ({ message }) => relabel([address.message(message.topicId, message.id)]));
+    ctx.on('message.changed', ({ message }) => relabel([address.message(message.topicId, message.id)]));
+    ctx.on('message.deleted', ({ topicId, id }) => relabel([address.message(topicId, id)]));
+    ctx.on('members.changed', () => relabelWhere((href) => /^member[-/]/.test(href)));
+    /* A topic renamed or moved to or out of the trash (with the topics moved along with it): the addresses in it. */
+    ctx.on('topic.updated', ({ topic, trashChanged }) => {
+      const moved = new Set([topic.id, ...(trashChanged ?? [])].filter((id) => titled.has(id) && titled.get(id) !== topicShape(id)));
+      for (const id of moved) titled.set(id, topicShape(id));
+      if (moved.size) relabelWhere((href) => moved.has(topicOf(href)!));
+    });
+
     ctx.effect(entry.op({
       name: 'host.reference_labels', about: '批量读取站内地址的简短链接名称，沿用目标的可见范围。',
       input: object({ addresses: array({ type: 'string' }) }, ['addresses']),
       http: ['POST', '/api/console/reference-labels'],
       maxBody: 64 * 1024,
       async run({ addresses }, caller) {
-        const labels = await ctx.runtime.serial('address.labels', { addresses: new Set(addresses), memberId: caller.member?.id ?? OWNER_ID });
-        return Object.assign(Object.create(null), ...labels);
+        const memberId = caller.member?.id ?? OWNER_ID;
+        const labels = await labelsOf(addresses, memberId);
+        if (memberId === OWNER_ID) {
+          for (const one of addresses) {
+            shown.delete(one);
+            shown.set(one, labels[one] ?? null);
+            const topicId = topicOf(one);
+            if (topicId && !titled.has(topicId)) titled.set(topicId, topicShape(topicId));
+          }
+          for (const old of shown.keys()) {
+            if (shown.size <= LABELS_KEPT) break;
+            shown.delete(old);
+          }
+        }
+        return labels;
       },
     }));
 
@@ -66,26 +128,30 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
     registerTopicViews(ctx);
 
     const fragments = new Map<string, { revision: string; fragment: ConsoleFragment }>();
-    const changed = (plugin: string) => ctx.runtime.emit('console.pdl.changed', { plugin });
-    ctx.effect(ctx.get('push').forward('console.pdl.changed'));
+    /* Each plugin's console index, pushed as a collection in the shape GET /api/console/pdl returns (one row per
+       plugin): a new revision is new code for the console to load. */
+    const pdlIndex = () => {
+      const switches = new Set(topics.pluginCaps().map(({ id }) => id));
+      return [...fragments].map(([plugin, { revision, fragment }]) => {
+        const cap = `plugin:${plugin}`;
+        return { plugin, revision, ...indexOf(fragment, switches.has(cap) ? cap : undefined) };
+      });
+    };
+    const pushedPdl = ctx.get('push').collection('console.pdl', { list: pdlIndex, key: (row) => row.plugin });
+    const changed = () => pushedPdl.sync();
+    ctx.on('plugin.changed', () => pushedPdl.sync());
     const console: ConsoleRegistry = {
       register(plugin, fragment) {
         if (fragments.has(plugin)) throw new Error(`console PDL already registered: ${plugin}`);
         fragments.set(plugin, { revision: newId('pdl'), fragment });
-        changed(plugin);
+        changed();
         return () => {
-          if (fragments.delete(plugin)) changed(plugin);
+          if (fragments.delete(plugin)) changed();
         };
       },
     };
     ctx.provide('console', console);
-    ctx.effect(entry.route('GET', '/api/console/pdl', () => {
-      const switches = new Set(topics.pluginCaps().map(({ id }) => id));
-      return Object.fromEntries([...fragments].map(([plugin, { revision, fragment }]) => {
-        const cap = `plugin:${plugin}`;
-        return [plugin, { revision, ...indexOf(fragment, switches.has(cap) ? cap : undefined) }];
-      }));
-    }));
+    ctx.effect(entry.route('GET', '/api/console/pdl', () => pdlIndex()));
     ctx.effect(entry.route('GET', '/api/console/pdl/:plugin', ({ params }) => {
       const registered = fragments.get(params.plugin!);
       if (!registered) throw new HttpError(404, '这个插件没有控制台片段');

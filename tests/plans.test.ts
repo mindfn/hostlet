@@ -102,7 +102,8 @@ test('a member notes what is put off in its topic, from the message it answers; 
   assert.match(aboutOther, /规划：（还没有）/, 'another topic has none');
 
   const all = (await api(t, 'GET', '/api/plans')).body;
-  assert.deepEqual(all.map((p: { id: string; topicId: string; topic: string }) => [p.id, p.topicId, p.topic]), [[id, here.id, '上面 › 接口'], [mine.body.id, here.id, '上面 › 接口']]);
+  assert.deepEqual(all.map((p: { id: string; topicId: string }) => [p.id, p.topicId]), [[id, here.id], [mine.body.id, here.id]]);
+  assert.equal('topic' in all[0], false, 'the page names the home topic from topicId');
   assert.equal((await api(t, 'GET', `/api/plans?topic=${other.id}`)).body.length, 0);
   const listed = await invoke(t, other.id, ann.id, 'plans.list');
   assert.match(listed, new RegExp(`^「上面 › 接口」（${here.id}）\n- \\[记着\\] 接口按调用量晋升成工具（${id}） · 出处：#chat-${here.id}/${asked.id} 用户：`), 'a member anywhere sees every topic\'s');
@@ -182,7 +183,7 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
   assert.deepEqual(said(t, home.id), [`plans: 用户 开始做规划${planLink(first, '第一件')}：在主题 [第一件](#chat-${child.id}/${kickoff.id})。`]);
   assert.equal((await api(t, 'POST', `/api/plans/${first}/start`, {})).status, 400, 'it is being done already');
   const doing = (await api(t, 'GET', '/api/plans?state=doing')).body;
-  assert.deepEqual(doing.map((p: { id: string; place: { topicId: string; title: string; busy: boolean } }) => [p.id, p.place.topicId, p.place.title, p.place.busy]), [[first, child.id, '第一件', false]]);
+  assert.deepEqual(doing.map((p: { id: string; at: string }) => [p.id, p.at]), [[first, child.id]]);
   assert.match(String(await t.host.runtime.get('entry').say('topics.about', { id: child.id }, {})), new RegExp(`规划：[\\s\\S]*${first}`), 'the topic that does it shows it too');
 
   // The member that did it marks it done from where it worked.
@@ -460,14 +461,14 @@ test('a corrected message and a locatable document remain references without cha
   assert.equal(corrected.status, 200);
   const plan = corrected.body;
   assert.deepEqual([plan.id, plan.when, plan.from.doc], [id, when, doc]);
-  assert.deepEqual(plan.messageSource, { label: '用户：「需求原话」', url: address.message(moved.id, original.id) });
+  assert.deepEqual(plan.messageSource, { from: { kind: 'member', id: 'owner' }, excerpt: '需求原话', url: address.message(moved.id, original.id) });
   assert.deepEqual(plan.trail[0], { ...first, where: address.message(home.id, wrong.id) });
   assert.deepEqual([plan.trail[1].by, plan.trail[1].what, plan.trail[1].where], ['owner', 'sourceCorrected', address.message(moved.id, original.id)]);
   assert.deepEqual(sourceAt(plan.documentSource.url), { resource: doc.resource, locator: { text: '下一步' } });
   assert.match(plan.documentSource.url, new RegExp(`^chat-${home.id}\\?source=`));
   await api(t, 'DELETE', '/api/messages/' + original.id);
   const [listed] = (await api(t, 'GET', '/api/plans')).body;
-  assert.deepEqual([listed.sourceDeleted, listed.messageSource, listed.documentSource], [true, { label: '（原消息已删除）' }, plan.documentSource]);
+  assert.deepEqual([listed.sourceDeleted, listed.messageSource, listed.documentSource], [true, undefined, plan.documentSource]);
   const hit = await t.host.runtime.implementations('memory')[0]!.value.search(id, { kinds: ['page'], scope: 'topic', topicId: moved.id });
   assert.equal(hit.hits[0]?.where.url, '#' + address.item('plans', id));
   assert.match(hit.hits[0]?.text ?? '', /原消息已删除/);
@@ -598,7 +599,7 @@ test('a document reference follows its resource across topic and file changes an
   const id = noted.body.id as string, path = '/api/plans/' + id;
   assert.deepEqual(noted.body.from.doc, doc);
   assert.deepEqual(noted.body.jump, { kind: 'document', url: noted.body.documentSource.url });
-  assert.equal(noted.body.documentSource.label, '同名主题 › artifacts/阶段 材料/规划 一节.md「交付条件」');
+  assert.deepEqual([noted.body.documentSource.path, noted.body.documentSource.section], ['artifacts/阶段 材料/规划 一节.md', '交付条件']);
   assert.equal((await api(t, 'PATCH', path, { doc: null })).status, 400);
   assert.match(await tool(t, home.id, ann.id, 'plans', 'plan_list'), /res:topic\//);
   const openDoc = async (url: string) => {
@@ -618,7 +619,7 @@ test('a document reference follows its resource across topic and file changes an
   t.topics.update(source.id, { title: '文档改名', parentId: moved.id });
   const updated = await api(t, 'PATCH', path, { topic: moved.id });
   assert.deepEqual(updated.body.from.doc, doc);
-  assert.equal(updated.body.documentSource.label, '文档改名 › artifacts/阶段 材料/规划 一节.md「交付条件」');
+  assert.deepEqual([updated.body.documentSource.topicId, updated.body.documentSource.path], [source.id, 'artifacts/阶段 材料/规划 一节.md']);
   assert.match(String(await t.host.runtime.get('entry').say('topics.about', { id: moved.id }, {})), /文档改名 › artifacts\/阶段 材料\/规划 一节\.md「交付条件」/);
 
   const call = t.host.runtime.get('entry').invoke;
@@ -635,7 +636,8 @@ test('a document reference follows its resource across topic and file changes an
   await call('files.remove', { id: source.id, path: join(directory, 'artifacts', '归档 材料', '新的 原件.md') });
   const [missing] = (await api(t, 'GET', '/api/plans')).body;
   assert.deepEqual(missing.from.doc, { ...doc, resource: renamed });
-  assert.deepEqual(missing.documentSource, { label: '文档改名 › artifacts/归档 材料/新的 原件.md「交付条件」（原件不可用）' });
+  assert.deepEqual(missing.documentSource, { resource: renamed, section: '交付条件', topicId: source.id, path: 'artifacts/归档 材料/新的 原件.md', unavailable: true });
+  assert.match(String(await t.host.runtime.get('entry').say('plans.list', { topic: moved.id }, {})), /文档改名 › artifacts\/归档 材料\/新的 原件\.md「交付条件」（原件不可用）/);
   const summary = { ...summaryDoc(source), section: '历史约定' };
   assert.match(await tool(t, moved.id, ann.id, 'plans', 'plan_set', { id, doc: summary }), /现在是记着/);
   const [historical] = (await api(t, 'GET', '/api/plans')).body;
@@ -1861,7 +1863,7 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   const statement = 'res:topic/' + work.id + '/tmp/验收声明-accepted.md';
   const withStatement = await api(t, 'PATCH', '/api/plans/' + noted.id, { statement });
   assert.equal(withStatement.body.statement, 'res:topic/' + work.id + '/tmp/' + encodeURIComponent('验收声明-accepted.md'), 'kept in its canonical form');
-  assert.match(withStatement.body.statementSource.label, /验收声明-accepted\.md/);
+  assert.equal(withStatement.body.statementSource.path, 'tmp/验收声明-accepted.md');
   assert.match(t.messages.page(work.id).at(-1)?.content ?? '', /./);
   assert.match(await check(ann.id, { check: { id: owner, state: 'passed' } }), /只有机主/);
   assert.match(await check(ann.id, { check: { id: member, state: 'passed' } }), /跟进成员以外/);
@@ -3534,30 +3536,24 @@ test('materialized owner view cache avoids repeated per-plan rebuilds while inva
     return origPath(id, includeTrashed);
   }) as typeof origPath;
 
-  // Plain topics.touch updates lastActiveAt without invalidating cached views, while place.lastActiveAt stays fresh!
-  const beforeTouch = (firstSummary.find((p) => p.id === closedPlan.id) as { place: { lastActiveAt: number } }).place.lastActiveAt;
+  // Plain topics.touch does not invalidate cached views.
   t.topics.touch(work.id);
   pathCalls = 0;
-  const afterTouch = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; place: { lastActiveAt: number } }[];
-  const afterTouchFull = (await api(t, 'GET', '/api/plans?closed=true')).body as { id: string; place: { lastActiveAt: number } }[];
+  await api(t, 'GET', '/api/plans?closed=true&summary=true');
+  await api(t, 'GET', '/api/plans?closed=true');
   assert.equal(pathCalls, 0, 'warm summary/full reads after topics.touch must reuse materialized view cache');
-  assert.ok(afterTouch.find((p) => p.id === closedPlan.id)!.place.lastActiveAt > beforeTouch, 'place.lastActiveAt still updates on cache hit');
-  assert.ok(afterTouchFull.find((p) => p.id === closedPlan.id)!.place.lastActiveAt > beforeTouch);
 
   // 1. Source message revision invalidates affected plan view immediately.
   t.messages.revise(srcMsg.id, { content: '修订后的出处文本', parts: [] });
-  const afterRevise = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; source: string }[];
-  assert.match(afterRevise.find((p) => p.id === closedPlan.id)!.source, /修订后的出处文本/);
+  const afterRevise = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; messageSource: { excerpt: string } }[];
+  assert.match(afterRevise.find((p) => p.id === closedPlan.id)!.messageSource.excerpt, /修订后的出处文本/);
 
-  // 2. Member rename invalidates author label immediately.
+  // 2. Member and topic renames leave the rows as they are (the page names them) while members' text follows.
   t.members.save({ id: ann.id, name: 'AnnRenamed' });
-  const afterMemberRename = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; source: string }[];
-  assert.match(afterMemberRename.find((p) => p.id === closedPlan.id)!.source, /AnnRenamed/);
-
-  // 3. Topic rename invalidates topic path immediately.
   t.topics.update(home.id, { title: '改名后归属主题' });
-  const afterTopicRename = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; topic: string }[];
-  assert.equal(afterTopicRename.find((p) => p.id === closedPlan.id)!.topic, '改名后归属主题');
+  const afterRename = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; messageSource: { from: { id: string } } }[];
+  assert.equal(afterRename.find((p) => p.id === closedPlan.id)!.messageSource.from.id, ann.id);
+  assert.match(String(await t.host.runtime.get('entry').say('plans.list', { closed: true }, {})), /「改名后归属主题」[\s\S]*AnnRenamed：/);
 
   // 4. Source message deletion invalidates and sets sourceDeleted immediately.
   const delRes = await api(t, 'DELETE', `/api/messages/${srcMsg.id}`);
@@ -4598,16 +4594,11 @@ test('plans push sends incremental GET /api/plans?closed=true&summary=true rows 
   const afterDoneRows = await summaryRows();
   assert.deepEqual(doneBatch.findLast((item) => item.id === depId), afterDoneRows.find((r) => r.id === depId));
 
-  // Renaming an empty topic emits zero pushes; renaming parent upserts only plans in its subtree.
+  // Rows name topics by id: renaming a topic, with or without plans, pushes no plan rows.
   t.topics.update(emptyTopic.id, { title: '无规划主题改名' });
-  await new Promise((r) => setTimeout(r, 30));
-  assert.deepEqual(drain(), [], 'renaming topic without plans emits zero pushes');
-
   t.topics.update(parent.id, { title: '父主题改名' });
-  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId)), 'subtree rename pushes');
-  const renameItems = drain().flatMap((p) => (p.op === 'upsert' ? p.items ?? [] : []));
-  assert.equal(renameItems.find((item) => item.id === preId)?.topic, '父主题改名 › 子主题');
-  assert.equal(renameItems.find((item) => item.id === depId)?.topic, '父主题改名');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(drain(), [], 'renaming topics emits zero plan pushes');
 
   // Deleting a plan's source message pushes an upsert with sourceDeleted: true.
   assert.equal((await api(t, 'DELETE', `/api/messages/${srcMsg.id}`)).status, 200);

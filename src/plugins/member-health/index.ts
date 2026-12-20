@@ -92,7 +92,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
       const ownerHistory = messages.forMember(OWNER_ID);
       const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n');
       ctx.effect(i18n.register(id, packs));
-      ctx.effect(ctx.get('push').forward('memberHealth.changed'));
       const text = (key: keyof typeof packs.zh, params?: Record<string, string | number>) => i18n.render(msg(key, params));
       const stale = () => new HttpError(409, text('stale'));
       const file = home.path('plugins', id, 'pending.json');

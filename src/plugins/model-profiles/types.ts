@@ -144,6 +144,9 @@ export interface ProfileRecord extends StoredProfileRecord {
   pending: { text: string }[];
 }
 
+/** A row of the profiles board: what the page shows, without the members' Markdown (detail). */
+export type BookRecord = Omit<ProfileRecord, 'detail'>;
+
 export interface ProfilesBook {
   schemaVersion: 1;
   updatedAt: number;
@@ -151,8 +154,8 @@ export interface ProfilesBook {
   stats: { l: string; v: string | number }[];
   noModels: boolean;
   noClients: boolean;
-  models: ProfileRecord[];
-  clients: ProfileRecord[];
+  models: BookRecord[];
+  clients: BookRecord[];
 }
 
 export interface HistoryEntry {

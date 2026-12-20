@@ -100,7 +100,7 @@ function brief(text: string, max = 96): string {
 }
 
 // A source identifies the note's provenance. It never invalidates the message itself.
-function noteChange(notes: NotesService, note: MemoryNote, fromMessage: boolean, topicIds?: string[]): string {
+function noteChange(notes: NotesService, archived: (topicId: string) => boolean, note: MemoryNote, fromMessage: boolean, topicIds?: string[]): string {
   // Both memory pages use a single-line heading. Keep the conclusion ahead of long IDs.
   const reason = note.reason ? ` · 原因「${brief(note.reason, 48)}」` : '';
   const describe = (change: string, link = '') => `笔记 v${note.version} ${change}${reason} · ${note.id}${link}`;
@@ -123,7 +123,7 @@ function noteChange(notes: NotesService, note: MemoryNote, fromMessage: boolean,
     if (!next.replacedBy) {
       const id = `${next.id} v${next.version}`;
       if (next.state === 'retired') return describe(status + ' · 替代笔记也已退役', ` → ${id}`);
-      if (next.archived) return describe(status + ' · 替代笔记所在主题已归档', ` → ${id}`);
+      if (next.topicId && archived(next.topicId)) return describe(status + ' · 替代笔记所在主题已归档', ` → ${id}`);
       return describe(`${status} · 当前「${brief(next.text)}」`, ` 由 ${id} 替代`);
     }
     target = next.replacedBy;
@@ -131,17 +131,17 @@ function noteChange(notes: NotesService, note: MemoryNote, fromMessage: boolean,
 }
 
 // Only explain the selected hits. Keep their original excerpts, links and ranking intact.
-function explainNotes(hits: MemoryHit[], notes: NotesService, topicIds?: string[]): void {
+function explainNotes(hits: MemoryHit[], notes: NotesService, archived: (topicId: string) => boolean, topicIds?: string[]): void {
   for (const hit of hits) {
     if (hit.kind === 'note') {
       const note = notes.get(hit.id);
-      const change = note && noteChange(notes, note, false, topicIds);
+      const change = note && noteChange(notes, archived, note, false, topicIds);
       if (change) hit.title = [change, hit.title].filter(Boolean).join(' · ');
     } else if (hit.kind === 'message' && hit.topicId) {
       const changes: string[] = [];
       for (const note of [...notes.forTopic(hit.topicId), ...notes.forTopic(null)]) {
         if (note.source?.messageId !== hit.id || note.source.topicId !== hit.topicId) continue;
-        const change = noteChange(notes, note, true, topicIds);
+        const change = noteChange(notes, archived, note, true, topicIds);
         if (!change) continue;
         if (changes.length === 2) {
           changes.push('另有笔记变更');
@@ -198,9 +198,9 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
   const entry = ctx.get('entry');
   const topics = ctx.get('topics');
   const members = ctx.get('members');
+  const push = ctx.get('push');
   mkdirSync(opts.dir, { recursive: true });
   const syncPath = join(opts.dir, 'sync.json');
-  const changed = (indexed = false) => ctx.get('push').send('memory.changed', indexed ? { indexed } : {});
 
   let opened = false;
   let closed = false;
@@ -222,6 +222,21 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
 
   const corpus = createMemoryCorpus(ctx, submit);
   const engine = typeof opts.engine === 'function' ? opts.engine(corpus) : opts.engine;
+  const readStatus = (): MemoryStatus => ({
+    plugin: ctx.name,
+    engineId: engine.id,
+    title: engine.title,
+    about: engine.about,
+    modes: opened ? engine.modes() : [],
+    engine: opened ? engine.status() : undefined,
+    counts: corpus.counts(),
+    sync,
+  });
+  const pushed = push.collection('memory', { list: () => [readStatus()], key: () => 'status' });
+  const changed = (_indexed = false) => {
+    if (closed) return;
+    pushed.sync();
+  };
 
   const notifyUnready = () => { if (!opened || sync.state !== 'ready') changed(); };
   ctx.on('note.changed', notifyUnready);
@@ -396,7 +411,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
         const result = await searchIndex(q, filters, modeSpec, busy);
         const hits = result.hits.slice(0, limit).map((doc) => hitOf(doc, q));
         const notes = ctx.when('notes');
-        if (notes) explainNotes(hits, notes, filters.topicIds);
+        if (notes) explainNotes(hits, notes, (id) => topics.isArchived(id), filters.topicIds);
         return { ...result, hits };
       }).finally(() => { searches--; });
     },
@@ -405,16 +420,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     },
     rebuild: () => withEngine(async () => { await synchronize(true); }),
     async status() {
-      return {
-        plugin: ctx.name,
-        engineId: engine.id,
-        title: engine.title,
-        about: engine.about,
-        modes: opened ? engine.modes() : [],
-        engine: opened ? engine.status() : undefined,
-        counts: corpus.counts(),
-        sync,
-      };
+      return pushed.list()[0]!;
     },
   };
 

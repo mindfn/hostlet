@@ -5,65 +5,43 @@ export default function (ui) {
   const PREVIEW_CHANNEL = 'hostlet-frame/v1';
 
   /* ── Works overview ── */
-  /* A change in this topic, its ancestors or its directly referenced topics can alter what the overview
-     and the topic description show; everything else is filtered out before any request is scheduled. */
-  function affects(id, current) {
-    return !!current && !!id && (id === current.id || ui.topicPath(current.id).some(function (t) { return t.id === id; }) ||
-      current.refs?.some(function (r) { return r.topicId === id; }));
-  }
-
-  /* One gate for every overview read — initial loads, invalidations and removals alike: at most one
-     request in flight, invalidations coalesce on a trailing 80 ms edge, a hidden overview only stays
-     dirty until it is shown, and a topic switch or dispose drops everything stale. */
-  let overviewState;
-  function resetOverview(id) {
-    clearTimeout(overviewState?.timer);
-    overviewState = { topicId: id, items: null, dirty: true, pending: false, timer: 0 };
-  }
-  resetOverview('');
-  function flushOverview() {
-    const id = ui.topic()?.id;
-    if (!id || !ui.shown('overview')) return;
-    if (overviewState.topicId !== id) resetOverview(id);
-    const s = overviewState;
-    if (!s.dirty || s.timer || s.pending) return;
-    s.pending = true;
-    s.dirty = false;
-    ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/works').then(function (items) {
-      if (s !== overviewState || ui.topic()?.id !== id) return;
-      s.items = items;
-      ui.render();
-    }, ui.fail).finally(function () {
-      s.pending = false;
-      if (s === overviewState && s.dirty) markOverviewDirty();
-    });
-  }
-  function markOverviewDirty() {
-    const id = ui.topic()?.id;
-    if (!id) return;
-    if (overviewState.topicId !== id) resetOverview(id);
-    const s = overviewState;
-    s.dirty = true;
-    if (!ui.shown('overview') || s.pending) return;
-    clearTimeout(s.timer);
-    s.timer = setTimeout(function () {
-      s.timer = 0;
-      if (s === overviewState) flushOverview();
-    }, 80);
+  /* The overview of the topic shown, as the host pushes it per topic (what it holds and what its ancestors and the
+     topics it refers to share): read once while it is shown, then kept in step. */
+  const overview = ui.resource('works', {
+    scoped: true,
+    key: function (w) { return w.id; },
+    read: function (id) { return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/works'); },
+  });
+  overview.hold(function (id) { return id === ui.topic()?.id && ui.shown('overview'); });
+  overview.on(function (_items, _change, id) { if (id === ui.topic()?.id) ui.render(); });
+  function overviewItems(id) {
+    if (!id) return null;
+    const items = overview.list(id);
+    return overview.ready(id) ? items : null;
   }
 
   models.hlWorksOverview = function () {
     const current = ui.topic();
     const topic = current && ui.topicById(current.id);
-    if (!topic) return {};
-    flushOverview();
-    if (overviewState.topicId !== topic.id || !overviewState.items) return {};
+    const all = topic && overviewItems(topic.id);
+    if (!all) return {};
     const searchKey = 'works-overview-' + topic.id;
     const query = ui.search.value(searchKey, { defaultScope: false }).q.trim().toLowerCase();
-    const items = query ? overviewState.items.filter(w => [w.title, w.path, w.url].some(value => value?.toLowerCase().includes(query))) : overviewState.items;
+    const items = query ? all.filter(w => [w.title, w.path, w.url].some(value => value?.toLowerCase().includes(query))) : all;
     const archived = topic.archivedAt != null;
+    /* A row's subtitle, composed here: the work's own detail, where it is shared from and who made it (topics and
+       members named as they are now), when, and whether it is retained. */
+    const name = function (id, basis) {
+      const shown = (id && ui.identity(id)?.name) || id || t('unknownAuthor');   /* members and the owner */
+      return basis === 'turn' ? t('byTurn', shown) : shown;
+    };
     const mapRow = function (w) {
-      const sub = [w.sub, w.retention?.protected && ui.tc('hl.files.retained')].filter(Boolean).join(' · ');
+      const authors = w.kind === 'file'
+        ? [t('createdBy', name(w.by, w.byBasis)), t('updatedBy', name(w.updatedBy, w.updatedByBasis)), w.registeredBy && t('registeredBy', name(w.registeredBy))]
+        : [w.by && name(w.by)];
+      const from = w.from && t(w.from.via === 'ancestor' ? 'fromAncestor' : 'fromRef', ui.topicById(w.from.topicId)?.title || w.from.topicId);
+      const sub = [w.detail, from, w.from?.note, ...authors, w.at && new Date(w.at).toLocaleString(), w.retention?.protected && ui.tc('hl.files.retained')]
+        .filter(Boolean).join('　· ');
       return {
         id: w.id, title: w.title, sub, canRemove: !w.from && !archived,
         canRetain: !!w.retention && !archived, retainLabel: ui.tc(w.retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
@@ -80,7 +58,7 @@ export default function (ui) {
     const shared = items.filter(w => w.from);
     const artifacts = rows => rows.filter(w => w.current).sort((a, b) => Number(b.pinned) - Number(a.pinned));
     return {
-      query, hasItems: overviewState.items.length > 0, noMatches: !!query && !items.length,
+      query, hasItems: all.length > 0, noMatches: !!query && !items.length,
       search: { key: searchKey, scope: false, placeholder: t('search') },
       sections: [
         section('works', artifacts(own)),
@@ -92,7 +70,7 @@ export default function (ui) {
   };
 
   actions.hlWorkOpen = function (d) {
-    const item = Array.isArray(overviewState.items) && overviewState.items.find(function (w) { return w.id === d.id; });
+    const item = overviewItems(ui.topic()?.id)?.find(function (w) { return w.id === d.id; });
     const o = item && item.open;
     if (!o || !o.url) return;
     if (item.kind === 'file') return actions.hlFileOpen({ p: item.resource });
@@ -105,12 +83,12 @@ export default function (ui) {
     const topicId = ui.topic()?.id;
     if (!topicId || !d.id) return;
     return ui.request('DELETE', '/api/topics/' + encodeURIComponent(topicId) + '/works/' + encodeURIComponent(d.id))
-      .then(function () { if (ui.topic()?.id === topicId) markOverviewDirty(); }, ui.fail);
+      .catch(ui.fail);   /* the overview comes pushed without it */
   };
 
   actions.hlWorkRetain = function (d) {
     const topicId = ui.topic()?.id;
-    const item = overviewState.topicId === topicId && overviewState.items?.find((work) => work.id === d.id);
+    const item = overviewItems(topicId)?.find((work) => work.id === d.id);
     if (!item?.retention) return;
     return ui.request('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/files/retention',
       { resource: item.resource, on: !item.retention.retained }).catch(ui.fail);
@@ -289,20 +267,16 @@ export default function (ui) {
   function lastFileKey(id) { return 'reading-file:' + id; }
 
   const filesState = {
-    topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
+    topic: null, roots: [],
     dirs: {}, dirReads: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
     preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
     filesLast: '', compare: '', compareBack: [], side: 'left', link: false, linkOffset: {}, linkViewers: {}, linkReady: {}, linkMuted: null, linkDeclined: false,
   };
 
   function resetTopic(topicId) {
-    if (overviewState.topicId !== topicId) resetOverview(topicId || '');
     cancelPreviewLocation();
     filesState.topic = topicId || null;
     filesState.roots = [];
-    filesState.rootsTopic = '';
-    filesState.rootsPromise = null;
-    filesState.rootsSeq++;
     filesState.dirs = {};
     filesState.dirReads = {};
     filesState.files = {};
@@ -328,23 +302,71 @@ export default function (ui) {
     return current;
   }
 
+  /* The roots of the topic in Files and the folders it lists, as the host pushes them (`works.roots` per topic,
+     `works.files` per folder, scoped by the query as queryScope keys it): each read once, then kept in step. */
+  const roots = ui.resource('works.roots', {
+    scoped: true,
+    key: function (r) { return r.root; },
+    read: function (id) { return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/roots'); },
+  });
+  roots.hold(function (id) { return id === filesState.topic; });
+  roots.on(function (list, _change, id) {
+    if (id !== filesState.topic) return;
+    filesState.roots = list.slice();
+    if (Array.isArray(filesState.dirs[''])) filesState.dirs[''] = rootRows(list);
+    ui.render();
+  });
+  function rootRows(list) { return list.map(function (r) { return { ...r, path: r.root + ':', fullPath: r.dir, dir: true }; }); }
+  function folderScope(id, dir) {
+    const { root, path } = parseKey(dir), query = new URLSearchParams();
+    if (path) query.set('dir', path);
+    query.set('id', id);
+    query.set('root', root);
+    return query.toString();
+  }
+  function folderOf(scope) {
+    const query = new URLSearchParams(scope);
+    return { id: query.get('id') || '', key: (query.get('root') || '0') + ':' + (query.get('dir') || '') };
+  }
+  const folders = ui.resource('works.files', {
+    scoped: true,
+    key: function (e) { return e.path; },
+    read: function (scope) {
+      const query = new URLSearchParams(scope), id = query.get('id') || '';
+      const params = new URLSearchParams({ root: query.get('root') || '0', dir: query.get('dir') || '' });
+      return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/files?' + params);
+    },
+  });
+  folders.hold(function (scope) {
+    const at = folderOf(scope);
+    return at.id === filesState.topic && at.key in filesState.dirs;
+  });
+  /* A folder listing pushed for one shown: taken as it is. An open file whose viewer changed (what the listing says
+     a viewer can do with it) is read again; nothing else is. */
+  folders.on(function (list, _change, scope) {
+    const at = folderOf(scope), dirs = filesState.dirs;
+    if (at.id !== filesState.topic || !(at.key in dirs) || filesState.dirReads[at.key]) return;
+    const before = Array.isArray(dirs[at.key]) ? dirs[at.key] : [];
+    dirs[at.key] = folderRows(at.key, list);
+    for (const entry of dirs[at.key]) {
+      const was = before.find(function (e) { return e.path === entry.path; });
+      if (was && filesState.files[entry.path] && JSON.stringify(was.capabilities) !== JSON.stringify(entry.capabilities)) fileRead(entry.path, true);
+    }
+    ui.render();
+  });
+  function folderRows(dir, list) {
+    const { root } = parseKey(dir);
+    return list.map(function (e) { return { ...e, path: root + ':' + e.path }; });
+  }
+
   function fetchRoots(topicId) {
     if (!topicId) return Promise.resolve([]);
     if (filesState.topic !== topicId) resetTopic(topicId);
-    if (filesState.rootsPromise && filesState.rootsTopic === topicId) return filesState.rootsPromise;
-    const seq = ++filesState.rootsSeq;
-    filesState.rootsTopic = topicId;
-    const promise = ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/roots').then(function (roots) {
-      if (filesState.topic === topicId && filesState.rootsSeq === seq) {
-        filesState.roots = Array.isArray(roots) ? roots : [];
-      }
-      return Array.isArray(roots) ? roots : [];
-    }, function (err) {
-      if (filesState.topic === topicId && filesState.rootsSeq === seq) filesState.rootsPromise = null;
-      throw err;
+    return roots.load(topicId).then(function () {
+      const list = roots.list(topicId);
+      if (filesState.topic === topicId) filesState.roots = list.slice();
+      return list;
     });
-    filesState.rootsPromise = promise;
-    return promise;
   }
 
   function parseKey(key) { const i = key.indexOf(':'); return { root: key.slice(0, i), path: key.slice(i + 1) }; }
@@ -357,13 +379,11 @@ export default function (ui) {
   function dirRead(dir, quiet, force) {
     const current = ensureTopic();
     if (!current || (!force && (filesState.dirs[dir] || filesState.dirReads[dir]))) return;
-    const { root, path } = parseKey(dir), dirs = filesState.dirs, dirReads = filesState.dirReads;
+    const dirs = filesState.dirs, dirReads = filesState.dirReads;
+    const scope = dir === '' ? '' : folderScope(current.id, dir);
     const read = dir === ''
-      ? fetchRoots(current.id).then(function (roots) {
-          return roots.map(function (r) { return { ...r, path: r.root + ':', fullPath: r.dir, dir: true }; });
-        })
-      : ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/files?' + new URLSearchParams({ root, dir: path }))
-          .then(function (list) { return list.map(function (e) { return { ...e, path: root + ':' + e.path }; }); });
+      ? fetchRoots(current.id).then(rootRows)
+      : (force ? folders.refresh(scope) : folders.load(scope)).then(function () { return folderRows(dir, folders.list(scope)); });
     dirReads[dir] = read;
     if (!Array.isArray(dirs[dir])) dirs[dir] = read;
     const isCurrent = function () { return filesState.dirs === dirs && dirReads[dir] === read; };
@@ -860,7 +880,6 @@ export default function (ui) {
       const key = treeKey(root, path);
       return key ? [{ key, next: nextPath && treeKey(root, nextPath) }] : [];
     });
-    const parents = new Set(changed.map(function (move) { return treeParent(move.key); }));
     const affected = function (key) {
       return changed.find(function (entry) { return key === entry.key || key.startsWith(entry.key + '/'); });
     };
@@ -873,11 +892,10 @@ export default function (ui) {
       if (match) return match.next ? match.next + key.slice(match.key.length) : '';
     };
     if (!changed.length && !Object.keys(filesState.files).some((key) => relocate(key) !== undefined)) return false;
-    /* Only a change that actually touches a mounted root refreshes the description, and even then
-       through the console's coalesced path rather than one GET per event. */
-    ui.refreshTopicAbout(current.id, { defer: true });
+    /* The listings come pushed; only those of a folder that moved or went away are dropped (an open one is read at
+       its new place). */
     for (const key of Object.keys(dirs)) {
-      if (parents.has(key) || relocate(key) !== undefined || (change.kind === 'retention' && affected(key))) {
+      if (relocate(key) !== undefined) {
         delete dirs[key];
         delete filesState.dirReads[key];
         delete loaded[key];
@@ -1143,51 +1161,17 @@ export default function (ui) {
     models,
     actions,
     events: {
+      /* The fact that a resource was made, changed, moved or removed: drafts, the selection, folds and open tabs
+         follow a move. What lists show comes pushed. */
       'resource.changed': function (change) {
         if (change?.kind === 'moved') ui.moveDocumentDrafts(change);
-        if (affects(change?.topicId, ui.topic())) markOverviewDirty();
         fileTreeChanged(change);
-      },
-      'works.viewers': function () {
-        markOverviewDirty();
-        const current = ui.topic();
-        if (current && ui.route().route === 'chat') {
-          const openFiles = new Set([filesState.filesPick, filesState.compare].filter(Boolean));
-          for (const key of Object.keys(filesState.files)) {
-            if (!openFiles.has(key)) delete filesState.files[key];
-          }
-          for (const key of openFiles) fileRead(key, true);
-          filesState.rootsPromise = null;
-          const loadedDirs = Object.keys(filesState.dirs).filter(function (k) { return k !== ''; });
-          ui.refreshTopicAbout(current.id, { defer: true });
-          if (filesState.dirs[''] !== undefined) dirRead('', true, true);
-          else fetchRoots(current.id).catch(function () {});
-          loadedDirs.forEach(function (dir) { dirRead(dir, true, true); });
-        }
-      },
-      'topic.updated': function (d) {
-        const current = ui.topic();
-        if (!current || !affects(d?.topic?.id, current)) return;
-        markOverviewDirty();
-        /* Root listings change only with the structure of this topic or an ancestor: a reference swap
-           (refsBefore) or a reparenting tree change. Direct references and plain touches never storm roots. */
-        const lineage = d.topic.id === current.id || ui.topicPath(current.id).some(function (t) { return t.id === d.topic.id; });
-        const structural = !!d.refsBefore || (!!d.tree && d.tree.oldParent !== d.topic.parentId);
-        if (lineage && structural && filesState.topic === current.id) {
-          filesState.rootsPromise = null;
-          delete filesState.dirs[''];
-          const loaded = ui.tree.loaded('hl-files');
-          if (loaded) delete loaded[''];
-          fetchRoots(current.id).then(function () { ui.render(); }, function () {});
-        }
       },
     },
     update() {
       for (const frame of previewPages.keys()) if (!frame.isConnected) previewDetach(frame);
-      flushOverview();
     },
     dispose() {
-      resetOverview('');
       cancelPreviewLocation();
       for (const frame of Array.from(previewPages.keys())) previewDetach(frame);
     },

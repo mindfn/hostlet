@@ -1,36 +1,32 @@
 export default function (ui) {
-  ui.registerMemberCredentials(() => ui.request('GET', '/api/keys'));
+  /* The keys domain as the host pushes it: the registered credentials, the owner's tier notes and the local logins,
+     each kept in step while the keys page or a quota panel shows them. */
+  const keyList = ui.resource('keys', { read: () => ui.request('GET', '/api/keys') });
+  const tierList = ui.resource('keys.tiers', { key: (row) => row.key, read: () => ui.request('GET', '/api/keys/tiers') });
+  const localList = ui.resource('keys.local_accounts', { key: (group) => group.key, read: () => ui.request('GET', '/api/keys/accounts/local') });
+  [keyList, tierList, localList].forEach(function (list) { list.hold(function () { return showingAccounts(); }); });
+  ui.registerMemberCredentials(() => keyList.load().then(() => keyList.list()));
   const t = ui.t;
   const models = {}, actions = {}, inputs = {}, changes = {};
   const membersSig = () => JSON.stringify(ui.members().map((m) => [m.id, m.adapter, m.key, m.options, m.env, m.enabled]));
   let accountsActive = false, memberSurfaceActive = false, keysLoading = true, keysError = '';
-  let localAccounts = [], localRead = 0, listedMembers = membersSig();
+  let localAccounts = [], listedMembers = membersSig();
 
-  let adapterRows = null, keys = [], tiers = null, adaptersRead = null, adaptersReadGen = -1, adaptersGen = 0, adaptersFailed = false;
-  function loadAdapters() {
-    if (adapterRows) return Promise.resolve(adapterRows);
-    if (!adaptersRead || adaptersReadGen !== adaptersGen) {
-      const gen = adaptersGen;
-      adaptersReadGen = gen;
-      adaptersRead = ui.request('GET', '/api/adapters').then(function (value) {
-        if (gen === adaptersGen) {
-          adapterRows = value;
-          adaptersFailed = false;
-        }
-        return value;
-      }, function (error) {
-        if (gen === adaptersGen) adaptersFailed = true;
-        throw error;
-      }).finally(function () {
-        if (adaptersReadGen === gen) adaptersRead = null;
-      });
-    }
-    return adaptersRead;
-  }
-  function invalidateAdapters() {
-    adapterRows = null;
+  let adapterRows = null, keys = [], tiers = null, adaptersFailed = false;
+  /* The clients the host supports: the console's shared resource, pushed when they change. */
+  const adapterList = ui.resource('adapters');
+  adapterList.on(function (items) {
+    if (!adapterList.ready()) return;
+    const known = !!adapterRows;
+    adapterRows = items;
     adaptersFailed = false;
-    adaptersGen++;
+    if (known) syncQuotaTargets();
+  });
+  function loadAdapters() {
+    return adapterList.load().then(function () { return adapterRows; }, function (error) {
+      adaptersFailed = true;
+      throw error;
+    });
   }
 
   const quotaStore = ui.keyed('quota'), wanted = new Map(), pending = new Map(), observed = new Map();
@@ -46,12 +42,14 @@ export default function (ui) {
     const at = statusQueue.indexOf(job);
     if (at >= 0) statusQueue.splice(at, 1);
   }
-  function cancelCredentialStatus(id, clear) {
+  /* A status row (asked for or pushed) as the row shows it: a client that cannot tell is that row's error. */
+  function statusEntry(row) { return row.error ? { error: row.error } : Object.assign({ ready: true }, row); }
+  function cancelCredentialStatus(id, clear, value) {
     const job = statusJobs.get(id);
     if (job) {
       removeQueuedStatus(job);
       job.controller.abort();
-      job.resolve(null);
+      job.resolve(value ?? null);
       statusJobs.delete(id);
     }
     if (clear) statusStore.delete(id);
@@ -97,7 +95,7 @@ export default function (ui) {
       const result = await readCredentialStatusAt(id, AbortSignal.any([controller.signal, timeout]));
       const current = statusJobs.get(id) === job && !controller.signal.aborted && !timeout.aborted;
       if (current) {
-        statusStore.set(id, Object.assign({ ready: true }, result));
+        statusStore.set(id, statusEntry(result));
         syncQuotaTargets();
       }
       job.resolve(current ? result : null);
@@ -118,6 +116,18 @@ export default function (ui) {
     Array.from(statusJobs.keys()).forEach(function (id) { if (!valid.has(id)) cancelCredentialStatus(id, true); });
     statusStore.keys().forEach(function (id) { if (!valid.has(id)) statusStore.delete(id); });
     keys.forEach(function (k) { if (k.adapter || apiKeyHasAgent(k.id)) void requestCredentialStatus(k.id, false); });
+  }
+  /* The host pushes the statuses consoles asked for when a login, the clients loaded or a key's users change: a row
+     shown here takes it at once (a read still on its way is dropped); one not shown is not taken. */
+  function statusPushed(change) {
+    if (change?.op === 'remove') (change.ids || []).forEach(function (id) { if (statusStore.peek(id)) cancelCredentialStatus(id, true); });
+    else (change?.items || []).forEach(function (row) {
+      if (!statusStore.peek(row.id) && !statusJobs.has(row.id)) return;
+      cancelCredentialStatus(row.id, false, row);
+      statusStore.set(row.id, statusEntry(row));
+    });
+    syncQuotaTargets();
+    ui.drawSoon();
   }
   function credentialStatus(id) { return statusStore.get(id); }
   function credentialStatusPeek(id) { return statusStore.peek(id); }
@@ -213,7 +223,9 @@ export default function (ui) {
         snapshot = await request(statePath);
       }
       const target = wanted.get(rep.id);
-      if (!job.changed && pending.get(rep.id) === job && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) {
+      const held = quotaStore.peek(rep.id);
+      const older = held?.fingerprint === job.fingerprint && held.updatedAt != null && snapshot.updatedAt != null && snapshot.updatedAt < held.updatedAt;   /* a push already showed newer */
+      if (!older && !job.changed && pending.get(rep.id) === job && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) {
         setQuotaEntry(rep, job.fingerprint, { id: snapshot.id, windows: snapshot.windows, updatedAt: snapshot.updatedAt, failure: snapshot.failure, refreshing: snapshot.refreshing, pending: false });
       }
       settleJob(job, snapshot.windows);
@@ -235,14 +247,31 @@ export default function (ui) {
       pumpQuota();
     }
   }
-  function quotaChanged(data) {
-    wanted.forEach(function (target, id) {
-      if (data?.name && data.name !== target.rep.adapter) return;
+  /* Read again everything shown (after a reconnect, which may have missed pushes). */
+  function quotaChanged() { wanted.forEach(function (target) { rereadQuota(target.rep); }); }
+  /* A read already sent may answer from before the change: it is sent again once it returns. */
+  function rereadQuota(rep) {
+    const job = pending.get(rep.id);
+    if (job) job.changed = job.started;
+    else enqueueQuota(rep);
+  }
+  /* The host pushes each account's quota state in the shape the state query returns: a probe starting or settling
+     is shown as it comes; a result it dropped (a credential or provider changed) is asked for again; an account it
+     has nothing for and nothing is shown for needs no read. */
+  function quotaPushed(change) {
+    const rows = change?.op === 'upsert' || change?.op === 'replace' ? change.items : [];
+    const gone = new Set(change?.op === 'remove' ? change.ids : []);
+    wanted.forEach(function (target) {
       const known = quotaState(target.rep);
-      if (data?.id && known?.id && data.id !== known.id) return;
-      const job = pending.get(id);
-      if (job) job.changed = job.started;
-      else enqueueQuota(target.rep);
+      if (!known?.id) return;
+      const row = rows.find(function (one) { return one.id === known.id; });
+      if (row) {
+        if (row.updatedAt != null && known.updatedAt != null && row.updatedAt < known.updatedAt) return;
+        setQuotaEntry(target.rep, known.fingerprint, { windows: row.windows, updatedAt: row.updatedAt, failure: row.failure, refreshing: row.refreshing });
+        ui.drawSoon();
+      } else if (gone.has(known.id) || (change?.op === 'replace' && (known.updatedAt != null || known.refreshing))) {
+        rereadQuota(target.rep);   /* what is shown is no longer held by the host */
+      }
     });
   }
   function clearQuota(id) { quotaStore.delete(id); wanted.delete(id); cancelJob(pending.get(id)); }
@@ -369,10 +398,8 @@ export default function (ui) {
 
   const showingAccounts = () => document.visibilityState !== 'hidden' && (ui.shown('keys') || quotaPanelShown());
 
-  async function readLocalAccounts() {
-    const reading = ++localRead;
-    const rows = await ui.request('GET', '/api/keys/accounts/local');
-    if (ui.signal.aborted || reading !== localRead) return;
+  /* A member that moves to another local login no longer shows the old login's quota. */
+  localList.on(function (rows) {
     const previous = new Map(localAccounts.flatMap(group => group.members.map(id => [id, group.key])));
     for (const group of rows) {
       for (const id of group.members) {
@@ -380,40 +407,25 @@ export default function (ui) {
       }
     }
     localAccounts = rows;
-    return true;
-  }
-
-  async function refreshLocalAccounts() {
-    if (!showingAccounts() || !(await readLocalAccounts())) return;
-    if (!ui.signal.aborted && showingAccounts()) {
-      syncQuotaTargets();
-      ui.render();
-    }
-  }
-
-  async function readStaticKeys() {
-    const rows = await ui.request('GET', '/api/keys');
-    if (ui.signal.aborted) return;
+    if (!ui.signal.aborted && showingAccounts()) syncQuotaTargets();
+    ui.render();
+  });
+  keyList.on(function (rows) {
     keys = rows;
+    if (!keyList.ready()) return;
     startCredentialStatuses();
     if (showingAccounts()) syncQuotaTargets();
     ui.render();
-  }
-  async function readTiers() {
-    const rows = await ui.request('GET', '/api/keys/tiers');
-    if (ui.signal.aborted) return;
-    tiers = rows || {};
+  });
+  tierList.on(function (rows) {
+    if (!tierList.ready()) return;
+    tiers = Object.fromEntries(rows.map(function (row) { return [row.key, row.tier]; }));
     ui.render();
-  }
-  async function readKeys() {
-    void readTiers().catch(function () {});
-    void readLocalAccounts().then(function (changed) {
-      if (changed && showingAccounts() && !ui.signal.aborted) {
-        syncQuotaTargets();
-        ui.render();
-      }
-    }).catch(function () {});
-    await readStaticKeys();
+  });
+  function readKeys() {
+    void tierList.load().catch(function () {});
+    void localList.load().catch(function () {});
+    return keyList.load();
   }
 
   async function readQuotaAccounts() {
@@ -422,6 +434,11 @@ export default function (ui) {
     ui.render();
     try {
       await readKeys();
+      /* Opening again: the list is still held, the statuses (dropped while nothing showed them) are asked for. */
+      if (!ui.signal.aborted && showingAccounts()) {
+        startCredentialStatuses();
+        syncQuotaTargets();
+      }
     } catch (failure) {
       if (!ui.signal.aborted) keysError = failure.message;
     } finally {
@@ -560,24 +577,17 @@ actions.hlKeyQuotaRefresh = function (d) {
   ui.render();
   return req;
 };
-function hlAccountRefresh(id) {
-  clearQuota(id);
-  ui.members().forEach(function (m) { if (m.key === id) clearQuota(m.id); });
-  if (!showingAccounts() || !id) return Promise.resolve(syncQuotaTargets());
-  return requestCredentialStatus(id, true).then(function () { syncQuotaTargets(); });
-}
 async function hlAccountTerminal(account) {
   const terminal = await ui.request('POST', '/api/keys/' + account.id + '/login', {});
   const title = t('loginTitle', account.name);
   const command = { path: terminal.path, title: title, onExit: async function (frame) {
     if (frame.code !== 0 || frame.signal || ui.dialogState()?.commandTerminal !== command) return;
     // Verifying a finished login belongs to the terminal, not the visibility-scoped row queue.
+    // The row itself takes the status the host pushes once the login ends.
     const status = await readCredentialStatusAt(account.id, AbortSignal.timeout(15_000)).catch(function () { return null; });
     if (!status?.loggedIn || ui.signal.aborted || ui.dialogState()?.commandTerminal !== command) return;
     ui.closeDialog();
     ui.toast(t('loginSaved', account.name));
-    // A concurrent login-change push may already be refreshing this row.
-    if (!statusJobs.has(account.id)) void hlAccountRefresh(account.id).catch(ui.fail);
   } };
   ui.dialog({ title: title, layout: 'viewport', text: account.dir && t('loginDir', account.dir),
     commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
@@ -658,7 +668,6 @@ actions.hlAccountAdd = async function () {
       if (token) body.token = token;
       return (async function () {
         const account = await ui.request('POST', '/api/keys/accounts', body);
-        await readKeys();
         if (method && method.token) ui.toast(t('tokenSaved', account.name));
         else await hlAccountTerminal(account).catch(ui.fail);
       })();
@@ -677,7 +686,6 @@ actions.hlAccountToken = function (d) {
     return (async function () {
       await ui.request('POST', '/api/keys/' + account.id + '/token', { token: token });
       setRowError(account.id, '');
-      void requestCredentialStatus(account.id, true);
       ui.toast(t('tokenSaved', account.name));
     })();
   } });
@@ -707,7 +715,6 @@ actions.hlAccountLogout = function (d) {
     on: async function () {
       const result = await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
       setRowError(account.id, '');
-      void requestCredentialStatus(account.id, true);
       if (result?.warning) ui.toast(result.warning);
     } });
 };
@@ -720,12 +727,7 @@ actions.hlAccountTier = function (d) {
     const tier = ui.val('hl-account-tier');
     return (async function () {
       const result = await ui.request('POST', '/api/keys/tiers', { key: d.key, tier: tier });
-      const next = { ...tiers };
-      if (result.tier) next[d.key] = result.tier;
-      else delete next[d.key];
-      tiers = next;
       ui.toast(t(result.tier ? 'tierSaved' : 'tierCleared'));
-      ui.render();
     })();
   } });
 };
@@ -741,10 +743,7 @@ actions.hlKeyEdit = function (d) {
     on: function () {
       const name = ui.val('hl-key-name'), secret = ui.val('hl-key-secret'); if (!name || (!cur && !secret)) return false;
       const body = { name: name, protocol: ui.val('hl-key-protocol'), endpoint: ui.val('hl-key-endpoint') }; if (cur) body.id = cur.id; if (secret) body.apiKey = secret;
-      return ui.save(ui.request('POST', '/api/keys', body).then(function (key) {
-        ui.members().forEach(function (member) { if (member.key === key.id) clearQuota(member.id); });
-        return readKeys();
-      }));
+      return ui.save(ui.request('POST', '/api/keys', body));
     } });
 };
 actions.hlKeyTry = function (d) {
@@ -769,8 +768,6 @@ actions.hlKeyRemove = function (d) {
       const result = await ui.request('DELETE', '/api/keys/' + d.id);
       setRowError(d.id, '');
       clearQuota(d.id);
-      ui.members().forEach(function (member) { if (member.key === d.id) clearQuota(member.id); });
-      await readKeys().catch(ui.fail);
       if (result?.warning) ui.toast(result.warning);
     } });
 };
@@ -824,13 +821,7 @@ actions.hlKeyRemove = function (d) {
     memberSurfaceActive = memberOpen;
     if (!accountsOpen) cancelAllCredentialStatuses(true);
     if (opening) void readQuotaAccounts().catch(ui.fail);
-    else if (membersChanged && accountsOpen) {
-      void refreshLocalAccounts().catch(ui.fail);
-      keys.forEach(function (k) { if (k.protocol) {
-        if (apiKeyHasAgent(k.id)) void requestCredentialStatus(k.id, true);
-        else cancelCredentialStatus(k.id, true);
-      } });
-    }
+    else if (membersChanged && accountsOpen && keyList.ready()) startCredentialStatuses();   /* a key an agent now uses shows its status */
     syncQuotaTargets();
   }
 
@@ -843,25 +834,13 @@ actions.hlKeyRemove = function (d) {
       cancelAllCredentialStatuses(true);
     },
     events: {
-      'members.quota_changed': quotaChanged,
-      'push.connected': () => quotaChanged(),
-      'config.changed': () => void refreshLocalAccounts().catch(ui.fail),
-      'plugin.changed': function () {
-        invalidateAdapters();
-        cancelAllCredentialStatuses(true);
-        if (showingAccounts()) void readKeys().catch(ui.fail);
-        else syncQuotaTargets();
+      'adapters.quota': quotaPushed,
+      'keys.status': statusPushed,
+      /* A reconnect may have missed pushes: what is shown is asked for again. */
+      'push.connected': function () {
+        quotaChanged();
+        if (showingAccounts()) statusStore.keys().forEach(function (id) { void requestCredentialStatus(id, true); });
       },
-      'keys.login_changed': function (d) {
-        void hlAccountRefresh(d?.id).catch(ui.fail);
-      },
-      'keys.tiers_changed': function (d) {
-        const next = { ...tiers };
-        if (d?.tier) next[d.key] = d.tier;
-        else if (d?.key) delete next[d.key];
-        tiers = next;
-        ui.render();
-      }
     },
     actions, inputs, changes, models,
   };

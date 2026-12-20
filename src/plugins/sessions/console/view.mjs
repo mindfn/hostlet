@@ -3,7 +3,7 @@ export default function (ui) {
   const models = {}, actions = {}, inputs = {}, changes = {};
   const t = ui.t;
   const state = {
-    topicId: '', data: null, dirty: true, seq: 0,
+    topicId: '', data: null,
     selectionGen: 0, opSeq: 0, op: null,
     memberId: '', cwd: '', cwdTouched: false, sessionId: '',
     error: '',
@@ -66,11 +66,24 @@ export default function (ui) {
     }
   }
 
+  /* The topic's adoptable sessions, as the host pushes them per topic (who can adopt, their current session, the
+     topic's folders and what was last looked for): read once for a topic, then kept in step. */
+  const views = ui.resource('topic.sessions', {
+    scoped: true, key: function () { return 'view'; },
+    read: function (topicId) { return ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/sessions').then(function (data) { return [data]; }); },
+  });
+  views.hold(function (topicId) { return topicId === ui.topic()?.id && (ui.shown('run') || ui.popIsOpen(POPUP)); });
+  views.on(function (items, _change, topicId) {
+    if (!items[0] || !sameTopic(topicId)) return;
+    state.data = items[0];
+    syncSelection(state.data);
+    ui.render();
+  });
+  /* Shown for a topic: what is held for it (asked for once if it is not held yet). */
   function load(topicId) {
     if (!topicId || ui.topic()?.id !== topicId) return;
     const topicChanged = state.topicId !== topicId;
     state.topicId = topicId;
-    state.dirty = false;
     if (topicChanged) {
       state.data = null;
       state.memberId = '';
@@ -78,22 +91,15 @@ export default function (ui) {
       resetDraft();
       if (ui.popIsOpen(POPUP)) ui.closePop(POPUP, true);
     }
-    const seq = ++state.seq;
-    return ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/sessions').then(function (data) {
-      if (seq !== state.seq || !sameTopic(topicId)) return;
+    return views.load(topicId).then(function () {
+      const data = views.list(topicId)[0];
+      if (!data || !sameTopic(topicId) || data === state.data) return;
       state.data = data;
       syncSelection(data);
       ui.render();
     }, function (err) {
-      if (seq !== state.seq || !sameTopic(topicId)) return;
-      ui.fail(err);
+      if (sameTopic(topicId)) ui.fail(err);
     });
-  }
-
-  function markDirty() {
-    state.dirty = true;
-    const id = ui.topic()?.id;
-    if (id && (ui.shown('run') || ui.popIsOpen(POPUP))) load(id);
   }
 
   function currentData() {
@@ -132,9 +138,8 @@ export default function (ui) {
     ui.render();
     return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/find', { memberId: member.id, cwd: dir })
       .then(function () {
-        finishOp(scope);
-        if (!sameSelection(scope)) return;
-        return load(scope.topicId);
+        finishOp(scope);   /* what was found comes back pushed */
+        if (sameSelection(scope)) ui.render();
       }, function (err) {
         finishOp(scope);
         if (!sameSelection(scope)) return;
@@ -164,8 +169,7 @@ export default function (ui) {
           state.error = '';
           ui.closePop(POPUP, true);
         }
-        if (!sameTopic(scope.topicId)) return;
-        return load(scope.topicId);
+        if (sameTopic(scope.topicId)) ui.render();
       }, function (err) {
         finishOp(scope);
         if (!sameSelection(scope)) return;
@@ -177,7 +181,7 @@ export default function (ui) {
   models.hlSessionsRun = function () {
     const id = ui.topic()?.id || '';
     if (!id) return { visible: false };
-    if (state.topicId !== id || (state.dirty && ui.shown('run'))) load(id);
+    if (state.topicId !== id) load(id);
     const data = currentData();
     return { visible: !!(data && data.members.length) };
   };
@@ -194,6 +198,7 @@ export default function (ui) {
     const adoptingInput = op?.kind === 'adoptInput';
     const adoptingId = op?.kind === 'adoptRow' ? op.sessionId : '';
     const busy = !!op;
+    const memberName = ui.member(member.id)?.name || member.id;   /* names come from the members resource */
     const foundRows = found ? found.sessions.map(function (s) {
       return {
         id: 's:' + s.id,
@@ -201,7 +206,7 @@ export default function (ui) {
         memberId: found.memberId,
         sessionId: s.id,
         sub: [s.title && s.id, s.cwd, s.updatedAt ? new Date(s.updatedAt).toLocaleString() : ''].filter(Boolean).join('　· '),
-        state: s.topicId ? t('inTopic', s.topicTitle || s.topicId) : s.held ? (s.held.pid ? t('heldPid', s.held.pid) : t('held')) : '',
+        state: s.topicId ? t('inTopic', ui.topicById(s.topicId)?.title || s.topicId) : s.held ? (s.held.pid ? t('heldPid', s.held.pid) : t('held')) : '',
         canAdopt: !s.topicId,
         busy: adoptingId === s.id,
         disabled: busy,
@@ -218,13 +223,13 @@ export default function (ui) {
       memberId: member.id,
       memberHint: member.sessionId ? t('hasSession', member.sessionId) : t('noSession'),
       cwd: state.cwd,
-      cwdHelp: t('cwdHelp', member.name),
+      cwdHelp: t('cwdHelp', memberName),
       hasMultiDirs: dirs.length > 1,
       hasFound: !!found,
       foundRows,
       foundEmpty: found ? t('foundEmpty', found.cwd) : '',
       sessionId: state.sessionId,
-      idHelp: t('idHelp', member.name),
+      idHelp: t('idHelp', memberName),
     };
   };
 
@@ -317,8 +322,7 @@ export default function (ui) {
     state.error = '';
     return ui.request('DELETE', '/api/topics/' + encodeURIComponent(id) + '/sessions/found')
       .then(function () {
-        if (!sameSelection(scope)) return;
-        return load(scope.topicId);
+        if (sameSelection(scope)) ui.render();
       }, function (err) {
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
@@ -328,26 +332,6 @@ export default function (ui) {
 
   return {
     models, actions, inputs, changes,
-    events: {
-      'topic.updated': markDirty,
-      /* The pushed participants carry each member's current session: patch it into what this page holds. */
-      participants(change) {
-        const id = ui.topic()?.id;
-        if (!id || !change || change.scope !== id || change.op !== 'replace' || !state.data || !sameTopic(id)) return;
-        const current = new Map((change.items || []).map((p) => [p.memberId, p.sessionId ?? null]));
-        let touched = false;
-        const members = state.data.members.map((m) => {
-          const sessionId = current.get(m.id) ?? null;
-          if (sessionId === m.sessionId) return m;
-          touched = true;
-          return { ...m, sessionId };
-        });
-        if (!touched) return;
-        state.data = { ...state.data, members };
-        syncSelection(state.data);
-        ui.render();
-      },
-    },
     update() {
       const id = ui.topic()?.id || '';
       if (!id) {
@@ -356,7 +340,7 @@ export default function (ui) {
         if (ui.popIsOpen(POPUP)) ui.closePop(POPUP, true);
         return;
       }
-      if ((ui.shown('run') || ui.popIsOpen(POPUP)) && (state.topicId !== id || state.dirty)) load(id);
+      if (ui.shown('run') || ui.popIsOpen(POPUP)) load(id);
     },
     dispose() {
       state.selectionGen++;

@@ -112,7 +112,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明全部 5 个能力组及其基数：`adapte
 - `schedule.clear_pending({ topicId })`（`DELETE /api/schedule/topics/:topicId/pending`）可在主题仍活跃时执行同样的取消，返回 `{ tasks, reminders }` 两项本次取消数量。操作只作用于指定主题。成员直接清理本人创建的项，跨主题沿用宿主审批规则，机主可清该主题所有待触发项。
 - 每次调用开始时写一条记录，结束后用同一编号追加结果。「任务」区显示运行状态及下次时间，选中日期的列表只展示已结束的运行，可打开操作返回的地址。后台命令的退出和输出在「执行」里查看。重启后尚无结果的调用显示「宿主重启，操作中断」。
 - 自动调用失败时记录原因并按任务键（`schedule:<id>`）覆盖更新机主通知：对于网络抖动、外部超时或插件重载窗口短暂缺失接口（HTTP 404）等偶发运行错误，周期任务保持启用（`enabled: true`）并在后续任一次执行成功时自动清零连续失败计数与该通知；仅当遇到不可自愈的永久配置/权限错误（主题已删除或归档、创建者或提醒收件人已移除/停用/不在主题、权限/插件未启用 403、参数校验 `ArgsError`），或非永久错误连续失败达到 5 次时，才自动停用周期任务并通知已停用（连续失败计数仅保存在内存中，宿主重启或 `schedule` 插件重载后从 0 重新计数）。手动执行可试跑停用的任务，保留原有规则、开关和下次时间；重新启用或保存任务时清零失败计数并撤回旧通知。
-- 插件声明依赖 `schedule` 服务，通过 `schedule.register` 按键登记全局任务，并用 `ctx.effect` 随启停撤销登记。恢复时沿用保存的执行规则和开关。任务变更和调用状态通过 `schedule.changed` 更新控制台。
+- 插件声明依赖 `schedule` 服务，通过 `schedule.register` 按键登记全局任务，并用 `ctx.effect` 随启停撤销登记。恢复时沿用保存的执行规则和开关。控制台看到的任务列表、日历各天计数和某一天的明细分别按查询推送成带范围的集合 `schedule.tasks`、`schedule.days`、`schedule.day`（范围是按键名排序、去掉空值的查询参数，与查询返回同形）；任务、执行记录或日程事项变化，或相关主题改名、移动时，宿主重算控制台持有的每个范围并只推送有变化的。Clay (@claude)。
 - 数据文件是 `plugins/schedule/tasks.json` 和 `runs.jsonl`。
 - `/api/schedule/tasks`、`/api/schedule/day` 与 `/api/schedule/days` 支持按归属主题和关键字查询。成员可查看自己在当前主题约定的任务和记录。全局页 `#schedule` 与主题工作台使用同一套视图，展示说明、引用、日历和运行结果；日历格的数字是当天还会执行的已启用任务个数（同一任务一天只算一次）。
 
@@ -167,7 +167,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明全部 5 个能力组及其基数：`adapte
 
 - `plugin.changed` 带 `{ name, kind }`。热重载只为被重载的插件发一次 `reloaded`。管理器的 `starting`、`started`、`failed` 和 `stopped` 状态用于插件清单。唯一能力组的实现在就绪阶段失败时，管理器按启动时的顺序选取未失败的替补，只为新启用的替补执行就绪回调。所有就绪回调结束后，管理器一次性发布 `plugins.settled`，载荷为 `{ failed: [{ name, error }] }`，包含包读取失败。运维插件按失败项写通知。Dex (@codex)
 - 从 `ctx.get` 取核心服务。用 `ctx.when(name, use)` 绑定其他插件的服务。提供者启动成功后运行回调，回调返回的撤销函数以及经上下文登记的副作用在任一方停用时撤回，服务回来后自动重新登记。只需在操作中读取一次时，用 `ctx.when(name)` 获取当前服务，缺席时返回 `undefined`。缺少服务只影响相关功能。Dex (@codex)
-- `skills.changed` 与 `mcp.changed` 带名称、变更类型及适用的主题编号。主题编号省略时适用于全局来源。默认开关用 `switched` 携带 `on`，主题开关用 `overridden` 携带 `on`，其中 `null` 表示恢复继承。来源选择用 `selected` 携带 `choice`，Skill 还携带 `place`，清除选择时 `choice` 为 `null`。Skill 安装或覆盖成功时发布 `installed`。外部 MCP 管理发布 `added`、`updated`、`removed`。控制台订阅以更新扩展清单及受影响主题的配置。Skill 文件及继承来源在读取时解析，空闲实例接下一轮时核对。三类事件均通过 `hostlet/sdk` 的 `Events` 导出。
+- `skills.changed` 与 `mcp.changed` 带名称、变更类型及适用的主题编号。主题编号省略时适用于全局来源。默认开关用 `switched` 携带 `on`，主题开关用 `overridden` 携带 `on`，其中 `null` 表示恢复继承。来源选择用 `selected` 携带 `choice`，Skill 还携带 `place`，清除选择时 `choice` 为 `null`。Skill 安装或覆盖成功时发布 `installed`。外部 MCP 管理发布 `added`、`updated`、`removed`。这两类事件只在宿主内发出；控制台看到的扩展清单（`mcp`、按主题的 `skills`）和各主题的来源（`mcp.sources`、`skills.conflicts`）是按查询推送的视图，宿主在这些事件、插件或主题变化时重算并推送，推送视图只读现状，来源卡片和过期选择只在查询时整理。Clay (@claude)。Skill 文件及继承来源在读取时解析，空闲实例接下一轮时核对。三类事件均通过 `hostlet/sdk` 的 `Events` 导出。
 
 ### 4.2 一个插件的形状
 
@@ -194,8 +194,9 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 - 内置模块和插件用同一个 `pdlRegister(片段, 插件)` 登记，写进同一批视图、入口、弹窗、插槽表。
 - `pdlUnregister(插件)` 按片段逐项撤掉。
 - 插件管理器按 `plugin.yaml` 的 `console` 目录登记 PDL 片段。控制台恢复时，管理器为已启动的插件重新登记。运行时组合片段的插件可使用 `console.register(pluginId, fragment)`，将注销函数交给 `ctx.effect`，并在 `console.ready` 时重新登记。
-- `GET /api/console/pdl` 取索引，包括 `topicViews`、视图壳、图标、文案、行模板、插入点、模板和替换宿主块所需的组件。`GET /api/console/pdl/:plugin` 取完整视图、弹窗、请求和延迟加载的组件。装卸和重载发 `console.pdl.changed { plugin }`，浏览器按登记版本更新。
-- `topicViews` 声明视图 ID 和可放的位置，供主题呈现选择器和工作台工具菜单使用。片段的整页视图可声明 `route`、`space` 和 `item: true`，以 `#<route>/<item>` 打开条目。声明式请求走 `/api/plugins/<plugin>/<path>`。浏览器按主题保留视图状态，声明 `invalidateOn` 可让读取跟随 SSE 更新。
+- `GET /api/console/pdl` 取索引：每个启用插件一行 `{ plugin, revision, ... }`，包括 `topicViews`、视图壳、图标、文案、行模板、插入点、模板和替换宿主块所需的组件。`GET /api/console/pdl/:plugin` 取完整视图、弹窗、请求和延迟加载的组件。索引按集合 `console.pdl` 推送（装卸和重载时 upsert/remove 对应的行），浏览器按行里的版本更新。
+- `topicViews` 声明视图 ID 和可放的位置，供主题呈现选择器和工作台工具菜单使用。片段的整页视图可声明 `route`、`space` 和 `item: true`，以 `#<route>/<item>` 打开条目。声明式请求走 `/api/plugins/<plugin>/<path>`。浏览器按主题保留视图状态。声明 `pushed: "<事件>"` 的读取是插件按查询推送的视图：插件用带范围的集合推送，范围是 `queryScope(查询参数)`（按键名排序、去掉空值），集合只有一行即视图本身；控制台读一次后直接采用推送，只在断线重连后再读，写操作后也不重读。声明 `invalidateOn` 的读取则在这些事件到来时重读。Clay (@claude)。
+- 控制台外观和站内链接名称也是推送即数据。保存的主题文档按单行集合 `console.themes` 推送（即 `GET /api/console/themes` 的结果），主题包按集合 `console.theme_packs` 推送（同 id 重装照样 upsert，正在用它的页面重载）；主题视图文件变化时推送整份视图 `topic.view`（范围是主题）。链接名称（`POST /api/console/reference-labels`）由宿主记住机主页面问过的地址（最多 5000 个），所指的主题改名或进出垃圾桶、消息增改删、成员变化或 `address.changed` 时重算，变了的按 `address.labels` 行 `{address, label}` 推送，`label` 为 `null` 表示已不可见；页面只在重连后重读。宿主不再向控制台转发任何内部事件。Clay (@claude)。
 - 可按主题关闭的插件所登记的 `topicViews`，在控制台索引里带有宿主生成的 `pluginCap`。主窗口和工作台按当前主题同时判断这个开关与视图自身的 `cap`。
 - 内置与插件主题视图通过同一个 `registerView` 登记标识、PDL 视图、标题、图标及放置位置。工作台视图可声明 `defaultPanelTab: true` 加入默认布局，个人已选择的布局按原选择打开。主窗口和工作台查询这份登记。文件及网页临时页签也登记在此，主题切换时撤下。栏宽与滚动由 `panes` 组件声明，文档能力与选区地址由原件查看器提供。
 - 视图块可以传入显式数据以复用已登记的视图。组件和动作照常随视图所属的插件按需加载。
@@ -204,7 +205,8 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 - `pdl.json` 用 `provides` 声明伴随模块登记的可选能力。成员表单读取凭据时，只加载声明了 `memberCredentials` 的片段。
 - `nav.settings` 和 `nav.workspace` 是普通入口插槽；插件 insert 可加入设置页入口或工作台操作。`inbox` 用 `nav.workspace` 提供角标入口，并声明自己的抽屉和动作；停用时一并撤销。
 - `member.edit.fields` 是普通 source-list 插槽；来源声明 `vm` 后，成员编辑框以该框稳定的 `{ member }` 上下文调用它取得稳定的可变字段数组，字段可带 `save(value)`，父级成员保存成功后只写已改字段，成功写入更新 `original`，插件卸下来源撤出且不单独注册保存路径。
-- 控制台片段可用 `documentTools` 声明同源模块、选区动作及支持的引用类型。阅读、文件树和内置产物查看器提供当前文档的来源、范围定位、回跳和事件流。查看器在读取原文前，请已登记的模块按引用编号提供当前来源和定位。模块在离开文档、停用插件或更换版本时撤下。
+- 控制台片段可用 `documentTools` 声明同源模块、选区动作及支持的引用类型。阅读、文件树和内置产物查看器提供当前文档的来源、范围定位、回跳、事件流和按编号查成员或机主（`member(id)`，随 `members`、`owner` 推送更新）。查看器在读取原文前，请已登记的模块按引用编号提供当前来源和定位。模块在离开文档、停用插件或更换版本时撤下。
+- 工作台的产物概览、文件树的根目录和各文件夹列表按查询推送：`works`（范围是主题，即 `GET /api/topics/:id/works` 的行）、`works.roots`（范围是主题）、`works.files`（范围是 `queryScope({id, root, dir})`，即 `GET /api/topics/:id/files` 的行）。宿主在资源变化、主题改名或移动或进出垃圾桶、目录引用变化、查看器增减时，只重算受影响的范围（文件按路径落在哪些已打开的文件夹，概览按本主题、祖先和所引用的主题），主题已删时推空列表。`resource.changed` 仍推给控制台，但只作为「某资源新建、改动、移动或删除」的事实：草稿、选中、展开和页签跟着移动，打开中的文档正文由持有它的页面按需重读（正文体量不定，不走推送）；列表类不因它重读。打开中的文件只在推送的列表行里查看器能力变化时重读。Clay (@claude)。
 
 `list`、`tree`、`stream` 与 `ticks` 统一经引擎行级单元机制（`engine/units.js`）依据稳定键复用节点，行读取的依赖变化时可单独重算；需要首屏分批的列表通过 `progressive` 选项启用键级渐进补齐。声明式请求返回含唯一 `id` 的数组时，控制台自动登记各行的变更。视图模型也可用 `pdlKeyedList(keys, readItem)` 懒读各行，`readItem` 依赖的数据必须经 `pdlKeyed` 通知变更或已登记为可比较的读取。普通数组继续由视图模型比较兜底。新增键级来源的浏览器验收开启 `pdlUnitsVerify(true)`，逐行核对已挂载数据。Dex (@codex) / Pollux (@agy)
 
@@ -319,7 +321,7 @@ Node 的 ESM 模块加载后不能真正从内存里卸掉。卸载是撤销注�
 
 跨主题开新任务时省略 `replyTo`，消息落在目标主题主线。交回结果或继续讨论时，`replyTo` 填目标主题中要回复的消息编号，楼归属由回复链推导。发送入口拒绝错题、已删除或发送者不可见的消息，两端均不写入。选收件人前取本次投递与目标楼主可见范围的交集，目标正文和来源回执共用此范围。`fromThread` 只指定来源回执的位置。—— Dex (@codex)
 
-收件箱插件提供 `channel.inbox`（`GET /api/inbox`），从逐条待读记录中读取机主可见的消息。成员调用时还需有权读取该消息。`channel.inbox_read`（`POST /api/inbox/read`）把当时仍待读的可见消息逐条标为已读，不推进任何主题的频道游标，之后到达的消息照常待读。浏览器首连或重连事件流时，插件经 `push.connected` 向该连接单点补发 `inbox.changed` 快照，并在未读、归档、删除、成员或插件状态变化时广播最新列表；停用时清空已连接控制台并撤回接口，控制台不主动请求 `GET /api/inbox`。插件停用期间，频道继续记录投递与已读。
+收件箱插件提供 `channel.inbox`（`GET /api/inbox`），从逐条待读记录中读取机主可见的消息。成员调用时还需有权读取该消息。`channel.inbox_read`（`POST /api/inbox/read`）把当时仍待读的可见消息逐条标为已读，不推进任何主题的频道游标，之后到达的消息照常待读。浏览器首连或重连事件流时，插件经 `push.connected` 向该连接单点补发集合 `inbox` 的整份列表（`{op:'replace', items}`，行即 `GET /api/inbox` 的结果），并在未读、归档、删除、成员或插件状态变化时广播最新列表；停用时清空已连接控制台并撤回接口，控制台不主动请求 `GET /api/inbox`。插件停用期间，频道继续记录投递与已读。
 
 ### 5.6 回合
 
@@ -531,7 +533,7 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步
 
 「客户端账号」同时列出独立账号和本机默认登录。本机默认登录随适配器插件启停出现和撤下，与有没有成员在用无关：带默认启动命令的适配器插件一启用就列出，没有成员在用时额度按该客户端的默认登录查询；成员自定义启动命令或认证环境的分组，只在该成员启用且插件启用时列出；启停插件不改成员配置。展开一行可看到成员和额度明细，独立账号另显示实际目录。成员沿用 `member.key` 保存所选凭据编号。适配器声明的协议决定可选 API 密钥，账号归登记它的适配器，留空沿用本机登录且不做额外环境变量解析或清理。适配器可为账号声明可选的粘贴订阅 Token 模式（明文按第 10 节的密钥文件权限写入 `secrets/keys.json`、不回显）及自定义登录态检查；选用密钥或托管账号时，适配器只在拉起的子进程环境里屏蔽互斥认证变量，不改动宿主或系统配置。账号环境经 `key.resolve` 交给实例、模型、会话清单及额度查询。客户端支持专属账号目录时，适配器在登录与后续调用中通过原生环境变量或命令参数指定该目录，让客户端启动的开发工具继承本机主目录。注销或清除 Token 会停止选择该账号的实例，下一次投递给出账号名称和重新配置入口。
 
-托管账号登记时一次性保存展示快照：适配器名、标题、图标、代表色、所选登录方式编号和显示名，以及规范的账号目录。`GET /api/keys` 只返回这份静态登记（含档位引用），不探测客户端、不读密钥、不携带登录状态；适配器随后改名、更换图标或下线不改变已登记行的展示。每一行的实时状态由 `keys.credential_status`（`GET /api/keys/:id/status`）单独读取：托管账号按登记适配器和登录方式返回登录态、额度能力、可登录性与公开的 Token 字段；API 密钥只返回可代表它读取额度的成员。缺失适配器、缺失登录方式或探测失败只使该行的状态请求失败，错误原因须脱敏。新增账号对话框打开时才读取 `keys.account_clients`（`GET /api/keys/accounts/clients`）；这个目录逐个隔离适配器安装探测（声明在适配器注册时验证），失败或不可用的客户端不影响其他行，且只投影公开的方法名与 Token 字段。部署旧登记时，在升级前从可用宿主保存 GET /api/adapters 的 JSON；停宿主，以 node scripts/migrate-key-account-display.ts HOME ADAPTERS_JSON 预览，加 --apply 备份并转换。脚本不补写可选的 method，也不接触密钥；备份和替换登记文件沿用第 10 节的密钥文件权限（POSIX `0600`，Windows 当前用户独占 ACL）。
+托管账号登记时一次性保存展示快照：适配器名、标题、图标、代表色、所选登录方式编号和显示名，以及规范的账号目录。`GET /api/keys` 只返回这份静态登记（含档位引用），不探测客户端、不读密钥、不携带登录状态；适配器随后改名、更换图标或下线不改变已登记行的展示。每一行的实时状态由 `keys.credential_status`（`GET /api/keys/:id/status`）单独读取：托管账号按登记适配器和登录方式返回登录态、额度能力、可登录性与公开的 Token 字段；API 密钥只返回可代表它读取额度的成员。缺失适配器、缺失登录方式或探测失败只体现为该行状态里的 `error`（脱敏），不使查询失败。四份数据各自按查询的形状推送成集合：`keys`（登记列表）、`keys.tiers`（`[{key, tier}]`）、`keys.local_accounts`（本机登录分组，成员、配置、插件或适配器变化时同步）与 `keys.status`（只含有控制台问过的行；登录、注销、Token 更新、插件或适配器变化、成员换用密钥时宿主重算并推送），控制台不再因信号重读。Clay (@claude)。新增账号对话框打开时才读取 `keys.account_clients`（`GET /api/keys/accounts/clients`）；这个目录逐个隔离适配器安装探测（声明在适配器注册时验证），失败或不可用的客户端不影响其他行，且只投影公开的方法名与 Token 字段。部署旧登记时，在升级前从可用宿主保存 GET /api/adapters 的 JSON；停宿主，以 node scripts/migrate-key-account-display.ts HOME ADAPTERS_JSON 预览，加 --apply 备份并转换。脚本不补写可选的 method，也不接触密钥；备份和替换登记文件沿用第 10 节的密钥文件权限（POSIX `0600`，Windows 当前用户独占 ACL）。
 
 添加成员时先选适配器，表单读取适配器和插件声明的选项。支持手输的模型 ID 用带候选的 `text` 字段。读取密钥模型失败时，表单仍提供模型和上下文窗口，模型字段的 `error` 带出实际错误供刷新重试。候选可用 `fill` 填入别的字段，或用 `allowedValues` 声明另一个枚举字段的允许值。`kind: 'number'` 加 `unit: 'percent'` 的字段使用 0 到 1 的比例，留空时使用声明的 `inherited` 值。成员创建草稿复制所选适配器的 `memberTemplate.options`。会话续接按成员的 `handoffAt`、客户端模板的阈值、固定默认 0.85 依次取值，显式 0 关闭自动封存。
 
@@ -549,7 +551,7 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步
 
 本机账号通过 `keys.local_accounts` 分组。客户端和启动命令相同的成员，按适配器声明的认证环境变量的实际解析值区分登录。沿用宿主默认认证环境时保留原账号编号。成员配置的认证环境用宿主保存的 HMAC 密钥生成稳定编号，账号列表只携带编号。托管账号沿用登记编号。
 
-密钥插件从同一份账号快照为 `members.list(includeQuota=true)` 提供最近一次用量、观测时间与重置时间。窗口已过重置时间时，摘要等待新读数才给出百分比。订阅档位由机主通过 `keys.tiers` / `keys.tier_set`（`GET/POST /api/keys/tiers`）登记为账号备注。Dex (@codex)。`members.list(includeQuota=true)` 只补充额度快照，不返回成员级全局忙闲标记；按主题查看运行态统一使用 `instances.list`。Wasat (@wasat)。
+密钥插件从同一份账号快照为 `members.list(includeQuota=true)` 提供最近一次用量、观测时间与重置时间。窗口已过重置时间时，摘要等待新读数才给出百分比。订阅档位由机主通过 `keys.tiers` / `keys.tier_set`（`GET/POST /api/keys/tiers`，查询返回 `[{key, tier}]`）登记为账号备注。Dex (@codex)。`members.list(includeQuota=true)` 只补充额度快照，不返回成员级全局忙闲标记；按主题查看运行态统一使用 `instances.list`。Wasat (@wasat)。
 
 「设置 → 成员」管理机主资料和本机配置的客户端成员。客户端成员按适配器、配置的模型和名字排列，沿用客户端默认模型的成员排在该客户端组内前面。快捷添加成员时采用适配器的身份模板。修改头像与代表色后，成员设置、收件箱和对话使用同一份身份。`members.list` 提供客户端和插件登记的身份，供频道与收件箱查署名，其中 `canReceive` 表示当前接收能力。主题名单进一步约束 @ 候选和实际投递。
 
@@ -686,7 +688,7 @@ manager.stop(scope, { force })
 - `instances.adopt(主题, 成员, 会话 id)`：这一对正有回合在跑就拒绝；空闲的实例停掉；会话表里的 id 换成给的这个，并**立刻**用它拉起实例。拉不起来（在别的进程里开着、客户端里没有）就把原因还给发起的人，会话表恢复原样。一段会话只能是一对的。不加新表。
 - “续接”和“第一次在这个平台上”是两件事。会话表里一个标记（`adopted`）：从接上起，到这段会话在这里的第一轮交出去为止为真。`instances.opening(主题, 成员)` = 这一对还没有会话，或标记为真。会话开头只给一次的东西都按它，不按“有没有会话 id”：`StartInput.opening`（没有系统通道的适配器据此把成员层内容放在第一轮前面）、a2a 在第一轮通过 `turn.init` / `topic.context` 的 `opening` 带上接手点、主题说明、上一段会话（`7.6）和最近聊了什么。
 - 标记为真期间续接失败（比如那段会话又在终端里打开了），这一轮失败并说明原因，不悄悄改开新会话。第一轮之后和别的会话一样（续接失败改开新会话）。
-- `sessions` 插件在主题工作台「执行」的「会话」一节列出支持续接的成员、各自在本主题的会话，以及按目录找到的会话。客户端报告的占用状态一并显示。检索和接入调用 `POST /api/topics/:id/sessions/find` 和 `…/adopt`。接上后频道记录所接会话的编号，以及客户端报告的上下文占用和被替换的会话编号（如有）。
+- `sessions` 插件在主题工作台「执行」的「会话」一节列出支持续接的成员、各自在本主题的会话，以及按目录找到的会话。客户端报告的占用状态一并显示。这一节的数据是 `GET /api/topics/:id/sessions` 给出的主题视图（可接入成员及其当前会话、主题目录、上次找到的会话），按主题推送为 scoped 资源 `topic.sessions`：成员、会话、回合起止或找到 / 接入 / 收起后宿主同步，页面不再重读。检索和接入调用 `POST /api/topics/:id/sessions/find` 和 `…/adopt`。接上后频道记录所接会话的编号，以及客户端报告的上下文占用和被替换的会话编号（如有）。
 - 不做的：那段会话原来的历史不进 channel；它原来的目录不会自动加进主题的工作目录。
 
 ## 8. 提示词与 token
@@ -811,7 +813,7 @@ manager.stop(scope, { force })
 - **走之前代码变过就再试**：`src/` 下的文件自上次试过之后变了（路径、大小、修改时间），退出前再试一次。试的过程中又变了就接着试最新的，通过的必须是磁盘上现在的代码。没过就不退出，告诉每个发起者，请求留着，代码再变时自动再试。
 - **起来之后**：每个发起的成员在对应主题收到重启回执，包含运行版本、插件状态和发起备注。入队与完成回执都和热载回执一样并列显示运行中核心提交、磁盘核心提交与重启排队状态；完成回执的排队状态取发送时当前队列，并另保留进程启动时的重启前版本。为重启完成收尾的成员会被唤醒继续工作。发往主题主线的成员通知（重启完成唤醒、撤回收尾、复检失败和取消通知）按同主题、同正文合并为单条多目标消息发出，带独立备注或耗时的发起人保持各自消息。被 `force` 打断的回合按 `7.5 续在原回复上，重启回执随恢复提示交付。发起人从收件箱收到通知。未读消息照常投递。
 - `--check` 保留重启回执记录。真实启动投递成员唤醒消息并保存机主完成通知后，才消费 `plugins/ops/pending.json`。投递前退出时，下次启动继续处理。
-- **从输入区的「待重启」打开等待清单**，查看主题引用、回合运行时长和试启报错，执行机主操作。收件箱通知、`GET /api/host/restart` 和 `restart.changed` 使用同一份状态快照。清除收件箱通知后仍可从输入区打开清单。按钮、清单弹窗和投递提示由 `restart` 插件经 PDL 插入。片段挂载时读一次状态，之后只按事件更新。首次连接或重连事件流时，插件把当前状态推给该连接。`waiting.next` 给出下一次将来的阶段截止点，缺省为 `null`。「稍后提醒」状态仍可读取，`waiting.detail` 此时为 `null`。取消、完成或停用插件时清除等待状态，机主结果回执独立保留。
+- **从输入区的「待重启」打开等待清单**，查看主题引用、回合运行时长和试启报错，执行机主操作。收件箱通知、`GET /api/host/restart` 和单行集合推送 `restart`（宿主内事件仍是 `restart.changed`）使用同一份状态快照。清除收件箱通知后仍可从输入区打开清单。按钮、清单弹窗和投递提示由 `restart` 插件经 PDL 插入。片段挂载时读一次状态，之后只按事件更新。首次连接或重连事件流时，插件把当前状态推给该连接。`waiting.next` 给出下一次将来的阶段截止点，缺省为 `null`。「稍后提醒」状态仍可读取，`waiting.detail` 此时为 `null`。取消、完成或停用插件时清除等待状态，机主结果回执独立保留。
 - **后台任务和运行中的日程逐项列出**。后台任务行显示成员、所属主题和命令摘要。日程行显示任务说明或操作名，并在有归属主题时显示主题。点击主题名可打开对应主题。
 - **收尾期间发消息**，主线和楼内的消息照常保存。重启暂停开新回合时，当前主题没有运行中的回合，且机主发出的消息仍有可投递成员未读，运维插件插入消息流的提示显示「消息已保存，宿主正在为重启收尾，恢复后会自动投递」。恢复开回合、开始处理或相关未读清空后，提示收起。
 
@@ -894,7 +896,7 @@ manager.stop(scope, { force })
 - 系统配置与 `host.status` 显示路径和有效期限。「设置 → 系统配置 → 存储空间」点开即弹窗并走全站统一的跳跃三点加载态（`loadingStatus`）调用 `host.storage`（`GET /api/host/storage`）异步盘点（关闭弹窗即取消客户端请求释放连接；服务端并发盘点单飞复用并带 120 秒超时保护，超时通过 `AbortSignal` 中止在途遍历、立即释放单飞槽位、记录卡住阶段日志并返回 504，同时为 `candidates`、`accounts`、`globalAreas`、`topics`、`disks`、`inventory` 各阶段记录耗时日志与 span；按有界并行批量异步统计并复用候选子树与已测账号目录，候选遍历遇到嵌套 `.git` 检出后即止步不重复下钻）：总览给出 Hostlet 占用、占磁盘比例（按卷 `statfs`，主题根在另一块盘时单列）、数据目录里的暂存、缓存、日志（各自可清理）、主题数据、备份、成员账号目录（`secrets/accounts`）、插件数据（`data/` 与 `plugins/*`）、数据库（`hostlet.db*`、`data.db*`）和其他（密钥、配置等，仅展示大小）。大小一律按普通文件 `lstat.size` 异步统计，跳过符号链接，主题根单独统计。主题数据按默认折叠的主题树列出，仅展示可清理量（不展示 `artifacts/`），支持按「图片 / 富媒体 / 文件」筛选、批量勾选或点进单个主题通过左侧复选框取消勾选保留项并清理所选；顶栏筛选条与底部操作条固定，仅中间列表滚动。总览顶栏提供「白名单」与「刷新」（复用盘点，盘点中禁用）：白名单二级子页左上角「返回」回总览，点入时实时调用轻量接口 `host.storage_whitelist`（`GET /api/host/storage/whitelist`）返回 `{ system, entries }`，以单一紧凑列表展示只读系统记录（无删按钮）、可移除自定义项与新增输入框，改动后返回或刷新即重新盘点。
 - 备份的「管理」列出 `backups/` 下每个顶层条目（一份快照）的名称、修改时间和大小，默认全不勾选（它们是回滚点），勾选后清理所选。每份快照带版本（设备、inode、mtime 加实测文件数、字节数和最新修改时间），删除前服务端重新测量，任一份变化即整批拒绝并返回 409；不跟随符号链接，链接形式的快照不列出。
 - 成员账号目录由拥有账号的 keys 插件经 `storage.accounts` 服务（`inventory()`、`clean(accountId, items)`）提供，核心只在该服务存在时调用，不认识适配器。可清理项是 macOS 的 `Library/Caches` 加客户端在 `ClientAccount.storage(dir)` 声明的相对路径（`cache` / `log` / `sessions`），声明不得包含登录凭据、配置、技能或 `Library/Application Support`，与凭据文件重叠的路径一律丢弃。只列账号根目录下的账号；使用该账号的成员有存活实例（或账号正在登录变更）时整户显示为使用中、不给可清理项，清理期间该账号的 `key.resolve` 等清理结束再继续；成员有接入的外部会话（`sessions.adopted = 1`）时不提供会话历史。界面按账号分组、按缓存 / 日志 / 会话历史列项，缓存和日志默认勾选，会话历史默认不勾选并注明「清理后成员下一轮会开新会话，主题里的对话不受影响」（续接失败的普通会话由实例层改开新会话并带上主题近况）。清理同样逐项复核版本，变化返回 409 并重新盘点。
-- `host.storage_clean`（`POST /api/host/storage/clean`）提交机主在独立确认弹窗里确认的后台存储清理任务并立即返回任务快照（确认后弹窗立即关闭，不阻塞主线程或桌面端单窗口切换；同一时间只运行一个清理任务，已有任务在跑时返回 409）。`host.storage_clean_status`（`GET /api/host/storage/clean`）读取当前或最近一次清理任务状态，`host.storage_clean_cancel`（`POST /api/host/storage/clean/cancel`）请求中止当前任务（删完手头正在删的清理单元后停止，未开始的单元保持不动）；进度与终态通过 SSE 事件 `storage.clean.changed` 推送（新连接在 `push.connected` 时补发当前快照），关掉弹窗、切主题或重开窗口后进度仍可在「设置 → 系统配置 → 存储空间」下看到并中止；任务结束（完成、已中止或因版本变化未执行）经系统通知（`notices`）告知删除量与跳过/失败量。`area` 清理一类宿主暂存、缓存或旧日志，沿用自动巡检规则；`backups` 是所选快照的 `{ name, version }`；`accounts` 是 `[{ accountId, items: [{ path, version }] }]` 批量清理所选账号目录里的项；`topics` 是所选主题的 `{ topicId, category, revision }`，也可传单主题的 `{ topicId, items: [{ resource, version }] }`：后台逐主题/逐单元复核版本，单个或全部所选目标变化时拒绝不删并记为 409 失败，多主题批量中若仅部分活跃主题变化则安全跳过变化主题并清理其余未变化主题。`tmp/` 和 `other` 下不含受保护后代或挂载工作区的目录折叠为整目录清理单元，通过异步 `rm(..., { recursive: true, force: true })` 整目录删除（包含符号链接和空目录）并仅发 1 条 `resource.changed`；`attachments/` 保持按单文件扫描以便按类别筛选与勾选保留。主题目录三分：`artifacts/` 是正式产物，存储清理（手动或自动）从不扫描或删除；`attachments/` 是聊天附件；`tmp/` 是临时区（不沉淀 `node_modules`，任务合入后及时移除隔离 worktree）。主题根里宿主的记录（`topic.json`、`channel.jsonl`、`summary.md`、`.git`）和插件经 `topic.records` 钩子声明的文件或目录是系统记录，始终保留；全局自定义白名单 `storage.topicWhitelist`（`settings.json` 中的隐藏 `list`，默认 `[]`，经 `host.storage_whitelist` / `GET /api/host/storage/whitelist` 与 `host.storage_whitelist_set` / `PUT /api/host/storage/whitelist` 在存储弹窗内实时读写，支持精确名称与简单 `*` 前后缀通配，拒绝空串、`.`、`..`、路径分隔符、中间 `*` 与无字面量的 `*`/`**`）中的名称也不进 `other`；`works` 保护判定合并 `coreRecords + topic.records + storage.topicWhitelist`，扫描与删除复核共用。其余没人认领的算 `other`。单主题文件树的 `files.retain`、置顶、活跃回合或后台任务的 `tmp/`、活跃主题挂载的工作区也保留。Git 检出（含 `.git` 目录或文件的文件夹，名字不区分大小写，如 `git worktree`；主题目录本身是检出时整个主题不提供清理）不作为清理单元：检出本身和其中的文件都不清理，含检出后代的目录拆开清理其余部分；判定只在 works 的 `retention.ts` 写一份，扫描、逐项复核和只读查询 `storage.topicResources.protection(topicId, resource)` 共用。删除主题才整体移除主题目录。Pollux (@pollux)
+- `host.storage_clean`（`POST /api/host/storage/clean`）提交机主在独立确认弹窗里确认的后台存储清理任务并立即返回任务快照（确认后弹窗立即关闭，不阻塞主线程或桌面端单窗口切换；同一时间只运行一个清理任务，已有任务在跑时返回 409）。`host.storage_clean_status`（`GET /api/host/storage/clean`）读取当前或最近一次清理任务状态，`host.storage_clean_cancel`（`POST /api/host/storage/clean/cancel`）请求中止当前任务（删完手头正在删的清理单元后停止，未开始的单元保持不动）；进度与终态按单行集合 `storage.clean` 推送（行即任务快照；宿主内事件仍是 `storage.clean.changed`；新连接在 `push.connected` 时补发当前快照），关掉弹窗、切主题或重开窗口后进度仍可在「设置 → 系统配置 → 存储空间」下看到并中止；任务结束（完成、已中止或因版本变化未执行）经系统通知（`notices`）告知删除量与跳过/失败量。`area` 清理一类宿主暂存、缓存或旧日志，沿用自动巡检规则；`backups` 是所选快照的 `{ name, version }`；`accounts` 是 `[{ accountId, items: [{ path, version }] }]` 批量清理所选账号目录里的项；`topics` 是所选主题的 `{ topicId, category, revision }`，也可传单主题的 `{ topicId, items: [{ resource, version }] }`：后台逐主题/逐单元复核版本，单个或全部所选目标变化时拒绝不删并记为 409 失败，多主题批量中若仅部分活跃主题变化则安全跳过变化主题并清理其余未变化主题。`tmp/` 和 `other` 下不含受保护后代或挂载工作区的目录折叠为整目录清理单元，通过异步 `rm(..., { recursive: true, force: true })` 整目录删除（包含符号链接和空目录）并仅发 1 条 `resource.changed`；`attachments/` 保持按单文件扫描以便按类别筛选与勾选保留。主题目录三分：`artifacts/` 是正式产物，存储清理（手动或自动）从不扫描或删除；`attachments/` 是聊天附件；`tmp/` 是临时区（不沉淀 `node_modules`，任务合入后及时移除隔离 worktree）。主题根里宿主的记录（`topic.json`、`channel.jsonl`、`summary.md`、`.git`）和插件经 `topic.records` 钩子声明的文件或目录是系统记录，始终保留；全局自定义白名单 `storage.topicWhitelist`（`settings.json` 中的隐藏 `list`，默认 `[]`，经 `host.storage_whitelist` / `GET /api/host/storage/whitelist` 与 `host.storage_whitelist_set` / `PUT /api/host/storage/whitelist` 在存储弹窗内实时读写，支持精确名称与简单 `*` 前后缀通配，拒绝空串、`.`、`..`、路径分隔符、中间 `*` 与无字面量的 `*`/`**`）中的名称也不进 `other`；`works` 保护判定合并 `coreRecords + topic.records + storage.topicWhitelist`，扫描与删除复核共用。其余没人认领的算 `other`。单主题文件树的 `files.retain`、置顶、活跃回合或后台任务的 `tmp/`、活跃主题挂载的工作区也保留。Git 检出（含 `.git` 目录或文件的文件夹，名字不区分大小写，如 `git worktree`；主题目录本身是检出时整个主题不提供清理）不作为清理单元：检出本身和其中的文件都不清理，含检出后代的目录拆开清理其余部分；判定只在 works 的 `retention.ts` 写一份，扫描、逐项复核和只读查询 `storage.topicResources.protection(topicId, resource)` 共用。删除主题才整体移除主题目录。Pollux (@pollux)
 - 2026-12 起主题的 `files/` 改名为 `artifacts/`。存量数据用一次性离线脚本 `scripts/migrate-artifacts.ts HOME [TOPICS]` 转换：不带 `--apply` 只预览；停宿主后带 `--apply` 执行，先把 `hostlet.db` 完整备份到 `backups/artifacts-migration-<时间>/`，在一个事务里改写消息正文与片段中的 `res:topic/<id>/files/`、主题目录路径和相对链接，再改写各主题根记录及 `artifacts/`、`skills/`、`handoff/` 下的 Markdown（改过的文件先备份），最后改名文件夹；中断后重跑即可。宿主运行时不含迁移代码，4170 切换完成后退役该脚本。
 - `settings.json` 等文件里的每个配置项带声明：类型、默认值、说明。改了发事件，界面按声明生成表单。
 - 功能自己的配置归拥有它的插件，核心不认识。
@@ -969,7 +971,7 @@ manager.stop(scope, { force })
 
 人在一张成员发的、还在等的选项卡下面用文字回复（卡允许自己写时），就是用这句话答了它：这句话是人自己的消息，本来就发给那个成员；卡只把它记成答复，不再交回一次。
 
-**收件箱**：还在等的、问的是我的卡（`cards.pending`，`GET /api/cards`）。答复、撤回或结束权限确认时移除。阅读后仍可在收件箱里作答。浏览器首连或重连事件流时，插件经 `push.connected` 向该连接单点补发 `cards.changed` 快照，随后由消息事件增量更新；停用时广播空列表并撤回接口，控制台不主动请求 `GET /api/cards`（仅在事件流已建连后的运行期热重载或重新启用插件时按需补读一次并按 `rev` 合并）。
+**收件箱**：还在等的、问的是我的卡（`cards.pending`，`GET /api/cards`）。答复、撤回或结束权限确认时移除。阅读后仍可在收件箱里作答。浏览器首连或重连事件流时，插件经 `push.connected` 向该连接单点补发集合 `cards` 的整份列表（`{op:'replace', items}`），随后由消息事件增量更新；停用时广播空列表并撤回接口，控制台不主动请求 `GET /api/cards`（仅在事件流已建连后的运行期热重载或重新启用插件时按需补读一次并按 `rev` 合并）。
 
 **控制台**：每种卡一个模板，登记在插槽 `chat.card` 下（`src/plugins/cards/console/pdl.json`，声明 `eager: true`），用组件库已有的块拼，没有新画组件；消息节点和收件箱的行都用 `typed` 块按卡的类型取模板，所以两处是同一张卡。待答状态、频道与收件箱共享草稿、作答请求（`/api/cards/*`）、图片查看及模板投影全部由 `src/plugins/cards/console/view.mjs` 通过显式 `ui` 契约单向挂载壳层通用注册点（`ui.registerInboxSource`、`ui.registerMessagePart`）维护，壳层不含卡片专属状态或分支文案；停用插件时注册自动撤回，历史卡片退回通用消息正文与片段文本显示。选项卡与带方案的审批卡作答后收起选项和补充文字，展开时以原样式的只读控件显示。选项的图是主题目录里的文件，由 `GET /api/cards/:id/image/:option` 给出（只给主题目录里面的）。
 

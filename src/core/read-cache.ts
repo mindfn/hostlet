@@ -8,6 +8,8 @@ export interface ReadCache {
   peek<T>(key: string): { value?: T; updatedAt?: number; refreshing: boolean; failure?: { message: string; at: number; retryAt: number } };
   invalidate(matches: (key: string) => boolean): void;
   clear(): void;
+  /** The keys held or being read, least recently used first. */
+  keys(): string[];
 }
 
 interface Snapshot {
@@ -98,6 +100,9 @@ export function createReadCache({ ttlMs, staleWhileRevalidate = 0, backoff, onSe
     invalidate(matches) {
       for (const key of snapshots.keys()) if (matches(key)) snapshots.delete(key);
       for (const key of flights.keys()) if (matches(key)) flights.delete(key);
+    },
+    keys() {
+      return [...new Set([...snapshots.keys(), ...flights.keys()])];
     },
     clear() {
       snapshots.clear();

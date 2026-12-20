@@ -259,86 +259,262 @@ function hlRunner(byTopic, topicId, memberId, running) {
     if (rest.length) byTopic[topicId] = rest; else delete byTopic[topicId];
   }
 }
-/* A pushed collection (see Push.collection on the host): read once, then apply each pushed change to the rows the
-   page holds. A push carries items in the query's own shape, so nothing is fetched again; only a reconnect, which may
-   have missed changes, reads the query once more. `host` says where pushes come from: `listen(event, fn)` delivers
-   parsed data, `aborted()` ends a page's collection, `drawSoon()` redraws when `spec.changed` is not given. */
-function hlCollection(name, spec, host) {
-  const keyOf = spec.key || function (item) { return item.id; };
-  let items = [], ready = false, reading = 0, inFlight = false, queued = [];
-  const changed = function () {
-    if (host.aborted()) return;
-    if (spec.changed) spec.changed(items); else host.drawSoon();
+/* A resource: one kind of data the host serves (see Push.collection / Push.scoped), cached on this page by key and
+   kept in step from pushes. A push carries items in the query's own shape, so nothing is fetched again; only a
+   reconnect, which may have missed changes, reads what is held once more. Every part of the page shares one cache per
+   resource name, and combines resources by id for what it shows.
+   spec: `read(scope)` the query; `key(item)` (default `item.id`); `readIds(ids, scope)` a query by ids, which enables
+   `ensure`; `scoped` when the query is asked within a scope (a topic); `resident` for data the shell always shows.
+   Anything else is kept while some holder says it is in use (a view that is shown) or it was asked for lately; once
+   neither holds for a while, the next push or reconnect drops it instead of keeping it in step. */
+const HL_RESOURCES = new Map();
+const HL_RESOURCE_GRACE_MS = 30000;
+/* `owner` is the plugin that defines it ('' for the console itself). Only its owner may define it again (a plugin
+   loaded again brings its read function again); anyone else uses it as defined. */
+function hlResource(name, spec, owner = '') {
+  const known = HL_RESOURCES.get(name);
+  if (known) {
+    if (spec && known.owner !== owner) throw new Error('resource ' + name + ' is defined by ' + (known.owner ? 'plugin ' + known.owner : 'the console'));
+    if (spec) known.define(spec);
+    return known;
+  }
+  if (!spec) throw new Error('unknown resource: ' + name);
+  let def = spec;
+  const keyOf = function (item) { return def.key ? def.key(item) : item.id; };
+  const states = new Map(), listeners = new Set(), holders = new Set();
+  const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
+  const notify = function (state, change) {
+    listeners.forEach(function (fn) {
+      try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
+    });
   };
-  const apply = function (change) {
-    if (!change) return;
-    if (change.op === 'replace') { items = (change.items || []).slice(); return; }
-    if (change.op === 'remove') {
+  const index = function (state) { state.byKey = new Map(state.items.map(function (item) { return [keyOf(item), item]; })); };
+  /* A state that was read whole takes every pushed item; one filled only by ids (ensure) keeps in step what it holds
+     or asked for, and is not filled with the rest of the host's rows. */
+  const apply = function (state, change) {
+    if (change.op === 'replace') {
+      state.items = (change.items || []).slice();
+      state.missing.clear();
+    } else if (change.op === 'remove') {
       const gone = new Set(change.ids || []);
-      items = items.filter(function (item) { return !gone.has(keyOf(item)); });
-      return;
-    }
-    if (change.op === 'upsert') {
-      const next = new Map((change.items || []).map(function (item) { return [keyOf(item), item]; }));
-      items = items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
-      next.forEach(function (item) { items.push(item); });
-    }
+      state.items = state.items.filter(function (item) { return !gone.has(keyOf(item)); });
+    } else if (change.op === 'upsert') {
+      const next = new Map();
+      (change.items || []).forEach(function (item) {
+        const k = keyOf(item);
+        if (state.ready || state.byKey.has(k) || state.missing.has(k) || state.pending.has(k)) next.set(k, item);
+      });
+      if (!next.size) return false;
+      state.items = state.items.map(function (item) { const k = keyOf(item), n = next.get(k); if (n) next.delete(k); return n || item; });
+      next.forEach(function (item) { state.items.push(item); });
+      (change.items || []).forEach(function (item) { state.missing.delete(keyOf(item)); });
+    } else return false;
+    index(state);
+    return true;
   };
-  /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a
-     read never wipes out a change pushed meanwhile. A page that already holds rows also applies them at once. */
-  const read = function () {
-    const mine = ++reading;
-    inFlight = true;
-    queued = [];
-    const settle = function () { if (mine === reading) { inFlight = false; queued = []; } };
-    return new Promise(function (resolve) { resolve(spec.read()); }).then(function (list) {
-      if (mine !== reading || host.aborted()) return settle();
-      items = Array.isArray(list) ? list.slice() : [];
-      queued.forEach(apply);
+  const stateFor = function (scope, create) {
+    const k = scopeOf(scope);
+    let state = states.get(k);
+    if (!state && create) {
+      state = { scope: def.scoped ? k : undefined, items: [], byKey: new Map(), ready: false, reading: 0, inFlight: null, queued: [], missing: new Set(), asking: null, pending: new Map(), byIds: 0, heldAt: Date.now() };
+      states.set(k, state);
+    }
+    return state;
+  };
+  /* Still worth keeping in step: resident, held by something shown, or asked for within the grace period. */
+  const alive = function (k, state) {
+    if (def.resident) return true;
+    const now = Date.now();
+    let held = false;
+    holders.forEach(function (inUse) { try { if (!held && inUse(state.scope)) held = true; } catch (_) {} });
+    if (held) state.heldAt = now;
+    if (now - state.heldAt < HL_RESOURCE_GRACE_MS) return true;
+    states.delete(k);
+    return false;
+  };
+  /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a read
+     never wipes out a change pushed meanwhile. A read overtaken by a later one (or by the plugin that defines the
+     resource being loaded again) writes nothing. */
+  const read = function (state) {
+    const mine = ++state.reading;
+    state.queued = [];
+    const settle = function () { if (mine === state.reading) { state.inFlight = null; state.queued = []; } };
+    state.inFlight = new Promise(function (resolve) { resolve(def.read(state.scope)); }).then(function (list) {
+      if (mine !== state.reading || states.get(scopeOf(state.scope)) !== state) return settle();
+      state.items = Array.isArray(list) ? list.slice() : [];
+      state.missing.clear();
+      state.ready = true;
+      index(state);
+      state.queued.forEach(function (change) { apply(state, change); });
       settle();
-      ready = true;
-      changed();
-    }, settle);   /* a failed read keeps what the page holds; the next reconnect reads again */
+      notify(state, { op: 'replace', items: state.items, scope: state.scope });
+    }, function (error) { settle(); throw error; });   /* a failed read keeps what the page holds; the next reconnect reads again */
+    return state.inFlight;
   };
-  host.listen(name, function (change) {
-    if (inFlight) queued.push(change);
-    if (!ready) return;   /* nothing shown yet: the read on its way (or the first one) brings it */
-    apply(change);
-    changed();
+  /* What a state filled only by ids holds is asked for again by those ids (after a reconnect, or on request). */
+  const reread = function (state) {
+    const mine = ++state.byIds;
+    const ids = [...state.byKey.keys()];
+    state.missing.clear();
+    if (!ids.length) return Promise.resolve();
+    return Promise.resolve(def.readIds(ids, state.scope)).then(function (found) {
+      if (mine !== state.byIds || states.get(scopeOf(state.scope)) !== state) return;
+      state.items = Array.isArray(found) ? found.slice() : [];
+      index(state);
+      ids.forEach(function (id) { if (!state.byKey.has(id)) state.missing.add(id); });
+      notify(state, { op: 'replace', items: state.items, scope: state.scope });
+    });
+  };
+  const load = function (scope) {
+    const state = stateFor(scope, true);
+    state.heldAt = Date.now();
+    if (!def.read) return Promise.resolve();
+    if (state.ready && !state.inFlight) return Promise.resolve();
+    return state.inFlight || read(state);
+  };
+  /* Asked for without waiting: starts the first read when there is a query for the whole list. */
+  const touch = function (scope) {
+    const state = stateFor(scope, true);
+    state.heldAt = Date.now();
+    if (def.read && !state.reading) load(scope).catch(function () {});
+    return state;
+  };
+  HL_CORE_PUSH.listen(name, function (change) {
+    if (!change) return;
+    const state = stateFor(change.scope, false);
+    if (!state || !alive(scopeOf(change.scope), state)) return;   /* nobody on this page holds that list */
+    if (state.inFlight) state.queued.push(change);
+    if (!state.ready && def.read && state.reading) return;   /* the read on its way brings it */
+    if (apply(state, change)) notify(state, change);
   });
-  /* read before (even if that read failed, or is still on its way and may predate the connection): read again */
-  host.listen('push.connected', function () { if (reading) read(); });
-  return {
-    items: function () { return items; },
-    ready: function () { return ready; },
-    read: read,
+  HL_CORE_PUSH.listen('push.connected', function () {
+    states.forEach(function (state, k) {
+      if (!alive(k, state)) return;
+      if (def.read && state.reading) read(state).catch(function () {});
+      else if (def.readIds && state.byKey.size) reread(state).catch(function () {});
+    });
+  });
+  const resource = {
+    name: name,
+    owner: owner,
+    /* A plugin loaded again: reads still on their way were asked by the old one and are asked again. */
+    define: function (next) {
+      def = next;
+      states.forEach(function (state) { if (state.inFlight && def.read) read(state).catch(function () {}); });
+    },
+    /* What is held for the scope (empty until the first read returns; asking starts that read). */
+    list: function (scope) { return touch(scope).items; },
+    ready: function (scope) { return !!stateFor(scope, false)?.ready; },
+    load: load,
+    /* Read again on request (a reload the person asked for, or after a failed read). */
+    refresh: function (scope) {
+      const state = stateFor(scope, true);
+      state.heldAt = Date.now();
+      return def.read ? read(state) : reread(state);
+    },
+    get: function (id, scope) {
+      const state = touch(scope);
+      return id == null ? undefined : state.byKey.get(id);
+    },
+    /* Fetch the ids not held yet in one query by ids (asked together within a tick). An id on its way is not asked
+       again; one the query does not return is remembered as missing until a push or a fresh read brings it. */
+    ensure: function (ids, scope) {
+      if (!def.readIds) return Promise.reject(new Error('resource ' + name + ' has no query by ids'));
+      const state = stateFor(scope, true);
+      state.heldAt = Date.now();
+      const asked = [], want = [];
+      (ids || []).forEach(function (id) {
+        if (id == null || state.byKey.has(id) || state.missing.has(id)) return;
+        if (state.pending.has(id)) asked.push(state.pending.get(id));
+        else if (state.asking?.ids.has(id)) asked.push(state.asking.promise);
+        else want.push(id);
+      });
+      if (want.length && !state.asking) {
+        const asking = state.asking = { ids: new Set(), promise: null };
+        asking.promise = Promise.resolve().then(function () {
+          state.asking = null;
+          const batch = [...asking.ids];
+          const request = Promise.resolve(def.readIds(batch, state.scope)).then(function (found) {
+            if (states.get(scopeOf(state.scope)) !== state) return;
+            const items = (Array.isArray(found) ? found : []).filter(function (item) { return state.pending.get(keyOf(item)) === request; });
+            const got = new Set(items.map(keyOf));
+            batch.forEach(function (id) { if (!got.has(id) && state.pending.get(id) === request && !state.byKey.has(id)) state.missing.add(id); });
+            const fresh = items.filter(function (item) { return !state.byKey.has(keyOf(item)); });
+            if (fresh.length) {
+              fresh.forEach(function (item) { state.items.push(item); });
+              index(state);
+              notify(state, { op: 'upsert', items: fresh, scope: state.scope });
+            }
+          }).finally(function () {
+            batch.forEach(function (id) { if (state.pending.get(id) === request) state.pending.delete(id); });
+          });
+          batch.forEach(function (id) { state.pending.set(id, request); });
+          return request;
+        });
+      }
+      if (want.length) {
+        want.forEach(function (id) { state.asking.ids.add(id); });
+        asked.push(state.asking.promise);
+      }
+      return Promise.all(asked).then(function () {});
+    },
+    /* fn(items, change, scope) after every change to what is held, the first read included. What is already held
+       when it starts listening (a plugin loaded again) comes to it as a replace at once. Returns off(). */
+    on: function (fn) {
+      listeners.add(fn);
+      states.forEach(function (state) {
+        if (state.ready || state.items.length) try { fn(state.items, { op: 'replace', items: state.items, scope: state.scope }, state.scope); } catch (error) { console.error(error); }
+      });
+      return function () { listeners.delete(fn); };
+    },
+    /* `inUse(scope)` says whether something on the page still shows that scope. Returns release(). */
+    hold: function (inUse) {
+      holders.add(inUse);
+      return function () { holders.delete(inUse); };
+    },
   };
+  HL_RESOURCES.set(name, resource);
+  return resource;
 }
-/* Core collections are made when the console loads and listen on its own push stream, bound each time it opens. */
+let HL_EVENTS = null;
+/* Core resources are made when the console loads and listen on its own push stream, bound each time it opens. */
 const HL_CORE_LISTENERS = [];
 const HL_CORE_PUSH = {
   listen: function (event, fn) {
     const listener = function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
     HL_CORE_LISTENERS.push([event, listener]);
+    if (HL_EVENTS) HL_EVENTS.addEventListener(event, listener);
   },
-  aborted: function () { return false; },
-  drawSoon: function () { hlDrawSoon(); },
 };
 /* The host's instances, keyed by topic and member. Who is busy follows them, and the member pages redraw when any
    instance changed. (The open topic's participants are pushed on their own.) */
-const HL_INSTANCES = hlCollection('instances', {
+const HL_INSTANCES = hlResource('instances', {
   read: function () { return hlFetch('GET', '/api/instances'); },
   key: function (i) { return i.topicId + ':' + i.memberId; },
-  changed: function (list) {
-    const instancesChanged = JSON.stringify(HLP.instances || []) !== JSON.stringify(list);
-    HLP.instances = list;
-    const busy = {};
-    list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
-    HL.busy = busy;
-    if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
-  },
-}, HL_CORE_PUSH);
-function hlBusy() { return HL_INSTANCES.read(); }
+  resident: true,
+});
+HL_INSTANCES.on(function (list) {
+  const instancesChanged = JSON.stringify(HLP.instances || []) !== JSON.stringify(list);
+  HLP.instances = list;
+  const busy = {};
+  list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
+  HL.busy = busy;
+  if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
+});
+function hlBusy() { return HL_INSTANCES.load(); }
+/* The members, pushed as a collection in the shape GET /api/members returns. Everything that shows a member (names,
+   avatars, the side column, the open topic) is drawn again when one changes. */
+const HL_MEMBERS = hlResource('members', { read: function () { return hlFetch('GET', '/api/members'); }, resident: true });
+HL_MEMBERS.on(function (list, change) {
+  HL.members = list;
+  if (change.op === 'replace' && !HL.ready) return;   /* the first read: the page is drawn once everything shared is in */
+  HL_MEMBERS_VER++;
+  if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
+  hlRunTouchAll();
+  hlStreamTouchAll();
+  hlMdInvalidate();
+  render(true);
+});
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
 function hlConfigGroup(scope) { return HLP.config?.groups?.find(function (group) { return group.scope === scope; }) || null; }
 function hlRegistrationGroup(group, registration) {
@@ -351,29 +527,8 @@ function hlRegistrationGroup(group, registration) {
     stateKey: runtime ? group.scope + ':runtime' : group.scope });
 }
 function hlConfigField(scope, key) { return hlConfigGroup(scope)?.fields?.find(function (field) { return field.key === key; }) || null; }
-function hlConfigWriteField(field, entry) {
-  if (field.kind === 'secret') {
-    field.hasValue = !!entry.hasValue;
-    field.value = '';
-    return;
-  }
-  field.value = entry.value && typeof entry.value === 'object' ? JSON.parse(JSON.stringify(entry.value)) : entry.value;
-  field.hasValue = !!entry.hasValue;
-}
-function hlConfigApply(config, seq) {
+function hlConfigApply(config) {
   HLP.config = config;
-  if (seq === undefined) {
-    HL_CONFIG_LOCAL.clear();
-  } else if (HL_CONFIG_LOCAL.size) {
-    HL_CONFIG_LOCAL.forEach(function (entry, id) {
-      if (seq >= entry.seq) {
-        HL_CONFIG_LOCAL.delete(id);
-        return;
-      }
-      const field = hlConfigField(entry.scope, entry.key);
-      if (field) hlConfigWriteField(field, entry);
-    });
-  }
   if (typeof CF_STATES !== 'undefined') {
     CF_STATES.forEach(function (state, scope) {
       const group = hlConfigGroup(state.detail?.scope || scope);
@@ -397,77 +552,64 @@ function hlConfigApply(config, seq) {
     });
   }
 }
-let HL_CONFIG_READ = 0;
-let HL_CONFIG_APPLIED = 0;
-const HL_CONFIG_PENDING = new Map();
-const HL_CONFIG_LOCAL = new Map();
-function hlConfigRefreshSeq() { return HL_CONFIG_READ; }
-function hlConfigCommitLocal(scope, key, entry) {
-  const field = hlConfigField(scope, key);
-  if (field) hlConfigWriteField(field, entry);
-  if (entry.seq) HL_CONFIG_LOCAL.set(scope + '\0' + key, Object.assign({ scope: scope, key: key }, entry));
+/* The settings: groups keyed by scope and the public start-up environment, each pushed as a collection in the shape
+   GET /api/config returns. A save shows its value at once; the push that follows is what the host stored. */
+const HL_CONFIG_GROUPS = hlResource('config', {
+  read: function () { return hlFetch('GET', '/api/config').then(function (config) { return config.groups; }); },
+  key: function (group) { return group.scope; }, resident: true,
+});
+const HL_CONFIG_ENV = hlResource('config.env', {
+  read: function () { return hlFetch('GET', '/api/config').then(function (config) { return [{ id: 'env', values: config.env }]; }); },
+  resident: true,
+});
+function hlConfigHeld() {
+  return { groups: HL_CONFIG_GROUPS.list(), env: HL_CONFIG_ENV.list()[0]?.values || {} };
 }
-function hlConfigNewerPending(read) {
-  let latest = null;
-  HL_CONFIG_PENDING.forEach(function (req, seq) {
-    if (seq > read && (!latest || seq > latest.seq)) latest = { seq: seq, req: req };
+[HL_CONFIG_GROUPS, HL_CONFIG_ENV].forEach(function (resource) {
+  resource.on(function (items, change) {
+    if (!HL_CONFIG_GROUPS.ready() || !HL_CONFIG_ENV.ready()) return;
+    hlConfigApply(hlConfigHeld());
+    if (change.op === 'replace' && !HL.ready) return;
+    hlSyncLang(HLP.config);
+    hlConfigChanged(change);
   });
-  return latest;
+});
+/* What follows a settings change beyond the settings pages themselves (the chat's fold limits). */
+function hlConfigChanged(change) {
+  const scopes = change.op === 'remove' ? change.ids : (change.items || []).map(function (group) { return group.scope; });
+  if (scopes.includes('settings')) hlStreamMarkDirty();
+  render(true);
 }
+/* The settings as held (read once; pushes keep them in step). */
 function hlConfigRefresh() {
-  const read = ++HL_CONFIG_READ;
-  const req = hlFetch('GET', '/api/config').then(function (config) {
-    HL_CONFIG_PENDING.delete(read);
-    const newer = hlConfigNewerPending(read);
-    if (newer) {
-      return newer.req.then(function (latest) {
-        return latest;
-      }, function () {
-        if (read > HL_CONFIG_APPLIED) {
-          HL_CONFIG_APPLIED = read;
-          hlConfigApply(config, read);
-        }
-        return HLP.config;
-      });
-    }
-    if (read > HL_CONFIG_APPLIED) {
-      HL_CONFIG_APPLIED = read;
-      hlConfigApply(config, read);
-    }
+  return Promise.all([HL_CONFIG_GROUPS.load(), HL_CONFIG_ENV.load()]).then(function () {
+    hlConfigApply(hlConfigHeld());
     return HLP.config;
-  }, function (error) {
-    HL_CONFIG_PENDING.delete(read);
-    const newer = hlConfigNewerPending(read);
-    if (newer) return newer.req;
-    if (HL_CONFIG_APPLIED > read) return HLP.config;
-    throw error;
   });
-  HL_CONFIG_PENDING.set(read, req);
-  return req;
 }
-let HL_APPROVAL_OPS_READ = 0;
+/* The approval table (ops members may call, and the problems of the current exceptions), one row pushed in the
+   query's shape; read when the approvals page first needs it. */
+const HL_APPROVAL_OPS = hlResource('approvals.ops', {
+  key: function () { return 'ops'; }, resident: true,
+  read: function () { return hlFetch('GET', '/api/approvals/ops').then(function (data) { return [data]; }); },
+});
+HL_APPROVAL_OPS.on(function (items) { HLP.approvalOps = items[0] || null; hlDrawSoon(); });
 function hlApprovalOpsRead() {
-  const read = ++HL_APPROVAL_OPS_READ;
-  return hlFetch('GET', '/api/approvals/ops').then(function (data) {
-    if (read !== HL_APPROVAL_OPS_READ) return;
-    HLP.approvalOps = data;
-    hlDrawSoon();
-    return data;
-  }, function (error) {
-    if (read === HL_APPROVAL_OPS_READ && error && error.status !== 404) hlFail(error);
+  return HL_APPROVAL_OPS.load().then(function () { return HLP.approvalOps; }, function (error) {
+    if (error && error.status !== 404) hlFail(error);
   });
 }
 function hlTrashDays() { return hlConfigField('settings', HL_TRASH_KEEP)?.value; }
-let HL_TRASH_READ = 0;
+/* The trash, pushed as a collection in the shape GET /api/trash returns. */
+const HL_TRASH = hlResource('trash', { read: function () { return hlFetch('GET', '/api/trash'); }, resident: true });
+HL_TRASH.on(function (rows) {
+  HL.trash = rows;
+  hlDrawSoon();
+});
 function hlTrashRead() {
   // Static console files can be refreshed before the host has restarted with its new routes.
   if (hlTrashDays() === undefined) return;
-  const read = ++HL_TRASH_READ;
-  return hlFetch('GET', '/api/trash').then(function (rows) {
-    if (read !== HL_TRASH_READ) return;
-    HL.trash = rows;
-    hlDrawSoon();
-  }, function (error) { if (read === HL_TRASH_READ) hlFail(error); });
+  return HL_TRASH.load().catch(hlFail);
 }
 function hlApplyLang(lang) {
   const next = lang === 'en' ? 'en' : 'zh';
@@ -491,9 +633,27 @@ function hlApplyI18n(data) {
   }
   if (data.lang) hlApplyLang(data.lang);
 }
+/* The owner, one row pushed in the shape GET /api/owner returns. */
+const HL_OWNER = hlResource('owner', {
+  key: function () { return 'owner'; }, resident: true,
+  read: function () { return hlFetch('GET', '/api/owner').then(function (owner) { return [owner]; }); },
+});
+HL_OWNER.on(function (items) {
+  if (!items[0]) return;
+  hlSetOwner(items[0]);
+  if (HL.ready) render(true);
+});
+/* The memory engine's status (one row) and the notes, as GET /api/memory and GET /api/notes?scope=all return them.
+   Defined here once for whichever memory plugin is on: each one pushes them and its page only holds them by name, so
+   switching memory plugins in the same page changes who pushes, not the definition. */
+hlResource('memory', {
+  key: function () { return 'status'; },
+  read: function () { return hlFetch('GET', '/api/memory').then(function (status) { return [status]; }); },
+});
+hlResource('notes', { read: function () { return hlFetch('GET', '/api/notes?scope=all'); } });
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
-    .then(function ([, members, config, owner, i18nData]) { Object.assign(HL, { members, ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
+  return Promise.all([hlNavStart(), HL_MEMBERS.load(), hlConfigRefresh(), HL_OWNER.load(), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+    .then(function ([, , config, , i18nData]) { Object.assign(HL, { members: HL_MEMBERS.list(), ready: true }); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
@@ -501,34 +661,31 @@ function hlTopicViewAvailability(id) {
   const views = hlViewEntries('panel', id).map(function (view) { return view.id; });
   return JSON.stringify([main, hlTopicViewSpec(id)?.panel, views]);
 }
-function hlAboutReadSoon(id) {
-  const topic = HL.topic;
-  if (topic?.id !== id) return;
-  clearTimeout(topic.aboutTimer);
-  topic.aboutTimer = setTimeout(function () {
-    if (HL.topic === topic) hlAboutRead(id);
-  }, 80);
+/* What the open topic shows beyond itself: its overview and its capabilities, each pushed per topic in the query's
+   shape and held while that topic is the one open. */
+const HL_TOPIC_ABOUT = hlResource('topic.about', {
+  scoped: true, key: function (about) { return about.topic.id; },
+  read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/about').then(function (about) { return [about]; }); },
+});
+const HL_TOPIC_CAPS = hlResource('topic.caps', {
+  scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/caps'); },
+});
+[HL_TOPIC_ABOUT, HL_TOPIC_CAPS].forEach(function (resource) {
+  resource.hold(function (id) { return HL.topic?.id === id; });
+  resource.on(function (items, change, id) { if (HL.topic?.id === id) hlAboutApply(id); });
+});
+function hlAboutApply(id) {
+  if (!HL_TOPIC_ABOUT.ready(id) || !HL_TOPIC_CAPS.ready(id)) return;
+  const views = hlTopicViewAvailability(id);
+  HL.about = { id: id, about: HL_TOPIC_ABOUT.list(id)[0], caps: HL_TOPIC_CAPS.list(id) };
+  if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
+  render(true);
 }
 function hlAboutRead(id) {
-  const topic = HL.topic;
-  if (topic?.id !== id) return Promise.resolve();
-  clearTimeout(topic.aboutTimer);
-  // Direct callers (including initial navigation) and debounced events share one trailing read.
-  const reading = topic.aboutReading ||= {};
-  if (reading.pending) {
-    return reading.next ||= reading.pending.then(function () {
-      reading.next = null;
-      if (HL.topic === topic) return hlAboutRead(id);
-    });
-  }
-  return reading.pending = Promise.all([hlFetch('GET', '/api/topics/' + id + '/about'), hlFetch('GET', '/api/topics/' + id + '/caps')])
-    .then(function (r) {
-      if (HL.topic !== topic || topic.aboutReading !== reading) return;
-      const views = hlTopicViewAvailability(id);
-      HL.about = { id: id, about: r[0], caps: r[1] };
-      if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
-      render(true);
-    }, function () {}).finally(function () { reading.pending = null; });
+  if (HL.topic?.id !== id) return Promise.resolve();
+  return Promise.all([HL_TOPIC_ABOUT.load(id), HL_TOPIC_CAPS.load(id)]).then(function () {
+    if (HL.topic?.id === id) hlAboutApply(id);
+  }, function () {});
 }
 function hlParticipantsReadSoon(topic) {
   if (!topic || HL.topic !== topic) return;
@@ -868,7 +1025,7 @@ function hlEnsureDraftTarget(t, mid, kind) {
 function hlQueueTopicDetails(topic) {
   const read = bindSpan(function () {
     if (HL.topic !== topic) return;
-    if (!topic.aboutReading) hlAboutRead(topic.id);
+    hlAboutRead(topic.id);
     if (topic.participants === undefined && !topic.participantsReading) hlParticipantsRead(topic);
     hlFetch('GET', '/api/topics/' + topic.id + '/turns?summary=true').then(function (recent) {
       if (HL.topic !== topic || !recent.length) return;
@@ -1163,10 +1320,8 @@ function hlPushStream(url) {
     close() { source.close(); },
   };
 }
-let HL_EVENTS = null;
 function hlConnect() {
   if (HL_EVENTS) return;
-  let membersRead = 0;
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
   HL_CORE_LISTENERS.forEach(function ([event, listener]) { es.addEventListener(event, listener); });
@@ -1179,77 +1334,76 @@ function hlConnect() {
   es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
   hlPluginListen(es);
   hlTopicViewListen(es);
-  es.addEventListener('console.theme.changed', function () {
+  /* The saved theme document and the installed packs come pushed as they change: what was saved is taken as is, and a
+     pack installed again (or removed) under the one this page runs makes it load again. */
+  es.addEventListener('console.themes', function (e) {
     if (typeof THEME_DOCS === 'undefined' || !THEME_DOCS) return;
-    THEME_DOCS.read().then(function (next) { pdlThemesRefresh(next); }).catch(function () {});
+    const change = JSON.parse(e.data);
+    const view = change.op === 'remove' ? null : (change.items || [])[0];
+    if (view && view.themes) pdlThemesRefresh(view.themes);
   });
-  es.addEventListener('console.theme_packs.changed', function (e) {
+  es.addEventListener('console.theme_packs', function (e) {
     if (typeof THEME_PACKS === 'undefined' || !THEME_PACKS) return;
-    const data = e.data ? JSON.parse(e.data) : {};
-    THEME_PACKS.list().then(function (list) { pdlPacksRefresh(list, data.id); }).catch(function () {});
+    const change = JSON.parse(e.data);
+    let list = PACK_LIST.slice(), changed;
+    if (change.op === 'replace') list = change.items || [];
+    else if (change.op === 'upsert') {
+      (change.items || []).forEach(function (pack) {
+        const at = list.findIndex(function (p) { return p.id === pack.id; });
+        if (at >= 0) list[at] = pack; else list.push(pack);
+      });
+      changed = (change.items || [])[0]?.id;
+    } else if (change.op === 'remove') {
+      list = list.filter(function (p) { return (change.ids || []).indexOf(p.id) < 0; });
+      changed = (change.ids || [])[0];
+    }
+    pdlPacksRefresh(list, changed);
   });
-  let trashRefresh;
-  const trashChanged = function () {
-    clearTimeout(trashRefresh);
-    trashRefresh = setTimeout(hlTrashRead, 40);
-  };
-  es.addEventListener('open', trashChanged);
-  on('topic.updated', function (d) {
-    const previous = hlTopic(d.topic.id);
-    if (d.trashChanged || d.topic.deletedAt !== null) trashChanged();
-    const here = HL.topic?.id === d.topic.id && d.topic.deletedAt === null;
+  /* Topics are pushed as rows in the shape GET /api/topics/:id returns; how the tree moved follows a row's change on
+     its own (counts, which parents have children, the pages it leaves or joins). */
+  const topicChanged = function (topic) {
+    const previous = hlTopic(topic.id);
+    const here = HL.topic?.id === topic.id && topic.deletedAt === null;
     const id = HL.topic?.id;
     const path = id && ((HL.about?.id === id && HL.about.about?.path) || hlTopicPath(id));
-    const upstream = !here && path && path.some(function (topic) { return topic.id === d.topic.id; })
-      && (d.capsChanged?.length || previous?.parentId !== d.topic.parentId);
+    const upstream = !here && path && path.some(function (t) { return t.id === topic.id; })
+      && (previous?.parentId !== topic.parentId || JSON.stringify(previous?.caps) !== JSON.stringify(topic.caps));
     const views = (here || upstream) && S.route === 'chat' ? hlTopicViewAvailability(id) : null;
-    if (previous || here || upstream || HL_TOPIC_CATALOG || hlNavAcceptTopic(d.topic, d.tree)) hlRememberTopic(d.topic);
-    hlNavTopicPatched(d.topic, d.tree);
+    if (previous || here || upstream || HL_TOPIC_CATALOG || hlNavAcceptTopic(topic)) hlRememberTopic(topic);
+    hlNavTopicPatched(topic);
     if (here) {
       hlStreamMarkDirty();
-      if (previous?.archivedAt !== d.topic.archivedAt) {
+      if (previous?.archivedAt !== topic.archivedAt) {
         hlRunTouchAll();
-        if (d.topic.archivedAt != null) {
+        if (topic.archivedAt != null) {
           HU.floor = null;
           HU.quote = '';
           hlComposerPickerClose();
-        } else hlRevealTopic(d.topic.id);
+        } else hlRevealTopic(topic.id);
       }
-      hlParticipantsReadSoon(HL.topic);
     }
     if (views !== null && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
-    if (upstream || (here && (d.capsChanged?.length || d.refsBefore || d.tree))) hlAboutRead(id);
-    else if (here) hlAboutReadSoon(id);
-  });
-  on('topic.purged', function (d) {
-    const gone = new Set(d.topicIds);
+  };
+  on('topics', function (change) {
+    if (change.op === 'upsert') {
+      change.items.forEach(topicChanged);
+      return;
+    }
+    if (change.op !== 'remove') return false;
+    const gone = new Set(change.ids);
     for (const id of gone) {
+      HL.topics.delete(id);
       delete HU.composeRefs[id];
       hlAttachKeep(id, []);
     }
     HL.drafts = HL.drafts.filter(function (draft) { return !gone.has(draft.topicId); });
-    trashChanged();
   });
+  on('topics.tree', hlNavTreePatched);
   /* A plugin asks for an address to be shown beside the topic it belongs to (a work a member opened): shown when that topic is the one open. */
   on('console.open', function (d) {
     if (HL.topic?.id !== d.topicId || S.route !== 'chat') return false;
     if (d.source) hlOpenSelectionSource(d.topicId, d.source, { dispatched: true });
     else hlWorkbenchShow(d.url, d.title, d.frame, d.initialUrl);
-    return false;
-  });
-  on('members.changed', function () {
-    const reading = ++membersRead;
-    hlFetch('GET', '/api/members').then(function (m) {
-      if (reading !== membersRead) return;
-      HL.members = m;
-      HL_MEMBERS_VER++;
-      if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
-      hlRunTouchAll();
-      hlStreamTouchAll();
-      if (HL.topic) hlParticipantsReadSoon(HL.topic);
-      hlMdInvalidate();
-      render(true);
-    });
     return false;
   });
   on('turn.started', function (d) {
@@ -1266,30 +1420,9 @@ function hlConnect() {
     hlRunTouchMember(d.turn.memberId);
     hlStreamMarkDirty();
   });
-  on('config.changed', function (d) {
-    Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/owner'), d.scope === 'env' && HLP.hostPaths ? hlFetch('GET', '/api/host/paths') : null]).then(function (r) {
-      hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]);
-      if (d.scope === 'settings' && (!d.key || d.key === 'chat.floorFoldAt' || d.key === 'chat.floorTail')) hlStreamMarkDirty();
-      render(true);
-      if (HL.topic) hlParticipantsReadSoon(HL.topic);
-      if (d.scope === 'settings' && (!d.key || d.key === HL_TRASH_KEEP)) trashChanged();
-      if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();
-    }, function () {});
-    return false;
-  });
-  on('plugin.job.changed', hlPluginJobHeard);
-  on('push.connected', function () { if (HLP.pluginJobs) hlReload('pluginJobs').catch(hlFail); return false; });   /* Catch steps missed while disconnected. */
-  on('plugin.changed', function () {
-    hlConfigRefresh().then(hlDrawSoon, hlFail);
-    if (S.route === 'members' || S.route === 'member' || S.dialog?.kind === 'hlClients') {
-      hlAdaptersRead(true).then(hlDrawSoon, hlFail);
-    }
-    if (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps) hlApprovalOpsRead();
-    if (HL.topic) hlParticipantsReadSoon(HL.topic);
-    return false;
-  });
-  on('storage.clean.changed', function (d) {
-    return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;
+  on('storage.clean', function (change) {
+    const job = change.op === 'replace' ? change.items?.[0] : null;
+    return job && typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(job) : false;
   });
   on('turn.model', function (d) {
     const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];

@@ -13,46 +13,48 @@ S.plug = Object.create(null);
 
 const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), PLUG_PENDING = new Map();
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
-let plugIndexRead = 0, plugBootIndex, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false, plugIndexTimer = null;
+let plugBootIndex, plugIndexStarted = false, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false;
 const PLUG_EVENTS = new Map();
 const HL_RESOURCE_OPENERS = new Map();
 let hlDocumentPlugins = {};
 
-function hlPluginIndexRead() {
-  return Promise.all([hlFetch('GET', '/api/plugins'), hlFetch('GET', '/api/console/pdl')]);
+/* Every plugin with its state, and each enabled plugin's console index: both pushed as collections in their
+   queries' shape. The page applies them together once both are held. */
+const HL_PLUGIN_LIST = hlResource('plugins', { key: function (p) { return p.name; }, resident: true, read: function () { return hlFetch('GET', '/api/plugins'); } });
+const HL_PDL_INDEX = hlResource('console.pdl', { key: function (row) { return row.plugin; }, resident: true, read: function () { return hlFetch('GET', '/api/console/pdl'); } });
+function hlPluginIndexHeld() {
+  const index = {};
+  HL_PDL_INDEX.list().forEach(function (row) {
+    const frag = Object.assign({}, row);
+    delete frag.plugin;
+    index[row.plugin] = frag;
+  });
+  return [HL_PLUGIN_LIST.list(), index];
 }
+function hlPluginIndexRead() {
+  return Promise.all([HL_PLUGIN_LIST.load(), HL_PDL_INDEX.load()]).then(hlPluginIndexHeld);
+}
+[HL_PLUGIN_LIST, HL_PDL_INDEX].forEach(function (resource) {
+  resource.on(function () {
+    if (plugIndexStarted && HL_PLUGIN_LIST.ready() && HL_PDL_INDEX.ready()) hlPluginIndexApply(...hlPluginIndexHeld());
+  });
+});
 function hlPluginIndexStart() {
   return hlPluginIndexRead().then(function (snapshot) { plugBootIndex = snapshot; }, hlFail);
 }
 onStart('pdl', function () {
   const snapshot = plugBootIndex;
   plugBootIndex = null;
+  plugIndexStarted = true;
   if (snapshot) return hlPluginIndexApply(...snapshot);
 });
-function hlPluginIndexRefresh() {
-  const read = ++plugIndexRead;
-  return hlPluginIndexRead().then(function (snapshot) {
-    if (read === plugIndexRead) return hlPluginIndexApply(...snapshot);
-  }, hlFail);
-}
-function hlPluginIndexRefreshSoon() {
-  if (plugIndexTimer) return;
-  plugIndexTimer = setTimeout(function () { plugIndexTimer = null; hlPluginIndexRefresh(); }, 100);
-}
 function hlPluginListen(es) {
   plugEvents = es;
   plugEventsOpen = false;
   PLUG_INDEX.forEach(function (registration) {
     for (const [event, listener] of registration.events || []) es.addEventListener(event, listener);
   });
-  es.addEventListener('open', function () {
-    plugEventsOpen = true;
-    hlPluginIndexRefresh();
-  });   /* Catch changes made while disconnected. */
-  es.addEventListener('plugin.changed', function (event) {
-    hlPluginIndexRefresh();
-  });
-  es.addEventListener('console.pdl.changed', hlPluginIndexRefreshSoon);
+  es.addEventListener('open', function () { plugEventsOpen = true; });
 }
 function hlPluginRejected(pk) {
   return (PDL_SLOT_REJECTS[pk] || []).some(function (r) { return r.reason !== 'host'; });
@@ -442,24 +444,27 @@ function hlPluginBind(pk, registration, module) {
     }
     HL_PLUGIN_VER.touch(scope && typeof scope === 'string' ? pk + ':' + scope : pk);
   };
-  /* A pushed collection (see Push.collection on the host): read once, then apply each pushed change to the rows the
-     page holds. A push carries items in the query's own shape, so nothing is fetched again; only a reconnect, which
-     may have missed changes, reads the query once more. */
-  const listen = function (event, fn) {
-    const listener = function (e) { if (!controller.signal.aborted) fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
-    if (registration.events) { registration.events.push([event, listener]); plugEvents?.addEventListener(event, listener); }
-    else pendingEvents.push([event, listener]);
-  };
-  const pendingEvents = [];
-  const collection = function (name, spec) {
-    return hlCollection(name, spec, {
-      listen: listen,
-      aborted: function () { return controller.signal.aborted; },
-      drawSoon: function () { uiApi.drawSoon(); },
+  /* A resource shared by the whole page (see hlResource). What this plugin listens to or holds is let go when the
+     plugin stops. `hold(viewId)` keeps it while that view is shown; a function `hold(scope => …)` says so itself. */
+  const resource = function (name, spec) {
+    const shared = hlResource(name, spec, pk);
+    const track = function (off) {
+      if (controller.signal.aborted) { off(); return off; }
+      controller.signal.addEventListener('abort', off, { once: true });
+      return off;
+    };
+    const none = function () {};
+    return Object.assign(Object.create(shared), {
+      on: function (fn) { return controller.signal.aborted ? none : track(shared.on(fn)); },
+      hold: function (inUse) {
+        if (controller.signal.aborted) return none;
+        const test = typeof inUse === 'function' ? inUse : function () { return hlViewShown(inUse); };
+        return track(shared.hold(test));
+      },
     });
   };
   const uiApi = {
-    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn, collection: collection,
+    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn, resource: resource,
     emit: function (name, data) { if (!controller.signal.aborted && typeof ioSend === 'function') ioSend(name, data); },
     t: t, tText: tcText, tc: function () { return tc.apply(null, arguments); }, lang: function () { return S.lang; },
     render: function (scope) {
@@ -640,7 +645,6 @@ function hlPluginBind(pk, registration, module) {
     moveDocumentDrafts: function (change) { if (typeof documentDraftStore === 'function') documentDraftStore(window).move(change); },
     dialogError: function (message) { if (!controller.signal.aborted && typeof dlgError === 'function') dlgError(message); },
     composeQuote: function (ref) { if (!controller.signal.aborted && typeof A.composeQuote === 'function') return A.composeQuote(ref); },
-    refreshTopicAbout: function (topicId, options) { if (!controller.signal.aborted && typeof hlAboutRead === 'function') return options?.defer && typeof hlAboutReadSoon === 'function' ? hlAboutReadSoon(topicId) : hlAboutRead(topicId); },
     pickDirectory: function (title, cb) { if (!controller.signal.aborted && typeof hlDirPick === 'function') return hlDirPick(title, cb); },
     icon: function (name, size) { return icon(name, size); },
     keyed: function (name) { return pdlKeyed('plugin:' + pk + ':' + String(name || 'item')); },
@@ -920,10 +924,6 @@ function hlPluginBind(pk, registration, module) {
     plugEvents?.addEventListener(event, listener);
     return [event, listener];
   });
-  for (const [event, listener] of pendingEvents.splice(0)) {
-    plugEvents?.addEventListener(event, listener);
-    registration.events.push([event, listener]);
-  }
   registration.dispose = function () {
     controller.abort();
     for (const [event, listener] of registration.events) plugEvents?.removeEventListener(event, listener);
@@ -1047,6 +1047,21 @@ function plugWrapValue(read, value) {
   }
   return value;
 }
+/* A request marked `pushed: "<event>"` is a view the plugin pushes per query (a scoped collection whose one row is
+   the view, scoped by the query as queryScope keys it): read once, then kept in step from the push. Only a reconnect
+   reads it again. `invalidateOn` instead reads again on each named event. */
+function plugReadEvents(request) {
+  return request.pushed ? [request.pushed, 'push.connected'] : request.invalidateOn ?? [];
+}
+function plugScope(query) {
+  const params = new URLSearchParams();
+  Object.keys(query || {}).sort().forEach(function (k) { if (query[k] != null && query[k] !== '') params.set(k, String(query[k])); });
+  return params.toString();
+}
+function plugSet(read, value) {
+  read.value = plugMerge(read.value, value);
+  read.wrapped = plugWrapValue(read, read.value);
+}
 function plugRead(read) {
   read.controller?.abort();
   const controller = read.controller = new AbortController();
@@ -1054,19 +1069,30 @@ function plugRead(read) {
   read.dirty = false;
   read.error = false;
   return plugCall(read.plugin, read.request, read.query, undefined, controller.signal).then(function (value) {
-    if (!controller.signal.aborted) {
-      read.value = plugMerge(read.value, value);
-      read.wrapped = plugWrapValue(read, read.value);
-    }
+    if (!controller.signal.aborted) plugSet(read, value);
   }, function () {
     if (!controller.signal.aborted) read.error = true;
-  }).then(function () { if (!controller.signal.aborted) render(true); });
+  }).then(function () { if (!controller.signal.aborted) { read.controller = null; render(true); } });
+}
+/* The view as pushed for the query this read shows; a read still on its way is older and dropped. */
+function plugPushed(read, change) {
+  if (change?.op !== 'replace' || change.scope !== plugScope(read.query) || read.sent !== JSON.stringify(read.query)) return false;
+  read.controller?.abort();
+  read.controller = null;
+  read.error = false;
+  plugSet(read, change.items?.[0]);
+  return true;
 }
 function plugInvalidate(event, data) {
   const topicId = data.topicId || data.topic?.id || data.turn?.topicId || data.message?.topicId;
   let changed = false;
   plugProjected.forEach(function (key) {
     const read = PLUG_CACHE.get(key);
+    if (read?.request.pushed) {
+      if (event === 'push.connected') { read.dirty = true; changed = true; }
+      else if (event === read.request.pushed && plugPushed(read, data)) changed = true;
+      return;
+    }
     if (read?.events.includes(event) && (!topicId || !read.topicId || read.topicId === topicId)) {
       read.dirty = true;
       changed = true;
@@ -1129,7 +1155,7 @@ VM.plugin = function (pk, sources, input) {
     const args = Object.values(request.query || {}).filter(function (v) { return typeof v === 'string' && v[0] === '@'; });
     const key = JSON.stringify([pk, topicId, name, args.map(function (v) { return plugValue(v, state, input); })]);
     /* Plugin reads only invalidate on the events they declare; an omitted list never refetches on chat activity. */
-    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: request.invalidateOn ?? [] });
+    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: plugReadEvents(request) });
     const read = PLUG_CACHE.get(key);
     read.query = plugParams(request.query, state, input);
     plugReads.add(key);
@@ -1152,7 +1178,8 @@ async function plugWrite(pk, name, input) {
     const method = request.method || 'GET', hasBody = method !== 'GET' && method !== 'DELETE';
     const result = await plugCall(pk, request, plugParams(request.query, state, input), hasBody ? (request.body ? plugParams(request.body, state, input) : input) : undefined);
     if (PLUG_INDEX.get(pk) !== registration) return;
-    if (method !== 'GET') PLUG_CACHE.forEach(function (read) { if (read.plugin === pk && read.topicId === topicId) read.dirty = true; });
+    /* What a write changed comes back as pushes to pushed views; the others are read again. */
+    if (method !== 'GET') PLUG_CACHE.forEach(function (read) { if (read.plugin === pk && read.topicId === topicId && !read.request.pushed) read.dirty = true; });
     if (result.error) throw new Error(result.error);
     if (result.message) toast(result.message);
     for (const action of result.acts || [result]) {

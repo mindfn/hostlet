@@ -32,7 +32,7 @@ export const sessionsPlugin: Plugin = {
       const history = messages.forMember(viewerId);
       return Promise.all(topicParticipants(ctx.runtime, topicId).map(async (participant) => {
         const last = participant.lastTurn;
-        const member = !participant.removed ? members.get(participant.memberId) : undefined;
+        const member = members.get(participant.memberId);
         const contextMark = member ? (await ctx.runtime.serial('member.contextMark', { member })).find(Boolean) : undefined;
         return {
           ...participant,
@@ -44,12 +44,25 @@ export const sessionsPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'channel.participants', about: '查看在一个主题里参与过的成员、会话与执行状态。',
       input: object({ id: { type: 'string', description: '主题编号' } }, ['id']), http: ['GET', '/api/topics/:id/participants'], agent: true, topic: 'id', reach: 'any',
-      run: ({ id }, caller) => participantsAs(requireTopic(topics, id).id, caller.member?.id ?? OWNER_ID),
+      run: ({ id }, caller) => {
+        const topicId = requireTopic(topics, id).id, viewerId = caller.member?.id ?? OWNER_ID;
+        return viewerId === OWNER_ID ? participants.read(topicId) : participantsAs(topicId, viewerId);
+      },
     }));
     /* The console's participants are pushed in the query's shape: whenever what they show changes in a topic (its
        sessions, its unread messages, a turn starting or ending), its list is read again as the owner sees it and sent
        whole (it is short, and its order follows each member's state). Changes within a tick are read once. */
-    const participants = ctx.get('push').scoped('participants', { list: (topicId) => participantsAs(topicId, OWNER_ID) });
+    /* What of a topic its participants depend on (who may take a turn there), as last read for a console. */
+    const shapeOf = (topic: { members?: string[]; deletedAt?: number | null }) => JSON.stringify([topic.members ?? null, topic.deletedAt ?? null]);
+    const shapes = new Map<string, string>();
+    const participants = ctx.get('push').scoped('participants', {
+      list: (topicId) => {
+        const topic = topics.get(topicId);
+        if (!topic || topic.deletedAt) { shapes.delete(topicId); return []; }
+        shapes.set(topicId, shapeOf(topic));
+        return participantsAs(topicId, OWNER_ID);
+      },
+    });
     const touched = new Set<string>();
     let flushing = false, active = true;
     ctx.effect(() => { active = false; });
@@ -72,6 +85,15 @@ export const sessionsPlugin: Plugin = {
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
     ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
+    /* Who may take a turn here and their context marks follow members, settings and plugins: every topic a list was
+       last sent for is checked again (an unchanged one is not sent). A topic's own update matters only when its member
+       list changed or it was deleted, for a topic a console holds; a touch (a new message) does not. */
+    for (const event of ['members.changed', 'config.changed', 'plugin.changed'] as const) ctx.on(event, () => participants.sync());
+    ctx.on('topic.updated', ({ topic }) => {
+      const before = shapes.get(topic.id);
+      if (before !== undefined && before !== shapeOf(topic)) touch(topic.id);
+    });
+    ctx.on('topic.purged', ({ topicIds }) => { for (const id of topicIds) shapes.delete(id); });
     /** Per topic: the sessions last looked for there, until one is taken or they are put away. */
     const found = new Map<string, { memberId: string; cwd: string; at: number; sessions: Found[] }>();
     const latestFind = new Map<string, { seq: number; memberId: string }>();
@@ -87,7 +109,10 @@ export const sessionsPlugin: Plugin = {
       const seq = ++findSeq;
       latestFind.set(topicId, { seq, memberId });
       const sessions = await instances.sessions(memberId, cwd);
-      if (latestFind.get(topicId)?.seq === seq) found.set(topicId, { memberId, cwd, at: Date.now(), sessions });
+      if (latestFind.get(topicId)?.seq === seq) {
+        found.set(topicId, { memberId, cwd, at: Date.now(), sessions });
+        sessionViews.sync();
+      }
       return { cwd, sessions };
     };
     const adopt = async (topicId: string, memberId: string, sessionId: string) => {
@@ -96,6 +121,7 @@ export const sessionsPlugin: Plugin = {
       const taken = await instances.adopt(topicId, memberId, sessionId);
       if (found.get(topicId)?.memberId === memberId) found.delete(topicId);
       if (latestFind.get(topicId)?.memberId === memberId) latestFind.delete(topicId);
+      sessionViews.sync();
       messages.publish({
         topicId, from: { kind: 'system', id: '会话' },
         content: [
@@ -118,13 +144,26 @@ export const sessionsPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'instances.sessions_list', about: '查看能接上已有会话的成员在这个主题的当前会话及最近找到的会话。',
       input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/sessions'], topic: 'id',
-      run({ id }: { id: string }) {
+      async run({ id }: { id: string }) {
+        need(id);
+        return (await sessionViews.read(id))[0];
+      },
+    }));
+    /* A topic's adoptable sessions are pushed per topic as the query returns them: who can adopt (members, plugins),
+       their current session (turns), the topic's folders, and what was last looked for there. */
+    const sessionViews = ctx.get('push').scoped('topic.sessions', { list: (topicId) => topics.get(topicId) && !topics.get(topicId)!.deletedAt ? [sessionsView(topicId)] : [] });
+    for (const event of ['members.changed', 'plugin.changed', 'sessions.changed', 'turn.started', 'turn.ended'] as const) ctx.on(event, () => sessionViews.sync());
+    /* What the view shows of a topic is its folders and whether it is gone: a plain touch changes neither. */
+    ctx.on('topic.updated', ({ topic, refsBefore, tree, trashChanged }) => {
+      if (refsBefore || tree || trashChanged?.length || topic.deletedAt !== null) sessionViews.sync();
+    });
+    function sessionsView(id: string) {
         const topic = need(id);
         const who = able();
         const looked = found.get(topic.id);
         const fresh = looked && Date.now() - looked.at < FOUND_MS && members.get(looked.memberId) ? looked : undefined;
         return {
-          members: who.map((m) => ({ id: m.id, name: m.name, sessionId: instances.session(topic.id, m.id) ?? null })),
+          members: who.map((m) => ({ id: m.id, sessionId: instances.session(topic.id, m.id) ?? null })),
           dirs: topics.refsOf(topic.id).map((r) => r.path),
           ...(fresh ? {
             found: {
@@ -132,13 +171,12 @@ export const sessionsPlugin: Plugin = {
               cwd: fresh.cwd,
               sessions: fresh.sessions.map((s) => ({
                 id: s.id, title: s.title, cwd: s.cwd, updatedAt: s.updatedAt,
-                topicId: s.topicId, topicTitle: s.topicId ? topics.get(s.topicId)?.title : undefined, held: s.held,
+                topicId: s.topicId, held: s.held,
               })),
             },
           } : {}),
         };
-      },
-    }));
+    }
     ctx.effect(entry.op({
       name: 'instances.session_find', about: '列出成员的客户端在指定目录下已有的会话。',
       input: object({ id, memberId, cwd: { type: 'string', description: '要查找的目录的完整路径' } }, ['id', 'memberId', 'cwd']),
@@ -154,7 +192,7 @@ export const sessionsPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'instances.session_found_clear', about: '收起这个主题里上次找到的会话列表。',
       input: object({ id }, ['id']), http: ['DELETE', '/api/topics/:id/sessions/found'],
-      run({ id }) { latestFind.delete(id); found.delete(id); },
+      run({ id }) { latestFind.delete(id); found.delete(id); sessionViews.sync(); },
     }));
   },
 };

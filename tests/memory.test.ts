@@ -612,7 +612,7 @@ export default function altMemory(home, ext) {
   const servers = async () => (await rt.serial('session.mcp', session)).flat();
   const rpc = await mcp(t, topic.id, member);
   const readSkill = (name: string) => rpc('tools/call', { name: 'skill_read', arguments: { name } });
-  const fragments = () => json<Record<string, { views: Record<string, unknown> }>>(t, '/api/console/pdl');
+  const fragments = async () => Object.fromEntries((await json<{ plugin: string; views: Record<string, unknown> }[]>(t, '/api/console/pdl')).map((row) => [row.plugin, row]));
 
   // Default boot: fts-tree is active, exposes its inspect op, skill, console fragment, and one-sentence session.init hint.
   await waitMemoryState(memoryOf(t), 'ready');
@@ -2171,4 +2171,66 @@ test('progressive relaxation and cross-topic RSI case study hit draft and shared
   assert.equal(longWithOldRare.degraded, 'broad');
   assert.equal(longWithOldRare.by, 'exact');
   assert.ok(longWithOldRare.hits.some((h) => h.id === draftId), 'broad fallback hits recent draft instead of returning 0 from out-of-window rare token');
+});
+
+test('memory and notes push via Push.collection.sync() matching GET /api/memory and GET /api/notes?scope=all', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const parent = t.topics.create({ title: '记忆父题' });
+  const child = t.topics.create({ title: '记忆子题', parentId: parent.id });
+  const empty = t.topics.create({ title: '空主题' });
+  await waitMemoryState(memoryOf(t), 'ready');
+
+  type PushChange = { op: 'replace' | 'upsert' | 'remove'; items?: Record<string, unknown>[]; ids?: string[] };
+  const memPushes: PushChange[] = [];
+  const notePushes: PushChange[] = [];
+  const legacyMem: unknown[] = [];
+  ctx.after(t.watchPush('memory', (data) => memPushes.push(JSON.parse(JSON.stringify(data)) as PushChange)));
+  ctx.after(t.watchPush('notes', (data) => notePushes.push(JSON.parse(JSON.stringify(data)) as PushChange)));
+  ctx.after(t.watchPush('memory.changed', (data) => legacyMem.push(data)));
+  const baseUrl = t.host.runtime.get('entry').url;
+  const http = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(baseUrl + path, {
+      method,
+      headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : undefined };
+  };
+  const getNotes = async () => (await http('GET', '/api/notes?scope=all')).body as Record<string, unknown>[];
+  const getMemory = async () => (await http('GET', '/api/memory')).body as Record<string, unknown>;
+  const drainNotes = () => notePushes.splice(0, notePushes.length);
+
+  // Creating a note pushes exact GET /api/notes?scope=all row AND triggers memory status sync matching GET /api/memory.
+  const created = (await http('POST', '/api/notes', { topicId: child.id, title: '首条笔记', text: '推送即数据' })).body as { id: string };
+  await until(() => notePushes.some((p) => (p.op === 'replace' || p.op === 'upsert') && p.items?.some((n) => n.id === created.id)), 'note create pushed');
+  assert.deepEqual(drainNotes().at(-1)!.items, await getNotes());
+  await until(() => memPushes.some((p) => (p.op === 'replace' || p.op === 'upsert') && (p.items?.[0] as { counts?: { note?: number } })?.counts?.note === 1),
+    'memory status pushed with updated note count');
+  assert.deepEqual(memPushes.at(-1)!.items?.[0], await getMemory());
+  assert.deepEqual(legacyMem, [], 'legacy memory.changed bare signal is no longer emitted');
+
+  // Editing note pushes incremental upsert (never replace).
+  assert.equal((await http('PATCH', `/api/notes/${created.id}`, { title: '修订标题', text: '修订正文' })).status, 200);
+  await until(() => notePushes.some((p) => p.op === 'upsert' && p.items?.some((n) => n.id === created.id && n.title === '修订标题')), 'note update pushed');
+  assert.equal(drainNotes().some((p) => p.op === 'replace'), false);
+
+  // A note names its topic by id only: renaming topics pushes no notes (the page takes titles from the topics).
+  t.topics.update(empty.id, { title: '空主题改名' });
+  t.topics.update(parent.id, { title: '记忆父题改名' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(drainNotes(), [], 'renaming topics emits zero notes pushes');
+  assert.equal(Object.hasOwn((await getNotes())[0]!, 'path'), false);
+  assert.equal(Object.hasOwn((await getNotes())[0]!, 'archived'), false);
+
+  // Trashing child removes its note; restoring upserts it back; deleting removes it.
+  t.topics.remove(child.id);
+  await until(() => notePushes.some((p) => p.op === 'remove' && p.ids?.includes(created.id)), 'trashing topic removes its notes');
+  drainNotes();
+  t.topics.restore(child.id);
+  await until(() => notePushes.some((p) => p.op === 'upsert' && p.items?.some((n) => n.id === created.id)), 'restoring topic upserts its notes');
+  drainNotes();
+  assert.equal((await http('DELETE', `/api/notes/${created.id}`)).status, 200);
+  await until(() => notePushes.some((p) => p.op === 'remove' && p.ids?.includes(created.id)), 'deleting note pushes remove');
 });

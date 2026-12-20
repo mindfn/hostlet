@@ -448,6 +448,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const delivering = new Map<string, string>();
     const stopping = new Map<string, Promise<void>>();
     const key = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
+    /* The latest start input and each plugin's share of it, one row pushed in the shape GET
+       /api/instances/start-input returns to the console. */
+    const startInput = () => ({
+      latest: latestMetrics ?? null,
+      byPlugin: Object.fromEntries(metricsByPlugin.entries()),
+    });
+    const pushedStartInput = ctx.get('push').collection('instances.start_input', { list: () => [startInput()], key: () => 'start' });
     const push = ctx.get('push');
     const selectSession = db.prepare('SELECT topic_id, member_id, session_id, adapter, adopted, updated_at FROM sessions WHERE topic_id = ? AND member_id = ?');
     const selectAdopted = db.prepare('SELECT 1 FROM sessions WHERE member_id = ? AND adopted = 1 AND session_id IS NOT NULL LIMIT 1');
@@ -855,6 +862,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         metricsByPair.set(key(topicId, member.id), metrics);
         latestMetrics = metrics;
         for (const item of byPlugin) metricsByPlugin.set(item.plugin, { ...item, at: now });
+        pushedStartInput.sync();
       }
 
       const extraFor = (dim: ApplyDimension) => extras
@@ -1463,10 +1471,14 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const memberId = { type: 'string', member: true } as const;
     const topicId = { type: 'string', description: '主题编号' } as const;
     const memberKey = { type: 'string', description: '成员编号' } as const;
-    ctx.effect(entry.op({
-      name: 'members.adapters', about: '列出宿主支持的客户端、安装情况和适配器能力。',
-      http: ['GET', '/api/adapters'], agent: true,
-      run: () => Promise.all(instances.adapters().map(async ({ name, adapter }) => ({
+    /* The clients the host supports, pushed as a collection in the shape GET /api/adapters returns. Whether a client
+       is installed is probed: the latest probe is part of its row, and asking for the list probes again. */
+    type Detected = { installed: boolean; note?: string; [key: string]: unknown };
+    const detected = new Map<string, Detected>();
+    const probe = (name: string, adapter: Adapter) => adapter.detect
+      ? adapter.detect().catch((error) => ({ installed: false, note: String(error) })).then((found) => { detected.set(name, found as Detected); })
+      : Promise.resolve();
+    const adapterRow = (name: string, adapter: Adapter) => ({
         name,
         title: adapter.title,
         memberTemplate: adapter.memberTemplate,
@@ -1491,8 +1503,22 @@ export const instancesPlugin = (home: Home): Plugin => ({
           } : {}),
           command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
         },
-        detected: adapter.detect ? await adapter.detect().catch((error) => ({ installed: false, note: String(error) })) : { installed: true },
-      }))),
+        detected: adapter.detect ? detected.get(name) ?? { installed: false } : { installed: true },
+      });
+    const pushedAdapters = push.collection('adapters', {
+      list: () => instances.adapters().map(({ name, adapter }) => adapterRow(name, adapter)),
+      key: (row) => row.name,
+    });
+    const probeAll = () => Promise.all(instances.adapters().map(({ name, adapter }) => probe(name, adapter)));
+    ctx.on('plugin.changed', () => { void probeAll().then(() => pushedAdapters.sync()); });
+    ctx.effect(entry.op({
+      name: 'members.adapters', about: '列出宿主支持的客户端、安装情况和适配器能力。',
+      http: ['GET', '/api/adapters'], agent: true,
+      run: async () => {
+        await probeAll();
+        pushedAdapters.sync();
+        return pushedAdapters.list();
+      },
     }));
     const OPTIONS_CACHE_TTL_MS = 600_000;
     const OPTIONS_CACHE_MAX = 32;
@@ -1583,12 +1609,20 @@ export const instancesPlugin = (home: Home): Plugin => ({
     // A console can match aliases without receiving the cache key or a reusable digest of the login environment.
     const quotaNotificationsKey = randomBytes(32);
     const quotaId = (key: string) => createHmac('sha256', quotaNotificationsKey).update(key).digest('base64url');
-    const notifyQuota = (name?: string, id?: string) => push.send('members.quota_changed', { name, id });
     const quotaReads = createReadCache({
       ttlMs: 60_000, staleWhileRevalidate: 60_000,
       backoff: { initialMs: 30_000, maxMs: 600_000 },
-      onSettled: (key) => notifyQuota(JSON.parse(key)[0], quotaId(key)),
+      onSettled: () => notifyQuota(),
     });
+    /* Each account's latest quota, read time, probe state and last error, pushed as a collection in the shape GET
+       /api/adapters/:name/quota/state returns: a probe starting or settling is pushed as its row, an invalidated
+       result as its removal (whoever shows it asks again). */
+    const quotaRow = (key: string) => {
+      const { value, ...status } = quotaReads.peek<QuotaWindow[]>(key);
+      return { id: quotaId(key), windows: value ?? [], ...status };
+    };
+    const pushedQuota = push.collection('adapters.quota', { list: () => quotaReads.keys().map(quotaRow), key: (row) => row.id });
+    function notifyQuota(_name?: string) { pushedQuota.sync(); }
     // Member changes resolve to the new identity on the next read. Only an in-place edit of a credential or
     // replacement of its provider can make a result for the same identity unsafe to share.
     ctx.on('key.changed', ({ id }) => {
@@ -1644,7 +1678,9 @@ export const instancesPlugin = (home: Home): Plugin => ({
       http: ['GET', '/api/adapters/:name/quota'], agent: true,
       run(args) {
         const target = quotaTarget(args);
-        return quotaReads.read(quotaCacheKey(args.name, target), args.fresh === true, () => probeQuota(args.name, target));
+        const read = quotaReads.read(quotaCacheKey(args.name, target), args.fresh === true, () => probeQuota(args.name, target));
+        notifyQuota();   /* a probe may have started */
+        return read;
       },
     }));
     ctx.effect(entry.op({
@@ -1657,9 +1693,9 @@ export const instancesPlugin = (home: Home): Plugin => ({
         if (args.fresh) {
           // The cache records the redacted failure and notifies consoles on settlement.
           void quotaReads.read(key, true, () => probeQuota(args.name, target)).catch(() => {});
+          notifyQuota();
         }
-        const { value, ...status } = quotaReads.peek<QuotaWindow[]>(key);
-        return { id: quotaId(key), windows: value ?? [], ...status };
+        return quotaRow(key);
       },
     }));
 

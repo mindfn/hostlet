@@ -2416,7 +2416,7 @@ A.hlDelete = function (d) {
 };
 PAGES.trash = function () { return pdlView('page.trash'); };
 PAGES.approvals = function () {
-  if (!HLP.approvalOps && !HL_APPROVAL_OPS_READ) hlApprovalOpsRead();
+  if (!HLP.approvalOps) hlApprovalOpsRead();
   return pdlView('page.approvals');
 };
 const HL_TIER_RANK = { owner: 0, sign: 1, free: 2 };
@@ -2455,7 +2455,7 @@ function hlApprovalTierWhy(info, tier) {
 }
 function hlApprovalRuleSaveAll(next) {
   return hlFetch('PUT', '/api/config', { scope: 'settings', updates: { 'approval.rules': next } })
-    .then(function () { return Promise.all([hlConfigRefresh(), hlApprovalOpsRead()]); });
+    .then(function () {});   /* the settings and the approval table are pushed right after */
 }
 function hlApprovalHasScopeLabel(rule) {
   // The host stores whole-operation card labels in Chinese, regardless of the console language.
@@ -3792,9 +3792,16 @@ A.hlTopicSet = function (d) {
 };
 A.hlTsTab = function (d) { const s = hlTsKeep(); if (!s) return; if (d.v === 'basic') s.tab = 'basic'; else { s.tab = 'caps'; HU.capTab = d.v; } render(true); };
 A.hlTsMember = function (d) { const s = hlTsKeep(); if (!s) return; const i = s.members.indexOf(d.id); if (i >= 0) s.members.splice(i, 1); else s.members.push(d.id); render(true); };
+/* A topic's source choices, as the plugin pushes them per topic (`spec.resource`, one view a topic). */
 function hlSourceChoiceView(ui, spec) {
   const models = {}, actions = {};
-  const state = { topicId: '', data: null, dirty: true, seq: 0 };
+  const state = { topicId: '' };
+  const views = ui.resource(spec.resource, {
+    scoped: true, key: function () { return 'view'; },
+    read: function (topicId) { return ui.request('GET', spec.readPath(topicId)).then(function (data) { return [data]; }); },
+  });
+  views.hold(function (topicId) { return dialogOpen() && targetId() === topicId; });
+  views.on(function (_items, _change, topicId) { if (topicId === targetId() && dialogOpen()) render(true); });
 
   function targetId() {
     return S.dialog?.kind === 'hlTopicSet' ? HU.topicSet?.id || '' : '';
@@ -3814,24 +3821,14 @@ function hlSourceChoiceView(ui, spec) {
   }
 
   function load(topicId) {
-    if (!topicId) return;
+    if (!topicId || state.topicId === topicId) return;
     state.topicId = topicId;
-    state.dirty = false;
-    const seq = ++state.seq;
-    ui.request('GET', spec.readPath(topicId)).then(function (data) {
-      if (seq !== state.seq || targetId() !== topicId) return;
-      state.data = data;
-      render(true);
-    }, ui.fail);
-  }
-
-  function markDirty() {
-    state.dirty = true;
-    if (dialogOpen()) load(targetId());
+    views.load(topicId).catch(ui.fail);
   }
 
   function normalized() {
-    const out = spec.normalize(state.topicId === targetId() ? state.data : null) || {};
+    const id = targetId();
+    const out = spec.normalize(id && views.ready(id) ? views.list(id)[0] : null) || {};
     return { warning: out.warning || '', items: Array.isArray(out.items) ? out.items : [] };
   }
 
@@ -3848,10 +3845,7 @@ function hlSourceChoiceView(ui, spec) {
   models[spec.model] = function () {
     const id = targetId(), topic = id && hlTopic(id);
     if (!topic || !dialogOpen()) return { panel: null };
-    if (state.topicId !== topic.id || state.dirty) {
-      if (state.topicId !== topic.id) state.data = null;
-      load(topic.id);
-    }
+    load(topic.id);
     const data = normalized();
     if ((!data.items.length && !data.warning) || !onOwnTab()) return { panel: null };
     const archived = topic.archivedAt != null;
@@ -3890,18 +3884,15 @@ function hlSourceChoiceView(ui, spec) {
     if (!topicId || !item || !topic || topic.archivedAt != null) return;
     const choice = optionsFor(item)[+d.i];
     if (choice === undefined) return;
-    return ui.request('POST', spec.pickPath(topicId), spec.pickBody(item, choice)).then(function () { load(topicId); }, ui.fail);
+    return ui.request('POST', spec.pickPath(topicId), spec.pickBody(item, choice)).catch(ui.fail);   /* the choice comes back pushed */
   };
 
-  const events = {};
-  (spec.events || []).forEach(function (event) { events[event] = markDirty; });
   return {
     models: models,
     actions: actions,
-    events: events,
     update() {
-      const id = targetId();
-      if (dialogOpen() && (state.topicId !== id || state.dirty)) load(id);
+      if (dialogOpen()) load(targetId());
+      else state.topicId = '';
     },
   };
 }
@@ -4416,9 +4407,10 @@ A.hlRunSessionToggle = function (d) {
   render(true);
 };
 function hlParticipantDoing(p) {
+  const member = hlMember(p.memberId);
   return [
     tc(HL_RUN_MEMBER_STATE_KEYS[p.state]),
-    p.removed ? tc('hl.run.pRemoved') : !p.enabled ? tc('hl.common.disabled') : !p.eligible ? tc('hl.run.pNotEligible') : '',
+    !member ? tc('hl.run.pRemoved') : !member.enabled ? tc('hl.common.disabled') : !p.eligible ? tc('hl.run.pNotEligible') : '',
     p.adopted ? tc('hl.run.pAdopted') : '',
   ].filter(Boolean).join(' · ');
 }
@@ -4441,7 +4433,7 @@ function hlTopicParticipants(t) {
 }
 function hlRunMember(topic, p, messages, archived) {
   const id = p.memberId, member = hlMember(id), u = p.state === 'sealed' ? {} : p.usage || {}, us = hlUsage(u), gauge = hlContextGauge(u, p.contextMark);
-  const running = p.state === 'running', canAct = !archived && p.enabled && !p.removed;
+  const running = p.state === 'running', canAct = !archived && !!member?.enabled;
   const groups = hlRunTurnsBySession(topic, p);
   const numbered = p.sessions.filter(function (s) { return s.sessionId != null; }).sort(function (a, b) {
     return ((a.firstAt ?? Infinity) - (b.firstAt ?? Infinity)) || a.sessionId.localeCompare(b.sessionId);
@@ -4452,7 +4444,7 @@ function hlRunMember(topic, p, messages, archived) {
   });
   const doing = hlParticipantDoing(p);
   return {
-    key: 'm:' + id, id: id, removed: !!p.removed, who: id, title: member?.name || id, handle: member ? '@' + member.handle : '',
+    key: 'm:' + id, id: id, removed: !member, who: id, title: member?.name || id, handle: member ? '@' + member.handle : '',
     live: running, doing: doing, gauge: gauge.badge, pct: gauge.pct,
     sessions: sessions,
     canStop: canAct && running, canSeal: canAct && p.eligible && (running || p.state === 'idle' || !!p.sessionId),
@@ -4518,7 +4510,7 @@ function hlMentionAllMembers(topic, available) {
     m.to.forEach(function (id) { seen.add(id); });
   });
   if (Array.isArray(topic.participants)) {
-    topic.participants.forEach(function (p) { if (!p.removed) participants.add(p.memberId); });
+    topic.participants.forEach(function (p) { if (hlMember(p.memberId)) participants.add(p.memberId); });
   } else {
     topic.messages.forEach(function (m) { if (m.from.kind === 'member') participants.add(m.from.id); });
     Object.values(topic.live).forEach(function (turn) { participants.add(turn.memberId); });
@@ -4896,22 +4888,28 @@ INPUTS.hlCompose = hlComposerTyped;
 /* ── other pages: each reads what it shows when it opens, and again after one of its actions ── */
 const HLP = { adapters: null, instances: [], config: null, plugins: [] };
 STATE_ROOTS.hl = function () { return HU; };
-let HL_ADAPTERS_READ;
-function hlAdaptersRead(afterChange) {
-  if (afterChange && HL_ADAPTERS_READ) {
-    const readCurrent = function () { return hlAdaptersRead(); };
-    return HL_ADAPTERS_READ.then(readCurrent, readCurrent);
-  }
-  return HL_ADAPTERS_READ ??= hlFetch('GET', '/api/adapters').then(function (adapters) {
-    HLP.adapters = adapters;
-    return adapters;
-  }).finally(function () { HL_ADAPTERS_READ = null; });
+/* The clients the host supports (with the latest probe of each), the host's directories, the injection points and
+   the npm install jobs: each pushed in its query's shape and read when a page first needs it. */
+const HL_ADAPTERS = hlResource('adapters', { key: function (a) { return a.name; }, resident: true, read: function () { return hlFetch('GET', '/api/adapters'); } });
+HL_ADAPTERS.on(function (items) { HLP.adapters = items; hlDrawSoon(); });
+/* Asking again probes the clients again (after a login or install finished). */
+function hlAdaptersRead(probe) {
+  return (probe ? HL_ADAPTERS.refresh() : HL_ADAPTERS.load()).then(function () { return HLP.adapters; });
 }
+const HL_HOST_PATHS = hlResource('host.paths', {
+  key: function () { return 'paths'; }, resident: true,
+  read: function () { return hlFetch('GET', '/api/host/paths').then(function (paths) { return [paths]; }); },
+});
+HL_HOST_PATHS.on(function (items) { HLP.hostPaths = items[0] || null; hlDrawSoon(); });
+const HL_HOOKS = hlResource('hooks', { key: function (point) { return point.name; }, resident: true, read: function () { return hlFetch('GET', '/api/hooks'); } });
+HL_HOOKS.on(function (items) { HLP.hooks = items; hlDrawSoon(); });
+const HL_PLUGIN_JOB_LIST = hlResource('plugin.jobs', { resident: true, read: function () { return hlFetch('GET', '/api/plugin-jobs'); } });
+HL_PLUGIN_JOB_LIST.on(hlPluginJobsHeld);
 function hlReload(what) {
   const reads = {
     members: function () { return Promise.all([hlAdaptersRead(), hlConfigRefresh()]); },
     instances: hlBusy,
-    settings: function () { return Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/plugins')]).then(function (r) { HLP.plugins = r[1]; }); },
+    settings: function () { return Promise.all([hlConfigRefresh(), HL_PLUGIN_LIST.load()]); },
     about: function () {
       return hlFetch('GET', '/api/console/about').then(function (info) { HLP.hostAbout = info; }, function (error) {
         HLP.hostAbout = null;
@@ -4922,10 +4920,10 @@ function hlReload(what) {
       return Promise.all([
         hlConfigRefresh(),
         hlFetch('GET', '/api/host/status'),
-        hlFetch('GET', '/api/host/paths'),
+        HL_HOST_PATHS.load(),
         hlFetch('GET', '/api/host/storage/clean')
       ]).then(function (r) {
-        HLP.storage = r[1]; HLP.hostPaths = r[2];
+        HLP.storage = r[1];
         const fetched = r[3] && r[3].job ? r[3].job : null;
         if (fetched && (!HLP.storageClean || HLP.storageClean.id !== fetched.id || hlStorageCleanActive(HLP.storageClean))) {
           HLP.storageClean = fetched;
@@ -4934,32 +4932,8 @@ function hlReload(what) {
         }
       });
     },
-    hooks: function () {
-      return hlFetch('GET', '/api/hooks').then(function (hooks) {
-        HLP.hooks = hooks;
-      });
-    },
-    pluginJobs: function () {
-      const asked = new Map((HLP.pluginJobs || []).map(function (job) { return [job.id, job]; }));
-      const request = HLP.pluginJobsRequest = hlFetch('GET', '/api/plugin-jobs');
-      return request.then(function (jobs) {
-        if (HLP.pluginJobsRequest !== request) return;   /* A later read answers instead. */
-        /* Steps pushed while the list was on its way are newer than it, and so are jobs accepted meanwhile. A job that
-           was running when the list was asked for, heard nothing since and is not in it is gone from the host
-           (it restarted): it stops spinning. */
-        const listed = new Set(jobs.map(function (job) { return job.id; }));
-        const merged = new Map((HLP.pluginJobs || []).map(function (job) {
-          const gone = job.status === 'running' && asked.get(job.id) === job && !listed.has(job.id);
-          return [job.id, gone ? Object.assign({}, job, { status: 'lost' }) : job];
-        }));
-        jobs.forEach(function (job) {
-          const had = merged.get(job.id);
-          if (!had || hlPluginJobStep(job) > hlPluginJobStep(had)) merged.set(job.id, job);
-        });
-        HLP.pluginJobs = Array.from(merged.values()).sort(function (a, b) { return b.startedAt - a.startedAt; });
-        jobs.forEach(function (job) { if (job.status === 'running') HL_PLUGIN_JOBS.live.add(job.id); });
-      });
-    },
+    hooks: function () { return HL_HOOKS.load(); },
+    pluginJobs: function () { return HL_PLUGIN_JOB_LIST.load(); },
     pluginCatalog: function () {
       HLP.pluginCatalogPending = true;
       render(true);
@@ -5131,7 +5105,7 @@ A.hlAvatarClear = function (d) {
   field.avatar.lead.avatarPath = undefined; field.links = hlAvatarLinks(d.id, false);
   S.dialog.error = ''; render(true);
 };
-A.hlClientsRefresh = function () { return hlAdaptersRead().then(function () { render(true); }, hlFail); };
+A.hlClientsRefresh = function () { return hlAdaptersRead(true).then(function () { render(true); }, hlFail); };
 A.hlClients = function () { dialog({ kind: 'hlClients' }); return A.hlClientsRefresh(); };
 /* 能力扩展: every plugin of the host, the built-in ones included, grouped by the kind each one says it is. */
 /* 能力扩展 / Skill / MCP: one page for the three, a list on the left and what the chosen one is on the right. Which of the three it shows comes from the route. */
@@ -5400,16 +5374,18 @@ A.hlPluginNpm = function () {
 /* npm installs and upgrades are accepted at once and run on the host; the plugins page follows them. Jobs shown are the
    ones this console saw running, until they are dismissed. */
 const HL_PLUGIN_JOBS = { live: new Set(), dismissed: new Set() };
-const HL_PLUGIN_JOB_STEP = { resolve: 0, download: 1, install: 2 };
-function hlPluginJobStep(job) { return job.status === 'running' ? HL_PLUGIN_JOB_STEP[job.phase] : 3; }
-function hlPluginJobHeard(job) {
-  const jobs = HLP.pluginJobs || [], known = jobs.find(function (one) { return one.id === job.id; });
-  /* The accepted reply and the pushed steps can arrive in any order; a job only moves forward. */
-  if (known && hlPluginJobStep(known) >= hlPluginJobStep(job)) return false;
-  HLP.pluginJobs = known ? jobs.map(function (one) { return one.id === job.id ? job : one; }) : [job].concat(jobs);
-  if (job.status === 'running') HL_PLUGIN_JOBS.live.add(job.id);
-  else if (job.status === 'done' && S.route === 'plugins') hlReload('settings').catch(hlFail);
-  return S.route === 'plugins';
+/* The jobs as pushed. A job this console saw running that a fresh list (after a reconnect) no longer has is gone from
+   the host (it restarted): it stays shown as lost until dismissed. */
+function hlPluginJobsHeld(items, change) {
+  const listed = new Set(items.map(function (job) { return job.id; }));
+  const lost = change.op === 'replace' ? (HLP.pluginJobs || []).filter(function (job) {
+    return !listed.has(job.id) && (job.status === 'running' || job.status === 'lost') && HL_PLUGIN_JOBS.live.has(job.id);
+  }).map(function (job) { return Object.assign({}, job, { status: 'lost' }); }) : (HLP.pluginJobs || []).filter(function (job) {
+    return job.status === 'lost' && !listed.has(job.id);
+  });
+  HLP.pluginJobs = items.concat(lost).sort(function (a, b) { return b.startedAt - a.startedAt; });
+  items.forEach(function (job) { if (job.status === 'running') HL_PLUGIN_JOBS.live.add(job.id); });
+  if (S.route === 'plugins') hlDrawSoon();
 }
 function hlPluginJobItems() {
   return (HLP.pluginJobs || []).filter(function (job) {
@@ -5433,7 +5409,7 @@ function hlPluginJobItems() {
 }
 function hlPluginJobAccepted(job) {
   HL_PLUGIN_JOBS.live.add(job.id);   /* Started here: shown even when it ended before the reply came back. */
-  hlPluginJobHeard(job);
+  if (!(HLP.pluginJobs || []).some(function (one) { return one.id === job.id; })) HLP.pluginJobs = [job].concat(HLP.pluginJobs || []);
   render(true);
 }
 function hlInstallNpm(name) {

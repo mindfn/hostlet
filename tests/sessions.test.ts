@@ -931,7 +931,16 @@ test('a session made outside the host is taken into a topic: it remembers, and i
 
   // The topic's sessions endpoint: the member that can take a session in, and after looking, what was found.
   assert.deepEqual((await state()).members.map((m) => [m.id, m.sessionId]), [[dev.id, null]]);
+  // The topic's view, once read, is pushed again as it changes (scoped to the topic): the page needs no reread.
+  type View = Awaited<ReturnType<typeof state>>;
+  const pushed: View[] = [];
+  const stopWatching = t.watchPush('topic.sessions', (payload) => {
+    const change = payload as { op: string; scope: string; items: View[] };
+    if (change.op === 'replace' && change.scope === topic.id) pushed.push(JSON.parse(JSON.stringify(change.items[0])));
+  });
   assert.equal((await post('find', { memberId: dev.id, cwd: outside.dir('project') })).status, 200);
+  await until(() => !!pushed.at(-1)?.found, 'what was found to be pushed');
+  assert.deepEqual(pushed.at(-1), JSON.parse(JSON.stringify(await state())));
   const found = (await state()).found!;
   assert.deepEqual(found.sessions.map((s) => s.id), ['terminal', 'open']);
   assert.equal(found.sessions[1]!.held?.pid, 4242);
@@ -953,6 +962,9 @@ test('a session made outside the host is taken into a topic: it remembers, and i
   assert.equal(t.instances.list().length, 1, 'it was loaded at once: that it can be continued is known now');
   assert.match(t.history(topic.id).at(-1)!, /^system: Dev 接上了它在别处开的会话 terminal「worked out in a terminal」.*上下文已经用了 42%/);
   assert.deepEqual([(await state()).members.map((m) => [m.id, m.sessionId]), (await state()).found], [[[dev.id, 'terminal']], undefined], 'what was found is put away');
+  await until(() => pushed.at(-1)?.members[0]?.sessionId === 'terminal', 'the taken session to be pushed');
+  assert.equal(pushed.at(-1)!.found, undefined);
+  stopWatching();
 
   t.say(topic.id, `${mention('dev')} what did I ask you to remember?`);
   await until(() => t.history(topic.id).at(-1)!.startsWith('dev: '), 'the reply');

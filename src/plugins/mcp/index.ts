@@ -77,7 +77,6 @@ export function mcpPlugin(home: Home): Plugin {
       const { sender } = ctx.get('members').register(ctx, { name: '外部 MCP 服务', handle: 'mcp', icon: 'net', color: { primary: '#687889' } });
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
-      ctx.effect(ctx.get('push').forward('mcp.changed'));
       const changed = (change: McpChange) => ctx.runtime.emit('mcp.changed', change);
       const secretsFile = home.path('secrets', 'mcp.json');
       const doc = (topic?: Topic, filename = 'mcp.json') => topic ? join(topic.dir, filename) : home.path('plugins', 'mcp', filename);
@@ -425,15 +424,26 @@ export function mcpPlugin(home: Home): Plugin {
       ctx.effect(entry.op({
         name: 'mcp.list', about: '列出宿主和外部 MCP 服务、已知的工具和各主题的开关。',
         http: ['GET', '/api/mcp'], agent: true,
-        run(_args, caller) {
+        async run(_args, caller) {
+          return caller.member ? listView(caller.topicId) : (await listViews.read(''))[0];
+        },
+      }));
+      function listView(memberTopicId?: string) {
           const kept = secrets();
           const platform = platformNames();
           return {
-            host: (ctx.when('tools')?.servers(caller.member ? caller.topicId : undefined) ?? []).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
+            host: (ctx.when('tools')?.servers(memberTopicId) ?? []).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
             external: list().filter((s) => !platform.has(s.name)).map((s) => ({ ...s, target: targetOf(s), tools: cachedTools(s, kept[s.name] ?? {}).read(), topics: topicsOf('mcp', s.name) })),
           };
-        },
-      }));
+      }
+      /* The console's MCP page (one view, no query) and each topic's sources are pushed as they are read: a server, a
+         switch, a plugin (the host's own tools) or a topic's capabilities and place changing push them again. */
+      const push = ctx.get('push');
+      const listViews = push.scoped('mcp', { list: () => [listView()] });
+      /* A topic gone (in the trash or removed) shows nothing. */
+      const topicGone = (id: string | undefined) => { const topic = id ? topics.get(id) : undefined; return !!id && (!topic || topic.deletedAt !== null); };
+      const sourceViews = push.scoped('mcp.sources', { list: (topicId) => topicGone(topicId) ? [] : [topicSources(topicId)] });
+      for (const event of ['mcp.changed', 'plugin.changed', 'topic.updated'] as const) ctx.on(event, () => { listViews.sync(); sourceViews.sync(); });
       ctx.effect(entry.op({
         name: 'mcp.probe', about: '连接一次 MCP 服务（外部或平台内置）并验证它的工具清单。',
         input: object({ name }, ['name']), http: ['POST', '/api/mcp/:name/probe'],
@@ -442,7 +452,9 @@ export function mcpPlugin(home: Home): Plugin {
           if (server) {
             const kept = secrets()[name] ?? {};
             try {
-              return { tools: await cachedTools(server, kept).refresh(() => probe(server, kept)) };
+              const tools = await cachedTools(server, kept).refresh(() => probe(server, kept));
+              listViews.sync();   /* the tools shown for it */
+              return { tools };
             } catch (problem) {
               throw new HttpError(400, `没连上：${errorText(problem)}`);
             }
@@ -450,7 +462,9 @@ export function mcpPlugin(home: Home): Plugin {
           const tools = ctx.when('tools');
           if (tools?.servers().some((s) => s.server === name)) {
             try {
-              return { tools: await tools.probe(name) };
+              const found = await tools.probe(name);
+              listViews.sync();
+              return { tools: found };
             } catch (problem) {
               throw new HttpError(400, `没连上：${errorText(problem)}`);
             }
@@ -544,7 +558,11 @@ export function mcpPlugin(home: Home): Plugin {
       ctx.effect(entry.op({
         name: 'mcp.topic_sources', about: '查看这个主题各个外部 MCP 服务的生效来源、本地来源和上游来源。',
         input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/mcp/sources'], agent: true, topic: 'id',
-        run({ id }: { id: string }) {
+        async run({ id }: { id: string }, caller) {
+          return caller.member ? topicSources(id) : (await sourceViews.read(id))[0];
+        },
+      }));
+      function topicSources(id: string) {
           const { sources, warning } = sourcesFor(needTopic(id));
           return {
             sources: sources.map(({ name, effective, local, upstream, upstreamVersion, choice, on }) => ({
@@ -554,8 +572,7 @@ export function mcpPlugin(home: Home): Plugin {
             })),
             ...(warning ? { warning } : {}),
           };
-        },
-      }));
+      }
     },
   };
 }

@@ -341,20 +341,24 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     const still = q ? await busy() : [];
     return snapshot(queue === q ? q : undefined, still);
   };
+  /* The restart status as a one-row collection `restart`: what GET /api/host/restart returns. */
+  const publish = (current: RestartStatus, client?: string) => push.send('restart', { op: 'replace', items: [current] }, client);
   const changed = (current?: RestartStatus) => {
     if (!active) return;
     const reading = ++revision;
     const announce = (status: RestartStatus) => {
-      if (active && revision === reading) ctx.runtime.emit('restart.changed', status);
+      if (active && revision === reading) {
+        ctx.runtime.emit('restart.changed', status);
+        publish(status);
+      }
     };
     if (current || !queue) announce(current ?? snapshot(undefined, []));
     else void status().then(announce, (error) => ctx.runtime.onError('restart: publishing status', error));
   };
-  ctx.effect(push.forward('restart.changed'));
   ctx.on('push.connected', async ({ id }) => {
     const reading = revision;
     const current = await status();
-    if (active && revision === reading) push.send('restart.changed', current, id);
+    if (active && revision === reading) publish(current, id);
   });
   const viewKey = (q: Queue, still: Busy[]) => JSON.stringify([
     phaseOf(q), nextDeadline(q), q.askers, q.refused?.problem,
@@ -632,8 +636,9 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       if (q.stage.phase === 'holding' || q.going) a2a.hold(false);
       notices.removeKey(waitingNotice);
     }
-    // Clear already-connected consoles before removing the push forwarder.
-    ctx.runtime.emit('restart.changed', snapshot(undefined, []));
+    const cleared = snapshot(undefined, []);
+    ctx.runtime.emit('restart.changed', cleared);
+    publish(cleared);
   });
 
   if (!home.checkOnly) {

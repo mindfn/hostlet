@@ -119,9 +119,9 @@ test('subscription tiers remain owner-managed account notes', async (t) => {
   const args = { key: account.id, tier: 'Pro 5x' };
   await assert.rejects(entry.invoke('keys.tier_set', args, caller), /不给成员|控制台/);
   assert.deepEqual(await entry.invoke('keys.tier_set', args), args);
-  assert.deepEqual(await entry.invoke('keys.tiers', {}, caller), { [account.id]: args.tier });
+  assert.deepEqual(await entry.invoke('keys.tiers', {}, caller), [{ key: account.id, tier: args.tier }]);
   await entry.invoke('keys.remove', { id: account.id });
-  assert.deepEqual(await entry.invoke('keys.tiers', {}, caller), {});
+  assert.deepEqual(await entry.invoke('keys.tiers', {}, caller), []);
 });
 
 test('adapter quota cache shares stable account identities and invalidates on member and credential changes', async (t) => {

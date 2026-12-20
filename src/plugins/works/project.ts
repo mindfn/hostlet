@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
-import { HttpError, isNativeFileName, object, resourceField, revealFile } from 'hostlet/sdk';
+import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { HttpError, isNativeFileName, object, queryScope, resourceField, revealFile } from 'hostlet/sdk';
 import type { Ctx, ResourceChange, ResourceRef, ResourceRetention, ResourceView, ViewerCapabilities } from 'hostlet/sdk';
 import { fileResource, insideFileRoot, locateFile, previewFile, projectWriteAccess, relativeFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
@@ -18,6 +18,16 @@ function childPath(parent: string, name: string): string {
   return join(parent, name);
 }
 
+/** What works tells the folder listings it pushes. */
+export interface ProjectListings {
+  /** A file or folder changed: the listings it shows in, in every topic whose roots hold it (all of its topic's when it has no path). */
+  filesChanged(change: ResourceChange): void;
+  /** The roots of the topics it accepts may have changed (references, parent, trash): their roots and listings. */
+  topicsMoved(accepts: (topicId: string) => boolean): void;
+  /** What a viewer can do with a file changed: every listing. */
+  viewersChanged(): void;
+}
+
 /** Directory navigation, file tree actions, original files and static preview, all owned by works. */
 export function registerProjectFiles(
   ctx: Ctx,
@@ -28,7 +38,7 @@ export function registerProjectFiles(
   resolveFile: (topicId: string, resource: string) => { file: string; path: string; view: ResourceView } | undefined,
   locateWorkFile: (topicId: string, file: string) => ResourceRef | undefined,
   retentionFor: (topicId: string) => (resource: ResourceRef) => ResourceRetention | undefined,
-): void {
+): ProjectListings {
   const topics = ctx.get('topics'), entry = ctx.get('entry'), messages = ctx.get('messages');
   const needTopic = (id: string) => {
     const topic = topics.get(id);
@@ -64,6 +74,61 @@ export function registerProjectFiles(
     };
     return { full, resourceAt };
   };
+  /* The roots and folder listings a console holds, pushed as scoped collections in the shapes GET /roots and GET
+     /files return: `works.roots` per topic, `works.files` per queryScope({ id, root, dir }). A topic gone or a folder
+     no longer there lists nothing. */
+  const push = ctx.get('push');
+  const live = (id: string) => { const topic = topics.get(id); return !!topic && topic.deletedAt === null; };
+  const listRoots = (id: string) => {
+    const roots = rootsOf(id);
+    return roots.map((root) => ({ ...root, ...projectWriteAccess(roots, dataRoot, root.dir, true) }));
+  };
+  const listFiles = (id: string, root: string, path: string) => {
+    const roots = rootsOf(id);
+    const directory = requireRoot(roots, root);
+    const folder = insideFileRoot(directory.dir, path);
+    if (!statSync(folder).isDirectory()) throw new HttpError(400, '这不是一个文件夹');
+    const retentionOf = retentionFor(id);
+    return readdirSync(folder, { withFileTypes: true })
+      .filter((e) => visibleEntry(e.name))
+      .map((e) => {
+        const full = join(folder, e.name);
+        const stat = statSync(full, { throwIfNoEntry: false });
+        const real = stat && e.isSymbolicLink() ? realpathSync.native(full) : full;
+        const at = stat && relativeFile(directory.dir, real) !== undefined ? locateFile(roots, real) : undefined;
+        const isDir = stat?.isDirectory() ?? false;
+        const resource = at && fileResource(id, at.root, at.path);
+        const regular = e.isFile() || e.isDirectory();
+        const access = regular && projectWriteAccess(roots, dataRoot, full, isDir);
+        const retention = regular && resource ? retentionOf(resource) : undefined;
+        return { name: e.name, path: relativeFile(directory.dir, full), fullPath: full, resource, retention, ...access,
+          dir: isDir, ...(isDir ? {} : { size: stat?.size ?? 0, capabilities: resource && capabilities(real) }) };
+      })
+      .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+  };
+  const folderScope = (id: string, root: string, dir: string) => queryScope({ id, root, dir });
+  const parseScope = (scope: string) => {
+    const query = new URLSearchParams(scope);
+    return { id: query.get('id') ?? '', root: query.get('root') ?? TOPIC_ROOT, dir: query.get('dir') ?? '' };
+  };
+  const gone = (error: unknown) => error instanceof HttpError || ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException)?.code ?? '');
+  const rootsView = push.scoped('works.roots', { list: (id) => live(id) ? listRoots(id) : [] });
+  const filesView = push.scoped('works.files', {
+    list(scope) {
+      const { id, root, dir } = parseScope(scope);
+      if (!live(id)) return [];
+      try { return listFiles(id, root, dir); } catch (error) { if (gone(error)) return []; throw error; }
+    },
+  });
+  /* The folder a listing shows, as a full path (undefined when its topic or root is gone). */
+  const folderOf = (scope: string) => {
+    const { id, root, dir } = parseScope(scope);
+    const topic = topics.get(id);
+    if (!topic || topic.deletedAt !== null) return;
+    const base = topicFileRoots(topic, topics.refsOf(id)).find((one) => one.root === root);
+    return base && (dir ? join(base.dir, dir) : base.dir);
+  };
+
   ctx.effect(entry.group('files', '主题目录和引用目录里的文件，以及目录选择器'));
   const appendPreview = previewBridge(ctx);
   ctx.effect(entry.files('/p/', (suffix) => {
@@ -105,8 +170,8 @@ export function registerProjectFiles(
     name: 'files.roots', about: '列出主题目录及引用目录的编号、名字和路径。',
     input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/roots'],
     run({ id }) {
-      const roots = rootsOf(id);
-      return roots.map((root) => ({ ...root, ...projectWriteAccess(roots, dataRoot, root.dir, true) }));
+      needTopic(id);
+      return rootsView.read(id);
     },
   }));
   ctx.effect(entry.op({
@@ -128,27 +193,9 @@ export function registerProjectFiles(
     input: object({ id, root: rootId, dir: { type: 'string', description: '相对于根目录的目录路径' } }, ['id']),
     http: ['GET', '/api/topics/:id/files'],
     run({ id, root = TOPIC_ROOT, dir: path = '' }) {
-      const roots = rootsOf(id);
-      const directory = requireRoot(roots, root);
-      const folder = insideFileRoot(directory.dir, path);
+      const folder = insideFileRoot(requireRoot(rootsOf(id), root).dir, path);
       if (!statSync(folder).isDirectory()) throw new HttpError(400, '这不是一个文件夹');
-      const retentionOf = retentionFor(id);
-      return readdirSync(folder, { withFileTypes: true })
-        .filter((e) => visibleEntry(e.name))
-        .map((e) => {
-          const full = join(folder, e.name);
-          const stat = statSync(full, { throwIfNoEntry: false });
-          const real = stat && e.isSymbolicLink() ? realpathSync.native(full) : full;
-          const at = stat && relativeFile(directory.dir, real) !== undefined ? locateFile(roots, real) : undefined;
-          const isDir = stat?.isDirectory() ?? false;
-          const resource = at && fileResource(id, at.root, at.path);
-          const regular = e.isFile() || e.isDirectory();
-          const access = regular && projectWriteAccess(roots, dataRoot, full, isDir);
-          const retention = regular && resource ? retentionOf(resource) : undefined;
-          return { name: e.name, path: relativeFile(directory.dir, full), fullPath: full, resource, retention, ...access,
-            dir: isDir, ...(isDir ? {} : { size: stat?.size ?? 0, capabilities: resource && capabilities(real) }) };
-        })
-        .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+      return filesView.read(folderScope(id, root, path));
     },
   }));
   ctx.effect(entry.op({
@@ -224,6 +271,20 @@ export function registerProjectFiles(
       await revealFile(target, statSync(target).isDirectory());
     },
   }));
+  return {
+    filesChanged(change) {
+      const paths = [change.entry?.path, change.entry?.nextPath].filter((one): one is string => !!one);
+      filesView.sync(paths.length ? (scope) => {
+        const folder = folderOf(scope);
+        return !!folder && paths.some((path) => dirname(path) === folder || path === folder || folder.startsWith(path + sep));
+      } : (scope) => parseScope(scope).id === change.topicId);
+    },
+    topicsMoved(accepts) {
+      rootsView.sync(accepts);
+      filesView.sync((scope) => accepts(parseScope(scope).id));
+    },
+    viewersChanged() { filesView.sync(); },
+  };
 }
 
 function readFile(file: string, path: string, stat: Stats, view: ResourceView) {

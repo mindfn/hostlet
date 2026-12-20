@@ -172,8 +172,11 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string, fixt
 }
 
 /** Deliver a push the way the event stream does, to every listener a plugin registered for it (events and collections). */
+/** One event on the push stream, as the plugin's listeners and the page's shared resources both hear it. */
 function pluginPush(nav: ReturnType<typeof consoleNav>, plugin: string, name: string, data?: unknown) {
-  nav.run(`for (const [e, l] of PLUG_INDEX.get(${JSON.stringify(plugin)}).events) if (e === ${JSON.stringify(name)}) l({ data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} })`);
+  const frame = `{ data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} }`;
+  nav.run(`for (const [e, l] of PLUG_INDEX.get(${JSON.stringify(plugin)}).events) if (e === ${JSON.stringify(name)}) l(${frame})`);
+  nav.run(`for (const [e, l] of HL_CORE_LISTENERS) if (e === ${JSON.stringify(name)}) l(${frame})`);
 }
 /** A reconnect: pushed collections read their query again. */
 function noticesReread(nav: ReturnType<typeof consoleNav>) {
@@ -188,11 +191,8 @@ function openConsoleAddress(nav: ReturnType<typeof consoleNav>, address: string)
   nav.run(`openAddress(${JSON.stringify(address)}); globalThis.__paintPlugins();`);
 }
 
-function firePromptPluginChanged(nav: ReturnType<typeof consoleNav>) {
-  nav.run(`(() => {
-    const entry = (PLUG_INDEX.get('prompt').events || []).find(([name]) => name === 'plugin.changed');
-    if (entry) entry[1]({ data: '{}' });
-  })()`);
+function corePush(nav: ReturnType<typeof consoleNav>, name: string, change: unknown) {
+  nav.run(`HL_CORE_LISTENERS.filter(([event]) => event === ${JSON.stringify(name)}).forEach(([, fn]) => fn({ data: ${JSON.stringify(JSON.stringify(change))} }))`);
 }
 
 async function flushConsolePromises() {
@@ -1383,25 +1383,30 @@ test('plugin forms render read-only controls and save only the editable fields',
     method: 'PUT',
     path: '/api/config',
     body: { scope: 'config-fixture', updates: { endpoint: 'https://example.test/edited', token: 'test-plugin-token', targets: '[{"name":"Edited","policy":"static"}]' } },
-  }, {
-    method: 'GET',
-    path: '/api/config',
-  }]);
+  }], 'the stored settings are pushed after a save, not read again');
   assert.equal(nav.run('pcfDirty(name)'), false);
 });
 
-test('plugin changes refresh the plugin index without a detail singleton', () => {
+test('pushed plugins and console indexes apply the plugin index without reading it again', async () => {
   const nav = consoleNav(true);
-  assert.deepEqual(JSON.parse(nav.run(`
-    const listeners = new Map();
-    let refreshes = 0;
-    hlPluginIndexRefresh = () => { refreshes++; };
-    hlPluginListen({ addEventListener: (event, fn) => listeners.set(event, fn) });
-    const changed = (name) => listeners.get('plugin.changed')({ data: JSON.stringify({ name, kind: 'reloaded' }) });
-    changed('other-plugin');
-    changed('config-fixture');
-    JSON.stringify({ detail: HLP.pluginDetail || null, refreshes });
-  `)), { detail: null, refreshes: 2 });
+  nav.run(`
+    globalThis.gets = []; globalThis.applied = [];
+    hlFetch = (method, path) => { gets.push(path); return Promise.resolve(path === '/api/plugins' ? [{ name: 'a', state: 'started' }] : [{ plugin: 'a', revision: 'r1' }]); };
+    hlPluginIndexApply = (plugins, index) => { applied.push([plugins.map((p) => p.name), index]); };
+    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+  `);
+  await nav.run('hlPluginIndexStart()');
+  await nav.run("Promise.all(START.pdl.map((fn) => fn()))");
+  nav.run(`push('console.pdl', { op: 'upsert', items: [{ plugin: 'a', revision: 'r2' }, { plugin: 'b', revision: 'r1' }] })`);
+  nav.run(`push('plugins', { op: 'remove', ids: ['a'] })`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify({ gets, applied })')), {
+    gets: ['/api/plugins', '/api/console/pdl'],
+    applied: [
+      [['a'], { a: { revision: 'r1' } }],
+      [['a'], { a: { revision: 'r2' }, b: { revision: 'r1' } }],
+      [[], { a: { revision: 'r2' }, b: { revision: 'r1' } }],
+    ],
+  });
 });
 
 function cardNav() {
@@ -1658,12 +1663,12 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
     const topicQ = { id: 'top_q', title: '卡片', parentId: null, refs: [], topicRefs: [], live: {} };
     HL.topics.set(topicQ.id, topicQ);
     HL.topic = topicQ;
-    cardsEvents['cards.changed']([
+    cardsEvents.cards({ op: 'replace', items: [
       { id: 'msg_q1', topicId: 'top_q', from: { kind: 'system', id: 'host-api' }, to: ['owner'], createdAt: 1000,
         parts: [{ ...base, quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } }] },
       { id: 'msg_q2', topicId: 'top_q', from: { kind: 'system', id: 'host-api' }, to: ['owner'], createdAt: 2000,
         parts: [{ ...base }] },
-    ]);
+    ] });
   `);
   const inboxSubs = run("VM['plugin:inbox/drawer']().groups[0].items.map(item => item.sub)") as string[];
   assert.match(inboxSubs[0]!, /^等待 Vela 审批/);
@@ -1761,23 +1766,25 @@ for (const scenario of ['result-first', 'answer-first', 'failure', 'observer'] a
   });
 }
 
-test('adapter changes during discovery read the current registry after the pending response', async () => {
+test('adapters are read once, kept in step by pushes, and probed again on request', async () => {
   const { run } = consoleNav(true);
   run(`
     globalThis.requests = [];
     hlFetch = () => new Promise(resolve => requests.push(resolve));
-    hlRefreshVisibleMemberQuotas = () => {};
+    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
   `);
-  const initial = run('hlAdaptersRead()');
-  const firstChange = run('hlAdaptersRead(true)');
-  const secondChange = run('hlAdaptersRead(true)');
+  const first = run('hlAdaptersRead()');
+  run('hlAdaptersRead()');
   assert.equal(run('requests.length'), 1);
   run("requests[0]([{name:'old'}])");
-  await initial;
+  await first;
+  run("push('adapters', { op: 'upsert', items: [{ name: 'new' }] })");
+  assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'old,new');
+  const probe = run('hlAdaptersRead(true)');
   assert.equal(run('requests.length'), 2);
   run("requests[1]([{name:'new'}])");
-  await Promise.all([firstChange, secondChange]);
-  assert.equal(run('HLP.adapters[0].name'), 'new');
+  await probe;
+  assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'new');
 });
 
 test('adding a client opens a pre-filled new member form, creates only on save, and leaves no member on cancel', async () => {
@@ -2581,6 +2588,33 @@ test('an appended message advances topic activity and reorders activity lists wi
   `);
   assert.equal(nav.run('HL.topics.get("top_a").lastActiveAt'), 30, 'activity never moves backward');
   assert.deepEqual(nav.value('treeOrder("__archived__")'), ['top_a', 'top_b']);
+});
+
+test('the saved themes and theme packs are taken from their pushes, without reading them again', () => {
+  const nav = topicNav();
+  nav.run(`
+    const listeners = new Map();
+    hlPushStream = () => ({
+      addEventListener(name, fn) { listeners.set(name, (listeners.get(name) || []).concat(fn)); },
+      removeEventListener() {}, close() {},
+    });
+    const reads = [];
+    THEME_DOCS = { read() { reads.push('themes'); return Promise.resolve(null); } };
+    THEME_PACKS = { list() { reads.push('packs'); return Promise.resolve([]); } };
+    PACK_LIST = [{ id: 'ocean', name: 'Ocean', version: '1' }];
+    const themes = [], packs = [];
+    pdlThemesRefresh = (next) => { themes.push(next); };
+    pdlPacksRefresh = (list, changed) => { packs.push([list.map(p => p.id + '@' + p.version), changed]); PACK_LIST = list; };
+    hlConnect();
+    const emit = (name, payload) => listeners.get(name).forEach(fn => fn({ data: JSON.stringify(payload) }));
+  `);
+  nav.run(`emit('console.themes', { op: 'upsert', items: [{ themes: { active: 'sys:2', customs: [] } }] })`);
+  assert.deepEqual(nav.value('themes'), [{ active: 'sys:2', customs: [] }]);
+  nav.run(`emit('console.theme_packs', { op: 'upsert', items: [{ id: 'ocean', name: 'Ocean', version: '2' }] })`);
+  nav.run(`emit('console.theme_packs', { op: 'upsert', items: [{ id: 'forest', name: 'Forest', version: '1' }] })`);
+  nav.run(`emit('console.theme_packs', { op: 'remove', ids: ['ocean'] })`);
+  assert.deepEqual(nav.value('packs'), [[['ocean@2'], 'ocean'], [['ocean@2', 'forest@1'], 'forest'], [['forest@1'], 'ocean']]);
+  assert.deepEqual(nav.value('reads'), []);
 });
 
 test('the tree toolbar keeps folding and locating in one menu, hidden while filtering', () => {
@@ -4862,75 +4896,63 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
   assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.file.canLink, sent.map(([name, m]) => [name, m.muted])]`),
     ['0:artifacts/d.md', '0:artifacts/w.mp4', false, [['w.mp4', false]]], 'when the link ends, the video it muted gets its sound back');
 });
-test('works console filters sources and coalesces visible overview and about requests', async () => {
+test('the works overview is read once while shown and then taken from its pushes, never read on resource changes', async () => {
   const nav = consoleNav(true);
   nav.run(`
     fixtureTopics([
-      { id: 'top_parent', title: 'parent', dir: '/p' },
-      { id: 'top_ref', title: 'ref', dir: '/r' },
-      { id: 'top_here', title: 'here', parentId: 'top_parent', refs: [{ topicId: 'top_ref' }], dir: '/h' },
+      { id: 'top_here', title: 'here', dir: '/h' },
       { id: 'top_elsewhere', title: 'elsewhere', dir: '/e' },
     ]);
     HL.topic = hlTopic('top_here');
     S.route = 'chat';
-    let visible = true, hold;
-    const gets = [], timers = new Set();
-    setTimeout = fn => { timers.add(fn); return fn; };
-    clearTimeout = fn => timers.delete(fn);
+    let visible = true;
+    const gets = [];
     hlViewShown = id => id === 'overview' && visible;
     render = () => {};
     hlFetch = async (method, url) => {
-      gets.push(url.split('/').pop());
+      gets.push(url.split('/').slice(3).join('/'));
       if (url.endsWith('/roots')) return [{ root: '0', dir: '/h' }];
-      if (hold) await hold.promise;
-      return url.endsWith('/works') ? [] : {};
-    };
-    const burst = (topicId, count, path) => {
-      const change = { topicId, kind: 'updated', resource: 'res:topic/' + topicId + '/artifacts',
-        entry: path && { path } };
-      for (let i = 0; i < count; i++) PLUG_INDEX.get('works').ui.events['resource.changed'](change);
+      return url.endsWith('/works') ? [{ id: 'w1', title: 'First', current: true, kind: 'note' }] : {};
     };
   `);
   mountConsolePlugin(nav, 'works');
-  nav.run(`const worksUI = PLUG_INDEX.get('works').ui; worksUI.update()`);
   const requests = async () => {
-    await flushConsolePromises();
-    nav.run('for (const fn of [...timers]) { timers.delete(fn); fn(); }');
     await flushConsolePromises();
     return JSON.parse(nav.run('JSON.stringify(gets.splice(0).sort())'));
   };
-  assert.deepEqual(await requests(), ['roots', 'works']);
-  nav.run(`burst('top_elsewhere', 50, '/elsewhere/a'); worksUI.events['topic.updated']({topic:{id:'top_elsewhere'}})`);
-  assert.deepEqual(await requests(), []);
-  for (const id of ['top_here', 'top_parent', 'top_ref']) {
-    nav.run(`burst('${id}', 10000); worksUI.update()`);
-    assert.equal(nav.run('gets.length'), 0, 'even a render before the timer must not bypass debounce');
-    assert.deepEqual(await requests(), ['works'], id);
-  }
+  const titles = () => JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlWorksOverview']().sections?.[0].rows.map(r => r.title) ?? null)"));
+  nav.run("VM['plugin:works/hlWorksOverview']()");
+  assert.deepEqual(await requests(), ['top_here/roots', 'top_here/works']);
+  assert.deepEqual(titles(), ['First']);
 
-  const mounted = `burst('top_here', 10, '/h/artifacts/a.txt')`;
-  nav.run(`hold = Promise.withResolvers(); ${mounted}`);
-  assert.deepEqual(await requests(), ['about', 'caps', 'works']);
-  nav.run(mounted);
-  assert.deepEqual(await requests(), [], 'both reads are single-flight');
-  nav.run('hold.resolve(); hold = null;');
-  assert.deepEqual(await requests(), ['about', 'caps', 'works'], 'one trailing refresh each');
+  // What changed comes pushed for the topic shown; the facts of resource changes read nothing.
+  nav.run(`for (let i = 0; i < 20; i++) PLUG_INDEX.get('works').ui.events['resource.changed']({ topicId: 'top_here', kind: 'updated', resource: 'res:topic/top_here/artifacts' })`);
+  corePush(nav, 'works', { op: 'replace', scope: 'top_here', items: [{ id: 'w1', title: 'Renamed', current: true, kind: 'note' }, { id: 'w2', title: 'Second', current: true, kind: 'note' }] });
+  corePush(nav, 'works', { op: 'replace', scope: 'top_elsewhere', items: [{ id: 'x', title: 'Not shown', current: true, kind: 'note' }] });
+  assert.deepEqual(titles(), ['Renamed', 'Second']);
+  assert.deepEqual(await requests(), []);
 
-  nav.run(`visible = false; burst('top_here', 10); worksUI.update()`);
-  assert.deepEqual(await requests(), []);
-  nav.run('visible = true; worksUI.update()');
-  assert.deepEqual(await requests(), ['works']);
-  nav.run(`worksUI.events['topic.updated']({topic:hlTopic('top_here')})`);
-  assert.deepEqual(await requests(), ['works'], 'ordinary touches do not refetch roots');
-  nav.run(`worksUI.events['topic.updated']({topic:hlTopic('top_parent'), refsBefore:[]})`);
-  assert.deepEqual(await requests(), ['roots', 'works']);
-  nav.run(`hold = Promise.withResolvers(); ${mounted}`);
-  assert.deepEqual(await requests(), ['about', 'caps', 'works']);
-  nav.run(`HL.topic = hlTopic('top_elsewhere'); HL.about = null; hold.resolve(); hold = null; worksUI.update()`);
-  assert.deepEqual(await requests(), ['works']);
-  assert.equal(nav.run('HL.about'), null, 'old about response cannot land after navigation');
-  nav.run(`burst('top_elsewhere', 10); worksUI.dispose()`);
-  assert.deepEqual(await requests(), []);
+  // A row names its source topic and its maker by id; the page writes their names as they are now.
+  corePush(nav, 'works', { op: 'upsert', scope: 'top_here', items: [{ id: 'w3', title: 'Borrowed', current: false, kind: 'note', detail: 'Body',
+    from: { topicId: 'top_elsewhere', via: 'ref', note: 'for reference' }, by: 'nobody' }] });
+  assert.match(nav.run("VM['plugin:works/hlWorksOverview']().sections[3].rows[0].sub") as string, /^Body　· 引用自「elsewhere」　· for reference　· nobody$/);
+  // The owner is named too, though it is not in the members list.
+  nav.run("HL.owner = { id: 'owner', name: '机主名', handle: 'me', kind: 'person' };");
+  corePush(nav, 'works', { op: 'upsert', scope: 'top_here', items: [{ id: 'w3', title: 'Borrowed', current: false, kind: 'note', detail: 'Body',
+    from: { topicId: 'top_elsewhere', via: 'ref' }, by: 'owner' }] });
+  assert.match(nav.run("VM['plugin:works/hlWorksOverview']().sections[3].rows[0].sub") as string, /· 机主名$/);
+
+  // Removing a work asks the host and waits for the push, without reading the overview again.
+  nav.run(`PLUG_INDEX.get('works').ui.actions.hlWorkRemove({ id: 'w2' })`);
+  assert.deepEqual(await requests(), ['top_here/works/w2']);
+  corePush(nav, 'works', { op: 'replace', scope: 'top_here', items: [{ id: 'w1', title: 'Renamed', current: true, kind: 'note' }] });
+  assert.deepEqual(titles(), ['Renamed']);
+
+  // Another topic's overview is read when it is shown, once.
+  nav.run(`HL.topic = hlTopic('top_elsewhere'); VM['plugin:works/hlWorksOverview']()`);
+  assert.deepEqual((await requests()).filter((r: string) => r.endsWith('/works')), ['top_elsewhere/works']);
+  nav.run(`VM['plugin:works/hlWorksOverview']()`);
+  assert.deepEqual((await requests()).filter((r: string) => r.endsWith('/works')), []);
 });
 
 test('file links and work rows follow Files and can return to the previous document', async () => {
@@ -5176,81 +5198,46 @@ test('reference labels accept any item address, not only msg_ and plan_', () => 
   assert.equal(nav.run("referenceLabelTarget('#plans/plan_x', 'look here')"), '');
 });
 
-test('address.changed refreshes only the addresses it names', async () => {
+test('pushed address labels repaint the addresses the page shows, without reading them again', async () => {
   const nav = consoleNav();
   const result = await nav.run(`
     (async () => {
-      const nodes = ['plans/plan_a', 'plans/plan_b'].map((address) => ({ dataset: { referenceLabel: address }, textContent: '' }));
-      const requests = [], handlers = new Map();
-      referenceLabelsListen({ addEventListener(name, fn) { handlers.set(name, fn); } });
-      document.querySelectorAll = () => nodes;
-      globalThis.fetch = async (_path, { body }) => {
-        const { addresses } = JSON.parse(body);
-        requests.push(addresses);
-        return { ok: true, json: async () => Object.fromEntries(addresses.map((address) => [address, address])) };
-      };
-      await referenceLabelsIn(document);
-      handlers.get('address.changed')({ data: JSON.stringify({ addresses: ['plans/plan_b'] }) });
-      await referenceLabelsIn(document);
-      return JSON.stringify(requests);
-    })()
-  `);
-  assert.deepEqual(JSON.parse(result as string), [['plans/plan_a', 'plans/plan_b'], ['plans/plan_b']]);
-});
-
-test('a trash update reloads references batched by topic, including cached misses from before the page opened', async () => {
-  const nav = consoleNav();
-  const result = await nav.run(`
-    (async () => {
-      const live = 'chat-top_child/msg_review', plan = 'plans/plan_review', missing = 'chat-top_trashed/msg_original';
-      const visible = { [live]: 'Review message', [plan]: 'Review plan' };
-      const nodes = [live, live, plan, missing].map(address => ({ dataset: { referenceLabel: address }, textContent: '' }));
-      const requests = [];
-      const handlers = new Map();
+      const live = 'chat-top_child/msg_review', plan = 'plans/plan_review', later = 'plans/plan_later';
+      const nodes = [live, live, plan, later].map((address) => ({ dataset: { referenceLabel: address }, textContent: '' }));
+      const requests = [], handlers = new Map(), pending = [];
       referenceLabelsListen({ addEventListener(name, fn) { handlers.set(name, fn); } });
       referenceLabelFallback = () => 'Open reference';
       document.querySelectorAll = () => nodes;
-      globalThis.fetch = async (_path, { body }) => {
+      globalThis.fetch = (_path, { body }) => {
         const { addresses } = JSON.parse(body);
         requests.push(addresses);
-        return { ok: true, json: async () => Object.fromEntries(addresses.filter(a => a in visible).map(a => [a, visible[a]])) };
+        const labels = { [live]: 'Review message', [plan]: 'Review plan', [later]: 'Read before the push' };
+        const answer = { ok: true, json: async () => Object.fromEntries(addresses.map((a) => [a, labels[a]])) };
+        if (addresses.includes(later)) return new Promise((resolve) => pending.push(() => resolve(answer)));
+        return Promise.resolve(answer);
       };
-      const snapshot = async () => {
-        await referenceLabelsIn(document);
-        return nodes.map(node => node.textContent);
-      };
-      const update = (id, deletedAt, trashChanged) =>
-        handlers.get('topic.updated')({ data: JSON.stringify({ topic: { id, deletedAt }, trashChanged }) });
-      const initial = await snapshot();
-      update('top_child', null);
-      delete visible[live];
-      delete visible[plan];
-      update('top_root', 1, ['top_root', 'top_child']);
-      update('top_child', 1);
-      const deleted = await snapshot();
-      update('top_child', 1);
-      Object.assign(visible, { [live]: 'Review message', [plan]: 'Review plan' });
-      update('top_root', null, ['top_root', 'top_child']);
-      const restored = await snapshot();
-      visible[missing] = 'Originally in the trash';
-      update('top_trashed', null, ['top_trashed']);
-      const initiallyTrashed = await snapshot();
-      update('top_root', null);
-      await snapshot();
-      return JSON.stringify({ requests, initial, deleted, restored, initiallyTrashed });
+      const push = (...rows) => handlers.get('address.labels')({ data: JSON.stringify({ op: 'upsert', items: rows.map(([address, label]) => ({ address, label })) }) });
+      const texts = () => nodes.map((node) => node.textContent);
+      await Promise.all(nodes.slice(0, 3).map(referenceLabelMount));
+      const initial = texts();
+      push([live, null], ['plans/plan_elsewhere', 'Not on this page']);
+      const deleted = texts();
+      push([live, 'Back from the trash'], [plan, 'Renamed plan']);
+      const restored = texts();
+      const reading = referenceLabelMount(nodes[3]);
+      await Promise.resolve();
+      push([later, 'Pushed while reading']);
+      pending.forEach((reply) => reply());
+      await reading;
+      return JSON.stringify({ requests, initial, deleted, restored, last: nodes[3].textContent });
     })()
   `);
   assert.deepEqual(JSON.parse(result as string), {
-    requests: [
-      ['chat-top_child/msg_review', 'plans/plan_review', 'chat-top_trashed/msg_original'],
-      ['chat-top_child/msg_review'],
-      ['chat-top_child/msg_review'],
-      ['chat-top_trashed/msg_original'],
-    ],
-    initial: ['Review message', 'Review message', 'Review plan', 'Open reference'],
-    deleted: ['Open reference', 'Open reference', 'Review plan', 'Open reference'],
-    restored: ['Review message', 'Review message', 'Review plan', 'Open reference'],
-    initiallyTrashed: ['Review message', 'Review message', 'Review plan', 'Originally in the trash'],
+    requests: [['chat-top_child/msg_review', 'plans/plan_review'], ['plans/plan_later']],
+    initial: ['Review message', 'Review message', 'Review plan', ''],
+    deleted: ['Open reference', 'Open reference', 'Review plan', ''],
+    restored: ['Back from the trash', 'Back from the trash', 'Renamed plan', ''],
+    last: 'Pushed while reading',
   });
 });
 
@@ -5457,77 +5444,46 @@ test('prompt rules use real navigation edges: failed reads do not spin and re-en
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Recovered');
 });
 
-test('prompt rules re-entry, plugin changes, and post-save reads supersede stale results and hide stale actions', async () => {
+test('prompt rules read hooks and start input once, then follow their pushes', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {}; areaValue = (value) => value;');
   mountConsolePlugin(nav, 'prompt');
-  const hook = (title: string, text: string) => [{ name: 'session.init', group: 'Session', title, by: [
+  const hook = (title: string, text: string) => ({ name: 'session.init', group: 'Session', title, order: 1, by: [
     { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true, value: text }], call: { method: 'POST', path: '/api/hooks/save' } }] },
-  ] }];
+  ] });
   nav.run(`
-    const initialHooks = ${JSON.stringify(hook('Initial', 'initial text'))};
-    const revisitedHooks = ${JSON.stringify(hook('Revisited', 'revisited text'))};
-    const postSaveHooks = ${JSON.stringify(hook('Post save', 'post-save text'))};
-    const eventHooks = ${JSON.stringify(hook('Event new', 'event text'))};
-    globalThis.__hookReads = [];
-    globalThis.__inputReads = [];
-    globalThis.__postResolve = null;
+    globalThis.__reads = [];
+    globalThis.__posts = 0;
     hlFetch = (method, path) => {
-      if (method === 'GET' && path === '/api/hooks') return new Promise((resolve) => globalThis.__hookReads.push(resolve));
-      if (method === 'GET' && path === '/api/instances/start-input') return new Promise((resolve) => globalThis.__inputReads.push(resolve));
-      if (method === 'POST' && path === '/api/hooks/save') return new Promise((resolve) => { globalThis.__postResolve = resolve; });
+      if (method === 'GET' && path === '/api/hooks') { __reads.push(path); return Promise.resolve([${JSON.stringify(hook('Initial', 'initial text'))}]); }
+      if (method === 'GET' && path === '/api/instances/start-input') { __reads.push(path); return Promise.resolve({ latest: null, byPlugin: {} }); }
+      if (method === 'POST' && path === '/api/hooks/save') { __posts++; return Promise.resolve({ ok: true }); }
       return Promise.resolve({});
     };
-    globalThis.__settleRead = (index, hooks, measured) => {
-      globalThis.__inputReads[index](measured || { byPlugin: {} });
-      globalThis.__hookReads[index](hooks);
-    };
   `);
 
   openConsoleAddress(nav, 'rules');
-  assert.equal(nav.run('globalThis.__hookReads.length'), 1);
-  nav.run('globalThis.__settleRead(0, initialHooks)');
   await flushConsolePromises();
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Initial');
+  assert.equal(nav.run('__reads.length'), 2);
 
   openConsoleAddress(nav, 'members');
   openConsoleAddress(nav, 'rules');
-  assert.equal(nav.run('globalThis.__hookReads.length'), 2);
-  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
-  assert.equal(nav.run('S.dialog'), null, 'a pending re-entry read cannot open stale hook content');
-
-  firePromptPluginChanged(nav);
-  assert.equal(nav.run('globalThis.__hookReads.length'), 3, 'a visible plugin change always starts a superseding read');
-  nav.run(`
-    globalThis.__settleRead(1, initialHooks);
-    globalThis.__settleRead(2, revisitedHooks, { byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } });
-  `);
   await flushConsolePromises();
-  const revisited = nav.run("VM['plugin:prompt/rules']().stage") as any;
-  assert.equal(revisited.name, 'Revisited', 'the newer re-entry/plugin-change result wins over the late older read');
-  assert.match(revisited.groups[0].items[0].sub, /4321/);
+  assert.equal(nav.run('__reads.length'), 2, 'coming back within the grace period reads nothing again');
+
+  corePush(nav, 'hooks', { op: 'upsert', items: [hook('Pushed', 'pushed text')] });
+  corePush(nav, 'instances.start_input', { op: 'upsert', items: [{ latest: null, byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } }] });
+  const pushed = nav.run("VM['plugin:prompt/rules']().stage") as any;
+  assert.equal(pushed.name, 'Pushed');
+  assert.match(pushed.groups[0].items[0].sub, /4321/);
 
   nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
-  assert.equal(nav.run('S.dialog.fields[0].value'), 'revisited text', 'the real pencil dialog uses the newly read hook value');
+  assert.equal(nav.run('S.dialog.fields[0].value'), 'pushed text', 'the dialog uses the pushed hook value');
   nav.run('dialogSubmit()');
-  assert.ok(nav.run('globalThis.__postResolve'), 'the hook write is pending');
-  nav.run('globalThis.__postResolve({ ok: true })');
   await flushConsolePromises();
-  assert.equal(nav.run('globalThis.__hookReads.length'), 4, 'the write completion starts its own refresh');
-
-  firePromptPluginChanged(nav);
-  assert.equal(nav.run('globalThis.__hookReads.length'), 5, 'a plugin change supersedes the post-save refresh');
-  nav.run(`
-    globalThis.__settleRead(3, postSaveHooks);
-    globalThis.__settleRead(4, eventHooks);
-  `);
-  await flushConsolePromises();
-  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Event new', 'the newer plugin-change read wins over the post-save read');
-
-  openConsoleAddress(nav, 'members');
-  const readsWhenHidden = nav.run('globalThis.__hookReads.length') as number;
-  firePromptPluginChanged(nav);
-  assert.equal(nav.run('globalThis.__hookReads.length'), readsWhenHidden, 'plugin.changed does not read while rules is hidden');
+  assert.equal(nav.run('__posts'), 1);
+  assert.equal(nav.run('__reads.length'), 2, 'a save is followed by the push, not a read');
 });
 
 test('unmounting prompt removes the rules route, nav insert, and plugin-owned dialog', async () => {
@@ -6530,7 +6486,7 @@ test('the inbox reads everything at once through one host operation and leaves n
       return [];
     };
   `);
-  inboxEvent(nav, 'inbox.changed', [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }]);
+  inboxEvent(nav, 'inbox', { op: 'replace', items: [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }] });
   noticesReread(nav);
   await flushConsolePromises();
   assert.equal(run("VM['plugin:inbox/drawer']().hasUnread"), true);
@@ -7289,6 +7245,37 @@ test('plugin reads default to no automatic invalidation and only refresh on decl
   assert.deepEqual(state().reads.map(r => r.dirty), [false, false]);
 });
 
+test('a plugin read declared pushed is read once, then taken from the view pushed for its query', async () => {
+  const nav = consoleNav();
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    PDL_PLUGIN_REQ.board = { view: { path: 'view', pushed: 'board.view', query: { kind: 'state.kind', q: 'state.q' } } };
+    S.plug.board = { top_here: { kind: 'open', q: '' } };
+    let version = 0;
+    const requests = [];
+    hlFetch = async (_method, path) => { requests.push(path); return { version }; };
+    globalThis.boardModel = () => VM.plugin('board', { view: 'view' }, {});
+    globalThis.requests = requests;
+    boardModel();
+    __paintPlugins();
+  `);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  const shown = () => JSON.parse(nav.run('JSON.stringify(boardModel().view)') as string);
+  const asked = () => JSON.parse(nav.run('JSON.stringify(requests)') as string);
+  assert.deepEqual(asked(), ['/api/plugins/board/view?kind=open&q=']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify([...PLUG_CACHE.values()][0].events)') as string), ['board.view', 'push.connected']);
+  nav.run("plugInvalidate('board.view', { op: 'replace', scope: 'kind=closed', items: [{ version: 9 }] })");
+  nav.run("plugInvalidate('board.view', { op: 'replace', scope: 'kind=open', items: [{ version: 2 }] })");
+  nav.run('__paintPlugins()');
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  assert.deepEqual(shown(), { version: 2 }, 'the view pushed for this query is shown at once');
+  assert.equal(asked().length, 1, 'a push is not followed by a read');
+  nav.run("plugInvalidate('push.connected', { id: 'sse' }); version = 3; __paintPlugins()");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  assert.equal(asked().length, 2, 'a reconnect reads it again');
+  assert.deepEqual(shown(), { version: 3 });
+});
+
 test('the file tree carries no refresh button, roots caption or empty hint', () => {
   const text = JSON.stringify(worksPdl.views['ws.files']);
   assert.doesNotMatch(text, /hlFilesRefresh/);
@@ -7636,7 +7623,7 @@ test('plugin members use notice avatars unless they declare a conversational per
       { id: 'persona', from: personaSender, text: 'East replied', at: 2 }
     ];
     hlFetch = async (method, path) => path === '/api/notices' ? noticeList : [];
-    for (const [e, l] of PLUG_INDEX.get('inbox').events) if (e === 'push.connected') l({ data: '{}' });
+    for (const [e, l] of HL_CORE_LISTENERS) if (e === 'push.connected') l({ data: '{}' });
     const renderAuthor = from => msgFrame({ frame: 'msg', mid: 'posted', from, body: '<pre>output</pre>' });
     const inboxAvatar = sender => who(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items.find(item => item.who === sender.id).who, 'avatar');
   `);
@@ -7951,7 +7938,7 @@ function inboxNewsEvents() {
     });
     const news = (topic = HL.topic) => hlNewsItems(topic, id => hlIdentity(id)?.name || id);
     const newsTargets = (topic) => JSON.stringify(news(topic).map(n => n.args.a));
-    const inboxChanged = list => PLUG_INDEX.get('inbox').ui.events['inbox.changed'](list);
+    const inboxChanged = list => PLUG_INDEX.get('inbox').ui.events.inbox({ op: 'replace', items: list });
   `);
   return run;
 }
@@ -8308,8 +8295,8 @@ function runPanel(withSchedule = false) {
     const tasksPath = (id) => '/api/schedule/tasks?topic=' + id;
     const quotaPath = (id) => '/api/adapters/echo/quota/state?member=' + id;
     const participant = (id, extra) => Object.assign({
-      memberId: id, enabled: true, eligible: true, adopted: false, state: 'ended', sessionId: null,
-      instance: null, turnCount: 0, unreadCount: 0, usage: null, sessions: [],
+      memberId: id, eligible: true, adopted: false, state: 'ended', sessionId: null,
+      turnCount: 0, unreadCount: 0, usage: null, sessions: [],
     }, extra);
     const member = (id, extra) => Object.assign({ id, name: id, handle: id, adapter: 'echo', options: {}, enabled: true, canReceive: true, kind: 'agent' }, extra);
     const reply = (path, value) => replies.set(path, () => value);
@@ -8441,7 +8428,7 @@ test('opening a session reads its steps and choosing the input row reads just th
 const settlePanel = () => new Promise<void>((resolve) => setImmediate(resolve));
 const settleParticipants = () => new Promise<void>((resolve) => setTimeout(resolve, 110));
 
-test('execution context gauge renders plugin-supplied threshold marks and refreshes on member and plugin changes', async () => {
+test('execution context gauge renders plugin-supplied threshold marks and follows the participants the host pushes', async () => {
   const { run, json } = runPanel();
   await run(`
     HL.members = [member('a'), member('b')];
@@ -8463,20 +8450,15 @@ test('execution context gauge renders plugin-supplied threshold marks and refres
   };
   assert.deepEqual(gauge('a'), checks(85));
 
-  for (const [at, event] of [
-    [50, "emit('members.changed', { id: 'a' })"],
-    [50.5, "emit('members.changed', { id: 'a' })"],
-    [null, "emit('members.changed', { id: 'a' })"],
-    [70, "emit('plugin.changed', { name: 'handoff', kind: 'reloaded' })"],
-    [null, "emit('plugin.changed', { name: 'handoff', kind: 'disabled' })"],
-  ] as const) {
-    run(`reply('/api/members', [member('a'), member('b')]);
-         reply(topicPath('first', 'participants'), [
+  /* A member or plugin change makes the host push the topic's participants again; the page reads nothing. */
+  for (const at of [50, 50.5, null, 70, null] as const) {
+    run(`globalThis.__participantReads = requested(topicPath('first', 'participants'));
+         emit('participants', { op: 'replace', scope: 'first', items: [
            participant('a', { usage: { contextUsed: 120, contextSize: 200 }, ${at == null ? '' : `contextMark: { at: ${at}, note: '（到 ${at}% 提醒记录进度）' }`} }),
            participant('b', { usage: { contextUsed: 120, contextSize: 200 }, contextMark: { at: 85, note: '（到 85% 提醒记录进度）' } }),
-         ]);
-         ${event};`);
+         ] });`);
     await settleParticipants();
+    assert.equal(run(`requested(topicPath('first', 'participants')) - globalThis.__participantReads`), 0);
     assert.deepEqual(gauge('a'), checks(at));
     assert.deepEqual(gauge('b'), checks(85));
   }
@@ -8498,13 +8480,13 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     reply('/api/i18n', null);
     reply('/api/instances', []);
     reply('/api/plugins', [{ name: 'cards', state: 'started' }, { name: 'inbox', state: 'started' }]);
-    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag), inbox: Object.assign({ revision: 'test' }, inboxFrag) });
+    reply('/api/console/pdl', [Object.assign({ plugin: 'cards', revision: 'test' }, cardsFrag), Object.assign({ plugin: 'inbox', revision: 'test' }, inboxFrag)]);
     reply('/api/topics/navigation', { epoch: 'e1', treeVersion: 1, ancestors: [], pages: [{ parent: '', items: [], next: null }], total: 0, archiveCount: 0 });
   `);
   await run('hlLoadShared()');
+  await run('Promise.all(START.pdl.map((fn) => fn()))');
   run(`
     emit('open', {});
-    emit('console.pdl.changed', { plugin: 'cards' });
     emit('channel.unread', { op: 'replace', scope: 'first', items: [] });
   `);
   await settlePanel();
@@ -8518,8 +8500,8 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
       parts: [{ type: 'card', kind: 'choice', title: 'Pick one', rev: 0, state: 'pending', options: [{ id: '1', label: 'A' }] }],
     };
     const mention = { topicId: 'first', messageId: 'msg_inb_1', from: { kind: 'member', id: 'ann' }, mentioned: true, excerpt: 'hi', content: '@me hi', createdAt: 2 };
-    emit('cards.changed', [card]);
-    emit('inbox.changed', [mention, { ...mention, messageId: card.id }]);
+    emit('cards', { op: 'replace', items: [card] });
+    emit('inbox', { op: 'replace', items: [mention, { ...mention, messageId: card.id }] });
   `);
   assert.deepEqual(json('hlAttentionItems().map(c => c.messageId)'), ['msg_card_1', 'msg_inb_1']);
   assert.deepEqual(json("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'mentions').items.map(m => m.replyTo)"), ['msg_inb_1']);
@@ -8527,7 +8509,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   assert.equal(run("BADGES[pdlEntry('plugin:inbox/open').badge]()"), 2);
 
   // Reconnecting after plugins were disabled while offline clears stale state without any GET.
-  run("reply('/api/plugins', []); reply('/api/console/pdl', {}); emit('open', {})");
+  run("reply('/api/plugins', []); reply('/api/console/pdl', []); emit('open', {}); emit('push.connected', { id: 'again' })");
   await settlePanel();
   assert.deepEqual(json('hlAttentionItems()'), []);
   assert.equal(run("typeof VM['plugin:inbox/drawer']"), 'undefined');
@@ -8540,12 +8522,12 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   assert.equal(run("typeof HLC"), 'undefined');
 });
 
-test('extension events refresh the installed list and the affected topic configuration', async () => {
+test('extension pushes keep the installed list without reading it and leave the topic configuration to its pushes', async () => {
   const nav = runPanel();
   const { run, json } = nav;
   mountConsolePlugin(nav, 'skills');
   mountConsolePlugin(nav, 'mcp');
-  const fragments = Object.fromEntries(['skills', 'mcp'].map((id) => [id, { ...JSON.parse(readPlugin(id + '/console/pdl.json')), revision: 'test' }]));
+  const fragments = ['skills', 'mcp'].map((id) => ({ plugin: id, ...JSON.parse(readPlugin(id + '/console/pdl.json')), revision: 'test' }));
   run(`
     const about = [];
     hlAboutRead = id => about.push(id);
@@ -8560,15 +8542,15 @@ test('extension events refresh the installed list and the affected topic configu
   await settlePanel();
   const beforeMcpReads = run("requested('/api/mcp')") as number;
   run(`
-    emit('plugin.changed', { name: 'backend-only', kind: 'installed' });
-    emit('mcp.changed', { name: 'docs', kind: 'added' });
-    emit('skills.changed', { name: 'handbook', topicId: 'first', kind: 'selected' });
-    emit('mcp.changed', { name: 'other', topicId: 'unrelated', kind: 'selected' });
+    emit('plugins', { op: 'upsert', items: [{ name: 'backend-only', state: 'started' }] });
+    emit('mcp', { op: 'replace', scope: '', items: [{ host: [], external: [{ name: 'docs', enabled: true, tools: [], topics: [] }] }] });
+    emit('skills', { op: 'replace', scope: 'first', items: [{ skills: [] }] });
+    emit('mcp.sources', { op: 'replace', scope: 'unrelated', items: [{ sources: [] }] });
   `);
   await settlePanel();
-  assert.equal(run("requested('/api/plugins')"), 1);
-  assert.equal(run("requested('/api/mcp')"), (beforeMcpReads as number) + 1);
-  assert.deepEqual(json('about'), ['second', 'second'], 'only changes in the open topic or its sources refresh it');
+  assert.equal(run("requested('/api/plugins')"), 0, 'the plugins list is pushed');
+  assert.equal(run("requested('/api/mcp')"), beforeMcpReads, 'the MCP list is pushed: nothing reads it again');
+  assert.deepEqual(json('about'), [], 'the host pushes the open topic\'s overview and capabilities: nothing reads them again');
 });
 
 test('topic plugin switches hide registered views and keep blocked skill controls inactive', async () => {
@@ -8597,15 +8579,16 @@ test('topic plugin switches hide registered views and keep blocked skill control
       HU.capTab = group;
       return VM.hlTopicConfig().capGroups[0].items.find(item => item.id === id);
     };
-    reply('/api/topics/child/about', { path: [{ id: 'parent' }, { id: 'child' }] });
+    reply('/api/topics/child/about', { topic: { id: 'child' }, path: [{ id: 'parent' }, { id: 'child' }] });
     reply('/api/topics/child/caps', caps(false, null));
   `);
   assert.deepEqual(nav.json("viewAvailability('child')"), [true, true]);
+  /* The open topic's overview and capabilities are read once; then the parent switches the plugin off: its row and
+     the child's capabilities are pushed, and nothing is read again. */
+  await nav.run("hlAboutRead('child')");
   nav.run(`
-    emit('topic.updated', {
-      topic: { ...hlTopic('parent'), caps: { 'view:route': true, [switchId]: false } },
-      capsChanged: [{ id: switchId, on: false }],
-    });
+    emit('topics', { op: 'upsert', items: [{ ...hlTopic('parent'), caps: { 'view:route': true, [switchId]: false } }] });
+    emit('topic.caps', { op: 'replace', scope: 'child', items: caps(false, null) });
   `);
   await settlePanel();
   assert.equal(nav.run("requested('/api/topics/child/caps')"), 1);
@@ -8699,13 +8682,13 @@ test('the restart console fragment reads its status once and waits on restart ev
   await settlePanel();
   assert.equal(run('restartReads()'), 1, 'mounting reads the restart status once');
 
-  run("emit('restart.changed', { waiting: { holding: false } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { holding: false } }] })");
   await settlePanel();
   assert.equal(run('shows()'), false, 'waiting for an idle moment does not pause delivery');
   assert.equal(run("!!VM['plugin:ops/composer']()"), false);
   assert.equal(run('restartReads()'), 1);
 
-  run("emit('restart.changed', { waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } }] })");
   await settlePanel();
   assert.equal(run('shows()'), true, 'the unread sender is known even when the message is outside the loaded history');
   assert.equal(run("!!VM['plugin:ops/composer']()"), true);
@@ -8733,7 +8716,7 @@ test('the restart console fragment reads its status once and waits on restart ev
   await settlePanel();
   assert.equal(run('shows()'), true, 'the mounted fragment does not re-read or reset the status when the stream reconnects');
   assert.equal(run('restartReads()'), 1);
-  run("emit('restart.changed', { waiting: null })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: null }] })");
   assert.equal(run('shows()'), false, 'clearing the status removes the hold');
   assert.equal(run("!!VM['plugin:ops/composer']()"), false);
 });
@@ -8785,7 +8768,7 @@ async function restartRacePanel() {
 
 test('a restart event delivered before the initial status read is not overwritten by an empty reply', async () => {
   const { run } = await restartRacePanel();
-  run("emit('restart.changed', { waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } }] })");
   await settlePanel();
   assert.equal(run('button()'), true);
   assert.equal(run('shows()'), true);
@@ -8798,7 +8781,7 @@ test('a restart event delivered before the initial status read is not overwritte
 
 test('a restart clear delivered before the initial status read is not overwritten by an old waiting reply', async () => {
   const { run } = await restartRacePanel();
-  run("emit('restart.changed', { waiting: null })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: null }] })");
   await settlePanel();
   assert.equal(run('button()'), false);
   assert.equal(run('shows()'), false);
@@ -8844,27 +8827,27 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   `);
   await settlePanel();
   run(`
-    emit('restart.changed', { waiting: { phase: 'pending', holding: false, detail: {
+    emit('restart', { op: 'replace', items: [{ waiting: { phase: 'pending', holding: false, detail: {
       text: '待重启', actions: [{ label: '稍后', method: 'POST', path: '/api/host/restart/choose', body: { choice: 'later' } }],
-    } } });
+    } } }] });
     const laterAction = VM['plugin:ops/waiting']().actions[0];
     A['plugin:ops/act'](laterAction);
   `);
   await settlePanel();
   assert.equal(run("requests.some(r => r.method === 'POST' && r.path === '/api/host/restart/choose')"), true);
-  run("emit('restart.changed', { waiting: { phase: 'snoozed', holding: false, detail: null } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { phase: 'snoozed', holding: false, detail: null } }] })");
   assert.equal(run("VM['plugin:ops/composer']()"), null, 'snoozing hides the composer entry');
   assert.equal(run("VM['plugin:ops/waiting']()"), null, 'snoozing clears the wait list');
   assert.deepEqual(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting']));
   run(`
-    emit('restart.changed', { waiting: { holding: false, detail: {
+    emit('restart', { op: 'replace', items: [{ waiting: { holding: false, detail: {
       text: '**成员都停下后会重启**\\n\\n- ann 在「one」里的回合\\n- 人 · 改好了',
       actions: [
         { label: '取消', method: 'DELETE', path: '/api/host/restart' },
         { label: '不等，现在重启', method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
           confirm: { title: '不等，现在重启？', ok: '现在重启', text: '宿主将立即重启。' } },
       ],
-    } } })
+    } } }] })
   `);
   assert.equal(run("VM['plugin:ops/waiting']().text"), '**成员都停下后会重启**\n\n- ann 在「one」里的回合\n- 人 · 改好了');
   assert.equal(run("JSON.stringify(VM['plugin:ops/waiting']().actions.map(action => [action.label, action.danger]))"), JSON.stringify([['取消', false], ['不等，现在重启', true]]));
@@ -8873,7 +8856,7 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   assert.equal(run("requests.some(r => r.method === 'DELETE' && r.path === '/api/host/restart')"), true);
   run("A['plugin:ops/act'](VM['plugin:ops/waiting']().actions[1])");
   assert.equal(run("JSON.stringify([S.dialog.title, S.dialog.ok, S.dialog.danger])"), JSON.stringify(['不等，现在重启？', '现在重启', true]), 'dangerous choices ask first');
-  run("emit('restart.changed', { waiting: null })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: null }] })");
   assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting', 'restart.waiting']), 'clearing the restart closes the waiting dialog');
 });
 
@@ -8894,7 +8877,7 @@ test('execution reads topic-scoped background commands and schedules only while 
       await hlOpenTopic('second');
       hlRunViewChanged();
       emit('background', { op: 'upsert', scope: 'first', items: [{ id: 'other', topicId: 'first', status: 'running', command: 'noop' }] });
-      emit('schedule.changed', {});
+      emit('schedule.tasks', { op: 'replace', scope: 'topic=second', items: [task] });
     })();
   `);
   assert.deepEqual(json("requests.filter(r => r.path.startsWith('/api/jobs') || r.path.startsWith('/api/schedule/tasks'))"), []);
@@ -8920,18 +8903,19 @@ test('execution reads topic-scoped background commands and schedules only while 
   assert.equal(run("requested(jobsPath('second'))"), 1, 'a background push updates in place without re-reading /api/jobs');
   assert.equal(run("requested(tasksPath('second'))"), 1);
 
-  run("unavailable(tasksPath('second')); emit('schedule.changed', {})");
+  run("emit('schedule.tasks', { op: 'replace', scope: 'topic=second', items: [] })");
   await settlePanel();
+  assert.equal(run("requested(tasksPath('second'))"), 1, 'the pushed task list is shown without reading it again');
   assert.equal(run('bgRun().jobs.length'), 3);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks'), []);
-  run("reply(tasksPath('second'), [task]); emit('schedule.changed', {}); unavailable(jobsPath('second')); emit('push.connected', {})");
+  run("reply(tasksPath('second'), [task]); unavailable(jobsPath('second')); emit('push.connected', {})");
   await settlePanel();
   assert.deepEqual(json('bgRun().jobs'), []);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks.map(t => t.id)'), ['due']);
 
-  run("showPanel(null, { left: 'overview', right: 'run' }); emit('background', { op: 'remove', scope: 'second', ids: ['running'] }); emit('schedule.changed', {})");
+  run("showPanel(null, { left: 'overview', right: 'run' }); emit('background', { op: 'remove', scope: 'second', ids: ['running'] }); emit('schedule.tasks', { op: 'upsert', scope: 'topic=second', items: [] })");
   assert.equal(run("requested(jobsPath('second'))"), 2);
-  assert.equal(run("requested(tasksPath('second'))"), 3);
+  assert.equal(run("requested(tasksPath('second'))"), 2, 'a reconnect read the shown list once again; pushes never do');
 });
 
 test('the composer discovers every running job without history and discards superseded summaries', async () => {
@@ -9134,7 +9118,7 @@ test('the all-mention shortcut uses eligible participants in the current topic',
   assert.deepEqual(group('alligator'), []);
   run("HL.members.find(m => m.id === 'bob').canReceive = false");
   assert.deepEqual(group('all'), ['ann', 'pat']);
-  run("HL.topic.participants.find(p => p.memberId === 'pat').removed = true");
+  run("HL.members = HL.members.filter(m => m.id !== 'pat')");
   assert.deepEqual(group('all'), []);
 });
 
@@ -9328,12 +9312,17 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   assert.doesNotMatch(modelText, /Replaced ordinary read/);
   assert.match(modelText, /Zero/);
 
-  const event = "PLUG_INDEX.get('keys').ui.events['members.quota_changed']";
-  nav.run(event + "({ name: 'echo', id: 'other-account' })");
+  const event = "PLUG_INDEX.get('keys').ui.events['adapters.quota']";
+  nav.run(event + "({ op: 'upsert', items: [{ id: 'other-account', windows: [{ label: 'Other', usedPercent: 50 }], refreshing: false }] })");
+  nav.run(event + "({ op: 'remove', ids: ['other-account'] })");
   assert.equal(nav.run('__quotaCalls.length'), 3, 'an unrelated account does not make the row reload');
-  nav.run(event + "({ name: 'echo', id: 'acct0' })");
-  assert.equal(nav.run('__quotaCalls[3].path'), '/api/adapters/echo/quota/state?member=m0');
-  nav.run(event + "({ name: 'echo', id: 'acct0' })");
+  assert.doesNotMatch(nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string, /Other/);
+  nav.run(event + "({ op: 'upsert', items: [{ id: 'acct0', windows: [{ label: 'Pushed', usedPercent: 40 }], updatedAt: 1000, refreshing: false }] })");
+  assert.equal(nav.run('__quotaCalls.length'), 3, 'a pushed row is shown as it comes');
+  assert.match(nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string, /Pushed/);
+  nav.run(event + "({ op: 'remove', ids: ['acct0'] })");
+  assert.equal(nav.run('__quotaCalls[3].path'), '/api/adapters/echo/quota/state?member=m0', 'a dropped result is asked for again');
+  nav.run(event + "({ op: 'remove', ids: ['acct0'] })");
   nav.run("__quotaCalls[3].resolve({ id:'acct0', windows: [], refreshing:true })");
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   assert.equal(nav.run('__quotaCalls.length'), 5, 'a notification during a state read is reconciled once');
@@ -9748,6 +9737,44 @@ test('execution declares separate trajectory, message, stop, seal, and schedule 
   assert.equal(nav.run(`pdlPluginRejects(${sessionFragment}, 'sessions').length`), 0);
 });
 
+/** The host's `topic.sessions` resource as the sessions view sees it: read once per topic, then kept by pushes (a push
+    for a topic nobody read is dropped, as on the page). */
+function sessionViewsFake() {
+  let spec: { read: (topicId: string) => Promise<unknown[]> } | null = null;
+  const held = new Map<string, unknown>();
+  const reading = new Map<string, Promise<void>>();
+  const listeners: Array<(items: unknown[], change: unknown, scope: string) => void> = [];
+  const notify = (scope: string) => listeners.forEach((fn) => fn([held.get(scope)], { op: 'replace' }, scope));
+  const handle = {
+    hold() {},
+    on(fn: (items: unknown[], change: unknown, scope: string) => void) { listeners.push(fn); },
+    list(scope: string) { return held.has(scope) ? [held.get(scope)] : []; },
+    load(scope: string) {
+      if (held.has(scope)) return Promise.resolve();
+      if (!reading.has(scope)) {
+        reading.set(scope, Promise.resolve(spec!.read(scope)).then((items) => {
+          reading.delete(scope);
+          held.set(scope, items[0]);
+          notify(scope);
+        }, (err) => { reading.delete(scope); throw err; }));
+      }
+      return reading.get(scope)!;
+    },
+  };
+  return {
+    resource(name: string, next: typeof spec) {
+      assert.equal(name, 'topic.sessions');
+      spec = next;
+      return handle;
+    },
+    push(scope: string, view: unknown) {
+      if (!held.has(scope)) return;
+      held.set(scope, structuredClone(view));
+      notify(scope);
+    },
+  };
+}
+
 test('sessions execution section collapses into one button and runs search and ID adoption in its dialog', async () => {
   const viewPath = '../src/plugins/sessions/console/view.mjs';
   const sessionsViewMod = await import(viewPath) as { default: (ui: Record<string, unknown>) => any };
@@ -9773,6 +9800,8 @@ test('sessions execution section collapses into one button and runs search and I
     g.menuAnchor = () => { menuAnchorCalls++; };
     g.hlDirPick = (_title: string, cb: (p: string) => void) => cb('/picked/dir');
     g.document = { getElementById: () => null };
+    const views = sessionViewsFake();
+    const pushView = () => views.push('top_one', statePayload);
 
     let statePayload: Record<string, unknown> = {
       members: [
@@ -9795,6 +9824,7 @@ test('sessions execution section collapses into one button and runs search and I
             : [],
         },
       };
+      pushView();
       return { cwd: last.cwd, sessions: (statePayload.found as { sessions: unknown[] }).sessions };
     };
     replies['POST /api/topics/top_one/sessions/adopt'] = () => {
@@ -9805,10 +9835,12 @@ test('sessions execution section collapses into one button and runs search and I
           m.id === last.memberId ? { ...m, sessionId: last.sessionId } : m),
         dirs: statePayload.dirs,
       };
+      pushView();
       return { sessionId: last.sessionId };
     };
     replies['DELETE /api/topics/top_one/sessions/found'] = () => {
       delete statePayload.found;
+      pushView();
       return {};
     };
 
@@ -9819,12 +9851,15 @@ test('sessions execution section collapses into one button and runs search and I
       fail: (err: unknown) => { throw err; },
       render: () => {},
       topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
       popIsOpen: (name: string) => !!S.popOn[name],
       popOpen: (name: string) => { S.popOn[name] = true; },
       closePop: (name: string) => { delete S.popOn[name]; closed++; },
       clearPop: (name: string) => { delete S.popOn[name]; },
       openMenu: (items: unknown) => { S.menu = { items }; menuAnchorCalls++; },
       pickDirectory: (_title: string, cb: (p: string) => void) => cb('/picked/dir'),
+      resource: views.resource,
       request: async (method: string, path: string, body?: unknown) => {
         requests.push({ method, path, body });
         const handler = replies[`${method} ${path}`];
@@ -9882,10 +9917,12 @@ test('sessions execution section collapses into one button and runs search and I
     ui.actions.hlSessOpen();
     assert.match(ui.models.hlSessionsAdopt().memberHint, /ext-1/);
 
-    // Pushed participants carry each member's current session: it is patched in without reading the sessions again.
+    // A member's session changed elsewhere comes pushed with the topic's view, without reading the sessions again;
+    // a push for another topic is not taken.
     const readsBefore = requests.filter((r) => r.method === 'GET').length;
-    ui.events.participants({ op: 'replace', scope: 'top_two', items: [{ memberId: 'm1', sessionId: 'elsewhere' }] });
-    ui.events.participants({ op: 'replace', scope: 'top_one', items: [{ memberId: 'm1', sessionId: null }, { memberId: 'm2', sessionId: 'sess-existing' }] });
+    views.push('top_two', { members: [{ id: 'm1', name: 'Dex', sessionId: 'elsewhere' }], dirs: [] });
+    statePayload = { ...statePayload, members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: 'sess-existing' }] };
+    pushView();
     assert.doesNotMatch(ui.models.hlSessionsAdopt().memberHint, /ext-1/);
     assert.equal(requests.filter((r) => r.method === 'GET').length, readsBefore);
 
@@ -9924,6 +9961,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
       g.render = () => {};
       g.popClose = (name: string) => { delete S.popOn[name]; };
       g.document = { getElementById: () => null };
+      const views = sessionViewsFake();
       const ui = sessionsViewMod.default({
         key: (name: string) => 'plugin:sessions/' + name,
         t: (key: string) => key,
@@ -9931,10 +9969,13 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         fail: (err: unknown) => { throw err; },
         render: () => {},
         topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
         popIsOpen: (name: string) => !!S.popOn[name],
         popOpen: (name: string) => { S.popOn[name] = true; },
         closePop: (name: string) => { delete S.popOn[name]; },
         clearPop: (name: string) => { delete S.popOn[name]; },
+        resource: views.resource,
         request: async (method: string, path: string) => {
           calls.push({ method, path });
           if (method !== 'GET') return pending.promise;
@@ -9960,7 +10001,11 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
       ui.inputs.hlSessIdInput({ target: { value: 'draft-b' } });
 
       if (failure) pending.reject(new Error('stale failure'));
-      else pending.resolve({});
+      else {
+        // Topic A's view comes pushed after its operation; the page now shows B and keeps B's dialog.
+        views.push('top_a', { members: [{ id: 'mem_a', name: 'A', sessionId: 'id-a' }], dirs: ['/dir-a'] });
+        pending.resolve({});
+      }
       await inflight;
 
       const dlg = ui.models.hlSessionsAdopt();
@@ -9977,6 +10022,9 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
       const createRoundTripFixture = async () => {
         let found: { memberId: string; cwd: string; sessions: Array<{ id: string }> } | undefined;
         const pending: Array<{ path: string; body: Record<string, string>; resolve: () => void; reject: (err: Error) => void }> = [];
+        const views = sessionViewsFake();
+        const view = () => ({ members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }], dirs: ['/d'], found });
+        let finds = 0;
         const HL = { topic: { id: 'top_same' } };
         const S = { popOn: {} as Record<string, boolean> };
         g.HL = HL;
@@ -9991,28 +10039,32 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
           fail: (err: unknown) => { throw err; },
           render: () => {},
           topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
           popIsOpen: (name: string) => !!S.popOn[name],
           popOpen: (name: string) => { S.popOn[name] = true; },
           closePop: (name: string) => { delete S.popOn[name]; },
           clearPop: (name: string) => { delete S.popOn[name]; },
+          resource: views.resource,
           request: async (method: string, path: string, body?: Record<string, string>) => {
-            if (method === 'GET') {
-              return {
-                members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }],
-                dirs: ['/d'],
-                found,
-              };
-            }
+            if (method === 'GET') return view();
             const reply = Promise.withResolvers<unknown>();
+            const seq = path.endsWith('/find') ? ++finds : 0;
             pending.push({
               path,
               body: body || {},
               reject: reply.reject,
               resolve() {
+                // As on the host: only the latest lookup in the topic is kept, and what it found comes pushed.
                 if (path.endsWith('/find')) {
-                  found = { memberId: body!.memberId, cwd: body!.cwd, sessions: [{ id: 'found-' + body!.memberId }] };
-                  reply.resolve({ cwd: found.cwd, sessions: found.sessions });
+                  const sessions = [{ id: 'found-' + body!.memberId }];
+                  if (seq === finds) {
+                    found = { memberId: body!.memberId, cwd: body!.cwd, sessions };
+                    views.push('top_same', view());
+                  }
+                  reply.resolve({ cwd: body!.cwd, sessions });
                 } else {
+                  views.push('top_same', view());
                   reply.resolve({ sessionId: body!.sessionId });
                 }
               },
@@ -10091,11 +10143,14 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         fail: (err: unknown) => { throw err; },
         render: () => {},
         topic: () => HL.topic,
+        member: (id: string) => ({ id, name: ({ m1: 'Dex', m2: 'Pinion' } as Record<string, string>)[id] ?? id }),
+        topicById: (id: string) => ({ id, title: id }),
         popIsOpen: (name: string) => !!S.popOn[name],
         popOpen: (name: string) => { S.popOn[name] = true; },
         closePop: (name: string) => { delete S.popOn[name]; },
         clearPop: (name: string) => { delete S.popOn[name]; },
         pickDirectory: (_title: string, cb: (p: string) => void) => { pickedCb = cb; },
+        resource: sessionViewsFake().resource,
         request: async (method: string, path: string, body?: unknown) => {
           calls.push({ method, path, body });
           return { members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }], dirs: ['/d'] };
@@ -10712,6 +10767,7 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
       engine: { state: 'ready', label: '零模型', tone: 'ok', rows: [{ label: '文档数', value: '17' }] },
     });
     let searchOverride = null;
+    const emitPush = (name, data) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(data) }));
     render = () => {};
     const memory = mountFtsTree({
       shown: () => true, key: id => id, dialog: () => {}, fail: error => { throw error; },
@@ -10724,10 +10780,17 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
       formatTime: hlMsgTime,
       search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
       val,
+      topicPath: hlTopicPath,
+      topicTitle: () => undefined,
+      resource(name, spec) {
+        hlFetch = this.request.bind(this);   /* the console defines memory and notes and reads them with hlFetch */
+        const shared = hlResource(name, spec, 'fts-tree');
+        return Object.assign(Object.create(shared), { hold: (inUse) => shared.hold(typeof inUse === 'function' ? inUse : () => true) });
+      },
       async request(method, path, body) {
         calls.push({ method, path, body });
         if (path === '/api/memory') return engineStatus();
-        if (path.startsWith('/api/notes')) return [{ id: 'note_1', title: 'Rule', text: 'Keep it clean', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740000000, archived: false, path: '' }];
+        if (path.startsWith('/api/notes')) return [{ id: 'note_1', title: 'Rule', text: 'Keep it clean', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740000000 }];
         if (path.startsWith('/api/memory/engines/fts-tree/inspect')) {
           return { documents: 17, passages: 20, entities: 5, indexBytes: 4096, edges: { total: 3, byKind: { parent: 1, topic_ref: 0, thread: 2, chat_link: 0 } } };
         }
@@ -10741,14 +10804,20 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
     });
   `);
   const vm = () => JSON.parse(nav.run('JSON.stringify(memory.models.view())'));
-  const tick = () => nav.run('memory.events["memory.changed"]()');
-  await tick();
+  assert.equal(nav.run('Boolean(memory.events?.["memory.changed"])'), false, 'fts-tree no longer listens to legacy memory.changed');
+  nav.run('memory.update()');
+  await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(vm().tabs.map((x: { v: string }) => x.v), ['overview', 'search', 'notes', 'inspect']);
   assert.equal(vm().tab, 'overview');
   assert.equal(vm().showOverview, true);
   assert.ok(vm().syncedAt && vm().syncedAt !== '—');
   assert.ok(vm().rebuiltAt && vm().rebuiltAt !== '—');
   assert.equal(vm().engineRows[0].value, '17');
+
+  // Pushed memory status updates overview in place with ZERO /api/memory refetches.
+  nav.run(`calls.length = 0; emitPush('memory', { op: 'upsert', items: [{ ...engineStatus(), engine: { state: 'ready', label: '零模型', tone: 'ok', rows: [{ label: '文档数', value: '23' }] } }] });`);
+  assert.equal(vm().engineRows[0].value, '23');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), [], 'memory push triggers zero HTTP requests');
 
   await nav.run('memory.actions.tab({ v: "search" })');
   assert.equal(vm().showSearch, true);
@@ -10774,6 +10843,13 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
   assert.equal(vm().showNotes, true);
   assert.equal(vm().notes.length, 1);
   assert.equal(vm().notes[0].title, 'Rule');
+
+  // Pushed notes upsert/remove updates notes tab in place with ZERO /api/notes refetches.
+  nav.run(`calls.length = 0; emitPush('notes', { op: 'upsert', items: [{ id: 'note_2', title: 'New Note', text: 'Fresh', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740005000 }] });`);
+  assert.deepEqual(vm().notes.map((n: { title: string }) => n.title), ['New Note', 'Rule']);
+  nav.run(`emitPush('notes', { op: 'remove', ids: ['note_1'] });`);
+  assert.deepEqual(vm().notes.map((n: { title: string }) => n.title), ['New Note']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), [], 'notes push triggers zero HTTP requests');
 
   await nav.run('memory.actions.tab({ v: "inspect" })');
   assert.equal(vm().showInspect, true);
@@ -13226,7 +13302,7 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
     const confirmation = pendingStatus;
     pendingStatus = null;
     deferStatus = false;
-    PLUG_INDEX.get('keys').ui.events['keys.login_changed']({ id: 'account_a' });
+    PLUG_INDEX.get('keys').ui.events['keys.status']({ op: 'upsert', items: [{ id: 'account_a', loggedIn: true, quota: false, canLogin: true }] });
     confirmation.resolve({ loggedIn: true, quota: false, canLogin: true });
     await done;
   })()`);
@@ -13307,7 +13383,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
       if (path === '/api/keys/key_openai/status') return Promise.resolve({ quotaMember: 'm_codex_key' });
       if (path === '/api/keys/account_w/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: true });
       if (path === '/api/keys/account_c/status') return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
-      if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
+      if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
       if (path === '/api/adapters') {
         return Promise.resolve([
           { name: 'codex', title: 'Codex', memberTemplate: { name: 'Dex', avatarPath: '/avatars/codex.svg' }, capabilities: { detect: true, quota: true, command: 'codex', keys: ['openai-responses'] }, detected: { installed: true, version: 'codex-cli 0.42.0' } },
@@ -13438,8 +13514,9 @@ test('keys page shows local defaults and managed accounts together with deduplic
       { id: 'account_w', name: 'Work', adapter: 'claude', adapterTitle: 'Claude', method: 'login', methodName: '浏览器登录', dir: '/profiles/work', icon: '/clients/claude.svg', color: '#C96A4B' },
       { id: 'account_c', name: 'Codex Work', adapter: 'codex', adapterTitle: 'Codex', method: 'login', methodName: '浏览器登录', dir: '/profiles/codex-work', icon: '/clients/codex.svg', color: '#123C34' }
     );
-    S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';`);
-  await nav.run("A['plugin:keys/readQuotaAccounts']()");
+    S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';
+    for (const [e, l] of HL_CORE_LISTENERS) if (e === 'keys') l({ data: JSON.stringify({ op: 'upsert', items: __extraKeys }) });`);
+  await new Promise((r) => setTimeout(r, 10));
   await new Promise((r) => setTimeout(r, 10));
   const together = nav.run("pdlView('page.keys')") as string;
   assert.match(together, /Work/);
@@ -13517,7 +13594,7 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path.endsWith('/status') && statusRows[path.split('/')[3]]) return Promise.resolve({ ...statusRows[path.split('/')[3]] });
       if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve({});
+      if (path === '/api/keys/tiers') return Promise.resolve([]);
       if (path === '/api/keys/accounts/clients') return Promise.resolve([
         { name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] },
         { name: 'claude', title: 'Claude Code', methods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] },
@@ -13615,7 +13692,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (path === '/api/adapters') return Promise.reject(new Error('aggregate unavailable'));
       if (path === '/api/keys') return Promise.resolve(keys.slice());
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
+      if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
       if (path === '/api/keys/account_good/status') {
         if (goodReleased) return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
         return new Promise((resolve) => { releaseGood = () => resolve({ loggedIn: true, quota: true, canLogin: true }); });
@@ -13663,7 +13740,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.equal(ready.accounts[0].remove, true, 'managed accounts keep the delete button even when members reference them');
   assert.equal(ready.accounts[1].quotaNote, '这一行暂不可用：bad probe');
   assert.match(ready.accounts[0].sub, /Pro/);
-  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.tiers_changed']({ key: 'account_good', tier: '' })`);
+  corePush(nav, 'keys.tiers', { op: 'remove', ids: ['account_good'] });
   const clearedTier = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.doesNotMatch(clearedTier.accounts[0].sub, /Pro/);
 
@@ -13717,6 +13794,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.deepEqual(deleting, { pending: true, busy: true }, 'the confirm dialog stays open with a busy OK button while deleting');
   await nav.run('__deleting');
   assert.equal(nav.run('S.dialog'), null, 'the confirm dialog closes after the delete finishes');
+  corePush(nav, 'keys', { op: 'remove', ids: ['account_good'] });   /* the host pushes the list without the deleted row */
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__toasts)') as string), [
     '客户端注销未成功，已直接清理本地凭据文件',
     '客户端注销未成功，已直接清理本地目录与登记',
@@ -13772,7 +13850,7 @@ test('ops quotas uses the credential list and keeps editable subscription notes'
       if (method === 'POST') __posts.push({ path, body });
       if (path === '/api/keys') return Promise.resolve([]);
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve(method === 'POST' ? { key: body.key, tier: body.tier } : { codex: '5x' });
+      if (path === '/api/keys/tiers') return Promise.resolve(method === 'POST' ? { key: body.key, tier: body.tier } : [{ key: 'codex', tier: '5x' }]);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
@@ -13797,6 +13875,7 @@ test('ops quotas uses the credential list and keeps editable subscription notes'
   await nav.run('(() => { const on = S.dialog.on; S.dialog = null; return on(); })()');
   const tierPost = JSON.parse(nav.run("JSON.stringify(__posts.find((post) => post.path === '/api/keys/tiers'))") as string);
   assert.deepEqual(tierPost.body, { key: 'codex', tier: '20x' });
+  corePush(nav, 'keys.tiers', { op: 'upsert', items: [{ key: 'codex', tier: '20x' }] });
   nav.run("A['plugin:keys/hlAccountTier']({ key: 'codex', title: 'Codex 本机' })");
   assert.equal(nav.run('S.dialog.fields[0].value'), '20x');
   nav.run('S.dialog = null');
@@ -14621,68 +14700,68 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
     ]);
     globalThis.__patches = [];
     const source = { resource: 'res:topic/top_p/artifacts/rfc.md', section: '进度' };
-    const documentSource = { label: '规划工作台 › artifacts/rfc.md「进度」', url: 'chat-top_p?source=section' };
+    const documentSource = { ...source, topicId: 'top_p', path: 'artifacts/rfc.md', url: 'chat-top_p?source=section' };
     const plans = [
       {
-        id: 'plan_wait', title: '等停用成员', state: 'doing', topicId: 'top_p', topic: '规划工作台', at: 'top_p',
+        id: 'plan_wait', title: '等停用成员', state: 'doing', topicId: 'top_p', at: 'top_p',
         createdBy: 'mem_ann',
-        from: { doc: source }, documentSource, source: documentSource.label,
+        from: { doc: source }, documentSource,
         jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_ann', handler: 'mem_pat',
         waiting: { on: 'mem_pat', why: '等额度重置后复核', since: 1000, seq: 1, until: ${waitUntil} },
         activity: { kind: 'waiting', reason: 'declared' },
         trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_owner_wait', title: '等机主拍板', state: 'doing', topicId: 'top_p', topic: '规划工作台', at: 'top_p',
+        id: 'plan_owner_wait', title: '等机主拍板', state: 'doing', topicId: 'top_p', at: 'top_p',
         createdBy: 'mem_ann',
-        from: { message: 'chat-top_p/msg_owner' }, source: '请拍板',
+        from: { message: 'chat-top_p/msg_owner' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '请拍板', url: 'chat-top_p/msg_owner' },
         jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_bob', handler: 'owner',
         waiting: { on: 'owner', why: '待机主验收', since: 1200, seq: 1 },
         activity: { kind: 'waiting', reason: 'declared' },
         trail: [{ at: 1200, by: 'mem_ann', what: 'noted' }, { at: 1250, by: 'mem_bob', what: 'started', assignee: 'mem_bob' }],
       },
       {
-        id: 'plan_hold', title: '先不做项', state: 'later', topicId: 'top_delivery', topic: '交付',
+        id: 'plan_hold', title: '先不做项', state: 'later', topicId: 'top_delivery',
         createdBy: 'mem_ann', laterBucket: 'parked',
-        from: { doc: source }, documentSource, source: documentSource.label, pinned: true,
+        from: { doc: source }, documentSource, pinned: true,
         jump: { kind: 'home', url: 'chat-top_p' }, prerequisites: [],
         trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_done', title: '已做完的进度目标', state: 'done', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_done', title: '已做完的进度目标', state: 'done', topicId: 'top_p',
         createdBy: 'mem_ann',
-        from: { doc: source }, documentSource, source: documentSource.label,
+        from: { doc: source }, documentSource,
         jump: { kind: 'document', url: documentSource.url }, prerequisites: [],
         trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }, { at: 2300, by: 'mem_ann', what: 'done' }],
       },
       {
-        id: 'plan_other', title: '另一个章节', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_other', title: '另一个章节', state: 'later', topicId: 'top_p',
         createdBy: 'mem_ann', laterBucket: 'conditions', trigger: '等外部发布',
         from: { doc: { ...source, section: '归档' } },
-        documentSource: { label: '规划工作台 › artifacts/rfc.md「归档」', url: 'chat-top_p?source=archive' }, source: '归档',
+        documentSource: { ...source, section: '归档', topicId: 'top_p', path: 'artifacts/rfc.md', url: 'chat-top_p?source=archive' },
         jump: { kind: 'document', url: 'chat-top_p?source=archive' }, prerequisites: [],
         trail: [{ at: 2400, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_message', title: '来自聊天', state: 'later', topicId: 'top_delivery', topic: '交付',
+        id: 'plan_message', title: '来自聊天', state: 'later', topicId: 'top_delivery',
         createdBy: 'mem_ann', laterBucket: 'parked',
-        from: { message: 'chat-top_delivery/msg_source' }, source: '聊天原话',
+        from: { message: 'chat-top_delivery/msg_source' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '聊天原话', url: 'chat-top_delivery/msg_source' },
         jump: { kind: 'source', url: 'chat-top_delivery/msg_source' }, prerequisites: [],
         trail: [{ at: 2500, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_auto', title: '额度暂缓', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_auto', title: '额度暂缓', state: 'later', topicId: 'top_p',
         createdBy: 'mem_ann', laterBucket: 'ready',
-        from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
+        from: { message: 'chat-top_p/msg_auto' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '聊天原话', url: 'chat-top_p/msg_auto' }, ready: true,
         dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
         autoHold: { reason: 'quota', member: 'mem_ann', until: ${waitUntil} },
         jump: { kind: 'source', url: 'chat-top_p/msg_auto' }, prerequisites: [],
         trail: [{ at: 2600, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_busy', title: '并行已满', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_busy', title: '并行已满', state: 'later', topicId: 'top_p',
         createdBy: 'mem_ann', laterBucket: 'ready',
-        from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
+        from: { message: 'chat-top_p/msg_auto' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '聊天原话', url: 'chat-top_p/msg_auto' }, ready: true,
         dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
         autoHold: { reason: 'busy', member: 'mem_ann' },
         jump: { kind: 'source', url: 'chat-top_p/msg_auto' }, prerequisites: [],
@@ -14828,8 +14907,8 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   // External condition wait groups into `st:external` ("等外部"), never `st:owner`, and editor supports clearing it.
   nav.run(`
     __plans.push({
-      id: 'plan_ext', title: 'Wait for PR #2453', state: 'doing', topicId: 'top_p', topic: '规划',
-      at: 'top_p', assignee: 'mem_ann', source: 'lang：「等合入」', from: { message: 'chat-top_p/msg_ext' },
+      id: 'plan_ext', title: 'Wait for PR #2453', state: 'doing', topicId: 'top_p',
+      at: 'top_p', assignee: 'mem_ann', from: { message: 'chat-top_p/msg_ext' }, messageSource: { from: { kind: 'member', id: 'owner' }, excerpt: '等合入', url: 'chat-top_p/msg_ext' },
       jump: { kind: 'handoff', url: 'chat-top_p/msg_ext' }, prerequisites: [], createdBy: 'mem_ann',
       waiting: {
         check: { op: 'github.item_get', args: { subjectKey: 'pr:org/repo#2453' }, when: { path: 'item.state', equals: 'merged' }, onMet: 'done', everyMinutes: 5, label: 'PR org/repo#2453', url: 'https://github.com/org/repo/pull/2453', by: 'mem_ann' },
@@ -14857,8 +14936,8 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   // Mid-task wait on owner keeps handler as assignee, stays out of `st:owner` ("等你"), and shows "当前处理人：<负责人> · 等机主处理：<why>".
   nav.run(`
     __plans.push({
-      id: 'plan_mid_owner', title: '形象与物理动作首版预览', state: 'doing', topicId: 'top_p', topic: '规划',
-      at: 'top_p', assignee: 'mem_bob', handler: 'mem_bob', source: 'lang：「做一版看看」', from: { message: 'chat-top_p/msg_mid' },
+      id: 'plan_mid_owner', title: '形象与物理动作首版预览', state: 'doing', topicId: 'top_p',
+      at: 'top_p', assignee: 'mem_bob', handler: 'mem_bob', from: { message: 'chat-top_p/msg_mid' }, messageSource: { from: { kind: 'member', id: 'owner' }, excerpt: '做一版看看', url: 'chat-top_p/msg_mid' },
       jump: { kind: 'card', url: 'chat-top_p/msg_choice1' }, prerequisites: [], createdBy: 'mem_ann',
       waiting: { on: 'owner', why: '出了一版动作请看看', since: 1733000001000, seq: 1, where: 'chat-top_p/msg_choice1' },
       activity: { kind: 'waiting', reason: 'declared' },
@@ -14891,52 +14970,47 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
     ]);
     const plans = [
       {
-        id: 'plan_acc', title: '待验收功能', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1000 },
+        id: 'plan_acc', title: '待验收功能', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'owner',
-        from: { message: 'chat-top_home/msg_src1' }, source: '原话 1',
+        from: { message: 'chat-top_home/msg_src1' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 1', url: 'chat-top_home/msg_src1' },
         jump: { kind: 'acceptance', url: 'chat-top_work/msg_card1' }, prerequisites: [],
         waiting: { on: 'owner', accept: true, why: '等待验收', since: 1000, seq: 1 },
         trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_mid_card', title: '中途提问选项卡', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1150 },
+        id: 'plan_mid_card', title: '中途提问选项卡', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-        from: { message: 'chat-top_home/msg_src_card' }, source: '原话 卡',
+        from: { message: 'chat-top_home/msg_src_card' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 卡', url: 'chat-top_home/msg_src_card' },
         jump: { kind: 'card', url: 'chat-top_work/msg_choice_card' }, prerequisites: [],
         waiting: { on: 'owner', why: '请选方案 A/B', since: 1150, seq: 1, where: 'chat-top_work/msg_choice_card' },
         trail: [{ at: 1100, by: 'mem_ann', what: 'noted' }, { at: 1120, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_floor', title: '有活跃楼 [v2]', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1200 },
+        id: 'plan_floor', title: '有活跃楼 [v2]', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-        from: { message: 'chat-top_home/msg_src2' }, source: '原话 2',
+        from: { message: 'chat-top_home/msg_src2' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 2', url: 'chat-top_home/msg_src2' },
         jump: { kind: 'current', url: 'chat-top_work/msg_active' }, prerequisites: [],
         trail: [{ at: 1200, by: 'mem_ann', what: 'noted' }, { at: 1250, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_doing_src', title: '交办楼丢失回退出处', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1300 },
+        id: 'plan_doing_src', title: '交办楼丢失回退出处', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-        from: { message: 'chat-top_home/msg_old_src' }, source: '旧出处',
+        from: { message: 'chat-top_home/msg_old_src' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '旧出处', url: 'chat-top_home/msg_old_src' },
         jump: { kind: 'source', url: 'chat-top_home/msg_old_src' }, prerequisites: [],
         trail: [{ at: 1300, by: 'mem_ann', what: 'noted' }, { at: 1350, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_later_doc', title: '未开工文档项', state: 'later', topicId: 'top_home', topic: '规划归属',
+        id: 'plan_later_doc', title: '未开工文档项', state: 'later', topicId: 'top_home',
         createdBy: 'mem_ann', laterBucket: 'parked',
         from: { doc: { resource: 'res:topic/top_home/artifacts/rfc.md', section: '一' } },
-        documentSource: { label: 'RFC', url: 'chat-top_home?source=doc1' }, source: 'RFC',
+        documentSource: { resource: 'res:topic/top_home/artifacts/rfc.md', section: '一', topicId: 'top_home', path: 'artifacts/rfc.md', url: 'chat-top_home?source=doc1' },
         jump: { kind: 'document', url: 'chat-top_home?source=doc1' }, prerequisites: [],
         trail: [{ at: 1400, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_done_acc', title: '已验收结项', state: 'done', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1500 },
+        id: 'plan_done_acc', title: '已验收结项', state: 'done', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann',
-        from: { message: 'chat-top_home/msg_src5' }, source: '原话 5',
+        from: { message: 'chat-top_home/msg_src5' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 5', url: 'chat-top_home/msg_src5' },
         jump: { kind: 'acceptance', url: 'chat-top_work/msg_done_card' }, prerequisites: [],
         trail: [{ at: 1500, by: 'mem_ann', what: 'noted' }, { at: 1550, by: 'mem_ann', what: 'done', where: 'chat-top_work/msg_done_card' }],
       },
@@ -15051,10 +15125,9 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
     hlFetch = (method, path) => {
       if (method === 'GET' && path.startsWith('/api/plans?topic=top_ov&state=doing')) {
         return Promise.resolve([{
-          id: 'plan_ov', title: '概览进行中', state: 'doing', topicId: 'top_ov', topic: '概览题', at: 'top_ov',
-          place: { topicId: 'top_ov', title: '概览题', busy: false, lastActiveAt: 100 },
+          id: 'plan_ov', title: '概览进行中', state: 'doing', topicId: 'top_ov', at: 'top_ov',
           createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-          from: { message: 'chat-top_ov/msg_1' }, source: '原话',
+          from: { message: 'chat-top_ov/msg_1' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话', url: 'chat-top_ov/msg_1' },
           jump: { kind: 'handoff', url: 'chat-top_ov/msg_start' }, prerequisites: [],
           trail: [{ at: 100, by: 'mem_ann', what: 'noted' }, { at: 120, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
         }]);
@@ -15219,8 +15292,8 @@ test('ops panels omit explanatory prose and redundant filter labels, and align w
     globalThis.clearInterval = () => {};
     globalThis.performance = { now: () => 0, timeOrigin: 0 };
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/config?scope=plugin:ops') return Promise.resolve({
-        groups: [{ fields: [{ key: 'metrics', value: true }, { key: 'trace', value: true }, { key: 'otlpEndpoint', value: '' }] }],
+      if (path === '/api/config') return Promise.resolve({
+        groups: [{ scope: 'plugin:ops', fields: [{ key: 'metrics', value: true }, { key: 'trace', value: true }, { key: 'otlpEndpoint', value: '' }] }],
       });
       if (path.startsWith('/api/ops/usage')) return Promise.resolve({
         range: { from: '2026-11-26', to: '2026-12-02', timeZone: 'America/Los_Angeles' },
@@ -16400,23 +16473,28 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
   assert.equal(noCatVm.catalogCount, 0);
   // npm jobs: the ones this console saw running stay until dismissed; a 409 offers to overwrite, a finished one to open.
-  nav.run(`
-    globalThis.hlReloadReal = hlReload;
-    hlReload = () => Promise.resolve();
-    HLP.pluginJobs = [{ id: 'pjob_old', package: '@x/old', replace: false, status: 'done', phase: 'install', name: 'old', startedAt: 1, endedAt: 2 }];
-    hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'download', version: '1.0.0', startedAt: 3 });
-    hlPluginJobHeard({ id: 'pjob_b', package: '@x/b', replace: false, status: 'running', phase: 'resolve', startedAt: 4 });
-  `);
+  const jobsPushed = (change: unknown) => nav.run(`HL_CORE_LISTENERS.filter(([event]) => event === 'plugin.jobs').forEach(([, fn]) => fn({ data: ${JSON.stringify(JSON.stringify(change))} }))`);
+  await nav.run(`(() => {
+    const realFetch = hlFetch;
+    hlFetch = (method, path) => path === '/api/plugin-jobs'
+      ? Promise.resolve([{ id: 'pjob_old', package: '@x/old', replace: false, status: 'done', phase: 'install', name: 'old', startedAt: 1, endedAt: 2 }])
+      : realFetch(method, path);
+    return hlReload('pluginJobs').finally(() => { hlFetch = realFetch; });
+  })()`);
+  jobsPushed({ op: 'upsert', items: [
+    { id: 'pjob_a', package: '@x/a', replace: false, status: 'running', phase: 'download', version: '1.0.0', startedAt: 3 },
+    { id: 'pjob_b', package: '@x/b', replace: false, status: 'running', phase: 'resolve', startedAt: 4 },
+  ] });
   const running = json('VM.hlExt().jobs');
   assert.deepEqual(running.map((x: { id: string; busy: boolean; strong: string }) => [x.id, x.busy, x.strong]),
     [['pjob_b', true, '@x/b · '], ['pjob_a', true, '@x/a@1.0.0 · ']], 'a job that ended before this console saw it is not shown');
   const runningHtml = nav.run(`PDL_BLOCKS.notice(pdl.views['page.ext'].blocks[1].left[2], VM.hlExt(), VM.hlExt())`) as string;
   assert.match(runningHtml, /aria-busy="true"/);
   assert.doesNotMatch(runningHtml, /hlPluginJobDismiss/, 'a running job cannot be dismissed');
-  nav.run(`
-    hlPluginJobHeard({ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 });
-    hlPluginJobHeard({ id: 'pjob_b', package: '@x/b', replace: false, status: 'failed', phase: 'install', startedAt: 4, endedAt: 6, error: { status: 409, message: '插件 b 已有安装记录或目录，确认后可以覆盖更新' } });
-  `);
+  jobsPushed({ op: 'upsert', items: [
+    { id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 },
+    { id: 'pjob_b', package: '@x/b', replace: false, status: 'failed', phase: 'install', startedAt: 4, endedAt: 6, error: { status: 409, message: '插件 b 已有安装记录或目录，确认后可以覆盖更新' } },
+  ] });
   const ended = json('VM.hlExt().jobs');
   assert.deepEqual(ended.map((x: { id: string; tone: string; canOpen: boolean; canReplace: boolean; canDismiss: boolean }) => [x.id, x.tone, x.canOpen, x.canReplace, x.canDismiss]),
     [['pjob_b', 'danger', false, true, true], ['pjob_a', 'ok', true, false, true]]);
@@ -16428,50 +16506,26 @@ test('extensions page inlines installed and recommended catalog disclosures with
   nav.run(`A.hlPluginJobDismiss({ id: 'pjob_b' })`);
   assert.deepEqual(json('VM.hlExt().jobs.map(x => x.id)'), ['pjob_a']);
 
-  // A list read that left before a job was accepted, or before its later steps were pushed, does not take them back.
+  // A job accepted here shows at once; its pushed steps move it on. A busy package is told in place.
+  nav.run(`hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 })`);
+  jobsPushed({ op: 'upsert', items: [{ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 }] });
   const late = nav.run(`(() => {
     const realFetch = hlFetch, realDialog = dialog;
-    const snapshot = Promise.withResolvers();
-    hlFetch = (method, path) => path === '/api/plugin-jobs' ? snapshot.promise : realFetch(method, path);
-    const reading = hlReloadReal('pluginJobs');
-    hlPluginJobAccepted({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'resolve', startedAt: 9 });
-    hlPluginJobHeard({ id: 'pjob_c', package: '@x/c', replace: false, status: 'running', phase: 'download', startedAt: 9 });
-    snapshot.resolve([{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', name: 'a', startedAt: 3, endedAt: 5 }]);
-    return reading.then(() => {
-      let asked = 0;
-      dialog = () => { asked++; };
-      hlFetch = () => Promise.reject(Object.assign(new Error('@x/c 已有安装任务在进行'), { status: 409, data: { running: 'pjob_c' } }));
-      return hlInstallNpm('@x/c').then(() => 'resolved', (error) => error.message).then((outcome) => {
-        hlFetch = realFetch; dialog = realDialog;
-        return JSON.stringify({ jobs: VM.hlExt().jobs.map((x) => x.id + ':' + x.text), asked, outcome });
-      });
+    let asked = 0;
+    dialog = () => { asked++; };
+    hlFetch = () => Promise.reject(Object.assign(new Error('@x/c 已有安装任务在进行'), { status: 409, data: { running: 'pjob_c' } }));
+    return hlInstallNpm('@x/c').then(() => 'resolved', (error) => error.message).then((outcome) => {
+      hlFetch = realFetch; dialog = realDialog;
+      return JSON.stringify({ jobs: VM.hlExt().jobs.map((x) => x.id + ':' + x.text), asked, outcome });
     });
   })()`) as Promise<string>;
   assert.deepEqual(JSON.parse(await late), {
     jobs: ['pjob_c:正在下载并校验 SHA-512…', 'pjob_a:已装好 a。'], asked: 0, outcome: '@x/c 已有安装任务在进行',
   }, 'a busy package is told in place and is not offered for overwrite');
 
-  // The host restarted: a job running when the list was asked for, unheard since and not listed, stops spinning;
-  // one accepted while the list was on its way stays; an older read that answers after a newer one is dropped.
-  const restarted = nav.run(`(() => {
-    const realFetch = hlFetch;
-    const reads = [Promise.withResolvers(), Promise.withResolvers()];
-    let n = 0;
-    hlFetch = () => reads[n++].promise;
-    HLP.pluginJobs = [{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'download', startedAt: 20 }];
-    HL_PLUGIN_JOBS.live.add('pjob_r');
-    const older = hlReloadReal('pluginJobs'), newer = hlReloadReal('pluginJobs');
-    hlPluginJobAccepted({ id: 'pjob_n', package: '@x/n', replace: false, status: 'running', phase: 'resolve', startedAt: 21 });
-    reads[1].resolve([]);
-    return newer.then(() => {
-      reads[0].resolve([{ id: 'pjob_r', package: '@x/r', replace: false, status: 'running', phase: 'install', startedAt: 20 }]);
-      return older;
-    }).then(() => {
-      hlFetch = realFetch;
-      return JSON.stringify(VM.hlExt().jobs.filter((x) => x.id === 'pjob_r' || x.id === 'pjob_n').map((x) => [x.id, x.busy, x.tone, x.canDismiss]));
-    });
-  })()`) as Promise<string>;
-  assert.deepEqual(JSON.parse(await restarted), [['pjob_n', true, 'info', false], ['pjob_r', false, 'warn', true]]);
+  // The host restarted: the list it gives on reconnect no longer has a job this console saw running, which stops spinning.
+  jobsPushed({ op: 'replace', items: [{ id: 'pjob_a', package: '@x/a', replace: false, status: 'done', phase: 'install', version: '1.0.0', name: 'a', startedAt: 3, endedAt: 5 }] });
+  assert.deepEqual(json("VM.hlExt().jobs.filter((x) => x.id === 'pjob_c').map((x) => [x.id, x.busy, x.tone, x.canDismiss])"), [['pjob_c', false, 'warn', true]]);
 });
 
 test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {
@@ -17590,8 +17644,8 @@ test('instant config controls show saving state, guard beforeunload while in fli
 
   // First settles (still 1 in-flight -> beforeunload remains active), second fails -> rolls back only second field.
   nav.run(`
-    hlConfigRefresh = async () => { multi.fields[0].value = true; };
     pending.shift().resolve({ saved: true });
+    multi.fields[0].value = true;   // the stored settings, pushed after the save
   `);
   await new Promise<void>((resolve) => setImmediate(resolve));
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -17742,197 +17796,6 @@ test('patchEl syncs controlled select value including newly added selected optio
   ]);
 });
 
-test('out-of-order /api/config reads never overwrite newer parallel instant config saves', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeConfig(foldAt, tail) {
-      return {
-        groups: [{
-          scope: 'settings',
-          title: '系统配置',
-          fields: [
-            { key: 'chat.floorFoldAt', kind: 'select', label: '楼内回复折叠条数', value: foldAt,
-              options: [{ value: '3', label: '3' }, { value: '6', label: '6' }, { value: '7', label: '7' }] },
-            { key: 'chat.floorTail', kind: 'select', label: '折叠后保留最新回复', value: tail,
-              options: [{ value: '2', label: '2' }, { value: '3', label: '3' }, { value: '4', label: '4' }] },
-          ],
-        }],
-      };
-    }
-    hlConfigApply(makeConfig('3', '2'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const readValues = () => {
-      const m = cfModel(hlConfigGroup('settings'));
-      return Object.fromEntries(m.rows.map((r) => [r.key, { value: r.value, saving: r.saving }]));
-    };
-    cfModel(hlConfigGroup('settings'));
-
-    // Write 1: floorFoldAt 3 -> 6, then Write 2: floorTail 2 -> 3
-    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
-    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
-    puts.shift().resolve({ saved: true });
-    puts.shift().resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // Both PUTs completed and issued GET /api/config (#0 for write 1, #1 for write 2).
-  // Also simulate an earlier SSE config.changed read (#0b) vs newer read (#2).
-  assert.equal(nav.run('gets.length'), 2);
-  nav.run(`
-    const staleSseRead = hlConfigRefresh();
-    const freshSseRead = hlConfigRefresh();
-    globalThis.__sseReads = [staleSseRead, freshSseRead];
-    // Newest read (#3) resolves first with 6 / 3
-    gets[3].resolve(makeConfig('6', '3'));
-    gets[1].resolve(makeConfig('6', '3'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // Now resolve the earlier delayed reads (#0 and #2) with stale snapshot 6 / 2
-  nav.run(`
-    gets[0].resolve(makeConfig('6', '2'));
-    gets[2].resolve(makeConfig('6', '2'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const afterLateReads = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    configFoldAt: hlConfigField('settings', 'chat.floorFoldAt').value,
-    configTail: hlConfigField('settings', 'chat.floorTail').value,
-    draft: CF_STATES.get('settings').draft,
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.deepEqual(afterLateReads.rows, {
-    'chat.floorFoldAt': { value: '6', saving: false },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.equal(afterLateReads.configFoldAt, '6');
-  assert.equal(afterLateReads.configTail, '3');
-  assert.deepEqual(afterLateReads.draft, {});
-  assert.equal(afterLateReads.anySaving, false);
-
-  // Reverse order: earlier read resolves while a newer read is still pending -> earlier caller waits for newer snapshot.
-  nav.run(`
-    gets.length = 0;
-    let firstDone = null;
-    const r1 = hlConfigRefresh().then((cfg) => { firstDone = cfg.groups[0].fields[1].value; });
-    const r2 = hlConfigRefresh();
-    globalThis.__rev = { r1, r2, getFirstDone: () => firstDone };
-    gets[0].resolve(makeConfig('7', '3'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('globalThis.__rev.getFirstDone()'), null);
-  assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '6');
-  nav.run(`gets[1].resolve(makeConfig('7', '4'));`);
-  await nav.run('Promise.all([globalThis.__rev.r1, globalThis.__rev.r2])');
-  assert.equal(nav.run('globalThis.__rev.getFirstDone()'), '4');
-  assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '7');
-  assert.equal(nav.run("hlConfigField('settings', 'chat.floorTail').value"), '4');
-});
-
-test('failed later /api/config read still adopts an earlier successful snapshot in either completion order', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeBrowserConfig(browser) {
-      return {
-        groups: [{
-          scope: 'plugin:console',
-          title: 'Console',
-          fields: [{
-            key: 'browser',
-            kind: 'select',
-            label: '外部链接浏览器',
-            value: browser,
-            default: 'system',
-            managedBy: 'console.browser_set',
-            managedCall: { method: 'PUT', path: '/api/console/browser', key: 'browser' },
-            options: [
-              { value: 'system', label: '跟随系统' },
-              { value: 'com.google.Chrome', label: 'Google Chrome' },
-              { value: 'org.mozilla.firefox', label: 'Firefox' },
-            ],
-          }],
-        }],
-      };
-    }
-    hlConfigApply(makeBrowserConfig('system'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/console/browser') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const browserForm = () => cfModel({
-      scope: 'plugin:console',
-      stateKey: 'plugin:console:browser',
-      fields: hlConfigGroup('plugin:console').fields,
-    });
-    browserForm();
-
-    // Case A: managed write succeeds; later read (#2) rejects 503 BEFORE earlier read (#1) returns 200 Chrome.
-    CHANGES.cfSel({ target: { value: 'com.google.Chrome', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
-    puts.shift().resolve({ ok: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('gets.length'), 1);
-  nav.run(`
-    const failedLater = hlConfigRefresh().catch((e) => ({ err: e.message }));
-    globalThis.__failedLater = failedLater;
-    // Later read fails first with 503
-    gets[1].reject(new Error('503 Service Unavailable'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // Now earlier read returns 200 Chrome -> must be applied instead of inheriting the 503 rejection
-  nav.run(`gets[0].resolve(makeBrowserConfig('com.google.Chrome'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const afterCaseA = JSON.parse(nav.run(`JSON.stringify({
-    config: hlConfigField('plugin:console', 'browser').value,
-    row: browserForm().rows[0],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.equal(afterCaseA.config, 'com.google.Chrome');
-  assert.equal(afterCaseA.row.value, 'com.google.Chrome');
-  assert.equal(afterCaseA.row.saving, false);
-  assert.equal(afterCaseA.anySaving, false);
-
-  // Case B: earlier read resolves 200 Firefox WHILE later read is still pending, then later read fails 503.
-  nav.run(`
-    gets.length = 0;
-    const p1 = hlConfigRefresh();
-    const p2 = hlConfigRefresh().catch((e) => ({ err: e.message }));
-    globalThis.__caseB = { p1, p2 };
-    gets[0].resolve(makeBrowserConfig('org.mozilla.firefox'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run("hlConfigField('plugin:console', 'browser').value"), 'com.google.Chrome');
-  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
-  const caseBRes = await nav.run('globalThis.__caseB.p1.then((cfg) => cfg.groups[0].fields[0].value)');
-  assert.equal(caseBRes, 'org.mozilla.firefox');
-  assert.equal(nav.run("hlConfigField('plugin:console', 'browser').value"), 'org.mozilla.firefox');
-});
-
 test('formDraft drop during an in-flight batch save discards unsubmitted drafts while keeping active save tracking', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
@@ -17989,12 +17852,10 @@ test('formDraft drop during an in-flight batch save discards unsubmitted drafts 
   assert.equal(afterDrop.hasMapDraft, false);
   assert.deepEqual(afterDrop.sentBody, { scope: 'plugin:prompt', updates: { floorWarnAt: '26' } });
 
-  // Complete the in-flight save and refresh config.
+  // Complete the in-flight save; the stored settings are pushed after it and nothing is read again.
   nav.run(`puts.shift().resolve({ saved: true });`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`gets.shift().resolve(makeCfg('26', ''));`);
   await nav.run('globalThis.__saveP');
+  assert.equal(nav.run('gets.length'), 0);
 
   const reopened = JSON.parse(nav.run(`JSON.stringify({
     model: promptModel(),
@@ -18008,233 +17869,6 @@ test('formDraft drop during an in-flight batch save discards unsubmitted drafts 
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').value, '26');
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').saving, false);
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnText').value, '');
-});
-
-test('successful instant save whose own refresh returns 503 keeps the saved value and allows immediate re-selection before held SSE read lands', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeBrowserConfig(browser) {
-      return {
-        groups: [{
-          scope: 'plugin:console',
-          title: 'Console',
-          fields: [{
-            key: 'browser',
-            kind: 'select',
-            label: '外部链接浏览器',
-            value: browser,
-            default: 'system',
-            managedBy: 'console.browser_set',
-            managedCall: { method: 'PUT', path: '/api/console/browser', key: 'browser' },
-            options: [
-              { value: 'system', label: '跟随系统' },
-              { value: 'com.google.Chrome', label: 'Google Chrome' },
-            ],
-          }],
-        }],
-      };
-    }
-    hlConfigApply(makeBrowserConfig('system'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/console/browser') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const browserForm = () => cfModel({
-      scope: 'plugin:console',
-      stateKey: 'plugin:console:browser',
-      fields: hlConfigGroup('plugin:console').fields,
-    });
-    browserForm();
-
-    // User picks Chrome -> write succeeds (200); SSE starts read #1 (held), save starts read #2 (503).
-    CHANGES.cfSel({ target: { value: 'com.google.Chrome', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
-    globalThis.__sseRead1 = hlConfigRefresh();
-    puts[0].resolve({ ok: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('gets.length'), 2);
-  // Reject save's own read (#1, index 1) with 503 while SSE read (#0, index 0) is STILL HELD.
-  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  // Assert BEFORE releasing the held SSE read: UI must stay on Chrome, unlocked, with HLP.config committed locally.
-  const windowBeforeRelease = JSON.parse(nav.run(`JSON.stringify({
-    config: hlConfigField('plugin:console', 'browser').value,
-    row: browserForm().rows[0],
-    html: configForm(browserForm()),
-    anySaving: pcfAnySaving(),
-    writes: puts.length,
-  })`)) as any;
-  assert.equal(windowBeforeRelease.config, 'com.google.Chrome');
-  assert.equal(windowBeforeRelease.row.value, 'com.google.Chrome');
-  assert.equal(windowBeforeRelease.row.saving, false);
-  assert.doesNotMatch(windowBeforeRelease.html, /<button type="button" class="select"[^>]*disabled/);
-  assert.equal(windowBeforeRelease.anySaving, false);
-  assert.equal(windowBeforeRelease.writes, 1);
-
-  // Immediately re-selecting "跟随系统" during that window must issue a 2nd write back to system.
-  nav.run(`
-    CHANGES.cfSel({ target: { value: 'system', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
-  `);
-  assert.equal(nav.run('puts.length'), 2);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(puts[1].body)')), { browser: 'system' });
-
-  // Complete 2nd write + its refresh (#2), then finally release the held stale SSE read (#0 = Chrome).
-  nav.run(`puts[1].resolve({ ok: true });`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`
-    gets[2].resolve(makeBrowserConfig('system'));
-    gets[0].resolve(makeBrowserConfig('com.google.Chrome'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  const finalState = JSON.parse(nav.run(`JSON.stringify({
-    config: hlConfigField('plugin:console', 'browser').value,
-    row: browserForm().rows[0],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.equal(finalState.config, 'system');
-  assert.equal(finalState.row.value, 'system');
-  assert.equal(finalState.row.saving, false);
-  assert.equal(finalState.anySaving, false);
-});
-
-test('per-field local commit on failed refresh protects only its field while allowing earlier full snapshots to update sibling parallel writes', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
-  nav.run(`
-    render = () => {};
-    markDirty = () => {};
-    hlFail = (err) => { throw err; };
-    function makeConfig(foldAt, tail) {
-      return {
-        groups: [{
-          scope: 'settings',
-          title: '系统配置',
-          fields: [
-            { key: 'chat.floorFoldAt', kind: 'select', label: '楼内回复折叠条数', value: foldAt,
-              options: [{ value: '3', label: '3' }, { value: '6', label: '6' }] },
-            { key: 'chat.floorTail', kind: 'select', label: '折叠后保留最新回复', value: tail,
-              options: [{ value: '2', label: '2' }, { value: '3', label: '3' }] },
-          ],
-        }],
-      };
-    }
-    hlConfigApply(makeConfig('3', '2'));
-    const gets = [];
-    const puts = [];
-    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
-      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
-      else if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
-      else resolve({});
-    });
-    const readValues = () => {
-      const m = cfModel(hlConfigGroup('settings'));
-      return Object.fromEntries(m.rows.map((r) => [r.key, { value: r.value, saving: r.saving }]));
-    };
-    cfModel(hlConfigGroup('settings'));
-
-    // Write 1: fold 3 -> 6 (200), SSE read #0 (6/2, held) & save read #1 (6/2, held)
-    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
-    hlConfigRefresh();
-    puts[0].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`
-    // Write 2: tail 2 -> 3 (200), SSE read #2 (6/3, held) & save read #3 (503!)
-    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
-    hlConfigRefresh();
-    puts[1].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('gets.length'), 4);
-
-  // Only the last save read (#3) returns 503; reads #0, #1 (6/2) and #2 (6/3) are still held.
-  nav.run(`gets[3].reject(new Error('503 Service Unavailable'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  const whileHeld = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
-  })`)) as any;
-  assert.deepEqual(whileHeld.rows, {
-    'chat.floorFoldAt': { value: '6', saving: true },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.deepEqual(whileHeld.config, ['3', '3']);
-
-  // Release the three earlier 200 reads (#0 = 6/2, #1 = 6/2, #2 = 6/3):
-  // Global applied seq was NOT bumped by tail's local commit, so fold updates to 6 while tail stays 3.
-  nav.run(`
-    gets[0].resolve(makeConfig('6', '2'));
-    gets[1].resolve(makeConfig('6', '2'));
-    gets[2].resolve(makeConfig('6', '3'));
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  const afterRelease = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.deepEqual(afterRelease.rows, {
-    'chat.floorFoldAt': { value: '6', saving: false },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.deepEqual(afterRelease.config, ['6', '3']);
-  assert.equal(afterRelease.anySaving, false);
-
-  // Even if an earlier snapshot only had 6/2 (without a 6/3 snapshot), tail's per-field local override still keeps 3 while fold updates to 6.
-  nav.run(`
-    gets.length = 0;
-    puts.length = 0;
-    hlConfigApply(makeConfig('3', '2'));
-    cfModel(hlConfigGroup('settings'));
-    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
-    puts[0].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`
-    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
-    puts[1].resolve({ saved: true });
-  `);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  nav.run(`gets[0].resolve(makeConfig('6', '2'));`);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const staleOverlay = JSON.parse(nav.run(`JSON.stringify({
-    rows: readValues(),
-    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
-    anySaving: pcfAnySaving(),
-  })`)) as any;
-  assert.deepEqual(staleOverlay.rows, {
-    'chat.floorFoldAt': { value: '6', saving: false },
-    'chat.floorTail': { value: '3', saving: false },
-  });
-  assert.deepEqual(staleOverlay.config, ['6', '3']);
-  assert.equal(staleOverlay.anySaving, false);
 });
 
 test('disabling cards plugin leaves console shell error-free with readable historical cards and clean inbox teardown', () => {
@@ -18297,7 +17931,7 @@ test('disabling cards plugin leaves console shell error-free with readable histo
   mountConsolePlugin(nav, 'inbox');
   nav.run(`
     const cardsEvents = PLUG_INDEX.get('cards').ui.events;
-    cardsEvents['cards.changed']([choiceMsg]);
+    cardsEvents.cards({ op: 'replace', items: [choiceMsg] });
     A['plugin:cards/pick']({ card: 'msg_c1', v: 'a' });
     INPUTS['plugin:cards/type']({ target: { dataset: { card: 'msg_c1' }, value: '同步草稿' } });
   `);
@@ -18337,7 +17971,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
       parts: [{ type: 'card', kind: 'approval', title: '热重载审批', rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
     };
     reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
-    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag) });
+    reply('/api/console/pdl', [Object.assign({ plugin: 'cards', revision: 'test' }, cardsFrag)]);
     reply('/api/cards', [card]);
     emit('open', {});
   `);
@@ -18385,7 +18019,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
       createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
     };
     HL.topic.messages.push(freeMsg);
-    emit('cards.changed', [freeMsg]);
+    emit('cards', { op: 'replace', items: [freeMsg] });
     const channelTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '频道初稿' };
     const inboxTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '' };
     const inboxBtn = { closest: () => ({ querySelector: () => inboxTa }) };
@@ -18897,7 +18531,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(excerptHtml, /<a href="https:\/\/example\.com\/issue\/3" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/issue\/3<\/a>\./);
   assert.doesNotMatch(excerptHtml, /\bmd-ext\b|data-reference-label|data-act="hlGo"/);
 
-  // referenceLabelTarget supports pure topics and res:work (with encoding normalization), and trash/address.changed refresh them.
+  // referenceLabelTarget supports pure topics and res:work (with encoding normalization), and their pushed labels repaint them.
   assert.equal(nav.run("referenceLabelTarget('#chat-top_1', '#chat-top_1')"), 'chat-top_1');
   assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'top_1')"), 'chat-top_1');
   assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'chat-top_1')"), 'chat-top_1');
@@ -18921,24 +18555,18 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
         return { ok: true, json: async () => Object.fromEntries(addresses.filter((a) => a in store).map((a) => [a, store[a]])) };
       };
       await referenceLabelsIn(document);
-      store[topicAddr] = '新主题名';
-      handlers.get('address.changed')({ data: JSON.stringify({ addresses: [topicAddr] }) });
+      const push = (items) => handlers.get('address.labels')({ data: JSON.stringify({ op: 'upsert', items }) });
+      push([{ address: topicAddr, label: '新主题名' }]);
       await referenceLabelsIn(document);
       const afterRename = nodes.map((n) => n.textContent);
-      delete store[topicAddr];
-      delete store[workAddr];
-      handlers.get('topic.updated')({ data: JSON.stringify({ topic: { id: 'top_live', deletedAt: 1 }, trashChanged: ['top_live'] }) });
+      push([{ address: topicAddr, label: null }, { address: workAddr, label: null }]);
       await referenceLabelsIn(document);
       const afterTrash = nodes.map((n) => n.textContent);
       return JSON.stringify({ requests, afterRename, afterTrash });
     })()
   `);
   assert.deepEqual(JSON.parse(refreshResult as string), {
-    requests: [
-      ['chat-top_live', 'res:work/top_live/wrk_42', 'chat-top_other'],
-      ['chat-top_live'],
-      ['chat-top_live', 'res:work/top_live/wrk_42'],
-    ],
+    requests: [['chat-top_live', 'res:work/top_live/wrk_42', 'chat-top_other']],
     afterRename: ['新主题名', '旧产物名', '别的主题'],
     afterTrash: ['查看引用', '查看引用', '别的主题'],
   });
@@ -19147,8 +18775,8 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
 
   // A pushed upsert updates the row in place with ZERO /api/plans refetches.
   nav.run(`__fetches.length = 0; PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{
-    id: 'plan_43', title: '规划项 #43（已更名）', state: 'done', topicId: 'top_b', topic: '主题乙（改名）',
-    source: '出处 #43', from: { message: 'chat-top_b/msg_43' }, jump: { kind: 'receipt', url: 'chat-top_b/msg_43' },
+    id: 'plan_43', title: '规划项 #43（已更名）', state: 'done', topicId: 'top_b',
+    from: { message: 'chat-top_b/msg_43' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '出处 #43', url: 'chat-top_b/msg_43' }, jump: { kind: 'receipt', url: 'chat-top_b/msg_43' },
     prerequisites: [], summary: true, trail: [{ at: 1043, by: 'mem_ann', what: 'noted' }, { at: 2043, by: 'mem_ann', what: 'done', why: '完成 #43' }],
   }] });`);
   await new Promise((resolve) => setTimeout(resolve, 30));
@@ -19167,14 +18795,14 @@ test('ws.plans and overview merge incremental plans pushes in place, preserve un
     HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' }];
     fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 100 }]);
     const openPlan = {
-      id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', topic: '主题甲', at: 'top_a',
-      source: '出处', from: { message: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
+      id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', at: 'top_a',
+      from: { message: 'chat-top_a/msg_1' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '出处', url: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
       prerequisites: [], assignee: 'mem_ann', activity: { kind: 'waiting', reason: 'unread' }, summary: true,
       trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
     };
     const closedPlan = {
-      id: 'plan_closed', title: '已结项历史', state: 'done', topicId: 'top_a', topic: '主题甲',
-      source: '历史出处', from: { message: 'chat-top_a/msg_2' }, jump: { kind: 'receipt', url: 'chat-top_a/msg_2' },
+      id: 'plan_closed', title: '已结项历史', state: 'done', topicId: 'top_a',
+      from: { message: 'chat-top_a/msg_2' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '历史出处', url: 'chat-top_a/msg_2' }, jump: { kind: 'receipt', url: 'chat-top_a/msg_2' },
       prerequisites: [], summary: true,
       trail: [{ at: 500, by: 'mem_ann', what: 'noted' }, { at: 900, by: 'mem_ann', what: 'done', why: '完成' }],
     };
@@ -20388,17 +20016,17 @@ test('ops restartView diffs status and scopes ui.render calls so background rest
     await Promise.resolve();
     const afterEmptyInitial = renders.slice();
     // Waiting starts (hasDetail false -> true): touches composer & waiting (holding still false)
-    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-1', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: false, detail: { text: 'busy-1', actions: [] } } }] });
     const afterStart = renders.slice();
     // Heartbeat updates detail.text while popup is closed and hasDetail/holding unchanged -> 0 renders!
-    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-2', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: false, detail: { text: 'busy-2', actions: [] } } }] });
     const afterClosedHeartbeat = renders.slice();
     // Open popup -> heartbeat updates detail.text -> renders ONLY ['waiting']!
     popOpen = true;
-    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-3', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: false, detail: { text: 'busy-3', actions: [] } } }] });
     const afterOpenHeartbeat = renders.slice();
     // Holding flips false -> true with same detail -> renders ONLY ['delivery']!
-    restart.events['restart.changed']({ waiting: { holding: true, detail: { text: 'busy-3', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: true, detail: { text: 'busy-3', actions: [] } } }] });
     const afterHolding = renders.slice();
     return JSON.stringify({ afterEmptyInitial, afterStart, afterClosedHeartbeat, afterOpenHeartbeat, afterHolding });
   })()`));
@@ -21009,7 +20637,7 @@ test('ops usage view reads on open and on reload only, never on host turn activi
     globalThis.clearInterval = () => {};
     globalThis.performance = { now: () => 0, timeOrigin: 0 };
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/config?scope=plugin:ops') return Promise.resolve({ groups: [{ fields: [] }] });
+      if (path === '/api/config') return Promise.resolve({ groups: [{ scope: 'plugin:ops', fields: [] }] });
       if (path.startsWith('/api/ops/usage')) {
         usageRequests.push(path);
         return Promise.resolve(payload);
@@ -21383,7 +21011,7 @@ test('CT_DRAW.rail, CT_DRAW.nav, and panelHtml wsHead redraw via renderLocal ins
   assert.deepEqual(res.touchedScrollCalls, [0, 0, 0], 'rail, nav, and panel header local redraws touch zero unrelated scroll containers');
 });
 
-test('prompt rules and works file tree refresh in place on plugin.changed and works.viewers without clearing visible state', async () => {
+test('prompt rules and works file tree refresh in place on reconnect, and an open file follows a viewer change in its pushed listing', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {};');
   mountConsolePlugin(nav, 'prompt');
@@ -21396,7 +21024,7 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
     let filesDeferred = null;
     let fileDeferred = null;
     let hookTitle = 'Initial Hook';
-    let fileViewer = 'md-v1';
+    let fileViewer = 'md-v1', fileReads = 0;
     hlFetch = (method, path) => {
       if (path === '/api/hooks') {
         if (hooksDeferred) return hooksDeferred.promise;
@@ -21412,42 +21040,55 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
         return Promise.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, viewer: fileViewer }]);
       }
       if (path.startsWith('/api/topics/top_files/file?')) {
+        fileReads++;
         if (fileDeferred) return fileDeferred.promise;
         return Promise.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
       }
       return Promise.resolve([]);
     };
 
-    const promptUi = PLUG_INDEX.get('prompt').ui;
     const worksUi = PLUG_INDEX.get('works').ui;
 
-    // 1. Works file tree: stay on chat route, load root + dir + file, then trigger works.viewers with in-flight reads
+    // 1. Works file tree: stay on chat route, load root + dir + file. A pushed listing whose entry says a viewer now
+    //    does something else with the open file reads that file again (and only then); the tree stays shown meanwhile.
     S.route = 'chat';
     worksUi.models.hlFiles();
     await new Promise(r => setTimeout(r, 20));
     await worksUi.actions.hlFileOpen({ p: '0:notes.md', here: true });
+    foldTreeEnsure('hl-files')['0:'] = true;
     worksUi.models.hlFiles();
     await new Promise(r => setTimeout(r, 20));
     const beforeFiles = worksUi.models.hlFiles();
-    rootsDeferred = Promise.withResolvers();
-    filesDeferred = Promise.withResolvers();
+    const push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    const readsBefore = fileReads;
+    push('works.files', { op: 'replace', scope: 'id=top_files&root=0', items: [{ path: 'notes.md', name: 'notes.md', dir: false, size: 6 }] });
+    const sameViewer = fileReads - readsBefore;
     fileDeferred = Promise.withResolvers();
-    worksUi.events['works.viewers']();
-    const duringFiles = worksUi.models.hlFiles();
     fileViewer = 'md-v2';
-    rootsDeferred.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
-    filesDeferred.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, viewer: fileViewer }]);
+    push('works.files', { op: 'replace', scope: 'id=top_files&root=0', items: [{ path: 'notes.md', name: 'notes.md', dir: false, capabilities: { edit: true } }] });
+    const duringFiles = worksUi.models.hlFiles();
     fileDeferred.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
     await new Promise(r => setTimeout(r, 20));
     const afterFiles = worksUi.models.hlFiles();
+    fileDeferred = null;
+    // A reconnect reads the roots and listings again in place.
+    rootsDeferred = Promise.withResolvers();
+    filesDeferred = Promise.withResolvers();
+    HL_CORE_LISTENERS.filter(([event]) => event === 'push.connected').forEach(([, fn]) => fn({ data: '{}' }));
+    const reconnecting = worksUi.models.hlFiles().tree['']?.length ?? 0;
+    rootsDeferred.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
+    filesDeferred.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, capabilities: { edit: true } }]);
+    rootsDeferred = filesDeferred = null;
+    await new Promise(r => setTimeout(r, 20));
+    const viewerReads = fileReads - readsBefore;
 
-    // 2. Prompt rules page: load initial hooks, then trigger plugin.changed with an in-flight read
+    // 2. Prompt rules page: load initial hooks, then reconnect with the read again in flight
     openAddress('rules');
     globalThis.__paintPlugins();
     await new Promise(r => setTimeout(r, 20));
     const beforeRules = VM['plugin:prompt/rules']();
     hooksDeferred = Promise.withResolvers();
-    promptUi.events['plugin.changed']();
+    HL_CORE_LISTENERS.filter(([event]) => event === 'push.connected').forEach(([, fn]) => fn({ data: '{}' }));
     const duringRules = VM['plugin:prompt/rules']();
     hookTitle = 'Updated Hook';
     hooksDeferred.resolve([{ name: 'session.init', group: 'Core', title: hookTitle, about: 'init', by: [{ plugin: 'p1', pluginTitle: 'P1', title: hookTitle }] }]);
@@ -21464,19 +21105,186 @@ test('prompt rules and works file tree refresh in place on plugin.changed and wo
       beforeViewer: beforeFiles.file?.viewer,
       duringViewer: duringFiles.file?.viewer,
       afterViewer: afterFiles.file?.viewer,
+      sameViewer, viewerReads, reconnecting,
     });
   })()`) as string) as {
     beforeRulesStage: string; duringRulesStage: string; afterRulesStage: string;
     beforeRootCount: number; duringRootCount: number; afterRootCount: number;
-    beforeViewer: string; duringViewer: string; afterViewer: string;
+    beforeViewer: string; duringViewer: string; afterViewer: string; sameViewer: number; viewerReads: number; reconnecting: number;
   };
   assert.equal(res.beforeRulesStage, 'Initial Hook');
-  assert.equal(res.duringRulesStage, 'Initial Hook', 'prompt rules must not clear hooks while plugin.changed refresh is in flight');
+  assert.equal(res.duringRulesStage, 'Initial Hook', 'prompt rules must not clear hooks while the reconnect read is in flight');
   assert.equal(res.afterRulesStage, 'Updated Hook');
   assert.equal(res.beforeRootCount, 1);
-  assert.equal(res.duringRootCount, 1, 'works file tree must not clear roots while works.viewers refresh is in flight');
+  assert.equal(res.duringRootCount, 1, 'works file tree must not clear roots while the open file is read again');
   assert.equal(res.afterRootCount, 1);
+  assert.equal(res.reconnecting, 1, 'nor while a reconnect reads the roots again');
   assert.equal(res.beforeViewer, 'md-v1');
-  assert.equal(res.duringViewer, 'md-v1', 'open file viewer must not clear while works.viewers refresh is in flight');
+  assert.equal(res.sameViewer, 0, 'a pushed listing that leaves the viewer as it was reads nothing');
+  assert.equal(res.duringViewer, 'md-v1', 'open file viewer must not clear while it is read again');
   assert.equal(res.afterViewer, 'md-v2');
+  assert.equal(res.viewerReads, 1);
+});
+
+/* The shared resource layer (hlResource / ui.resource): one cache per name, kept in step from pushes. */
+function resourceNav() {
+  const nav = consoleNav(true);
+  nav.run(`
+    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    globalThis.deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  `);
+  return { ...nav, json: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')') as string) };
+}
+
+test('a resource is one cache per name: read once, shared, and kept in step by pushes', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.reads = 0;
+    const spec = { read: () => { reads++; return Promise.resolve([{ id: 'a', v: 1 }]); } };
+    globalThis.one = hlResource('t.shared', spec);
+    globalThis.two = hlResource('t.shared', spec);
+    globalThis.heard = [];
+    two.on((items, change) => heard.push(change.op + ':' + items.map((i) => i.id + i.v).join()));
+    await Promise.all([one.load(), two.load()]);
+    push('t.shared', { op: 'upsert', items: [{ id: 'b', v: 1 }, { id: 'a', v: 2 }] });
+    push('t.shared', { op: 'remove', ids: ['b'] });
+  })()`);
+  assert.equal(nav.run('one === two'), true);
+  assert.equal(nav.run('reads'), 1);
+  assert.deepEqual(nav.json('heard'), ['replace:a1', 'upsert:a2,b1', 'remove:a2']);
+  assert.deepEqual(nav.json('one.list()'), [{ id: 'a', v: 2 }]);
+});
+
+test('a push that lands while a read is on its way is replayed on the snapshot it returns', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.answer = deferred();
+    globalThis.r = hlResource('t.race', { read: () => answer.promise });
+    const loading = r.load();
+    push('t.race', { op: 'upsert', items: [{ id: 'b' }] });
+    answer.resolve([{ id: 'a' }]);
+    await loading;
+  })()`);
+  assert.deepEqual(nav.json('r.list().map((i) => i.id)'), ['a', 'b']);
+});
+
+test('scoped resources keep each scope apart', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.r = hlResource('t.scoped', { scoped: true, read: (scope) => Promise.resolve([{ id: scope + '1' }]) });
+    await Promise.all([r.load('x'), r.load('y')]);
+    push('t.scoped', { op: 'upsert', scope: 'x', items: [{ id: 'x2' }] });
+    push('t.scoped', { op: 'replace', scope: 'z', items: [{ id: 'z9' }] });
+  })()`);
+  assert.deepEqual(nav.json("[r.list('x').map((i) => i.id), r.list('y').map((i) => i.id), r.ready('z')]"), [['x1', 'x2'], ['y1'], false]);
+});
+
+test('ensure asks the ids not held in one query, never twice while on its way, and remembers what is missing', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.asked = [];
+    globalThis.answers = [];
+    globalThis.r = hlResource('t.ids', { readIds: (ids) => { asked.push(ids.slice()); const d = deferred(); answers.push(d); return d.promise; } });
+    const first = r.ensure(['a', 'b']);
+    const second = r.ensure(['b', 'c']);
+    await Promise.resolve(); await Promise.resolve();
+    const third = r.ensure(['a', 'c']);   // both on their way
+    globalThis.beforeAnswer = asked.length;
+    answers[0].resolve([{ id: 'a' }, { id: 'c' }]);
+    await Promise.all([first, second, third]);
+    globalThis.afterMissing = asked.length;
+    await r.ensure(['b']);   // missing: not asked again
+  })()`);
+  assert.deepEqual(nav.json('asked'), [['a', 'b', 'c']]);
+  assert.equal(nav.run('beforeAnswer'), 1);
+  assert.deepEqual(nav.json('r.list().map((i) => i.id)'), ['a', 'c']);
+  assert.equal(nav.run("r.get('b')"), undefined);
+  // A push brings a missing id; one never asked for is not taken into a cache filled by ids.
+  nav.run("push('t.ids', { op: 'upsert', items: [{ id: 'b', v: 1 }, { id: 'zz' }] })");
+  assert.deepEqual(nav.json('r.list().map((i) => i.id)'), ['a', 'c', 'b']);
+  nav.run("push('t.ids', { op: 'upsert', items: [{ id: 'a', v: 2 }] }); push('t.ids', { op: 'remove', ids: ['c'] })");
+  assert.deepEqual(nav.json('r.list()'), [{ id: 'a', v: 2 }, { id: 'b', v: 1 }]);
+  // A resource with only a query by ids never calls a list read.
+  assert.equal(nav.run("r.get('q') === undefined && asked.length"), 1);
+});
+
+test('a reconnect reads held lists again, and asks a by-ids cache for what it holds', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.lists = 0; globalThis.idReads = [];
+    globalThis.whole = hlResource('t.whole', { resident: true, read: () => { lists++; return Promise.resolve([{ id: 'w' + lists }]); } });
+    globalThis.byIds = hlResource('t.byids', { resident: true, readIds: (ids) => { idReads.push(ids.slice()); return Promise.resolve(ids.filter((id) => id !== 'gone').map((id) => ({ id, again: idReads.length }))); } });
+    await whole.load();
+    await byIds.ensure(['k', 'gone']);
+    push('push.connected', { id: 'again' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  })()`);
+  assert.deepEqual(nav.json('whole.list()'), [{ id: 'w2' }]);
+  assert.deepEqual(nav.json('idReads'), [['k', 'gone'], ['k']]);
+  assert.deepEqual(nav.json('byIds.list()'), [{ id: 'k', again: 2 }]);
+});
+
+test('what nobody holds is dropped after the grace period at the next push; resident and held data stay', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    globalThis.loose = hlResource('t.loose', { read: () => Promise.resolve([{ id: 'l' }]) });
+    globalThis.held = hlResource('t.held', { read: () => Promise.resolve([{ id: 'h' }]) });
+    globalThis.kept = hlResource('t.kept', { resident: true, read: () => Promise.resolve([{ id: 'k' }]) });
+    held.hold(() => true);
+    await Promise.all([loose.load(), held.load(), kept.load()]);
+    now += HL_RESOURCE_GRACE_MS + 1;
+    for (const name of ['t.loose', 't.held', 't.kept']) push(name, { op: 'upsert', items: [{ id: 'new' }] });
+    Date.now = realNow;
+  })()`);
+  assert.deepEqual(nav.json('[loose.ready(), held.list().length, kept.list().length]'), [false, 2, 2]);
+});
+
+test('a plugin loaded again asks a read on its way once more, and its old listeners and holds are let go', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.oldAnswer = deferred();
+    globalThis.r = hlResource('t.reload', { read: () => oldAnswer.promise });
+    const loading = r.load().catch(() => {});
+    hlResource('t.reload', { read: () => Promise.resolve([{ id: 'new' }]) });   // the plugin loaded again
+    oldAnswer.resolve([]);                                                      // the old plugin's read answers late
+    await loading; await new Promise((resolve) => setTimeout(resolve, 0));
+  })()`);
+  assert.deepEqual(nav.json('r.list()'), [{ id: 'new' }], 'the late answer of the old read writes nothing');
+});
+
+test('only the definer of a resource may define it again; others use it as defined', () => {
+  const nav = resourceNav();
+  const out = nav.json(`(() => {
+    const read = () => Promise.resolve([]);
+    const shell = hlResource('t.owned', { read, resident: true });
+    hlResource('t.plugged', { read }, 'p1');
+    const tries = [
+      () => hlResource('t.owned', { read }, 'p1'),
+      () => hlResource('t.plugged', { read }, 'p2'),
+      () => hlResource('t.plugged', { read }),
+    ].map((fn) => { try { fn(); return 'ok'; } catch (error) { return error.message; } });
+    return {
+      tries,
+      sameShell: hlResource('t.owned', undefined, 'p1') === shell,
+      reload: (() => { try { hlResource('t.plugged', { read }, 'p1'); return 'ok'; } catch (error) { return error.message; } })(),
+    };
+  })()`);
+  assert.deepEqual(out.tries, ['resource t.owned is defined by the console', 'resource t.plugged is defined by plugin p1', 'resource t.plugged is defined by plugin p1']);
+  assert.equal(out.sameShell, true, 'a plugin uses the console resource without a spec');
+  assert.equal(out.reload, 'ok', 'the plugin loaded again defines its own resource again');
+});
+
+test('memory and notes are console resources, so memory plugins taking turns in one page use them by name', () => {
+  const nav = resourceNav();
+  const out = nav.json(`(() => {
+    const first = hlResource('memory', undefined, 'fts-tree'), notes = hlResource('notes', undefined, 'fts-tree');
+    const next = hlResource('memory', undefined, 'memory-atlas');
+    let defining = 'ok';
+    try { hlResource('memory', { read: () => Promise.resolve([]) }, 'memory-atlas'); } catch (error) { defining = error.message; }
+    return { same: first === next, notes: notes === hlResource('notes', undefined, 'memory-atlas'), defining };
+  })()`);
+  assert.deepEqual(out, { same: true, notes: true, defining: 'resource memory is defined by the console' });
 });

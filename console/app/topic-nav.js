@@ -218,8 +218,9 @@ VM.hlTopicPicker = function ({ q, parent, values = [] }) {
   return { items: items, heading: current ? current.title : '', up: current ? current.parentId || '' : null,
     empty: tc(HL_TOPIC_CATALOG_READ ? 'hl.common.loadingShort' : 'hl.chat.popNoTopics') };
 };
-function hlNavAcceptTopic(topic, change) {
-  if (!change || topic.deletedAt !== null) return false;
+/* Whether a topic not held yet belongs in a page the side column has loaded (within the part it has read). */
+function hlNavAcceptTopic(topic) {
+  if (topic.deletedAt !== null) return false;
   const archived = topic.archivedAt !== null;
   const page = HL_NAV.pages.get(archived ? HL_ARCHIVE_NODE : topic.parentId || '');
   return page?.loaded && (!page.next || hlNavCompare(hlNavOrder(topic, archived ? 'archive' : 'tree'), page.next) <= 0);
@@ -240,12 +241,16 @@ function hlNavTopicActivity(topicId, at) {
   }
   return true;
 }
-function hlNavTopicPatched(topic, tree) {
+/* A topic row pushed: the catalog of known topics follows it. */
+function hlNavTopicPatched(topic) {
   HL_TOPIC_MISSING.delete(topic.id);
   if (HL_TOPIC_CATALOG) {
     if (topic.deletedAt === null) HL_TOPIC_CATALOG.add(topic.id); else HL_TOPIC_CATALOG.delete(topic.id);
   }
-  if (!tree) return;
+}
+/* How the tree moved with a topic's change (pushed after its row): counts, which parents have children, and the
+   loaded pages it leaves or joins. */
+function hlNavTreePatched(tree) {
   const state = HL_NAV;
   if (tree.version <= state.treeVersion) return;
   state.treeVersion = tree.version;
@@ -255,33 +260,34 @@ function hlNavTopicPatched(topic, tree) {
     state.archiveCount += tree.archiveDelta;
     hlNavArchiveChanged(prevArch);
   }
-  if (hlTopic(topic.id)) {
-    const prev = state.children.get(topic.id);
-    state.children.set(topic.id, tree.hasChildren);
-    if (prev !== tree.hasChildren) hlNavTouch(topic.id);
-  } else state.children.delete(topic.id);
-  for (const { id, hasChildren } of tree.parents) if (hlTopic(id)) {
+  const id = tree.topicId, topic = hlTopic(id);
+  if (topic) {
     const prev = state.children.get(id);
-    state.children.set(id, hasChildren);
-    if (prev !== hasChildren) hlNavTouch(id);
+    state.children.set(id, tree.hasChildren);
+    if (prev !== tree.hasChildren) hlNavTouch(id);
+  } else state.children.delete(id);
+  for (const { id: parentId, hasChildren } of tree.parents) if (hlTopic(parentId)) {
+    const prev = state.children.get(parentId);
+    state.children.set(parentId, hasChildren);
+    if (prev !== hasChildren) hlNavTouch(parentId);
   }
-  const current = topic.deletedAt === null && (topic.archivedAt === null ? topic.parentId || '' : HL_ARCHIVE_NODE);
+  const current = !!topic && topic.deletedAt === null && (topic.archivedAt === null ? topic.parentId || '' : HL_ARCHIVE_NODE);
   const update = new Set([tree.oldParent || '', current, HL_ARCHIVE_NODE]);
   for (const parent of update) {
     const page = state.pages.get(parent);
     if (!page || page.version >= tree.version) continue;
-    const ids = page.ids.filter(function (id) { return id !== topic.id; });
+    const ids = page.ids.filter(function (one) { return one !== id; });
     const view = parent === HL_ARCHIVE_NODE ? 'archive' : 'tree';
-    if (current === parent && hlNavAcceptTopic(topic, tree)) {
-      ids.push(topic.id);
+    if (current === parent && hlNavAcceptTopic(topic)) {
+      ids.push(id);
       ids.sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), view), hlNavOrder(hlTopic(b), view)); });
     }
     hlNavSetPageIds(page, ids);
   }
   if (hlTopicFiltering()) hlNavSearch();
   const selected = HL.topic?.id;
-  if (selected && tree.oldParent !== topic.parentId && topic.deletedAt === null &&
-      hlTopicPath(selected).some((one) => one.id === topic.id)) {
+  if (selected && topic && tree.oldParent !== topic.parentId && topic.deletedAt === null &&
+      hlTopicPath(selected).some((one) => one.id === id)) {
     hlNavEnsure(selected).then(function () {
       if (HL.topic?.id === selected) { hlRevealTopic(selected); hlDrawSoon(); }
     }, hlFail);

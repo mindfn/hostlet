@@ -265,12 +265,10 @@ export function registerTopicViews(ctx: Ctx): void {
       if (!wanted.has(path)) { held.watcher.close(); active.dirs.delete(path); }
     }
     const previous = active.revision;
-    const kind = disk.viewRevision !== active.viewRevision ? 'view' : 'data';
     active.revision = disk.revision;
     active.viewRevision = disk.viewRevision;
-    if (previous !== undefined && previous !== disk.revision) {
-      ctx.runtime.emit('topic.view.changed', { topicId: id, kind, revision: disk.revision });
-    }
+    // The topic's view as GET /api/topics/:id/view returns it, pushed under the topic: a console showing it takes it as is.
+    if (previous !== undefined && previous !== disk.revision) push.send('topic.view', { op: 'replace', scope: id, items: [get(active.dir, false, disk)] });
     return disk;
   }
 
@@ -310,7 +308,6 @@ export function registerTopicViews(ctx: Ctx): void {
     }
   }
 
-  ctx.effect(push.forward('topic.view.changed'));
   ctx.effect(() => { for (const [id, active] of watching) close(id, active); });
   ctx.on('topic.updated', ({ topic }) => {
     const active = watching.get(topic.id);

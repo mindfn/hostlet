@@ -943,13 +943,14 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
     const sseRes = await fetch(`${t.host.url}/api/events`, { signal: AbortSignal.any([sseController.signal, AbortSignal.timeout(5_000)]) });
     const reader = sseRes.body!.getReader();
     let sseBuf = '';
-    while (!sseBuf.includes('event: storage.clean.changed')) {
+    while (!sseBuf.includes('event: storage.clean\n')) {
       const { value, done } = await reader.read();
       if (done) break;
       sseBuf += Buffer.from(value).toString('utf8');
     }
     sseController.abort();
-    assert.match(sseBuf, /event: storage\.clean\.changed/);
+    const pushed = JSON.parse(/event: storage\.clean\ndata: (.+)\n/.exec(sseBuf)![1]!) as { op: string; items: StorageCleanJob[] };
+    assert.deepEqual([pushed.op, pushed.items.map((job) => job.status)], ['replace', ['running']], 'the job, as a one-row collection');
 
     // Second concurrent cleanup request is rejected with 409.
     const second = await fetch(`${t.host.url}/api/host/storage/clean`, json('POST', {

@@ -141,12 +141,7 @@
  "requests": {
   "inbox": {
    "path": "inbox",
-   "invalidateOn": [
-    "signals.changed",
-    "topic.updated",
-    "members.changed",
-    "schedule.changed"
-   ],
+   "pushed": "signals.inbox",
    "query": {
     "topicId": "host:currentTopic.id",
     "scope": "state.scope",

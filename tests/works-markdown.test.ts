@@ -345,7 +345,7 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const { root: dupRoot, messages: dupMsgs, syncIndex: dupSync } = markdown('冲突 res:dataset/top_other/reports/run-9.json。', undefined, false, dupIndex);
   assert.equal(dupRoot.find('a')[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_other/reports/run-9.json');
   assert.match(dupRoot.find('a')[0]!.href, /^\/#chat-top_other\?source=/);
-  // Simulate console.pdl.changed after alpha is disabled without reloading the viewer: link hands over to beta (owner: active -> top_reader, label: path).
+  // Simulate the console.pdl push after alpha is disabled without reloading the viewer: link hands over to beta (owner: active -> top_reader, label: path).
   assert.equal(dupSync({ beta: dupIndex.beta }), true);
   const handedLink = dupRoot.find('a')[0]!;
   assert.equal(handedLink.textContent, 'reports/run-9.json');

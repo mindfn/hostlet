@@ -153,8 +153,8 @@ test('model-profiles auto-creates plugin topic with board view, exposes skill, s
     // Verify plugin PDL console index & fragment register model-profiles.board and book request.
     const pdlIndexRes = await fetch(`${t.host.url}/api/console/pdl`);
     assert.equal(pdlIndexRes.status, 200);
-    const pdlIndex = await pdlIndexRes.json() as Record<string, { topicViews?: { id: string }[] }>;
-    assert.equal(pdlIndex['model-profiles']?.topicViews?.[0]?.id, 'model-profiles.board');
+    const pdlIndex = await pdlIndexRes.json() as { plugin: string; topicViews?: { id: string }[] }[];
+    assert.equal(pdlIndex.find((row) => row.plugin === 'model-profiles')?.topicViews?.[0]?.id, 'model-profiles.board');
 
     const pdlRes = await fetch(`${t.host.url}/api/console/pdl/model-profiles`);
     assert.equal(pdlRes.status, 200);
@@ -223,7 +223,7 @@ test('model-profiles auto-creates plugin topic with board view, exposes skill, s
     const refreshed = liveBook.models.find((record) => record.key === 'claude-opus-5-5')!;
     assert.deepEqual(refreshed.families, ['anthropic']);
     assert.match(refreshed.summary, /anthropic/);
-    assert.doesNotMatch(refreshed.detail, /retired-local-classification/);
+    assert.equal('detail' in refreshed, false, 'the board row leaves the members\' Markdown to profiles.get');
     assert.equal(refreshed.version, 1);
   } finally {
     await t.close();
@@ -1800,21 +1800,21 @@ test('the page row shows evidence counts and folds 待复核 into its own expand
       strengths: [{ text: '先定位根因再小范围改动', role: '实现' as const, evidence: ['review:a', 'review:b', 'review:c'] }],
       cautions: [],
       review: [
-        { text: '曾沿用旧规则被打回', role: '实现' as const, evidence: ['review:d'], reason: '仅 1 位判断人' },
+        { text: '曾沿用旧规则被打回', role: '实现' as const, domain: 'top_d', evidence: ['review:d'], reason: '仅 1 位判断人' },
         { text: 'OpenAI GPT-6.2，定位日常编程', evidence: [], selfDescribed: true },
       ],
     },
   };
-  const label = (id: string) => id;
-  const card = renderProfileCard(record, label);
+  const card = renderProfileCard(record);
   assert.match(card, /- 先定位根因再小范围改动（证据 3 条）/);
   assert.doesNotMatch(card, /review:a|<sub>|曾沿用旧规则|定位日常编程/);
   assert.equal(renderProfileCaption(record), 'gpt-6.2-sol · openai · v5 · 待复核 2 条');
-  assert.deepEqual(renderProfilePending(record, label), [
-    { text: '曾沿用旧规则被打回（仅 1 位判断人 · 证据 1 条）' },
+  // A domain is a topic reference: the page shows the topic's current title.
+  assert.deepEqual(renderProfilePending(record), [
+    { text: '曾沿用旧规则被打回（#chat-top_d · 仅 1 位判断人 · 证据 1 条）' },
     { text: 'OpenAI GPT-6.2，定位日常编程（自述）' },
   ]);
-  assert.match(renderProfileDetail({ ...record, updatedBy: 'm' }, label), /review:a、review:b、review:c/);
+  assert.match(renderProfileDetail({ ...record, updatedBy: 'm' }, (id) => id), /review:a、review:b、review:c/);
 });
 
 test('ProfilesStore incremental SQLite observation writes avoid full rewrites and support delta deletes', () => {

@@ -10,7 +10,7 @@ import { validateMigrationTarget, type Home, type PathValidationError } from './
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
 import { object, type Schema } from './ops.ts';
-import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanTotals } from './storage-clean.ts';
+import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanJob, type StorageCleanTotals } from './storage-clean.ts';
 import { cleanupPreview, storageCategories, storageInventory } from './storage-inventory.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
@@ -407,6 +407,9 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           };
         },
       }));
+      /* The host's data and topic directories, one row pushed in the shape GET /api/host/paths returns. */
+      const pushedPaths = ctx.get('push').collection('host.paths', { list: () => [home.locations()], key: () => 'paths' });
+      ctx.on('config.changed', () => pushedPaths.sync());
       ctx.effect(entry.op({
         name: 'host.paths',
         about: '读取当前运行与已配置的宿主数据目录和主题目录路径。',
@@ -450,13 +453,17 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         topicResources,
         accountStorage,
         cleanArea: (kind, revision, cleanOptions) => storage.clean(kind, revision, cleanOptions),
-        emit: (job) => ctx.runtime.emit('storage.clean.changed', job),
+        emit: (job) => {
+          ctx.runtime.emit('storage.clean.changed', job);
+          publishClean(job);
+        },
       });
+      /* The cleaning job as a one-row collection `storage.clean`: the job GET /api/host/storage/clean returns. */
+      function publishClean(job: StorageCleanJob, client?: string) { push.send('storage.clean', { op: 'replace', items: [job] }, client); }
       ctx.effect(() => cleaner.dispose());
-      ctx.effect(push.forward('storage.clean.changed'));
       ctx.on('push.connected', ({ id }) => {
         const current = cleaner.status();
-        if (current) push.send('storage.clean.changed', current, id);
+        if (current) publishClean(current, id);
       });
       let scanning: Promise<Awaited<ReturnType<typeof storageInventory>>> | undefined;
       ctx.effect(entry.op({
@@ -544,7 +551,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       }));
       ctx.effect(entry.op({
         name: 'host.storage_clean',
-        about: '提交宿主后台存储清理任务并立即返回任务快照。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accounts 清理所选成员账号目录里的缓存、日志或会话历史。同一时间只运行一个清理任务，实际删除在后台逐单元复查版本后异步执行，进度经 SSE storage.clean.changed 推送。',
+        about: '提交宿主后台存储清理任务并立即返回任务快照。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accounts 清理所选成员账号目录里的缓存、日志或会话历史。同一时间只运行一个清理任务，实际删除在后台逐单元复查版本后异步执行，进度经单行集合 storage.clean 推送。',
         input: object({
           area: { type: 'string', enum: [...managedKinds] },
           revision: { type: 'string' },

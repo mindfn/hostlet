@@ -130,7 +130,7 @@ export interface ConsoleFragment {
   templates?: object[];
   views?: Record<string, Record<string, unknown>>;
   popups?: Record<string, unknown>;
-  requests?: Record<string, { path: string; method?: string; query?: object; body?: object; invalidateOn?: string[] }>;
+  requests?: Record<string, { path: string; method?: string; query?: object; body?: object; invalidateOn?: string[]; pushed?: string }>;
   components?: { js?: string[]; css?: string[]; module?: string };
   documentTools?: { module: string; actions: string[]; references?: string[] };
   replaces?: Record<string, { use: string; props: string[] }>;
@@ -165,10 +165,6 @@ declare module '../runtime/runtime.ts' {
   interface Events {
     /** The console registry is available; optional contributors can register again on enable. */
     'console.ready': Record<string, never>;
-    'console.pdl.changed': { plugin: string };
-    'console.theme.changed': { revision: string; active: string };
-    'console.theme_packs.changed': { revision: string; id?: string };
-    'topic.view.changed': { topicId: string; kind: 'view' | 'data'; revision: string };
   }
 }
 
@@ -556,6 +552,10 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     schedule: { register(input: ScheduledOp, by: string): Disposer };
   }
+  interface Events {
+    /** A task, a run or a calendar event changed (on the host only; consoles get the pushed schedule views). */
+    'schedule.changed': Record<string, never>;
+  }
 }
 
 // Member context.
@@ -665,7 +665,6 @@ declare module '../runtime/runtime.ts' {
 // Works and resource views.
 export interface WorkSource {
   topicId: string;
-  title: string;
   via: 'ancestor' | 'ref';
   note?: string;
 }
@@ -1098,7 +1097,8 @@ export interface MemoryNote extends NoteInput {
   replacedBy?: string;
 }
 
-export type NoteItem = MemoryNote & { where: MemoryWhere; path: string; archived: boolean };
+/** A note as listed: its own fields and where it came from. Its topic's title and state come from the topic. */
+export type NoteItem = MemoryNote & { where: MemoryWhere };
 export type NoteRead = NoteItem & { history?: MemoryNote[] };
 
 export type NotePatch = Partial<NoteInput & Pick<MemoryNote, 'state' | 'reason' | 'replacedBy'>> & { baseVersion?: number };

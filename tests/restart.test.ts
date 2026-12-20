@@ -447,7 +447,7 @@ test('restart: each running background job and scheduled operation counts and li
   const remaining = [firstLine, secondLine, 'A single plugin item'];
   const expected = [...remaining, `日程 · [Check ［reports］ every day](#chat-${second.id}/${secondThread.id}) · Check daily reports`, '[日程](#schedule) · busy_fixture.run'];
   const changes: Events['restart.changed'][] = [];
-  t.watchPush('restart.changed', (status) => void changes.push(status as Events['restart.changed']));
+  t.watchPush('restart', (change) => void changes.push((change as { op: 'replace'; items: Events['restart.changed'][] }).items[0]!));
   const requested = await call('POST', { check: false });
   assert.equal(requested.status, 200);
   assert.equal(requested.body.now, false);
@@ -496,10 +496,13 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
     let received = '';
     return async (): Promise<Events['restart.changed'] | null> => {
       for (;;) {
-        const match = /event: (restart\.changed|test\.barrier)\ndata: (.+)\n\n/.exec(received);
+        const match = /event: (restart|test\.barrier)\ndata: (.+)\n\n/.exec(received);
         if (match) {
           received = received.slice(match.index + match[0].length);
-          return JSON.parse(match[2]!);
+          const data = JSON.parse(match[2]!);
+          if (match[1] === 'test.barrier') return data;
+          assert.equal(data.op, 'replace', 'the restart status comes as a one-row collection');
+          return data.items[0];
         }
         const chunk = await reader.read();
         assert.equal(chunk.done, false);

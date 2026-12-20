@@ -172,7 +172,7 @@ function setTime(node, date, at) {
 function entryBody() { return element('div', 'annotation-body'); }
 
 function entryRow(options, cardId, id, syncActions) {
-  const { t, api, updated, date } = options;
+  const { t, api, updated, date, who } = options;
   const node = element('li'), caption = element('div', 'annotation-entry-meta');
   const author = element('strong'), when = element('time'), body = entryBody();
   const controls = element('span', 'annotation-entry-controls');
@@ -216,20 +216,20 @@ function entryRow(options, cardId, id, syncActions) {
     if (data.body !== entry?.body) body.innerHTML = renderMarkdownText(data.body);
     entry = data;
     node.dataset.annotationRole = data.role;
-    author.textContent = data.author;
+    author.textContent = who(data.by);
     setTime(when, date, data.at);
     controls.hidden = readOnly;
     if (readOnly && draft) close();
     history.hidden = !data.history?.length;
     if (history.hidden) return;
-    edited.textContent = t.edited(data.editedByName);
-    const revisions = JSON.stringify(data.history);
+    edited.textContent = t.edited(who(data.editedBy));
+    const revisions = JSON.stringify(data.history.map((revision) => [revision, who(revision.by)]));
     if (revisions !== signature) {
       signature = revisions;
       older.replaceChildren(...data.history.map((revision) => {
         const item = element('li'), meta = element('div', 'annotation-entry-meta'), time = element('time');
         setTime(time, date, revision.at);
-        meta.append(element('strong', '', revision.author), time);
+        meta.append(element('strong', '', who(revision.by)), time);
         const previous = entryBody();
         previous.innerHTML = renderMarkdownText(revision.body);
         item.append(meta, previous);
@@ -241,7 +241,7 @@ function entryRow(options, cardId, id, syncActions) {
 }
 
 function cardRow(options) {
-  const { t, api, jump, location, updated, link, openRun, compact } = options;
+  const { t, api, jump, location, updated, link, openRun, compact, who, member } = options;
   const card = element('article', 'annotation-card'), heading = element('div', 'annotation-heading');
   const title = element('strong'), decision = element('span', 'annotation-decision'), quote = element('blockquote');
   const meta = element('div', 'annotation-controls annotation-meta');
@@ -322,12 +322,12 @@ function cardRow(options) {
   card.append(entries, actions, draft.form, deliveries, problem);
 
   function drawDelivery(data) {
-    const next = JSON.stringify([data.delivery, data.readOnly]);
+    const next = JSON.stringify([data.delivery, data.readOnly, data.delivery?.targets.map(({ memberId }) => who(memberId))]);
     if (deliveryState === next) return;
     deliveryState = next;
     deliveries.replaceChildren(...(data.delivery?.targets ?? []).map((target) => {
       const line = element('div', 'annotation-delivery-line');
-      const status = element('span', '', target.name + ' · ' + t[target.status]);
+      const status = element('span', '', who(target.memberId) + ' · ' + t[target.status]);
       line.dataset.status = target.status;
       line.append(status);
       if (target.turnId && openRun) line.append(button(t.viewRun, () => openRun(target)));
@@ -356,7 +356,7 @@ function cardRow(options) {
     heading.hidden = compact && !isReview;
     title.textContent = compact ? t.review : data.title;
     decision.textContent = isReview
-      ? (data.decision ? t[data.decision.outcome] + ' · ' + data.decision.author : (compact ? '' : t.review))
+      ? (data.decision ? t[data.decision.outcome] + ' · ' + who(data.decision.by) : (compact ? '' : t.review))
       : (data.locator ? '' : t.note);
     accept.hidden = reject.hidden = !isReview || !!data.decision;
     quote.textContent = data.excerpt;
@@ -372,12 +372,13 @@ function cardRow(options) {
     }
     if (data.readOnly && !draft.form.hidden) close();
     syncActions();
-    const choices = JSON.stringify(data.followup.options);
+    const people = data.followup.options.map((id) => member(id) ?? { id, name: id, handle: id });
+    const choices = JSON.stringify(people);
     if (choices !== recipientChoices) {
       recipientChoices = choices;
-      const previous = recipient.value, options = data.followup.options;
-      setOptions(options);
-      recipient.value = options.some(({ id }) => id === previous) ? previous : data.followup.defaultId ?? '';
+      const previous = recipient.value, ids = data.followup.options;
+      setOptions(people);
+      recipient.value = ids.includes(previous) ? previous : data.followup.defaultId ?? '';
     }
     refreshAsk();
     drawDelivery(data);
@@ -394,22 +395,31 @@ function cardRow(options) {
   return { card, draw };
 }
 
-/** Keep the editor in place while the card receives updates. */
+/** Keep the editor in place while the card receives updates. options.member(id) names the ids cards carry. */
 export function cardsView(container, options) {
   const rows = new Map();
   const date = new Intl.DateTimeFormat(options.locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const member = (id) => options.member?.(id) ?? null, who = (id) => member(id)?.name || id;
+  let shown = [], names = '';
+  /* The names on the shown cards, so a member's rename redraws them. */
+  const namesOf = (data) => JSON.stringify(data.map((card) => [
+    card.entries.flatMap((entry) => [entry.by, entry.editedBy, ...(entry.history ?? []).map(({ by }) => by)]),
+    card.decision?.by, card.followup.options, card.delivery?.targets.map(({ memberId }) => memberId),
+  ].flat(2).filter(Boolean).map((id) => member(id) ?? id)));
   function show(data) {
+    shown = data;
+    names = namesOf(data);
     const keep = new Set(data.map(({ id }) => id));
     for (const id of rows.keys()) if (!keep.has(id)) rows.delete(id);
     const nodes = data.map((record) => {
       let row = rows.get(record.id);
-      if (!row) { row = cardRow({ ...options, date }); rows.set(record.id, row); }
+      if (!row) { row = cardRow({ ...options, date, member, who }); rows.set(record.id, row); }
       row.draw(record);
       return row.card;
     });
     showChildren(container, nodes);
   }
-  return { show, reveal(id) {
+  return { show, refresh() { if (namesOf(shown) !== names) show(shown); }, reveal(id) {
     const card = rows.get(id)?.card;
     const scroller = card?.closest('.floating-window-scroll');
     if (!scroller) return;

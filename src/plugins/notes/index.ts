@@ -23,12 +23,8 @@ export function notesPlugin(home: Home): Plugin {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');
+      const push = ctx.get('push');
       const store = new NoteStore((topicId) => topicId ? join(home.topicsPath(topicId), 'notes.jsonl') : home.path('notes.jsonl'));
-
-      ctx.on('topic.purged', ({ topicIds }) => {
-        for (const id of topicIds) store.dropTopic(id);
-      });
-
       function scopeIds(which: MemoryScope = 'all', topicId?: string): string[] | undefined {
         if (which === 'all') return undefined;
         if (!topicId) throw new HttpError(400, '请指定列出笔记的主题');
@@ -56,8 +52,7 @@ export function notesPlugin(home: Home): Plugin {
 
       function itemOf(note: MemoryNote): NoteItem {
         const origin = (note.source && resolveSource(note.source)?.origin) ?? originOf({ topicId: note.source?.topicId ?? note.topicId });
-        const path = note.topicId ? topics.path(note.topicId).map((node) => node.title).join(' › ') : '';
-        return { ...note, where: whereOf(origin), path, archived: !!note.topicId && topics.isArchived(note.topicId) };
+        return { ...note, where: whereOf(origin) };
       }
 
       const service: NotesService = {
@@ -85,6 +80,7 @@ export function notesPlugin(home: Home): Plugin {
           editTopic(input.topicId);
           const note = store.add(input);
           ctx.runtime.emit('note.changed', { note });
+          pushed.sync();
           return note;
         },
         update(id, patch) {
@@ -92,7 +88,10 @@ export function notesPlugin(home: Home): Plugin {
           if (!current) throw new HttpError(404, '没有这条笔记');
           editTopic(current.topicId);
           const edit = store.update(current, patch);
-          if (!edit.conflict && edit.note.version !== current.version) ctx.runtime.emit('note.changed', { note: edit.note });
+          if (!edit.conflict && edit.note.version !== current.version) {
+            ctx.runtime.emit('note.changed', { note: edit.note });
+            pushed.sync();
+          }
           return edit;
         },
         remove(id) {
@@ -101,9 +100,17 @@ export function notesPlugin(home: Home): Plugin {
           editTopic(note.topicId);
           store.forget(note);
           ctx.runtime.emit('note.removed', { note });
+          pushed.sync();
           return true;
         },
       };
+      const pushed = push.collection('notes', { list: () => service.list({ scope: 'all' }), key: (item) => item.id });
+      /* The list leaves out notes of topics in the trash: it changes when topics go in or out of it. */
+      ctx.on('topic.updated', ({ trashChanged }) => { if (trashChanged?.length) pushed.sync(); });
+      ctx.on('topic.purged', ({ topicIds }) => {
+        for (const id of topicIds) store.dropTopic(id);
+        pushed.sync();
+      });
       ctx.provide('notes', service);
 
       function register<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
@@ -127,7 +134,10 @@ export function notesPlugin(home: Home): Plugin {
       ctx.effect(entry.op({
         name: 'notes.list', about: '按主题、子树或全局列出版本化笔记。', agent: true, http: ['GET', '/api/notes'],
         input: object({ scope, topicId: string, state: noteState, limit: { type: 'integer' } }),
-        run: (opts: NoteQuery, caller) => service.list({ ...opts, topicId: opts.topicId ?? caller.topicId }),
+        run: (opts: NoteQuery, caller) => {
+          if ((!opts.scope || opts.scope === 'all') && !opts.state && opts.limit === undefined) return pushed.list();
+          return service.list({ ...opts, topicId: opts.topicId ?? caller.topicId });
+        },
       }));
       ctx.effect(entry.op({
         name: 'notes.get', about: '按编号读取一条笔记及其出处，可选附带版本历史。', agent: true, http: ['GET', '/api/notes/:id'],

@@ -422,7 +422,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
   const member = host.runtime.get('members').save({ name: 'Tester', handle: 'tester', adapter: 'echo' });
   const servers = async (topicId: string) => (await host.runtime.serial('session.mcp', { topicId, member })).flat();
   const opening = async (topicId: string) => (await host.runtime.serial('session.init', { topicId, member })).join('\n');
-  const pdl = () => json<Record<string, ConsolePdl>>('/api/console/pdl');
+  const pdl = async () => Object.fromEntries((await json<(ConsolePdl & { plugin: string })[]>('/api/console/pdl')).map((row) => [row.plugin, row]));
   const skills = async () => (await json<{ skills: { name: string; file: string }[] }>('/api/skills')).skills;
 
   await t.test('external plans owns its MCP tools, console contributions, address help and skill', async () => {

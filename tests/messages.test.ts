@@ -721,20 +721,31 @@ test('a batch of reference labels follows message visibility and includes closed
   t.host.runtime._listen('address.changed', (event) => {
     changedAddresses.push((event as { addresses: string[] }).addresses);
   });
+  // What the console was answered is pushed again, as label rows, when what it names changes.
+  const pushed = new Map<string, string | null>();
+  t.watchPush('address.labels', (change) => {
+    for (const row of (change as { items: { address: string; label: string | null }[] }).items) pushed.set(row.address, row.label);
+  });
   t.topics.update(first.id, { title: 'Renamed review' });
   assert.deepEqual(changedAddresses, [[topicRef]]);
+  await until(() => pushed.get(topicRef) === 'Renamed review', 'the renamed topic label to be pushed');
+  await until(() => pushed.size === 2, 'the labels that name the topic');
+  assert.deepEqual(Object.fromEntries(pushed), { [topicRef]: 'Renamed review', [ref(sourceOnly)]: 'Ann · Renamed review' }, 'only the labels that changed');
   assert.equal((await labels())[topicRef], 'Renamed review');
   t.topics.archive(first.id);
   assert.equal((await labels())[topicRef], 'Renamed review');
   assert.equal((await labels())[ref(original)], 'Review the design and dispatch');
   assert.equal((await labels())[work.resource], 'Design note');
   t.topics.remove(first.id);
+  await until(() => pushed.get(work.resource) === null, 'the labels in the trashed topic to be pushed empty');
+  assert.deepEqual([topicRef, ref(original), ref(sourceOnly), ref(onlyForOwner)].map((a) => pushed.get(a)), [null, null, null, null]);
   assert.deepEqual(await labels(), {
     [planRef]: 'Approve <new> design',
     'member/owner': ownerName,
     [`member-${member.id}`]: 'Ann',
   });
   await entry.invoke('plans.set', { id: plan.id, state: 'dropped', title: 'Review archived', why: 'superseded' });
+  await until(() => pushed.get(planRef) === 'Review archived', 'the renamed plan label to be pushed');
   assert.deepEqual(await labels(), {
     [planRef]: 'Review archived',
     'member/owner': ownerName,
@@ -1664,8 +1675,8 @@ test('message tools, prompt references, plans and memory hide the body and attac
   const prompt = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_messages_prompt', member: ann, messages: [survivor], addressed: [survivor.id], append: false })).join('\n');
   assert.ok(prompt.includes(`${hidden.id}（已删除）`));
   assert.doesNotMatch(prompt, /obsolete clue|hidden-file\.txt|Distinct Author/);
-  const plans = await json<{ source: string }[]>(t, '/api/plans');
-  assert.equal(plans[0]?.source, '（原消息已删除）');
+  const plans = await json<{ sourceDeleted?: boolean; messageSource?: unknown }[]>(t, '/api/plans');
+  assert.deepEqual([plans[0]?.sourceDeleted, plans[0]?.messageSource], [true, undefined]);
   assert.match(String(await entry.say('topics.about', { id: planHome.id }, {})), /原消息已删除/);
   assert.equal(readFileSync(join(topic.dir, attachment), 'utf8'), 'kept file');
   await t.close();

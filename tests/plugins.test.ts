@@ -165,20 +165,17 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
   const path = '/api/console/pdl', pk = 'pdl-demo';
   const module = 'export default function () { return {}; }';
   const get = async (suffix = '') => (await fetch(url + path + suffix)).json();
+  const index = async () => Object.fromEntries((await get() as { plugin: string }[]).map(({ plugin, ...row }) => [plugin, row])) as Record<string, any>;
   const post = (route: string, body?: object) => fetch(url + route, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
-  const stream = await fetch(url + '/api/events', { signal: AbortSignal.timeout(10_000) });
-  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-  let events = '';
-  const changed = async (count: number) => {
-    const message = `event: console.pdl.changed\ndata: {"plugin":"${pk}"}\n\n`;
-    while (events.split(message).length <= count) {
-      const next = await reader.read();
-      assert.equal(next.done, false);
-      events += next.value;
-    }
-  };
+  /* What a console holds of the indexes, kept only from the console.pdl pushes. */
+  const held = new Map<string, any>();
+  const unwatch = t.watchPush('console.pdl', (change: any) => {
+    if (change.op === 'replace') held.clear();
+    if (change.op === 'remove') for (const id of change.ids) held.delete(id);
+    else for (const row of change.items) held.set(row.plugin, row);
+  });
   let starts = 0;
   try {
     await runtime.load({
@@ -195,8 +192,9 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
         ctx.effect(ctx.get('entry').route('POST', '/api/plugins/pdl-demo/change', () => ({ starts })));
       },
     });
-    await changed(1);
-    const first = (await get())[pk];
+    await until(() => held.has(pk), 'the index push');
+    const first = (await index())[pk];
+    assert.deepEqual(JSON.parse(JSON.stringify(held.get(pk))), { plugin: pk, ...first }, 'the push is the query data');
     assert.deepEqual(first.views, { 'demo.list': { title: 'Demo' } });
     assert.deepEqual(first.rows, { 'demo.row': { title: '@title' } });
     assert.equal(first.topicViews[0].id, 'demo.list');
@@ -207,13 +205,13 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
     assert.deepEqual(await (await post('/api/plugins/pdl-demo/change')).json(), { starts: 1 });
 
     assert.equal((await post('/api/plugins/pdl-demo/reload')).status, 200);
-    await changed(3);
-    assert.notEqual((await get())[pk].revision, first.revision);
+    await until(() => held.get(pk)?.revision !== first.revision, 'the reloaded index push');
+    assert.notEqual((await index())[pk].revision, first.revision);
     assert.equal((await get('/' + pk)).views['demo.list'].blocks[0].text, 'start 2');
 
     assert.equal((await post('/api/plugins/pdl-demo/switch', { action: 'disable' })).status, 200);
-    await changed(4);
-    assert.equal((await get())[pk], undefined);
+    await until(() => !held.has(pk), 'the removal push');
+    assert.equal((await index())[pk], undefined);
     assert.equal((await fetch(url + path + '/' + pk)).status, 404);
     assert.equal((await post('/api/plugins/pdl-demo/change')).status, 404);
 
@@ -221,9 +219,9 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
     assert.equal((await post('/api/plugins/console/switch', { action: 'disable' })).status, 200);
     assert.equal((await fetch(`${url}/api/topics/${topic.id}/signals`)).status, 200, 'data and member operations survive turning off the website');
     assert.equal((await post('/api/plugins/console/switch', { action: 'enable' })).status, 200);
-    assert.equal((await get()).signals.topicViews[0].id, 'signals.inbox');
+    assert.equal((await index()).signals.topicViews[0].id, 'signals.inbox');
   } finally {
-    await reader.cancel();
+    unwatch();
     await t.close();
   }
 });
@@ -231,7 +229,7 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
 test('the restart console fragment is published only while ops runs', async () => {
   const t = await testHost();
   const { url, runtime } = t.host;
-  const index = async () => (await (await fetch(url + '/api/console/pdl')).json()) as Record<string, { inserts?: { id: string }[] }>;
+  const index = async () => Object.fromEntries(((await (await fetch(url + '/api/console/pdl')).json()) as { plugin: string; inserts?: { id: string }[] }[]).map((row) => [row.plugin, row]));
   assert.deepEqual((await index()).ops?.inserts?.slice(-2).map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
   assert.equal((await fetch(url + '/api/host/restart')).status, 200);
 
@@ -255,7 +253,7 @@ test('a package declares its console views independently of the console plugin',
   const dir = join(source, 'console');
   const install = () => fetch(url + '/api/plugins/install', directoryInstall(source));
   const fragment = async () => (await fetch(`${url}/api/console/pdl/${id}`)).json();
-  const revision = async () => (await (await fetch(url + '/api/console/pdl')).json())[id].revision;
+  const revision = async () => ((await (await fetch(url + '/api/console/pdl')).json()) as { plugin: string; revision: string }[]).find((row) => row.plugin === id)!.revision;
   const pdl = (text: string) => JSON.stringify({ views: { settings: { blocks: [{ type: 'text', text }] } } });
   const view = 'export default function () { return {}; }';
 
@@ -2409,7 +2407,7 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
     topicId: topic.id, from: { kind: 'member', id: ann.id }, content, targets: ['owner'],
   }).message;
 
-  const consolePdl = async (): Promise<Record<string, unknown>> => (await fetch(url + '/api/console/pdl')).json();
+  const consolePdl = async (): Promise<Record<string, unknown>> => Object.fromEntries(((await (await fetch(url + '/api/console/pdl')).json()) as { plugin: string }[]).map((row) => [row.plugin, row]));
   assert.ok((await consolePdl()).inbox, 'inbox PDL is published while enabled');
 
   const firstMsg = sendToOwner('@me first ping');
@@ -2421,10 +2419,13 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
     let received = '';
     return async (): Promise<{ messageId: string }[] | null> => {
       for (;;) {
-        const match = /event: (inbox\.changed|test\.barrier)\ndata: (.+)\n\n/.exec(received);
+        const match = /event: (inbox|test\.barrier)\ndata: (.+)\n\n/.exec(received);
         if (match) {
           received = received.slice(match.index + match[0].length);
-          return JSON.parse(match[2]!);
+          const data = JSON.parse(match[2]!);
+          if (match[1] === 'test.barrier') return data;
+          assert.equal(data.op, 'replace', 'the inbox come pushed whole, as a collection');
+          return data.items;
         }
         const chunk = await reader.read();
         assert.equal(chunk.done, false);
@@ -2464,7 +2465,7 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
 
   const whileDisabled = await connect();
   push.send('test.barrier', null);
-  assert.equal(await whileDisabled(), null, 'a console connecting while inbox is disabled receives no inbox.changed');
+  assert.equal(await whileDisabled(), null, 'a console connecting while inbox is disabled receives no inbox push');
   assert.equal(await first(), null);
   assert.equal(await second(), null);
 
@@ -2864,7 +2865,7 @@ test('unique capability group enforces conflict confirmation, automatic registra
 
   const readSurface = async () => {
     const [pdlRes, skillsRes, opsRes, pingA, pingB] = await Promise.all([
-      fetch(`${url}/api/console/pdl`).then((r) => r.json() as Promise<Record<string, unknown>>),
+      fetch(`${url}/api/console/pdl`).then((r) => r.json() as Promise<{ plugin: string }[]>),
       fetch(`${url}/api/skills?topicId=${encodeURIComponent(topic.id)}`).then((r) => r.json() as Promise<{ skills: { name: string }[] }>),
       fetch(`${url}/api/openapi.json`).then((r) => r.json() as Promise<{ paths: Record<string, unknown> }>),
       fetch(`${url}/api/plugins/fake-mem-a/ping`),
@@ -2874,7 +2875,7 @@ test('unique capability group enforces conflict confirmation, automatic registra
       .filter((op) => op.tool?.name)
       .map((op) => op.tool!.name);
     return {
-      pdl: Object.keys(pdlRes),
+      pdl: pdlRes.map((row) => row.plugin),
       skills: skillsRes.skills.map((s) => s.name),
       paths: Object.keys(opsRes.paths),
       tools: toolNames,

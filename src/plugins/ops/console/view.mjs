@@ -748,9 +748,10 @@ function restartView(ui) {
       },
     },
     events: {
-      'restart.changed'(current) {
+      restart(change) {
+        if (change?.op !== 'replace' || !change.items?.[0]) return;
         seen = true;
-        applyStatus(current, true);
+        applyStatus(change.items[0], true);
       },
     },
   };
@@ -760,17 +761,24 @@ export default function (ui) {
   const restart = restartView(ui);
   const collection = collectionBus();
   const dashboard = dashboardView(ui), usage = usageView(ui), metrics = metricsView(ui, collection), trace = traceView(ui, collection);
-  let loaded = false;
-  function readCollection() {
-    return ui.request('GET', '/api/config?scope=plugin:ops').then(projection => {
-      if (ui.signal.aborted) return;
-      loaded = true;
-      const fields = Object.fromEntries((projection.groups[0]?.fields || []).map(field => [field.key, field.value]));
-      collection.set(fields);
-      ui.render(['recent', 'page']);
-    }, error => { if (!ui.signal.aborted) ui.fail(error); });
-  }
-  readCollection();
+  let loaded = false, collected = '';
+  /* What ops collects is its own settings group, taken from the console's pushed settings: a change to it reads the
+     metrics and traces it now collects. */
+  const settings = ui.resource('config');
+  settings.on(function (groups) {
+    const group = groups.find(function (one) { return one.scope === 'plugin:ops'; });
+    if (!group) return;
+    const fields = Object.fromEntries((group.fields || []).map(field => [field.key, field.value]));
+    const next = JSON.stringify(fields);
+    if (next === collected) return;
+    const before = loaded;
+    collected = next;
+    loaded = true;
+    collection.set(fields);
+    ui.render(['recent', 'page']);
+    if (before) { actions.metricsRefresh(); actions.traceRefresh(); }
+  });
+  settings.load().catch(error => { if (!ui.signal.aborted) ui.fail(error); });
 
   const actions = {
     ...restart.actions,
@@ -797,10 +805,7 @@ export default function (ui) {
       traceKind: trace.changes.kind,
       tracePick: trace.changes.trace,
     },
-    events: Object.assign({}, usage.events, restart.events, {
-      'config.changed'(event) { if (!event?.scope || event.scope === 'plugin:ops') readCollection().then(function () { actions.metricsRefresh(); actions.traceRefresh(); }); },
-      'plugin.changed'(event) { if (!event?.name || event.name === 'ops') readCollection().then(function () { actions.metricsRefresh(); actions.traceRefresh(); }); },
-    }),
+    events: Object.assign({}, usage.events, restart.events),
     update() {
       dashboard.update?.();
       usage.update?.();

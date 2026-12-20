@@ -41,7 +41,7 @@ export default function (ui) {
   let HL_PLAN_EPOCH = 0;
   const rowSigs = new WeakMap();
   const rowReads = ui.reads('plansRow', {
-    name: hlPlanName, path: hlPlanPath,
+    name: hlPlanName, path: hlPlanPath, title: function (id) { return ui.topicTitle(id) ?? id; },
     enabled: function (id) { return id === 'owner' ? true : ui.member(id)?.enabled !== false; },
   });
   function planRev(id) { return HL_PLAN_EPOCH + ':' + (HL_PLAN_REV.get(id) || 0); }
@@ -117,7 +117,18 @@ export default function (ui) {
     return state === 'closed' ? !openState(p.state) : p.state === state;
   }
   function hlPlanPath(id) { return ui.topicPath(id).map(function (tp) { return tp.title; }).join(' › '); }
-  function hlPlanSearch(p, q) { return !q || [p.title, p.source, hlPlanPath(p.topicId)].some(function (s) { return s.toLowerCase().includes(q); }); }
+  /* Sources arrive as data (who said what, which document where): the page names their members and topics. */
+  function hlPlanDocLabel(doc) {
+    return (doc.topicId ? rowReads.title(doc.topicId) + ' › ' + doc.path : doc.resource)
+      + (doc.section ? '「' + doc.section + '」' : '') + (doc.unavailable ? t('documentUnavailable') : '');
+  }
+  function hlPlanMessageLabel(p) {
+    const source = p.messageSource;
+    if (source) return t('messageExcerpt', source.from.kind === 'member' ? rowReads.name(source.from.id) : source.from.id, source.excerpt);
+    return p.from.message ? t('sourceMessageDeleted') : '';
+  }
+  function hlPlanSourceText(p) { return [hlPlanMessageLabel(p), p.documentSource ? hlPlanDocLabel(p.documentSource) : ''].filter(Boolean).join('　'); }
+  function hlPlanSearch(p, q) { return !q || [p.title, hlPlanSourceText(p), hlPlanPath(p.topicId)].some(function (s) { return s.toLowerCase().includes(q); }); }
   function hlPlanScope(ls, topic) {
     const scope = ls.conds.find(function (c) { return c.type === 'scope'; })?.id || 'all';
     if (scope === 'all') return { limited: false, includes: function () { return true; } };
@@ -482,7 +493,7 @@ export default function (ui) {
     if (p.state === 'doing' && p.jump?.kind === 'card' && p.jump.url) {
       return { direct: true, icon: 'jump', label: t('goCard'), addr: p.jump.url };
     }
-    const workTopicId = p.state === 'later' ? '' : (p.place?.topicId || (p.at && ui.topicById(p.at) ? p.at : ''));
+    const workTopicId = p.state === 'later' ? '' : (p.at && ui.topicById(p.at) ? p.at : '');
     const targetTopicId = workTopicId || p.topicId;
     const floorKind = p.state !== 'later' && (p.jump?.kind === 'current' || p.jump?.kind === 'handoff' || p.jump?.kind === 'receipt' || p.jump?.kind === 'acceptance' || p.jump?.kind === 'card');
     const floorOk = !!(targetTopicId && floorKind && p.jump?.url && p.jump.url.startsWith('chat-' + targetTopicId + '/'));
@@ -521,9 +532,9 @@ export default function (ui) {
       else if (HL_PLAN_FULL_FAILED.get(p.id) !== planRev(p.id)) hlPlanEnsureFull(p.id, { render: true }).catch(ui.fail);
     }
     const progress = p.trail.filter(function (step) { return progressSteps.has(step.what); });
-    const latest = progress.at(-1), place = ui.topicTitle(p.at) ?? p.place?.title;
+    const latest = progress.at(-1), place = ui.topicTitle(p.at);
     const source = p.messageSource?.url || p.documentSource?.url, corrected = p.trail.some(function (step) { return step.what === 'sourceCorrected'; });
-    const sub = [p.pinned ? rowReads.path(p.topicId) : '', p.source];
+    const sub = [p.pinned ? rowReads.path(p.topicId) : '', hlPlanSourceText(p)];
     const reason = p.activity && activityDetails[p.activity.reason];
     const stalled = p.activity?.kind === 'stalled' && ['idle', 'unstarted'].includes(p.activity.reason);
     const handler = hlPlanHandler(p);
@@ -659,7 +670,7 @@ export default function (ui) {
           const p = byId.get(key), x = 80 + column * columnGap, y = height + above + 22 + (row + (rows - keys.length) / 2) * rowGap;
           points.set(key, { x, y });
           nodes.push({
-            id: key, x, y, text: p.title, tip: [p.title, t(HL_PLAN_STATE_KEYS[p.state]), p.topic].join(' · '),
+            id: key, x, y, text: p.title, tip: [p.title, t(HL_PLAN_STATE_KEYS[p.state]), hlPlanPath(p.topicId)].join(' · '),
             tone: planTones[p.state], on: highlight && selected.has(key), dim: highlight && !selected.has(key),
             act: ui.key('hlPlanOpenNode'), args: { id: key },
           });
@@ -747,7 +758,7 @@ export default function (ui) {
       if (!groups.has(key)) {
         const doc = plan.documentSource;
         groups.set(key, {
-          key: key, title: doc?.label || t('groupNoDocument'), count: t('groupOpenCount', open.get(key) || 0), ids: [],
+          key: key, title: doc ? hlPlanDocLabel(doc) : t('groupNoDocument'), count: t('groupOpenCount', open.get(key) || 0), ids: [],
           ...(doc?.url ? { act: 'hlGo', args: { a: doc.url } } : {})
         });
       }
@@ -883,7 +894,7 @@ export default function (ui) {
     ];
     const source = plan.messageSource;
     if (source) fields.push({
-      label: t('source'), text: source.label, ref: source.url,
+      label: t('source'), text: hlPlanMessageLabel(plan), ref: source.url,
       control: source.url ? { type: 'button', link: true, label: '@text', act: ui.key('hlPlanSource'), args: { a: '@ref' } } : { type: 'text', text: '@text' }
     });
     const message = plan.from.message?.split('/')[1];
@@ -893,7 +904,7 @@ export default function (ui) {
     });
     const doc = plan.documentSource;
     if (doc) fields.push({
-      label: t('documentSource'), text: doc.label, ref: doc.url,
+      label: t('documentSource'), text: hlPlanDocLabel(doc), ref: doc.url,
       control: doc.url ? { type: 'button', link: true, label: '@text', act: ui.key('hlPlanSource'), args: { a: '@ref' } } : { type: 'text', text: '@text' }
     });
     return fields;
@@ -997,7 +1008,7 @@ export default function (ui) {
   function hlPlanPrerequisites(plan) {
     const available = HL_PLANS.items.filter(function (p) {
       return p.id !== plan.id && ui.topicRef(p.topicId);
-    }).map(function (p) { return { v: p.id, label: p.title, sub: [p.topic, t(HL_PLAN_STATE_KEYS[p.state])].join(' · ') }; });
+    }).map(function (p) { return { v: p.id, label: p.title, sub: [hlPlanPath(p.topicId), t(HL_PLAN_STATE_KEYS[p.state])].join(' · ') }; });
     const label = t('prerequisites');
     return {
       id: 'plan-prerequisites', label, available,

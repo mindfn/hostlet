@@ -403,8 +403,9 @@ function pcfCallManaged(field, value) {
   const call = field.managedCall;
   return hlFetch(call.method, call.path, { [call.key]: call.inputType === 'list' ? JSON.parse(value) : value });
 }
-function cfCommitLocal(state, updates, seq) {
-  const group = typeof hlConfigGroup === 'function' ? hlConfigGroup(state.detail.scope) : null;
+/* Shows saved values at once, in the settings held for the page and in the form's own group. */
+function cfCommitLocal(state, updates) {
+  const held = typeof hlConfigGroup === 'function' ? hlConfigGroup(state.detail.scope) : null;
   Object.keys(updates).forEach(function (key) {
     const raw = updates[key];
     const text = pcfText(raw);
@@ -412,26 +413,24 @@ function cfCommitLocal(state, updates, seq) {
     if (stateField) {
       stateField.currentValue = stateField.kind === 'secret' ? (text ? '1' : '') : text;
     }
-    const groupField = group?.fields?.find(function (one) { return one.key === key; });
-    const field = groupField || stateField;
+    const fieldsOf = function (group) { return group?.fields?.find(function (one) { return one.key === key; }); };
+    const groupFields = [...new Set([fieldsOf(held), fieldsOf(state.detail)].filter(Boolean))];
+    const field = groupFields[0] || stateField;
     if (!field) return;
     const entry = field.kind === 'secret'
-      ? { seq: seq, value: '', hasValue: Boolean(text) }
+      ? { value: '', hasValue: Boolean(text) }
       : text === ''
-        ? { seq: seq, value: field.default !== undefined ? field.default : null, hasValue: false }
-        : { seq: seq, value: cfValue(field, text), hasValue: true };
-    if (typeof hlConfigCommitLocal === 'function') {
-      hlConfigCommitLocal(state.detail.scope, key, entry);
-    } else if (groupField) {
-      groupField.value = entry.value;
-      groupField.hasValue = entry.hasValue;
-    }
+        ? { value: field.default !== undefined ? field.default : null, hasValue: false }
+        : { value: cfValue(field, text), hasValue: true };
+    groupFields.forEach(function (one) {
+      one.value = entry.value && typeof entry.value === 'object' ? JSON.parse(JSON.stringify(entry.value)) : entry.value;
+      one.hasValue = entry.hasValue;
+    });
   });
 }
+/* A saved value is shown at once; the host pushes the stored settings right after. */
 async function cfRefreshAfterSave(state, committed) {
-  const seq = typeof hlConfigRefreshSeq === 'function' ? hlConfigRefreshSeq() + 1 : 0;
-  const refreshed = await hlConfigRefresh().then(function () { return true; }, function () { return false; });
-  if (!refreshed) cfCommitLocal(state, committed, seq);
+  cfCommitLocal(state, committed);
 }
 async function pcfSaveManaged(name, key) {
   const state = CF_STATES.get(name), field = state && state.fields.get(key);
@@ -728,7 +727,7 @@ function pcfOperationResult(state, op, from, result) {
       path: result.data.path,
       title: title,
       onExit: function () {
-        if (typeof hlAdaptersRead === 'function') hlAdaptersRead().catch(function () {});
+        if (typeof hlAdaptersRead === 'function') hlAdaptersRead(true).catch(function () {});
         if (pcfOperationActive(state, op) && op.field.statusCall && !op.request) {
           pcfOperationRequest(state, op, null, op.field.statusCall);
         }
