@@ -126,8 +126,44 @@ function hlDraftHasContent(d) {
   return !!(d && typeof d !== 'string' && (String(d.text || '').trim() || (Array.isArray(d.refs) && d.refs.length)));
 }
 function hlFetch(method, path, body, signal) {
-  return hlRequest(method, path, { headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: signal });
+  const request = { headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: signal };
+  const gate = method === 'GET' ? hlSubscribe() : null;
+  return gate ? gate.then(function () { return hlRequest(method, path, request); }) : hlRequest(method, path, request);
 }
+/* What this page looks at, said to the host (PUT /api/events/subscription) so that its pushes about other topics and
+   resources stop reaching it: the topic open or being opened, the topics of the lists it holds (a scoped resource
+   held or in its grace period, a plugin read it shows), and the resources it holds. Worked out again before every
+   read and after every render. A read waits until a changed set has been said, so what is pushed after it is read
+   reaches the page; what was pushed before it the read brings. */
+let hlSubClient = '', hlSubSaid = '', hlSubGate = null, hlSubOpening = '';
+/* The topic a pushed scope belongs to, as the host works it out (scopeTopic in src/core/push.ts). */
+function hlScopeTopic(scope) {
+  scope = String(scope ?? '');
+  if (scope.startsWith('top_') && !scope.includes('=')) return scope;
+  if (!scope.includes('=')) return '';
+  const params = new URLSearchParams(scope), id = params.get('topicId') ?? params.get('id');
+  return id?.startsWith('top_') ? id : '';
+}
+function hlSubscriptionWanted() {
+  const topics = new Set(), resources = new Set();
+  if (HL.topic?.id) topics.add(HL.topic.id);
+  if (hlSubOpening) topics.add(hlSubOpening);
+  HL_RESOURCES.forEach(function (resource) { if (resource.watching(topics)) resources.add(resource.name); });
+  if (typeof plugWatchedTopics === 'function') plugWatchedTopics(topics);
+  return { topics: [...topics].sort(), resources: [...resources].sort() };
+}
+function hlSubscribe() {
+  if (!hlSubClient) return hlSubGate;
+  const want = hlSubscriptionWanted(), said = JSON.stringify(want);
+  if (said === hlSubSaid) return hlSubGate;
+  hlSubSaid = said;
+  const gate = new Promise(function (resolve) { resolve(hlFetch('PUT', '/api/events/subscription', { client: hlSubClient, topics: want.topics, resources: want.resources })); })
+    .catch(function () { if (hlSubSaid === said) hlSubSaid = ''; })   /* said again with the next read or render */
+    .then(function () { if (hlSubGate === gate) hlSubGate = null; });
+  hlSubGate = gate;
+  return gate;
+}
+onRender(function () { hlSubscribe(); });
 let hlFilePickerOpen = false;
 async function hlPickFileSources({ title, accept = '', multiple = false } = {}, signal) {
   if (hlFilePickerOpen || signal?.aborted) return [];
@@ -467,6 +503,17 @@ function hlResource(name, spec, owner = '') {
       });
       return function () { listeners.delete(fn); };
     },
+    /* Whether the page still holds some of it (held, or in its grace period); adds the topics of the scopes held. */
+    watching: function (topics) {
+      let any = false;
+      states.forEach(function (state, k) {
+        if (!alive(k, state)) return;
+        any = true;
+        const topic = def.scoped ? hlScopeTopic(state.scope) : '';
+        if (topic) topics.add(topic);
+      });
+      return any;
+    },
     /* `inUse(scope)` says whether something on the page still shows that scope. Returns release(). */
     hold: function (inUse) {
       holders.add(inUse);
@@ -486,6 +533,13 @@ const HL_CORE_PUSH = {
     if (HL_EVENTS) HL_EVENTS.addEventListener(event, listener);
   },
 };
+/* A new connection is sent everything until it says what it looks at. */
+HL_CORE_PUSH.listen('push.connected', function (connected) {
+  hlSubClient = connected?.id || '';
+  hlSubSaid = '';
+  hlSubGate = null;
+  hlSubscribe();
+});
 /* The host's instances, keyed by topic and member. Who is busy follows them, and the member pages redraw when any
    instance changed. (The open topic's participants are pushed on their own.) */
 const HL_INSTANCES = hlResource('instances', {
@@ -1046,6 +1100,9 @@ function hlQueueTopicDetails(topic) {
   else pdlAfterPaint(read);
 }
 function hlOpenTopic(id, signal) {
+  hlSubOpening = id;
+  const opened = function () { if (hlSubOpening === id) hlSubOpening = ''; };
+  signal?.addEventListener('abort', opened);
   const chatView = hlChatViewMode(id);
   const view = hlTopicLocalRead(id, signal).catch(function () { return { exists: false, canUndo: false }; });
   const record = hlNavEnsure(id, signal);
@@ -1124,7 +1181,7 @@ function hlOpenTopic(id, signal) {
         return topic;
       });
       return installWhenClean(loaded);
-    }));
+    })).finally(opened);
 }
 function hlSyncChanged(t) { if (t?.resync) t.resync.changed = true; }
 /* The host returns one snapshot of the loaded range and the turns. Keep the same starting

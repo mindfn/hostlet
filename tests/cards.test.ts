@@ -601,6 +601,29 @@ test('host_invoke approval cards follow their floor turn by default and allow re
   await until(idle, 'turn to finish');
 });
 
+test('the waiting cards are pushed again whenever one is sent, answered or deleted, once per tick', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const { a, topic, cards } = setup(t);
+  const pushed: string[][] = [];
+  t.watchPush('cards', (change) => pushed.push((change as { items: Message[] }).items.map((m) => m.id)));
+  const choice = (title: string) => cards.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, card: { kind: 'choice', title, options: [{ label: '甲' }] } });
+  const first = choice('一');
+  const second = choice('二');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(pushed, [[first.id, second.id]], 'two cards sent in one tick go out once');
+  cards.answer(first.id, 'owner', { rev: 0, picked: ['1'] });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(pushed.at(-1), [second.id]);
+  const plain = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '无关的话' });
+  t.messages.remove(plain.id, 'owner');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pushed.length, 2, 'deleting a message that moves no card pushes nothing');
+  t.messages.remove(second.id, 'owner');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(pushed, [[first.id, second.id], [second.id], []]);
+});
+
 test('immediately opened quorum card delivers its own id and rev in the invited signer turn input', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());

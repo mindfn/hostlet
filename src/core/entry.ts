@@ -1009,6 +1009,15 @@ export function entryPlugin(home: Home): Plugin {
         push.connect(res);
         return HANDLED;
       });
+      /* A page says what it looks at (the topics open on it, the page-wide resources it shows), replacing what it said
+         last: pushes about anything else stop reaching it. It reads what it starts looking at after this returns. */
+      const strings = { type: 'array', items: { type: 'string' } } as const;
+      entry.op({
+        name: 'events.subscribe', about: '控制台连接登记它正在看的主题和整页资源，宿主只把相关推送发给它。',
+        input: object({ client: { type: 'string', description: 'push.connected 给的连接编号' }, topics: strings, resources: strings }, ['client', 'topics', 'resources']),
+        http: ['PUT', '/api/events/subscription'],
+        run: ({ client, topics, resources }) => ({ subscribed: push.subscribe(client, { topics: [...topics], resources: [...resources] }) }),
+      });
       route('GET', '/api/openapi.json', () => openapi([...groups].map(([name, about]) => ({ name, about })), [...table.values()], { title: 'hostlet', version }));
       log('entry', `listening on ${url}`);
     },

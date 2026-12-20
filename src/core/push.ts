@@ -34,6 +34,8 @@ export interface Collection<T> {
 /** What a collection is built on. `key` names an item (the id `remove` sends) and enables `sync`. */
 export interface CollectionSpec<T> {
   list: () => T[];
+  /** A page-wide resource: sent only to connections that show it (or never subscribed). */
+  resource?: boolean;
   key?: (item: T) => string;
   /** After `sync` sends a difference: the items it upserted, and the items (as last sent) it removed. */
   synced?: (diff: { upserted: T[]; removed: T[] }) => void;
@@ -76,14 +78,50 @@ export function queryScope(args: Record<string, unknown>): string {
   return params.toString();
 }
 
+/**
+ * What a push is about, for connections that said what they look at (`subscribe`): a topic, or a page-wide resource.
+ * A connection whose subscription leaves it out gets `light` instead when given (what its side column needs), else
+ * nothing. A connection that never subscribed gets every push whole.
+ */
+export interface PushAbout {
+  topic?: string;
+  resource?: string;
+  light?: unknown;
+}
+
+/** What a connection looks at: the topics open on its page and the page-wide resources it shows. Replaces the last. */
+export interface Subscription {
+  topics: string[];
+  resources: string[];
+}
+
+/**
+ * The topic a scope belongs to: the scope itself when it is a topic id, or a query's `id` / `topicId` when that is
+ * one. A scope with no topic (a global list, '') belongs to none and is pushed to every connection.
+ */
+export function scopeTopic(scope: string): string | undefined {
+  if (scope.startsWith('top_') && !scope.includes('=')) return scope;
+  if (!scope.includes('=')) return undefined;
+  const params = new URLSearchParams(scope);
+  const id = params.get('topicId') ?? params.get('id');
+  return id?.startsWith('top_') ? id : undefined;
+}
+
 /** Plugins name the events of their own that the console should hear about. */
 export interface Push {
   /** Register a pushed collection: the event is `name`, its data a CollectionChange of `list()` items. */
   collection<T>(name: string, spec: CollectionSpec<T>): Collection<T>;
   /** Register a collection read per scope: the event is `name`, its data a CollectionChange that names the scope. */
   scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }): ScopedCollection<T>;
-  /** Send to all consoles, or to one connection identified by push.connected. */
-  send(event: string, payload: unknown, client?: string): void;
+  /** Send to all consoles, or to one connection identified by push.connected. `about` narrows it (see PushAbout). */
+  send(event: string, payload: unknown, client?: string, about?: PushAbout): void;
+  /** A connection says what it looks at; false when it is not connected. */
+  subscribe(client: string, subscription: Subscription): boolean;
+  /**
+   * Whether some connection may show the topic: false only when every connection has subscribed and none of them
+   * looks at it (no connection at all counts as may: tests and tools listen without one).
+   */
+  watched(topic: string): boolean;
   forward(event: keyof Events & string): Disposer;
   connect(res: ServerResponse): void;
   /** Associate work with a live browser connection. Replacing it or disconnecting releases it. */
@@ -106,19 +144,36 @@ export const pushPlugin: Plugin = {
   name: 'push',
   core: true,
   start(ctx) {
-    const clients = new Map<string, { res: ServerResponse; held: Map<string, Disposer> }>();
+    type Client = { res: ServerResponse; held: Map<string, Disposer>; sub?: { topics: Set<string>; resources: Set<string> } };
+    const clients = new Map<string, Client>();
     // A transport can end an event stream before Node delivers its close event.
     const write = (res: ServerResponse | undefined, frame: string) => {
       if (res && !res.writableEnded && !res.destroyed) res.write(frame);
     };
-    const send = (name: string, payload: unknown, client?: string) => {
+    const frameOf = (name: string, payload: unknown) => `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
+    /* Which form a connection gets: the whole push, its light form, or none. */
+    const formFor = (one: Client, about?: PushAbout): 'whole' | 'light' | 'none' => {
+      if (!about || !one.sub) return 'whole';
+      if (about.resource !== undefined && !one.sub.resources.has(about.resource)) return 'none';
+      if (about.topic !== undefined && !one.sub.topics.has(about.topic)) return about.light === undefined ? 'none' : 'light';
+      return 'whole';
+    };
+    const send = (name: string, payload: unknown, client?: string, about?: PushAbout) => {
       if (!clients.size) return;
-      const frame = `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
-      if (client !== undefined) {
-        write(clients.get(client)?.res, frame);
-        return;
-      }
-      for (const { res } of clients.values()) write(res, frame);
+      let whole: string | undefined, light: string | undefined;
+      const deliver = (one: Client | undefined) => {
+        if (!one) return;
+        const form = formFor(one, about);
+        if (form === 'whole') write(one.res, whole ??= frameOf(name, payload));
+        else if (form === 'light') write(one.res, light ??= frameOf(name, about!.light));
+      };
+      if (client !== undefined) deliver(clients.get(client));
+      else for (const one of clients.values()) deliver(one);
+    };
+    const watched = (topic: string) => {
+      if (!clients.size) return true;
+      for (const { sub } of clients.values()) if (!sub || sub.topics.has(topic)) return true;
+      return false;
     };
     let active = true;
     const push: Push & {
@@ -126,8 +181,16 @@ export const pushPlugin: Plugin = {
       scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live?: () => boolean): ScopedCollection<T>;
     } = {
       send,
+      watched,
+      subscribe(client, { topics, resources }) {
+        const one = clients.get(client);
+        if (!one) return false;
+        one.sub = { topics: new Set(topics), resources: new Set(resources) };
+        return true;
+      },
       collection<T>(name: string, spec: CollectionSpec<T>, live: () => boolean = () => active): Collection<T> {
-        const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        const about = spec.resource ? { resource: name } : undefined;
+        const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client, about);
         const { key } = spec;
         /* With a key: what every console was last sent, by key. Unknown until the first whole list goes out. */
         let sent: Map<string, { json: string; item: T }> | undefined;
@@ -184,7 +247,15 @@ export const pushPlugin: Plugin = {
         };
       },
       scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live: () => boolean = () => active): ScopedCollection<T> {
-        const change = <T>(data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        const change = <T>(data: CollectionChange<T>, client?: string) => {
+          const topic = data.scope === undefined ? undefined : scopeTopic(data.scope);
+          push.send(name, data, client, topic === undefined ? undefined : { topic });
+        };
+        /* A topic no connection looks at is not read again for everyone; its next read (when one opens it) is sent. */
+        const unwatched = (scope: string) => {
+          const topic = scopeTopic(scope);
+          return topic !== undefined && !watched(topic);
+        };
         /* Per scope: the latest whole list being read for everyone (an older read that returns later is dropped), and
            what was last sent to everyone (the same list is not sent again). Kept for the most recent scopes only. */
         const reading = new Map<string, number>();
@@ -207,6 +278,7 @@ export const pushPlugin: Plugin = {
               if (live()) change({ op: 'replace', scope, items }, client);
               return;
             }
+            if (unwatched(scope)) { reading.delete(scope); remember(scope, undefined); return; }
             const mine = ++readSeq;
             reading.set(scope, mine);
             let items;

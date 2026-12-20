@@ -144,6 +144,30 @@ declare module '../src/runtime/runtime.ts' {
   interface Events { 'fixture.sections.changed': { topicIds: string[] } }
 }
 
+test('indexing a burst of messages pushes the memory status at most once per two seconds, ending with the latest', async () => {
+  const t = await testHost();
+  try {
+    const topic = t.topics.create({ title: 'Burst' });
+    await json(t, '/api/memory/rebuild', 'POST');
+    await new Promise((resolve) => setTimeout(resolve, 2100));   /* past the window of the rebuild's own push */
+    const pushes: { at: number; counts: Record<string, number> }[] = [];
+    t.watchPush('memory', (change) => {
+      const row = (change as { items?: MemoryStatus[] }).items?.[0];
+      if (row) pushes.push({ at: Date.now(), counts: row.counts as Record<string, number> });
+    });
+    for (let i = 0; i < 12; i++) {
+      t.messages.publish({ topicId: topic.id, from: owner, content: 'burst ' + i });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const last = await json<MemoryStatus>(t, '/api/memory');
+    await until(() => JSON.stringify(pushes.at(-1)?.counts) === JSON.stringify(last.counts), 'the latest status arrives', 4000);
+    assert.ok(pushes.length <= 2, `${pushes.length} pushes for 12 indexed messages`);
+    if (pushes.length === 2) assert.ok(pushes[1]!.at - pushes[0]!.at >= 1900, 'the trailing push waits out the window');
+  } finally {
+    await t.close();
+  }
+});
+
 test('section sources own their signals, source messages and exact item addresses across reloads', async (test) => {
   const directory = testDirectory('section-sources-');
   writeFileSync(join(directory, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['fixture-sections'] }));

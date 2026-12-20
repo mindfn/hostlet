@@ -1083,6 +1083,15 @@ function plugPushed(read, change) {
   plugSet(read, change.items?.[0]);
   return true;
 }
+/* The topics of the plugin reads this page shows: the topic a read belongs to, and the one its query names (the
+   scope its pushed view comes under). Said to the host with the rest of what the page looks at (hlSubscribe). */
+function plugWatchedTopics(topics) {
+  PLUG_CACHE.forEach(function (read) {
+    if (read.topicId) topics.add(read.topicId);
+    const named = read.query ? hlScopeTopic(plugScope(read.query)) : '';
+    if (named) topics.add(named);
+  });
+}
 function plugInvalidate(event, data) {
   const topicId = data.topicId || data.topic?.id || data.turn?.topicId || data.message?.topicId;
   let changed = false;

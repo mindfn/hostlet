@@ -516,7 +516,17 @@ const cardsPlugin: Plugin = {
     const pendingForOwner = (topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => m.to.includes(OWNER_ID) && visibleTo(m.visibility, OWNER_ID));
     /* The cards waiting for the owner, pushed whole as the collection `cards` (the rows GET /api/cards returns). */
-    const sendCards = (items: Message[], client?: string) => push.send('cards', { op: 'replace', items }, client);
+    /* To everyone, the same list as last sent is not sent again (a turn ending or a message deleted elsewhere moves
+       no card); a connection asking for its snapshot always gets it. */
+    let sentCards: string | undefined;
+    const sendCards = (items: Message[], client?: string) => {
+      if (client === undefined) {
+        const json = JSON.stringify(items);
+        if (json === sentCards) return;
+        sentCards = json;
+      }
+      push.send('cards', { op: 'replace', items }, client);
+    };
     ctx.on('push.connected', ({ id }) => sendCards(pendingForOwner(), id));
     ctx.effect(() => sendCards([]));
     if (ctx.runtime.ready) sendCards(pendingForOwner());
@@ -526,13 +536,26 @@ const cardsPlugin: Plugin = {
       for (const { topicId } of hits) if (!ids || ids.has(topicId)) grouped.set(topicId, (grouped.get(topicId) ?? 0) + 1);
       return grouped;
     }));
+    /* A card written, answered or removed anywhere: the cards are pushed again (once per tick), so a page keeps them
+       from this collection alone and needs no message of a topic it does not have open. */
+    let resend = false, alive = true;
+    ctx.effect(() => { alive = false; });
+    const cardsChanged = (topicId: string) => {
+      topics.status.refresh('cards', topicId);
+      if (resend) return;
+      resend = true;
+      queueMicrotask(() => {
+        resend = false;
+        if (alive) sendCards(pendingForOwner());
+      });
+    };
     const refreshCards = ({ message }: { message: Message }) => {
-      if (message.parts.some((part) => part.type === 'card')) topics.status.refresh('cards', message.topicId);
+      if (message.parts.some((part) => part.type === 'card')) cardsChanged(message.topicId);
     };
     ctx.on('message.appended', refreshCards);
     ctx.on('message.changed', refreshCards);
-    ctx.on('message.deleted', ({ topicId }) => topics.status.refresh('cards', topicId));
-    ctx.on('turn.ended', ({ turn }) => topics.status.refresh('cards', turn.topicId));
+    ctx.on('message.deleted', ({ topicId }) => cardsChanged(topicId));
+    ctx.on('turn.ended', ({ turn }) => cardsChanged(turn.topicId));
     ctx.effect(entry.group('cards', '等人答复的选项卡、审批卡和回合里的权限确认'));
     ctx.effect(entry.op({
       name: 'cards.pending',

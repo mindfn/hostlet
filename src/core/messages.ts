@@ -647,13 +647,16 @@ export const messagesPlugin: Plugin = {
     };
     const said = (message: Message) => {
       const event = { message: messagesOut(messages, [message])[0]! };
-      if (visibleTo(message.visibility, OWNER_ID)) push.send('message.appended', event);
+      /* Elsewhere a page needs only that the topic moved (its place in the side column). */
+      if (visibleTo(message.visibility, OWNER_ID)) push.send('message.appended', event, undefined, {
+        topic: message.topicId, light: { message: { id: message.id, topicId: message.topicId, createdAt: message.createdAt } },
+      });
       ctx.runtime.emit('message.appended', event);
       return message;
     };
     const revised = (message: Message, tell: string[] = []) => {
       const event = { message: messagesOut(messages, [message])[0]!, tell };
-      if (visibleTo(message.visibility, OWNER_ID)) push.send('message.changed', event);
+      if (visibleTo(message.visibility, OWNER_ID)) push.send('message.changed', event, undefined, { topic: message.topicId });
       ctx.runtime.emit('message.changed', event);
       return message;
     };
@@ -888,7 +891,7 @@ export const messagesPlugin: Plugin = {
     const notifyReads = (topicId: string, sourceIds: Iterable<string>) => {
       const current = queryReceipts(topicId, sourceIds, OWNER_ID, true);
       if (!current.size) return;
-      push.send('message.reads', { topicId, receipts: Object.fromEntries(current) });
+      push.send('message.reads', { topicId, receipts: Object.fromEntries(current) }, undefined, { topic: topicId });
     };
     const messages: Messages = {
       ...publicHistory,
