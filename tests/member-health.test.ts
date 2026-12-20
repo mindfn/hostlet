@@ -239,8 +239,9 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.deepEqual(handed.handed, [first.replyId, second.replyId]);
   assert.deepEqual(handed.skipped, []);
   assert.equal((await board()).assignee, pat.id);
-  const sent = t.messages.page(b.id).find((message) => message.content.includes('请从原楼接手') && message.to.includes(pat.id))!;
+  const sent = t.messages.page(b.id).find((message) => message.content.includes('请核对原楼，接手剩余工作') && message.to.includes(pat.id))!;
   assert.ok(sent);
+  assert.doesNotMatch(sent.content, /未完成/);
   assert.equal(sent.from.id, 'member-health');
   assert.deepEqual(sent.to, [pat.id]);
   assert.equal(sent.thread, null);
@@ -445,7 +446,7 @@ test('batch handoff skips work the recipient cannot take and hands the rest', as
   assert.deepEqual(result.handed, [openFailure.replyId]);
   assert.deepEqual(result.skipped.map(({ replyId }) => replyId), [closedFailure.replyId]);
   assert.match(result.skipped[0]!.reason, /无法接手/);
-  assert.ok(t.messages.page(openTopic.id).some((message) => message.to.includes(pat.id) && message.content.includes('请从原楼接手')));
+  assert.ok(t.messages.page(openTopic.id).some((message) => message.to.includes(pat.id) && message.content.includes('请核对原楼，接手剩余工作') && !message.content.includes('未完成')));
   const card = healthCard(t, ann)!;
   assert.doesNotMatch(card.text, /Can hand off/);
   assert.match(card.text, /Cannot hand off/);
@@ -556,7 +557,7 @@ test('handoff with pause hands ordinary work, pauses valid remaining plans, and 
   assert.equal(t.members.get(ann.id)?.enabled, false);
   assert.equal(healthCard(t, ann), undefined);
 
-  assert.equal(t.messages.page(taskTopic.id).some((message) => message.to.includes(bob.id) && message.content.includes('请从原楼接手')), true);
+  assert.equal(t.messages.page(taskTopic.id).some((message) => message.to.includes(bob.id) && message.content.includes('请核对原楼，接手剩余工作') && !message.content.includes('未完成')), true);
   assert.equal(t.messages.page(taskTopic.id).some((message) => message.content.includes('Ann 已暂停')), false);
   const planPause = t.messages.page(planTopic.id).find((message) => message.from.id === 'member-health' && message.content.includes('Ann 已暂停'))!;
   assert.ok(planPause);
@@ -625,12 +626,12 @@ test('a stale handoff with pause cannot disable the member or cancel a queued re
   await until(() => t.a2a.live(topic.id).length === 1, 'an active turn to hold the retry');
   const queued = await api<{ queued: { turnId: string } }>(t, 'POST', '/api/topics/' + topic.id + '/turns/' + first.replyId + '/retry', { turnId: first.id });
   assert.equal(queued.queued.turnId, first.id);
-  const handoffsBefore = t.messages.page(topic.id).filter((message) => message.content.includes('请从原楼接手')).length;
+  const handoffsBefore = t.messages.page(topic.id).filter((message) => message.from.id === 'member-health').length;
   const result = await api<{ error?: string }>(t, 'POST', workPath(ann) + '/handoff', staleRequest, 409);
   assert.match(result.error ?? '', /已处理或已有新的尝试/);
   assert.equal(t.members.get(ann.id)?.enabled, true);
   assert.deepEqual(t.a2a.queuedRetries(topic.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [{ replyId: first.replyId, turnId: first.id }]);
-  assert.equal(t.messages.page(topic.id).filter((message) => message.content.includes('请从原楼接手')).length, handoffsBefore);
+  assert.equal(t.messages.page(topic.id).filter((message) => message.from.id === 'member-health').length, handoffsBefore);
 });
 
 test('a handoff with pause is stale when any listed attempt is already queued', async (ctx) => {
@@ -886,4 +887,221 @@ test('manually deleting or clearing a member-health notice hides the card withou
   t.topics.update(topic.id, { title: 'After clear all' });
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(healthCard(t, bob), undefined);
+});
+
+test('handoff includes verifiable done plan state and latest visible floor receipt without asserting unfinished or auto-clearing', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Completed before handoff' });
+  const floor = say(t, topic, ann, { threadable: true });
+  const failed = await failure(t, topic, ann);
+
+  // Another member takes over the same floor, registers a plan on it, and closes it with a receipt.
+  const plan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
+    title: 'Fix prompt wording', message: floor.id, state: 'doing', at: topic.id,
+  });
+  const receipt = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: floor.id,
+    content: '已合入并热载验证通过，规划已结项。',
+  });
+  await api(t, 'PATCH', '/api/plans/' + plan.id, { state: 'done', where: receipt.id });
+
+  // Old failure stays pending until the owner explicitly acts (never auto-cleared from stale state).
+  const card = healthCard(t, ann, failed.replyId);
+  assert.ok(card, 'member-health does not auto-clear an unlinked failure when another plan closes');
+
+  const res = await api<{ handed: string[]; skipped: unknown[] }>(t, 'POST', workPath(ann) + '/handoff', {
+    attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: bob.id,
+  });
+  assert.deepEqual(res.handed, [failed.replyId]);
+  assert.deepEqual(res.skipped, []);
+
+  const sent = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(bob.id))!;
+  assert.ok(sent);
+  assert.doesNotMatch(sent.content, /未完成/);
+  assert.match(sent.content, /执行前请先复查/);
+  assert.match(sent.content, new RegExp(floor.id));
+  assert.match(sent.content, new RegExp(`plans/${plan.id}`));
+  assert.match(sent.content, /已做完/);
+  assert.match(sent.content, new RegExp(`回执：\\[#${receipt.seq}\\]\\(#chat-${topic.id}/${receipt.id}\\)`));
+  assert.match(sent.content, new RegExp(`最近可见回执：Pat \\[#${receipt.seq}\\]\\(#chat-${topic.id}/${receipt.id}\\)`));
+  assert.match(sent.content, /已合入并热载验证通过/);
+});
+
+test('handoff distinguishes follow-up tasks without reliable association from floors with newer receipts', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const lee = save(t, 'Lee', 'claude', 'provider');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Follow-up floor states' });
+
+  // An older closed plan on the floor must not be falsely attached to a brand-new follow-up task.
+  const floor = t.messages.publish({ topicId: topic.id, from: owner, content: 'Long-running thread', threadable: true });
+  const oldPlan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
+    title: 'Old finished work', message: floor.id,
+  });
+  await api(t, 'POST', '/api/plans/' + oldPlan.id + '/start', { topic: topic.id, member: pat.id });
+  const oldReceipt = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: floor.id,
+    content: 'Old work done',
+  });
+  await api(t, 'PATCH', '/api/plans/' + oldPlan.id, { state: 'done', where: oldReceipt.id });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  // New follow-up task with no newer receipt and no associated plan -> fallback wording with floor + task link.
+  const followUp1 = t.a2a.send({
+    topicId: topic.id, from: owner, replyTo: floor.id, content: 'New follow-up task one', targets: [ann.id],
+  }).message;
+  const fail1 = await failure(t, topic, ann);
+  await api(t, 'POST', workPath(ann) + '/handoff', {
+    attempts: [{ replyId: fail1.replyId, turnId: fail1.id }], to: pat.id,
+  });
+  const sent1 = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
+  assert.ok(sent1);
+  assert.match(sent1.content, /请核对原楼，接手剩余工作/);
+  assert.match(sent1.content, /执行前请先复查/);
+  assert.doesNotMatch(sent1.content, /未完成/);
+  assert.match(sent1.content, new RegExp(floor.id));
+  assert.match(sent1.content, new RegExp(followUp1.id));
+  assert.doesNotMatch(sent1.content, new RegExp(oldPlan.id));
+  assert.doesNotMatch(sent1.content, new RegExp(oldReceipt.id));
+
+  // Second follow-up task where a newer completed reply arrives in the floor before handoff.
+  const followUp2 = t.a2a.send({
+    topicId: topic.id, from: owner, replyTo: floor.id, content: 'New follow-up task two', targets: [lee.id],
+  }).message;
+  const fail2 = await failure(t, topic, lee);
+  const latestReply = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: followUp2.id,
+    content: '第二项跟进刚刚处理完毕。',
+  });
+  await api(t, 'POST', workPath(lee) + '/handoff', {
+    attempts: [{ replyId: fail2.replyId, turnId: fail2.id }], to: bob.id,
+  });
+  const sent2 = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(bob.id))!;
+  assert.ok(sent2);
+  assert.doesNotMatch(sent2.content, /未完成/);
+  assert.match(sent2.content, new RegExp(floor.id));
+  assert.match(sent2.content, new RegExp(followUp2.id));
+  assert.match(sent2.content, new RegExp(`最近可见回执：Pat \\[#${latestReply.seq}\\]\\(#chat-${topic.id}/${latestReply.id}\\)`));
+  assert.match(sent2.content, /第二项跟进刚刚处理完毕/);
+});
+
+test('pause handoff preserves waiting reason and verifiable plan state without asserting unfinished', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Pause waiting plan' });
+  t.config.set('settings', 'a2a.defaultMember', bob.id);
+  const floor = say(t, topic, ann, { threadable: true });
+  await failure(t, topic, ann);
+
+  const plan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
+    title: 'Waiting review plan', message: floor.id, state: 'doing', at: topic.id,
+  });
+  await api(t, 'PATCH', '/api/plans/' + plan.id, {
+    waiting: { on: pat.id, why: '等待 Pat 跨系列复核提交' },
+  });
+
+  const card = healthCard(t, ann)!;
+  await api(t, 'POST', workPath(ann) + '/pause', actionBody(card, 0));
+  const pauseMsg = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.content.includes('Ann 已暂停'))!;
+  assert.ok(pauseMsg);
+  assert.doesNotMatch(pauseMsg.content, /未完成/);
+  assert.match(pauseMsg.content, /执行前请先复查/);
+  assert.match(pauseMsg.content, new RegExp(`plans/${plan.id}`));
+  assert.match(pauseMsg.content, /状态：在做/);
+  assert.match(pauseMsg.content, /等 Pat：等待 Pat 跨系列复核提交/);
+  assert.match(pauseMsg.content, /plan_set/);
+});
+
+test('public handoff never leaks restricted receipts, restricted plans, or restricted-topic receipts', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const outsider = t.members.save({ name: 'Outsider', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Public handoff visibility' });
+  const privateTopic = t.topics.create({ title: 'Private topic' });
+  t.topics.update(privateTopic.id, { members: [ann.id] });
+
+  const floor = say(t, topic, ann, { threadable: true });
+  const failed = await failure(t, topic, ann);
+
+  // Restricted replies on the same public floor: one visible only to owner+ann, one visible only to owner+pat.
+  const annSecretReply = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: floor.id,
+    visibility: [owner.id, ann.id], content: 'SECRET_ANN_ONLY_RECEIPT',
+  });
+  const patSecretReply = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: floor.id,
+    visibility: [owner.id, pat.id], content: 'SECRET_PAT_ONLY_RECEIPT',
+  });
+
+  // Publicly anchored plan closed with a receipt inside a restricted topic.
+  const privateReceipt = t.messages.publish({
+    topicId: privateTopic.id, from: owner, content: 'PRIVATE_TOPIC_RECEIPT',
+  });
+  const pubPlan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
+    title: 'Public plan private receipt', message: floor.id, state: 'doing', at: topic.id,
+  });
+  await api(t, 'PATCH', '/api/plans/' + pubPlan.id, { state: 'done', where: privateReceipt.id });
+
+  // Restricted plan owned by a restricted topic (only Ann is a member) executing in this topic must not leak.
+  const secretPlan = await api<Plan>(t, 'POST', '/api/topics/' + privateTopic.id + '/plans', {
+    title: 'SECRET_RESTRICTED_PLAN_TITLE', message: privateReceipt.id,
+  });
+  await api(t, 'POST', '/api/plans/' + secretPlan.id + '/start', { topic: topic.id, member: ann.id });
+  // Also attach a private waiting notice to verify the plan itself never leaks into the public handoff.
+  await api(t, 'PATCH', '/api/plans/' + secretPlan.id, {
+    waiting: { on: owner.id, why: 'SECRET_RESTRICTED_WAIT_REASON' }, where: privateReceipt.id,
+  });
+
+  await api(t, 'POST', workPath(ann) + '/handoff', {
+    attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: pat.id,
+  });
+  const sent = t.messages.forMember(outsider.id).page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
+  assert.ok(sent, 'public handoff is visible to everyone in the topic');
+  assert.equal(sent.visibility, 'all');
+  assert.match(sent.content, new RegExp(`plans/${pubPlan.id}`));
+  assert.match(sent.content, /已做完/);
+  assert.doesNotMatch(sent.content, new RegExp(privateReceipt.id));
+  assert.doesNotMatch(sent.content, new RegExp(annSecretReply.id));
+  assert.doesNotMatch(sent.content, /SECRET_ANN_ONLY_RECEIPT/);
+  assert.doesNotMatch(sent.content, new RegExp(patSecretReply.id));
+  assert.doesNotMatch(sent.content, /SECRET_PAT_ONLY_RECEIPT/);
+  assert.doesNotMatch(sent.content, new RegExp(secretPlan.id));
+  assert.doesNotMatch(sent.content, /SECRET_RESTRICTED_PLAN_TITLE/);
+});
+
+test('handoff renders English copy when host.lang is en', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await noProbes(t);
+  t.config.set('settings', 'host.lang', 'en');
+  const ann = save(t, 'Ann', 'codex', 'account');
+  const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'English handoff' });
+  const floor = say(t, topic, ann, { threadable: true });
+  const failed = await failure(t, topic, ann);
+
+  await api(t, 'POST', workPath(ann) + '/handoff', {
+    attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: pat.id,
+  });
+  const sent = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
+  assert.ok(sent);
+  assert.match(sent.content, /Please check the original floor and take over any remaining work/);
+  assert.match(sent.content, new RegExp(floor.id));
+  assert.doesNotMatch(sent.content, /[\u4e00-\u9fff]/);
 });

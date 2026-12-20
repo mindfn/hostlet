@@ -42,6 +42,28 @@ const packs = {
     restartAll: '全部再试一次',
     retryResult: '已开始 {started} 条，已排队 {queued} 条，跳过 {skipped} 条。',
     original: '原楼的任务',
+    floor: '原楼',
+    floorPrefix: '原楼：',
+    handoffVerify: '请核对原楼当前状态，如有剩余工作请接手（执行前请先复查最新进展）。',
+    handoffFallback: '请核对原楼，接手剩余工作。执行前请先复查当前状态。',
+    pauseVerify: '{member} 已暂停，请核对原楼当前状态，如有剩余工作请接手（执行前请先复查最新进展）。',
+    pauseFallback: '{member} 已暂停，请核对原楼，接手剩余工作。执行前请先复查当前状态。',
+    pausePlanHint: '如确认需接手且存在未结关联规划，接手后请用 `plan_set` 把承接成员改成自己。',
+    planItem: '关联规划：',
+    planLine: '关联规划：{plan}（{details}）',
+    planStateLabel: '状态：',
+    planStateLater: '记着',
+    planStateDoing: '在做',
+    planStateDone: '已做完',
+    planStateDropped: '不做了',
+    planAssignee: '由 {member} 跟进',
+    planWaitingOn: '等 {member}：{why}',
+    planWaitingCheck: '等外部条件（{label}）：{why}',
+    planReceipt: '回执：',
+    receiptFallback: '查看回执',
+    planReason: '原因：{why}',
+    receiptLine: '最近可见回执：{sender} {link}',
+    receiptLineExcerpt: '最近可见回执：{sender} {link}（{excerpt}）',
     stale: '这次失败已处理或已有新的尝试。请刷新后再操作。',
     ineligible: '这个成员无法接手该任务，或无法查看原任务出处。',
   },
@@ -67,6 +89,28 @@ const packs = {
     restartAll: 'Try all again',
     retryResult: 'Started {started}, queued {queued}, skipped {skipped}.',
     original: 'Original work',
+    floor: 'Original floor',
+    floorPrefix: 'Original floor: ',
+    handoffVerify: 'Please check the current state of the original floor and take over any remaining work (verify the latest progress before acting).',
+    handoffFallback: 'Please check the original floor and take over any remaining work. Verify the current state before acting.',
+    pauseVerify: '{member} was paused. Please check the current state of the original floor and take over any remaining work (verify the latest progress before acting).',
+    pauseFallback: '{member} was paused. Please check the original floor and take over any remaining work. Verify the current state before acting.',
+    pausePlanHint: 'If you confirm there is an open associated plan to take over, update its assignee with `plan_set`.',
+    planItem: 'Associated plan: ',
+    planLine: 'Associated plan: {plan} ({details})',
+    planStateLabel: 'status: ',
+    planStateLater: 'later',
+    planStateDoing: 'in progress',
+    planStateDone: 'done',
+    planStateDropped: 'dropped',
+    planAssignee: 'assignee: {member}',
+    planWaitingOn: 'waiting on {member}: {why}',
+    planWaitingCheck: 'waiting on external check ({label}): {why}',
+    planReceipt: 'receipt: ',
+    receiptFallback: 'view receipt',
+    planReason: 'reason: {why}',
+    receiptLine: 'Latest visible receipt: {sender} {link}',
+    receiptLineExcerpt: 'Latest visible receipt: {sender} {link} ({excerpt})',
     stale: 'This failure was handled or has a newer attempt. Refresh before continuing.',
     ineligible: 'This member cannot take the work or cannot see the original request.',
   },
@@ -79,6 +123,22 @@ type PendingRef = Reference & { dismissed?: true };
 type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Member; issue: Issue };
 type Selection = { active: Active; plan?: RelatedPlan };
 type Snapshot = { active: Active; plans: RelatedPlan[]; sources: Message[]; visibility: Message['visibility'] };
+type PlanStep = { at: number; by: string; what: string; where?: string; why?: string; member?: string; waitingOn?: string };
+type PlanWait =
+  | { on: string; why: string; where?: string }
+  | { check: { op: string; label?: string }; why: string; where?: string };
+type ListedPlan = {
+  id: string;
+  title: string;
+  state: 'later' | 'doing' | 'done' | 'dropped';
+  topicId: string;
+  at?: string;
+  assignee?: string;
+  from: { message?: string; doc?: { resource: string; section?: string } };
+  waiting?: PlanWait;
+  trail: PlanStep[];
+};
+type HandoffContext = { floor?: Message; plans: ListedPlan[]; receipt?: Message };
 
 export default function memberHealthPlugin(home: Home): Plugin {
   return {
@@ -127,6 +187,187 @@ export default function memberHealthPlugin(home: Home): Plugin {
       };
       const label = (key: keyof typeof packs.zh) => ({ label: text(key), labelI18n: msg(key) });
       const save = () => writeDocuments(home, [{ path: file, value: [...pending.values()] }]);
+      const isPublic = (visibility: Message['visibility']) => visibility === undefined || visibility === 'all';
+      const visibleToScope = (messageVisibility: Message['visibility'], targetVisibility: Message['visibility'], viewerId?: string): boolean => {
+        if (viewerId && !isPublic(messageVisibility) && !(Array.isArray(messageVisibility) && messageVisibility.includes(viewerId))) return false;
+        if (isPublic(messageVisibility)) return true;
+        if (!Array.isArray(messageVisibility) || isPublic(targetVisibility)) return false;
+        return Array.isArray(targetVisibility) && targetVisibility.every((memberId) => messageVisibility.includes(memberId));
+      };
+      const topicReadableToScope = (topicId: string, currentTopicId: string, targetVisibility: Message['visibility'], viewerId?: string): boolean => {
+        const topic = topics.get(topicId);
+        if (!topic || topic.deletedAt !== null) return false;
+        if (viewerId && !a2a.worksIn(topicId, viewerId)) return false;
+        if (topicId === currentTopicId || !Array.isArray(topic.members)) return true;
+        if (isPublic(targetVisibility)) {
+          const current = topics.get(currentTopicId);
+          return Array.isArray(current?.members) && current.members.every((memberId) => topic.members!.includes(memberId));
+        }
+        return Array.isArray(targetVisibility) && targetVisibility.every((memberId) => memberId === OWNER_ID || a2a.worksIn(topicId, memberId));
+      };
+      const parseChatAddress = (addr?: string): { topicId: string; messageId: string } | undefined => {
+        if (!addr?.startsWith('chat-')) return;
+        const slash = addr.indexOf('/');
+        if (slash <= 5 || slash >= addr.length - 1) return;
+        return { topicId: addr.slice(5, slash), messageId: addr.slice(slash + 1) };
+      };
+      const visibleMessageAt = (currentTopicId: string, addr: string | undefined, targetVisibility: Message['visibility'], viewerId?: string): Message | undefined => {
+        const parsed = parseChatAddress(addr);
+        if (!parsed || !topicReadableToScope(parsed.topicId, currentTopicId, targetVisibility, viewerId)) return;
+        const message = ownerHistory.get(parsed.messageId);
+        if (!message || message.topicId !== parsed.topicId) return;
+        return visibleToScope(message.visibility, targetVisibility, viewerId) ? message : undefined;
+      };
+      const visibleTopicMessage = (topicId: string, messageId: string | undefined, targetVisibility: Message['visibility'], viewerId?: string): Message | undefined => {
+        if (!messageId) return;
+        const message = ownerHistory.get(messageId);
+        if (!message || message.topicId !== topicId) return;
+        return visibleToScope(message.visibility, targetVisibility, viewerId) ? message : undefined;
+      };
+      const hasVisibleBody = (message: Message) =>
+        message.content.trim().length > 0 || message.parts.some((part) => part.type !== 'reference');
+      const floorOf = (active: Active, sources: Message[], targetVisibility: Message['visibility'], viewerId?: string): Message | undefined => {
+        const floorId = active.reply.thread ?? (() => {
+          const roots = [...new Set(sources.map((source) => source.thread ?? source.id))];
+          return roots.length === 1 ? roots[0] : undefined;
+        })();
+        return visibleTopicMessage(active.ref.topicId, floorId, targetVisibility, viewerId);
+      };
+      const latestVisibleReceipt = (
+        active: Active, sources: Message[], floor: Message | undefined, targetVisibility: Message['visibility'], viewerId?: string,
+      ): Message | undefined => {
+        if (!floor) return;
+        const sourceIds = new Set(sources.map((source) => source.id));
+        const baselineSeq = sources.reduce((max, source) => Math.max(max, source.seq ?? 0), 0) || (active.reply.seq ?? 0);
+        const reader = viewerId ? messages.forMember(viewerId) : ownerHistory;
+        let before = messages.lastSeq(active.ref.topicId) + 1;
+        for (;;) {
+          const page = reader.page(active.ref.topicId, { thread: floor.id, before, limit: 200 });
+          if (!page.length) return;
+          for (let index = page.length - 1; index >= 0; index--) {
+            const candidate = page[index]!;
+            if (candidate.seq === null || candidate.seq <= baselineSeq) return;
+            if (candidate.id === active.reply.id || sourceIds.has(candidate.id) || candidate.from.id === notifier.sender.id) continue;
+            if (candidate.status === 'failed' || candidate.status === 'canceled' || candidate.status === 'processing') continue;
+            if (!hasVisibleBody(candidate)) continue;
+            if (!visibleToScope(candidate.visibility, targetVisibility, viewerId)) continue;
+            return candidate;
+          }
+          const firstSeq = page[0]!.seq;
+          if (page.length < 200 || firstSeq === null || firstSeq <= baselineSeq || firstSeq >= before) return;
+          before = firstSeq;
+        }
+      };
+      const loadTopicPlans = async (topicId: string, cache: Map<string, ListedPlan[]>, viewer?: Member): Promise<ListedPlan[]> => {
+        if (!ctx.when('plans')) return [];
+        const key = topicId + ':' + (viewer?.id ?? OWNER_ID);
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const listed = await entry.invoke(
+          'plans.list', { topic: topicId, closed: true }, viewer ? { member: viewer, topicId } : undefined,
+        ) as ListedPlan[];
+        cache.set(key, listed);
+        return listed;
+      };
+      const verifiablePlans = (
+        active: Active, sources: Message[], floor: Message | undefined, knownPlanIds: ReadonlySet<string>,
+        topicPlans: readonly ListedPlan[], targetVisibility: Message['visibility'], viewerId?: string,
+      ): ListedPlan[] => {
+        const topicId = active.ref.topicId;
+        const directIds = new Set<string>([
+          ...sources.map((source) => source.id), active.reply.id, ...(active.reply.replyTo ? [active.reply.replyTo] : []),
+        ]);
+        const earliestSourceAt = sources.reduce((min, source) => Math.min(min, source.createdAt), active.reply.createdAt);
+        const matched: ListedPlan[] = [];
+        for (const plan of topicPlans) {
+          if (!topicReadableToScope(plan.topicId, topicId, targetVisibility, viewerId)) continue;
+          const anchors = [
+            visibleMessageAt(topicId, plan.from.message, targetVisibility, viewerId),
+            ...plan.trail.map((step) => visibleMessageAt(topicId, step.where, targetVisibility, viewerId)),
+            visibleMessageAt(topicId, plan.waiting?.where, targetVisibility, viewerId),
+          ].filter((message): message is Message => !!message && message.topicId === topicId);
+          const known = knownPlanIds.has(plan.id);
+          const direct = anchors.some((message) => directIds.has(message.id));
+          const named = sources.some((source) => source.content.includes('#plans/' + plan.id) || source.content.includes(plan.id));
+          const onFloor = !!floor && anchors.some((message) => (message.thread ?? message.id) === floor.id);
+          const relevantOnFloor = onFloor && (
+            plan.state === 'doing' || plan.state === 'later' || (plan.trail.at(-1)?.at ?? 0) >= earliestSourceAt
+          );
+          if (known || direct || named || relevantOnFloor) matched.push(plan);
+        }
+        matched.sort((left, right) => Number(knownPlanIds.has(right.id)) - Number(knownPlanIds.has(left.id)));
+        return matched;
+      };
+      const formatExcerpt = (message: Message): string => {
+        const raw = message.content.trim() || message.parts.find((part) => part.type === 'card')?.title?.trim() || '';
+        if (!raw) return '';
+        const oneLine = raw.replace(/\u2063/g, '').replace(/\s+/g, ' ').trim();
+        const chars = [...oneLine];
+        return md(chars.length > 60 ? chars.slice(0, 60).join('') + '…' : oneLine);
+      };
+      const receiptLabel = (message: Message) => message.seq !== null ? '#' + message.seq : text('receiptFallback');
+      const planStateKey = { later: 'planStateLater', doing: 'planStateDoing', done: 'planStateDone', dropped: 'planStateDropped' } as const;
+      const formatPlanLine = (plan: ListedPlan, currentTopicId: string, targetVisibility: Message['visibility'], viewerId?: string): string => {
+        const details = [text('planStateLabel') + text(planStateKey[plan.state])];
+        if (plan.state === 'doing') {
+          if (plan.assignee) details.push(text('planAssignee', { member: md(members.get(plan.assignee)?.name ?? plan.assignee) }));
+          if (plan.waiting && (!plan.waiting.where || visibleMessageAt(currentTopicId, plan.waiting.where, targetVisibility, viewerId))) {
+            if ('on' in plan.waiting) {
+              details.push(text('planWaitingOn', {
+                member: md(members.get(plan.waiting.on)?.name ?? plan.waiting.on),
+                why: md(plan.waiting.why),
+              }));
+            } else {
+              details.push(text('planWaitingCheck', {
+                label: md(plan.waiting.check.label || plan.waiting.check.op),
+                why: md(plan.waiting.why),
+              }));
+            }
+          }
+        } else if (plan.state === 'done') {
+          const doneStep = plan.trail.findLast((step) => step.what === 'done');
+          const receipt = visibleMessageAt(currentTopicId, doneStep?.where, targetVisibility, viewerId);
+          if (receipt) details.push(text('planReceipt') + link(receiptLabel(receipt), address.message(receipt.topicId, receipt.id)));
+        } else if (plan.state === 'dropped') {
+          const droppedStep = plan.trail.findLast((step) => step.what === 'dropped');
+          const receipt = droppedStep?.where ? visibleMessageAt(currentTopicId, droppedStep.where, targetVisibility, viewerId) : undefined;
+          if (droppedStep?.why && (!droppedStep.where || receipt)) details.push(text('planReason', { why: md(droppedStep.why) }));
+          if (receipt) details.push(text('planReceipt') + link(receiptLabel(receipt), address.message(receipt.topicId, receipt.id)));
+        }
+        return '- ' + text('planLine', {
+          plan: link(plan.title, address.item('plans', plan.id)),
+          details: details.join(' · '),
+        });
+      };
+      const formatReceiptLine = (receipt: Message): string => {
+        const sender = receipt.from.kind === 'member' ? (members.get(receipt.from.id)?.name ?? receipt.from.id) : receipt.from.id;
+        const excerpt = formatExcerpt(receipt);
+        const target = link(receiptLabel(receipt), address.message(receipt.topicId, receipt.id));
+        return '- ' + (excerpt
+          ? text('receiptLineExcerpt', { sender: md(sender), link: target, excerpt })
+          : text('receiptLine', { sender: md(sender), link: target }));
+      };
+      const formatFloorAndSourceLines = (floor: Message | undefined, sources: readonly Message[]): string[] => {
+        const lines: string[] = [];
+        const hasFloorInSources = !!floor && sources.some((source) => source.id === floor.id);
+        if (floor && !hasFloorInSources) lines.push('- ' + text('floorPrefix') + link(text('floor'), address.message(floor.topicId, floor.id)));
+        for (const source of sources) {
+          const prefix = floor && source.id === floor.id ? text('floorPrefix') : '';
+          lines.push('- ' + prefix + link(text('original'), address.message(source.topicId, source.id)));
+        }
+        return lines;
+      };
+      const contextForAttempt = async (
+        active: Active, sources: Message[], knownPlanIds: ReadonlySet<string>,
+        targetVisibility: Message['visibility'], planCache: Map<string, ListedPlan[]>, viewer?: Member,
+      ): Promise<HandoffContext> => {
+        const viewerId = viewer?.id;
+        const floor = floorOf(active, sources, targetVisibility, viewerId);
+        const topicPlans = await loadTopicPlans(active.ref.topicId, planCache, viewer);
+        const plans = verifiablePlans(active, sources, floor, knownPlanIds, topicPlans, targetVisibility, viewerId);
+        const receipt = latestVisibleReceipt(active, sources, floor, targetVisibility, viewerId);
+        return { ...(floor ? { floor } : {}), plans, ...(receipt ? { receipt } : {}) };
+      };
 
       function sourceFor(active: Active, replacement: string) {
         const seen = messages.forMember(replacement);
@@ -172,8 +413,9 @@ export default function memberHealthPlugin(home: Home): Plugin {
             const source = plan.sourceMessageId ? ownerHistory.get(plan.sourceMessageId) : undefined;
             return source ? [source] : [];
           });
+          const floor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
           const allVisible = (message: Message) => message.visibility === undefined || message.visibility === 'all';
-          const visibility = [active.reply, ...sources, ...planSources].every(allVisible) ? 'all' as const : active.reply.visibility;
+          const visibility = [active.reply, ...sources, ...planSources, ...(floor ? [floor] : [])].every(allVisible) ? 'all' as const : active.reply.visibility;
           return [{ active, plans, sources, visibility }];
         });
       };
@@ -281,7 +523,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         ctx.runtime.emit('memberHealth.changed', { memberId });
       }
 
-      function pauseMember(memberId: string, attempts?: Attempt[]) {
+      async function pauseMember(memberId: string, attempts?: Attempt[]) {
         const items = snapshotsOf(memberId, attempts);
         const member = members.get(memberId);
         if (!member?.adapter) throw stale();
@@ -297,20 +539,35 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (!group) groups.set(key, group = { topicId, ...(thread ? { thread } : {}), visibility: item.visibility, items: [] });
           group.items.push(item);
         }
+        const planCache = new Map<string, ListedPlan[]>();
         const feedback = [text('paused', { member: member.name })];
         for (const group of groups.values()) {
-          const lines = [member.name + ' 已暂停，请从原楼接手这些未完成的工作。'];
-          for (const item of group.items) {
-            const links = [
-              ...item.sources.map((source) => link(text('original'), address.message(source.topicId, source.id))),
-              ...item.plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
-            ];
-            if (links.length) lines.push('- ' + links.join(' · '));
+          const contexts = await Promise.all(group.items.map((item) => contextForAttempt(
+            item.active, item.sources, new Set(item.plans.map((plan) => plan.id)), group.visibility, planCache,
+          )));
+          const visibleFloor = group.thread ? visibleTopicMessage(group.topicId, group.thread, group.visibility) : undefined;
+          const seenSources = new Map<string, Message>();
+          const seenPlans = new Map<string, ListedPlan>();
+          const seenReceipts = new Map<string, Message>();
+          let groupFloor = visibleFloor;
+          for (const [index, item] of group.items.entries()) {
+            const detail = contexts[index]!;
+            if (!groupFloor && detail.floor) groupFloor = detail.floor;
+            for (const source of item.sources) if (!seenSources.has(source.id)) seenSources.set(source.id, source);
+            for (const plan of detail.plans) if (!seenPlans.has(plan.id)) seenPlans.set(plan.id, plan);
+            if (detail.receipt && !seenReceipts.has(detail.receipt.id)) seenReceipts.set(detail.receipt.id, detail.receipt);
           }
-          lines.push('接手后请用 `plan_set` 把关联规划的承接成员改成自己。');
+          const hasVerifiableContext = seenPlans.size > 0 || seenReceipts.size > 0;
+          const lines = [text(hasVerifiableContext ? 'pauseVerify' : 'pauseFallback', { member: member.name }), ''];
+          lines.push(...formatFloorAndSourceLines(groupFloor, [...seenSources.values()]));
+          for (const plan of seenPlans.values()) lines.push(formatPlanLine(plan, group.topicId, group.visibility));
+          for (const receipt of [...seenReceipts.values()].sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0))) {
+            lines.push(formatReceiptLine(receipt));
+          }
+          lines.push('', text('pausePlanHint'));
           const { message } = a2a.send({
             topicId: group.topicId, from: notifier.sender,
-            ...(group.thread ? { fromThread: group.thread } : {}),
+            ...(visibleFloor ? { fromThread: visibleFloor.id } : {}),
             ...(group.visibility !== undefined ? { visibility: group.visibility } : {}),
             content: lines.join('\n'),
           });
@@ -385,6 +642,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
             else skipped.push({ replyId: attempt.replyId, reason: text('stale') });
           }
           const handed: string[] = [];
+          const planCache = new Map<string, ListedPlan[]>();
+          const recipientMember = members.get(to);
           for (const selection of selectionsFor(refs)) {
             const { active, plan } = selection;
             const replyId = active.ref.replyId;
@@ -403,12 +662,25 @@ export default function memberHealthPlugin(home: Home): Plugin {
                 await entry.invoke('plans.set', { id: plan.id, member: to });
               } else {
                 const sources = sourceFor(active, to);
+                const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
+                const visibility: Message['visibility'] = sources.every((source) => isPublic(source.visibility))
+                  && isPublic(active.reply.visibility)
+                  && (!threadFloor || isPublic(threadFloor.visibility)) ? 'all' : [OWNER_ID, to];
+                const context = await contextForAttempt(active, sources, new Set(), visibility, planCache, recipientMember);
+                const hasVerifiableContext = context.plans.length > 0 || !!context.receipt;
+                const lines = [
+                  text(hasVerifiableContext ? 'handoffVerify' : 'handoffFallback'),
+                  '',
+                  ...formatFloorAndSourceLines(context.floor, sources),
+                  ...context.plans.map((one) => formatPlanLine(one, active.ref.topicId, visibility, to)),
+                  ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
+                ];
+                const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
                 a2a.send({
                   topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
-                  ...(active.reply.thread ? { fromThread: active.reply.thread } : {}),
-                  visibility: sources.every((source) => source.visibility === undefined || source.visibility === 'all')
-                    && (active.reply.visibility === undefined || active.reply.visibility === 'all') ? 'all' : [OWNER_ID, to],
-                  content: '请从原楼接手这项未完成的工作。\n\n' + sources.map((source) => '- ' + link(text('original'), address.message(source.topicId, source.id))).join('\n'),
+                  ...(fromThread ? { fromThread } : {}),
+                  visibility,
+                  content: lines.join('\n'),
                 });
                 pending.delete(replyId);
               }
@@ -423,7 +695,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           publish(memberId, true);
           let feedback = text('handoffResult', { member: members.get(to)?.name ?? to, handed: handed.length, skipped: skipped.length });
           // Pause hands over only what the owner confirmed, never a failure they had already dismissed.
-          if (pause) feedback += ' ' + pauseMember(memberId, current ?? attempts).feedback;
+          if (pause) feedback += ' ' + (await pauseMember(memberId, current ?? attempts)).feedback;
           return { handed, skipped, feedback };
         },
       }));
