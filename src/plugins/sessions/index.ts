@@ -109,7 +109,10 @@ export const sessionsPlugin: Plugin = {
       const seq = ++findSeq;
       latestFind.set(topicId, { seq, memberId });
       const sessions = await instances.sessions(memberId, cwd);
-      if (latestFind.get(topicId)?.seq === seq) found.set(topicId, { memberId, cwd, at: Date.now(), sessions });
+      if (latestFind.get(topicId)?.seq === seq) {
+        found.set(topicId, { memberId, cwd, at: Date.now(), sessions });
+        sessionViews.sync();
+      }
       return { cwd, sessions };
     };
     const adopt = async (topicId: string, memberId: string, sessionId: string) => {
@@ -118,6 +121,7 @@ export const sessionsPlugin: Plugin = {
       const taken = await instances.adopt(topicId, memberId, sessionId);
       if (found.get(topicId)?.memberId === memberId) found.delete(topicId);
       if (latestFind.get(topicId)?.memberId === memberId) latestFind.delete(topicId);
+      sessionViews.sync();
       messages.publish({
         topicId, from: { kind: 'system', id: '会话' },
         content: [
@@ -140,7 +144,16 @@ export const sessionsPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'instances.sessions_list', about: '查看能接上已有会话的成员在这个主题的当前会话及最近找到的会话。',
       input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/sessions'], topic: 'id',
-      run({ id }: { id: string }) {
+      async run({ id }: { id: string }) {
+        need(id);
+        return (await sessionViews.read(id))[0];
+      },
+    }));
+    /* A topic's adoptable sessions are pushed per topic as the query returns them: who can adopt (members, plugins),
+       their current session (turns), the topic's folders, and what was last looked for there. */
+    const sessionViews = ctx.get('push').scoped('topic.sessions', { list: (topicId) => topics.get(topicId) && !topics.get(topicId)!.deletedAt ? [sessionsView(topicId)] : [] });
+    for (const event of ['members.changed', 'plugin.changed', 'topic.updated', 'sessions.changed', 'turn.started', 'turn.ended'] as const) ctx.on(event, () => sessionViews.sync());
+    function sessionsView(id: string) {
         const topic = need(id);
         const who = able();
         const looked = found.get(topic.id);
@@ -159,8 +172,7 @@ export const sessionsPlugin: Plugin = {
             },
           } : {}),
         };
-      },
-    }));
+    }
     ctx.effect(entry.op({
       name: 'instances.session_find', about: '列出成员的客户端在指定目录下已有的会话。',
       input: object({ id, memberId, cwd: { type: 'string', description: '要查找的目录的完整路径' } }, ['id', 'memberId', 'cwd']),
@@ -176,7 +188,7 @@ export const sessionsPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'instances.session_found_clear', about: '收起这个主题里上次找到的会话列表。',
       input: object({ id }, ['id']), http: ['DELETE', '/api/topics/:id/sessions/found'],
-      run({ id }) { latestFind.delete(id); found.delete(id); },
+      run({ id }) { latestFind.delete(id); found.delete(id); sessionViews.sync(); },
     }));
   },
 };

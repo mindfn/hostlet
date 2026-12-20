@@ -9755,6 +9755,44 @@ test('execution declares separate trajectory, message, stop, seal, and schedule 
   assert.equal(nav.run(`pdlPluginRejects(${sessionFragment}, 'sessions').length`), 0);
 });
 
+/** The host's `topic.sessions` resource as the sessions view sees it: read once per topic, then kept by pushes (a push
+    for a topic nobody read is dropped, as on the page). */
+function sessionViewsFake() {
+  let spec: { read: (topicId: string) => Promise<unknown[]> } | null = null;
+  const held = new Map<string, unknown>();
+  const reading = new Map<string, Promise<void>>();
+  const listeners: Array<(items: unknown[], change: unknown, scope: string) => void> = [];
+  const notify = (scope: string) => listeners.forEach((fn) => fn([held.get(scope)], { op: 'replace' }, scope));
+  const handle = {
+    hold() {},
+    on(fn: (items: unknown[], change: unknown, scope: string) => void) { listeners.push(fn); },
+    list(scope: string) { return held.has(scope) ? [held.get(scope)] : []; },
+    load(scope: string) {
+      if (held.has(scope)) return Promise.resolve();
+      if (!reading.has(scope)) {
+        reading.set(scope, Promise.resolve(spec!.read(scope)).then((items) => {
+          reading.delete(scope);
+          held.set(scope, items[0]);
+          notify(scope);
+        }, (err) => { reading.delete(scope); throw err; }));
+      }
+      return reading.get(scope)!;
+    },
+  };
+  return {
+    resource(name: string, next: typeof spec) {
+      assert.equal(name, 'topic.sessions');
+      spec = next;
+      return handle;
+    },
+    push(scope: string, view: unknown) {
+      if (!held.has(scope)) return;
+      held.set(scope, structuredClone(view));
+      notify(scope);
+    },
+  };
+}
+
 test('sessions execution section collapses into one button and runs search and ID adoption in its dialog', async () => {
   const viewPath = '../src/plugins/sessions/console/view.mjs';
   const sessionsViewMod = await import(viewPath) as { default: (ui: Record<string, unknown>) => any };
@@ -9780,6 +9818,8 @@ test('sessions execution section collapses into one button and runs search and I
     g.menuAnchor = () => { menuAnchorCalls++; };
     g.hlDirPick = (_title: string, cb: (p: string) => void) => cb('/picked/dir');
     g.document = { getElementById: () => null };
+    const views = sessionViewsFake();
+    const pushView = () => views.push('top_one', statePayload);
 
     let statePayload: Record<string, unknown> = {
       members: [
@@ -9802,6 +9842,7 @@ test('sessions execution section collapses into one button and runs search and I
             : [],
         },
       };
+      pushView();
       return { cwd: last.cwd, sessions: (statePayload.found as { sessions: unknown[] }).sessions };
     };
     replies['POST /api/topics/top_one/sessions/adopt'] = () => {
@@ -9812,10 +9853,12 @@ test('sessions execution section collapses into one button and runs search and I
           m.id === last.memberId ? { ...m, sessionId: last.sessionId } : m),
         dirs: statePayload.dirs,
       };
+      pushView();
       return { sessionId: last.sessionId };
     };
     replies['DELETE /api/topics/top_one/sessions/found'] = () => {
       delete statePayload.found;
+      pushView();
       return {};
     };
 
@@ -9832,6 +9875,7 @@ test('sessions execution section collapses into one button and runs search and I
       clearPop: (name: string) => { delete S.popOn[name]; },
       openMenu: (items: unknown) => { S.menu = { items }; menuAnchorCalls++; },
       pickDirectory: (_title: string, cb: (p: string) => void) => cb('/picked/dir'),
+      resource: views.resource,
       request: async (method: string, path: string, body?: unknown) => {
         requests.push({ method, path, body });
         const handler = replies[`${method} ${path}`];
@@ -9889,10 +9933,12 @@ test('sessions execution section collapses into one button and runs search and I
     ui.actions.hlSessOpen();
     assert.match(ui.models.hlSessionsAdopt().memberHint, /ext-1/);
 
-    // Pushed participants carry each member's current session: it is patched in without reading the sessions again.
+    // A member's session changed elsewhere comes pushed with the topic's view, without reading the sessions again;
+    // a push for another topic is not taken.
     const readsBefore = requests.filter((r) => r.method === 'GET').length;
-    ui.events.participants({ op: 'replace', scope: 'top_two', items: [{ memberId: 'm1', sessionId: 'elsewhere' }] });
-    ui.events.participants({ op: 'replace', scope: 'top_one', items: [{ memberId: 'm1', sessionId: null }, { memberId: 'm2', sessionId: 'sess-existing' }] });
+    views.push('top_two', { members: [{ id: 'm1', name: 'Dex', sessionId: 'elsewhere' }], dirs: [] });
+    statePayload = { ...statePayload, members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: 'sess-existing' }] };
+    pushView();
     assert.doesNotMatch(ui.models.hlSessionsAdopt().memberHint, /ext-1/);
     assert.equal(requests.filter((r) => r.method === 'GET').length, readsBefore);
 
@@ -9931,6 +9977,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
       g.render = () => {};
       g.popClose = (name: string) => { delete S.popOn[name]; };
       g.document = { getElementById: () => null };
+      const views = sessionViewsFake();
       const ui = sessionsViewMod.default({
         key: (name: string) => 'plugin:sessions/' + name,
         t: (key: string) => key,
@@ -9942,6 +9989,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         popOpen: (name: string) => { S.popOn[name] = true; },
         closePop: (name: string) => { delete S.popOn[name]; },
         clearPop: (name: string) => { delete S.popOn[name]; },
+        resource: views.resource,
         request: async (method: string, path: string) => {
           calls.push({ method, path });
           if (method !== 'GET') return pending.promise;
@@ -9967,7 +10015,11 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
       ui.inputs.hlSessIdInput({ target: { value: 'draft-b' } });
 
       if (failure) pending.reject(new Error('stale failure'));
-      else pending.resolve({});
+      else {
+        // Topic A's view comes pushed after its operation; the page now shows B and keeps B's dialog.
+        views.push('top_a', { members: [{ id: 'mem_a', name: 'A', sessionId: 'id-a' }], dirs: ['/dir-a'] });
+        pending.resolve({});
+      }
       await inflight;
 
       const dlg = ui.models.hlSessionsAdopt();
@@ -9984,6 +10036,9 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
       const createRoundTripFixture = async () => {
         let found: { memberId: string; cwd: string; sessions: Array<{ id: string }> } | undefined;
         const pending: Array<{ path: string; body: Record<string, string>; resolve: () => void; reject: (err: Error) => void }> = [];
+        const views = sessionViewsFake();
+        const view = () => ({ members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }], dirs: ['/d'], found });
+        let finds = 0;
         const HL = { topic: { id: 'top_same' } };
         const S = { popOn: {} as Record<string, boolean> };
         g.HL = HL;
@@ -10002,24 +10057,26 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
           popOpen: (name: string) => { S.popOn[name] = true; },
           closePop: (name: string) => { delete S.popOn[name]; },
           clearPop: (name: string) => { delete S.popOn[name]; },
+          resource: views.resource,
           request: async (method: string, path: string, body?: Record<string, string>) => {
-            if (method === 'GET') {
-              return {
-                members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }],
-                dirs: ['/d'],
-                found,
-              };
-            }
+            if (method === 'GET') return view();
             const reply = Promise.withResolvers<unknown>();
+            const seq = path.endsWith('/find') ? ++finds : 0;
             pending.push({
               path,
               body: body || {},
               reject: reply.reject,
               resolve() {
+                // As on the host: only the latest lookup in the topic is kept, and what it found comes pushed.
                 if (path.endsWith('/find')) {
-                  found = { memberId: body!.memberId, cwd: body!.cwd, sessions: [{ id: 'found-' + body!.memberId }] };
-                  reply.resolve({ cwd: found.cwd, sessions: found.sessions });
+                  const sessions = [{ id: 'found-' + body!.memberId }];
+                  if (seq === finds) {
+                    found = { memberId: body!.memberId, cwd: body!.cwd, sessions };
+                    views.push('top_same', view());
+                  }
+                  reply.resolve({ cwd: body!.cwd, sessions });
                 } else {
+                  views.push('top_same', view());
                   reply.resolve({ sessionId: body!.sessionId });
                 }
               },
@@ -10103,6 +10160,7 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         closePop: (name: string) => { delete S.popOn[name]; },
         clearPop: (name: string) => { delete S.popOn[name]; },
         pickDirectory: (_title: string, cb: (p: string) => void) => { pickedCb = cb; },
+        resource: sessionViewsFake().resource,
         request: async (method: string, path: string, body?: unknown) => {
           calls.push({ method, path, body });
           return { members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }], dirs: ['/d'] };
