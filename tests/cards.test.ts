@@ -615,7 +615,11 @@ test('the waiting cards are pushed again whenever one is sent, answered or delet
   cards.answer(first.id, 'owner', { rev: 0, picked: ['1'] });
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(pushed.at(-1), [second.id]);
+  const plain = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '无关的话' });
+  t.messages.remove(plain.id, 'owner');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pushed.length, 2, 'deleting a message that moves no card pushes nothing');
   t.messages.remove(second.id, 'owner');
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(pushed.at(-1), []);
+  assert.deepEqual(pushed, [[first.id, second.id], [second.id], []]);
 });

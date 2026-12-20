@@ -514,7 +514,17 @@ const cardsPlugin: Plugin = {
     const pendingForOwner = (topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => m.to.includes(OWNER_ID) && visibleTo(m.visibility, OWNER_ID));
     /* The cards waiting for the owner, pushed whole as the collection `cards` (the rows GET /api/cards returns). */
-    const sendCards = (items: Message[], client?: string) => push.send('cards', { op: 'replace', items }, client);
+    /* To everyone, the same list as last sent is not sent again (a turn ending or a message deleted elsewhere moves
+       no card); a connection asking for its snapshot always gets it. */
+    let sentCards: string | undefined;
+    const sendCards = (items: Message[], client?: string) => {
+      if (client === undefined) {
+        const json = JSON.stringify(items);
+        if (json === sentCards) return;
+        sentCards = json;
+      }
+      push.send('cards', { op: 'replace', items }, client);
+    };
     ctx.on('push.connected', ({ id }) => sendCards(pendingForOwner(), id));
     ctx.effect(() => sendCards([]));
     if (ctx.runtime.ready) sendCards(pendingForOwner());
