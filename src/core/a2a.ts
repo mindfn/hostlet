@@ -5,7 +5,7 @@ import { address } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
 import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord } from './a2a-types.ts';
-import { turnPreview } from './a2a-types.ts';
+import { briefSteps, turnPreview } from './a2a-types.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HttpError } from './entry.ts';
 import { OWNER_ID } from './members.ts';
@@ -272,11 +272,12 @@ export const a2aPlugin: Plugin = {
         sessionId: { type: 'string', description: '只读这个会话的回合' },
         withoutSession: { type: 'boolean', description: '为 true 时只读缺少会话编号的历史回合，此时不能同时指定 sessionId' },
         limit: { type: 'integer', description: '最多读几轮，默认 50' },
+        before: { type: 'string', description: '只读这一回合之前开始的回合（按开始时间从新到旧翻下一页）' },
         detail: { type: 'boolean', description: '在控制台打开执行轨迹，读取该轮原始输入和回复' },
-        summary: { type: 'boolean', description: '省略完整输入。未要求 detail 时只读步骤计数和回复摘录；要求 detail 时保留执行步骤' },
+        summary: { type: 'boolean', description: '省略完整输入。未要求 detail 时只读步骤计数和回复摘录；要求 detail 时保留每一步，但正文、思考和工具输入只留开头，工具输出省略（trimmed）' },
       }, ['id']), http: ['GET', '/api/topics/:id/turns'], agent: true, topic: 'id', reach: 'any',
-      run({ id, turnId, memberId, sessionId, withoutSession, limit, detail, summary }, caller) {
-        const turns = a2a.turns(requireTopic(topics, id).id, { turnId, memberId, sessionId, withoutSession, limit, summary: summary && !detail });
+      run({ id, turnId, memberId, sessionId, withoutSession, limit, before, detail, summary }, caller) {
+        const turns = a2a.turns(requireTopic(topics, id).id, { turnId, memberId, sessionId, withoutSession, limit, before, summary: summary && !detail });
         if (detail && !caller.member) {
           const live = new Map(a2a.live(id).map((item) => [item.turnId, item]));
           return turns.map((turn) => {
@@ -284,7 +285,7 @@ export const a2aPlugin: Plugin = {
             const stored = messages.stored(turn.replyId);
             // A running reply's parts are only in the live turn and its trace until the turn settles.
             const reply = stored && running?.turnId === turn.id ? kernel.withReplyDetail(stored) : stored;
-            return { ...(summary ? turnPreview(turn, true) : turn), ...anchorOf(turn),
+            return { ...(summary ? briefSteps(turnPreview(turn, true)) : turn), ...anchorOf(turn),
               ...(reply?.turnId === turn.id ? { reply: summary ? messagePreview(reply) : reply } : {}),
               ...(running ? { live: running } : {}) };
           });

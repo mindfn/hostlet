@@ -391,6 +391,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       AND (? IS NULL OR t.id = ?)
       AND (? IS NULL OR COALESCE(NULLIF(t.session_id, ''), preparing.value) = ?)
       AND (? = 0 OR COALESCE(NULLIF(t.session_id, ''), preparing.value) IS NULL)
+      AND (? IS NULL OR (t.started_at, t.rowid) < (SELECT b.started_at, b.rowid FROM a2a_turns AS b WHERE b.id = ?))
     ORDER BY t.started_at DESC, t.rowid DESC LIMIT ?
   `;
   const filteredTurns = db.prepare(`SELECT t.* ${turnFilters}`);
@@ -1096,14 +1097,14 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       await Promise.all(stops);
     },
     turns(topicId: string, opts: Parameters<NonNullable<A2A['turns']>>[1] = {}) {
-      const { memberId = null, turnId = null, sessionId, withoutSession, limit = 50, summary = false } = typeof opts === 'number' ? { limit: opts } : opts;
+      const { memberId = null, turnId = null, sessionId, withoutSession, limit = 50, before = null, summary = false } = typeof opts === 'number' ? { limit: opts } : opts;
       if (sessionId !== undefined) {
         if (withoutSession) throw new HttpError(400, 'sessionId 与 withoutSession 不能同时使用');
         if (!sessionId.trim()) throw new HttpError(400, 'sessionId 不能为空');
       }
       const preparing = sessionId !== undefined || withoutSession ? preparingSessions(topicId) : '{}';
       const rows = (summary ? filteredTurnPreviews : filteredTurns).all(preparing, topicId, memberId, memberId, turnId, turnId,
-        sessionId ?? null, sessionId ?? null, withoutSession ? 1 : 0, limit) as Row[];
+        sessionId ?? null, sessionId ?? null, withoutSession ? 1 : 0, before, before, limit) as Row[];
       return rows.map((row) => (summary ? readTurnPreview(row) : readTurn(row)));
     },
     // Narrow reads and slot mutations for delivery.

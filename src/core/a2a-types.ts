@@ -121,12 +121,38 @@ export function turnPreview({ inputText, trace, preview, ...turn }: TurnRecord, 
   };
 }
 
+/** How long the start of a step's text stays in a list read (briefSteps): longer than any list row shows. */
+const BRIEF_CHARS = 240;
+/**
+ * A turn as the trajectory list shows it: every step is kept, but its text, thinking and tool input only to their
+ * start and the tool output not at all (marked trimmed). Opening a step reads that turn in full.
+ */
+export function briefSteps<T extends object>(turn: T): T {
+  if (!('trace' in turn) || !turn.trace) return turn;
+  const trace = turn.trace as TurnTrace;
+  const cut = (text: string | undefined) => (text && text.length > BRIEF_CHARS ? text.slice(0, BRIEF_CHARS) : text);
+  const parts = trace.parts.map((part): Part => {
+    if (part.type === 'text' || part.type === 'thinking') {
+      return part.text.length > BRIEF_CHARS ? { ...part, text: cut(part.text)!, trimmed: true } as Part : part;
+    }
+    if (part.type === 'tool') {
+      if (!part.output && (part.input?.length ?? 0) <= BRIEF_CHARS) return part;
+      const { output: _output, ...rest } = part;
+      return { ...rest, input: cut(part.input), trimmed: true } as Part;
+    }
+    return part;
+  });
+  return { ...turn, trace: { ...trace, parts } };
+}
+
 export interface TurnFilters {
   turnId?: string;
   memberId?: string;
   sessionId?: string;
   withoutSession?: boolean;
   limit?: number;
+  /** Only turns that started before this one (the next page of a list read newest first). */
+  before?: string;
   summary?: boolean;
 }
 

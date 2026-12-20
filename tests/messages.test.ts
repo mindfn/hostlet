@@ -1001,7 +1001,12 @@ test('shadow is handed only to its target and its full turn is read through expl
   assert.equal(narrowed.length, 1);
   assert.equal('inputText' in narrowed[0]!, false);
   assert.equal(narrowed[0]!.inputPreview, turn.inputText.slice(0, 240));
-  assert.deepEqual(narrowed[0]!.trace, turn.trace);
+  /* The list's read keeps every step but not a tool's output (the whole turn is read without summary). */
+  assert.deepEqual(narrowed[0]!.trace, { ...turn.trace!, parts: turn.trace!.parts.map((part) => {
+    if (part.type !== 'tool') return part;
+    const { output: _output, ...rest } = part;
+    return { ...rest, trimmed: true };
+  }) });
   assert.deepEqual(await json(t, `${url}/turns/${turn.id}/input`), { inputText: turn.inputText });
   const updates = JSON.stringify(pushed);
   assert.ok(updates.includes(publicMessage.message.id), 'the ordinary console received public updates');

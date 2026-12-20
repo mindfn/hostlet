@@ -28,6 +28,7 @@ HU.trajFocus = '';
 HU.trajPick = '';
 HU.trajPickOf = {};
 HU.trajTarget = {};
+HU.trajBack = {};
 const HL_CHAT_TO_ME = '@me';
 /* Fragment links in every Markdown surface use the same in-app navigation as the sidebar. */
 MD_REF.anchor = function (href) {
@@ -358,9 +359,9 @@ A.hlFileShow = function (d) {
     args: { name: hlFileName(d.path), media: { id: 'att:' + d.path, kind: 'image', src: hlFileUrl(d.path), label: hlFileName(d.path), marks: [], zoom: true } } });
 };
 function hlStep(p, key) {
-  if (p.type === 'thinking') return { key: key, kind: 'think', icon: 'spark', title: tc('hl.msg.think'), sub: hlLine(p.text, 110), text: p.text };
+  if (p.type === 'thinking') return { key: key, kind: 'think', icon: 'spark', title: tc('hl.msg.think'), sub: hlLine(p.text, 110), text: p.text, trimmed: !!p.trimmed };
   const tone = p.status === 'failed' ? 'danger' : '', icon = p.agent ? 'robot' : p.name === 'shell' ? 'terminal' : p.name === 'edit' ? 'pen' : /search|fetch/i.test(p.name) ? 'globe' : 'wrench';
-  return { key: key, kind: 'tool', icon: icon, title: (p.agent ? tc('hl.msg.subagentPrefix') : '') + p.name, sub: hlLine(p.input, 110), state: p.status === 'running' ? tc('hl.common.running') : p.status === 'failed' ? tc('hl.common.failed') : '', tone: tone, running: p.status === 'running', input: p.input || '', output: p.output || '' };
+  return { key: key, kind: 'tool', icon: icon, title: (p.agent ? tc('hl.msg.subagentPrefix') : '') + p.name, sub: hlLine(p.input, 110), state: p.status === 'running' ? tc('hl.common.running') : p.status === 'failed' ? tc('hl.common.failed') : '', tone: tone, running: p.status === 'running', input: p.input || '', output: p.output || '', trimmed: !!p.trimmed };
 }
 function hlReceived(topic, turn, key) {
   const input = turn?.inputText ?? turn?.inputPreview;
@@ -497,7 +498,7 @@ function hlTurnOutput(turn, live, m) {
   // The summary omits the trace. The chat row only supplies output for its current attempt.
   return m && (!m.turnId || !turn?.id || turn.id === m.turnId) ? m : { parts: [] };
 }
-function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, currentSessionId) {
+function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, currentSessionId, backKey) {
   const t = HL.topic, name = function (f) { return f.kind !== 'member' ? f.id : f.id === 'owner' ? HL.owner.name : (hlMember(f.id) || {}).name || f.id; };
   const records = hlTurnRecords(t), byReply = new Map(all.map(function (x) { return [x.m.id, x]; })), represented = new Set(), replies = new Set();
   const entries = [];
@@ -533,7 +534,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     if (received) items.push(rec(received));
     const fallbackToContent = Boolean(output.content?.trim() && !parts.some(function (p) { return p.type === 'text'; }));
     parts.forEach(function (p, i) {
-      if (p.type === 'text') { if (p.text.trim()) items.push(rec({ key: id + ':p' + i, kind: 'say', icon: 'chat', title: tc('hl.msg.said'), sub: hlLine(p.text, 110), text: p.text })); }
+      if (p.type === 'text') { if (p.text.trim()) items.push(rec({ key: id + ':p' + i, kind: 'say', icon: 'chat', title: tc('hl.msg.said'), sub: hlLine(p.text, 110), text: p.text, trimmed: !!p.trimmed })); }
       else if (p.type === 'reference' && p.dir === 'out') {
         const text = (p.summary || '').trim() || p.title;
         items.push(rec({ key: id + ':p' + i, kind: 'say', icon: 'relayOut', title: p.title, sub: hlLine(text, 110), text: text }));
@@ -590,9 +591,17 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
       if (pick) { of = group; break; }
     }
     if (pick) pick.cur = true;
+  } else if (backKey) {
+    /* Back from a step's detail: that step is the list's current row, so the list's page reaches it and it is found. */
+    for (const group of shown) {
+      const back = group.items.find(function (item) { return item.key === backKey; });
+      if (back) { back.cur = true; break; }
+    }
   }
   const detail = !pick ? { none: true, kv: [], go: '' } : { none: false, title: pick.title, kv: of.about.filter(function (x) { return x[1]; }).map(function (x) { return { k: x[0], v: x[1] }; }),
-    md: pick.kind === 'say' || pick.kind === 'think' ? pick.text : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'tool' ? '' : pick.text, input: pick.input, output: pick.output,
+    /* A step cut short in the list shows its start until its turn has been read whole (hlTraceFull). */
+    md: pick.kind === 'say' || pick.kind === 'think' ? pick.text + (pick.trimmed ? '…' : '') : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'tool' ? '' : pick.text,
+    input: pick.input + (pick.trimmed && pick.kind === 'tool' && pick.input ? '…' : ''), output: pick.trimmed && pick.kind === 'tool' ? tc('hl.common.loading') : pick.output,
     go: of.go };
   const focus = scope ? (shown.length ? tc('hl.msg.trajFocusTitle', shown[0].title) : tc('hl.msg.trajFocusEmpty')) : '';
   const stepCount = shown.reduce(function (sum, g) { return sum + g.items.length; }, 0);
@@ -610,9 +619,24 @@ function hlOpenTurnInput(topic, id) {
 A.hlTrajPick = function (d) {
   const key = hlTrajMid(d), of = hlTrajPickOf();
   of[key] = of[key] === d.k ? '' : d.k;
+  hlTrajBackOf()[key] = '';
   if (HU.trajTarget) HU.trajTarget[key] = '';
   if (key === (HU.trajFocus || '')) HU.trajPick = of[key];
   hlOpenTurnInput(HL.topic, hlInputTurn(of[key]));
+  hlOpenTurnFull(HL.topic, of[key]);
+  render(true);
+};
+/* The list holds each turn's steps cut short: the picked step's turn is read whole. */
+function hlOpenTurnFull(topic, step) {
+  const at = step ? step.lastIndexOf(':p') : -1;
+  if (!topic || at < 0) return;
+  const id = step.slice(0, at), record = topic.traceTurns?.[id];
+  if (record && !record.full && record.trace?.parts.some(function (p) { return p.trimmed; })) hlTraceFull(topic, id);
+}
+A.hlTrajEarlier = function (d) {
+  const t = HL.topic, key = hlTrajMid(d);
+  if (!t || key.indexOf('sess:') !== 0) return;
+  hlTraceRead(t, key, true);
   render(true);
 };
 onRender(function () {
@@ -626,17 +650,23 @@ onRender(function () {
     if (turn?.inputPreview && rowOpen('hl-retry-trace-' + mid, mid + ':in')) hlTurnInputRead(topic, turn);
   }
 });
+/* The step whose detail was last closed, per open list: the list comes back to it. */
+function hlTrajBackOf() { return HU.trajBack || (HU.trajBack = {}); }
 A.hlTrajClose = function (d) {
-  const key = hlTrajMid(d), of = hlTrajPickOf();
+  const key = hlTrajMid(d), of = hlTrajPickOf(), step = of[key] || '';
   of[key] = '';
+  hlTrajBackOf()[key] = step;
   if (HU.trajTarget) HU.trajTarget[key] = '';
   if (key === (HU.trajFocus || '')) HU.trajPick = '';
   render(true);
+  if (step) requestAnimationFrame(function () {
+    if (hlTrajBackOf()[key] === step && !hlTrajPickOf()[key]) locateNode('row-key', step, { ring: false });
+  });
 };
 function hlTrajModel(mid) {
   const t = HL.topic, raw = mid || '', pick = hlTrajPickOf()[raw] || '';
   if (!t) return { trajMid: raw, traj: [], trajFocus: '', trajNone: true, trajDetail: { none: true, kv: [], go: '' }, trajEmpty: tc('hl.chat.trajEmpty') };
-  const traj = hlTrajectory(hlChatAllEntries(t).all, {}, raw, pick);
+  const traj = hlTrajectory(hlChatAllEntries(t).all, {}, raw, pick, undefined, undefined, undefined, hlTrajBackOf()[raw] || '');
   /* A chosen step that is no longer there is not chosen: when it comes back it starts unselected. */
   if (pick && traj.detail.none) { hlTrajPickOf()[raw] = ''; if (HU.trajFocus === raw) HU.trajPick = ''; }
   return { trajMid: raw, traj: traj.groups, trajFocus: traj.focus, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty') };
@@ -673,11 +703,13 @@ function hlSessModel(key) {
   const pick = hlTrajPickOf()[key] || '', target = (HU.trajTarget && HU.trajTarget[key]) || '';
   if (!t) return { trajMid: key, traj: [], trajFocus: info.title, trajNone: true, trajDetail: { none: true, kv: [], go: '' }, trajEmpty: tc('hl.chat.trajEmpty') };
   const participant = t.participants ? t.participants.find(function (x) { return x.memberId === p.memberId; }) : null;
-  const traj = hlTrajectory(hlChatAllEntries(t).all, { memberId: p.memberId }, '', pick, info.sessionId, target, participant ? participant.sessionId : null);
+  const traj = hlTrajectory(hlChatAllEntries(t).all, { memberId: p.memberId }, '', pick, info.sessionId, target, participant ? participant.sessionId : null, hlTrajBackOf()[key] || '');
   if (pick && traj.detail.none) hlTrajPickOf()[key] = '';
   // Keep the selection while the selected turn is still known; its steps may not have arrived yet.
   if (target && !traj.groups.some(function (g) { return g.id === target; }) && !hlTurnRecords(t)[target]) HU.trajTarget[key] = '';
-  return { trajMid: key, traj: traj.groups, trajFocus: info.title, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty') };
+  const earlier = hlTraceMore(t, key);
+  return { trajMid: key, traj: traj.groups, trajFocus: info.title, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty'),
+    trajEarlier: earlier.more, trajEarlierBusy: earlier.busy };
 }
 /* The combined projection for tests and tools: a session tab, or the legacy per-turn view. */
 VM.hlTraj = function () {
@@ -750,6 +782,7 @@ A.hlRunTurnOpen = async function (d) {
   HU.trajFocus = key; HU.trajPick = '';
   (HU.trajTarget || (HU.trajTarget = {}))[key] = tid;
   hlTrajPickOf()[key] = '';
+  hlTrajBackOf()[key] = '';
   const trace = hlTraceRead(t, key);
   hlRunShow();
   const selected = function () { return HL.topic === t && HU.runSessionKey === key && (HU.trajTarget || {})[key] === tid; };
@@ -6854,7 +6887,7 @@ function hlTopicVisitReset() {
   hlVisitTopic = t.id;
   HU.runSessionKey = ''; HU.runSessionTopic = '';
   VIEW_ENTRIES.forEach(function (view) { if (view.temporary) VIEW_ENTRIES.delete(view.id); });
-  HU.trajFocus = ''; HU.trajPick = ''; HU.trajPickOf = {}; HU.trajTarget = {};
+  HU.trajFocus = ''; HU.trajPick = ''; HU.trajPickOf = {}; HU.trajTarget = {}; HU.trajBack = {};
   hlResourceProvider()?.resetTopic?.(t.id);
   return t;
 }

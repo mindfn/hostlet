@@ -1481,6 +1481,7 @@
      "sessNoTurns": "这段会话还没有回合。",
      "sessLoadFail": "暂时无法读取回合，收起再展开可重试。",
      "sessNoneShown": "还没有可显示的回合。",
+     "earlierTurns": "加载更早的回合",
      "sessLoading": "正在读取回合…",
      "sessNumbered": "第 {0} 段会话 · {1}",
      "sessCurShort": "当前",
@@ -3079,6 +3080,7 @@
      "sessNoTurns": "No turns in this session yet.",
      "sessLoadFail": "Could not load turns; collapse and expand to retry.",
      "sessNoneShown": "No turns to display.",
+     "earlierTurns": "Load earlier turns",
      "sessLoading": "Loading turns…",
      "sessNumbered": "Session {0} · {1}",
      "sessCurShort": "Current",
@@ -3389,6 +3391,17 @@
       },
       {
        "type": "grow"
+      },
+      {
+       "type": "button",
+       "label": "t:hl.run.earlierTurns",
+       "act": "hlTrajEarlier",
+       "args": {
+        "mid": "$.trajMid"
+       },
+       "busy": "$.trajEarlierBusy",
+       "disabled": "$.trajEarlierBusy",
+       "when": "$.trajEarlier"
       }
      ]
     },

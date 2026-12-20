@@ -7745,6 +7745,24 @@ test('the trajectory starts with a list and closes an explicitly selected step b
   assert.equal(run('chat().trajDetail.none'), true);
 });
 
+test('closing a step\'s detail brings the list back to that step, and a new pick or opened turn forgets it', () => {
+  const run = consoleTrajectory();
+  run(`
+    globalThis.frames = []; globalThis.hits = [];
+    requestAnimationFrame = fn => frames.push(fn);
+    locateNode = (attr, value, options) => hits.push([attr, value, options.ring]);
+  `);
+  run("A.hlTrajPick({ k: 'second:p0' }); A.hlTrajClose()");
+  assert.equal(run('chat().trajDetail.none'), true);
+  assert.equal(run('selection()'), '["second:p0"]', 'the closed step is the current row');
+  run('frames.splice(0).forEach(fn => fn())');
+  assert.equal(run('JSON.stringify(hits)'), '[["row-key","second:p0",false]]');
+  run("A.hlTrajPick({ k: 'first:p0' })");
+  assert.equal(run('selection()'), '["first:p0"]');
+  run("A.hlTrajClose(); A.hlTrajPick({ k: 'first:p1' }); frames.splice(0).forEach(fn => fn())");
+  assert.equal(run('JSON.stringify(hits.length)'), '1', 'a step picked before the frame is not scrolled away from');
+});
+
 test('a late trace read only locates the most recently requested turn and never overrides a user selection', async () => {
   const run = consoleTrajectory();
   run(`
@@ -8273,7 +8291,8 @@ test('the trajectory is its own workbench view, and the conversation header hold
   assert.equal(empty.when, '$.trajNone');
   assert.equal(pdl.frags.trajList[1].row.act, 'hlTrajPick');
   assert.deepEqual(pdl.frags.trajList[1].row.args, { k: '@key', mid: '$.trajMid' });
-  assert.equal(pdl.frags.trajList[0].items.length, 2, 'the title and a grow; no show-all for a turn tab');
+  assert.deepEqual(pdl.frags.trajList[0].items.map((item: { type: string; act?: string; when?: string }) => [item.type, item.act ?? '', item.when ?? '']),
+    [['text', '', ''], ['grow', '', ''], ['button', 'hlTrajEarlier', '$.trajEarlier']], 'the title, a grow, and earlier turns only where a session has them; no show-all');
 
   run("A.hlTrajPick({ k: 'first:p0' })");
   assert.equal(run("VM.hlTraj().trajDetail.go"), 'chat-here/first');
@@ -21323,4 +21342,41 @@ test('the page says what it looks at once connected, and a read that widens it w
   assert.deepEqual(nav.json('waiting'), ['PUT /api/events/subscription', 'PUT /api/events/subscription'], 'the read waits for the wider subscription');
   assert.deepEqual(nav.json('calls'), ['PUT /api/events/subscription', 'PUT /api/events/subscription', 'GET /t?topicId=top_held']);
   assert.deepEqual(nav.json('perTopic.list("topicId=top_held")'), [{ id: 'row' }]);
+});
+
+test('a session lists its newest turns cut short, loads earlier ones on request, and reads a picked step\'s turn whole', async () => {
+  const run = consoleTrajectory();
+  run(`
+    globalThis.asked = [];
+    const brief = (id, startedAt) => ({ id, replyId: 'r-' + id, memberId: 'helper', sessionId: 's-two', startedAt, endedAt: startedAt + 1, status: 'completed',
+      trace: { parts: [{ type: 'tool', name: 'read', input: 'in-' + id, status: 'done', trimmed: true }], read: [], delivered: [], deferred: [] } });
+    globalThis.page = Array.from({ length: 50 }, (_, i) => brief('t' + (100 - i), 100 - i));
+    hlFetch = async (method, path) => {
+      asked.push(path);
+      if (path.includes('turnId=t100')) return [{ ...brief('t100', 100), trace: { ...brief('t100', 100).trace, parts: [{ type: 'tool', name: 'read', input: 'in-t100', output: '全部输出', status: 'done' }] } }];
+      if (path.includes('before=t51')) return [brief('t50', 50)];
+      return page;
+    };
+    globalThis.key = hlSessKey('helper', 'session:s-two');
+    HU.trajFocus = key;
+  `);
+  await run('hlTraceRead(HL.topic, key)');
+  assert.equal(run('VM.hlTraj().trajEarlier'), true, 'a full page may have earlier turns');
+  assert.match(run('asked[0]'), /sessionId=s-two&limit=50&summary=true&detail=true$/);
+
+  run("A.hlTrajPick({ mid: key, k: 't100:p0' })");
+  assert.equal(run('VM.hlTraj().trajDetail.output'), '正在读取…', 'a cut step waits for its whole turn');
+  await flushConsolePromises();
+  assert.match(run('asked[1]'), /turns\?detail=true&turnId=t100$/);
+  assert.equal(run('VM.hlTraj().trajDetail.output'), '全部输出');
+
+  run('A.hlTrajEarlier({ mid: key })');
+  assert.equal(run('VM.hlTraj().trajEarlierBusy'), true);
+  await flushConsolePromises();
+  assert.match(run('asked[2]'), /&before=t51$/);
+  assert.equal(run('!!HL.topic.traceTurns.t50'), true);
+  assert.equal(run('VM.hlTraj().trajEarlier'), false, 'a short page is the start of the session');
+  await run('hlTraceRead(HL.topic, key)');
+  assert.equal(run('asked.length'), 3, 'what was read is not read again');
+  assert.equal(run('HL.topic.traceTurns.t100.trace.parts[0].output'), '全部输出', 'a turn read whole stays whole');
 });

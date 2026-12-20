@@ -922,3 +922,48 @@ test('trace reader tolerates an unfinished final line, rejects malformed records
   writeTurnTrace(topicDir, 'turn_legacy_snapshot', settled);
   assert.deepEqual(readTurnTrace(topicDir, 'turn_legacy_snapshot'), settled, 'once the turn has a journal, the journal is what is read');
 });
+
+test('the trajectory list reads a session newest first a page at a time, its steps cut short; a turn read alone is whole', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'Paged trajectory' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const { db } = t.host.runtime.get('store');
+  const long = 'x'.repeat(1000);
+  const parts: Part[] = [
+    { type: 'thinking', text: long },
+    { type: 'tool', id: 'tl', name: 'read', status: 'done', input: long, output: 'the whole output' },
+    { type: 'tool', id: 'ts', name: 'read', status: 'done', input: 'short' },
+    { type: 'text', text: 'said' },
+  ];
+  const at = Date.now() - 10_000;
+  /* Five turns, two of them starting in the same millisecond: the cursor still pages through each once. */
+  const ids = ['turn_p1', 'turn_p2', 'turn_p3', 'turn_p4', 'turn_p5'];
+  ids.forEach((id, i) => {
+    db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at, session_id, trace)
+      VALUES (?, ?, ?, 'completed', 'host', ?, ?, ?, 's1', ?)`).run(id, topic.id, ann.id, 'msg_' + id, at + Math.min(i, 3), at + 5000,
+      JSON.stringify({ read: [], delivered: [], deferred: [] }));
+    writeTurnTrace(topic.dir, id, parts);
+  });
+  const base = `/api/topics/${topic.id}/turns?memberId=${ann.id}&sessionId=s1&summary=true&detail=true&limit=2`;
+  type Brief = TurnRecord & { trace: { parts: (Part & { trimmed?: boolean })[] } };
+  const pages: string[][] = [];
+  let before = '';
+  for (;;) {
+    const page = await json<Brief[]>(t, base + (before ? '&before=' + before : ''));
+    if (!page.length) break;
+    pages.push(page.map((turn) => turn.id));
+    before = page.at(-1)!.id;
+  }
+  assert.deepEqual(pages, [['turn_p5', 'turn_p4'], ['turn_p3', 'turn_p2'], ['turn_p1']]);
+
+  const [brief] = await json<Brief[]>(t, base);
+  const [thinking, cut, short, said] = brief!.trace.parts;
+  assert.deepEqual([thinking!.type === 'thinking' && thinking.text.length, thinking!.trimmed], [240, true]);
+  assert.equal(cut!.type === 'tool' && cut.input?.length, 240);
+  assert.deepEqual([cut!.type === 'tool' && 'output' in cut, cut!.trimmed], [false, true]);
+  assert.deepEqual([short, said], [parts[2], parts[3]], 'a step with nothing to cut is as stored');
+
+  const [whole] = await json<Brief[]>(t, `/api/topics/${topic.id}/turns?detail=true&turnId=turn_p5`);
+  assert.deepEqual(whole!.trace.parts, parts);
+});

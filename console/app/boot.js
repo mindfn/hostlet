@@ -225,7 +225,7 @@ function hlOpen(address, after) {
 async function hlOpenTurnAddress(topic, encoded, after, step) {
   try {
     const turnId = decodeURIComponent(encoded);
-    const [turn] = await hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&summary=true&turnId=' + encodeURIComponent(turnId));
+    const [turn] = await hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&turnId=' + encodeURIComponent(turnId));
     if (HL.topic !== topic) return;
     if (!turn) { toast(tc('hl.run.sessNoneShown')); return; }
     (topic.runTurns ??= {})[turn.id] = turn;

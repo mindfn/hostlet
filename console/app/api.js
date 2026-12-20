@@ -885,25 +885,64 @@ function hlRunSessionTurnsRead(topic, memberId, session, known) {
     render(true);
   });
 }
-function hlTraceRead(topic, key) {
+/* A session's steps, newest 50 turns first, each step cut to its start (the host's brief read); `earlier` reads the
+   50 before the oldest one held. A page shorter than 50 says there is nothing earlier. */
+const HL_TRACE_PAGE = 50;
+function hlTraceKeep(topic, turns) {
+  const records = topic.traceTurns ??= {};
+  for (const turn of turns) {
+    if (turn.endedAt == null && topic.turns[turn.id]?.endedAt != null) continue;
+    if (records[turn.id]?.full && turn.endedAt === records[turn.id].endedAt) continue;   /* the whole turn is already held */
+    records[turn.id] = turn;
+  }
+}
+function hlTraceRead(topic, key, earlier) {
   const reads = topic.traceReads ??= new Map();
-  if (reads.has(key)) return reads.get(key);
+  const known = reads.get(key);
+  if (known && (!earlier || known.reading)) return known.reading || known.done;
   const session = hlSessParts(key);
-  const path = hlTurnSessionPath(topic, session.memberId, hlSessId(session.sessionKey));
-  const reading = hlFetch('GET', path + '&detail=true').then(function (turns) {
-    if (HL.topic !== topic || reads.get(key) !== reading) return;
-    const records = topic.traceTurns ??= {};
-    for (const turn of turns) {
-      if (turn.endedAt == null && topic.turns[turn.id]?.endedAt != null) continue;
-      records[turn.id] = turn;
+  const before = earlier ? known?.oldest : '';
+  if (earlier && (!known || !known.more || !before)) return Promise.resolve();
+  const path = hlTurnSessionPath(topic, session.memberId, hlSessId(session.sessionKey)) + '&detail=true' + (before ? '&before=' + encodeURIComponent(before) : '');
+  const read = known || { oldest: '', more: false, reading: null, done: Promise.resolve() };
+  const reading = read.reading = hlFetch('GET', path).then(function (turns) {
+    if (HL.topic !== topic || reads.get(key) !== read || read.reading !== reading) return;
+    read.reading = null;
+    read.done = reading;
+    hlTraceKeep(topic, turns);
+    if (turns.length) read.oldest = turns[turns.length - 1].id;
+    read.more = turns.length >= HL_TRACE_PAGE;
+    render(true);
+  }, function (error) {
+    if (reads.get(key) !== read) return;
+    read.reading = null;
+    if (!earlier) reads.delete(key);
+    if (HL.topic === topic) hlFail(error);
+  });
+  reads.set(key, read);
+  return reading;
+}
+function hlTraceMore(topic, key) {
+  const read = topic?.traceReads?.get(key);
+  return read ? { more: !!read.more && !!read.oldest, busy: !!read.reading } : { more: false, busy: false };
+}
+/* A step cut short in the list: its turn is read whole once, and replaces the brief one. */
+function hlTraceFull(topic, turnId) {
+  const reads = topic.traceFullReads ??= new Map();
+  if (!turnId || reads.has(turnId)) return reads.get(turnId);
+  const reading = hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&turnId=' + encodeURIComponent(turnId)).then(function (turns) {
+    if (HL.topic !== topic || reads.get(turnId) !== reading) return;
+    const turn = turns[0];
+    if (turn) {
+      const records = topic.traceTurns ??= {};
+      records[turn.id] = Object.assign({}, records[turn.id], turn, { full: true });
     }
     render(true);
   }, function (error) {
-    if (reads.get(key) !== reading) return;
-    reads.delete(key);
+    if (reads.get(turnId) === reading) reads.delete(turnId);
     if (HL.topic === topic) hlFail(error);
   });
-  reads.set(key, reading);
+  reads.set(turnId, reading);
   return reading;
 }
 function hlTurnInputRead(topic, turn) {
@@ -1162,6 +1201,7 @@ function hlOpenTopic(id, signal) {
         HU.trajPick = '';
         HU.trajPickOf = {};
         HU.trajTarget = {};
+        HU.trajBack = {};
         HU.runSessionKey = '';
         HU.runSessionTopic = '';
         S.thread = id;
