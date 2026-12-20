@@ -5118,7 +5118,7 @@ function hlExtItems() {
       p.source?.kind === 'npm' ? tc('hl.ext.srcNpm', p.source.package) : p.source ? tc('hl.ext.srcArchive', p.source.filename) : '';
     const overrideNote = p.overrides === 'builtin' ? tc('hl.ext.overrideBuiltin') : '';
     return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', icon: p.icon || '', category: p.group || (p.external ? tc('hl.ext.grpExternal') : ''), group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: !!p.enabled, foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
-      tone: p.state === 'failed' ? 'danger' : p.state === 'starting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'starting' ? tc('hl.ext.stStarting') : p.state === 'stopped' ? tc('hl.ext.stStopped') : '',
+      tone: p.state === 'failed' ? 'danger' : p.state === 'starting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'starting' ? tc('hl.ext.stStarting') : p.state === 'stopped' && (p.enabled || p.foundation) ? tc('hl.ext.stStopped') : '',
       external: p.external, canUpdate: p.source?.kind === 'local-directory', canCheckUpdate: p.source?.kind === 'npm',
       canReload: p.external && p.state === 'started',
       overrideNote: overrideNote, removeLabel: tc(overrideNote ? 'hl.ext.restoreBuiltin' : 'hl.common.uninstall'),

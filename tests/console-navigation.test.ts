@@ -19386,11 +19386,16 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
     { action: 'disable', confirm: true, plan: 'sp_plan_c' },
   ]);
 
-  // 4. Failed plugins project saved enabled switch state independently of runtime error display.
+  // 4. Failed plugins project saved enabled switch state independently of runtime error display,
+  // and normal disabled toggleable plugins omit redundant stopped text next to the off switch.
   nav.run(`
     HLP.plugins = [
       { name: 'failed-off', title: 'Failed Off', state: 'failed', enabled: false, error: 'boom off', core: false, foundation: false, provides: [], needs: [] },
       { name: 'failed-on', title: 'Failed On', state: 'failed', enabled: true, error: 'boom on', core: false, foundation: false, provides: [], needs: [] },
+      { name: 'disabled-ok', title: 'Disabled Ok', state: 'stopped', enabled: false, core: false, foundation: false, provides: [], needs: [] },
+      { name: 'starting-on', title: 'Starting On', state: 'starting', enabled: true, core: false, foundation: false, provides: [], needs: [] },
+      { name: 'enabled-stopped', title: 'Enabled Stopped', state: 'stopped', enabled: true, core: false, foundation: false, provides: [], needs: [] },
+      { name: 'foundation-stopped', title: 'Foundation Stopped', state: 'stopped', enabled: false, core: false, foundation: true, provides: [], needs: [] },
     ];
     globalThis._sentToggle = [];
     hlFetch = (method, path, body) => { globalThis._sentToggle.push({ method, path, body }); return Promise.resolve([]); };
@@ -19399,7 +19404,28 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
   assert.deepEqual(items, [
     { name: 'failed-off', on: false, state: '启动失败', error: 'boom off' },
     { name: 'failed-on', on: true, state: '启动失败', error: 'boom on' },
+    { name: 'disabled-ok', on: false, state: '', error: '' },
+    { name: 'starting-on', on: true, state: '启动中', error: '' },
+    { name: 'enabled-stopped', on: true, state: '未运行', error: '' },
+    { name: 'foundation-stopped', on: false, state: '未运行', error: '' },
   ]);
+  const fullNav = consoleNav(true);
+  fullNav.load('app/config-form.js', 'pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  fullNav.run(`
+    hlEnsure = () => {};
+    HLP.plugins = [
+      { name: 'disabled-ok', title: 'Disabled Ok', about: 'Stopped by switch', state: 'stopped', enabled: false, core: false, foundation: false, provides: [], needs: [] },
+      { name: 'enabled-stopped', title: 'Enabled Stopped', about: 'Unexpectedly stopped', state: 'stopped', enabled: true, core: false, foundation: false, provides: [], needs: [] },
+    ];
+    HLP.hooks = [];
+    HLP.pluginCatalog = { sources: [] };
+    HLP.pluginJobs = [];
+  `);
+  const disabledRowHtml = fullNav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[3].blocks[0].blocks[0].row, VM.hlExt().installedItems.find(x => x.name === 'disabled-ok'), VM.hlExt(), 'hl-ext')`) as string;
+  const anomalyRowHtml = fullNav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[3].blocks[0].blocks[0].row, VM.hlExt().installedItems.find(x => x.name === 'enabled-stopped'), VM.hlExt(), 'hl-ext')`) as string;
+  assert.doesNotMatch(disabledRowHtml, /已关掉|未运行/);
+  assert.match(anomalyRowHtml, /未运行/);
   nav.run(`
     A.hlExtToggle({ k: 'p:failed-off' }, { setAttribute() {} });
     A.hlExtToggle({ k: 'p:failed-on' }, { setAttribute() {} });
