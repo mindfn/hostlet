@@ -11,12 +11,12 @@ import {
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
-  ResourceRef, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
+  ResourceRef, ScopedCollection, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
 import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, localFilesAsync, sameVersion, snapshotFiles } from './files.ts';
 import type { FileAttribution, FileAuthor, FileVersion, LocalFile } from './files.ts';
-import { registerProjectFiles } from './project.ts';
+import { registerProjectFiles, type ProjectListings } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
 import { BUILTIN_VIEWERS, viewers } from './viewers.ts';
@@ -204,9 +204,23 @@ export default function worksPlugin(home: Home): Plugin {
       };
       let claimedTail: Promise<void> = Promise.resolve();
       ctx.effect(async () => { await Promise.allSettled([...tails.values(), claimedTail]); fileTurns.clear(); tails.clear(); });
+      /* The console keeps the overview (`works`), the roots and the folder listings it holds in step from pushes; it
+         hears resource.changed only as the fact that a resource was made, changed, moved or removed (drafts, the
+         selection and open tabs follow a move; an open document reads itself again). */
+      let listings: ProjectListings | undefined;
+      let worksView: ScopedCollection<unknown> | undefined;
+      /* Whether the overview of topic `scope` shows what topic `id` holds: it is that topic, under it, or refers to it. */
+      const sees = (scope: string, id: string) => {
+        if (scope === id) return true;
+        const topic = topics.get(scope);
+        return !!topic && (topics.path(scope).some((one) => one.id === id)
+          || (topic.refs as { topicId?: string }[]).some((ref) => ref.topicId === id));
+      };
       const changed = (change: ResourceChange) => queueMicrotask(() => {
         ctx.runtime.emit('resource.changed', change);
         if (change.resource.startsWith('res:work/')) ctx.runtime.emit('address.changed', { addresses: [change.resource] });
+        worksView?.sync((scope) => sees(scope, change.topicId));
+        listings?.filesChanged(change);
       });
       ctx.effect(ctx.get('push').forward('resource.changed'));
       ctx.guardCapability('viewer', (viewer) => {
@@ -216,12 +230,25 @@ export default function worksPlugin(home: Home): Plugin {
       });
       for (const viewer of BUILTIN_VIEWERS) ctx.implement('viewer', viewer);
       ctx.on('capability.changed', ({ group }) => {
-        if (group === 'viewer') ctx.get('push').send('works.viewers', {});
+        if (group !== 'viewer') return;
+        worksView?.sync();
+        listings?.viewersChanged();
       });
       const registry = viewers(() => ctx.runtime.implementations('viewer').map((entry) => entry.value));
       let linkIndex: Map<string, string[]> | undefined;
       const linksIn = (book: Book) => book.items.flatMap((item) => item.kind === 'link' && item.url ? [item.url] : []);
       const ensureLinkIndex = () => linkIndex ??= new Map(topics.list().map((topic) => [topic.id, linksIn(bookOf(topic))]));
+      /* A topic renamed, moved, put in or out of the trash, or given other references: the overviews that show what it
+         holds, and the roots and listings of the topics under it. A plain touch changes none of them. */
+      const titles = new Map(topics.all().map((topic) => [topic.id, topic.title]));
+      ctx.on('topic.updated', ({ topic, refsBefore, tree, trashChanged }) => {
+        const renamed = titles.get(topic.id) !== topic.title;
+        titles.set(topic.id, topic.title);
+        const moved = new Set([topic.id, ...(trashChanged ?? [])]);
+        const structural = !!refsBefore || !!tree || !!trashChanged?.length || topic.deletedAt !== null;
+        if (renamed || structural) worksView?.sync((scope) => [...moved].some((id) => sees(scope, id)));
+        if (structural) listings?.topicsMoved((scope) => scope === topic.id || moved.has(scope) || topics.path(scope).some((one) => moved.has(one.id)));
+      });
       ctx.on('topic.updated', ({ topic, refsBefore }) => {
         if (linkIndex) {
           if (topic.deletedAt) linkIndex.delete(topic.id);
@@ -694,7 +721,7 @@ export default function worksPlugin(home: Home): Plugin {
         const resource = resolveResource(topic, address);
         return resource && viewOf(topic, resource, locator);
       };
-      registerProjectFiles(ctx, dataRoot,
+      listings = registerProjectFiles(ctx, dataRoot,
         (topicId, resource, file, url) => viewOf(need(topicId), fileView(topicId, resource, file, url)),
         (path) => registry.match('file', path)?.capabilities, projectChanged,
         (topicId, address) => {
@@ -1425,6 +1452,22 @@ export default function worksPlugin(home: Home): Plugin {
           ...(address ? { open: { url: address.url, ...(address.frame ? { frame: true } : {}) } } : {}),
         };
       };
+      /* Listing waits for queued turn-boundary captures, so a caller right after a turn sees the attribution and
+         commits that boundary produced. The plain service stays synchronous. */
+      const listWorks = async (topic: Topic, scope?: string, target?: string) => {
+        await tails.get(topic.id);
+        const { own, shared, book, verifiedFiles } = await listAllAsync(topic, scope !== 'own');
+        const available = scope === 'own' ? own : scope === 'shared' ? shared : [...own, ...shared];
+        const selected = target ? available.filter((work) => work.resource === target) : available;
+        const retentionOf = retentionFor(topic, book);
+        const rootsCache = new Map<string, FileRoot[]>();
+        return selected.map((work) => ({ ...work, ...describeWork(topic, work, rootsCache, verifiedFiles),
+          retention: work.from ? undefined : retentionOf(work.resource) }));
+      };
+      /* The overview of a topic as GET /api/topics/:id/works returns it, pushed per topic. */
+      worksView = ctx.get('push').scoped('works', {
+        list: (id) => { const topic = topics.get(id); return topic && topic.deletedAt === null ? listWorks(topic) : []; },
+      });
       ctx.effect(entry.op({
         name: 'works.list', about: '列出本主题及来自祖先、直接引用主题的产物与素材。',
         input: object({
@@ -1435,16 +1478,8 @@ export default function worksPlugin(home: Home): Plugin {
         http: ['GET', '/api/topics/:id/works'], topic: 'id', agent: true,
         async run({ id, scope, target }) {
           const topic = need(id);
-          /* Listing through the operation waits for queued turn-boundary captures, so a caller right
-             after a turn sees the attribution and commits that boundary produced. The plain service stays synchronous. */
-          await tails.get(topic.id);
-          const { own, shared, book, verifiedFiles } = await listAllAsync(topic, scope !== 'own');
-          const available = scope === 'own' ? own : scope === 'shared' ? shared : [...own, ...shared];
-          const selected = target ? available.filter((work) => work.resource === target) : available;
-          const retentionOf = retentionFor(topic, book);
-          const rootsCache = new Map<string, FileRoot[]>();
-          return selected.map((work) => ({ ...work, ...describeWork(topic, work, rootsCache, verifiedFiles),
-            retention: work.from ? undefined : retentionOf(work.resource) }));
+          if (!scope && !target) return worksView!.read(topic.id);
+          return listWorks(topic, scope, target);
         },
         text: (works: Work[], { id }) => {
           const topic = need(id);

@@ -298,9 +298,12 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       },
     }));
     type InboxQuery = { topicId: string; scope?: 'topic' | 'lineage' | 'all'; filter?: 'all' | 'new' | 'marked' | 'dismissed'; source?: string; q?: string; selected?: string; manage?: boolean };
+    /* A topic gone (in the trash or removed) shows nothing. */
+    const topicGone = (id: string | undefined) => { const topic = id ? topics.get(id) : undefined; return !!id && (!topic || topic.deletedAt !== null); };
     const inboxViews = push.scoped('signals.inbox', {
       list: async (scope) => {
         const { manage, ...rest } = Object.fromEntries(new URLSearchParams(scope));
+        if (topicGone(rest.topicId)) return [];
         return [await inboxView({ ...rest, manage: manage === 'true' } as InboxQuery)];
       },
     });

@@ -55,9 +55,10 @@ export interface ScopedCollection<T> {
   remove(scope: string, ids: string[]): void;
   /**
    * Something the lists are built from may have changed in every scope (a member, a setting): at the end of this
-   * tick, push again each scope it last sent a whole list for; one that has not changed is not sent.
+   * tick, push again each scope it last sent a whole list for; one that has not changed is not sent. With `only`,
+   * just the scopes it accepts (the folders of one topic); calls within one tick add up.
    */
-  sync(): void;
+  sync(only?: (scope: string) => boolean): void;
   /** The query answered over HTTP to a console: the list it now holds counts as sent there, so `sync` keeps it in step. */
   read(scope: string): Promise<T[]>;
 }
@@ -195,7 +196,8 @@ export const pushPlugin: Plugin = {
           sent.set(scope, json);
           if (sent.size > SCOPES_KEPT) sent.delete(sent.keys().next().value!);
         };
-        let syncing = false;
+        /* The scopes asked to sync this tick: undefined when none is queued, null for every scope. */
+        let syncing: ((scope: string) => boolean)[] | null | undefined;
         const collection: ScopedCollection<T> = {
           name,
           list: spec.list,
@@ -229,13 +231,16 @@ export const pushPlugin: Plugin = {
             if (live() && !reading.has(scope)) remember(scope, JSON.stringify(items));
             return items;
           },
-          sync() {
-            if (syncing) return;
-            syncing = true;
+          sync(only) {
+            const queued = syncing !== undefined;
+            syncing = only && syncing !== null ? [...(syncing ?? []), only] : null;
+            if (queued) return;
             queueMicrotask(() => {
-              syncing = false;
+              const filters = syncing;
+              syncing = undefined;
               if (!live()) return;
               for (const scope of [...sent.keys()]) {
+                if (filters && !filters.some((accepts) => accepts(scope))) continue;
                 collection.replace(scope).catch((error) => log('push', `${name} 同步失败：${scope}`, errorText(error)));
               }
             });

@@ -135,3 +135,25 @@ test('a scoped collection sends the newest whole list per scope, drops an older 
   ]);
   await t.close();
 });
+
+test('a scoped sync can be narrowed to some scopes, and narrowed syncs within one tick add up', async () => {
+  const t = await testHost();
+  const push = t.host.runtime.get('push');
+  const reads: string[] = [];
+  let version = 0;
+  const lists = push.scoped<string>('scoped.narrow', { list: (scope) => { reads.push(scope); return [scope + version]; } });
+  for (const scope of ['t1/a', 't1/b', 't2/a', 't3/a']) await lists.read(scope);
+  reads.length = 0;
+  version = 1;
+  lists.sync((scope) => scope.startsWith('t1/'));
+  lists.sync((scope) => scope === 't2/a');
+  await until(() => reads.length === 3, 'the narrowed scopes to be read');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(reads.sort(), ['t1/a', 't1/b', 't2/a'], 't3 is not read again');
+  reads.length = 0;
+  version = 2;
+  lists.sync((scope) => scope === 't3/a');
+  lists.sync();
+  await until(() => reads.length === 4, 'every scope after an unnarrowed sync');
+  await t.close();
+});

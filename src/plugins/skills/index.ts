@@ -474,8 +474,10 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       /* The console's skill list (per topic, '' for the global list) and each topic's conflicts are pushed as they are
          read: a skill, a source, a switch, a plugin or a topic changing pushes them again. */
       const push = ctx.get('push');
-      const skillViews = push.scoped('skills', { list: async (scope) => [await skillsView(scope || undefined)] });
-      const conflictViews = push.scoped('skills.conflicts', { list: async (topicId) => [await topicConflicts(topicId)] });
+      /* A topic gone (in the trash or removed) shows nothing. */
+      const topicGone = (id: string | undefined) => { const topic = id ? topics.get(id) : undefined; return !!id && (!topic || topic.deletedAt !== null); };
+      const skillViews = push.scoped('skills', { list: async (scope) => topicGone(scope || undefined) ? [] : [await skillsView(scope || undefined)] });
+      const conflictViews = push.scoped('skills.conflicts', { list: async (topicId) => topicGone(topicId) ? [] : [await topicConflicts(topicId)] });
       for (const event of ['skills.changed', 'plugin.changed', 'topic.updated'] as const) ctx.on(event, () => { skillViews.sync(); conflictViews.sync(); });
       ctx.effect(entry.op({
         name: 'skills.get', about: '查看一个全局 skill 的正文和来源。',

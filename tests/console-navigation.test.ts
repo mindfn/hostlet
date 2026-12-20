@@ -4896,75 +4896,53 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
   assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.file.canLink, sent.map(([name, m]) => [name, m.muted])]`),
     ['0:artifacts/d.md', '0:artifacts/w.mp4', false, [['w.mp4', false]]], 'when the link ends, the video it muted gets its sound back');
 });
-test('works console filters sources and coalesces visible overview requests', async () => {
+test('the works overview is read once while shown and then taken from its pushes, never read on resource changes', async () => {
   const nav = consoleNav(true);
   nav.run(`
     fixtureTopics([
-      { id: 'top_parent', title: 'parent', dir: '/p' },
-      { id: 'top_ref', title: 'ref', dir: '/r' },
-      { id: 'top_here', title: 'here', parentId: 'top_parent', refs: [{ topicId: 'top_ref' }], dir: '/h' },
+      { id: 'top_here', title: 'here', dir: '/h' },
       { id: 'top_elsewhere', title: 'elsewhere', dir: '/e' },
     ]);
     HL.topic = hlTopic('top_here');
     S.route = 'chat';
-    let visible = true, hold;
-    const gets = [], timers = new Set();
-    setTimeout = fn => { timers.add(fn); return fn; };
-    clearTimeout = fn => timers.delete(fn);
+    let visible = true;
+    const gets = [];
     hlViewShown = id => id === 'overview' && visible;
     render = () => {};
     hlFetch = async (method, url) => {
-      gets.push(url.split('/').pop());
+      gets.push(url.split('/').slice(3).join('/'));
       if (url.endsWith('/roots')) return [{ root: '0', dir: '/h' }];
-      if (hold) await hold.promise;
-      return url.endsWith('/works') ? [] : {};
-    };
-    const burst = (topicId, count, path) => {
-      const change = { topicId, kind: 'updated', resource: 'res:topic/' + topicId + '/artifacts',
-        entry: path && { path } };
-      for (let i = 0; i < count; i++) PLUG_INDEX.get('works').ui.events['resource.changed'](change);
+      return url.endsWith('/works') ? [{ id: 'w1', title: 'First', current: true, kind: 'note' }] : {};
     };
   `);
   mountConsolePlugin(nav, 'works');
-  nav.run(`const worksUI = PLUG_INDEX.get('works').ui; worksUI.update()`);
   const requests = async () => {
-    await flushConsolePromises();
-    nav.run('for (const fn of [...timers]) { timers.delete(fn); fn(); }');
     await flushConsolePromises();
     return JSON.parse(nav.run('JSON.stringify(gets.splice(0).sort())'));
   };
-  assert.deepEqual(await requests(), ['roots', 'works']);
-  nav.run(`burst('top_elsewhere', 50, '/elsewhere/a'); worksUI.events.topics({ op: 'upsert', items: [{ id: 'top_elsewhere' }] })`);
-  assert.deepEqual(await requests(), []);
-  for (const id of ['top_here', 'top_parent', 'top_ref']) {
-    nav.run(`burst('${id}', 10000); worksUI.update()`);
-    assert.equal(nav.run('gets.length'), 0, 'even a render before the timer must not bypass debounce');
-    assert.deepEqual(await requests(), ['works'], id);
-  }
+  const titles = () => JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlWorksOverview']().sections?.[0].rows.map(r => r.title) ?? null)"));
+  nav.run("VM['plugin:works/hlWorksOverview']()");
+  assert.deepEqual(await requests(), ['top_here/roots', 'top_here/works']);
+  assert.deepEqual(titles(), ['First']);
 
-  const mounted = `burst('top_here', 10, '/h/artifacts/a.txt')`;
-  /* The topic's overview is pushed by the host: a change under a mounted root reads only the works list. */
-  nav.run(`hold = Promise.withResolvers(); ${mounted}`);
-  assert.deepEqual(await requests(), ['works']);
-  nav.run(mounted);
-  assert.deepEqual(await requests(), [], 'the read is single-flight');
-  nav.run('hold.resolve(); hold = null;');
-  assert.deepEqual(await requests(), ['works'], 'one trailing refresh');
+  // What changed comes pushed for the topic shown; the facts of resource changes read nothing.
+  nav.run(`for (let i = 0; i < 20; i++) PLUG_INDEX.get('works').ui.events['resource.changed']({ topicId: 'top_here', kind: 'updated', resource: 'res:topic/top_here/artifacts' })`);
+  corePush(nav, 'works', { op: 'replace', scope: 'top_here', items: [{ id: 'w1', title: 'Renamed', current: true, kind: 'note' }, { id: 'w2', title: 'Second', current: true, kind: 'note' }] });
+  corePush(nav, 'works', { op: 'replace', scope: 'top_elsewhere', items: [{ id: 'x', title: 'Not shown', current: true, kind: 'note' }] });
+  assert.deepEqual(titles(), ['Renamed', 'Second']);
+  assert.deepEqual(await requests(), []);
 
-  nav.run(`visible = false; burst('top_here', 10); worksUI.update()`);
-  assert.deepEqual(await requests(), []);
-  nav.run('visible = true; worksUI.update()');
-  assert.deepEqual(await requests(), ['works']);
-  nav.run(`worksUI.events.topics({ op: 'upsert', items: [hlTopic('top_here')] })`);
-  assert.deepEqual(await requests(), ['works'], 'ordinary touches do not refetch roots');
-  nav.run(`worksUI.events.topics({ op: 'upsert', items: [{ ...hlTopic('top_parent'), refs: [{ path: '/p/extra' }] }] })`);
-  assert.deepEqual(await requests(), ['roots', 'works'], 'a directory reference swap in the lineage refetches roots');
-  nav.run(`hold = Promise.withResolvers(); ${mounted}`);
-  assert.deepEqual(await requests(), ['works']);
-  nav.run(`HL.topic = hlTopic('top_elsewhere'); hold.resolve(); hold = null; worksUI.update()`);
-  assert.deepEqual(await requests(), ['works']);
-  nav.run(`burst('top_elsewhere', 10); worksUI.dispose()`);
-  assert.deepEqual(await requests(), []);
+  // Removing a work asks the host and waits for the push, without reading the overview again.
+  nav.run(`PLUG_INDEX.get('works').ui.actions.hlWorkRemove({ id: 'w2' })`);
+  assert.deepEqual(await requests(), ['top_here/works/w2']);
+  corePush(nav, 'works', { op: 'replace', scope: 'top_here', items: [{ id: 'w1', title: 'Renamed', current: true, kind: 'note' }] });
+  assert.deepEqual(titles(), ['Renamed']);
+
+  // Another topic's overview is read when it is shown, once.
+  nav.run(`HL.topic = hlTopic('top_elsewhere'); VM['plugin:works/hlWorksOverview']()`);
+  assert.deepEqual((await requests()).filter((r: string) => r.endsWith('/works')), ['top_elsewhere/works']);
+  nav.run(`VM['plugin:works/hlWorksOverview']()`);
+  assert.deepEqual((await requests()).filter((r: string) => r.endsWith('/works')), []);
 });
 
 test('file links and work rows follow Files and can return to the previous document', async () => {
@@ -21020,7 +20998,7 @@ test('CT_DRAW.rail, CT_DRAW.nav, and panelHtml wsHead redraw via renderLocal ins
   assert.deepEqual(res.touchedScrollCalls, [0, 0, 0], 'rail, nav, and panel header local redraws touch zero unrelated scroll containers');
 });
 
-test('prompt rules and works file tree refresh in place on reconnect and works.viewers without clearing visible state', async () => {
+test('prompt rules and works file tree refresh in place on reconnect, and an open file follows a viewer change in its pushed listing', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {};');
   mountConsolePlugin(nav, 'prompt');
@@ -21033,7 +21011,7 @@ test('prompt rules and works file tree refresh in place on reconnect and works.v
     let filesDeferred = null;
     let fileDeferred = null;
     let hookTitle = 'Initial Hook';
-    let fileViewer = 'md-v1';
+    let fileViewer = 'md-v1', fileReads = 0;
     hlFetch = (method, path) => {
       if (path === '/api/hooks') {
         if (hooksDeferred) return hooksDeferred.promise;
@@ -21049,6 +21027,7 @@ test('prompt rules and works file tree refresh in place on reconnect and works.v
         return Promise.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, viewer: fileViewer }]);
       }
       if (path.startsWith('/api/topics/top_files/file?')) {
+        fileReads++;
         if (fileDeferred) return fileDeferred.promise;
         return Promise.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
       }
@@ -21057,25 +21036,38 @@ test('prompt rules and works file tree refresh in place on reconnect and works.v
 
     const worksUi = PLUG_INDEX.get('works').ui;
 
-    // 1. Works file tree: stay on chat route, load root + dir + file, then trigger works.viewers with in-flight reads
+    // 1. Works file tree: stay on chat route, load root + dir + file. A pushed listing whose entry says a viewer now
+    //    does something else with the open file reads that file again (and only then); the tree stays shown meanwhile.
     S.route = 'chat';
     worksUi.models.hlFiles();
     await new Promise(r => setTimeout(r, 20));
     await worksUi.actions.hlFileOpen({ p: '0:notes.md', here: true });
+    foldTreeEnsure('hl-files')['0:'] = true;
     worksUi.models.hlFiles();
     await new Promise(r => setTimeout(r, 20));
     const beforeFiles = worksUi.models.hlFiles();
-    rootsDeferred = Promise.withResolvers();
-    filesDeferred = Promise.withResolvers();
+    const push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    const readsBefore = fileReads;
+    push('works.files', { op: 'replace', scope: 'id=top_files&root=0', items: [{ path: 'notes.md', name: 'notes.md', dir: false, size: 6 }] });
+    const sameViewer = fileReads - readsBefore;
     fileDeferred = Promise.withResolvers();
-    worksUi.events['works.viewers']();
-    const duringFiles = worksUi.models.hlFiles();
     fileViewer = 'md-v2';
-    rootsDeferred.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
-    filesDeferred.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, viewer: fileViewer }]);
+    push('works.files', { op: 'replace', scope: 'id=top_files&root=0', items: [{ path: 'notes.md', name: 'notes.md', dir: false, capabilities: { edit: true } }] });
+    const duringFiles = worksUi.models.hlFiles();
     fileDeferred.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
     await new Promise(r => setTimeout(r, 20));
     const afterFiles = worksUi.models.hlFiles();
+    fileDeferred = null;
+    // A reconnect reads the roots and listings again in place.
+    rootsDeferred = Promise.withResolvers();
+    filesDeferred = Promise.withResolvers();
+    HL_CORE_LISTENERS.filter(([event]) => event === 'push.connected').forEach(([, fn]) => fn({ data: '{}' }));
+    const reconnecting = worksUi.models.hlFiles().tree['']?.length ?? 0;
+    rootsDeferred.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
+    filesDeferred.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, capabilities: { edit: true } }]);
+    rootsDeferred = filesDeferred = null;
+    await new Promise(r => setTimeout(r, 20));
+    const viewerReads = fileReads - readsBefore;
 
     // 2. Prompt rules page: load initial hooks, then reconnect with the read again in flight
     openAddress('rules');
@@ -21100,21 +21092,25 @@ test('prompt rules and works file tree refresh in place on reconnect and works.v
       beforeViewer: beforeFiles.file?.viewer,
       duringViewer: duringFiles.file?.viewer,
       afterViewer: afterFiles.file?.viewer,
+      sameViewer, viewerReads, reconnecting,
     });
   })()`) as string) as {
     beforeRulesStage: string; duringRulesStage: string; afterRulesStage: string;
     beforeRootCount: number; duringRootCount: number; afterRootCount: number;
-    beforeViewer: string; duringViewer: string; afterViewer: string;
+    beforeViewer: string; duringViewer: string; afterViewer: string; sameViewer: number; viewerReads: number; reconnecting: number;
   };
   assert.equal(res.beforeRulesStage, 'Initial Hook');
   assert.equal(res.duringRulesStage, 'Initial Hook', 'prompt rules must not clear hooks while the reconnect read is in flight');
   assert.equal(res.afterRulesStage, 'Updated Hook');
   assert.equal(res.beforeRootCount, 1);
-  assert.equal(res.duringRootCount, 1, 'works file tree must not clear roots while works.viewers refresh is in flight');
+  assert.equal(res.duringRootCount, 1, 'works file tree must not clear roots while the open file is read again');
   assert.equal(res.afterRootCount, 1);
+  assert.equal(res.reconnecting, 1, 'nor while a reconnect reads the roots again');
   assert.equal(res.beforeViewer, 'md-v1');
-  assert.equal(res.duringViewer, 'md-v1', 'open file viewer must not clear while works.viewers refresh is in flight');
+  assert.equal(res.sameViewer, 0, 'a pushed listing that leaves the viewer as it was reads nothing');
+  assert.equal(res.duringViewer, 'md-v1', 'open file viewer must not clear while it is read again');
   assert.equal(res.afterViewer, 'md-v2');
+  assert.equal(res.viewerReads, 1);
 });
 
 /* The shared resource layer (hlResource / ui.resource): one cache per name, kept in step from pushes. */

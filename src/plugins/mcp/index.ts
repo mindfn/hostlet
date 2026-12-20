@@ -440,7 +440,9 @@ export function mcpPlugin(home: Home): Plugin {
          switch, a plugin (the host's own tools) or a topic's capabilities and place changing push them again. */
       const push = ctx.get('push');
       const listViews = push.scoped('mcp', { list: () => [listView()] });
-      const sourceViews = push.scoped('mcp.sources', { list: (topicId) => [topicSources(topicId)] });
+      /* A topic gone (in the trash or removed) shows nothing. */
+      const topicGone = (id: string | undefined) => { const topic = id ? topics.get(id) : undefined; return !!id && (!topic || topic.deletedAt !== null); };
+      const sourceViews = push.scoped('mcp.sources', { list: (topicId) => topicGone(topicId) ? [] : [topicSources(topicId)] });
       for (const event of ['mcp.changed', 'plugin.changed', 'topic.updated'] as const) ctx.on(event, () => { listViews.sync(); sourceViews.sync(); });
       ctx.effect(entry.op({
         name: 'mcp.probe', about: '连接一次 MCP 服务（外部或平台内置）并验证它的工具清单。',
