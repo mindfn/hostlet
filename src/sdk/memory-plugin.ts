@@ -232,11 +232,26 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     counts: corpus.counts(),
     sync,
   });
+  const STATUS_PUSH_MS = 2000;
   const pushed = push.collection('memory', { list: () => [readStatus()], key: () => 'status' });
-  const changed = (_indexed = false) => {
+  /* Indexing moves the status (counts, syncedAt) with every batch of new messages: it goes out at most once per
+     STATUS_PUSH_MS, with the latest values. A change of sync state (syncing, ready, error) goes out at once. */
+  let pushTimer: ReturnType<typeof setTimeout> | undefined, lastPush = 0, lastState = sync.state;
+  const sendStatus = () => {
+    pushTimer = undefined;
     if (closed) return;
+    lastPush = Date.now();
+    lastState = sync.state;
     pushed.sync();
   };
+  const changed = (_indexed = false) => {
+    if (closed) return;
+    if (sync.state !== lastState || Date.now() - lastPush >= STATUS_PUSH_MS) {
+      if (pushTimer) clearTimeout(pushTimer);
+      sendStatus();
+    } else pushTimer ??= setTimeout(sendStatus, STATUS_PUSH_MS - (Date.now() - lastPush));
+  };
+  ctx.effect(() => { if (pushTimer) clearTimeout(pushTimer); });
 
   const notifyUnready = () => { if (!opened || sync.state !== 'ready') changed(); };
   ctx.on('note.changed', notifyUnready);

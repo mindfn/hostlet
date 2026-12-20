@@ -342,7 +342,16 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     return snapshot(queue === q ? q : undefined, still);
   };
   /* The restart status as a one-row collection `restart`: what GET /api/host/restart returns. */
-  const publish = (current: RestartStatus, client?: string) => push.send('restart', { op: 'replace', items: [current] }, client);
+  let sent = '';
+  /* Only a status that differs goes out (a new connection gets its own copy): the queue's ticks recompute it often. */
+  const publish = (current: RestartStatus, client?: string) => {
+    const text = JSON.stringify(current);
+    if (!client) {
+      if (text === sent) return;
+      sent = text;
+    }
+    push.send('restart', { op: 'replace', items: [current] }, client);
+  };
   const changed = (current?: RestartStatus) => {
     if (!active) return;
     const reading = ++revision;
