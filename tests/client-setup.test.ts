@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  compareSemver, githubLatestRelease, inspectInstallSource, isUpdateAvailable,
+  compareSemver, githubLatestRelease, homebrewLatestVersion, inspectInstallSource, isUpdateAvailable,
   npmLatestVersion, parseSemver, shellCommand,
 } from '@hostlet/adapter-kit';
 import { agyClientSetup } from '../src/plugins/adapter-agy/index.ts';
@@ -105,6 +105,14 @@ test('npmLatestVersion and githubLatestRelease parse mock registry responses cle
       res.end(JSON.stringify({ latest: '1.1.0', next: '1.2.0-rc.4' }));
       return;
     }
+    if (req.url === '/formula/opencode.json') {
+      res.end(JSON.stringify({ versions: { stable: '2.5.1' } }));
+      return;
+    }
+    if (req.url === '/cask/antigravity-cli.json') {
+      res.end(JSON.stringify({ version: '1.6.2,5833254750781440' }));
+      return;
+    }
     if (req.url === '/repos/demo/cli/releases/latest') {
       res.end(JSON.stringify({ tag_name: 'v2.4.0', html_url: 'https://github.com/demo/cli/releases/tag/v2.4.0' }));
       return;
@@ -129,6 +137,17 @@ test('npmLatestVersion and githubLatestRelease parse mock registry responses cle
     await githubLatestRelease('demo/cli', { currentVersion: 'opencode v2.3.9', apiBase: base }),
     { current: '2.3.9', latest: '2.4.0', releaseUrl: 'https://github.com/demo/cli/releases/tag/v2.4.0' },
   );
+
+  // A Homebrew install is offered only what Homebrew ships: upstream 2.6.6 is unreachable by `brew upgrade`.
+  const signal = new AbortController().signal;
+  const formula = { kind: 'homebrew-formula' as const, binaryPath: '/b', realPath: '/r', packageName: 'opencode' };
+  assert.equal(await homebrewLatestVersion({ currentVersion: 'opencode v2.5.1', signal, source: formula }, { api: base }), undefined);
+  assert.deepEqual(
+    await homebrewLatestVersion({ currentVersion: '1.6.1', signal, source: { ...formula, kind: 'homebrew-cask', packageName: 'antigravity-cli' } }, { api: base }),
+    { current: '1.6.1', latest: '1.6.2', releaseUrl: 'https://formulae.brew.sh/cask/antigravity-cli' },
+  );
+  assert.equal(homebrewLatestVersion({ currentVersion: '1.0.0', signal, source: { ...formula, kind: 'npm' } }), undefined, 'other sources fall through synchronously');
+  assert.equal(homebrewLatestVersion({ currentVersion: '1.0.0', signal }), undefined);
 });
 
 test('built-in adapters expose clientSetup and clientCheckUpdate operations in unified config projection', async () => {
@@ -392,6 +411,24 @@ configuration:
     const failNotice = notices.list().find((n) => n.key === 'client-setup:demo')!;
     assert.equal(failNotice.open, 'plugins/adapter-demo');
     assert.match(failNotice.text, /UPGRADE_BOOM_LINE/);
+
+    // 6b. A clean upgrade that changes nothing re-checks at once: if the source can't reach the cached "latest" (a
+    // Homebrew formula behind upstream), the control returns to check instead of offering the same no-op again.
+    writeState({ installed: true, version: '1.1.0', latest: '1.2.0', script: okScript });
+    const stale = await (await post(`${t.host.url}/api/plugins/adapter-demo/client/check`)).json() as { step: string };
+    assert.equal(stale.step, 'upgrade');
+    writeState({ installed: true, version: '1.1.0', latest: '1.1.0', script: okScript });
+    const noopRes = await (await post(`${t.host.url}/api/plugins/adapter-demo/client/upgrade`)).json() as { data: { path: string } };
+    const noopStream = await post(`${t.host.url}${noopRes.data.path}/stream`);
+    await noopStream.body!.cancel();
+    let settled = { step: '', label: '' };
+    for (const start = Date.now(); settled.step !== 'check' && Date.now() - start < 10_000;) {
+      settled = await (await post(`${t.host.url}/api/plugins/adapter-demo/client/status`)).json() as typeof settled;
+      if (settled.step !== 'check') await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(settled.step, 'check', 'no-op upgrade returns to check');
+    assert.match(settled.label, /已是当前安装来源可获得的最新版本：1\.1\.0/);
+    assert.equal(notices.list().some((n) => n.key === 'client-update:demo'), false, 'stale update notice withdrawn');
 
     // 7. Missing client shows install step.
     writeState({ installed: false, version: '', latest: null, script: okScript });

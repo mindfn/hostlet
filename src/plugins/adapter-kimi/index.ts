@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import {
-  acpClientPlugin, catalogOutput, createClientSetup, detectCommand, npmLatestVersion, shellCommand, windowTokens, type AcpClient, type ClientSetup,
+  acpClientPlugin, catalogOutput, createClientSetup, detectCommand, homebrewLatestVersion, npmLatestVersion, shellCommand, windowTokens, type AcpClient, type ClientSetup,
   type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import type { Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
@@ -44,7 +44,7 @@ export const kimiClientSetup: ClientSetup = {
     }
     return { command: [KIMI_COMMAND, 'upgrade'], summary: `${KIMI_COMMAND} upgrade` };
   },
-  checkUpdate: ({ currentVersion, signal }) => npmLatestVersion('@moonshot-ai/kimi-code', { currentVersion, signal }),
+  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? npmLatestVersion('@moonshot-ai/kimi-code', ctx),
 };
 
 const KIMI_ABOUT = '通过 kimi acp 接 Kimi。实测：它在回合进行中不收新输入（直接拒绝），所以新消息由宿主排队；它自带的后台任务通知不经 ACP 发出来，要等结果用平台的后台任务。用密钥时按它文档里的 KIMI_MODEL_* 变量给，不改它自己的配置。额度用尽等上游失败它在 ACP 上只报正常结束，适配器从它的会话记录读出原因，按它的原话报失败。';
