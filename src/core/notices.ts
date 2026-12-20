@@ -139,11 +139,16 @@ export function noticesPlugin(home: Home): Plugin {
       /** Store the list and push only what changed: notices that are new or replaced, and ids that are gone. */
       const write = (next: Notice[]) => {
         const before = new Map(all.map((n) => [n.id, n]));
+        writeJson(file, next);
         all = next;
-        writeJson(file, all);
         const kept = new Set(all.map((n) => n.id));
         pushed.remove([...before.keys()].filter((id) => !kept.has(id)));
         pushed.upsert(all.filter((n) => before.get(n.id) !== n).map(shown));
+      };
+      const writeMuted = (next: NoticeMute[]) => {
+        writeJson(mutedFile, next);
+        muted = next;
+        pushedMuted.replace();
       };
       const notices: Notices = {
         add(input) {
@@ -198,21 +203,19 @@ export function noticesPlugin(home: Home): Plugin {
               ...(notice.i18n ? { i18n: notice.i18n } : {}),
               at: Date.now(),
             };
-            muted = [rule, ...muted];
-            writeJson(mutedFile, muted);
+            writeMuted([rule, ...muted]);
           }
           const removed = all.filter((n) => n.key !== undefined && noticeKeyMatchesMute(n.key, ruleKey));
-          if (removed.length) write(all.filter((n) => !removed.includes(n)));
-          pushedMuted.replace();
-          if (removed.length) ctx.runtime.emit('notice.dismissed', { notices: removed });
+          if (removed.length) {
+            write(all.filter((n) => !removed.includes(n)));
+            ctx.runtime.emit('notice.dismissed', { notices: removed });
+          }
           return rule;
         },
         unmute(id) {
           const next = muted.filter((rule) => rule.id !== id);
           if (next.length === muted.length) return;
-          muted = next;
-          writeJson(mutedFile, muted);
-          pushedMuted.replace();
+          writeMuted(next);
         },
       };
       ctx.provide('notices', notices);
