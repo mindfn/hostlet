@@ -919,7 +919,7 @@ test('annotation cards keep one thread across files, the work viewer and member 
   assert.equal(sameTime.length, 3);
   const updated = await http(suffix);
   assert.equal(updated.kind, 'review');
-  assert.deepEqual(updated.decision, { outcome: 'accepted', by: member.id, at: updated.decision.at, author: member.name });
+  assert.deepEqual(updated.decision, { outcome: 'accepted', by: member.id, at: updated.decision.at });
   assert.ok(updated.decision.at >= card.entries[0].at);
   assert.deepEqual(updated.locator, locator);
   assert.deepEqual(updated.entries.slice(1).map((one: { body: string }) => one.body).sort(), ['Member follow-up', 'Owner follow-up']);
@@ -1054,12 +1054,12 @@ test('people and members can revise any annotation entry and remove the last ent
   const ref = { annotationId: original.id }, item = { ...ref, entryId: original.entries[0].id };
   const changed = JSON.parse(await tool.say('annotations.edit_entry', { ...item, body: 'Member correction' }));
   const owner = t.members.people()[0]!;
-  assert.deepEqual(changed.entries[0].history, [{ body: 'Initial wording', by: owner.id, role: 'person', at: original.entries[0].at, author: owner.name }]);
-  assert.equal(changed.entries[0].editedByName, 'Reviewer');
+  assert.deepEqual(changed.entries[0].history, [{ body: 'Initial wording', by: owner.id, role: 'person', at: original.entries[0].at }]);
+  assert.equal(changed.entries[0].editedBy, member.id);
   assert.deepEqual(await run('edit_entry', { ...item, body: 'Member correction' }), changed);
   const edited = await run('edit_entry', { ...item, body: 'Owner correction' }) as any;
   assert.deepEqual(edited.entries[0].history.at(-1),
-    { body: 'Member correction', by: member.id, role: 'agent', at: changed.entries[0].editedAt, author: member.name });
+    { body: 'Member correction', by: member.id, role: 'agent', at: changed.entries[0].editedAt });
   const appended = JSON.parse(await tool.say('annotations.append', { ...ref, body: 'Keep this reply' }));
   const reply = { ...ref, entryId: appended.entries[1].id };
 
@@ -1097,7 +1097,7 @@ test('annotation follow-ups are shadow turns with writeback, terminal status and
   const card = JSON.parse(await tool.say('annotations.create', { ...anchor, body: 'Author explains the term' }));
   const ref = { annotationId: card.id };
   assert.equal(card.followup.defaultId, author.id);
-  assert.deepEqual(card.followup.options.map((item: { id: string }) => item.id), [author.id, second.id]);
+  assert.deepEqual(card.followup.options, [author.id, second.id]);
   await assert.rejects(run('ask', { ...ref, to: [outside.id] }), /无法追问.*Outside/);
   const saved = await run('append', { ...ref, body: 'Save a reading note' });
   assert.equal(saved.delivery, undefined);
@@ -1338,7 +1338,6 @@ test('file authorship follows actual creates and updates on registered and share
   assert.deepEqual(selection.map((w) => [w.resource, w.by, w.updatedBy]), [[old, '', bob.id]]);
   assert.equal(await fetch(base() + '/works/content?resource=' + encodeURIComponent(old)).then((res) => res.text()), 'Old file revised by Bob');
   assert.match(await first.say('works.list'), /创建者 Ann · 最近修改者 Editor/);
-  assert.match((draft as Work & { sub?: string }).sub ?? '', /创建者 Ann.*最近修改者 Editor/);
   const shared = await get<Work[]>('/works?scope=shared', child.id);
   assert.deepEqual(shared.find((w) => w.resource === local)?.updatedBy, 'owner');
   const history = await get<WorkOp[]>('/works/ops?resource=' + encodeURIComponent(local));

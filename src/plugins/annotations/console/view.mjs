@@ -109,7 +109,7 @@ export default function (ui) {
     scroll.append(content, error);
     const anchor = trigger?.getBoundingClientRect();
     const view = cardsView(content, {
-      t, api, locale, location: ui.documents.location, updated: reload,
+      t, api, locale, location: ui.documents.location, member: ui.member, updated: reload,
       jump(record) { close(); return jump(record); },
       openRun: (turn) => ui.go(ui.documents.runAddress(card.topicId, turn)),
       link: (record) => '/works/view.html?' + new URLSearchParams({

@@ -64,6 +64,8 @@ export function mount(container, adapter) {
     }
   }
   function update() {
+    found.refresh();
+    compact.refresh();
     toolbar.hidden = readOnly();
     if (createHere) createHere.hidden = readOnly() || !position();
     if (readOnly()) create.replaceChildren();
@@ -161,7 +163,7 @@ export function mount(container, adapter) {
   }
 
   const options = {
-    t, api, locale, link, openRun, location: adapter.location, updated: () => reload(),
+    t, api, locale, link, openRun, location: adapter.location, member: adapter.member, updated: () => reload(),
     jump(card) {
       if (card.locator) return go(card.locator);
       open(false);
@@ -203,10 +205,6 @@ export function mount(container, adapter) {
     },
     error(error) { message.textContent = error.message; },
   });
-  /* A pending delivery settles when its member reads it: the topic's pushed unread list changed. */
-  adapter.listen('channel.unread', (update) => {
-    if (update?.scope === topicId && rows.some((card) => card.delivery?.targets.some((target) => target.status === 'pending'))) reload();
-  }, signal);
   style.then(() => {
     if (signal.aborted) return;
     styled = true;

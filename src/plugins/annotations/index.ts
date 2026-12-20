@@ -59,7 +59,7 @@ const annotations: Plugin = {
     const books = new Map<string, Map<string, Card>>();
     const structures = new Map<string, string>();
     const followups = annotationFollowups(ctx, (topicId, cardIds) => { if (topicId) publish(topicId, cardIds); });
-    const author = (id: string) => members.get(id)?.name || id;
+    /* Cards carry member ids only: the page names them from its own member list. */
     const present = (topic: Topic, card: Card, candidates = followups.candidates(topic)) => {
       const view = works().open(topic, card.resource);
       const address = !view ? parseResource(card.resource) : undefined;
@@ -68,12 +68,6 @@ const annotations: Plugin = {
       return {
         ...card, available: !!view, title: view?.title ?? (address && address.kind !== 'work' ? basename(address.path) : card.resource),
         readOnly: topic.archivedAt !== null,
-        ...(card.kind === 'review' && card.decision ? { decision: { ...card.decision, author: author(card.decision.by) } } : {}),
-        entries: card.entries.map((one) => ({
-          ...one, author: author(one.by),
-          ...(one.editedBy ? { editedByName: author(one.editedBy) } : {}),
-          ...(one.history ? { history: one.history.map((revision) => ({ ...revision, author: author(revision.by) })) } : {}),
-        })),
         followup: { options: candidates.options, ...(defaultId !== undefined ? { defaultId } : {}) },
         ...(delivery ? { delivery } : {}),
       };

@@ -19,10 +19,10 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
   function candidates(topic: Topic) {
     const options = topic.archivedAt === null
       ? members.list().filter((member) => members.canReceive(member.id) && a2a.worksIn(topic.id, member.id))
-        .map(({ id, name, handle, avatarPath }) => ({ id, name, handle, ...(avatarPath && { avatarPath }) }))
+        .map(({ id }) => id)
       : [];
-    const eligible = new Set(options.map(({ id }) => id));
-    if (options.length <= 1) return { options, eligible, fallback: options[0]?.id };
+    const eligible = new Set(options);
+    if (options.length <= 1) return { options, eligible, fallback: options[0] };
     for (const id of a2a.recentContacts(topic.id)) {
       if (eligible.has(id)) return { options, eligible, fallback: id };
     }
@@ -67,6 +67,12 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
       };
     });
   });
+  /* A pending input settles when its member reads it, which moves the topic's channel. */
+  ctx.on('channel.updated', ({ topicId }) => {
+    const waiting = [...deliveries].filter(([, delivery]) => delivery.topicId === topicId &&
+      [...delivery.attempts.values()].some(({ status }) => status === 'pending')).map(([id]) => id);
+    if (waiting.length) publish(topicId, waiting);
+  });
   ctx.on('topic.purged', ({ topicIds }) => {
     for (const [id, delivery] of deliveries) if (topicIds.includes(delivery.topicId)) deliveries.delete(id);
   });
@@ -80,7 +86,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
       const input = attempt.messageId;
       const turn = attempt.status === 'pending' && input && live.find((one) => one.memberId === memberId && one.delivered.includes(input));
       const { messageId: _input, ...state } = turn ? running(attempt, turn) : attempt;
-      return { memberId, name: name(memberId), ...state };
+      return { memberId, ...state };
     });
     return { status: statusOrder.find((status) => targets.some((target) => target.status === status)), targets };
   }
