@@ -31,21 +31,25 @@ const isStarting = (job: JobMetadata) => job.readyTimeout !== undefined && job.r
 const resultStatus = ({ code, stopped, timedOut, service }: Pick<JobRecord, 'code' | 'stopped' | 'timedOut' | 'service'>) =>
   timedOut ? 'failed' : stopped ? 'canceled' : !service && code === 0 ? 'completed' : 'failed';
 
-function completionTitle(job: JobRecord, { error, stopped, timedOut }: Completion) {
+function completionStatus(job: JobRecord, { code, signal, error, stopped, timedOut }: Completion, seconds: number) {
+  const status = (title: string, detail?: string) => `${title}（${detail ? detail + '，' : ''}用时 ${seconds} 秒）`;
+  if (error === RESTARTED) {
+    const title = !job.service ? '后台任务中断' : isStarting(job) ? '服务启动中断' : '服务已停止';
+    return status(title, '宿主重启');
+  }
   if (job.watch) {
-    if (error) return '外部等待失败';
-    if (timedOut) return '外部等待超时';
-    if (stopped) return '外部等待已停止';
-    return '外部等待结束';
+    if (error) return status('外部等待失败', error);
+    if (timedOut) return status('外部等待超时', `已达等待上限 ${job.timeout} 分钟`);
+    if (stopped) return status('外部等待已停止');
+    return status('外部等待结束', `探测退出码 ${code}`);
   }
+  const reason = error ?? (code === null ? `信号 ${signal}` : `退出码 ${code}`);
   if (job.service) {
-    if (error === RESTARTED) return isStarting(job) ? '服务启动中断（宿主重启）' : '服务已停止（宿主重启）';
-    if (timedOut) return '服务启动超时';
-    if (stopped) return '服务已停止';
-    return isStarting(job) ? '服务启动失败' : '服务意外退出';
+    if (timedOut) return status('服务启动超时', `就绪期限 ${job.readyTimeout} 秒，${reason}`);
+    if (stopped) return status('服务已停止', reason);
+    return status(isStarting(job) ? '服务启动失败' : '服务意外退出', reason);
   }
-  if (error === RESTARTED) return '后台任务中断（宿主重启）';
-  return timedOut ? '后台任务超时' : stopped ? '后台任务被停止' : '后台任务结束';
+  return status(timedOut ? '后台任务超时' : stopped ? '后台任务被停止' : '后台任务结束', reason);
 }
 
 function commandSummary(command: string): string {
@@ -263,36 +267,55 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const source = start.seq !== null && start.status !== 'processing' ? start : start.replyTo && messages.get(start.replyTo);
         if (source && source.topicId === topicId && source.seq !== null && source.status !== 'processing') return source;
       };
+      const memberLabel = (id: string) => {
+        const member = members.get(id);
+        return member?.handle ? `@${member.handle}` : member?.name ?? id;
+      };
       const cardText = (job: JobRecord, ...details: string[]) => {
-        const actor = job.startedBy && members.get(job.startedBy);
-        const who = actor ? (actor.handle ? `@${actor.handle}` : actor.name) : job.startedBy;
+        const who = job.startedBy && memberLabel(job.startedBy);
         const note = job.note?.trim();
         const kind = job.service ? '常驻服务' : job.watch ? '外部等待' : '后台命令';
         return [who && `${who} 触发了${kind}`, note && `备注：${note}`, ...details].filter(Boolean).join('\n\n');
       };
-      const report = (job: JobRecord, title: string, result: string, output: string, hint = '') => {
-        const tail = output.trim();
-        const content = cardText(job, commandLine(`${title}（${result}）`, job.command),
-          tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。', hint);
-        const topic = topics.get(job.topicId);
-        const original = job.messageId ? messages.get(job.messageId, { includeDeleted: true }) : undefined;
-        if (original && original.deletedAt === undefined && topic) {
-          const live = topic.archivedAt === null && topic.deletedAt === null;
-          const tell = live && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
-          const keptRefs = original.parts.filter((part) => part.type === 'reference' && part.dir === 'in');
-          const parts = keptRefs.length ? keptRefs : (!job.thread ? sourceFloorParts(job.topicId, job.fromThread) : []);
-          return messages.revise(original.id, { content: cleanExternalText(content), parts, tell }).id;
+      const reportPosition = (job: JobRecord, original?: Message) => {
+        // A surviving card anchors the notice even if its source has moved or been deleted.
+        if (original && original.deletedAt === undefined) {
+          return original.thread ? { replyTo: original.id } : { fromThread: job.fromThread };
         }
         const source = job.replyTo
           ? triggerMessage(job.topicId, job.replyTo)
           : job.fromThread && !job.thread ? undefined : triggerMessage(job.topicId, original?.replyTo ?? job.originMessageId ?? job.startedMessageId);
-        // The source can be moved after launch. A replacement still belongs to the original floor.
         const replyTo = source && (!job.thread || source.thread === job.thread || source.id === job.thread) ? source.id : undefined;
-        return a2a.send({
-          from: notifier.sender, topicId: job.topicId, targets: [job.memberId],
-          ...(!job.thread && job.fromThread ? { fromThread: job.fromThread } : {}),
-          replyTo: replyTo ?? job.thread, quote: !!replyTo && !job.thread, content,
-        }).message.id;
+        return { replyTo: replyTo ?? job.thread, quote: !!replyTo && !job.thread, fromThread: job.fromThread };
+      };
+      const report = (job: JobRecord, status: string, output: string, interrupted = false) => {
+        const topic = topics.get(job.topicId);
+        const original = job.messageId ? messages.get(job.messageId, { includeDeleted: true }) : undefined;
+        const card = original?.deletedAt === undefined ? original : undefined;
+        const live = topic?.archivedAt === null && topic.deletedAt === null;
+        const tail = output.trim();
+        const detail = interrupted
+          ? job.service ? '如果还需要此服务，可用原命令再次调用 `job_start`，并传入 `service: true`。' : '命令未自动重跑。'
+          : tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。';
+        const fullReport = (summary: string) => cardText(job, commandLine(summary, job.command), detail);
+        if (card) {
+          // An interruption gets a new channel position. Only that notice wakes the recipient.
+          const tell = live && !interrupted && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
+          const parts = card.parts.filter((part) => part.type === 'reference' && part.dir === 'in');
+          messages.revise(card.id, { content: cleanExternalText(fullReport(status)), parts, tell });
+          if (!interrupted) return card.id;
+        }
+        if (!live) return card?.id;
+        let summary = status;
+        if (interrupted) {
+          const task = card ? addressLink(address.message(job.topicId, card.id), job.id) : job.id;
+          summary = `${memberLabel(job.memberId)} ${status} · ${task}`;
+        }
+        const sent = a2a.send({
+          from: notifier.sender, topicId: job.topicId, targets: [job.memberId], visibility: job.visibility,
+          ...reportPosition(job, original), content: card ? summary : fullReport(summary),
+        });
+        return card?.id ?? sent.message.id;
       };
 
       const forget = ({ jobId }: OpenJob) => {
@@ -319,14 +342,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const { code, signal, stopped, timedOut, error } = result;
         const identity = { jobId: record.id, topicId: record.topicId, memberId: record.memberId };
         const finished: Events['background.finished'] = { ...identity, code, signal, stopped, error };
-        const title = completionTitle(record, result);
-        const hint = record.service && error === RESTARTED ? '如果还需要此服务，可用原命令再次调用 `job_start`，并传入 `service: true`。' : '';
-        const reason = error ?? (record.watch
-          ? timedOut ? `已达等待上限 ${record.timeout} 分钟` : stopped ? '已停止' : `探测退出码 ${code}`
-          : code === null ? `信号 ${signal}` : `退出码 ${code}`);
         try {
-          const deadline = record.service && timedOut ? `就绪期限 ${record.readyTimeout} 秒，` : '';
-          finished.messageId = report(record, title, `${deadline}${reason}，用时 ${seconds} 秒`, output, hint);
+          finished.messageId = report(record, completionStatus(record, result, seconds), output, error === RESTARTED);
         } catch (error) {
           finished.error ??= errorText(error);
         }
@@ -604,7 +621,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
               const seconds = Math.round((readyAt - job.startedAt) / 1000);
               try {
                 history.append({ ...record });
-                const mid = report(record, '常驻服务运行中', `已就绪，启动用时 ${seconds} 秒`, job.output);
+                const mid = report(record, `常驻服务运行中（已就绪，启动用时 ${seconds} 秒）`, job.output);
                 if (mid !== record.messageId) {
                   job.messageId = record.messageId = mid;
                   history.append({ ...record });
