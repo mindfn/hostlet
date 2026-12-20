@@ -43,7 +43,7 @@ export interface ClientSetup {
   checkUpdate?(ctx: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined>;
   /** Override passive check cooldown in ms (default 24h). */
   cooldownMs?: number;
-  /** Override startup probe delay in ms (default 4000ms). */
+  /** How long after the host is ready the passive check waits, so it stays out of startup (default 30s). */
   startupDelayMs?: number;
 }
 
@@ -242,36 +242,45 @@ function writeCache(file: string, cache: UpdateCache): void {
 }
 
 /**
- * Wires install, upgrade, passive 24h update probing, inbox notices, and console terminal operations
- * into an adapter plugin's own configuration scope (`#plugins/<pluginId>`).
+ * The shared install/upgrade flow, handed back to the adapter plugin that asked for it. The kit registers no
+ * operations: the plugin declares its own `kind: operation` control in `plugin.yaml` and wires its own `entry.op`
+ * endpoints to these methods, under names and paths it chooses. Every method resolves to the control's next step.
  */
-export function attachClientSetup(
+export interface ClientSetupController {
+  status(): Promise<ConfigurationOperationResult>;
+  install(): Promise<ConfigurationOperationResult>;
+  upgrade(): Promise<ConfigurationOperationResult>;
+  /** Reattaches to the running install or upgrade terminal, or reports status when none runs. */
+  progress(): Promise<ConfigurationOperationResult>;
+  /** Present only when the plugin's setup can look up the latest version. */
+  check?(): Promise<ConfigurationOperationResult>;
+}
+
+/**
+ * Optional helper for adapters whose client is a local CLI. Probes for a newer version once the host is ready
+ * (24h cooldown, silent on failure), posts and withdraws the inbox notice, and runs install/upgrade commands in
+ * the console terminal. Everything is owned by the calling plugin's `ctx` and released when it stops.
+ */
+export function createClientSetup(
   ctx: Ctx,
   opts: {
     host: ClientSetupHost;
-    home?: Home;
-    ext?: ExternalPluginContext;
+    home: Home;
+    ext: ExternalPluginContext;
     id: string;
     title: string;
     command?: string;
     detect: () => Promise<Detection>;
     setup: ClientSetup;
   },
-): void {
+): ClientSetupController {
   const { host, home, ext, id, title, setup } = opts;
-  if (!home || !ext) return;
-  const entry = ctx.when('entry');
-  if (!entry) return;
-
   const pluginId = ext.id;
-  const opPrefix = pluginId.replace(/[^a-z0-9_]/gi, '_').toLowerCase();
-  const basePath = `/api/plugins/${pluginId}/client`;
   const commandName = setup.command ?? opts.command;
   const cacheFile = home.path('data', pluginId, 'client-update.json');
   const updateNoticeKey = `client-update:${id}`;
   const resultNoticeKey = `client-setup:${id}`;
   const cooldownMs = setup.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-  const startupDelayMs = setup.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS;
 
   let disposed = false;
   let activeProbe: AbortController | undefined;
@@ -519,84 +528,55 @@ export function attachClientSetup(
     };
   }
 
-  ctx.effect(entry.op({
-    name: `${opPrefix}.client_status`,
-    about: `读取 ${title} 客户端的安装、版本和升级任务状态。`,
-    http: ['POST', `${basePath}/status`],
-    run: () => buildStatus(),
-  }));
-  ctx.effect(entry.op({
-    name: `${opPrefix}.client_install`,
-    about: `在本地控制台终端安装 ${title} 客户端。`,
-    http: ['POST', `${basePath}/install`],
-    localPage: true,
-    run: () => launch('install'),
-  }));
-  ctx.effect(entry.op({
-    name: `${opPrefix}.client_upgrade`,
-    about: `在本地控制台终端升级 ${title} 客户端。`,
-    http: ['POST', `${basePath}/upgrade`],
-    localPage: true,
-    run: () => launch('upgrade'),
-  }));
-  ctx.effect(entry.op({
-    name: `${opPrefix}.client_progress`,
-    about: `重新打开正在运行的 ${title} 安装/升级终端。`,
-    http: ['POST', `${basePath}/progress`],
-    localPage: true,
-    run: async () => {
-      if (activeRun?.exited) await activeRun.settled;
-      return activeRun ? launch(activeRun.mode) : buildStatus();
-    },
-  }));
+  const progress = async (): Promise<ConfigurationOperationResult> => {
+    if (activeRun?.exited) await activeRun.settled;
+    return activeRun ? launch(activeRun.mode) : buildStatus();
+  };
 
-  if (setup.checkUpdate) {
-    ctx.effect(entry.op({
-      name: `${opPrefix}.client_check`,
-      about: `立即检查 ${title} 客户端是否有新版本。`,
-      http: ['POST', `${basePath}/check`],
-      async run(): Promise<ConfigurationOperationResult> {
-        if (activeRun?.exited) await activeRun.settled;
-        if (activeRun) return buildStatus();
-        lastOutcome = undefined;
-        const result = await probeUpdate(true);
-        if (!result.detected.installed) return buildStatus();
-        const displayVer = result.detected.version
-          ? (parseSemver(result.detected.version)?.normalized ?? result.detected.version)
-          : '已安装';
-        if (result.update) {
-          const plan = setup.upgrade
-            ? await setup.upgrade({ platform: process.platform, source: resolveSource(), currentVersion: result.detected.version })
-            : undefined;
-          if (plan) {
-            return {
-              state: 'done',
-              step: 'upgrade',
-              label: `发现新版本：${result.update.current} → ${result.update.latest} · 将执行：${plan.summary}`,
-            };
-          }
-          return {
-            state: 'done',
-            step: 'check',
-            label: `发现新版本：${result.update.current} → ${result.update.latest}（当前系统暂未配置自动升级命令）`,
-          };
-        }
-        if (!result.checked) {
-          return { state: 'error', step: 'check', label: `未能获取最新版本信息（当前 ${displayVer}）` };
-        }
-        return { state: 'done', step: 'check', label: `当前版本：${displayVer}（已是最新）` };
-      },
-    }));
+  async function check(): Promise<ConfigurationOperationResult> {
+    if (activeRun?.exited) await activeRun.settled;
+    if (activeRun) return buildStatus();
+    lastOutcome = undefined;
+    const result = await probeUpdate(true);
+    if (!result.detected.installed) return buildStatus();
+    const displayVer = result.detected.version
+      ? (parseSemver(result.detected.version)?.normalized ?? result.detected.version)
+      : '已安装';
+    if (result.update) {
+      const plan = setup.upgrade
+        ? await setup.upgrade({ platform: process.platform, source: resolveSource(), currentVersion: result.detected.version })
+        : undefined;
+      if (plan) {
+        return {
+          state: 'done',
+          step: 'upgrade',
+          label: `发现新版本：${result.update.current} → ${result.update.latest} · 将执行：${plan.summary}`,
+        };
+      }
+      return {
+        state: 'done',
+        step: 'check',
+        label: `发现新版本：${result.update.current} → ${result.update.latest}（当前系统暂未配置自动升级命令）`,
+      };
+    }
+    if (!result.checked) {
+      return { state: 'error', step: 'check', label: `未能获取最新版本信息（当前 ${displayVer}）` };
+    }
+    return { state: 'done', step: 'check', label: `当前版本：${displayVer}（已是最新）` };
   }
 
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
   if (setup.checkUpdate && !home.checkOnly) {
-    startupTimer = setTimeout(() => {
-      startupTimer = undefined;
+    const schedule = () => {
       if (disposed) return;
-      void probeUpdate(false);
-    }, startupDelayMs);
-    startupTimer.unref?.();
+      startupTimer = setTimeout(() => {
+        startupTimer = undefined;
+        if (!disposed) void probeUpdate(false);
+      }, setup.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS);
+      startupTimer.unref?.();
+    };
+    if (ctx.runtime.ready) schedule();
+    else ctx.hook('host.ready', schedule);
   }
 
   ctx.effect(async () => {
@@ -609,4 +589,12 @@ export function attachClientSetup(
       await running.terminal.close();
     }
   });
+
+  return {
+    status: buildStatus,
+    install: () => launch('install'),
+    upgrade: () => launch('upgrade'),
+    progress,
+    ...(setup.checkUpdate ? { check } : {}),
+  };
 }

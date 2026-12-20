@@ -153,6 +153,20 @@ test('built-in adapters expose clientSetup and clientCheckUpdate operations in u
   }
 });
 
+test('every manifest operation control of a running built-in plugin is wired to that plugin\'s own endpoints', async () => {
+  const t = await testHost();
+  try {
+    const body = await (await fetch(`${t.host.url}/api/config`)).json() as { groups: { scope: string; fields: { key: string; kind: string; registration?: string; available?: boolean }[] }[] };
+    const controls = body.groups.flatMap((g) => g.fields.filter((f) => f.kind === 'operation' && f.registration === 'manifest').map((f) => ({ scope: g.scope, ...f })));
+    assert.ok(controls.length >= 5, 'built-in adapters declare their client controls');
+    for (const control of controls) assert.equal(control.available, true, `${control.scope}.${control.key} names an operation its plugin registers`);
+    const acp = body.groups.find((g) => g.scope === 'plugin:adapter-acp');
+    assert.equal(acp?.fields.some((f) => f.key === 'clientSetup') ?? false, false, 'adapters without a local CLI opt out');
+  } finally {
+    await t.close();
+  }
+});
+
 test('client-setup probes silently with cooldown, keeps PTY running after dialog detach, and posts completion/failure notices', { skip: process.platform === 'win32' }, async () => {
   const t = await testHost();
   const dir = mkdtempSync(join(tmpdir(), 'client-setup-e2e-'));
@@ -227,7 +241,7 @@ configuration:
 `);
   writeFileSync(join(pkgDir, 'index.ts'), `
     import { appendFileSync, readFileSync } from 'node:fs';
-    import { attachClientSetup, isUpdateAvailable } from 'hostlet/adapter-kit';
+    import { createClientSetup, isUpdateAvailable } from 'hostlet/adapter-kit';
     import * as sdk from 'hostlet/sdk';
     const stateFile = ${JSON.stringify(stateFile)};
     const checkLog = ${JSON.stringify(checkLog)};
@@ -237,7 +251,7 @@ configuration:
         name: 'adapter-demo',
         title: 'DemoCLI',
         start(ctx) {
-          attachClientSetup(ctx, {
+          const client = createClientSetup(ctx, {
             host: sdk,
             home,
             ext,
@@ -264,6 +278,14 @@ configuration:
               },
             },
           });
+          // The plugin owns its endpoints: names and paths match its own plugin.yaml, not anything the kit decides.
+          const entry = ctx.when('entry');
+          const base = '/api/plugins/adapter-demo/client/';
+          ctx.effect(entry.op({ name: 'adapter_demo.client_status', about: 'status', http: ['POST', base + 'status'], run: client.status }));
+          ctx.effect(entry.op({ name: 'adapter_demo.client_install', about: 'install', http: ['POST', base + 'install'], localPage: true, run: client.install }));
+          ctx.effect(entry.op({ name: 'adapter_demo.client_upgrade', about: 'upgrade', http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+          ctx.effect(entry.op({ name: 'adapter_demo.client_progress', about: 'progress', http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+          ctx.effect(entry.op({ name: 'adapter_demo.client_check', about: 'check', http: ['POST', base + 'check'], run: client.check }));
         },
       };
     }

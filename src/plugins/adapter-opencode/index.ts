@@ -3,8 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { acpClientPlugin, githubLatestRelease, shellCommand, windowTokens, type ClientSetup } from 'hostlet/adapter-kit';
-import type { ClientLoginMethod, ExternalPluginContext, Home } from 'hostlet/sdk';
+import {
+  acpClientPlugin, createClientSetup, detectCommand, githubLatestRelease, shellCommand, windowTokens,
+  type ClientSetup, type ClientSetupController,
+} from '@hostlet/adapter-kit';
+import type { ClientLoginMethod, Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { OPENCODE_COMMAND, opencodeQuota, opencodeQuotaOptionsKey } from './quota.ts';
 
@@ -126,12 +129,11 @@ export const opencodeClientSetup: ClientSetup = {
   checkUpdate: ({ currentVersion, signal }) => githubLatestRelease('anomalyco/opencode', { currentVersion, signal }),
 };
 
-export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext) {
-  return acpClientPlugin(
+export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): Plugin {
+  const plugin = acpClientPlugin(
     sdk,
     {
       id: 'opencode', title: 'opencode', command: OPENCODE_COMMAND, args: ['acp'],
-      setup: opencodeClientSetup,
       quotaAccountEnv: [
         'HOME', 'USERPROFILE', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME',
         'OPENCODE_DB', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_API_KEY',
@@ -232,8 +234,30 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext) {
       },
     },
     '通过 opencode acp 接 opencode。系统提示经它自己的配置文件给（OPENCODE_CONFIG 指向一份带 instructions 的 opencode.json，和你自己的 opencode 配置合并）。它默认的模型可能什么都不回，在成员的「编辑」里选一个你有凭据的模型。回合进行中的追加没有实测过，新消息由宿主排队。',
-    { home, ext },
   );
+  return {
+    ...plugin,
+    start(ctx) {
+      plugin.start!(ctx);
+      if (!ext) return;
+      clientSetupOps(ctx, createClientSetup(ctx, {
+        host: sdk, home, ext, id: 'opencode', title: 'opencode', command: OPENCODE_COMMAND,
+        detect: () => detectCommand(OPENCODE_COMMAND, sdk), setup: opencodeClientSetup,
+      }), 'opencode');
+    },
+  };
+}
+
+/** Wires the client install/upgrade control declared in this plugin's `plugin.yaml` to the shared kit flow. */
+function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string): void {
+  const entry = ctx.when('entry');
+  if (!entry) return;
+  const base = '/api/plugins/adapter-opencode/client/';
+  ctx.effect(entry.op({ name: 'adapter_opencode.client_status', about: `读取 ${title} 客户端的安装、版本和升级任务状态。`, http: ['POST', base + 'status'], run: client.status }));
+  ctx.effect(entry.op({ name: 'adapter_opencode.client_install', about: `在本地控制台终端安装 ${title} 客户端。`, http: ['POST', base + 'install'], localPage: true, run: client.install }));
+  ctx.effect(entry.op({ name: 'adapter_opencode.client_upgrade', about: `在本地控制台终端升级 ${title} 客户端。`, http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+  ctx.effect(entry.op({ name: 'adapter_opencode.client_progress', about: `重新打开正在运行的 ${title} 安装/升级终端。`, http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+  if (client.check) ctx.effect(entry.op({ name: 'adapter_opencode.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
 }
 
 export default opencodeAdapterPlugin;

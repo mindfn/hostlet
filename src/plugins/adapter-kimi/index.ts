@@ -1,8 +1,9 @@
 import { join } from 'node:path';
 import {
-  acpClientPlugin, catalogOutput, npmLatestVersion, shellCommand, windowTokens, type AcpClient, type ClientSetup,
+  acpClientPlugin, catalogOutput, createClientSetup, detectCommand, npmLatestVersion, shellCommand, windowTokens, type AcpClient, type ClientSetup,
+  type ClientSetupController,
 } from '@hostlet/adapter-kit';
-import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import type { Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { watchKimiFailure } from './failure.ts';
 import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey } from './quota.ts';
@@ -50,7 +51,6 @@ const KIMI_ABOUT = '通过 kimi acp 接 Kimi。实测：它在回合进行中不
 
 const kimiClient: AcpClient = {
   id: 'kimi', title: 'Kimi', command: KIMI_COMMAND, args: ['acp'], skillsDir: '.kimi-code/skills',
-  setup: kimiClientSetup,
   textBeforeTools: 'progress',
   quotaAccountEnv: ['KIMI_CODE_HOME', 'HOME', 'USERPROFILE', 'KIMI_API_KEY', 'MOONSHOT_API_KEY',
     'KIMI_MODEL_API_KEY', 'KIMI_MODEL_NAME', 'KIMI_MODEL_PROVIDER_TYPE', 'KIMI_MODEL_BASE_URL'],
@@ -98,6 +98,28 @@ const kimiClient: AcpClient = {
  */
 export const kimiAdapterPlugin: Plugin = acpClientPlugin(sdk, kimiClient, KIMI_ABOUT);
 
+/** Wires the client install/upgrade control declared in this plugin's `plugin.yaml` to the shared kit flow. */
+function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string): void {
+  const entry = ctx.when('entry');
+  if (!entry) return;
+  const base = '/api/plugins/adapter-kimi/client/';
+  ctx.effect(entry.op({ name: 'adapter_kimi.client_status', about: `读取 ${title} 客户端的安装、版本和升级任务状态。`, http: ['POST', base + 'status'], run: client.status }));
+  ctx.effect(entry.op({ name: 'adapter_kimi.client_install', about: `在本地控制台终端安装 ${title} 客户端。`, http: ['POST', base + 'install'], localPage: true, run: client.install }));
+  ctx.effect(entry.op({ name: 'adapter_kimi.client_upgrade', about: `在本地控制台终端升级 ${title} 客户端。`, http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+  ctx.effect(entry.op({ name: 'adapter_kimi.client_progress', about: `重新打开正在运行的 ${title} 安装/升级终端。`, http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+  if (client.check) ctx.effect(entry.op({ name: 'adapter_kimi.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
+}
+
 export default function createKimiAdapterPlugin(home?: Home, ext?: ExternalPluginContext): Plugin {
-  return acpClientPlugin(sdk, kimiClient, KIMI_ABOUT, { home, ext });
+  return {
+    ...kimiAdapterPlugin,
+    start(ctx) {
+      kimiAdapterPlugin.start!(ctx);
+      if (!home || !ext) return;
+      clientSetupOps(ctx, createClientSetup(ctx, {
+        host: sdk, home, ext, id: kimiClient.id, title: kimiClient.title, command: kimiClient.command,
+        detect: () => detectCommand(kimiClient.command, sdk), setup: kimiClientSetup,
+      }), kimiClient.title);
+    },
+  };
 }
