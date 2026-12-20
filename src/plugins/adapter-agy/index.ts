@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
-  acpAdapter, acpClientPlugin, createClientSetup, isUpdateAvailable, parseSemver, shellCommand,
+  acpAdapter, acpClientPlugin, createClientSetup, homebrewLatestVersion, isUpdateAvailable, parseSemver, shellCommand,
   type AcpClient, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import type { Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
@@ -39,7 +39,10 @@ export const agyClientSetup: ClientSetup = {
     }
     return { command: ['agy', 'update'], summary: 'agy update' };
   },
-  async checkUpdate({ currentVersion, signal }) {
+  async checkUpdate(ctx) {
+    const brew = homebrewLatestVersion(ctx);
+    if (brew) return brew;
+    const { currentVersion, signal } = ctx;
     const current = parseSemver(currentVersion);
     if (!current) return undefined;
     const response = await fetch(AGY_RELEASES_URL, { headers: { accept: 'application/json' }, signal });

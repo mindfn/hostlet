@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
   createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
-  npmLatestVersion, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
+  homebrewLatestVersion, npmLatestVersion, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, HttpError, onPath, startChild } from 'hostlet/sdk';
 import type {
@@ -503,7 +503,7 @@ export const claudeClientSetup: ClientSetup = {
     }
     return { command: ['claude', 'update'], summary: 'claude update' };
   },
-  checkUpdate: ({ currentVersion, signal }) => npmLatestVersion('@anthropic-ai/claude-code', { currentVersion, signal }),
+  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? npmLatestVersion('@anthropic-ai/claude-code', ctx),
 };
 
 export const claudeAdapterPlugin: Plugin = {

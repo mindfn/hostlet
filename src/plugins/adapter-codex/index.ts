@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createClientSetup, commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption,
-  keyedModel, keyedOptions, modelWindowFill, npmLatestVersion, windowTokens, RpcFailure, startRpc, stopRpc,
+  keyedModel, keyedOptions, modelWindowFill, homebrewLatestVersion, npmLatestVersion, windowTokens, RpcFailure, startRpc, stopRpc,
   type ClientSetup, type ClientSetupController, type RpcPeer,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, HttpError, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
@@ -760,7 +760,7 @@ export const codexClientSetup: ClientSetup = {
     const pkg = source?.kind === 'npm' ? (source.packageName ?? '@openai/codex') : '@openai/codex';
     return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
   },
-  checkUpdate: ({ currentVersion, signal }) => npmLatestVersion('@openai/codex', { currentVersion, signal }),
+  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? npmLatestVersion('@openai/codex', ctx),
 };
 
 export const codexAdapterPlugin: Plugin = {

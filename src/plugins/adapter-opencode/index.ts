@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
-  acpClientPlugin, createClientSetup, detectCommand, githubLatestRelease, shellCommand, windowTokens,
+  acpClientPlugin, createClientSetup, detectCommand, githubLatestRelease, homebrewLatestVersion, shellCommand, windowTokens,
   type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
 import type { ClientLoginMethod, Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
@@ -126,7 +126,7 @@ export const opencodeClientSetup: ClientSetup = {
     }
     return { command: [OPENCODE_COMMAND, 'upgrade'], summary: `${OPENCODE_COMMAND} upgrade` };
   },
-  checkUpdate: ({ currentVersion, signal }) => githubLatestRelease('anomalyco/opencode', { currentVersion, signal }),
+  checkUpdate: (ctx) => homebrewLatestVersion(ctx) ?? githubLatestRelease('anomalyco/opencode', ctx),
 };
 
 export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): Plugin {

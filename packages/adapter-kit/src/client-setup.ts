@@ -28,6 +28,12 @@ export interface ClientInstallSource {
   packageName?: string;
 }
 
+export interface ClientCheckContext {
+  currentVersion: string;
+  signal: AbortSignal;
+  source?: ClientInstallSource;
+}
+
 export interface ClientSetup {
   /** Primary executable name used to locate the installed binary (defaults to adapter command). */
   command?: string;
@@ -39,8 +45,11 @@ export interface ClientSetup {
     source?: ClientInstallSource;
     currentVersion?: string;
   }): ClientCommandPlan | Promise<ClientCommandPlan | undefined>;
-  /** Optional version probe for startup passive check (24h cooldown) and manual check. */
-  checkUpdate?(ctx: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined>;
+  /**
+   * Optional version probe for startup passive check (24h cooldown) and manual check. `source` is where the installed
+   * binary came from: the newest version worth offering is the one that source's upgrade command can actually reach.
+   */
+  checkUpdate?(ctx: ClientCheckContext): Promise<ClientUpdateInfo | undefined>;
   /** Override passive check cooldown in ms (default 24h). */
   cooldownMs?: number;
   /** How long after the host is ready the passive check waits, so it stays out of startup (default 30s). */
@@ -173,6 +182,33 @@ export function inspectInstallSource(
   const npm = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\//i.exec(normalized);
   if (npm?.[1]) return { kind: 'npm', binaryPath, realPath, packageName: npm[1] };
   return { kind: 'other', binaryPath, realPath };
+}
+
+/**
+ * For a client installed by Homebrew, the version Homebrew currently ships, since `brew upgrade` cannot go past it even
+ * when upstream has released newer. Returns `undefined` (not a promise) for any other source, so an adapter can write
+ * `homebrewLatestVersion(ctx) ?? npmLatestVersion(pkg, ctx)`.
+ */
+export function homebrewLatestVersion(
+  ctx: ClientCheckContext,
+  opts: { api?: string } = {},
+): Promise<ClientUpdateInfo | undefined> | undefined {
+  const { source } = ctx;
+  if (!source?.packageName || (source.kind !== 'homebrew-formula' && source.kind !== 'homebrew-cask')) return undefined;
+  const cask = source.kind === 'homebrew-cask', name = source.packageName;
+  return (async () => {
+    const current = parseSemver(ctx.currentVersion);
+    if (!current) return undefined;
+    const api = (opts.api ?? 'https://formulae.brew.sh/api').replace(/\/+$/, '');
+    const response = await fetch(`${api}/${cask ? 'cask' : 'formula'}/${encodeURIComponent(name)}.json`, { headers: { accept: 'application/json' }, signal: ctx.signal });
+    if (!response.ok) return undefined;
+    const payload = await response.json() as { version?: unknown; versions?: { stable?: unknown } };
+    const raw = cask ? payload.version : payload.versions?.stable;
+    // Cask versions may carry a build suffix after a comma ("1.6.1,5833254750781440").
+    const latest = typeof raw === 'string' ? parseSemver(raw.split(',')[0]!)?.normalized : undefined;
+    if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+    return { current: current.normalized, latest, releaseUrl: `https://formulae.brew.sh/${cask ? 'cask' : 'formula'}/${name}` };
+  })();
 }
 
 export async function npmLatestVersion(
@@ -339,7 +375,7 @@ export function createClientSetup(
     activeProbe?.abort();
     activeProbe = controller;
     try {
-      const info = await setup.checkUpdate({ currentVersion: current.version, signal: controller.signal });
+      const info = await setup.checkUpdate({ currentVersion: current.version, signal: controller.signal, source: resolveSource() });
       if (disposed) return { detected: current, checked: true };
       const next: UpdateCache = { checkedAt: Date.now(), current: curVer };
       if (info && isUpdateAvailable(curVer, info.latest)) {
@@ -490,16 +526,28 @@ export function createClientSetup(
           const detail = afterVer
             ? (beforeNorm && beforeNorm !== afterVer ? `${beforeNorm} → ${afterVer}` : afterVer)
             : '已执行完成';
-          const stillBehind = Boolean(afterVer && cached.latest && isUpdateAvailable(afterVer, cached.latest));
+          let stillBehind = Boolean(afterVer && cached.latest && isUpdateAvailable(afterVer, cached.latest));
+          // The upgrade ran cleanly yet changed nothing: the cached "latest" may be beyond what this install source can
+          // reach. Ask again now rather than offering the same no-op upgrade until the cooldown expires.
+          let reachedLatest = false;
+          if (stillBehind && beforeNorm === afterVer) {
+            const again = await probeUpdate(true, after);
+            if (again.checked && !again.update) { stillBehind = false; reachedLatest = true; }
+            else if (again.update) cached.latest = again.update.latest;
+          }
           lastOutcome = stillBehind
             ? { ok: true, text: `已执行${verb}，当前检测到仍为 ${afterVer}` }
-            : { ok: true, text: `${verb}完成：${detail}` };
+            : reachedLatest
+              ? { ok: true, text: `已是当前安装来源可获得的最新版本：${afterVer}` }
+              : { ok: true, text: `${verb}完成：${detail}` };
           notices()?.add({
             key: resultNoticeKey,
             from: { kind: 'system', id: pluginId },
             text: stillBehind
               ? `${title} 已执行${verb}，但当前检测到版本仍为 ${afterVer}（最新 ${cached.latest}）。`
-              : `${title} ${verb}完成（${detail}）。在跑成员将在下次实例重启后使用新版本。`,
+              : reachedLatest
+                ? `${title} 已是当前安装来源可获得的最新版本（${afterVer}）。`
+                : `${title} ${verb}完成（${detail}）。在跑成员将在下次实例重启后使用新版本。`,
             open: `plugins/${pluginId}`,
           });
         } else {
