@@ -1,10 +1,10 @@
 import { writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
-  acpAdapter, acpClientPlugin, attachClientSetup, isUpdateAvailable, parseSemver, shellCommand,
-  type AcpClient, type ClientSetup,
+  acpAdapter, acpClientPlugin, createClientSetup, isUpdateAvailable, parseSemver, shellCommand,
+  type AcpClient, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
-import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import type { Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
@@ -57,11 +57,22 @@ export const agyClientSetup: ClientSetup = {
   },
 };
 
+/** Wires the client install/upgrade control declared in this plugin's `plugin.yaml` to the shared kit flow. */
+function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string): void {
+  const entry = ctx.when('entry');
+  if (!entry) return;
+  const base = '/api/plugins/adapter-agy/client/';
+  ctx.effect(entry.op({ name: 'adapter_agy.client_status', about: `读取 ${title} 客户端的安装、版本和升级任务状态。`, http: ['POST', base + 'status'], run: client.status }));
+  ctx.effect(entry.op({ name: 'adapter_agy.client_install', about: `在本地控制台终端安装 ${title} 客户端。`, http: ['POST', base + 'install'], localPage: true, run: client.install }));
+  ctx.effect(entry.op({ name: 'adapter_agy.client_upgrade', about: `在本地控制台终端升级 ${title} 客户端。`, http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+  ctx.effect(entry.op({ name: 'adapter_agy.client_progress', about: `重新打开正在运行的 ${title} 安装/升级终端。`, http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+  if (client.check) ctx.effect(entry.op({ name: 'adapter_agy.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
+}
+
 /** A prompt sent during an agy turn takes over its remaining output and final result (verified on 1.5.16 and 1.5.20). */
 export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugin => {
   const client: AcpClient = {
     id: 'agy', title: 'Gemini', command: 'agy', args: ['acp'],
-    setup: agyClientSetup,
     quotaAccountEnv: ['HOME', 'USERPROFILE', 'GEMINI_HOME', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...Object.keys(AGY_CLEAN_AUTH_ENV)],
     quotaOptionsKey: agyQuotaOptionsKey,
     append: 'supersede',
@@ -145,7 +156,8 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
           (scope, reason) => instances.stop(scope, { force: false, reason }),
         ),
       });
-      attachClientSetup(ctx, {
+      if (!ext) return;
+      clientSetupOps(ctx, createClientSetup(ctx, {
         host: sdk,
         home,
         ext,
@@ -154,7 +166,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
         command: client.command,
         detect: adapter.detect!,
         setup: agyClientSetup,
-      });
+      }), client.title);
     },
   };
 };

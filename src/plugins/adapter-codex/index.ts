@@ -2,13 +2,13 @@ import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  attachClientSetup, commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption,
+  createClientSetup, commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption,
   keyedModel, keyedOptions, modelWindowFill, npmLatestVersion, windowTokens, RpcFailure, startRpc, stopRpc,
-  type ClientSetup, type RpcPeer,
+  type ClientSetup, type ClientSetupController, type RpcPeer,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, HttpError, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
 import type {
-  Adapter, ApiKey, AskOption, ClientSession, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
+  Adapter, ApiKey, AskOption, ClientSession, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
   ConfigField, Plugin, QuotaContext, QuotaWindow, TurnInput, Usage,
 } from 'hostlet/sdk';
 import { ResponsesModels, responsesTracing } from './responses-model.ts';
@@ -778,12 +778,25 @@ export const codexAdapterPlugin: Plugin = {
   },
 };
 
+/** Wires the client install/upgrade control declared in this plugin's `plugin.yaml` to the shared kit flow. */
+function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string): void {
+  const entry = ctx.when('entry');
+  if (!entry) return;
+  const base = '/api/plugins/adapter-codex/client/';
+  ctx.effect(entry.op({ name: 'adapter_codex.client_status', about: `读取 ${title} 客户端的安装、版本和升级任务状态。`, http: ['POST', base + 'status'], run: client.status }));
+  ctx.effect(entry.op({ name: 'adapter_codex.client_install', about: `在本地控制台终端安装 ${title} 客户端。`, http: ['POST', base + 'install'], localPage: true, run: client.install }));
+  ctx.effect(entry.op({ name: 'adapter_codex.client_upgrade', about: `在本地控制台终端升级 ${title} 客户端。`, http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+  ctx.effect(entry.op({ name: 'adapter_codex.client_progress', about: `重新打开正在运行的 ${title} 安装/升级终端。`, http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+  if (client.check) ctx.effect(entry.op({ name: 'adapter_codex.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
+}
+
 export default function createCodexAdapterPlugin(home?: Home, ext?: ExternalPluginContext): Plugin {
   return {
     ...codexAdapterPlugin,
     start(ctx) {
       codexAdapterPlugin.start(ctx);
-      attachClientSetup(ctx, {
+      if (!home || !ext) return;
+      clientSetupOps(ctx, createClientSetup(ctx, {
         host: { errorText, HttpError },
         home,
         ext,
@@ -792,7 +805,7 @@ export default function createCodexAdapterPlugin(home?: Home, ext?: ExternalPlug
         command: 'codex',
         detect: codexAdapter.detect!,
         setup: codexClientSetup,
-      });
+      }), codexAdapter.title);
     },
   };
 }
