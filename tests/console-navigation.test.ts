@@ -8864,7 +8864,7 @@ test('execution reads topic-scoped background commands and schedules only while 
       await hlOpenTopic('second');
       hlRunViewChanged();
       emit('background', { op: 'upsert', scope: 'first', items: [{ id: 'other', topicId: 'first', status: 'running', command: 'noop' }] });
-      emit('schedule.changed', {});
+      emit('schedule.tasks', { op: 'replace', scope: 'topic=second', items: [task] });
     })();
   `);
   assert.deepEqual(json("requests.filter(r => r.path.startsWith('/api/jobs') || r.path.startsWith('/api/schedule/tasks'))"), []);
@@ -8890,18 +8890,19 @@ test('execution reads topic-scoped background commands and schedules only while 
   assert.equal(run("requested(jobsPath('second'))"), 1, 'a background push updates in place without re-reading /api/jobs');
   assert.equal(run("requested(tasksPath('second'))"), 1);
 
-  run("unavailable(tasksPath('second')); emit('schedule.changed', {})");
+  run("emit('schedule.tasks', { op: 'replace', scope: 'topic=second', items: [] })");
   await settlePanel();
+  assert.equal(run("requested(tasksPath('second'))"), 1, 'the pushed task list is shown without reading it again');
   assert.equal(run('bgRun().jobs.length'), 3);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks'), []);
-  run("reply(tasksPath('second'), [task]); emit('schedule.changed', {}); unavailable(jobsPath('second')); emit('push.connected', {})");
+  run("reply(tasksPath('second'), [task]); unavailable(jobsPath('second')); emit('push.connected', {})");
   await settlePanel();
   assert.deepEqual(json('bgRun().jobs'), []);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks.map(t => t.id)'), ['due']);
 
-  run("showPanel(null, { left: 'overview', right: 'run' }); emit('background', { op: 'remove', scope: 'second', ids: ['running'] }); emit('schedule.changed', {})");
+  run("showPanel(null, { left: 'overview', right: 'run' }); emit('background', { op: 'remove', scope: 'second', ids: ['running'] }); emit('schedule.tasks', { op: 'upsert', scope: 'topic=second', items: [] })");
   assert.equal(run("requested(jobsPath('second'))"), 2);
-  assert.equal(run("requested(tasksPath('second'))"), 3);
+  assert.equal(run("requested(tasksPath('second'))"), 2, 'a reconnect read the shown list once again; pushes never do');
 });
 
 test('the composer discovers every running job without history and discards superseded summaries', async () => {

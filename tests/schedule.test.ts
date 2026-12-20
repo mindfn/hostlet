@@ -635,10 +635,27 @@ test('the schedule uses shared search and a mode select, with tasks above the se
   assert.deepEqual(trashRow.acts.map((a: { icon: string }) => a.icon), ['undo', 'delete']);
 });
 
+/** The console's scoped resources, as far as a view mounted alone needs them: read per scope, held as read. */
+function scopedResources() {
+  return (_name: string, spec: { read: (scope: string) => Promise<unknown[]> }) => {
+    const held = new Map<string, unknown[]>(), listeners = new Set<(items: unknown[], change: unknown, scope: string) => void>();
+    return {
+      load: async (scope: string) => {
+        const items = await spec.read(scope);
+        held.set(scope, items);
+        listeners.forEach((fn) => fn(items, { op: 'replace', items }, scope));
+      },
+      list: (scope: string) => held.get(scope) ?? [],
+      on: (fn: (items: unknown[], change: unknown, scope: string) => void) => { listeners.add(fn); return () => listeners.delete(fn); },
+      hold: () => () => {},
+    };
+  };
+}
+
 test('the selected day shows finished runs while the task list shows the next execution', async () => {
   const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
   const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
-    document: { addEventListener() {} },
+    document: { addEventListener() {} }, URLSearchParams,
   });
   const now = Date.now(), date = ymd(new Date(now));
   const operation = { op: 'channel.send', at: now, due: now };
@@ -652,6 +669,7 @@ test('the selected day shows finished runs while the task list shows the next ex
     formatHm: () => '09:00',
     topicRef: () => null,
     route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
+    resource: scopedResources(), signal: new AbortController().signal,
     async request(_method: string, path: string) {
       if (path.startsWith('/api/schedule/tasks?')) {
         return [{ ...operation, id: 'task_1', enabled: true, next: now + 3_600_000, when: { kind: 'once' } }];
@@ -1865,7 +1883,7 @@ test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, app
 test('schedule console view displays conditional notify summaries and silent/matched run status', async () => {
   const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
   const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
-    document: { addEventListener() {} },
+    document: { addEventListener() {} }, URLSearchParams,
   });
   const now = Date.now(), date = ymd(new Date(now));
   const schedule = install({
@@ -1878,6 +1896,7 @@ test('schedule console view displays conditional notify summaries and silent/mat
     formatHm: () => '09:00',
     topicRef: () => ({ title: '研发巡检' }),
     route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
+    resource: scopedResources(), signal: new AbortController().signal,
     async request(_method: string, path: string) {
       if (path.startsWith('/api/schedule/tasks?')) {
         return [{
@@ -2654,5 +2673,34 @@ test('agent-created topic task failures fall back to owner notices when creator 
   } finally {
     mock.timers.reset();
     await t.close();
+  }
+});
+
+test('the console views of the schedule are pushed per query in the shape each query returns', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const topic = h.topics.create({ title: 'Pushed schedule' });
+  const pushed = new Map<string, unknown>();
+  for (const name of ['schedule.tasks', 'schedule.day', 'schedule.days']) {
+    h.watchPush(name, (data) => {
+      const change = data as { op: string; scope: string; items?: unknown[] };
+      if (change.op === 'replace') pushed.set(name + ' ' + change.scope, change.items);
+    });
+  }
+  const today = ymd(new Date());
+  const queries: [string, string, string][] = [
+    ['schedule.tasks', '', taskURL],
+    ['schedule.tasks', 'topic=' + topic.id, taskURL + '?topic=' + topic.id],
+    ['schedule.day', 'date=' + today, '/api/schedule/day?date=' + today],
+    ['schedule.days', 'from=' + today + '&to=' + today, '/api/schedule/days?from=' + today + '&to=' + today],
+  ];
+  for (const [, , path] of queries) assert.equal((await api(h, 'GET', path)).status, 200);
+  assert.equal(pushed.size, 0, 'what a console has read is not pushed back to it');
+
+  await create(h, { ...message(topic.id, 'later'), about: 'Pushed' }, { kind: 'once', at: Date.now() + 60_000 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const [name, scope, path] of queries) {
+    const answer = (await api(h, 'GET', path)).body;
+    assert.deepEqual(JSON.parse(JSON.stringify(pushed.get(name + ' ' + scope))), name === 'schedule.day' ? [answer] : answer, name + ' ' + scope + ' is pushed as ' + path + ' returns');
   }
 });

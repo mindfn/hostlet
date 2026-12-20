@@ -161,7 +161,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const activeKeys = new Set<string>();
       const visible = (task: Task) => task.key === undefined || activeKeys.has(task.key);
       const busy = (id: string) => [...running.values()].includes(id);
-      const publish = () => push.send('schedule.changed', {});
+      /* The console's views of the schedule (the task list, the days in view, one day) are pushed per query as scoped
+         collections; anything that changes tasks, runs or events syncs every query a console holds. */
+      const views: { sync(): void }[] = [];
+      const publish = () => { for (const view of views) view.sync(); };
       const record = (run: Run) => {
         appendFileSync(runsFile, JSON.stringify(run) + '\n');
         runs.set(run.id, run);
@@ -325,6 +328,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
 
       ctx.on('topic.updated', ({ topic, tree }) => {
         if (tree?.archiveDelta === 1) clearPending((row) => row.topicId === topic.id);
+        /* A search matches topic titles and a lineage follows the tree: only rows on that topic, or a move, can change. */
+        if (tree || [...tasks, ...events, ...runs.values()].some((row) => row.topicId === topic.id)) publish();
       });
       // The topic may have been archived before this version was installed or while schedule was stopped.
       clearPending(archived);
@@ -720,6 +725,22 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
 
+      function listTasks(args: Search, caller: Pick<Caller, 'member' | 'topicId'>) {
+        const keep = wanted(args, caller);
+        return tasks.filter((task) => visible(task) && keep(task) && (!caller.member || task.enabled))
+          .sort((a, b) => a.next - b.next).map(taskView);
+      }
+      type Search = { topic?: string; scope?: 'topic' | 'lineage' | 'all'; q?: string };
+      /** A query as the scope it is pushed under: its parameters in a fixed order, empty ones left out. */
+      const queryScope = (args: Record<string, unknown>) => {
+        const params = new URLSearchParams();
+        for (const key of Object.keys(args).sort()) if (args[key] !== undefined && args[key] !== '') params.set(key, String(args[key]));
+        return params.toString();
+      };
+      const scopeArgs = (scope: string) => Object.fromEntries(new URLSearchParams(scope)) as Record<string, string>;
+      const owner: Pick<Caller, 'member' | 'topicId'> = {};
+      const taskViews = push.scoped('schedule.tasks', { list: (scope) => listTasks(scopeArgs(scope) as Search, owner) });
+      views.push(taskViews);
       const wanted = ({ topic, scope, q }: { topic?: string; scope?: 'topic' | 'lineage' | 'all'; q?: string }, { member, topicId }: Caller) => {
         const term = q?.trim().toLowerCase();
         const ids = topic ? new Set(scope ? topics.scopeIds(topic, scope) : [topic]) : undefined;
@@ -923,9 +944,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         input: object(search),
         http: ['GET', '/api/schedule/tasks'], topic: 'topic', agent: true,
         run(args, caller) {
-          const keep = wanted(args, caller);
-          return tasks.filter((task) => visible(task) && keep(task) && (!caller.member || task.enabled))
-            .sort((a, b) => a.next - b.next).map(taskView);
+          return caller.member ? listTasks(args, caller) : taskViews.read(queryScope(args));
         },
       }));
       ctx.effect(entry.op({
@@ -1657,7 +1676,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         name: 'schedule.day', about: '查看某一天的日程事项、已执行和等待执行的任务。date 用 YYYY-MM-DD。',
         input: object({ date: { type: 'string' }, ...search }, ['date']),
         http: ['GET', '/api/schedule/day'], agent: true,
-        run({ date, topic, scope, q }, caller) {
+        async run(args, caller) {
+          return caller.member ? readDay(args, caller) : (await dayViews.read(queryScope(args)))[0];
+        },
+      }));
+      function readDay({ date, topic, scope, q }: Search & { date: string }, caller: Pick<Caller, 'member' | 'topicId'>) {
           const day = dayOf(date);
           const ymd = name(day);
           const [start, end] = [day.getTime(), after(day).getTime()];
@@ -1671,13 +1694,19 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             due: todo.slice(0, MOST_DUE),
             more: Math.max(0, todo.length - MOST_DUE),
           };
-        },
-      }));
+      }
+      /* One day's view is a list of that day alone, keyed by its date. */
+      const dayViews = push.scoped('schedule.day', { list: (scope) => [readDay(scopeArgs(scope) as Search & { date: string }, owner)] });
+      views.push(dayViews);
       ctx.effect(entry.op({
         name: 'schedule.days', about: '查看一段日期内每天还会执行的已启用任务数（同一任务一天只算一次）与覆盖的日程事项数。从 from 到 to，两端都包含，日期用 YYYY-MM-DD。',
         input: object({ from: { type: 'string' }, to: { type: 'string' }, ...search }, ['from', 'to']),
         http: ['GET', '/api/schedule/days'], agent: true,
-        run({ from, to, topic, scope, q }, caller) {
+        run(args, caller) {
+          return caller.member ? readDays(args, caller) : daysViews.read(queryScope(args));
+        },
+      }));
+      function readDays({ from, to, topic, scope, q }: Search & { from: string; to: string }, caller: Pick<Caller, 'member' | 'topicId'>) {
           const first = dayOf(from);
           const last = dayOf(to);
           if (last < first || after(first, 62) < last) throw new HttpError(400, '一次最多看 62 天');
@@ -1696,8 +1725,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             });
           }
           return out;
-        },
-      }));
+      }
+      const daysViews = push.scoped('schedule.days', { list: (scope) => readDays(scopeArgs(scope) as Search & { from: string; to: string }, owner) });
+      views.push(daysViews);
 
       const schedule: Services['schedule'] = {
         register({ key, when, op, args, about, ref }, by) {
