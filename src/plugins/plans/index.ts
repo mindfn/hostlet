@@ -142,6 +142,10 @@ function editDetails(plan: Plan, input: Details) {
     else delete plan[key];
   }
 }
+/* A source document as data: the page names its topic; url is there only while the original can be opened. */
+const sourceDocOutput = object({
+  resource: stringValue, section: stringValue, topicId: stringValue, path: stringValue, url: stringValue, unavailable: { type: 'boolean' },
+}, ['resource']);
 const planFields = {
   ...detailFields, dispatch: dispatchField, sourceDeleted: { type: 'boolean' },
   jump: object({ kind: { type: 'string', enum: ['acceptance', 'card', 'current', 'handoff', 'receipt', 'source', 'document', 'work', 'home'] }, url: stringValue }, ['kind', 'url']),
@@ -149,26 +153,24 @@ const planFields = {
   handler: stringValue,
   laterBucket: { type: 'string', enum: ['ready', 'conditions', 'parked'] },
   id: stringValue, title: stringValue, from: object({ message: stringValue, doc: docField }),
-  messageSource: object({ label: stringValue, url: stringValue }, ['label']),
-  documentSource: object({ label: stringValue, url: stringValue }, ['label']),
+  messageSource: object({ from: object({ kind: stringValue, id: stringValue }, ['kind', 'id']), excerpt: stringValue, url: stringValue }, ['from', 'excerpt']),
+  documentSource: sourceDocOutput,
   state: { type: 'string', enum: Object.keys(LABEL) },
   at: stringValue, pinned: { type: 'boolean' },
   trail: array(object({
     at: numberValue, by: stringValue, where: stringValue, why: stringValue, assignee: stringValue, waitingOn: stringValue, waitingCheck: stringValue,
     what: { type: 'string', enum: stepKinds },
   }, ['at', 'by', 'what'])),
-  topicId: stringValue, topic: stringValue, source: stringValue,
+  topicId: stringValue,
   waiting: object({ on: stringValue, accept: { type: 'boolean' }, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
   reminder: { type: ['string', 'null'] },
   acceptance: acceptanceOutput, statement: stringValue,
-  statementSource: object({ label: stringValue, url: stringValue }, ['label']),
+  statementSource: sourceDocOutput,
   assignee: stringValue, ready: { type: 'boolean' }, due: { type: 'boolean' }, lastWorkAt: numberValue,
   escalation: object({ level: numberValue, lastAt: numberValue }, ['level', 'lastAt']),
   activity: object({
     kind: { type: 'string', enum: activityKinds }, reason: { type: 'string', enum: activityReasons }, detail: stringValue,
   }, ['kind', 'reason']),
-  place: object({ topicId: stringValue, title: stringValue, busy: { type: 'boolean' }, lastActiveAt: numberValue },
-    ['topicId', 'title', 'busy', 'lastActiveAt']),
   autoHold: {
     ...object({
       reason: { type: 'string', enum: ['quota', 'busy', 'memberIssue', 'unavailable', 'retry', 'credential'] },
@@ -178,7 +180,7 @@ const planFields = {
   },
   summary: { type: 'boolean', description: '列表摘要视图标记：精简经过并省去详细正文，展开或编辑时按单条接口读取全文' },
 } satisfies Record<string, Schema>;
-const requiredPlan = ['id', 'title', 'from', 'state', 'createdBy', 'trail', 'topicId', 'topic', 'source', 'jump', 'prerequisites'] as const;
+const requiredPlan = ['id', 'title', 'from', 'state', 'createdBy', 'trail', 'topicId', 'jump', 'prerequisites'] as const;
 const planOutput = object(planFields, requiredPlan);
 
 const OPEN: Plan['state'][] = ['later', 'doing'];
@@ -486,13 +488,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     let topicEpoch = 0;
     let memberEpoch = 0;
     let docEpoch = 0;
+    /* What a view reads from topics and members: not titles or names, which the page and members' text look up. */
     const topicMetaSig = (t: Topic) =>
-      `${t.title}\0${t.parentId ?? ''}\0${t.archivedAt ?? ''}\0${t.deletedAt ?? ''}\0${JSON.stringify(t.members ?? null)}\0${JSON.stringify(t.refs ?? null)}`;
+      `${t.parentId ?? ''}\0${t.archivedAt ?? ''}\0${t.deletedAt ?? ''}\0${JSON.stringify(t.members ?? null)}\0${JSON.stringify(t.refs ?? null)}`;
     const topicMetaSigs = new Map<string, string>();
     for (const t of topics.all()) topicMetaSigs.set(t.id, topicMetaSig(t));
-    const computeMemberNamesSig = () =>
-      [...members.list(), ...members.people()].map((m) => `${m.id}:${m.kind}:${m.name}`).sort().join('\n');
-    let memberNamesSig = computeMemberNamesSig();
+    const computeMembersSig = () =>
+      [...members.list(), ...members.people()].map((m) => `${m.id}:${m.kind}`).sort().join('\n');
+    let membersSig = computeMembersSig();
     type CachedViewEntry = {
       plan: Plan;
       homeId: string;
@@ -604,9 +607,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       syncPlans();
     });
     ctx.on('members.changed', () => {
-      const next = computeMemberNamesSig();
-      if (next !== memberNamesSig) {
-        memberNamesSig = next;
+      const next = computeMembersSig();
+      if (next !== membersSig) {
+        membersSig = next;
         memberEpoch++;
         syncPlans();
       }
@@ -861,17 +864,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const words = message.content.replace(/\s+/g, ' ').trim();
       return `${message.from.kind === 'member' ? nameOf(message.from.id) : message.from.id}：「${words.length > 40 ? `${words.slice(0, 40)}…` : words}」`;
     };
-    const messageMetaLabel = (meta: MessageMeta | undefined) => {
-      if (!meta || meta.deleted) return '（原消息已删除）';
-      return `${meta.from.kind === 'member' ? nameOf(meta.from.id) : meta.from.id}：「${meta.excerpt}」`;
-    };
-    const documentSource = ({ resource, section }: DocumentSource) => {
+    type SourceDoc = { resource: string; section?: string; topicId?: string; path?: string; url?: string; unavailable?: true };
+    const documentSource = ({ resource, section }: DocumentSource): SourceDoc => {
       const ref = ctx.when('works')?.parseResource(resource);
       const topic = ref?.kind === 'topic' ? topics.get(ref.topicId) : undefined;
-      const place = ref?.kind === 'topic' ? `${topic?.title ?? ref.topicId} › ${ref.path}` : resource;
-      const label = place + (section ? `「${section}」` : '');
+      const label: SourceDoc = { resource, ...(section ? { section } : {}), ...(ref?.kind === 'topic' ? { topicId: ref.topicId, path: ref.path } : {}) };
       const locator = section ? { text: section } : undefined;
-      if (!topic || topic.deletedAt !== null) return { label: `${label}（原件不可用）` };
+      if (!topic || topic.deletedAt !== null) return { ...label, unavailable: true };
       const cacheKey = `${resource}\0${section ?? ''}`;
       let cached = docSourceCache.get(cacheKey);
       if (!cached || cached.topicId !== topic.id) {
@@ -880,9 +879,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         cached = { resource, topicId: topic.id, valid };
         docSourceCache.set(cacheKey, cached);
       }
-      if (!cached.valid) return { label: `${label}（原件不可用）` };
+      if (!cached.valid) return { ...label, unavailable: true };
       const source = encodeURIComponent(JSON.stringify({ resource, locator })).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
-      return { label, url: `${address.topic(topic.id)}?source=${source}` };
+      return { ...label, url: `${address.topic(topic.id)}?source=${source}` };
+    };
+    /* Members' text names what the pushed rows leave to the page: topics, members and sources. */
+    const docLabel = (doc: SourceDoc) =>
+      (doc.topicId ? `${topics.get(doc.topicId)?.title ?? doc.topicId} › ${doc.path}` : doc.resource)
+      + (doc.section ? `「${doc.section}」` : '') + (doc.unavailable ? '（原件不可用）' : '');
+    const sourceText = (plan: { from: Plan['from']; messageSource?: { from: Sender; excerpt: string }; sourceDeleted?: boolean; documentSource?: SourceDoc }) => [
+      plan.messageSource ? `${plan.messageSource.from.kind === 'member' ? nameOf(plan.messageSource.from.id) : plan.messageSource.from.id}：「${plan.messageSource.excerpt}」`
+        : plan.from.message ? '（原消息已删除）' : '',
+      plan.documentSource ? docLabel(plan.documentSource) : '',
+    ].filter(Boolean).join('　');
+    const placeText = (plan: { at?: string }) => {
+      const place = plan.at ? topics.get(plan.at) : undefined;
+      return place ? `「${place.title}」（${place.id}）` : '';
     };
     const readerFor = (viewer?: string) => viewer ? messages.forMember(viewer) : messages;
     const admitted = (topicId: string, viewer?: string) => viewer ? a2a.worksIn(topicId, viewer) : !topics.get(topicId)?.members?.length;
@@ -977,18 +989,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return [...keep].sort((a, b) => a - b).map((i) => trail[i]!);
     };
     /** A plan as it is listed: with the topic it is kept in, its source in a few words, and how the topic that does it stands. */
-    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean; busyCache?: Map<string, boolean> }) => {
+    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean }) => {
       const summary = !!opts?.summary;
-      const busyCache = opts?.busyCache;
-      const isBusy = (topicId: string) => {
-        if (!busyCache) return a2a.live(topicId).length > 0;
-        let busy = busyCache.get(topicId);
-        if (busy === undefined) {
-          busy = a2a.live(topicId).length > 0;
-          busyCache.set(topicId, busy);
-        }
-        return busy;
-      };
       const syncUnwatchedConsole = () => {
         const live = unwatchedConsoleVersion();
         const prev = running.plugins[CONSOLE_PLUGIN];
@@ -1007,19 +1009,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         && ((!cached.hasDoc && !cached.hasAcceptance) || cached.docEpoch === docEpoch)) {
         if (cached.hasConsoleAcceptance && consoleStarted && localConsoleAssets && !consoleNeeded()) syncUnwatchedConsole();
         if (!cached.hasAcceptance || cached.runningEpoch === runningEpoch) {
-          const curPlace = stored.at ? topics.get(stored.at) : undefined;
-          if (cached.closed && isClosed) {
-            const prevPlace = cached.base.place as { topicId: string; title: string; busy: boolean; lastActiveAt: number } | undefined;
-            if (!curPlace && !prevPlace) return cached.base as ReturnType<typeof buildView>;
-            if (curPlace && prevPlace && curPlace.id === prevPlace.topicId && curPlace.lastActiveAt === prevPlace.lastActiveAt && isBusy(curPlace.id) === prevPlace.busy) {
-              return cached.base as ReturnType<typeof buildView>;
-            }
-            const nextPlace = curPlace ? { topicId: curPlace.id, title: curPlace.title, busy: isBusy(curPlace.id), lastActiveAt: curPlace.lastActiveAt } : undefined;
-            const patched = { ...cached.base };
-            if (nextPlace) patched.place = nextPlace;
-            else delete patched.place;
-            return patched as ReturnType<typeof buildView>;
-          }
+          if (cached.closed && isClosed) return cached.base as ReturnType<typeof buildView>;
           const resolvedAssignee = signals ? signals.assignee : assigneeOf(stored);
           if (!cached.closed && !isClosed && cached.assignee === resolvedAssignee) {
             const laterFallback = stored.state === 'later' && !signals?.laterBucket
@@ -1031,7 +1021,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               ...(resolvedAssignee ? { assignee: resolvedAssignee } : {}),
               ...(stored.state === 'later' && autoHeld.has(stored.id) ? { autoHold: { ...autoHeld.get(stored.id)! } } : {}),
               ...(stored.state === 'doing' && resolvedAssignee ? { handler: resolvedAssignee } : {}),
-              ...(curPlace ? { place: { topicId: curPlace.id, title: curPlace.title, busy: isBusy(curPlace.id), lastActiveAt: curPlace.lastActiveAt } } : {}),
             } as ReturnType<typeof buildView>;
           }
         }
@@ -1102,8 +1091,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const source = sourceId(plan.from);
           const rawMeta = source ? messageMeta(source) : null;
           const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null) ? rawMeta : undefined;
-          const label = plan.from.message && messageMetaLabel(visibleSource);
-          const url = visibleSource && !visibleSource.deleted && topics.get(visibleSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
+          const shownSource = plan.from.message && visibleSource && !visibleSource.deleted ? visibleSource : undefined;
+          const url = shownSource && topics.get(shownSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
           const doc = plan.from.doc && documentSource(plan.from.doc);
           const assignee = signals ? signals.assignee : assigneeOf(plan);
           const jump = jumpTo(topic, plan, place, url, doc?.url, assignee, viewer);
@@ -1198,14 +1187,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
             ...(exposeAcceptance ? { acceptance: visibleAcceptance(acceptance, stored.trail, running, permits, visibleEvidence) } : {}),
             ...(exposedWaiting ? { waiting: exposedWaiting } : {}),
-            topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
-            ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
+            topicId: topic.id, jump,
+            ...(shownSource ? { messageSource: { from: shownSource.from, excerpt: shownSource.excerpt, ...(url ? { url } : {}) } } : {}),
             ...(plan.from.message && (!visibleSource || visibleSource.deleted) ? { sourceDeleted: true } : {}),
             ...(doc ? { documentSource: doc } : {}),
             ...(plan.statement ? { statementSource: documentSource({ resource: plan.statement }) } : {}),
             ...(summary ? { summary: true } : {}),
           };
-          const placeView = place ? { topicId: place.id, title: place.title, busy: isBusy(place.id), lastActiveAt: place.lastActiveAt } : undefined;
           const laterFallback = plan.state === 'later' && !signals?.laterBucket
             ? laterReadiness(plan, ledger.doneIds()) : undefined;
           const handler = plan.state === 'doing'
@@ -1223,7 +1211,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             ...(plan.state === 'later' && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
             // Who currently holds the ball: derived from waiting?.on ?? assignee (never stored separately).
             ...(handler ? { handler } : {}),
-            ...(placeView ? { place: placeView } : {}),
           };
           if (cacheable) {
             const otherCache = summary ? fullViewCache : summaryViewCache;
@@ -1572,7 +1559,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       if (plan.from.doc) {
         const doc = documentSource(plan.from.doc);
-        sources.push(`${doc.url ? link(doc.label, doc.url) : doc.label}，资源地址 ${plan.from.doc.resource}`);
+        sources.push(`${doc.url ? link(docLabel(doc), doc.url) : docLabel(doc)}，资源地址 ${plan.from.doc.resource}`);
       }
       // What earlier rounds already did on this plan: the new assignee reads them instead of redoing them.
       const startedBefore = plan.trail.findLast((step) => step.what === 'started' && (step.assignee || step.where));
@@ -1735,7 +1722,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         save([[topic, [...bookOf(topic), plan]]], [plan.at]);
         return view(topic, plan, undefined, who(caller));
       },
-      text: (plan: View) => `记下了：「${plan.title}」，编号 ${plan.id}，在主题「${plan.topic}」里。`,
+      text: (plan: View) => `记下了：「${plan.title}」，编号 ${plan.id}，在主题「${pathText(plan.topicId)}」里。`,
     });
     let progressTracker: ProgressTracker | undefined;
     const signalsForView = (home: Topic, plan: Plan, viewer: string, read?: ReturnType<typeof planProgress>) => {
@@ -1765,7 +1752,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           doneIds: ledger.doneIds(), patrol, isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, OWNER_ID),
         });
       }
-      const opts = { ...(summary ? { summary: true } : {}), busyCache: new Map<string, boolean>() };
+      const opts = summary ? { summary: true } : {};
       try {
         return filtered.map(({ topic: home, plan }) => view(home, plan, signalsForView(home, plan, viewer, read), viewer, opts));
       } finally {
@@ -1802,7 +1789,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           return [
             `- [${LABEL[plan.state]}] ${plan.title}（${plan.id}）`,
             plan.pinned ? '置顶' : '',
-            plan.place ? `在「${plan.place.title}」（${plan.place.topicId}）` : '',
+            placeText(plan) ? `在${placeText(plan)}` : '',
             plan.assignee ? `${nameOf(plan.assignee)} 跟进` : '',
             plan.ready ? '依赖就绪' : '', plan.due ? '已到期' : '',
             plan.prerequisites.length ? '前置：' + plan.prerequisites.map((id) => '#plans/' + id).join('、') : '',
@@ -1814,11 +1801,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               : '',
             status?.kind === 'stalled' && ['idle', 'unstarted'].includes(status.reason) ? '无人推进' : '',
             status?.reason === 'unstarted' ? '登记在做后没有新的工作' : '',
-            plan.source && `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${plan.source}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
+            sourceText(plan) && `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${sourceText(plan)}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
           ].filter(Boolean).join(' · ');
         };
         return [...groups].map(([topicId, plans]) => [
-          `「${plans[0]!.topic}」（${topicId}）`,
+          `「${pathText(topicId)}」（${topicId}）`,
           ...plans.map(describe),
         ].join('\n')).join('\n\n') || '（没有）';
       },
@@ -2247,7 +2234,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             : plan.waiting.on === OWNER_ID && plan.waiting.accept === true
               ? `已提交机主确认结项：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
               : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
-        return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${waitText}`;
+        return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${pathText(plan.topicId)}」里。${waitText}`;
       },
     });
     op({
@@ -2260,7 +2247,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         member: { type: 'string', member: true, description: '叫谁来做；可覆盖安排中的成员' },
         parent: { type: 'string', description: '新开子主题时的父主题编号；省略按执行安排或归属主题' },
       }, ['id']),
-      output: object({ ...planFields, woke: array(stringValue), created: { type: 'boolean' } }, [...requiredPlan, 'at', 'place', 'woke']), sdk: true,
+      output: object({ ...planFields, woke: array(stringValue), created: { type: 'boolean' } }, [...requiredPlan, 'at', 'woke']), sdk: true,
       http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans', eager: true },
       run(args: { id: string } & StartOptions, caller) {
         let found = find(args.id);
@@ -2276,11 +2263,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       },
       text: (plan: View & { woke: string[]; created?: boolean }) => {
         if (plan.created) {
-          const parentId = topics.get(plan.place!.topicId)?.parentId;
+          const parentId = plan.at ? topics.get(plan.at)?.parentId : undefined;
           const parent = parentId ? topics.get(parentId) : undefined;
-          return `开始了：「${plan.title}」（${plan.id}）新开子主题「${plan.place!.title}」（${plan.place!.topicId}），父主题「${parent?.title ?? parentId ?? '顶层'}」${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
+          return `开始了：「${plan.title}」（${plan.id}）新开子主题${placeText(plan)}，父主题「${parent?.title ?? parentId ?? '顶层'}」${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
         }
-        return `开始了：「${plan.title}」（${plan.id}）在主题「${plan.place!.title}」（${plan.place!.topicId}）里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
+        return `开始了：「${plan.title}」（${plan.id}）在主题${placeText(plan)}里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
       },
     });
 
@@ -2316,10 +2303,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           at: noted(plan).at, dropped: plan.state === 'dropped',
           assignee: seen.assignee, waiting: seen.waiting,
           sub: [
-            `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.place && seen.place.topicId !== topicId ? `在「${seen.place.title}」做` : '',
-            `出处：${seen.source}`, `${nameOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
+            `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.at && seen.at !== topicId && topics.get(seen.at) ? `在「${topics.get(seen.at)!.title}」做` : '',
+            `出处：${sourceText(seen)}`, `${nameOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
           ].filter(Boolean).join('　· '),
-          fallbackText: seen.messageSource?.url || seen.documentSource?.url ? '' : (seen.documentSource?.label ?? ''),
+          fallbackText: seen.messageSource?.url || seen.documentSource?.url || !seen.documentSource ? '' : docLabel(seen.documentSource),
         };
       };
       const mine = ledger.forTopic(topicId).sort((a, b) => order(a.plan, b.plan));

@@ -551,7 +551,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       }));
       ctx.effect(entry.op({
         name: 'host.storage_clean',
-        about: '提交宿主后台存储清理任务并立即返回任务快照。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accounts 清理所选成员账号目录里的缓存、日志或会话历史。同一时间只运行一个清理任务，实际删除在后台逐单元复查版本后异步执行，进度经 SSE storage.clean.changed 推送。',
+        about: '提交宿主后台存储清理任务并立即返回任务快照。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accounts 清理所选成员账号目录里的缓存、日志或会话历史。同一时间只运行一个清理任务，实际删除在后台逐单元复查版本后异步执行，进度经单行集合 storage.clean 推送。',
         input: object({
           area: { type: 'string', enum: [...managedKinds] },
           revision: { type: 'string' },

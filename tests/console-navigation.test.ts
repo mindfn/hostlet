@@ -14694,68 +14694,68 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
     ]);
     globalThis.__patches = [];
     const source = { resource: 'res:topic/top_p/artifacts/rfc.md', section: '进度' };
-    const documentSource = { label: '规划工作台 › artifacts/rfc.md「进度」', url: 'chat-top_p?source=section' };
+    const documentSource = { ...source, topicId: 'top_p', path: 'artifacts/rfc.md', url: 'chat-top_p?source=section' };
     const plans = [
       {
-        id: 'plan_wait', title: '等停用成员', state: 'doing', topicId: 'top_p', topic: '规划工作台', at: 'top_p',
+        id: 'plan_wait', title: '等停用成员', state: 'doing', topicId: 'top_p', at: 'top_p',
         createdBy: 'mem_ann',
-        from: { doc: source }, documentSource, source: documentSource.label,
+        from: { doc: source }, documentSource,
         jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_ann', handler: 'mem_pat',
         waiting: { on: 'mem_pat', why: '等额度重置后复核', since: 1000, seq: 1, until: ${waitUntil} },
         activity: { kind: 'waiting', reason: 'declared' },
         trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_owner_wait', title: '等机主拍板', state: 'doing', topicId: 'top_p', topic: '规划工作台', at: 'top_p',
+        id: 'plan_owner_wait', title: '等机主拍板', state: 'doing', topicId: 'top_p', at: 'top_p',
         createdBy: 'mem_ann',
-        from: { message: 'chat-top_p/msg_owner' }, source: '请拍板',
+        from: { message: 'chat-top_p/msg_owner' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '请拍板', url: 'chat-top_p/msg_owner' },
         jump: { kind: 'work', url: 'chat-top_p' }, prerequisites: [], assignee: 'mem_bob', handler: 'owner',
         waiting: { on: 'owner', why: '待机主验收', since: 1200, seq: 1 },
         activity: { kind: 'waiting', reason: 'declared' },
         trail: [{ at: 1200, by: 'mem_ann', what: 'noted' }, { at: 1250, by: 'mem_bob', what: 'started', assignee: 'mem_bob' }],
       },
       {
-        id: 'plan_hold', title: '先不做项', state: 'later', topicId: 'top_delivery', topic: '交付',
+        id: 'plan_hold', title: '先不做项', state: 'later', topicId: 'top_delivery',
         createdBy: 'mem_ann', laterBucket: 'parked',
-        from: { doc: source }, documentSource, source: documentSource.label, pinned: true,
+        from: { doc: source }, documentSource, pinned: true,
         jump: { kind: 'home', url: 'chat-top_p' }, prerequisites: [],
         trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_done', title: '已做完的进度目标', state: 'done', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_done', title: '已做完的进度目标', state: 'done', topicId: 'top_p',
         createdBy: 'mem_ann',
-        from: { doc: source }, documentSource, source: documentSource.label,
+        from: { doc: source }, documentSource,
         jump: { kind: 'document', url: documentSource.url }, prerequisites: [],
         trail: [{ at: 2000, by: 'mem_ann', what: 'noted' }, { at: 2300, by: 'mem_ann', what: 'done' }],
       },
       {
-        id: 'plan_other', title: '另一个章节', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_other', title: '另一个章节', state: 'later', topicId: 'top_p',
         createdBy: 'mem_ann', laterBucket: 'conditions', trigger: '等外部发布',
         from: { doc: { ...source, section: '归档' } },
-        documentSource: { label: '规划工作台 › artifacts/rfc.md「归档」', url: 'chat-top_p?source=archive' }, source: '归档',
+        documentSource: { ...source, section: '归档', topicId: 'top_p', path: 'artifacts/rfc.md', url: 'chat-top_p?source=archive' },
         jump: { kind: 'document', url: 'chat-top_p?source=archive' }, prerequisites: [],
         trail: [{ at: 2400, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_message', title: '来自聊天', state: 'later', topicId: 'top_delivery', topic: '交付',
+        id: 'plan_message', title: '来自聊天', state: 'later', topicId: 'top_delivery',
         createdBy: 'mem_ann', laterBucket: 'parked',
-        from: { message: 'chat-top_delivery/msg_source' }, source: '聊天原话',
+        from: { message: 'chat-top_delivery/msg_source' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '聊天原话', url: 'chat-top_delivery/msg_source' },
         jump: { kind: 'source', url: 'chat-top_delivery/msg_source' }, prerequisites: [],
         trail: [{ at: 2500, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_auto', title: '额度暂缓', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_auto', title: '额度暂缓', state: 'later', topicId: 'top_p',
         createdBy: 'mem_ann', laterBucket: 'ready',
-        from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
+        from: { message: 'chat-top_p/msg_auto' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '聊天原话', url: 'chat-top_p/msg_auto' }, ready: true,
         dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
         autoHold: { reason: 'quota', member: 'mem_ann', until: ${waitUntil} },
         jump: { kind: 'source', url: 'chat-top_p/msg_auto' }, prerequisites: [],
         trail: [{ at: 2600, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_busy', title: '并行已满', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        id: 'plan_busy', title: '并行已满', state: 'later', topicId: 'top_p',
         createdBy: 'mem_ann', laterBucket: 'ready',
-        from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
+        from: { message: 'chat-top_p/msg_auto' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '聊天原话', url: 'chat-top_p/msg_auto' }, ready: true,
         dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
         autoHold: { reason: 'busy', member: 'mem_ann' },
         jump: { kind: 'source', url: 'chat-top_p/msg_auto' }, prerequisites: [],
@@ -14901,8 +14901,8 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   // External condition wait groups into `st:external` ("等外部"), never `st:owner`, and editor supports clearing it.
   nav.run(`
     __plans.push({
-      id: 'plan_ext', title: 'Wait for PR #2453', state: 'doing', topicId: 'top_p', topic: '规划',
-      at: 'top_p', assignee: 'mem_ann', source: 'lang：「等合入」', from: { message: 'chat-top_p/msg_ext' },
+      id: 'plan_ext', title: 'Wait for PR #2453', state: 'doing', topicId: 'top_p',
+      at: 'top_p', assignee: 'mem_ann', from: { message: 'chat-top_p/msg_ext' }, messageSource: { from: { kind: 'member', id: 'owner' }, excerpt: '等合入', url: 'chat-top_p/msg_ext' },
       jump: { kind: 'handoff', url: 'chat-top_p/msg_ext' }, prerequisites: [], createdBy: 'mem_ann',
       waiting: {
         check: { op: 'github.item_get', args: { subjectKey: 'pr:org/repo#2453' }, when: { path: 'item.state', equals: 'merged' }, onMet: 'done', everyMinutes: 5, label: 'PR org/repo#2453', url: 'https://github.com/org/repo/pull/2453', by: 'mem_ann' },
@@ -14930,8 +14930,8 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   // Mid-task wait on owner keeps handler as assignee, stays out of `st:owner` ("等你"), and shows "当前处理人：<负责人> · 等机主处理：<why>".
   nav.run(`
     __plans.push({
-      id: 'plan_mid_owner', title: '形象与物理动作首版预览', state: 'doing', topicId: 'top_p', topic: '规划',
-      at: 'top_p', assignee: 'mem_bob', handler: 'mem_bob', source: 'lang：「做一版看看」', from: { message: 'chat-top_p/msg_mid' },
+      id: 'plan_mid_owner', title: '形象与物理动作首版预览', state: 'doing', topicId: 'top_p',
+      at: 'top_p', assignee: 'mem_bob', handler: 'mem_bob', from: { message: 'chat-top_p/msg_mid' }, messageSource: { from: { kind: 'member', id: 'owner' }, excerpt: '做一版看看', url: 'chat-top_p/msg_mid' },
       jump: { kind: 'card', url: 'chat-top_p/msg_choice1' }, prerequisites: [], createdBy: 'mem_ann',
       waiting: { on: 'owner', why: '出了一版动作请看看', since: 1733000001000, seq: 1, where: 'chat-top_p/msg_choice1' },
       activity: { kind: 'waiting', reason: 'declared' },
@@ -14964,52 +14964,47 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
     ]);
     const plans = [
       {
-        id: 'plan_acc', title: '待验收功能', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1000 },
+        id: 'plan_acc', title: '待验收功能', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'owner',
-        from: { message: 'chat-top_home/msg_src1' }, source: '原话 1',
+        from: { message: 'chat-top_home/msg_src1' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 1', url: 'chat-top_home/msg_src1' },
         jump: { kind: 'acceptance', url: 'chat-top_work/msg_card1' }, prerequisites: [],
         waiting: { on: 'owner', accept: true, why: '等待验收', since: 1000, seq: 1 },
         trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_mid_card', title: '中途提问选项卡', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1150 },
+        id: 'plan_mid_card', title: '中途提问选项卡', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-        from: { message: 'chat-top_home/msg_src_card' }, source: '原话 卡',
+        from: { message: 'chat-top_home/msg_src_card' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 卡', url: 'chat-top_home/msg_src_card' },
         jump: { kind: 'card', url: 'chat-top_work/msg_choice_card' }, prerequisites: [],
         waiting: { on: 'owner', why: '请选方案 A/B', since: 1150, seq: 1, where: 'chat-top_work/msg_choice_card' },
         trail: [{ at: 1100, by: 'mem_ann', what: 'noted' }, { at: 1120, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_floor', title: '有活跃楼 [v2]', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1200 },
+        id: 'plan_floor', title: '有活跃楼 [v2]', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-        from: { message: 'chat-top_home/msg_src2' }, source: '原话 2',
+        from: { message: 'chat-top_home/msg_src2' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 2', url: 'chat-top_home/msg_src2' },
         jump: { kind: 'current', url: 'chat-top_work/msg_active' }, prerequisites: [],
         trail: [{ at: 1200, by: 'mem_ann', what: 'noted' }, { at: 1250, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_doing_src', title: '交办楼丢失回退出处', state: 'doing', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1300 },
+        id: 'plan_doing_src', title: '交办楼丢失回退出处', state: 'doing', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-        from: { message: 'chat-top_home/msg_old_src' }, source: '旧出处',
+        from: { message: 'chat-top_home/msg_old_src' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '旧出处', url: 'chat-top_home/msg_old_src' },
         jump: { kind: 'source', url: 'chat-top_home/msg_old_src' }, prerequisites: [],
         trail: [{ at: 1300, by: 'mem_ann', what: 'noted' }, { at: 1350, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
       },
       {
-        id: 'plan_later_doc', title: '未开工文档项', state: 'later', topicId: 'top_home', topic: '规划归属',
+        id: 'plan_later_doc', title: '未开工文档项', state: 'later', topicId: 'top_home',
         createdBy: 'mem_ann', laterBucket: 'parked',
         from: { doc: { resource: 'res:topic/top_home/artifacts/rfc.md', section: '一' } },
-        documentSource: { label: 'RFC', url: 'chat-top_home?source=doc1' }, source: 'RFC',
+        documentSource: { resource: 'res:topic/top_home/artifacts/rfc.md', section: '一', topicId: 'top_home', path: 'artifacts/rfc.md', url: 'chat-top_home?source=doc1' },
         jump: { kind: 'document', url: 'chat-top_home?source=doc1' }, prerequisites: [],
         trail: [{ at: 1400, by: 'mem_ann', what: 'noted' }],
       },
       {
-        id: 'plan_done_acc', title: '已验收结项', state: 'done', topicId: 'top_home', topic: '规划归属', at: 'top_work',
-        place: { topicId: 'top_work', title: '承接主题', busy: false, lastActiveAt: 1500 },
+        id: 'plan_done_acc', title: '已验收结项', state: 'done', topicId: 'top_home', at: 'top_work',
         createdBy: 'mem_ann', assignee: 'mem_ann',
-        from: { message: 'chat-top_home/msg_src5' }, source: '原话 5',
+        from: { message: 'chat-top_home/msg_src5' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话 5', url: 'chat-top_home/msg_src5' },
         jump: { kind: 'acceptance', url: 'chat-top_work/msg_done_card' }, prerequisites: [],
         trail: [{ at: 1500, by: 'mem_ann', what: 'noted' }, { at: 1550, by: 'mem_ann', what: 'done', where: 'chat-top_work/msg_done_card' }],
       },
@@ -15124,10 +15119,9 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
     hlFetch = (method, path) => {
       if (method === 'GET' && path.startsWith('/api/plans?topic=top_ov&state=doing')) {
         return Promise.resolve([{
-          id: 'plan_ov', title: '概览进行中', state: 'doing', topicId: 'top_ov', topic: '概览题', at: 'top_ov',
-          place: { topicId: 'top_ov', title: '概览题', busy: false, lastActiveAt: 100 },
+          id: 'plan_ov', title: '概览进行中', state: 'doing', topicId: 'top_ov', at: 'top_ov',
           createdBy: 'mem_ann', assignee: 'mem_ann', handler: 'mem_ann',
-          from: { message: 'chat-top_ov/msg_1' }, source: '原话',
+          from: { message: 'chat-top_ov/msg_1' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '原话', url: 'chat-top_ov/msg_1' },
           jump: { kind: 'handoff', url: 'chat-top_ov/msg_start' }, prerequisites: [],
           trail: [{ at: 100, by: 'mem_ann', what: 'noted' }, { at: 120, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
         }]);
@@ -18775,8 +18769,8 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
 
   // A pushed upsert updates the row in place with ZERO /api/plans refetches.
   nav.run(`__fetches.length = 0; PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{
-    id: 'plan_43', title: '规划项 #43（已更名）', state: 'done', topicId: 'top_b', topic: '主题乙（改名）',
-    source: '出处 #43', from: { message: 'chat-top_b/msg_43' }, jump: { kind: 'receipt', url: 'chat-top_b/msg_43' },
+    id: 'plan_43', title: '规划项 #43（已更名）', state: 'done', topicId: 'top_b',
+    from: { message: 'chat-top_b/msg_43' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '出处 #43', url: 'chat-top_b/msg_43' }, jump: { kind: 'receipt', url: 'chat-top_b/msg_43' },
     prerequisites: [], summary: true, trail: [{ at: 1043, by: 'mem_ann', what: 'noted' }, { at: 2043, by: 'mem_ann', what: 'done', why: '完成 #43' }],
   }] });`);
   await new Promise((resolve) => setTimeout(resolve, 30));
@@ -18795,14 +18789,14 @@ test('ws.plans and overview merge incremental plans pushes in place, preserve un
     HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' }];
     fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 100 }]);
     const openPlan = {
-      id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', topic: '主题甲', at: 'top_a',
-      source: '出处', from: { message: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
+      id: 'plan_open', title: '进行中任务', state: 'doing', topicId: 'top_a', at: 'top_a',
+      from: { message: 'chat-top_a/msg_1' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '出处', url: 'chat-top_a/msg_1' }, jump: { kind: 'handoff', url: 'chat-top_a/msg_1' },
       prerequisites: [], assignee: 'mem_ann', activity: { kind: 'waiting', reason: 'unread' }, summary: true,
       trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, { at: 1100, by: 'mem_ann', what: 'started', assignee: 'mem_ann' }],
     };
     const closedPlan = {
-      id: 'plan_closed', title: '已结项历史', state: 'done', topicId: 'top_a', topic: '主题甲',
-      source: '历史出处', from: { message: 'chat-top_a/msg_2' }, jump: { kind: 'receipt', url: 'chat-top_a/msg_2' },
+      id: 'plan_closed', title: '已结项历史', state: 'done', topicId: 'top_a',
+      from: { message: 'chat-top_a/msg_2' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '历史出处', url: 'chat-top_a/msg_2' }, jump: { kind: 'receipt', url: 'chat-top_a/msg_2' },
       prerequisites: [], summary: true,
       trail: [{ at: 500, by: 'mem_ann', what: 'noted' }, { at: 900, by: 'mem_ann', what: 'done', why: '完成' }],
     };

@@ -1675,8 +1675,8 @@ test('message tools, prompt references, plans and memory hide the body and attac
   const prompt = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_messages_prompt', member: ann, messages: [survivor], addressed: [survivor.id], append: false })).join('\n');
   assert.ok(prompt.includes(`${hidden.id}（已删除）`));
   assert.doesNotMatch(prompt, /obsolete clue|hidden-file\.txt|Distinct Author/);
-  const plans = await json<{ source: string }[]>(t, '/api/plans');
-  assert.equal(plans[0]?.source, '（原消息已删除）');
+  const plans = await json<{ sourceDeleted?: boolean; messageSource?: unknown }[]>(t, '/api/plans');
+  assert.deepEqual([plans[0]?.sourceDeleted, plans[0]?.messageSource], [true, undefined]);
   assert.match(String(await entry.say('topics.about', { id: planHome.id }, {})), /原消息已删除/);
   assert.equal(readFileSync(join(topic.dir, attachment), 'utf8'), 'kept file');
   await t.close();
