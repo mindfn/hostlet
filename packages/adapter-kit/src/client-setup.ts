@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSyn
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import type {
-  CommandTerminal, ConfigField, ConfigurationOperationResult, Ctx, ExternalPluginContext, Home,
+  CommandTerminal, ConfigurationOperationResult, Ctx, ExternalPluginContext, Home,
 } from 'hostlet/sdk';
 
 export interface ClientCommandPlan {
@@ -282,6 +282,8 @@ export function attachClientSetup(
     title: string;
     note: string;
     summary: string;
+    exited: boolean;
+    settled: Promise<void>;
   } | undefined;
 
   const notices = () => ctx.when('notices');
@@ -291,7 +293,7 @@ export function attachClientSetup(
       group: 'client-update',
       from: { kind: 'system', id: pluginId },
       text: `${title} 有新版本：${info.current} → ${info.latest}`,
-      open: `system/${pluginId}`,
+      open: `plugins/${pluginId}`,
     });
   };
   const clearUpdateNotice = () => { notices()?.removeKey(updateNoticeKey); };
@@ -350,6 +352,7 @@ export function attachClientSetup(
   }
 
   async function buildStatus(): Promise<ConfigurationOperationResult> {
+    if (activeRun?.exited) await activeRun.settled;
     if (activeRun) {
       return {
         state: 'pending',
@@ -388,10 +391,31 @@ export function attachClientSetup(
     const source = resolveSource();
     const plan = setup.upgrade ? await setup.upgrade({ platform, source, currentVersion: detected.version }) : undefined;
     const displayVer = curVer ?? detected.version;
-    const versionText = update
-      ? `发现新版本：${displayVer} → ${update}`
-      : displayVer ? `当前版本：${displayVer}` : '已安装默认命令';
     const suffix = lastOutcome ? `（${lastOutcome.text}）` : '';
+
+    if (update) {
+      if (!plan) {
+        return {
+          state: 'done',
+          step: setup.checkUpdate ? 'check' : 'unavailable',
+          label: `发现新版本：${displayVer} → ${update}（当前系统暂未配置自动升级命令）${suffix}`,
+        };
+      }
+      return {
+        state: 'done',
+        step: 'upgrade',
+        label: `发现新版本：${displayVer} → ${update} · 将执行：${plan.summary}${suffix}`,
+      };
+    }
+
+    const versionText = displayVer ? `当前版本：${displayVer}` : '已安装默认命令';
+    if (setup.checkUpdate) {
+      return {
+        state: 'done',
+        step: 'check',
+        label: `${versionText}${suffix}`,
+      };
+    }
     if (!plan) {
       return { state: 'done', step: 'unavailable', label: `${versionText}${suffix}` };
     }
@@ -403,6 +427,7 @@ export function attachClientSetup(
   }
 
   async function launch(mode: 'install' | 'upgrade'): Promise<ConfigurationOperationResult> {
+    if (activeRun?.exited) await activeRun.settled;
     if (activeRun) {
       return {
         state: 'pending',
@@ -428,47 +453,60 @@ export function attachClientSetup(
     const dialogTitle = `${verb} ${title}`;
     const note = `将执行：${plan.summary}（关闭窗口不会中断后台${verb}；运行中的成员会在下次重启实例后生效）`;
     const terminal = terminalService.command(plan.command, plan.cwd ?? homedir(), plan.env ?? {});
-    const run = { mode, terminal, title: dialogTitle, note, summary: plan.summary };
+    let doneResolve!: () => void;
+    const settled = new Promise<void>((resolve) => { doneResolve = resolve; });
+    const run = { mode, terminal, title: dialogTitle, note, summary: plan.summary, exited: false, settled };
     activeRun = run;
     lastOutcome = undefined;
 
     void terminal.exited.then(async (exit) => {
-      if (activeRun === run) activeRun = undefined;
-      if (disposed) return;
-      const after = await opts.detect().catch(() => ({ installed: false } as Detection));
-      const succeeded = exit.code === 0 && !exit.signal;
-      if (succeeded) {
-        const afterVer = after.version ? (parseSemver(after.version)?.normalized ?? after.version) : undefined;
-        const cached = readCache(cacheFile);
-        if (afterVer) {
-          cached.current = afterVer;
-          if (cached.latest && !isUpdateAvailable(afterVer, cached.latest)) {
-            delete cached.latest;
-            delete cached.releaseUrl;
+      run.exited = true;
+      try {
+        if (disposed) return;
+        const after = await opts.detect().catch(() => ({ installed: false } as Detection));
+        const succeeded = exit.code === 0 && !exit.signal;
+        if (succeeded) {
+          const beforeNorm = beforeVersion ? (parseSemver(beforeVersion)?.normalized ?? beforeVersion) : undefined;
+          const afterVer = after.version ? (parseSemver(after.version)?.normalized ?? after.version) : undefined;
+          const cached = readCache(cacheFile);
+          if (afterVer) {
+            cached.current = afterVer;
+            if (cached.latest && !isUpdateAvailable(afterVer, cached.latest)) {
+              delete cached.latest;
+              delete cached.releaseUrl;
+            }
+            writeCache(cacheFile, cached);
           }
-          writeCache(cacheFile, cached);
+          if (!cached.latest) clearUpdateNotice();
+          const detail = afterVer
+            ? (beforeNorm && beforeNorm !== afterVer ? `${beforeNorm} → ${afterVer}` : afterVer)
+            : '已执行完成';
+          const stillBehind = Boolean(afterVer && cached.latest && isUpdateAvailable(afterVer, cached.latest));
+          lastOutcome = stillBehind
+            ? { ok: true, text: `已执行${verb}，当前检测到仍为 ${afterVer}` }
+            : { ok: true, text: `${verb}完成：${detail}` };
+          notices()?.add({
+            key: resultNoticeKey,
+            from: { kind: 'system', id: pluginId },
+            text: stillBehind
+              ? `${title} 已执行${verb}，但当前检测到版本仍为 ${afterVer}（最新 ${cached.latest}）。`
+              : `${title} ${verb}完成（${detail}）。在跑成员将在下次实例重启后使用新版本。`,
+            open: `plugins/${pluginId}`,
+          });
+        } else {
+          const reason = exit.signal ? `信号 ${exit.signal}` : exit.code !== null ? `退出码 ${exit.code}` : '已中止';
+          const tail = exit.tail ? `\n${exit.tail.split('\n').slice(-4).join('\n')}` : '';
+          lastOutcome = { ok: false, text: `上次${verb}失败（${reason}）` };
+          notices()?.add({
+            key: resultNoticeKey,
+            from: { kind: 'system', id: pluginId },
+            text: `${title} ${verb}未完成（${reason}）${tail}`,
+            open: `plugins/${pluginId}`,
+          });
         }
-        clearUpdateNotice();
-        const detail = after.version
-          ? (beforeVersion && beforeVersion !== after.version ? `${beforeVersion} → ${after.version}` : after.version)
-          : '已执行完成';
-        lastOutcome = { ok: true, text: `${verb}完成：${detail}` };
-        notices()?.add({
-          key: resultNoticeKey,
-          from: { kind: 'system', id: pluginId },
-          text: `${title} ${verb}完成（${detail}）。在跑成员将在下次实例重启后使用新版本。`,
-          open: `system/${pluginId}`,
-        });
-      } else {
-        const reason = exit.signal ? `信号 ${exit.signal}` : exit.code !== null ? `退出码 ${exit.code}` : '已中止';
-        const tail = exit.tail ? `\n${exit.tail.split('\n').slice(-4).join('\n')}` : '';
-        lastOutcome = { ok: false, text: `上次${verb}失败（${reason}）` };
-        notices()?.add({
-          key: resultNoticeKey,
-          from: { kind: 'system', id: pluginId },
-          text: `${title} ${verb}未完成（${reason}）${tail}`,
-          open: `system/${pluginId}`,
-        });
+      } finally {
+        if (activeRun === run) activeRun = undefined;
+        doneResolve();
       }
     });
 
@@ -506,29 +544,11 @@ export function attachClientSetup(
     about: `重新打开正在运行的 ${title} 安装/升级终端。`,
     http: ['POST', `${basePath}/progress`],
     localPage: true,
-    run: () => activeRun ? launch(activeRun.mode) : buildStatus(),
-  }));
-
-  const fields: ConfigField[] = [{
-    key: 'clientSetup',
-    kind: 'operation',
-    label: { default: '客户端安装与升级', translations: { zh: '客户端安装与升级', en: 'Client install & upgrade' } },
-    description: {
-      default: '在本机内嵌终端执行官方安装或升级命令。关闭弹窗不会中断后台任务，重新点击可接回输出；升级不打断运行中的成员。',
-      translations: {
-        zh: '在本机内嵌终端执行官方安装或升级命令。关闭弹窗不会中断后台任务，重新点击可接回输出；升级不打断运行中的成员。',
-        en: 'Runs official install or upgrade commands in an embedded local terminal. Closing the dialog keeps the background job running.',
-      },
+    run: async () => {
+      if (activeRun?.exited) await activeRun.settled;
+      return activeRun ? launch(activeRun.mode) : buildStatus();
     },
-    target: [],
-    status: { method: `${opPrefix}.client_status` },
-    actions: [
-      { id: 'install', label: '安装客户端', render: 'button', resultRender: 'terminal', action: { method: `${opPrefix}.client_install` } },
-      { id: 'upgrade', label: '升级客户端', render: 'button', resultRender: 'terminal', action: { method: `${opPrefix}.client_upgrade` } },
-      { id: 'progress', label: '查看终端进度', render: 'button', resultRender: 'terminal', action: { method: `${opPrefix}.client_progress` } },
-      { id: 'unavailable', label: '重新检测', render: 'button', resultRender: 'status', action: { method: `${opPrefix}.client_status` } },
-    ],
-  }];
+  }));
 
   if (setup.checkUpdate) {
     ctx.effect(entry.op({
@@ -536,38 +556,38 @@ export function attachClientSetup(
       about: `立即检查 ${title} 客户端是否有新版本。`,
       http: ['POST', `${basePath}/check`],
       async run(): Promise<ConfigurationOperationResult> {
+        if (activeRun?.exited) await activeRun.settled;
+        if (activeRun) return buildStatus();
+        lastOutcome = undefined;
         const result = await probeUpdate(true);
-        if (!result.detected.installed) {
-          return { state: 'done', saved: true, label: result.detected.note || '未检测到默认命令' };
-        }
+        if (!result.detected.installed) return buildStatus();
+        const displayVer = result.detected.version
+          ? (parseSemver(result.detected.version)?.normalized ?? result.detected.version)
+          : '已安装';
         if (result.update) {
-          return { state: 'done', saved: true, label: `发现新版本：${result.update.current} → ${result.update.latest}（可点击上方「升级客户端」）` };
+          const plan = setup.upgrade
+            ? await setup.upgrade({ platform: process.platform, source: resolveSource(), currentVersion: result.detected.version })
+            : undefined;
+          if (plan) {
+            return {
+              state: 'done',
+              step: 'upgrade',
+              label: `发现新版本：${result.update.current} → ${result.update.latest} · 将执行：${plan.summary}`,
+            };
+          }
+          return {
+            state: 'done',
+            step: 'check',
+            label: `发现新版本：${result.update.current} → ${result.update.latest}（当前系统暂未配置自动升级命令）`,
+          };
         }
         if (!result.checked) {
-          return { state: 'done', saved: true, label: `未能获取最新版本信息（当前 ${result.detected.version ?? '已安装'}）` };
+          return { state: 'error', step: 'check', label: `未能获取最新版本信息（当前 ${displayVer}）` };
         }
-        return { state: 'done', saved: true, label: `已是最新（${result.detected.version ?? '已安装'}）` };
+        return { state: 'done', step: 'check', label: `当前版本：${displayVer}（已是最新）` };
       },
     }));
-    fields.push({
-      key: 'clientCheckUpdate',
-      kind: 'operation',
-      label: { default: '版本检查', translations: { zh: '版本检查', en: 'Check for updates' } },
-      description: {
-        default: '插件启动时每 24 小时自动静默检查一次；点击可立即检查。',
-        translations: {
-          zh: '插件启动时每 24 小时自动静默检查一次；点击可立即检查。',
-          en: 'Automatically checks silently once every 24 hours on plugin startup; click to check immediately.',
-        },
-      },
-      target: [],
-      actions: [
-        { id: 'check', label: '检查更新', render: 'button', resultRender: 'status', action: { method: `${opPrefix}.client_check` } },
-      ],
-    });
   }
-
-  ctx.effect(ext.config.declare(fields));
 
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
   if (setup.checkUpdate && !home.checkOnly) {

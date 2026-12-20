@@ -137,15 +137,16 @@ test('built-in adapters expose clientSetup and clientCheckUpdate operations in u
     for (const id of ['adapter-codex', 'adapter-claude', 'adapter-opencode', 'adapter-agy', 'adapter-kimi']) {
       const res = await fetch(`${t.host.url}/api/config?scope=plugin:${id}`);
       assert.equal(res.status, 200);
-      const body = await res.json() as { groups: { scope: string; fields: { key: string; kind: string; available?: boolean; actions?: { id: string; resultRender?: string }[] }[] }[] };
+      const body = await res.json() as { groups: { scope: string; fields: { key: string; kind: string; registration?: string; available?: boolean; actions?: { id: string; resultRender?: string }[] }[] }[] };
       const fields = body.groups.find((g) => g.scope === `plugin:${id}`)?.fields ?? [];
+      assert.equal(fields.some((f) => f.registration === 'runtime'), false, `${id} should not register runtime fields in system settings`);
+      assert.equal(fields.some((f) => f.key === 'clientCheckUpdate'), false, `${id} merges check into single clientSetup operation`);
       const setup = fields.find((f) => f.key === 'clientSetup');
-      const check = fields.find((f) => f.key === 'clientCheckUpdate');
       assert.equal(setup?.kind, 'operation', `${id} declares clientSetup`);
+      assert.equal(setup?.registration, 'manifest', `${id} clientSetup lives on plugin detail page`);
       assert.equal(setup?.available, true, `${id} clientSetup is available`);
+      assert.equal(setup?.actions?.[0]?.id, 'check', `${id} defaults to check action`);
       assert.equal(setup?.actions?.find((a) => a.id === 'upgrade')?.resultRender, 'terminal');
-      assert.equal(check?.kind, 'operation', `${id} declares clientCheckUpdate`);
-      assert.equal(check?.available, true, `${id} clientCheckUpdate is available`);
     }
   } finally {
     await t.close();
@@ -180,7 +181,50 @@ test('client-setup probes silently with cooldown, keeps PTY running after dialog
   const checkLog = join(dir, 'checks.log');
   writeState({ installed: true, version: '1.0.0', latest: '1.1.0', script: okScript });
 
-  writeFileSync(join(pkgDir, 'plugin.yaml'), `pluginId: adapter-demo\nversion: 0.1.0\nname: DemoCLI\nruntime:\n  entrypoint: index.ts\n`);
+  writeFileSync(join(pkgDir, 'plugin.yaml'), `pluginId: adapter-demo
+version: 0.1.0
+name: DemoCLI
+runtime:
+  entrypoint: index.ts
+configuration:
+  - key: clientSetup
+    kind: operation
+    label: 客户端版本与升级
+    target: []
+    status:
+      method: adapter_demo.client_status
+    actions:
+      - id: check
+        label: 检查更新
+        render: button
+        resultRender: status
+        action:
+          method: adapter_demo.client_check
+      - id: upgrade
+        label: 升级客户端
+        render: button
+        resultRender: terminal
+        action:
+          method: adapter_demo.client_upgrade
+      - id: install
+        label: 安装客户端
+        render: button
+        resultRender: terminal
+        action:
+          method: adapter_demo.client_install
+      - id: progress
+        label: 查看终端进度
+        render: button
+        resultRender: terminal
+        action:
+          method: adapter_demo.client_progress
+      - id: unavailable
+        label: 重新检测
+        render: button
+        resultRender: status
+        action:
+          method: adapter_demo.client_status
+`);
   writeFileSync(join(pkgDir, 'index.ts'), `
     import { appendFileSync, readFileSync } from 'node:fs';
     import { attachClientSetup, isUpdateAvailable } from 'hostlet/adapter-kit';
@@ -234,27 +278,40 @@ test('client-setup probes silently with cooldown, keeps PTY running after dialog
     const entry = t.host.runtime.get('entry');
     await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: pkgDir } });
 
-    // 1. Passive startup check fires once and emits grouped inbox notice.
+    // 1. Passive startup check fires once and emits grouped inbox notice pointing to plugin detail page.
     await until(() => checkCount() === 1, 'initial passive update check');
     const notices = t.host.runtime.get('notices');
     await until(() => notices.list().some((n) => n.key === 'client-update:demo'), 'client-update notice');
     const updateNotice = notices.list().find((n) => n.key === 'client-update:demo')!;
     assert.equal(updateNotice.group, 'client-update');
-    assert.equal(updateNotice.open, 'system/adapter-demo');
+    assert.equal(updateNotice.open, 'plugins/adapter-demo');
     assert.match(updateNotice.text, /1\.0\.0 → 1\.1\.0/);
+
+    // Status exposes upgrade step directly once an update is cached.
+    const cachedStatus = await (await post(`${t.host.url}/api/plugins/adapter-demo/client/status`)).json() as { step: string; label: string };
+    assert.equal(cachedStatus.step, 'upgrade');
+    assert.match(cachedStatus.label, /1\.0\.0 → 1\.1\.0/);
 
     // 2. Reload within cooldown window must NOT trigger another network check.
     await entry.invoke('host.plugin_reload', { name: 'adapter-demo' });
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.equal(checkCount(), 1, 'reload inside cooldown skips redundant probe');
 
-    // 3. Manual check bypasses cooldown; errors are swallowed cleanly.
+    // 3. Manual check bypasses cooldown; errors stay on check step, updates morph step to upgrade.
     writeState({ installed: true, version: '1.0.0', latest: '1.1.0', failCheck: true, script: okScript });
     const manualErrRes = await post(`${t.host.url}/api/plugins/adapter-demo/client/check`);
     assert.equal(manualErrRes.status, 200);
     assert.equal(checkCount(), 2);
-    assert.match(((await manualErrRes.json()) as { label: string }).label, /未能获取最新版本/);
+    const manualErr = await manualErrRes.json() as { state: string; step: string; label: string };
+    assert.equal(manualErr.state, 'error');
+    assert.equal(manualErr.step, 'check');
+    assert.match(manualErr.label, /未能获取最新版本/);
+
     writeState({ installed: true, version: '1.0.0', latest: '1.1.0', script: okScript });
+    const manualFound = await (await post(`${t.host.url}/api/plugins/adapter-demo/client/check`)).json() as { state: string; step: string; label: string };
+    assert.equal(manualFound.state, 'done');
+    assert.equal(manualFound.step, 'upgrade');
+    assert.match(manualFound.label, /1\.0\.0 → 1\.1\.0 · 将执行：upgrade demo-cli/);
 
     // 4. Owner-only & localPage guard blocks non-local origin and agent callers.
     assert.equal((await plainFetch(`${t.host.url}/api/plugins/adapter-demo/client/upgrade`, { method: 'POST', headers: { origin: 'http://elsewhere.example' } })).status, 403);
@@ -292,9 +349,15 @@ test('client-setup probes silently with cooldown, keeps PTY running after dialog
     await reader.cancel();
     writeState({ installed: true, version: '1.1.0', latest: '1.1.0', script: okScript });
 
-    // Background process finishes, withdraws update notice, and posts completion receipt notice.
+    // Background process finishes, withdraws update notice, posts completion receipt, and returns status to default check step.
     await until(() => notices.list().some((n) => n.key === 'client-setup:demo' && n.text.includes('升级完成')), 'background completion notice');
     assert.equal(notices.list().some((n) => n.key === 'client-update:demo'), false, 'stale update notice is withdrawn after upgrade');
+    const doneNotice = notices.list().find((n) => n.key === 'client-setup:demo')!;
+    assert.equal(doneNotice.open, 'plugins/adapter-demo');
+    const postUpgrade = await (await post(`${t.host.url}/api/plugins/adapter-demo/client/status`)).json() as { step: string; label: string };
+    assert.equal(postUpgrade.step, 'check', 'returns to default check step once up to date');
+    assert.match(postUpgrade.label, /当前版本：1\.1\.0（升级完成：1\.0\.0 → 1\.1\.0）/);
+    assert.doesNotMatch(postUpgrade.label, /发现新版本/);
 
     // 6. Failure after detaching posts failure notice with stripped tail output.
     writeState({ installed: true, version: '1.1.0', latest: '1.1.0', script: failScript });
@@ -305,6 +368,7 @@ test('client-setup probes silently with cooldown, keeps PTY running after dialog
     await failStream.body!.cancel();
     await until(() => notices.list().some((n) => n.key === 'client-setup:demo' && n.text.includes('退出码 3')), 'background failure notice');
     const failNotice = notices.list().find((n) => n.key === 'client-setup:demo')!;
+    assert.equal(failNotice.open, 'plugins/adapter-demo');
     assert.match(failNotice.text, /UPGRADE_BOOM_LINE/);
 
     // 7. Missing client shows install step.

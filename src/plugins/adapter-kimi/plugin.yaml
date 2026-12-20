@@ -1,2 +1,49 @@
 pluginId: adapter-kimi
 implements: [adapter]
+configuration:
+  - key: clientSetup
+    kind: operation
+    label:
+      default: 客户端版本与升级
+      translations:
+        zh: 客户端版本与升级
+        en: Client version & updates
+    description:
+      default: 默认仅显示检查更新，发现新版本后原地切换为升级客户端；未安装时提供一键安装。关闭弹窗不会中断后台任务，升级不打断运行中的成员。
+      translations:
+        zh: 默认仅显示检查更新，发现新版本后原地切换为升级客户端；未安装时提供一键安装。关闭弹窗不会中断后台任务，升级不打断运行中的成员。
+        en: Checks for client CLI updates and switches to Upgrade in place when a newer version is available, or Install when missing. Closing the dialog keeps background jobs running.
+    target: []
+    status:
+      method: adapter_kimi.client_status
+    actions:
+      - id: check
+        label: 检查更新
+        render: button
+        resultRender: status
+        action:
+          method: adapter_kimi.client_check
+      - id: upgrade
+        label: 升级客户端
+        render: button
+        resultRender: terminal
+        action:
+          method: adapter_kimi.client_upgrade
+      - id: install
+        label: 安装客户端
+        render: button
+        resultRender: terminal
+        action:
+          method: adapter_kimi.client_install
+      - id: progress
+        label: 查看终端进度
+        render: button
+        resultRender: terminal
+        action:
+          method: adapter_kimi.client_progress
+      - id: unavailable
+        label: 重新检测
+        render: button
+        resultRender: status
+        action:
+          method: adapter_kimi.client_status
