@@ -2,11 +2,6 @@ import type { ServerResponse } from 'node:http';
 import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
 import { errorText, log, newId } from './util.ts';
 
-/** Forwards console updates as server-sent events. */
-const FORWARDED: (keyof Events & string)[] = [
-  'address.changed',
-];
-
 /**
  * What a collection sends: the same items its query returns, never a separate event shape.
  * `replace` is the whole list, `upsert` adds or updates items by key, `remove` drops keys.
@@ -124,10 +119,6 @@ export const pushPlugin: Plugin = {
       }
       for (const { res } of clients.values()) write(res, frame);
     };
-    for (const name of FORWARDED) {
-      ctx.on(name, (payload) => send(name, payload));
-      ctx.note(name, { title: '把这件事推给控制台，页面跟着更新（不往成员的上下文里加东西）' });
-    }
     let active = true;
     const push: Push & {
       collection<T>(name: string, spec: CollectionSpec<T>, live?: () => boolean): Collection<T>;

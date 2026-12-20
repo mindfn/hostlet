@@ -70,7 +70,7 @@ function referenceLabelFlush() {
       return {};
     }).then((labels) => {
       for (const job of batch) {
-        job.label = Object.hasOwn(labels, job.address) ? labels[job.address] : undefined;
+        if (!job.pushed) job.label = Object.hasOwn(labels, job.address) ? labels[job.address] : undefined;
         job.resolve();
       }
     });
@@ -129,43 +129,26 @@ function referenceLabelsRefresh(matches, clear = false) {
   }
 }
 
+/* The host pushes the label of an address it answered for again when what it names changes (renamed, deleted, moved
+   to or out of the trash): the rows for the addresses this page shows are painted as they come. Only a reconnect
+   asks for them again. */
 function referenceLabelsListen(stream) {
-  const on = (name, fn) => stream.addEventListener(name, (event) => fn(JSON.parse(event.data)));
-  const message = (record, clear) => {
-    const address = 'chat-' + record.topicId + '/' + record.id;
-    referenceLabelsRefresh((href) => href === address, clear);
-  };
-  on('message.appended', (data) => message(data.message));
-  on('message.changed', (data) => message(data.message));
-  on('message.deleted', (data) => message(data, true));
-  on('address.changed', ({ addresses }) => {
-    const changed = new Set(addresses || []);
-    if (changed.size) referenceLabelsRefresh((href) => changed.has(href));
-  });
-  on('members', (change) => {
-    const ids = new Set(change.op === 'remove' ? change.ids : change.op === 'upsert' ? change.items.map((member) => member.id) : []);
-    referenceLabelsRefresh((href) => {
-      const member = /^member[-/]([^/?]+)/.exec(href);
-      return !!member && (change.op === 'replace' || ids.has(member[1]));
-    });
-  });
-  /* A topic renamed or moved to or out of the trash: the labels of addresses in it are read again; a topic now in the
-     trash shows no stale label meanwhile. */
-  const titled = new Map();   /* per topic pushed: the title and trash state its labels were last read for */
-  on('topics', (change) => {
-    const rows = (change.op === 'upsert' ? change.items : []).filter((topic) => {
-      const shape = JSON.stringify([topic.title, topic.deletedAt]);
-      if (titled.get(topic.id) === shape) return false;   /* a touch or another field: the labels stand */
-      titled.set(topic.id, shape);
-      return true;
-    });
-    if (change.op === 'remove') change.ids.forEach((id) => titled.delete(id));
-    const ids = new Set(change.op === 'remove' ? change.ids : rows.map((topic) => topic.id));
-    const deleted = new Set(change.op === 'remove' ? change.ids : rows.filter((topic) => topic.deletedAt !== null).map((topic) => topic.id));
-    if (!ids.size) return;
-    const topicOf = (href) => /^chat-([^/?]+)/.exec(href)?.[1] ?? /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href)?.[1];
-    if (deleted.size) referenceLabelsRefresh((href) => deleted.has(topicOf(href)), true);
-    referenceLabelsRefresh((href) => ids.has(topicOf(href)) && !deleted.has(topicOf(href)));
+  stream.addEventListener('address.labels', (event) => {
+    const change = JSON.parse(event.data);
+    if (change.op !== 'upsert') return;
+    const changed = new Map();
+    for (const row of change.items || []) {
+      const job = REFERENCE_LABEL_CACHE.get(row.address);
+      if (!job) continue;
+      job.pushed = true;
+      job.label = row.label ?? undefined;
+      changed.set(row.address, job);
+    }
+    if (!changed.size) return;
+    for (const node of document.querySelectorAll(REFERENCE_LABEL_SELECTOR)) {
+      const job = changed.get(node.dataset.referenceLabel);
+      if (job) referenceLabelPaint(node, job.label || referenceLabelFallback());
+    }
   });
   let connected = false;
   stream.addEventListener('open', () => {

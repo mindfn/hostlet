@@ -5210,79 +5210,46 @@ test('reference labels accept any item address, not only msg_ and plan_', () => 
   assert.equal(nav.run("referenceLabelTarget('#plans/plan_x', 'look here')"), '');
 });
 
-test('address.changed refreshes only the addresses it names', async () => {
+test('pushed address labels repaint the addresses the page shows, without reading them again', async () => {
   const nav = consoleNav();
   const result = await nav.run(`
     (async () => {
-      const nodes = ['plans/plan_a', 'plans/plan_b'].map((address) => ({ dataset: { referenceLabel: address }, textContent: '' }));
-      const requests = [], handlers = new Map();
-      referenceLabelsListen({ addEventListener(name, fn) { handlers.set(name, fn); } });
-      document.querySelectorAll = () => nodes;
-      globalThis.fetch = async (_path, { body }) => {
-        const { addresses } = JSON.parse(body);
-        requests.push(addresses);
-        return { ok: true, json: async () => Object.fromEntries(addresses.map((address) => [address, address])) };
-      };
-      await referenceLabelsIn(document);
-      handlers.get('address.changed')({ data: JSON.stringify({ addresses: ['plans/plan_b'] }) });
-      await referenceLabelsIn(document);
-      return JSON.stringify(requests);
-    })()
-  `);
-  assert.deepEqual(JSON.parse(result as string), [['plans/plan_a', 'plans/plan_b'], ['plans/plan_b']]);
-});
-
-test('a trash update reloads references batched by topic, including cached misses from before the page opened', async () => {
-  const nav = consoleNav();
-  const result = await nav.run(`
-    (async () => {
-      const live = 'chat-top_child/msg_review', plan = 'plans/plan_review', missing = 'chat-top_trashed/msg_original';
-      const visible = { [live]: 'Review message', [plan]: 'Review plan' };
-      const nodes = [live, live, plan, missing].map(address => ({ dataset: { referenceLabel: address }, textContent: '' }));
-      const requests = [];
-      const handlers = new Map();
+      const live = 'chat-top_child/msg_review', plan = 'plans/plan_review', later = 'plans/plan_later';
+      const nodes = [live, live, plan, later].map((address) => ({ dataset: { referenceLabel: address }, textContent: '' }));
+      const requests = [], handlers = new Map(), pending = [];
       referenceLabelsListen({ addEventListener(name, fn) { handlers.set(name, fn); } });
       referenceLabelFallback = () => 'Open reference';
       document.querySelectorAll = () => nodes;
-      globalThis.fetch = async (_path, { body }) => {
+      globalThis.fetch = (_path, { body }) => {
         const { addresses } = JSON.parse(body);
         requests.push(addresses);
-        return { ok: true, json: async () => Object.fromEntries(addresses.filter(a => a in visible).map(a => [a, visible[a]])) };
+        const labels = { [live]: 'Review message', [plan]: 'Review plan', [later]: 'Read before the push' };
+        const answer = { ok: true, json: async () => Object.fromEntries(addresses.map((a) => [a, labels[a]])) };
+        if (addresses.includes(later)) return new Promise((resolve) => pending.push(() => resolve(answer)));
+        return Promise.resolve(answer);
       };
-      const snapshot = async () => {
-        await referenceLabelsIn(document);
-        return nodes.map(node => node.textContent);
-      };
-      /* A batch moved to or out of the trash comes as one pushed row per topic. */
-      const update = (...rows) =>
-        handlers.get('topics')({ data: JSON.stringify({ op: 'upsert', items: rows.map(([id, deletedAt]) => ({ id, deletedAt })) }) });
-      const initial = await snapshot();
-      delete visible[live];
-      delete visible[plan];
-      update(['top_root', 1], ['top_child', 1]);
-      const deleted = await snapshot();
-      Object.assign(visible, { [live]: 'Review message', [plan]: 'Review plan' });
-      update(['top_root', null], ['top_child', null]);
-      const restored = await snapshot();
-      visible[missing] = 'Originally in the trash';
-      update(['top_trashed', null]);
-      const initiallyTrashed = await snapshot();
-      update(['top_root', null]);
-      await snapshot();
-      return JSON.stringify({ requests, initial, deleted, restored, initiallyTrashed });
+      const push = (...rows) => handlers.get('address.labels')({ data: JSON.stringify({ op: 'upsert', items: rows.map(([address, label]) => ({ address, label })) }) });
+      const texts = () => nodes.map((node) => node.textContent);
+      await Promise.all(nodes.slice(0, 3).map(referenceLabelMount));
+      const initial = texts();
+      push([live, null], ['plans/plan_elsewhere', 'Not on this page']);
+      const deleted = texts();
+      push([live, 'Back from the trash'], [plan, 'Renamed plan']);
+      const restored = texts();
+      const reading = referenceLabelMount(nodes[3]);
+      await Promise.resolve();
+      push([later, 'Pushed while reading']);
+      pending.forEach((reply) => reply());
+      await reading;
+      return JSON.stringify({ requests, initial, deleted, restored, last: nodes[3].textContent });
     })()
   `);
   assert.deepEqual(JSON.parse(result as string), {
-    requests: [
-      ['chat-top_child/msg_review', 'plans/plan_review', 'chat-top_trashed/msg_original'],
-      ['chat-top_child/msg_review'],
-      ['chat-top_child/msg_review'],
-      ['chat-top_trashed/msg_original'],
-    ],
-    initial: ['Review message', 'Review message', 'Review plan', 'Open reference'],
-    deleted: ['Open reference', 'Open reference', 'Review plan', 'Open reference'],
-    restored: ['Review message', 'Review message', 'Review plan', 'Open reference'],
-    initiallyTrashed: ['Review message', 'Review message', 'Review plan', 'Originally in the trash'],
+    requests: [['chat-top_child/msg_review', 'plans/plan_review'], ['plans/plan_later']],
+    initial: ['Review message', 'Review message', 'Review plan', ''],
+    deleted: ['Open reference', 'Open reference', 'Review plan', ''],
+    restored: ['Back from the trash', 'Back from the trash', 'Renamed plan', ''],
+    last: 'Pushed while reading',
   });
 });
 
@@ -18573,7 +18540,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(excerptHtml, /<a href="https:\/\/example\.com\/issue\/3" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/issue\/3<\/a>\./);
   assert.doesNotMatch(excerptHtml, /\bmd-ext\b|data-reference-label|data-act="hlGo"/);
 
-  // referenceLabelTarget supports pure topics and res:work (with encoding normalization), and trash/address.changed refresh them.
+  // referenceLabelTarget supports pure topics and res:work (with encoding normalization), and their pushed labels repaint them.
   assert.equal(nav.run("referenceLabelTarget('#chat-top_1', '#chat-top_1')"), 'chat-top_1');
   assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'top_1')"), 'chat-top_1');
   assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'chat-top_1')"), 'chat-top_1');
@@ -18597,24 +18564,18 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
         return { ok: true, json: async () => Object.fromEntries(addresses.filter((a) => a in store).map((a) => [a, store[a]])) };
       };
       await referenceLabelsIn(document);
-      store[topicAddr] = '新主题名';
-      handlers.get('address.changed')({ data: JSON.stringify({ addresses: [topicAddr] }) });
+      const push = (items) => handlers.get('address.labels')({ data: JSON.stringify({ op: 'upsert', items }) });
+      push([{ address: topicAddr, label: '新主题名' }]);
       await referenceLabelsIn(document);
       const afterRename = nodes.map((n) => n.textContent);
-      delete store[topicAddr];
-      delete store[workAddr];
-      handlers.get('topics')({ data: JSON.stringify({ op: 'upsert', items: [{ id: 'top_live', deletedAt: 1 }] }) });
+      push([{ address: topicAddr, label: null }, { address: workAddr, label: null }]);
       await referenceLabelsIn(document);
       const afterTrash = nodes.map((n) => n.textContent);
       return JSON.stringify({ requests, afterRename, afterTrash });
     })()
   `);
   assert.deepEqual(JSON.parse(refreshResult as string), {
-    requests: [
-      ['chat-top_live', 'res:work/top_live/wrk_42', 'chat-top_other'],
-      ['chat-top_live'],
-      ['chat-top_live', 'res:work/top_live/wrk_42'],
-    ],
+    requests: [['chat-top_live', 'res:work/top_live/wrk_42', 'chat-top_other']],
     afterRename: ['新主题名', '旧产物名', '别的主题'],
     afterTrash: ['查看引用', '查看引用', '别的主题'],
   });
