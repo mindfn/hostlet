@@ -3792,9 +3792,16 @@ A.hlTopicSet = function (d) {
 };
 A.hlTsTab = function (d) { const s = hlTsKeep(); if (!s) return; if (d.v === 'basic') s.tab = 'basic'; else { s.tab = 'caps'; HU.capTab = d.v; } render(true); };
 A.hlTsMember = function (d) { const s = hlTsKeep(); if (!s) return; const i = s.members.indexOf(d.id); if (i >= 0) s.members.splice(i, 1); else s.members.push(d.id); render(true); };
+/* A topic's source choices, as the plugin pushes them per topic (`spec.resource`, one view a topic). */
 function hlSourceChoiceView(ui, spec) {
   const models = {}, actions = {};
-  const state = { topicId: '', data: null, dirty: true, seq: 0 };
+  const state = { topicId: '' };
+  const views = ui.resource(spec.resource, {
+    scoped: true, key: function () { return 'view'; },
+    read: function (topicId) { return ui.request('GET', spec.readPath(topicId)).then(function (data) { return [data]; }); },
+  });
+  views.hold(function (topicId) { return dialogOpen() && targetId() === topicId; });
+  views.on(function (_items, _change, topicId) { if (topicId === targetId() && dialogOpen()) render(true); });
 
   function targetId() {
     return S.dialog?.kind === 'hlTopicSet' ? HU.topicSet?.id || '' : '';
@@ -3814,24 +3821,14 @@ function hlSourceChoiceView(ui, spec) {
   }
 
   function load(topicId) {
-    if (!topicId) return;
+    if (!topicId || state.topicId === topicId) return;
     state.topicId = topicId;
-    state.dirty = false;
-    const seq = ++state.seq;
-    ui.request('GET', spec.readPath(topicId)).then(function (data) {
-      if (seq !== state.seq || targetId() !== topicId) return;
-      state.data = data;
-      render(true);
-    }, ui.fail);
-  }
-
-  function markDirty() {
-    state.dirty = true;
-    if (dialogOpen()) load(targetId());
+    views.load(topicId).catch(ui.fail);
   }
 
   function normalized() {
-    const out = spec.normalize(state.topicId === targetId() ? state.data : null) || {};
+    const id = targetId();
+    const out = spec.normalize(id && views.ready(id) ? views.list(id)[0] : null) || {};
     return { warning: out.warning || '', items: Array.isArray(out.items) ? out.items : [] };
   }
 
@@ -3848,10 +3845,7 @@ function hlSourceChoiceView(ui, spec) {
   models[spec.model] = function () {
     const id = targetId(), topic = id && hlTopic(id);
     if (!topic || !dialogOpen()) return { panel: null };
-    if (state.topicId !== topic.id || state.dirty) {
-      if (state.topicId !== topic.id) state.data = null;
-      load(topic.id);
-    }
+    load(topic.id);
     const data = normalized();
     if ((!data.items.length && !data.warning) || !onOwnTab()) return { panel: null };
     const archived = topic.archivedAt != null;
@@ -3890,18 +3884,15 @@ function hlSourceChoiceView(ui, spec) {
     if (!topicId || !item || !topic || topic.archivedAt != null) return;
     const choice = optionsFor(item)[+d.i];
     if (choice === undefined) return;
-    return ui.request('POST', spec.pickPath(topicId), spec.pickBody(item, choice)).then(function () { load(topicId); }, ui.fail);
+    return ui.request('POST', spec.pickPath(topicId), spec.pickBody(item, choice)).catch(ui.fail);   /* the choice comes back pushed */
   };
 
-  const events = {};
-  (spec.events || []).forEach(function (event) { events[event] = markDirty; });
   return {
     models: models,
     actions: actions,
-    events: events,
     update() {
-      const id = targetId();
-      if (dialogOpen() && (state.topicId !== id || state.dirty)) load(id);
+      if (dialogOpen()) load(targetId());
+      else state.topicId = '';
     },
   };
 }

@@ -154,7 +154,9 @@ function sourceConsole() {
         syncDialog: dlgSync,
         dialogField: dlgFieldById,
         escapeHtml: h,
+        resource: function (name, spec) { return hlResource(name, spec, pk); },
       };
+      globalThis.pushed = function (name, change) { HL_CORE_LISTENERS.filter(function (l) { return l[0] === name; }).forEach(function (l) { l[1]({ data: JSON.stringify(change) }); }); };
       api.sourceChoices = function (spec) { return hlSourceChoiceView(api, spec); };
       return api;
     }
@@ -257,48 +259,44 @@ test('source panels stay on their own capability group tabs and warning-only MCP
   assert.equal(panel(nav, 'mcpCtl.models.hlMcpSources().panel'), null);
 
   nav.run('openTopic("top_one", "", [])');
-  nav.run('mcpCtl.events.topics()');
+  nav.run('pushed("mcp.sources", { op: "replace", scope: "top_one", items: [{ warning: "upstream unavailable", sources: [] }] })');
   await flush();
-  nav.run('resolveGet(0, { warning: "upstream unavailable", sources: [] })');
-  await flush();
+  assert.equal(nav.run('getQueue.length'), 0, 'the pushed sources are shown without a read');
   const warningPanel = panel(nav, 'mcpCtl.models.hlMcpSources().panel');
   assert.equal(warningPanel.warning, 'upstream unavailable');
   assert.deepEqual(warningPanel.rows, []);
 });
 
-test('loads on demand, clears data across topics, ignores stale responses, and refreshes from change events', async () => {
+test('loads on demand, keeps each topic apart, and takes what is pushed for the topic shown', async () => {
   const nav = sourceConsole();
   assert.equal(nav.run('sent.length'), 0);
   nav.run('skillCtl.models.hlSkillSources()');
   assert.equal(nav.run('sent.length'), 1);
   assert.match(nav.run('sent[0].path'), /^\/api\/topics\/top_one\/skills\/conflicts$/);
-
-  nav.run('skillCtl.events["skills.changed"]()');
-  assert.equal(nav.run('sent.length'), 2, 'dirty event reloads while the dialog is open');
-  nav.run('resolveGet(0, [skillConflict])');
+  nav.run('skillCtl.models.hlSkillSources()');
+  assert.equal(nav.run('sent.length'), 1, 'a read on its way is not asked again');
+  nav.run('pushed("skills.conflicts", { op: "replace", scope: "top_one", items: [[skillConflict]] })');
+  nav.run('resolveGet(0, [])');
   await flush();
-  assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel'), null, 'the older seq is ignored');
-  nav.run('resolveGet(0, [skillConflict])');
-  await flush();
-  assert.ok(panel(nav, 'skillCtl.models.hlSkillSources().panel'));
+  assert.ok(panel(nav, 'skillCtl.models.hlSkillSources().panel'), 'a push during the read is kept over the older read');
 
   nav.run('openTopic("top_two", "g:Skill")');
   assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel'), null);
-  assert.equal(nav.run('sent.length'), 3);
-  assert.match(nav.run('sent[2].path'), /^\/api\/topics\/top_two\/skills\/conflicts$/);
+  assert.equal(nav.run('sent.length'), 2);
+  assert.match(nav.run('sent[1].path'), /^\/api\/topics\/top_two\/skills\/conflicts$/);
   nav.run('resolveGet(0, [{ ...skillConflict, name: "two-skill" }])');
   await flush();
-  const next = panel(nav, 'skillCtl.models.hlSkillSources().panel');
-  assert.equal(next.rows[0].title, 'two-skill');
+  assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel').rows[0].title, 'two-skill');
 
-  nav.run('skillCtl.events.topics()');
-  assert.equal(nav.run('sent.length'), 4);
-  nav.run('resolveGet(0, [{ ...skillConflict, name: "two-skill" }])');
-  await flush();
+  nav.run('pushed("skills.conflicts", { op: "replace", scope: "top_one", items: [[]] })');
+  assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel').rows[0].title, 'two-skill', 'another topic\'s push leaves this one');
+  nav.run('pushed("skills.conflicts", { op: "replace", scope: "top_two", items: [[{ ...skillConflict, name: "pushed-skill" }]] })');
+  assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel').rows[0].title, 'pushed-skill');
+  assert.equal(nav.run('sent.length'), 2, 'pushes are never followed by a read');
   assert.deepEqual(nav.run('JSON.stringify(failures)'), '[]');
 });
 
-test('skill and MCP picks post exact bodies and reload after success', async () => {
+test('skill and MCP picks post exact bodies and show the choice pushed back', async () => {
   const nav = sourceConsole();
   nav.run('skillCtl.models.hlSkillSources(); mcpCtl.models.hlMcpSources();');
   nav.run('resolveGet(0, [skillConflict]); resolveGet(0, { warning: "", sources: [mcpSource] });');
@@ -308,10 +306,9 @@ test('skill and MCP picks post exact bodies and reload after success', async () 
   assert.deepEqual(initialSkill.rows[0].actions.map((x: any) => x.label), ['忽略，保留本地', '改用上游']);
   await nav.run('skillCtl.actions.hlSkillPick({ id: "skills:demo-skill", i: 0 })');
   await flush();
-  assert.deepEqual(sent(nav).at(-2), ['POST', '/api/topics/top_one/skills/conflict', { place: 'skills', name: 'demo-skill', choice: 'keep-local', upstreamVersion: 'skill-v1' }]);
-  assert.equal(nav.run('sent[sent.length - 1].method'), 'GET');
+  assert.deepEqual(sent(nav).at(-1), ['POST', '/api/topics/top_one/skills/conflict', { place: 'skills', name: 'demo-skill', choice: 'keep-local', upstreamVersion: 'skill-v1' }]);
 
-  nav.run('resolveGet(0, [{ ...skillConflict, choice: "keep-local" }])');
+  nav.run('pushed("skills.conflicts", { op: "replace", scope: "top_one", items: [[{ ...skillConflict, choice: "keep-local" }]] })');
   await flush();
   const kept = panel(nav, 'skillCtl.models.hlSkillSources().panel');
   assert.equal(kept.rows[0].state, '已保留本地');
@@ -319,20 +316,20 @@ test('skill and MCP picks post exact bodies and reload after success', async () 
 
   await nav.run('skillCtl.actions.hlSkillPick({ id: "skills:demo-skill", i: 0 })');
   await flush();
-  assert.deepEqual(sent(nav).at(-2), ['POST', '/api/topics/top_one/skills/conflict', { place: 'skills', name: 'demo-skill', choice: 'use-upstream' }]);
-  nav.run('resolveGet(0, [{ ...skillConflict, choice: "use-upstream" }])');
+  assert.deepEqual(sent(nav).at(-1), ['POST', '/api/topics/top_one/skills/conflict', { place: 'skills', name: 'demo-skill', choice: 'use-upstream' }]);
+  nav.run('pushed("skills.conflicts", { op: "replace", scope: "top_one", items: [[{ ...skillConflict, choice: "use-upstream" }]] })');
   await flush();
   await nav.run('skillCtl.actions.hlSkillPick({ id: "skills:demo-skill", i: 1 })');
   await flush();
-  assert.deepEqual(sent(nav).at(-2), ['POST', '/api/topics/top_one/skills/conflict', { place: 'skills', name: 'demo-skill', choice: null }]);
+  assert.deepEqual(sent(nav).at(-1), ['POST', '/api/topics/top_one/skills/conflict', { place: 'skills', name: 'demo-skill', choice: null }]);
 
   nav.run('getQueue.length = 0; HU.capTab = "g:外部 MCP 服务"');
   const initialMcp = panel(nav, 'mcpCtl.models.hlMcpSources().panel');
   assert.deepEqual(initialMcp.rows[0].actions.map((x: any) => x.label), ['忽略，保留本地', '改用上游']);
   await nav.run('mcpCtl.actions.hlMcpPick({ id: "demo-mcp", i: 0 })');
   await flush();
-  assert.deepEqual(sent(nav).at(-2), ['POST', '/api/topics/top_one/mcp/conflict', { name: 'demo-mcp', choice: 'keep-local', upstreamVersion: 'mcp-v1' }]);
-  nav.run('resolveGet(0, { warning: "", sources: [{ ...mcpSource, choice: "keep-local", state: "kept" }] })');
+  assert.deepEqual(sent(nav).at(-1), ['POST', '/api/topics/top_one/mcp/conflict', { name: 'demo-mcp', choice: 'keep-local', upstreamVersion: 'mcp-v1' }]);
+  nav.run('pushed("mcp.sources", { op: "replace", scope: "top_one", items: [{ warning: "", sources: [{ ...mcpSource, choice: "keep-local", state: "kept" }] }] })');
   await flush();
   const mcpKept = panel(nav, 'mcpCtl.models.hlMcpSources().panel');
   assert.equal(mcpKept.rows[0].state, 'kept');

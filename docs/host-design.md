@@ -167,7 +167,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明全部 5 个能力组及其基数：`adapte
 
 - `plugin.changed` 带 `{ name, kind }`。热重载只为被重载的插件发一次 `reloaded`。管理器的 `starting`、`started`、`failed` 和 `stopped` 状态用于插件清单。唯一能力组的实现在就绪阶段失败时，管理器按启动时的顺序选取未失败的替补，只为新启用的替补执行就绪回调。所有就绪回调结束后，管理器一次性发布 `plugins.settled`，载荷为 `{ failed: [{ name, error }] }`，包含包读取失败。运维插件按失败项写通知。Dex (@codex)
 - 从 `ctx.get` 取核心服务。用 `ctx.when(name, use)` 绑定其他插件的服务。提供者启动成功后运行回调，回调返回的撤销函数以及经上下文登记的副作用在任一方停用时撤回，服务回来后自动重新登记。只需在操作中读取一次时，用 `ctx.when(name)` 获取当前服务，缺席时返回 `undefined`。缺少服务只影响相关功能。Dex (@codex)
-- `skills.changed` 与 `mcp.changed` 带名称、变更类型及适用的主题编号。主题编号省略时适用于全局来源。默认开关用 `switched` 携带 `on`，主题开关用 `overridden` 携带 `on`，其中 `null` 表示恢复继承。来源选择用 `selected` 携带 `choice`，Skill 还携带 `place`，清除选择时 `choice` 为 `null`。Skill 安装或覆盖成功时发布 `installed`。外部 MCP 管理发布 `added`、`updated`、`removed`。控制台订阅以更新扩展清单及受影响主题的配置。Skill 文件及继承来源在读取时解析，空闲实例接下一轮时核对。三类事件均通过 `hostlet/sdk` 的 `Events` 导出。
+- `skills.changed` 与 `mcp.changed` 带名称、变更类型及适用的主题编号。主题编号省略时适用于全局来源。默认开关用 `switched` 携带 `on`，主题开关用 `overridden` 携带 `on`，其中 `null` 表示恢复继承。来源选择用 `selected` 携带 `choice`，Skill 还携带 `place`，清除选择时 `choice` 为 `null`。Skill 安装或覆盖成功时发布 `installed`。外部 MCP 管理发布 `added`、`updated`、`removed`。这两类事件只在宿主内发出；控制台看到的扩展清单（`mcp`、按主题的 `skills`）和各主题的来源（`mcp.sources`、`skills.conflicts`）是按查询推送的视图，宿主在这些事件、插件或主题变化时重算并推送，推送视图只读现状，来源卡片和过期选择只在查询时整理。Clay (@claude)。Skill 文件及继承来源在读取时解析，空闲实例接下一轮时核对。三类事件均通过 `hostlet/sdk` 的 `Events` 导出。
 
 ### 4.2 一个插件的形状
 

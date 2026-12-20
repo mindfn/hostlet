@@ -8561,13 +8561,13 @@ test('extension pushes keep the installed list without reading it and leave the 
   const beforeMcpReads = run("requested('/api/mcp')") as number;
   run(`
     emit('plugins', { op: 'upsert', items: [{ name: 'backend-only', state: 'started' }] });
-    emit('mcp.changed', { name: 'docs', kind: 'added' });
-    emit('skills.changed', { name: 'handbook', topicId: 'first', kind: 'selected' });
-    emit('mcp.changed', { name: 'other', topicId: 'unrelated', kind: 'selected' });
+    emit('mcp', { op: 'replace', scope: '', items: [{ host: [], external: [{ name: 'docs', enabled: true, tools: [], topics: [] }] }] });
+    emit('skills', { op: 'replace', scope: 'first', items: [{ skills: [] }] });
+    emit('mcp.sources', { op: 'replace', scope: 'unrelated', items: [{ sources: [] }] });
   `);
   await settlePanel();
   assert.equal(run("requested('/api/plugins')"), 0, 'the plugins list is pushed');
-  assert.equal(run("requested('/api/mcp')"), (beforeMcpReads as number) + 1);
+  assert.equal(run("requested('/api/mcp')"), beforeMcpReads, 'the MCP list is pushed: nothing reads it again');
   assert.deepEqual(json('about'), [], 'the host pushes the open topic\'s overview and capabilities: nothing reads them again');
 });
 

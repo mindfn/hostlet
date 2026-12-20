@@ -60,6 +60,8 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
   chosen(topic: Topic, conflict: C, choice: SourceChoice | null): void;
 }): {
   refresh(topic: Topic): Promise<SourceState<C>>;
+  /** The topic's sources and choices as they stand, without touching its cards or stored choices. */
+  read(topic: Topic): Promise<SourceState<C>>;
   choose(topic: Topic, key: string, choice: SourceChoice | null, upstreamVersion?: string): Promise<C>;
 } {
   const topics = ctx.get('topics');
@@ -253,5 +255,5 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
     ctx.hook('host.ready', restore);
   });
 
-  return { refresh, choose };
+  return { refresh, read: async (topic: Topic) => spec.read(topic), choose };
 }

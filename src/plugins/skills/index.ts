@@ -128,7 +128,6 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       // A topic's own skills, its source choices and each client's skill folder (`.claude/skills` → `.claude`) are records, not leftovers.
       ctx.hook('topic.records', () => ['skills', 'skill-sources.json',
         ...instances.adapters().flatMap(({ adapter }) => adapter.skillsDir ? [adapter.skillsDir.split('/')[0]!] : [])]);
-      ctx.effect(ctx.get('push').forward('skills.changed'));
       const changed = (change: SkillChange) => ctx.runtime.emit('skills.changed', change);
       const disabledSkills = () => (ext.config.get('disabled') as string[] | undefined) ?? [];
       const setDefaults = (next: Set<string>) => {
@@ -427,9 +426,14 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'skills.conflicts', about: '查看这个主题的 Skill 来源冲突、上游版本和选择。',
         input: object({ id }, ['id']), http: ['GET', '/api/topics/:id/skills/conflicts'], agent: true, topic: 'id',
-        async run({ id }: { id: string }) {
-          const topic = needTopic(id);
-          const state = await sources.refresh(topic);
+        async run({ id }: { id: string }, caller) {
+          const state = await sources.refresh(needTopic(id));   /* asking settles the topic's cards and stale choices */
+          return caller.member ? conflictRows(state) : (await conflictViews.read(id))[0];
+        },
+      }));
+      /* What the console shows is read as it stands; only a query settles the cards. */
+      const topicConflicts = async (id: string) => conflictRows(await sources.read(needTopic(id)));
+      function conflictRows(state: Awaited<ReturnType<typeof sources.read>>) {
           return state.conflicts.map((conflict) => ({
             kind: conflict.kind,
             place: conflict.place,
@@ -441,8 +445,7 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             text: defaultI18n.render(conflict.body),
             availableChoices: conflict.choices,
           }));
-        },
-      }));
+      }
       ctx.effect(entry.op({
         name: 'skills.conflict', about: '选择保留本地 Skill、改用上游或清除选择。',
         input: object({ id, name, place: { type: 'string' }, choice: { type: ['string', 'null'], enum: ['keep-local', 'use-upstream', null] }, upstreamVersion: { type: 'string', description: '来源卡中显示的上游版本' } }, ['id', 'name', 'place', 'choice']),
@@ -460,11 +463,20 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         name: 'skills.list', about: '查看 Skill 的来源层级、覆盖关系、简介和启用状态。人在控制台默认查看全局。',
         input: object({ topicId: id }), http: ['GET', '/api/skills'], agent: true, topic: 'topicId', reach: 'any',
         async run({ topicId }: { topicId?: string }, caller) {
-          const locations = await visibleDirs(topicId, caller.member ? caller.topicId : undefined);
-          const topic = topicId !== undefined ? needTopic(topicId) : undefined;
-          return { dirs: locations.map(({ dir }) => dir), skills: listSkills(locations, topic) };
+          return caller.member ? skillsView(topicId, caller.topicId) : (await skillViews.read(topicId ?? ''))[0];
         },
       }));
+      async function skillsView(topicId?: string, memberTopicId?: string) {
+        const locations = await visibleDirs(topicId, memberTopicId);
+        const topic = topicId !== undefined ? needTopic(topicId) : undefined;
+        return { dirs: locations.map(({ dir }) => dir), skills: listSkills(locations, topic) };
+      }
+      /* The console's skill list (per topic, '' for the global list) and each topic's conflicts are pushed as they are
+         read: a skill, a source, a switch, a plugin or a topic changing pushes them again. */
+      const push = ctx.get('push');
+      const skillViews = push.scoped('skills', { list: async (scope) => [await skillsView(scope || undefined)] });
+      const conflictViews = push.scoped('skills.conflicts', { list: async (topicId) => [await topicConflicts(topicId)] });
+      for (const event of ['skills.changed', 'plugin.changed', 'topic.updated'] as const) ctx.on(event, () => { skillViews.sync(); conflictViews.sync(); });
       ctx.effect(entry.op({
         name: 'skills.get', about: '查看一个全局 skill 的正文和来源。',
         input: object({ name }, ['name']),

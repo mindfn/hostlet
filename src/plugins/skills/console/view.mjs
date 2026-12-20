@@ -6,7 +6,7 @@ export default function (ui) {
     pickAction: 'hlSkillPick',
     listId: 'hl-sec-skill-sources',
     capPrefix: 'skill:',
-    events: ['skills.changed', 'topics'],
+    resource: 'skills.conflicts',
     readPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/skills/conflicts'; },
     pickPath(topicId) { return '/api/topics/' + encodeURIComponent(topicId) + '/skills/conflict'; },
     normalize(raw) { return { items: Array.isArray(raw) ? raw : [] }; },
@@ -23,15 +23,11 @@ export default function (ui) {
   });
 
   const state = { data: null, texts: {}, q: '', sel: '', reading: null, visible: false };
-  function readSkills() {
-    if (state.reading) return state.reading;
-    state.reading = ui.request('GET', '/api/skills').then(function (r) {
-      state.data = r;
-      ui.render();
-      return r;
-    }).finally(function () { state.reading = null; });
-    return state.reading;
-  }
+  /* The page's list, as the host pushes it (one view): read when first shown, then kept in step. */
+  const listView = ui.resource('skills', { scoped: true, key: function () { return 'view'; }, read: function () { return ui.request('GET', '/api/skills').then(function (r) { return [r]; }); } });
+  listView.hold(function () { return !!ui.shown?.('skills'); });
+  listView.on(function (items) { if (items[0]) { state.data = items[0]; ui.render(); } });
+  function readSkills() { return listView.load(''); }
   function skillSource(skill) {
     if (skill.layer === 'plugin') return t('skillPlugin', skill.plugin);
     if (skill.layer === 'global') return t('skillGlobal');
@@ -167,17 +163,10 @@ export default function (ui) {
     hlSkillQ(e) { state.q = e.target.value; ui.render(); }
   };
 
-  const sourceEvents = source.events || {};
-  function changed(d) {
-    d = d || {};
-    sourceEvents['skills.changed']?.(d);
-    if (ui.shown?.('skills')) readSkills().catch(ui.fail);
-  }
   return {
     models: Object.assign({}, source.models, { page: page }),
     actions: Object.assign({}, source.actions, actions),
     inputs: inputs,
-    events: Object.assign({}, sourceEvents, { 'skills.changed': changed }),
     update() {
       source.update?.();
       const shown = ui.shown?.('skills');
