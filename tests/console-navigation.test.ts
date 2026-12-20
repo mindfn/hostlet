@@ -2590,6 +2590,33 @@ test('an appended message advances topic activity and reorders activity lists wi
   assert.deepEqual(nav.value('treeOrder("__archived__")'), ['top_a', 'top_b']);
 });
 
+test('the saved themes and theme packs are taken from their pushes, without reading them again', () => {
+  const nav = topicNav();
+  nav.run(`
+    const listeners = new Map();
+    hlPushStream = () => ({
+      addEventListener(name, fn) { listeners.set(name, (listeners.get(name) || []).concat(fn)); },
+      removeEventListener() {}, close() {},
+    });
+    const reads = [];
+    THEME_DOCS = { read() { reads.push('themes'); return Promise.resolve(null); } };
+    THEME_PACKS = { list() { reads.push('packs'); return Promise.resolve([]); } };
+    PACK_LIST = [{ id: 'ocean', name: 'Ocean', version: '1' }];
+    const themes = [], packs = [];
+    pdlThemesRefresh = (next) => { themes.push(next); };
+    pdlPacksRefresh = (list, changed) => { packs.push([list.map(p => p.id + '@' + p.version), changed]); PACK_LIST = list; };
+    hlConnect();
+    const emit = (name, payload) => listeners.get(name).forEach(fn => fn({ data: JSON.stringify(payload) }));
+  `);
+  nav.run(`emit('console.themes', { op: 'upsert', items: [{ themes: { active: 'sys:2', customs: [] } }] })`);
+  assert.deepEqual(nav.value('themes'), [{ active: 'sys:2', customs: [] }]);
+  nav.run(`emit('console.theme_packs', { op: 'upsert', items: [{ id: 'ocean', name: 'Ocean', version: '2' }] })`);
+  nav.run(`emit('console.theme_packs', { op: 'upsert', items: [{ id: 'forest', name: 'Forest', version: '1' }] })`);
+  nav.run(`emit('console.theme_packs', { op: 'remove', ids: ['ocean'] })`);
+  assert.deepEqual(nav.value('packs'), [[['ocean@2'], 'ocean'], [['ocean@2', 'forest@1'], 'forest'], [['forest@1'], 'ocean']]);
+  assert.deepEqual(nav.value('reads'), []);
+});
+
 test('the tree toolbar keeps folding and locating in one menu, hidden while filtering', () => {
   const nav = topicNav();
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',

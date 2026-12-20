@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import {
   cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
@@ -74,7 +73,6 @@ type EntryOp =
 
 const isRecord = (v: unknown): v is JsonRecord => v !== null && typeof v === 'object' && !Array.isArray(v);
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-const digest = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 function pdlLimitWhy(value: unknown): string {
   let nodes = 0;
@@ -381,13 +379,15 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     return readThemes() ?? { active: defaultSysThemeId(basePack), customs: [] };
   };
 
-  const emitThemesChanged = (state: ThemesState) => {
-    ctx.runtime.emit('console.theme.changed', { revision: digest(JSON.stringify(state)), active: state.active });
-  };
-
-  const emitPacksChanged = (id?: string) => {
-    ctx.runtime.emit('console.theme_packs.changed', { revision: newId('tpk'), ...(id ? { id } : {}) });
-  };
+  /* The saved theme document as one row (what GET /api/console/themes returns), and the theme packs as the list GET
+     /api/console/theme-packs returns. A pack installed again under the same id is pushed even when its listing is
+     unchanged: a page that runs it loads it again. */
+  const themesView = push.collection<{ themes: ThemesState | null }>('console.themes', {
+    list: () => [{ themes: readThemes() }],
+    key: () => 'view',
+  });
+  const packsView = push.collection<ThemePackMeta>('console.theme_packs', { list: () => listPacks(), key: (pack) => pack.id });
+  const packInstalled = (id: string) => packsView.upsert(listPacks().filter((pack) => pack.id === id));
 
   const writeThemes = (state: ThemesState): ThemesState => {
     const validated = validateThemesState(state);
@@ -401,7 +401,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     } finally {
       if (existsSync(temp)) unlinkSync(temp);
     }
-    emitThemesChanged(validated);
+    themesView.upsert([{ themes: validated }]);
     return validated;
   };
 
@@ -821,7 +821,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       const loaded = readPackFromDir(packId, stage);
       if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
       cpSync(stage, dest, { recursive: true });
-      emitPacksChanged(packId);
+      packInstalled(packId);
       return {
         id: loaded.id,
         pack: { id: loaded.id, name: loaded.name, version: loaded.version, contractVersion: loaded.contractVersion, builtin: false },
@@ -855,7 +855,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       const loaded = readPackFromDir(packId, stage);
       if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
       cpSync(stage, dest, { recursive: true });
-      emitPacksChanged(packId);
+      packInstalled(packId);
       return {
         id: loaded.id,
         pack: { id: loaded.id, name: loaded.name, version: loaded.version, contractVersion: loaded.contractVersion, builtin: false },
@@ -883,10 +883,6 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     return custom;
   };
 
-  // Forward SSE events to open console clients.
-  ctx.effect(push.forward('console.theme.changed'));
-  ctx.effect(push.forward('console.theme_packs.changed'));
-
   ctx.effect(entry.group('console', '控制台外观、PDL 主题与主题包管理'));
 
   // 1. Console UI persistence routes (`THEME_DOCS`).
@@ -894,7 +890,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     name: 'console.themes_read',
     about: '读取宿主保存的控制台主题文档（供控制台启动与同步使用）。',
     http: ['GET', '/api/console/themes'],
-    run: () => ({ themes: readThemes() }),
+    run: () => themesView.list()[0],
   }));
 
   ctx.effect(entry.op({
@@ -915,7 +911,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     about: '列出内置与已安装的控制台主题包。',
     http: ['GET', '/api/console/theme-packs'],
     agent: true,
-    run: () => listPacks(),
+    run: () => packsView.list(),
   }));
 
   ctx.effect(entry.op({
@@ -1050,7 +1046,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
           writeThemes(state);
         }
       }
-      emitPacksChanged(id);
+      packsView.remove([id]);
       return { removed: id };
     },
   }));

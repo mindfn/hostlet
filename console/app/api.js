@@ -1326,14 +1326,30 @@ function hlConnect() {
   es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
   hlPluginListen(es);
   hlTopicViewListen(es);
-  es.addEventListener('console.theme.changed', function () {
+  /* The saved theme document and the installed packs come pushed as they change: what was saved is taken as is, and a
+     pack installed again (or removed) under the one this page runs makes it load again. */
+  es.addEventListener('console.themes', function (e) {
     if (typeof THEME_DOCS === 'undefined' || !THEME_DOCS) return;
-    THEME_DOCS.read().then(function (next) { pdlThemesRefresh(next); }).catch(function () {});
+    const change = JSON.parse(e.data);
+    const view = change.op === 'remove' ? null : (change.items || [])[0];
+    if (view && view.themes) pdlThemesRefresh(view.themes);
   });
-  es.addEventListener('console.theme_packs.changed', function (e) {
+  es.addEventListener('console.theme_packs', function (e) {
     if (typeof THEME_PACKS === 'undefined' || !THEME_PACKS) return;
-    const data = e.data ? JSON.parse(e.data) : {};
-    THEME_PACKS.list().then(function (list) { pdlPacksRefresh(list, data.id); }).catch(function () {});
+    const change = JSON.parse(e.data);
+    let list = PACK_LIST.slice(), changed;
+    if (change.op === 'replace') list = change.items || [];
+    else if (change.op === 'upsert') {
+      (change.items || []).forEach(function (pack) {
+        const at = list.findIndex(function (p) { return p.id === pack.id; });
+        if (at >= 0) list[at] = pack; else list.push(pack);
+      });
+      changed = (change.items || [])[0]?.id;
+    } else if (change.op === 'remove') {
+      list = list.filter(function (p) { return (change.ids || []).indexOf(p.id) < 0; });
+      changed = (change.ids || [])[0];
+    }
+    pdlPacksRefresh(list, changed);
   });
   /* Topics are pushed as rows in the shape GET /api/topics/:id returns; how the tree moved follows a row's change on
      its own (counts, which parents have children, the pages it leaves or joins). */

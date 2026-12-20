@@ -21,8 +21,8 @@ async function api(baseUrl: string, path: string, method = 'GET', body?: unknown
 test('console theme persistence, inspect, copy-on-write edit, entryOps, activate and SSE events work end-to-end', async () => {
   const t = await testHost();
   const baseUrl = t.host.url;
-  const events: Array<{ name: string; data: unknown }> = [];
-  t.host.runtime._listen('console.theme.changed', (data) => events.push({ name: 'console.theme.changed', data }));
+  const pushed: Array<{ op: string; items: Array<{ themes: { active: string } | null }> }> = [];
+  t.watchPush('console.themes', (change) => pushed.push(change as typeof pushed[number]));
 
   // Initial read is null (default built-in theme).
   const initial = await api(baseUrl, '/api/console/themes');
@@ -58,10 +58,9 @@ test('console theme persistence, inspect, copy-on-write edit, entryOps, activate
   assert.equal(edit.status, 200);
   assert.equal(edit.body.created, true);
   assert.equal(edit.body.theme.name, '暖色测试');
-  assert.ok(events.some((e) => e.name === 'console.theme.changed'));
-
-  // Verify persisted state on host and base snapshot auto-filled.
+  // Verify persisted state on host and base snapshot auto-filled; the page is pushed the same document it would read.
   const persisted = await api(baseUrl, '/api/console/themes');
+  assert.deepEqual(pushed.at(-1), { op: 'upsert', items: [persisted.body] });
   assert.equal(persisted.status, 200);
   assert.equal(persisted.body.themes.active, edit.body.active);
   assert.equal(persisted.body.themes.customs.length, 1);
@@ -122,8 +121,8 @@ test('console theme persistence, inspect, copy-on-write edit, entryOps, activate
 test('console theme packs support zip upload, asset serving, export, activation, and uninstall fallback', async () => {
   const t = await testHost();
   const baseUrl = t.host.url;
-  const packEvents: unknown[] = [];
-  t.host.runtime._listen('console.theme_packs.changed', (data) => packEvents.push(data));
+  const packEvents: Array<{ op: string; items?: Array<{ id: string }>; ids?: string[] }> = [];
+  t.watchPush('console.theme_packs', (change) => packEvents.push(change as typeof packEvents[number]));
 
   // Build a valid full theme pack zip with manifest, component CSS/JS, and asset.
   const zip = new JSZip();
@@ -161,12 +160,11 @@ test('console theme packs support zip upload, asset serving, export, activation,
   const uploaded = await uploadRes.json() as { id: string; pack: { name: string } };
   assert.equal(uploaded.id, 'ocean-pack');
   assert.equal(uploaded.pack.name, 'Ocean Pack');
-  assert.ok(packEvents.length >= 1);
 
-  // List & read pack.
+  // List & read pack: the installed pack was pushed as the row the list returns.
   const list = await api(baseUrl, '/api/console/theme-packs');
   assert.equal(list.status, 200);
-  assert.ok(list.body.some((p: { id: string }) => p.id === 'ocean-pack'));
+  assert.deepEqual(packEvents.at(-1), { op: 'upsert', items: [list.body.find((p: { id: string }) => p.id === 'ocean-pack')] });
 
   const read = await api(baseUrl, '/api/console/theme-packs/ocean-pack');
   assert.equal(read.status, 200);
@@ -194,6 +192,7 @@ test('console theme packs support zip upload, asset serving, export, activation,
 
   const del = await api(baseUrl, '/api/console/theme-packs/ocean-pack', 'DELETE');
   assert.equal(del.status, 200);
+  assert.deepEqual(packEvents.at(-1), { op: 'remove', ids: ['ocean-pack'] });
   const afterDel = await api(baseUrl, '/api/console/themes');
   assert.equal(afterDel.body.themes.active, 'sys:1');
 
