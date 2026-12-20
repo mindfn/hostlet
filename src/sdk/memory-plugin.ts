@@ -45,8 +45,8 @@ export interface MemoryPluginOptions {
   engine: MemoryEngine | ((corpus: MemoryCorpus) => MemoryEngine);
   /** Optional bundled skills directory registered via `skills.dirs`. */
   skillsDir?: string;
-  /** Member MCP only. Nonblank searches report the returned IDs, get reports the main record. */
-  onRead?(action: 'search' | 'get', ids: string[]): void;
+  /** Active MCP reads by member ID. Nonblank searches report the returned IDs, get reports the main record. */
+  onRead?(action: 'search' | 'get', ids: string[], actor: string): void;
 }
 
 export interface MemoryPluginHandle {
@@ -477,9 +477,9 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
   function registerTool<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
     ctx.when('tools', (tools) => tools.register('hostlet', { name, description, input, plugin: ctx.name, run }));
   }
-  async function reportRead(action: 'search' | 'get', ids: string[]) {
+  async function reportRead(action: 'search' | 'get', ids: string[], caller: Caller) {
     if (!ids.length) return;
-    try { await opts.onRead?.(action, ids); }
+    try { await opts.onRead?.(action, ids, caller.member.id); }
     catch (error) { ctx.runtime.onError(`memory ${action} onRead`, error); }
   }
   registerTool(
@@ -490,7 +490,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
       const topicId = searchOpts.topicId ?? (searchOpts.scope === 'topic' || searchOpts.scope === 'subtree' ? caller.topicId : undefined);
       const result = await service.search(query, { ...searchOpts, topicId });
       const text = searchText(result);
-      if (query.trim()) void reportRead('search', result.hits.map(hit => hit.id));
+      if (query.trim()) void reportRead('search', result.hits.map(hit => hit.id), caller);
       return text;
     },
   );
@@ -498,11 +498,11 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     'memory_get',
     '按记忆编号读当前原文和出处。context 可附同楼相邻消息；history 可读笔记的版本记录。',
     object({ id: string, context: boolean, history: boolean }, ['id']),
-    async ({ id, ...readOpts }: { id: string; context?: boolean; history?: boolean }) => {
+    async ({ id, ...readOpts }: { id: string; context?: boolean; history?: boolean }, caller) => {
       const result = await service.get(id, readOpts);
       if (!result) throw new HttpError(404, '没有这条记忆');
       const { fingerprint: _fingerprint, note, history, ...doc } = result;
-      void reportRead('get', [result.id]);
+      void reportRead('get', [result.id], caller);
       return note ? { ...note, where: doc.where, history } : doc;
     },
   );
