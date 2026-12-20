@@ -617,22 +617,62 @@ test('read-only notices.json errors are isolated on passive check, manual check,
   latest = '1.1.0';
   hits = 0;
 
+  const readPersistedNotices = () => JSON.parse(readFileSync(noticesFile, 'utf8')) as Notice[];
+  const readApiNotices = async () => (await (await api('/api/notices')).json()) as Notice[];
+
   lab = await testHost(lab.home);
+  const sseResponse = await api('/api/events');
+  const sseReader = sseResponse.body!.getReader();
+  let sseText = '';
+  const ssePump = (async () => {
+    for (;;) {
+      const chunk = await sseReader.read();
+      if (chunk.done) return;
+      sseText += Buffer.from(chunk.value).toString('utf8');
+    }
+  })();
+  t.after(async () => {
+    await sseReader.cancel().catch(() => {});
+    await ssePump.catch(() => {});
+  });
+
   await waitFor(() => (hits >= 1 ? true : undefined));
   await new Promise((resolve) => setTimeout(resolve, 300));
-  // Passive notice write failure neither crashes the host nor writes a 24h cooldown cache.
+  // Passive notice write failure neither crashes the host nor writes a 24h cooldown cache or partial notice.
   assert.equal(updateCacheFiles(lab.home).length, 0);
-  // Manual check still succeeds with 200 despite read-only notices.json.
+  assert.equal((await readApiNotices()).find((n) => n.key === pluginUpdateNoticeKey(id)), undefined);
+  assert.equal(readPersistedNotices().find((n) => n.key === pluginUpdateNoticeKey(id)), undefined);
+  assert.equal(sseText.includes(pluginUpdateNoticeKey(id)), false);
+
+  // Manual retry for the same version while notices.json is still read-only returns 200 and still writes no cooldown.
   const manualRes = await api(`/api/plugins/${id}/update`);
   assert.equal(manualRes.status, 200);
   assert.equal(((await manualRes.json()) as { available: NpmRelease | null }).available?.version, '1.1.0');
+  assert.equal(updateCacheFiles(lab.home).length, 0);
+  assert.equal((await readApiNotices()).find((n) => n.key === pluginUpdateNoticeKey(id)), undefined);
+  assert.equal(readPersistedNotices().find((n) => n.key === pluginUpdateNoticeKey(id)), undefined);
+  assert.equal(sseText.includes(pluginUpdateNoticeKey(id)), false);
 
-  // Restore writability to publish notice, then lock notices.json again and uninstall: DELETE must return 200.
+  // Restore writability and retry the same version: must persist to disk, push over SSE, write cooldown, and survive restart.
   chmodSync(noticesFile, 0o600);
   assert.equal((await api(`/api/plugins/${id}/update`)).status, 200);
-  assert.ok(((await (await api('/api/notices')).json()) as Notice[]).find((n) => n.key === pluginUpdateNoticeKey(id)));
-  chmodSync(noticesFile, 0o400);
+  await waitFor(() => (sseText.includes(pluginUpdateNoticeKey(id)) ? true : undefined));
+  assert.ok((await readApiNotices()).find((n) => n.key === pluginUpdateNoticeKey(id)));
+  assert.ok(readPersistedNotices().find((n) => n.key === pluginUpdateNoticeKey(id)));
+  assert.equal(updateCacheFiles(lab.home).length, 1);
 
+  await sseReader.cancel();
+  await ssePump;
+  const hitsBeforeRestart = hits;
+  await lab.close(true);
+  lab = await testHost(lab.home);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(hits, hitsBeforeRestart, 'persisted cooldown should skip immediate re-probe on restart');
+  assert.ok((await readApiNotices()).find((n) => n.key === pluginUpdateNoticeKey(id)), 'reminder remains visible in API after restart');
+  assert.ok(readPersistedNotices().find((n) => n.key === pluginUpdateNoticeKey(id)), 'reminder remains persisted on disk after restart');
+
+  // Lock notices.json again and uninstall: DELETE must still return 200 after removing the plugin.
+  chmodSync(noticesFile, 0o400);
   const delRes = await api(`/api/plugins/${id}`, { method: 'DELETE' });
   assert.equal(delRes.status, 200, await delRes.clone().text());
   const persisted = JSON.parse(readFileSync(join(lab.home, 'plugins.json'), 'utf8')) as { installed: { id: string }[] };
