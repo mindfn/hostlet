@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { readFeed } from '../src/plugins/signals/content.ts';
 import { topicPathResource } from '../src/core/resource.ts';
+import { queryScope } from '../src/core/push.ts';
 import { testHost } from './helpers.ts';
 
 test('signal feeds keep the plain preview, format full HTML bodies and recognize media', () => {
@@ -164,9 +165,13 @@ test('the signal workbench reads by topic scope and anchors annotations to the s
   const [item] = filtered.items;
   assert.equal(item.mediaKind, 'video');
   assert.equal(existsSync(join(parent.dir, 'signals')), false);
-  const changes: unknown[] = [];
-  const stopWatching = t.watchPush('signals.changed', (payload) => changes.push(payload));
+  const pushed = new Map<string, unknown>();
+  const stopWatching = t.watchPush('signals.inbox', (payload) => {
+    const change = payload as { op: string; scope: string; items: unknown[] };
+    if (change.op === 'replace') pushed.set(change.scope, change.items[0]);
+  });
   const selected = { ...filters, selected: item.id };
+  const selectedScope = queryScope({ topicId: topic.id, ...selected });
   const [detail] = (await inbox(selected)).detail;
   assert.equal(detail.text, 'Short preview');
   assert.equal(detail.body, undefined);
@@ -189,8 +194,8 @@ test('the signal workbench reads by topic scope and anchors annotations to the s
   assert.equal(ownDetail.doc, path);
   assert.equal(ownDetail.body, undefined);
   assert.match(readFileSync(doc, 'utf8'), /Keep this file/);
-  assert.deepEqual(changes, [{}], 'only the initial materialization publishes a change');
-  changes.length = 0;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((pushed.get(selectedScope) as { detail: { doc?: string }[] }).detail[0].doc, path, 'saving the article is pushed to the inbox view held for it');
 
   const resource = topicPathResource(home.id, path);
   const anchor = { resource };
@@ -204,8 +209,10 @@ test('the signal workbench reads by topic scope and anchors annotations to the s
   assert.equal((card as { resource: string }).resource, resource);
   const member = t.members.save({ name: 'Reviewer', handle: 'reviewer', adapter: 'echo' });
   await invoke('signals.mark', { item: item.id }, { member, topicId: parent.id });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((pushed.get(selectedScope) as { detail: { marked: boolean }[] }).detail[0].marked, true, 'a mark from the owning topic is pushed to the inbox view held for it');
+  assert.deepEqual(JSON.parse(JSON.stringify(pushed.get(selectedScope))), await inbox(selected), 'the pushed view is what the query returns');
   assert.equal((await inbox({ ...selected, filter: 'marked' })).detail[0].marked, true);
-  assert.deepEqual(changes, [{}], 'a change in an owning topic also invalidates the global inbox');
   await invoke('signals.dismiss', { id: parent.id, item: item.id });
   assert.equal((await inbox(selected)).items.length, 0);
   assert.equal((await inbox({ ...selected, filter: 'dismissed' })).detail[0].doc, path);
@@ -399,8 +406,9 @@ test('one summary request grants writeback to the selected member for that artic
   const pending = () => JSON.parse(readFileSync(join(inbox.dir, 'signals.json'), 'utf8')).items[0].summaryRequest.id as string;
   const write = (request: string, member: typeof first, topicId = inbox.id) =>
     invoke('signals.set_summary', { item, request, text: 'Summary' }, { member, topicId });
-  const changes: unknown[] = [];
-  t.watchPush('signals.changed', (data) => changes.push(data));
+  const pushed: { detail: { aiSummary?: { text: string } }[] }[] = [];
+  t.watchPush('signals.inbox', (data) => { const change = data as { op: string; items: typeof pushed }; if (change.op === 'replace') pushed.push(change.items[0]!); });
+  await invoke('signals.inbox', { topicId: inbox.id, selected: item });   /* a console holds this view */
   await trigger(first.id);
   const stale = pending();
   assert.equal(t.a2a.unread(inbox.id)[0]?.memberId, first.id);
@@ -418,7 +426,8 @@ test('one summary request grants writeback to the selected member for that artic
   assert.equal(detail!.aiSummary.by, second.id);
   assert.equal(detail!.summaryPending, undefined);
   assert.equal(detail!.digestBy, undefined);
-  assert.equal(changes.length, 3);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pushed.at(-1)?.detail[0]?.aiSummary?.text, 'Summary', 'the summary written back is pushed to the held view');
 });
 
 test('notes protect older entries from the per-group retention limit', async (test) => {

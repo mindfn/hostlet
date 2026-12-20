@@ -1047,6 +1047,21 @@ function plugWrapValue(read, value) {
   }
   return value;
 }
+/* A request marked `pushed: "<event>"` is a view the plugin pushes per query (a scoped collection whose one row is
+   the view, scoped by the query as queryScope keys it): read once, then kept in step from the push. Only a reconnect
+   reads it again. `invalidateOn` instead reads again on each named event. */
+function plugReadEvents(request) {
+  return request.pushed ? [request.pushed, 'push.connected'] : request.invalidateOn ?? [];
+}
+function plugScope(query) {
+  const params = new URLSearchParams();
+  Object.keys(query || {}).sort().forEach(function (k) { if (query[k] != null && query[k] !== '') params.set(k, String(query[k])); });
+  return params.toString();
+}
+function plugSet(read, value) {
+  read.value = plugMerge(read.value, value);
+  read.wrapped = plugWrapValue(read, read.value);
+}
 function plugRead(read) {
   read.controller?.abort();
   const controller = read.controller = new AbortController();
@@ -1054,19 +1069,30 @@ function plugRead(read) {
   read.dirty = false;
   read.error = false;
   return plugCall(read.plugin, read.request, read.query, undefined, controller.signal).then(function (value) {
-    if (!controller.signal.aborted) {
-      read.value = plugMerge(read.value, value);
-      read.wrapped = plugWrapValue(read, read.value);
-    }
+    if (!controller.signal.aborted) plugSet(read, value);
   }, function () {
     if (!controller.signal.aborted) read.error = true;
-  }).then(function () { if (!controller.signal.aborted) render(true); });
+  }).then(function () { if (!controller.signal.aborted) { read.controller = null; render(true); } });
+}
+/* The view as pushed for the query this read shows; a read still on its way is older and dropped. */
+function plugPushed(read, change) {
+  if (change?.op !== 'replace' || change.scope !== plugScope(read.query) || read.sent !== JSON.stringify(read.query)) return false;
+  read.controller?.abort();
+  read.controller = null;
+  read.error = false;
+  plugSet(read, change.items?.[0]);
+  return true;
 }
 function plugInvalidate(event, data) {
   const topicId = data.topicId || data.topic?.id || data.turn?.topicId || data.message?.topicId;
   let changed = false;
   plugProjected.forEach(function (key) {
     const read = PLUG_CACHE.get(key);
+    if (read?.request.pushed) {
+      if (event === 'push.connected') { read.dirty = true; changed = true; }
+      else if (event === read.request.pushed && plugPushed(read, data)) changed = true;
+      return;
+    }
     if (read?.events.includes(event) && (!topicId || !read.topicId || read.topicId === topicId)) {
       read.dirty = true;
       changed = true;
@@ -1129,7 +1155,7 @@ VM.plugin = function (pk, sources, input) {
     const args = Object.values(request.query || {}).filter(function (v) { return typeof v === 'string' && v[0] === '@'; });
     const key = JSON.stringify([pk, topicId, name, args.map(function (v) { return plugValue(v, state, input); })]);
     /* Plugin reads only invalidate on the events they declare; an omitted list never refetches on chat activity. */
-    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: request.invalidateOn ?? [] });
+    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: plugReadEvents(request) });
     const read = PLUG_CACHE.get(key);
     read.query = plugParams(request.query, state, input);
     plugReads.add(key);
@@ -1152,7 +1178,8 @@ async function plugWrite(pk, name, input) {
     const method = request.method || 'GET', hasBody = method !== 'GET' && method !== 'DELETE';
     const result = await plugCall(pk, request, plugParams(request.query, state, input), hasBody ? (request.body ? plugParams(request.body, state, input) : input) : undefined);
     if (PLUG_INDEX.get(pk) !== registration) return;
-    if (method !== 'GET') PLUG_CACHE.forEach(function (read) { if (read.plugin === pk && read.topicId === topicId) read.dirty = true; });
+    /* What a write changed comes back as pushes to pushed views; the others are read again. */
+    if (method !== 'GET') PLUG_CACHE.forEach(function (read) { if (read.plugin === pk && read.topicId === topicId && !read.request.pushed) read.dirty = true; });
     if (result.error) throw new Error(result.error);
     if (result.message) toast(result.message);
     for (const action of result.acts || [result]) {

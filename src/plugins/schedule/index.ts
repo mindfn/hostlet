@@ -5,6 +5,7 @@ import {
   address, addressLink, ArgsError, check, describeCondition, errorText, evaluateCondition,
   HttpError, ltext, memberArgs, newId, object, OWNER_ID,
 } from 'hostlet/sdk';
+import { queryScope } from 'hostlet/sdk';
 import type { Caller, Condition, ExternalPluginContext, Home, Plugin, Schema, Services, When } from 'hostlet/sdk';
 import {
   combineDaySpan, describeEventSpan, eventCoversDay, eventOverlapsRange, eventSortKey, eventSpanPosition,
@@ -164,7 +165,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       /* The console's views of the schedule (the task list, the days in view, one day) are pushed per query as scoped
          collections; anything that changes tasks, runs or events syncs every query a console holds. */
       const views: { sync(): void }[] = [];
-      const publish = () => { for (const view of views) view.sync(); };
+      const publish = () => {
+        for (const view of views) view.sync();
+        ctx.runtime.emit('schedule.changed', {});   /* for plugins that show something of a task (signals' refresh task) */
+      };
       const record = (run: Run) => {
         appendFileSync(runsFile, JSON.stringify(run) + '\n');
         runs.set(run.id, run);
@@ -731,12 +735,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           .sort((a, b) => a.next - b.next).map(taskView);
       }
       type Search = { topic?: string; scope?: 'topic' | 'lineage' | 'all'; q?: string };
-      /** A query as the scope it is pushed under: its parameters in a fixed order, empty ones left out. */
-      const queryScope = (args: Record<string, unknown>) => {
-        const params = new URLSearchParams();
-        for (const key of Object.keys(args).sort()) if (args[key] !== undefined && args[key] !== '') params.set(key, String(args[key]));
-        return params.toString();
-      };
       const scopeArgs = (scope: string) => Object.fromEntries(new URLSearchParams(scope)) as Record<string, string>;
       const owner: Pick<Caller, 'member' | 'topicId'> = {};
       const taskViews = push.scoped('schedule.tasks', { list: (scope) => listTasks(scopeArgs(scope) as Search, owner) });

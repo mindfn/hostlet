@@ -34,10 +34,7 @@
   "requests": {
     "book": {
       "path": "book",
-      "invalidateOn": [
-        "profiles.changed",
-        "plugins"
-      ]
+      "pushed": "profiles.book"
     }
   },
   "views": {

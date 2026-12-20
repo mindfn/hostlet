@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { address, errorText, HttpError, newId, object, topicPathResource } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, queryScope, topicPathResource } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, Topic } from 'hostlet/sdk';
 import { fetchArticle, mediaOf, readFeed, webUrl } from './content.ts';
 import type { FeedEntry } from './content.ts';
@@ -85,7 +85,9 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
     const sourcePrefix = `#${address.topic(inboxId)}?source=`;
     const itemLink = (id: string) => sourcePrefix + encodeURIComponent(JSON.stringify(sourceOf(id)));
     const reference = (item: Item) => ({ kind: 'item', label: item.title, excerpt: item.text, source: sourceOf(item.id), sourceTopicId: inboxId });
-    const publish = () => push.send('signals.changed', {});
+    /* The inbox view is pushed per query (scoped by the query, as the console's declared request holds it); whatever it
+       is built from changing syncs every query a console holds. */
+    const publish = () => inboxViews.sync();
     const ownerId = () => members.people()[0]!.id;
     const defaultMember = () => String(ext.config.get('defaultMember') ?? '');
     ctx.effect(entry.group('signals', '按主题分组的信号源与收到的讯息'));
@@ -291,7 +293,20 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         source: string, q: string, selected: string, manage: { type: 'boolean' },
       }, ['topicId']),
       http: ['GET', '/api/plugins/signals/inbox'],
-      async run({ topicId, scope, filter = 'all', source, q = '', selected, manage }) {
+      async run(args) {
+        return (await inboxViews.read(queryScope(args)))[0];
+      },
+    }));
+    type InboxQuery = { topicId: string; scope?: 'topic' | 'lineage' | 'all'; filter?: 'all' | 'new' | 'marked' | 'dismissed'; source?: string; q?: string; selected?: string; manage?: boolean };
+    const inboxViews = push.scoped('signals.inbox', {
+      list: async (scope) => {
+        const { manage, ...rest } = Object.fromEntries(new URLSearchParams(scope));
+        return [await inboxView({ ...rest, manage: manage === 'true' } as InboxQuery)];
+      },
+    });
+    for (const event of ['topic.updated', 'members.changed', 'schedule.changed', 'plugin.changed'] as const) ctx.on(event, publish);
+    ctx.on('config.changed', ({ scope }) => { if (scope === 'plugin:signals') publish(); });
+    async function inboxView({ topicId, scope, filter = 'all', source, q = '', selected, manage }: InboxQuery) {
         const current = need(topicId), center = need(inboxId), book = bookOf();
         const range = scope ?? (topicId === inboxId ? 'all' : 'topic');
         const ids = new Set(topics.scopeIds(topicId, range));
@@ -355,8 +370,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
             .find(({ key }) => key === REFRESH_KEY) : undefined,
         } : undefined;
         return { inboxId, editable: active(center) && active(current), sourceGroups, sourceOptions, items, selected, detail, management };
-      },
-    }));
+    }
     ctx.effect(entry.op({
       name: 'signals.read', about: '按需保存正文并返回「信号」里的 Markdown 路径和资源地址。preview 按需保存订阅正文，refresh 重读原文。摘要任务须带 request。',
       input: object({ ...itemArgs, mode: { type: 'string', enum: [...readModes] }, request: string }, ['id', 'item']),

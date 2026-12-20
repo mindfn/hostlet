@@ -67,6 +67,19 @@ export interface ScopedCollection<T> {
   read(scope: string): Promise<T[]>;
 }
 
+/**
+ * A query as the scope its view is pushed under: its parameters in key order, empty ones left out. A console that
+ * holds the view (a plugin's declared request marked `pushed`, or `ui.resource` with `scoped`) keys it the same way.
+ */
+export function queryScope(args: Record<string, unknown>): string {
+  const params = new URLSearchParams();
+  for (const key of Object.keys(args).sort()) {
+    const value = args[key];
+    if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
+  }
+  return params.toString();
+}
+
 /** Plugins name the events of their own that the console should hear about. */
 export interface Push {
   /** Register a pushed collection: the event is `name`, its data a CollectionChange of `list()` items. */

@@ -409,9 +409,10 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           : verifiedTagsByModel.get(model)
       ));
 
-      if (ctx.runtime.has('push')) {
-        ctx.effect(ctx.get('push').forward('profiles.changed'));
-      }
+      /* The board's view is pushed as it is read (one scope, no query): a profile written or a plugin changed (the
+         sources it measures) pushes it again when what it shows changed. */
+      const bookView = ctx.runtime.has('push') ? ctx.get('push').scoped('profiles.book', { list: () => [buildBook()] }) : undefined;
+      if (bookView) for (const event of ['profiles.changed', 'plugin.changed'] as const) ctx.on(event, () => bookView.sync());
 
       // Start all sources.
       for (const source of sources) {
@@ -471,7 +472,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         about: '读取完整的模型与客户端画像视图数据（实时计算实测统计与来源状态）。',
         input: object({}),
         http: ['GET', '/api/plugins/model-profiles/book'],
-        run: () => buildBook(),
+        run: async () => bookView ? (await bookView.read(''))[0] : buildBook(),
       }));
 
       ctx.effect(entry.op({

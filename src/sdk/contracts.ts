@@ -130,7 +130,7 @@ export interface ConsoleFragment {
   templates?: object[];
   views?: Record<string, Record<string, unknown>>;
   popups?: Record<string, unknown>;
-  requests?: Record<string, { path: string; method?: string; query?: object; body?: object; invalidateOn?: string[] }>;
+  requests?: Record<string, { path: string; method?: string; query?: object; body?: object; invalidateOn?: string[]; pushed?: string }>;
   components?: { js?: string[]; css?: string[]; module?: string };
   documentTools?: { module: string; actions: string[]; references?: string[] };
   replaces?: Record<string, { use: string; props: string[] }>;
@@ -554,6 +554,10 @@ export interface ScheduledOp {
 declare module '../runtime/runtime.ts' {
   interface Services {
     schedule: { register(input: ScheduledOp, by: string): Disposer };
+  }
+  interface Events {
+    /** A task, a run or a calendar event changed (on the host only; consoles get the pushed schedule views). */
+    'schedule.changed': Record<string, never>;
   }
 }
 

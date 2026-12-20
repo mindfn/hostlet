@@ -7263,6 +7263,37 @@ test('plugin reads default to no automatic invalidation and only refresh on decl
   assert.deepEqual(state().reads.map(r => r.dirty), [false, false]);
 });
 
+test('a plugin read declared pushed is read once, then taken from the view pushed for its query', async () => {
+  const nav = consoleNav();
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    PDL_PLUGIN_REQ.board = { view: { path: 'view', pushed: 'board.view', query: { kind: 'state.kind', q: 'state.q' } } };
+    S.plug.board = { top_here: { kind: 'open', q: '' } };
+    let version = 0;
+    const requests = [];
+    hlFetch = async (_method, path) => { requests.push(path); return { version }; };
+    globalThis.boardModel = () => VM.plugin('board', { view: 'view' }, {});
+    globalThis.requests = requests;
+    boardModel();
+    __paintPlugins();
+  `);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  const shown = () => JSON.parse(nav.run('JSON.stringify(boardModel().view)') as string);
+  const asked = () => JSON.parse(nav.run('JSON.stringify(requests)') as string);
+  assert.deepEqual(asked(), ['/api/plugins/board/view?kind=open&q=']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify([...PLUG_CACHE.values()][0].events)') as string), ['board.view', 'push.connected']);
+  nav.run("plugInvalidate('board.view', { op: 'replace', scope: 'kind=closed', items: [{ version: 9 }] })");
+  nav.run("plugInvalidate('board.view', { op: 'replace', scope: 'kind=open', items: [{ version: 2 }] })");
+  nav.run('__paintPlugins()');
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  assert.deepEqual(shown(), { version: 2 }, 'the view pushed for this query is shown at once');
+  assert.equal(asked().length, 1, 'a push is not followed by a read');
+  nav.run("plugInvalidate('push.connected', { id: 'sse' }); version = 3; __paintPlugins()");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  assert.equal(asked().length, 2, 'a reconnect reads it again');
+  assert.deepEqual(shown(), { version: 3 });
+});
+
 test('the file tree carries no refresh button, roots caption or empty hint', () => {
   const text = JSON.stringify(worksPdl.views['ws.files']);
   assert.doesNotMatch(text, /hlFilesRefresh/);

@@ -58,6 +58,7 @@ export type { MentionCandidate, MentionParse } from '../../console/sdk-browser/m
 export type { Notice, NoticeAction, NoticeField, Notices } from '../core/notices.ts';
 export type { FromSchema, Schema } from '../core/ops.ts';
 export type { Collection, CollectionChange, CollectionSpec, Push, ScopedCollection } from '../core/push.ts';
+export { queryScope } from '../core/push.ts';
 export type { Locator, ResourceChange, ResourceLocation, ResourceRef } from '../core/resource.ts';
 export type { Child } from '../core/spawn.ts';
 export type { TempDirectory } from '../core/storage.ts';
