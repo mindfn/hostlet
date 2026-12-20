@@ -172,6 +172,7 @@ export const floorExcerpt = (message?: Message) => {
 };
 
 export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
+  id?: string;
   topicId: string; from: Sender; content: string; targets?: string[]; replyTo?: string;
   requireRecipient?: boolean;
   quote?: boolean; gather?: boolean; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
