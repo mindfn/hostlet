@@ -2419,10 +2419,13 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
     let received = '';
     return async (): Promise<{ messageId: string }[] | null> => {
       for (;;) {
-        const match = /event: (inbox\.changed|test\.barrier)\ndata: (.+)\n\n/.exec(received);
+        const match = /event: (inbox|test\.barrier)\ndata: (.+)\n\n/.exec(received);
         if (match) {
           received = received.slice(match.index + match[0].length);
-          return JSON.parse(match[2]!);
+          const data = JSON.parse(match[2]!);
+          if (match[1] === 'test.barrier') return data;
+          assert.equal(data.op, 'replace', 'the inbox come pushed whole, as a collection');
+          return data.items;
         }
         const chunk = await reader.read();
         assert.equal(chunk.done, false);
@@ -2462,7 +2465,7 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
 
   const whileDisabled = await connect();
   push.send('test.barrier', null);
-  assert.equal(await whileDisabled(), null, 'a console connecting while inbox is disabled receives no inbox.changed');
+  assert.equal(await whileDisabled(), null, 'a console connecting while inbox is disabled receives no inbox push');
   assert.equal(await first(), null);
   assert.equal(await second(), null);
 

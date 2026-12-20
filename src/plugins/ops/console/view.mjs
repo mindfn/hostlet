@@ -748,9 +748,10 @@ function restartView(ui) {
       },
     },
     events: {
-      'restart.changed'(current) {
+      restart(change) {
+        if (change?.op !== 'replace' || !change.items?.[0]) return;
         seen = true;
-        applyStatus(current, true);
+        applyStatus(change.items[0], true);
       },
     },
   };

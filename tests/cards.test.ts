@@ -529,10 +529,13 @@ test('cards pushes per-connection snapshots on push.connected, clears on disable
     let received = '';
     return async (): Promise<Message[] | null> => {
       for (;;) {
-        const match = /event: (cards\.changed|test\.barrier)\ndata: (.+)\n\n/.exec(received);
+        const match = /event: (cards|test\.barrier)\ndata: (.+)\n\n/.exec(received);
         if (match) {
           received = received.slice(match.index + match[0].length);
-          return JSON.parse(match[2]!);
+          const data = JSON.parse(match[2]!);
+          if (match[1] === 'test.barrier') return data;
+          assert.equal(data.op, 'replace', 'the cards come pushed whole, as a collection');
+          return data.items;
         }
         const chunk = await reader.read();
         assert.equal(chunk.done, false);
@@ -556,7 +559,7 @@ test('cards pushes per-connection snapshots on push.connected, clears on disable
 
   const whileDisabled = await connect();
   push.send('test.barrier', null);
-  assert.equal(await whileDisabled(), null, 'a console connecting while cards is disabled receives no cards.changed');
+  assert.equal(await whileDisabled(), null, 'a console connecting while cards is disabled receives no cards push');
   assert.equal(await first(), null);
   assert.equal(await second(), null);
 

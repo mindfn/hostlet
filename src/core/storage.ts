@@ -10,7 +10,7 @@ import { validateMigrationTarget, type Home, type PathValidationError } from './
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
 import { object, type Schema } from './ops.ts';
-import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanTotals } from './storage-clean.ts';
+import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanJob, type StorageCleanTotals } from './storage-clean.ts';
 import { cleanupPreview, storageCategories, storageInventory } from './storage-inventory.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
@@ -453,13 +453,17 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         topicResources,
         accountStorage,
         cleanArea: (kind, revision, cleanOptions) => storage.clean(kind, revision, cleanOptions),
-        emit: (job) => ctx.runtime.emit('storage.clean.changed', job),
+        emit: (job) => {
+          ctx.runtime.emit('storage.clean.changed', job);
+          publishClean(job);
+        },
       });
+      /* The cleaning job as a one-row collection `storage.clean`: the job GET /api/host/storage/clean returns. */
+      function publishClean(job: StorageCleanJob, client?: string) { push.send('storage.clean', { op: 'replace', items: [job] }, client); }
       ctx.effect(() => cleaner.dispose());
-      ctx.effect(push.forward('storage.clean.changed'));
       ctx.on('push.connected', ({ id }) => {
         const current = cleaner.status();
-        if (current) push.send('storage.clean.changed', current, id);
+        if (current) publishClean(current, id);
       });
       let scanning: Promise<Awaited<ReturnType<typeof storageInventory>>> | undefined;
       ctx.effect(entry.op({

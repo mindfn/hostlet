@@ -45,16 +45,18 @@ const inboxPlugin: Plugin = {
     let scheduled: ReturnType<typeof setImmediate> | undefined;
     let last: string | undefined;
     const snapshot = () => inboxFor(ctx, OWNER_ID);
+    /* What waits for the owner, pushed whole as the collection `inbox` (the rows GET /api/inbox returns). */
+    const send = (items: ReturnType<typeof snapshot>, client?: string) => push.send('inbox', { op: 'replace', items }, client);
     const sendNow = (client?: string) => {
       const current = snapshot();
       if (client !== undefined) {
-        push.send('inbox.changed', current, client);
+        send(current, client);
         return;
       }
       const serialized = JSON.stringify(current);
       if (serialized === last) return;
       last = serialized;
-      push.send('inbox.changed', current);
+      send(current);
     };
     const publish = () => {
       if (!active || scheduled !== undefined) return;
@@ -82,12 +84,12 @@ const inboxPlugin: Plugin = {
         scheduled = undefined;
       }
       last = undefined;
-      push.send('inbox.changed', []);
+      send([]);
     });
     if (ctx.runtime.ready) {
       const initial = snapshot();
       last = JSON.stringify(initial);
-      push.send('inbox.changed', initial);
+      send(initial);
     }
 
     ctx.effect(topics.status.source('mentions', (ids) => {

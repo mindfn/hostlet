@@ -1663,12 +1663,12 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
     const topicQ = { id: 'top_q', title: '卡片', parentId: null, refs: [], topicRefs: [], live: {} };
     HL.topics.set(topicQ.id, topicQ);
     HL.topic = topicQ;
-    cardsEvents['cards.changed']([
+    cardsEvents.cards({ op: 'replace', items: [
       { id: 'msg_q1', topicId: 'top_q', from: { kind: 'system', id: 'host-api' }, to: ['owner'], createdAt: 1000,
         parts: [{ ...base, quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } }] },
       { id: 'msg_q2', topicId: 'top_q', from: { kind: 'system', id: 'host-api' }, to: ['owner'], createdAt: 2000,
         parts: [{ ...base }] },
-    ]);
+    ] });
   `);
   const inboxSubs = run("VM['plugin:inbox/drawer']().groups[0].items.map(item => item.sub)") as string[];
   assert.match(inboxSubs[0]!, /^等待 Vela 审批/);
@@ -6498,7 +6498,7 @@ test('the inbox reads everything at once through one host operation and leaves n
       return [];
     };
   `);
-  inboxEvent(nav, 'inbox.changed', [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }]);
+  inboxEvent(nav, 'inbox', { op: 'replace', items: [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }] });
   noticesReread(nav);
   await flushConsolePromises();
   assert.equal(run("VM['plugin:inbox/drawer']().hasUnread"), true);
@@ -7950,7 +7950,7 @@ function inboxNewsEvents() {
     });
     const news = (topic = HL.topic) => hlNewsItems(topic, id => hlIdentity(id)?.name || id);
     const newsTargets = (topic) => JSON.stringify(news(topic).map(n => n.args.a));
-    const inboxChanged = list => PLUG_INDEX.get('inbox').ui.events['inbox.changed'](list);
+    const inboxChanged = list => PLUG_INDEX.get('inbox').ui.events.inbox({ op: 'replace', items: list });
   `);
   return run;
 }
@@ -8512,8 +8512,8 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
       parts: [{ type: 'card', kind: 'choice', title: 'Pick one', rev: 0, state: 'pending', options: [{ id: '1', label: 'A' }] }],
     };
     const mention = { topicId: 'first', messageId: 'msg_inb_1', from: { kind: 'member', id: 'ann' }, mentioned: true, excerpt: 'hi', content: '@me hi', createdAt: 2 };
-    emit('cards.changed', [card]);
-    emit('inbox.changed', [mention, { ...mention, messageId: card.id }]);
+    emit('cards', { op: 'replace', items: [card] });
+    emit('inbox', { op: 'replace', items: [mention, { ...mention, messageId: card.id }] });
   `);
   assert.deepEqual(json('hlAttentionItems().map(c => c.messageId)'), ['msg_card_1', 'msg_inb_1']);
   assert.deepEqual(json("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'mentions').items.map(m => m.replyTo)"), ['msg_inb_1']);
@@ -8694,13 +8694,13 @@ test('the restart console fragment reads its status once and waits on restart ev
   await settlePanel();
   assert.equal(run('restartReads()'), 1, 'mounting reads the restart status once');
 
-  run("emit('restart.changed', { waiting: { holding: false } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { holding: false } }] })");
   await settlePanel();
   assert.equal(run('shows()'), false, 'waiting for an idle moment does not pause delivery');
   assert.equal(run("!!VM['plugin:ops/composer']()"), false);
   assert.equal(run('restartReads()'), 1);
 
-  run("emit('restart.changed', { waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } }] })");
   await settlePanel();
   assert.equal(run('shows()'), true, 'the unread sender is known even when the message is outside the loaded history');
   assert.equal(run("!!VM['plugin:ops/composer']()"), true);
@@ -8728,7 +8728,7 @@ test('the restart console fragment reads its status once and waits on restart ev
   await settlePanel();
   assert.equal(run('shows()'), true, 'the mounted fragment does not re-read or reset the status when the stream reconnects');
   assert.equal(run('restartReads()'), 1);
-  run("emit('restart.changed', { waiting: null })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: null }] })");
   assert.equal(run('shows()'), false, 'clearing the status removes the hold');
   assert.equal(run("!!VM['plugin:ops/composer']()"), false);
 });
@@ -8780,7 +8780,7 @@ async function restartRacePanel() {
 
 test('a restart event delivered before the initial status read is not overwritten by an empty reply', async () => {
   const { run } = await restartRacePanel();
-  run("emit('restart.changed', { waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } }] })");
   await settlePanel();
   assert.equal(run('button()'), true);
   assert.equal(run('shows()'), true);
@@ -8793,7 +8793,7 @@ test('a restart event delivered before the initial status read is not overwritte
 
 test('a restart clear delivered before the initial status read is not overwritten by an old waiting reply', async () => {
   const { run } = await restartRacePanel();
-  run("emit('restart.changed', { waiting: null })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: null }] })");
   await settlePanel();
   assert.equal(run('button()'), false);
   assert.equal(run('shows()'), false);
@@ -8839,27 +8839,27 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   `);
   await settlePanel();
   run(`
-    emit('restart.changed', { waiting: { phase: 'pending', holding: false, detail: {
+    emit('restart', { op: 'replace', items: [{ waiting: { phase: 'pending', holding: false, detail: {
       text: '待重启', actions: [{ label: '稍后', method: 'POST', path: '/api/host/restart/choose', body: { choice: 'later' } }],
-    } } });
+    } } }] });
     const laterAction = VM['plugin:ops/waiting']().actions[0];
     A['plugin:ops/act'](laterAction);
   `);
   await settlePanel();
   assert.equal(run("requests.some(r => r.method === 'POST' && r.path === '/api/host/restart/choose')"), true);
-  run("emit('restart.changed', { waiting: { phase: 'snoozed', holding: false, detail: null } })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: { phase: 'snoozed', holding: false, detail: null } }] })");
   assert.equal(run("VM['plugin:ops/composer']()"), null, 'snoozing hides the composer entry');
   assert.equal(run("VM['plugin:ops/waiting']()"), null, 'snoozing clears the wait list');
   assert.deepEqual(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting']));
   run(`
-    emit('restart.changed', { waiting: { holding: false, detail: {
+    emit('restart', { op: 'replace', items: [{ waiting: { holding: false, detail: {
       text: '**成员都停下后会重启**\\n\\n- ann 在「one」里的回合\\n- 人 · 改好了',
       actions: [
         { label: '取消', method: 'DELETE', path: '/api/host/restart' },
         { label: '不等，现在重启', method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
           confirm: { title: '不等，现在重启？', ok: '现在重启', text: '宿主将立即重启。' } },
       ],
-    } } })
+    } } }] })
   `);
   assert.equal(run("VM['plugin:ops/waiting']().text"), '**成员都停下后会重启**\n\n- ann 在「one」里的回合\n- 人 · 改好了');
   assert.equal(run("JSON.stringify(VM['plugin:ops/waiting']().actions.map(action => [action.label, action.danger]))"), JSON.stringify([['取消', false], ['不等，现在重启', true]]));
@@ -8868,7 +8868,7 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   assert.equal(run("requests.some(r => r.method === 'DELETE' && r.path === '/api/host/restart')"), true);
   run("A['plugin:ops/act'](VM['plugin:ops/waiting']().actions[1])");
   assert.equal(run("JSON.stringify([S.dialog.title, S.dialog.ok, S.dialog.danger])"), JSON.stringify(['不等，现在重启？', '现在重启', true]), 'dangerous choices ask first');
-  run("emit('restart.changed', { waiting: null })");
+  run("emit('restart', { op: 'replace', items: [{ waiting: null }] })");
   assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting', 'restart.waiting']), 'clearing the restart closes the waiting dialog');
 });
 
@@ -17940,7 +17940,7 @@ test('disabling cards plugin leaves console shell error-free with readable histo
   mountConsolePlugin(nav, 'inbox');
   nav.run(`
     const cardsEvents = PLUG_INDEX.get('cards').ui.events;
-    cardsEvents['cards.changed']([choiceMsg]);
+    cardsEvents.cards({ op: 'replace', items: [choiceMsg] });
     A['plugin:cards/pick']({ card: 'msg_c1', v: 'a' });
     INPUTS['plugin:cards/type']({ target: { dataset: { card: 'msg_c1' }, value: '同步草稿' } });
   `);
@@ -18028,7 +18028,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
       createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
     };
     HL.topic.messages.push(freeMsg);
-    emit('cards.changed', [freeMsg]);
+    emit('cards', { op: 'replace', items: [freeMsg] });
     const channelTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '频道初稿' };
     const inboxTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '' };
     const inboxBtn = { closest: () => ({ querySelector: () => inboxTa }) };
@@ -20025,17 +20025,17 @@ test('ops restartView diffs status and scopes ui.render calls so background rest
     await Promise.resolve();
     const afterEmptyInitial = renders.slice();
     // Waiting starts (hasDetail false -> true): touches composer & waiting (holding still false)
-    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-1', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: false, detail: { text: 'busy-1', actions: [] } } }] });
     const afterStart = renders.slice();
     // Heartbeat updates detail.text while popup is closed and hasDetail/holding unchanged -> 0 renders!
-    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-2', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: false, detail: { text: 'busy-2', actions: [] } } }] });
     const afterClosedHeartbeat = renders.slice();
     // Open popup -> heartbeat updates detail.text -> renders ONLY ['waiting']!
     popOpen = true;
-    restart.events['restart.changed']({ waiting: { holding: false, detail: { text: 'busy-3', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: false, detail: { text: 'busy-3', actions: [] } } }] });
     const afterOpenHeartbeat = renders.slice();
     // Holding flips false -> true with same detail -> renders ONLY ['delivery']!
-    restart.events['restart.changed']({ waiting: { holding: true, detail: { text: 'busy-3', actions: [] } } });
+    restart.events.restart({ op: 'replace', items: [{ waiting: { holding: true, detail: { text: 'busy-3', actions: [] } } }] });
     const afterHolding = renders.slice();
     return JSON.stringify({ afterEmptyInitial, afterStart, afterClosedHeartbeat, afterOpenHeartbeat, afterHolding });
   })()`));

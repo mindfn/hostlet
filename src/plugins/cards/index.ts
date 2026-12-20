@@ -513,9 +513,11 @@ const cardsPlugin: Plugin = {
     });
     const pendingForOwner = (topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => m.to.includes(OWNER_ID) && visibleTo(m.visibility, OWNER_ID));
-    ctx.on('push.connected', ({ id }) => push.send('cards.changed', pendingForOwner(), id));
-    ctx.effect(() => push.send('cards.changed', []));
-    if (ctx.runtime.ready) push.send('cards.changed', pendingForOwner());
+    /* The cards waiting for the owner, pushed whole as the collection `cards` (the rows GET /api/cards returns). */
+    const sendCards = (items: Message[], client?: string) => push.send('cards', { op: 'replace', items }, client);
+    ctx.on('push.connected', ({ id }) => sendCards(pendingForOwner(), id));
+    ctx.effect(() => sendCards([]));
+    if (ctx.runtime.ready) sendCards(pendingForOwner());
     ctx.effect(topics.status.source('cards', (ids) => {
       const hits = pendingForOwner(ids?.size === 1 ? ids.values().next().value : undefined);
       const grouped = new Map<string, number>();

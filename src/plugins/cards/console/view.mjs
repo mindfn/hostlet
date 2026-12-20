@@ -630,9 +630,10 @@ export default function (ui) {
           ui.drawSoon();
         }
       },
-      'cards.changed'(list) {
+      cards(change) {
+        if (change?.op !== 'replace') return;
         hydrated = true;
-        setPendingCards(list);
+        setPendingCards(change.items);
       },
       'message.appended'(d) {
         if (d?.message) putCard(d.message);

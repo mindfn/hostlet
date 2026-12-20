@@ -1412,8 +1412,9 @@ function hlConnect() {
     hlRunTouchMember(d.turn.memberId);
     hlStreamMarkDirty();
   });
-  on('storage.clean.changed', function (d) {
-    return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;
+  on('storage.clean', function (change) {
+    const job = change.op === 'replace' ? change.items?.[0] : null;
+    return job && typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(job) : false;
   });
   on('turn.model', function (d) {
     const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];

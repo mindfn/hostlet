@@ -394,7 +394,7 @@ export default function (ui) {
           ui.drawSoon();
         }
       },
-      'inbox.changed'(list) { setMentions(list); },
+      inbox(change) { if (change?.op === 'replace') setMentions(change.items); },
       'message.deleted'(d) {
         if (!d?.id) return;
         const next = mentions.filter(item => item.messageId !== d.id);
