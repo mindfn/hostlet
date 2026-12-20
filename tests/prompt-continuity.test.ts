@@ -249,6 +249,21 @@ test('ACP prompt edits and deletions replace the rules once in the same session'
   assert.ok(!outside.heard(s1)[5]!.includes('以下为更新后的完整规则'));
 });
 
+test('ACP uses the current host language for a rule replacement, once per change', async (test) => {
+  const { t, outside, topic } = await hostWithAcp(test);
+  const first = await sendTurn(t, topic.id, 'agy', 'START\n!acp-no-usage');
+  const id = first.sessionId!;
+  t.host.runtime.get('i18n').setLang('en');
+  const next = await sendTurn(t, topic.id, 'agy', 'UPDATE\n!acp-no-usage');
+  assert.equal(next.sessionId, id);
+  const update = outside.heard(id)[1]!;
+  assert.match(update, /^The following complete set of updated rules replaces the previous rules\.\n\nYou are Hostlet member/);
+  assert.match(update, /lang=en .*Default to English/);
+  assert.doesNotMatch(update, /以下为更新后的完整规则|延后要做的事/);
+  await sendTurn(t, topic.id, 'agy', 'AGAIN\n!acp-no-usage');
+  assert.doesNotMatch(outside.heard(id)[2]!, /updated rules|lang=en/);
+});
+
 test('OpenCode receives prompt updates through system.md without a replacement preface', async (test) => {
   const outside = scene();
   const t = await testHost();

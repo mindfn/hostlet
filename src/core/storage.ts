@@ -309,9 +309,10 @@ const nullableString: Schema = { type: ['string', 'null'] };
 const record = { type: 'object' } as const;
 const hostStatusOutput = object({
   paths: object({
+    codeRoot: stringValue, codeMode: { type: 'string', enum: ['source', 'package'] },
     home: stringValue, topics: stringValue, tmp: stringValue, cache: stringValue, logs: stringValue, hostLog: stringValue,
     settings: stringValue, members: stringValue, prompts: stringValue,
-  }, ['home', 'topics', 'tmp', 'cache', 'logs', 'hostLog', 'settings', 'members', 'prompts']),
+  }, ['codeRoot', 'codeMode', 'home', 'topics', 'tmp', 'cache', 'logs', 'hostLog', 'settings', 'members', 'prompts']),
   retention: object({
     cacheIdleDays: numberValue, logKeepDays: numberValue, orphanTempHours: numberValue, logRotateBytes: numberValue,
   }, ['cacheIdleDays', 'logKeepDays', 'orphanTempHours', 'logRotateBytes']),
@@ -386,11 +387,12 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         }
       }
       const currentPaths = () => ({
+        codeRoot: home.codeRoot, codeMode: home.codeMode,
         home: home.root, topics: home.topicsDir, ...storage.paths,
         settings: home.path('settings.json'), members: home.path('members.json'), prompts: home.path('prompts'),
       });
       ctx.effect(entry.op({
-        name: 'host.status', about: '宿主数据、主题、暂存、缓存、日志和配置文件的路径（paths），以及当前的轮转和保留期限（retention）。成员调的还有它自己的配置、会话、实例、适配器能力和所在主题。',
+        name: 'host.status', about: '宿主代码根目录和运行模式、数据、主题、暂存、缓存、日志和配置文件的路径（paths），以及当前的轮转和保留期限（retention）。成员调的还有它自己的配置、会话、实例、适配器能力和所在主题。',
         output: hostStatusOutput, sdk: true,
         http: ['GET', '/api/host/status'], agent: true,
         run(_args, { topicId, member }) {

@@ -25,7 +25,7 @@ export interface CapabilityEntry<K extends keyof Capabilities & string = keyof C
   readonly plugin: string;
   readonly value: Capabilities[K];
 }
-/** Serial hooks: name → [input, what one listener may return]. Listeners run in registration order. */
+/** Serial hooks: name → [input, what one listener may return]. Registration order unless the point opts in. */
 export interface Hooks {
   /** The initial plugins and their hooks have all been restored. */
   'host.ready': [Record<string, never>, void];
@@ -50,6 +50,8 @@ export interface PointInfo {
   group: string;
   about: string;
   order: number;
+  /** Order hook contributions by declared rank and plugin ID, even after a reload. */
+  stable?: boolean;
 }
 
 /** What one plugin adds at a point, in words: what, on what condition, and what a person can change about it. */
@@ -218,8 +220,10 @@ export class Ctx {
   hook<K extends keyof Hooks & string>(
     name: K,
     fn: (input: HookIn<K>) => HookOut<K> | undefined | Promise<HookOut<K> | undefined>,
+    options?: { order: number },
   ): void {
-    this.effect(this.runtime._listen(`hook:${name}`, fn as (payload: unknown) => unknown, this.entry));
+    // Metadata belongs to the registration, even when two plugins reuse the same function.
+    this.effect(this.runtime._listen(`hook:${name}`, (payload) => fn(payload as HookIn<K>), this.entry, options?.order));
   }
 
   /** Register an implementation for a declared capability group. Automatically withdrawn on unload or disable. */
@@ -264,6 +268,7 @@ export class Runtime {
   private capabilityGroups: Readonly<Record<string, CapabilityGroup>> = CAPABILITY_GROUPS;
   private readonly listeners = new Map<string, ((payload: unknown) => unknown)[]>();
   private readonly hookOwners = new WeakMap<(payload: unknown) => unknown, Entry>();
+  private readonly hookOrder = new WeakMap<(payload: unknown) => unknown, number>();
   private readonly points = new Map<string, PointInfo>();
   private readonly notes = new Map<string, Map<Entry, PointNote | (() => PointNote)>>();
   onError: (where: string, error: unknown) => void = (where, error) => console.error(`[runtime] ${where}`, error);
@@ -480,6 +485,19 @@ export class Runtime {
     return (this.listeners.get('hook:' + name) ?? []).some((fn) => plugin === undefined || this.hookOwners.get(fn)?.plugin.name === plugin);
   }
 
+  private hookListeners(name: string) {
+    const hooks = [...(this.listeners.get(`hook:${name}`) ?? [])];
+    if (this.points.get(name)?.stable) {
+      hooks.sort((a, b) => {
+        const byOrder = (this.hookOrder.get(a) ?? 0) - (this.hookOrder.get(b) ?? 0);
+        const left = this.hookOwners.get(a)?.plugin.name ?? '';
+        const right = this.hookOwners.get(b)?.plugin.name ?? '';
+        return byOrder || (left < right ? -1 : left > right ? 1 : 0);
+      });
+    }
+    return hooks;
+  }
+
   /** The same, with the plugin each answer came from. A named read visits only that contributor. */
   async serialBy<K extends keyof Hooks & string>(
     name: K,
@@ -488,7 +506,7 @@ export class Runtime {
     opts?: { isolate?: boolean },
   ): Promise<{ plugin: string; title: string; value: HookOut<K> }[]> {
     const out: { plugin: string; title: string; value: HookOut<K> }[] = [];
-    for (const fn of [...(this.listeners.get(`hook:${name}`) ?? [])]) {
+    for (const fn of this.hookListeners(name)) {
       const owner = this.hookOwners.get(fn)?.plugin;
       if (plugin !== undefined && owner?.name !== plugin) continue;
       try {
@@ -509,7 +527,10 @@ export class Runtime {
   injections(): (PointInfo & { name: string; by: ({ plugin: string; pluginTitle: string } & Partial<PointNote>)[] })[] {
     return [...this.points.entries()].sort((a, b) => a[1].order - b[1].order).map(([name, info]) => {
       const owners = new Set<Entry>();
-      for (const key of [name, `hook:${name}`]) for (const fn of this.listeners.get(key) ?? []) { const owner = this.hookOwners.get(fn); if (owner) owners.add(owner); }
+      for (const fn of [...(this.listeners.get(name) ?? []), ...this.hookListeners(name)]) {
+        const owner = this.hookOwners.get(fn);
+        if (owner) owners.add(owner);
+      }
       return {
         name, ...info,
         by: [...owners].map((owner) => {
@@ -589,8 +610,9 @@ export class Runtime {
     for (const watch of [...(this.watches.get(name) ?? [])]) watch.attach();
   }
 
-  _listen(key: string, fn: (payload: unknown) => unknown, owner?: Entry): Disposer {
+  _listen(key: string, fn: (payload: unknown) => unknown, owner?: Entry, order?: number): Disposer {
     if (owner) this.hookOwners.set(fn, owner);
+    if (order !== undefined) this.hookOrder.set(fn, order);
     const list = this.listeners.get(key) ?? [];
     list.push(fn);
     this.listeners.set(key, list);
@@ -598,6 +620,7 @@ export class Runtime {
       const at = list.indexOf(fn);
       if (at >= 0) list.splice(at, 1);
       if (owner) this.hookOwners.delete(fn);
+      if (order !== undefined) this.hookOrder.delete(fn);
     };
   }
 

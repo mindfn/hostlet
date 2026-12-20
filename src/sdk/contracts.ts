@@ -640,6 +640,8 @@ export interface Tools {
   mount(server: string, mounted: MountedServer): Disposer;
   /** An unscoped lookup includes all registrations. A topic sees only contributions from its enabled plugins. */
   servers(topicId?: string): ToolServerSummary[];
+  /** All named tools must be visible in this group, with the group's topic switch on. */
+  available(topicId: string, server: string, ...names: [string, ...string[]]): boolean;
   /** Connect to one of the host's own MCP endpoints over HTTP and list its tools. */
   probe(server: string): Promise<ProbedTool[]>;
   /** Record something that happened on the host for host.events. */

@@ -427,7 +427,10 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
   ctx.implement('memory', service);
 
   ctx.note('session.init', { title: '两句常驻规则：先查记忆核对，后记可复用决定', when: '每段会话开头' });
-  ctx.hook('session.init', () => ctx.get('i18n').lang() === 'en' ? MEMORY_SESSION_HINT.en : MEMORY_SESSION_HINT.zh);
+  ctx.hook('session.init', ({ topicId }) => {
+    if (!ctx.when('tools')?.available(topicId, 'hostlet', 'memory_search', 'memory_get', 'memory_note')) return;
+    return MEMORY_SESSION_HINT[ctx.get('i18n').lang()];
+  }, { order: 10 });
   mountMemoryAnchors(ctx, async (name, topicId, deadline) => {
     if (closed || !opened || sync.state !== 'ready' || searches >= RANKED_SEARCHES || performance.now() >= deadline) return [];
     searches++;

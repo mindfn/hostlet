@@ -300,7 +300,11 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       assert.deepEqual(await call('topics.undo', { id: change!.id }), { ok: true });
       await call('members.list');
       await call('members.owner');
-      await call('host.status');
+      const { paths } = await call<{ paths: Record<string, string> }>('host.status');
+      assert.equal(paths.codeRoot, project);
+      assert.equal(paths.codeMode, 'package');
+      const prompt = (await host.runtime.serial('session.init', { topicId: id, member: ann }))[0]!;
+      assert.ok(prompt.includes(`| host ${project} (package) home ${paths.home} logs ${paths.hostLog}`));
 
       const posted = await call<{ message: { id: string; from: object }; targets: string[]; open: string }>('channel.send', {
         id, content: 'SDK message', targets: ['owner'],
@@ -531,6 +535,15 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
     const promptText = await opening(topic.id);
     assert.doesNotMatch(promptText, /`#memory`/, 'plugin page addresses stay out of static session.init');
     assert.match(promptText, /memory_search/, 'active memory plugin supplies the concise session hint');
+
+    const topics = host.runtime.get('topics');
+    const child = topics.create({ title: 'Memory overrides', parentId: topic.id });
+    const cap = `plugin:${memory.name}`;
+    topics.update(topic.id, { caps: { [cap]: false } });
+    assert.doesNotMatch(await opening(child.id), /memory_search/, 'disabled provider is inherited with the hostlet group still on');
+    topics.update(child.id, { caps: { [cap]: true } });
+    assert.match(await opening(child.id), /memory_search/, 'a local provider override restores the hint');
+    topics.update(topic.id, { caps: {} });
 
     const disablePreview = await request(`/api/plugins/${memory.name}/switch`, 'POST', { action: 'disable' });
     assert.equal(disablePreview.status, 409);
