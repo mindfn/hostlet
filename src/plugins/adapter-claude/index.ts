@@ -215,21 +215,28 @@ function claudeEnv({ key, env, memberEnv }: StartInput): NodeJS.ProcessEnv {
 
 /** The tools a Hostlet member reaches for on most turns, by MCP server. */
 const COMMON_TOOLS: Record<string, string[]> = {
-  hostlet: ['post_to_topic', 'post_message', 'message_get'],
+  hostlet: ['post_to_topic', 'post_message', 'message_get', 'host_invoke', 'topic_read'],
   plans: ['plan_note', 'plan_list', 'plan_set', 'plan_start'],
 };
+/** Common tools the host does not list in a server's `eager`: their server being mounted is all a turn knows of them. */
+const NOT_EAGER = new Set(['message_get']);
 
 /**
  * A line for the opening naming the tools of the servers this turn mounts. Claude Code may defer MCP tool schemas
  * behind `ToolSearch`; a fresh or compacted session then calls one before its schema is loaded and the CLI answers
  * with `InputValidationError`. Saying which tools to load, and that they load in one call, keeps the first call of a
  * turn from failing. Servers that are not mounted are not named, so nothing is asked of a CLI that cannot answer.
+ * A host server's `eager` lists the eager tools this topic can see, so a tool the topic has switched off (`host_invoke`
+ * without the host API, say) is left out; a server that names none of them (`eager` omitted) offers only the others.
+ * An external server, or one whose whole group is eager, is taken at its mount.
  */
 export function toolSearchHint(mcpServers: McpServer[]): string {
-  const mounted = new Set(mcpServers.map((server) => server.name));
-  const names = Object.entries(COMMON_TOOLS)
-    .filter(([server]) => mounted.has(server))
-    .flatMap(([server, tools]) => tools.map((tool) => `mcp__${server}__${tool}`));
+  const offered = (server: McpServer, tool: string) =>
+    NOT_EAGER.has(tool) || server.external || server.eager === true || (Array.isArray(server.eager) && server.eager.includes(tool));
+  const names = Object.entries(COMMON_TOOLS).flatMap(([name, tools]) => {
+    const server = mcpServers.find((one) => one.name === name);
+    return server ? tools.filter((tool) => offered(server, tool)).map((tool) => `mcp__${name}__${tool}`) : [];
+  });
   return names.length
     ? `常用工具（若尚未加载，调用前先用 ToolSearch 一次加载）：ToolSearch("select:${names.join(',')}")`
     : '';
