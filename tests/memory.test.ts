@@ -1137,7 +1137,7 @@ test('only explicit retirement and replacement records explain the current concl
   assert.match((await fromMessage()).title, /也已退役/);
 });
 
-test('onRead reports only final member MCP search and get IDs, never browsing, hints or related records', async (t) => {
+test('onRead attributes final MCP hits and reads to each caller, excluding browsing, hints and related records', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
   h.a2a.hold(true);
@@ -1149,7 +1149,7 @@ test('onRead reports only final member MCP search and get IDs, never browsing, h
   const note = notesOf(h).add({ topicId: topic.id, who: 'Ops', text: 'first', source: { topicId: topic.id, messageId: root.id } });
   notesOf(h).update(note.id, { text: 'corrected' });
   const rt = h.host.runtime;
-  const reads: [string, string[]][] = [];
+  const reads: [string, string[], string][] = [];
   const errors: string[] = [];
   const documents = [(await memoryOf(h).get(root.id))!, (await memoryOf(h).get(reply.id))!];
   const memory = await mountCustomMemory(h, 'read-probe', {
@@ -1161,8 +1161,8 @@ test('onRead reports only final member MCP search and get IDs, never browsing, h
       const hits = q === 'probe' ? documents : [];
       return { by: 'lexical', total: hits.length, hits };
     },
-  }, (action, ids) => {
-    reads.push([action, ids]);
+  }, (action, ids, actor) => {
+    reads.push([action, ids, actor]);
     if (action === 'get') throw new Error('observer failed');
   });
   rt.onError = (_where, error) => { errors.push(String(error)); };
@@ -1184,7 +1184,14 @@ test('onRead reports only final member MCP search and get IDs, never browsing, h
   await call('memory_search', { query: reply.id });
   const got = await call('memory_get', { id: root.id, context: true });
   assert.equal(JSON.parse(got.content![0]!.text).context.after.id, reply.id);
-  assert.deepEqual(reads, [['search', [root.id]], ['search', [reply.id]], ['get', [root.id]]]);
+  const other = h.members.save({ name: 'Bea', handle: 'bea', adapter: 'echo' });
+  const otherRpc = await mcp(h, topic.id, other);
+  await otherRpc('tools/call', { name: 'memory_search', arguments: { query: root.id, author: 'owner' } });
+  await otherRpc('tools/call', { name: 'memory_get', arguments: { id: root.id } });
+  assert.deepEqual(reads, [
+    ['search', [root.id], member.id], ['search', [reply.id], member.id], ['get', [root.id], member.id],
+    ['search', [root.id], other.id], ['get', [root.id], other.id],
+  ]);
   assert.ok(errors.some(error => error.includes('observer failed')));
 });
 
