@@ -16631,6 +16631,7 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
     globalThis.__muteToasts = [];
     toast = function (msg) { globalThis.__muteToasts.push(msg); };
     hlFetch = function (method, path, body) {
+      if (path === '/api/events/subscription') return Promise.resolve({ subscribed: true });
       globalThis.__muteCalls.push({ method: method, path: path, body: body });
       if (method === 'POST') return Promise.resolve({ id: 'nmt_1', key: body && body.scope === 'item' ? 'github:pr:r#1' : 'github:pr:', scope: body && body.scope === 'item' ? 'item' : 'category' });
       if (path === '/api/notices') return Promise.resolve(globalThis.__notices);
@@ -16680,6 +16681,7 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
       { id: 'bob', name: 'Bob', handle: 'bob', kind: 'agent', enabled: true },
     ];
     hlFetch = function (method, path, body) {
+      if (path === '/api/events/subscription') return Promise.resolve({ subscribed: true });
       globalThis.__groupCalls.push({ method: method, path: path, body: body });
       if (path === '/api/notices') return Promise.resolve(globalThis.__notices);
       if (path === '/api/notices/muted') return Promise.resolve([]);
@@ -21287,4 +21289,38 @@ test('memory and notes are console resources, so memory plugins taking turns in 
     return { same: first === next, notes: notes === hlResource('notes', undefined, 'memory-atlas'), defining };
   })()`);
   assert.deepEqual(out, { same: true, notes: true, defining: 'resource memory is defined by the console' });
+});
+
+test('the page says what it looks at once connected, and a read that widens it waits until the host has heard', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.calls = []; globalThis.answers = [];
+    hlRequest = (method, path, request) => {
+      calls.push(method + ' ' + path);
+      if (method !== 'PUT') return Promise.resolve([{ id: 'row' }]);
+      const answer = deferred();
+      answers.push(answer);
+      globalThis.said = JSON.parse(request.body);
+      return answer.promise;
+    };
+    HL.topic = { id: 'top_open' };
+    globalThis.perTopic = hlResource('t.per_topic', { scoped: true, read: (scope) => hlFetch('GET', '/t?' + scope) });
+    perTopic.hold((scope) => scope === 'topicId=top_held');
+    push('push.connected', { id: 'sse_1' });
+    globalThis.first = { ...said, at: calls.length };
+    answers.shift().resolve({ subscribed: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    globalThis.loading = perTopic.load('topicId=top_held');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    globalThis.waiting = calls.slice();
+    answers.shift().resolve({ subscribed: true });
+    await loading;
+  })()`);
+  assert.equal(nav.json('first.client'), 'sse_1');
+  assert.deepEqual(nav.json('first.topics'), ['top_open']);
+  assert.deepEqual(nav.json('said.topics'), ['top_held', 'top_open']);
+  assert.ok(nav.json('said.resources').includes('t.per_topic'));
+  assert.deepEqual(nav.json('waiting'), ['PUT /api/events/subscription', 'PUT /api/events/subscription'], 'the read waits for the wider subscription');
+  assert.deepEqual(nav.json('calls'), ['PUT /api/events/subscription', 'PUT /api/events/subscription', 'GET /t?topicId=top_held']);
+  assert.deepEqual(nav.json('perTopic.list("topicId=top_held")'), [{ id: 'row' }]);
 });

@@ -119,8 +119,8 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
   const listeners = new Set<{ name: string; read: (payload: unknown) => void }>();
   const push = get('push');
   const send = push.send;
-  push.send = (name, payload, client) => {
-    send(name, payload, client);
+  push.send = (name, payload, client, about) => {
+    send(name, payload, client, about);
     for (const listener of listeners) if (listener.name === name) listener.read(payload);
   };
   let stopping: Promise<void> | undefined;

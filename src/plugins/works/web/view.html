@@ -1322,6 +1322,11 @@ function connectViewer() {
       if (viewerEvents === stream) updateTopicState(state);
     }).catch((error) => { $('notice').textContent = error.message; });
   });
+  /* This page shows one topic and no page-wide resource: the host stops sending it pushes about the others. */
+  stream.addEventListener('push.connected', (event) => {
+    const { id } = JSON.parse(event.data);
+    fetch('/api/events/subscription', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client: id, topics: [topic], resources: [] }) }).catch(() => {});
+  });
   stream.addEventListener('members', (event) => applyMembers(JSON.parse(event.data)));
   stream.addEventListener('owner', (event) => applyOwner(JSON.parse(event.data)));
   stream.addEventListener('console.pdl', (event) => { if (documentIndexPushed(JSON.parse(event.data))) readTools(); });

@@ -451,8 +451,16 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return found;
   };
 
+  /* A turn's stream and model belong to its topic: connections that do not look at it get none. Its end gets there
+     light (who is no longer at work, for the side column); its start is light already and goes to everyone. */
   const pushTurn = (live: RunningTurn, event: string, payload: unknown) => {
-    if (visibleTo(live[replyVisibility], OWNER_ID)) push.send(event, payload);
+    if (!visibleTo(live[replyVisibility], OWNER_ID)) return;
+    if (event === 'turn.started') return push.send(event, payload);
+    const turn = (payload as { turn?: { topicId: string; memberId: string; turnId?: string; id?: string; replyId?: string } }).turn;
+    const light = event === 'turn.ended' && turn
+      ? { turn: { topicId: turn.topicId, memberId: turn.memberId, ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.id ? { id: turn.id } : {}), ...(turn.replyId ? { replyId: turn.replyId } : {}) } }
+      : undefined;
+    push.send(event, payload, undefined, { topic: live.topicId, ...(light ? { light } : {}) });
   };
 
   const openTurn = (topicId: string, memberId: string, origin: 'host' | 'self', depth: number,

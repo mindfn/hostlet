@@ -1009,6 +1009,16 @@ export function entryPlugin(home: Home): Plugin {
         push.connect(res);
         return HANDLED;
       });
+      /* A page says what it looks at (the topics open on it, the page-wide resources it shows), replacing what it said
+         last: pushes about anything else stop reaching it. It reads what it starts looking at after this returns. */
+      route('PUT', '/api/events/subscription', ({ body }) => {
+        const { client, topics, resources } = (body ?? {}) as { client?: unknown; topics?: unknown; resources?: unknown };
+        const strings = (value: unknown) => Array.isArray(value) && value.every((one) => typeof one === 'string');
+        if (typeof client !== 'string' || !strings(topics) || !strings(resources)) {
+          throw new HttpError(400, '需要 client、topics 和 resources（字符串数组）');
+        }
+        return { subscribed: push.subscribe(client, { topics: topics as string[], resources: resources as string[] }) };
+      });
       route('GET', '/api/openapi.json', () => openapi([...groups].map(([name, about]) => ({ name, about })), [...table.values()], { title: 'hostlet', version }));
       log('entry', `listening on ${url}`);
     },

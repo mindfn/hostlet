@@ -268,7 +268,7 @@ export function registerTopicViews(ctx: Ctx): void {
     active.revision = disk.revision;
     active.viewRevision = disk.viewRevision;
     // The topic's view as GET /api/topics/:id/view returns it, pushed under the topic: a console showing it takes it as is.
-    if (previous !== undefined && previous !== disk.revision) push.send('topic.view', { op: 'replace', scope: id, items: [get(active.dir, false, disk)] });
+    if (previous !== undefined && previous !== disk.revision) push.send('topic.view', { op: 'replace', scope: id, items: [get(active.dir, false, disk)] }, undefined, { topic: id });
     return disk;
   }
 

@@ -233,7 +233,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     sync,
   });
   const STATUS_PUSH_MS = 2000;
-  const pushed = push.collection('memory', { list: () => [readStatus()], key: () => 'status' });
+  const pushed = push.collection('memory', { list: () => [readStatus()], key: () => 'status', resource: true });
   /* Indexing moves the status (counts, syncedAt) with every batch of new messages: it goes out at most once per
      STATUS_PUSH_MS, with the latest values. A change of sync state (syncing, ready, error) goes out at once. */
   let pushTimer: ReturnType<typeof setTimeout> | undefined, lastPush = 0, lastState = sync.state;
