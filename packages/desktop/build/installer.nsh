@@ -13,6 +13,7 @@
 ; This file comes before electron-builder's own includes, so it brings what it uses (both are include-guarded).
 !include LogicLib.nsh
 !include FileFunc.nsh
+!include TextFunc.nsh
 
 Var hostletDataDir
 Var hostletProblem
