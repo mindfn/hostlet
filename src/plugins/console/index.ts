@@ -113,10 +113,10 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
 
     ctx.effect(entry.op({
       name: 'host.console_report', about: '控制台把人看到的失败（接口被拒、脚本报错）写进宿主日志。',
-      input: object({ kind: { type: 'string' }, message: { type: 'string' }, where: { type: 'string' } }),
+      input: object({ kind: { type: 'string' }, message: { type: 'string' }, where: { type: 'string' }, client: { type: 'string', description: '页面所在的浏览器和系统，如 Chrome 147 · macOS' } }),
       http: ['POST', '/api/console/report'],
       run(said) {
-        const line = [said.kind, said.message, said.where].map((x) => (x ?? '').replace(/\s+/g, ' ').slice(0, 600)).filter(Boolean).join(' ');
+        const line = [said.kind, said.message, said.where, said.client && `[${said.client}]`].map((x) => (x ?? '').replace(/\s+/g, ' ').slice(0, 600)).filter(Boolean).join(' ');
         log('console', line);
       },
     }));

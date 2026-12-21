@@ -5,7 +5,18 @@ const HL = { topics: new Map(), trash: [], members: [], adapters: [], owner: { i
 const HU = pdlTrack({ pop: null, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
    a member asked to look into it reads the same thing, and can call the same route again. */
-function hlReport(kind, message) { try { fetch('/api/console/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: kind, message: String(message).slice(0, 600), where: location.hash || '#' }) }).catch(function () {}); } catch (e) { /* telling the host must never be what breaks the page */ } }
+/* Which browser the page runs in, for the host's log: the brand and major version, and the system. */
+function hlClientLabel() {
+  const ua = navigator.userAgent || '', data = navigator.userAgentData;
+  const brand = data?.brands?.find(function (b) { return !/not.?a.?brand|chromium/i.test(b.brand); });
+  const named = brand ? brand.brand + ' ' + brand.version
+    : (/Electron\/(\d+)/.exec(ua) && 'Electron ' + RegExp.$1) || (/Firefox\/(\d+)/.exec(ua) && 'Firefox ' + RegExp.$1)
+      || (/Edg\/(\d+)/.exec(ua) && 'Edge ' + RegExp.$1) || (/Chrome\/(\d+)/.exec(ua) && 'Chrome ' + RegExp.$1)
+      || (/Version\/(\d+)[^ ]* (Mobile\/\S+ )?Safari/.exec(ua) && 'Safari ' + RegExp.$1) || 'unknown';
+  const system = data?.platform || (/iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /Linux/.test(ua) ? 'Linux' : '');
+  return [named, system].filter(Boolean).join(' · ');
+}
+function hlReport(kind, message) { try { fetch('/api/console/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: kind, message: String(message).slice(0, 600), where: location.hash || '#', client: hlClientLabel() }) }).catch(function () {}); } catch (e) { /* telling the host must never be what breaks the page */ } }
 ENGINE_PARTS.report = hlReport;
 /* Keyed row stores for execution rows (strictly follow tracked-source invariant). */
 const HL_RUN_MEMBER_ROW = pdlKeyed('hlRunMember');

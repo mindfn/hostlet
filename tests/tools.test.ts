@@ -669,6 +669,8 @@ test('several messages can be read by id at once; what a person saw fail in the 
   assert.match(log(), /\[console\] request GET \/api\/memory → 500 加载失败 #memory/);
   await report({ kind: 'script', message: 'script failed', where: '#memory' });
   assert.match(log(), /\[console\] script script failed #memory/);
+  await report({ kind: 'file', message: 'read a.png → NotReadableError', where: '#chat-x', client: 'Google Chrome 147 · macOS' });
+  assert.match(log(), /\[console\] file read a\.png → NotReadableError #chat-x \[Google Chrome 147 · macOS\]/, 'the page says which browser it runs in');
   assert.equal((await report({ kind: 'request', message: 'x', page: '#memory' })).status, 400, 'a field the operation does not declare is refused');
   const names = (await pat.call('hostlet', 'tools/list')).tools.map((tool: { name: string }) => tool.name);
   for (const gone of ['host_request', 'host_log', 'host_restart']) assert.ok(!names.includes(gone), `${gone} is not a tool`);

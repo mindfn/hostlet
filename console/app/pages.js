@@ -3150,9 +3150,17 @@ async function hlStoreDraftFile(topicId, source) {
       if (!source.file || ![403, 404].includes(error.status)) throw error;
     }
   }
-  const file = source.file;
-  return hlRequest('POST', path + '?name=' + encodeURIComponent(file.name || 'pasted'),
-    { headers: { 'content-type': 'application/octet-stream' }, body: file });
+  const file = source.file, name = file.name || 'pasted';
+  /* A pasted file can stand for one the browser may not read (an image copied in WeChat lives in that app's own
+     folder): read it first, so that says what happened instead of a failed upload. */
+  let bytes;
+  try { bytes = await file.arrayBuffer(); }
+  catch (error) {
+    hlReport('file', 'read ' + name + ' → ' + ((error && error.name) || '') + ' ' + ((error && error.message) || error));
+    throw new Error(tc('hl.common.fileUnreadable', name));
+  }
+  return hlRequest('POST', path + '?name=' + encodeURIComponent(name),
+    { headers: { 'content-type': 'application/octet-stream' }, body: bytes });
 }
 function hlAddComposerFiles(input, sources) {
   if (!sources.length || hlComposerSending(HL.topic)) return;

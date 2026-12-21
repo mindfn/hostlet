@@ -12405,7 +12405,7 @@ test('directory marks travel with new drafts, and the first upload creates the c
     };
     // Render the newly opened editor after the draft moves from localStorage to the child.
     go = () => { editor.value = HL.topic.text; editor.setSelectionRange(editor.value.length, editor.value.length); };
-    hlAddComposerFiles('hl-input', [{ file: { name: 'proof.txt' } }]);
+    hlAddComposerFiles('hl-input', [{ file: { name: 'proof.txt', arrayBuffer: async () => new ArrayBuffer(4) } }]);
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(hlTakeDirectories(saved))')), { content: '第一句 ', directories: [kept] });
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(requests.slice(0, 2))')), [
@@ -21405,4 +21405,24 @@ test('a session lists its newest turns cut short, loads earlier ones on request,
   await run('hlTraceRead(HL.topic, key)');
   assert.equal(run('asked.length'), 3, 'what was read is not read again');
   assert.equal(run('HL.topic.traceTurns.t100.trace.parts[0].output'), '全部输出', 'a turn read whole stays whole');
+});
+
+test('a pasted file the browser cannot read says so, and nothing is uploaded', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    globalThis.sent = []; globalThis.failed = [];
+    hlRequest = async (method, path) => { sent.push(method + ' ' + path); return {}; };
+    hlReport = (kind, message) => sent.push('report ' + kind + ' ' + message);
+    const unreadable = { name: '60fd.png', arrayBuffer: () => Promise.reject(Object.assign(new Error('The requested file could not be read'), { name: 'NotReadableError' })) };
+    try { await hlStoreDraftFile('top_x', { file: unreadable }); } catch (error) { failed.push(error.message); }
+    const readable = { name: 'ok.png', arrayBuffer: async () => new Uint8Array([1, 2]).buffer };
+    await hlStoreDraftFile('top_x', { file: readable });
+  })()`);
+  const failed = JSON.parse(nav.run('JSON.stringify(failed)') as string);
+  assert.equal(failed.length, 1);
+  assert.match(failed[0], /浏览器读不到「60fd\.png」的内容/);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(sent)') as string), [
+    'report file read 60fd.png → NotReadableError The requested file could not be read',
+    'POST /api/topics/top_x/attachments?name=ok.png',
+  ]);
 });
