@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { openHome, prepareHome, updateEnvFile } from '../src/core/home.ts';
+import { openHome, prepareHome, readEnv, updateEnvFile } from '../src/core/home.ts';
 import { startHost } from '../src/main.ts';
 import { plainFetch, testDirectory, testHost } from './helpers.ts';
 
@@ -344,5 +344,203 @@ test('the file picker returns only the chosen host paths and their file URLs to 
     assert.deepEqual(await (await pick()).json(), []);
   } finally {
     await t.close();
+  }
+});
+
+test('readEnv and updateEnvFile round-trip quoted, escaped, and Windows paths symmetrically', () => {
+  const dir = testDirectory('hostlet-env-roundtrip-');
+  const envFile = join(dir, '.env');
+  const cases: readonly [string, string][] = [
+    ['PLAIN', '/tmp/simple'],
+    ['WITH_SPACE', '/tmp/with spaces'],
+    ['WITH_QUOTE', '/tmp/with"quote'],
+    ['WITH_BACKSLASH', '/tmp/with\\backslash'],
+    ['WITH_DOUBLE_BACKSLASH', '/tmp/with\\\\two'],
+    ['WITH_SINGLE', "/tmp/with'single"],
+    ['WITH_HASH', '/tmp/with#hash'],
+    ['WIN_SIMPLE', 'C:\\HlDataTest\\B'],
+    ['WIN_SPACE', 'C:\\Program Files\\Hostlet Data'],
+    ['WIN_ESCAPELIKE', 'C:\\temp\\notes'],
+    ['WIN_UNICODE_ESCAPE', 'C:\\u1234'],
+    ['WIN_ROOT', 'C:\\'],
+    ['WIN_UNC_SIMPLE', '\\\\server\\share\\Hostlet'],
+    ['WIN_UNC_ESCAPELIKE', '\\\\server\\share\\temp\\notes'],
+    ['WIN_UNC_NAS_TEAM', '\\\\nas\\team'],
+    ['WIN_UNC_UNICODE_ESCAPE', '\\\\server\\u1234'],
+    ['WIN_EXTENDED', '\\\\?\\C:\\temp\\notes'],
+    ['WRAPPED_QUOTE', '"already-quoted"'],
+    ['EMPTY', ''],
+  ];
+  for (const [key, value] of cases) updateEnvFile(envFile, key, value);
+  const raw = readFileSync(envFile, 'utf8');
+  assert.ok(raw.includes('WIN_SIMPLE="C:\\\\HlDataTest\\\\B"'), 'Windows drive path write format stays JSON-escaped for NSIS compatibility');
+  assert.ok(raw.includes('WIN_UNC_ESCAPELIKE="\\\\\\\\server\\\\share\\\\temp\\\\notes"'), 'Windows UNC path write format stays JSON-escaped');
+  const parsed = readEnv(envFile);
+  for (const [key, value] of cases) {
+    assert.equal(parsed[key], value, `round-trip mismatch for ${key}`);
+  }
+
+  // Hand-written .env variants (unquoted, single-quoted, unescaped double-quoted Windows drive & UNC paths, CRLF + BOM).
+  const manualFile = join(dir, 'manual.env');
+  writeFileSync(manualFile, [
+    '\uFEFF# hand-written .env',
+    'UNQUOTED_WIN=C:\\HlDataTest\\B',
+    "SINGLE_WIN='C:\\Program Files\\Hostlet Data'",
+    'DOUBLE_WIN="C:\\Users\\Alice\\Hostlet Data"',
+    'DOUBLE_WIN_SHORT="C:\\HlDataTest\\B"',
+    'DOUBLE_WIN_ESCAPELIKE="C:\\temp\\notes"',
+    'DOUBLE_WIN_UNICODE="C:\\u1234"',
+    'DOUBLE_WIN_BF="C:\\backup\\files"',
+    'DOUBLE_WIN_ROOT="C:\\"',
+    'DOUBLE_UNC_PLAIN="\\\\server\\share\\Hostlet"',
+    'DOUBLE_UNC_ESCAPELIKE="\\\\server\\share\\temp\\notes"',
+    'DOUBLE_UNC_NAS_TEAM="\\\\nas\\team"',
+    'DOUBLE_UNC_SHARE_T="\\\\server\\temp"',
+    'DOUBLE_UNC_UNICODE="\\\\server\\u1234"',
+    'DOUBLE_EXTENDED="\\\\?\\C:\\temp\\notes"',
+    'RAW_TAB="a\tb"',
+    'EMPTY_DOUBLE=""',
+    'EMPTY_SINGLE=\'\'',
+  ].join('\r\n') + '\r\n', 'utf8');
+  const manual = readEnv(manualFile);
+  assert.deepEqual(manual, {
+    UNQUOTED_WIN: 'C:\\HlDataTest\\B',
+    SINGLE_WIN: 'C:\\Program Files\\Hostlet Data',
+    DOUBLE_WIN: 'C:\\Users\\Alice\\Hostlet Data',
+    DOUBLE_WIN_SHORT: 'C:\\HlDataTest\\B',
+    DOUBLE_WIN_ESCAPELIKE: 'C:\\temp\\notes',
+    DOUBLE_WIN_UNICODE: 'C:\\u1234',
+    DOUBLE_WIN_BF: 'C:\\backup\\files',
+    DOUBLE_WIN_ROOT: 'C:\\',
+    DOUBLE_UNC_PLAIN: '\\\\server\\share\\Hostlet',
+    DOUBLE_UNC_ESCAPELIKE: '\\\\server\\share\\temp\\notes',
+    DOUBLE_UNC_NAS_TEAM: '\\\\nas\\team',
+    DOUBLE_UNC_SHARE_T: '\\\\server\\temp',
+    DOUBLE_UNC_UNICODE: '\\\\server\\u1234',
+    DOUBLE_EXTENDED: '\\\\?\\C:\\temp\\notes',
+    RAW_TAB: 'a\tb',
+    EMPTY_DOUBLE: '',
+    EMPTY_SINGLE: '',
+  });
+  for (const key of [
+    'DOUBLE_WIN_ESCAPELIKE', 'DOUBLE_WIN_UNICODE', 'DOUBLE_WIN_BF', 'DOUBLE_WIN_ROOT',
+    'DOUBLE_UNC_PLAIN', 'DOUBLE_UNC_ESCAPELIKE', 'DOUBLE_UNC_NAS_TEAM', 'DOUBLE_UNC_SHARE_T', 'DOUBLE_UNC_UNICODE', 'DOUBLE_EXTENDED',
+  ] as const) {
+    assert.equal(win32.isAbsolute(manual[key]!), true, `${key} should stay an absolute win32 path`);
+  }
+  assert.equal(manual.DOUBLE_WIN_ESCAPELIKE, parsed.WIN_ESCAPELIKE, 'hand-written and machine-written C:\\temp\\notes resolve identically');
+  assert.equal(manual.DOUBLE_WIN_UNICODE, parsed.WIN_UNICODE_ESCAPE, 'hand-written and machine-written C:\\u1234 resolve identically');
+  assert.equal(manual.DOUBLE_UNC_ESCAPELIKE, parsed.WIN_UNC_ESCAPELIKE, 'hand-written and machine-written UNC paths resolve identically');
+  assert.equal(manual.DOUBLE_UNC_NAS_TEAM, parsed.WIN_UNC_NAS_TEAM, 'hand-written and machine-written \\\\nas\\team resolve identically');
+  assert.equal(manual.DOUBLE_UNC_UNICODE, parsed.WIN_UNC_UNICODE_ESCAPE, 'hand-written and machine-written UNC \\u1234 paths resolve identically');
+
+  // Direct comparison for HOSTLET_HOME and HOSTLET_TOPICS_DIR: hand-written vs updateEnvFile
+  // across drive, UNC, extended-length, and mixed-separator Windows paths, verifying both raw text and win32.resolve.
+  const winPaths = [
+    'C:\\temp\\notes',
+    'C:\\u1234',
+    '\\\\nas\\team',
+    '\\\\?\\C:\\temp\\notes',
+    'C:/Data\\temp\\notes',
+    'C:/Data\\u1234',
+    '\\\\nas/team',
+    '//nas\\team',
+  ] as const;
+  for (const [index, target] of winPaths.entries()) {
+    const manualDirEnv = join(dir, `manual-win-${index}.env`);
+    const writtenDirEnv = join(dir, `written-win-${index}.env`);
+    writeFileSync(manualDirEnv, `\uFEFFHOSTLET_HOME="${target}"\r\nHOSTLET_TOPICS_DIR="${target}"\r\n`, 'utf8');
+    updateEnvFile(writtenDirEnv, 'HOSTLET_HOME', target);
+    updateEnvFile(writtenDirEnv, 'HOSTLET_TOPICS_DIR', target);
+    const manualParsed = readEnv(manualDirEnv);
+    const writtenParsed = readEnv(writtenDirEnv);
+    const expectedResolved = win32.resolve('C:\\Hostlet', target);
+    for (const key of ['HOSTLET_HOME', 'HOSTLET_TOPICS_DIR'] as const) {
+      assert.equal(manualParsed[key], target, `hand-written ${key} raw mismatch for ${target}`);
+      assert.equal(writtenParsed[key], target, `machine-written ${key} raw mismatch for ${target}`);
+      assert.equal(win32.resolve('C:\\Hostlet', manualParsed[key]!), expectedResolved, `hand-written ${key} resolve mismatch for ${target}`);
+      assert.equal(win32.resolve('C:\\Hostlet', writtenParsed[key]!), expectedResolved, `machine-written ${key} resolve mismatch for ${target}`);
+    }
+  }
+});
+
+test('prepareHome migrates home and topics across paths with spaces, quotes, and backslashes and survives repeated restarts', async () => {
+  const prevHome = process.env.HOSTLET_HOME;
+  const prevTopics = process.env.HOSTLET_TOPICS_DIR;
+  delete process.env.HOSTLET_HOME;
+  delete process.env.HOSTLET_TOPICS_DIR;
+  try {
+    const names = process.platform === 'win32'
+      ? ['with spaces', "with'single", 'with#hash']
+      : ['with spaces', 'with"quote', 'with\\backslash', 'with\\tb', 'with\tb', 'with\nb', 'with"\tb', 'with\u2028ls', 'with\u2029ps', "with'single", 'with#hash'];
+
+    for (const [index, name] of names.entries()) {
+      const base = testDirectory(`hostlet-env-mig-${index}-`);
+      const srcHome = join(base, 'src-home');
+      const dstHome = join(base, 'home-' + name);
+      const dstTopics = join(base, 'topics-' + name);
+      const args = ['--home', srcHome];
+
+      // For real-tab targets, pre-create a decoy sibling using literal `\t` so decoding mistakes open the wrong directory.
+      if (name === 'with\tb') {
+        const decoyHome = join(base, 'home-with\\tb');
+        const decoyTopics = join(base, 'topics-with\\tb');
+        mkdirSync(decoyHome, { recursive: true });
+        mkdirSync(join(decoyTopics, 'top_probe'), { recursive: true });
+        writeFileSync(join(decoyHome, 'probe.txt'), 'decoy-home', 'utf8');
+        writeFileSync(join(decoyTopics, 'top_probe', 'topic.txt'), 'decoy-topics', 'utf8');
+      }
+
+      // Start 1: create probes in both home and topics, schedule both migrations.
+      const first = await prepareHome(args);
+      try {
+        writeFileSync(join(first.home.root, 'probe.txt'), `home:${name}`, 'utf8');
+        mkdirSync(join(first.home.topicsDir, 'top_probe'), { recursive: true });
+        writeFileSync(join(first.home.topicsDir, 'top_probe', 'topic.txt'), `topics:${name}`, 'utf8');
+        first.home.setLocation('topics', dstTopics);
+        first.home.setLocation('home', dstHome);
+      } finally {
+        first.release();
+      }
+
+      // Start 2 (executes both migrations) and Start 3 (cold restart following .env redirect without double-escaping).
+      for (const boot of [2, 3]) {
+        const reopened = await prepareHome(args);
+        try {
+          assert.equal(reopened.home.root, resolve(dstHome), `boot ${boot} home root mismatch for ${JSON.stringify(name)}`);
+          assert.equal(reopened.home.topicsDir, resolve(dstTopics), `boot ${boot} topicsDir mismatch for ${JSON.stringify(name)}`);
+          assert.equal(readFileSync(join(reopened.home.root, 'probe.txt'), 'utf8'), `home:${name}`);
+          assert.equal(readFileSync(join(reopened.home.topicsDir, 'top_probe', 'topic.txt'), 'utf8'), `topics:${name}`);
+          if (boot === 2) {
+            assert.ok(reopened.home.migrations.every((m) => m.ok), `boot 2 migrations failed for ${JSON.stringify(name)}`);
+          }
+        } finally {
+          reopened.release();
+        }
+      }
+
+      // Start 4: migrate home once more (B -> C) while carrying over the custom escaped HOSTLET_TOPICS_DIR via copyNonHomeEnvEntries.
+      const thirdHome = join(base, 'home2-' + name);
+      const beforeSecondMove = await prepareHome(args);
+      try {
+        beforeSecondMove.home.setLocation('home', thirdHome);
+      } finally {
+        beforeSecondMove.release();
+      }
+      const afterSecondMove = await prepareHome(args);
+      try {
+        assert.equal(afterSecondMove.home.root, resolve(thirdHome), `second home move root mismatch for ${JSON.stringify(name)}`);
+        assert.equal(afterSecondMove.home.topicsDir, resolve(dstTopics), `copied HOSTLET_TOPICS_DIR corrupted for ${JSON.stringify(name)}`);
+        assert.equal(readFileSync(join(afterSecondMove.home.root, 'probe.txt'), 'utf8'), `home:${name}`);
+        assert.equal(readFileSync(join(afterSecondMove.home.topicsDir, 'top_probe', 'topic.txt'), 'utf8'), `topics:${name}`);
+      } finally {
+        afterSecondMove.release();
+      }
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.HOSTLET_HOME;
+    else process.env.HOSTLET_HOME = prevHome;
+    if (prevTopics === undefined) delete process.env.HOSTLET_TOPICS_DIR;
+    else process.env.HOSTLET_TOPICS_DIR = prevTopics;
   }
 });

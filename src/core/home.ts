@@ -558,18 +558,55 @@ function openResolvedHome(roots: ReturnType<typeof resolveRoots>, migrations: re
   };
 }
 
-function readEnv(file: string): Record<string, string> {
+/**
+ * Matches Windows path roots using either `\` or `/` separators:
+ * - Drive root: `C:\...` or `C:/...` (both hand-written `C:\...` and JSON-escaped `C:\\...`)
+ * - Raw UNC / device root: `\\host\...`, `\\host/...`, `//host\...`, `//host/...`
+ *   (JSON-escaped `\\host...` starts with `\\\\`, so it falls through directly to `JSON.parse`.)
+ */
+const WINDOWS_PATH_PREFIX = /^(?:[A-Za-z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/])/;
+
+/** True when every backslash in a double-quoted Windows path is paired (`\\`), as `formatEnvValue` writes it. */
+function isEscapedWindowsPath(inner: string): boolean {
+  if (inner.startsWith('\\\\')) return false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch === '"' || inner.charCodeAt(i) < 0x20) return false;
+    if (ch === '\\' && inner[++i] !== '\\') return false;
+  }
+  return true;
+}
+
+function parseEnvValue(raw: string): string {
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    const inner = raw.slice(1, -1);
+    if (WINDOWS_PATH_PREFIX.test(inner) && !isEscapedWindowsPath(inner)) return inner;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      // Keep hand-written double-quoted values with non-JSON backslashes literal.
+    }
+    return inner;
+  }
+  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) {
+    return raw.slice(1, -1);
+  }
+  return raw;
+}
+
+export function readEnv(file: string): Record<string, string> {
   if (!existsSync(file)) return {};
   const out: Record<string, string> = {};
   for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
-    if (match) out[match[1]!] = match[2]!.replace(/^(['"])(.*)\1$/, '$2');
+    const match = /^[ \t\uFEFF]*([A-Z0-9_]+)[ \t]*=[ \t]*(.*?)[ \t]*$/s.exec(line);
+    if (match) out[match[1]!] = parseEnvValue(match[2]!);
   }
   return out;
 }
 
 function formatEnvValue(value: string): string {
-  return /[\s#"'\\]/.test(value) ? JSON.stringify(value) : value;
+  return /[\x00-\x1f\s#"'\\]/.test(value) ? JSON.stringify(value) : value;
 }
 
 export function updateEnvFile(file: string, key: string, value: string | null): void {
