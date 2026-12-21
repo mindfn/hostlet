@@ -85,6 +85,42 @@ Function hostletCheckDataDir
   FindClose $R4
 FunctionEnd
 
+; On a reinstall: $INSTDIR may not overlap the recorded folder, nor the folder its .env points at after a move.
+Function hostletCheckProgramFolder
+  StrCpy $R0 $hostletDataDir
+  Call hostletOverlapsProgram
+  ${ConfigRead} "$hostletDataDir\.env" "HOSTLET_HOME=" $R0
+  ${IfNot} ${Errors}
+  ${AndIf} $R0 != ""
+    Call hostletOverlapsProgram
+  ${EndIf}
+FunctionEnd
+
+; Refuses when the folder in $R0 and $INSTDIR are the same or one holds the other.
+Function hostletOverlapsProgram
+  !insertmacro hostletTrim
+  StrCpy $R8 $R0
+  StrCpy $R0 $INSTDIR
+  !insertmacro hostletTrim
+  StrCpy $R1 $R8
+  StrCpy $R2 $R0
+  Call hostletWithin
+  StrCpy $R7 $R3
+  StrCpy $R1 $R0
+  StrCpy $R2 $R8
+  Call hostletWithin
+  ${If} $R3 == 1
+  ${OrIf} $R7 == 1
+    StrCpy $hostletProblem "The program folder ($INSTDIR) cannot overlap Hostlet's data ($R8): uninstalling removes the program folder."
+    ${If} ${Silent}
+      Call hostletRefuseSilently
+    ${Else}
+      MessageBox MB_OK|MB_ICONSTOP $hostletProblem
+      Quit
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 ; Stop a silent install, leaving the reason where a script can read it (there is no page to show it on).
 Function hostletRefuseSilently
   ${If} ${Silent}
@@ -109,6 +145,8 @@ FunctionEnd
       StrCpy $hostletProblem "Hostlet already keeps its data in $hostletDataDir; move it in Settings -> Storage instead of /DATADIR."
       Call hostletRefuseSilently
     ${EndIf}
+    ; The program folder (/D can still change it) may not land on the library, wherever Settings moved it to.
+    Call hostletCheckProgramFolder
   ${Else}
     StrCpy $hostletRecorded 0
     StrCpy $hostletDataDir "$APPDATA\Hostlet\home"
