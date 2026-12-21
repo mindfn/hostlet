@@ -407,10 +407,15 @@ function open(ctx: InstanceContext): Instance {
       // unseen. One member has one process in a topic: whatever an earlier turn left running goes first, tree and all.
       const leftover = [...children];
       if (!leftover.length) return launch();
+      // Nothing awaits `send`, so a failure here settles this turn, if it is still the current one; a stop comes first.
       void Promise.all(leftover.map((old) => old.stop())).then(() => {
         if (turn !== id) return;
         if (stopped) end('canceled');
         else launch();
+      }).catch((error: unknown) => {
+        if (turn !== id) return;
+        if (stopped) end('canceled');
+        else end('failed', errorText(error));
       });
     },
     async interrupt() {

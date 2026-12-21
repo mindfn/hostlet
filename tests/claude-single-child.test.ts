@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -75,4 +76,43 @@ test('a new turn ends the process tree an earlier turn left running, so the memb
   assert.ok(alive(second.pid), 'only the new turn\'s CLI is left');
   assert.equal(instance.pid, second.pid);
   assert.deepEqual(ended, ['t1:completed', 't2:completed'], 'ending the leftover CLI does not touch the finished turn');
+});
+
+test('a turn that cannot start after a leftover CLI fails with the reason instead of being lost', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'claude-single-'));
+  const script = join(dir, 'claude.mjs'), log = join(dir, 'turns.log');
+  writeFileSync(script, fixture);
+  const command = `"${process.execPath}" "${script}" "${log}"`;
+  const waiters = new Map<string, (event: Extract<InstanceEvent, { type: 'turn_end' }>) => void>();
+  const instance = claudeAdapter.open({
+    topicId: 'topic',
+    member: { id: 'clay', kind: 'agent', name: 'Clay', handle: 'clay', adapter: 'claude', options: {}, enabled: true } as Member,
+    log() {},
+    emit(event: InstanceEvent) {
+      if (event.type === 'turn_end') waiters.get(event.turn)?.(event);
+    },
+  });
+  t.after(async () => {
+    await instance.stop({ force: true });
+    try {
+      for (const line of readFileSync(log, 'utf8').trim().split('\n')) {
+        const { pid, task } = JSON.parse(line) as { pid: number; task: number };
+        for (const one of [pid, task]) if (alive(one)) process.kill(one, 'SIGKILL');
+      }
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const run = async (turnId: string, input: { sessionId?: string; systemPrompt?: string }) => {
+    await instance.start({ opening: !input.sessionId, cwd: dir, systemPrompt: '', ...input, mcpServers: [], options: { command } });
+    const done = new Promise<Extract<InstanceEvent, { type: 'turn_end' }>>((resolve) => waiters.set(turnId, resolve));
+    instance.send({ turnId, text: 'hi' });
+    return Promise.race([done, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('turn timeout')), 10_000).unref())]);
+  };
+
+  assert.equal((await run('t1', {})).outcome, 'completed');
+  // An opening longer than the system takes for arguments makes the launch itself throw (E2BIG).
+  const max = Number(execFileSync('/usr/bin/getconf', ['ARG_MAX'], { encoding: 'utf8' }).trim());
+  const failed = await run('t2', { sessionId: 'session-1', systemPrompt: 'x'.repeat(max) });
+  assert.equal(failed.outcome, 'failed');
+  assert.match(failed.error ?? '', /E2BIG/);
 });
