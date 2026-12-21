@@ -257,7 +257,7 @@ export function inventoryEntry({ topicId, resource, path, zone, category, isDir,
   return { topicId, resource, path, zone, category, isDir, files, bytes, modifiedAt, version };
 }
 
-/** Values that can change while removal waits between retries; functions are read again before each attempt. */
+/** Values that can change while removal scans or waits between retries; functions are read again when judged. */
 type Refreshable<T> = T | (() => T);
 type RemovalPolicy = Omit<Policy, 'zones' | 'activeTmp' | 'mounted' | 'marks'> & {
   activeTmp: Refreshable<boolean>;
@@ -265,13 +265,8 @@ type RemovalPolicy = Omit<Policy, 'zones' | 'activeTmp' | 'mounted' | 'marks'> &
   marks: Refreshable<RetentionMarks>;
 };
 
-function currentRemovalPolicy(policy: RemovalPolicy): Omit<Policy, 'zones'> {
-  return {
-    ...policy,
-    activeTmp: typeof policy.activeTmp === 'function' ? policy.activeTmp() : policy.activeTmp,
-    mounted: typeof policy.mounted === 'function' ? policy.mounted() : policy.mounted,
-    marks: typeof policy.marks === 'function' ? policy.marks() : policy.marks,
-  };
+function currentValue<T>(value: Refreshable<T>): T {
+  return typeof value === 'function' ? (value as () => T)() : value;
 }
 
 /** Verify one requested entry directly (without rescanning the whole topic) and remove it asynchronously. */
@@ -303,42 +298,53 @@ export async function removeVerifiedTarget(
   const file = join(base, path);
   if (relativeFile(base, file) === undefined || file === base) return;
 
+  const directoryTarget = target.version.startsWith('dir:');
+  const currentMarks = () => currentValue(policy.marks);
+  /** The keep rules at this moment; `directory` includes the protected-descendant rule. */
+  const protectedNow = (marks: RetentionMarks, directory: boolean) => {
+    if (resourceRetention(resource, marks).protected) return true;
+    if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), marks).protected) return true;
+    if (directory && hasProtectedDescendant(resource, marks)) return true;
+    if (zone !== 'tmp') return false;
+    if (currentValue(policy.activeTmp)) return true;
+    const mounted = currentValue(policy.mounted)
+      .filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+    return mounted.some((root) => relativeFile(root, file) !== undefined)
+      || (directory && mounted.some((root) => relativeFile(file, root) !== undefined));
+  };
+
   const stale = new Error('cleanup target changed');
   let verified: { isDir: boolean; files: number; bytes: number; modifiedAt: number } | undefined;
-  /** One judgment for the first attempt and every retry: current keep rules, target path, type, version and Git state. */
+  /** One judgment for the first attempt and every retry: keep rules, target path, type, version and Git state. */
   const unchanged = async () => {
     verified = undefined;
     if (topic.deletedAt !== null || topic.archivedAt !== null) return false;
-    const current = currentRemovalPolicy(policy);
-    const marks = current.marks;
-    if (zone === 'tmp' && current.activeTmp) return false;
-    if (resourceRetention(resource, marks).protected) return false;
-    if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), marks).protected) return false;
-    const mounted = current.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
-    if (zone === 'tmp' && mounted.some((root) => relativeFile(root, file) !== undefined)) return false;
+    if (protectedNow(currentMarks(), directoryTarget)) return false;
     const stat = await fileStat(file);
     if (!stat) return false;
     let real: string;
     try { real = await realpath(file); }
     catch (error) { if (disappeared(error)) return false; throw error; }
     if (real !== file) return false;
-    if (stat.isDirectory()) {
-      if (zone === 'attachments' || hasProtectedDescendant(resource, marks)) return false;
-      if (zone === 'tmp' && mounted.some((root) => relativeFile(file, root) !== undefined)) return false;
+    const isDir = stat.isDirectory();
+    if (isDir !== directoryTarget || (!isDir && !stat.isFile())) return false;
+    if (isDir) {
       const measured = await measureUnit(file, stat, { stopAtMarker: true });
-      if (measured.gitAny || await insideCheckout(base, file)) return false;
+      // Re-check Git state after the walk, then read the current keep marks after the last await.
+      if (measured.gitAny || await isCheckout(file) || await insideCheckout(base, file)) return false;
       if (dirVersion(stat, measured.files, measured.bytes, measured.newest) !== target.version) return false;
+      if (protectedNow(currentMarks(), true)) return false;
       verified = { isDir: true, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest };
       return true;
     }
-    if (!stat.isFile() || fileVersion(stat) !== target.version || await insideCheckout(base, file)) return false;
+    if (fileVersion(stat) !== target.version || await insideCheckout(base, file)) return false;
+    if (protectedNow(currentMarks(), false)) return false;
     verified = { isDir: false, files: 1, bytes: stat.size, modifiedAt: stat.mtimeMs };
     return true;
   };
-  const recursive = target.version.startsWith('dir:');
   try {
     await removePath(file, {
-      recursive, force: recursive,
+      recursive: directoryTarget, force: directoryTarget,
       prepare: async () => { if (!await unchanged()) throw stale; },
     });
   } catch (error) {

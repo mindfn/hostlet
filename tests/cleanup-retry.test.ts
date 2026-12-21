@@ -273,3 +273,84 @@ for (const asDirectory of [false, true]) {
     assert.equal(readFileSync(file, 'utf8'), 'draft');
   });
 }
+
+test('cleanup keeps a directory that becomes a Git checkout during its traversal', async () => {
+  const root = realpathSync(testDirectory('cleanup-git-walk-'));
+  const topic = { id: 'top_fixture', dir: root, deletedAt: null, archivedAt: null } as Parameters<typeof cleanupCandidates>[0];
+  const target = join(root, 'tmp/unit'), inside = join(target, 'sub'), file = join(inside, 'sample.txt');
+  mkdirSync(inside, { recursive: true });
+  writeFileSync(file, 'draft');
+  const policy = { zones: ['tmp'] as const, activeTmp: false, mounted: [], marks: { pinned: [] } };
+  const [item] = await cleanupCandidates(topic, policy);
+  assert.equal(item?.file, target);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const original = fsPromises.readdir;
+  let hooked = false;
+  fsPromises.readdir = (async (path: unknown, ...args: unknown[]) => {
+    if (!hooked && String(path) === inside) {
+      hooked = true;
+      execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q'],
+        { cwd: target, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    }
+    return (original as (...args: unknown[]) => Promise<unknown>)(path, ...args);
+  }) as typeof fsPromises.readdir;
+  try {
+    syncBuiltinESMExports();
+    assert.equal(await removeVerifiedTarget(topic, item!, policy), undefined);
+  } finally {
+    fsPromises.readdir = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(hooked, true);
+  assert.ok(existsSync(file));
+  assert.equal(readFileSync(file, 'utf8'), 'draft');
+});
+
+test('cleanup keeps a tmp directory retained during its last removal traversal retry', async (test) => {
+  const fixture = await testHost();
+  test.after(() => fixture.close());
+  const topic = fixture.topics.create({ title: 'Retain during retry walk' });
+  const target = join(realpathSync(topic.dir), 'tmp', 'unit'), inside = join(target, 'sub');
+  const file = join(inside, 'sample.txt');
+  mkdirSync(inside, { recursive: true });
+  writeFileSync(file, 'draft');
+  const resources = fixture.host.runtime.get('storage.topicResources')!;
+  const entry = fixture.host.runtime.get('entry');
+  const item = (await resources.candidates([topic.id])).find((candidate) => candidate.path === 'tmp/unit');
+  assert.ok(item?.isDir);
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const original = { rm: fsPromises.rm, readdir: fsPromises.readdir };
+  let attempts = 0;
+  let retained: Promise<unknown> | undefined;
+  const progress: string[] = [];
+  try {
+    fsPromises.readdir = (async (path: unknown, ...args: unknown[]) => {
+      if (!retained && attempts === 1 && String(path) === inside) {
+        retained = entry.invoke('files.retain', {
+          id: topic.id, resource: topicPathResource(topic.id, 'tmp/unit/sub/sample.txt'), on: true,
+        }, {});
+      }
+      return (original.readdir as (...args: unknown[]) => Promise<unknown>)(path, ...args);
+    }) as typeof fsPromises.readdir;
+    fsPromises.rm = (async (path: unknown, ...args: unknown[]) => {
+      if (String(path) === target) {
+        attempts += 1;
+        if (attempts === 1) throw Object.assign(new Error('busy (test)'), { code: 'EBUSY' });
+      }
+      return (original.rm as (...args: unknown[]) => Promise<unknown>)(path, ...args);
+    }) as typeof fsPromises.rm;
+    syncBuiltinESMExports();
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const result = await resources.clean(topic.id, [item!], { onProgress: (step) => progress.push(step.outcome) });
+    const reply = await retained as { protected?: boolean } | undefined;
+    assert.equal(reply?.protected, true);
+    assert.equal(removedCount(result), 0);
+    assert.deepEqual(progress, ['skipped']);
+    assert.equal(attempts, 1);
+  } finally {
+    Object.defineProperty(process, 'platform', platform!);
+    Object.assign(fsPromises, original);
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(file, 'utf8'), 'draft');
+});
