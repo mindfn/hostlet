@@ -22412,3 +22412,102 @@ test('rotating notice CSS makes only the active item interactive while preservin
   assert.match(streamCss, /\[data-rot\] > \* > \* \{ pointer-events: auto; \}/);
   assert.match(streamCss, /@container style\(--rot-d: 1\) \{\s*\[data-rot\] > \* > \* \{ pointer-events: none; visibility: hidden;/);
 });
+
+test('viewport auto-read batches visible ordinary messages, skips pending cards, respects focus/wheel, and keeps read floor replies unfolded during this visit', async () => {
+  const { run, load } = messageNavigation({ at: 2, tail: 1 });
+  load('pdl/library/stream.js');
+  run(`
+    globalThis.__reads = [];
+    globalThis.__readable = new Set();
+    globalThis.__focused = true;
+    document.hasFocus = () => globalThis.__focused;
+    ENGINE_PARTS.streamReadable = () => new Set(globalThis.__readable);
+    hlFetch = async (method, path, body) => {
+      globalThis.__reads.push([method, path, body]);
+      return {};
+    };
+    const head = historyMessage(1, { from: { kind: 'member', id: 'owner' } });
+    const r1 = historyMessage(2, { thread: 'msg_1', replyTo: 'msg_1', from: { kind: 'member', id: 'ann' }, to: ['owner'], content: '普通楼内回复 1' });
+    const r2 = historyMessage(3, { thread: 'msg_1', replyTo: 'msg_1', from: { kind: 'member', id: 'ann' }, to: ['owner'], content: '普通楼内回复 2' });
+    const cardMsg = historyMessage(4, {
+      thread: 'msg_1', replyTo: 'msg_1', from: { kind: 'member', id: 'ann' }, to: ['owner'],
+      content: '［选项卡 · 单选］选一个',
+      parts: [{ type: 'card', kind: 'choice', title: '选一个', state: 'pending', rev: 0, options: [{ id: 'a', label: 'A' }] }],
+    });
+    const tail = historyMessage(5, { thread: 'msg_1', replyTo: 'msg_1', from: { kind: 'member', id: 'bob' }, content: '最新尾回复' });
+    HL.topic = channel('top_here', [head, r1, r2, cardMsg, tail]);
+    HL.topic.foldSeq = 5;
+    HL.topic.unread = [
+      { messageId: 'msg_2', memberId: 'owner', from: r1.from },
+      { messageId: 'msg_3', memberId: 'owner', from: r2.from },
+      { messageId: 'msg_4', memberId: 'owner', from: cardMsg.from },
+    ];
+    hlPartNeedsOwner = (m) => (m?.parts || []).some((p) => p.type === 'card' && p.state === 'pending');
+
+    // Verify visibility threshold formula: ordinary message needs >=50% height, long message needs >=50% viewport.
+    globalThis.__thresholdChecks = [
+      streamEntryReadable({ isIntersecting: true, target: { isConnected: true }, boundingClientRect: { height: 100 }, rootBounds: { height: 600 }, intersectionRect: { height: 10 } }),
+      streamEntryReadable({ isIntersecting: true, target: { isConnected: true }, boundingClientRect: { height: 100 }, rootBounds: { height: 600 }, intersectionRect: { height: 55 } }),
+      streamEntryReadable({ isIntersecting: true, target: { isConnected: true }, boundingClientRect: { height: 2000 }, rootBounds: { height: 600 }, intersectionRect: { height: 200 } }),
+      streamEntryReadable({ isIntersecting: true, target: { isConnected: true }, boundingClientRect: { height: 2000 }, rootBounds: { height: 600 }, intersectionRect: { height: 310 } }),
+    ];
+
+    // 1. Unfocused window does not auto-read.
+    globalThis.__focused = false;
+    globalThis.__readable = new Set(['msg_2', 'msg_3', 'msg_4']);
+    hlViewportReadSync();
+  `);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(__thresholdChecks)') as string), [false, true, false, true]);
+  await new Promise((resolve) => setTimeout(resolve, 950));
+  assert.equal(run('__reads.length'), 0, 'unfocused window without wheel activity does not mark read');
+
+  // 2. Focused window marks ordinary messages read in one batch and skips pending card msg_4.
+  run(`
+    globalThis.__focused = true;
+    hlViewportReadSync();
+  `);
+  await new Promise((resolve) => setTimeout(resolve, 950));
+  assert.deepEqual(
+    JSON.parse(run('JSON.stringify(__reads)') as string),
+    [['POST', '/api/topics/top_here/read', { messageId: ['msg_2', 'msg_3'] }]],
+    'ordinary visible messages batch into one channel.read call while pending card msg_4 is skipped',
+  );
+
+  // 3. When channel.unread drops msg_2 and msg_3 after reading, they stay revealed in the floor for this visit (no sudden collapse).
+  run(`
+    hlKeepReadFloorReplies(HL.topic, HL.topic.unread, [{ messageId: 'msg_4', memberId: 'owner', from: { kind: 'member', id: 'ann' } }]);
+    HL.topic.unread = [{ messageId: 'msg_4', memberId: 'owner', from: { kind: 'member', id: 'ann' } }];
+    hlStreamMarkDirty();
+    globalThis.__shownAfterRead = VM.hlStream().items.map((item) => item.mid);
+  `);
+  const shown = JSON.parse(run('JSON.stringify(__shownAfterRead)') as string) as string[];
+  assert.ok(shown.includes('msg_2') && shown.includes('msg_3'), 'read floor replies stay visible for the rest of this visit instead of collapsing abruptly');
+  assert.ok(shown.includes('msg_4'), 'pending card remains visible and untouched');
+
+  // 4. Leaving and re-entering the topic starts with fresh revealedFloors so msg_2 and msg_3 fold normally.
+  run(`
+    HL.topic.revealedFloors = new Map();
+    hlStreamMarkDirty();
+    globalThis.__shownOnRevisit = VM.hlStream().items.map((item) => item.mid);
+  `);
+  const onRevisit = JSON.parse(run('JSON.stringify(__shownOnRevisit)') as string) as string[];
+  assert.equal(onRevisit.includes('msg_2'), false, 'read floor reply folds normally on next topic visit');
+  assert.equal(onRevisit.includes('msg_3'), false);
+  assert.equal(onRevisit.includes('msg_4'), true, 'pending card still stays unfolded on revisit');
+
+  // 5. Wheel on #stream allows background-window reading (macOS inactive window scroll).
+  run(`
+    HL.topic.unread.push({ messageId: 'msg_2', memberId: 'owner', from: { kind: 'member', id: 'ann' } });
+    globalThis.__focused = false;
+    globalThis.__readable = new Set(['msg_2', 'msg_4']);
+    HL_VIEWPORT_WHEEL_UNTIL = Date.now() + HL_VIEWPORT_WHEEL_GRACE_MS;
+    hlViewportReadSync();
+  `);
+  await new Promise((resolve) => setTimeout(resolve, 950));
+  assert.deepEqual(
+    JSON.parse(run('JSON.stringify(__reads.slice(1))') as string),
+    [['POST', '/api/topics/top_here/read', { messageId: ['msg_2'] }]],
+    'wheel grace window marks ordinary message read even without window focus while still skipping pending card',
+  );
+  run('hlViewportReadCancelAll();');
+});

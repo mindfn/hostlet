@@ -185,7 +185,7 @@ test('reading the topic through the tool settles what waited for the member to r
   assert.match((await client.tool('hostlet', 'topic_read')).text, /看一下这个/);
   assert.equal(t.a2a.unread(topic.id).length, 1, 'reading it does not claim it: it still waits for pat');
   await until(() => t.a2a.turns(topic.id).length === 2 && t.a2a.live(topic.id).length === 0, 'the waiting message to get its own turn');
-  assert.equal(t.a2a.unread(topic.id).length, 0, 'the turn that receives it settles it');
+  assert.equal(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner').length, 0, 'the turn that receives it settles it');
   await t.close();
 });
 
@@ -396,7 +396,7 @@ test('memory keeps what is said and what members note, across topics; without th
   const first = t.topics.create({ title: 'first' });
   const second = t.topics.create({ title: 'second' });
   t.say(first.id, `${mention('ann')} 发布窗口定在周四下午`);
-  await until(() => t.a2a.live(first.id).length === 0 && t.a2a.unread(first.id).length === 0, 'ann to reply');
+  await until(() => t.a2a.live(first.id).length === 0 && t.a2a.unread(first.id).every((u) => u.memberId === 'owner'), 'ann to reply');
   const client = await mcp(t, second.id, ann.id);
   const found = await client.tool('hostlet', 'memory_search', { query: '发布窗口' });
   assert.match(found.text, /^检索方式：graph/);
@@ -597,7 +597,8 @@ test('a member hands itself off: its notes are kept, and its session starts over
   assert.equal((await client.tool('hostlet', 'handoff_now', { notes: '目标：整理发票。已完成：2023。未完成：2024。' })).isError, false);
   assert.equal(t.a2a.live(topic.id).length, 1, 'the turn it is in goes on to its end');
   await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) === undefined, 'the session to be closed after the turn');
-  assert.equal(t.a2a.unread(topic.id).length, 0, 'nobody is asked to confirm anything');
+  assert.equal(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner').length, 0, 'nobody is asked to confirm anything');
+  assert.equal(t.host.runtime.get('cards').pending({ topicId: topic.id }).length, 0, 'no confirmation card is created');
   const staticInit = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
   assert.doesNotMatch(staticInit, /未完成：2024/, 'handoff notes are injected on opening turns rather than static session.init');
   const seed = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '继续' });
@@ -2062,7 +2063,7 @@ test('defer_message postpones an appended message until after the current turn w
   assert.equal(replies.length, 2);
   assert.deepEqual([replies[0]!.thread, replies[0]!.replyTo, replies[0]!.read], [m1.id, m1.id, [m1.id, m3.id]]);
   assert.deepEqual([replies[1]!.thread, replies[1]!.replyTo, replies[1]!.read], [m1.id, m2.id, [m2.id]]);
-  assert.equal(t.a2a.unread(topic.id).length, 0);
+  assert.equal(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner').length, 0);
   await t.close();
 });
 
@@ -2139,7 +2140,7 @@ test('post_message opens or joins floors and a fully claimed turn does not relay
   assert.equal(t.messages.readBy(handoff.id)?.id, floorReply.id);
   assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 0);
   await client.tool('hostlet', 'post_message', { content: '答主线上的那条', replyTo: asked.id });
-  assert.deepEqual([last().thread, last().replyTo, last().to, last().read], [asked.id, asked.id, [], []]);
+  assert.deepEqual([last().thread, last().replyTo, last().to, last().read], [asked.id, asked.id, ['owner'], []]);
   const independent = await client.tool('hostlet', 'post_message', { content: '另一件事' });
   assert.match(independent.text, /已在主线平级发出.*不影响本轮原楼回复/);
   assert.deepEqual([last().thread, last().replyTo], [null, null]);

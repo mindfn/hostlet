@@ -8,7 +8,7 @@ import { mention, registerTestNotifier, testHost, until } from './helpers.ts';
 type Host = Awaited<ReturnType<typeof testHost>>;
 
 const owner = { kind: 'member', id: 'owner' } as const;
-const idleIn = (t: Host, topicId: string) => t.a2a.live(topicId).length === 0 && t.a2a.unread(topicId).length === 0;
+const idleIn = (t: Host, topicId: string) => t.a2a.live(topicId).length === 0 && t.a2a.unread(topicId).every((u) => u.memberId === 'owner');
 const waitIdle = (t: Host, topicId: string, what = 'the topic to settle') => until(() => idleIn(t, topicId), what);
 const inputOf = (t: Host, topicId: string, memberId: string, index = -1) => {
   const turns = t.a2a.turns(topicId).filter((turn) => turn.memberId === memberId).sort((a, b) => a.startedAt - b.startedAt);

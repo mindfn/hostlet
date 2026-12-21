@@ -9,7 +9,8 @@ KEY_FNS.push(function (e) {
 });
 /* 消息导航的当前位置（组件库）：消息在消息流的视口里时，导航里对应的那一格带 data-vis（高亮）。由视口观察驱动，不在滚动事件里逐帧量；
    观察器跟着消息流走：消息流、消息、刻度进了文档时由引擎的进树通知（treeMatch）接上。只改刻度上的一个属性，不重画 */
-const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set(), onScroll: null, ro: null };
+const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set(), read: new Set(), onScroll: null, ro: null };
+const STREAM_READ_THRESHOLDS = [0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.35, 0.5];
 function streamJumpSync(s) {
   if (!s || !s.isConnected) return;
   const host = s.closest && (s.closest('[data-view="page.topic"]') || s.closest('.chat'));
@@ -17,6 +18,29 @@ function streamJumpSync(s) {
   const far = (s.scrollHeight - s.clientHeight - s.scrollTop) >= 240;
   host.toggleAttribute('data-stream-far', far);
 }
+function streamEntryReadable(e) {
+  if (!e.isIntersecting || !e.target.isConnected) return false;
+  const h = e.boundingClientRect?.height || 0;
+  const rh = e.rootBounds?.height || TICK_IO.root?.clientHeight || 0;
+  const ih = e.intersectionRect?.height || 0;
+  if (!h || !rh || !ih) return false;
+  return ih >= Math.min(h, rh) * 0.5 - 1;
+}
+function streamReadableMids() {
+  const out = new Set();
+  TICK_IO.read.forEach(function (m) {
+    if (!m.isConnected) return;
+    const mid = m.dataset.mid;
+    if (mid && mid !== 'typing') out.add(mid);
+  });
+  return out;
+}
+function streamNotifyReadable() {
+  if (typeof ENGINE_PARTS !== 'undefined' && typeof ENGINE_PARTS.onStreamReadable === 'function') {
+    ENGINE_PARTS.onStreamReadable(streamReadableMids(), TICK_IO.root);
+  }
+}
+if (typeof ENGINE_PARTS !== 'undefined') ENGINE_PARTS.streamReadable = streamReadableMids;
 function tickVisMark(mid) {
   const on = Array.from(TICK_IO.inter).some(function (m) { return m.isConnected && m.dataset.mid === mid; });
   if (on) TICK_VIS.add(mid); else TICK_VIS.delete(mid);
@@ -29,7 +53,10 @@ function tickVisStop(s) {
   TICK_IO.io.disconnect();
   TICK_IO.root = TICK_IO.io = TICK_IO.onScroll = TICK_IO.ro = null;
   TICK_IO.inter.clear();
+  const hadRead = TICK_IO.read.size > 0;
+  TICK_IO.read.clear();
   TICK_VIS.clear();
+  if (hadRead) streamNotifyReadable();
 }
 function tickVisRoot(s) {
   if (!s || TICK_IO.root === s) return;
@@ -45,9 +72,19 @@ function tickVisRoot(s) {
   TICK_IO.io = new IntersectionObserver(function (es, io) {
     if (TICK_IO.io !== io) return;
     const mids = {};
-    es.forEach(function (e) { if (e.isIntersecting && e.target.isConnected) TICK_IO.inter.add(e.target); else TICK_IO.inter.delete(e.target); mids[e.target.dataset.mid] = 1; });
+    let readChanged = false;
+    es.forEach(function (e) {
+      if (e.isIntersecting && e.target.isConnected) TICK_IO.inter.add(e.target); else TICK_IO.inter.delete(e.target);
+      const readable = streamEntryReadable(e);
+      if (readable ? !TICK_IO.read.has(e.target) : TICK_IO.read.has(e.target)) {
+        if (readable) TICK_IO.read.add(e.target); else TICK_IO.read.delete(e.target);
+        readChanged = true;
+      }
+      mids[e.target.dataset.mid] = 1;
+    });
     Object.keys(mids).forEach(tickVisMark);
-  }, { root: s });
+    if (readChanged) streamNotifyReadable();
+  }, { root: s, threshold: STREAM_READ_THRESHOLDS });
   treeDispose(s, tickVisStop);
 }
 /* 重画之后按记下的可见消息重新标刻度：可见性只改这一个属性、不写进 HTML——写进去的话，切一个工作台标签让消息流变窄一格，
@@ -60,6 +97,7 @@ treeMatch('#stream', tickVisRoot);
 function tickVisUnwatch(m) {
   TICK_IO.io?.unobserve(m);
   if (TICK_IO.inter.delete(m)) tickVisMark(m.dataset.mid);
+  if (TICK_IO.read.delete(m)) streamNotifyReadable();
 }
 treeMatch('#stream [data-stream] > .stream-message[data-mid]', function (m) {
   tickVisRoot(m.closest('#stream'));

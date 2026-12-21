@@ -821,7 +821,9 @@ function hlChannelPush(name, apply) {
 hlChannelPush('channel.unread', function (t, items) {
   const next = hlVisibleUnread(items);
   if (JSON.stringify(next) === JSON.stringify(t.unread || [])) return false;
+  if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, next);
   t.unread = next;
+  if (typeof hlViewportReadSync === 'function') hlViewportReadSync();
   return true;
 });
 hlChannelPush('channel.retries', function (t, items) {
@@ -1288,7 +1290,10 @@ async function hlResyncTopic() {
     }
     t.live = live;
     Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(t, turn.thread); });
-    t.unread = hlVisibleUnread(state.unread);
+    const nextUnread = hlVisibleUnread(state.unread);
+    if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, nextUnread);
+    t.unread = nextUnread;
+    if (typeof hlViewportReadSync === 'function') hlViewportReadSync();
     t.queuedRetries = hlQueuedRetries(state.queuedRetries, live);
     t.turns = Object.fromEntries(state.turns.map(function (turn) { return [hlTurnId(turn), turn]; }));
     for (const records of [t.runTurns, t.traceTurns]) {

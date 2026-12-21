@@ -608,3 +608,29 @@ test('an explicit deferral keeps the group pending even if the other task fails'
   assert.deepEqual(f.addressed(f.b), [first.id]);
   a.finish('NO_REPLY');
 });
+
+test('delegate -> gather -> final summary without @lang addresses the owner while keeping peer replies out of owner inbox', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  // Owner asks Ann (opening the floor with Ann in head.to).
+  const head = f.send('owner asks Ann to investigate', { targets: [f.a.id] });
+  const aFirst = await f.next(f.a, 1);
+  // Ann delegates to Ben via gather:true in the owner's floor and finishes quietly.
+  const dispatch = await f.post('please check sub-task', [f.b.id], head.id, f.a);
+  assert.deepEqual(dispatch.to, [f.b.id], 'delegation to Ben does not auto-address owner');
+  aFirst.finish('NO_REPLY');
+  // Ben replies in the same floor without calling anyone: Ben is not in head.to, so owner inbox stays clear.
+  const bTurn = await f.next(f.b, 1);
+  bTurn.finish('sub-task result from Ben');
+  // Gather summary wakes Ann in the owner's floor; Ann posts the final summary without writing @lang.
+  const aSecond = await f.next(f.a, 2);
+  assert.deepEqual(f.lab.inbox('owner'), [], 'neither Ann delegation nor Ben sub-reply enters owner inbox');
+  aSecond.finish('最终汇总结论：已核查完毕');
+  await until(() => f.lab.a2a.live(f.topic.id).length === 0, 'Ann final summary to settle');
+  const summaryReply = f.lab.messages.get(f.turns(f.a)[0]!.replyId)!;
+  assert.deepEqual(summaryReply.to, ['owner'], 'final summary by the floor assignee auto-addresses the owner');
+  const inbox = f.lab.inbox('owner');
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0]!.messageId, summaryReply.id);
+  assert.equal(inbox[0]!.mentioned, false);
+});

@@ -4,7 +4,7 @@ import type { Message } from './types.ts';
 export type BlockKind = 'request' | 'related' | 'anchor';
 type Cost = (m: Message, kind: BlockKind, lookup?: string) => number;
 type Tree = { anchor?: string; ids: string[]; latest: number };
-export function deliveryWindow(requests: Message[], background: Message[], cursor: number, budget: number,
+export function deliveryWindow(requests: Message[], background: Message[], budget: number,
   cost: Cost, parentOf: (id: string) => Message | undefined) {
   const pending = new Set(requests.map((m) => m.id));
   const visible = new Map(background.map((m) => [m.id, m]));
@@ -72,7 +72,7 @@ export function deliveryWindow(requests: Message[], background: Message[], curso
     let id = request.replyTo;
     for (let i = 0; remaining > 0 && id && i < 2 && !pending.has(id); i++) {
       const parent = visible.get(id) ?? parentOf(id);
-      if (!parent || parent.seq === null || (parent.seq > cursor && !visible.has(id) && parent.to.length)) break;
+      if (!parent || parent.seq === null) break;
       if (!take(parent, 'anchor', request.id)) break;
       id = parent.replyTo;
     }

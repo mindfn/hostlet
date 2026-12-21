@@ -355,15 +355,20 @@ export const a2aPlugin: Plugin = {
 
     ctx.effect(entry.op({
       name: 'channel.read', about: '推进机主的频道已读位置，或只把指定的收件箱消息标为已读。',
-      input: object({ id: topicId, messageId: { type: ['string', 'null'], description: '消息编号，空值推进普通频道游标' } }, ['id']), http: ['POST', '/api/topics/:id/read'],
+      input: object({ id: topicId, messageId: { type: ['string', 'array', 'null'], items: { type: 'string' }, description: '消息编号或编号列表，空值推进普通频道游标' } }, ['id']), http: ['POST', '/api/topics/:id/read'],
       run({ id, messageId }) {
         requireTopic(topics, id);
         if (messageId == null) {
           delivery.advanceOwnerCursor(id);
           return;
         }
-        if (messages.forMember(OWNER_ID).get(messageId)?.topicId !== id) throw new HttpError(404, '这个主题里没有这条消息');
-        a2a.markRead(id, OWNER_ID, messageId);
+        const ids = Array.isArray(messageId) ? [...new Set(messageId)] : [messageId];
+        if (!ids.length) return;
+        const visible = messages.forMember(OWNER_ID);
+        for (const mid of ids) {
+          if (visible.get(mid)?.topicId !== id) throw new HttpError(404, '这个主题里没有这条消息');
+        }
+        a2a.markRead(id, OWNER_ID, ids);
       },
     }));
 

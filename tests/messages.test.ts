@@ -1382,7 +1382,7 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     assert.equal(sent.isError, false, sent.text);
     const posted = t.messages.page(topicId).find(({ from, replyTo }) => from.id === member.id && replyTo === original.id)!;
     assert.equal(posted.status, null);
-    assert.deepEqual(posted.to, tail ? ['owner'] : []);
+    assert.deepEqual(posted.to, ['owner']);
     assert.deepEqual(posted.read, [original.id]);
     const later = t.a2a.send({ topicId, from: { kind: 'member', id: 'owner' }, content: '@pat 再读一条', targets: [member.id], replyTo: original.id }).message;
     assert.equal((await tool('message_get', { ids: [later.id] })).isError, false);

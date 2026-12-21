@@ -288,7 +288,7 @@ test('ACP refuses append locally while a permission request is pending and deliv
   assert.equal(t.messages.get(turn1!.replyId)!.content, 'permission: once');
   assert.equal(turn2!.status, 'completed');
   assert.deepEqual(t.messages.get(turn2!.replyId)!.read, [followUp.id]);
-  assert.equal(t.a2a.unread(topic).length, 0);
+  assert.equal(t.a2a.unread(topic).filter((u) => u.memberId !== 'owner').length, 0);
 });
 
 test('agy append refused by client RPC error keeps message unread, preserves primary turn completion and @ dispatch', async (test) => {
@@ -326,7 +326,7 @@ test('agy append refused by client RPC error keeps message unread, preserves pri
 
   assert.equal(turn2!.status, 'completed');
   assert.deepEqual(t.messages.get(turn2!.replyId)!.read, [followUp.id]);
-  assert.equal(t.a2a.unread(topic).length, 0);
+  assert.equal(t.a2a.unread(topic).filter((u) => u.memberId !== 'owner').length, 0);
 });
 
 test('agy recovers from a refused append and accepts a later append within the same turn', async (test) => {

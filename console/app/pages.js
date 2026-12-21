@@ -133,6 +133,139 @@ function hlReadMessage(topicId, mid) {
   if (!topicId || !mid) return Promise.resolve(false);
   return hlFetch('POST', '/api/topics/' + topicId + '/read', { messageId: mid }).catch(hlFail);
 }
+/* Keep owner-unread floor replies visible for the rest of this visit once marked read so reading never collapses a floor under the viewport. */
+function hlKeepReadFloorReplies(t, prevUnread, nextUnread) {
+  if (!t || !prevUnread?.length) return;
+  const remaining = new Set();
+  for (const u of (nextUnread || [])) {
+    if (u.memberId === HL.owner.id) remaining.add(u.messageId);
+  }
+  const byId = new Map((t.messages || []).map(function (m) { return [m.id, m]; }));
+  for (const u of prevUnread) {
+    if (u.memberId !== HL.owner.id || remaining.has(u.messageId)) continue;
+    const m = byId.get(u.messageId);
+    if (!m) continue;
+    const floorHead = m.thread && m.thread !== m.id ? m.thread : null;
+    if (!floorHead || t.openFloors?.has(floorHead) || t.closedFloors?.has(floorHead)) continue;
+    const revealed = t.revealedFloors ??= new Map();
+    let set = revealed.get(floorHead);
+    if (!set) { set = new Set(); revealed.set(floorHead, set); }
+    set.add(m.id);
+  }
+}
+/* Viewport dwell-to-read: when the owner views ordinary addressed messages in the active stream, mark them read via
+   channel.read without ever touching pending interactive cards (which require explicit handling). */
+const HL_VIEWPORT_READ_DWELL_MS = 800;
+const HL_VIEWPORT_READ_BATCH_MS = 50;
+const HL_VIEWPORT_WHEEL_GRACE_MS = 3000;
+const HL_VIEWPORT_TIMERS = new Map();
+const HL_VIEWPORT_INFLIGHT = new Map();
+const HL_VIEWPORT_BATCH = new Map();
+let HL_VIEWPORT_BATCH_TIMER = null;
+let HL_VIEWPORT_WHEEL_UNTIL = 0;
+let HL_VIEWPORT_WHEEL_TIMER = null;
+function hlViewportReadCancelAll() {
+  for (const timer of HL_VIEWPORT_TIMERS.values()) clearTimeout(timer);
+  HL_VIEWPORT_TIMERS.clear();
+}
+function hlViewportReadActive(t) {
+  if (!t || typeof hlStreamVisible !== 'function' || !hlStreamVisible(t.id)) return false;
+  if (HL_JUMP?.topic === t || HL_READING_STREAM?.restoring) return false;
+  const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  return focused || Date.now() < HL_VIEWPORT_WHEEL_UNTIL;
+}
+function hlViewportReadMids() {
+  return typeof ENGINE_PARTS !== 'undefined' && typeof ENGINE_PARTS.streamReadable === 'function'
+    ? ENGINE_PARTS.streamReadable() : null;
+}
+function hlViewportReadCandidate(t, mid) {
+  if (!t || !mid || !t.unread?.some(function (u) { return u.memberId === HL.owner.id && u.messageId === mid; })) return false;
+  const m = t.messages?.find(function (x) { return x.id === mid; }) || t.live?.[mid];
+  if (!m) return false;
+  if (typeof hlPartNeedsOwner === 'function' && hlPartNeedsOwner(m)) return false;
+  return true;
+}
+function hlViewportReadFlush() {
+  HL_VIEWPORT_BATCH_TIMER = null;
+  for (const [topicId, set] of Array.from(HL_VIEWPORT_BATCH.entries())) {
+    HL_VIEWPORT_BATCH.delete(topicId);
+    const ids = Array.from(set);
+    if (!ids.length) continue;
+    let inflight = HL_VIEWPORT_INFLIGHT.get(topicId);
+    if (!inflight) { inflight = new Set(); HL_VIEWPORT_INFLIGHT.set(topicId, inflight); }
+    const sendIds = ids.filter(function (id) { return !inflight.has(id); });
+    if (!sendIds.length) continue;
+    sendIds.forEach(function (id) { inflight.add(id); });
+    const release = function () {
+      sendIds.forEach(function (id) { inflight.delete(id); });
+      if (!inflight.size) HL_VIEWPORT_INFLIGHT.delete(topicId);
+    };
+    hlFetch('POST', '/api/topics/' + topicId + '/read', { messageId: sendIds }).then(function () {
+      release();
+      hlViewportReadSync();
+    }, function () {
+      release();
+    });
+  }
+}
+function hlViewportReadQueue(topicId, mid) {
+  let set = HL_VIEWPORT_BATCH.get(topicId);
+  if (!set) { set = new Set(); HL_VIEWPORT_BATCH.set(topicId, set); }
+  set.add(mid);
+  if (!HL_VIEWPORT_BATCH_TIMER) HL_VIEWPORT_BATCH_TIMER = setTimeout(hlViewportReadFlush, HL_VIEWPORT_READ_BATCH_MS);
+}
+function hlViewportReadSync() {
+  const t = HL.topic;
+  if (!hlViewportReadActive(t)) { hlViewportReadCancelAll(); return; }
+  const readable = hlViewportReadMids();
+  if (!readable?.size || !t.unread?.length) { hlViewportReadCancelAll(); return; }
+  const inflight = HL_VIEWPORT_INFLIGHT.get(t.id);
+  const wanted = new Set();
+  for (const u of t.unread) {
+    if (u.memberId !== HL.owner.id) continue;
+    const mid = u.messageId;
+    if (!readable.has(mid) || inflight?.has(mid)) continue;
+    if (!hlViewportReadCandidate(t, mid)) continue;
+    wanted.add(t.id + '\0' + mid);
+  }
+  for (const [key, timer] of Array.from(HL_VIEWPORT_TIMERS.entries())) {
+    if (!wanted.has(key)) { clearTimeout(timer); HL_VIEWPORT_TIMERS.delete(key); }
+  }
+  for (const key of wanted) {
+    if (HL_VIEWPORT_TIMERS.has(key)) continue;
+    const sep = key.indexOf('\0'), topicId = key.slice(0, sep), mid = key.slice(sep + 1);
+    const timer = setTimeout(function () {
+      HL_VIEWPORT_TIMERS.delete(key);
+      const cur = HL.topic;
+      if (!cur || cur.id !== topicId || !hlViewportReadActive(cur)) return;
+      if (!hlViewportReadMids()?.has(mid) || !hlViewportReadCandidate(cur, mid)) return;
+      hlViewportReadQueue(topicId, mid);
+    }, HL_VIEWPORT_READ_DWELL_MS);
+    HL_VIEWPORT_TIMERS.set(key, timer);
+  }
+}
+if (typeof ENGINE_PARTS !== 'undefined') ENGINE_PARTS.onStreamReadable = function () { hlViewportReadSync(); };
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('blur', hlViewportReadCancelAll);
+  window.addEventListener('focus', hlViewportReadSync);
+}
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') hlViewportReadCancelAll();
+    else hlViewportReadSync();
+  });
+  document.addEventListener('wheel', function (e) {
+    if (!e.target?.closest?.('#stream')) return;
+    HL_VIEWPORT_WHEEL_UNTIL = Date.now() + HL_VIEWPORT_WHEEL_GRACE_MS;
+    if (HL_VIEWPORT_WHEEL_TIMER) clearTimeout(HL_VIEWPORT_WHEEL_TIMER);
+    HL_VIEWPORT_WHEEL_TIMER = setTimeout(function () {
+      HL_VIEWPORT_WHEEL_TIMER = null;
+      hlViewportReadSync();
+    }, HL_VIEWPORT_WHEEL_GRACE_MS);
+    hlViewportReadSync();
+  }, { capture: true, passive: true });
+}
+onRender(hlViewportReadSync);
 A.hlAttentionGo = function (d) {
   return hlOpen(d.a, function () {
     if (d.mid) hlReadMessage(d.topic, d.mid);
@@ -3533,6 +3666,7 @@ function hlJumpUnavailable(job, status) {
   if (job.unavailable) { job.unavailable(); return; }
   const deleted = status ? status === 'deleted' : HL_DELETED.has(job.mid);
   toast(tc(deleted ? 'hl.msg.toastDeleted' : 'hl.msg.toastMissing'));
+  hlViewportReadSync();
 }
 onRender(function () {
   const job = HL_JUMP;
@@ -3550,10 +3684,12 @@ onRender(function () {
       if (found) {
         HL_JUMP = null;
         job.after?.(element);
+        hlViewportReadSync();
       }
       else {
         if (job.off == null) hlClearMessageAddress();
         hlJumpUnavailable(job);
+        hlViewportReadSync();
       }
     }, 0, { instant: job.instant, off: job.off });
   });
@@ -3635,7 +3771,7 @@ async function hlJumpToMessage(t, mid, opts) {
   } catch (e) {
     if (hlJumpCurrent(job)) {
       if (job.off != null) hlJumpUnavailable(job);
-      else { HL_JUMP = null; hlFail(e); }
+      else { HL_JUMP = null; hlFail(e); hlViewportReadSync(); }
     }
   }
 }
@@ -3692,11 +3828,11 @@ onRender(function () {
   queueMicrotask(function () {
     if (!visit.restoring || HL_READING_STREAM !== visit || HL.topic !== topic) return;
     /* The explicit destination is set by the navigation callback after its first paint. */
-    if (HL_JUMP?.topic === topic || topic.addressMid) { visit.restoring = false; return; }
+    if (HL_JUMP?.topic === topic || topic.addressMid) { visit.restoring = false; hlViewportReadSync(); return; }
     const at = store.get(hlReadingStreamKey(topic.id), null);
-    const latest = function () { streamScrollTo(null); visit.restoring = false; };
+    const latest = function () { streamScrollTo(null); visit.restoring = false; hlViewportReadSync(); };
     if (!at?.mid || !Number.isFinite(at.off)) return latest();
-    hlJumpToMessage(topic, at.mid, { off: at.off, after: function () { visit.restoring = false; }, unavailable: latest });
+    hlJumpToMessage(topic, at.mid, { off: at.off, after: function () { visit.restoring = false; hlViewportReadSync(); }, unavailable: latest });
   });
 });
 function hlCancelReadingRestore(e) {
@@ -3709,6 +3845,7 @@ function hlCancelReadingRestore(e) {
   }
   visit.restoring = false;
   if (HL_JUMP?.off != null && HL_JUMP.topic === visit.topic) hlCancelMessageJump();
+  hlViewportReadSync();
 }
 ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(function (type) {
   document.addEventListener(type, hlCancelReadingRestore, { capture: true, passive: true });

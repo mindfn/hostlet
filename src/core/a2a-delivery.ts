@@ -428,13 +428,19 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const scope = batch[0]!.visibility;
     const measure = ctx.when('turnBlocks')?.(topicId, members.get(memberId)!, scope, batch.length);
     const reader = messages.forMember(memberId);
-    return deliveryWindow(batch, candidates, start, config.get<number>('settings', 'a2a.inputBudget'),
+    return deliveryWindow(batch, candidates, config.get<number>('settings', 'a2a.inputBudget'),
       (m, kind, lookup) => {
         const input = kind === 'request' ? waits.input(m, memberId) : m;
         return measure ? measure(input, kind, lookup) : [...withExcerpts(input, input.content)].length + 2;
       }, (id) => {
         const m = reader.get(id);
-        return m?.topicId === topicId && visibleInTurn(m.visibility, memberId, scope) ? m : undefined;
+        if (!m || m.topicId !== topicId || m.seq === null || !visibleInTurn(m.visibility, memberId, scope)) return undefined;
+        if (m.seq > start) {
+          // Never reclassify pending/directed work for this member or another recipient's operational notice as context.
+          if (m.to.includes(memberId)) return undefined;
+          if (m.to.length && isOperationalNotice(m) && !(m.from.kind === 'member' && members.get(m.from.id)?.needsHandling)) return undefined;
+        }
+        return m;
       });
   };
 
@@ -825,6 +831,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const targets = replyScope && visibility === 'shadow' ? explicit?.filter((id) => replyScope.includes(id)) : explicit;
     const { to, note: routingNote } = sendRecipients(topic, { ...input, targets }, visibility, !!source,
       findNext ? () => conversationTargets(topic, from, content, answered, quote !== undefined) : undefined);
+    if (agent && !source && !quote && given === undefined && !to.length && content.trim()
+      && answersOwner(from.id, answered ? [answered.id] : [], floor, visibility, parts)) {
+      to.push(OWNER_ID);
+    }
     const note = routingNote ?? (person && !to.length && given?.length !== 0 ? '没有可投递的成员。请先添加成员，或从 @ 菜单选择成员。' : undefined);
     // An unquoted message counts from the turn running in the topic the agent says it in.
     const relayDepth = agent || returning ? handOver(live, to, replyTo) : undefined;
@@ -930,6 +940,29 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   let handoffs!: ReturnType<typeof blockedHandoffs>;
 
+  /**
+   * Whether an agent reply without explicit recipients answers the owner:
+   * either one of the messages it directly answers is from the owner, or it lands in a floor
+   * started by the owner where this member was addressed on the floor head.
+   */
+  const answersOwner = (
+    senderId: string,
+    answeredIds: readonly string[],
+    floorId: string | undefined,
+    visibility: Message['visibility'],
+    parts?: readonly Part[],
+  ): boolean => {
+    if (visibility === 'shadow' || !visibleTo(visibility, OWNER_ID)) return false;
+    if (parts?.some((part) => part.type === 'card' && part.state === 'pending')) return false;
+    if (answeredIds.some((id) => {
+      const m = messages.stored(id);
+      return m?.from.kind === 'member' && m.from.id === OWNER_ID;
+    })) return true;
+    if (!floorId) return false;
+    const head = messages.stored(floorId, { includeDeleted: true });
+    return head?.from.kind === 'member' && head.from.id === OWNER_ID && head.to.includes(senderId);
+  };
+
   const kernelHooks: TurnKernelHooks = {
     resolveReplyRelay(live, { outcome, text, fullyClaimed, visibility, previous }) {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
@@ -947,6 +980,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
         (id) => id !== live.memberId && usable(id) && here(id)) : [];
       to = to.filter((id) => visibleTo(visibility, id));
+      if (canRelay && !to.length && answersOwner(live.memberId, live.read, live.thread, visibility, live.parts)) {
+        to = [OWNER_ID];
+      }
       const handover = handOver(live, to, live.replyTo);
       const tooDeep = handover.tooDeep;
       const intended = to;

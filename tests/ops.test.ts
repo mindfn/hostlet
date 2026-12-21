@@ -623,7 +623,7 @@ test('channel, instances and files declare the console routes and member access'
   assert.match(conflict.text, /sessionId.*withoutSession/);
   t.host.runtime.get('store').db.prepare('UPDATE a2a_turns SET session_id = NULL WHERE id = ?').run(completed!.id);
   assert.deepEqual(await read('channel.turns', { ...turnQuery, withoutSession: true }), [{ ...turns[0], sessionId: null }]);
-  assert.deepEqual((await read('channel.inbox')).map((item: { messageId: string }) => item.messageId), [local.id]);
+  assert.deepEqual((await read('channel.inbox')).map((item: { messageId: string }) => item.messageId), [local.id, completed!.replyId]);
   assert.deepEqual((await read('channel.notices')).map((item: { id: string }) => item.id), [notice.id]);
   for (const name of ['files.dirs', 'files.roots', 'files.reveal', 'files.preview_source', 'channel.send', 'instances.stop']) {
     const refused = await invoke(name);

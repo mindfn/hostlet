@@ -312,7 +312,7 @@ test('restart: a stalled hold saves new messages, exposes the exact blockers and
   await until(() => asked() === 1, 'the host goes once nothing runs', 15_000);
   await t.close(true);
   const back = await testHost(t.home);
-  await until(() => back.a2a.unread(two.id).length === 0 && back.history(two.id).some((line) => line.startsWith('bob: ')), 'the message is delivered after restarting');
+  await until(() => back.a2a.unread(two.id).every((u) => u.memberId === 'owner') && back.history(two.id).some((line) => line.startsWith('bob: ')), 'the message is delivered after restarting');
   await back.close();
 });
 

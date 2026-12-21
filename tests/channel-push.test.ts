@@ -21,6 +21,12 @@ test('a topic\'s unread messages, queued retries and running turns\' cursors are
 
   t.a2a.hold(false);
   await until(() => t.a2a.live(topic.id).length === 0 && t.a2a.turns(topic.id).length === 1, 'the turn to end');
+  const reply = t.messages.page(topic.id).at(-1)!;
+  await until(() => {
+    const items = last('channel.unread')?.items as Array<{ memberId: string; messageId: string }> | undefined;
+    return items?.length === 1 && items[0]?.memberId === 'owner' && items[0]?.messageId === reply.id;
+  }, 'the owner reply unread to be pushed');
+  t.a2a.markRead(topic.id, 'owner', reply.id);
   await until(() => last('channel.unread')?.items.length === 0, 'the read to be pushed');
   const now = await state();
   assert.deepEqual(last('channel.unread')!.items, now.unread);

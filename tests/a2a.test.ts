@@ -87,7 +87,7 @@ test('people select recipients with marked mentions and bare handles follow the 
   const before = bobTurns();
   t.say(topic.id, `${mention('ann')} go\n!say 我看完了，可以问问 (at)bob`);
   await until(idle, 'ann to reply');
-  assert.deepEqual(t.messages.page(topic.id, { limit: 50 }).at(-1)!.to, [], 'a member that mentions another in the middle of a sentence hands nothing over');
+  assert.deepEqual(t.messages.page(topic.id, { limit: 50 }).at(-1)!.to, ['owner'], 'a member that mentions another in the middle of a sentence hands nothing over to that peer and answers the owner');
   assert.deepEqual(t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '顺便说一句，这是 @bob 提过的' }).targets, [], 'nor with a message of its own');
   assert.deepEqual(t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: '提醒：@bob 提过的那件事' }).targets, [], 'nor does a plugin');
   await until(idle, 'nothing to start');
@@ -527,7 +527,7 @@ test('waiting messages are delivered only while the member is on the topic list'
     const ping = t.say(id, `${mention('bob')} check the queue`).message;
     await until(() => t.messages.page(id).some((m) => m.replyTo === ping.id), 'Bob to reply while Ann is out of scope');
     assert.equal(t.a2a.turns(id, { memberId: a.id }).length, completedByAnn);
-    assert.deepEqual(t.a2a.unread(id), [{ messageId: waiting.id, memberId: a.id, from: waiting.from }]);
+    assert.deepEqual(t.a2a.unread(id).filter((u) => u.memberId !== 'owner'), [{ messageId: waiting.id, memberId: a.id, from: waiting.from }]);
     assert.deepEqual(t.messages.get(waiting.id)?.to, [a.id]);
 
     t.topics.update(id, { members: allowed });
@@ -847,7 +847,7 @@ test('read now: the running turn is interrupted and the member reads everything 
   const lines = t.history(topic.id);
   assert.equal(lines.length, 5, 'the canceled input and two waiting inputs are handed over together');
   assert.deepEqual(t.a2a.turns(topic.id)[0]!.trace?.delivered[0], start.id);
-  assert.equal(t.a2a.pending({ topicId: topic.id }).length, 0);
+  assert.equal(t.a2a.pending({ topicId: topic.id, memberId: p.id }).length, 0);
   assert.match(lines[3]!, /^pat\(canceled\)/);
   assert.match(lines[4]!, /^pat: /);
   await t.close();
@@ -1123,7 +1123,12 @@ test('the owner reads the channel and addresses inbox messages independently', a
 
   t.say(topic.id, `${mention('ann')} 知道了`);
   await until(idle, 'ann to reply again');
-  assert.deepEqual(pending(), [inbox.messageId], 'a new conversation message consumes no addressed receipt');
+  const reply2 = t.messages.page(topic.id).at(-1)!;
+  assert.deepEqual(reply2.to, ['owner'], 'a direct reply to the owner marks itself unread for the owner');
+  assert.deepEqual(pending(), [inbox.messageId, reply2.id], 'a new conversation message consumes no addressed receipt and the direct reply also waits');
+  assert.equal(t.inbox('owner').find((item) => item.messageId === reply2.id)?.mentioned, false, 'a direct reply without @me is not counted as an explicit mention');
+  assert.ok((await read(topic.id, reply2.id)).ok);
+  assert.deepEqual(pending(), [inbox.messageId]);
 
   t.config.set('settings', 'owner.handle', 'boss');
   t.say(topic.id, `${mention('ann')}\n!say @boss 再问一次`);
@@ -1293,12 +1298,12 @@ test('read or unread is kept per message and per member; the position only says 
   // bob has never been here. Forty messages go by that are not for him, one early on that is.
   const forBob = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '@bob 早先留给你的一句' });
   await until(idle, 'bob to read it');
-  assert.deepEqual(t.a2a.unread(topic.id), [], 'read once handed over');
+  assert.deepEqual(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner'), [], 'read once handed over');
   const sys = { kind: 'system' as const, id: 'test' };
   for (let i = 1; i <= 40; i++) t.messages.publish({ topicId: topic.id, from: sys, content: `路过的第 ${i} 条` });
   t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '给 bob 的，夹在中间', to: [b.id] });
   for (let i = 41; i <= 50; i++) t.messages.publish({ topicId: topic.id, from: sys, content: `路过的第 ${i} 条` });
-  assert.deepEqual(t.a2a.unread(topic.id).map((u) => u.memberId), [b.id], 'what is addressed to him is unread whatever else went by');
+  assert.deepEqual(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner').map((u) => u.memberId), [b.id], 'what is addressed to him is unread whatever else went by');
   t.say(topic.id, `${mention('bob')} 现在看一下`);
   await until(idle, 'bob to answer');
   const input = t.a2a.turns(topic.id).filter((turn) => turn.memberId === b.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
@@ -1306,7 +1311,7 @@ test('read or unread is kept per message and per member; the position only says 
   assert.match(input, /路过的第 50 条/, 'with the last few of the rest');
   assert.doesNotMatch(input, /路过的第 7 条/, 'not all fifty');
   assert.match(input, /共 \d+ 条未读没有展开[\s\S]*topic_read/, 'and he is told how many were left out and how to read them');
-  assert.deepEqual(t.a2a.unread(topic.id), [], 'what was handed over is read');
+  assert.deepEqual(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner'), [], 'what was handed over is read');
   assert.ok(forBob.message.seq);
 
   // The next turn starts from the newest: what was left out is not handed over later either.
@@ -1335,7 +1340,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   assert.deepEqual([inFloor.thread, inFloor.to], [asked.id, [b.id]], 'woken in the floor, ann answers in the floor');
   assert.equal(reply(inFloor.id).thread, asked.id, 'and so does bob, whom her answer there woke');
   const told = t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id)!.inputText;
-  assert.match(told, new RegExp(`\\[给你的消息\\]\\ntopic_read\\(thread=${under.message.id}\\)\\n↳ [^\\n]*@ann go\\n  ↳ Ann [^\\n]*\\n    ① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
+  assert.match(told, new RegExp(`\\[给你的消息\\]\\ntopic_read\\(thread=${under.message.id}\\)\\n↳ [^\\n]*@ann go\\n  ↳ →用户 Ann [^\\n]*\\n    ① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
 
   // A floor is flat: under a message that is in one is in the same one.
   assert.equal(t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 再问`, replyTo: inFloor.id }).message.thread, asked.id);
@@ -1350,7 +1355,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   // What a member says by itself (the tool) is where the message it answers is; answering nothing, on the main line.
   const say = (content: string, replyTo?: string) => t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: b.id }, content, ...(replyTo ? { replyTo } : {}) });
   const back = say('楼里答你', under.message.id);
-  assert.deepEqual([back.message.thread, back.message.replyTo, back.targets], [asked.id, under.message.id, []]);
+  assert.deepEqual([back.message.thread, back.message.replyTo, back.targets], [asked.id, under.message.id, ['owner']]);
   assert.equal(say('继续答这一条', asked.id).message.thread, asked.id);
   assert.equal(say('另一件事').message.thread, null);
   const elsewhere = t.topics.create({ title: 'elsewhere' });
@@ -1401,7 +1406,7 @@ test('a turn says which messages it read, while it runs and on its reply once it
   t.a2a.markRead(topic.id, p.id, later.id);
   t.a2a.markRead(topic.id, p.id, later.id);
   assert.equal(t.a2a.live(topic.id)[0]!.read.filter((id) => id === later.id).length, 0);
-  assert.deepEqual(t.a2a.unread(topic.id), [], 'the receipt itself is still settled');
+  assert.deepEqual(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner'), [], 'the receipt itself is still settled');
   const sameFloor = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '@pat same floor', replyTo: patStart.id }).message;
   t.a2a.markRead(topic.id, p.id, sameFloor.id);
   assert.deepEqual(t.a2a.live(topic.id)[0]!.delivered, [patStart.id], 'a receipt alone cannot manufacture an accepted append');
@@ -2474,4 +2479,83 @@ test('main-line partial replay keeps original floor anchor and defer hint when o
   await until(() => calls.length === 4, 'deferred m2 wakes on its own turn');
   calls[3]!.finish('completed', 'm2 handled');
   await until(() => lab.a2a.live(topic.id).length === 0, 'all settled');
+});
+
+test('agent replies answering the owner auto-address the owner while preserving explicit mentions, delegation, targets:[], and card isolation', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { a, b, topic, idle } = setup(t);
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const mentionsBadge = () => Number(t.topics.status.snapshot().operations
+    .find((op) => op.path.at(-1) === topic.id)?.values.mentions ?? 0);
+
+  // 1. Direct reply to owner without @me: auto-addressed to owner with mentioned=false (no @me badge).
+  const asked = t.say(topic.id, `${mention('ann')} 帮我查一下\n!say 查完了，没有问题`).message;
+  await until(idle, 'ann to answer owner');
+  const reply = t.messages.page(topic.id).find((m) => m.replyTo === asked.id)!;
+  assert.deepEqual(reply.to, ['owner']);
+  const [entry] = t.inbox('owner');
+  assert.equal(entry?.messageId, reply.id);
+  assert.equal(entry?.mentioned, false);
+  assert.equal(mentionsBadge(), 0, 'plain reply to owner does not light up the @me mention badge');
+
+  // 2. Explicit @me lights up mentions badge; delegation to another peer does not auto-add owner.
+  const delegated = t.say(topic.id, `${mention('ann')} 转交给 Bob\n!say (at)bob 请接手`).message;
+  await until(idle, 'ann to delegate and bob to reply');
+  const delegateMsg = t.messages.page(topic.id).find((m) => m.replyTo === delegated.id)!;
+  assert.deepEqual(delegateMsg.to, [b.id], 'handing over to another member does not auto-add owner');
+  const bobReply = t.messages.page(topic.id).find((m) => m.from.id === b.id && m.replyTo === delegateMsg.id)!;
+  assert.deepEqual(bobReply.to, [], 'a peer not addressed on the owner floor head does not auto-add owner');
+
+  // 3. Separate post_message(replyTo) answering owner: omitted targets auto-adds owner, explicit targets:[] stays empty,
+  // and a pending card without explicit targets never becomes an owner pending card automatically.
+  const directPost = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, replyTo: asked.id, content: '单独补充一句' });
+  assert.deepEqual(directPost.targets, ['owner']);
+  const fyiPost = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, replyTo: asked.id, content: '仅留档', targets: [] });
+  assert.deepEqual(fyiPost.targets, []);
+  const nonOwnerCard = t.a2a.send({
+    topicId: topic.id,
+    from: { kind: 'member', id: a.id },
+    replyTo: asked.id,
+    content: '一张不给机主的待答卡',
+    parts: [{ type: 'card', kind: 'choice', title: '不给机主', state: 'pending', rev: 0, options: [{ id: '1', label: 'A' }] }],
+  });
+  assert.deepEqual(nonOwnerCard.targets, [], 'a pending card without explicit targets is never auto-addressed to owner');
+  assert.equal(t.host.runtime.get('cards').pending({ topicId: topic.id }).some((m) => m.id === nonOwnerCard.message.id && m.to.includes('owner')), false);
+
+  // 4. Explicit @me still sets mentioned=true and increments mentions badge.
+  t.say(topic.id, `${mention('ann')}\n!say @me 请你拍板`);
+  await until(idle, 'ann to mention owner');
+  assert.equal(mentionsBadge(), 1);
+  assert.ok(t.inbox('owner').some((item) => item.mentioned === true));
+  assert.equal(t.a2a.send({ topicId: topic.id, from: owner, content: '看完了', replyTo: reply.id, targets: [] }).message.replyTo, reply.id);
+});
+
+test('channel.read marks single or batched messageIds atomically and rejects invalid batches with 404', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { a, topic } = setup(t);
+  const other = t.topics.create({ title: 'Other' });
+  const m1 = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '第一条', targets: ['owner'] }).message;
+  const m2 = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '第二条', targets: ['owner'] }).message;
+  const hidden = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '私密', to: [a.id], visibility: [a.id] });
+  const foreign = t.a2a.send({ topicId: other.id, from: { kind: 'member', id: a.id }, content: '外题', targets: ['owner'] }).message;
+  const read = (body: unknown) => fetch(`${t.host.url}/api/topics/${topic.id}/read`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const pending = () => t.inbox('owner').filter((item) => item.topicId === topic.id).map((item) => item.messageId);
+
+  const beforeCursor = t.a2a.unreadCount(topic.id, 'owner');
+  assert.equal((await read({ messageId: [] })).status, 200);
+  assert.deepEqual(pending(), [m1.id, m2.id]);
+  assert.equal(t.a2a.unreadCount(topic.id, 'owner'), beforeCursor, 'empty batch leaves cursor untouched');
+
+  assert.equal((await read({ messageId: [m1.id, foreign.id] })).status, 404);
+  assert.equal((await read({ messageId: [m1.id, hidden.id] })).status, 404);
+  assert.equal((await read({ messageId: [m1.id, 'msg_missing'] })).status, 404);
+  assert.deepEqual(pending(), [m1.id, m2.id], 'invalid batch marks nothing read');
+
+  assert.equal((await read({ messageId: [m1.id, m2.id, m1.id] })).status, 200);
+  assert.deepEqual(pending(), [], 'valid batch marks all listed messages read at once');
+  assert.equal(t.a2a.unreadCount(topic.id, 'owner'), beforeCursor, 'batch read leaves channel cursor untouched');
 });
