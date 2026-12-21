@@ -20853,6 +20853,174 @@ test('placeKids moves only out-of-order nodes via LIS/moveBefore, patchKids keep
   assert.equal(res.removeCalls, 0, 'kept stream row does not mutate classList when arrive is absent');
 });
 
+test('patchSegs falls back to insertBefore when moveBefore is absent or parent is disconnected, and uses moveBefore when supported', () => {
+  const nav = consoleNav(true);
+  const res = JSON.parse(nav.run(`JSON.stringify((() => {
+    function makeParent(connected, withMoveBefore) {
+      const parent = {
+        nodeType: 1, tagName: 'DIV', isConnected: connected, childNodes: [],
+        get firstChild() { return this.childNodes[0] || null; },
+        ops: { moveBefore: 0, insertBefore: 0, remove: 0 },
+        _detach(n) {
+          const i = this.childNodes.indexOf(n);
+          if (i >= 0) this.childNodes.splice(i, 1);
+        },
+        insertBefore(n, ref) {
+          this.ops.insertBefore++;
+          if (n.parentNode) n.parentNode._detach(n);
+          n.parentNode = this;
+          const i = ref ? this.childNodes.indexOf(ref) : -1;
+          if (i >= 0) this.childNodes.splice(i, 0, n);
+          else this.childNodes.push(n);
+          this._relink();
+          return n;
+        },
+        _relink() {
+          for (let i = 0; i < this.childNodes.length; i++) {
+            this.childNodes[i].nextSibling = this.childNodes[i + 1] || null;
+          }
+        },
+      };
+      if (withMoveBefore) {
+        parent.moveBefore = function (n, ref) {
+          this.ops.moveBefore++;
+          const from = this.childNodes.indexOf(n);
+          if (from >= 0) this.childNodes.splice(from, 1);
+          const to = ref ? this.childNodes.indexOf(ref) : -1;
+          if (to >= 0) this.childNodes.splice(to, 0, n);
+          else this.childNodes.push(n);
+          this._relink();
+        };
+      }
+      return parent;
+    }
+    function attach(parent, node) {
+      node.parentNode = parent;
+      parent.childNodes.push(node);
+      parent._relink();
+      return node;
+    }
+    function makeMark(key, parent) {
+      return attach(parent, {
+        nodeType: 8, data: 'pk:' + key, parentNode: null, nextSibling: null,
+        _label: 'mark:' + key,
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.ops.remove++;
+            this.parentNode._detach(this);
+            this.parentNode._relink();
+            this.parentNode = null;
+          }
+        },
+      });
+    }
+    function makeEl(id, parent, tag = 'DIV') {
+      return attach(parent, {
+        nodeType: 1, tagName: tag, outerHTML: '<' + tag.toLowerCase() + ' data-id="' + id + '"></' + tag.toLowerCase() + '>',
+        parentNode: null, nextSibling: null, childNodes: [],
+        get children() { return this.childNodes.filter(c => c.nodeType === 1); },
+        get firstChild() { return this.childNodes[0] || null; },
+        _label: tag.toLowerCase() + ':' + id,
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.ops.remove++;
+            this.parentNode._detach(this);
+            this.parentNode._relink();
+            this.parentNode = null;
+          }
+        },
+      });
+    }
+    function makeText(text, parent) {
+      return attach(parent, {
+        nodeType: 3, textContent: text, parentNode: null, nextSibling: null,
+        _label: 'text:' + text,
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.ops.remove++;
+            this.parentNode._detach(this);
+            this.parentNode._relink();
+            this.parentNode = null;
+          }
+        },
+      });
+    }
+    function buildReorderCase(connected, withMoveBefore) {
+      const live = makeParent(connected, withMoveBefore);
+      makeMark('a', live); const elA = makeEl('a', live);
+      makeMark('b', live); const elB = makeEl('b', live); const txtB = makeText('tail', live);
+      makeMark('c', live); const elC = makeEl('c', live);
+      recordSegs(live);
+
+      const next = makeParent(false, false);
+      makeMark('b', next); makeEl('b', next); makeText('tail', next);
+      makeMark('c', next); makeEl('c', next);
+      makeMark('a', next); makeEl('a', next);
+
+      patchSegs(live, next);
+      return {
+        order: live.childNodes.map(n => n._label),
+        kept: [
+          live.childNodes.includes(elB),
+          live.childNodes.includes(txtB),
+          live.childNodes.includes(elC),
+          live.childNodes.includes(elA),
+        ],
+        ops: { ...live.ops },
+      };
+    }
+
+    // 1. iOS Safari / WebKit: connected parent without moveBefore falls back to insertBefore.
+    const noMoveBefore = buildReorderCase(true, false);
+    // 2. Modern browser: connected parent with moveBefore uses moveBefore without insertBefore.
+    const withMoveBefore = buildReorderCase(true, true);
+    // 3. Disconnected parent: never invokes moveBefore even if defined.
+    const disconnected = buildReorderCase(false, true);
+
+    // 4. Reorder + replace (shape change) + remove + add without moveBefore.
+    const mixedLive = makeParent(true, false);
+    makeMark('a', mixedLive); const keepA = makeEl('a', mixedLive);
+    makeMark('b', mixedLive); makeEl('b', mixedLive, 'DIV');
+    makeMark('drop', mixedLive); makeEl('drop', mixedLive);
+    recordSegs(mixedLive);
+
+    const mixedNext = makeParent(false, false);
+    makeMark('b', mixedNext); makeEl('b-new', mixedNext, 'SECTION');
+    makeMark('add', mixedNext); makeEl('add', mixedNext);
+    makeMark('a', mixedNext); makeEl('a', mixedNext);
+    patchSegs(mixedLive, mixedNext);
+    const mixed = {
+      order: mixedLive.childNodes.map(n => n._label),
+      keptA: mixedLive.childNodes.includes(keepA),
+      ops: { ...mixedLive.ops },
+    };
+
+    return { noMoveBefore, withMoveBefore, disconnected, mixed };
+  })())`) as string) as {
+    noMoveBefore: { order: string[]; kept: boolean[]; ops: { moveBefore: number; insertBefore: number; remove: number } };
+    withMoveBefore: { order: string[]; kept: boolean[]; ops: { moveBefore: number; insertBefore: number; remove: number } };
+    disconnected: { order: string[]; kept: boolean[]; ops: { moveBefore: number; insertBefore: number; remove: number } };
+    mixed: { order: string[]; keptA: boolean; ops: { moveBefore: number; insertBefore: number; remove: number } };
+  };
+
+  const expectedOrder = ['mark:b', 'div:b', 'text:tail', 'mark:c', 'div:c', 'mark:a', 'div:a'];
+  assert.deepEqual(res.noMoveBefore.order, expectedOrder);
+  assert.deepEqual(res.noMoveBefore.kept, [true, true, true, true]);
+  assert.deepEqual(res.noMoveBefore.ops, { moveBefore: 0, insertBefore: 5, remove: 0 });
+
+  assert.deepEqual(res.withMoveBefore.order, expectedOrder);
+  assert.deepEqual(res.withMoveBefore.kept, [true, true, true, true]);
+  assert.deepEqual(res.withMoveBefore.ops, { moveBefore: 5, insertBefore: 0, remove: 0 });
+
+  assert.deepEqual(res.disconnected.order, expectedOrder);
+  assert.deepEqual(res.disconnected.kept, [true, true, true, true]);
+  assert.deepEqual(res.disconnected.ops, { moveBefore: 0, insertBefore: 5, remove: 0 });
+
+  assert.deepEqual(res.mixed.order, ['mark:b', 'section:b-new', 'mark:add', 'div:add', 'mark:a', 'div:a']);
+  assert.equal(res.mixed.keptA, true);
+  assert.equal(res.mixed.ops.moveBefore, 0);
+});
+
 test('CT_DRAW.rail, CT_DRAW.nav, and panelHtml wsHead redraw via renderLocal instead of falling back to renderAll', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'pdl/library/shell.js');

@@ -528,6 +528,14 @@ function patchKids(live, next) {
   placeKids(live, plan.concat(spots));
   return true;
 }
+/* 已在文档内的同父节点优先用 moveBefore 原子挪位，不支持 moveBefore（如 iOS Safari / WebKit）或未挂载时回退 insertBefore */
+function moveNodeBefore(live, node, anchor) {
+  if (live.isConnected && typeof live.moveBefore === 'function' && node.parentNode === live && (node.nodeType === 1 || node.nodeType === 3 || node.nodeType === 8)) {
+    live.moveBefore(node, anchor);
+  } else {
+    live.insertBefore(node, anchor);
+  }
+}
 /* 按定好的顺序摆孩子（引擎和自己管孩子的组件共用）：先拿掉不用的，再按最长递增子序列只挪真正变位的节点；
    已在文档内的同父节点优先用 moveBefore 原子挪位（不拆离文档，避免打断合成层与动效） */
 function placeKids(live, plan) {
@@ -564,16 +572,12 @@ function placeKids(live, plan) {
     }
     for (let k = tails[tails.length - 1]; k >= 0; k = prev[k]) stay.add(existing[k].node);
   }
-  const canMove = !!(live.isConnected && typeof live.moveBefore === 'function');
   let anchor = null;
   for (let i = plan.length - 1; i >= 0; i--) {
     const n = plan[i];
     if (!stay.has(n)) {
       if (pos.has(n)) {
-        if (n.nextSibling !== anchor) {
-          if (canMove && n.parentNode === live && (n.nodeType === 1 || n.nodeType === 3 || n.nodeType === 8)) live.moveBefore(n, anchor);
-          else live.insertBefore(n, anchor);
-        }
+        if (n.nextSibling !== anchor) moveNodeBefore(live, n, anchor);
       } else {
         live.insertBefore(n, anchor);
       }
@@ -591,7 +595,7 @@ function sameShape(a, b) {
   }
   return true;
 }
-/* 按标记切开的几段：没变的留着节点，变了的就地改或整段换；顺序变了只挪节点（moveBefore，不离开文档） */
+/* 按标记切开的几段：没变的留着节点，变了的就地改或整段换；顺序变了只挪节点（优先 moveBefore，不支持时回退 insertBefore） */
 function patchSegs(live, next) {
   const olds = groupsOf(live), news = groupsOf(next), by = {}, want = {};
   olds.forEach(function (s) { by[s.key] = s; });
@@ -600,7 +604,7 @@ function patchSegs(live, next) {
   let cursor = null;
   news.forEach(function (s) {
     const sig = segHtml(s.nodes), old = by[s.key], anchor = cursor ? cursor.nextSibling : live.firstChild;
-    if (old && old.mark !== anchor) { live.moveBefore(old.mark, anchor); old.nodes.forEach(function (n) { live.moveBefore(n, anchor); }); }
+    if (old && old.mark !== anchor) { moveNodeBefore(live, old.mark, anchor); old.nodes.forEach(function (n) { moveNodeBefore(live, n, anchor); }); }
     if (old && SEG.get(old.mark) === sig && sameShape(old.nodes, s.nodes)) {   /* 这一段和上次画的一样：节点整个留着 */
       cursor = old.nodes[old.nodes.length - 1] || old.mark;
       return;
