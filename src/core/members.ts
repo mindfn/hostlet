@@ -174,24 +174,6 @@ function buildOptionPolicy(allFields: readonly ConfigField[]): OptionPolicy {
   return policy;
 }
 
-function compactObservedFields(fields: readonly ConfigField[]): ConfigField[] {
-  const rank = (field: ConfigField) => field.visibility === 'private' ? 2 : field.kind === 'secret' ? 1 : 0;
-  const byKey = new Map<string, ConfigField>();
-  for (const field of fields) {
-    if (!field?.key || forbiddenObjectKeys.has(field.key)) continue;
-    const compact: ConfigField = {
-      key: field.key,
-      kind: field.kind,
-      ...(field.visibility !== undefined ? { visibility: field.visibility } : {}),
-      ...(field.kind === 'secret' && field.label !== undefined ? { label: field.label } : {}),
-      ...(field.kind === 'secret' && field.description !== undefined ? { description: field.description } : {}),
-    };
-    const prev = byKey.get(field.key);
-    if (!prev || rank(compact) > rank(prev)) byKey.set(field.key, compact);
-  }
-  return [...byKey.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, field]) => field);
-}
-
 function filterPublicOptions(options: Record<string, unknown>, policy: OptionPolicy): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(options)) {
@@ -218,8 +200,11 @@ function formatOptionsText(options: Record<string, unknown>): string {
 
 /** Host-internal member helpers shared with core modules (instances, storage); not exported through hostlet/sdk. */
 export interface MembersInternal {
-  observeAdapterOptions(adapter: string, adapterImpl: Adapter, fields: readonly ConfigField[]): void;
-  publicOptions(adapter: string, options: Record<string, unknown>): Promise<Record<string, unknown>>;
+  setObservedOptionsReader(
+    reader: ((adapterName: string, adapter: Adapter, keyId: string) => readonly ConfigField[] | undefined) | undefined,
+  ): void;
+  syncOptionProjection(): void;
+  publicOptions(adapter: string, options: Record<string, unknown>, keyId?: string): Promise<Record<string, unknown>>;
 }
 
 const membersInternals = new WeakMap<Members, MembersInternal>();
@@ -593,7 +578,8 @@ export function membersPlugin(home: Home): Plugin {
       }
       return labels;
     });
-    const observedAdapterOptions = new Map<string, { adapter: Adapter; fields: ConfigField[] }>();
+    let observedOptionsReader:
+      ((adapterName: string, adapter: Adapter, keyId: string) => readonly ConfigField[] | undefined) | undefined;
     const hookFieldsByAdapter = new Map<string, ConfigField[]>();
     const currentLang = () => ctx.runtime.has('i18n') ? ctx.runtime.get('i18n').lang() : 'zh';
     const resolveAdapter = (adapterName: string): Adapter | undefined => {
@@ -604,7 +590,7 @@ export function membersPlugin(home: Home): Plugin {
       }
       return found;
     };
-    const collectAdapterFields = (adapterName: string): { fields: ConfigField[]; failed: boolean } => {
+    const collectAdapterFields = (adapterName: string, keyId = ''): { fields: ConfigField[]; failed: boolean } => {
       if (!adapterName) return { fields: [], failed: false };
       const adapter = resolveAdapter(adapterName);
       if (!adapter) return { fields: [], failed: true };
@@ -619,13 +605,13 @@ export function membersPlugin(home: Home): Plugin {
           return { fields: [], failed: true };
         }
       }
-      const observed = observedAdapterOptions.get(adapterName);
-      if (observed && observed.adapter === adapter) out.push(...observed.fields);
+      const observed = observedOptionsReader?.(adapterName, adapter, keyId);
+      if (observed?.length) out.push(...observed);
       return { fields: out, failed: false };
     };
-    const syncOptionPolicy = (adapterName: string): OptionPolicy & { failed: boolean } => {
+    const syncOptionPolicy = (adapterName: string, keyId = ''): OptionPolicy & { failed: boolean } => {
       if (!adapterName) return { ...emptyOptionPolicy(), failed: false };
-      const { fields: adapterFields, failed } = collectAdapterFields(adapterName);
+      const { fields: adapterFields, failed } = collectAdapterFields(adapterName, keyId);
       if (failed) return { ...emptyOptionPolicy(), failed: true };
       return {
         ...buildOptionPolicy([
@@ -635,18 +621,22 @@ export function membersPlugin(home: Home): Plugin {
         failed: false,
       };
     };
-    const readOptionPolicy = async (adapterName: string): Promise<OptionPolicy> => {
-      if (!adapterName) return emptyOptionPolicy();
-      const { fields: adapterFields, failed } = collectAdapterFields(adapterName);
+    const readHookFields = async (adapterName: string): Promise<ConfigField[]> => {
       const hookResults = await ctx.runtime.serialBy('member.options', { adapter: adapterName }, undefined, { isolate: true });
       const hookFields = hookResults.flatMap(({ value }) => Array.isArray(value) ? value : []);
       hookFieldsByAdapter.set(adapterName, hookFields);
+      return hookFields;
+    };
+    const readOptionPolicy = async (adapterName: string, keyId = ''): Promise<OptionPolicy> => {
+      if (!adapterName) return emptyOptionPolicy();
+      const { fields: adapterFields, failed } = collectAdapterFields(adapterName, keyId);
+      const hookFields = await readHookFields(adapterName);
       if (failed) return emptyOptionPolicy();
       return buildOptionPolicy([...adapterFields, ...hookFields]);
     };
-    const readOptionPolicies = async (adapterNames: Iterable<string>): Promise<Map<string, OptionPolicy>> => {
+    const readHookFieldsByAdapter = async (adapterNames: Iterable<string>): Promise<Map<string, ConfigField[]>> => {
       const unique = [...new Set([...adapterNames].filter(Boolean))];
-      const entries = await Promise.all(unique.map(async (adapterName) => [adapterName, await readOptionPolicy(adapterName)] as const));
+      const entries = await Promise.all(unique.map(async (adapterName) => [adapterName, await readHookFields(adapterName)] as const));
       return new Map(entries);
     };
     const projectSavedMember = (
@@ -672,7 +662,7 @@ export function membersPlugin(home: Home): Plugin {
       canReceive: service.canReceive(member.id),
     });
     const memberRowsSync = (): MemberRow[] => service.list().map((member) =>
-      projectMemberRow(member, { includeEnv: false, policy: syncOptionPolicy(member.adapter) }));
+      projectMemberRow(member, { includeEnv: false, policy: syncOptionPolicy(member.adapter, member.key ?? '') }));
     const attachQuota = async (rows: MemberRow[]): Promise<MemberRow[]> => {
       const quota: Record<string, QuotaSummary> = {};
       const contributions = await ctx.runtime.serial('member.quota', { memberIds: rows.map((member) => member.id) });
@@ -692,35 +682,26 @@ export function membersPlugin(home: Home): Plugin {
         ...profiles.map(({ member }) => member.adapter),
         ...hookFieldsByAdapter.keys(),
       ]);
-      await readOptionPolicies(adapters);
+      await readHookFieldsByAdapter(adapters);
       pushed.sync();
     };
     membersInternals.set(service, {
-      observeAdapterOptions(adapterName, adapterImpl, fields) {
-        if (!adapterName || resolveAdapter(adapterName) !== adapterImpl) return;
-        const nextFields = compactObservedFields(fields);
-        const prev = observedAdapterOptions.get(adapterName);
-        const prevFields = prev && prev.adapter === adapterImpl ? prev.fields : [];
-        if (isDeepStrictEqual(prevFields, nextFields) && (nextFields.length === 0 ? !prev : prev?.adapter === adapterImpl)) {
-          return;
-        }
-        if (nextFields.length === 0) observedAdapterOptions.delete(adapterName);
-        else observedAdapterOptions.set(adapterName, { adapter: adapterImpl, fields: nextFields });
+      setObservedOptionsReader(reader) {
+        observedOptionsReader = reader;
+      },
+      syncOptionProjection() {
         pushed.sync();
       },
-      async publicOptions(adapterName, options) {
-        const policy = await readOptionPolicy(adapterName);
+      async publicOptions(adapterName, options, keyId = '') {
+        const policy = await readOptionPolicy(adapterName, keyId);
         return filterPublicOptions(options, policy);
       },
     });
     ctx.provide('members', service);
     ctx.hook('host.ready', () => refreshOptionPolicies());
     ctx.on('members.changed', () => { void refreshOptionPolicies(); });
-    ctx.on('capability.changed', ({ group, value }) => {
+    ctx.on('capability.changed', ({ group }) => {
       if (group !== 'adapter') return;
-      const adapterName = (value as { name?: string } | undefined)?.name;
-      if (adapterName) observedAdapterOptions.delete(adapterName);
-      else observedAdapterOptions.clear();
       void refreshOptionPolicies();
     });
     ctx.on('plugin.changed', () => { void refreshOptionPolicies(); });
@@ -734,6 +715,10 @@ export function membersPlugin(home: Home): Plugin {
     };
     const targetAdapterOf = (args: { id?: string; adapter?: string }) =>
       args.adapter ?? (args.id ? service.get(args.id)?.adapter : undefined) ?? '';
+    const targetKeyOf = (args: { id?: string; key?: string | null }) => {
+      if (args.key !== undefined) return args.key ? args.key : '';
+      return (args.id ? service.get(args.id)?.key : undefined) ?? '';
+    };
     ctx.effect(entry.op({
       name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器、非敏感 options 与启用状态（环境变量仅返 envKeys）。includeQuota 时一并返回现有额度快照。',
       input: object({ includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' } }),
@@ -741,11 +726,14 @@ export function membersPlugin(home: Home): Plugin {
       http: ['GET', '/api/members'], agent: true,
       async run({ includeQuota = false }: { includeQuota?: boolean }): Promise<MemberRow[]> {
         const raw = service.list();
-        const policies = await readOptionPolicies(raw.map((member) => member.adapter));
-        const list = raw.map((member) => projectMemberRow(member, {
-          includeEnv: false,
-          policy: policies.get(member.adapter) ?? emptyOptionPolicy(),
-        }));
+        const hooks = await readHookFieldsByAdapter(raw.map((member) => member.adapter));
+        const list = raw.map((member) => {
+          const { fields: adapterFields, failed } = collectAdapterFields(member.adapter, member.key ?? '');
+          const policy = !member.adapter || failed
+            ? emptyOptionPolicy()
+            : buildOptionPolicy([...adapterFields, ...(hooks.get(member.adapter) ?? [])]);
+          return projectMemberRow(member, { includeEnv: false, policy });
+        });
         return includeQuota ? attachQuota(list) : list;
       },
       text: (list: MemberRow[]) => list.map((m) => {
@@ -769,7 +757,7 @@ export function membersPlugin(home: Home): Plugin {
       async run({ id, includeQuota = false }: { id: string; includeQuota?: boolean }, caller: Caller): Promise<MemberRow> {
         const member = service.get(id);
         if (!member) throw new HttpError(404, '没有这个成员');
-        const policy = await readOptionPolicy(member.adapter);
+        const policy = await readOptionPolicy(member.adapter, member.key ?? '');
         const row = projectMemberRow(member, { includeEnv: !caller.member, policy });
         return includeQuota ? (await attachQuota([row]))[0]! : row;
       },
@@ -805,7 +793,7 @@ export function membersPlugin(home: Home): Plugin {
           };
         }
         if (section === 'options') {
-          const policy = syncOptionPolicy(targetAdapterOf(args));
+          const policy = syncOptionPolicy(targetAdapterOf(args), targetKeyOf(args));
           if (!policy.secretKeys.has(key)) return undefined;
           const field = policy.fields.get(key);
           const lang = currentLang();
@@ -832,7 +820,7 @@ export function membersPlugin(home: Home): Plugin {
         }
         if (args.options && typeof args.options === 'object') {
           const adapterName = targetAdapterOf(args);
-          const policy = syncOptionPolicy(adapterName);
+          const policy = syncOptionPolicy(adapterName, targetKeyOf(args));
           for (const [key, value] of Object.entries(args.options as Record<string, unknown>)) {
             if (value === undefined) continue;
             if (policy.privateKeys.has(key)) {
@@ -860,7 +848,7 @@ export function membersPlugin(home: Home): Plugin {
         return current ? 'member:' + createHash('sha256').update(JSON.stringify(current)).digest('hex').slice(0, 24) : undefined;
       },
       approval: ({ id, name, handle, adapter, enabled, options, env, key }) => {
-        const policy = syncOptionPolicy(targetAdapterOf({ id, adapter }));
+        const policy = syncOptionPolicy(targetAdapterOf({ id, adapter }), targetKeyOf({ id, key }));
         const optionChanges = options === null
           ? ['清空全部选项']
           : options
@@ -891,7 +879,7 @@ export function membersPlugin(home: Home): Plugin {
       },
       run: async (args, caller: Caller) => {
         const saved = service.save({ ...args, env: args.env as Record<string, string | null> | null | undefined } as MemberEdit);
-        const policy = await readOptionPolicy(saved.adapter);
+        const policy = await readOptionPolicy(saved.adapter, saved.key ?? '');
         return projectSavedMember(saved, { includeEnv: !caller.member, policy });
       },
     }));

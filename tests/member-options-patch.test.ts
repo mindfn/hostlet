@@ -611,3 +611,98 @@ test('fresh adapter.options refreshes replace retired dynamic keys, handle empty
   assert.deepEqual(await read(), { model: 'm1' }, 'empty refresh clears retired dynamic keys');
   await until(() => pushed.some((p) => p.op === 'upsert' && p.items.some((m: any) => m.id === target.id && !('output' in m.options) && m.options.model === 'm1')), 'SSE clears retired dynamic key on empty refresh');
 });
+
+test('dynamic adapter options stay scoped to member account, respect cache TTL, validate key switches and invalidate on key.changed', async (t) => {
+  const catalog = new Map<string, string[]>([['acct_a', ['mode']], ['acct_b', ['mode']]]);
+  const adapterName = 'scoped-modes';
+  const plugin: Plugin = {
+    name: 'fixture-scoped-account-modes',
+    start(ctx) {
+      ctx.hook('key.resolve', ({ id }) => {
+        if (catalog.has(id)) return { adapter: adapterName, env: { ACCOUNT: id } };
+        return undefined;
+      });
+      ctx.implement('adapter', {
+        name: adapterName,
+        adapter: {
+          title: 'Scoped Modes',
+          account: { env: (dir) => ({ ACCOUNT: dir }), methods: [{ id: 'login', name: 'Login', login: ['true'] }] },
+          optionFields: [{ key: 'model', label: '模型', kind: 'string' }],
+          async options(_fresh, _key, env) {
+            return (catalog.get(env?.ACCOUNT ?? '') ?? []).map((key) => ({ key, label: key, kind: 'string' as const }));
+          },
+          applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+          open() { throw new Error('unused'); },
+        },
+      });
+    },
+  };
+
+  const host = await testHost(undefined, [plugin]);
+  t.after(() => host.close());
+
+  const entry = host.host.runtime.get('entry');
+  const memberA = host.members.save({ name: 'A', handle: 'acct-a', key: 'acct_a', adapter: adapterName, options: { model: 'base', mode: 'short' } });
+  const memberB = host.members.save({ name: 'B', handle: 'acct-b', key: 'acct_b', adapter: adapterName, options: { model: 'base', mode: 'short' } });
+  const actor = host.members.save({ name: 'Actor', handle: 'actor', adapter: 'echo' });
+  const topicId = host.topics.create({ title: 'Scoped dynamic options' }).id;
+
+  const readOpts = async (id: string) => (await entry.invoke('members.get', { id }) as Member).options;
+  const tryPrepare = (args: Record<string, unknown>) => {
+    try {
+      entry.prepare('members.save', args, { member: actor, topicId });
+      return 'ready' as const;
+    } catch (error: any) {
+      return error.status ?? error.message;
+    }
+  };
+  const pushed: any[] = [];
+  const off = host.watchPush('members', (payload) => pushed.push(payload));
+  t.after(off);
+
+  // 1. Before any refresh, neither account permits direct write or readback of dynamic `mode`.
+  assert.deepEqual(await readOpts(memberA.id), { model: 'base' });
+  assert.deepEqual(await readOpts(memberB.id), { model: 'base' });
+  assert.equal(tryPrepare({ id: memberA.id, options: { mode: 'long' } }), 403);
+  assert.equal(tryPrepare({ id: memberB.id, options: { mode: 'long' } }), 403);
+
+  // 2. Refreshing ONLY account B permits readback & direct write ONLY for B, and for a PATCH switching A -> B (not B -> A or B -> null).
+  await entry.invoke('members.adapter_options', { name: adapterName, key: 'acct_b', fresh: '1' });
+  assert.deepEqual(await readOpts(memberA.id), { model: 'base' });
+  assert.deepEqual(await readOpts(memberB.id), { model: 'base', mode: 'short' });
+  assert.equal(tryPrepare({ id: memberA.id, options: { mode: 'long' } }), 403);
+  assert.equal(tryPrepare({ id: memberB.id, options: { mode: 'long' } }), 'ready');
+  assert.equal(tryPrepare({ id: memberA.id, key: 'acct_b', options: { mode: 'long' } }), 'ready', 'PATCH switching to confirmed account B is allowed');
+  assert.equal(tryPrepare({ id: memberB.id, key: 'acct_a', options: { mode: 'long' } }), 403, 'PATCH switching to unconfirmed account A is blocked');
+  assert.equal(tryPrepare({ id: memberB.id, key: null, options: { mode: 'long' } }), 403, 'PATCH clearing key to unconfirmed default is blocked');
+
+  // 3. Refreshing A enables A; retiring mode on A clears A (including SSE) while keeping B intact.
+  await entry.invoke('members.adapter_options', { name: adapterName, key: 'acct_a', fresh: '1' });
+  assert.deepEqual(await readOpts(memberA.id), { model: 'base', mode: 'short' });
+  pushed.length = 0;
+  catalog.set('acct_a', []);
+  await entry.invoke('members.adapter_options', { name: adapterName, key: 'acct_a', fresh: '1' });
+  assert.deepEqual(await readOpts(memberA.id), { model: 'base' });
+  assert.deepEqual(await readOpts(memberB.id), { model: 'base', mode: 'short' });
+  await until(() => pushed.some((p) => p.op === 'upsert' && p.items.some((m: any) => m.id === memberA.id && !('mode' in m.options))), 'SSE removes retired mode for account A only');
+
+  // 4. key.changed invalidates that account's cached observation immediately (readback, prepare & SSE).
+  pushed.length = 0;
+  host.host.runtime.emit('key.changed', { id: 'acct_b' });
+  assert.deepEqual(await readOpts(memberB.id), { model: 'base' });
+  assert.equal(tryPrepare({ id: memberB.id, options: { mode: 'long' } }), 403);
+  await until(() => pushed.some((p) => p.op === 'upsert' && p.items.some((m: any) => m.id === memberB.id && !('mode' in m.options))), 'SSE clears mode on key.changed');
+
+  // 5. Dynamic observation expires after the 600s cache TTL for both readback and prepare without needing a new probe.
+  await entry.invoke('members.adapter_options', { name: adapterName, key: 'acct_b', fresh: '1' });
+  assert.deepEqual(await readOpts(memberB.id), { model: 'base', mode: 'short' });
+  assert.equal(tryPrepare({ id: memberB.id, options: { mode: 'long' } }), 'ready');
+  const future = Date.now() + 601_000;
+  const stub = t.mock.method(Date, 'now', () => future);
+  try {
+    assert.deepEqual(await readOpts(memberB.id), { model: 'base' });
+    assert.equal(tryPrepare({ id: memberB.id, options: { mode: 'long' } }), 403);
+  } finally {
+    stub.mock.restore();
+  }
+});

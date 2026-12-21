@@ -403,7 +403,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           if (!member || !topicId) return { paths, retention };
           const instance = instances.list().find((i) => i.topicId === topicId && i.memberId === member.id);
           const adapter = instances.adapters().find((a) => a.name === member.adapter)?.adapter;
-          const options = await membersInternal(members).publicOptions(member.adapter, member.options);
+          const options = await membersInternal(members).publicOptions(member.adapter, member.options, member.key ?? '');
           return {
             you: { name: member.name, handle: `@${member.handle}`, adapter: member.adapter, options, session: instances.session(topicId, member.id) ?? null, instance: instance ?? null },
             yourAdapter: adapter ? { title: adapter.title, changesApply: adapter.applies, canAppendToRunningTurn: instance?.canAppend ?? null } : null,
