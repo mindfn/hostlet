@@ -1,9 +1,10 @@
 import { createHash, hash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  archivePath, ArgsError, array, defaultI18n, HttpError, linkDirectory, ltext, object, readJson, sourceChoiceOf, sourceChoices, writeJson,
+  archivePath, ArgsError, array, defaultI18n, HttpError, linkDirectory, ltext, object, readJson, renamePathSync,
+  sourceChoiceOf, sourceChoices, writeJson,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, Plugin, SkillChange,
@@ -577,13 +578,13 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             try {
               for (const [index, from] of replaced.entries()) {
                 const backup = join(stage.path, `before-${index}`);
-                renameSync(from, backup);
+                renamePathSync(from, backup);
                 moved.push({ from, backup });
               }
-              renameSync(candidate, targetDir);
+              renamePathSync(candidate, targetDir);
             } catch (error) {
               release = false; // Keep backups until their original paths have been restored.
-              for (const { from, backup } of moved.reverse()) renameSync(backup, from);
+              for (const { from, backup } of moved.reverse()) renamePathSync(backup, from);
               release = true;
               throw error;
             }

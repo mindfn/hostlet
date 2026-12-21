@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { object } from 'hostlet/sdk';
+import { object, removePathSync } from 'hostlet/sdk';
 import type { Member, Plugin, SessionEndReason } from 'hostlet/sdk';
 
 /**
@@ -126,7 +126,7 @@ export default function handoffPlugin(): Plugin {
       ctx.note('session.ended', { title: '会话结束时清掉不属于它的旧笔记，笔记只带到下一段会话开场', when: '任一会话结束时' });
       ctx.on('session.ended', ({ topicId, memberId, sessionId }) => {
         const notes = notesOf(topicId, memberId);
-        if (notes && notes.sessionId !== sessionId) rmSync(notes.file, { force: true });
+        if (notes && notes.sessionId !== sessionId) removePathSync(notes.file, { force: true });
       });
 
       ctx.note('turn.ended', { title: '成员留了笔记或上下文用到阈值时，在回合结束后直接封存会话', when: '成员可覆盖客户端模板的默认阈值。' });

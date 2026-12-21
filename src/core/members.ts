@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { extname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { removePathSync } from '#platform';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HANDLED, HttpError } from './entry.ts';
@@ -352,7 +353,7 @@ export function membersPlugin(home: Home): Plugin {
         if (taken) throw new Error(`@${handle} 已经是「${taken.name}」的 @ 名，换一个`);
         if (input.avatarPng !== undefined) {
           const next = input.avatarPng === null ? null : profilePicture(input.avatarPng);
-          if (input.avatarPng === null) rmSync(ownerAvatarFile, { force: true });
+          if (input.avatarPng === null) removePathSync(ownerAvatarFile, { force: true });
           else writeJson(ownerAvatarFile, input.avatarPng);
           picture = next;
         }

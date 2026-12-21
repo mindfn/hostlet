@@ -1,8 +1,8 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
-import { HttpError, isNativeFileName, object, queryScope, resourceField, revealFile } from 'hostlet/sdk';
+import { HttpError, isNativeFileName, object, queryScope, removePath, renamePath, resourceField, revealFile } from 'hostlet/sdk';
 import type { Ctx, ResourceChange, ResourceRef, ResourceRetention, ResourceView, ViewerCapabilities } from 'hostlet/sdk';
 import { fileResource, insideFileRoot, locateFile, previewFile, projectWriteAccess, relativeFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
@@ -214,16 +214,18 @@ export function registerProjectFiles(
     name: 'files.rename', about: '重命名文件树中的文件或目录。',
     input: object({ id, root: rootId, path: treePath, name }, ['id', 'path', 'name']),
     http: ['POST', '/api/topics/:id/files/rename'], topic: 'id',
-    run({ id, root = TOPIC_ROOT, path, name }) {
+    async run({ id, root = TOPIC_ROOT, path, name }) {
       const { full, resourceAt } = treeTarget(id, root, path, 'canEdit');
       const next = childPath(dirname(full), name);
       if (full === next) return;
-      // A change of case can name the same entry on a case-insensitive filesystem.
-      const existing = lstatSync(next, { throwIfNoEntry: false });
-      if (existing && (existing.isSymbolicLink() || realpathSync.native(next) !== realpathSync.native(full))) {
-        throw new HttpError(409, '同名文件或文件夹已存在');
-      }
-      renameSync(full, next);
+      const ensureFree = () => {
+        // A change of case can name the same entry on a case-insensitive filesystem.
+        const existing = lstatSync(next, { throwIfNoEntry: false });
+        if (existing && (existing.isSymbolicLink() || realpathSync.native(next) !== realpathSync.native(full))) {
+          throw new HttpError(409, '同名文件或文件夹已存在');
+        }
+      };
+      await renamePath(full, next, { prepare: ensureFree });
       changed({ topicId: id, kind: 'moved', resource: resourceAt(full), nextResource: resourceAt(next),
         entry: { path: full, nextPath: next } });
     },
@@ -232,9 +234,9 @@ export function registerProjectFiles(
     name: 'files.remove', about: '删除文件树中的文件或目录及其内容。',
     input: object({ id, root: rootId, path: treePath }, ['id', 'path']),
     http: ['DELETE', '/api/topics/:id/files'], topic: 'id',
-    run({ id, root = TOPIC_ROOT, path }) {
+    async run({ id, root = TOPIC_ROOT, path }) {
       const { full, resourceAt } = treeTarget(id, root, path, 'canEdit');
-      rmSync(full, { recursive: true });
+      await removePath(full, { recursive: true });
       changed({ topicId: id, kind: 'deleted', resource: resourceAt(full), entry: { path: full } });
     },
   }));

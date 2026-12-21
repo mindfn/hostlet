@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   createFileLock, interactiveShell, isNativeFileName, listBrowsers, openBrowser,
-  pickDirectory, pickFiles, quoteWindowsCommandArg, replaceFile, revealCommand,
+  pickDirectory, pickFiles, quoteWindowsCommandArg, removePath, removePathSync, renamePath, renamePathSync,
+  replaceFile, revealCommand,
 } from '#platform';
 
 test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd metacharacters and rejects unsafe cmd characters', () => {
@@ -102,6 +105,104 @@ test('Windows atomic replace retries transient locks, re-verifies before retry, 
 
   await assert.rejects(() => lock('C:\\Topic\\Artifacts\\Notes.md', async () => { throw new Error('boom'); }), /boom/);
   assert.equal(await lock('c:\\topic\\artifacts\\notes.md', async () => 'recovered'), 'recovered');
+});
+
+test('Windows path rename/remove retries transient locks with async and sync backoff', async () => {
+  const errno = (code: string) => Object.assign(new Error(code), { code });
+  const asyncSleeps: number[] = [];
+  let prepares = 0;
+  const renameFailures = [errno('EPERM'), errno('EBUSY'), errno('EACCES')];
+  await renamePath('from', 'to', {
+    platform: 'win32', delays: [5, 10, 20, 40], sleep: async (ms) => { asyncSleeps.push(ms); },
+    prepare: () => { prepares++; },
+    rename: async () => { if (renameFailures.length) throw renameFailures.shift()!; },
+  });
+  assert.equal(prepares, 4);
+  assert.deepEqual(asyncSleeps, [5, 10, 20]);
+
+  const conflict = new Error('target exists');
+  let prepareCalls = 0;
+  const conflictSleeps: number[] = [];
+  await assert.rejects(() => renamePath('from', 'to', {
+    platform: 'win32', delays: [5, 10], sleep: async (ms) => { conflictSleeps.push(ms); },
+    prepare: () => { if (++prepareCalls === 2) throw conflict; },
+    rename: async () => { throw errno('EPERM'); },
+  }), (error) => error === conflict);
+  assert.equal(prepareCalls, 2);
+  assert.deepEqual(conflictSleeps, [5]);
+
+  let posixCalls = 0;
+  await assert.rejects(() => renamePath('from', 'to', {
+    platform: 'linux', delays: [5], sleep: async () => { assert.fail('non-Windows rename should not sleep'); },
+    rename: async () => { posixCalls++; throw errno('EPERM'); },
+  }), { code: 'EPERM' });
+  assert.equal(posixCalls, 1);
+
+  let deterministicCalls = 0;
+  await assert.rejects(() => renamePath('from', 'to', {
+    platform: 'win32', delays: [5], sleep: async () => { assert.fail('ENOENT is not transient'); },
+    rename: async () => { deterministicCalls++; throw errno('ENOENT'); },
+  }), { code: 'ENOENT' });
+  assert.equal(deterministicCalls, 1);
+
+  const removeFlags: { recursive: boolean; force: boolean }[] = [];
+  const removeSleeps: number[] = [];
+  const removeFailures = [errno('EPERM'), errno('ENOTEMPTY')];
+  await removePath('dir', {
+    recursive: true, force: true, platform: 'win32', delays: [1, 2, 3], sleep: async (ms) => { removeSleeps.push(ms); },
+    remove: async (_path, flags) => { removeFlags.push(flags); if (removeFailures.length) throw removeFailures.shift()!; },
+  });
+  assert.deepEqual(removeFlags, [{ recursive: true, force: true }, { recursive: true, force: true }, { recursive: true, force: true }]);
+  assert.deepEqual(removeSleeps, [1, 2]);
+
+  let exhausted = 0;
+  await assert.rejects(() => removePath('dir', {
+    platform: 'win32', delays: [1, 2], sleep: async () => {},
+    remove: async () => { exhausted++; throw errno('EPERM'); },
+  }), { code: 'EPERM' });
+  assert.equal(exhausted, 3);
+
+  const syncSleeps: number[] = [];
+  let syncRenames = 0;
+  renamePathSync('from', 'to', {
+    platform: 'win32', delays: [5, 10],
+    sleep: (ms) => { syncSleeps.push(ms); },
+    rename: () => { if (++syncRenames === 1) throw errno('EPERM'); },
+  });
+  assert.deepEqual(syncSleeps, [5]);
+  assert.equal(syncRenames, 2);
+
+  let syncRemovals = 0;
+  const syncFlags: { recursive: boolean; force: boolean }[] = [];
+  removePathSync('dir', {
+    recursive: true, force: true, platform: 'win32', delays: [5],
+    sleep: (ms) => { syncSleeps.push(ms); },
+    remove: (_path, flags) => { syncFlags.push(flags); if (++syncRemovals === 1) throw errno('EBUSY'); },
+  });
+  assert.deepEqual(syncFlags, [{ recursive: true, force: true }, { recursive: true, force: true }]);
+  assert.deepEqual(syncSleeps, [5, 5]);
+
+  assert.throws(() => renamePathSync('from', 'to', {
+    platform: 'linux', delays: [5], sleep: () => { assert.fail('non-Windows sync rename should not sleep'); },
+    rename: () => { throw errno('EPERM'); },
+  }), { code: 'EPERM' });
+});
+
+test('renamePath and removePath use the host filesystem by default', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-platform-paths-'));
+  try {
+    const source = join(dir, 'source.txt'), target = join(dir, 'target.txt');
+    writeFileSync(source, 'moved');
+    await renamePath(source, target);
+    assert.equal(existsSync(source), false);
+    assert.equal(readFileSync(target, 'utf8'), 'moved');
+    await removePath(target);
+    assert.equal(existsSync(target), false);
+    await removePath(dir, { recursive: true, force: true });
+    assert.equal(existsSync(dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('file managers receive the right arguments for files and directories on each platform', () => {

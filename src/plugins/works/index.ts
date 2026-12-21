@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { hash } from 'node:crypto';
-import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { appendFile, lstat, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFile, lstat, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
-  object, packageRoot, parseResource, refResource, replaceFile, resourceField, resourceWithin, sandboxUserContent,
-  sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
+  object, packageRoot, parseResource, refResource, removePath, removePathSync, replaceFile, resourceField, resourceWithin,
+  sandboxUserContent, sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
@@ -344,7 +344,7 @@ export default function worksPlugin(home: Home): Plugin {
           moved = true;
         } finally {
           /* Only ever remove a temp file this write staged itself; a colliding name is never ours. */
-          if (staged && !moved) await rm(temp, { force: true }).catch(() => { /* best-effort cleanup of the staged book */ });
+          if (staged && !moved) await removePath(temp, { force: true }).catch(() => { /* best-effort cleanup of the staged book */ });
         }
         bumpRevision(topic.id);
         if (linkIndex && !topic.deletedAt) linkIndex.set(topic.id, linksIn(book));
@@ -815,7 +815,7 @@ export default function worksPlugin(home: Home): Plugin {
               moved = true;
             } finally {
               if (!moved) {
-                try { rmSync(temp, { force: true, maxRetries: 5, retryDelay: 20 }); }
+                try { removePathSync(temp, { force: true }); }
                 catch { /* best-effort cleanup of the staged edit file */ }
               }
             }
@@ -1312,7 +1312,7 @@ export default function worksPlugin(home: Home): Plugin {
               await replaceFile(temp, claimedFile, () => true);
               moved = true;
             } finally {
-              if (staged && !moved) await rm(temp, { force: true }).catch(() => { /* best-effort cleanup */ });
+              if (staged && !moved) await removePath(temp, { force: true }).catch(() => { /* best-effort cleanup */ });
             }
           }
           return result;

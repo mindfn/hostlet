@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { renamePath } from '#platform';
 import { address } from '../src/core/address.ts';
 import type { LiveTurn, TurnRecord } from '../src/core/a2a.ts';
 import { messageGist, withFiles, withoutLeadingAttachments } from '../src/core/messages.ts';
@@ -289,7 +290,7 @@ test('chat keeps local attachment references scoped to their topic and reads the
   assert.equal(file.resource, topicPathResource(topic.id, one.path));
   const resource = new URLSearchParams({ resource: file.resource });
   assert.equal((await fetch(origin + base + '/files/edit?' + resource)).status, 403);
-  renameSync(first, join(left, 'moved.txt'));
+  await renamePath(first, join(left, 'moved.txt'));
   assert.equal((await load(one)).status, 404);
   symlinkSync(second, first);
   assert.equal((await load(one)).status, 404);

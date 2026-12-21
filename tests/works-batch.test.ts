@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { join } from 'node:path';
+import { renamePath } from '#platform';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
 import { topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
 import { localFiles, localFilesAsync, snapshotFiles } from '../src/plugins/works/files.ts';
@@ -12,11 +13,11 @@ type T = Awaited<ReturnType<typeof testHost>>;
 
 /* Turn boundaries scan a topic's artifacts asynchronously: the opening baseline belongs to no turn,
    the closing capture writes the journal once and invalidates the artifacts root once. */
-async function cliTurn(t: T, topicId: string, memberId: string, handle: string, act: () => void) {
+async function cliTurn(t: T, topicId: string, memberId: string, handle: string, act: () => void | Promise<void>) {
   t.say(topicId, `${mention(handle)} edit files\n!ask`);
   await until(() => t.a2a.live(topicId).some((turn) => turn.memberId === memberId && turn.dispatchedAt !== undefined),
     `${handle}'s turn to be dispatched with its opening baseline`);
-  act();
+  await act();
   await t.a2a.stop(topicId, memberId, { force: true });
 }
 
@@ -43,7 +44,7 @@ test('an absent artifacts root allows first-turn authorship and removing it clea
   const entry = t.host.runtime.get('entry');
   const folder = join(topic.dir, 'artifacts');
   const resource = topicResource(topic.id, 'a.md');
-  renameSync(folder, join(topic.dir, 'tmp', 'empty'));
+  await renamePath(folder, join(topic.dir, 'tmp', 'empty'));
   assert.equal((await snapshotFiles(topic)).skipped.size, 0);
   await cliTurn(t, topic.id, ann.id, 'ann', () => {
     mkdirSync(folder, { recursive: true });
@@ -55,7 +56,7 @@ test('an absent artifacts root allows first-turn authorship and removing it clea
   assert.deepEqual(journal(topic.dir).filter((op) => op.resource === resource).map((op) => [op.event, op.by]), [['create', ann.id]]);
   assert.deepEqual(changes, [{ topicId: topic.id, resource, kind: 'created' }]);
   changes.length = 0;
-  await cliTurn(t, topic.id, ann.id, 'ann', () => renameSync(folder, join(topic.dir, 'tmp', 'removed')));
+  await cliTurn(t, topic.id, ann.id, 'ann', async () => renamePath(folder, join(topic.dir, 'tmp', 'removed')));
   await entry.invoke('works.list', { id: topic.id, scope: 'own' });
   const book = JSON.parse(readFileSync(join(topic.dir, 'works.json'), 'utf8'));
   assert.equal(book.files?.[resource], undefined);
@@ -260,10 +261,10 @@ test('consumers relocate exact moved pairs only, and one aggregated root update 
   offLegacy();
 
   /* Two files moving into a subdirectory are exact pairs: the unrelated annotation never follows them. */
-  await cliTurn(t, topic.id, ann.id, 'ann', () => {
+  await cliTurn(t, topic.id, ann.id, 'ann', async () => {
     mkdirSync(join(folder, 'sub'), { recursive: true });
-    renameSync(join(folder, 'a.txt'), join(folder, 'sub', 'a.txt'));
-    renameSync(join(folder, 'b.txt'), join(folder, 'sub', 'b.txt'));
+    await renamePath(join(folder, 'a.txt'), join(folder, 'sub', 'a.txt'));
+    await renamePath(join(folder, 'b.txt'), join(folder, 'sub', 'b.txt'));
   });
   await entry.invoke('works.list', { id: topic.id, scope: 'own' });
   const aAfter = await entry.invoke('annotations.read', { id: topic.id, annotationId: aCard.id }) as { resource: string };

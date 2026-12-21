@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { rename as fsRename, rm as fsRm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const WINDOWS_REPLACE_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
+const WINDOWS_RETRY_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RETRYABLE_REMOVE_CODES = new Set([...RETRYABLE_RENAME_CODES, 'ENOTEMPTY']);
 
 /** Serialize async commits touching the same canonical file so retries cannot interleave. */
 export function createFileLock(platform: NodeJS.Platform = process.platform) {
@@ -25,11 +27,80 @@ export function createFileLock(platform: NodeJS.Platform = process.platform) {
   };
 }
 
-export interface ReplaceFileOptions {
+interface RetryTiming {
   platform?: NodeJS.Platform;
-  rename?: (from: string, to: string) => void;
-  sleep?: (ms: number) => Promise<void>;
   delays?: readonly number[];
+}
+
+interface AsyncRetryTiming extends RetryTiming {
+  sleep?: (ms: number) => Promise<void>;
+}
+
+interface SyncRetryTiming extends RetryTiming {
+  sleep?: (ms: number) => void;
+}
+
+export interface ReplaceFileOptions extends AsyncRetryTiming {
+  rename?: (from: string, to: string) => void;
+}
+
+export interface RenamePathOptions extends AsyncRetryTiming {
+  rename?: (from: string, to: string) => Promise<void>;
+  /** Re-verify caller preconditions before every attempt; throwing stops retries. */
+  prepare?: () => void;
+}
+
+export interface RemovePathOptions extends AsyncRetryTiming {
+  recursive?: boolean;
+  force?: boolean;
+  remove?: (path: string, options: { recursive: boolean; force: boolean }) => Promise<void>;
+}
+
+export interface RenamePathSyncOptions extends SyncRetryTiming {
+  rename?: (from: string, to: string) => void;
+}
+
+export interface RemovePathSyncOptions extends SyncRetryTiming {
+  recursive?: boolean;
+  force?: boolean;
+  remove?: (path: string, options: { recursive: boolean; force: boolean }) => void;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const defaultSleepSync = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+const retryDelays = (platform: NodeJS.Platform | undefined, delays: readonly number[] | undefined) =>
+  (platform ?? process.platform) === 'win32' ? (delays ?? WINDOWS_RETRY_DELAYS_MS) : [];
+const retryable = (error: unknown, codes: ReadonlySet<string>) => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return !!code && codes.has(code);
+};
+
+async function retryAsync<T>(attempt: () => T | Promise<T>, prepare: (() => void) | undefined,
+  options: AsyncRetryTiming, codes: ReadonlySet<string>): Promise<T> {
+  const delays = retryDelays(options.platform, options.delays);
+  const sleep = options.sleep ?? defaultSleep;
+  for (let index = 0; ; index++) {
+    prepare?.();
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!retryable(error, codes) || index >= delays.length) throw error;
+      await sleep(delays[index]!);
+    }
+  }
+}
+
+function retrySync<T>(attempt: () => T, options: SyncRetryTiming, codes: ReadonlySet<string>): T {
+  const delays = retryDelays(options.platform, options.delays);
+  const sleep = options.sleep ?? defaultSleepSync;
+  for (let index = 0; ; index++) {
+    try {
+      return attempt();
+    } catch (error) {
+      if (!retryable(error, codes) || index >= delays.length) throw error;
+      sleep(delays[index]!);
+    }
+  }
 }
 
 /**
@@ -44,21 +115,42 @@ export async function replaceFile<T>(
   prepare: () => T,
   options: ReplaceFileOptions = {},
 ): Promise<T> {
-  const platform = options.platform ?? process.platform;
-  const rename = options.rename ?? renameSync;
-  const sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const delays = platform === 'win32' ? (options.delays ?? WINDOWS_REPLACE_DELAYS_MS) : [];
-  for (let attempt = 0; ; attempt++) {
-    const result = prepare();
-    try {
-      rename(source, target);
-      return result;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt >= delays.length) throw error;
-      await sleep(delays[attempt]!);
-    }
-  }
+  const rename = options.rename ?? fsRenameSync;
+  let result!: T;
+  return retryAsync(() => {
+    rename(source, target);
+    return result;
+  }, () => { result = prepare(); }, options, RETRYABLE_RENAME_CODES);
+}
+
+/**
+ * Rename a file or directory. On Windows, transient sharing violations from external readers
+ * (Defender, indexers) are retried with async backoff so the event loop can drain; other
+ * platforms fail immediately. `prepare` runs before every attempt and its errors are not retried.
+ */
+export async function renamePath(from: string, to: string, options: RenamePathOptions = {}): Promise<void> {
+  const rename = options.rename ?? fsRename;
+  await retryAsync(() => rename(from, to), options.prepare, options, RETRYABLE_RENAME_CODES);
+}
+
+/** Remove a file or directory with the same transient-lock retry policy as `renamePath`. */
+export async function removePath(path: string, options: RemovePathOptions = {}): Promise<void> {
+  const flags = { recursive: options.recursive ?? false, force: options.force ?? false };
+  const remove = options.remove ?? ((target, rmOptions) => fsRm(target, rmOptions));
+  await retryAsync(() => remove(path, flags), undefined, options, RETRYABLE_REMOVE_CODES);
+}
+
+/** Synchronous `renamePath` for callers whose existing contract or atomic section cannot yield. */
+export function renamePathSync(from: string, to: string, options: RenamePathSyncOptions = {}): void {
+  const rename = options.rename ?? fsRenameSync;
+  retrySync(() => rename(from, to), options, RETRYABLE_RENAME_CODES);
+}
+
+/** Synchronous `removePath` for callers whose existing contract or atomic section cannot yield. */
+export function removePathSync(path: string, options: RemovePathSyncOptions = {}): void {
+  const flags = { recursive: options.recursive ?? false, force: options.force ?? false };
+  const remove = options.remove ?? ((target, rmOptions) => fsRmSync(target, rmOptions));
+  retrySync(() => remove(path, flags), options, RETRYABLE_REMOVE_CODES);
 }
 
 const WINDOWS_CREATE_PRIVATE_FILES = `

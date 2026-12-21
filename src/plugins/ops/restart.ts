@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, startChild, topicLink,
+  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, removePathSync, startChild, topicLink,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Ctx, RestartAsker as Asker,
@@ -725,7 +725,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
         ], '\n');
         receipt([took(people[0]!), ...state, ...people.map((asker) => (asker.note ? `发起时的备注：${asker.note}` : ''))].filter(Boolean).join('\n'), doneI18n);
       }
-      rmSync(file, { force: true });
+      removePathSync(file, { force: true });
       finishPreviousRestart = undefined;
     };
     const later = setTimeout(finishPreviousRestart, 2000);

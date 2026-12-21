@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { renamePathSync } from '#platform';
 import { HttpError } from '../core/entry.ts';
 import { object } from '../core/ops.ts';
 import type { Schema } from '../core/ops.ts';
@@ -275,7 +276,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
     const syncedAt = Date.now();
     const times: SyncTimes = { syncedAt, rebuiltAt: rebuilt ? syncedAt : sync.rebuiltAt };
     writeFileSync(syncPath + '.tmp', JSON.stringify(times) + '\n');
-    renameSync(syncPath + '.tmp', syncPath);
+    renamePathSync(syncPath + '.tmp', syncPath);
     sync = { state: 'ready', ...times };
     changed(true);
   }

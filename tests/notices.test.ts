@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { removePathSync, renamePathSync } from '#platform';
 import type { Notice, NoticeMute } from '../src/core/notices.ts';
 import type { CollectionChange } from '../src/core/push.ts';
 import { testHost } from './helpers.ts';
@@ -16,13 +17,13 @@ function withBlockedWrite(file: string, fn: () => void): void {
   const backup = `${file}.bak`;
   const existed = existsSync(file);
   mkdirSync(dirname(file), { recursive: true });
-  if (existed) renameSync(file, backup);
+  if (existed) renamePathSync(file, backup);
   mkdirSync(file);
   try {
     fn();
   } finally {
-    rmSync(file, { recursive: true, force: true });
-    if (existed) renameSync(backup, file);
+    removePathSync(file, { recursive: true, force: true });
+    if (existed) renamePathSync(backup, file);
   }
 }
 

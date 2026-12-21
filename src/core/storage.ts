@@ -1,8 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { rm, unlink } from 'node:fs/promises';
+import { closeSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile } from '#platform';
+import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile, removePath, removePathSync, renamePath, renamePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
@@ -91,7 +90,7 @@ export function openStorage(root: string) {
     writable(paths.tmp);
     const path = mkdtempSync(join(paths.tmp, `hostlet-${purpose}-${process.pid}-`));
     const release = () => {
-      if (directory(paths.tmp) && directory(path)) rmSync(path, { recursive: true, force: true });
+      if (directory(paths.tmp) && directory(path)) removePathSync(path, { recursive: true, force: true });
     };
     try {
       writeFileSync(join(path, '.hostlet-owner'), '', { flag: 'wx', mode: 0o600 });
@@ -114,7 +113,7 @@ export function openStorage(root: string) {
     const discard = () => {
       refreshing.delete(path);
       try {
-        if (directory(paths.cache) && stat(path)?.isFile()) unlinkSync(path);
+        if (directory(paths.cache) && stat(path)?.isFile()) removePathSync(path);
       } catch (error) {
         log('storage', '移除缓存失败', errorText(error));
       }
@@ -134,7 +133,7 @@ export function openStorage(root: string) {
       refresh(load: () => Promise<T>): Promise<T> {
         const pending = refreshing.get(path) as Promise<T> | undefined;
         if (pending) return pending;
-        const loading = load().then((value) => {
+        const loading = load().then(async (value) => {
           if (refreshing.get(path) !== loading) return value;
           try {
             writable(paths.cache);
@@ -143,7 +142,7 @@ export function openStorage(root: string) {
               const file = join(stage.path, 'data.json');
               writeFileSync(file, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
               if (stat(path)?.isSymbolicLink()) throw new Error(`缓存文件是符号链接：${path}`);
-              renameSync(file, path);
+              await renamePath(file, path);
             } finally {
               stage.release();
             }
@@ -171,7 +170,7 @@ export function openStorage(root: string) {
     if (!info.isFile()) throw new Error(`宿主日志需要是普通文件：${hostLog}`);
     const differentDay = Math.floor(info.mtimeMs / DAY) !== Math.floor(now / DAY);
     if (info.size > 0 && (differentDay || info.size + bytes >= LOG_LIMIT)) {
-      renameSync(hostLog, `${hostLog}.${now}.${randomBytes(6).toString('hex')}`);
+      renamePathSync(hostLog, `${hostLog}.${now}.${randomBytes(6).toString('hex')}`);
       closeSync(openNoFollow(hostLog, LOG_FLAGS, 0o600));
     }
   }
@@ -212,8 +211,7 @@ export function openStorage(root: string) {
 
   function remove({ kind, path }: OwnedEntry) {
     try {
-      if (kind === 'tmp') rmSync(path, { recursive: true, force: true });
-      else unlinkSync(path);
+      removePathSync(path, { recursive: kind === 'tmp', force: kind === 'tmp' });
       return true;
     } catch (error) {
       log('storage', `清理失败：${path}`, errorText(error));
@@ -223,8 +221,7 @@ export function openStorage(root: string) {
 
   async function removeAsync({ kind, path }: OwnedEntry) {
     try {
-      if (kind === 'tmp') await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
-      else await unlink(path);
+      await removePath(path, { recursive: kind === 'tmp', force: kind === 'tmp' });
       return true;
     } catch (error) {
       log('storage', `清理失败：${path}`, errorText(error));

@@ -1,6 +1,6 @@
 import {
   chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync,
-  readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync,
+  readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, symlinkSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { removePath, removePathSync, renamePath } from '#platform';
 import { openStorage } from './storage.ts';
 import { errorText, log } from './util.ts';
 
@@ -242,16 +243,16 @@ async function copyTreeAbortable(
   }
 }
 
-function cleanupTarget(to: string, existedBefore: boolean, keep?: string): void {
+async function cleanupTarget(to: string, existedBefore: boolean, keep?: string): Promise<void> {
   try {
     if (!existsSync(to)) return;
     if (!existedBefore) {
-      rmSync(to, { recursive: true, force: true });
+      await removePath(to, { recursive: true, force: true });
       return;
     }
     for (const entry of readdirSync(to)) {
       if (entry === keep) continue;
-      rmSync(join(to, entry), { recursive: true, force: true });
+      await removePath(join(to, entry), { recursive: true, force: true });
     }
   } catch (error) {
     log('storage', `清理未完成迁移目标目录失败：${to}`, errorText(error));
@@ -288,7 +289,7 @@ async function migrateTopics(from: string, to: string, activeRoot: string, opts:
     try {
       mkdirSync(dirname(target), { recursive: true });
       if (existedBefore) rmdirSync(target);
-      renameSync(from, target);
+      await renamePath(from, target);
       commitEnv();
       return { target: 'topics', from, to: target, ok: true };
     } catch (error) {
@@ -308,10 +309,10 @@ async function migrateTopics(from: string, to: string, activeRoot: string, opts:
   try {
     await copyTreeAbortable(from, target, controller.signal, new Set(), opts.copyDelayMs);
     commitEnv();
-    try { rmSync(from, { recursive: true, force: true }); } catch (error) { log('storage', `移除旧主题目录失败：${from}`, errorText(error)); }
+    try { await removePath(from, { recursive: true, force: true }); } catch (error) { log('storage', `移除旧主题目录失败：${from}`, errorText(error)); }
     return { target: 'topics', from, to: target, ok: true };
   } catch (error) {
-    cleanupTarget(target, existedBefore);
+    await cleanupTarget(target, existedBefore);
     const timedOut = error instanceof MigrationTimeoutError || controller.signal.aborted;
     return { target: 'topics', from, to: target, ok: false, timedOut, error: timedOut ? 'timeout' : errorText(error) };
   } finally {
@@ -337,7 +338,7 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
     mkdirSync(bootstrapRoot, { recursive: true });
     updateEnvFile(join(bootstrapRoot, '.env'), 'HOSTLET_HOME', target === bootstrapRoot ? null : target);
     if (!keepBootstrap) {
-      try { rmSync(fromEnv, { force: true }); } catch (error) { log('storage', `清理旧配置失败：${fromEnv}`, errorText(error)); }
+      try { removePathSync(fromEnv, { force: true }); } catch (error) { log('storage', `清理旧配置失败：${fromEnv}`, errorText(error)); }
     }
   };
 
@@ -347,19 +348,19 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
     try {
       for (const entry of readdirSync(from, { withFileTypes: true })) {
         if (skip.has(entry.name)) continue;
-        renameSync(join(from, entry.name), join(target, entry.name));
+        await renamePath(join(from, entry.name), join(target, entry.name));
         moved.push(entry.name);
       }
       commitEnv();
       return { target: 'home', from, to: target, ok: true };
     } catch (error) {
       for (const name of moved.reverse()) {
-        try { renameSync(join(target, name), join(from, name)); } catch { /* best-effort rollback */ }
+        try { await renamePath(join(target, name), join(from, name)); } catch { /* best-effort rollback */ }
       }
       if ((error as NodeJS.ErrnoException).code === 'EXDEV') {
         crossDevice = true;
       } else {
-        cleanupTarget(target, true, HOME_LOCK);
+        await cleanupTarget(target, true, HOME_LOCK);
         return { target: 'home', from, to: target, ok: false, error: errorText(error) };
       }
     }
@@ -374,11 +375,11 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
     commitEnv();
     for (const entry of readdirSync(from, { withFileTypes: true })) {
       if (skip.has(entry.name)) continue;
-      try { rmSync(join(from, entry.name), { recursive: true, force: true }); } catch (error) { log('storage', `清理旧数据项失败：${entry.name}`, errorText(error)); }
+      try { await removePath(join(from, entry.name), { recursive: true, force: true }); } catch (error) { log('storage', `清理旧数据项失败：${entry.name}`, errorText(error)); }
     }
     return { target: 'home', from, to: target, ok: true };
   } catch (error) {
-    cleanupTarget(target, true, HOME_LOCK);
+    await cleanupTarget(target, true, HOME_LOCK);
     const timedOut = error instanceof MigrationTimeoutError || controller.signal.aborted;
     return { target: 'home', from, to: target, ok: false, timedOut, error: timedOut ? 'timeout' : errorText(error) };
   } finally {

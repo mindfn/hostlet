@@ -1,6 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, truncateSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
-import { log } from 'hostlet/sdk';
+import { log, renamePathSync } from 'hostlet/sdk';
 import type { RecordedSpan } from './collector.ts';
 
 const segmentBytes = 1024 * 1024;
@@ -44,7 +44,7 @@ export function journal(directory: string, endpoint?: string | (() => string | u
       const line = JSON.stringify(span) + '\n', bytes = Buffer.byteLength(line);
       if (size + bytes > segmentBytes) {
         if (chunk) appendFileSync(current, chunk);
-        renameSync(current, previous);
+        renamePathSync(current, previous);
         chunk = ''; size = 0;
       }
       chunk += line;

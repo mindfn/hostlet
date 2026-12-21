@@ -1,7 +1,7 @@
-import { lstat, readdir, realpath, rm, unlink } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
-import { dirVersion, fileVersion, measureTree, parseResource, resourceWithin, topicPathResource } from 'hostlet/sdk';
+import { dirVersion, fileVersion, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
 import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
@@ -311,7 +311,7 @@ export async function removeVerifiedTarget(
     // Git is judged last, after the slow walk, so a repository made around the target meanwhile still stops removal.
     if ((await measureUnit(file, latest, { stopAtMarker: true })).gitAny || await isCheckout(file) || await insideCheckout(base, file)) return;
     try {
-      await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+      await removePath(file, { recursive: true, force: true });
     } catch (error) {
       if (disappeared(error)) return;
       throw error;
@@ -326,7 +326,7 @@ export async function removeVerifiedTarget(
     if (fileVersion(latest) !== target.version) return;
     if (await insideCheckout(base, file)) return;
     try {
-      await unlink(file);
+      await removePath(file);
     } catch (error) {
       if (disappeared(error)) return;
       throw error;

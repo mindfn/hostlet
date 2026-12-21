@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { removePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { address } from './address.ts';
 import { configOwnership } from './config.ts';
@@ -673,7 +674,7 @@ export function topicsPlugin(home: Home): Plugin {
         try {
           const ordered = items.map((item) => ({ item, depth: pathOf(item.id, true).length })).sort((a, b) => b.depth - a.depth);
           for (const { item } of ordered) {
-            rmSync(item.dir, { recursive: true, force: true });
+            removePathSync(item.dir, { recursive: true, force: true });
             all.delete(item.id);
             owners.delete(item.id);
             systems.delete(item.id);

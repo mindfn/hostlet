@@ -1,7 +1,7 @@
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openNoFollow } from '#platform';
+import { openNoFollow, removePathSync } from '#platform';
 import { fileMime, HttpError } from './entry.ts';
 import type { TurnAttachment } from './types.ts';
 
@@ -145,7 +145,7 @@ export function writeExclusiveFile(
     }
   } catch (error) {
     try { closeSync(fd); } catch {}
-    rmSync(target, { force: true });
+    removePathSync(target, { force: true });
     throw error;
   }
   closeSync(fd);
