@@ -14,6 +14,7 @@
 !include LogicLib.nsh
 !include FileFunc.nsh
 !include TextFunc.nsh
+!include WordFunc.nsh
 
 Var hostletDataDir
 Var hostletProblem
@@ -93,6 +94,17 @@ Function hostletCheckProgramFolder
   ${ConfigRead} "$hostletDataDir\.env" "HOSTLET_HOME=" $R0
   ${IfNot} ${Errors}
   ${AndIf} $R0 != ""
+    ; The host writes the value quoted and escaped when it has backslashes (HOSTLET_HOME="C:\\Data\\B"):
+    ; take off the quotes and undo the doubled backslashes before comparing.
+    StrCpy $R1 $R0 1
+    StrCpy $R2 $R0 "" -1
+    ${If} $R1 == $R2
+      ${If} $R1 == '"'
+      ${OrIf} $R1 == "'"
+        StrCpy $R0 $R0 -1 1
+      ${EndIf}
+    ${EndIf}
+    ${WordReplace} $R0 "\\" "\" "+" $R0
     Call hostletOverlapsProgram
   ${EndIf}
 FunctionEnd
