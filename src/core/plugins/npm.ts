@@ -52,7 +52,7 @@ async function npm(args: string[], options?: NpmCommandOptions): Promise<string>
       if (problem) return;
       if (output.length + line.length > 64 * 1024) {
         problem = new HttpError(502, 'npm 返回的数据太多');
-        child.kill();
+        child.kill(true);
       } else {
         output += line + '\n';
       }
@@ -61,13 +61,13 @@ async function npm(args: string[], options?: NpmCommandOptions): Promise<string>
   const onAbort = () => {
     if (problem) return;
     problem = new HttpError(504, 'npm 请求已取消');
-    child.kill();
+    child.kill(true);
   };
   options?.signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => {
     if (problem) return;
     problem = new HttpError(504, '等待 npm Registry 超时');
-    child.kill();
+    child.kill(true);
   }, timeoutMs);
   timer.unref?.();
   try {

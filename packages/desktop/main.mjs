@@ -77,7 +77,9 @@ function startHost() {
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
   // bin/hostlet.js keeps the host running and starts it again when it asks to be (`host.restart`).
-  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+  // windowsHide: node.exe is a console program; started from this GUI app, Windows would give it a visible console
+  // window. Hidden, the host and the members' clients it starts share that hidden console.
+  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
   // A process that never started emits no exit: forget it, so that quitting does not wait for one.
   host.once('error', (error) => {
     if (!host?.pid) host = undefined;
@@ -123,7 +125,9 @@ async function forward(req) {
   if (req.initiatorOrigin) headers.origin = req.initiatorOrigin;
   const body = req.body && req.method !== 'GET' && req.method !== 'HEAD' ? Readable.fromWeb(req.body) : undefined;
   return new Promise((resolve) => {
-    const out = request({ socketPath: socket, method: req.method, path: url.pathname + url.search, headers }, (res) => {
+    // A connection per request (agent: false): a pooled keep-alive connection the host has already closed fails the
+    // next request with EPIPE, seen on Windows named pipes. A local socket costs next to nothing to open.
+    const out = request({ socketPath: socket, agent: false, method: req.method, path: url.pathname + url.search, headers }, (res) => {
       const answer = new Headers();
       for (const [name, value] of Object.entries(res.headers)) {
         for (const one of Array.isArray(value) ? value : [value]) if (one !== undefined) answer.append(name, one);
@@ -247,14 +251,28 @@ function limitPermissions(target, allowed, fromHost) {
   target.setDevicePermissionHandler(() => false);
 }
 
+/** Ask the host to restart, as the console's own restart does: it queues, reminds the owner and waits for running work. */
+function requestRestart() {
+  const body = '{}';
+  const req = request({
+    socketPath: socket, agent: false, method: 'POST', path: '/api/host/restart',
+    headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+  }, (res) => res.resume());
+  req.once('error', (error) => console.error(`[desktop] restart request failed: ${error.message}`));
+  req.end(body);
+  openConsole();
+}
+
 function makeTray() {
   const icon = nativeImage.createFromPath(join(HOSTLET_ROOT, 'console', 'apple-touch-icon.png')).resize({ width: 16, height: 16 });
+  const zh = app.getLocale().startsWith('zh');
   tray = new Tray(icon);
   tray.setToolTip('Hostlet');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open Hostlet', click: openConsole },
+    { label: zh ? '打开 Hostlet' : 'Open Hostlet', click: openConsole },
+    { label: zh ? '重启 Hostlet' : 'Restart Hostlet', click: requestRestart },
     { type: 'separator' },
-    { label: 'Quit Hostlet', click: () => app.quit() },
+    { label: zh ? '退出 Hostlet' : 'Quit Hostlet', click: () => app.quit() },
   ]));
   tray.on('click', openConsole);
 }
@@ -281,6 +299,14 @@ app.on('second-instance', openConsole);
 app.on('activate', openConsole);
 app.on('window-all-closed', () => { /* stays in the tray */ });
 
+/** Wait until check() is true; past timeoutMs, fail with what did not happen. */
+async function until(check, timeoutMs, what) {
+  for (const end = Date.now() + timeoutMs; !(await check());) {
+    if (Date.now() > end) throw new Error(what);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
 async function smoke() {
   // Load the console hidden and check from the page: reads, an owner change, the event stream and the bridge work
   // through the socket; a page of another origin in a frame cannot change the host; the built-in browser opens.
@@ -291,22 +317,35 @@ async function smoke() {
   await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
   const otherUrl = `http://127.0.0.1:${other.address().port}/`;
   await new Promise((resolve) => mainWindow.webContents.once('did-finish-load', resolve));
+  // On a slow machine (an emulated VM) the console reloads itself once while its first screen comes in: wait until the
+  // page is complete with the console's scripts run, and fail plainly if it never is.
+  const consoleReady = () => mainWindow.webContents.executeJavaScript("document.readyState === 'complete' && typeof webLocalConsole === 'function'").catch(() => false);
+  await until(consoleReady, 120_000, 'the console did not finish loading');
   const result = await mainWindow.webContents.executeJavaScript(`(async () => {
     const json = { 'content-type': 'application/json' };
     const about = await fetch('/api/openapi.json').then((r) => r.status);
     const change = await fetch('/api/console/browser', { method: 'PUT', headers: json, body: JSON.stringify({ browser: 'builtin' }) }).then((r) => r.status);
     const open = await fetch('/api/console/browser/open', { method: 'POST', headers: json, body: JSON.stringify({ url: 'https://example.com/' }) }).then((r) => r.json());
     const events = await new Promise((resolve) => { const s = new EventSource('/api/events'); s.onopen = () => { s.close(); resolve('open'); }; s.onerror = () => { s.close(); resolve('error'); }; });
-    await new Promise((resolve) => { const f = document.createElement('iframe'); f.src = ${JSON.stringify(otherUrl)}; f.onload = resolve; document.body.appendChild(f); });
     await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
     return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events,
     };
   })()`);
-  // Submitted as if the person clicked in that frame, so that it surely reaches the host.
-  const frame = mainWindow.webContents.mainFrame.frames.find((one) => one.origin === new URL(otherUrl).origin);
-  const framePermission = await frame?.executeJavaScript('Notification.permission');
-  await frame?.executeJavaScript('document.forms[0].submit()', true);
-  await new Promise((resolve) => setTimeout(resolve, 1500));
+  // The page of another origin goes in a frame of the console. The console may still replace its page once (see
+  // above), which drops the frame: put it in again until it is there and loaded.
+  const otherOrigin = new URL(otherUrl).origin;
+  const findFrame = () => mainWindow.webContents.mainFrame.frames.find((one) => one.origin === otherOrigin);
+  await until(async () => {
+    if (findFrame()) return findFrame().executeJavaScript('document.readyState === "complete" && !!document.forms[0]').catch(() => false);
+    await mainWindow.webContents.executeJavaScript(`document.body.appendChild(Object.assign(document.createElement('iframe'), { src: ${JSON.stringify(otherUrl)} })); true`).catch(() => false);
+    return false;
+  }, 60_000, 'the page of another origin did not load in a frame');
+  const frame = findFrame();
+  const framePermission = await frame.executeJavaScript('Notification.permission');
+  // Submitted as if the person clicked in that frame, so that it surely reaches the host; then wait for the host's answer.
+  await frame.executeJavaScript('document.forms[0].submit()', true);
+  const crossOriginPost = () => forwarded.some((one) => one.path === '/api/topics' && one.method === 'POST' && one.origin === otherOrigin);
+  await until(async () => crossOriginPost(), 30_000, 'the post from another origin never reached the host');
   // Permissions: the console's own page may notify; a frame of another origin and a site in the built-in browser may not.
   result.permissions = {
     console: await mainWindow.webContents.executeJavaScript('Notification.permission'),
@@ -342,8 +381,8 @@ async function smoke() {
   result.tcpListening = listeners(pids);
   // The host refuses a request over its socket without the key.
   result.withoutKey = await new Promise((resolve) => {
-    const req = request({ socketPath: socket, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
-    req.once('error', () => resolve('error'));
+    const req = request({ socketPath: socket, agent: false, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.once('error', (error) => resolve(`error ${error.code ?? error.message}`));
     req.end();
   });
   other.close();
@@ -360,6 +399,9 @@ async function smoke() {
 
 app.whenReady().then(async () => {
   if (SMOKE && process.platform === 'darwin') app.dock?.hide();
+  // Windows and Linux: no File/Edit/View/Window bar over the console (editing keys still work in text fields).
+  // macOS keeps its menu, which carries the standard shortcuts.
+  if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   try { socket = await prepareSocket(); }
   catch (error) { return fail(error.message); }
   protocol.handle('hostlet', forward);

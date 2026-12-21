@@ -44,6 +44,7 @@
     "publish": null,
     "afterPack": "scripts/after-pack.cjs",
     "extraMetadata": {
+      "name": "hostlet-desktop",
       "productName": "Hostlet"
     },
     "win": {

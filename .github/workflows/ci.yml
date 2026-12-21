@@ -99,6 +99,10 @@ jobs:
         run: npm run stage -- "$GITHUB_WORKSPACE/artifacts/hostlet.tgz"
       - name: Build the disk images
         run: npm run dist
+        env:
+          # electron-builder skips signing on pull requests, and an unsigned bundle is refused as damaged on Apple
+          # silicon. The signature is ad-hoc (no identity, no secret), so pull request images are signed too.
+          CSC_FOR_PULL_REQUEST: 'true'
       - name: Open the app hidden and check it end to end
         run: |
           data=$(mktemp -d)

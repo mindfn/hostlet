@@ -16,6 +16,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 const ISO_DT = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}|$)/;
 const parseIso = (v) => {
@@ -325,7 +326,8 @@ export function migratePlansV2({ homeDir, now = Date.now() }) {
 }
 
 // CLI entry (strictly read-only preview)
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Compared as file URLs: on Windows argv[1] is C:\... and `file://${argv[1]}` never matches.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const argv = process.argv.slice(2);
   let homeDir = join(homedir(), '.hostlet');
   let asJson = false;

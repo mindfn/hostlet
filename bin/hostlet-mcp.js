@@ -17,7 +17,9 @@ if (!server || !socketPath || !token) {
 
 const post = (body) => new Promise((resolve, reject) => {
   const req = request({
-    socketPath, method: 'POST', path: `/mcp/${encodeURIComponent(server)}`,
+    // A connection per message: the bridge lives as long as the member's session, and a pooled connection the host
+    // closed while idle fails the next call (EPIPE on Windows named pipes).
+    socketPath, agent: false, method: 'POST', path: `/mcp/${encodeURIComponent(server)}`,
     headers: {
       host: 'app', ...(key ? { 'x-hostlet-key': key } : {}), authorization: `Bearer ${token}`, 'content-type': 'application/json',
       accept: 'application/json, text/event-stream', 'content-length': Buffer.byteLength(body),
