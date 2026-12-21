@@ -117,6 +117,10 @@ FunctionEnd
     StrCpy $R7 $INSTDIR
     Call hostletCheckDataDir
     ${If} $hostletProblem != ""
+      ; No page to say why: leave the reason where a script can read it.
+      FileOpen $R0 "$TEMP\Hostlet-install-error.txt" w
+      FileWrite $R0 "$hostletProblem$\r$\n(data folder: $hostletDataDir, program folder: $INSTDIR)$\r$\n"
+      FileClose $R0
       SetErrorLevel 2
       Quit
     ${EndIf}
