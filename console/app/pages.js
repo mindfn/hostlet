@@ -866,10 +866,10 @@ VM.hlNavTop = function () {
   return { q: HU.topicQ, filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
-function hlNavCanHide() { return S.route === 'chat' || S.route === 'home'; }
+/* Only the desktop column has a collapse preference. The drawer lives in S.navOpen. */
+function hlNavCanHide() { return !DRAWER_MEDIA.matches && (S.route === 'chat' || S.route === 'home'); }
 function hlDrawerLayoutChanged() {
-  const closed = !DRAWER_MEDIA.matches && S.navOpen;
-  if (closed) S.navOpen = false;
+  if (!DRAWER_MEDIA.matches) S.navOpen = false;
   const visit = hlPanelVisit;
   if (HL.topic && visit?.topic === HL.topic) {
     // The overlay lasts only for this visit. Restore the desktop layout when the columns fit again.
@@ -877,7 +877,7 @@ function hlDrawerLayoutChanged() {
     S.ws.pop = null;
     visit.shown = hlPanelShown();
   }
-  if (closed || hlNavCanHide()) render(true);
+  render(true);
 }
 DRAWER_MEDIA.addEventListener('change', hlDrawerLayoutChanged);
 function hlNavHidden() {
@@ -891,13 +891,13 @@ function hlNavCollapseOnce() {
   HU.navCollapsed = true; store.set('navCollapsed', true);
 }
 A.hlNavShow = function () {
-  HU.navCollapsed = false; store.set('navCollapsed', false);
+  if (DRAWER_MEDIA.matches) S.navOpen = true;
+  else { HU.navCollapsed = false; store.set('navCollapsed', false); }
   render(true);
 };
-/* The left column is put away by the person or a one-shot view switch, using one persisted state. */
 A.hlNavCollapse = function () {
-  if (!hlNavCanHide() || HU.navCollapsed === true) return;
-  hlNavCollapseOnce();
+  if (DRAWER_MEDIA.matches) S.navOpen = false;
+  else hlNavCollapseOnce();
   render(true);
 };
 VM.hlTrashNav = function () {

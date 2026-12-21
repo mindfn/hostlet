@@ -2483,6 +2483,39 @@ function topicNav(prefs = new Map<string, string>(), early: string[] = []) {
   return { ...nav, value: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')')) };
 }
 
+test('opening the narrow drawer loads remembered branches regardless of desktop collapse', async () => {
+  for (const collapsed of ['true', 'false']) {
+    const prefs = new Map([['pdl:navCollapsed', collapsed], ['pdl:topicFolds', '{"root":true}']]);
+    const nav = topicNav(prefs, ['pdl/library/shell.js']);
+    nav.run(`
+      DRAWER_MEDIA.matches = true;
+      addTopic('root');
+      HL_NAV.children.set('root', true);
+      const requests = [];
+      hlFetch = async (method, path, body) => {
+        requests.push([method, path, body]);
+        return { treeVersion: 1, ancestors: [], pages: [{ parent: 'root', items: [
+          { topic: { id: 'child', parentId: 'root', title: 'Child' }, hasChildren: false }
+        ] }] };
+      };
+      render = keep => RENDER_AFTER.forEach(fn => fn(keep));
+      render(true);
+    `);
+    assert.deepEqual(nav.value('requests'), [], 'a closed drawer defers branch reads');
+    nav.run("A.toggle({ path: 's.navOpen' })");
+    assert.deepEqual(nav.value('requests'), [
+      ['POST', '/api/topics/navigation', { view: 'tree', parents: [{ id: 'root' }] }],
+    ]);
+    await flushConsolePromises();
+    assert.deepEqual(nav.value("treeOrder('root')"), ['child']);
+    assert.equal(nav.run('VM.hlTrashNav().hidden || VM.hlTopicHead().navHidden'), false);
+    nav.run("A.hlTopicFoldAll({ v: 'expand', id: 'root' }); A.hlNavCollapse()");
+    assert.equal(nav.run('S.navOpen'), false);
+    assert.equal(prefs.get('pdl:navCollapsed'), collapsed);
+    assert.equal(nav.run('DRAWER_MEDIA.matches = false; hlDrawerLayoutChanged(); hlNavHidden()'), collapsed === 'true');
+  }
+});
+
 test('sidebar search sends a normalized title query and clears on whitespace', async () => {
   const nav = topicNav();
   nav.run(`
@@ -11005,6 +11038,15 @@ function workbenchBrowser(prefs = new Map<string, string>()) {
   `);
   return nav.run;
 }
+
+test('selecting a files main view on a narrow screen preserves the desktop sidebar preference', () => {
+  const prefs = new Map([['pdl:navCollapsed', 'false']]);
+  const run = workbenchBrowser(prefs);
+  run("DRAWER_MEDIA.matches = true; visit('mobile'); A.hlMainPick({ v: 'files' })");
+  assert.equal(run('hlEffectiveMain()'), 'files');
+  assert.equal(run('HU.navCollapsed'), false);
+  assert.equal(prefs.get('pdl:navCollapsed'), 'false');
+});
 
 test('the narrow workbench starts closed, reopens the selected tab and keeps desktop visibility independent', () => {
   const run = workbenchBrowser();
