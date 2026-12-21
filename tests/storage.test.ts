@@ -1001,16 +1001,31 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   writeFileSync(join(one.dir, 'drop.log'), 'drop');
   writeFileSync(join(two.dir, '.venv-b'), 'file named venv');
   writeFileSync(join(two.dir, 'other.txt'), 'drop');
-  const getWhitelist = async () => await (await fetch(`${url}/api/host/storage/whitelist`)).json() as { system: string[]; entries: string[] };
+  const getWhitelist = async () => await (await fetch(`${url}/api/host/storage/whitelist`)).json() as {
+    system: { name: string; owner: string; ownerTitle?: string; about?: string }[];
+    entries: string[];
+  };
   const put = (entries: unknown) => fetch(`${url}/api/host/storage/whitelist`, json('PUT', { entries }));
   const scan = async () => await inventory(url);
   const row = (report: Awaited<ReturnType<typeof scan>>, id: string) => report.topics.find((entry) => entry.id === id)!;
   // Whitelist route works immediately without running a full storage inventory scan.
   const initialWl = await getWhitelist();
-  for (const name of ['topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces', 'works.json', 'plans.json', 'mcp.json', 'notes.jsonl', 'skills', 'view.json']) {
-    assert.ok(initialWl.system.includes(name), `whitelist.system should include ${name}`);
+  const byName = new Map(initialWl.system.map((item) => [item.name, item]));
+  for (const name of ['topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces']) {
+    const item = byName.get(name);
+    assert.ok(item, `whitelist.system should include ${name}`);
+    assert.equal(item.owner, 'core', `${name} should be owned by core`);
+    assert.equal(item.ownerTitle, undefined, `core record ${name} should omit ownerTitle`);
+    assert.ok(item.about && item.about.length > 0, `${name} should carry a description`);
   }
-  assert.equal(new Set(initialWl.system).size, initialWl.system.length);
+  for (const name of ['works.json', 'plans.json', 'mcp.json', 'notes.jsonl', 'skills', 'view.json']) {
+    const item = byName.get(name);
+    assert.ok(item, `whitelist.system should include ${name}`);
+    assert.notEqual(item.owner, 'core', `${name} should be owned by its plugin`);
+    assert.ok(item.ownerTitle && item.ownerTitle.length > 0, `${name} should carry plugin ownerTitle`);
+    assert.ok(item.about && item.about.length > 0, `${name} should carry a description`);
+  }
+  assert.equal(byName.size, initialWl.system.length);
   assert.deepEqual(initialWl.entries, []);
   let report = await scan();
   assert.equal('systemRecords' in report, false, 'GET /api/host/storage no longer duplicates systemRecords');
@@ -1023,7 +1038,10 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   assert.equal(isRecordName('a*b', ['a*b']), false);
   const savedRes = await put(['.venv-*', '*.local', 'foo..bar']);
   assert.equal(savedRes.status, 200);
-  const saved = await savedRes.json() as { system: string[]; entries: string[] };
+  const saved = await savedRes.json() as {
+    system: { name: string; owner: string; ownerTitle?: string; about?: string }[];
+    entries: string[];
+  };
   assert.deepEqual(saved.entries, ['.venv-*', '*.local', 'foo..bar']);
   assert.deepEqual(saved.system, initialWl.system);
   assert.deepEqual((await getWhitelist()).entries, ['.venv-*', '*.local', 'foo..bar']);
@@ -1077,21 +1095,46 @@ test('builtin plugins write topic-root records that are all declared in systemRe
   // Keys only writes under the home directory; driving it still leaves the topic root free of undeclared entries.
   assert.equal((await fetch(`${url}/api/keys`, json('POST', { name: 'Audit key', protocol: 'openai', apiKey: 'fixture-key' }))).status, 200);
   assert.equal((await fetch(`${url}/api/keys`)).status, 200);
-  const wl = await (await fetch(`${url}/api/host/storage/whitelist`)).json() as { system: string[]; entries: string[] };
+  const wl = await (await fetch(`${url}/api/host/storage/whitelist`)).json() as {
+    system: { name: string; owner: string; ownerTitle?: string; about?: string }[];
+    entries: string[];
+  };
   const report = await inventory(url);
-  const system = new Set(wl.system);
+  const system = new Map(wl.system.map((item) => [item.name, item]));
   for (const expected of [
     'topic.json', 'channel.jsonl', 'summary.md', '.git', '.attachment-refs', 'traces',
     'background.jsonl', 'plans.json', 'handoff', 'signals.json', 'signals',
     'mcp.json', 'mcp-sources.json', '.mcp.json', 'annotations.json', 'notes.jsonl',
     'works.json', 'works.jsonl', 'skills', 'skill-sources.json', 'data', 'view.json', '.view-history.jsonl',
   ]) {
-    assert.ok(system.has(expected), `whitelist.system is missing the declaration for ${expected}`);
+    const item = system.get(expected);
+    assert.ok(item, `whitelist.system is missing the declaration for ${expected}`);
+    assert.ok(item.about && item.about.length > 0, `whitelist.system entry ${expected} should have a description`);
   }
   const root = readdirSync(topic.dir);
   assert.ok(['works.json', 'plans.json', 'notes.jsonl', 'mcp.json'].every((name) => root.includes(name)));
   assert.deepEqual(root.filter((name) => !['artifacts', 'attachments', 'tmp'].includes(name) && !system.has(name)), [],
     'every topic-root entry written by a builtin plugin is declared');
   assert.deepEqual(report.topics.find((entry) => entry.id === topic.id)!.items, []);
+  await t.close();
+});
+
+test('topic.records accepts both plain string shorthands and structured declarations with descriptions', async () => {
+  const t = await testHost();
+  await t.host.runtime.load({
+    name: 'plain-record-plugin',
+    title: '示例插件',
+    start(ctx) {
+      ctx.hook('topic.records', () => ['plain-keep.dat', { name: 'explained-keep.dat', about: '插件自定义说明' }]);
+    },
+  });
+  const wl = await (await fetch(`${t.host.url}/api/host/storage/whitelist`)).json() as {
+    system: { name: string; owner: string; ownerTitle?: string; about?: string }[];
+    entries: string[];
+  };
+  const plain = wl.system.find((item) => item.name === 'plain-keep.dat');
+  const explained = wl.system.find((item) => item.name === 'explained-keep.dat');
+  assert.deepEqual(plain, { name: 'plain-keep.dat', owner: 'plain-record-plugin', ownerTitle: '示例插件' });
+  assert.deepEqual(explained, { name: 'explained-keep.dat', owner: 'plain-record-plugin', ownerTitle: '示例插件', about: '插件自定义说明' });
   await t.close();
 });

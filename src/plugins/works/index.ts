@@ -11,7 +11,7 @@ import {
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
-  ResourceRef, ScopedCollection, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
+  ResourceRef, ScopedCollection, SystemTopicRecord, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
 import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, localFilesAsync, sameVersion, snapshotFiles } from './files.ts';
@@ -21,7 +21,7 @@ import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile
 import type { FileRoot } from './resource.ts';
 import { BUILTIN_VIEWERS, viewers } from './viewers.ts';
 import { documentWords } from './document-words.ts';
-import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, storageZone } from './retention.ts';
+import { cleanupCandidates, coreRecordEntries, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, storageZone } from './retention.ts';
 
 type Stored = Omit<Work, 'resource' | 'pinned' | 'current' | 'from'>;
 
@@ -875,13 +875,36 @@ export default function worksPlugin(home: Home): Plugin {
         .flatMap((topic) => topic.refs.filter(isDirRef).map(({ path }) => path)))]
         .filter((path) => existsSync(path)).map((path) => realpathSync.native(path));
       /** What sits at a topic's root and belongs to someone: the host's records and what plugins declare. */
-      const systemRecords = async () => [...new Set([...coreRecords, ...(await ctx.runtime.serial('topic.records', {})).flat()])];
+      const systemRecords = async (): Promise<SystemTopicRecord[]> => {
+        const corePlugins = new Set(ctx.runtime.list().filter((info) => info.core).map((info) => info.name));
+        const seen = new Map<string, SystemTopicRecord>();
+        const put = (entry: SystemTopicRecord) => {
+          const name = entry.name.trim();
+          if (!name) return;
+          const existing = seen.get(name);
+          if (!existing) seen.set(name, { ...entry, name });
+          else if (!existing.about && entry.about) existing.about = entry.about;
+        };
+        for (const entry of coreRecordEntries) put(entry);
+        for (const { plugin, title, value } of await ctx.runtime.serialBy('topic.records', {})) {
+          const items = Array.isArray(value) ? value : [value];
+          const isCore = !plugin || corePlugins.has(plugin);
+          const owner = isCore ? 'core' : plugin;
+          const ownerTitle = isCore ? undefined : (title || plugin);
+          for (const item of items) {
+            const name = typeof item === 'string' ? item : item.name;
+            const about = typeof item === 'string' ? undefined : item.about?.trim() || undefined;
+            put({ name, owner, ...(ownerTitle ? { ownerTitle } : {}), ...(about ? { about } : {}) });
+          }
+        }
+        return [...seen.values()];
+      };
       const whitelist = () => {
         const entries = ctx.get('config').get<unknown>('settings', 'storage.topicWhitelist');
         return Array.isArray(entries) ? entries.filter((entry): entry is string => typeof entry === 'string') : [];
       };
       /** Everything cleanup never treats as undeclared `other`: system records plus the owner's global whitelist. */
-      const records = async () => [...new Set([...await systemRecords(), ...whitelist()])];
+      const records = async () => [...new Set([...(await systemRecords()).map((entry) => entry.name), ...whitelist()])];
       const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
         (!!ctx.when('background')?.running(topicId).length);
       ctx.provide('storage.topicResources', {
@@ -1584,7 +1607,10 @@ export default function worksPlugin(home: Home): Plugin {
         },
       }));
       ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
-      ctx.hook('topic.records', () => ['works.json', 'works.jsonl']);
+      ctx.hook('topic.records', () => [
+        { name: 'works.json', about: '主题产物、外链与文件保留配置' },
+        { name: 'works.jsonl', about: '主题产物与文件操作记录' },
+      ]);
 
       // ── for the overview, topic context and memory ────────────────────────
       const groupsForAsync = async (topic: Topic) => {

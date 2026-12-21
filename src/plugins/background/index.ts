@@ -85,7 +85,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
     group: '给成员的工具',
     icon: 'bolt',
     async start(ctx) {
-      ctx.hook('topic.records', () => 'background.jsonl');
+      ctx.hook('topic.records', () => ({ name: 'background.jsonl', about: '主题后台任务与托管服务记录' }));
       // Every client may have background tools of its own; what they start belongs to that client, not to the topic.
       ctx.note('session.init', { title: '耗时命令走 job_start，客户端自带的后台任务结果不回主题', when: '每段会话开头' });
       // Only when the member can actually call job_start here: the tool group may be switched off for this topic or above it.

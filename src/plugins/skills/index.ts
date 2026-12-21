@@ -126,8 +126,28 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const topics = ctx.get('topics');
       const instances = ctx.get('instances');
       // A topic's own skills, its source choices and each client's skill folder (`.claude/skills` → `.claude`) are records, not leftovers.
-      ctx.hook('topic.records', () => ['skills', 'skill-sources.json',
-        ...instances.adapters().flatMap(({ adapter }) => adapter.skillsDir ? [adapter.skillsDir.split('/')[0]!] : [])]);
+      ctx.hook('topic.records', () => {
+        const clientDirs = new Map<string, string[]>();
+        for (const { name, adapter } of instances.adapters()) {
+          if (!adapter.skillsDir) continue;
+          const root = adapter.skillsDir.split('/')[0]!;
+          const label = adapter.title || name;
+          const owners = clientDirs.get(root);
+          if (owners) {
+            if (!owners.includes(label)) owners.push(label);
+          } else {
+            clientDirs.set(root, [label]);
+          }
+        }
+        return [
+          { name: 'skills', about: '主题专属 Skill 目录' },
+          { name: 'skill-sources.json', about: '同名 Skill 来源选择记录' },
+          ...[...clientDirs.entries()].map(([root, labels]) => ({
+            name: root,
+            about: `${labels.join(' / ')} 客户端 Skill 目录`,
+          })),
+        ];
+      });
       const changed = (change: SkillChange) => ctx.runtime.emit('skills.changed', change);
       const disabledSkills = () => (ext.config.get('disabled') as string[] | undefined) ?? [];
       const setDefaults = (next: Set<string>) => {

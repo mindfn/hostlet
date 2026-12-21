@@ -19,7 +19,7 @@ export function notesPlugin(home: Home): Plugin {
     about: '主题与全局版本化笔记的读、写、改、删与按主题列出。',
     group: '给成员的工具',
     start(ctx) {
-      ctx.hook('topic.records', () => 'notes.jsonl');
+      ctx.hook('topic.records', () => ({ name: 'notes.jsonl', about: '主题版本化笔记记录' }));
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');

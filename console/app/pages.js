@@ -5851,14 +5851,37 @@ VM.hlStorage = function () {
   const cleanBusy = hlStorageCleanActive(HLP.storageClean) || !!HLP.storageBusy;
   if (ui.view === 'whitelist') {
     const wl = HLP.storageWhitelist;
+    const busy = !!HLP.storageWhitelistBusy;
+    const customRows = (wl ? wl.entries : []).map(function (entry) {
+      return {
+        key: 'custom:' + entry,
+        name: entry,
+        entry: entry,
+        sub: tc('hl.system.storageWhitelistCustom'),
+        removable: true,
+        busy: busy
+      };
+    });
+    const systemRows = (wl ? wl.system : []).map(function (item) {
+      const owner = item.owner === 'core'
+        ? tc('hl.system.storageWhitelistCore')
+        : (item.ownerTitle || item.owner);
+      return {
+        key: 'system:' + item.name,
+        name: item.name,
+        sub: item.about ? owner + ' · ' + item.about : owner,
+        removable: false,
+        busy: false
+      };
+    });
     return {
       subPage: true,
       storageCleanRows: cleanRows,
       subTitle: tc('hl.system.storageWhitelist'),
       loading: !wl && !!HLP.storageWhitelistLoading,
       whitelistPage: !!wl,
-      systemRecords: (wl ? wl.system : []).map(function (name) { return { label: name }; }),
-      whitelist: (wl ? wl.entries : []).map(function (entry) { return { label: entry, entry: entry }; })
+      whitelistBusy: busy,
+      whitelistRows: customRows.concat(systemRows)
     };
   }
   if (!report) return { loading: true, storageCleanRows: cleanRows };
@@ -6082,7 +6105,7 @@ A.hlStorageWhitelistAdd = function (d) {
   const entry = String(d && d.v != null ? d.v : '').trim();
   if (!entry || !HLP.storageWhitelist) return false;
   const cur = HLP.storageWhitelist.entries, sys = HLP.storageWhitelist.system;
-  if (cur.indexOf(entry) >= 0 || sys.indexOf(entry) >= 0) return true;
+  if (cur.indexOf(entry) >= 0 || sys.some(function (item) { return item.name === entry; })) return true;
   return hlStorageWhitelistSave(cur.concat([entry]));
 };
 A.hlStorageWhitelistRemove = function (d) {

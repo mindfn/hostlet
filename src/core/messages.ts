@@ -1215,7 +1215,7 @@ export const messagesPlugin: Plugin = {
     }));
 
 
-    ctx.hook('topic.records', () => ATTACHMENT_RECORDS);
+    ctx.hook('topic.records', () => ({ name: ATTACHMENT_RECORDS, about: '聊天附件引用记录' }));
     ctx.effect(entry.route('POST', '/api/topics/:id/attachments', ({ params, query, body }) => {
       if (!Buffer.isBuffer(body)) throw new HttpError(400, '附件要原样传（application/octet-stream）');
       return messages.saveAttachment(params.id!, query.get('name') ?? '', body);

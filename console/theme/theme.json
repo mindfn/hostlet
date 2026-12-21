@@ -974,6 +974,8 @@
      "storageKept": "已加入白名单，不再清理",
      "storageWhitelist": "白名单",
      "storageRefresh": "刷新",
+     "storageWhitelistCore": "宿主",
+     "storageWhitelistCustom": "自定义",
      "storageWhitelistAddLabel": "新增保留项",
      "storageWhitelistAddPh": "例如 .venv-* 或 *.local",
      "storageWhitelistAdd": "添加",
@@ -2573,6 +2575,8 @@
      "storageKept": "Marked as kept and excluded from cleanup",
      "storageWhitelist": "Whitelist",
      "storageRefresh": "Refresh",
+     "storageWhitelistCore": "Host",
+     "storageWhitelistCustom": "Custom",
      "storageWhitelistAddLabel": "Add kept name",
      "storageWhitelistAddPh": "e.g. .venv-* or *.local",
      "storageWhitelistAdd": "Add",
@@ -8147,46 +8151,51 @@
        {
         "type": "text",
         "text": "$.subTitle"
-       }
-      ]
-     },
-     {
-      "type": "toolbar",
-      "when": "$.whitelistPage",
-      "items": [
-       {
-        "type": "each",
-        "from": "$.systemRecords",
-        "control": {
-         "type": "chip",
-         "label": "@label"
-        }
        },
        {
-        "type": "each",
-        "from": "$.whitelist",
-        "control": {
-         "type": "chip",
-         "label": "@label",
-         "x": {
-          "act": "hlStorageWhitelistRemove",
-          "args": {
-           "entry": "@entry"
-          },
-          "label": "t:hl.system.storageWhitelistRemove"
-         }
-        }
+        "type": "grow",
+        "when": "$.whitelistPage"
        },
        {
         "type": "input",
         "add": true,
+        "when": "$.whitelistPage",
         "id": "hl-storage-wl-in",
         "label": "t:hl.system.storageWhitelistAddLabel",
         "placeholder": "t:hl.system.storageWhitelistAddPh",
         "go": "hlStorageWhitelistAdd",
-        "goLabel": "t:hl.system.storageWhitelistAdd"
+        "goLabel": "t:hl.system.storageWhitelistAdd",
+        "busy": "$.whitelistBusy"
        }
       ]
+     },
+     {
+      "type": "list",
+      "id": "hl-storage-whitelist",
+      "scroll": true,
+      "from": "$.whitelistRows",
+      "when": "$.whitelistPage",
+      "row": {
+       "layout": "two",
+       "key": "@key",
+       "title": "@name",
+       "sub": "@sub",
+       "cols": [
+        {
+         "control": {
+          "type": "button",
+          "label": "t:hl.system.storageWhitelistRemove",
+          "disabled": "@busy",
+          "act": "hlStorageWhitelistRemove",
+          "args": {
+           "entry": "@entry"
+          }
+         },
+         "when": "@removable",
+         "w": "ctl"
+        }
+       ]
+      }
      },
      {
       "type": "empty",

@@ -468,6 +468,23 @@ export type SkillChange =
   | { name: string; topicId: string; kind: 'overridden'; on: boolean | null }
   | { name: string; topicId: string; kind: 'selected'; place: string; choice: SourceChoice | null };
 
+/** One topic-root record declared by the host or a plugin, optionally with a short description for the storage whitelist. */
+export interface TopicRecordDecl {
+  name: string;
+  about?: string;
+}
+
+/** One resolved read-only system record at topic roots: who declared it and what it is for. */
+export interface SystemTopicRecord {
+  name: string;
+  /** Plugin name that declared this record, or `'core'` for the host itself. */
+  owner: string;
+  /** Display title of the declaring plugin; omitted for `'core'`. */
+  ownerTitle?: string;
+  /** Short description of the file or directory when provided by the owner. */
+  about?: string;
+}
+
 declare module '../runtime/runtime.ts' {
   interface Events {
     'skills.changed': SkillChange;
@@ -476,7 +493,7 @@ declare module '../runtime/runtime.ts' {
     /** A plugin's own skills: the directory they are in (by convention `skills/` in the plugin's folder), one folder a skill. */
     'skills.dirs': [Record<string, never>, string];
     /** Names at a topic's root that a plugin writes and keeps (`works.json`, `.claude`): storage cleanup never treats them as `other`. */
-    'topic.records': [Record<string, never>, string | string[]];
+    'topic.records': [Record<string, never>, string | TopicRecordDecl | readonly (string | TopicRecordDecl)[]];
     /** Optional whole lines, placed and charged by the prompt's turn.init hook. */
     'turn.context': [TurnInit, { heading: string; lines: string[]; included?(count: number): void }];
   }
@@ -868,8 +885,8 @@ declare module '../runtime/runtime.ts' {
     'storage.topicResources': {
       /** Unprotected cleanup units in `tmp/`, `attachments/` and undeclared `other`. Never scans `artifacts/`. */
       candidates(topicIds: readonly string[], signal?: AbortSignal): Promise<TopicCleanupEntry[]>;
-      /** The host's and the running plugins' topic-root records: read-only, always kept. */
-      systemRecords(): Promise<string[]>;
+      /** The host's and the running plugins' topic-root records with owner and description: read-only, always kept. */
+      systemRecords(): Promise<SystemTopicRecord[]>;
       /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */
       clean(
         topicId: string,

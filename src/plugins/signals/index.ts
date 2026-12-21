@@ -72,7 +72,10 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
   group: '主题页',
   icon: 'inbox',
   start(ctx) {
-    ctx.hook('topic.records', () => ['signals.json', 'signals']);
+    ctx.hook('topic.records', () => [
+      { name: 'signals.json', about: '主题信号源订阅配置' },
+      { name: 'signals', about: '信号源抓取内容缓存目录' },
+    ]);
     const topics = ctx.get('topics'), members = ctx.get('members');
     const entry = ctx.get('entry'), a2a = ctx.get('a2a'), push = ctx.get('push');
     const notices = ctx.get('notices');

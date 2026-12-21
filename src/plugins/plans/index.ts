@@ -207,7 +207,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
   about: '记录待做和当轮接下的改动，保留出处、承接主题与交付回执。各主题的规划可一起查看和安排。',
   group: '给成员的工具',
   start(ctx) {
-    ctx.hook('topic.records', () => 'plans.json');
+    ctx.hook('topic.records', () => ({ name: 'plans.json', about: '主题规划条目与验收状态' }));
     const { sender } = ctx.get('members').register(ctx, { name: '规划', handle: 'plans', icon: 'bookmark', color: { primary: '#3b7caf' } });
     const topics = ctx.get('topics');
     const members = ctx.get('members');

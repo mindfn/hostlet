@@ -611,7 +611,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       };
       ctx.effect(entry.op({
         name: 'host.storage_whitelist',
-        about: '读取主题根目录保留白名单：返回只读的宿主与插件系统记录（system）以及全局自定义白名单（entries）。',
+        about: '读取主题根目录保留白名单：返回只读的宿主与插件系统记录（system，含来源与说明）以及全局自定义白名单（entries）。',
         http: ['GET', '/api/host/storage/whitelist'],
         run: async () => ({
           system: await topicResources()?.systemRecords() ?? [],

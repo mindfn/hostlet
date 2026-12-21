@@ -42,7 +42,7 @@ export default function handoffPlugin(): Plugin {
     about: '封存成员在主题里的客户端会话（手动或上下文到阈值），并在下一段会话开场给出上一段会话的结束原因、回查方式和成员留的笔记。',
     group: '提示词',
     start(ctx) {
-      ctx.hook('topic.records', () => 'handoff');
+      ctx.hook('topic.records', () => ({ name: 'handoff', about: '换会话时留给下段会话的交接笔记' }));
       const instances = ctx.get('instances');
       const i18n = ctx.get('i18n');
       const members = ctx.get('members');

@@ -73,7 +73,11 @@ export function mcpPlugin(home: Home): Plugin {
     about: '你加进来的 MCP 服务，实例启动时交给成员的 CLI 去连。',
     group: '给成员的工具',
     start(ctx) {
-      ctx.hook('topic.records', () => ['mcp.json', 'mcp-sources.json', '.mcp.json']);
+      ctx.hook('topic.records', () => [
+        { name: 'mcp.json', about: '主题专属 MCP 服务配置' },
+        { name: 'mcp-sources.json', about: '同名 MCP 来源选择记录' },
+        { name: '.mcp.json', about: '同步给客户端读取的 MCP 配置' },
+      ]);
       const { sender } = ctx.get('members').register(ctx, { name: '外部 MCP 服务', handle: 'mcp', icon: 'net', color: { primary: '#687889' } });
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');

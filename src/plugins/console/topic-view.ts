@@ -194,7 +194,10 @@ interface Watched {
 
 /** View files live with the topic. Watch directories so atomic file replacements are observed too. */
 export function registerTopicViews(ctx: Ctx): void {
-  ctx.hook('topic.records', () => ['view.json', '.view-history.jsonl']);
+  ctx.hook('topic.records', () => [
+    { name: 'view.json', about: '主题控制台视图与面板状态' },
+    { name: '.view-history.jsonl', about: '主题最近查看文件的历史' },
+  ]);
   const entry = ctx.get('entry'), push = ctx.get('push'), topics = ctx.get('topics');
   const watching = new Map<string, Watched>();
   const resolveTopic = (id: string, write = false): Topic => {

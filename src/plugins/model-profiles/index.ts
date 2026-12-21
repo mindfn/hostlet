@@ -58,7 +58,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
     group: '成员',
     icon: 'chart',
     start(ctx) {
-      ctx.hook('topic.records', () => 'data');   // profiles live in their topic's data/
+      ctx.hook('topic.records', () => ({ name: 'data', about: '模型与客户端画像数据目录' }));   // profiles live in their topic's data/
       const a2a = ctx.get('a2a');
       const entry = ctx.get('entry');
       const members = ctx.get('members');

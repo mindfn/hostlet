@@ -2,13 +2,19 @@ import { lstat, readdir, realpath, rm, unlink } from 'node:fs/promises';
 import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { dirVersion, fileVersion, measureTree, parseResource, resourceWithin, topicPathResource } from 'hostlet/sdk';
-import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
+import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
 /** The topic folders with a meaning of their own. Anything else at the topic root nobody declared is `other`. */
 const folders = ['artifacts', 'attachments', 'tmp'] as const;
 /** Topic-root entries the host itself writes; plugins add theirs through the `topic.records` hook. */
-export const coreRecords = ['topic.json', 'channel.jsonl', 'summary.md', '.git'];
+export const coreRecordEntries: readonly SystemTopicRecord[] = [
+  { name: 'topic.json', owner: 'core', about: '主题元信息与目录引用' },
+  { name: 'channel.jsonl', owner: 'core', about: '主题频道消息记录' },
+  { name: 'summary.md', owner: 'core', about: '主题当前状态摘要' },
+  { name: '.git', owner: 'core', about: 'Git 仓库元数据' },
+];
+export const coreRecords: readonly string[] = coreRecordEntries.map((entry) => entry.name);
 
 /** Whether `name` is a root record: an exact name, or a simple `*` prefix/suffix glob such as `.venv-*` or `*.local`. */
 export function isRecordName(name: string, records: readonly string[]): boolean {
