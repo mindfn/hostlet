@@ -213,6 +213,9 @@ function claudeEnv({ key, env, memberEnv }: StartInput): NodeJS.ProcessEnv {
   return { ...memberEnv, CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1', ...authEnv };
 }
 
+/** The levels `claude --effort` takes. */
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
 /** The tools a Hostlet member reaches for on most turns, by MCP server. */
 const COMMON_TOOLS: Record<string, string[]> = {
   hostlet: ['post_to_topic', 'post_message', 'message_get', 'host_invoke', 'topic_read'],
@@ -264,6 +267,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
   const { cwd, options, systemPrompt, mcpServers, dirs, sessionId, freshPrompt } = input;
   const model = configuredModel(options);
   const permissionMode = typeof options.permissionMode === 'string' && options.permissionMode ? options.permissionMode : 'auto';
+  const effort = typeof options.effort === 'string' && CLAUDE_EFFORTS.includes(options.effort) ? options.effort : '';
   const servers = Object.fromEntries(mcpServers.map((s) => [s.name, s.url ? { type: 'http', url: s.url, headers: s.headers ?? {} } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }]));
   const allowed = [...new Set(dirs ?? [])].filter((dir) => dir !== cwd && existsSync(dir));
   const mayUse = mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`);
@@ -273,6 +277,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
   return [
     '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
     '--permission-mode', permissionMode,
+    ...(effort ? ['--effort', effort] : []),
     ...(sessionId ? ['--resume', sessionId] : []),
     ...(model ? ['--model', model] : []),
     ...allowed.flatMap((dir) => ['--add-dir', dir]),
@@ -480,6 +485,14 @@ export const claudeAdapter: Adapter = {
         key: 'model', label: '模型', kind: 'string' as const, default: '',
         suggestions: ['', 'sonnet', 'opus', 'haiku'].map((v) => ({ value: v, label: v || '跟随 Claude Code 的默认', fill: modelWindowFill() })),
       }, window]),
+      {
+        key: 'effort', label: { default: '思考强度', translations: { zh: '思考强度', en: 'Effort' } }, kind: 'select' as const, default: '',
+        description: { default: 'Claude Code 的 --effort，按会话生效。', translations: { zh: 'Claude Code 的 --effort，按会话生效。', en: "Claude Code's --effort, applied per session." } },
+        options: [
+          { value: '', label: { default: '跟随 Claude Code 的默认', translations: { zh: '跟随 Claude Code 的默认', en: "Follow Claude Code's default" } } },
+          ...CLAUDE_EFFORTS.map((value) => ({ value, label: value })),
+        ],
+      },
       { key: 'permissionMode', label: '权限模式', kind: 'select' as const, default: 'auto', options: [
         { value: 'auto', label: '自动：不打断，由 Claude Code 的安全检查把关（默认）' },
         { value: 'acceptEdits', label: '自动接受文件修改，其他需要确认的会被拒绝' }, { value: 'bypassPermissions', label: '全部放行' },
