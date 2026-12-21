@@ -84,6 +84,33 @@ async function removalWhileBusy<T>(path: string, clean: () => Promise<T>, update
   }
 }
 
+test('cleanup measures a directory once before its first removal attempt', async () => {
+  const root = realpathSync(testDirectory('cleanup-measure-once-'));
+  const topic = { id: 'top_fixture', dir: root, deletedAt: null, archivedAt: null } as Parameters<typeof cleanupCandidates>[0];
+  const target = join(root, 'tmp/folder');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, 'note.txt'), 'draft');
+  const policy = { activeTmp: false, mounted: [], marks: { pinned: [] } };
+  const [item] = await cleanupCandidates(topic, { ...policy, zones: ['tmp'] });
+  assert.equal(item?.file, target);
+  const original = fsPromises.readdir;
+  let reads = 0;
+  fsPromises.readdir = (async (path: unknown, ...args: unknown[]) => {
+    if (String(path) === target) reads += 1;
+    return (original as (...args: unknown[]) => Promise<unknown>)(path, ...args);
+  }) as typeof fsPromises.readdir;
+  try {
+    syncBuiltinESMExports();
+    const done = await removeVerifiedTarget(topic, item!, policy);
+    assert.equal(done?.resource, item!.resource);
+  } finally {
+    fsPromises.readdir = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(reads, 1);
+  assert.equal(existsSync(target), false);
+});
+
 for (const kind of ['attachment', 'tmp directory'] as const) {
   test(`cleanup keeps a ${kind} retained while a Windows removal retry waits`, async (test) => {
     const fixture = await testHost();
