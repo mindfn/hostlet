@@ -151,6 +151,12 @@ FunctionEnd
   !insertmacro MUI_PAGE_DIRECTORY
 !macroend
 
+; Always per user: the data folder is recorded under HKCU and the app runs as that user. Without this the assisted
+; installer offers an "all users" page even with perMachine: false.
+!macro customInstallMode
+  StrCpy $isForceCurrentInstall "1"
+!macroend
+
 !macro customInstall
   WriteRegStr HKCU "Software\Hostlet" "DataDir" $hostletDataDir
 !macroend
