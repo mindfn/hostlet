@@ -69,17 +69,32 @@ function answers(path) {
   });
 }
 
+/** The data folder the Windows installer recorded (HKCU\Software\Hostlet\DataDir), if any. */
+function installedDataDir() {
+  if (!WINDOWS) return undefined;
+  try {
+    // PowerShell, told to print UTF-8: `reg query` prints in the system code page, which garbles non-ASCII paths.
+    const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-ItemProperty -Path 'HKCU:\\Software\\Hostlet' -Name DataDir -ErrorAction Stop).DataDir";
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true });
+    return out.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function startHost() {
   const env = { ...process.env, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
-  // Keep the desktop default separate. An explicit HOSTLET_HOME uses the same exclusive lock as the CLI.
-  if (!env.HOSTLET_HOME) env.HOSTLET_HOME = join(app.getPath('userData'), 'home');
+  // The desktop keeps its own default home, or the one the Windows installer recorded. It is passed as --home, not
+  // HOSTLET_HOME: the host treats an environment home as fixed, while a --home one can be moved in Settings -> Storage
+  // (the host then records the new place in that folder's .env and migrates). An explicit HOSTLET_HOME still wins.
+  const home = env.HOSTLET_HOME ? [] : ['--home', installedDataDir() ?? join(app.getPath('userData'), 'home')];
   delete env.HOSTLET_HOST;
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
   // bin/hostlet.js keeps the host running and starts it again when it asks to be (`host.restart`).
   // windowsHide: node.exe is a console program; started from this GUI app, Windows would give it a visible console
   // window. Hidden, the host and the members' clients it starts share that hidden console.
-  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js'), ...home], { env, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
   // A process that never started emits no exit: forget it, so that quitting does not wait for one.
   host.once('error', (error) => {
     if (!host?.pid) host = undefined;
