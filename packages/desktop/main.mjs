@@ -75,7 +75,7 @@ function installedDataDir() {
   try {
     // PowerShell, told to print UTF-8: `reg query` prints in the system code page, which garbles non-ASCII paths.
     const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-ItemProperty -Path 'HKCU:\\Software\\Hostlet' -Name DataDir -ErrorAction Stop).DataDir";
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true });
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     return out.trim() || undefined;
   } catch {
     return undefined;
