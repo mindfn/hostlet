@@ -39,6 +39,8 @@ export interface Task extends Operation {
   enabled: boolean;
   next: number;
   createdAt: number;
+  /** Timestamp of the last explicit `schedule.update`; resets the consecutive auto-failure streak across restarts. */
+  updatedAt?: number;
   /** Set only when a member explicitly passes `replyTo` to `wake_later`. */
   replyTo?: string;
   replyThread?: string;
@@ -157,7 +159,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         throw new Error('日程任务和运行记录须包含 op 和 args，或 steps');
       }
       const running = new Map<string, string>(); // run id -> task id
-      const failures = new Map<string, number>(); // task id -> consecutive auto-run transient failure count
       const reminding = new Set<string>(); // event ids currently sending a reminder
       const activeKeys = new Set<string>();
       const visible = (task: Task) => task.key === undefined || activeKeys.has(task.key);
@@ -305,7 +306,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             return true;
           }
           removed.push(task);
-          failures.delete(task.id);
           held.delete(task.id);
           notices.removeKey('schedule:' + task.id);
           return false;
@@ -384,6 +384,23 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (events.includes(event)) eventsChanged();
         else arm();
       }
+
+      const consecutiveAutoFailures = (task: Task, currentRunId: string): number => {
+        const boundary = task.updatedAt;
+        const prior = [...runs.values()]
+          .filter((row) => row.taskId === task.id && row.id !== currentRunId && !running.has(row.id))
+          .sort((a, b) => a.at - b.at);
+        let count = 1;
+        for (let i = prior.length - 1; i >= 0; i--) {
+          const row = prior[i]!;
+          if (boundary !== undefined && row.at <= boundary) break;
+          if (row.ok) break;
+          if (row.manual) continue;
+          if (row.error === undefined || row.error === RESTARTED) continue;
+          count++;
+        }
+        return count;
+      };
 
       const addOwnerFailureNotice = (task: Task, summary: string, detail: string, disable: boolean) => {
         notices.add({
@@ -547,23 +564,21 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!running.has(ran.id)) return finished;
         let disabled = false;
         if (finished.ok) {
-          failures.delete(task.id);
           notices.removeKey('schedule:' + task.id);
         } else if (!manual && finished.error !== undefined && !archived(task) && (!next || tasks.some((one) => one.id === task.id))) {
           const recurring = next !== undefined && tasks.includes(next);
           const oneShot = next === undefined;
           const permanent = isPermanentFailure(caught);
-          const count = recurring && !permanent ? (failures.get(task.id) ?? 0) + 1 : 0;
+          const count = recurring && !permanent ? consecutiveAutoFailures(task, ran.id) : 0;
           const disable = recurring && (permanent || count >= MAX_CONSECUTIVE_FAILURES);
           if (disable) {
             next.enabled = false;
-            failures.delete(task.id);
             disabled = true;
-          } else if (recurring) {
-            failures.set(task.id, count);
           }
           const summary = operationLabel(task);
-          const detail = disable && !permanent ? `连续失败 ${count} 次：${finished.error}` : finished.error;
+          const detail = recurring && !permanent
+            ? (disable ? `连续失败 ${count} 次：${finished.error}` : `连续失败 ${count}/${MAX_CONSECUTIVE_FAILURES} 次：${finished.error}`)
+            : finished.error;
           const agentTopicTask = task.topicId !== undefined && task.by !== OWNER_ID && !task.by.startsWith('plugin:');
           if (agentTopicTask) {
             if (disable || oneShot) {
@@ -651,7 +666,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return false;
         });
         for (const id of removed) {
-          failures.delete(id);
           notices.removeKey('schedule:' + id);
         }
         for (const id of removedEvents) notices.removeKey('schedule:event:' + id);
@@ -1198,11 +1212,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                 : previous.notify;
           const task: Task = {
             ...rest, ...bindingFields, topicId, about: about ?? previous.about,
-            ref: ref ?? previous.ref, when, enabled, next,
+            ref: ref ?? previous.ref, when, enabled, next, updatedAt: now,
             ...(nextNotify ? { notify: nextNotify } : {}),
           };
           tasks[tasks.indexOf(previous)] = task;
-          failures.delete(id);
           if (enabled) notices.removeKey('schedule:' + id);
           changed();
           return taskView(task);
@@ -1264,7 +1277,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const task = found(id);
           if (member && task.by !== member.id) throw new HttpError(403, '这个定时任务不是你约的');
           tasks = tasks.filter((other) => other !== task);
-          failures.delete(id);
           notices.removeKey('schedule:' + id);
           changed();
         },
@@ -1752,7 +1764,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         disarm?.();
         clearInterval(sweep);
         running.clear();
-        failures.clear();
         reminding.clear();
       });
       arm();

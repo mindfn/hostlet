@@ -2206,10 +2206,11 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
     assert.equal(tasks.find((one) => one.id === multi.id)!.enabled, true);
     const singleNotices1 = notices.list().filter((n) => n.key === 'schedule:' + single.id);
     assert.equal(singleNotices1.length, 1);
-    assert.match(singleNotices1[0]!.text, /定时任务执行失败（fetch failed）：MCP 评论巡检/);
+    assert.match(singleNotices1[0]!.text, /定时任务执行失败（连续失败 1\/5 次：fetch failed）：MCP 评论巡检/);
     assert.doesNotMatch(singleNotices1[0]!.text, /已停用/);
     const multiNotice1 = notices.list().find((n) => n.key === 'schedule:' + multi.id);
     assert.ok(multiNotice1);
+    assert.match(multiNotice1.text, /连续失败 1\/5 次/);
     assert.doesNotMatch(multiNotice1.text, /已停用/);
 
     // Failure 2 (HttpError 400 wrapped by mcp.call): still enabled, notice updated in place (still 1 notice)
@@ -2223,7 +2224,7 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
     assert.equal(tasks.find((one) => one.id === multi.id)!.enabled, true);
     const singleNotices2 = notices.list().filter((n) => n.key === 'schedule:' + single.id);
     assert.equal(singleNotices2.length, 1);
-    assert.match(singleNotices2[0]!.text, /调用外部 MCP 失败：fetch failed/);
+    assert.match(singleNotices2[0]!.text, /连续失败 2\/5 次：调用外部 MCP 失败：fetch failed/);
     assert.doesNotMatch(singleNotices2[0]!.text, /已停用/);
 
     // Recovery run succeeds: clears failure count and removes notice automatically.
@@ -2247,6 +2248,7 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
       tasks = (await api(t, 'GET', taskURL)).body as Task[];
       assert.equal(tasks.find((one) => one.id === single.id)!.enabled, true, `should remain enabled after failure ${i}`);
       const notice = notices.list().find((n) => n.key === 'schedule:' + single.id)!;
+      assert.match(notice.text, new RegExp(`连续失败 ${i}/5 次：调用外部 MCP 失败：fetch failed`));
       assert.doesNotMatch(notice.text, /已停用/);
     }
 
@@ -2266,6 +2268,7 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
     assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.error !== undefined).length, 8);
     tasks = (await api(t, 'GET', taskURL)).body as Task[];
     assert.equal(tasks.find((one) => one.id === single.id)!.enabled, true);
+    assert.match(notices.list().find((n) => n.key === 'schedule:' + single.id)!.text, /连续失败 1\/5 次/);
   } finally {
     mock.timers.reset();
     await t.close();
@@ -2673,6 +2676,185 @@ test('agent-created topic task failures fall back to owner notices when creator 
   } finally {
     mock.timers.reset();
     await t.close();
+  }
+});
+
+test('consecutive auto-run failures persist across schedule hot-reload and host restart, skip manual/interrupted runs, and reset across restarts on re-enable or recovery', async ({ mock }) => {
+  let mode: 'fail' | 'ok' = 'fail';
+  const makeFixture = (startAt: number): Plugin => ({
+    name: 'persist_fail_fixture',
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('persist_fail', '持久化连续失败测试'));
+      ctx.effect(entry.op({
+        name: 'persist_fail.reclaim',
+        about: '模拟插件周期任务',
+        input: object({}),
+        http: ['POST', '/api/persist_fail/reclaim'],
+        agent: true,
+        run() {
+          if (mode === 'fail') throw new RangeError('Maximum call stack size exceeded');
+          return { ok: true };
+        },
+      }));
+      ctx.when('schedule', (schedule) => schedule.register({
+        key: 'plugin:persist_fail:reclaim',
+        when: { kind: 'every', minutes: 1, from: startAt },
+        op: 'persist_fail.reclaim',
+        args: {},
+        about: '自动回收已合入的隔离工作区',
+      }, 'plugin:persist_fail'));
+    },
+  });
+
+  const startAt = Date.now();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: startAt });
+  let t: Host | undefined;
+  const drain = async () => {
+    for (let k = 0; k < 15; k++) await Promise.resolve();
+  };
+  try {
+    t = await testHost(undefined, [makeFixture(startAt)]);
+    const home = t.home;
+    const findPluginTask = async (host: Host) =>
+      ((await api(host, 'GET', taskURL)).body as Task[]).find((one) => one.key === 'plugin:persist_fail:reclaim')!;
+    const pluginTask = await findPluginTask(t);
+    assert.ok(pluginTask);
+
+    // Failures 1 & 2: stays enabled, inbox notice reports 1/5 then 2/5.
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, true);
+    assert.match(t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!.text, /连续失败 1\/5 次：Maximum call stack size exceeded/);
+
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, true);
+    assert.match(t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!.text, /连续失败 2\/5 次：Maximum call stack size exceeded/);
+
+    // Manual failure in between must NOT increment consecutive auto-failure count.
+    assert.equal((await api(t, 'POST', `${taskURL}/${pluginTask.id}/run`)).status, 400);
+
+    // Simulate an interrupted run (host restarted mid-flight) + full host restart.
+    const interrupted: Run = {
+      id: 'run_interrupted_between',
+      taskId: pluginTask.id,
+      op: 'persist_fail.reclaim',
+      args: {},
+      about: pluginTask.about,
+      by: pluginTask.by,
+      due: Date.now() + 1_000,
+      at: Date.now() + 1_000,
+    };
+    await t.close(true);
+    t = undefined;
+    writeFileSync(runsFile(home), readFileSync(runsFile(home), 'utf8') + JSON.stringify(interrupted) + '\n');
+
+    t = await testHost(home, [makeFixture(startAt)]);
+    // Failure 3 after host restart: skips manual failure and interrupted run, reaches 3/5.
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, true);
+    const notice3 = t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!;
+    assert.match(notice3.text, /连续失败 3\/5 次：Maximum call stack size exceeded/);
+    assert.doesNotMatch(notice3.text, /已停用/);
+
+    // Hot-reload schedule plugin (as in host.plugin_reload): failure 4 reaches 4/5.
+    await t.host.runtime.disable('schedule');
+    await t.host.runtime.enable('schedule');
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, true);
+    const notice4 = t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!;
+    assert.match(notice4.text, /连续失败 4\/5 次：Maximum call stack size exceeded/);
+    assert.doesNotMatch(notice4.text, /已停用/);
+
+    // Full host restart before 5th failure: 5th failure reaches 5 and auto-disables!
+    await t.close(true);
+    t = undefined;
+    t = await testHost(home, [makeFixture(startAt)]);
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, false, '5th consecutive auto-failure across restarts must auto-disable');
+    const notice5 = t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!;
+    assert.match(notice5.text, /连续失败 5 次：Maximum call stack size exceeded.*已停用/);
+
+    // Re-enable persists the reset boundary (`updatedAt`), surviving an immediate host restart.
+    assert.equal((await api(t, 'PATCH', `${taskURL}/${pluginTask.id}`, { enabled: true })).status, 200);
+    assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'schedule:' + pluginTask.id), false);
+    await t.close(true);
+    t = undefined;
+    t = await testHost(home, [makeFixture(startAt)]);
+
+    // Next auto-failure after re-enable + restart starts fresh at 1/5 and stays enabled.
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, true, 'first failure after re-enable + restart must not re-disable');
+    const noticeReset = t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!;
+    assert.match(noticeReset.text, /连续失败 1\/5 次：Maximum call stack size exceeded/);
+    assert.doesNotMatch(noticeReset.text, /已停用/);
+
+    // Failure 2 -> manual recovery succeeds -> hot-reload -> next auto-failure starts fresh at 1/5.
+    mock.timers.tick(60_000);
+    await drain();
+    assert.match(t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!.text, /连续失败 2\/5 次/);
+
+    mode = 'ok';
+    assert.equal((await api(t, 'POST', `${taskURL}/${pluginTask.id}/run`)).status, 200);
+    assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'schedule:' + pluginTask.id), false);
+
+    mode = 'fail';
+    await t.host.runtime.disable('schedule');
+    await t.host.runtime.enable('schedule');
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal((await findPluginTask(t)).enabled, true);
+    assert.match(t.host.runtime.get('notices').list().find((n) => n.key === 'schedule:' + pluginTask.id)!.text, /连续失败 1\/5 次/);
+
+    // Agent-created topic task stays quiet for 1..4 across schedule hot-reload and notifies creator on 5th failure.
+    t.a2a.hold(true);
+    const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+    const topic = t.topics.create({ title: '跨重载成员任务测试' });
+    const entry = t.host.runtime.get('entry');
+    const cards = t.host.runtime.get('cards');
+    const beforeIds = new Set(((await api(t, 'GET', taskURL)).body as Task[]).map((one) => one.id));
+    await entry.say('schedule.create', {
+      when: { kind: 'every', minutes: 1, from: Date.now() },
+      topicId: topic.id,
+      op: 'persist_fail.reclaim',
+      args: {},
+      about: '成员跨重载巡检',
+    }, { member: ann, topicId: topic.id, why: '创建跨重载巡检测试任务' });
+    const cardMsg = cards.pending({ topicId: topic.id }).at(-1)!;
+    const card = cardMsg.parts[0] as { rev: number };
+    cards.answer(cardMsg.id, 'owner', { rev: card.rev, approved: true });
+    await drain();
+    const agentTask = ((await api(t, 'GET', taskURL)).body as Task[]).find((one) => !beforeIds.has(one.id))!;
+    assert.ok(agentTask);
+
+    for (let i = 1; i <= 3; i++) {
+      mock.timers.tick(60_000);
+      await drain();
+    }
+    await t.host.runtime.disable('schedule');
+    await t.host.runtime.enable('schedule');
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === agentTask.id)!.enabled, true);
+    assert.equal(t.messages.page(topic.id).filter((m) => m.from.id === 'schedule:reminder').length, 0);
+    assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'schedule:' + agentTask.id), false);
+
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === agentTask.id)!.enabled, false);
+    assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'schedule:' + agentTask.id), false);
+    const agentMsgs = t.messages.page(topic.id).filter((m) => m.from.id === 'schedule:reminder');
+    assert.equal(agentMsgs.length, 1);
+    assert.deepEqual(agentMsgs[0]!.to, [ann.id]);
+    assert.match(agentMsgs[0]!.content, new RegExp(`成员跨重载巡检.*${agentTask.id}.*连续失败 5 次.*Maximum call stack size exceeded.*已自动停用`));
+  } finally {
+    mock.timers.reset();
+    if (t) await t.close();
   }
 });
 
