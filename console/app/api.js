@@ -175,19 +175,26 @@ function hlSubscribe() {
   return gate;
 }
 onRender(function () { hlSubscribe(); });
-let hlFilePickerOpen = false;
+let hlLocalFilePickerOpen = false;
+let hlBrowserFilePickerSeq = 0;
 async function hlPickFileSources({ title, accept = '', multiple = false } = {}, signal) {
-  if (hlFilePickerOpen || signal?.aborted) return [];
+  if (signal?.aborted) return [];
   const address = location.hash;
-  hlFilePickerOpen = true;
-  try {
-    const sources = webLocalConsole()
-      ? await hlFetch('POST', '/api/console/files/pick', { title, accept, multiple })
-      : (await PLATFORM.selectFiles({ accept, multiple })).map(function (file) { return { file }; });
-    return location.hash === address && !signal?.aborted ? sources : [];
-  } finally {
-    hlFilePickerOpen = false;
+  if (webLocalConsole()) {
+    if (hlLocalFilePickerOpen) return [];
+    hlLocalFilePickerOpen = true;
+    try {
+      const sources = await hlFetch('POST', '/api/console/files/pick', { title, accept, multiple });
+      return location.hash === address && !signal?.aborted ? sources : [];
+    } finally {
+      hlLocalFilePickerOpen = false;
+    }
   }
+  const seq = ++hlBrowserFilePickerSeq;
+  const files = await PLATFORM.selectFiles({ accept, multiple, signal });
+  return seq === hlBrowserFilePickerSeq && location.hash === address && !signal?.aborted
+    ? files.map(function (file) { return { file }; })
+    : [];
 }
 function hlRequest(method, path, request) {
   return span('http.client', { method: method }, function (traceparent) {

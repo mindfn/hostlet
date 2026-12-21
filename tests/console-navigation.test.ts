@@ -12562,15 +12562,293 @@ test('file selection returns host references on loopback and browser files on an
     location.hostname = 'remote.example';
     const browserFile = { name: 'test.zip' }, events = {};
     let input;
-    document.createElement = () => input = { addEventListener(k, fn) {events[k] = fn;}, click() {} };
+    document.body.appendChild = (node) => { node.parentNode = document.body; return node; };
+    document.body.removeChild = (node) => { node.parentNode = null; };
+    document.createElement = () => input = {
+      style: {},
+      setAttribute() {},
+      addEventListener(k, fn) { events[k] = fn; },
+      removeEventListener(k, fn) { if (events[k] === fn) delete events[k]; },
+      remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+      click() {},
+    };
   `);
   const remote = run('hlPickFileSources(options)');
   assert.equal(run("input.type === 'file' && input.accept === '.zip' && input.multiple"), true);
-  run('input.files = [browserFile]; events.change()');
+  run('input.files = [browserFile]; events.change({ stopPropagation() {} })');
   assert.equal((await remote)[0].file, run('browserFile'));
   const cancelled = run('hlPickFileSources(options)');
-  run('events.cancel()');
+  run('events.cancel({ stopPropagation() {} })');
   assert.equal((await cancelled).length, 0);
+});
+
+test('remote webSelectFiles mounts in body, isolates synthetic click in web.js, rejects open failures, and avoids iOS cancel deadlock', async () => {
+  const { run, load } = consoleNav();
+  run(`
+    const winCapture = [];
+    window.addEventListener = (type, fn, opts) => {
+      if (type === 'click' && (opts === true || opts?.capture)) winCapture.push(fn);
+    };
+    globalThis.__winCapture = winCapture;
+  `);
+  load('pdl/engine/platform.js', 'pdl/platform/web.js');
+  run(`
+    window.top = window;
+    location.hostname = '59.110.94.180';
+    location.hash = '#chat-top_demo';
+    const bodyChildren = [];
+    let failAppend = false, failClick = false;
+    document.body.appendChild = (node) => {
+      if (failAppend) throw new Error('append failed');
+      node.parentNode = document.body;
+      bodyChildren.push(node);
+      return node;
+    };
+    document.body.removeChild = (node) => {
+      const i = bodyChildren.indexOf(node);
+      if (i >= 0) bodyChildren.splice(i, 1);
+      node.parentNode = null;
+    };
+    const created = [];
+    document.createElement = (tag) => {
+      const attrs = {}, listeners = {};
+      const node = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs,
+        listeners,
+        clickedWhileConnected: false,
+        clickCount: 0,
+        parentNode: null,
+        setAttribute(k, v) { attrs[k] = String(v); },
+        addEventListener(k, fn) { (listeners[k] ||= []).push(fn); },
+        removeEventListener(k, fn) {
+          const list = listeners[k];
+          if (!list) return;
+          const i = list.indexOf(fn);
+          if (i >= 0) list.splice(i, 1);
+        },
+        remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+        click() {
+          this.clickCount++;
+          this.clickedWhileConnected = bodyChildren.includes(this);
+          if (failClick) throw new Error('click failed');
+        },
+        emit(k, ev = { stopPropagation() {} }) {
+          for (const fn of (listeners[k] || []).slice()) fn(ev);
+        },
+      };
+      created.push(node);
+      return node;
+    };
+    globalThis.__bodyChildren = bodyChildren;
+    globalThis.__created = created;
+    globalThis.__setFail = (a, c) => { failAppend = a; failClick = c; };
+  `);
+
+  // 1. First pick simulates iOS dismissing picker without firing cancel: input stays mounted & referenced.
+  const first = run("hlPickFileSources({ title: '添加附件', multiple: true })");
+  assert.equal(run('__created.length'), 1);
+  assert.equal(run('__created[0].clickedWhileConnected'), true, 'input must be mounted in document.body before click()');
+  assert.equal(run('__bodyChildren.length'), 1, 'input stays mounted while picker is open');
+  assert.equal(run("__created[0].attrs['aria-hidden']"), 'true');
+  assert.equal(run('__created[0].tabIndex'), -1);
+  assert.equal(run('__created[0].style.position'), 'fixed');
+  assert.equal(run('__created[0].style.opacity'), '0');
+  assert.equal(run('__created[0].style.pointerEvents'), 'none');
+  assert.equal(run('__created[0].style.display'), undefined, 'must not use display:none for iOS WebKit');
+  assert.equal(run('__created[0].style.visibility'), undefined, 'must not use visibility:hidden for iOS WebKit');
+  assert.equal(run('__created[0].accept'), undefined, 'empty accept omits input.accept so .html files remain selectable');
+  assert.equal(run('__created[0].multiple'), true);
+
+  // web.js window-capture listener isolates synthetic click on active input without calling preventDefault(),
+  // while letting unrelated clicks (e.g. menu items) pass through untouched.
+  assert.deepEqual(JSON.parse(run(`(() => {
+    const runCap = (target) => {
+      let stopped = false, prevented = false;
+      const ev = { target, stopImmediatePropagation() { stopped = true; }, preventDefault() { prevented = true; } };
+      for (const fn of __winCapture) fn(ev);
+      return { stopped, prevented };
+    };
+    return JSON.stringify({ active: runCap(__created[0]), other: runCap({ tagName: 'BUTTON' }) });
+  })()`)), { active: { stopped: true, prevented: false }, other: { stopped: false, prevented: false } });
+
+  // 2. User taps "添加附件" again after silent iOS cancel: supersedes old picker instead of deadlocking.
+  const second = run("hlPickFileSources({ title: '添加附件', multiple: true })");
+  assert.deepEqual(Array.from(await first), [], 'abandoned picker settles empty when superseded');
+  assert.equal(run('__created.length'), 2);
+  assert.equal(run('__bodyChildren.length'), 1, 'old input removed and only new input remains mounted');
+  assert.equal(run('__bodyChildren[0] === __created[1]'), true);
+  assert.equal(run('__created[1].clickedWhileConnected'), true);
+
+  // 3. Selecting an .html file resolves and cleans up input & listeners.
+  run("const htmlFile = { name: 'demo.html', type: 'text/html' }; __created[1].files = [htmlFile]; __created[1].emit('change'); globalThis.__htmlFile = htmlFile;");
+  const picked = await second;
+  assert.equal(picked.length, 1);
+  assert.equal(picked[0].file, run('__htmlFile'));
+  assert.equal(run('__bodyChildren.length'), 0, 'input removed after change');
+  assert.equal(run('__created[1].listeners.change.length'), 0, 'listeners detached after settle');
+
+  // 4. Mount failure cleans up, never clicks detached input, rejects to caller, and allows retry.
+  run('__setFail(true, false)');
+  await assert.rejects(() => run("hlPickFileSources({ title: '添加附件', multiple: true })"), /append failed/);
+  assert.equal(run('__created[2].clickCount'), 0, 'must not click an input that failed to mount');
+  assert.equal(run('__bodyChildren.length'), 0, 'failed mount leaves body clean');
+  assert.equal(run('__created[2].listeners.change.length'), 0, 'listeners detached after mount failure');
+  assert.equal(run('webFilePicker'), null, 'active picker reference cleared after mount failure');
+
+  // 5. Click failure removes mounted input, clears state, rejects to caller, and allows retry.
+  run('__setFail(false, true)');
+  await assert.rejects(() => run("hlPickFileSources({ title: '添加附件', multiple: true })"), /click failed/);
+  assert.equal(run('__created[3].clickCount'), 1);
+  assert.equal(run('__bodyChildren.length'), 0, 'mounted input removed after click failure');
+  assert.equal(run('__created[3].listeners.change.length'), 0, 'listeners detached after click failure');
+  assert.equal(run('webFilePicker'), null, 'active picker reference cleared after click failure');
+
+  // Retry succeeds immediately after both failure modes.
+  run('__setFail(false, false)');
+  const retried = run("hlPickFileSources({ title: '添加附件', multiple: true })");
+  run("const retryFile = { name: 'retry.html', type: 'text/html' }; __created[4].files = [retryFile]; __created[4].emit('change'); globalThis.__retryFile = retryFile;");
+  assert.equal((await retried)[0].file, run('__retryFile'));
+  assert.equal(run('__bodyChildren.length'), 0);
+
+  // 6. Aborting signal settles pending browser picker and removes mounted input.
+  run('globalThis.__ac = new AbortController();');
+  const aborted = run("hlPickFileSources({ title: '添加附件', multiple: false }, __ac.signal)");
+  assert.equal(run('__bodyChildren.length'), 1);
+  run('__ac.abort();');
+  assert.deepEqual(Array.from(await aborted), []);
+  assert.equal(run('__bodyChildren.length'), 0, 'input removed on abort');
+
+  // 7. Even if a custom PLATFORM.selectFiles resolves an older call late, hlPickFileSources discards the stale result.
+  run(`
+    const resolvers = [];
+    PLATFORM.selectFiles = () => new Promise(resolve => resolvers.push(resolve));
+    globalThis.__resolvers = resolvers;
+  `);
+  const staleRemote = run("hlPickFileSources({ title: '添加附件', multiple: true })");
+  const latestRemote = run("hlPickFileSources({ title: '添加附件', multiple: true })");
+  run("__resolvers[0]([{ name: 'stale.html' }]); __resolvers[1]([{ name: 'fresh.html' }]);");
+  assert.deepEqual(Array.from(await staleRemote), [], 'stale browser pick is discarded');
+  assert.equal((await latestRemote)[0].file.name, 'fresh.html');
+
+  // 8. End-to-end capture ordering: loading web.js before rows.js stops synthetic input click before rows/core/frame/pdl/widgets,
+  //    while an outer menu click still sets POP_PICK and closes the menu normally.
+  const winCap: Array<(e: any) => void> = [];
+  const docCap: Array<(e: any) => void> = [];
+  let queueCollapsed = false;
+  let tapCleared = false;
+  const orderHarness = (() => {
+    const location = { hash: '', origin: 'http://localhost:4170' };
+    const bodyChildren: any[] = [];
+    const ctx = createContext({
+      mentionSyntax, pdl, themeI18n, location, navigator: { platform: 'iPhone' }, AbortController, AbortSignal, URL, URLSearchParams, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
+      EventTarget, CustomEvent, MessageChannel,
+      CSS: { escape: (s: string) => String(s).replace(/([^\w-])/g, '\\$1') },
+      localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+      document: {
+        visibilityState: 'visible',
+        body: {
+          classList: { toggle() {} },
+          appendChild(node: any) { node.parentNode = this; bodyChildren.push(node); return node; },
+          removeChild(node: any) { const i = bodyChildren.indexOf(node); if (i >= 0) bodyChildren.splice(i, 1); node.parentNode = null; },
+        },
+        createElement(tag: string) {
+          const listeners: Record<string, Array<(e: any) => void>> = {};
+          return {
+            tagName: tag.toUpperCase(),
+            style: {},
+            parentNode: null as any,
+            setAttribute() {},
+            addEventListener(k: string, fn: (e: any) => void) { (listeners[k] ||= []).push(fn); },
+            removeEventListener(k: string, fn: (e: any) => void) { const l = listeners[k]; if (l) { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); } },
+            remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+            closest() { return null; },
+            click() {
+              let immediate = false;
+              const ev = {
+                target: this,
+                preventDefault() { prevented = true; },
+                stopImmediatePropagation() { immediate = true; },
+                stopPropagation() {},
+              };
+              for (const fn of winCap) { fn(ev); if (immediate) return; }
+              for (const fn of docCap) { fn(ev); if (immediate) return; }
+            },
+            emit(k: string) { for (const fn of (listeners[k] || []).slice()) fn({ stopPropagation() {} }); },
+          };
+        },
+        addEventListener(type: string, fn: (e: any) => void, opts?: unknown) {
+          if (type === 'click' && (opts === true || (typeof opts === 'object' && opts && (opts as { capture?: boolean }).capture))) docCap.push(fn);
+        },
+        getElementById() { return null; },
+        querySelector(sel: string) {
+          if (sel === '.qwrap[data-open="true"]') return { querySelector() { return {}; } };
+          return null;
+        },
+        querySelectorAll(sel: string) {
+          if (sel === '.tap-on') return [{ classList: { remove() { tapCleared = true; } } }];
+          return [];
+        },
+      },
+      window: {
+        addEventListener(type: string, fn: (e: any) => void, opts?: unknown) {
+          if (type === 'click' && (opts === true || (typeof opts === 'object' && opts && (opts as { capture?: boolean }).capture))) winCap.push(fn);
+        },
+      },
+      matchMedia: () => ({ matches: true, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      ResizeObserver: class {},
+      history: { replaceState() {} },
+      THEME_PACKS: null,
+    });
+    for (const p of ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/proj.js', 'pdl/engine/frame.js', 'pdl/engine/units.js', 'pdl/engine/pdl-view.js', 'pdl/engine/pdl.js', 'pdl/engine/tree.js', 'pdl/engine/platform.js', 'pdl/platform/web.js', 'pdl/library/registry.js', 'pdl/library/widgets.js', 'pdl/library/rows.js']) {
+      new Script(read(p), { filename: p }).runInContext(ctx);
+    }
+    ctx.localOpen = () => { queueCollapsed = true; };
+    return (code: string) => new Script(code).runInContext(ctx);
+  })();
+  let prevented = false;
+  orderHarness(`
+    Object.assign(PDL_POPUPS, pdl.popups);
+    S.popOrder = ['menu'];
+    POP_PICK = { k: 'menu', page: '', before: ['menu'] };
+    S.editLayout = true;
+    CLICK_EAT = true;
+    globalThis.__closed = [];
+    popClose = (k) => { __closed.push(k); };
+  `);
+  const isolatedPick = orderHarness('PLATFORM.selectFiles({ multiple: true })');
+  assert.equal(prevented, false, 'single-point capture isolation preserves native default action');
+  assert.equal(orderHarness('POP_PICK && POP_PICK.k'), 'menu', 'outer menu POP_PICK stays intact');
+  assert.deepEqual(JSON.parse(orderHarness('JSON.stringify(__closed)')), [], 'open popups are not closed by synthetic click');
+  assert.equal(queueCollapsed, false, 'open queue is not collapsed by synthetic click');
+  assert.equal(tapCleared, false, 'touch tap state is not cleared by synthetic click');
+  orderHarness('webFilePicker.input.emit("cancel")');
+  assert.deepEqual(Array.from(await isolatedPick), []);
+
+  // An outer menu item click is NOT swallowed by web.js capture and still arms POP_PICK so frame.js closes the menu.
+  orderHarness('POP_PICK = null; S.editLayout = false; CLICK_EAT = false;');
+  let outerImmediate = false;
+  const menuHost = { dataset: { pop: 'menu' }, contains() { return true; } };
+  const menuItem = {
+    closest(sel: string) {
+      if (sel === '.pop-host[data-pop]') return menuHost;
+      if (sel === '[data-act]') return menuItem;
+      return null;
+    },
+    hasAttribute() { return false; },
+  };
+  const outerClick = {
+    target: menuItem,
+    preventDefault() {},
+    stopImmediatePropagation() { outerImmediate = true; },
+    stopPropagation() {},
+  };
+  for (const fn of winCap) { fn(outerClick); if (outerImmediate) break; }
+  if (!outerImmediate) for (const fn of docCap) { fn(outerClick); if (outerImmediate) break; }
+  assert.equal(outerImmediate, false, 'outer menu click passes through web.js capture');
+  assert.equal(orderHarness('POP_PICK && POP_PICK.k'), 'menu', 'frame.js still arms POP_PICK on outer menu click');
 });
 
 test('the overview commits only a confirmed native folder to the topic that opened the picker', async () => {

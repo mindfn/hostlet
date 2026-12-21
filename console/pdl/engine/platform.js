@@ -5,7 +5,7 @@
      download(文件名, 文字或 {url}, 类型)   下载文件或生成文本文件（网页：浏览器下载）
      pickFile(accept, fn)   选一个文件（网页：文件选择器；fn(File)）
      pickFiles(accept, fn)  选多个文件（fn(File[])）
-     selectFiles({accept, multiple})  选择浏览器上的文件，返回 Promise<File[]>，取消时为空数组
+     selectFiles({accept, multiple, signal})  选择浏览器上的文件，返回 Promise<File[]>，取消时为空数组
      assets.get(id) / assets.put(id, descriptor) / assets.remove(id)  本地用户素材的异步读写及删除（src 为可直接使用的短 URL）
      notify(标题, 正文)      系统通知
      richRender(kind, 源文本, inline)  正文里的公式（math）/ Mermaid 图（mermaid）画成 HTML，返回 Promise（没登记时拒绝：正文显示源文本）

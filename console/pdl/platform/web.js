@@ -42,15 +42,57 @@ async function webAssetRemove(id) {
   if (WEB_ASSETS[id]) URL.revokeObjectURL(WEB_ASSETS[id].src);
   delete WEB_ASSETS[id];
 }
-function webSelectFiles({ accept, multiple = false }) {
-  return new Promise(function (resolve) {
+let webFilePicker = null;
+window.addEventListener('click', function (e) {
+  if (webFilePicker && e.target === webFilePicker.input) e.stopImmediatePropagation();
+}, true);
+function webSelectFiles({ accept, multiple = false, signal } = {}) {
+  if (signal?.aborted) return Promise.resolve([]);
+  if (webFilePicker) webFilePicker.finish([]);
+  return new Promise(function (resolve, reject) {
     const input = document.createElement('input');
     input.type = 'file';
-    input.multiple = multiple;
+    input.multiple = !!multiple;
     if (accept) input.accept = accept;
-    input.addEventListener('change', function () { resolve(Array.from(input.files)); }, { once: true });
-    input.addEventListener('cancel', function () { resolve([]); }, { once: true });
-    input.click();
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+    Object.assign(input.style, {
+      position: 'fixed', top: '0', left: '0', width: '1px', height: '1px',
+      opacity: '0', pointerEvents: 'none', margin: '0', padding: '0', border: '0', overflow: 'hidden',
+    });
+    let settled = false;
+    const onChange = function (e) { e.stopPropagation(); finish(Array.from(input.files || [])); };
+    const onCancel = function (e) { e.stopPropagation(); finish([]); };
+    const onAbort = function () { finish([]); };
+    const cleanup = function () {
+      if (webFilePicker && webFilePicker.input === input) webFilePicker = null;
+      input.removeEventListener('change', onChange);
+      input.removeEventListener('cancel', onCancel);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      input.remove();
+    };
+    const finish = function (files) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(files);
+    };
+    const fail = function (error) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    webFilePicker = { input: input, finish: finish };
+    input.addEventListener('change', onChange, { once: true });
+    input.addEventListener('cancel', onCancel, { once: true });
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      (document.body || document.documentElement).appendChild(input);
+      input.click();
+    } catch (error) {
+      fail(error);
+    }
   });
 }
 platformProvide({
