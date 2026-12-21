@@ -135,34 +135,11 @@ Function hostletCheckDataDir
   FindClose $R4
 FunctionEnd
 
-; The program folder (/D can point it anywhere) must be empty, not there yet, or an earlier Hostlet program folder:
-; installing would mix the program's files with someone else's. (Removal is by the build's file list, see above.)
-Function hostletCheckProgramFolder
-  StrCpy $hostletProblem ""
-  StrCpy $R0 $INSTDIR
-  !insertmacro hostletTrim
-  StrCpy $R8 $R0
-  ${IfNot} ${FileExists} "$R8\Uninstall Hostlet.exe"
-    FindFirst $R4 $R5 "$R8\*"
-    ${DoWhile} $R5 != ""
-      ${If} $R5 != "."
-      ${AndIf} $R5 != ".."
-        StrCpy $hostletProblem "The program folder ($R8) already holds other files; choose an empty folder."
-        ${Break}
-      ${EndIf}
-      FindNext $R4 $R5
-    ${Loop}
-    FindClose $R4
-  ${EndIf}
-  ${If} $hostletProblem != ""
-    ${If} ${Silent}
-      Call hostletRefuseSilently
-    ${Else}
-      MessageBox MB_OK|MB_ICONSTOP $hostletProblem
-      Quit
-    ${EndIf}
-  ${EndIf}
-FunctionEnd
+; An install made before the build listed its files (no resources\program-files.txt) has an uninstaller that deletes
+; the program folder whole, and an upgrade runs that uninstaller before copying the new files. So for such an install
+; the old uninstaller is unregistered and the new files go over the old ones in place: anything a user moved into the
+; program folder stays (files only the old version had stay too, harmlessly).
+; (Inlined in customInit below: UNINSTALL_REGISTRY_KEY is defined by electron-builder's own includes, after this file.)
 
 ; Stop a silent install, leaving the reason where a script can read it (there is no page to show it on).
 Function hostletRefuseSilently
@@ -176,8 +153,14 @@ Function hostletRefuseSilently
 FunctionEnd
 
 !macro customInit
-  ; The program folder first (/D can point it anywhere).
-  Call hostletCheckProgramFolder
+  ; Removal is by the build's file list, so the program folder may hold other things; only an older install, whose
+  ; uninstaller deletes the folder whole, needs retiring first.
+  ${If} ${FileExists} "$INSTDIR\Uninstall Hostlet.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\resources\program-files.txt"
+    DeleteRegValue HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+    DeleteRegValue HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
+    Delete "$INSTDIR\Uninstall Hostlet.exe"
+  ${EndIf}
   ; A folder recorded by an earlier install stays: no page, no check, no change.
   ReadRegStr $hostletDataDir HKCU "Software\Hostlet" "DataDir"
   ${GetParameters} $R0
