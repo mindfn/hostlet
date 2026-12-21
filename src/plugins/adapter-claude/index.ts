@@ -345,61 +345,77 @@ function open(ctx: InstanceContext): Instance {
       const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
       if (images.length) args.push('--input-format', 'stream-json');
       const [command, ...before] = commandLine(options.command, claudeAdapter.command!);
-      const started = track(startChild(command, [...before, ...args], {
-        cwd,
-        member: ctx.member,
-        env: claudeEnv(setup!),
-        onLine(text) {
-          let line: any;
-          try {
-            line = JSON.parse(text);
-          } catch {
-            return;
-          }
-          if (line.type === 'system' && line.subtype === 'init' && ['sonnet', 'opus', 'haiku'].includes(model)) {
-            const startupModel = reportedModel(line.model);
-            if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
-          }
-          // A quiet frame before this turn has shown anything is the notification `--resume` replays, not the answer.
-          const quiet = isPreludeResult(line) && !answered;
-          for (const event of readClaudeLine(line, id, state)) {
-            if (event.type === 'session') sessionId = event.id;
-            if (event.type === 'turn_end') {
-              if (turn !== id) continue;
-              if (stopped) end('canceled');
-              else if (quiet) prelude = event;
-              else end(event.outcome, event.error);
-              continue;
+      const launch = () => {
+        const started = track(startChild(command, [...before, ...args], {
+          cwd,
+          member: ctx.member,
+          env: claudeEnv(setup!),
+          onLine(text) {
+            let line: any;
+            try {
+              line = JSON.parse(text);
+            } catch {
+              return;
             }
-            // The held frame's usage belongs to the turn only if it turns out to be the answer; keep it for that.
-            if (event.type === 'usage' && quiet) {
-              preludeUsage = event;
-              continue;
+            if (line.type === 'system' && line.subtype === 'init' && ['sonnet', 'opus', 'haiku'].includes(model)) {
+              const startupModel = reportedModel(line.model);
+              if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
             }
-            if (turn === id || event.type === 'session') {
-              // A message boundary names the message with an empty delta; only text, thinking and tools are content.
-              if (event.type === 'tool' || ((event.type === 'text' || event.type === 'thinking') && event.delta !== '')) {
-                answered = true;
+            // A quiet frame before this turn has shown anything is the notification `--resume` replays, not the answer.
+            const quiet = isPreludeResult(line) && !answered;
+            for (const event of readClaudeLine(line, id, state)) {
+              if (event.type === 'session') sessionId = event.id;
+              if (event.type === 'turn_end') {
+                if (turn !== id) continue;
+                if (stopped) end('canceled');
+                else if (quiet) prelude = event;
+                else end(event.outcome, event.error);
+                continue;
               }
-              ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);
+              // The held frame's usage belongs to the turn only if it turns out to be the answer; keep it for that.
+              if (event.type === 'usage' && quiet) {
+                preludeUsage = event;
+                continue;
+              }
+              if (turn === id || event.type === 'session') {
+                // A message boundary names the message with an empty delta; only text, thinking and tools are content.
+                if (event.type === 'tool' || ((event.type === 'text' || event.type === 'thinking') && event.delta !== '')) {
+                  answered = true;
+                }
+                ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);
+              }
             }
+          },
+        }));
+        child = started;
+        if (model) ctx.emit({ type: 'model', turn: id, model });
+        started.proc.stdin!.end(stdin);
+        void started.exited.then(({ code, stderr }) => {
+          if (child === started) child = undefined;
+          if (turn !== id) return;
+          if (stopped) end('canceled');
+          // A clean exit that never got past the replayed notification is the empty turn it looks like; its usage is real.
+          else if (prelude && code === 0 && !answered) {
+            if (preludeUsage) ctx.emit(preludeUsage);
+            end(prelude.outcome, prelude.error);
           }
-        },
-      }));
-      child = started;
-      if (model) ctx.emit({ type: 'model', turn: id, model });
-      started.proc.stdin!.end(stdin);
-      void started.exited.then(({ code, stderr }) => {
-        if (child === started) child = undefined;
+          // Anything else lost the rest of the answer: keep the partial text, the exit code and the diagnostic.
+          else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
+        });
+      };
+      // A finished turn's CLI can outlive its result, waiting on its own background tasks and then acting on them
+      // unseen. One member has one process in a topic: whatever an earlier turn left running goes first, tree and all.
+      const leftover = [...children];
+      if (!leftover.length) return launch();
+      // Nothing awaits `send`, so a failure here settles this turn, if it is still the current one; a stop comes first.
+      void Promise.all(leftover.map((old) => old.stop())).then(() => {
         if (turn !== id) return;
         if (stopped) end('canceled');
-        // A clean exit that never got past the replayed notification is the empty turn it looks like; its usage is real.
-        else if (prelude && code === 0 && !answered) {
-          if (preludeUsage) ctx.emit(preludeUsage);
-          end(prelude.outcome, prelude.error);
-        }
-        // Anything else lost the rest of the answer: keep the partial text, the exit code and the diagnostic.
-        else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
+        else launch();
+      }).catch((error: unknown) => {
+        if (turn !== id) return;
+        if (stopped) end('canceled');
+        else end('failed', errorText(error));
       });
     },
     async interrupt() {
