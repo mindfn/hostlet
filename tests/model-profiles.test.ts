@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -340,13 +340,19 @@ test('model-profiles works without a review provider, and rebuild matches live t
     // Delete derived observations index and rebuild -> turn, mismatch, plan, member must match!
     const indexFile = join(t.home, 'data', 'model-profiles', 'observations.sqlite');
     const snapshotBefore = readDiskObservations();
-    // Empty the index in place: the running plugin holds it open, and Windows refuses to delete an open file.
-    const index = new DatabaseSync(indexFile);
-    try {
-      index.exec('DELETE FROM observations');
-      assert.equal((index.prepare('SELECT COUNT(*) AS n FROM observations').get() as { n: number }).n, 0);
-    } finally {
-      index.close();
+    if (process.platform === 'win32') {
+      // Windows refuses to delete the file the running plugin holds open: empty the index in place instead.
+      const index = new DatabaseSync(indexFile);
+      try {
+        index.exec('DELETE FROM observations');
+        assert.equal((index.prepare('SELECT COUNT(*) AS n FROM observations').get() as { n: number }).n, 0);
+      } finally {
+        index.close();
+      }
+    } else {
+      // Elsewhere the index file goes away under the plugin, which has to notice and open a new one.
+      unlinkSync(indexFile);
+      assert.equal(existsSync(indexFile), false);
     }
 
     await entry.invoke('profiles.rebuild', { since: now - DAY });
