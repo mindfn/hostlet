@@ -421,6 +421,7 @@
       {
        "type": "toolbar",
        "when": "$.actions",
+       "stay": true,
        "items": [
         {
          "type": "each",
@@ -792,7 +793,8 @@
    "at": "center",
    "exit": [
     "x",
-    "esc"
+    "esc",
+    "pick"
    ],
    "drag": true,
    "focus": true,
