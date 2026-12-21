@@ -52,6 +52,7 @@ npm run dist:win                   # dist/Hostlet-<version>-x64.exe (NSIS, insta
 
 The Windows uninstaller (which an upgrade also runs) removes only the program's own files, listed at build time in
 `resources\program-files.txt`; anything else in the program folder, such as data moved there in Settings, stays.
+`scripts/installer-check.ps1` (run by CI on Windows) checks upgrade, uninstall and reinstall around such data.
 
 Windows installs are not code-signed: SmartScreen warns on first run (**More info → Run anyway**). Quitting stops the
 host and its members' clients at once (Windows has no signal a Node process can catch); SQLite keeps what was committed.

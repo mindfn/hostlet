@@ -152,6 +152,8 @@ jobs:
           if (-not $app.WaitForExit(300000)) { $app.Kill($true); Get-Content $out, $err; throw 'the smoke check did not finish' }
           Get-Content $out, $err
           if ($app.ExitCode -ne 0) { throw "the smoke check failed ($($app.ExitCode))" }
+      - name: Install, upgrade, uninstall and reinstall around data kept in the program folder
+        run: ./scripts/installer-check.ps1 (Get-Item dist\*.exe).FullName
       - uses: actions/upload-artifact@v7
         with:
           name: hostlet-desktop-windows
