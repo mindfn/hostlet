@@ -571,7 +571,7 @@ async function postMcp(entry: { url: string; socket?: string; socketKey?: string
   }
   return new Promise((resolve, reject) => {
     const req = request({
-      socketPath: entry.socket, path, method: 'POST', timeout: 10_000,
+      socketPath: entry.socket, agent: false, path, method: 'POST', timeout: 10_000,
       headers: { ...headers, host: SOCKET_HOST, ...(entry.socketKey ? { [LISTEN_KEY_HEADER]: entry.socketKey } : {}), 'content-length': Buffer.byteLength(body) },
     }, (res) => {
       const chunks: Buffer[] = [];

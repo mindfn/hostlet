@@ -123,7 +123,9 @@ async function forward(req) {
   if (req.initiatorOrigin) headers.origin = req.initiatorOrigin;
   const body = req.body && req.method !== 'GET' && req.method !== 'HEAD' ? Readable.fromWeb(req.body) : undefined;
   return new Promise((resolve) => {
-    const out = request({ socketPath: socket, method: req.method, path: url.pathname + url.search, headers }, (res) => {
+    // A connection per request (agent: false): a pooled keep-alive connection the host has already closed fails the
+    // next request with EPIPE, seen on Windows named pipes. A local socket costs next to nothing to open.
+    const out = request({ socketPath: socket, agent: false, method: req.method, path: url.pathname + url.search, headers }, (res) => {
       const answer = new Headers();
       for (const [name, value] of Object.entries(res.headers)) {
         for (const one of Array.isArray(value) ? value : [value]) if (one !== undefined) answer.append(name, one);
@@ -342,7 +344,7 @@ async function smoke() {
   result.tcpListening = listeners(pids);
   // The host refuses a request over its socket without the key.
   result.withoutKey = await new Promise((resolve) => {
-    const req = request({ socketPath: socket, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
+    const req = request({ socketPath: socket, agent: false, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
     req.once('error', (error) => resolve(`error ${error.code ?? error.message}`));
     req.end();
   });
