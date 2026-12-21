@@ -24,8 +24,10 @@ test('attachment cleanup removes individual files only and keeps a directory tar
   mkdirSync(folder, { recursive: true });
   for (const name of ['first.txt', 'second.txt']) writeFileSync(join(folder, name), 'draft');
   const resources = fixture.host.runtime.get('storage.topicResources')!;
-  const offered = (await resources.candidates([topic.id])).filter((item) => item.zone === 'attachments');
-  assert.deepEqual(offered.map((item) => item.path).sort(), ['attachments/batch/first.txt', 'attachments/batch/second.txt']);
+  const offered = (await resources.candidates([topic.id]))
+    .filter((item) => item.zone === 'attachments')
+    .sort((a, b) => a.path.localeCompare(b.path));
+  assert.deepEqual(offered.map((item) => item.path), ['attachments/batch/first.txt', 'attachments/batch/second.txt']);
   const version = (await measureEntry(folder))!.version;
   const progress: string[] = [];
   const done = await resources.clean(topic.id, [{ resource: topicPathResource(topic.id, 'attachments/batch'), version }],
@@ -36,7 +38,7 @@ test('attachment cleanup removes individual files only and keeps a directory tar
   assert.ok(existsSync(join(folder, 'second.txt')));
   assert.equal((await resources.clean(topic.id, [offered[0]!])).length, 1);
   assert.equal(existsSync(join(realpathSync(topic.dir), offered[0]!.path)), false);
-  assert.ok(existsSync(join(folder, 'second.txt')));
+  assert.ok(existsSync(join(realpathSync(topic.dir), offered[1]!.path)));
 });
 
 test('cleanup keeps an attachment that changed while a Windows removal retry waited', async () => {
