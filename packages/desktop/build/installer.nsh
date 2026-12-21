@@ -7,8 +7,49 @@
 ; A new data folder must be empty (or not exist yet) and stay apart from the program folder, which is fixed: the
 ; uninstaller deletes the whole program folder, and a later move carries along everything in the data folder.
 
+; Shared by installer and uninstaller: is there a Hostlet library (hostlet.db or .hostlet.lock) anywhere in the
+; folder in $R0? Sets $hostletLibrary to the first one found, or "". The uninstaller deletes the program folder whole, so it
+; refuses while a library is inside (Settings can move the data folder anywhere, the program folder included).
+!include LogicLib.nsh
+!include FileFunc.nsh
+
+Var hostletLibrary
+
+!macro hostletFindLibrary UN
+  Function ${UN}hostletFoundLibrary
+    StrCpy $hostletLibrary $R9
+    Push "StopLocate"
+  FunctionEnd
+
+  Function ${UN}hostletFindLibrary
+    StrCpy $hostletLibrary ""
+    ${Locate} "$R0" "/L=F /M=hostlet.db" "${UN}hostletFoundLibrary"
+    ${If} $hostletLibrary == ""
+      ${Locate} "$R0" "/L=F /M=.hostlet.lock" "${UN}hostletFoundLibrary"
+    ${EndIf}
+  FunctionEnd
+!macroend
+
+!ifdef BUILD_UNINSTALLER
+  !insertmacro hostletFindLibrary "un."
+
+  !macro customUnInstall
+    StrCpy $R0 $INSTDIR
+    Call un.hostletFindLibrary
+    ${If} $hostletLibrary != ""
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONSTOP "Hostlet's data is inside the program folder ($hostletLibrary). Move it out in Settings -> Storage first; nothing was removed."
+      ${EndIf}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  !macroend
+!endif
+
 ; The uninstaller is built from the same scripts with BUILD_UNINSTALLER defined; none of this belongs there.
 !ifndef BUILD_UNINSTALLER
+
+!insertmacro hostletFindLibrary ""
 
 ; This file comes before electron-builder's own includes, so it brings what it uses (both are include-guarded).
 !include LogicLib.nsh
@@ -106,6 +147,14 @@ Function hostletCheckProgramFolder
       FindNext $R4 $R5
     ${Loop}
     FindClose $R4
+  ${EndIf}
+  ; No library inside it (an upgrade runs the old uninstaller, which deletes the folder whole).
+  ${If} ${FileExists} "$R8\*"
+    StrCpy $R0 $R8
+    Call hostletFindLibrary
+    ${If} $hostletLibrary != ""
+      StrCpy $hostletProblem "Hostlet's data is inside the program folder ($hostletLibrary). Move it out in Settings -> Storage first."
+    ${EndIf}
   ${EndIf}
   ; No library in it or above it.
   StrCpy $R9 $R8
