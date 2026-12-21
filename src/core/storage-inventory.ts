@@ -3,7 +3,7 @@ import { lstat, readdir, statfs } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { removePath } from '#platform';
 import type { AccountStorageEntry, StorageCategory, TopicCleanupEntry } from '../sdk/contracts.ts';
-import { measureEntry } from './disk-usage.ts';
+import { measureEntry, measureEntrySync } from './disk-usage.ts';
 import type { Home } from './home.ts';
 import type { Topic } from './types.ts';
 
@@ -218,7 +218,12 @@ export async function cleanBackups(
       break;
     }
     try {
-      await removePath(snapshot.path, { recursive: snapshot.isDir, force: snapshot.isDir });
+      await removePath(snapshot.path, {
+        recursive: snapshot.isDir, force: snapshot.isDir,
+        prepare: () => {
+          if (measureEntrySync(snapshot.path)?.version !== snapshot.version) throw new Error('backup snapshot changed');
+        },
+      });
       removed += 1;
       files += snapshot.files;
       bytes += snapshot.bytes;

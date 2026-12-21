@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { topicPathResource } from '../src/core/resource.ts';
-import { fileVersion } from '../src/sdk/index.ts';
+import { openStorage } from '../src/core/storage.ts';
+import { backupSnapshots, cleanBackups, type BackupSnapshot } from '../src/core/storage-inventory.ts';
+import { accountUsage, cleanAccount } from '../src/plugins/keys/account-storage.ts';
+import type { AccountStorageItem } from '../src/sdk/contracts.ts';
 import { removeVerifiedTarget } from '../src/plugins/works/retention.ts';
+import { fileVersion } from '../src/sdk/index.ts';
 import { testDirectory } from './helpers.ts';
 
 test('cleanup keeps an attachment that changed while a Windows removal retry waited', async () => {
@@ -42,4 +46,117 @@ test('cleanup keeps an attachment that changed while a Windows removal retry wai
   assert.equal(attempts, 1);
   assert.ok(existsSync(path));
   assert.equal(readFileSync(path, 'utf8'), 'new content');
+});
+
+const removedCount = (result: unknown) => {
+  if (!result || typeof result !== 'object' || !('removed' in result)) return 0;
+  const removed = (result as { removed?: unknown }).removed;
+  return Array.isArray(removed) ? removed.length : Number(removed ?? 0);
+};
+
+/** Make the first removal of `path` report a Windows busy error, run `update` (if any) while it backs off, then finish. */
+async function removalWhileBusy<T>(path: string, clean: () => Promise<T>, update?: () => unknown) {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const original = { rm: fsPromises.rm, unlink: fsPromises.unlink };
+  let attempts = 0;
+  let amended: Promise<unknown> | undefined;
+  const once = <M>(method: M): M => (async (p: unknown, ...args: unknown[]) => {
+    if (String(p) === path && ++attempts === 1) {
+      if (update) amended = Promise.resolve().then(update);
+      throw Object.assign(new Error('busy (test)'), { code: 'EBUSY' });
+    }
+    return (method as unknown as (path: unknown, ...args: unknown[]) => Promise<unknown>)(p, ...args);
+  }) as M;
+  try {
+    Object.assign(fsPromises, { rm: once(original.rm), unlink: once(original.unlink) });
+    syncBuiltinESMExports();
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const result = await clean();
+    await amended;
+    assert.ok(attempts > 0);
+    return { result, removed: removedCount(result) };
+  } finally {
+    Object.defineProperty(process, 'platform', platform!);
+    Object.assign(fsPromises, original);
+    syncBuiltinESMExports();
+  }
+}
+
+for (const area of ['backups', 'accounts'] as const) for (const mode of ['file', 'new child', 'modified child'] as const) {
+  test(`${area} cleanup keeps the changed ${mode} during a Windows removal retry`, async () => {
+    const dir = realpathSync(testDirectory(`cleanup-${area}-`));
+    const directory = mode !== 'file';
+    const name = directory ? 'snapshot' : 'archive.tar';
+    const rel = directory ? 'client/sessions' : 'client/history.db';
+    const path = area === 'backups' ? join(dir, 'backups', name) : join(dir, rel);
+    const file = directory ? join(path, 'existing.txt') : path;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'old');
+    const home = { path: (...parts: string[]) => join(dir, ...parts), topicsDir: join(dir, 'topics') } as unknown as Parameters<typeof backupSnapshots>[0];
+    const client = { methods: [], storage: () => [{ path: rel, kind: 'sessions' }] } as unknown as Parameters<typeof accountUsage>[1];
+    const measured = area === 'backups' ? await backupSnapshots(home) : (await accountUsage(dir, client, true))!.items;
+    assert.equal(measured.length, 1);
+    assert.equal(measured[0]!.isDir, directory);
+    const version = measured[0]!.version;
+    const clean = (): Promise<unknown> => area === 'backups'
+      ? cleanBackups(home, [{ name, version }])
+      : cleanAccount(dir, client, true, [{ path: rel, version }]);
+    const changed = mode === 'new child' ? join(path, 'new.txt') : file;
+    const { removed } = await removalWhileBusy(path, clean, () => writeFileSync(changed, 'new data'));
+    assert.equal(removed, 0);
+    assert.ok(existsSync(changed));
+    assert.equal(readFileSync(changed, 'utf8'), 'new data');
+  });
+}
+
+test('a refreshed cache stays after a busy manual cleanup waits on Windows retry', async () => {
+  const storage = openStorage(realpathSync(testDirectory('cleanup-cache-')));
+  storage.configure(() => ({ cacheIdleDays: 1, logKeepDays: 0 }));
+  const cache = storage.cacheFile<string>('probe', 'review');
+  await cache.refresh(async () => 'expired');
+  const path = join(storage.paths.cache, readdirSync(storage.paths.cache)[0]!);
+  const old = new Date(Date.now() - 3 * 86400000);
+  utimesSync(path, old, old);
+  const { revision } = storage.cleanupPreviews().get('cache')!;
+  const { removed } = await removalWhileBusy(path, () => storage.clean('cache', revision!),
+    () => cache.refresh(async () => 'fresh'));
+  assert.equal(removed, 0);
+  assert.equal(cache.read(), 'fresh');
+});
+
+for (const area of ['backups', 'accounts'] as const) for (const directory of [false, true]) {
+  test(`${area} cleanup still removes the unchanged ${directory ? 'directory' : 'file'} after a Windows busy retry`, async () => {
+    const dir = realpathSync(testDirectory(`cleanup-same-${area}-`));
+    const name = directory ? 'snapshot' : 'archive.tar';
+    const rel = directory ? 'client/sessions' : 'client/history.db';
+    const path = area === 'backups' ? join(dir, 'backups', name) : join(dir, rel);
+    const file = directory ? join(path, 'existing.txt') : path;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'old');
+    const home = { path: (...parts: string[]) => join(dir, ...parts), topicsDir: join(dir, 'topics') } as unknown as Parameters<typeof backupSnapshots>[0];
+    const client = { methods: [], storage: () => [{ path: rel, kind: 'sessions' }] } as unknown as Parameters<typeof accountUsage>[1];
+    const measured = area === 'backups' ? await backupSnapshots(home) : (await accountUsage(dir, client, true))!.items;
+    assert.equal(measured.length, 1);
+    const clean = (): Promise<unknown> => area === 'backups'
+      ? cleanBackups(home, measured as BackupSnapshot[])
+      : cleanAccount(dir, client, true, measured as AccountStorageItem[]);
+    const { removed } = await removalWhileBusy(path, clean);
+    assert.equal(removed, 1);
+    assert.equal(existsSync(path), false);
+  });
+}
+
+test('manual cache cleanup still removes the unchanged expired cache after a Windows busy retry', async () => {
+  const storage = openStorage(realpathSync(testDirectory('cleanup-cache-same-')));
+  storage.configure(() => ({ cacheIdleDays: 1, logKeepDays: 0 }));
+  const cache = storage.cacheFile<string>('probe', 'review');
+  await cache.refresh(async () => 'expired');
+  const path = join(storage.paths.cache, readdirSync(storage.paths.cache)[0]!);
+  const old = new Date(Date.now() - 3 * 86400000);
+  utimesSync(path, old, old);
+  const { revision } = storage.cleanupPreviews().get('cache')!;
+  const { removed } = await removalWhileBusy(path, () => storage.clean('cache', revision!));
+  assert.equal(removed, 1);
+  assert.equal(existsSync(path), false);
+  assert.equal(cache.read(), undefined);
 });

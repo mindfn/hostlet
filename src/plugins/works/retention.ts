@@ -1,7 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
-import { lstatSync, realpathSync, type Dirent, type Stats } from 'node:fs';
+import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
-import { dirVersion, fileVersion, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
+import { dirVersion, fileVersion, measureEntrySync, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
 import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
@@ -315,8 +315,7 @@ export async function removeVerifiedTarget(
       await removePath(file, {
         recursive: true, force: true,
         prepare: () => {
-          const current = lstatSync(file, { throwIfNoEntry: false });
-          if (!current?.isDirectory() || current.dev !== dev || current.ino !== ino || current.mtimeMs !== mtimeMs) throw stale;
+          if (measureEntrySync(file)?.version !== target.version) throw stale;
         },
       });
     } catch (error) {
@@ -335,8 +334,7 @@ export async function removeVerifiedTarget(
     try {
       await removePath(file, {
         prepare: () => {
-          const current = lstatSync(file, { throwIfNoEntry: false });
-          if (!current?.isFile() || fileVersion(current) !== target.version) throw stale;
+          if (measureEntrySync(file)?.version !== target.version) throw stale;
         },
       });
     } catch (error) {

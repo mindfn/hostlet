@@ -1,4 +1,4 @@
-import type { Dirent, Stats } from 'node:fs';
+import { lstatSync, readdirSync, type Dirent, type Stats } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -33,6 +33,14 @@ async function entries(path: string): Promise<Dirent[]> {
   try { return await readdir(path, { withFileTypes: true }); }
   catch (error) { if (disappeared(error)) return []; throw error; }
 }
+const entryStatSync = (path: string): Stats | undefined => {
+  try { return lstatSync(path); }
+  catch (error) { if (!disappeared(error)) throw error; }
+};
+const entriesSync = (path: string): Dirent[] => {
+  try { return readdirSync(path, { withFileTypes: true }); }
+  catch (error) { if (disappeared(error)) return []; throw error; }
+};
 const nextTick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const STAT_BATCH = 32;
 const YIELD_EVERY_MS = 4;
@@ -123,4 +131,26 @@ export async function measureEntry(path: string, signal?: AbortSignal): Promise<
   if (!stat?.isDirectory()) return;
   const usage = await measureTree(path, stat.mtimeMs, undefined, undefined, signal ? { signal } : undefined);
   return { isDir: true, ...usage, version: dirVersion(stat, usage.files, usage.bytes, usage.newest) };
+}
+
+/** Synchronous `measureEntry` for re-verifying a cleanup target immediately before a removal attempt. */
+export function measureEntrySync(path: string): MeasuredEntry | undefined {
+  const stat = entryStatSync(path);
+  if (stat?.isFile()) return { isDir: false, files: 1, bytes: stat.size, newest: stat.mtimeMs, version: fileVersion(stat) };
+  if (!stat?.isDirectory()) return;
+  let files = 0, bytes = 0, newest = stat.mtimeMs;
+  const queue = [path];
+  while (queue.length) {
+    const current = queue.pop()!;
+    for (const entry of entriesSync(current)) {
+      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
+      const child = join(current, entry.name);
+      const info = entryStatSync(child);
+      if (!info) continue;
+      if (info.mtimeMs > newest) newest = info.mtimeMs;
+      if (info.isFile()) { files += 1; bytes += info.size; }
+      else if (info.isDirectory()) queue.push(child);
+    }
+  }
+  return { isDir: true, files, bytes, newest, version: dirVersion(stat, files, bytes, newest) };
 }

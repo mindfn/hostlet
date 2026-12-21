@@ -5,6 +5,7 @@ import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile, rem
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
+import { measureEntrySync } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
@@ -179,6 +180,7 @@ export function openStorage(root: string) {
   }
 
   type OwnedEntry = { kind: Kind; name: string; path: string };
+  type CleanupItem = OwnedEntry & { files: number; bytes: number; id: string; version?: string };
   /** `byHand`: the owner cleans from Storage, where every rotated log volume may go; the live `host.log` always stays. */
   function* reclaimable(now: number, only?: Kind, byHand = false): Generator<OwnedEntry> {
     const { cacheIdleDays, logKeepDays } = policy();
@@ -222,9 +224,14 @@ export function openStorage(root: string) {
     }
   }
 
-  async function removeAsync({ kind, path }: OwnedEntry) {
+  async function removeAsync({ kind, path, version }: CleanupItem) {
     try {
-      await removePath(path, { recursive: kind === 'tmp', force: kind === 'tmp' });
+      await removePath(path, {
+        recursive: kind === 'tmp', force: kind === 'tmp',
+        prepare: () => {
+          if (!version || refreshing.has(path) || measureEntrySync(path)?.version !== version) throw new Error('cleanup entry changed');
+        },
+      });
       return true;
     } catch (error) {
       log('storage', `清理失败：${path}`, errorText(error));
@@ -233,7 +240,7 @@ export function openStorage(root: string) {
   }
 
   function cleanupPlan(kind: Kind) {
-    const items = [];
+    const items: CleanupItem[] = [];
     for (const entry of reclaimable(Date.now(), kind, true)) {
       const info = stat(entry.path);
       if (!info) continue;
@@ -285,6 +292,7 @@ export function openStorage(root: string) {
       if (options?.signal?.aborted) return { removed: [], failed: [], cancelled: true };
       const { items, preview } = cleanupPlan(kind);
       if (preview.revision !== revision) throw storageChanged();
+      for (const item of items) item.version = measureEntrySync(item.path)?.version;
       options?.onPlan?.({ units: items.length, files: preview.files, bytes: preview.bytes });
       const removed: string[] = [];
       const failed: string[] = [];
