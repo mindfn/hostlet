@@ -160,8 +160,23 @@ FunctionEnd
       ReadRegStr $R0 HKCU "${UNINSTALL_REGISTRY_KEY_2}" "UninstallString"
     ${EndIf}
   !endif
-  ${If} $R0 != ""
-    !insertmacro GetInQuotes $R1 $R0
+  ; Its path is the quoted start of the command (template's GetInQuotes is not defined yet when customInit expands).
+  StrCpy $R1 ""
+  StrCpy $R3 $R0 1
+  ${If} $R3 == '"'
+    StrCpy $R4 1
+    ${Do}
+      StrCpy $R3 $R0 1 $R4
+      ${If} $R3 == ""
+      ${OrIf} $R3 == '"'
+        ${Break}
+      ${EndIf}
+      IntOp $R4 $R4 + 1
+    ${Loop}
+    IntOp $R4 $R4 - 1
+    StrCpy $R1 $R0 $R4 1
+  ${EndIf}
+  ${If} $R1 != ""
     ${If} ${FileExists} $R1
       ${GetParent} $R1 $R2
       ${IfNot} ${FileExists} "$R2\resources\program-files.txt"
