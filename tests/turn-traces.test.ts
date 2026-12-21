@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { migrateHome } from '../scripts/split-traces.ts';
@@ -30,7 +30,7 @@ test('execution traces live under topic traces/, stay out of channel.jsonl and S
   const [turn] = t.a2a.turns(topic.id);
   assert.ok(turn);
   const traceFile = traceFilePath(topic.dir, turn.id)!;
-  assert.ok(traceFile.endsWith(`/${turn.id}.jsonl`), 'standard turn ids map to readable JSONL trace names');
+  assert.equal(basename(traceFile), `${turn.id}.jsonl`, 'standard turn ids map to readable JSONL trace names');
   assert.ok(existsSync(traceFile), 'per-turn trace file is written under topic traces/');
 
   const channelRaw = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8');

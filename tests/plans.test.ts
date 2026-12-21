@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { address } from '../src/core/address.ts';
 import { HttpError } from '../src/core/entry.ts';
@@ -3965,7 +3966,7 @@ test('v2 startup migration runs atomically on plugin reload with backups, clears
   writeFileSync(bookPath, rawBefore);
 
   // 1. Preview script is strictly read-only even without --dry-run (never mutates disk while host runs).
-  const script = new URL('../scripts/migrate-plans-v2.mjs', import.meta.url).pathname;
+  const script = fileURLToPath(new URL('../scripts/migrate-plans-v2.mjs', import.meta.url));
   const preview = JSON.parse(execFileSync(process.execPath, [script, '--home', t.home, '--json'], { encoding: 'utf8' }));
   assert.equal(preview.summary.dryRun, true);
   assert.equal(preview.summary.plansChanged, 4);
