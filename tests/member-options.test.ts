@@ -251,7 +251,8 @@ test('handoff inherits the selected client template, with a fixed fallback and a
   await thresholdReached(false, undefined);
   member = await save(host, { ...member, options: { handoffAt: '' } });
   await thresholdReached(true, { at: 50, note: '（到 50% 自动封存）' });
-  member = await save(host, { ...member, options: {} });
+  member = await json<Member>(host, '/api/members', { id: member.id, options: { handoffAt: null } });
+  assert.equal(Object.hasOwn(member.options, 'handoffAt'), false);
   const activeTopic = await thresholdReached(true, { at: 50, note: '（到 50% 自动封存）' });
   host.config.set('settings', 'host.lang', 'en');
   assert.deepEqual(await participantMark(activeTopic, member.id), { at: 50, note: ' (auto-seal at 50%)' });

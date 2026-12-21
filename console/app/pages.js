@@ -6328,12 +6328,19 @@ A.hlMemberAdd = function (d) {
   if (!adapter) return;
   return hlMemberOpenForm(hlQuickMember(adapter), { creating: true, adapterTitle: adapter.title });
 };
-/* A member is saved whole, with what changed: all of it but its kind, which is the host's to say. */
+/* Create a member from template + form changes, stripping read-only host fields. */
 function hlMemberSave(m, more) {
-  const { kind, canReceive, ...profile } = m;
+  const { kind, canReceive, envKeys, quota, ...profile } = m;
   return hlFetch('POST', '/api/members', Object.assign(profile, more));
 }
-A.hlMemberToggle = function (d) { const m = hlMember(d.id); hlMemberSave(m, { enabled: !m.enabled }).catch(hlFail); };
+function hlOptionEqual(a, b) {
+  if (a === b) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+A.hlMemberToggle = function (d) {
+  const m = hlMember(d.id);
+  if (m) hlFetch('POST', '/api/members', { id: m.id, enabled: !m.enabled }).catch(hlFail);
+};
 A.hlMemberRemove = function (d) { const m = hlMember(d.id); dialog({ title: tc('hl.members.removeTitle', m.name), text: tc('hl.members.removeText'), ok: tc('hl.common.remove'), on: function () { return hlFetch('DELETE', '/api/members/' + d.id); } }); };
 /* A member edit stays in the same dialog while the adapter refreshes its declarations. */
 function hlMemberFieldValue(f) { return f.value; }
@@ -6375,14 +6382,21 @@ function hlMemberProvisionalOptions(capabilities, keyId, savedOptions) {
 function hlMemberConfigDetail(edit, options, savedOptions, savedEnv) {
   const scope = 'member-edit:' + edit.editId + ':' + edit.adapter;
   const busy = !!edit.reading;
+  const sameAdapter = !edit.creating && edit.adapter === edit.member.adapter;
+  edit.rawFields = options;
   const fields = options.map(function (field) {
     const key = field.key || field.id;
-    const saved = key === 'env' ? (savedEnv || {}) : (savedOptions || {})[key];
+    const isEnv = key === 'env';
+    const envPending = isEnv && sameAdapter && !edit.envLoaded;
+    const saved = isEnv ? (savedEnv || {}) : (savedOptions || {})[key];
     const isModel = key === 'model' || Array.isArray(field.suggestions);
-    const error = field.error || (isModel && !busy && edit.optionsError ? edit.optionsError : undefined);
+    const error = field.error
+      || (isModel && !busy && edit.optionsError ? edit.optionsError : undefined)
+      || (isEnv && sameAdapter && edit.envError ? edit.envError : undefined);
     return Object.assign({}, field, {
       key: key,
       value: saved !== undefined ? saved : field.default,
+      ...(envPending ? { readonly: true } : {}),
       ...(error !== undefined ? { error: error } : {}),
       refreshAction: field.refreshAction || (error || isModel ? 'hlMemberRefresh' : ''),
       refreshBusy: isModel && busy,
@@ -6432,43 +6446,128 @@ function hlMemberBuildFields(popup) {
   popup.baseFields.splice(0, popup.baseFields.length, ...base);
 }
 async function hlMemberEditSave(popup) {
-  const edit = popup.memberEdit, member = edit.member;
+  const edit = popup.memberEdit;
   edit.submitting = true;
   try {
+    if (edit.detailPromise) await edit.detailPromise.catch(function () {});
     if (edit.metaPromise) await edit.metaPromise.catch(function () {});
+    const member = edit.member;
     const fields = new Map(popup.fields.map(function (f) { return [f.id, f]; }));
     const name = fields.get('hl-m-name').value.trim(), handle = fields.get('hl-m-handle').value.trim();
     if (!name || !handle) return false;
     const photo = hlAvatarPng(fields.get('hl-m-photo')), color = fields.get('hl-m-color');
-    const changes = { name: name, handle: handle, avatarPng: photo };
-    if (color.value !== color.original) changes.color = { primary: color.value };
-    else if (edit.creating && member.color) changes.color = member.color;
     const key = fields.get('hl-m-key')?.value ?? edit.key;
-    const next = hlMemberBaseOptions(edit, edit.adapter, key);
     const values = edit.configDetail ? cfValues(edit.configDetail) : {};
-    const hasEnvField = (edit.configDetail?.fields || []).some(function (f) { return f.key === 'env'; });
-    const env = hasEnvField
-      ? (values.env && typeof values.env === 'object' ? values.env : undefined)
-      : (edit.adapter === member.adapter ? member.env : undefined);
+    const configFields = edit.configDetail?.fields || [];
+    const hasEnvField = configFields.some(function (f) { return f.key === 'env'; });
+    const formEnv = values.env && typeof values.env === 'object' ? values.env : undefined;
     delete values.env;
-    (edit.configDetail?.fields || []).forEach(function (field) {
-      if (field.key === 'env') return; // This control writes member.env separately from the adapter's options.
-      if (field.readonly || field.kind === 'operation') { delete next[field.key]; return; }
-      const value = values[field.key];
-      if (field.required && (value === '' || value == null || (typeof value === 'string' && !value.trim()))) {
-        throw new Error(tc('pcf.fill', field.label || field.key));
-      }
-      if (field.key === 'contextWindow' && value !== '' && value != null && (!Number.isSafeInteger(Number(value)) || Number(value) <= 0)) throw new Error(tc('hl.members.invalidWindow'));
-      if (value === '' || value == null || String(value) === String(field.default ?? '')) delete next[field.key]; else next[field.key] = value;
-    });
     const isApiKey = edit.allKeys ? edit.allKeys.some(function (k) { return k.id === key && k.protocol; }) : edit.apiKey;
-    if (isApiKey && !String(next.model ?? '').trim()) throw new Error(tc('hl.members.errNeedModel'));
     const capabilities = hlMemberCapabilities(edit, edit.adapter);
-    if (capabilities?.requiresCommand && !String(next.command ?? '').trim()) {
-      throw new Error(tc('pcf.fill', tc('hl.members.commandLabel')));
+
+    if (edit.creating || edit.adapter !== member.adapter) {
+      const next = hlMemberBaseOptions(edit, edit.adapter, key);
+      configFields.forEach(function (field) {
+        if (field.key === 'env') return; // This control writes member.env separately from the adapter's options.
+        if (field.readonly || field.kind === 'operation' || field.visibility === 'private') { delete next[field.key]; return; }
+        const value = values[field.key];
+        if (field.kind === 'secret') {
+          if (value !== '' && value != null) next[field.key] = value;
+          else delete next[field.key];
+          return;
+        }
+        if (field.required && (value === '' || value == null || (typeof value === 'string' && !value.trim()))) {
+          throw new Error(tc('pcf.fill', field.label || field.key));
+        }
+        if (field.key === 'contextWindow' && value !== '' && value != null && (!Number.isSafeInteger(Number(value)) || Number(value) <= 0)) throw new Error(tc('hl.members.invalidWindow'));
+        if (value === '' || value == null || String(value) === String(field.default ?? '')) delete next[field.key]; else next[field.key] = value;
+      });
+      if (isApiKey && !String(next.model ?? '').trim()) throw new Error(tc('hl.members.errNeedModel'));
+      if (capabilities?.requiresCommand && !String(next.command ?? '').trim()) {
+        throw new Error(tc('pcf.fill', tc('hl.members.commandLabel')));
+      }
+      if (edit.creating) {
+        const changes = { name: name, handle: handle, avatarPng: photo };
+        if (color.value !== color.original) changes.color = { primary: color.value };
+        else if (member.color) changes.color = member.color;
+        const env = hasEnvField ? formEnv : undefined;
+        await hlMemberSave(member, Object.assign(changes, { adapter: edit.adapter, options: next, key: key, env: env }));
+        toast(tc('hl.members.addedToast', name));
+      } else {
+        const patch = { id: member.id, adapter: edit.adapter, options: next };
+        if (name !== member.name) patch.name = name;
+        if (handle !== member.handle) patch.handle = handle;
+        if (photo !== undefined) patch.avatarPng = photo;
+        if (color.value !== color.original) patch.color = { primary: color.value };
+        if (key !== (member.key || '')) patch.key = key || null;
+        patch.env = hasEnvField && formEnv && Object.keys(formEnv).length ? formEnv : null;
+        await hlFetch('POST', '/api/members', patch);
+      }
+    } else {
+      const patch = { id: member.id };
+      if (name !== member.name) patch.name = name;
+      if (handle !== member.handle) patch.handle = handle;
+      if (photo !== undefined) patch.avatarPng = photo;
+      if (color.value !== color.original) patch.color = { primary: color.value };
+      if (key !== (member.key || '')) patch.key = key || null;
+
+      const baseOptions = member.options && typeof member.options === 'object' ? member.options : {};
+      const optionsPatch = {};
+      const keyChanged = key !== (member.key || '');
+      let contextWindowUpdated = false;
+      configFields.forEach(function (field) {
+        if (field.key === 'env') return;
+        if (field.readonly || field.kind === 'operation' || field.visibility === 'private') return;
+        const value = values[field.key];
+        if (field.kind === 'secret') {
+          if (value !== '' && value != null) optionsPatch[field.key] = value;
+          return;
+        }
+        if (field.required && (value === '' || value == null || (typeof value === 'string' && !value.trim()))) {
+          throw new Error(tc('pcf.fill', field.label || field.key));
+        }
+        if (field.key === 'contextWindow' && value !== '' && value != null && (!Number.isSafeInteger(Number(value)) || Number(value) <= 0)) throw new Error(tc('hl.members.invalidWindow'));
+        const cleared = value === '' || value == null || String(value) === String(field.default ?? '');
+        const had = Object.hasOwn(baseOptions, field.key);
+        if (had && hlOptionEqual(value, baseOptions[field.key])) {
+          if (field.key === 'contextWindow' && !cleared) contextWindowUpdated = true;
+          return;
+        }
+        if (field.key === 'contextWindow' && !cleared) contextWindowUpdated = true;
+        if (cleared) {
+          if (had) optionsPatch[field.key] = null;
+        } else {
+          optionsPatch[field.key] = value;
+        }
+      });
+      if (keyChanged && Object.hasOwn(baseOptions, 'contextWindow') && !contextWindowUpdated) {
+        optionsPatch.contextWindow = null;
+      }
+      const effectiveModel = Object.hasOwn(optionsPatch, 'model') ? (optionsPatch.model ?? '') : (baseOptions.model ?? '');
+      const effectiveCommand = Object.hasOwn(optionsPatch, 'command') ? (optionsPatch.command ?? '') : (baseOptions.command ?? '');
+      if (isApiKey && !String(effectiveModel).trim()) throw new Error(tc('hl.members.errNeedModel'));
+      if (capabilities?.requiresCommand && !String(effectiveCommand).trim()) {
+        throw new Error(tc('pcf.fill', tc('hl.members.commandLabel')));
+      }
+      if (Object.keys(optionsPatch).length) patch.options = optionsPatch;
+
+      if (hasEnvField && edit.envLoaded && !edit.envError) {
+        const baseEnv = member.env && typeof member.env === 'object' ? member.env : {};
+        const nextEnv = formEnv || {};
+        const envPatch = {};
+        for (const [k, v] of Object.entries(nextEnv)) {
+          if (!Object.hasOwn(baseEnv, k) || baseEnv[k] !== v) envPatch[k] = v;
+        }
+        for (const k of Object.keys(baseEnv)) {
+          if (!Object.hasOwn(nextEnv, k)) envPatch[k] = null;
+        }
+        if (Object.keys(envPatch).length) patch.env = envPatch;
+      }
+
+      if (Object.keys(patch).length > 1) {
+        await hlFetch('POST', '/api/members', patch);
+      }
     }
-    await hlMemberSave(member, Object.assign(changes, { adapter: edit.adapter, options: next, key: key, env: env }));
-    if (edit.creating) toast(tc('hl.members.addedToast', name));
     for (const field of popup.fields) {
       if (field.save && field.value !== field.original) {
         if (!popup.fields.includes(field)) continue;
@@ -6511,10 +6610,13 @@ function hlMemberOpenForm(m, opts) {
       ? getComputedStyle(document.documentElement).getPropertyValue('--name-' + tint).trim()
       : '');
   const photo = hlAvatarField('hl-m-photo', { name: m.name, avatarPath: m.avatarPath, fixedColor: original });
+  const snapshot = pdlClone(m);
+  const envLoaded = creating || (snapshot.env && typeof snapshot.env === 'object') || !snapshot.envKeys?.length;
   const edit = {
     creating: creating, editId: editId,
-    member: m, adapter: m.adapter, key: m.key || '', apiKey: false,
+    member: snapshot, adapter: snapshot.adapter, key: snapshot.key || '', apiKey: false,
     reading: null, submitting: false, closed: false, optionsLoaded: false, optionsError: '',
+    envLoaded: !!envLoaded, envError: '', detailPromise: null, rawFields: null,
     lastOptions: null, lastOptionsScope: '',
     clients: HLP.adapters || null, allKeys: null, keysReading: null,
     metaPromise: null, configDetail: null,
@@ -6549,9 +6651,40 @@ function hlMemberOpenForm(m, opts) {
   });
   Object.defineProperty(popup, 'memberConfigForm', { get: function () { return edit.configDetail ? cfModel(edit.configDetail) : null; }, configurable: true });
   dialog(popup);
-  const optionsPromise = hlMemberReadOptions(popup, m.adapter, m.key || '');
+  const optionsPromise = hlMemberReadOptions(popup, snapshot.adapter, snapshot.key || '');
   edit.metaPromise = hlMemberEnsureMeta(popup);
-  return Promise.all([edit.metaPromise, optionsPromise]);
+  edit.detailPromise = creating ? null : hlMemberReadDetail(popup);
+  return Promise.all([edit.metaPromise, optionsPromise, edit.detailPromise]);
+}
+async function hlMemberReadDetail(popup) {
+  const edit = popup.memberEdit;
+  try {
+    const detail = await hlFetch('GET', '/api/members/' + encodeURIComponent(edit.member.id));
+    if (!hlMemberPopupAlive(popup)) return;
+    if (detail && typeof detail === 'object' && detail.id) {
+      edit.member = pdlClone(detail);
+      edit.envLoaded = true;
+      edit.envError = '';
+      if (edit.adapter === edit.member.adapter && edit.rawFields) {
+        const savedOptions = hlMemberBaseOptions(edit, edit.adapter, edit.key);
+        const savedEnv = edit.member.env || {};
+        edit.configDetail = hlMemberConfigDetail(edit, edit.rawFields, savedOptions, savedEnv);
+        hlMemberBuildFields(popup);
+        hlMemberRenderPopup(popup);
+      }
+    }
+  } catch (error) {
+    if (!hlMemberPopupAlive(popup)) return;
+    if (!edit.envLoaded) {
+      edit.envError = tc('hl.members.optionsFail', error.message);
+      if (edit.adapter === edit.member.adapter && edit.rawFields) {
+        const savedOptions = hlMemberBaseOptions(edit, edit.adapter, edit.key);
+        edit.configDetail = hlMemberConfigDetail(edit, edit.rawFields, savedOptions, {});
+        hlMemberBuildFields(popup);
+        hlMemberRenderPopup(popup);
+      }
+    }
+  }
 }
 A.hlMemberEdit = function (d) {
   const m = hlMember(d.id);
@@ -6568,7 +6701,7 @@ async function hlMemberCredentialsRead() {
   return ENGINE_PARTS.memberCredentials ? ENGINE_PARTS.memberCredentials().catch(function () { return []; }) : [];
 }
 async function hlMemberEnsureMeta(popup) {
-  const edit = popup.memberEdit, m = edit.member;
+  const edit = popup.memberEdit;
   try {
     if (!edit.clients) {
       edit.clients = HLP.adapters || await hlAdaptersRead();
@@ -6576,7 +6709,7 @@ async function hlMemberEnsureMeta(popup) {
       if (!edit.optionsLoaded && edit.reading && !edit.lastOptions) {
         const capabilities = hlMemberCapabilities(edit, edit.adapter);
         const savedOptions = hlMemberBaseOptions(edit, edit.adapter, edit.key);
-        const savedEnv = edit.adapter === m.adapter ? m.env : {};
+        const savedEnv = edit.adapter === edit.member.adapter ? edit.member.env : {};
         edit.configDetail = hlMemberConfigDetail(edit, hlMemberProvisionalOptions(capabilities, edit.key, savedOptions), savedOptions, savedEnv);
       }
       hlMemberBuildFields(popup);
@@ -6644,12 +6777,13 @@ async function hlMemberReadOptions(popup, using, keyId, fresh) {
   edit.reading = null;
   const caps = hlMemberCapabilities(edit, using);
   const finalSavedOptions = hlMemberBaseOptions(edit, using, keyId);
+  const finalSavedEnv = using === edit.member.adapter ? edit.member.env : {};
   if (result.options) {
     edit.lastOptions = result.options;
     edit.lastOptionsScope = optionsScope;
     edit.optionsLoaded = true;
     edit.optionsError = '';
-    edit.configDetail = hlMemberConfigDetail(edit, result.options, finalSavedOptions, savedEnv);
+    edit.configDetail = hlMemberConfigDetail(edit, result.options, finalSavedOptions, finalSavedEnv);
   } else {
     edit.optionsError = tc('hl.members.optionsFail', result.error);
     const fallback = edit.lastOptionsScope === optionsScope && edit.lastOptions
@@ -6661,7 +6795,7 @@ async function hlMemberReadOptions(popup, using, keyId, fresh) {
         ...(caps?.requiresCommand ? { required: true } : {}),
       });
     }
-    edit.configDetail = hlMemberConfigDetail(edit, fallback, finalSavedOptions, savedEnv);
+    edit.configDetail = hlMemberConfigDetail(edit, fallback, finalSavedOptions, finalSavedEnv);
   }
   hlMemberBuildFields(popup);
   hlMemberRenderPopup(popup);

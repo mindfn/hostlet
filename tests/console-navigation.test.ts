@@ -664,7 +664,7 @@ test('member edit opens immediately, loads options asynchronously, preserves dra
   assert.match(String(failedModel.error), /cli offline/);
   assert.equal(failedModel.refreshAction, 'hlMemberRefresh');
 
-  // Saving while initial /options is still loading applies edited model/name and preserves undeclared options & env.
+  // Saving while initial /options is still loading sends only the edited diff so undeclared options & env stay intact on the server.
   nav.run(`
     globalThis.__pending.clear();
     globalThis.__open2 = A.hlMemberEdit({ id: 'pinion' });
@@ -674,10 +674,177 @@ test('member edit opens immediately, loads options asynchronously, preserves dra
   `);
   await nav.run('S.dialog.on()');
   const savedWhileLoading = JSON.parse(nav.run('JSON.stringify(globalThis.__saved[0])')) as Record<string, any>;
-  assert.equal(savedWhileLoading.name, 'Pinion Fast Save');
-  assert.equal(savedWhileLoading.options.model, 'saved-early-model');
-  assert.equal(savedWhileLoading.options.effort, 'max');
-  assert.deepEqual(savedWhileLoading.env, { FOO: 'bar' });
+  assert.deepEqual(savedWhileLoading, {
+    id: 'pinion',
+    name: 'Pinion Fast Save',
+    options: { model: 'saved-early-model' },
+  });
+});
+
+test('member edit fetches owner detail on demand, sends diff-only PATCH preserving concurrent edits, and sends null only for explicit clears', async () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  nav.run(`
+    render = () => {};
+    markDirty = () => {};
+    hlEnsure = () => {};
+    getComputedStyle = () => ({ getPropertyValue: () => '#aabbcc' });
+    document.documentElement = {};
+    dialog = (spec) => { S.dialog = spec; };
+    globalThis.__serverMember = {
+      id: 'mem_vela', kind: 'agent', name: 'Vela', handle: 'astra', adapter: 'codex', key: 'acct_a', enabled: true,
+      options: { model: 'gpt-5.4', effort: 'high', sandbox: 'workspace-write', handoffAt: 0.7, contextWindow: '256000', unloadedKeep: 'keep' },
+      env: { KEEP: '\${vault.a}', DROP: 'old' },
+    };
+    HL.members = [{
+      id: 'mem_vela', kind: 'agent', name: 'Vela', handle: 'astra', adapter: 'codex', key: 'acct_a', enabled: true,
+      options: { model: 'gpt-5.4', effort: 'high', sandbox: 'workspace-write', handoffAt: 0.7, contextWindow: '256000' },
+      envKeys: ['DROP', 'KEEP'],
+    }];
+    HLP.adapters = [
+      { name: 'codex', title: 'Codex', capabilities: { keys: ['openai-responses'], account: true, command: 'codex app-server' } },
+      { name: 'claude', title: 'Claude', capabilities: { keys: ['anthropic'], account: true, command: 'claude' }, memberTemplate: { options: { handoffAt: 0.85 } } },
+    ];
+    ENGINE_PARTS.memberCredentials = async () => [
+      { id: 'acct_a', adapter: 'codex', name: 'Codex A' },
+      { id: 'acct_b', adapter: 'codex', name: 'Codex B' },
+    ];
+    globalThis.__posts = [];
+    globalThis.__failDetail = false;
+    hlFetch = (method, path, body) => {
+      if (method === 'GET' && path === '/api/members/mem_vela') {
+        if (globalThis.__failDetail) return Promise.reject(new Error('detail unavailable'));
+        return Promise.resolve(pdlClone(globalThis.__serverMember));
+      }
+      if (method === 'GET' && path.startsWith('/api/adapters/codex/options')) {
+        return Promise.resolve([
+          { key: 'command', label: '启动命令', kind: 'string', default: 'codex app-server' },
+          { key: 'model', label: '模型', kind: 'string', default: '', suggestions: [{ value: '', label: '默认' }, { value: 'gpt-5.4', label: 'gpt-5.4' }] },
+          { key: 'contextWindow', label: '上下文窗口', kind: 'string', default: '', readonly: path.includes('acct_b') },
+          { key: 'effort', label: '思考强度', kind: 'select', default: '', options: [{ value: '', label: '默认' }, { value: 'high', label: 'high' }, { value: 'persistent', label: 'persistent' }] },
+          { key: 'sandbox', label: '沙箱', kind: 'select', default: 'workspace-write', options: [{ value: 'workspace-write', label: '可写' }, { value: 'danger-full-access', label: '不限制' }] },
+          { key: 'handoffAt', label: '自动封存', kind: 'number', unit: 'percent', inherited: 0.85 },
+          { key: 'apiToken', label: '私有令牌', kind: 'secret', default: '' },
+          { key: 'env', label: '环境变量', kind: 'map' },
+        ]);
+      }
+      if (method === 'GET' && path.startsWith('/api/adapters/claude/options')) {
+        return Promise.resolve([
+          { key: 'command', label: '启动命令', kind: 'string', default: 'claude' },
+          { key: 'model', label: '模型', kind: 'string', default: '' },
+          { key: 'handoffAt', label: '自动封存', kind: 'number', unit: 'percent', inherited: 0.85 },
+          { key: 'env', label: '环境变量', kind: 'map' },
+        ]);
+      }
+      if (method === 'POST' && path === '/api/members') {
+        globalThis.__posts.push(pdlClone(body));
+        const cur = globalThis.__serverMember;
+        if (body.adapter && body.adapter !== cur.adapter) {
+          cur.adapter = body.adapter;
+          cur.options = pdlClone(body.options || {});
+          cur.env = body.env ? pdlClone(body.env) : undefined;
+        } else {
+          if (body.enabled !== undefined) cur.enabled = body.enabled;
+          if (body.key !== undefined) cur.key = body.key || undefined;
+          if (body.options) {
+            for (const [k, v] of Object.entries(body.options)) {
+              if (v === null) delete cur.options[k];
+              else cur.options[k] = v;
+            }
+          }
+          if (body.env) {
+            cur.env = cur.env || {};
+            for (const [k, v] of Object.entries(body.env)) {
+              if (v === null) delete cur.env[k];
+              else cur.env[k] = v;
+            }
+          }
+        }
+        return Promise.resolve(pdlClone(cur));
+      }
+      return Promise.resolve(null);
+    };
+  `);
+
+  // 1. Concurrent edit: dialog opens, elsewhere updates sandbox to danger-full-access, this dialog edits only effort -> both survive!
+  await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
+  nav.run(`{
+    globalThis.__serverMember.options.sandbox = 'danger-full-access';
+    HL.members[0].options.sandbox = 'danger-full-access';
+    S.dialog.memberConfigForm;
+    const st = CF_STATES.get(S.dialog.memberEdit.configDetail.stateKey);
+    pcfSet(st, 'effort', 'persistent');
+  }`);
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[0])')), {
+    id: 'mem_vela',
+    options: { effort: 'persistent' },
+  });
+  const afterConcurrent = JSON.parse(nav.run('JSON.stringify(globalThis.__serverMember)')) as Record<string, any>;
+  assert.equal(afterConcurrent.options.sandbox, 'danger-full-access');
+  assert.equal(afterConcurrent.options.effort, 'persistent');
+  assert.equal(afterConcurrent.options.unloadedKeep, 'keep');
+  assert.deepEqual(afterConcurrent.env, { KEEP: '${vault.a}', DROP: 'old' });
+
+  // 2. Explicit clears: restore handoffAt to default, restore effort to default, delete DROP env, switch key (invalidating readonly contextWindow).
+  // Untouched model, sandbox, KEEP env, and blank secret field apiToken must NOT be sent or deleted.
+  await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
+  nav.run('S.dialog.memberConfigForm');
+  await nav.run("CHANGES.hlMemberKey({ target: { value: 'acct_b' } })");
+  nav.run(`{
+    S.dialog.memberConfigForm;
+    const st = CF_STATES.get(S.dialog.memberEdit.configDetail.stateKey);
+    pcfSet(st, 'effort', '');
+    pcfSet(st, 'handoffAt', '');
+    const rows = pcfMapRowsMut(st, 'env');
+    const dropIdx = rows.findIndex((r) => r.k === 'DROP');
+    rows.splice(dropIdx, 1);
+  }`);
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[1])')), {
+    id: 'mem_vela',
+    key: 'acct_b',
+    options: { contextWindow: null, effort: null, handoffAt: null },
+    env: { DROP: null },
+  });
+  assert.equal(nav.run("Object.hasOwn(globalThis.__posts[1].options, 'apiToken')"), false, 'blank secret field must never send null');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__serverMember.env)')), { KEEP: '${vault.a}' });
+
+  // 3. Detail fetch failure when envKeys is present protects env (marks readonly and never deletes existing env on save).
+  nav.run('globalThis.__failDetail = true');
+  await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
+  assert.equal(nav.run("S.dialog.memberEdit.configDetail.fields.find((f) => f.key === 'env').readonly"), true);
+  nav.run(`{
+    S.dialog.memberConfigForm;
+    const st = CF_STATES.get(S.dialog.memberEdit.configDetail.stateKey);
+    pcfSet(st, 'effort', 'persistent');
+  }`);
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[2])')), {
+    id: 'mem_vela',
+    options: { effort: 'persistent' },
+  });
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__serverMember.env)')), { KEEP: '${vault.a}' });
+
+  // 4. Switching adapter sends explicit options and env: null so old values never leak into new adapter.
+  nav.run('globalThis.__failDetail = false');
+  await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
+  await nav.run("CHANGES.hlMemberClient({ target: { value: 'claude' } })");
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[3])')), {
+    id: 'mem_vela',
+    adapter: 'claude',
+    key: null,
+    options: { handoffAt: 0.85 },
+    env: null,
+  });
+
+  // 5. hlMemberToggle sends minimal { id, enabled } patch.
+  nav.run("A.hlMemberToggle({ id: 'mem_vela' })");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[4])')), {
+    id: 'mem_vela',
+    enabled: false,
+  });
 });
 
 test('member edit scopes retries to current account and settles credentials and options across dialogSubmit', async () => {

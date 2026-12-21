@@ -5,13 +5,13 @@ import { extname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
-import { ArgsError, HANDLED, HttpError } from './entry.ts';
+import { localizeText, type ConfigField } from './config-schema.ts';
+import { ArgsError, HANDLED, HttpError, type Caller } from './entry.ts';
 import type { Home } from './home.ts';
 import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
-import type { ConfigField } from './config-schema.ts';
-import type { Member, MemberQuotaSummary, Message, Sender } from './types.ts';
-import { newId, readJson, writeJson } from './util.ts';
+import type { Adapter, ApprovalInput, Member, MemberQuotaSummary, Message, Sender } from './types.ts';
+import { errorText, log, newId, readJson, writeJson } from './util.ts';
 
 const { name, handle, avatarPath, color, enabled } = memberSchema.properties;
 const avatarPngInput = { type: ['string', 'null'], description: '方形 PNG 的 Base64，最长边 256 像素；null 清除，省略则保留' } as const;
@@ -29,6 +29,7 @@ const quotaSummaryOutput = object({
 }, ['status', 'windows']);
 const memberOutput = object({
   ...memberSchema.properties,
+  envKeys: { ...array({ type: 'string' }), description: '已配置的环境变量名（列表、推送及成员调用仅返回键名，不回显值）' },
   persona: { type: 'boolean', const: true, description: '插件成员声明为对话身份时为 true' },
   icon: { type: 'string', description: '插件成员声明的头像图形，控制台图标库里的图形名' },
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
@@ -36,7 +37,7 @@ const memberOutput = object({
   canReceive: { type: 'boolean' },
   quota: { ...quotaSummaryOutput, description: '额度摘要，读已有采样快照，不现场拉适配器；只在 includeQuota 时返回' },
 }, [...memberSchema.required, 'canReceive']);
-type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'quota'>;
+type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'quota' | 'envKeys'>;
 
 /** The person the host belongs to: a name members see, and the @ name they address. */
 const ownerOutput = object({ name, handle, avatarPath }, ['name', 'handle']);
@@ -44,8 +45,9 @@ export type Owner = FromSchema<typeof ownerOutput>;
 
 type PictureEdit = { avatarPng?: string | null };
 type OwnerEdit = Partial<Pick<Owner, 'name' | 'handle'>> & PictureEdit;
-type MemberFields = Omit<Partial<Member>, 'env' | 'id' | 'name' | 'adapter' | 'key' | 'color' | 'avatarPath'> & PictureEdit & {
-  env?: Record<string, string> | null;
+type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'adapter' | 'key' | 'color' | 'avatarPath'> & PictureEdit & {
+  options?: Record<string, unknown> | null;
+  env?: Record<string, string | null> | null;
   key?: string | null;
   color?: Member['color'] | null;
   avatarPath?: string | null;
@@ -131,6 +133,83 @@ function sendPicture(res: ServerResponse, bytes: Buffer | undefined) {
 export const OWNER_ID = 'owner';
 
 const memberIdSyntax = /^(?:mem_[a-z0-9]+|[^@:]+:.+)$/;
+const envKeyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const forbiddenObjectKeys = new Set(['__proto__', 'prototype', 'constructor']);
+const escapePointer = (segment: string) => segment.replaceAll('~', '~0').replaceAll('/', '~1');
+
+interface OptionPolicy {
+  publicKeys: Set<string>;
+  secretKeys: Set<string>;
+  privateKeys: Set<string>;
+  fields: Map<string, ConfigField>;
+}
+
+const emptyOptionPolicy = (): OptionPolicy => ({
+  publicKeys: new Set(),
+  secretKeys: new Set(),
+  privateKeys: new Set(),
+  fields: new Map(),
+});
+
+function buildOptionPolicy(allFields: readonly ConfigField[]): OptionPolicy {
+  const policy = emptyOptionPolicy();
+  for (const field of allFields) {
+    if (!field?.key || forbiddenObjectKeys.has(field.key)) continue;
+    if (field.visibility === 'private') {
+      policy.privateKeys.add(field.key);
+      policy.secretKeys.delete(field.key);
+      policy.publicKeys.delete(field.key);
+      policy.fields.set(field.key, field);
+    } else if (field.kind === 'secret') {
+      if (!policy.privateKeys.has(field.key)) {
+        policy.secretKeys.add(field.key);
+        policy.publicKeys.delete(field.key);
+        policy.fields.set(field.key, field);
+      }
+    } else if (!policy.privateKeys.has(field.key) && !policy.secretKeys.has(field.key)) {
+      policy.publicKeys.add(field.key);
+      if (!policy.fields.has(field.key)) policy.fields.set(field.key, field);
+    }
+  }
+  return policy;
+}
+
+function filterPublicOptions(options: Record<string, unknown>, policy: OptionPolicy): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(options)) {
+    if (policy.publicKeys.has(key)) out[key] = value;
+  }
+  return out;
+}
+
+function formatOptionValue(value: unknown): string | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (typeof value === 'string') return /[\s,·"'=]/.test(value) ? JSON.stringify(value) : value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return JSON.stringify(value);
+}
+
+function formatOptionsText(options: Record<string, unknown>): string {
+  const items: string[] = [];
+  for (const [key, value] of Object.entries(options)) {
+    const formatted = formatOptionValue(value);
+    if (formatted !== undefined) items.push(`${key}=${formatted}`);
+  }
+  return items.join(', ');
+}
+
+/** Host-internal member helpers shared with core modules (instances, storage); not exported through hostlet/sdk. */
+export interface MembersInternal {
+  observeAdapterOptions(adapter: string, adapterImpl: Adapter, fields: readonly ConfigField[]): void;
+  publicOptions(adapter: string, options: Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+
+const membersInternals = new WeakMap<Members, MembersInternal>();
+export const membersInternal = (members: Members): MembersInternal => {
+  const handle = membersInternals.get(members);
+  if (!handle) throw new Error('这个成员服务没有内部入口');
+  return handle;
+};
 
 /** Member identities and their declared delivery capabilities. */
 export interface Members {
@@ -264,14 +343,22 @@ export function membersPlugin(home: Home): Plugin {
       if (taken?.id === OWNER_ID) throw new Error(`@${handle} 是你自己的 @ 名，换一个`);
       if (taken) throw new Error(`@${handle} 已经是「${taken.name}」的 @ 名，换一个`);
     };
-    const prepareSave = ({ id, adapter, avatarPng, env: envInput, key: keyInput, color: colorInput, avatarPath: avatarPathInput, ...raw }: MemberEdit) => {
+    const prepareSave = ({
+      id, adapter, avatarPng, options: optionsInput, env: envInput, key: keyInput, color: colorInput, avatarPath: avatarPathInput, ...raw
+    }: MemberEdit) => {
       const input = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) as Partial<Member>;
       validateAppearance({ color: colorInput, avatarPath: avatarPathInput });
+      if (optionsInput !== undefined && optionsInput !== null) {
+        if (Array.isArray(optionsInput) || typeof optionsInput !== 'object') throw new HttpError(400, '成员选项需要是对象');
+        for (const key of Object.keys(optionsInput)) {
+          if (!key || forbiddenObjectKeys.has(key)) throw new HttpError(400, `选项名无效：${key}`);
+        }
+      }
       if (envInput !== undefined && envInput !== null) {
         if (Array.isArray(envInput) || typeof envInput !== 'object') throw new HttpError(400, '成员环境变量需要是对象');
         for (const [key, value] of Object.entries(envInput)) {
-          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new HttpError(400, `环境变量名无效：${key}`);
-          if (typeof value !== 'string') throw new HttpError(400, `环境变量 ${key} 的值需要是字符串模板`);
+          if (!envKeyPattern.test(key) || forbiddenObjectKeys.has(key)) throw new HttpError(400, `环境变量名无效：${key}`);
+          if (value !== null && value !== undefined && typeof value !== 'string') throw new HttpError(400, `环境变量 ${key} 的值需要是字符串模板或 null`);
         }
       }
       const uploadedPicture = avatarPng !== undefined && avatarPng !== null ? profilePicture(avatarPng) : undefined;
@@ -298,21 +385,57 @@ export function membersPlugin(home: Home): Plugin {
       if (id !== undefined && !existing) throw new HttpError(404, '没有这个成员');
       const nextAdapter = adapter !== undefined ? adapter : existing?.member.adapter;
       if (!nextAdapter) throw new Error('请选择适配器');
+      const switchingAdapter = existing !== undefined && nextAdapter !== existing.member.adapter;
+      if (switchingAdapter) {
+        if (Object.keys(existing.member.options).length > 0 && optionsInput === undefined) {
+          throw new HttpError(400, '切换适配器时，已有 options 不能省略；请显式传入新选项对象或 null 清空');
+        }
+        if (existing.member.env && Object.keys(existing.member.env).length > 0 && envInput === undefined) {
+          throw new HttpError(400, '切换适配器时，已有 env 不能省略；请显式传入新环境变量对象或 null 清空');
+        }
+      }
       const nextName = input.name !== undefined ? input.name.trim() : existing?.member.name ?? '';
       if (!nextName) throw new Error('名字不能为空');
       const handle = input.handle !== undefined ? clean(input.handle) : existing ? existing.member.handle : clean(nextName);
       checkHandle(handle, existing?.member.id);
+      let nextOptions: Record<string, unknown>;
+      if (optionsInput === undefined) {
+        nextOptions = { ...(existing?.member.options ?? {}) };
+      } else if (optionsInput === null) {
+        nextOptions = {};
+      } else {
+        nextOptions = existing && !switchingAdapter ? { ...existing.member.options } : {};
+        for (const [k, v] of Object.entries(optionsInput)) {
+          if (v === undefined) continue;
+          if (v === null) delete nextOptions[k];
+          else nextOptions[k] = v;
+        }
+      }
+      let nextEnv: Record<string, string> | undefined = existing?.member.env ? { ...existing.member.env } : undefined;
+      if (envInput === null) {
+        nextEnv = undefined;
+      } else if (envInput !== undefined) {
+        const baseEnv: Record<string, string> = existing && !switchingAdapter && existing.member.env ? { ...existing.member.env } : {};
+        for (const [k, v] of Object.entries(envInput)) {
+          if (v === undefined) continue;
+          if (v === null) delete baseEnv[k];
+          else baseEnv[k] = v;
+        }
+        nextEnv = Object.keys(baseEnv).length ? baseEnv : undefined;
+      }
       const member: Member = {
         id: existing?.member.id ?? newId('mem'),
-        options: {},
         enabled: true,
         ...existing?.member,
         ...input,
+        options: nextOptions,
         name: nextName,
         adapter: nextAdapter,
         kind: 'agent',
         handle,
       };
+      if (nextEnv) member.env = nextEnv;
+      else delete member.env;
       if (keyInput !== undefined) {
         if (keyInput === null || !keyInput) delete member.key;
         else member.key = keyInput;
@@ -320,10 +443,6 @@ export function membersPlugin(home: Home): Plugin {
       if (colorInput !== undefined) {
         if (colorInput === null) delete member.color;
         else member.color = colorInput;
-      }
-      if (envInput !== undefined) {
-        if (envInput === null || !Object.keys(envInput).length) delete member.env;
-        else member.env = envInput;
       }
       let nextPicture = existing?.picture;
       if (avatarPng === null || avatarPathInput === null) {
@@ -456,7 +575,132 @@ export function membersPlugin(home: Home): Plugin {
       }
       return labels;
     });
+    const observedAdapterOptions = new Map<string, { adapter: Adapter; fields: ConfigField[] }>();
+    const hookFieldsByAdapter = new Map<string, ConfigField[]>();
+    const currentLang = () => ctx.runtime.has('i18n') ? ctx.runtime.get('i18n').lang() : 'zh';
+    const resolveAdapter = (adapterName: string): Adapter | undefined => {
+      if (!adapterName) return undefined;
+      let found: Adapter | undefined;
+      for (const { value } of ctx.runtime.implementations('adapter')) {
+        if (value.name === adapterName) found = value.adapter;
+      }
+      return found;
+    };
+    const collectAdapterFields = (adapterName: string): { fields: ConfigField[]; failed: boolean } => {
+      if (!adapterName) return { fields: [], failed: false };
+      const adapter = resolveAdapter(adapterName);
+      if (!adapter) return { fields: [], failed: true };
+      const out: ConfigField[] = [];
+      if (adapter.command) out.push({ key: 'command', kind: 'string' });
+      if (adapter.optionFields) {
+        try {
+          const declared = typeof adapter.optionFields === 'function' ? adapter.optionFields() : adapter.optionFields;
+          if (Array.isArray(declared)) out.push(...declared);
+        } catch (error) {
+          log('members', `adapter ${adapterName} optionFields failed`, errorText(error));
+          return { fields: [], failed: true };
+        }
+      }
+      const observed = observedAdapterOptions.get(adapterName);
+      if (observed && observed.adapter === adapter) out.push(...observed.fields);
+      return { fields: out, failed: false };
+    };
+    const syncOptionPolicy = (adapterName: string): OptionPolicy & { failed: boolean } => {
+      if (!adapterName) return { ...emptyOptionPolicy(), failed: false };
+      const { fields: adapterFields, failed } = collectAdapterFields(adapterName);
+      if (failed) return { ...emptyOptionPolicy(), failed: true };
+      return {
+        ...buildOptionPolicy([
+          ...adapterFields,
+          ...(hookFieldsByAdapter.get(adapterName) ?? []),
+        ]),
+        failed: false,
+      };
+    };
+    const readOptionPolicy = async (adapterName: string): Promise<OptionPolicy> => {
+      if (!adapterName) return emptyOptionPolicy();
+      const { fields: adapterFields, failed } = collectAdapterFields(adapterName);
+      const hookResults = await ctx.runtime.serialBy('member.options', { adapter: adapterName }, undefined, { isolate: true });
+      const hookFields = hookResults.flatMap(({ value }) => Array.isArray(value) ? value : []);
+      hookFieldsByAdapter.set(adapterName, hookFields);
+      if (failed) return emptyOptionPolicy();
+      return buildOptionPolicy([...adapterFields, ...hookFields]);
+    };
+    const readOptionPolicies = async (adapterNames: Iterable<string>): Promise<Map<string, OptionPolicy>> => {
+      const unique = [...new Set([...adapterNames].filter(Boolean))];
+      const entries = await Promise.all(unique.map(async (adapterName) => [adapterName, await readOptionPolicy(adapterName)] as const));
+      return new Map(entries);
+    };
+    const projectSavedMember = (
+      member: MemberProfile,
+      opts: { includeEnv: boolean; policy: OptionPolicy },
+    ): MemberProfile & { envKeys?: string[] } => {
+      const { env, options, ...rest } = member;
+      const envKeys = env ? Object.keys(env).sort() : [];
+      return {
+        ...rest,
+        options: filterPublicOptions(options, opts.policy),
+        ...(opts.includeEnv
+          ? (env && envKeys.length ? { env: { ...env } } : {})
+          : (envKeys.length ? { envKeys } : {})),
+      };
+    };
+    type MemberRow = MemberProfile & { canReceive: boolean; envKeys?: string[]; quota?: QuotaSummary };
+    const projectMemberRow = (
+      member: MemberProfile,
+      opts: { includeEnv: boolean; policy: OptionPolicy },
+    ): MemberRow => ({
+      ...projectSavedMember(member, opts),
+      canReceive: service.canReceive(member.id),
+    });
+    const memberRowsSync = (): MemberRow[] => service.list().map((member) =>
+      projectMemberRow(member, { includeEnv: false, policy: syncOptionPolicy(member.adapter) }));
+    const attachQuota = async (rows: MemberRow[]): Promise<MemberRow[]> => {
+      const quota: Record<string, QuotaSummary> = {};
+      const contributions = await ctx.runtime.serial('member.quota', { memberIds: rows.map((member) => member.id) });
+      for (const contribution of contributions) Object.assign(quota, contribution);
+      return rows.map((member) => ({
+        ...member,
+        quota: quota[member.id] ?? { status: 'unknown', windows: [] },
+      }));
+    };
+
+    /* The member list is a pushed collection in the shape GET /api/members returns (without quota, which is its own
+       data, and with env reduced to envKeys): any change to a member or its option declarations sends only rows that differ. */
+    const pushed = ctx.get('push').collection<MemberRow>('members', { list: memberRowsSync, key: (member) => member.id });
+    const refreshOptionPolicies = async () => {
+      const adapters = new Set<string>([
+        ...ctx.runtime.implementations('adapter').map(({ value }) => value.name),
+        ...profiles.map(({ member }) => member.adapter),
+        ...hookFieldsByAdapter.keys(),
+      ]);
+      await readOptionPolicies(adapters);
+      pushed.sync();
+    };
+    membersInternals.set(service, {
+      observeAdapterOptions(adapterName, adapterImpl, fields) {
+        if (!adapterName || !fields.length || resolveAdapter(adapterName) !== adapterImpl) return;
+        const prev = observedAdapterOptions.get(adapterName);
+        const merged = prev && prev.adapter === adapterImpl ? [...prev.fields, ...fields] : [...fields];
+        observedAdapterOptions.set(adapterName, { adapter: adapterImpl, fields: merged });
+        pushed.sync();
+      },
+      async publicOptions(adapterName, options) {
+        const policy = await readOptionPolicy(adapterName);
+        return filterPublicOptions(options, policy);
+      },
+    });
     ctx.provide('members', service);
+    ctx.hook('host.ready', () => refreshOptionPolicies());
+    ctx.on('members.changed', () => { void refreshOptionPolicies(); });
+    ctx.on('capability.changed', ({ group, value }) => {
+      if (group !== 'adapter') return;
+      const adapterName = (value as { name?: string } | undefined)?.name;
+      if (adapterName) observedAdapterOptions.delete(adapterName);
+      else observedAdapterOptions.clear();
+      void refreshOptionPolicies();
+    });
+    ctx.on('plugin.changed', () => { void refreshOptionPolicies(); });
 
     const entry = ctx.get('entry');
     ctx.effect(entry.group('members', '成员、适配器、宿主所属人的 @ 名、人设和共同规则'));
@@ -465,30 +709,25 @@ export function membersPlugin(home: Home): Plugin {
       const member = service.get(id);
       return member ? `${member.name}（@${member.handle}）` : id;
     };
-    type MemberRow = Member & { canReceive: boolean; quota?: QuotaSummary };
-    const memberRows = (): MemberRow[] => service.list().map((member) => ({ ...member, canReceive: service.canReceive(member.id) }));
-    /* The member list is a pushed collection in the shape GET /api/members returns (without quota, which is its own
-       data): any change to a member sends only the rows that differ. */
-    const pushed = ctx.get('push').collection<MemberRow>('members', { list: memberRows, key: (member) => member.id });
-    ctx.on('members.changed', () => pushed.sync());
+    const targetAdapterOf = (args: { id?: string; adapter?: string }) =>
+      args.adapter ?? (args.id ? service.get(args.id)?.adapter : undefined) ?? '';
     ctx.effect(entry.op({
-      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回现有额度快照。',
+      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器、非敏感 options 与启用状态（环境变量仅返 envKeys）。includeQuota 时一并返回现有额度快照。',
       input: object({ includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' } }),
       output: array(memberOutput), sdk: true,
       http: ['GET', '/api/members'], agent: true,
       async run({ includeQuota = false }: { includeQuota?: boolean }): Promise<MemberRow[]> {
-        const list = memberRows();
-        if (!includeQuota) return list;
-        const quota: Record<string, QuotaSummary> = {};
-        const contributions = await ctx.runtime.serial('member.quota', { memberIds: list.map((member) => member.id) });
-        for (const contribution of contributions) Object.assign(quota, contribution);
-        return list.map((member) => ({
-          ...member,
-          quota: quota[member.id] ?? { status: 'unknown', windows: [] },
+        const raw = service.list();
+        const policies = await readOptionPolicies(raw.map((member) => member.adapter));
+        const list = raw.map((member) => projectMemberRow(member, {
+          includeEnv: false,
+          policy: policies.get(member.adapter) ?? emptyOptionPolicy(),
         }));
+        return includeQuota ? attachQuota(list) : list;
       },
       text: (list: MemberRow[]) => list.map((m) => {
-        const base = `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}`;
+        const opts = formatOptionsText(m.options);
+        const base = `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}${opts ? ' · ' + opts : ''}`;
         if (m.quota === undefined) return base;
         const windows = m.quota.windows.length
           ? ' · ' + m.quota.windows.map((window) => `${window.label} ${window.usedPercent ?? '?'}%`).join('、')
@@ -497,15 +736,31 @@ export function membersPlugin(home: Home): Plugin {
       }).join('\n'),
     }));
     ctx.effect(entry.op({
-      name: 'members.save', about: '添加成员，或指定 id 增量修改已有成员的设置（省略的字段保留原值；可选字段传 null 清空；无变更则直接返回原记录）。',
+      name: 'members.get', workload: 'local', about: '查看单个成员的详细配置（含非敏感 options；成员调用仅返 envKeys 不回显环境变量值，机主调用可读取未解析模板）。includeQuota 时一并返回现有额度快照。',
+      input: object({
+        id: { ...memberId, description: '成员编号或 @ 名' },
+        includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' },
+      }, ['id']),
+      output: memberOutput, sdk: true,
+      http: ['GET', '/api/members/:id'], agent: true,
+      async run({ id, includeQuota = false }: { id: string; includeQuota?: boolean }, caller: Caller): Promise<MemberRow> {
+        const member = service.get(id);
+        if (!member) throw new HttpError(404, '没有这个成员');
+        const policy = await readOptionPolicy(member.adapter);
+        const row = projectMemberRow(member, { includeEnv: !caller.member, policy });
+        return includeQuota ? (await attachQuota([row]))[0]! : row;
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'members.save', about: '添加成员，或指定 id 增量修改已有成员的设置（省略的字段保留原值；可选字段传 null 清空；同适配器修改时 options 与 env 按键级合并，单键传 null 删除、整项传 null 清空全部；无变更则直接返回原记录）。',
       input: {
         ...object({
           id: { ...memberId, description: '要修改的成员，新增时省略' },
           name: { type: 'string', description: '成员的显示名（新增时必填；修改时省略保留原值）' },
           handle: { type: 'string', description: '成员用来接收 @ 点名的别名（修改时省略保留原值）' },
-          adapter: { type: 'string', description: '所用适配器的名字（新增时必填；修改时省略保留原值）' },
-          options: { type: 'object', description: '适配器的选项' },
-          env: { type: ['object', 'null'], description: '成员专属环境变量模板，支持 ${name} 引用系统可见配置或宿主环境变量；null 清除，省略保留原值' },
+          adapter: { type: 'string', description: '所用适配器的名字（新增时必填；修改时省略保留原值；切换适配器且存在旧 options/env 时须显式传入新对象或 null）' },
+          options: { type: ['object', 'null'], description: '适配器的选项；编辑同适配器成员时按键级合并（省略键保留原值，单键传 null 删除，整项传 null 清空全部）；切换适配器时以空对象为基线' },
+          env: { type: ['object', 'null'], description: '成员专属环境变量模板，支持 ${name} 引用系统可见配置或宿主环境变量；编辑同适配器成员时按键级合并（单键传 null 删除，整项传 null 清空全部）；成员不可直填值，须用 fill 请机主录入' },
           key: { type: ['string', 'null'], description: '所选 API 密钥或客户端账号的编号；null 或留空清除，省略保留原值' },
           color: { ...color, type: ['string', 'object', 'null'], description: '成员的主题色（primary）或固定文字颜色；null 清除，省略保留原值' },
           avatarPath: { ...avatarPath, type: ['string', 'null'], description: '成员头像在本地控制台的资源路径；null 清除，省略保留原值' },
@@ -515,27 +770,104 @@ export function membersPlugin(home: Home): Plugin {
         anyOf: [{ required: ['id'] }, { required: ['name', 'adapter'] }],
       },
       http: ['POST', '/api/members'], agent: 'approve', loosen: 'owner', maxBody: avatarBodyLimit,
-      validate: (args) => { prepareSave({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit); },
-      // What was approved is a change to the member as it was then: `options` is replaced as a whole, so a member
-      // changed since then is not overwritten with the old baseline.
+      fillField(args, keys) {
+        if (keys.length !== 2) return undefined;
+        const [section, key] = keys as [string, string];
+        if (!key || forbiddenObjectKeys.has(key)) return undefined;
+        if (section === 'env') {
+          if (!envKeyPattern.test(key)) return undefined;
+          return {
+            type: 'string', secret: true, title: `环境变量 ${key}`,
+            description: '成员专属环境变量模板，支持 ${name} 引用系统可见配置或宿主环境变量',
+          };
+        }
+        if (section === 'options') {
+          const policy = syncOptionPolicy(targetAdapterOf(args));
+          if (!policy.secretKeys.has(key)) return undefined;
+          const field = policy.fields.get(key);
+          const lang = currentLang();
+          return {
+            type: 'string', secret: true,
+            title: localizeText(field?.label, lang, key),
+            ...(field?.description !== undefined ? { description: localizeText(field.description, lang) } : {}),
+          };
+        }
+        return undefined;
+      },
+      validate: (args, caller: Caller, form?: { inputs: ApprovalInput[]; submitted: boolean }) => {
+        prepareSave({ ...args, env: args.env as Record<string, string | null> | null | undefined } as MemberEdit);
+        if (!caller.member) return;
+        const ownerFilled = (path: string) => !!form?.submitted && form.inputs.some((one) => one.path === path && one.secret);
+        if (args.env && typeof args.env === 'object') {
+          for (const [key, value] of Object.entries(args.env as Record<string, unknown>)) {
+            if (value === null || value === undefined) continue;
+            const path = `/env/${escapePointer(key)}`;
+            if (!ownerFilled(path)) {
+              throw new HttpError(403, `成员不能直接填写环境变量 ${key} 的值；请用 fill: [{ path: "${path}" }] 请机主在审批卡填写，或由机主在控制台录入（传 null 可删除）`);
+            }
+          }
+        }
+        if (args.options && typeof args.options === 'object') {
+          const adapterName = targetAdapterOf(args);
+          const policy = syncOptionPolicy(adapterName);
+          for (const [key, value] of Object.entries(args.options as Record<string, unknown>)) {
+            if (value === undefined) continue;
+            if (policy.privateKeys.has(key)) {
+              throw new HttpError(403, `成员不能修改私有选项 options.${key}`);
+            }
+            if (value !== null && policy.secretKeys.has(key)) {
+              const path = `/options/${escapePointer(key)}`;
+              if (!ownerFilled(path)) {
+                throw new HttpError(403, `成员不能直接填写敏感选项 options.${key} 的值；请用 fill: [{ path: "${path}" }] 请机主在审批卡填写，或由机主在控制台录入（传 null 可删除）`);
+              }
+            }
+            if (value !== null && policy.failed && !policy.publicKeys.has(key)) {
+              throw new HttpError(403, `适配器 ${adapterName} 的字段声明当前不可用，无法确认 options.${key} 是否敏感，暂不允许成员直填（传 null 可删除，或由机主在控制台修改）`);
+            }
+          }
+        }
+      },
+      // What was approved is a change against the member snapshot at proposal time, so concurrent edits before
+      // approval are not silently clobbered.
       bind: ({ id }) => {
         const current = id ? service.get(id) : undefined;
         return current ? 'member:' + createHash('sha256').update(JSON.stringify(current)).digest('hex').slice(0, 24) : undefined;
       },
       approval: ({ id, name, handle, adapter, enabled, options, env, key }) => {
-        // The fields this call changes, with their values; environment and keys only say that they change.
+        const policy = syncOptionPolicy(targetAdapterOf({ id, adapter }));
+        const optionChanges = options === null
+          ? ['清空全部选项']
+          : options
+            ? Object.entries(options).map(([field, value]) => {
+                if (!policy.publicKeys.has(field)) {
+                  return value === null ? `清空 options.${field}` : `修改 options.${field}`;
+                }
+                return value === null ? `清空 options.${field}` : `options.${field}=${JSON.stringify(value)}`;
+              })
+            : [];
+        const envChanges = env === null
+          ? ['清空全部环境变量']
+          : env && Object.keys(env).length
+            ? Object.entries(env as Record<string, unknown>).map(([field, value]) =>
+                value === null ? `清空 env.${field}` : `修改 env.${field}`)
+            : [];
+        // The fields this call changes, with their values; sensitive options, environment and keys never echo values.
         const changes = [
           ...(adapter ? [`适配器 ${adapter}`] : []),
           ...(name && id ? [`名字 ${name}`] : []),
           ...(handle ? [`@ 名 ${handle}`] : []),
-          ...(options ? Object.entries(options).map(([field, value]) => `options.${field}=${JSON.stringify(value)}`) : []),
-          ...(env !== undefined ? ['环境变量已改'] : []),
-          ...(key !== undefined ? ['密钥或账号已改'] : []),
+          ...optionChanges,
+          ...envChanges,
+          ...(key !== undefined ? [key === null || !key ? '清空密钥或账号' : '密钥或账号已改'] : []),
           ...(enabled !== undefined ? [enabled ? '启用成员' : '停用成员'] : []),
         ];
         return { title: id ? '修改成员设置' : '添加成员', target: id ? memberLabel(id) : name, ...(changes.length ? { impact: changes.join('，') } : {}) };
       },
-      run: (args) => service.save({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit),
+      run: async (args, caller: Caller) => {
+        const saved = service.save({ ...args, env: args.env as Record<string, string | null> | null | undefined } as MemberEdit);
+        const policy = await readOptionPolicy(saved.adapter);
+        return projectSavedMember(saved, { includeEnv: !caller.member, policy });
+      },
     }));
     ctx.effect(entry.route('GET', '/api/members/:id/avatar/:file', ({ params, res }) => {
       const id = params.id!;

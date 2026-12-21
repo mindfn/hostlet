@@ -473,6 +473,11 @@ export interface Adapter {
   /** The client product's own mark, a console asset path (`/clients/claude.svg`). Absent: places that show the client use its initial. */
   icon?: string;
   detect?(): Promise<{ installed: boolean; version?: string; note?: string }>;
+  /**
+   * Local, probe-free field declarations for this adapter's member options (kinds and visibility).
+   * Reused by `options()` and read by the host to classify stored option keys without external probes.
+   */
+  optionFields?: readonly ConfigField[] | (() => readonly ConfigField[]);
   /** What can be chosen for a member. Answers may be remembered for a while; `fresh` asks the client again, which also shows whether it can be used at all. */
   options?(fresh?: boolean, key?: ApiKey, env?: NodeJS.ProcessEnv): Promise<ConfigField[]>;
   /** The command line that starts this client (`kimi acp`). A member may state another (a path, a wrapper). Absent: the client is not a command. */

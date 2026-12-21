@@ -7,6 +7,7 @@ import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
+import { membersInternal } from './members.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
@@ -1533,7 +1534,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         ...(env ? { env: Object.entries(env).sort(([a], [b]) => a.localeCompare(b)) } : {}),
       })).digest('hex');
     };
-    const readAdapterOptions = async (adapter: Adapter, forceFresh: boolean, key?: QuotaContext['key'], env?: NodeJS.ProcessEnv): Promise<ConfigField[]> => {
+    const readAdapterOptions = async (name: string, adapter: Adapter, forceFresh: boolean, key?: QuotaContext['key'], env?: NodeJS.ProcessEnv): Promise<ConfigField[]> => {
       if (!adapter.options) return [];
       const cacheKey = optionsCacheKey(key, env);
       let cache = optionsCache.get(adapter);
@@ -1543,7 +1544,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
       }
       if (!forceFresh) {
         const hit = cache.get(cacheKey);
-        if (hit && Date.now() - hit.at < OPTIONS_CACHE_TTL_MS) return hit.options;
+        if (hit && Date.now() - hit.at < OPTIONS_CACHE_TTL_MS) {
+          membersInternal(members).observeAdapterOptions(name, adapter, hit.options);
+          return hit.options;
+        }
       }
       let inflight = optionsInFlight.get(adapter);
       if (!inflight) {
@@ -1552,6 +1556,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       }
       if (!forceFresh && inflight.has(cacheKey)) return inflight.get(cacheKey)!;
       const probe = adapter.options(forceFresh, key, env).then((result) => {
+        membersInternal(members).observeAdapterOptions(name, adapter, result);
         if (inflight.get(cacheKey) === probe && !result.some((field) => field.error !== undefined)) {
           cache.delete(cacheKey);
           cache.set(cacheKey, { at: Date.now(), options: result });
@@ -1581,7 +1586,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         if (!adapter) throw new HttpError(404, '没有这个适配器');
         // With a key, the choices (the models above all) are what that key can use.
         const { key, env } = await keyOf(name, keyId);
-        const options = await readAdapterOptions(adapter, fresh === '1', key, env).catch((error) => {
+        const options = await readAdapterOptions(name, adapter, fresh === '1', key, env).catch((error) => {
           throw new HttpError(400, errorText(error));
         });
         // What a member of this adapter can be set to: how its client is started (when it is a command), what the
@@ -1600,7 +1605,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           ...options,
           ...(await ctx.runtime.serial('member.options', { adapter: name })).flat(),
           { key: 'env', label: '环境变量', kind: 'map' as const, description: '成员专属环境变量模板；值可用 ${name} 引用系统可见配置或宿主环境变量。' },
-        ].map(localized);
+        ].filter((field) => field.visibility !== 'private').map(localized);
       },
     }));
     const quotaFields = {

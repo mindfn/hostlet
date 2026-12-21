@@ -640,6 +640,18 @@ interface CodexThreadSummary {
   updatedAt: number;
 }
 
+const CODEX_STATIC_OPTIONS: readonly ConfigField[] = [
+  { key: 'approvalPolicy', label: '什么时候问我', kind: 'select', default: 'never', options: [{ value: 'never', label: '不问（在沙箱里直接做）' }, { value: 'on-request', label: '它觉得需要时问' }, { value: 'untrusted', label: '不认识的命令都问' }] },
+  { key: 'sandbox', label: '沙箱', kind: 'select', default: 'workspace-write', options: [{ value: 'read-only', label: '只读' }, { value: 'workspace-write', label: '可写项目目录' }, { value: 'danger-full-access', label: '不限制' }] },
+];
+
+const CODEX_LOCAL_OPTION_FIELDS: readonly ConfigField[] = [
+  { key: 'model', label: '模型', kind: 'string', default: '' },
+  contextWindowOption(true),
+  ...modelControls([], false).fields,
+  ...CODEX_STATIC_OPTIONS,
+];
+
 export const codexAdapter: Adapter = {
   title: 'Codex',
   memberTemplate: { name: 'Dex', color: { primary: '#123C34' }, avatarPath: '/avatars/codex.svg', options: { handoffAt: 0.85 } },
@@ -689,6 +701,7 @@ export const codexAdapter: Adapter = {
       return sessions;
     }, { command: commandLine(options.command, COMMAND), env });
   },
+  optionFields: CODEX_LOCAL_OPTION_FIELDS,
   async options(fresh, key, env): Promise<ConfigField[]> {
     const [catalog, keyFields]: [ModelCatalog & { error?: string }, ConfigField[]] = await Promise.all([
       modelCatalog(fresh, key, env).catch(() => ({
@@ -730,8 +743,7 @@ export const codexAdapter: Adapter = {
       : field) : [localModel, localWindow];
     return [
       ...modelFields, ...fields,
-      { key: 'approvalPolicy', label: '什么时候问我', kind: 'select' as const, default: 'never', options: [{ value: 'never', label: '不问（在沙箱里直接做）' }, { value: 'on-request', label: '它觉得需要时问' }, { value: 'untrusted', label: '不认识的命令都问' }] },
-      { key: 'sandbox', label: '沙箱', kind: 'select' as const, default: 'workspace-write', options: [{ value: 'read-only', label: '只读' }, { value: 'workspace-write', label: '可写项目目录' }, { value: 'danger-full-access', label: '不限制' }] },
+      ...CODEX_STATIC_OPTIONS,
     ];
   },
   quotaOptionsKey: (options) => commandLine(options.command, COMMAND),

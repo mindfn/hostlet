@@ -94,6 +94,10 @@ export const echoAdapter: Adapter = {
   detect: async () => ({ installed: true }),
   append: true,
   protocols: ['openai', 'openai-responses', 'anthropic', 'gemini'],
+  optionFields: [
+    { key: 'model', label: '模型', kind: 'string', default: '' },
+    contextWindowOption(true),
+  ],
   options: async (_fresh, key) => key ? keyedOptions(key, contextWindowOption(true)) : [],
   applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
   open,
