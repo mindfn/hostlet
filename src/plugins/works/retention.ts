@@ -438,6 +438,8 @@ export async function removeVerifiedTarget(
     const isDir = stat.isDirectory();
     if (isDir !== directoryTarget || (!isDir && !stat.isFile())) return false;
     if (isDir) {
+      // Attachments are cleaned file by file only; a directory target is never a cleanup unit.
+      if (zone === 'attachments') return false;
       // Match the scanned directory identity (dev, ino, mtime) before the slow walk.
       const parts = target.version.split(':');
       if (parts[0] !== 'dir' || parts.length !== 7) return false;

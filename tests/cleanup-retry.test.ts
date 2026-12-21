@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { topicPathResource } from '../src/core/resource.ts';
+import { measureEntry } from '../src/core/disk-usage.ts';
 import { openStorage } from '../src/core/storage.ts';
 import { backupSnapshots, cleanBackups, type BackupSnapshot } from '../src/core/storage-inventory.ts';
 import { accountUsage, cleanAccount } from '../src/plugins/keys/account-storage.ts';
@@ -14,6 +15,29 @@ import type { AccountStorageItem } from '../src/sdk/contracts.ts';
 import { cleanupCandidates, removeVerifiedTarget } from '../src/plugins/works/retention.ts';
 import { fileVersion } from '../src/sdk/index.ts';
 import { testDirectory, testHost } from './helpers.ts';
+
+test('attachment cleanup removes individual files only and keeps a directory target', async (test) => {
+  const fixture = await testHost();
+  test.after(() => fixture.close());
+  const topic = fixture.topics.create({ title: 'Attachment cleanup units' });
+  const folder = join(realpathSync(topic.dir), 'attachments', 'batch');
+  mkdirSync(folder, { recursive: true });
+  for (const name of ['first.txt', 'second.txt']) writeFileSync(join(folder, name), 'draft');
+  const resources = fixture.host.runtime.get('storage.topicResources')!;
+  const offered = (await resources.candidates([topic.id])).filter((item) => item.zone === 'attachments');
+  assert.deepEqual(offered.map((item) => item.path).sort(), ['attachments/batch/first.txt', 'attachments/batch/second.txt']);
+  const version = (await measureEntry(folder))!.version;
+  const progress: string[] = [];
+  const done = await resources.clean(topic.id, [{ resource: topicPathResource(topic.id, 'attachments/batch'), version }],
+    { onProgress: (step) => progress.push(step.outcome) });
+  assert.deepEqual(done, []);
+  assert.deepEqual(progress, ['skipped']);
+  assert.ok(existsSync(join(folder, 'first.txt')));
+  assert.ok(existsSync(join(folder, 'second.txt')));
+  assert.equal((await resources.clean(topic.id, [offered[0]!])).length, 1);
+  assert.equal(existsSync(join(realpathSync(topic.dir), offered[0]!.path)), false);
+  assert.ok(existsSync(join(folder, 'second.txt')));
+});
 
 test('cleanup keeps an attachment that changed while a Windows removal retry waited', async () => {
   const root = realpathSync(testDirectory('cleanup-retry-'));
