@@ -7,9 +7,11 @@
 ; A new data folder must be empty (or not exist yet) and stay apart from the program folder, which is fixed: the
 ; uninstaller deletes the whole program folder, and a later move carries along everything in the data folder.
 
-; Shared by installer and uninstaller: is there a Hostlet library (hostlet.db or .hostlet.lock) anywhere in the
-; folder in $R0? Sets $hostletLibrary to the first one found, or "". The uninstaller deletes the program folder whole, so it
-; refuses while a library is inside (Settings can move the data folder anywhere, the program folder included).
+; Shared by installer and uninstaller. The uninstaller deletes the program folder whole, and Settings can move the
+; data folder anywhere, the program folder included. So nothing that deletes the program folder may run while it holds
+; a library (a hostlet.db anywhere inside; a .hostlet.lock alone is what a move leaves behind) or the data folder the
+; app starts from (HKCU\Software\Hostlet\DataDir, which may be just a pointer to where the library moved).
+; Sets $hostletLibrary to what was found in the folder in $R0, or "".
 !include LogicLib.nsh
 !include FileFunc.nsh
 
@@ -25,7 +27,24 @@ Var hostletLibrary
     StrCpy $hostletLibrary ""
     ${Locate} "$R0" "/L=F /M=hostlet.db" "${UN}hostletFoundLibrary"
     ${If} $hostletLibrary == ""
-      ${Locate} "$R0" "/L=F /M=.hostlet.lock" "${UN}hostletFoundLibrary"
+      ; The recorded data folder, compared case-insensitively as a path prefix of whole names.
+      ReadRegStr $R1 HKCU "Software\Hostlet" "DataDir"
+      ${If} $R1 != ""
+        StrCpy $R2 $R0
+        StrCpy $R3 $R2 "" -1
+        ${If} $R3 == "\"
+          StrCpy $R2 $R2 -1
+        ${EndIf}
+        StrLen $R4 $R2
+        StrCpy $R5 $R1 $R4
+        StrCpy $R6 $R1 1 $R4
+        ${If} $R5 == $R2
+          ${If} $R6 == ""
+          ${OrIf} $R6 == "\"
+            StrCpy $hostletLibrary $R1
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
   FunctionEnd
 !macroend
