@@ -153,8 +153,35 @@ Function hostletRefuseSilently
 FunctionEnd
 
 !macro customInit
-  ; Removal is by the build's file list, so the program folder may hold other things; only an older install, whose
-  ; uninstaller deletes the folder whole, needs retiring first.
+  ; The program folder (/D can point it anywhere) must be empty, an earlier Hostlet program folder (with its
+  ; uninstaller), or the one recorded by the last install: an uninstall removes only the program's files, so data
+  ; moved there stays, and installing again in the same place has to be allowed. Any other folder with files in it is
+  ; someone else's.
+  ReadRegStr $R2 HKCU "Software\Hostlet" "ProgramDir"
+  StrCpy $R0 $INSTDIR
+  !insertmacro hostletTrim
+  ${IfNot} ${FileExists} "$R0\Uninstall Hostlet.exe"
+  ${AndIf} $R0 != $R2
+    FindFirst $R4 $R5 "$R0\*"
+    ${DoWhile} $R5 != ""
+      ${If} $R5 != "."
+      ${AndIf} $R5 != ".."
+        StrCpy $hostletProblem "The program folder ($R0) already holds other files; choose an empty folder."
+        ${Break}
+      ${EndIf}
+      FindNext $R4 $R5
+    ${Loop}
+    FindClose $R4
+    ${If} $hostletProblem != ""
+      ${If} ${Silent}
+        Call hostletRefuseSilently
+      ${Else}
+        MessageBox MB_OK|MB_ICONSTOP $hostletProblem
+        Quit
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ; Only an older install, whose uninstaller deletes the folder whole, needs retiring first.
   ${If} ${FileExists} "$INSTDIR\Uninstall Hostlet.exe"
   ${AndIfNot} ${FileExists} "$INSTDIR\resources\program-files.txt"
     DeleteRegValue HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
@@ -226,6 +253,10 @@ FunctionEnd
 
 !macro customInstall
   WriteRegStr HKCU "Software\Hostlet" "DataDir" $hostletDataDir
+  ; Kept after an uninstall, like DataDir: installing again in the same place is allowed even with data left there.
+  StrCpy $R0 $INSTDIR
+  !insertmacro hostletTrim
+  WriteRegStr HKCU "Software\Hostlet" "ProgramDir" $R0
 !macroend
 
 !endif
