@@ -1,7 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
-import { dirVersion, fileVersion, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
+import { dirVersion, fileVersion, measurePath, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
 import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
@@ -113,16 +113,22 @@ async function measureUnit(dir: string, stat: Stats, options?: MeasureTreeOption
 }
 
 const disappeared = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
+const unreadable = (error: unknown) => ['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '');
 async function fileStat(path: string): Promise<Stats | undefined> {
   try { return await lstat(path); }
-  catch (error) { if (!disappeared(error)) throw error; }
+  catch (error) { if (!disappeared(error) && !unreadable(error)) throw error; }
 }
 async function directoryEntries(path: string): Promise<Dirent[]> {
   try { return await readdir(path, { withFileTypes: true }); }
-  catch (error) { if (disappeared(error)) return []; throw error; }
+  catch (error) { if (disappeared(error) || unreadable(error)) return []; throw error; }
 }
 
 export type CleanupUnit = TopicCleanupEntry & { file: string; stat: Stats };
+
+export interface TopicScan {
+  usage: { files: number; bytes: number };
+  candidates: CleanupUnit[];
+}
 
 type Policy = {
   /** Only `tmp`, `attachments` and `other` are ever scanned; `artifacts` is never touched. */
@@ -136,14 +142,42 @@ type Policy = {
   signal?: AbortSignal;
 };
 
-export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<CleanupUnit[]> {
+async function walkTopic(topic: Topic, policy: Policy, collectUsage: boolean): Promise<TopicScan> {
   policy.signal?.throwIfAborted();
-  if (topic.deletedAt !== null || topic.archivedAt !== null) return [];
+  const usage = { files: 0, bytes: 0 };
+  const addUsage = (delta: { files: number; bytes: number }) => {
+    usage.files += delta.files;
+    usage.bytes += delta.bytes;
+  };
+  const countPath = async (file: string, stat?: Stats) => {
+    if (!collectUsage) return;
+    if (stat?.isFile()) {
+      usage.files += 1;
+      usage.bytes += stat.size;
+      return;
+    }
+    if (stat?.isDirectory()) {
+      addUsage(await measureTree(file, stat.mtimeMs, undefined, undefined, { signal: policy.signal, statDirs: false }));
+      return;
+    }
+    addUsage(await measurePath(file, { signal: policy.signal }));
+  };
+
+  if (topic.deletedAt !== null || topic.archivedAt !== null) {
+    if (collectUsage) await countPath(topic.dir);
+    return { usage, candidates: [] };
+  }
   let base: string;
   try { base = await realpath(topic.dir); }
-  catch (error) { if (disappeared(error)) return []; throw error; }
+  catch (error) {
+    if (disappeared(error) || unreadable(error)) return { usage, candidates: [] };
+    throw error;
+  }
   // A topic folder that is itself a checkout keeps everything in it: its tracked files are the repository's.
-  if (await isCheckout(base)) return [];
+  if (await isCheckout(base)) {
+    if (collectUsage) await countPath(base);
+    return { usage, candidates: [] };
+  }
   const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
   const isMounted = (file: string) => mounted.some((root) => relativeFile(root, file) !== undefined);
   const containsMounted = (dir: string) => mounted.some((root) => relativeFile(dir, root) !== undefined);
@@ -155,18 +189,20 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
     return false;
   };
   const eligible: CleanupUnit[] = [];
-  let ops = 0;
-  const yieldLoop = async () => {
-    policy.signal?.throwIfAborted();
-    if ((++ops & 255) === 0) await new Promise<void>((resolve) => setImmediate(resolve));
-  };
 
   /** Walk attachments/ down to individual unprotected files so each image/media/file can be inspected or retained. */
   async function walkFiles(path: string, zone: 'attachments', stat: Stats): Promise<void> {
-    await yieldLoop();
+    policy.signal?.throwIfAborted();
     const file = join(base, path), resource = topicPathResource(topic.id, path);
-    if (resourceRetention(resource, policy.marks).protected) return;
+    if (resourceRetention(resource, policy.marks).protected) {
+      await countPath(file, stat);
+      return;
+    }
     if (stat.isFile()) {
+      if (collectUsage) {
+        usage.files += 1;
+        usage.bytes += stat.size;
+      }
       eligible.push({
         topicId: topic.id, resource, path, file, zone,
         category: storageCategory(path, false), isDir: false,
@@ -174,22 +210,33 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
       });
       return;
     }
-    if (!stat.isDirectory() || await isCheckout(file)) return;
-    for (const entry of await directoryEntries(file)) {
-      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
+    if (!stat.isDirectory()) return;
+    if (await isCheckout(file)) {
+      await countPath(file, stat);
+      return;
+    }
+    const entries = await directoryEntries(file);
+    await Promise.all(entries.map(async (entry) => {
+      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const child = path + '/' + entry.name;
       const st = await fileStat(join(base, child));
       if (st) await walkFiles(child, zone, st);
-    }
+    }));
   }
 
   /** Collect unprotected whole-directory or single-file units under `tmp/` and `other`. */
   async function walkUnits(path: string, zone: 'tmp' | 'other', stat: Stats): Promise<void> {
-    await yieldLoop();
+    policy.signal?.throwIfAborted();
     const file = join(base, path), resource = topicPathResource(topic.id, path);
-    if (zone === 'tmp' && isMounted(file)) return;
-    if (resourceRetention(resource, policy.marks).protected) return;
+    if ((zone === 'tmp' && isMounted(file)) || resourceRetention(resource, policy.marks).protected) {
+      await countPath(file, stat);
+      return;
+    }
     if (stat.isFile()) {
+      if (collectUsage) {
+        usage.files += 1;
+        usage.bytes += stat.size;
+      }
       eligible.push({
         topicId: topic.id, resource, path, file, zone,
         category: storageCategory(path, false), isDir: false,
@@ -197,41 +244,94 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
       });
       return;
     }
-    if (!stat.isDirectory() || knownGitRoots.has(file) || await isCheckout(file)) return;
+    if (!stat.isDirectory()) return;
+    if (knownGitRoots.has(file) || await isCheckout(file)) {
+      await countPath(file, stat);
+      return;
+    }
     const partial = hasProtectedDescendant(resource, policy.marks)
       || (zone === 'tmp' && containsMounted(file))
       || hasKnownGitDescendant(file);
-    const measured = partial ? undefined : await measureUnit(file, stat, { signal: policy.signal, stopAtMarker: true });
-    if (measured?.marked) {
-      for (const root of measured.marked) knownGitRoots.add(root);
+    if (!partial) {
+      const measured = await measureUnit(file, stat, { signal: policy.signal, stopAtMarker: true });
+      if (measured.marked) {
+        for (const root of measured.marked) knownGitRoots.add(root);
+      }
+      // A folder holding a checkout below it is split like one holding a mounted worktree; one that became a checkout is kept.
+      if (measured.gitAny && !measured.gitDescendant) {
+        await countPath(file, stat);
+        return;
+      }
+      // Directories with unreadable descendants are split so only readable siblings are offered for cleanup.
+      if (!measured.gitDescendant && !measured.unreadable) {
+        if (collectUsage) addUsage(measured);
+        eligible.push({
+          topicId: topic.id, resource, path, file, zone,
+          category: 'file', isDir: true,
+          files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest,
+          version: dirVersion(stat, measured.files, measured.bytes, measured.newest), stat,
+        });
+        return;
+      }
     }
-    // A folder holding a checkout below it is split like one holding a mounted worktree; one that became a checkout is kept.
-    if (measured?.gitAny && !measured.gitDescendant) return;
-    if (measured && !measured.gitDescendant) {
-      eligible.push({
-        topicId: topic.id, resource, path, file, zone,
-        category: 'file', isDir: true,
-        files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest,
-        version: dirVersion(stat, measured.files, measured.bytes, measured.newest), stat,
-      });
-      return;
-    }
-    for (const entry of await directoryEntries(file)) {
-      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
+    const entries = await directoryEntries(file);
+    await Promise.all(entries.map(async (entry) => {
+      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const child = path + '/' + entry.name;
       const st = await fileStat(join(base, child));
       if (st) await walkUnits(child, zone, st);
-    }
+    }));
+  }
+
+  const records = policy.records ?? coreRecords;
+  if (collectUsage) {
+    const topEntries = await directoryEntries(base);
+    await Promise.all(topEntries.map(async (entry) => {
+      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
+      const childPath = join(base, entry.name);
+      const st = await fileStat(childPath);
+      if (!st) return;
+      if (entry.name === 'artifacts') {
+        await countPath(childPath, st);
+        return;
+      }
+      if (entry.name === 'attachments') {
+        if (!st.isDirectory()) { await countPath(childPath, st); return; }
+        await walkFiles('attachments', 'attachments', st);
+        return;
+      }
+      if (entry.name === 'tmp') {
+        if (!st.isDirectory()) { await countPath(childPath, st); return; }
+        if (policy.activeTmp || await isCheckout(childPath) || resourceRetention(topicPathResource(topic.id, 'tmp'), policy.marks).protected) {
+          await countPath(childPath, st);
+          return;
+        }
+        const tmpEntries = await directoryEntries(childPath);
+        await Promise.all(tmpEntries.map(async (child) => {
+          if (child.isSymbolicLink() || (!child.isFile() && !child.isDirectory())) return;
+          const rel = 'tmp/' + child.name;
+          const childSt = await fileStat(join(base, rel));
+          if (childSt) await walkUnits(rel, 'tmp', childSt);
+        }));
+        return;
+      }
+      if (isRecordName(entry.name, records)) {
+        await countPath(childPath, st);
+        return;
+      }
+      await walkUnits(entry.name, 'other', st);
+    }));
+    return { usage, candidates: eligible };
   }
 
   for (const zone of policy.zones) {
     if (zone === 'other') {
-      const records = policy.records ?? coreRecords;
-      for (const entry of await directoryEntries(base)) {
-        if ((folders as readonly string[]).includes(entry.name) || isRecordName(entry.name, records) || entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
+      const entries = await directoryEntries(base);
+      await Promise.all(entries.map(async (entry) => {
+        if ((folders as readonly string[]).includes(entry.name) || isRecordName(entry.name, records) || entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
         const st = await fileStat(join(base, entry.name));
         if (st) await walkUnits(entry.name, 'other', st);
-      }
+      }));
       continue;
     }
     const root = join(base, zone);
@@ -243,14 +343,23 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
       await walkFiles(zone, 'attachments', rootStat);
       continue;
     }
-    for (const entry of await directoryEntries(root)) {
-      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
+    const entries = await directoryEntries(root);
+    await Promise.all(entries.map(async (entry) => {
+      if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const path = zone + '/' + entry.name;
       const st = await fileStat(join(base, path));
       if (st) await walkUnits(path, 'tmp', st);
-    }
+    }));
   }
-  return eligible;
+  return { usage, candidates: eligible };
+}
+
+export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<CleanupUnit[]> {
+  return (await walkTopic(topic, policy, false)).candidates;
+}
+
+export async function scanTopic(topic: Topic, policy: Omit<Policy, 'zones'>): Promise<TopicScan> {
+  return walkTopic(topic, { ...policy, zones: ['attachments', 'tmp', 'other'] }, true);
 }
 
 export function inventoryEntry({ topicId, resource, path, zone, category, isDir, files, bytes, modifiedAt, version }: CleanupUnit): TopicCleanupEntry {
@@ -294,7 +403,7 @@ export async function removeVerifiedTarget(
   if (resource !== target.resource) return;
   let base: string;
   try { base = await realpath(topic.dir); }
-  catch (error) { if (disappeared(error)) return; throw error; }
+  catch (error) { if (disappeared(error) || unreadable(error)) return; throw error; }
   const file = join(base, path);
   if (relativeFile(base, file) === undefined || file === base) return;
 
@@ -324,21 +433,26 @@ export async function removeVerifiedTarget(
     if (!stat) return false;
     let real: string;
     try { real = await realpath(file); }
-    catch (error) { if (disappeared(error)) return false; throw error; }
+    catch (error) { if (disappeared(error) || unreadable(error)) return false; throw error; }
     if (real !== file) return false;
     const isDir = stat.isDirectory();
     if (isDir !== directoryTarget || (!isDir && !stat.isFile())) return false;
     if (isDir) {
+      // Match the scanned directory identity (dev, ino, mtime) before the slow walk.
+      const parts = target.version.split(':');
+      if (parts[0] !== 'dir' || parts.length !== 7) return false;
+      const [dev, ino, mtimeMs] = parts.slice(1, 4).map(Number);
+      if (stat.dev !== dev || stat.ino !== ino || stat.mtimeMs !== mtimeMs) return false;
       const measured = await measureUnit(file, stat, { stopAtMarker: true });
-      // Re-check Git state after the walk, then read the current keep marks after the last await.
-      if (measured.gitAny || await isCheckout(file) || await insideCheckout(base, file)) return false;
+      // Git, readability and contents are judged after the walk; keep marks are read after the last await.
+      if (measured.gitAny || measured.unreadable || await isCheckout(file) || await insideCheckout(base, file)) return false;
       if (dirVersion(stat, measured.files, measured.bytes, measured.newest) !== target.version) return false;
-      if (protectedNow(currentMarks(), true)) return false;
+      if (topic.deletedAt !== null || topic.archivedAt !== null || protectedNow(currentMarks(), true)) return false;
       verified = { isDir: true, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest };
       return true;
     }
     if (fileVersion(stat) !== target.version || await insideCheckout(base, file)) return false;
-    if (protectedNow(currentMarks(), false)) return false;
+    if (topic.deletedAt !== null || topic.archivedAt !== null || protectedNow(currentMarks(), false)) return false;
     verified = { isDir: false, files: 1, bytes: stat.size, modifiedAt: stat.mtimeMs };
     return true;
   };
@@ -401,7 +515,7 @@ export async function resourceProtection(
   if (topic.deletedAt !== null || topic.archivedAt !== null) return;
   let base: string;
   try { base = await realpath(topic.dir); }
-  catch (error) { if (disappeared(error)) return; throw error; }
+  catch (error) { if (disappeared(error) || unreadable(error)) return; throw error; }
   const at = located(topic, resource, base);
   if (!at) return;
   const { file } = at;

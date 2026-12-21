@@ -341,7 +341,7 @@ test('Codex sends configured effort and tier on new and resumed threads and inhe
   assert.equal(await sendTurn(host, topicId, member), session);
   assert.equal(window(), 272000, 'the applied override supplies a denominator when the client omits it');
   await stop();
-  member = host.members.save({ ...member, options: { command: fixtureCodex.command, model: '', effort: '', serviceTier: '' } });
+  member = host.members.save({ ...member, options: { command: fixtureCodex.command, model: '', effort: '', serviceTier: '', contextWindow: null } });
   assert.equal(await sendTurn(host, topicId, member), session);
   assert.equal(window(), undefined, 'clearing the override uses the client default');
 

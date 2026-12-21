@@ -313,7 +313,7 @@ test('the public SDK operations describe their actual successful JSON responses'
     'topics.list', 'topics.create', 'topics.get', 'topics.update', 'topics.archive', 'topics.unarchive',
     'topics.remove', 'topics.about', 'topics.caps', 'topics.cap_set', 'topics.ref_add',
     'topics.ref_update', 'topics.ref_remove', 'topics.summary_set', 'topics.log', 'topics.undo',
-    'channel.messages', 'channel.send', 'channel.state', 'members.list', 'members.owner', 'host.status',
+    'channel.messages', 'channel.send', 'channel.state', 'members.list', 'members.get', 'members.owner', 'host.status',
     'plans.note', 'plans.list', 'plans.get', 'plans.set', 'plans.start',
   ].sort();
   type Operation = {
@@ -385,6 +385,7 @@ test('the public SDK operations describe their actual successful JSON responses'
   const restored = await call<{ members: string[] | null; defaultMember: string | null }>('topics.get', topic);
   assert.deepEqual([restored.members, restored.defaultMember], [null, null]);
   await call('members.list');
+  await call('members.get', '/api/members/' + ann.id);
   await call('members.owner');
   await call('host.status');
 
@@ -427,6 +428,7 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
   const topic = t.topics.create({ title: 't' });
   const want = {
     'GET /api/members': ['members.list', true],
+    'GET /api/members/{id}': ['members.get', true],
     'POST /api/members': ['members.save', 'approve'],
     'DELETE /api/members/{id}': ['members.remove', 'approve'],
     'GET /api/owner': ['members.owner', true],

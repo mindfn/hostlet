@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { claudeArgs, isPreludeResult, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
+import { claudeAdapter, claudeArgs, isPreludeResult, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
 
 test('claude stream-json lines become instance events', () => {
   const state = {};
@@ -196,4 +196,28 @@ test('Claude failures carry their error text only, with no class or retry time',
   assert.deepEqual(rejected, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'quota exhausted' });
   const timeout = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'api_error', api_error_status: null, result: 'Request timed out' }, 't1', {}).at(-1);
   assert.deepEqual(timeout, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'Request timed out' });
+});
+
+test('a member\'s effort is passed to the CLI only when it is set, after the model and before the permission mode', async () => {
+  const base = { cwd: '/work', sessionId: 's-1', mcpServers: [] };
+  const effort = (options: Record<string, unknown>) => {
+    const args = claudeArgs({ ...base, options });
+    const at = args.indexOf('--effort');
+    return at < 0 ? undefined : args[at + 1];
+  };
+  assert.equal(effort({}), undefined, 'unset leaves the CLI on its own default');
+  assert.equal(effort({ effort: '' }), undefined);
+  assert.equal(effort({ effort: 'xhigh' }), 'xhigh');
+  assert.equal(effort({ effort: 'max' }), 'max');
+  assert.equal(effort({ effort: 'turbo' }), undefined, 'a level the CLI does not take is not passed');
+  assert.ok(claudeArgs({ ...base, options: { effort: 'high' } }).includes('--resume'), 'a changed effort still resumes the session');
+
+  const fields = await claudeAdapter.options!(false);
+  const keys = fields.map((field) => field.key);
+  assert.ok(keys.indexOf('contextWindow') < keys.indexOf('effort') && keys.indexOf('effort') < keys.indexOf('permissionMode'), keys.join(','));
+  const field = fields.find((one) => one.key === 'effort')!;
+  assert.equal(field.default, '');
+  assert.deepEqual(field.options!.map((one) => one.value), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(field.label, { default: '思考强度', translations: { zh: '思考强度', en: 'Effort' } });
+  assert.ok(field.options!.slice(1).every((one) => one.label === one.value), 'the levels themselves stay as the CLI spells them');
 });

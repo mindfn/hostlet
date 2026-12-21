@@ -26,7 +26,8 @@ export function prepareInputs(
     let data = args;
     for (const key of keys.slice(0, -1)) {
       const child = parent.properties?.[key];
-      if (child?.type !== 'object' || child.secret) throw new ArgsError(`不是声明的对象字段：${path}`);
+      const objectType = child?.type === 'object' || (Array.isArray(child?.type) && child.type.includes('object'));
+      if (!objectType || child?.secret) throw new ArgsError(`不是声明的对象字段：${path}`);
       if (!Object.hasOwn(data, key)) data[key] = {};
       const next = data[key];
       if (!next || typeof next !== 'object' || Array.isArray(next)) throw new ArgsError(`补填路径的上级不是对象：${path}`);

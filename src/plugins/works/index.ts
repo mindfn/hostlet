@@ -11,7 +11,7 @@ import {
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
-  ResourceRef, ScopedCollection, SystemTopicRecord, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
+  ResourceRef, ScopedCollection, SystemTopicRecord, Topic, TopicCleanupEntry, TopicScanResult, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
 import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, localFilesAsync, sameVersion, snapshotFiles } from './files.ts';
@@ -21,7 +21,7 @@ import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile
 import type { FileRoot } from './resource.ts';
 import { BUILTIN_VIEWERS, viewers } from './viewers.ts';
 import { documentWords } from './document-words.ts';
-import { cleanupCandidates, coreRecordEntries, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, storageZone } from './retention.ts';
+import { cleanupCandidates, coreRecordEntries, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, retentionChecker, scanTopic, storageZone } from './retention.ts';
 
 type Stored = Omit<Work, 'resource' | 'pinned' | 'current' | 'from'>;
 
@@ -933,9 +933,44 @@ export default function worksPlugin(home: Home): Plugin {
               buckets[index] = list.map(inventoryEntry);
             }
           };
-          const workers = Math.min(4, active.length);
+          const workers = Math.min(8, active.length);
           await Promise.all(Array.from({ length: workers }, worker));
           return buckets.flat();
+        },
+        async scan(topicIds, options) {
+          const signal = options?.signal;
+          signal?.throwIfAborted();
+          const mounted = mountedRoots(), kept = await records();
+          signal?.throwIfAborted();
+          const list: Topic[] = [];
+          for (const id of topicIds) {
+            const topic = topics.get(id);
+            if (topic) list.push(topic);
+          }
+          const out: TopicScanResult[] = new Array(list.length);
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < list.length) {
+              signal?.throwIfAborted();
+              const index = cursor++;
+              const topic = list[index]!;
+              const scanned = await scanTopic(topic, {
+                marks: bookOf(topic), mounted, records: kept,
+                activeTmp: activeTmp(topic.id),
+                signal,
+              });
+              const result: TopicScanResult = {
+                topicId: topic.id,
+                usage: scanned.usage,
+                candidates: scanned.candidates.map(inventoryEntry),
+              };
+              out[index] = result;
+              options?.onTopic?.(result);
+            }
+          };
+          const workers = Math.min(8, list.length);
+          await Promise.all(Array.from({ length: workers }, worker));
+          return out;
         },
         async clean(id, entries, options): Promise<TopicCleanupEntry[]> {
           if (options?.signal?.aborted) return [];

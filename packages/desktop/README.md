@@ -19,6 +19,10 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
 - **Its own home** (`<userData>/home`: `~/Library/Application Support/Hostlet/home` for the app,
   `~/Library/Application Support/@hostlet/desktop/home` from source), unless
   `HOSTLET_HOME` is set. If a host in a terminal already uses the selected directory, quit it before starting the app.
+  On Windows the first install asks for the data folder (default `%APPDATA%\Hostlet\home`; a silent first install
+  takes `/DATADIR=<path>`), which must be empty and apart from the program folder (fixed, per user), and records it in
+  `HKCU\Software\Hostlet\DataDir`. Reinstalls and upgrades keep it without asking. The shell passes the folder as
+  `--home`, so Settings → Storage can move it later; an environment `HOSTLET_HOME` stays fixed.
 - **Permissions** are refused unless listed: the console's own pages may notify, use the clipboard and go full screen;
   sites in the built-in browser may only go full screen and write to the clipboard.
 

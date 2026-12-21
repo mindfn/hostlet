@@ -5,6 +5,7 @@ import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { topicPathResource } from '../src/core/resource.ts';
 import { openStorage } from '../src/core/storage.ts';
 import { backupSnapshots, cleanBackups, type BackupSnapshot } from '../src/core/storage-inventory.ts';
@@ -93,21 +94,19 @@ test('cleanup measures a directory once before its first removal attempt', async
   const policy = { activeTmp: false, mounted: [], marks: { pinned: [] } };
   const [item] = await cleanupCandidates(topic, { ...policy, zones: ['tmp'] });
   assert.equal(item?.file, target);
-  const original = fsPromises.readdir;
-  let reads = 0;
-  fsPromises.readdir = (async (path: unknown, ...args: unknown[]) => {
-    if (String(path) === target) reads += 1;
-    return (original as (...args: unknown[]) => Promise<unknown>)(path, ...args);
-  }) as typeof fsPromises.readdir;
+  const original = Worker.prototype.postMessage;
+  let measures = 0;
+  Worker.prototype.postMessage = function (this: Worker, value: unknown, ...args: unknown[]) {
+    if ((value as { dir?: unknown } | undefined)?.dir === target) measures += 1;
+    return (original as (...args: unknown[]) => void).call(this, value, ...args);
+  } as typeof Worker.prototype.postMessage;
   try {
-    syncBuiltinESMExports();
     const done = await removeVerifiedTarget(topic, item!, policy);
     assert.equal(done?.resource, item!.resource);
   } finally {
-    fsPromises.readdir = original;
-    syncBuiltinESMExports();
+    Worker.prototype.postMessage = original;
   }
-  assert.equal(reads, 1);
+  assert.equal(measures, 1);
   assert.equal(existsSync(target), false);
 });
 
@@ -284,21 +283,21 @@ test('cleanup keeps a directory that becomes a Git checkout during its traversal
   const [item] = await cleanupCandidates(topic, policy);
   assert.equal(item?.file, target);
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const original = fsPromises.readdir;
+  const original = fsPromises.lstat;
   let hooked = false;
-  fsPromises.readdir = (async (path: unknown, ...args: unknown[]) => {
-    if (!hooked && String(path) === inside) {
+  fsPromises.lstat = (async (path: unknown, ...args: unknown[]) => {
+    if (!hooked && String(path) === join(target, '.git')) {
       hooked = true;
       execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q'],
         { cwd: target, env, stdio: ['ignore', 'pipe', 'pipe'] });
     }
     return (original as (...args: unknown[]) => Promise<unknown>)(path, ...args);
-  }) as typeof fsPromises.readdir;
+  }) as typeof fsPromises.lstat;
   try {
     syncBuiltinESMExports();
     assert.equal(await removeVerifiedTarget(topic, item!, policy), undefined);
   } finally {
-    fsPromises.readdir = original;
+    fsPromises.lstat = original;
     syncBuiltinESMExports();
   }
   assert.equal(hooked, true);
@@ -319,19 +318,20 @@ test('cleanup keeps a tmp directory retained during its last removal traversal r
   const item = (await resources.candidates([topic.id])).find((candidate) => candidate.path === 'tmp/unit');
   assert.ok(item?.isDir);
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-  const original = { rm: fsPromises.rm, readdir: fsPromises.readdir };
+  const original = { rm: fsPromises.rm, lstat: fsPromises.lstat };
   let attempts = 0;
   let retained: Promise<unknown> | undefined;
   const progress: string[] = [];
   try {
-    fsPromises.readdir = (async (path: unknown, ...args: unknown[]) => {
-      if (!retained && attempts === 1 && String(path) === inside) {
+    fsPromises.lstat = (async (path: unknown, ...args: unknown[]) => {
+      if (!retained && attempts === 1 && String(path) === join(target, '.git')) {
         retained = entry.invoke('files.retain', {
           id: topic.id, resource: topicPathResource(topic.id, 'tmp/unit/sub/sample.txt'), on: true,
         }, {});
+        await retained;
       }
-      return (original.readdir as (...args: unknown[]) => Promise<unknown>)(path, ...args);
-    }) as typeof fsPromises.readdir;
+      return (original.lstat as (...args: unknown[]) => Promise<unknown>)(path, ...args);
+    }) as typeof fsPromises.lstat;
     fsPromises.rm = (async (path: unknown, ...args: unknown[]) => {
       if (String(path) === target) {
         attempts += 1;

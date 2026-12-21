@@ -226,7 +226,7 @@ export default function keysPlugin(home: Home): Plugin {
       };
       const sessionsAllowed = (id: string) => !users(id).some((member) => instances.hasAdopted(member.id));
       ctx.provide('storage.accounts', {
-        async inventory(signal) {
+        async inventory(signal, onAccount) {
           signal?.throwIfAborted();
           const accounts = storageAccounts();
           const out: (AccountStorageEntry | undefined)[] = new Array(accounts.length);
@@ -239,10 +239,12 @@ export default function keysPlugin(home: Home): Plugin {
               const usage = await accountUsage(dir(account), capability(account.adapter), sessionsAllowed(account.id), signal);
               if (!usage) continue;
               const busy = cleaning.has(account.id) || busyAccount(account.id);
-              out[index] = {
+              const entry: AccountStorageEntry = {
                 accountId: account.id, name: account.name, adapter: account.adapter, adapterTitle: account.adapterTitle || account.adapter,
                 files: usage.files, bytes: usage.bytes, busy, sessionsKept: !sessionsAllowed(account.id), items: busy ? [] : usage.items,
               };
+              out[index] = entry;
+              onAccount?.(entry);
             }
           };
           const workers = Math.min(4, accounts.length);

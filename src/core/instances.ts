@@ -7,6 +7,7 @@ import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
+import { membersInternal } from './members.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
@@ -1525,7 +1526,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const OPTIONS_CACHE_TTL_MS = 600_000;
     const OPTIONS_CACHE_MAX = 32;
     const optionsCache = new WeakMap<Adapter, Map<string, { at: number; options: ConfigField[] }>>();
+    const optionsScopes = new WeakMap<Adapter, Map<string, string>>();
+    const knownOptionAdapters = new Map<string, Adapter>();
     const optionsInFlight = new WeakMap<Adapter, Map<string, Promise<ConfigField[]>>>();
+    let optionsGen = 0;
     const optionsCacheKey = (key?: QuotaContext['key'], env?: NodeJS.ProcessEnv): string => {
       if (!key && !env) return 'default';
       return createHash('sha256').update(JSON.stringify({
@@ -1533,33 +1537,86 @@ export const instancesPlugin = (home: Home): Plugin => ({
         ...(env ? { env: Object.entries(env).sort(([a], [b]) => a.localeCompare(b)) } : {}),
       })).digest('hex');
     };
-    const readAdapterOptions = async (adapter: Adapter, forceFresh: boolean, key?: QuotaContext['key'], env?: NodeJS.ProcessEnv): Promise<ConfigField[]> => {
+    const cachedAdapterOptions = (_name: string, adapter: Adapter, keyId: string): readonly ConfigField[] | undefined => {
+      const scopeKey = keyId || '';
+      const scopes = optionsScopes.get(adapter);
+      const cacheKey = scopes?.get(scopeKey);
+      if (!cacheKey) return undefined;
+      const cache = optionsCache.get(adapter);
+      const hit = cache?.get(cacheKey);
+      if (!hit) {
+        scopes?.delete(scopeKey);
+        return undefined;
+      }
+      if (Date.now() - hit.at >= OPTIONS_CACHE_TTL_MS) {
+        cache?.delete(cacheKey);
+        scopes?.delete(scopeKey);
+        return undefined;
+      }
+      return hit.options;
+    };
+    membersInternal(members).setObservedOptionsReader(cachedAdapterOptions);
+    ctx.effect(() => membersInternal(members).setObservedOptionsReader(undefined));
+    const readAdapterOptions = async (
+      name: string,
+      adapter: Adapter,
+      scopeKey: string,
+      forceFresh: boolean,
+      key?: QuotaContext['key'],
+      env?: NodeJS.ProcessEnv,
+    ): Promise<ConfigField[]> => {
       if (!adapter.options) return [];
+      knownOptionAdapters.set(name, adapter);
       const cacheKey = optionsCacheKey(key, env);
       let cache = optionsCache.get(adapter);
       if (!cache) {
         cache = new Map();
         optionsCache.set(adapter, cache);
       }
+      let scopes = optionsScopes.get(adapter);
+      if (!scopes) {
+        scopes = new Map();
+        optionsScopes.set(adapter, scopes);
+      }
       if (!forceFresh) {
         const hit = cache.get(cacheKey);
-        if (hit && Date.now() - hit.at < OPTIONS_CACHE_TTL_MS) return hit.options;
+        if (hit && Date.now() - hit.at < OPTIONS_CACHE_TTL_MS) {
+          const changed = scopes.get(scopeKey) !== cacheKey;
+          scopes.set(scopeKey, cacheKey);
+          if (changed) membersInternal(members).syncOptionProjection();
+          return hit.options;
+        }
       }
       let inflight = optionsInFlight.get(adapter);
       if (!inflight) {
         inflight = new Map();
         optionsInFlight.set(adapter, inflight);
       }
-      if (!forceFresh && inflight.has(cacheKey)) return inflight.get(cacheKey)!;
+      if (!forceFresh && inflight.has(cacheKey)) {
+        const shared = inflight.get(cacheKey)!;
+        return shared.then((result) => {
+          if (cache.has(cacheKey) && scopes.get(scopeKey) !== cacheKey) {
+            scopes.set(scopeKey, cacheKey);
+            membersInternal(members).syncOptionProjection();
+          }
+          return result;
+        });
+      }
+      const gen = optionsGen;
       const probe = adapter.options(forceFresh, key, env).then((result) => {
-        if (inflight.get(cacheKey) === probe && !result.some((field) => field.error !== undefined)) {
+        if (inflight.get(cacheKey) === probe && optionsGen === gen && !result.some((field) => field.error !== undefined)) {
           cache.delete(cacheKey);
           cache.set(cacheKey, { at: Date.now(), options: result });
           while (cache.size > OPTIONS_CACHE_MAX) {
             const oldest = cache.keys().next().value;
             if (oldest === undefined) break;
             cache.delete(oldest);
+            for (const [sk, ck] of [...scopes]) {
+              if (ck === oldest) scopes.delete(sk);
+            }
           }
+          scopes.set(scopeKey, cacheKey);
+          membersInternal(members).syncOptionProjection();
         }
         return result;
       }).finally(() => {
@@ -1581,7 +1638,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         if (!adapter) throw new HttpError(404, '没有这个适配器');
         // With a key, the choices (the models above all) are what that key can use.
         const { key, env } = await keyOf(name, keyId);
-        const options = await readAdapterOptions(adapter, fresh === '1', key, env).catch((error) => {
+        const options = await readAdapterOptions(name, adapter, keyId ?? '', fresh === '1', key, env).catch((error) => {
           throw new HttpError(400, errorText(error));
         });
         // What a member of this adapter can be set to: how its client is started (when it is a command), what the
@@ -1600,7 +1657,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           ...options,
           ...(await ctx.runtime.serial('member.options', { adapter: name })).flat(),
           { key: 'env', label: '环境变量', kind: 'map' as const, description: '成员专属环境变量模板；值可用 ${name} 引用系统可见配置或宿主环境变量。' },
-        ].map(localized);
+        ].filter((field) => field.visibility !== 'private').map(localized);
       },
     }));
     const quotaFields = {
@@ -1627,13 +1684,42 @@ export const instancesPlugin = (home: Home): Plugin => ({
     function notifyQuota(_name?: string) { pushedQuota.sync(); }
     // Member changes resolve to the new identity on the next read. Only an in-place edit of a credential or
     // replacement of its provider can make a result for the same identity unsafe to share.
+    const invalidateOptionsForKey = (id: string) => {
+      optionsGen++;
+      let changed = false;
+      for (const adapter of new Set([...knownOptionAdapters.values(), ...instances.adapters().map((a) => a.adapter)])) {
+        const scopes = optionsScopes.get(adapter);
+        const cacheKey = scopes?.get(id);
+        if (cacheKey === undefined) continue;
+        scopes!.delete(id);
+        if (![...scopes!.values()].includes(cacheKey)) optionsCache.get(adapter)?.delete(cacheKey);
+        changed = true;
+      }
+      if (changed) membersInternal(members).syncOptionProjection();
+    };
+    const invalidateOptionsForAdapter = (name: string) => {
+      optionsGen++;
+      const targets = new Set<Adapter>();
+      const prev = knownOptionAdapters.get(name);
+      if (prev) targets.add(prev);
+      knownOptionAdapters.delete(name);
+      const current = instances.adapters().find((a) => a.name === name)?.adapter;
+      if (current) targets.add(current);
+      for (const adapter of targets) {
+        optionsCache.delete(adapter);
+        optionsScopes.delete(adapter);
+      }
+      membersInternal(members).syncOptionProjection();
+    };
     ctx.on('key.changed', ({ id }) => {
       quotaReads.invalidate(key => JSON.parse(key)[1] === id);
       notifyQuota();
+      invalidateOptionsForKey(id);
     });
     ctx.on('adapter.changed', ({ name }) => {
       quotaReads.invalidate(key => JSON.parse(key)[0] === name);
       notifyQuota(name);
+      invalidateOptionsForAdapter(name);
     });
     const quotaResolvers = () => new Set(ctx.runtime.list()
       .filter(({ name }) => ctx.runtime.hasHook('key.resolve', name))
@@ -1647,8 +1733,21 @@ export const instancesPlugin = (home: Home): Plugin => ({
         || [...currentResolvers].some((resolver) => !previousResolvers.has(resolver));
       previousResolvers = currentResolvers;
       if (!changed) return;
+      optionsGen++;
       quotaReads.invalidate(key => JSON.parse(key)[1] !== null);
       notifyQuota();
+      let optionsChanged = false;
+      for (const adapter of new Set([...knownOptionAdapters.values(), ...instances.adapters().map((a) => a.adapter)])) {
+        const scopes = optionsScopes.get(adapter);
+        if (!scopes) continue;
+        for (const [scopeKey, cacheKey] of [...scopes]) {
+          if (scopeKey === '') continue;
+          scopes.delete(scopeKey);
+          if (![...scopes.values()].includes(cacheKey)) optionsCache.get(adapter)?.delete(cacheKey);
+          optionsChanged = true;
+        }
+      }
+      if (optionsChanged) membersInternal(members).syncOptionProjection();
     });
     ctx.effect(() => quotaReads.clear());
 

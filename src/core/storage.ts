@@ -9,6 +9,7 @@ import { measureEntry, fileVersion } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
+import { membersInternal } from './members.ts';
 import { object, type Schema } from './ops.ts';
 import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanJob, type StorageCleanTotals } from './storage-clean.ts';
 import { cleanupPreview, storageCategories, storageInventory } from './storage-inventory.ts';
@@ -358,6 +359,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       const config = configOwnership(ctx.get('config'));
       const entry = ctx.get('entry');
       const instances = ctx.get('instances');
+      const members = ctx.get('members');
       const topics = ctx.get('topics');
       const notices = ctx.get('notices');
       const push = ctx.get('push');
@@ -411,14 +413,15 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         name: 'host.status', about: '宿主代码根目录和运行模式、数据、主题、暂存、缓存、日志和配置文件的路径（paths），以及当前的轮转和保留期限（retention）。成员调的还有它自己的配置、会话、实例、适配器能力和所在主题。',
         output: hostStatusOutput, sdk: true,
         http: ['GET', '/api/host/status'], agent: true,
-        run(_args, { topicId, member }) {
+        async run(_args, { topicId, member }) {
           const paths = currentPaths();
           const retention = storage.retention();
           if (!member || !topicId) return { paths, retention };
           const instance = instances.list().find((i) => i.topicId === topicId && i.memberId === member.id);
           const adapter = instances.adapters().find((a) => a.name === member.adapter)?.adapter;
+          const options = await membersInternal(members).publicOptions(member.adapter, member.options, member.key ?? '');
           return {
-            you: { name: member.name, handle: `@${member.handle}`, adapter: member.adapter, options: member.options, session: instances.session(topicId, member.id) ?? null, instance: instance ?? null },
+            you: { name: member.name, handle: `@${member.handle}`, adapter: member.adapter, options, session: instances.session(topicId, member.id) ?? null, instance: instance ?? null },
             yourAdapter: adapter ? { title: adapter.title, changesApply: adapter.applies, canAppendToRunningTurn: instance?.canAppend ?? null } : null,
             topic: topics.get(topicId),
             paths, retention,
@@ -494,7 +497,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           const inProgress = new Set<string>();
           const timings: Record<string, number> = {};
           let failedPhase: string | undefined;
-          const phaseOrder = ['candidates', 'accounts', 'globalAreas', 'topics', 'disks', 'inventory'];
+          const phaseOrder = ['topics', 'accounts', 'globalAreas', 'disks', 'inventory'];
           const formatTimings = () => {
             const keys = Object.keys(timings).sort((a, b) => {
               const ia = phaseOrder.indexOf(a), ib = phaseOrder.indexOf(b);
@@ -520,13 +523,15 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           let timedOut = false;
           const scanWork = (async () => {
             const all = topics.all();
-            const [candidates, accounts] = await Promise.all([
-              trace('candidates', async () => await topicResources()?.candidates(all.map(({ id }) => id), controller.signal) ?? []),
-              trace('accounts', async () => await accountStorage()?.inventory(controller.signal) ?? []),
-            ]);
-            controller.signal.throwIfAborted();
+            const resources = topicResources();
+            const accountsSvc = accountStorage();
             const report = await trace('inventory', () =>
-              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace }),
+              storageInventory(home, all, storage.cleanupPreviews(), {
+                signal: controller.signal,
+                trace,
+                ...(resources ? { scanTopics: (ids, opts) => resources.scan(ids, opts) } : {}),
+                ...(accountsSvc ? { scanAccounts: (signal, onAccount) => accountsSvc.inventory(signal, onAccount) } : {}),
+              }),
             );
             if (!timedOut) {
               cleaner.rememberInventory(report);
@@ -539,7 +544,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           const active: Promise<Awaited<ReturnType<typeof storageInventory>>> = new Promise<Awaited<ReturnType<typeof storageInventory>>>((resolve, reject) => {
             timer = setTimeout(() => {
               timedOut = true;
-              const stuck = [...inProgress];
+              const stuck = [...inProgress].filter((phase) => phase !== 'inventory' || inProgress.size === 1);
               const elapsedMs = Date.now() - startedAt;
               const phaseLabel = stuck.join(', ') || 'unknown';
               const err = new HttpError(504, `存储盘点超时（${Math.round(elapsedMs / 1000)} 秒），卡在阶段：${phaseLabel}，请重试`);

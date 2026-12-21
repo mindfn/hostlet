@@ -83,6 +83,8 @@ export interface AcpClient {
   keys?: { protocols: ApiKey['protocol'][]; value?(id: string): string; contextWindow?: boolean };
   /** Optional context sizes from the local client's model catalog, keyed by its actual model option values. */
   modelWindows?(env?: NodeJS.ProcessEnv): Promise<ReadonlyMap<string, number | undefined>>;
+  /** Optional local field declarations beyond `command`/`model`/`contextWindow` (e.g. client-known ACP configOptions). */
+  optionFields?: readonly ConfigField[];
 }
 
 const CLIENT_INFO = { name: 'hostlet', version: '0.1.0' };
@@ -764,10 +766,86 @@ export function acpAdapter(host: AcpHost, client: AcpClient): Adapter {
       ...(model ? { suggestions: choices } : { options: choices }),
     }];
   });
+  const genericOptionFields: readonly ConfigField[] = [
+    {
+      key: 'command',
+      label: { default: '启动命令', translations: { zh: '启动命令', en: 'Launch command' } },
+      description: {
+        default: '启动这个 ACP 客户端的完整命令行，例如 goose acp 或 /opt/bin/my-acp --stdio。',
+        translations: {
+          zh: '启动这个 ACP 客户端的完整命令行，例如 goose acp 或 /opt/bin/my-acp --stdio。',
+          en: 'Full command line to start this ACP client, such as goose acp or /opt/bin/my-acp --stdio.',
+        },
+      },
+      kind: 'string',
+      required: true,
+    },
+    {
+      key: 'model',
+      label: { default: '模型', translations: { zh: '模型', en: 'Model' } },
+      description: {
+        default: '留空使用客户端默认模型，或直接填写模型 ID。',
+        translations: {
+          zh: '留空使用客户端默认模型，或直接填写模型 ID。',
+          en: 'Leave blank for the client default, or enter a model ID directly.',
+        },
+      },
+      kind: 'string',
+      default: '',
+    },
+    contextWindowOption(false),
+    {
+      key: 'append',
+      label: { default: '支持回合中追加', translations: { zh: '支持回合中追加', en: 'Supports appending during a turn' } },
+      description: {
+        default: '实测确认回合进行中再发 prompt 会并入当前轮时才开启。',
+        translations: {
+          zh: '实测确认回合进行中再发 prompt 会并入当前轮时才开启。',
+          en: 'Enable only after verifying that prompts sent during a turn join the current turn.',
+        },
+      },
+      kind: 'boolean',
+      default: false,
+    },
+    {
+      key: 'inputExcludesCache',
+      label: { default: 'inputTokens 不含缓存', translations: { zh: 'inputTokens 不含缓存', en: 'inputTokens excludes cache' } },
+      description: {
+        default: '仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。',
+        translations: {
+          zh: '仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。',
+          en: 'Enable only when the client’s reported inputTokens exclude cache reads and writes.',
+        },
+      },
+      kind: 'boolean',
+      default: false,
+    },
+    {
+      key: 'outputExcludesThought',
+      label: { default: 'outputTokens 不含思考', translations: { zh: 'outputTokens 不含思考', en: 'outputTokens excludes thinking' } },
+      description: {
+        default: '仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。',
+        translations: {
+          zh: '仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。',
+          en: 'Enable only when the client’s reported outputTokens exclude thoughtTokens.',
+        },
+      },
+      kind: 'boolean',
+      default: false,
+    },
+  ];
+  const localOptionFields: readonly ConfigField[] = fixedCommand
+    ? [
+        { key: 'model', label: '模型', kind: 'string', default: '' },
+        contextWindowOption(client.keys?.contextWindow === true),
+        ...(client.optionFields ?? []),
+      ]
+    : genericOptionFields;
   return {
     title: client.title,
     memberTemplate: client.memberTemplate,
     icon: client.icon,
+    optionFields: localOptionFields,
     ...(fixedCommand ? { detect: () => detectCommand(fixedCommand, host) } : {}),
     // ACP lists a client's models only in the answer to session/new, so this opens a throwaway session.
     ...(fixedCommand ? { command: commandText([client.command, ...client.args]) } : { requiresCommand: true }),
@@ -814,72 +892,7 @@ export function acpAdapter(host: AcpHost, client: AcpClient): Adapter {
       : {}),
     async options(_fresh, key, env): Promise<ConfigField[]> {
       if (!fixedCommand) {
-        const commandField: ConfigField = {
-          key: 'command',
-          label: { default: '启动命令', translations: { zh: '启动命令', en: 'Launch command' } },
-          description: {
-            default: '启动这个 ACP 客户端的完整命令行，例如 goose acp 或 /opt/bin/my-acp --stdio。',
-            translations: {
-              zh: '启动这个 ACP 客户端的完整命令行，例如 goose acp 或 /opt/bin/my-acp --stdio。',
-              en: 'Full command line to start this ACP client, such as goose acp or /opt/bin/my-acp --stdio.',
-            },
-          },
-          kind: 'string',
-          required: true,
-        };
-        const modelField: ConfigField = {
-          key: 'model',
-          label: { default: '模型', translations: { zh: '模型', en: 'Model' } },
-          description: {
-            default: '留空使用客户端默认模型，或直接填写模型 ID。',
-            translations: {
-              zh: '留空使用客户端默认模型，或直接填写模型 ID。',
-              en: 'Leave blank for the client default, or enter a model ID directly.',
-            },
-          },
-          kind: 'string',
-          default: '',
-        };
-        const appendField: ConfigField = {
-          key: 'append',
-          label: { default: '支持回合中追加', translations: { zh: '支持回合中追加', en: 'Supports appending during a turn' } },
-          description: {
-            default: '实测确认回合进行中再发 prompt 会并入当前轮时才开启。',
-            translations: {
-              zh: '实测确认回合进行中再发 prompt 会并入当前轮时才开启。',
-              en: 'Enable only after verifying that prompts sent during a turn join the current turn.',
-            },
-          },
-          kind: 'boolean',
-          default: false,
-        };
-        const cacheField: ConfigField = {
-          key: 'inputExcludesCache',
-          label: { default: 'inputTokens 不含缓存', translations: { zh: 'inputTokens 不含缓存', en: 'inputTokens excludes cache' } },
-          description: {
-            default: '仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。',
-            translations: {
-              zh: '仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。',
-              en: 'Enable only when the client’s reported inputTokens exclude cache reads and writes.',
-            },
-          },
-          kind: 'boolean',
-          default: false,
-        };
-        const thoughtField: ConfigField = {
-          key: 'outputExcludesThought',
-          label: { default: 'outputTokens 不含思考', translations: { zh: 'outputTokens 不含思考', en: 'outputTokens excludes thinking' } },
-          description: {
-            default: '仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。',
-            translations: {
-              zh: '仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。',
-              en: 'Enable only when the client’s reported outputTokens exclude thoughtTokens.',
-            },
-          },
-          kind: 'boolean',
-          default: false,
-        };
-        return [commandField, modelField, contextWindowOption(false), appendField, cacheField, thoughtField];
+        return genericOptionFields.map((field) => ({ ...field }));
       }
       if (!key || !client.keys) {
         const window = contextWindowOption(false);

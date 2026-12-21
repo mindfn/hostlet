@@ -96,7 +96,7 @@ test('members.save patches existing agent and plugin members by id without losin
     name: 'Pat',
     handle: 'pat',
     adapter: 'echo',
-    options: { model: 'echo-v2', effort: 'high' },
+    options: { model: 'echo-v2', contextWindow: '128000' },
     env: { CUSTOM_FLAG: '1' },
     key: apiKey,
     color: { primary: '#336699' },

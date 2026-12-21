@@ -260,7 +260,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     const a2a = host.runtime.get('a2a');
     a2a.hold(true);
     const exposed = new Map(entry.ops().ops.filter((op) => op.sdk).map((op) => [op.name, op]));
-    assert.equal(exposed.size, 27);
+    assert.equal(exposed.size, 28);
     const inProcess = sdk.createClient(entry);
     const overHttp = sdk.createClient({ url: host.url, headers: { 'x-client': 'sdk-test' } });
     for (const [mode, client] of [['in-process', inProcess], ['HTTP', overHttp]] as const) {
@@ -299,6 +299,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       const [change] = await call<{ id: string }[]>('topics.log', { limit: 1 });
       assert.deepEqual(await call('topics.undo', { id: change!.id }), { ok: true });
       await call('members.list');
+      await call('members.get', { id: ann.id });
       await call('members.owner');
       const { paths } = await call<{ paths: Record<string, string> }>('host.status');
       assert.equal(paths.codeRoot, project);

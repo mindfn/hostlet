@@ -137,10 +137,16 @@ test('adapter options expose unified fields and member env stores only raw templ
 
   const preserved = await saveMember(host, { ...member, name: 'Envy renamed' });
   assert.deepEqual(preserved.env, member.env);
-  const cleared = await saveMember(host, { ...preserved, env: {} });
-  assert.equal(cleared.env, undefined);
-  const withNull = await saveMember(host, { ...member, env: null });
-  assert.equal(withNull.env, undefined);
+  const emptyPatch = await saveMember(host, { id: preserved.id, env: {} });
+  assert.deepEqual(emptyPatch.env, member.env);
+  const removedOne = await saveMember(host, { id: preserved.id, env: { PROCESS_SECRET: null } });
+  assert.deepEqual(removedOne.env, { REGISTRY_SECRET: '${env-dynamic.token}' });
+  const clearedByKey = await saveMember(host, { id: preserved.id, env: { REGISTRY_SECRET: null } });
+  assert.equal(clearedByKey.env, undefined);
+  const withNull = await saveMember(host, { id: member.id, env: member.env });
+  assert.deepEqual(withNull.env, member.env);
+  const clearedAll = await saveMember(host, { id: member.id, env: null });
+  assert.equal(clearedAll.env, undefined);
 });
 
 test('member env resolves registry and process secrets, restarts idle live clients, and redacts failures', async (t) => {

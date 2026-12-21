@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, statfs } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { removePath } from '#platform';
-import type { AccountStorageEntry, StorageCategory, TopicCleanupEntry } from '../sdk/contracts.ts';
-import { measureEntry } from './disk-usage.ts';
+import type { AccountStorageEntry, StorageCategory, TopicCleanupEntry, TopicScanResult } from '../sdk/contracts.ts';
+import { measureEntry, measurePath } from './disk-usage.ts';
 import type { Home } from './home.ts';
 import type { Topic } from './types.ts';
 
@@ -38,80 +38,21 @@ export function cleanupPreview(entries: readonly CleanupEntry[]): Reclaimable {
   return { ...total, units: entries.length, revision: createHash('sha256').update(JSON.stringify(identities)).digest('hex') };
 }
 
+const IGNORABLE_FS_CODES = new Set(['ENOENT', 'ENOTDIR', 'EPERM', 'EACCES', 'EBUSY']);
+
 async function ifPresent<T>(read: Promise<T>): Promise<T | undefined> {
   try {
     return await read;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    if (code && IGNORABLE_FS_CODES.has(code)) return;
     throw error;
   }
 }
 
-async function* childPaths(path: string) {
-  for (const name of (await ifPresent(readdir(path)) ?? []).sort()) {
-    yield { name, path: join(path, name) };
-  }
-}
-
-const STAT_BATCH = 32;
-const YIELD_EVERY_MS = 4;
-
-export interface StorageInventoryOptions {
-  /** Stop the scan promptly when the enclosing single-flight pass times out. */
-  signal?: AbortSignal;
-  /** Optional wrapper to time or span sub-phases (`globalAreas`, `topics`, `disks`). */
-  trace?: <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
-}
-
-/** Count regular file lengths asynchronously. Skips links, excluded root, and subtrees already measured by cleanup candidates. */
-async function fileUsage(root: string, excluded?: string, covered?: ReadonlyMap<string, Usage>, signal?: AbortSignal): Promise<Usage> {
-  signal?.throwIfAborted();
-  if (root === excluded) return empty();
-  const knownRoot = covered?.get(root);
-  if (knownRoot) return { ...knownRoot };
-  const info = await ifPresent(lstat(root));
-  if (info?.isFile()) return { files: 1, bytes: info.size };
-  const total = empty();
-  if (!info?.isDirectory()) return total;
-  const queue: string[] = [root];
-  let lastYield = performance.now();
-  const maybeYield = async () => {
-    if (performance.now() - lastYield >= YIELD_EVERY_MS) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      lastYield = performance.now();
-    }
-  };
-  while (queue.length) {
-    signal?.throwIfAborted();
-    const current = queue.pop()!;
-    const entries = await ifPresent(readdir(current, { withFileTypes: true })) ?? [];
-    const regular: string[] = [];
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const child = join(current, entry.name);
-      if (child === excluded) continue;
-      const known = covered?.get(child);
-      if (known) {
-        add(total, known);
-        continue;
-      }
-      if (entry.isDirectory()) queue.push(child);
-      else if (entry.isFile()) regular.push(child);
-    }
-    for (let i = 0; i < regular.length; i += STAT_BATCH) {
-      signal?.throwIfAborted();
-      const stats = await Promise.all(regular.slice(i, i + STAT_BATCH).map((file) => ifPresent(lstat(file))));
-      for (const st of stats) {
-        if (st?.isFile()) {
-          total.files += 1;
-          total.bytes += st.size;
-        }
-      }
-      await maybeYield();
-    }
-  }
-  return total;
+async function childPaths(path: string): Promise<{ name: string; path: string }[]> {
+  const names = (await ifPresent(readdir(path)) ?? []).sort();
+  return names.map((name) => ({ name, path: join(path, name) }));
 }
 
 /** Content categories shown in Storage: images, rich media (audio/video), and files (including scratch directories). */
@@ -125,14 +66,12 @@ export function topicCleanupPreview(entries: readonly TopicCleanupEntry[]): Recl
   })));
 }
 
-async function topicUsage(topic: Topic, titles: ReadonlyMap<string, Topic>, candidates: readonly TopicCleanupEntry[], signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  // Reuse already-measured candidate subtrees so 100k-file directories in tmp/ are never traversed twice.
-  const covered = new Map<string, Usage>();
-  for (const entry of candidates) {
-    covered.set(join(topic.dir, entry.path), { files: entry.files, bytes: entry.bytes });
-  }
-  const usage = await fileUsage(topic.dir, undefined, covered, signal);
+export function buildTopicStorageRow(
+  topic: Topic,
+  titles: ReadonlyMap<string, Topic>,
+  usage: Usage,
+  candidates: readonly TopicCleanupEntry[],
+) {
   const byCategory = Map.groupBy(candidates, (entry) => entry.category);
   const categories = Object.fromEntries(
     storageCategories.map((cat) => [cat, topicCleanupPreview(byCategory.get(cat) ?? [])]),
@@ -152,6 +91,23 @@ async function topicUsage(topic: Topic, titles: ReadonlyMap<string, Topic>, cand
   return { id, title, parentId, path, archived: archivedAt !== null, deleted: deletedAt !== null, lastActiveAt, usage, reclaimable, categories, items };
 }
 
+export type TopicStorageRow = ReturnType<typeof buildTopicStorageRow>;
+
+export interface StorageInventoryOptions {
+  /** Stop the scan promptly when the enclosing single-flight pass times out. */
+  signal?: AbortSignal;
+  /** Optional wrapper to time or span sub-phases (`topics`, `accounts`, `globalAreas`, `disks`). */
+  trace?: <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
+  /** Single-pass topic scanner (`storage.topicResources.scan`). When omitted, topic usage is measured with no candidates. */
+  scanTopics?: (topicIds: readonly string[], options: { signal?: AbortSignal; onTopic?: (result: TopicScanResult) => void }) => Promise<TopicScanResult[]>;
+  /** Account directory scanner (`storage.accounts.inventory`). When omitted, returns `[]`. */
+  scanAccounts?: (signal?: AbortSignal, onAccount?: (entry: AccountStorageEntry) => void) => Promise<AccountStorageEntry[]>;
+  /** Called as each topic finishes scanning. */
+  onTopic?: (row: TopicStorageRow) => void;
+  /** Called as each account finishes scanning. */
+  onAccount?: (entry: AccountStorageEntry) => void;
+}
+
 /** One backup snapshot: each top-level entry of `<home>/backups/`, measured whole. */
 export interface BackupSnapshot {
   name: string;
@@ -164,24 +120,36 @@ export interface BackupSnapshot {
 
 const snapshotName = (name: string) => !!name && name !== '.' && name !== '..' && !/[/\\]/.test(name);
 
-/** The snapshots under `<home>/backups/`. A linked backups folder or a linked entry is never followed. */
-export async function backupSnapshots(home: Home, signal?: AbortSignal): Promise<BackupSnapshot[]> {
+async function scanBackups(home: Home, signal?: AbortSignal): Promise<{ usage: Usage; items: BackupSnapshot[] }> {
   signal?.throwIfAborted();
   const root = home.path('backups');
-  if (!(await ifPresent(lstat(root)))?.isDirectory()) return [];
-  const out: BackupSnapshot[] = [];
-  for await (const { name, path } of childPaths(root)) {
-    signal?.throwIfAborted();
-    if (path === home.topicsDir) continue;
-    const measured = await measureEntry(path, signal);
-    if (measured) out.push({ name, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version: measured.version });
+  if (!(await ifPresent(lstat(root)))?.isDirectory()) return { usage: empty(), items: [] };
+  const entries = (await childPaths(root)).filter((entry) => entry.path !== home.topicsDir);
+  const measuredList = await Promise.all(entries.map(async ({ name, path }) => ({
+    name,
+    measured: await measureEntry(path, signal),
+  })));
+  const usage = empty();
+  const items: BackupSnapshot[] = [];
+  for (const { name, measured } of measuredList) {
+    if (!measured) continue;
+    add(usage, measured);
+    // Unreadable entries still count toward total backup usage, but are never offered as cleanable snapshots.
+    if (measured.unreadable) continue;
+    items.push({ name, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version: measured.version });
   }
-  return out.sort((a, b) => b.modifiedAt - a.modifiedAt || a.name.localeCompare(b.name));
+  items.sort((a, b) => b.modifiedAt - a.modifiedAt || a.name.localeCompare(b.name));
+  return { usage, items };
+}
+
+/** The snapshots under `<home>/backups/`. A linked backups folder or a linked entry is never followed. */
+export async function backupSnapshots(home: Home, signal?: AbortSignal): Promise<BackupSnapshot[]> {
+  return (await scanBackups(home, signal)).items;
 }
 
 /**
  * Remove the confirmed snapshots after measuring each one again. Undefined (nothing removed) when any of them is
- * gone, became a link or changed in any way since the owner saw it.
+ * gone, became a link, became unreadable, or changed in any way since the owner saw it.
  */
 export async function cleanBackups(
   home: Home,
@@ -203,7 +171,7 @@ export async function cleanBackups(
     const path = join(root, name);
     if (path === home.topicsDir) return;
     const measured = await measureEntry(path);
-    if (measured?.version !== version) return;
+    if (!measured || measured.unreadable || measured.version !== version) return;
     current.push({ name, path, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version });
   }
   options?.onPlan?.({
@@ -221,7 +189,8 @@ export async function cleanBackups(
       await removePath(snapshot.path, {
         recursive: snapshot.isDir, force: snapshot.isDir,
         prepare: async () => {
-          if ((await measureEntry(snapshot.path))?.version !== snapshot.version) throw new Error('backup snapshot changed');
+          const measured = await measureEntry(snapshot.path);
+          if (!measured || measured.unreadable || measured.version !== snapshot.version) throw new Error('backup snapshot changed');
         },
       });
       removed += 1;
@@ -238,47 +207,53 @@ export async function cleanBackups(
 
 const DATABASES: Record<string, string> = Object.fromEntries(['hostlet.db', 'data.db'].flatMap((db) => ['', '-wal', '-shm'].map((tail) => [db + tail, db])));
 
-async function globalAreas(home: Home, accounts: readonly AccountStorageEntry[], signal?: AbortSignal) {
-  const areas: (Usage & { path: string })[] = [];
-  const databases = new Map<string, Usage>();
-  const addArea = async (key: string, path: string, covered?: ReadonlyMap<string, Usage>) => areas.push({ path: key, ...await fileUsage(path, home.topicsDir, covered, signal) });
+async function scanGlobalAreas(home: Home, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const skipTopics = new Set([home.topicsDir]);
+  const entries = (await childPaths(home.root)).filter((entry) => entry.path !== home.topicsDir);
   let backups: BackupSnapshot[] = [];
-  for await (const { name, path } of childPaths(home.root)) {
+  let hasSecretsDir = false;
+  const dbRows: { db: string; usage: Usage }[] = [];
+
+  const buckets = await Promise.all(entries.map(async ({ name, path }): Promise<(Usage & { path: string })[]> => {
     signal?.throwIfAborted();
-    if (path === home.topicsDir) continue;
     const db = DATABASES[name];
     if (db) {
-      if (!databases.has(db)) databases.set(db, empty());
-      add(databases.get(db)!, await fileUsage(path, home.topicsDir, undefined, signal));
-      continue;
+      const usage = await measurePath(path, { skip: skipTopics, signal });
+      dbRows.push({ db, usage: { files: usage.files, bytes: usage.bytes } });
+      return [];
     }
     if (name === 'backups' && (await ifPresent(lstat(path)))?.isDirectory()) {
-      backups = await backupSnapshots(home, signal);
-      areas.push({ path: name, ...backups.reduce(add, empty()) });
-      continue;
+      const scanned = await scanBackups(home, signal);
+      backups = scanned.items;
+      return [{ path: name, ...scanned.usage }];
     }
     if (name === 'secrets' && (await ifPresent(lstat(path)))?.isDirectory()) {
-      // Client account directories are shown on their own; reuse counts already measured by storage.accounts.
+      hasSecretsDir = true;
+      // Client account directories are scanned in parallel by `storage.accounts` and merged once accounts finish.
       const accountsDir = join(path, 'accounts');
-      const coveredAccounts = new Map<string, Usage>();
-      for (const account of accounts) {
-        coveredAccounts.set(join(accountsDir, account.accountId), { files: account.files, bytes: account.bytes });
-      }
-      await addArea('secrets/accounts', accountsDir, coveredAccounts);
-      await addArea(name, path, new Map([[accountsDir, empty()]]));
-      continue;
+      const usage = await measurePath(path, { skip: new Set([home.topicsDir, accountsDir]), signal });
+      return [{ path: name, files: usage.files, bytes: usage.bytes }];
     }
     if (name === 'plugins' && (await ifPresent(lstat(path)))?.isDirectory()) {
-      for await (const entry of childPaths(path)) {
-        signal?.throwIfAborted();
-        if (entry.path !== home.topicsDir) await addArea(`plugins/${entry.name}`, entry.path);
-      }
-      continue;
+      const children = (await childPaths(path)).filter((entry) => entry.path !== home.topicsDir);
+      return Promise.all(children.map(async (entry) => {
+        const usage = await measurePath(entry.path, { skip: skipTopics, signal });
+        return { path: `plugins/${entry.name}`, files: usage.files, bytes: usage.bytes };
+      }));
     }
-    await addArea(name, path);
+    const usage = await measurePath(path, { skip: skipTopics, signal });
+    return [{ path: name, files: usage.files, bytes: usage.bytes }];
+  }));
+
+  const areas = buckets.flat();
+  const databases = new Map<string, Usage>();
+  for (const { db, usage } of dbRows) {
+    if (!databases.has(db)) databases.set(db, empty());
+    add(databases.get(db)!, usage);
   }
   for (const [db, usage] of databases) if (usage.files) areas.push({ path: db, ...usage });
-  return { areas, backups };
+  return { areas, backups, hasSecretsDir };
 }
 
 /**
@@ -307,8 +282,6 @@ export async function storageInventory(
   home: Home,
   all: Topic[],
   cleanup: ReadonlyMap<string, Reclaimable>,
-  candidates: readonly TopicCleanupEntry[],
-  accounts: readonly AccountStorageEntry[] = [],
   options?: StorageInventoryOptions,
 ) {
   const signal = options?.signal;
@@ -316,30 +289,74 @@ export async function storageInventory(
   signal?.throwIfAborted();
   const checkedAt = Date.now();
   const byId = new Map(all.map((topic) => [topic.id, topic]));
-  const byTopic = Map.groupBy(candidates, (entry) => entry.topicId);
-  const rows: Awaited<ReturnType<typeof topicUsage>>[] = new Array(all.length);
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < all.length) {
-      signal?.throwIfAborted();
-      const index = cursor++;
-      const topic = all[index]!;
-      rows[index] = await topicUsage(topic, byId, byTopic.get(topic.id) ?? [], signal);
-    }
-  };
-  const [{ areas, backups }, unregistered] = await Promise.all([
-    trace('globalAreas', () => globalAreas(home, accounts, signal)),
+
+  const [accounts, { areas, backups, hasSecretsDir }, { rows, unregistered }] = await Promise.all([
+    trace('accounts', async () => options?.scanAccounts ? await options.scanAccounts(signal, options.onAccount) : []),
+    trace('globalAreas', () => scanGlobalAreas(home, signal)),
     trace('topics', async () => {
-      await Promise.all(Array.from({ length: Math.min(4, all.length) }, worker));
       const registered = new Set(all.map((entry) => entry.dir));
-      const extra: Usage[] = [];
-      for await (const { path } of childPaths(home.topicsDir)) {
-        signal?.throwIfAborted();
-        if (!registered.has(path)) extra.push(await fileUsage(path, undefined, undefined, signal));
-      }
-      return extra;
+      const scanUnregistered = async () => {
+        const extra = (await childPaths(home.topicsDir)).filter((entry) => !registered.has(entry.path));
+        return Promise.all(extra.map(async ({ path }) => {
+          const usage = await measurePath(path, { signal });
+          return { files: usage.files, bytes: usage.bytes };
+        }));
+      };
+      const scanRegistered = async (): Promise<TopicStorageRow[]> => {
+        if (options?.scanTopics) {
+          const rowsById = new Map<string, TopicStorageRow>();
+          const scanned = await options.scanTopics(all.map(({ id }) => id), {
+            signal,
+            onTopic: (result) => {
+              const topic = byId.get(result.topicId);
+              if (!topic) return;
+              const row = buildTopicStorageRow(topic, byId, result.usage, result.candidates);
+              rowsById.set(topic.id, row);
+              options.onTopic?.(row);
+            },
+          });
+          for (const result of scanned) {
+            if (rowsById.has(result.topicId)) continue;
+            const topic = byId.get(result.topicId);
+            if (!topic) continue;
+            const row = buildTopicStorageRow(topic, byId, result.usage, result.candidates);
+            rowsById.set(topic.id, row);
+            options.onTopic?.(row);
+          }
+          return all.map((topic) => rowsById.get(topic.id) ?? buildTopicStorageRow(topic, byId, empty(), []));
+        }
+        const out: TopicStorageRow[] = new Array(all.length);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < all.length) {
+            signal?.throwIfAborted();
+            const index = cursor++;
+            const topic = all[index]!;
+            const usage = await measurePath(topic.dir, { signal });
+            const row = buildTopicStorageRow(topic, byId, { files: usage.files, bytes: usage.bytes }, []);
+            out[index] = row;
+            options?.onTopic?.(row);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(8, all.length) }, worker));
+        return out;
+      };
+      const [topicRows, extra] = await Promise.all([scanRegistered(), scanUnregistered()]);
+      return { rows: topicRows, unregistered: extra };
     }),
   ]);
+
+  if (hasSecretsDir) {
+    const accountsDir = home.path('secrets', 'accounts');
+    const skip = new Set([home.topicsDir, ...accounts.map((account) => join(accountsDir, account.accountId))]);
+    const stray = await measurePath(accountsDir, { skip, signal });
+    const accountsArea = accounts.reduce((total, entry) => add(total, entry), { files: stray.files, bytes: stray.bytes });
+    const row = { path: 'secrets/accounts', ...accountsArea };
+    const secretsIndex = areas.findIndex((area) => area.path === 'secrets');
+    if (secretsIndex >= 0) areas.splice(secretsIndex, 0, row);
+    else areas.push(row);
+  }
+
   rows.sort((a, b) => b.reclaimable.bytes - a.reclaimable.bytes || b.usage.bytes - a.usage.bytes || a.id.localeCompare(b.id));
   const topicsUsage = empty();
   unregistered.forEach((extra) => add(topicsUsage, extra));
