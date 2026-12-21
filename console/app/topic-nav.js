@@ -373,7 +373,9 @@ function hlNavRows(parent, extras = hlNavSelectedExtras()) {
   return rows;
 }
 function hlNavFollow() {
-  if (!HL.ready || S.space !== 'workspace' || hlNavHidden() || hlTopicFiltering()) return;
+  if (!HL.ready || S.space !== 'workspace' || hlTopicFiltering()) return;
+  /* Opening the drawer renders the shell, so the same onRender pass resumes pending branches. */
+  if (DRAWER_MEDIA.matches ? !S.navOpen : hlNavHidden()) return;
   const open = hlTopicFolds(), needed = new Map(), extras = hlNavSelectedExtras();
   const demand = function (page, more) {
     if (page.request || page.failed) return;
