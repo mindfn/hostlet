@@ -257,12 +257,30 @@ export function inventoryEntry({ topicId, resource, path, zone, category, isDir,
   return { topicId, resource, path, zone, category, isDir, files, bytes, modifiedAt, version };
 }
 
+/** Values that can change while removal waits between retries; functions are read again before each attempt. */
+type Refreshable<T> = T | (() => T);
+type RemovalPolicy = Omit<Policy, 'zones' | 'activeTmp' | 'mounted' | 'marks'> & {
+  activeTmp: Refreshable<boolean>;
+  mounted: Refreshable<readonly string[]>;
+  marks: Refreshable<RetentionMarks>;
+};
+
+function currentRemovalPolicy(policy: RemovalPolicy): Omit<Policy, 'zones'> {
+  return {
+    ...policy,
+    activeTmp: typeof policy.activeTmp === 'function' ? policy.activeTmp() : policy.activeTmp,
+    mounted: typeof policy.mounted === 'function' ? policy.mounted() : policy.mounted,
+    marks: typeof policy.marks === 'function' ? policy.marks() : policy.marks,
+  };
+}
+
 /** Verify one requested entry directly (without rescanning the whole topic) and remove it asynchronously. */
 export async function removeVerifiedTarget(
   topic: Topic,
   target: { resource: string; version: string },
-  policy: Omit<Policy, 'zones'>,
+  policy: RemovalPolicy,
 ): Promise<TopicCleanupEntry | undefined> {
+  const initial = currentRemovalPolicy(policy);
   if (topic.deletedAt !== null || topic.archivedAt !== null) return;
   const parsed = parseResource(target.resource);
   if (parsed?.kind !== 'topic' || parsed.topicId !== topic.id || !parsed.path) return;
@@ -273,23 +291,23 @@ export async function removeVerifiedTarget(
   let zone: Exclude<TopicResourceZone, 'artifacts'>;
   if (top === 'attachments') zone = 'attachments';
   else if (top === 'tmp') {
-    if (policy.activeTmp) return;
+    if (initial.activeTmp) return;
     zone = 'tmp';
   } else {
-    const records = policy.records ?? coreRecords;
+    const records = initial.records ?? coreRecords;
     if (isRecordName(top, records)) return;
     zone = 'other';
   }
   const resource = topicPathResource(topic.id, path);
   if (resource !== target.resource) return;
-  if (resourceRetention(resource, policy.marks).protected) return;
-  if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), policy.marks).protected) return;
+  if (resourceRetention(resource, initial.marks).protected) return;
+  if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), initial.marks).protected) return;
   let base: string;
   try { base = await realpath(topic.dir); }
   catch (error) { if (disappeared(error)) return; throw error; }
   const file = join(base, path);
   if (relativeFile(base, file) === undefined || file === base) return;
-  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+  const mounted = initial.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
   if (zone === 'tmp' && mounted.some((root) => relativeFile(root, file) !== undefined)) return;
 
   const latest = await fileStat(file);
@@ -300,32 +318,37 @@ export async function removeVerifiedTarget(
   if (real !== file) return;
 
   const stale = new Error('cleanup target changed');
-  /** Re-verify the keep rules, target version, its path and any checkout at or below it before each attempt. */
+  /** Re-verify the current keep rules, target version, its path and any checkout at or below it before each attempt. */
   const unchanged = async () => {
     if (topic.deletedAt !== null || topic.archivedAt !== null) return false;
-    if (resourceRetention(resource, policy.marks).protected) return false;
-    if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), policy.marks).protected) return false;
+    const current = currentRemovalPolicy(policy);
+    const marks = current.marks;
+    if (zone === 'tmp' && current.activeTmp) return false;
+    if (resourceRetention(resource, marks).protected) return false;
+    if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), marks).protected) return false;
+    const mounted = current.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+    if (zone === 'tmp' && mounted.some((root) => relativeFile(root, file) !== undefined)) return false;
     if (latest.isDirectory()) {
-      if (zone === 'attachments' || hasProtectedDescendant(resource, policy.marks)) return false;
+      if (zone === 'attachments' || hasProtectedDescendant(resource, marks)) return false;
       if (zone === 'tmp' && mounted.some((root) => relativeFile(file, root) !== undefined)) return false;
     }
-    const current = await fileStat(file);
-    if (!current) return false;
+    const stat = await fileStat(file);
+    if (!stat) return false;
     let real: string;
     try { real = await realpath(file); }
     catch (error) { if (disappeared(error)) return false; throw error; }
     if (real !== file) return false;
     if (latest.isDirectory()) {
-      if (!current.isDirectory()) return false;
-      const measured = await measureUnit(file, current, { stopAtMarker: true });
+      if (!stat.isDirectory()) return false;
+      const measured = await measureUnit(file, stat, { stopAtMarker: true });
       if (measured.gitAny || await insideCheckout(base, file)) return false;
-      return dirVersion(current, measured.files, measured.bytes, measured.newest) === target.version;
+      return dirVersion(stat, measured.files, measured.bytes, measured.newest) === target.version;
     }
-    return current.isFile() && fileVersion(current) === target.version && !(await insideCheckout(base, file));
+    return stat.isFile() && fileVersion(stat) === target.version && !(await insideCheckout(base, file));
   };
   if (latest.isDirectory()) {
     if (zone === 'attachments') return;
-    if (hasProtectedDescendant(resource, policy.marks)) return;
+    if (hasProtectedDescendant(resource, initial.marks)) return;
     if (zone === 'tmp' && mounted.some((root) => relativeFile(file, root) !== undefined)) return;
     // Match the scanned directory identity (dev, ino, mtime) and reuse its measured file/byte counts.
     const parts = target.version.split(':');

@@ -12,7 +12,7 @@ import { accountUsage, cleanAccount } from '../src/plugins/keys/account-storage.
 import type { AccountStorageItem } from '../src/sdk/contracts.ts';
 import { cleanupCandidates, removeVerifiedTarget } from '../src/plugins/works/retention.ts';
 import { fileVersion } from '../src/sdk/index.ts';
-import { testDirectory } from './helpers.ts';
+import { testDirectory, testHost } from './helpers.ts';
 
 test('cleanup keeps an attachment that changed while a Windows removal retry waited', async () => {
   const root = realpathSync(testDirectory('cleanup-retry-'));
@@ -50,6 +50,7 @@ test('cleanup keeps an attachment that changed while a Windows removal retry wai
 });
 
 const removedCount = (result: unknown) => {
+  if (Array.isArray(result)) return result.length;
   if (!result || typeof result !== 'object' || !('removed' in result)) return 0;
   const removed = (result as { removed?: unknown }).removed;
   return Array.isArray(removed) ? removed.length : Number(removed ?? 0);
@@ -83,6 +84,38 @@ async function removalWhileBusy<T>(path: string, clean: () => Promise<T>, update
   }
 }
 
+for (const kind of ['attachment', 'tmp directory'] as const) {
+  test(`cleanup keeps a ${kind} retained while a Windows removal retry waits`, async (test) => {
+    const fixture = await testHost();
+    test.after(() => fixture.close());
+    const topic = fixture.topics.create({ title: 'Keep during cleanup' });
+    const parent = kind === 'tmp directory' ? 'tmp/folder' : 'attachments';
+    const dir = join(realpathSync(topic.dir), parent);
+    const file = join(dir, 'sample.txt');
+    const target = kind === 'tmp directory' ? dir : file;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, 'draft');
+    const resources = fixture.host.runtime.get('storage.topicResources')!;
+    const entry = fixture.host.runtime.get('entry');
+    const item = (await resources.candidates([topic.id]))
+      .find((candidate) => candidate.path === (kind === 'tmp directory' ? 'tmp/folder' : 'attachments/sample.txt'));
+    assert.ok(item);
+    const retained = topicPathResource(topic.id, kind === 'tmp directory' ? 'tmp/folder/sample.txt' : 'attachments/sample.txt');
+    let reply: { retained?: boolean; protected?: boolean } | undefined;
+    const progress: string[] = [];
+    const { result } = await removalWhileBusy(target, () => resources.clean(topic.id, [item], {
+      onProgress: (step) => progress.push(step.outcome),
+    }), async () => {
+      reply = await entry.invoke('files.retain', { id: topic.id, resource: retained, on: true }, {}) as typeof reply;
+    });
+    assert.equal(reply?.retained, true);
+    assert.equal(reply?.protected, true);
+    assert.equal(removedCount(result), 0);
+    assert.deepEqual(progress, ['skipped']);
+    assert.equal(readFileSync(file, 'utf8'), 'draft');
+  });
+}
+
 for (const area of ['backups', 'accounts'] as const) for (const mode of ['file', 'new child', 'modified child'] as const) {
   test(`${area} cleanup keeps the changed ${mode} during a Windows removal retry`, async () => {
     const dir = realpathSync(testDirectory(`cleanup-${area}-`));
@@ -109,6 +142,27 @@ for (const area of ['backups', 'accounts'] as const) for (const mode of ['file',
     assert.equal(readFileSync(changed, 'utf8'), 'new data');
   });
 }
+
+test('manual cache cleanup keeps an item refreshed while an earlier item is checked', async () => {
+  const storage = openStorage(realpathSync(testDirectory('cleanup-cache-refresh-')));
+  storage.configure(() => ({ cacheIdleDays: 1, logKeepDays: 0 }));
+  const first = storage.cacheFile<string>('first', 'a');
+  const second = storage.cacheFile<string>('second', 'b');
+  await first.refresh(async () => 'old');
+  await second.refresh(async () => 'old');
+  const old = new Date(Date.now() - 3 * 86400000);
+  const names = readdirSync(storage.paths.cache);
+  for (const name of names) utimesSync(join(storage.paths.cache, name), old, old);
+  // Reclaimable order is readdir order: refresh the second item while the first is measured.
+  const refreshed = names[1]!.includes('second') ? second : first;
+  const { revision } = storage.cleanupPreviews().get('cache')!;
+  const ongoing = storage.clean('cache', revision!);
+  const wrote = await refreshed.refresh(async () => 'new data');
+  const result = await ongoing;
+  assert.equal(wrote, 'new data');
+  assert.equal(refreshed.read(), 'new data');
+  assert.equal(result.removed.length, 1);
+});
 
 test('a refreshed cache stays after a busy manual cleanup waits on Windows retry', async () => {
   const storage = openStorage(realpathSync(testDirectory('cleanup-cache-')));

@@ -941,8 +941,9 @@ export default function worksPlugin(home: Home): Plugin {
           if (options?.signal?.aborted) return [];
           const kept = await records();
           const topic = writable(id);
-          const book = bookOf(topic), mounted = mountedRoots();
-          const policy = { marks: book, mounted, records: kept, activeTmp: activeTmp(topic.id) };
+          const policy = {
+            marks: () => bookOf(topic), mounted: () => mountedRoots(), records: kept, activeTmp: () => activeTmp(topic.id),
+          };
           const removed: TopicCleanupEntry[] = [];
           for (const target of entries) {
             if (options?.signal?.aborted) break;
