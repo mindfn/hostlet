@@ -295,6 +295,13 @@ async function smoke() {
   await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
   const otherUrl = `http://127.0.0.1:${other.address().port}/`;
   await new Promise((resolve) => mainWindow.webContents.once('did-finish-load', resolve));
+  // The console may reload itself once while its first screen loads (slow machines, e.g. an emulated VM): wait until
+  // the loaded page is the console, with its scripts run, before checking anything from it.
+  for (let i = 0; i < 240; i++) {
+    const ready = await mainWindow.webContents.executeJavaScript("document.readyState === 'complete' && typeof webLocalConsole === 'function'").catch(() => false);
+    if (ready) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
   const result = await mainWindow.webContents.executeJavaScript(`(async () => {
     const json = { 'content-type': 'application/json' };
     const about = await fetch('/api/openapi.json').then((r) => r.status);
