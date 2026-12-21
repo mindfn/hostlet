@@ -51,7 +51,7 @@ export interface ReplaceFileOptions extends AsyncRetryTiming {
 
 export interface RenamePathOptions extends AsyncRetryTiming {
   rename?: (from: string, to: string) => void;
-  /** Re-verify caller preconditions before every attempt; throwing stops retries. */
+  /** Re-verify caller preconditions synchronously before every attempt; throwing stops retries. */
   prepare?: () => void;
 }
 
@@ -59,8 +59,8 @@ export interface RemovePathOptions extends AsyncRetryTiming {
   recursive?: boolean;
   force?: boolean;
   remove?: (path: string, options: { recursive: boolean; force: boolean }) => Promise<void>;
-  /** Re-verify caller preconditions before every attempt; throwing stops retries. */
-  prepare?: () => void;
+  /** Re-verify caller preconditions before every attempt; async checks are awaited; throwing or rejecting stops retries. */
+  prepare?: () => void | Promise<void>;
 }
 
 export interface RenamePathSyncOptions extends SyncRetryTiming {
@@ -82,12 +82,13 @@ const retryable = (error: unknown, codes: ReadonlySet<string>) => {
   return !!code && codes.has(code);
 };
 
-async function retryAsync<T>(attempt: () => T | Promise<T>, prepare: (() => void) | undefined,
+async function retryAsync<T>(attempt: () => T | Promise<T>, prepare: (() => void | Promise<void>) | undefined,
   options: AsyncRetryTiming, codes: ReadonlySet<string>): Promise<T> {
   const delays = retryDelays(options.platform, options.delays);
   const sleep = options.sleep ?? defaultSleep;
   for (let index = 0; ; index++) {
-    prepare?.();
+    const pending = prepare?.();
+    if (pending) await pending;
     try {
       return await attempt();
     } catch (error) {
@@ -142,7 +143,10 @@ export async function renamePath(from: string, to: string, options: RenamePathOp
   await retryAsync(() => rename(from, to), options.prepare, options, RETRYABLE_RENAME_CODES);
 }
 
-/** Remove a file or directory with the same transient-lock retry policy as `renamePath`; `prepare` re-verifies before each attempt. */
+/**
+ * Remove a file or directory with the same transient-lock retry policy as `renamePath`.
+ * `prepare` re-verifies preconditions before each attempt and may await async scans; a throw or rejection stops retries.
+ */
 export async function removePath(path: string, options: RemovePathOptions = {}): Promise<void> {
   const flags = { recursive: options.recursive ?? false, force: options.force ?? false };
   const remove = options.remove ?? ((target, rmOptions) => fsRm(target, rmOptions));

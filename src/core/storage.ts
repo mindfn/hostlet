@@ -5,7 +5,7 @@ import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile, rem
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
-import { measureEntrySync } from './disk-usage.ts';
+import { measureEntry } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
@@ -228,8 +228,10 @@ export function openStorage(root: string) {
     try {
       await removePath(path, {
         recursive: kind === 'tmp', force: kind === 'tmp',
-        prepare: () => {
-          if (!version || refreshing.has(path) || measureEntrySync(path)?.version !== version) throw new Error('cleanup entry changed');
+        prepare: async () => {
+          if (!version) throw new Error('cleanup entry changed');
+          const current = await measureEntry(path);
+          if (refreshing.has(path) || current?.version !== version) throw new Error('cleanup entry changed');
         },
       });
       return true;
@@ -292,7 +294,10 @@ export function openStorage(root: string) {
       if (options?.signal?.aborted) return { removed: [], failed: [], cancelled: true };
       const { items, preview } = cleanupPlan(kind);
       if (preview.revision !== revision) throw storageChanged();
-      for (const item of items) item.version = measureEntrySync(item.path)?.version;
+      for (const item of items) {
+        if (options?.signal?.aborted) return { removed: [], failed: [], cancelled: true };
+        item.version = (await measureEntry(item.path))?.version;
+      }
       options?.onPlan?.({ units: items.length, files: preview.files, bytes: preview.bytes });
       const removed: string[] = [];
       const failed: string[] = [];

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -9,7 +10,7 @@ import { openStorage } from '../src/core/storage.ts';
 import { backupSnapshots, cleanBackups, type BackupSnapshot } from '../src/core/storage-inventory.ts';
 import { accountUsage, cleanAccount } from '../src/plugins/keys/account-storage.ts';
 import type { AccountStorageItem } from '../src/sdk/contracts.ts';
-import { removeVerifiedTarget } from '../src/plugins/works/retention.ts';
+import { cleanupCandidates, removeVerifiedTarget } from '../src/plugins/works/retention.ts';
 import { fileVersion } from '../src/sdk/index.ts';
 import { testDirectory } from './helpers.ts';
 
@@ -160,3 +161,34 @@ test('manual cache cleanup still removes the unchanged expired cache after a Win
   assert.equal(existsSync(path), false);
   assert.equal(cache.read(), undefined);
 });
+
+for (const asDirectory of [false, true]) {
+  test(`cleanup keeps a ${asDirectory ? 'directory' : 'file'} whose parent becomes a Git checkout during a Windows retry`, async () => {
+    const root = realpathSync(testDirectory('cleanup-git-'));
+    const topic = { id: 'top_fixture', dir: root, deletedAt: null, archivedAt: null } as Parameters<typeof cleanupCandidates>[0];
+    const parent = join(root, 'tmp', 'parent'), target = join(parent, 'target');
+    mkdirSync(asDirectory ? target : parent, { recursive: true });
+    const name = asDirectory ? 'target/note.txt' : 'target';
+    const file = join(parent, name);
+    writeFileSync(file, 'draft');
+    writeFileSync(join(parent, 'kept.txt'), 'sibling');
+    const policy = {
+      zones: ['tmp'] as const, activeTmp: false, mounted: [],
+      marks: { pinned: [], retained: [topicPathResource(topic.id, 'tmp/parent/kept.txt')] },
+    };
+    const [item] = await cleanupCandidates(topic, policy);
+    assert.equal(item?.file, target);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args],
+      { cwd: parent, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const { result, removed } = await removalWhileBusy(target, () => removeVerifiedTarget(topic, item!, policy), () => {
+      git('init', '-q');
+      git('add', name);
+    });
+    assert.equal(removed, 0);
+    assert.equal(result, undefined);
+    assert.equal(git('ls-files').trim(), name);
+    assert.ok(existsSync(file));
+    assert.equal(readFileSync(file, 'utf8'), 'draft');
+  });
+}

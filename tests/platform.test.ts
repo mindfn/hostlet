@@ -192,6 +192,28 @@ test('Windows path rename/remove retries transient locks with async and sync bac
   assert.equal(removeAttempts, 1);
   assert.equal(removePrepares, 2);
 
+  // Removal conditions can be re-measured asynchronously; the async revision stops retries just like a sync one.
+  const asyncChanged = new Error('async target changed');
+  let asyncPrepares = 0, asyncAttempts = 0;
+  await assert.rejects(() => removePath('file', {
+    platform: 'win32', delays: [1, 2], sleep: async () => {},
+    prepare: async () => {
+      await Promise.resolve();
+      if (++asyncPrepares === 2) throw asyncChanged;
+    },
+    remove: async () => { asyncAttempts++; throw errno('EBUSY'); },
+  }), (error) => error === asyncChanged);
+  assert.equal(asyncAttempts, 1);
+  assert.equal(asyncPrepares, 2);
+
+  let asyncRemoveAttempts = 0;
+  await removePath('file', {
+    platform: 'win32', delays: [1, 2], sleep: async () => {},
+    prepare: async () => { await Promise.resolve(); },
+    remove: async () => { if (++asyncRemoveAttempts === 1) throw errno('EBUSY'); },
+  });
+  assert.equal(asyncRemoveAttempts, 2);
+
   const syncSleeps: number[] = [];
   let syncRenames = 0;
   renamePathSync('from', 'to', {

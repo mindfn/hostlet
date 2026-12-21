@@ -1,7 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
-import { dirVersion, fileVersion, measureEntrySync, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
+import { dirVersion, fileVersion, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
 import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
@@ -300,6 +300,29 @@ export async function removeVerifiedTarget(
   if (real !== file) return;
 
   const stale = new Error('cleanup target changed');
+  /** Re-verify the keep rules, target version, its path and any checkout at or below it before each attempt. */
+  const unchanged = async () => {
+    if (topic.deletedAt !== null || topic.archivedAt !== null) return false;
+    if (resourceRetention(resource, policy.marks).protected) return false;
+    if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), policy.marks).protected) return false;
+    if (latest.isDirectory()) {
+      if (zone === 'attachments' || hasProtectedDescendant(resource, policy.marks)) return false;
+      if (zone === 'tmp' && mounted.some((root) => relativeFile(file, root) !== undefined)) return false;
+    }
+    const current = await fileStat(file);
+    if (!current) return false;
+    let real: string;
+    try { real = await realpath(file); }
+    catch (error) { if (disappeared(error)) return false; throw error; }
+    if (real !== file) return false;
+    if (latest.isDirectory()) {
+      if (!current.isDirectory()) return false;
+      const measured = await measureUnit(file, current, { stopAtMarker: true });
+      if (measured.gitAny || await insideCheckout(base, file)) return false;
+      return dirVersion(current, measured.files, measured.bytes, measured.newest) === target.version;
+    }
+    return current.isFile() && fileVersion(current) === target.version && !(await insideCheckout(base, file));
+  };
   if (latest.isDirectory()) {
     if (zone === 'attachments') return;
     if (hasProtectedDescendant(resource, policy.marks)) return;
@@ -310,12 +333,12 @@ export async function removeVerifiedTarget(
     const [dev, ino, mtimeMs, files, bytes, newest] = parts.slice(1).map(Number);
     if (latest.dev !== dev || latest.ino !== ino || latest.mtimeMs !== mtimeMs) return;
     // Git is judged last, after the slow walk, so a repository made around the target meanwhile still stops removal.
-    if ((await measureUnit(file, latest, { stopAtMarker: true })).gitAny || await isCheckout(file) || await insideCheckout(base, file)) return;
+    if ((await measureUnit(file, latest, { stopAtMarker: true })).gitAny || await insideCheckout(base, file)) return;
     try {
       await removePath(file, {
         recursive: true, force: true,
-        prepare: () => {
-          if (measureEntrySync(file)?.version !== target.version) throw stale;
+        prepare: async () => {
+          if (!await unchanged()) throw stale;
         },
       });
     } catch (error) {
@@ -333,8 +356,8 @@ export async function removeVerifiedTarget(
     if (await insideCheckout(base, file)) return;
     try {
       await removePath(file, {
-        prepare: () => {
-          if (measureEntrySync(file)?.version !== target.version) throw stale;
+        prepare: async () => {
+          if (!await unchanged()) throw stale;
         },
       });
     } catch (error) {
