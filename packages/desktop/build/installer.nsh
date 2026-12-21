@@ -3,6 +3,9 @@
 ; HKCU\Software\Hostlet\DataDir, which the app reads at start. A silent install takes /DATADIR=<path> or the default.
 ; Later moves go through Settings -> Storage, which migrates the data.
 
+; The uninstaller is built from the same scripts with BUILD_UNINSTALLER defined; none of this belongs there.
+!ifndef BUILD_UNINSTALLER
+
 !include FileFunc.nsh
 
 Var hostletDataDir
@@ -38,3 +41,5 @@ Var hostletDataDir
 !macro customInstall
   WriteRegStr HKCU "Software\Hostlet" "DataDir" $hostletDataDir
 !macroend
+
+!endif
