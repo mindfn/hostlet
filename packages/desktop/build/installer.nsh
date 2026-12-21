@@ -13,8 +13,6 @@
 ; This file comes before electron-builder's own includes, so it brings what it uses (both are include-guarded).
 !include LogicLib.nsh
 !include FileFunc.nsh
-!include TextFunc.nsh
-!include WordFunc.nsh
 
 Var hostletDataDir
 Var hostletProblem
@@ -87,44 +85,43 @@ Function hostletCheckDataDir
   FindClose $R4
 FunctionEnd
 
-; On a reinstall: $INSTDIR may not overlap the recorded folder, nor the folder its .env points at after a move.
+; The program folder: /D can still point it anywhere, and the uninstaller deletes it whole. It must be empty (or not
+; there yet) or an earlier Hostlet program folder, and neither it nor any folder above it may hold a library
+; (hostlet.db or .hostlet.lock), wherever Settings has moved the data to. No .env is read: its value is UTF-8 and
+; escaped, which NSIS cannot read reliably.
 Function hostletCheckProgramFolder
-  StrCpy $R0 $hostletDataDir
-  Call hostletOverlapsProgram
-  ${ConfigRead} "$hostletDataDir\.env" "HOSTLET_HOME=" $R0
-  ${IfNot} ${Errors}
-  ${AndIf} $R0 != ""
-    ; The host writes the value quoted and escaped when it has backslashes (HOSTLET_HOME="C:\\Data\\B"):
-    ; take off the quotes and undo the doubled backslashes before comparing.
-    StrCpy $R1 $R0 1
-    StrCpy $R2 $R0 "" -1
-    ${If} $R1 == $R2
-      ${If} $R1 == '"'
-      ${OrIf} $R1 == "'"
-        StrCpy $R0 $R0 -1 1
-      ${EndIf}
-    ${EndIf}
-    ${WordReplace} $R0 "\\" "\" "+" $R0
-    Call hostletOverlapsProgram
-  ${EndIf}
-FunctionEnd
-
-; Refuses when the folder in $R0 and $INSTDIR are the same or one holds the other.
-Function hostletOverlapsProgram
-  !insertmacro hostletTrim
-  StrCpy $R8 $R0
+  StrCpy $hostletProblem ""
   StrCpy $R0 $INSTDIR
   !insertmacro hostletTrim
-  StrCpy $R1 $R8
-  StrCpy $R2 $R0
-  Call hostletWithin
-  StrCpy $R7 $R3
-  StrCpy $R1 $R0
-  StrCpy $R2 $R8
-  Call hostletWithin
-  ${If} $R3 == 1
-  ${OrIf} $R7 == 1
-    StrCpy $hostletProblem "The program folder ($INSTDIR) cannot overlap Hostlet's data ($R8): uninstalling removes the program folder."
+  StrCpy $R8 $R0
+  ; Empty, or the program folder of an earlier install.
+  ${IfNot} ${FileExists} "$R8\Uninstall Hostlet.exe"
+    FindFirst $R4 $R5 "$R8\*"
+    ${DoWhile} $R5 != ""
+      ${If} $R5 != "."
+      ${AndIf} $R5 != ".."
+        StrCpy $hostletProblem "The program folder ($R8) already holds other files; uninstalling would remove them."
+        ${Break}
+      ${EndIf}
+      FindNext $R4 $R5
+    ${Loop}
+    FindClose $R4
+  ${EndIf}
+  ; No library in it or above it.
+  StrCpy $R9 $R8
+  ${DoWhile} $R9 != ""
+    ${If} ${FileExists} "$R9\hostlet.db"
+    ${OrIf} ${FileExists} "$R9\.hostlet.lock"
+      StrCpy $hostletProblem "The program folder ($R8) cannot be in Hostlet's data ($R9): uninstalling removes the program folder."
+      ${Break}
+    ${EndIf}
+    ${GetParent} $R9 $R6
+    ${If} $R6 == $R9
+      ${Break}
+    ${EndIf}
+    StrCpy $R9 $R6
+  ${Loop}
+  ${If} $hostletProblem != ""
     ${If} ${Silent}
       Call hostletRefuseSilently
     ${Else}
@@ -146,6 +143,8 @@ Function hostletRefuseSilently
 FunctionEnd
 
 !macro customInit
+  ; The program folder first (/D can point it anywhere): the uninstaller deletes it whole.
+  Call hostletCheckProgramFolder
   ; A folder recorded by an earlier install stays: no page, no check, no change.
   ReadRegStr $hostletDataDir HKCU "Software\Hostlet" "DataDir"
   ${GetParameters} $R0
@@ -158,8 +157,6 @@ FunctionEnd
       StrCpy $hostletProblem "Hostlet already keeps its data in $hostletDataDir; move it in Settings -> Storage instead of /DATADIR."
       Call hostletRefuseSilently
     ${EndIf}
-    ; The program folder (/D can still change it) may not land on the library, wherever Settings moved it to.
-    Call hostletCheckProgramFolder
   ${Else}
     StrCpy $hostletRecorded 0
     StrCpy $hostletDataDir "$APPDATA\Hostlet\home"
