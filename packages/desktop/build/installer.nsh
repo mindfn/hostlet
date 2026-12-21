@@ -135,10 +135,10 @@ Function hostletCheckDataDir
   FindClose $R4
 FunctionEnd
 
-; An install made before the build listed its files (no resources\program-files.txt) has an uninstaller that deletes
-; the program folder whole, and an upgrade runs that uninstaller before copying the new files. So for such an install
-; the old uninstaller is unregistered and the new files go over the old ones in place: anything a user moved into the
-; program folder stays (files only the old version had stay too, harmlessly).
+; An upgrade first runs the uninstaller recorded for the current install, on the folder it was installed in, whatever
+; /D says. A build from before the file list (no resources\program-files.txt next to its uninstaller; only test builds
+; were made that way) deletes that folder whole, data moved there included. Such an install is not upgraded and nothing
+; is changed: the user moves any data out in Settings, uninstalls it, then installs this build.
 ; (Inlined in customInit below: UNINSTALL_REGISTRY_KEY is defined by electron-builder's own includes, after this file.)
 
 ; Stop a silent install, leaving the reason where a script can read it (there is no page to show it on).
@@ -153,6 +153,28 @@ Function hostletRefuseSilently
 FunctionEnd
 
 !macro customInit
+  ; The uninstaller the upgrade would run, read the way electron-builder's uninstallOldVersion reads it.
+  ReadRegStr $R0 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+  !ifdef UNINSTALL_REGISTRY_KEY_2
+    ${If} $R0 == ""
+      ReadRegStr $R0 HKCU "${UNINSTALL_REGISTRY_KEY_2}" "UninstallString"
+    ${EndIf}
+  !endif
+  ${If} $R0 != ""
+    !insertmacro GetInQuotes $R1 $R0
+    ${If} ${FileExists} $R1
+      ${GetParent} $R1 $R2
+      ${IfNot} ${FileExists} "$R2\resources\program-files.txt"
+        StrCpy $hostletProblem "An earlier test build of Hostlet is installed in $R2, and upgrading would run its uninstaller, which deletes that folder whole. If you moved any data into it, move it out in Settings -> Storage and restart Hostlet. Then uninstall that build (your data folder is kept) and run this installer again."
+        ${If} ${Silent}
+          Call hostletRefuseSilently
+        ${Else}
+          MessageBox MB_OK|MB_ICONSTOP $hostletProblem
+          Quit
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ; The program folder (/D can point it anywhere) must be empty, an earlier Hostlet program folder (with its
   ; uninstaller), or the one recorded by the last install: an uninstall removes only the program's files, so data
   ; moved there stays, and installing again in the same place has to be allowed. Any other folder with files in it is
@@ -180,13 +202,6 @@ FunctionEnd
         Quit
       ${EndIf}
     ${EndIf}
-  ${EndIf}
-  ; Only an older install, whose uninstaller deletes the folder whole, needs retiring first.
-  ${If} ${FileExists} "$INSTDIR\Uninstall Hostlet.exe"
-  ${AndIfNot} ${FileExists} "$INSTDIR\resources\program-files.txt"
-    DeleteRegValue HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
-    DeleteRegValue HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
-    Delete "$INSTDIR\Uninstall Hostlet.exe"
   ${EndIf}
   ; A folder recorded by an earlier install stays: no page, no check, no change.
   ReadRegStr $hostletDataDir HKCU "Software\Hostlet" "DataDir"

@@ -1,6 +1,7 @@
 # Checks the Windows installer around data a user keeps in the program folder (Settings can move the data folder or
 # the topics folder there): upgrade and uninstall remove only the program's own files, a reinstall in the same place
-# is allowed, and an unrelated folder with files in it is refused. Runs as the current user on a throwaway machine.
+# is allowed, an unrelated folder with files in it is refused, and a refused install (a conflicting /DATADIR, or an
+# install whose uninstaller predates the file list) changes nothing. Runs as the current user on a throwaway machine.
 #   pwsh scripts/installer-check.ps1 dist\Hostlet-<version>-x64.exe
 param([Parameter(Mandatory)][string]$Installer)
 $ErrorActionPreference = 'Stop'
@@ -17,10 +18,13 @@ function Install([string[]]$a) {
 function Uninstall {
   $p = Start-Process (Join-Path $prog 'Uninstall Hostlet.exe') -ArgumentList '/S', '/currentuser' -PassThru
   $p.WaitForExit(300000) | Out-Null
-  # The uninstaller copies itself out and returns; the copy removes the files.
-  for ($i = 0; $i -lt 120 -and (Test-Path (Join-Path $prog 'Hostlet.exe')); $i++) { Start-Sleep 1 }
+  # The uninstaller copies itself out and returns; the copy removes the files, its own exe last.
+  for ($i = 0; $i -lt 180 -and (Test-Path (Join-Path $prog 'Uninstall Hostlet.exe')); $i++) { Start-Sleep 1 }
   Start-Sleep 3
 }
+$entryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+function Entry { (Get-ChildItem $entryKey | Where-Object { $_.GetValue('DisplayName') -like 'Hostlet*' } | ForEach-Object { $_.GetValue('UninstallString') }) -join '|' }
+function Untouched($entry) { $entry -and (Entry) -eq $entry -and (Test-Path (Join-Path $prog 'Uninstall Hostlet.exe')) -and (Test-Path (Join-Path $prog 'Hostlet.exe')) -and (Kept) }
 $topic = Join-Path $prog 'topics\top_kept\topic.json'
 $library = Join-Path $prog 'data\hostlet.db'
 function Keep { New-Item -ItemType Directory -Force (Split-Path $topic), (Split-Path $library) | Out-Null; Set-Content $topic 'kept topic'; Set-Content $library 'kept library' }
@@ -34,6 +38,19 @@ Keep
 Check 'upgrade' ((Install @('/S')) -eq 0)
 Check 'upgrade keeps topics and library in the program folder' (Kept)
 Check 'upgrade leaves the program in place' (Test-Path (Join-Path $prog 'Hostlet.exe'))
+
+$entry = Entry
+Check 'a different /DATADIR for the recorded install is refused' ((Install @('/S', "/DATADIR=$work\elsewhere")) -eq 2)
+Check 'that refusal changes nothing' (Untouched $entry)
+
+# An install from before the file list: its uninstaller, which an upgrade runs first, deletes the folder whole.
+$list = Join-Path $prog 'resources\program-files.txt'
+Rename-Item $list 'program-files.txt.aside'
+$empty = Join-Path $work 'empty'
+Check 'upgrading an install without the file list is refused' ((Install @('/S')) -eq 2)
+Check 'so is installing it elsewhere' ((Install @('/S', "/D=$empty")) -eq 2)
+Check 'those refusals change nothing' ((Untouched $entry) -and -not (Test-Path (Join-Path $empty 'Hostlet.exe')))
+Rename-Item "$list.aside" 'program-files.txt'
 
 Uninstall
 Check 'uninstall removes the program' (-not (Test-Path (Join-Path $prog 'Hostlet.exe')))
