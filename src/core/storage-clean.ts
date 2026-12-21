@@ -4,7 +4,7 @@ import { HttpError } from './entry.ts';
 import type { Home } from './home.ts';
 import { ljoin, ltext, type LText } from './i18n.ts';
 import type { Notices } from './notices.ts';
-import { cleanBackups, topicCleanupPreview, type Reclaimable, type storageInventory } from './storage-inventory.ts';
+import { cleanBackups, topicCleanupPreview, type BackupSnapshot, type Reclaimable, type StorageReport, type TopicStorageRow } from './storage-inventory.ts';
 import type { Topic } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 
@@ -53,7 +53,7 @@ declare module '../runtime/runtime.ts' {
   }
 }
 
-type InventoryReport = Awaited<ReturnType<typeof storageInventory>>;
+type InventoryReport = StorageReport;
 
 const CHANGED_MESSAGE = '可清理项已变化，请重新盘点后确认。';
 const BUSY_MESSAGE = '已有存储清理任务正在进行中。';
@@ -89,36 +89,55 @@ interface InventoryCache {
   accountNames: Map<string, string>;
 }
 
+function emptyCache(): InventoryCache {
+  return {
+    areas: new Map(),
+    topicCats: new Map(),
+    topicItems: new Map(),
+    backups: new Map(),
+    accountItems: new Map(),
+    accountNames: new Map(),
+  };
+}
+
+function addCacheKinds(target: InventoryCache, kinds: ReadonlyMap<string, Reclaimable> | Record<string, Reclaimable>) {
+  const entries = kinds instanceof Map ? kinds.entries() : Object.entries(kinds);
+  for (const [kind, info] of entries) {
+    if (info.revision) target.areas.set(`${kind}\n${info.revision}`, { units: info.units ?? info.files, files: info.files, bytes: info.bytes });
+  }
+}
+
+function addTopicToCache(target: InventoryCache, row: TopicStorageRow) {
+  for (const [cat, info] of Object.entries(row.categories) as [string, Reclaimable][]) {
+    if (info.revision) {
+      target.topicCats.set(`${row.id}\n${cat}\n${info.revision}`, { units: info.units ?? info.files, files: info.files, bytes: info.bytes });
+    }
+  }
+  for (const item of row.items) {
+    target.topicItems.set(`${row.id}\n${item.resource}\n${item.version}`, { units: 1, files: item.files, bytes: item.bytes });
+  }
+}
+
+function addBackupsToCache(target: InventoryCache, items: readonly BackupSnapshot[]) {
+  for (const snap of items) {
+    target.backups.set(`${snap.name}\n${snap.version}`, { units: 1, files: snap.files, bytes: snap.bytes });
+  }
+}
+
+function addAccountToCache(target: InventoryCache, account: AccountStorageEntry) {
+  target.accountNames.set(account.accountId, account.name);
+  for (const item of account.items) {
+    target.accountItems.set(`${account.accountId}\n${item.path}\n${item.version}`, { units: 1, files: item.files, bytes: item.bytes });
+  }
+}
+
 function indexInventory(report: InventoryReport): InventoryCache {
-  const areas = new Map<string, StorageCleanTotals>();
-  for (const [kind, info] of Object.entries(report.categories.cache.kinds) as [string, Reclaimable][]) {
-    if (info.revision) areas.set(`${kind}\n${info.revision}`, { units: info.units ?? info.files, files: info.files, bytes: info.bytes });
-  }
-  const topicCats = new Map<string, StorageCleanTotals>();
-  const topicItems = new Map<string, StorageCleanTotals>();
-  for (const row of report.topics) {
-    for (const [cat, info] of Object.entries(row.categories) as [string, Reclaimable][]) {
-      if (info.revision) {
-        topicCats.set(`${row.id}\n${cat}\n${info.revision}`, { units: info.units ?? info.files, files: info.files, bytes: info.bytes });
-      }
-    }
-    for (const item of row.items) {
-      topicItems.set(`${row.id}\n${item.resource}\n${item.version}`, { units: 1, files: item.files, bytes: item.bytes });
-    }
-  }
-  const backups = new Map<string, StorageCleanTotals>();
-  for (const snap of report.categories.backups.items) {
-    backups.set(`${snap.name}\n${snap.version}`, { units: 1, files: snap.files, bytes: snap.bytes });
-  }
-  const accountItems = new Map<string, StorageCleanTotals>();
-  const accountNames = new Map<string, string>();
-  for (const account of report.accounts as readonly AccountStorageEntry[]) {
-    accountNames.set(account.accountId, account.name);
-    for (const item of account.items) {
-      accountItems.set(`${account.accountId}\n${item.path}\n${item.version}`, { units: 1, files: item.files, bytes: item.bytes });
-    }
-  }
-  return { areas, topicCats, topicItems, backups, accountItems, accountNames };
+  const out = emptyCache();
+  addCacheKinds(out, report.categories.cache.kinds);
+  for (const row of report.topics) addTopicToCache(out, row);
+  addBackupsToCache(out, report.categories.backups.items);
+  for (const account of report.accounts as readonly AccountStorageEntry[]) addAccountToCache(out, account);
+  return out;
 }
 
 export interface StorageCleanDeps {
@@ -636,6 +655,18 @@ export function createStorageCleanManager(deps: StorageCleanDeps) {
   return {
     rememberInventory(report: InventoryReport) {
       cache = indexInventory(report);
+    },
+    rememberPartial(partial: {
+      cacheKinds?: ReadonlyMap<string, Reclaimable>;
+      backups?: readonly BackupSnapshot[];
+      topic?: TopicStorageRow;
+      account?: AccountStorageEntry;
+    }) {
+      cache ??= emptyCache();
+      if (partial.cacheKinds) addCacheKinds(cache, partial.cacheKinds);
+      if (partial.backups) addBackupsToCache(cache, partial.backups);
+      if (partial.topic) addTopicToCache(cache, partial.topic);
+      if (partial.account) addAccountToCache(cache, partial.account);
     },
     status(): StorageCleanJob | null {
       return latest ? cloneJob(latest) : null;

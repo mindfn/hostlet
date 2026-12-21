@@ -114,6 +114,20 @@ async function measureUnit(dir: string, stat: Stats, options?: MeasureTreeOption
 
 const disappeared = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
 const unreadable = (error: unknown) => ['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '');
+const CHILD_CONCURRENCY = 32;
+
+async function mapBounded<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!items.length) return;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      signal?.throwIfAborted();
+      await fn(items[cursor++]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
 async function fileStat(path: string): Promise<Stats | undefined> {
   try { return await lstat(path); }
   catch (error) { if (!disappeared(error) && !unreadable(error)) throw error; }
@@ -216,12 +230,12 @@ async function walkTopic(topic: Topic, policy: Policy, collectUsage: boolean): P
       return;
     }
     const entries = await directoryEntries(file);
-    await Promise.all(entries.map(async (entry) => {
+    await mapBounded(entries, CHILD_CONCURRENCY, async (entry) => {
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const child = path + '/' + entry.name;
       const st = await fileStat(join(base, child));
       if (st) await walkFiles(child, zone, st);
-    }));
+    }, policy.signal);
   }
 
   /** Collect unprotected whole-directory or single-file units under `tmp/` and `other`. */
@@ -275,18 +289,18 @@ async function walkTopic(topic: Topic, policy: Policy, collectUsage: boolean): P
       }
     }
     const entries = await directoryEntries(file);
-    await Promise.all(entries.map(async (entry) => {
+    await mapBounded(entries, CHILD_CONCURRENCY, async (entry) => {
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const child = path + '/' + entry.name;
       const st = await fileStat(join(base, child));
       if (st) await walkUnits(child, zone, st);
-    }));
+    }, policy.signal);
   }
 
   const records = policy.records ?? coreRecords;
   if (collectUsage) {
     const topEntries = await directoryEntries(base);
-    await Promise.all(topEntries.map(async (entry) => {
+    await mapBounded(topEntries, CHILD_CONCURRENCY, async (entry) => {
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const childPath = join(base, entry.name);
       const st = await fileStat(childPath);
@@ -307,12 +321,12 @@ async function walkTopic(topic: Topic, policy: Policy, collectUsage: boolean): P
           return;
         }
         const tmpEntries = await directoryEntries(childPath);
-        await Promise.all(tmpEntries.map(async (child) => {
+        await mapBounded(tmpEntries, CHILD_CONCURRENCY, async (child) => {
           if (child.isSymbolicLink() || (!child.isFile() && !child.isDirectory())) return;
           const rel = 'tmp/' + child.name;
           const childSt = await fileStat(join(base, rel));
           if (childSt) await walkUnits(rel, 'tmp', childSt);
-        }));
+        }, policy.signal);
         return;
       }
       if (isRecordName(entry.name, records)) {
@@ -320,18 +334,18 @@ async function walkTopic(topic: Topic, policy: Policy, collectUsage: boolean): P
         return;
       }
       await walkUnits(entry.name, 'other', st);
-    }));
+    }, policy.signal);
     return { usage, candidates: eligible };
   }
 
   for (const zone of policy.zones) {
     if (zone === 'other') {
       const entries = await directoryEntries(base);
-      await Promise.all(entries.map(async (entry) => {
+      await mapBounded(entries, CHILD_CONCURRENCY, async (entry) => {
         if ((folders as readonly string[]).includes(entry.name) || isRecordName(entry.name, records) || entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
         const st = await fileStat(join(base, entry.name));
         if (st) await walkUnits(entry.name, 'other', st);
-      }));
+      }, policy.signal);
       continue;
     }
     const root = join(base, zone);
@@ -344,12 +358,12 @@ async function walkTopic(topic: Topic, policy: Policy, collectUsage: boolean): P
       continue;
     }
     const entries = await directoryEntries(root);
-    await Promise.all(entries.map(async (entry) => {
+    await mapBounded(entries, CHILD_CONCURRENCY, async (entry) => {
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) return;
       const path = zone + '/' + entry.name;
       const st = await fileStat(join(base, path));
       if (st) await walkUnits(path, 'tmp', st);
-    }));
+    }, policy.signal);
   }
   return { usage, candidates: eligible };
 }

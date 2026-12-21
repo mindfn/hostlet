@@ -1048,7 +1048,17 @@
      "storageCleanStopping": "中止中…",
      "storageCleanDismiss": "关闭",
      "storageCleanStarted": "已开始后台清理，可在「存储空间」下查看进度或中止。",
-     "storageCleanBusy": "已有存储清理任务正在进行中"
+     "storageCleanBusy": "已有存储清理任务正在进行中",
+     "storageScanRunning": "正在盘点存储空间 · {0}%",
+     "storageScanProgressSub": "已盘点 {0}/{1} 个主题 · {2} 个账号 · 已发现 {3}",
+     "storageScanStop": "停止",
+     "storageScanStopping": "停止中…",
+     "storageScanCancelledTitle": "已停止盘点（仅显示已盘点部分）",
+     "storageScanFailedTitle": "存储盘点未完成",
+     "storageScanRetry": "重新盘点",
+     "storageCheckedAt": "盘点于 {0}",
+     "storageTopicsScanningSub": "盘点中（{0}/{1} 个主题），目前已发现可清理 {2}。",
+     "storageAccountsScanningSub": "盘点中（已发现 {0} 个账号），目前缓存和日志可清理 {1}。"
     },
     "boot": {
      "topicMissing": "这个地址指的主题已经不在了",
@@ -2651,7 +2661,17 @@
      "storageCleanStopping": "Stopping…",
      "storageCleanDismiss": "Dismiss",
      "storageCleanStarted": "Cleanup started in the background. Track progress or stop it under Storage.",
-     "storageCleanBusy": "A storage cleanup is already running"
+     "storageCleanBusy": "A storage cleanup is already running",
+     "storageScanRunning": "Scanning storage · {0}%",
+     "storageScanProgressSub": "Scanned {0}/{1} topics · {2} account(s) · {3} found",
+     "storageScanStop": "Stop",
+     "storageScanStopping": "Stopping…",
+     "storageScanCancelledTitle": "Scan stopped (showing partial results)",
+     "storageScanFailedTitle": "Storage scan did not finish",
+     "storageScanRetry": "Scan again",
+     "storageCheckedAt": "Scanned {0}",
+     "storageTopicsScanningSub": "Scanning ({0}/{1} topics); {2} cleanable found so far.",
+     "storageAccountsScanningSub": "Scanning ({0} account(s) found); {1} cache/log cleanable so far."
     },
     "boot": {
      "topicMissing": "The topic at this address no longer exists",
@@ -7908,6 +7928,41 @@
       }
      },
      {
+      "type": "list",
+      "from": "$.storageScanRows",
+      "when": "$.storageScanRows.length",
+      "row": {
+       "layout": "two",
+       "key": "@key",
+       "title": "@title",
+       "sub": "@sub",
+       "tone": "@rowTone",
+       "lead": [
+        {
+         "dot": "@dotTone"
+        }
+       ],
+       "bar": {
+        "pct": "@pct",
+        "tone": "@barTone"
+       },
+       "cols": [
+        {
+         "control": {
+          "type": "button",
+          "label": "@actLabel",
+          "danger": "@danger",
+          "disabled": "@busy",
+          "busy": "@busy",
+          "act": "@act"
+         },
+         "when": "@act",
+         "w": "ctl"
+        }
+       ]
+      }
+     },
+     {
       "type": "component",
       "use": "loadingStatus",
       "props": "t:hl.system.storageLoading",
@@ -7933,6 +7988,15 @@
           "busy": "$.refreshBusy",
           "disabled": "$.refreshBusy",
           "act": "hlStorageRefresh"
+         },
+         {
+          "type": "grow"
+         },
+         {
+          "type": "text",
+          "variant": "meta",
+          "text": "$.checkedAtText",
+          "when": "$.checkedAtText"
          }
         ]
        },
