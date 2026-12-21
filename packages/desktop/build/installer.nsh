@@ -4,71 +4,61 @@
 ; Reinstalls and upgrades keep the recorded folder and do not ask: from then on it moves only through
 ; Settings -> Storage, which migrates the data and leaves a pointer behind.
 ;
-; A new data folder must be empty (or not exist yet) and stay apart from the program folder, which is fixed: the
-; uninstaller deletes the whole program folder, and a later move carries along everything in the data folder.
+; A new data folder must be empty (or not exist yet), since a later move carries along everything in it, and is kept
+; apart from the program folder (fixed, per user) so the two stay easy to tell apart.
 
-; Shared by installer and uninstaller. The uninstaller deletes the program folder whole, and Settings can move the
-; data folder anywhere, the program folder included. So nothing that deletes the program folder may run while it holds
-; a library (a hostlet.db anywhere inside; a .hostlet.lock alone is what a move leaves behind) or the data folder the
-; app starts from (HKCU\Software\Hostlet\DataDir, which may be just a pointer to where the library moved).
-; Sets $hostletLibrary to what was found in the folder in $R0, or "".
-!include LogicLib.nsh
-!include FileFunc.nsh
-
-Var hostletLibrary
-
-!macro hostletFindLibrary UN
-  Function ${UN}hostletFoundLibrary
-    StrCpy $hostletLibrary $R9
-    Push "StopLocate"
-  FunctionEnd
-
-  Function ${UN}hostletFindLibrary
-    StrCpy $hostletLibrary ""
-    ${Locate} "$R0" "/L=F /M=hostlet.db" "${UN}hostletFoundLibrary"
-    ${If} $hostletLibrary == ""
-      ; The recorded data folder, compared case-insensitively as a path prefix of whole names.
-      ReadRegStr $R1 HKCU "Software\Hostlet" "DataDir"
-      ${If} $R1 != ""
-        StrCpy $R2 $R0
-        StrCpy $R3 $R2 "" -1
-        ${If} $R3 == "\"
-          StrCpy $R2 $R2 -1
-        ${EndIf}
-        StrLen $R4 $R2
-        StrCpy $R5 $R1 $R4
-        StrCpy $R6 $R1 1 $R4
-        ${If} $R5 == $R2
-          ${If} $R6 == ""
-          ${OrIf} $R6 == "\"
-            StrCpy $hostletLibrary $R1
-          ${EndIf}
-        ${EndIf}
-      ${EndIf}
-    ${EndIf}
-  FunctionEnd
-!macroend
-
+; The uninstaller (which an upgrade also runs) removes only the program's own files: the list the build wrote next to
+; them (resources\program-files.txt, UTF-16LE, one path per line relative to the program folder, then "dir:" lines
+; deepest first), then folders left empty. Anything else in the program folder stays, so data moved there in Settings
+; (the data folder, the topics folder, or any part of them) survives an upgrade or an uninstall.
 !ifdef BUILD_UNINSTALLER
-  !insertmacro hostletFindLibrary "un."
+  !include LogicLib.nsh
 
-  !macro customUnInstall
-    StrCpy $R0 $INSTDIR
-    Call un.hostletFindLibrary
-    ${If} $hostletLibrary != ""
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONSTOP "Hostlet's data is inside the program folder ($hostletLibrary). Move it out in Settings -> Storage first; nothing was removed."
-      ${EndIf}
-      SetErrorLevel 2
-      Quit
+  !macro customRemoveFiles
+    SetOutPath $TEMP
+    ${If} ${FileExists} "$INSTDIR\resources\program-files.txt"
+      FileOpen $R0 "$INSTDIR\resources\program-files.txt" r
+      ${Do}
+        ClearErrors
+        FileReadUTF16LE $R0 $R1
+        ${If} ${Errors}
+          ${Break}
+        ${EndIf}
+        ; Strip the line end.
+        ${Do}
+          StrCpy $R2 $R1 1 -1
+          ${If} $R2 == "$\n"
+          ${OrIf} $R2 == "$\r"
+            StrCpy $R1 $R1 -1
+          ${Else}
+            ${Break}
+          ${EndIf}
+        ${Loop}
+        ${If} $R1 == ""
+          ${Continue}
+        ${EndIf}
+        StrCpy $R2 $R1 4
+        ${If} $R2 == "dir:"
+          StrCpy $R1 $R1 "" 4
+          RMDir "$INSTDIR\$R1"
+        ${Else}
+          Delete "$INSTDIR\$R1"
+        ${EndIf}
+      ${Loop}
+      FileClose $R0
+      Delete "$INSTDIR\resources\program-files.txt"
+      ; The installer's own helper, not part of the build.
+      Delete "$INSTDIR\resources\elevate.exe"
+      RMDir "$INSTDIR\resources"
     ${EndIf}
+    Delete "$INSTDIR\Uninstall Hostlet.exe"
+    RMDir "$INSTDIR"
   !macroend
 !endif
 
 ; The uninstaller is built from the same scripts with BUILD_UNINSTALLER defined; none of this belongs there.
 !ifndef BUILD_UNINSTALLER
 
-!insertmacro hostletFindLibrary ""
 
 ; This file comes before electron-builder's own includes, so it brings what it uses (both are include-guarded).
 !include LogicLib.nsh
@@ -117,7 +107,7 @@ Function hostletCheckDataDir
   StrCpy $R2 $R7
   Call hostletWithin
   ${If} $R3 == 1
-    StrCpy $hostletProblem "The data folder cannot be inside the program folder ($R7): uninstalling removes that folder."
+    StrCpy $hostletProblem "The data folder cannot be inside the program folder ($R7); choose a folder of its own."
     Return
   ${EndIf}
   StrCpy $R1 $R7
@@ -145,59 +135,11 @@ Function hostletCheckDataDir
   FindClose $R4
 FunctionEnd
 
-; The program folder: /D can still point it anywhere, and the uninstaller deletes it whole. It must be empty (or not
-; there yet) or an earlier Hostlet program folder, and neither it nor any folder above it may hold a library
-; (hostlet.db or .hostlet.lock), wherever Settings has moved the data to. No .env is read: its value is UTF-8 and
-; escaped, which NSIS cannot read reliably.
-Function hostletCheckProgramFolder
-  StrCpy $hostletProblem ""
-  StrCpy $R0 $INSTDIR
-  !insertmacro hostletTrim
-  StrCpy $R8 $R0
-  ; Empty, or the program folder of an earlier install.
-  ${IfNot} ${FileExists} "$R8\Uninstall Hostlet.exe"
-    FindFirst $R4 $R5 "$R8\*"
-    ${DoWhile} $R5 != ""
-      ${If} $R5 != "."
-      ${AndIf} $R5 != ".."
-        StrCpy $hostletProblem "The program folder ($R8) already holds other files; uninstalling would remove them."
-        ${Break}
-      ${EndIf}
-      FindNext $R4 $R5
-    ${Loop}
-    FindClose $R4
-  ${EndIf}
-  ; No library inside it (an upgrade runs the old uninstaller, which deletes the folder whole).
-  ${If} ${FileExists} "$R8\*"
-    StrCpy $R0 $R8
-    Call hostletFindLibrary
-    ${If} $hostletLibrary != ""
-      StrCpy $hostletProblem "Hostlet's data is inside the program folder ($hostletLibrary). Move it out in Settings -> Storage first."
-    ${EndIf}
-  ${EndIf}
-  ; No library in it or above it.
-  StrCpy $R9 $R8
-  ${DoWhile} $R9 != ""
-    ${If} ${FileExists} "$R9\hostlet.db"
-    ${OrIf} ${FileExists} "$R9\.hostlet.lock"
-      StrCpy $hostletProblem "The program folder ($R8) cannot be in Hostlet's data ($R9): uninstalling removes the program folder."
-      ${Break}
-    ${EndIf}
-    ${GetParent} $R9 $R6
-    ${If} $R6 == $R9
-      ${Break}
-    ${EndIf}
-    StrCpy $R9 $R6
-  ${Loop}
-  ${If} $hostletProblem != ""
-    ${If} ${Silent}
-      Call hostletRefuseSilently
-    ${Else}
-      MessageBox MB_OK|MB_ICONSTOP $hostletProblem
-      Quit
-    ${EndIf}
-  ${EndIf}
-FunctionEnd
+; An upgrade first runs the uninstaller recorded for the current install, on the folder it was installed in, whatever
+; /D says. A build from before the file list (no resources\program-files.txt next to its uninstaller; only test builds
+; were made that way) deletes that folder whole, data moved there included. Such an install is not upgraded and nothing
+; is changed: the user moves any data out in Settings, uninstalls it, then installs this build.
+; (Inlined in customInit below: UNINSTALL_REGISTRY_KEY is defined by electron-builder's own includes, after this file.)
 
 ; Stop a silent install, leaving the reason where a script can read it (there is no page to show it on).
 Function hostletRefuseSilently
@@ -211,8 +153,71 @@ Function hostletRefuseSilently
 FunctionEnd
 
 !macro customInit
-  ; The program folder first (/D can point it anywhere): the uninstaller deletes it whole.
-  Call hostletCheckProgramFolder
+  ; The uninstaller the upgrade would run, read the way electron-builder's uninstallOldVersion reads it.
+  ReadRegStr $R0 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+  !ifdef UNINSTALL_REGISTRY_KEY_2
+    ${If} $R0 == ""
+      ReadRegStr $R0 HKCU "${UNINSTALL_REGISTRY_KEY_2}" "UninstallString"
+    ${EndIf}
+  !endif
+  ; Its path is the quoted start of the command (template's GetInQuotes is not defined yet when customInit expands).
+  StrCpy $R1 ""
+  StrCpy $R3 $R0 1
+  ${If} $R3 == '"'
+    StrCpy $R4 1
+    ${Do}
+      StrCpy $R3 $R0 1 $R4
+      ${If} $R3 == ""
+      ${OrIf} $R3 == '"'
+        ${Break}
+      ${EndIf}
+      IntOp $R4 $R4 + 1
+    ${Loop}
+    IntOp $R4 $R4 - 1
+    StrCpy $R1 $R0 $R4 1
+  ${EndIf}
+  ${If} $R1 != ""
+    ${If} ${FileExists} $R1
+      ${GetParent} $R1 $R2
+      ${IfNot} ${FileExists} "$R2\resources\program-files.txt"
+        StrCpy $hostletProblem "An earlier test build of Hostlet is installed in $R2, and upgrading would run its uninstaller, which deletes that folder whole. If you moved any data into it, move it out in Settings -> Storage and restart Hostlet. Then uninstall that build (your data folder is kept) and run this installer again."
+        ${If} ${Silent}
+          Call hostletRefuseSilently
+        ${Else}
+          MessageBox MB_OK|MB_ICONSTOP $hostletProblem
+          Quit
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ; The program folder (/D can point it anywhere) must be empty, an earlier Hostlet program folder (with its
+  ; uninstaller), or the one recorded by the last install: an uninstall removes only the program's files, so data
+  ; moved there stays, and installing again in the same place has to be allowed. Any other folder with files in it is
+  ; someone else's.
+  ReadRegStr $R2 HKCU "Software\Hostlet" "ProgramDir"
+  StrCpy $R0 $INSTDIR
+  !insertmacro hostletTrim
+  ${IfNot} ${FileExists} "$R0\Uninstall Hostlet.exe"
+  ${AndIf} $R0 != $R2
+    FindFirst $R4 $R5 "$R0\*"
+    ${DoWhile} $R5 != ""
+      ${If} $R5 != "."
+      ${AndIf} $R5 != ".."
+        StrCpy $hostletProblem "The program folder ($R0) already holds other files; choose an empty folder."
+        ${Break}
+      ${EndIf}
+      FindNext $R4 $R5
+    ${Loop}
+    FindClose $R4
+    ${If} $hostletProblem != ""
+      ${If} ${Silent}
+        Call hostletRefuseSilently
+      ${Else}
+        MessageBox MB_OK|MB_ICONSTOP $hostletProblem
+        Quit
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ; A folder recorded by an earlier install stays: no page, no check, no change.
   ReadRegStr $hostletDataDir HKCU "Software\Hostlet" "DataDir"
   ${GetParameters} $R0
@@ -278,6 +283,10 @@ FunctionEnd
 
 !macro customInstall
   WriteRegStr HKCU "Software\Hostlet" "DataDir" $hostletDataDir
+  ; Kept after an uninstall, like DataDir: installing again in the same place is allowed even with data left there.
+  StrCpy $R0 $INSTDIR
+  !insertmacro hostletTrim
+  WriteRegStr HKCU "Software\Hostlet" "ProgramDir" $R0
 !macroend
 
 !endif
