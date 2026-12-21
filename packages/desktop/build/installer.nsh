@@ -47,6 +47,8 @@
       ${Loop}
       FileClose $R0
       Delete "$INSTDIR\resources\program-files.txt"
+      ; The installer's own helper, not part of the build.
+      Delete "$INSTDIR\resources\elevate.exe"
       RMDir "$INSTDIR\resources"
     ${EndIf}
     Delete "$INSTDIR\Uninstall Hostlet.exe"
