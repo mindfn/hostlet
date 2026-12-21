@@ -77,7 +77,9 @@ function startHost() {
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
   // bin/hostlet.js keeps the host running and starts it again when it asks to be (`host.restart`).
-  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+  // windowsHide: node.exe is a console program; started from this GUI app, Windows would give it a visible console
+  // window. Hidden, the host and the members' clients it starts share that hidden console.
+  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
   // A process that never started emits no exit: forget it, so that quitting does not wait for one.
   host.once('error', (error) => {
     if (!host?.pid) host = undefined;
