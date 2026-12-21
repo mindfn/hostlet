@@ -343,7 +343,7 @@ async function smoke() {
   // The host refuses a request over its socket without the key.
   result.withoutKey = await new Promise((resolve) => {
     const req = request({ socketPath: socket, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
-    req.once('error', () => resolve('error'));
+    req.once('error', (error) => resolve(`error ${error.code ?? error.message}`));
     req.end();
   });
   other.close();
