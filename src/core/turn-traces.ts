@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { renamePathSync } from '#platform';
 import { isStepPart } from './parts.ts';
 import type { Part } from './types.ts';
 import { errorText, log } from './util.ts';
@@ -83,7 +84,7 @@ export function writeTurnTrace(topicDir: string, turnId: string, parts: readonly
   const stage = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`);
   try {
     writeFileSync(stage, compactTrace(parts));
-    renameSync(stage, target);
+    renamePathSync(stage, target);
     return true;
   } catch (error) {
     try { unlinkQuiet(stage); } catch { /* ignore cleanup failure */ }

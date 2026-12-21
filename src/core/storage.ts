@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { rm, unlink } from 'node:fs/promises';
+import { closeSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile } from '#platform';
+import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile, removePath, removePathSync, renamePath, renamePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
+import { measureEntry, fileVersion } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
@@ -93,7 +93,7 @@ export function openStorage(root: string) {
     writable(paths.tmp);
     const path = mkdtempSync(join(paths.tmp, `hostlet-${purpose}-${process.pid}-`));
     const release = () => {
-      if (directory(paths.tmp) && directory(path)) rmSync(path, { recursive: true, force: true });
+      if (directory(paths.tmp) && directory(path)) removePathSync(path, { recursive: true, force: true });
     };
     try {
       writeFileSync(join(path, '.hostlet-owner'), '', { flag: 'wx', mode: 0o600 });
@@ -116,7 +116,7 @@ export function openStorage(root: string) {
     const discard = () => {
       refreshing.delete(path);
       try {
-        if (directory(paths.cache) && stat(path)?.isFile()) unlinkSync(path);
+        if (directory(paths.cache) && stat(path)?.isFile()) removePathSync(path);
       } catch (error) {
         log('storage', '移除缓存失败', errorText(error));
       }
@@ -136,8 +136,9 @@ export function openStorage(root: string) {
       refresh(load: () => Promise<T>): Promise<T> {
         const pending = refreshing.get(path) as Promise<T> | undefined;
         if (pending) return pending;
-        const loading = load().then((value) => {
+        const loading = load().then(async (value) => {
           if (refreshing.get(path) !== loading) return value;
+          const discarded = new Error('缓存刷新已作废');
           try {
             writable(paths.cache);
             const stage = temporary('cache-write');
@@ -145,12 +146,14 @@ export function openStorage(root: string) {
               const file = join(stage.path, 'data.json');
               writeFileSync(file, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
               if (stat(path)?.isSymbolicLink()) throw new Error(`缓存文件是符号链接：${path}`);
-              renameSync(file, path);
+              await renamePath(file, path, { prepare: () => {
+                if (refreshing.get(path) !== loading) throw discarded;
+              } });
             } finally {
               stage.release();
             }
           } catch (error) {
-            log('storage', '写入缓存失败', errorText(error));
+            if (error !== discarded) log('storage', '写入缓存失败', errorText(error));
           }
           return value;
         }, (error) => {
@@ -173,12 +176,13 @@ export function openStorage(root: string) {
     if (!info.isFile()) throw new Error(`宿主日志需要是普通文件：${hostLog}`);
     const differentDay = Math.floor(info.mtimeMs / DAY) !== Math.floor(now / DAY);
     if (info.size > 0 && (differentDay || info.size + bytes >= LOG_LIMIT)) {
-      renameSync(hostLog, `${hostLog}.${now}.${randomBytes(6).toString('hex')}`);
+      renamePathSync(hostLog, `${hostLog}.${now}.${randomBytes(6).toString('hex')}`);
       closeSync(openNoFollow(hostLog, LOG_FLAGS, 0o600));
     }
   }
 
   type OwnedEntry = { kind: Kind; name: string; path: string };
+  type CleanupItem = OwnedEntry & { files: number; bytes: number; id: string; version?: string };
   /** `byHand`: the owner cleans from Storage, where every rotated log volume may go; the live `host.log` always stays. */
   function* reclaimable(now: number, only?: Kind, byHand = false): Generator<OwnedEntry> {
     const { cacheIdleDays, logKeepDays } = policy();
@@ -214,8 +218,7 @@ export function openStorage(root: string) {
 
   function remove({ kind, path }: OwnedEntry) {
     try {
-      if (kind === 'tmp') rmSync(path, { recursive: true, force: true });
-      else unlinkSync(path);
+      removePathSync(path, { recursive: kind === 'tmp', force: kind === 'tmp' });
       return true;
     } catch (error) {
       log('storage', `清理失败：${path}`, errorText(error));
@@ -223,10 +226,16 @@ export function openStorage(root: string) {
     }
   }
 
-  async function removeAsync({ kind, path }: OwnedEntry) {
+  async function removeAsync({ kind, path, version }: CleanupItem) {
     try {
-      if (kind === 'tmp') await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
-      else await unlink(path);
+      await removePath(path, {
+        recursive: kind === 'tmp', force: kind === 'tmp',
+        prepare: async () => {
+          if (!version) throw new Error('cleanup entry changed');
+          const current = await measureEntry(path);
+          if (refreshing.has(path) || current?.version !== version) throw new Error('cleanup entry changed');
+        },
+      });
       return true;
     } catch (error) {
       log('storage', `清理失败：${path}`, errorText(error));
@@ -235,12 +244,15 @@ export function openStorage(root: string) {
   }
 
   function cleanupPlan(kind: Kind) {
-    const items = [];
+    const items: CleanupItem[] = [];
     for (const entry of reclaimable(Date.now(), kind, true)) {
       const info = stat(entry.path);
       if (!info) continue;
       const id = JSON.stringify([entry.name, info.dev, info.ino, info.ctimeMs, info.mtimeMs]);
-      items.push({ ...entry, ...size(entry.path), id });
+      items.push({
+        ...entry, ...size(entry.path), id,
+        version: info.isFile() ? fileVersion(info) : undefined,
+      });
     }
     return { items, preview: cleanupPreview(items) };
   }
@@ -287,6 +299,10 @@ export function openStorage(root: string) {
       if (options?.signal?.aborted) return { removed: [], failed: [], cancelled: true };
       const { items, preview } = cleanupPlan(kind);
       if (preview.revision !== revision) throw storageChanged();
+      for (const item of items) {
+        if (options?.signal?.aborted) return { removed: [], failed: [], cancelled: true };
+        if (!item.version) item.version = (await measureEntry(item.path))?.version;
+      }
       options?.onPlan?.({ units: items.length, files: preview.files, bytes: preview.bytes });
       const removed: string[] = [];
       const failed: string[] = [];

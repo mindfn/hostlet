@@ -2,8 +2,8 @@
  * result waits, retry queue, prompt composition and the send path. Turn execution lives in a2a-kernel.ts; this
  * module never touches turn tables or instance dispatch primitives. */
 import { randomBytes } from 'node:crypto';
-import { rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { removePathSync } from '#platform';
 import type { Ctx } from '../runtime/runtime.ts';
 import { deliveryWindow } from './a2a-window.ts';
 import { deliveryWaits } from './a2a-waits.ts';
@@ -909,7 +909,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         ...(note ? { note } : {}), ...(returning ? { read: [returning.source.id] } : claim ? { read: [claim] } : {}),
       }, publishChange);
     } catch (error) {
-      for (const path of written) rmSync(join(topic.dir, path), { force: true });
+      for (const path of written) removePathSync(join(topic.dir, path), { force: true });
       throw error;
     }
     if (relay) {

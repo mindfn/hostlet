@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { address, errorText, HttpError, newId, object, queryScope, topicPathResource } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, queryScope, renamePathSync, topicPathResource } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, Topic } from 'hostlet/sdk';
 import { fetchArticle, mediaOf, readFeed, webUrl } from './content.ts';
 import type { FeedEntry } from './content.ts';
@@ -117,7 +117,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
     const atomicWrite = (path: string, content: string) => {
       const temp = path + '.tmp';
       writeFileSync(temp, content);
-      renameSync(temp, path);
+      renamePathSync(temp, path);
     };
     const save = (book: Book) => {
       need(inboxId, true);

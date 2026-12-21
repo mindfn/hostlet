@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, newId, object, readJson, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, readJson, removePathSync, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -497,10 +497,10 @@ export default function keysPlugin(home: Home): Plugin {
             if (all.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
             const outcome = directories.create(account, requested, all.filter((item) => 'adapter' in item));
             const rollback = () => {
-              if (outcome.created) rmSync(dir(account), { recursive: true, force: true });
+              if (outcome.created) removePathSync(dir(account), { recursive: true, force: true });
               else {
                 // A pre-existing empty directory stays: drop what initialization wrote and restore its original permissions.
-                for (const entry of readdirSync(dir(account))) rmSync(join(dir(account), entry), { recursive: true, force: true });
+                for (const entry of readdirSync(dir(account))) removePathSync(join(dir(account), entry), { recursive: true, force: true });
                 outcome.restore();
               }
               clearSecret(account.id);
@@ -611,7 +611,7 @@ export default function keysPlugin(home: Home): Plugin {
             }
           }
           if (method.credentialFile) {
-            rmSync(method.credentialFile(directory), { force: true });
+            removePathSync(method.credentialFile(directory), { force: true });
           } else if (currentlySignedIn === null) {
             throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端后重试，或直接删除账号清理整个目录');
           }
@@ -707,7 +707,7 @@ export default function keysPlugin(home: Home): Plugin {
               } else if (!client) {
                 warning = `客户端「${item.adapterTitle || item.adapter}」当前未加载，已跳过客户端注销并直接清理本地目录与登记`;
               }
-              rmSync(removalDirectory(item, directory), { recursive: true, force: true });
+              removePathSync(removalDirectory(item, directory), { recursive: true, force: true });
               unregister(id);
               return warning ? { warning } : {};
             });

@@ -1,7 +1,8 @@
 export { listBrowsers, openBrowser, pickDirectory, pickFiles, revealCommand, revealFile } from './desktop.ts';
 export type { Browser } from './desktop.ts';
 export {
-  createFileLock, linkDirectory, openNoFollow, preparePrivateFiles, protectPrivateDirectory, readAndTouchFile, replaceFile, writeExclusiveFile,
+  createFileLock, linkDirectory, openNoFollow, preparePrivateFiles, protectPrivateDirectory, readAndTouchFile,
+  removePath, removePathSync, renamePath, renamePathSync, replaceFile, writeExclusiveFile,
 } from './files.ts';
 export { isNativeFileName } from './paths.ts';
 export { firstLine, firstLineSync, interactiveShell, isProcessAlive, isProcessTreeAlive, onPath, quoteWindowsCommandArg, startChild } from './process.ts';

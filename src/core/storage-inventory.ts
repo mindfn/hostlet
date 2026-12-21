@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { lstat, readdir, rm, statfs, unlink } from 'node:fs/promises';
+import { lstat, readdir, statfs } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { removePath } from '#platform';
 import type { AccountStorageEntry, StorageCategory, TopicCleanupEntry, TopicScanResult } from '../sdk/contracts.ts';
 import { measureEntry, measurePath } from './disk-usage.ts';
 import type { Home } from './home.ts';
@@ -209,8 +210,13 @@ export async function cleanBackups(
       break;
     }
     try {
-      if (snapshot.isDir) await rm(snapshot.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
-      else await unlink(snapshot.path);
+      await removePath(snapshot.path, {
+        recursive: snapshot.isDir, force: snapshot.isDir,
+        prepare: async () => {
+          const measured = await measureEntry(snapshot.path);
+          if (!measured || measured.unreadable || measured.version !== snapshot.version) throw new Error('backup snapshot changed');
+        },
+      });
       removed += 1;
       files += snapshot.files;
       bytes += snapshot.bytes;

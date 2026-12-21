@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { removePath, renamePath } from '#platform';
 import { configOwnership, configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
 import { openHome } from '../src/core/home.ts';
@@ -1215,15 +1216,15 @@ configuration:
   assert.match(readFileSync(join(t.home, 'logs', 'host.log'), 'utf8'), /插件 topic-tools 使用本地覆盖版本/);
   assertData();
 
-  renameSync(index, index + '.saved');
+  await renamePath(index, index + '.saved');
   mkdirSync(index);
   const failed = await restore();
   assert.equal(failed.status, 400, await failed.clone().text());
   assert.equal((await state()).revision, 3, 'an index write failure restores the active override');
   assert.equal((await detail()).overrides, 'builtin');
   assertData();
-  rmSync(index, { recursive: true });
-  renameSync(index + '.saved', index);
+  await removePath(index, { recursive: true });
+  await renamePath(index + '.saved', index);
 
   assert.equal((await restore()).status, 200);
   assert.equal((await detail()).overrides, undefined);
@@ -1638,13 +1639,13 @@ runtime: { entrypoint: index.mjs }
 async function withBlockedTopicCreation(home: string, run: () => Promise<void>) {
   const root = join(home, 'topics');
   const saved = join(home, 'saved-topics');
-  renameSync(root, saved);
+  await renamePath(root, saved);
   try {
     writeFileSync(root, '', { flag: 'wx' });
     await run();
   } finally {
-    rmSync(root, { force: true });
-    renameSync(saved, root);
+    await removePath(root, { force: true });
+    await renamePath(saved, root);
   }
 }
 
@@ -2030,7 +2031,7 @@ test('an offline archive on this machine installs by path and keeps working afte
   const listed = await fetch(`${t.host.url}/api/plugins`).then((response) => response.json()) as { name: string }[];
   assert.equal(listed.some((plugin) => plugin.name === 'grown'), false);
   assert.equal(existsSync(join(t.home, 'plugins', 'grown')), false);
-  rmSync(dir, { recursive: true, force: true });
+  await removePath(dir, { recursive: true, force: true });
   const reload = await fetch(`${t.host.url}/api/plugins/bypath/reload`, { method: 'POST' });
   assert.equal(reload.status, 200, JSON.stringify(await reload.clone().json()));
   assert.equal((await fetch(`${t.host.url}/api/plugins/bypath/update`, { method: 'POST' })).status, 400);
@@ -3464,7 +3465,7 @@ test('unique capability group preserves live registrations across dual-group swi
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
     const indexPath = join(t.home, 'plugins.json');
     const savedIndex = `${indexPath}.saved`;
-    renameSync(indexPath, savedIndex);
+    await renamePath(indexPath, savedIndex);
     mkdirSync(indexPath);
     try {
       const failRes = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgAPlain, true));
@@ -3474,8 +3475,8 @@ test('unique capability group preserves live registrations across dual-group swi
       assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-idx-b')?.state, 'stopped');
       assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('cap-idx-b'));
     } finally {
-      rmSync(indexPath, { recursive: true, force: true });
-      renameSync(savedIndex, indexPath);
+      await removePath(indexPath, { recursive: true, force: true });
+      await renamePath(savedIndex, indexPath);
     }
   }
 

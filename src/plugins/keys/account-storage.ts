@@ -1,6 +1,6 @@
-import { lstat, rm, unlink } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, sep } from 'node:path';
-import { errorText, log, measureEntry, measureTree } from 'hostlet/sdk';
+import { errorText, log, measureEntry, measureTree, removePath } from 'hostlet/sdk';
 import type { AccountStorageItem, ClientAccount, ClientAccountStorage } from 'hostlet/sdk';
 
 /** The OS cache every client run with HOME in the account directory writes on macOS. */
@@ -120,8 +120,12 @@ export async function cleanAccount(
     }
     const file = join(dir, ...item.path.split('/'));
     try {
-      if (item.isDir) await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
-      else await unlink(file);
+      await removePath(file, {
+        recursive: item.isDir, force: item.isDir,
+        prepare: async () => {
+          if ((await measureEntry(file))?.version !== item.version) throw new Error('account storage changed');
+        },
+      });
       removed.push(item);
       options?.onProgress?.({ outcome: 'removed', path: item.path, item });
     } catch (error) {

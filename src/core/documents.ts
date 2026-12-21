@@ -1,6 +1,6 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { preparePrivateFiles } from '#platform';
+import { preparePrivateFiles, removePathSync, renamePathSync } from '#platform';
 import type { Home } from './home.ts';
 
 export interface DocumentWrite {
@@ -34,13 +34,13 @@ export function writeDocuments(home: Home, writes: DocumentWrite[]): void {
     try {
       for (const { path, next } of files) {
         mkdirSync(dirname(path), { recursive: true });
-        renameSync(next, path);
+        renamePathSync(next, path);
         written++;
       }
     } catch (error) {
       for (const { path, backup } of files.slice(0, written).reverse()) {
-        if (backup) renameSync(backup, path);
-        else rmSync(path);
+        if (backup) renamePathSync(backup, path);
+        else removePathSync(path);
       }
       throw error;
     }

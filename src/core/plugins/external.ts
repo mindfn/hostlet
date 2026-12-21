@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { renamePath } from '#platform';
 import { cp } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -709,10 +710,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       try {
         if (occupied) {
           if (!codeDir) keepSettings(dest, candidate);
-          renameSync(dest, backup);
+          await renamePath(dest, backup);
         }
         if (codeDir) mkdirSync(dataDir, { recursive: true });
-        renameSync(candidate, dest);
+        await renamePath(candidate, dest);
         const now = Date.now();
         const record = { id, version: version ?? pkg.manifest?.version ?? null, source, ...(codeDir ? { codeDir } : {}),
           installedAt: previous?.record.installedAt ?? now, updatedAt: now };
@@ -792,8 +793,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         if (changedOff) {
           try { config().set('settings', 'plugins.disabled', previousOff); } catch (rollbackError) { log('host', `插件 ${id} 的停用名单回滚失败`, rollbackError); }
         }
-        if (!existsSync(candidate) && existsSync(dest)) renameSync(dest, candidate);
-        if (existsSync(backup)) renameSync(backup, dest);
+        if (!existsSync(candidate) && existsSync(dest)) await renamePath(dest, candidate);
+        if (existsSync(backup)) await renamePath(backup, dest);
         if (before) await restoreItem(before);
         throw error;
       }
@@ -1373,7 +1374,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       delete item.configDisposer;
       try {
         if (existsSync(item.dir)) {
-          renameSync(item.dir, backup);
+          await renamePath(item.dir, backup);
           if (!item.record.codeDir) keepSettings(backup, item.dir);
         }
         await loadPackage(fallback, { pkg });
@@ -1410,8 +1411,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           try { config().set('settings', 'plugins.disabled', previousOff); } catch (rollbackError) { log('host', `插件 ${name} 切回随包版的停用名单回滚失败`, rollbackError); }
         }
         if (existsSync(backup)) {
-          if (existsSync(item.dir)) renameSync(item.dir, join(stage.path, 'discarded'));
-          renameSync(backup, item.dir);
+          if (existsSync(item.dir)) await renamePath(item.dir, join(stage.path, 'discarded'));
+          await renamePath(backup, item.dir);
         }
         await restoreItem(item);
         throw new HttpError(400, `插件 ${name} 切回随包版失败：${errorText(error)}`);
@@ -1448,7 +1449,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       for (const [i, from] of files.entries()) {
         if (!existsSync(from)) continue;
         const to = join(stage.path, String(i));
-        renameSync(from, to);
+        await renamePath(from, to);
         moved.push({ from, to });
       }
       // If uninstalling a live unique-group provider that has other candidates, verify standby handover and persistence before committing.
@@ -1481,7 +1482,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       if (changedOff) {
         try { config().set('settings', 'plugins.disabled', previousOff); } catch (rollbackError) { log('host', `插件 ${name} 的停用名单回滚失败`, rollbackError); }
       }
-      for (const { from, to } of moved.reverse()) if (existsSync(to)) renameSync(to, from);
+      for (const { from, to } of moved.reverse()) if (existsSync(to)) await renamePath(to, from);
       await restoreItem(item);
       throw error;
     } finally {

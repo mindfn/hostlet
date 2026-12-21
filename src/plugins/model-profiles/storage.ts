@@ -1,7 +1,8 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { StatementSync } from 'node:sqlite';
+import { renamePathSync } from 'hostlet/sdk';
 import { independentConfirmationCount } from './rules.ts';
 import type {
   HistoryEntry, MeasuredStats, Observation, ProfileLine, ProfileRecord,
@@ -33,7 +34,7 @@ export function atomicWrite(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
   const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(temp, content);
-  renameSync(temp, path);
+  renamePathSync(temp, path);
 }
 
 export function appendJsonl(path: string, entry: unknown): void {

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { HttpError, log, newId } from 'hostlet/sdk';
+import { HttpError, log, newId, removePathSync, renamePathSync } from 'hostlet/sdk';
 import type { MemoryNote, NotePatch, NoteSaveInput } from 'hostlet/sdk';
 
 const ROLL_BYTES = 4 * 1024 * 1024;
@@ -33,9 +33,9 @@ function replace(path: string, write: (temp: string) => void): void {
   const temp = join(dirname(path), `.notes-${randomUUID()}.tmp`);
   try {
     write(temp);
-    renameSync(temp, path);
+    renamePathSync(temp, path);
   } finally {
-    rmSync(temp, { force: true });
+    removePathSync(temp, { force: true });
   }
 }
 

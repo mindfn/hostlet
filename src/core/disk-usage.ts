@@ -266,7 +266,8 @@ export async function measurePath(
 
 /**
  * A regular file or directory measured whole, with the version a later cleanup compares against. Links and other
- * kinds of entries are not units (undefined), nor is an entry that is gone.
+ * kinds of entries are not units (undefined), nor is an entry that is gone. An incomplete walk (unreadable entries)
+ * gets an empty version, which never matches a version measured by a complete walk.
  */
 export async function measureEntry(path: string, signal?: AbortSignal): Promise<MeasuredEntry | undefined> {
   signal?.throwIfAborted();
@@ -275,5 +276,6 @@ export async function measureEntry(path: string, signal?: AbortSignal): Promise<
   if (stat?.isFile()) return { isDir: false, files: 1, bytes: stat.size, newest: stat.mtimeMs, version: fileVersion(stat) };
   if (!stat?.isDirectory()) return;
   const usage = await measureTree(path, stat.mtimeMs, undefined, undefined, signal ? { signal } : undefined);
-  return { isDir: true, ...usage, version: dirVersion(stat, usage.files, usage.bytes, usage.newest) };
+  return { isDir: true, ...usage, version: usage.unreadable ? '' : dirVersion(stat, usage.files, usage.bytes, usage.newest) };
 }
+

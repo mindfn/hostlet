@@ -1,11 +1,11 @@
 import type { Readable } from 'node:stream';
 import {
-  cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import JSZip from 'jszip';
 import YAML from 'yaml';
-import { array, HANDLED, HttpError, newId, object, sendUserFile } from 'hostlet/sdk';
+import { array, HANDLED, HttpError, newId, object, removePathSync, renamePathSync, sendUserFile } from 'hostlet/sdk';
 import type { ConsoleFragment, Ctx, Home } from 'hostlet/sdk';
 
 const PDL_BASE_VERSION = 5;
@@ -397,7 +397,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
     const temp = join(dataDir, `.themes-${newId('tmp')}.json`);
     writeFileSync(temp, `${json}\n`, { flag: 'wx', mode: 0o600 });
     try {
-      renameSync(temp, themesFile);
+      renamePathSync(temp, themesFile);
     } finally {
       if (existsSync(temp)) unlinkSync(temp);
     }
@@ -819,7 +819,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       }
       // Verify the staged pack loads cleanly before swapping.
       const loaded = readPackFromDir(packId, stage);
-      if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
+      if (existsSync(dest)) removePathSync(dest, { recursive: true, force: true });
       cpSync(stage, dest, { recursive: true });
       packInstalled(packId);
       return {
@@ -827,7 +827,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         pack: { id: loaded.id, name: loaded.name, version: loaded.version, contractVersion: loaded.contractVersion, builtin: false },
       };
     } finally {
-      if (existsSync(stage)) rmSync(stage, { recursive: true, force: true });
+      if (existsSync(stage)) removePathSync(stage, { recursive: true, force: true });
     }
   };
 
@@ -853,7 +853,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         writeFileSync(outPath, readFileSync(f.full));
       }
       const loaded = readPackFromDir(packId, stage);
-      if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
+      if (existsSync(dest)) removePathSync(dest, { recursive: true, force: true });
       cpSync(stage, dest, { recursive: true });
       packInstalled(packId);
       return {
@@ -861,7 +861,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         pack: { id: loaded.id, name: loaded.name, version: loaded.version, contractVersion: loaded.contractVersion, builtin: false },
       };
     } finally {
-      if (existsSync(stage)) rmSync(stage, { recursive: true, force: true });
+      if (existsSync(stage)) removePathSync(stage, { recursive: true, force: true });
     }
   };
 
@@ -1035,7 +1035,7 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       if (!PACK_ID_RE.test(id) || id === PACK_BASE) throw new HttpError(400, '不能卸载内置默认主题包或非法编号');
       const dir = join(packsDir, id);
       if (!existsSync(dir)) throw new HttpError(404, `没有安装主题包 ${id}`);
-      rmSync(dir, { recursive: true, force: true });
+      removePathSync(dir, { recursive: true, force: true });
       const basePack = readBasePack();
       const state = readThemes();
       if (state) {

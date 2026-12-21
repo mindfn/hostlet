@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  array, HttpError, locatorField, newId, object, parseResource, resourceField, resourceWithin,
+  array, HttpError, locatorField, newId, object, parseResource, removePathSync, renamePathSync, resourceField, resourceWithin,
   validateLocator,
 } from 'hostlet/sdk';
 import type { Locator, Member, Plugin, ResourceRef, Schema, Topic } from 'hostlet/sdk';
@@ -115,9 +115,9 @@ const annotations: Plugin = {
       const path = join(topic.dir, FILE), temp = path + '.tmp';
       try {
         writeFileSync(temp, JSON.stringify([...cards.values()], null, 2) + '\n');
-        renameSync(temp, path);
+        renamePathSync(temp, path);
       } catch (error) {
-        rmSync(temp, { force: true });
+        removePathSync(temp, { force: true });
         throw error;
       }
       books.set(topic.id, cards);

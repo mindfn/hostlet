@@ -1,6 +1,6 @@
-import { appendFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, statSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { newId } from 'hostlet/sdk';
+import { newId, removePathSync, renamePathSync } from 'hostlet/sdk';
 import type { JobStart, Message } from 'hostlet/sdk';
 
 export interface JobRecord extends JobStart {
@@ -106,9 +106,9 @@ export class JobHistory {
     const temporary = this.file + '.' + newId('tmp');
     try {
       writeFileSync(temporary, keep.map((row) => JSON.stringify(row) + '\n').join(''), { flag: 'wx', mode: statSync(this.file).mode & 0o777 });
-      renameSync(temporary, this.file);
+      renamePathSync(temporary, this.file);
     } finally {
-      rmSync(temporary, { force: true });
+      removePathSync(temporary, { force: true });
     }
     this.latest = new Map(keep.map((row) => [row.id, row]));
     this.sorted = keep;

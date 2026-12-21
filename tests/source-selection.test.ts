@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { renamePath } from '#platform';
 import type { Notice } from '../src/core/notices.ts';
 import type { Card, Member, Message, StartInput, Topic } from '../src/core/types.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
@@ -240,7 +241,7 @@ test('native Skill and skill_read agree for the same member, including after an 
   await request(t, at(first, 'caps'), 'PUT', { id: `skill:${skill}`, on: false });
   assert.equal((await skillRead(t, first, pat, skill)).error, true);
   await request(t, at(first, 'caps'), 'PUT', { id: `skill:${skill}`, on: null });
-  renameSync(native, join(first.dir, 'tmp', 'client-copy'));
+  await renamePath(native, join(first.dir, 'tmp', 'client-copy'));
   const back = await turn(t, first, pat);
   assert.equal(back.sessionId, resumed.sessionId);
   assert.ok(lstatSync(link).isSymbolicLink());
@@ -434,7 +435,7 @@ test('Skill ignores are scoped to the upstream directory version for both overri
   assert.equal(readFileSync(join(localNative, 'SKILL.md'), 'utf8'), second);
   assert.equal(readFileSync(join(localCanonical, 'SKILL.md'), 'utf8'), first);
 
-  renameSync(localCanonical, join(canonical.dir, 'tmp', name));
+  await renamePath(localCanonical, join(canonical.dir, 'tmp', name));
   await turn(t, canonical, plain);
   assert.equal(readlinkSync(link), upstream);
   assert.equal((await skillRead(t, canonical, plain, name)).text, next);
@@ -472,7 +473,7 @@ test('waiting Skill source cards are restored at startup and stay in sync with s
     await request(t, at(topic, 'skills/conflicts'));
   }
   assert.deepEqual(t.host.runtime.get('cards').pending({ from: { kind: 'member', id: 'skills' } }).map((message) => message.topicId).sort(), [gone.id, waiting.id].sort());
-  renameSync(local(gone), join(gone.dir, 'tmp', name));
+  await renamePath(local(gone), join(gone.dir, 'tmp', name));
   await t.close(true);
   t = await testHost(home, [packaged]);
 
@@ -526,7 +527,7 @@ test('waiting Skill source cards are restored at startup and stay in sync with s
   const reopened = reopenedCards[0]!;
   assert.notEqual(reopened.id, converted.id);
   assert.equal(question(reopened).data?.upstreamVersion, newVersion);
-  renameSync(local(waiting), join(waiting.dir, 'tmp', name));
+  await renamePath(local(waiting), join(waiting.dir, 'tmp', name));
   await request(t, at(waiting, 'skills/conflicts'));
   assert.deepEqual(pending().map((m) => m.id), [resolvedCard.id]);
   const withdrawn = question(t.messages.get(reopened.id)!);
@@ -909,7 +910,7 @@ test('the native MCP choice suppresses only its same-named external service and 
   assert.equal(edited.sessionId, local.sessionId);
   assert.deepEqual(await mcpCards(t, topic), []);
   assert.deepEqual(await notices(t, prefix), []);
-  renameSync(path, join(topic.dir, 'tmp', 'native.json'));
+  await renamePath(path, join(topic.dir, 'tmp', 'native.json'));
   assert.equal((await turn(t, topic, member)).sessionId, first.sessionId);
   assert.equal(servers(topic).find((s) => s.name === name)?.url, 'https://example.test/upstream');
   assert.equal(existsSync(join(topic.dir, 'mcp-sources.json')), false);

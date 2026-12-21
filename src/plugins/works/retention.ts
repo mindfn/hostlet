@@ -1,7 +1,7 @@
-import { lstat, readdir, realpath, rm, unlink } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
-import { dirVersion, fileVersion, measurePath, measureTree, parseResource, resourceWithin, topicPathResource } from 'hostlet/sdk';
+import { dirVersion, fileVersion, measurePath, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
 import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
@@ -380,11 +380,23 @@ export function inventoryEntry({ topicId, resource, path, zone, category, isDir,
   return { topicId, resource, path, zone, category, isDir, files, bytes, modifiedAt, version };
 }
 
+/** Values that can change while removal scans or waits between retries; functions are read again when judged. */
+type Refreshable<T> = T | (() => T);
+type RemovalPolicy = Omit<Policy, 'zones' | 'activeTmp' | 'mounted' | 'marks'> & {
+  activeTmp: Refreshable<boolean>;
+  mounted: Refreshable<readonly string[]>;
+  marks: Refreshable<RetentionMarks>;
+};
+
+function currentValue<T>(value: Refreshable<T>): T {
+  return typeof value === 'function' ? (value as () => T)() : value;
+}
+
 /** Verify one requested entry directly (without rescanning the whole topic) and remove it asynchronously. */
 export async function removeVerifiedTarget(
   topic: Topic,
   target: { resource: string; version: string },
-  policy: Omit<Policy, 'zones'>,
+  policy: RemovalPolicy,
 ): Promise<TopicCleanupEntry | undefined> {
   if (topic.deletedAt !== null || topic.archivedAt !== null) return;
   const parsed = parseResource(target.resource);
@@ -395,71 +407,87 @@ export async function removeVerifiedTarget(
   if (top === 'artifacts') return;
   let zone: Exclude<TopicResourceZone, 'artifacts'>;
   if (top === 'attachments') zone = 'attachments';
-  else if (top === 'tmp') {
-    if (policy.activeTmp) return;
-    zone = 'tmp';
-  } else {
+  else if (top === 'tmp') zone = 'tmp';
+  else {
     const records = policy.records ?? coreRecords;
     if (isRecordName(top, records)) return;
     zone = 'other';
   }
   const resource = topicPathResource(topic.id, path);
   if (resource !== target.resource) return;
-  if (resourceRetention(resource, policy.marks).protected) return;
-  if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), policy.marks).protected) return;
   let base: string;
   try { base = await realpath(topic.dir); }
   catch (error) { if (disappeared(error) || unreadable(error)) return; throw error; }
   const file = join(base, path);
   if (relativeFile(base, file) === undefined || file === base) return;
-  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
-  if (zone === 'tmp' && mounted.some((root) => relativeFile(root, file) !== undefined)) return;
 
-  const latest = await fileStat(file);
-  if (!latest) return;
-  let real: string;
-  try { real = await realpath(file); }
-  catch (error) { if (disappeared(error) || unreadable(error)) return; throw error; }
-  if (real !== file) return;
+  const directoryTarget = target.version.startsWith('dir:');
+  const currentMarks = () => currentValue(policy.marks);
+  /** The keep rules at this moment; `directory` includes the protected-descendant rule. */
+  const protectedNow = (marks: RetentionMarks, directory: boolean) => {
+    if (resourceRetention(resource, marks).protected) return true;
+    if ((zone === 'tmp' || zone === 'attachments') && resourceRetention(topicPathResource(topic.id, zone), marks).protected) return true;
+    if (directory && hasProtectedDescendant(resource, marks)) return true;
+    if (zone !== 'tmp') return false;
+    if (currentValue(policy.activeTmp)) return true;
+    const mounted = currentValue(policy.mounted)
+      .filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+    return mounted.some((root) => relativeFile(root, file) !== undefined)
+      || (directory && mounted.some((root) => relativeFile(file, root) !== undefined));
+  };
 
-  if (latest.isDirectory()) {
-    if (zone === 'attachments') return;
-    if (hasProtectedDescendant(resource, policy.marks)) return;
-    if (zone === 'tmp' && mounted.some((root) => relativeFile(file, root) !== undefined)) return;
-    // Match the scanned directory identity (dev, ino, mtime) and reuse its measured file/byte counts.
-    const parts = target.version.split(':');
-    if (parts[0] !== 'dir' || parts.length !== 7) return;
-    const [dev, ino, mtimeMs, files, bytes, newest] = parts.slice(1).map(Number);
-    if (latest.dev !== dev || latest.ino !== ino || latest.mtimeMs !== mtimeMs) return;
-    // Git and readability are judged last, after the slow walk, so a repository or unreadable entry stops removal.
-    const verified = await measureUnit(file, latest, { stopAtMarker: true });
-    if (verified.gitAny || verified.unreadable || await isCheckout(file) || await insideCheckout(base, file)) return;
-    try {
-      await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
-    } catch (error) {
-      if (disappeared(error)) return;
-      throw error;
+  const stale = new Error('cleanup target changed');
+  let verified: { isDir: boolean; files: number; bytes: number; modifiedAt: number } | undefined;
+  /** One judgment for the first attempt and every retry: keep rules, target path, type, version and Git state. */
+  const unchanged = async () => {
+    verified = undefined;
+    if (topic.deletedAt !== null || topic.archivedAt !== null) return false;
+    if (protectedNow(currentMarks(), directoryTarget)) return false;
+    const stat = await fileStat(file);
+    if (!stat) return false;
+    let real: string;
+    try { real = await realpath(file); }
+    catch (error) { if (disappeared(error) || unreadable(error)) return false; throw error; }
+    if (real !== file) return false;
+    const isDir = stat.isDirectory();
+    if (isDir !== directoryTarget || (!isDir && !stat.isFile())) return false;
+    if (isDir) {
+      // Attachments are cleaned file by file only; a directory target is never a cleanup unit.
+      if (zone === 'attachments') return false;
+      // Match the scanned directory identity (dev, ino, mtime) before the slow walk.
+      const parts = target.version.split(':');
+      if (parts[0] !== 'dir' || parts.length !== 7) return false;
+      const [dev, ino, mtimeMs] = parts.slice(1, 4).map(Number);
+      if (stat.dev !== dev || stat.ino !== ino || stat.mtimeMs !== mtimeMs) return false;
+      const measured = await measureUnit(file, stat, { stopAtMarker: true });
+      // Git, readability and contents are judged after the walk; keep marks are read after the last await.
+      if (measured.gitAny || measured.unreadable || await isCheckout(file) || await insideCheckout(base, file)) return false;
+      if (dirVersion(stat, measured.files, measured.bytes, measured.newest) !== target.version) return false;
+      if (topic.deletedAt !== null || topic.archivedAt !== null || protectedNow(currentMarks(), true)) return false;
+      verified = { isDir: true, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest };
+      return true;
     }
-    return {
-      topicId: topic.id, resource, path, zone, category: 'file', isDir: true,
-      files: files!, bytes: bytes!, modifiedAt: newest!, version: target.version,
-    };
+    if (fileVersion(stat) !== target.version || await insideCheckout(base, file)) return false;
+    if (topic.deletedAt !== null || topic.archivedAt !== null || protectedNow(currentMarks(), false)) return false;
+    verified = { isDir: false, files: 1, bytes: stat.size, modifiedAt: stat.mtimeMs };
+    return true;
+  };
+  try {
+    await removePath(file, {
+      recursive: directoryTarget, force: directoryTarget,
+      prepare: async () => { if (!await unchanged()) throw stale; },
+    });
+  } catch (error) {
+    if (error === stale || disappeared(error)) return;
+    throw error;
   }
-
-  if (latest.isFile()) {
-    if (fileVersion(latest) !== target.version) return;
-    if (await insideCheckout(base, file)) return;
-    try {
-      await unlink(file);
-    } catch (error) {
-      if (disappeared(error)) return;
-      throw error;
-    }
-    return {
-      topicId: topic.id, resource, path, zone, category: storageCategory(path, false), isDir: false,
-      files: 1, bytes: latest.size, modifiedAt: latest.mtimeMs, version: target.version,
-    };
-  }
+  if (!verified) return;
+  return {
+    topicId: topic.id, resource, path, zone,
+    category: verified.isDir ? 'file' : storageCategory(path, false),
+    isDir: verified.isDir, files: verified.files, bytes: verified.bytes,
+    modifiedAt: verified.modifiedAt, version: target.version,
+  };
 }
 
 /** The keep rules for one resource of a live topic, judged as cleanup judges them. */

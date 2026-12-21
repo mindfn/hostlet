@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, readSync, realpathSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, readSync, realpathSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { TextDecoder } from 'node:util';
-import { HttpError, object, openNoFollow, sendUserFile } from 'hostlet/sdk';
+import { HttpError, object, openNoFollow, renamePathSync, sendUserFile } from 'hostlet/sdk';
 import type { Ctx, Topic } from 'hostlet/sdk';
 
 const VIEW = 'view.json';
@@ -127,7 +127,7 @@ function readHistory(dir: string): Snapshot[] {
 function replace(dir: string, name: string, text: string): void {
   const temp = join(dir, '.' + name + '-' + randomUUID() + '.tmp');
   writeFileSync(temp, text, { flag: 'wx', mode: 0o600 });
-  try { renameSync(temp, join(dir, name)); }
+  try { renamePathSync(temp, join(dir, name)); }
   finally { if (lstatSync(temp, { throwIfNoEntry: false })) unlinkSync(temp); }
 }
 
