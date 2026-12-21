@@ -9122,6 +9122,23 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting', 'restart.waiting']), 'clearing the restart closes the waiting dialog');
 });
 
+test('the restart waiting dialog closes when a link in its text is followed and stays open for its own actions', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js',
+    'pdl/library/rows.js', 'pdl/library/shell.js', 'pdl/library/overlays.js');
+  nav.run('hlFetch = () => new Promise(() => {});');
+  mountConsolePlugin(nav, 'ops');
+  assert.equal(nav.run("popExits('restart.waiting', 'pick')"), true, 'acting inside the wait list closes it');
+  const html = nav.run(`pdlViewOf('restart.waiting', {
+    text: '- Dex · [通知与收件箱](#chat-top_inbox)',
+    actions: [{ key: 'cancel', label: '取消', danger: false }],
+  })`) as string;
+  const link = /<a class="pdl-inline-link" href="#chat-top_inbox"[^>]*data-act="hlGo"/.exec(html);
+  assert.ok(link, 'the topic link is an action inside the dialog');
+  const stay = html.indexOf('data-stay'), action = html.indexOf('data-act="plugin:ops/act"');
+  assert.ok(link.index < stay && stay < action, 'only the footer actions keep the dialog open');
+});
+
 test('execution reads topic-scoped background commands and schedules only while its tab or split pane is open', async () => {
   const { run, json } = runPanel(true);
   await run(`
