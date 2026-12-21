@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -380,3 +380,95 @@ test('cleanup keeps a tmp directory retained during its last removal traversal r
   }
   assert.equal(readFileSync(file, 'utf8'), 'draft');
 });
+
+
+for (const area of ['backups', 'accounts', 'tmp'] as const) {
+  for (const when of ['first', 'retry', 'readable'] as const) {
+    test(`${area} cleanup needs a complete scan (${when})`, async (test) => {
+      if (process.platform === 'win32' || process.getuid?.() === 0) {
+        test.skip('POSIX chmod 000 permission test requires non-root POSIX');
+        return;
+      }
+      const dir = realpathSync(testDirectory(`cleanup-readable-${area}-`));
+      const storage = openStorage(dir);
+      const home = {
+        path: (...parts: string[]) => join(dir, ...parts),
+        topicsDir: join(dir, 'topics'),
+      } as unknown as Parameters<typeof backupSnapshots>[0];
+      const client = {
+        methods: [],
+        storage: () => [{ path: 'client/log', kind: 'log' }],
+      } as unknown as Parameters<typeof accountUsage>[1];
+      const target = join(dir,
+        area === 'backups' ? 'backups/snapshot' : area === 'accounts' ? 'client/log' : 'tmp/hostlet-test-2000000001-aaaaaa');
+      const empty = join(target, 'empty'), data = join(target, 'sample.txt');
+      mkdirSync(empty, { recursive: true });
+      writeFileSync(data, 'keep when unreadable');
+      if (area === 'tmp') {
+        writeFileSync(join(target, '.hostlet-owner'), '');
+        const old = new Date(Date.now() - 2 * 86400000);
+        utimesSync(target, old, old);
+      }
+      test.after(() => {
+        try { chmodSync(empty, 0o700); } catch { /* already gone or restored */ }
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const wanted = area === 'backups'
+        ? await backupSnapshots(home)
+        : area === 'accounts' ? (await accountUsage(dir, client, true))!.items : undefined;
+      const preview = area === 'tmp' ? storage.cleanupPreviews().get('tmp')! : undefined;
+      const original = await measureEntry(target);
+      assert.ok(original?.version);
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      const post = Worker.prototype.postMessage;
+      const rm = fsPromises.rm;
+      let calls = 0;
+      let unchangedWhenUnreadable = false;
+      const scans: (number | undefined)[] = [];
+      let result: unknown;
+      try {
+        Worker.prototype.postMessage = function (this: Worker, value: unknown, ...args: unknown[]) {
+          if ((value as { dir?: unknown } | undefined)?.dir === target) {
+            this.prependOnceListener('message', (scan: { files: number; bytes: number; newest: number; unreadable?: number }) => {
+              scans.push(scan.unreadable);
+              if (scan.unreadable) {
+                unchangedWhenUnreadable = scan.files === original.files
+                  && scan.bytes === original.bytes && scan.newest === original.newest;
+              }
+            });
+          }
+          return (post as (...args: unknown[]) => void).call(this, value, ...args);
+        } as typeof Worker.prototype.postMessage;
+        fsPromises.rm = (async (path: unknown, ...args: unknown[]) => {
+          if (String(path) === target && ++calls === 1 && when !== 'first') {
+            if (when === 'retry') chmodSync(empty, 0o000);
+            throw Object.assign(new Error('busy (test)'), { code: 'EBUSY' });
+          }
+          return (rm as (...args: unknown[]) => Promise<unknown>)(path, ...args);
+        }) as typeof fsPromises.rm;
+        syncBuiltinESMExports();
+        if (when !== 'first') Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        const options = { onPlan: () => { if (when === 'first') chmodSync(empty, 0o000); } };
+        result = area === 'accounts'
+          ? await cleanAccount(dir, client, true, wanted as AccountStorageItem[], options)
+          : area === 'backups'
+            ? await cleanBackups(home, wanted as BackupSnapshot[], options)
+            : await storage.clean('tmp', preview!.revision!, options);
+      } finally {
+        Object.defineProperty(process, 'platform', platform!);
+        fsPromises.rm = rm;
+        Worker.prototype.postMessage = post;
+        syncBuiltinESMExports();
+      }
+      if (when === 'readable') {
+        assert.deepEqual(scans, [0, 0, 0]);
+      } else {
+        assert.equal(scans.at(-1), 1);
+        assert.equal(unchangedWhenUnreadable, true);
+      }
+      assert.equal(calls, when === 'readable' ? 2 : when === 'retry' ? 1 : 0);
+      assert.equal(removedCount(result), when === 'readable' ? 1 : 0);
+      assert.equal(existsSync(data), when !== 'readable');
+    });
+  }
+}
