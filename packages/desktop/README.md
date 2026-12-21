@@ -50,6 +50,9 @@ npm run stage:win [-- <hostlet.tgz>]   # the same for Windows x64
 npm run dist:win                   # dist/Hostlet-<version>-x64.exe (NSIS, installs for the current user)
 ```
 
+The Windows uninstaller (which an upgrade also runs) removes only the program's own files, listed at build time in
+`resources\program-files.txt`; anything else in the program folder, such as data moved there in Settings, stays.
+
 Windows installs are not code-signed: SmartScreen warns on first run (**More info → Run anyway**). Quitting stops the
 host and its members' clients at once (Windows has no signal a Node process can catch); SQLite keeps what was committed.
 The Windows installer is built and checked on CI's Windows runner (building it on macOS needs electron-builder's
