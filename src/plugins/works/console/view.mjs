@@ -1003,12 +1003,23 @@ export default function (ui) {
     };
   };
 
+  /** An http(s) address typed with or without its scheme (`github.com/x`), or nothing. */
+  function webAddress(value) {
+    const url = URL.parse(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : 'https://' + value);
+    return url && /^https?:$/.test(url.protocol) && url.hostname.includes('.') && !/\s/.test(value) ? url.href : '';
+  }
+
   function previewShow(input, key) {
     const current = ensureTopic(), value = String(input || '').trim();
     if (!current || !value) return;
     key ??= previewCurrent();
     const tab = previewTab(key), src = ui.parsePreviewAddress(value)?.href;
-    if (!src) return ui.toast(ui.tc('hl.preview.invalidAddress'));
+    if (!src) {
+      // A site that is not a local dev server cannot be framed here: open it the way any web link opens (the chosen
+      // external browser; the desktop shell's built-in browser when that is the choice).
+      const web = webAddress(value);
+      return web ? ui.openUrl(web) : ui.toast(ui.tc('hl.preview.invalidAddress'));
+    }
     fileOpenTurn++;
     if (tab.addresses[tab.at]?.src !== src) {
       tab.addresses.splice(tab.at + 1, Infinity, { input: value, src });

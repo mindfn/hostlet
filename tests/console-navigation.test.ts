@@ -5052,7 +5052,7 @@ test('a registered view advertises only its allowed placements and is removed fr
   assert.equal(run("hlMainViewOptions().some(([id]) => id === 'fixture')"), false);
 });
 
-test('web preview history is tab-local and only accepts loopback development addresses', () => {
+test('web preview history is tab-local, frames only loopback development addresses and opens other sites as web links', () => {
   const nav = consoleNav(true);
   nav.run(`
     HL.topic = { id: 'top_here' };
@@ -5062,6 +5062,8 @@ test('web preview history is tab-local and only accepts loopback development add
     ENGINE_PARTS.openTab = () => {};
     const errors = [];
     toast = (value) => errors.push(value);
+    const opened = [];
+    A.openUrl = (d) => opened.push(d.url);
   `);
   mountConsolePlugin(nav, 'works');
   nav.run(`
@@ -5082,7 +5084,11 @@ test('web preview history is tab-local and only accepts loopback development add
       A['plugin:works/hlPreviewGo']({ key: 'preview' }, { value: address });
     }
   `);
-  assert.equal(nav.run('errors.length'), 4);
+  // Sites that cannot be framed open like any web link; what is no web address at all is refused.
+  assert.equal(nav.run('errors.length'), 2);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(opened)')), ['https://example.invalid/docs', 'http://127.0.0.1.example.invalid:8765/']);
+  nav.run(`A['plugin:works/hlPreviewGo']({ key: 'preview' }, { value: 'github.com/mindfn' });`);
+  assert.equal(nav.run('opened.at(-1)'), 'https://github.com/mindfn');
   assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://[::1]:8765/docs');
 });
 

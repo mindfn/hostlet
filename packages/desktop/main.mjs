@@ -251,14 +251,28 @@ function limitPermissions(target, allowed, fromHost) {
   target.setDevicePermissionHandler(() => false);
 }
 
+/** Ask the host to restart, as the console's own restart does: it queues, reminds the owner and waits for running work. */
+function requestRestart() {
+  const body = '{}';
+  const req = request({
+    socketPath: socket, agent: false, method: 'POST', path: '/api/host/restart',
+    headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+  }, (res) => res.resume());
+  req.once('error', (error) => console.error(`[desktop] restart request failed: ${error.message}`));
+  req.end(body);
+  openConsole();
+}
+
 function makeTray() {
   const icon = nativeImage.createFromPath(join(HOSTLET_ROOT, 'console', 'apple-touch-icon.png')).resize({ width: 16, height: 16 });
+  const zh = app.getLocale().startsWith('zh');
   tray = new Tray(icon);
   tray.setToolTip('Hostlet');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open Hostlet', click: openConsole },
+    { label: zh ? '打开 Hostlet' : 'Open Hostlet', click: openConsole },
+    { label: zh ? '重启 Hostlet' : 'Restart Hostlet', click: requestRestart },
     { type: 'separator' },
-    { label: 'Quit Hostlet', click: () => app.quit() },
+    { label: zh ? '退出 Hostlet' : 'Quit Hostlet', click: () => app.quit() },
   ]));
   tray.on('click', openConsole);
 }
@@ -376,6 +390,9 @@ async function smoke() {
 
 app.whenReady().then(async () => {
   if (SMOKE && process.platform === 'darwin') app.dock?.hide();
+  // Windows and Linux: no File/Edit/View/Window bar over the console (editing keys still work in text fields).
+  // macOS keeps its menu, which carries the standard shortcuts.
+  if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   try { socket = await prepareSocket(); }
   catch (error) { return fail(error.message); }
   protocol.handle('hostlet', forward);
