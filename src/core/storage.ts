@@ -481,7 +481,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           const inProgress = new Set<string>();
           const timings: Record<string, number> = {};
           let failedPhase: string | undefined;
-          const phaseOrder = ['candidates', 'accounts', 'globalAreas', 'topics', 'disks', 'inventory'];
+          const phaseOrder = ['topics', 'accounts', 'globalAreas', 'disks', 'inventory'];
           const formatTimings = () => {
             const keys = Object.keys(timings).sort((a, b) => {
               const ia = phaseOrder.indexOf(a), ib = phaseOrder.indexOf(b);
@@ -507,13 +507,15 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           let timedOut = false;
           const scanWork = (async () => {
             const all = topics.all();
-            const [candidates, accounts] = await Promise.all([
-              trace('candidates', async () => await topicResources()?.candidates(all.map(({ id }) => id), controller.signal) ?? []),
-              trace('accounts', async () => await accountStorage()?.inventory(controller.signal) ?? []),
-            ]);
-            controller.signal.throwIfAborted();
+            const resources = topicResources();
+            const accountsSvc = accountStorage();
             const report = await trace('inventory', () =>
-              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace }),
+              storageInventory(home, all, storage.cleanupPreviews(), {
+                signal: controller.signal,
+                trace,
+                ...(resources ? { scanTopics: (ids, opts) => resources.scan(ids, opts) } : {}),
+                ...(accountsSvc ? { scanAccounts: (signal, onAccount) => accountsSvc.inventory(signal, onAccount) } : {}),
+              }),
             );
             if (!timedOut) {
               cleaner.rememberInventory(report);
@@ -526,7 +528,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
           const active: Promise<Awaited<ReturnType<typeof storageInventory>>> = new Promise<Awaited<ReturnType<typeof storageInventory>>>((resolve, reject) => {
             timer = setTimeout(() => {
               timedOut = true;
-              const stuck = [...inProgress];
+              const stuck = [...inProgress].filter((phase) => phase !== 'inventory' || inProgress.size === 1);
               const elapsedMs = Date.now() - startedAt;
               const phaseLabel = stuck.join(', ') || 'unknown';
               const err = new HttpError(504, `存储盘点超时（${Math.round(elapsedMs / 1000)} 秒），卡在阶段：${phaseLabel}，请重试`);

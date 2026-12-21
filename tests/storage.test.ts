@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
+import { measureTree } from '../src/core/disk-usage.ts';
 import { openHome } from '../src/core/home.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { startChild } from '../src/core/spawn.ts';
 import { storagePlugin } from '../src/core/storage.ts';
 import type { StorageCleanJob } from '../src/core/storage-clean.ts';
-import type { storageInventory } from '../src/core/storage-inventory.ts';
+import { cleanBackups, type storageInventory } from '../src/core/storage-inventory.ts';
 import { configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
 import { i18nPlugin } from '../src/core/i18n.ts';
@@ -795,7 +796,9 @@ test('host.storage logs phase timings, emits spans, times out a stuck single-fli
         return run();
       });
       ctx.provide('storage.topicResources', {
-        async candidates(_topicIds, signal) {
+        async candidates() { return []; },
+        async scan(_topicIds, options) {
+          const signal = options?.signal;
           candidateCalls += 1;
           if (!hangCandidates) return [];
           return await new Promise((resolve, reject) => {
@@ -834,10 +837,10 @@ test('host.storage logs phase timings, emits spans, times out a stuck single-fli
     assert.equal(candidateCalls, 1, 'concurrent callers shared one single-flight scan');
     assert.equal(abortedCount, 1, 'timed-out scan aborted its AbortSignal');
     const body = await first.json() as { error?: string };
-    assert.match(body.error ?? '', /candidates/);
+    assert.match(body.error ?? '', /topics/);
 
     const logAfterTimeout = readFileSync(home.storage.paths.hostLog, 'utf8');
-    assert.match(logAfterTimeout, /存储盘点超时.*卡在阶段：.*candidates/);
+    assert.match(logAfterTimeout, /存储盘点超时.*卡在阶段：.*topics/);
 
     // Next request must start a fresh scan and succeed, logging all phase timings and emitting spans.
     hangCandidates = false;
@@ -845,11 +848,11 @@ test('host.storage logs phase timings, emits spans, times out a stuck single-fli
     const report = await inventory(url);
     assert.equal(candidateCalls, 2, 'single-flight slot was released after timeout');
     assert.ok(report.checkedAt > 0);
-    for (const expected of ['storage.candidates', 'storage.accounts', 'storage.inventory', 'storage.globalAreas', 'storage.topics', 'storage.disks']) {
+    for (const expected of ['storage.inventory', 'storage.topics', 'storage.accounts', 'storage.globalAreas', 'storage.disks']) {
       assert.ok(spans.includes(expected), `missing span ${expected}`);
     }
     const logAfterOk = readFileSync(home.storage.paths.hostLog, 'utf8');
-    assert.match(logAfterOk, /存储盘点完成（.*candidates=\d+ms.*accounts=\d+ms.*globalAreas=\d+ms.*topics=\d+ms.*disks=\d+ms.*inventory=\d+ms/);
+    assert.match(logAfterOk, /存储盘点完成（.*topics=\d+ms.*accounts=\d+ms.*globalAreas=\d+ms.*disks=\d+ms.*inventory=\d+ms/);
   } finally {
     releaseHung?.();
     await runtime.shutdown(true);
@@ -1137,4 +1140,203 @@ test('topic.records accepts both plain string shorthands and structured declarat
   assert.deepEqual(plain, { name: 'plain-keep.dat', owner: 'plain-record-plugin', ownerTitle: '示例插件' });
   assert.deepEqual(explained, { name: 'explained-keep.dat', owner: 'plain-record-plugin', ownerTitle: '示例插件', about: '插件自定义说明' });
   await t.close();
+});
+
+test('single-pass topicResources.scan and accounts.inventory report per-item callbacks and match full usage', async () => {
+  const t = await testHost();
+  const active = t.topics.create({ title: 'Active scan' });
+  const archived = t.topics.create({ title: 'Archived scan' });
+  writeFileSync(join(active.dir, 'artifacts', 'doc.md'), 'artifact-123');
+  mkdirSync(join(active.dir, 'attachments'), { recursive: true });
+  writeFileSync(join(active.dir, 'attachments', 'pic.png'), 'img1234');
+  mkdirSync(join(active.dir, 'tmp', 'scratch'), { recursive: true });
+  writeFileSync(join(active.dir, 'tmp', 'scratch', 'a.bin'), 'scratch');
+  writeFileSync(join(active.dir, 'extra.tmp'), 'extra');
+  writeFileSync(join(archived.dir, 'tmp', 'old.bin'), 'archived-bytes');
+  t.topics.archive(archived.id);
+
+  const resources = t.host.runtime.get('storage.topicResources');
+  const seenTopics: string[] = [];
+  const scanned = await resources.scan([active.id, archived.id], {
+    onTopic: (result) => seenTopics.push(result.topicId),
+  });
+  assert.deepEqual(seenTopics.sort(), [active.id, archived.id].sort());
+
+  const activeScan = scanned.find((entry) => entry.topicId === active.id)!;
+  const archivedScan = scanned.find((entry) => entry.topicId === archived.id)!;
+  const report = await inventory(t.host.url);
+  assert.deepEqual(activeScan.usage, report.topics.find((row) => row.id === active.id)!.usage);
+  assert.deepEqual(archivedScan.usage, report.topics.find((row) => row.id === archived.id)!.usage);
+  assert.deepEqual(activeScan.candidates.map((c) => c.path).sort(), ['attachments/pic.png', 'extra.tmp', 'tmp/scratch']);
+  assert.deepEqual(archivedScan.candidates, []);
+  assert.ok(archivedScan.usage.bytes >= Buffer.byteLength('archived-bytes'));
+
+  // Custom whitelist entry matching `tmp*` must only apply to `other`, never hide `tmp/` itself.
+  const putRes = await fetch(`${t.host.url}/api/host/storage/whitelist`, json('PUT', { entries: ['tmp*'] }));
+  assert.equal(putRes.status, 200);
+  writeFileSync(join(active.dir, 'tmp-keep.txt'), 'kept');
+  const afterWl = await resources.scan([active.id]);
+  const pathsAfterWl = afterWl[0]!.candidates.map((c) => c.path).sort();
+  assert.ok(pathsAfterWl.includes('tmp/scratch'), 'tmp/ must remain cleanable even when tmp* is whitelisted');
+  assert.ok(!pathsAfterWl.includes('tmp-keep.txt'), 'other entry matching tmp* is protected');
+
+  // storage.accounts.inventory invokes onAccount as each account completes.
+  const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
+  const { protocols: _none, ...echo } = echoAdapter;
+  await t.host.runtime.load({
+    name: 'scan-cb-adapter',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'scan-cb-cli',
+        adapter: {
+          ...echo, title: 'ScanCb', sessions: async () => [],
+          account: {
+            methods: [{ id: 'login', name: 'Login', credentialFile: (dir: string) => join(dir, 'auth', 'token'), login: ['true'] as [string] }],
+            env: (dir: string) => ({ HOME: dir }),
+            storage: () => [{ path: 'client/cache', kind: 'cache' as const }],
+          },
+        },
+      });
+    },
+  });
+  const acc = await t.host.runtime.get('entry').invoke('keys.account_add', { adapter: 'scan-cb-cli', name: 'Acc One' }) as { id: string; dir: string };
+  mkdirSync(join(acc.dir, 'client', 'cache'), { recursive: true });
+  writeFileSync(join(acc.dir, 'client', 'cache', 'x.bin'), '12345');
+  const seenAccounts: string[] = [];
+  const listedAccounts = await t.host.runtime.get('storage.accounts').inventory(undefined, (entry) => seenAccounts.push(entry.accountId));
+  assert.deepEqual(seenAccounts, [acc.id]);
+  assert.equal(listedAccounts.length, 1);
+  assert.equal(listedAccounts[0]!.items[0]!.path, 'client/cache');
+  await t.close();
+});
+
+test('unreadable directories do not break scans, are excluded from cleanup units, and block verified removal', async (tc) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) {
+    tc.skip('POSIX chmod 000 permission test requires non-root POSIX');
+    return;
+  }
+  const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
+  const { protocols: _none, ...echo } = echoAdapter;
+  const t = await testHost(undefined, [{
+    name: 'perm-adapter',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'perm-cli',
+        adapter: {
+          ...echo, title: 'PermCli', sessions: async () => [],
+          account: {
+            methods: [{ id: 'login', name: 'Login', credentialFile: (dir: string) => join(dir, 'auth', 'token'), login: ['true'] as [string] }],
+            env: (dir: string) => ({ HOME: dir }),
+            storage: () => [{ path: 'client/log', kind: 'log' as const }],
+          },
+        },
+      });
+    },
+  }]);
+  const lockedPaths: string[] = [];
+  const lock = (dir: string) => {
+    chmodSync(dir, 0o000);
+    lockedPaths.push(dir);
+  };
+  try {
+    const topic = t.topics.create({ title: 'Perm topic' });
+    // 1. Topic tmp/ folder with a readable sibling and an unreadable child directory.
+    const parent = join(topic.dir, 'tmp', 'mixed');
+    const lockedChild = join(parent, 'locked');
+    mkdirSync(lockedChild, { recursive: true });
+    writeFileSync(join(lockedChild, 'hidden.txt'), 'secret-inside');
+    writeFileSync(join(parent, 'readable.txt'), 'readable-12');
+    // Also a cleanable dir that will become unreadable right before verified removal.
+    const lateDir = join(topic.dir, 'tmp', 'late-lock');
+    const lateInner = join(lateDir, 'inner');
+    mkdirSync(lateInner, { recursive: true });
+    writeFileSync(join(lateInner, 'data.txt'), 'late');
+    // 2. Backup snapshot with readable file + unreadable child directory, plus a clean snapshot that turns unreadable later.
+    const backupsRoot = t.host.home.path('backups');
+    const lockedBackup = join(backupsRoot, 'snap-locked');
+    const lockedBackupSub = join(lockedBackup, 'secret');
+    mkdirSync(lockedBackupSub, { recursive: true });
+    writeFileSync(join(lockedBackup, 'ok.txt'), 'backup-ok');
+    writeFileSync(join(lockedBackupSub, 'no.txt'), 'backup-secret');
+    const lateBackup = join(backupsRoot, 'snap-late');
+    const lateBackupSub = join(lateBackup, 'sub');
+    mkdirSync(lateBackupSub, { recursive: true });
+    writeFileSync(join(lateBackupSub, 'ok.txt'), 'late-bk');
+    // 3. Client account directory whose cache holds an unreadable child directory alongside a readable file.
+    const acc = await t.host.runtime.get('entry').invoke('keys.account_add', { adapter: 'perm-cli', name: 'Perm Acc' }) as { id: string; dir: string };
+    const accLog = join(acc.dir, 'client', 'log');
+    const accLogLocked = join(accLog, 'blocked');
+    mkdirSync(accLogLocked, { recursive: true });
+    writeFileSync(join(accLog, 'ok.log'), 'log-ok');
+    writeFileSync(join(accLogLocked, 'hidden.log'), 'blocked');
+
+    lock(lockedChild);
+    lock(lockedBackupSub);
+    lock(accLogLocked);
+
+    const report = await inventory(t.host.url);
+    const row = report.topics.find((item) => item.id === topic.id)!;
+    const unitPaths = row.items.map((item) => item.path).sort();
+    assert.deepEqual(unitPaths, ['tmp/late-lock', 'tmp/mixed/readable.txt'],
+      'unreadable child forces split so only readable sibling and fully readable dirs are offered');
+
+    // Backups: snap-locked is excluded from cleanable items, while its readable bytes stay counted in total backup usage.
+    assert.deepEqual(report.categories.backups.items.map((item) => item.name), ['snap-late']);
+    assert.equal(
+      report.categories.backups.bytes,
+      Buffer.byteLength('backup-ok') + Buffer.byteLength('late-bk'),
+      'readable bytes inside unreadable backup snapshot still count in total backup usage',
+    );
+
+    // Account: client/log has an unreadable child, so it is not offered for cleanup, yet ok.log still counts in account bytes.
+    const accRow = report.accounts.find((entry) => entry.accountId === acc.id)!;
+    assert.deepEqual(accRow.items, []);
+    assert.ok(accRow.bytes >= Buffer.byteLength('log-ok'));
+
+    // Verified removal refuses both a topic dir and a backup snapshot that gain an unreadable child before deletion.
+    const lateTopicUnit = row.items.find((item) => item.path === 'tmp/late-lock')!;
+    const lateBackupUnit = report.categories.backups.items.find((item) => item.name === 'snap-late')!;
+    lock(lateInner);
+    lock(lateBackupSub);
+
+    const removedTopic = await t.host.runtime.get('storage.topicResources').clean(topic.id, [
+      { resource: lateTopicUnit.resource, version: lateTopicUnit.version },
+    ]);
+    assert.deepEqual(removedTopic, [], 'topic verified removal must refuse directory with unreadable child');
+    assert.ok(existsSync(lateDir));
+
+    const removedBackup = await cleanBackups(t.host.home, [{ name: lateBackupUnit.name, version: lateBackupUnit.version }]);
+    assert.equal(removedBackup, undefined, 'backup verified removal must refuse snapshot with unreadable child');
+    assert.ok(existsSync(lateBackup));
+  } finally {
+    for (const dir of lockedPaths) {
+      try { chmodSync(dir, 0o755); } catch { /* ignore cleanup errors */ }
+    }
+    await t.close();
+  }
+});
+
+test('measureTree aborts promptly in the worker pool when AbortSignal triggers', async () => {
+  const root = testDirectory('hostlet-worker-abort-');
+  for (let i = 0; i < 40; i += 1) {
+    const dir = join(root, `d${i}`);
+    mkdirSync(dir, { recursive: true });
+    for (let j = 0; j < 25; j += 1) writeFileSync(join(dir, `f${j}.txt`), 'x');
+  }
+  const stat = lstatSync(root);
+  const controller = new AbortController();
+  controller.abort(new Error('already aborted'));
+  await assert.rejects(
+    () => measureTree(root, stat.mtimeMs, undefined, undefined, { signal: controller.signal }),
+    /already aborted/,
+  );
+
+  // Also test cancelling a queued/in-flight batch via SharedArrayBuffer cancel flag.
+  const batchController = new AbortController();
+  const tasks = Array.from({ length: 16 }, () =>
+    measureTree(root, stat.mtimeMs, undefined, undefined, { signal: batchController.signal }),
+  );
+  batchController.abort(new Error('batch cancelled'));
+  const settled = await Promise.allSettled(tasks);
+  assert.ok(settled.some((res) => res.status === 'rejected' && /batch cancelled/.test(String(res.reason))));
 });

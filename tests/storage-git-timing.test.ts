@@ -8,14 +8,14 @@ import { test } from 'node:test';
 import { topicPathResource } from '../src/core/resource.ts';
 import { testDirectory } from './helpers.ts';
 
-// A repository can appear while cleanup measures its target. Each case makes one at the moment the target's own
-// directory is first read during removal, then checks nothing is removed. The read is intercepted once per case.
+// A repository can appear while cleanup measures its target in the worker pool. Each case creates one right when the
+// post-walk checkout guard runs on the target, then checks nothing is removed. The lstat is intercepted once per case.
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args],
   { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-const native = fsPromises.readdir;
+const native = fsPromises.lstat;
 let during: { path: string; run: () => void } | undefined;
-(fsPromises as { readdir: unknown }).readdir = async (path: string, ...rest: unknown[]) => {
+(fsPromises as { lstat: unknown }).lstat = async (path: string, ...rest: unknown[]) => {
   if (during?.path === path) {
     const { run } = during;
     during = undefined;
@@ -44,7 +44,7 @@ test('a worktree made at the target while it is measured for removal is kept', a
   assert.equal(listed?.file, target);
   // Compare Git's own listing before and after rather than a path spelling (Git for Windows writes `/`).
   let registered = '';
-  during = { path: target, run: () => {
+  during = { path: join(target, '.git'), run: () => {
     git(repo, 'worktree', 'add', '-qb', 'late', target);
     git(repo, 'worktree', 'lock', target);
     writeFileSync(join(target, 'a.txt'), 'draft');
@@ -67,7 +67,7 @@ test('a target whose parent becomes a repository while it is measured for remova
   const retain = policy([topicPathResource(topic.id, 'tmp/parent/keep.txt')]);
   const [listed] = await cleanupCandidates(topic, retain);
   assert.equal(listed?.file, target);
-  during = { path: target, run: () => {
+  during = { path: join(target, '.git'), run: () => {
     git(parent, 'init', '-q', '-b', 'main');
     git(parent, 'add', 'target/tracked.txt');
     git(parent, 'commit', '-qm', 'tracked');

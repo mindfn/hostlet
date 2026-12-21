@@ -836,6 +836,13 @@ export interface TopicCleanupEntry {
   version: string;
 }
 
+/** Single-pass storage scan result for one topic: total regular-file usage plus unprotected cleanup candidates. */
+export interface TopicScanResult {
+  topicId: string;
+  usage: { files: number; bytes: number };
+  candidates: TopicCleanupEntry[];
+}
+
 /** One cleanable path inside a client account directory, measured whole. */
 export interface AccountStorageItem {
   /** Relative to the account directory. */
@@ -867,7 +874,7 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     /** Client account directories, from the plugin that owns the accounts. */
     'storage.accounts': {
-      inventory(signal?: AbortSignal): Promise<AccountStorageEntry[]>;
+      inventory(signal?: AbortSignal, onAccount?: (entry: AccountStorageEntry) => void): Promise<AccountStorageEntry[]>;
       /**
        * Measure the listed items again and remove them all if every one is still offered at the same version;
        * undefined (nothing removed) when the account is busy or any item changed.
@@ -885,6 +892,11 @@ declare module '../runtime/runtime.ts' {
     'storage.topicResources': {
       /** Unprotected cleanup units in `tmp/`, `attachments/` and undeclared `other`. Never scans `artifacts/`. */
       candidates(topicIds: readonly string[], signal?: AbortSignal): Promise<TopicCleanupEntry[]>;
+      /** Single-pass scan per topic: total regular-file usage (including `artifacts/` and protected trees) plus cleanup candidates. */
+      scan(
+        topicIds: readonly string[],
+        options?: { signal?: AbortSignal; onTopic?: (result: TopicScanResult) => void },
+      ): Promise<TopicScanResult[]>;
       /** The host's and the running plugins' topic-root records with owner and description: read-only, always kept. */
       systemRecords(): Promise<SystemTopicRecord[]>;
       /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */

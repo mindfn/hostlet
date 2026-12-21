@@ -5,7 +5,7 @@ export {
 export type { Browser } from '#platform';
 export { address, addressLink, addressRules, topicLink } from '../core/address.ts';
 export { archiveMetadata, archivePath, extractTarGz, stripArchiveRoot } from '../core/archive.ts';
-export { dirVersion, fileVersion, measureEntry, measureTree } from '../core/disk-usage.ts';
+export { dirVersion, fileVersion, measureEntry, measurePath, measureTree } from '../core/disk-usage.ts';
 export type { MeasureTreeOptions, MeasuredEntry, TreeUsage } from '../core/disk-usage.ts';
 export { writeDocuments } from '../core/documents.ts';
 export { ArgsError, HttpError, HANDLED, OperationReceiptError, operationErrorCause, operationErrorText, sendUserFile } from '../core/entry.ts';

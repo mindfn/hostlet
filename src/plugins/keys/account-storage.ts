@@ -50,15 +50,15 @@ async function plainParents(dir: string, path: string) {
 }
 
 async function measureItems(dir: string, offered: ClientAccountStorage[], signal?: AbortSignal): Promise<AccountStorageItem[]> {
-  const items: AccountStorageItem[] = [];
-  for (const { path, kind } of offered) {
+  const results = await Promise.all(offered.map(async ({ path, kind }) => {
     signal?.throwIfAborted();
-    if (!await plainParents(dir, path)) continue;
+    if (!await plainParents(dir, path)) return;
     const measured = await measureEntry(join(dir, ...path.split('/')), signal);
-    if (!measured?.files) continue;
-    items.push({ path, kind, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version: measured.version });
-  }
-  return items;
+    // Unreadable entries still count toward total usage via `rest`, but are never offered as cleanable units.
+    if (!measured?.files || measured.unreadable) return;
+    return { path, kind, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version: measured.version };
+  }));
+  return results.filter((item): item is AccountStorageItem => item !== undefined);
 }
 
 /** The whole directory and the items it offers now; undefined when the directory is not a real directory. */
@@ -74,7 +74,7 @@ export async function accountUsage(dir: string, client: ClientAccount | undefine
     info.mtimeMs,
     new Set(items.map((item) => join(dir, ...item.path.split('/')))),
     undefined,
-    signal ? { signal } : undefined,
+    { ...(signal ? { signal } : {}), statDirs: false },
   );
   return {
     files: rest.files + items.reduce((sum, item) => sum + item.files, 0),
