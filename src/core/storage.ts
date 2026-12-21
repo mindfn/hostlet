@@ -12,7 +12,8 @@ import { instanceOutput } from './instances.ts';
 import { membersInternal } from './members.ts';
 import { object, type Schema } from './ops.ts';
 import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanJob, type StorageCleanTotals } from './storage-clean.ts';
-import { cleanupPreview, storageCategories, storageInventory } from './storage-inventory.ts';
+import { cleanupPreview, storageCategories } from './storage-inventory.ts';
+import { createStorageScanManager } from './storage-scan.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
 import { errorText, log } from './util.ts';
@@ -334,7 +335,7 @@ const hostStatusOutput = object({
 
 const DEFAULT_STORAGE_SCAN_TIMEOUT_MS = 120_000;
 
-export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }): Plugin {
+export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number; scanStaleMs?: number; scanThrottleMs?: number }): Plugin {
   const { storage } = home;
   return {
     name: 'storage',
@@ -459,102 +460,59 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
         accountStorage,
         cleanArea: (kind, revision, cleanOptions) => storage.clean(kind, revision, cleanOptions),
         emit: (job) => {
+          if ((job.status === 'done' || job.status === 'cancelled') && job.done.units > 0) {
+            scanner.invalidate();
+          }
           ctx.runtime.emit('storage.clean.changed', job);
           publishClean(job);
         },
       });
+      const scanner = createStorageScanManager({
+        home,
+        topics,
+        cleanupPreviews: () => storage.cleanupPreviews(),
+        rememberInventory: (report) => cleaner.rememberInventory(report),
+        rememberPartial: (partial) => cleaner.rememberPartial(partial),
+        topicResources,
+        accountStorage,
+        push,
+        span: (name, attrs, run) => ctx.runtime.span(name, attrs, run),
+        scanTimeoutMs,
+        staleAfterMs: options?.scanStaleMs,
+        throttleMs: options?.scanThrottleMs,
+      });
       /* The cleaning job as a one-row collection `storage.clean`: the job GET /api/host/storage/clean returns. */
       function publishClean(job: StorageCleanJob, client?: string) { push.send('storage.clean', { op: 'replace', items: [job] }, client); }
       ctx.effect(() => cleaner.dispose());
+      ctx.effect(() => scanner.dispose());
+      ctx.on('topic.purged', () => scanner.invalidate());
       ctx.on('push.connected', ({ id }) => {
         const current = cleaner.status();
         if (current) publishClean(current, id);
       });
-      let scanning: Promise<Awaited<ReturnType<typeof storageInventory>>> | undefined;
       ctx.effect(entry.op({
         name: 'host.storage', about: '按需只读盘点宿主占用：磁盘占比、缓存与暂存、主题数据（按主题和目录列出可清理量）、备份快照、成员账号目录（按账号列出可清理的缓存、日志和会话历史）、插件数据、数据库和其他数据。',
         http: ['GET', '/api/host/storage'], agent: true,
-        async run() {
-          if (scanning) return scanning;
-          const controller = new AbortController();
-          const startedAt = Date.now();
-          const inProgress = new Set<string>();
-          const timings: Record<string, number> = {};
-          let failedPhase: string | undefined;
-          const phaseOrder = ['topics', 'accounts', 'globalAreas', 'disks', 'inventory'];
-          const formatTimings = () => {
-            const keys = Object.keys(timings).sort((a, b) => {
-              const ia = phaseOrder.indexOf(a), ib = phaseOrder.indexOf(b);
-              return (ia === -1 ? phaseOrder.length : ia) - (ib === -1 ? phaseOrder.length : ib) || a.localeCompare(b);
-            });
-            return keys.map((k) => `${k}=${timings[k]}ms`).join(', ') || 'none';
-          };
-          const trace = <T>(phase: string, fn: () => Promise<T>): Promise<T> =>
-            ctx.runtime.span(`storage.${phase}`, { 'storage.phase': phase }, async () => {
-              const t0 = Date.now();
-              inProgress.add(phase);
-              try {
-                return await fn();
-              } catch (error) {
-                failedPhase ??= phase;
-                throw error;
-              } finally {
-                inProgress.delete(phase);
-                timings[phase] = Date.now() - t0;
-              }
-            });
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          let timedOut = false;
-          const scanWork = (async () => {
-            const all = topics.all();
-            const resources = topicResources();
-            const accountsSvc = accountStorage();
-            const report = await trace('inventory', () =>
-              storageInventory(home, all, storage.cleanupPreviews(), {
-                signal: controller.signal,
-                trace,
-                ...(resources ? { scanTopics: (ids, opts) => resources.scan(ids, opts) } : {}),
-                ...(accountsSvc ? { scanAccounts: (signal, onAccount) => accountsSvc.inventory(signal, onAccount) } : {}),
-              }),
-            );
-            if (!timedOut) {
-              cleaner.rememberInventory(report);
-              const totalMs = Date.now() - startedAt;
-              log('storage', `存储盘点完成（${totalMs}ms，${report.usage.files} 文件，${formatTimings()}）`);
-            }
-            return report;
-          })();
-          scanWork.catch(() => {});
-          const active: Promise<Awaited<ReturnType<typeof storageInventory>>> = new Promise<Awaited<ReturnType<typeof storageInventory>>>((resolve, reject) => {
-            timer = setTimeout(() => {
-              timedOut = true;
-              const stuck = [...inProgress].filter((phase) => phase !== 'inventory' || inProgress.size === 1);
-              const elapsedMs = Date.now() - startedAt;
-              const phaseLabel = stuck.join(', ') || 'unknown';
-              const err = new HttpError(504, `存储盘点超时（${Math.round(elapsedMs / 1000)} 秒），卡在阶段：${phaseLabel}，请重试`);
-              controller.abort(err);
-              if (scanning === active) scanning = undefined;
-              log('storage', `存储盘点超时（${elapsedMs}ms），卡在阶段：${phaseLabel}，已完成：${formatTimings()}`);
-              reject(err);
-            }, scanTimeoutMs);
-            timer.unref();
-            scanWork.then(
-              (report) => { if (!timedOut) resolve(report); },
-              (error) => {
-                if (!timedOut) {
-                  const elapsedMs = Date.now() - startedAt;
-                  log('storage', `存储盘点失败（${elapsedMs}ms，阶段：${failedPhase ?? ([...inProgress].join(', ') || 'unknown')}，已完成：${formatTimings()}）`, errorText(error));
-                  reject(error);
-                }
-              },
-            );
-          }).finally(() => {
-            if (timer) clearTimeout(timer);
-            if (scanning === active) scanning = undefined;
-          });
-          scanning = active;
-          return active;
-        },
+        run: () => scanner.runToCompletion(),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.storage_scan_status',
+        about: '读取当前内存中的存储空间渐进盘点快照（集合 storage.scan 的全量条目）；尚未盘点或已失效时返回空数组。',
+        http: ['GET', '/api/host/storage/scan'],
+        run: () => scanner.items(),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.storage_scan',
+        about: '启动或复用渐进式存储盘点并立即返回当前快照条目；未传 refresh 时若存在 10 分钟内的完整内存快照则直接返回，否则在后台渐进扫描并经资源集合 storage.scan 增量推送。',
+        input: object({ refresh: { type: 'boolean' } }),
+        http: ['POST', '/api/host/storage/scan'],
+        run: ({ refresh }) => scanner.start({ refresh }),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.storage_scan_cancel',
+        about: '中止当前进行中的渐进式存储盘点，保留已盘点出的分区、账号与主题结果。',
+        http: ['POST', '/api/host/storage/scan/cancel'],
+        run: () => scanner.cancel(),
       }));
       ctx.effect(entry.op({
         name: 'host.storage_clean',
@@ -635,6 +593,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
             throw new HttpError(400, `白名单项无效：${JSON.stringify(invalid)}（不能为空，不能含 /、\\ 或 ..，* 只能出现在开头或结尾）`);
           }
           config.set('settings', TOPIC_WHITELIST, list);
+          scanner.invalidate();
           return {
             system: await topicResources()?.systemRecords() ?? [],
             entries: list,

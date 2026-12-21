@@ -5627,8 +5627,85 @@ const HL_STORAGE_ZONE_KEYS = { tmp: 'storageZoneTmp', attachments: 'storageZoneA
 function hlStorageSize(bytes) { return bytes < 1024 ? hlSize(bytes) : FORMATS.bytes(bytes); }
 function hlStorageState() {
   return HLP.storageUi || (HLP.storageUi = { view: 'overview', topicId: '', cats: ['image', 'media', 'file'], picked: new Set(), itemUnchecked: new Set(),
-    backupPicked: new Set(), accountPicked: null, confirm: null, whitelistDirty: false });
+    backupPicked: new Set(), accountPicked: null, accountSeen: null, confirm: null, whitelistDirty: false });
 }
+const HL_STORAGE_SCAN_STALE_MS = 10 * 60_000;
+function hlStorageDialogOpen() {
+  return !!(S.dialog && (S.dialog.kind === 'hlStorage' || S.dialog.kind === 'hlStorageConfirm'));
+}
+function hlStorageScanRank(scan) {
+  if (!scan) return -1;
+  if (scan.status === 'done') return 4;
+  if (scan.status === 'cancelled' || scan.status === 'failed') return 3;
+  return scan.status === 'scanning' ? 1 : 0;
+}
+function hlStorageScanAhead(prev, next) {
+  if (!prev || !next || prev.id !== next.id) return false;
+  const pr = hlStorageScanRank(prev), nr = hlStorageScanRank(next);
+  if (pr !== nr) return pr > nr;
+  if (!!prev.areasDone !== !!next.areasDone) return !!prev.areasDone;
+  if (prev.topicsDone !== next.topicsDone) return prev.topicsDone > next.topicsDone;
+  if (prev.accountsDone !== next.accountsDone) return prev.accountsDone > next.accountsDone;
+  return !!prev.accountsComplete && !next.accountsComplete;
+}
+function hlStorageScanApply(items, fromResource) {
+  const list = Array.isArray(items) ? items : [];
+  let summary = null;
+  const accounts = [], topics = [];
+  list.forEach(function (item) {
+    if (!item) return;
+    if (item.kind === 'summary') summary = item;
+    else if (item.kind === 'account' && item.account) accounts.push(item.account);
+    else if (item.kind === 'topic' && item.topic) topics.push(item.topic);
+  });
+  if (!summary) {
+    if (fromResource) {
+      HLP.storageReport = null;
+      HLP.storageScanning = false;
+      HLP.storageScanCancelBusy = false;
+      if (hlStorageDialogOpen()) hlDrawSoon();
+    }
+    return null;
+  }
+  const prevScan = HLP.storageReport && HLP.storageReport.scan;
+  if (!fromResource && hlStorageScanAhead(prevScan, summary.scan)) return HLP.storageReport;
+  accounts.sort(function (a, b) { return b.bytes - a.bytes || a.name.localeCompare(b.name); });
+  topics.sort(function (a, b) { return b.reclaimable.bytes - a.reclaimable.bytes || b.usage.bytes - a.usage.bytes || a.id.localeCompare(b.id); });
+  const report = {
+    checkedAt: summary.scan.checkedAt,
+    scan: summary.scan,
+    disks: summary.disks || [],
+    usage: summary.usage || { files: 0, bytes: 0 },
+    categories: summary.categories,
+    areas: summary.areas || [],
+    accounts: accounts,
+    topics: topics
+  };
+  HLP.storageReport = report;
+  HLP.storageScanning = summary.scan.status === 'scanning';
+  if (!HLP.storageScanning) HLP.storageScanCancelBusy = false;
+  if (summary.scan.status === 'done' && HLP.storageUi) {
+    const ui = HLP.storageUi, ids = new Set(hlStorageTopics(report).rows.map(function (row) { return row.id; }));
+    ui.picked.forEach(function (id) { if (!ids.has(id)) ui.picked.delete(id); });
+    if (ui.view === 'topic' && !ids.has(ui.topicId)) { ui.view = 'topics'; ui.topicId = ''; }
+    const names = new Set(((report.categories.backups && report.categories.backups.items) || []).map(function (item) { return item.name; }));
+    ui.backupPicked.forEach(function (name) { if (!names.has(name)) ui.backupPicked.delete(name); });
+    if (ui.accountPicked) {
+      const keys = new Set();
+      accounts.forEach(function (account) { account.items.forEach(function (item) { keys.add(hlStorageAccountKey(account, item)); }); });
+      ui.accountPicked.forEach(function (key) { if (!keys.has(key)) ui.accountPicked.delete(key); });
+      if (ui.accountSeen) ui.accountSeen.forEach(function (key) { if (!keys.has(key)) ui.accountSeen.delete(key); });
+    }
+  }
+  if (hlStorageDialogOpen()) hlDrawSoon();
+  return report;
+}
+const HL_STORAGE_SCAN = hlResource('storage.scan', {
+  key: function (item) { return item.key; },
+  read: function () { return hlFetch('GET', '/api/host/storage/scan'); }
+});
+HL_STORAGE_SCAN.hold(hlStorageDialogOpen);
+HL_STORAGE_SCAN.on(function (items) { hlStorageScanApply(items, true); });
 /* Backups are rollback points: none is ticked until the owner ticks it. */
 function hlStorageBackups(report, ui) {
   const items = (report.categories.backups && report.categories.backups.items) || [];
@@ -5644,7 +5721,13 @@ function hlStorageAccounts(report, ui) {
   accounts.forEach(function (account) {
     account.items.forEach(function (item) { all.push({ key: hlStorageAccountKey(account, item), account: account, item: item }); });
   });
-  if (!ui.accountPicked) ui.accountPicked = new Set(all.filter(function (x) { return x.item.kind !== 'sessions'; }).map(function (x) { return x.key; }));
+  if (!ui.accountPicked) ui.accountPicked = new Set();
+  if (!ui.accountSeen) ui.accountSeen = new Set();
+  all.forEach(function (x) {
+    if (ui.accountSeen.has(x.key)) return;
+    ui.accountSeen.add(x.key);
+    if (x.item.kind !== 'sessions') ui.accountPicked.add(x.key);
+  });
   const picked = all.filter(function (x) { return ui.accountPicked.has(x.key); });
   return { accounts: accounts, all: all, picked: picked, bytes: picked.reduce(function (n, x) { return n + x.item.bytes; }, 0) };
 }
@@ -5738,13 +5821,68 @@ function hlStorageShare(part, whole) {
   return pct < 0.01 ? '<0.01%' : (pct < 1 ? pct.toFixed(2) : Math.round(pct)) + '%';
 }
 if (typeof onTreeFold === 'function') onTreeFold('hl-storage-tree', function () { hlDrawSoon(); });
-if (typeof onRender === 'function') onRender(function () {
-  if (HLP.storageScanAbort && (!S.dialog || (S.dialog.kind !== 'hlStorage' && S.dialog.kind !== 'hlStorageConfirm'))) {
-    HLP.storageScanAbort.abort();
-    HLP.storageScanAbort = null;
-    HLP.storageScanning = false;
+function hlStorageScanPercent(scan) {
+  if (!scan) return 0;
+  if (scan.status === 'done') return 100;
+  const areasPct = scan.areasDone ? 5 : 0;
+  if (scan.topicsTotal > 0) {
+    const topicsPct = Math.round((Math.min(scan.topicsDone, scan.topicsTotal) / scan.topicsTotal) * 85);
+    const accPct = scan.accountsComplete ? 10 : Math.min(8, scan.accountsDone * 2);
+    return Math.min(99, areasPct + topicsPct + accPct);
   }
-});
+  return Math.min(99, (scan.areasDone ? 50 : 0) + (scan.accountsComplete ? 49 : 0));
+}
+function hlStorageScanRows(report) {
+  const scan = report && report.scan;
+  if (!scan || scan.status === 'done') return [];
+  const pct = hlStorageScanPercent(scan);
+  const used = hlStorageSize(report.usage ? report.usage.bytes : 0);
+  const sub = tc('hl.system.storageScanProgressSub', scan.topicsDone, scan.topicsTotal, scan.accountsDone, used);
+  if (scan.status === 'scanning') {
+    const busy = !!HLP.storageScanCancelBusy;
+    return [{
+      key: scan.id,
+      title: tc('hl.system.storageScanRunning', pct),
+      sub: sub,
+      pct: pct,
+      dotTone: 'run',
+      barTone: 'info',
+      rowTone: 'run',
+      act: 'hlStorageScanCancel',
+      actLabel: tc(busy ? 'hl.system.storageScanStopping' : 'hl.system.storageScanStop'),
+      danger: true,
+      busy: busy
+    }];
+  }
+  if (scan.status === 'cancelled') {
+    return [{
+      key: scan.id,
+      title: tc('hl.system.storageScanCancelledTitle'),
+      sub: sub,
+      pct: pct,
+      dotTone: 'warn',
+      barTone: 'warn',
+      rowTone: '',
+      act: 'hlStorageRefresh',
+      actLabel: tc('hl.system.storageScanRetry'),
+      danger: false,
+      busy: false
+    }];
+  }
+  return [{
+    key: scan.id,
+    title: tc('hl.system.storageScanFailedTitle'),
+    sub: (scan.error && scan.error.message) || sub,
+    pct: pct,
+    dotTone: 'danger',
+    barTone: 'danger',
+    rowTone: '',
+    act: 'hlStorageRefresh',
+    actLabel: tc('hl.system.storageScanRetry'),
+    danger: false,
+    busy: false
+  }];
+}
 function hlStorageCleanActive(job) {
   return !!(job && (job.status === 'running' || job.status === 'cancelling'));
 }
@@ -5848,14 +5986,15 @@ function hlStorageCleanUpdated(job) {
         toast(job.error.message);
       }
       HLP.storageReport = null;
-      if (S.dialog && S.dialog.kind === 'hlStorage') A.hlStorageScan();
+      if (S.dialog && S.dialog.kind === 'hlStorage') A.hlStorageScan(true);
     }
   }
-  return S.route === 'system' || !!(S.dialog && (S.dialog.kind === 'hlStorage' || S.dialog.kind === 'hlStorageConfirm'));
+  return S.route === 'system' || hlStorageDialogOpen();
 }
 VM.hlStorage = function () {
   const report = HLP.storageReport, ui = hlStorageState();
   const cleanRows = hlStorageCleanRows(true);
+  const scanRows = hlStorageScanRows(report);
   const cleanBusy = hlStorageCleanActive(HLP.storageClean) || !!HLP.storageBusy;
   if (ui.view === 'whitelist') {
     const wl = HLP.storageWhitelist;
@@ -5885,6 +6024,7 @@ VM.hlStorage = function () {
     return {
       subPage: true,
       storageCleanRows: cleanRows,
+      storageScanRows: [],
       subTitle: tc('hl.system.storageWhitelist'),
       loading: !wl && !!HLP.storageWhitelistLoading,
       whitelistPage: !!wl,
@@ -5892,7 +6032,14 @@ VM.hlStorage = function () {
       whitelistRows: customRows.concat(systemRows)
     };
   }
-  if (!report) return { loading: true, storageCleanRows: cleanRows };
+  const scan = report && report.scan;
+  const scanning = !!(scan && scan.status === 'scanning');
+  if (!report || (scan && !scan.areasDone && scanning)) {
+    return { loading: true, storageCleanRows: cleanRows, storageScanRows: scanRows };
+  }
+  if (scan && !scan.areasDone) {
+    return { loading: false, storageCleanRows: cleanRows, storageScanRows: scanRows };
+  }
   const c = report.categories;
   if (ui.view === 'overview') {
     const disk = report.disks[0], area = function (path) { return report.areas.find(function (a) { return a.path === path; }) || { files: 0, bytes: 0 }; };
@@ -5906,9 +6053,20 @@ VM.hlStorage = function () {
       return row(k, name, tc('hl.system.' + name + 'Sub', hlStorageSize(can.bytes)), area(k).bytes, 'hlStorageAskKind', 'storageClean', !can.revision || cleanBusy);
     });
     const topicsCan = c.topics.reclaimable;
+    const topicsSub = scanning
+      ? tc('hl.system.storageTopicsScanningSub', scan.topicsDone, scan.topicsTotal, hlStorageSize(topicsCan.bytes))
+      : tc('hl.system.storageTopicsSub', hlStorageSize(topicsCan.bytes));
+    const accountsSub = scanning && !scan.accountsComplete
+      ? tc('hl.system.storageAccountsScanningSub', scan.accountsDone, hlStorageSize(c.accounts.reclaimable.bytes - c.accounts.sessions.bytes))
+      : tc('hl.system.storageAccountsSub', hlStorageSize(c.accounts.reclaimable.bytes - c.accounts.sessions.bytes), hlStorageSize(c.accounts.sessions.bytes));
+    const checkedAtText = scan && scan.status === 'done' && scan.checkedAt
+      ? tc('hl.system.storageCheckedAt', FORMATS.at(scan.checkedAt))
+      : '';
     return {
       overview: true,
       storageCleanRows: cleanRows,
+      storageScanRows: scanRows,
+      checkedAtText: checkedAtText,
       stats: [{ l: tc('hl.system.storageUsed'), v: hlStorageSize(report.usage.bytes), tone: 'ok' }].concat(disk ? [
         { l: tc('hl.system.storageDiskShare'), v: hlStorageShare(disk.hostlet, disk.total) },
         { l: tc('hl.system.storageDiskFree'), v: hlStorageSize(disk.free) }] : []),
@@ -5920,15 +6078,14 @@ VM.hlStorage = function () {
           pct: Math.round(used / one.total * 100), tone: used / one.total > 0.9 ? 'danger' : used / one.total > 0.8 ? 'warn' : '' };
       }),
       categories: kinds.concat([
-        row('topics', 'storageTopics', tc('hl.system.storageTopicsSub', hlStorageSize(topicsCan.bytes)), c.topics.bytes, 'hlStorageManage', 'storageManage'),
+        row('topics', 'storageTopics', topicsSub, c.topics.bytes, 'hlStorageManage', 'storageManage', scanning && !(report.topics && report.topics.length)),
         row('backups', 'storageBackups', tc('hl.system.storageBackupsSub', (c.backups.items || []).length), c.backups.bytes, 'hlStorageManageBackups', 'storageManage', !(c.backups.items || []).length),
-        row('accounts', 'storageAccounts', tc('hl.system.storageAccountsSub', hlStorageSize(c.accounts.reclaimable.bytes - c.accounts.sessions.bytes), hlStorageSize(c.accounts.sessions.bytes)),
-          c.accounts.bytes, 'hlStorageManageAccounts', 'storageManage', !(report.accounts || []).length),
+        row('accounts', 'storageAccounts', accountsSub, c.accounts.bytes, 'hlStorageManageAccounts', 'storageManage', !(report.accounts || []).length),
         row('plugins', 'storagePlugins', tc('hl.system.storagePluginsSub'), c.plugins.bytes),
         row('database', 'storageDatabase', tc('hl.system.storageDatabaseSub'), c.database.bytes),
         row('other', 'storageOther', tc('hl.system.storageOtherSub'), c.other.bytes)
       ]),
-      refreshBusy: !!HLP.storageScanning,
+      refreshBusy: !!HLP.storageScanning || !!HLP.storageScanStarting,
       bar: false
     };
   }
@@ -5937,6 +6094,7 @@ VM.hlStorage = function () {
     return {
       subPage: true,
       storageCleanRows: cleanRows,
+      storageScanRows: scanRows,
       subTitle: tc('hl.system.storageBackups'),
       backupsEmpty: !backups.items.length,
       backupsList: backups.items.length > 0,
@@ -5957,6 +6115,7 @@ VM.hlStorage = function () {
     return {
       subPage: true,
       storageCleanRows: cleanRows,
+      storageScanRows: scanRows,
       subTitle: tc('hl.system.storageAccounts'),
       accountsEmpty: !chosen.accounts.length,
       accountsList: chosen.accounts.length > 0,
@@ -5998,6 +6157,7 @@ VM.hlStorage = function () {
       return {
         detail: true,
         storageCleanRows: cleanRows,
+        storageScanRows: scanRows,
         detailEmpty: !filtered.length,
         detailItems: filtered.length > 0,
         topicTitle: topic.title,
@@ -6044,6 +6204,7 @@ VM.hlStorage = function () {
   return {
     manage: true,
     storageCleanRows: cleanRows,
+    storageScanRows: scanRows,
     manageEmpty: !tree.rows.length,
     manageTree: tree.rows.length > 0,
     tree: nodes,
@@ -6064,43 +6225,52 @@ VM.hlStorageConfirm = function () {
     confirmLabel: tc(HLP.storageBusy ? 'hl.system.storageCleaning' : 'hl.system.storageConfirm')
   };
 };
-A.hlStorageScan = function () {
-  if (HLP.storageScanAbort) HLP.storageScanAbort.abort();
-  const ac = typeof AbortController === 'function' ? new AbortController() : null;
-  HLP.storageScanAbort = ac;
-  HLP.storageScanning = true;
+A.hlStorageScan = function (refresh) {
+  const force = refresh === true;
+  HLP.storageScanStarting = true;
+  if (force) HLP.storageScanning = true;
   render(true);
-  return hlFetch('GET', '/api/host/storage', undefined, ac ? ac.signal : undefined).then(function (report) {
-    if (ac && HLP.storageScanAbort !== ac) return;
-    HLP.storageScanAbort = null;
-    HLP.storageScanning = false;
-    HLP.storageReport = report;
-    const ui = hlStorageState(), ids = new Set(hlStorageTopics(report).rows.map(function (row) { return row.id; }));
-    ui.picked.forEach(function (id) { if (!ids.has(id)) ui.picked.delete(id); });
-    if (ui.view === 'topic' && !ids.has(ui.topicId)) { ui.view = 'topics'; ui.topicId = ''; }
-    const names = new Set(((report.categories.backups && report.categories.backups.items) || []).map(function (item) { return item.name; }));
-    ui.backupPicked.forEach(function (name) { if (!names.has(name)) ui.backupPicked.delete(name); });
-    if (ui.accountPicked) {
-      const keys = new Set();
-      (report.accounts || []).forEach(function (account) { account.items.forEach(function (item) { keys.add(hlStorageAccountKey(account, item)); }); });
-      ui.accountPicked.forEach(function (key) { if (!keys.has(key)) ui.accountPicked.delete(key); });
+  const start = function () {
+    return hlFetch('POST', '/api/host/storage/scan', force ? { refresh: true } : {}).then(function (items) {
+      HLP.storageScanStarting = false;
+      hlStorageScanApply(items, false);
+      render(true);
+    });
+  };
+  return HL_STORAGE_SCAN.refresh().then(function () {
+    const scan = HLP.storageReport && HLP.storageReport.scan;
+    const fresh = !force && scan && scan.status === 'done' && !scan.stale && (Date.now() - scan.checkedAt <= HL_STORAGE_SCAN_STALE_MS);
+    if (fresh || (!force && scan && scan.status === 'scanning')) {
+      HLP.storageScanStarting = false;
+      render(true);
+      return;
     }
-    render(true);
-  }, function (error) {
-    if (ac && HLP.storageScanAbort === ac) { HLP.storageScanAbort = null; HLP.storageScanning = false; }
-    if ((ac && ac.signal.aborted) || (error && error.name === 'AbortError')) return;
+    return start();
+  }).catch(function (error) {
+    HLP.storageScanStarting = false;
+    HLP.storageScanning = false;
     render(true);
     hlFail(error);
   });
 };
-A.hlStorageRefresh = function () { return A.hlStorageScan(); };
-/* Opening the dialog and scanning are one step: the dialog shows the unified PDL loading skeleton as it runs. */
+A.hlStorageRefresh = function () { return A.hlStorageScan(true); };
+A.hlStorageScanCancel = function () {
+  if (!HLP.storageScanning || HLP.storageScanCancelBusy) return;
+  HLP.storageScanCancelBusy = true;
+  render(true);
+  return hlFetch('POST', '/api/host/storage/scan/cancel').then(function (items) {
+    hlStorageScanApply(items, false);
+  }, hlFail).finally(function () {
+    HLP.storageScanCancelBusy = false;
+    render(true);
+  });
+};
+/* Opening the dialog subscribes to the progressive storage.scan collection and reuses a fresh snapshot or starts scanning. */
 A.hlStorageOpen = function () {
-  HLP.storageReport = null;
   HLP.storageUi = null;
   HLP.storageWhitelist = null;
   dialog({ kind: 'hlStorage' });
-  return A.hlStorageScan();
+  return A.hlStorageScan(false);
 };
 A.hlStorageManage = function () { const ui = hlStorageState(); ui.view = 'topics'; ui.topicId = ''; render(true); };
 A.hlStorageManageBackups = function () { const ui = hlStorageState(); ui.view = 'backups'; ui.topicId = ''; render(true); };
@@ -6146,7 +6316,7 @@ A.hlStorageBack = function () {
     ui.view = 'overview'; ui.topicId = '';
     const dirty = !!ui.whitelistDirty; ui.whitelistDirty = false;
     render(true);
-    if (dirty) A.hlStorageScan();
+    if (dirty) A.hlStorageScan(true);
   }
   else { ui.view = 'overview'; ui.topicId = ''; render(true); }
 };
@@ -6289,7 +6459,7 @@ A.hlStorageConfirmRun = function () {
     if (confirm.mode === 'topics') ui.picked.clear();
     if (confirm.mode === 'topic') ui.itemUnchecked.clear();
     if (confirm.mode === 'backups') ui.backupPicked.clear();
-    if (confirm.mode === 'accounts') ui.accountPicked = null;
+    if (confirm.mode === 'accounts') { ui.accountPicked = null; ui.accountSeen = null; }
     ui.confirm = null;
     HLP.storageReport = null;
     S.dialog = null;

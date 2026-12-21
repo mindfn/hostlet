@@ -6,12 +6,34 @@ import { measureEntry, measurePath } from './disk-usage.ts';
 import type { Home } from './home.ts';
 import type { Topic } from './types.ts';
 
-interface Usage {
+export interface StorageUsage {
   files: number;
   bytes: number;
 }
 
-export interface Reclaimable extends Usage {
+export interface StorageArea extends StorageUsage {
+  path: string;
+}
+
+export interface StorageDisk {
+  key: 'home' | 'topics';
+  total: number;
+  free: number;
+  hostlet: number;
+}
+
+export interface DiskVolumeInfo {
+  dev: number;
+  total: number;
+  free: number;
+}
+
+export interface StorageVolumes {
+  root?: DiskVolumeInfo;
+  topics?: DiskVolumeInfo;
+}
+
+export interface Reclaimable extends StorageUsage {
   /** Number of top-level cleanup units (files + whole directories) in this set. */
   units?: number;
   revision?: string;
@@ -23,8 +45,8 @@ interface CleanupEntry {
   bytes: number;
 }
 
-const empty = (): Usage => ({ files: 0, bytes: 0 });
-const add = (total: Usage, value: Usage) => {
+const empty = (): StorageUsage => ({ files: 0, bytes: 0 });
+const add = (total: StorageUsage, value: StorageUsage) => {
   total.files += value.files;
   total.bytes += value.bytes;
   return total;
@@ -68,7 +90,7 @@ export function topicCleanupPreview(entries: readonly TopicCleanupEntry[]): Recl
 export function buildTopicStorageRow(
   topic: Topic,
   titles: ReadonlyMap<string, Topic>,
-  usage: Usage,
+  usage: StorageUsage,
   candidates: readonly TopicCleanupEntry[],
 ) {
   const byCategory = Map.groupBy(candidates, (entry) => entry.category);
@@ -92,21 +114,6 @@ export function buildTopicStorageRow(
 
 export type TopicStorageRow = ReturnType<typeof buildTopicStorageRow>;
 
-export interface StorageInventoryOptions {
-  /** Stop the scan promptly when the enclosing single-flight pass times out. */
-  signal?: AbortSignal;
-  /** Optional wrapper to time or span sub-phases (`topics`, `accounts`, `globalAreas`, `disks`). */
-  trace?: <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
-  /** Single-pass topic scanner (`storage.topicResources.scan`). When omitted, topic usage is measured with no candidates. */
-  scanTopics?: (topicIds: readonly string[], options: { signal?: AbortSignal; onTopic?: (result: TopicScanResult) => void }) => Promise<TopicScanResult[]>;
-  /** Account directory scanner (`storage.accounts.inventory`). When omitted, returns `[]`. */
-  scanAccounts?: (signal?: AbortSignal, onAccount?: (entry: AccountStorageEntry) => void) => Promise<AccountStorageEntry[]>;
-  /** Called as each topic finishes scanning. */
-  onTopic?: (row: TopicStorageRow) => void;
-  /** Called as each account finishes scanning. */
-  onAccount?: (entry: AccountStorageEntry) => void;
-}
-
 /** One backup snapshot: each top-level entry of `<home>/backups/`, measured whole. */
 export interface BackupSnapshot {
   name: string;
@@ -117,9 +124,26 @@ export interface BackupSnapshot {
   version: string;
 }
 
+export interface StorageInventoryOptions {
+  /** Stop the scan promptly when the enclosing single-flight pass times out. */
+  signal?: AbortSignal;
+  /** Optional wrapper to time or span sub-phases (`topics`, `accounts`, `globalAreas`, `disks`). */
+  trace?: <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
+  /** Single-pass topic scanner (`storage.topicResources.scan`). When omitted, topic usage is measured with no candidates. */
+  scanTopics?: (topicIds: readonly string[], options: { signal?: AbortSignal; onTopic?: (result: TopicScanResult) => void }) => Promise<TopicScanResult[]>;
+  /** Account directory scanner (`storage.accounts.inventory`). When omitted, returns `[]`. */
+  scanAccounts?: (signal?: AbortSignal, onAccount?: (entry: AccountStorageEntry) => void) => Promise<AccountStorageEntry[]>;
+  /** Called as soon as fast host areas (`tmp`/`cache`/`logs`/`backups`/`plugins`/`database`/`other`) and disk volumes are ready. */
+  onAreasReady?: (partial: { areas: StorageArea[]; backups: BackupSnapshot[]; hasSecretsDir: boolean; volumes: StorageVolumes }) => void;
+  /** Called as each topic finishes scanning. */
+  onTopic?: (row: TopicStorageRow) => void;
+  /** Called as each account finishes scanning. */
+  onAccount?: (entry: AccountStorageEntry) => void;
+}
+
 const snapshotName = (name: string) => !!name && name !== '.' && name !== '..' && !/[/\\]/.test(name);
 
-async function scanBackups(home: Home, signal?: AbortSignal): Promise<{ usage: Usage; items: BackupSnapshot[] }> {
+async function scanBackups(home: Home, signal?: AbortSignal): Promise<{ usage: StorageUsage; items: BackupSnapshot[] }> {
   signal?.throwIfAborted();
   const root = home.path('backups');
   if (!(await ifPresent(lstat(root)))?.isDirectory()) return { usage: empty(), items: [] };
@@ -207,9 +231,9 @@ async function scanGlobalAreas(home: Home, signal?: AbortSignal) {
   const entries = (await childPaths(home.root)).filter((entry) => entry.path !== home.topicsDir);
   let backups: BackupSnapshot[] = [];
   let hasSecretsDir = false;
-  const dbRows: { db: string; usage: Usage }[] = [];
+  const dbRows: { db: string; usage: StorageUsage }[] = [];
 
-  const buckets = await Promise.all(entries.map(async ({ name, path }): Promise<(Usage & { path: string })[]> => {
+  const buckets = await Promise.all(entries.map(async ({ name, path }): Promise<StorageArea[]> => {
     signal?.throwIfAborted();
     const db = DATABASES[name];
     if (db) {
@@ -241,7 +265,7 @@ async function scanGlobalAreas(home: Home, signal?: AbortSignal) {
   }));
 
   const areas = buckets.flat();
-  const databases = new Map<string, Usage>();
+  const databases = new Map<string, StorageUsage>();
   for (const { db, usage } of dbRows) {
     if (!databases.has(db)) databases.set(db, empty());
     add(databases.get(db)!, usage);
@@ -250,20 +274,57 @@ async function scanGlobalAreas(home: Home, signal?: AbortSignal) {
   return { areas, backups, hasSecretsDir };
 }
 
-/**
- * The volumes Hostlet's data sits on. The topics root may be configured onto another disk; each disk is
- * reported with only the Hostlet bytes stored on it, so a share is always measured against its own disk.
- */
-async function disks(home: Home, rootBytes: number, topicsBytes: number) {
-  const volume = async (path: string) => {
+/** Probe volume capacity for `home.root` and `home.topicsDir` once; `computeDisks` updates Hostlet shares in memory. */
+export async function probeDiskVolumes(home: Home): Promise<StorageVolumes> {
+  const volume = async (path: string): Promise<DiskVolumeInfo | undefined> => {
     const [fs, info] = await Promise.all([ifPresent(statfs(path)), ifPresent(lstat(path))]);
     return fs && info ? { dev: info.dev, total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize } : undefined;
   };
   const [root, topics] = await Promise.all([volume(home.root), volume(home.topicsDir)]);
-  const out: { key: 'home' | 'topics'; total: number; free: number; hostlet: number }[] = [];
+  return { root, topics };
+}
+
+/**
+ * The volumes Hostlet's data sits on. The topics root may be configured onto another disk; each disk is
+ * reported with only the Hostlet bytes stored on it, so a share is always measured against its own disk.
+ */
+export function computeDisks({ root, topics }: StorageVolumes, rootBytes: number, topicsBytes: number): StorageDisk[] {
+  const out: StorageDisk[] = [];
   if (root) out.push({ key: 'home', total: root.total, free: root.free, hostlet: rootBytes + (topics && topics.dev === root.dev ? topicsBytes : 0) });
   if (topics && (!root || topics.dev !== root.dev)) out.push({ key: 'topics', total: topics.total, free: topics.free, hostlet: topicsBytes });
   return out;
+}
+
+export function assembleStorageCategories(
+  areas: readonly StorageArea[],
+  backups: readonly BackupSnapshot[],
+  cleanup: ReadonlyMap<string, Reclaimable>,
+  accounts: readonly AccountStorageEntry[],
+  topicsUsage: StorageUsage,
+  topicsReclaimable: StorageUsage,
+) {
+  const sum = (pick: (path: string) => boolean) => areas.filter(({ path }) => pick(path)).reduce(add, empty());
+  const cache = sum((path) => cacheKinds.includes(path));
+  const kinds: Record<string, Reclaimable> = Object.fromEntries(cacheKinds.map((kind) => [kind, cleanup.get(kind) ?? empty()]));
+  const isPlugins = (path: string) => path === 'data' || path.startsWith('plugins/');
+  const isDatabase = (path: string) => path === 'hostlet.db' || path === 'data.db';
+  const offered = (kind?: string) => accounts.flatMap((account) => account.items).filter((item) => !kind || item.kind === kind).reduce(add, empty());
+  return {
+    cache: { ...cache, reclaimable: Object.values(kinds).reduce(add, empty()), kinds },
+    topics: { ...topicsUsage, reclaimable: { ...topicsReclaimable } },
+    backups: { ...sum((path) => path === 'backups'), items: [...backups] },
+    accounts: { ...sum((path) => path === 'secrets/accounts'), reclaimable: offered(), sessions: offered('sessions') },
+    plugins: sum(isPlugins),
+    database: sum(isDatabase),
+    other: sum((path) => path !== 'backups' && path !== 'secrets/accounts' && !cacheKinds.includes(path) && !isPlugins(path) && !isDatabase(path)),
+  };
+}
+
+export type StorageCategories = ReturnType<typeof assembleStorageCategories>;
+
+export function sumStorageUsage(categories: StorageCategories): StorageUsage {
+  return [categories.cache, categories.topics, categories.backups, categories.accounts, categories.plugins, categories.database, categories.other]
+    .reduce((total, part) => add(total, part), empty());
 }
 
 /**
@@ -284,9 +345,23 @@ export async function storageInventory(
   const checkedAt = Date.now();
   const byId = new Map(all.map((topic) => [topic.id, topic]));
 
-  const [accounts, { areas, backups, hasSecretsDir }, { rows, unregistered }] = await Promise.all([
+  const volumesPromise = trace('disks', () => probeDiskVolumes(home));
+  const globalAreasPromise = trace('globalAreas', () => scanGlobalAreas(home, signal));
+  const areasReady = Promise.all([globalAreasPromise, volumesPromise]).then(([global, volumes]) => {
+    if (!signal?.aborted) {
+      options?.onAreasReady?.({
+        areas: global.areas.map((area) => ({ ...area })),
+        backups: global.backups,
+        hasSecretsDir: global.hasSecretsDir,
+        volumes,
+      });
+    }
+    return { global, volumes };
+  });
+
+  const [accounts, { global: { areas, backups, hasSecretsDir }, volumes }, { rows, unregistered }] = await Promise.all([
     trace('accounts', async () => options?.scanAccounts ? await options.scanAccounts(signal, options.onAccount) : []),
-    trace('globalAreas', () => scanGlobalAreas(home, signal)),
+    areasReady,
     trace('topics', async () => {
       const registered = new Set(all.map((entry) => entry.dir));
       const scanUnregistered = async () => {
@@ -358,23 +433,10 @@ export async function storageInventory(
   const topicsReclaimable = empty();
   for (const row of rows) add(topicsReclaimable, row.reclaimable);
 
-  const sum = (pick: (path: string) => boolean) => areas.filter(({ path }) => pick(path)).reduce(add, empty());
-  const cache = sum((path) => cacheKinds.includes(path));
-  const kinds: Record<string, Reclaimable> = Object.fromEntries(cacheKinds.map((kind) => [kind, cleanup.get(kind) ?? empty()]));
-  const isPlugins = (path: string) => path === 'data' || path.startsWith('plugins/');
-  const isDatabase = (path: string) => path === 'hostlet.db' || path === 'data.db';
-  const offered = (kind?: string) => accounts.flatMap((account) => account.items).filter((item) => !kind || item.kind === kind).reduce(add, empty());
-  const categories = {
-    cache: { ...cache, reclaimable: Object.values(kinds).reduce(add, empty()), kinds },
-    topics: { ...topicsUsage, reclaimable: topicsReclaimable },
-    backups: { ...sum((path) => path === 'backups'), items: backups },
-    accounts: { ...sum((path) => path === 'secrets/accounts'), reclaimable: offered(), sessions: offered('sessions') },
-    plugins: sum(isPlugins),
-    database: sum(isDatabase),
-    other: sum((path) => path !== 'backups' && path !== 'secrets/accounts' && !cacheKinds.includes(path) && !isPlugins(path) && !isDatabase(path)),
-  };
-  const usage = [categories.cache, categories.topics, categories.backups, categories.accounts, categories.plugins, categories.database, categories.other]
-    .reduce((total, part) => add(total, part), empty());
-  const volumeDisks = await trace('disks', () => disks(home, usage.bytes - topicsUsage.bytes, topicsUsage.bytes));
+  const categories = assembleStorageCategories(areas, backups, cleanup, accounts, topicsUsage, topicsReclaimable);
+  const usage = sumStorageUsage(categories);
+  const volumeDisks = computeDisks(volumes, usage.bytes - topicsUsage.bytes, topicsUsage.bytes);
   return { checkedAt, disks: volumeDisks, usage, categories, topics: rows, accounts, areas };
 }
+
+export type StorageReport = Awaited<ReturnType<typeof storageInventory>>;

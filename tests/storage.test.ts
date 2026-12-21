@@ -12,6 +12,8 @@ import { startChild } from '../src/core/spawn.ts';
 import { storagePlugin } from '../src/core/storage.ts';
 import type { StorageCleanJob } from '../src/core/storage-clean.ts';
 import { cleanBackups, type storageInventory } from '../src/core/storage-inventory.ts';
+import type { StorageScanItem } from '../src/core/storage-scan.ts';
+import { a2aPlugin } from '../src/core/a2a.ts';
 import { configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
 import { i18nPlugin } from '../src/core/i18n.ts';
@@ -1339,4 +1341,210 @@ test('measureTree aborts promptly in the worker pool when AbortSignal triggers',
   batchController.abort(new Error('batch cancelled'));
   const settled = await Promise.allSettled(tasks);
   assert.ok(settled.some((res) => res.status === 'rejected' && /batch cancelled/.test(String(res.reason))));
+});
+
+test('progressive storage.scan streams only to subscribed clients, allows mid-scan cleanup, caches within TTL, invalidates on mutations, and cancels cleanly', async () => {
+  const home = openHome(['--home', testDirectory('hostlet-progressive-scan-')]);
+  const runtime = new Runtime();
+  const core = [
+    storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), i18nPlugin, noticesPlugin(home),
+    membersPlugin(home), topicsPlugin(home), messagesPlugin, instancesPlugin(home), a2aPlugin,
+    storagePlugin(home, { scanStaleMs: 90, scanThrottleMs: 10 }),
+  ];
+  for (const plugin of core) await runtime.load(plugin);
+  const { default: worksPlugin } = await import('../src/plugins/works/index.ts');
+  await runtime.load(worksPlugin(home));
+  await runtime.finishStart();
+
+  const topics = runtime.get('topics');
+  const topicA = topics.create({ title: 'Progressive A' });
+  const topicB = topics.create({ title: 'Progressive B' });
+  const fileA = join(topicA.dir, 'tmp', 'alpha.bin');
+  const fileB = join(topicB.dir, 'tmp', 'beta.bin');
+  writeFileSync(fileA, 'aaaaaaaaaa');
+  writeFileSync(fileB, 'bbbbbbbbbbbbbbbbbbbb');
+
+  // Wrap storage.topicResources.scan so we can pause between Topic A and Topic B and observe real progressive delivery.
+  const resources = runtime.get('storage.topicResources');
+  const realScan = resources.scan.bind(resources);
+  let gateRelease: (() => void) | undefined;
+  let holdSecond = true;
+  let scanCalls = 0;
+  let abortedOnCancel = false;
+  resources.scan = async (ids, options) => {
+    scanCalls += 1;
+    const first = await realScan([topicA.id], options);
+    if (holdSecond) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          abortedOnCancel = true;
+          reject(options?.signal?.reason ?? new Error('aborted'));
+        };
+        if (options?.signal?.aborted) return onAbort();
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
+        gateRelease = () => {
+          options?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+      });
+    }
+    const rest = await realScan(ids.filter((id) => id !== topicA.id), options);
+    return [...first, ...rest];
+  };
+
+  type SseFrame = { event: string; data: unknown };
+  const connectSse = async (url: string) => {
+    const ac = new AbortController();
+    const res = await fetch(`${url}/api/events`, { signal: AbortSignal.any([ac.signal, AbortSignal.timeout(10_000)]) });
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const frames: SseFrame[] = [];
+    let buf = '';
+    const pump = (async () => {
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) return;
+          buf += next.value;
+          let end;
+          while ((end = buf.indexOf('\n\n')) >= 0) {
+            const block = buf.slice(0, end);
+            buf = buf.slice(end + 2);
+            const event = /^event: (.*)$/m.exec(block)?.[1];
+            const data = /^data: (.*)$/m.exec(block)?.[1];
+            if (event) frames.push({ event, data: data === undefined ? undefined : JSON.parse(data) });
+          }
+        }
+      } catch { /* closed */ }
+    })();
+    await until(() => frames.some((f) => f.event === 'push.connected'), 'sse connected');
+    const id = (frames.find((f) => f.event === 'push.connected')!.data as { id: string }).id;
+    return {
+      id,
+      frames,
+      named: (name: string) => frames.filter((f) => f.event === name).map((f) => f.data),
+      close: async () => { ac.abort(); await pump; },
+    };
+  };
+
+  const url = runtime.get('entry').url;
+  const watched = await connectSse(url);
+  const unwatched = await connectSse(url);
+  try {
+    await fetch(`${url}/api/events/subscription`, json('PUT', { client: watched.id, topics: [], resources: ['storage.scan'] }));
+    await fetch(`${url}/api/events/subscription`, json('PUT', { client: unwatched.id, topics: [], resources: [] }));
+
+    // Initially no snapshot exists.
+    assert.deepEqual(await (await fetch(`${url}/api/host/storage/scan`)).json(), []);
+
+    // Start progressive scan: returns immediately while Topic B is still gated.
+    const startRes = await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    assert.equal(startRes.status, 200);
+    const initialItems = await startRes.json() as StorageScanItem[];
+    const initialSummary = initialItems.find((item) => item.kind === 'summary');
+    assert.equal(initialSummary?.kind, 'summary');
+    assert.equal(initialSummary.scan.status, 'scanning');
+
+    // Watched client receives areasDone + Topic A progressively while Topic B is still blocked; unwatched gets 0 frames.
+    await until(() => {
+      const seen = watched.named('storage.scan') as { op: string; items?: StorageScanItem[] }[];
+      return seen.some((change) => (change.items ?? []).some((item) => item.kind === 'topic' && item.topic.id === topicA.id));
+    }, 'Topic A pushed mid-scan');
+    assert.equal(unwatched.named('storage.scan').length, 0, 'unsubscribed client receives zero storage.scan pushes');
+
+    const midItems = await (await fetch(`${url}/api/host/storage/scan`)).json() as StorageScanItem[];
+    const midSummary = midItems.find((item) => item.kind === 'summary')!;
+    const midTopicA = midItems.find((item) => item.kind === 'topic' && item.topic.id === topicA.id);
+    assert.equal(midSummary.kind, 'summary');
+    assert.equal(midSummary.scan.status, 'scanning');
+    assert.equal(midSummary.scan.areasDone, true);
+    assert.equal(midSummary.scan.topicsDone, 1);
+    assert.equal(midSummary.scan.topicsTotal, 2);
+    assert.ok(midTopicA && midTopicA.kind === 'topic');
+    assert.equal(midItems.some((item) => item.kind === 'topic' && item.topic.id === topicB.id), false);
+
+    // Mid-scan cleanup of an already-discovered topic succeeds using its incrementally remembered preview + live verification.
+    const unitA = midTopicA.topic.items.find((item) => item.path === 'tmp/alpha.bin')!;
+    const cleanRes = await runClean(url, { topicId: topicA.id, items: [{ resource: unitA.resource, version: unitA.version }] });
+    assert.equal(cleanRes.status, 200);
+    assert.equal(cleanRes.job?.status, 'done');
+    assert.equal(existsSync(fileA), false, 'mid-scan cleanup deleted Topic A file');
+
+    const waitScan = async (check: (items: StorageScanItem[]) => boolean, label: string) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const items = await (await fetch(`${url}/api/host/storage/scan`)).json() as StorageScanItem[];
+        if (check(items)) return items;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
+    // Release Topic B: scan finishes, marked stale because cleanup landed during the scan.
+    gateRelease?.();
+    const afterFirst = await waitScan((items) => {
+      const s = items.find((item) => item.kind === 'summary');
+      return s?.kind === 'summary' && s.scan.status === 'done';
+    }, 'first progressive scan finishes');
+    const firstDone = afterFirst.find((item) => item.kind === 'summary')!;
+    assert.equal(firstDone.kind, 'summary');
+    assert.equal(firstDone.scan.stale, true, 'cleanup during scan marks completed snapshot stale');
+
+    // Next POST /api/host/storage/scan (without refresh) automatically rescans because snapshot is stale.
+    holdSecond = false;
+    await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    await waitScan((items) => {
+      const s = items.find((item) => item.kind === 'summary');
+      return s?.kind === 'summary' && s.scan.status === 'done' && !s.scan.stale;
+    }, 'fresh scan completes after stale snapshot');
+    assert.equal(scanCalls, 2);
+
+    // Calling POST /api/host/storage/scan again within scanStaleMs reuses cached snapshot without rescanning.
+    const cachedRes = await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    assert.equal(cachedRes.status, 200);
+    const cachedItems = await cachedRes.json() as StorageScanItem[];
+    assert.equal(cachedItems.find((item) => item.kind === 'summary')?.scan.status, 'done');
+    assert.equal(scanCalls, 2, 'fresh in-memory snapshot reused with zero rescan');
+
+    // Explicit refresh: true forces a fresh scan even within TTL.
+    await fetch(`${url}/api/host/storage/scan`, json('POST', { refresh: true }));
+    await until(() => scanCalls === 3, 'explicit refresh triggered rescan');
+    await waitScan((items) => items.find((item) => item.kind === 'summary')?.scan.status === 'done', 'refresh scan completes');
+
+    // Waiting past scanStaleMs triggers automatic background rescan on next open.
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    await until(() => scanCalls === 4, 'stale snapshot (>TTL) triggered automatic rescan');
+    await waitScan((items) => items.find((item) => item.kind === 'summary')?.scan.status === 'done', 'auto-rescan completes');
+
+    // Whitelist update invalidates the in-memory snapshot.
+    const wlRes = await fetch(`${url}/api/host/storage/whitelist`, json('PUT', { entries: ['*.keep'] }));
+    assert.equal(wlRes.status, 200);
+    assert.deepEqual(await (await fetch(`${url}/api/host/storage/scan`)).json(), []);
+
+    // Cancel mid-scan aborts workers and keeps already-scanned partial results.
+    holdSecond = true;
+    await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    await waitScan((items) => {
+      const s = items.find((item) => item.kind === 'summary');
+      return s?.kind === 'summary' && s.scan.topicsDone === 1;
+    }, 'Topic A scanned before cancel');
+    const cancelRes = await fetch(`${url}/api/host/storage/scan/cancel`, { method: 'POST' });
+    assert.equal(cancelRes.status, 200);
+    const cancelledItems = await cancelRes.json() as StorageScanItem[];
+    assert.equal(cancelledItems.find((item) => item.kind === 'summary')?.scan.status, 'cancelled');
+    assert.ok(cancelledItems.some((item) => item.kind === 'topic' && item.topic.id === topicA.id), 'cancelled snapshot preserves already-scanned topics');
+    await until(() => abortedOnCancel, 'cancel aborted scan AbortSignal');
+
+    // Blocking GET /api/host/storage still returns the complete legacy report shape cleanly.
+    holdSecond = false;
+    const full = await inventory(url);
+    assert.equal(full.topics.length, 2);
+    assert.ok(full.topics.some((row) => row.id === topicB.id && row.items.some((i) => i.path === 'tmp/beta.bin')));
+    assert.equal(unwatched.named('storage.scan').length, 0, 'unsubscribed client still received zero storage.scan pushes');
+  } finally {
+    gateRelease?.();
+    await watched.close();
+    await unwatched.close();
+    await runtime.shutdown(true);
+  }
 });
