@@ -6435,7 +6435,10 @@ function hlMemberBuildFields(popup) {
     key.options.push([edit.key, edit.allKeys ? tc('hl.members.keyMissing') : tc('common.loading')]);
   }
   const hasModelField = (edit.configDetail?.fields || []).some(function (f) { return f.key === 'model' || Array.isArray(f.suggestions); });
-  if (edit.optionsError && !edit.reading && !hasModelField) {
+  if (edit.adapterChanged) {
+    client.foot = tc('hl.members.adapterChanged', edit.adapterChanged);
+    client.footTone = 'danger';
+  } else if (edit.optionsError && !edit.reading && !hasModelField) {
     const where = hasCredentials ? key : client;
     where.foot = edit.optionsError;
     where.footTone = 'danger';
@@ -6452,6 +6455,13 @@ async function hlMemberEditSave(popup) {
     if (edit.detailPromise) await edit.detailPromise.catch(function () {});
     if (edit.metaPromise) await edit.metaPromise.catch(function () {});
     const member = edit.member;
+    if (!edit.creating) {
+      const liveMember = hlMember(member.id);
+      const changedAdapter = edit.adapterChanged || (liveMember && liveMember.adapter && liveMember.adapter !== member.adapter ? liveMember.adapter : '');
+      if (changedAdapter) {
+        throw new Error(tc('hl.members.adapterChanged', changedAdapter));
+      }
+    }
     const fields = new Map(popup.fields.map(function (f) { return [f.id, f]; }));
     const name = fields.get('hl-m-name').value.trim(), handle = fields.get('hl-m-handle').value.trim();
     if (!name || !handle) return false;
@@ -6611,12 +6621,12 @@ function hlMemberOpenForm(m, opts) {
       : '');
   const photo = hlAvatarField('hl-m-photo', { name: m.name, avatarPath: m.avatarPath, fixedColor: original });
   const snapshot = pdlClone(m);
-  const envLoaded = creating || (snapshot.env && typeof snapshot.env === 'object') || !snapshot.envKeys?.length;
+  const envLoaded = creating || (snapshot.env && typeof snapshot.env === 'object');
   const edit = {
     creating: creating, editId: editId,
     member: snapshot, adapter: snapshot.adapter, key: snapshot.key || '', apiKey: false,
     reading: null, submitting: false, closed: false, optionsLoaded: false, optionsError: '',
-    envLoaded: !!envLoaded, envError: '', detailPromise: null, rawFields: null,
+    envLoaded: !!envLoaded, envError: '', adapterChanged: '', detailPromise: null, rawFields: null,
     lastOptions: null, lastOptionsScope: '',
     clients: HLP.adapters || null, allKeys: null, keysReading: null,
     metaPromise: null, configDetail: null,
@@ -6662,13 +6672,36 @@ async function hlMemberReadDetail(popup) {
     const detail = await hlFetch('GET', '/api/members/' + encodeURIComponent(edit.member.id));
     if (!hlMemberPopupAlive(popup)) return;
     if (detail && typeof detail === 'object' && detail.id) {
-      edit.member = pdlClone(detail);
+      if (detail.adapter && detail.adapter !== edit.member.adapter) {
+        edit.adapterChanged = detail.adapter;
+        edit.envLoaded = false;
+        edit.envError = tc('hl.members.adapterChanged', detail.adapter);
+        if (edit.adapter === edit.member.adapter && edit.rawFields) {
+          const savedOptions = hlMemberBaseOptions(edit, edit.adapter, edit.key);
+          edit.configDetail = hlMemberConfigDetail(edit, edit.rawFields, savedOptions, {});
+        }
+        hlMemberBuildFields(popup);
+        hlMemberRenderPopup(popup);
+        return;
+      }
+      /* Keep the dialog's opening snapshot for form fields so untouched controls never overwrite concurrent edits;
+         hydrate only the on-demand owner env templates from GET /api/members/:id. */
+      edit.member.env = detail.env && typeof detail.env === 'object' ? pdlClone(detail.env) : undefined;
       edit.envLoaded = true;
       edit.envError = '';
       if (edit.adapter === edit.member.adapter && edit.rawFields) {
         const savedOptions = hlMemberBaseOptions(edit, edit.adapter, edit.key);
         const savedEnv = edit.member.env || {};
         edit.configDetail = hlMemberConfigDetail(edit, edit.rawFields, savedOptions, savedEnv);
+        hlMemberBuildFields(popup);
+        hlMemberRenderPopup(popup);
+      }
+    } else if (!edit.member.envKeys?.length) {
+      edit.envLoaded = true;
+      edit.envError = '';
+      if (edit.adapter === edit.member.adapter && edit.rawFields) {
+        const savedOptions = hlMemberBaseOptions(edit, edit.adapter, edit.key);
+        edit.configDetail = hlMemberConfigDetail(edit, edit.rawFields, savedOptions, edit.member.env || {});
         hlMemberBuildFields(popup);
         hlMemberRenderPopup(popup);
       }

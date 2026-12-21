@@ -268,15 +268,15 @@ test('a click and the owner\'s words on the same card run it once', async (suite
 test('members.save binds the member as it was: an unchanged member is updated, a changed one is left alone', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
-  const id = await t.ask('members.save', { id: '@bob', options: { effort: 'high' } });
+  const id = await t.ask('members.save', { id: '@bob', options: { model: 'm-high' } });
   await t.consent((await t.say('好', { replyTo: id })).id);
   assert.equal((await t.outcome(id)).ok, true);
-  assert.equal((t.members.get(t.bob.id)!.options as { effort?: string }).effort, 'high');
-  const changed = await t.ask('members.save', { id: '@bob', options: { effort: 'medium' } });
-  t.members.save({ id: t.bob.id, options: { effort: 'newer' } });
+  assert.equal((t.members.get(t.bob.id)!.options as { model?: string }).model, 'm-high');
+  const changed = await t.ask('members.save', { id: '@bob', options: { model: 'm-medium' } });
+  t.members.save({ id: t.bob.id, options: { model: 'm-newer' } });
   await t.consent((await t.say('好', { replyTo: changed })).id);
   assert.equal((await t.outcome(changed)).ok, false);
-  assert.equal((t.members.get(t.bob.id)!.options as { effort?: string }).effort, 'newer');
+  assert.equal((t.members.get(t.bob.id)!.options as { model?: string }).model, 'm-newer');
 });
 
 test('a plugin member not declared as ownerAlias, or an unregistered ownerAlias, settles nothing even replying to the card', async (suite) => {

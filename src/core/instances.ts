@@ -1534,6 +1534,22 @@ export const instancesPlugin = (home: Home): Plugin => ({
         ...(env ? { env: Object.entries(env).sort(([a], [b]) => a.localeCompare(b)) } : {}),
       })).digest('hex');
     };
+    const syncObservedAdapterOptions = (
+      name: string,
+      adapter: Adapter,
+      cache: Map<string, { at: number; options: ConfigField[] }>,
+    ) => {
+      const now = Date.now();
+      const active: ConfigField[] = [];
+      for (const [key, entry] of cache) {
+        if (now - entry.at >= OPTIONS_CACHE_TTL_MS) {
+          cache.delete(key);
+          continue;
+        }
+        active.push(...entry.options);
+      }
+      membersInternal(members).observeAdapterOptions(name, adapter, active);
+    };
     const readAdapterOptions = async (name: string, adapter: Adapter, forceFresh: boolean, key?: QuotaContext['key'], env?: NodeJS.ProcessEnv): Promise<ConfigField[]> => {
       if (!adapter.options) return [];
       const cacheKey = optionsCacheKey(key, env);
@@ -1545,7 +1561,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       if (!forceFresh) {
         const hit = cache.get(cacheKey);
         if (hit && Date.now() - hit.at < OPTIONS_CACHE_TTL_MS) {
-          membersInternal(members).observeAdapterOptions(name, adapter, hit.options);
+          syncObservedAdapterOptions(name, adapter, cache);
           return hit.options;
         }
       }
@@ -1556,7 +1572,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
       }
       if (!forceFresh && inflight.has(cacheKey)) return inflight.get(cacheKey)!;
       const probe = adapter.options(forceFresh, key, env).then((result) => {
-        membersInternal(members).observeAdapterOptions(name, adapter, result);
         if (inflight.get(cacheKey) === probe && !result.some((field) => field.error !== undefined)) {
           cache.delete(cacheKey);
           cache.set(cacheKey, { at: Date.now(), options: result });
@@ -1565,6 +1580,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
             if (oldest === undefined) break;
             cache.delete(oldest);
           }
+          syncObservedAdapterOptions(name, adapter, cache);
         }
         return result;
       }).finally(() => {

@@ -174,6 +174,24 @@ function buildOptionPolicy(allFields: readonly ConfigField[]): OptionPolicy {
   return policy;
 }
 
+function compactObservedFields(fields: readonly ConfigField[]): ConfigField[] {
+  const rank = (field: ConfigField) => field.visibility === 'private' ? 2 : field.kind === 'secret' ? 1 : 0;
+  const byKey = new Map<string, ConfigField>();
+  for (const field of fields) {
+    if (!field?.key || forbiddenObjectKeys.has(field.key)) continue;
+    const compact: ConfigField = {
+      key: field.key,
+      kind: field.kind,
+      ...(field.visibility !== undefined ? { visibility: field.visibility } : {}),
+      ...(field.kind === 'secret' && field.label !== undefined ? { label: field.label } : {}),
+      ...(field.kind === 'secret' && field.description !== undefined ? { description: field.description } : {}),
+    };
+    const prev = byKey.get(field.key);
+    if (!prev || rank(compact) > rank(prev)) byKey.set(field.key, compact);
+  }
+  return [...byKey.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, field]) => field);
+}
+
 function filterPublicOptions(options: Record<string, unknown>, policy: OptionPolicy): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(options)) {
@@ -679,10 +697,15 @@ export function membersPlugin(home: Home): Plugin {
     };
     membersInternals.set(service, {
       observeAdapterOptions(adapterName, adapterImpl, fields) {
-        if (!adapterName || !fields.length || resolveAdapter(adapterName) !== adapterImpl) return;
+        if (!adapterName || resolveAdapter(adapterName) !== adapterImpl) return;
+        const nextFields = compactObservedFields(fields);
         const prev = observedAdapterOptions.get(adapterName);
-        const merged = prev && prev.adapter === adapterImpl ? [...prev.fields, ...fields] : [...fields];
-        observedAdapterOptions.set(adapterName, { adapter: adapterImpl, fields: merged });
+        const prevFields = prev && prev.adapter === adapterImpl ? prev.fields : [];
+        if (isDeepStrictEqual(prevFields, nextFields) && (nextFields.length === 0 ? !prev : prev?.adapter === adapterImpl)) {
+          return;
+        }
+        if (nextFields.length === 0) observedAdapterOptions.delete(adapterName);
+        else observedAdapterOptions.set(adapterName, { adapter: adapterImpl, fields: nextFields });
         pushed.sync();
       },
       async publicOptions(adapterName, options) {
@@ -815,14 +838,17 @@ export function membersPlugin(home: Home): Plugin {
             if (policy.privateKeys.has(key)) {
               throw new HttpError(403, `成员不能修改私有选项 options.${key}`);
             }
-            if (value !== null && policy.secretKeys.has(key)) {
-              const path = `/options/${escapePointer(key)}`;
-              if (!ownerFilled(path)) {
-                throw new HttpError(403, `成员不能直接填写敏感选项 options.${key} 的值；请用 fill: [{ path: "${path}" }] 请机主在审批卡填写，或由机主在控制台录入（传 null 可删除）`);
+            if (value !== null) {
+              if (policy.secretKeys.has(key)) {
+                const path = `/options/${escapePointer(key)}`;
+                if (!ownerFilled(path)) {
+                  throw new HttpError(403, `成员不能直接填写敏感选项 options.${key} 的值；请用 fill: [{ path: "${path}" }] 请机主在审批卡填写，或由机主在控制台录入（传 null 可删除）`);
+                }
+              } else if (!policy.publicKeys.has(key)) {
+                throw new HttpError(403, policy.failed
+                  ? `适配器 ${adapterName} 的字段声明当前不可用，无法确认 options.${key} 是否敏感，成员不能直接填写其值；请由机主在控制台修改（传 null 可删除）`
+                  : `未确认 options.${key} 为公开选项，成员不能直接填写其值；请由机主在控制台录入（传 null 可删除）`);
               }
-            }
-            if (value !== null && policy.failed && !policy.publicKeys.has(key)) {
-              throw new HttpError(403, `适配器 ${adapterName} 的字段声明当前不可用，无法确认 options.${key} 是否敏感，暂不允许成员直填（传 null 可删除，或由机主在控制台修改）`);
             }
           }
         }

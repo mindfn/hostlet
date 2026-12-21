@@ -462,3 +462,152 @@ test('failing adapter.optionFields hides options on read and blocks member direc
   const afterRecover = await req(host, 'GET', `/api/members/${target.id}`);
   assert.deepEqual(afterRecover.body.options, { mode: 'recovered', handoffAt: 0.8 });
 });
+
+test('member direct write validation stays fail-closed for unconfirmed dynamic options before and after opening adapter options', async (t) => {
+  const plugin: Plugin = {
+    name: 'fixture-dynamic-secret-consistency',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'dyn-secret',
+        adapter: {
+          title: 'Dynamic Secret Adapter',
+          optionFields: [{ key: 'mode', label: '模式', kind: 'string' }],
+          async options() {
+            return [{ key: 'opaqueSetting', label: '不透明密钥', kind: 'secret' }];
+          },
+          applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+          open() { throw new Error('unused'); },
+        },
+      });
+    },
+  };
+  const host = await testHost(undefined, [plugin]);
+  t.after(() => host.close());
+
+  const actor = host.members.save({ name: 'Actor', handle: 'actor', adapter: 'echo' });
+  const target = host.members.save({ name: 'Target', handle: 'target', adapter: 'dyn-secret', options: { mode: 'auto', opaqueSetting: 'stored-secret' } });
+  const topic = host.topics.create({ title: 'Classification consistency' });
+  const entry = host.host.runtime.get('entry');
+  const tryPrepare = (options: Record<string, unknown>) => {
+    try {
+      entry.prepare('members.save', { id: target.id, options }, { member: actor, topicId: topic.id });
+      return 'accepted' as const;
+    } catch (error: any) {
+      return error.status ?? error.message;
+    }
+  };
+
+  assert.equal(tryPrepare({ mode: 'fast' }), 'accepted');
+  assert.equal(tryPrepare({ opaqueSetting: 'secret-val' }), 403, 'unconfirmed dynamic option blocked before adapter_options');
+  assert.equal(tryPrepare({ opaqueSetting: null }), 'accepted', 'explicit null delete stays allowed before adapter_options');
+
+  await entry.invoke('members.adapter_options', { name: 'dyn-secret' });
+  assert.equal(tryPrepare({ opaqueSetting: 'secret-val' }), 403, 'dynamic secret option stays blocked after adapter_options');
+
+  // After adapter_options confirms kind=secret, owner fill flow works cleanly without leaking the secret.
+  const tool = await hostletTool(host, topic.id, actor.id);
+  const asked = await tool('host_invoke', {
+    name: 'members.save',
+    args: { id: target.id, options: {} },
+    fill: [{ path: '/options/opaqueSetting', required: true }],
+    why: 'Fill dynamic secret',
+  });
+  assert.equal(asked.isError, false, asked.text);
+  const [proposal] = host.host.runtime.get('cards').pending({ topicId: topic.id });
+  assert.ok(proposal);
+  const card = proposal.parts[0] as Card;
+  const item = card.items![0]!;
+  const answered = await req(host, 'POST', `/api/cards/${proposal.id}/answer`, {
+    rev: card.rev, approved: true,
+    inputs: { [item.id]: { '/options/opaqueSetting': 'fresh-dynamic-secret' } },
+  });
+  assert.equal(answered.status, 200);
+  await until(() => (host.messages.stored(proposal.id)?.parts[0] as Card | undefined)?.outcome?.ok === true, 'dynamic secret fill outcome');
+  assert.equal(host.members.get(target.id)?.options.opaqueSetting, 'fresh-dynamic-secret');
+  assert.equal(JSON.stringify(host.messages.stored(proposal.id)).includes('fresh-dynamic-secret'), false);
+});
+
+test('fresh adapter.options refreshes replace retired dynamic keys, handle empty results, ignore stale probes and sync SSE', async (t) => {
+  let phase: 'mode' | 'output' | 'empty' = 'mode';
+  let staleRelease: (() => void) | undefined;
+  let calls = 0;
+
+  const plugin: Plugin = {
+    name: 'fixture-dynamic-refresh',
+    start(ctx) {
+      ctx.implement('adapter', {
+        name: 'modes-adapter',
+        adapter: {
+          title: 'Modes Adapter',
+          optionFields: [{ key: 'model', label: '模型', kind: 'string' }],
+          async options() {
+            calls++;
+            if (calls === 2) {
+              // Stale slower probe returning retired `mode` that will finish after call 3 (`output`).
+              await new Promise<void>((resolve) => { staleRelease = resolve; });
+              return [{ key: 'mode', label: 'Mode', kind: 'string' }];
+            }
+            if (phase === 'mode') {
+              return [{
+                key: 'mode', label: 'Mode', kind: 'select',
+                options: Array.from({ length: 50 }, (_, i) => ({ value: `v${i}`, label: `Option ${i}` })),
+              }];
+            }
+            if (phase === 'output') return [{ key: 'output', label: 'Output', kind: 'string' }];
+            return [];
+          },
+          applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+          open() { throw new Error('unused'); },
+        },
+      });
+    },
+  };
+
+  const host = await testHost(undefined, [plugin]);
+  t.after(() => host.close());
+
+  const target = host.members.save({
+    name: 'Modes', handle: 'modes', adapter: 'modes-adapter',
+    options: { model: 'm1', mode: 'auto', output: 'long' },
+  });
+  const entry = host.host.runtime.get('entry');
+  const read = async () => (await entry.invoke('members.get', { id: target.id }) as Member).options;
+  const pushed: any[] = [];
+  const off = host.watchPush('members', (payload) => pushed.push(payload));
+  t.after(off);
+
+  // Cold start: only local optionFields (`model`).
+  assert.deepEqual(await read(), { model: 'm1' });
+
+  // First refresh exposes `mode` and syncs SSE.
+  await entry.invoke('members.adapter_options', { name: 'modes-adapter', fresh: '1' });
+  assert.deepEqual(await read(), { model: 'm1', mode: 'auto' });
+  await until(() => pushed.some((p) => p.op === 'upsert' && p.items.some((m: any) => m.id === target.id && m.options.mode === 'auto')), 'SSE reflects mode');
+
+  // Cache hit does not accumulate or re-emit redundant SSE.
+  pushed.length = 0;
+  await entry.invoke('members.adapter_options', { name: 'modes-adapter' });
+  assert.equal(calls, 1, 'cached read did not re-probe');
+  assert.equal(pushed.length, 0, 'cache hit did not emit redundant SSE');
+
+  // Start slower probe (call 2, stale `mode`), then start newer fresh probe (call 3, `output`).
+  const stalePromise = entry.invoke('members.adapter_options', { name: 'modes-adapter', fresh: '1' });
+  await until(() => typeof staleRelease === 'function', 'stale probe entered');
+  phase = 'output';
+  await entry.invoke('members.adapter_options', { name: 'modes-adapter', fresh: '1' });
+  assert.deepEqual(await read(), { model: 'm1', output: 'long' }, 'retired mode removed and replaced by output');
+  await until(() => pushed.some((p) => p.op === 'upsert' && p.items.some((m: any) => m.id === target.id && m.options.output === 'long' && !('mode' in m.options))), 'SSE retires mode and adds output');
+
+  // Releasing the stale probe afterwards must NOT bring back retired `mode`.
+  pushed.length = 0;
+  staleRelease!();
+  await stalePromise;
+  assert.deepEqual(await read(), { model: 'm1', output: 'long' }, 'stale response cannot resurrect retired key');
+  assert.equal(pushed.length, 0, 'stale response does not emit SSE');
+
+  // Empty refresh clears dynamic keys while preserving local optionFields (`model`) and syncs SSE.
+  phase = 'empty';
+  await entry.invoke('members.adapter_options', { name: 'modes-adapter', fresh: '1' });
+  assert.deepEqual(await read(), { model: 'm1' }, 'empty refresh clears retired dynamic keys');
+  await until(() => pushed.some((p) => p.op === 'upsert' && p.items.some((m: any) => m.id === target.id && !('output' in m.options) && m.options.model === 'm1')), 'SSE clears retired dynamic key on empty refresh');
+});

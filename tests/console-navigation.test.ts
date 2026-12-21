@@ -826,12 +826,49 @@ test('member edit fetches owner detail on demand, sends diff-only PATCH preservi
   });
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__serverMember.env)')), { KEEP: '${vault.a}' });
 
+  // 3b. Detail reflects concurrent rename & account switch that list snapshot has not seen yet:
+  // editing only effort must NOT send stale name, stale key, or contextWindow: null.
+  nav.run(`
+    globalThis.__failDetail = false;
+    globalThis.__serverMember.name = 'Renamed Vela';
+    globalThis.__serverMember.key = 'acct_b';
+    globalThis.__serverMember.options.contextWindow = '256000';
+    HL.members[0].name = 'Vela';
+    HL.members[0].key = 'acct_a';
+    HL.members[0].options.effort = 'high';
+    HL.members[0].options.contextWindow = '256000';
+  `);
+  await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
+  nav.run(`{
+    S.dialog.memberConfigForm;
+    const st = CF_STATES.get(S.dialog.memberEdit.configDetail.stateKey);
+    pcfSet(st, 'effort', 'persistent');
+  }`);
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[3])')), {
+    id: 'mem_vela',
+    options: { effort: 'persistent' },
+  });
+  assert.equal(nav.run('globalThis.__serverMember.name'), 'Renamed Vela');
+  assert.equal(nav.run('globalThis.__serverMember.key'), 'acct_b');
+  assert.equal(nav.run('globalThis.__serverMember.options.contextWindow'), '256000');
+
+  // 3c. Server adapter already changed (codex -> claude) before detail returns: stale codex dialog refuses to write back.
+  nav.run("globalThis.__serverMember.adapter = 'claude'; HL.members[0].adapter = 'codex';");
+  await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
+  assert.equal(nav.run('S.dialog.memberEdit.adapterChanged'), 'claude');
+  await assert.rejects(
+    async () => nav.run('S.dialog.on()'),
+    /成员客户端已变更为 claude/,
+  );
+  assert.equal(nav.run('globalThis.__posts.length'), 4, 'stale adapter form must not POST');
+
   // 4. Switching adapter sends explicit options and env: null so old values never leak into new adapter.
-  nav.run('globalThis.__failDetail = false');
+  nav.run("globalThis.__serverMember.adapter = 'codex'; HL.members[0].adapter = 'codex';");
   await nav.run("A.hlMemberEdit({ id: 'mem_vela' })");
   await nav.run("CHANGES.hlMemberClient({ target: { value: 'claude' } })");
   await nav.run('S.dialog.on()');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[3])')), {
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[4])')), {
     id: 'mem_vela',
     adapter: 'claude',
     key: null,
@@ -841,7 +878,7 @@ test('member edit fetches owner detail on demand, sends diff-only PATCH preservi
 
   // 5. hlMemberToggle sends minimal { id, enabled } patch.
   nav.run("A.hlMemberToggle({ id: 'mem_vela' })");
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[4])')), {
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__posts[5])')), {
     id: 'mem_vela',
     enabled: false,
   });
