@@ -114,11 +114,16 @@
 /* 轮换（data-rot）：子项叠在同一格；--rot-t 随动画按 steps(n) 走，子项在 --rot-t = --i 时露出（也只有它接收点击）。
    没有 data-rot（只有一项）时就是普通容器 */
 @property --rot-t { syntax: '<integer>'; inherits: true; initial-value: 0; }
+@property --rot-d { syntax: '<integer>'; inherits: true; initial-value: 0; }
 @keyframes rot { to { --rot-t: var(--n); } }
-[data-rot] { display: inline-grid; max-width: 100%; min-width: 0; animation: rot calc(var(--n) * 4 * var(--loop)) steps(var(--n)) infinite; }
+[data-rot] { display: inline-grid; max-width: 100%; min-width: 0; pointer-events: none; animation: rot calc(var(--n) * 4 * var(--loop)) steps(var(--n)) infinite; }
 [data-rot]:hover { animation-play-state: paused; }
-[data-rot] > * { grid-area: 1 / 1; transition: opacity var(--dur-med); min-width: 0; --rot-d: min(1, max(var(--rot-t) - var(--i, 0), var(--i, 0) - var(--rot-t))); opacity: calc(1 - var(--rot-d)); z-index: calc(1 - var(--rot-d)); pointer-events: auto; }
-:root[data-motion="reduce"] [data-rot] > * { transition: none; }
+[data-rot] > * { grid-area: 1 / 1; min-width: 0; --rot-d: min(1, max(var(--rot-t) - var(--i, 0), var(--i, 0) - var(--rot-t))); opacity: calc(1 - var(--rot-d)); z-index: calc(1 - var(--rot-d)); pointer-events: none; clip-path: inset(calc(var(--rot-d) * 50% - (1 - var(--rot-d)) * 24px)); transition: opacity var(--dur-med), clip-path 0s linear calc(var(--rot-d) * var(--dur-med)); }
+[data-rot] > * > * { pointer-events: auto; }
+@container style(--rot-d: 1) {
+  [data-rot] > * > * { pointer-events: none; visibility: hidden; transition: visibility 0s linear var(--dur-med); }
+}
+:root[data-motion="reduce"] [data-rot] > *, :root[data-motion="reduce"] [data-rot] > * > * { transition: none; }
    /* 不滚动的道：内容不超过道宽（胶囊按自己的规则省略） */
 /* 道的附着方式（PDL 声明 attach）：above 整个在输入框上沿之上；straddle 往下移自身高度的一半，骑在上沿上（画在输入框表面之上） */
 .lane[data-attach="straddle"] { translate: 0 50%; z-index: var(--z-raised); }

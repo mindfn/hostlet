@@ -608,7 +608,7 @@ function anchorPin(el) {
   }
 }
 /* 滚动后立刻重新取锚点（滚动事件每帧一次，在尺寸观察之前到）；引擎自己为了还原而改的那一下不算 */
-document.addEventListener('scroll', function (e) { const sc = e.target; if (!sc.classList || !sc.classList.contains('scroll')) return; const own = ANCHOR_SELF.get(sc); ANCHOR_SELF.delete(sc); if (own != null && Math.abs(sc.scrollTop - own) <= 1) return; ANCHOR.set(sc, anchorTake(sc)); }, true);
+document.addEventListener('scroll', function (e) { const sc = e.target; if (!sc.classList || !sc.classList.contains('scroll')) return; if (JUMP_WAIT && JUMP_WAIT.stream === sc) return; const own = ANCHOR_SELF.get(sc); ANCHOR_SELF.delete(sc); if (own != null && Math.abs(sc.scrollTop - own) <= 1) return; ANCHOR.set(sc, anchorTake(sc)); }, true);
 /* 把消息流放到某个位置（null = 到底）：到最新、从查找返回、返回原处都走这里，和 scrollToMessage 一起是唯一主动改 #stream 位置的地方；之后的锚点由上面的规则重新取。
    消息流是 stick-end：正向坐标 scrollTop ∈ [0, max]，scrollMax(s) 就是底 */
 function streamRoot() { return document.querySelector('#stream:not(:is([hidden], [inert], .layer-covered) *)'); }
@@ -641,9 +641,9 @@ function streamAnchorAt(s, el, y, restore) {
   // scrollIntoView also queues a scroll event when the target was already centered before the correction.
   a.st = s.scrollTop;
   ANCHOR_SELF.set(s, a.st);
-  // A restored offset may be unreachable while surrounding rows still have placeholder heights.
-  // Keep the requested row so the next layout can restore it as the scroll range grows.
-  ANCHOR.set(s, !restore && s.classList.contains('stick-end') && scrollAtBottom(s) ? { bottom: true, st: a.st } : a);
+  // A jumped or restored target may be clamped at the end while surrounding rows still have placeholder heights.
+  // Always keep the requested row as the anchor rather than degrading stick-end to { bottom: true }.
+  ANCHOR.set(s, a);
 }
 function streamScrollTo(top) {
   /* top：数字 = scrollTop；null = 到底；{ mid, off } = 让这条消息离视口顶 off */
@@ -700,6 +700,10 @@ function locateNode(attr, value, o) {
   if (o.ring !== false) land(el, attr + ':' + value, 'emph-ring');
   return true;
 }
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
+function isScrollKey(e) {
+  return SCROLL_KEYS.has(e.key) && !e.target?.closest?.('input, textarea, select, [contenteditable]');
+}
 let JUMP_WAIT = null;   /* 正在滚向的那次跳转：重画后看一眼流 / 目标还在不在 */
 function cancelMessageScroll() {
   const wait = JUMP_WAIT;
@@ -716,14 +720,25 @@ function scrollToMessage(mid, done, tries, opts) {
   if (opts?.off != null) { streamScrollTo({ mid: mid, off: opts.off }); done(true, el); return; }
   streamPrepareTarget(el);
   const listener = new AbortController();
-  let idle = 0, lastTop = s.scrollTop;
-  const stop = function () { clearTimeout(idle); listener.abort(); JUMP_WAIT = null; el.removeAttribute('data-scroll-target'); };
+  let idle = 0, cap = 0, frame = 0, ro = null, lastTop = s.scrollTop;
+  const stop = function () {
+    clearTimeout(idle); clearTimeout(cap);
+    if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+    frame = 0;
+    if (ro) { ro.disconnect(); ro = null; }
+    listener.abort();
+    JUMP_WAIT = null;
+    el.removeAttribute('data-scroll-target');
+  };
   const centerOffset = function (sr, r) {
     const m = getComputedStyle(el);
     return (sr.height - r.height + parseFloat(m.scrollMarginTop) - parseFloat(m.scrollMarginBottom)) / 2;
   };
-  const fin = function () {
+  const anchorTarget = function () {
     streamAnchorAt(s, el, centerOffset(s.getBoundingClientRect(), el.getBoundingClientRect()));
+  };
+  const fin = function () {
+    anchorTarget();
     stop(); land(el, mid, 'emph'); done(true, el);
   };
   /* 滚动途中整页重画换掉了消息流（或目标节点）：旧节点上的 scrollend 不会再来，按 mid 重新找一次再滚 */
@@ -732,9 +747,85 @@ function scrollToMessage(mid, done, tries, opts) {
      之前的滚动留下的 scrollend 可能晚一拍才到：到了还没在位、也还滚得动，就接着等下一个 */
   /* 居中算的是连同滚动外边距（scroll-margin）的那一块：浏览器就是这样居中的，不算的话带外边距的消息永远差几像素“不在位” */
   const away = function () { const sr = s.getBoundingClientRect(), r = el.getBoundingClientRect(), d = r.top - sr.top - centerOffset(sr, r), room = d > 0 ? Math.max(0, scrollMax(s) - s.scrollTop) : Math.max(0, s.scrollTop);   /* 正向坐标：往下（朝底）还能滚 max - scrollTop，往上还能滚到 0 */ return Math.abs(d) >= 2 && room >= 2; };
-  const frame = s.getBoundingClientRect(), target = el.getBoundingClientRect();
-  const distant = target.bottom < frame.top - frame.height || target.top > frame.bottom + frame.height;
-  if (opts?.instant || distant || !away() || motionOff()) { el.scrollIntoView({ block: 'center', behavior: 'instant' }); fin(); return; }
+  const watchUser = function (haltSmooth) {
+    const yieldToUser = function (e) {
+      if (e.type === 'keydown' && !isScrollKey(e)) return;
+      stop();
+      ANCHOR_SELF.delete(s);
+      if (s.isConnected) {
+        if (haltSmooth) s.scrollTo?.({ top: s.scrollTop, behavior: 'instant' });
+        ANCHOR.set(s, anchorTake(s));
+      }
+      done(true, el);
+    };
+    ['wheel', 'touchstart', 'pointerdown'].forEach(function (type) {
+      s.addEventListener?.(type, yieldToUser, { capture: true, passive: true, signal: listener.signal });
+    });
+    document.addEventListener('keydown', yieldToUser, { capture: true, passive: true, signal: listener.signal });
+  };
+  const frameRect = s.getBoundingClientRect(), targetRect = el.getBoundingClientRect();
+  const distant = targetRect.bottom < frameRect.top - frameRect.height || targetRect.top > frameRect.bottom + frameRect.height;
+  if (!opts?.instant && !distant && !away()) {
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    fin();
+    return;
+  }
+  if (opts?.instant || distant || motionOff()) {
+    const align = function () {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      anchorTarget();
+    };
+    align();
+    const settle = function () {
+      if (!s.isConnected || !el.isConnected) { again(); return; }
+      if (away()) align();
+      fin();
+    };
+    const armSettle = function () {
+      clearTimeout(idle);
+      idle = setTimeout(settle, 180);
+    };
+    let rafLeft = 3;
+    const scheduleFrame = function () {
+      if (frame || typeof requestAnimationFrame !== 'function') return;
+      frame = requestAnimationFrame(function () {
+        frame = 0;
+        if (!JUMP_WAIT || JUMP_WAIT.stream !== s) return;
+        if (!s.isConnected || !el.isConnected) { again(); return; }
+        if (away()) {
+          align();
+          armSettle();
+          rafLeft = 2;
+          scheduleFrame();
+        } else if (--rafLeft > 0) {
+          scheduleFrame();
+        }
+      });
+    };
+    const check = function () {
+      if (!s.isConnected || !el.isConnected) { again(); return; }
+      if (away()) {
+        align();
+        armSettle();
+        scheduleFrame();
+      }
+    };
+    JUMP_WAIT = { stream: s, check: check, drop: function () { stop(); } };
+    watchUser(false);
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(function () {
+        if (!JUMP_WAIT || JUMP_WAIT.stream !== s) return;
+        check();
+      });
+      ro.observe(s);
+      if (s.firstElementChild) ro.observe(s.firstElementChild);
+      ro.observe(el);
+    }
+    cap = setTimeout(settle, 700);
+    armSettle();
+    scheduleFrame();
+    return;
+  }
   const armIdle = function () {
     clearTimeout(idle);
     idle = setTimeout(function () {
@@ -745,8 +836,9 @@ function scrollToMessage(mid, done, tries, opts) {
   };
   JUMP_WAIT = { stream: s, check: function () { if (!s.isConnected || !el.isConnected) again(); }, drop: function () {
     stop();
-    if (s.isConnected) s.scrollTo({ top: s.scrollTop, behavior: 'instant' });
+    if (s.isConnected) s.scrollTo?.({ top: s.scrollTop, behavior: 'instant' });
   } };
+  watchUser(true);
   s.addEventListener('scroll', function () { armIdle(); }, { passive: true, signal: listener.signal });
   /* 在文档上（捕获）等 scrollend：流被换掉时也收得到 */
   const wait = function () { document.addEventListener('scrollend', function (e) {

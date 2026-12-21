@@ -22141,3 +22141,274 @@ test('a pasted file the browser cannot read says so, and nothing is uploaded', a
     'POST /api/topics/top_x/attachments?name=ok.png',
   ]);
 });
+
+test('scrollToMessage keeps target anchor and realigns across post-jump layout shifts, yielding immediately on user scroll', async () => {
+  const { run } = consoleNav();
+  await run(`(async () => {
+    globalThis.CSS = { escape: String };
+    globalThis.getComputedStyle = () => ({ scrollMarginTop: '0px', scrollMarginBottom: '0px' });
+    globalThis.motionOff = () => false;
+    globalThis.localSync = () => {};
+    globalThis.ms = () => 600;
+    const rafQueue = [];
+    let rafId = 0;
+    globalThis.requestAnimationFrame = (fn) => { const id = ++rafId; rafQueue.push({ id, fn }); return id; };
+    globalThis.cancelAnimationFrame = (id) => {
+      const idx = rafQueue.findIndex(x => x.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    };
+    const roCallbacks = [];
+    globalThis.ResizeObserver = class {
+      constructor(cb) { this.cb = cb; this.active = true; roCallbacks.push(this); }
+      observe() {}
+      disconnect() { this.active = false; }
+    };
+    const flushRaf = () => { while (rafQueue.length) rafQueue.shift().fn(); };
+    const fireRo = () => roCallbacks.filter(r => r.active).forEach(r => r.cb([]));
+
+    let scrollTop = 0, aboveH = 900, belowH = 120, scrollIntoViewCalls = 0;
+    const listeners = new Map();
+    const docListeners = new Map();
+    const addL = (map, type, fn, opts) => {
+      const list = map.get(type) || [];
+      const entry = { fn };
+      list.push(entry);
+      map.set(type, list);
+      opts?.signal?.addEventListener('abort', () => {
+        const i = list.indexOf(entry);
+        if (i >= 0) list.splice(i, 1);
+      });
+    };
+    const emitL = (map, type, evt) => (map.get(type) || []).slice().forEach(e => e.fn(evt));
+    const origDocAdd = document.addEventListener.bind(document);
+    document.addEventListener = (type, fn, opts) => {
+      addL(docListeners, type, fn, opts);
+      return origDocAdd(type, fn, opts);
+    };
+
+    const listEl = {
+      isConnected: true, firstElementChild: null, nextElementSibling: null,
+      matches: () => false, getBoundingClientRect: () => ({ top: 100, bottom: 500, height: 400 }),
+    };
+    const scroll = {
+      id: 'stream', isConnected: true, firstElementChild: listEl, clientHeight: 400,
+      get scrollHeight() { return aboveH + 100 + belowH; },
+      get scrollTop() { return Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, scrollTop)); },
+      set scrollTop(v) { scrollTop = Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, Math.round(v))); },
+      classList: { contains: k => k === 'stick-end' || k === 'scroll' },
+      getBoundingClientRect: () => ({ top: 100, bottom: 500, height: 400 }),
+      contains: n => n === target,
+      querySelectorAll: () => [target],
+      addEventListener: (type, fn, opts) => addL(listeners, type, fn, opts),
+      scrollTo: ({ top }) => { scroll.scrollTop = top; },
+    };
+    const attrs = new Set();
+    const classes = new Set();
+    const target = {
+      id: 'msg_card', dataset: { mid: 'msg_card' }, isConnected: true,
+      parentElement: { dataset: { stream: 'chat' }, hasAttribute: k => k === 'data-stream', parentElement: scroll },
+      offsetWidth: 400,
+      classList: { remove: k => classes.delete(k), add: k => classes.add(k), has: k => classes.has(k) },
+      setAttribute: (k) => attrs.add(k), removeAttribute: (k) => attrs.delete(k), hasAttribute: (k) => attrs.has(k),
+      matches: () => true,
+      getBoundingClientRect: () => {
+        const top = 100 + aboveH - scroll.scrollTop;
+        return { top, bottom: top + 100, height: 100 };
+      },
+      scrollIntoView() {
+        scrollIntoViewCalls++;
+        scroll.scrollTop = aboveH - (400 - 100) / 2;
+      },
+    };
+    streamRoot = () => scroll;
+    streamMessage = () => target;
+
+    // 1. Cross-topic instant jump: initially clamped at bottom under placeholder heights,
+    // must keep data-scroll-target & target anchor (never { bottom: true }), then realign when rows expand.
+    let doneCount = 0;
+    scrollToMessage('msg_card', () => { doneCount++; }, 0, { instant: true });
+    globalThis.afterFirst = {
+      clampedAtBottom: scrollAtBottom(scroll),
+      anchorBottom: !!ANCHOR.get(scroll)?.bottom,
+      hasTargetAttr: target.hasAttribute('data-scroll-target'),
+      jumpActive: !!JUMP_WAIT,
+      doneCount,
+    };
+    // Simulate content-visibility: auto & foldBox expansion above and below on next frame.
+    aboveH = 1400;
+    belowH = 600;
+    flushRaf();
+    fireRo();
+    globalThis.afterExpand = {
+      centerDelta: Math.round(target.getBoundingClientRect().top - 100 - 150),
+      scrollIntoViewCalls,
+      anchorBottom: !!ANCHOR.get(scroll)?.bottom,
+    };
+    // Wait for idle settle (180ms).
+    await new Promise(r => setTimeout(r, 230));
+    globalThis.afterSettle = {
+      doneCount,
+      hasTargetAttr: target.hasAttribute('data-scroll-target'),
+      jumpActive: !!JUMP_WAIT,
+      emph: classes.has('emph'),
+      anchorBottom: !!ANCHOR.get(scroll)?.bottom,
+    };
+    // Post-settle growth below must keep target centered instead of pulling to bottom.
+    belowH = 1200;
+    anchorKeep(scroll);
+    globalThis.afterLateGrowth = {
+      centerDelta: Math.round(target.getBoundingClientRect().top - 100 - 150),
+      atBottom: scrollAtBottom(scroll),
+    };
+
+    // 2. User wheel during instant stabilization immediately yields control without re-centering.
+    doneCount = 0;
+    scrollToMessage('msg_card', () => { doneCount++; }, 0, { instant: true });
+    const callsBeforeWheel = scrollIntoViewCalls;
+    // Non-scroll key and key inside textarea must not cancel stabilization.
+    emitL(docListeners, 'keydown', { type: 'keydown', key: 'Shift', target: {} });
+    emitL(docListeners, 'keydown', { type: 'keydown', key: 'ArrowDown', target: { closest: () => ({}) } });
+    globalThis.stillWaitingAfterNoise = !!JUMP_WAIT;
+    // Real wheel on stream yields control immediately.
+    scroll.scrollTop = 200;
+    emitL(listeners, 'wheel', { type: 'wheel', target: scroll });
+    aboveH = 1700;
+    flushRaf();
+    fireRo();
+    globalThis.afterWheel = {
+      jumpActive: !!JUMP_WAIT,
+      hasTargetAttr: target.hasAttribute('data-scroll-target'),
+      doneCount,
+      extraAligns: scrollIntoViewCalls - callsBeforeWheel,
+      scrollTop: scroll.scrollTop,
+    };
+  })()`);
+
+  assert.deepEqual(JSON.parse(run('JSON.stringify(afterFirst)') as string), {
+    clampedAtBottom: true, anchorBottom: false, hasTargetAttr: true, jumpActive: true, doneCount: 0,
+  });
+  assert.equal(run('afterExpand.centerDelta'), 0, 'target re-centers immediately when layout expands');
+  assert.equal(run('afterExpand.anchorBottom'), false);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(afterSettle)') as string), {
+    doneCount: 1, hasTargetAttr: false, jumpActive: false, emph: true, anchorBottom: false,
+  });
+  assert.deepEqual(JSON.parse(run('JSON.stringify(afterLateGrowth)') as string), {
+    centerDelta: 0, atBottom: false,
+  });
+  assert.equal(run('stillWaitingAfterNoise'), true);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(afterWheel)') as string), {
+    jumpActive: false, hasTargetAttr: false, doneCount: 1, extraAligns: 0, scrollTop: 200,
+  });
+});
+
+test('late about/caps panel refreshes keep conversation visible during an explicit message jump or fixed address', () => {
+  const run = workbenchBrowser();
+  run(`
+    registerView({ id: 'docs', title: '文档', icon: 'file', places: ['main', 'panel'] });
+    registerView({ id: 'notes', title: '笔记', icon: 'book', places: ['panel'] });
+    // Desktop custom-main topic: initial visit opens docs in main and overview in panel.
+    visit('manual', { main: 'docs', panel: 'overview' });
+    hlJumpToMessage = () => {};
+    // Jumping to a message opens chat in the panel and pins the conversation address.
+    hlShowConversation('manual');
+    HL.topic.addressMid = 'msg_card';
+  `);
+  assert.equal(run('S.panel'), 'chat');
+  assert.equal(run("hlStreamPlace('manual')"), 'panel');
+  // Late about/caps refresh calling hlPanelApplyTopic must keep chat active & open in the panel.
+  run("hlPanelApplyTopic('manual');");
+  assert.equal(run('S.panel'), 'chat', 'late hlPanelApplyTopic keeps panel on chat while message address is active');
+  assert.equal(run("hlStreamPlace('manual')"), 'panel');
+
+  // Late declared main view arriving while conversation is pinned for an explicit jump must not steal main.
+  run(`
+    visit('late_main');
+    hlShowConversation('late_main');
+    HL.topic.addressMid = 'msg_card_2';
+    hlTopic('late_main').view = { main: 'docs', panel: 'overview' };
+  `);
+  assert.equal(run("hlEffectiveMain('late_main')"), 'chat', 'late declared main does not replace pinned conversation');
+  run("hlPanelApplyTopic('late_main');");
+  assert.equal(run("hlEffectiveMain('late_main')"), 'chat');
+});
+
+test('user scroll, touch, pointerdown, or scroll keys inside the stream immediately cancel pending reading-position restore', async () => {
+  const { run } = messageNavigation();
+  run(`
+    const docListeners = new Map();
+    const origAdd = document.addEventListener.bind(document);
+    // Capture listeners already registered on document by re-registering via helper spy on a fresh harness isn't needed;
+    // invoke hlCancelReadingRestore directly through event-shaped objects and verify abort + restore guard.
+    globalThis.scrollEl = {
+      clientHeight: 600, isConnected: true,
+      contains: (node) => node === globalThis.scrollEl || node === globalThis.innerNode,
+    };
+    globalThis.innerNode = {};
+    globalThis.outsideNode = {};
+    streamRoot = () => globalThis.scrollEl;
+    streamReadingPosition = () => null;
+    streamScrollTo = () => { globalThis.latestCalls = (globalThis.latestCalls || 0) + 1; };
+    let releaseLocate;
+    globalThis.locateSignal = null;
+    hlFetch = (_, path, _body, signal) => {
+      globalThis.locateSignal = signal;
+      return new Promise(resolve => { releaseLocate = resolve; });
+    };
+    globalThis.releaseLocate = (v) => releaseLocate?.(v);
+
+    store.set('reading-message:top_here', { mid: 'msg_8', off: 32 });
+    const next = channel('top_here', [historyMessage(100)]);
+    next.before = 100;
+    HL.topic = next; S.thread = 'top_here';
+    RENDER_BEFORE.forEach(fn => fn());
+    render();
+  `);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(run('HL_READING_STREAM.restoring'), true);
+  assert.equal(run('HL_JUMP?.off'), 32);
+
+  // Noise outside stream or typing space in textarea must NOT cancel reading restore.
+  run(`
+    hlCancelReadingRestore({ type: 'pointerdown', target: outsideNode });
+    hlCancelReadingRestore({ type: 'keydown', key: ' ', target: { closest: () => ({}) } });
+    hlCancelReadingRestore({ type: 'keydown', key: 'a', target: {} });
+  `);
+  assert.equal(run('HL_READING_STREAM.restoring'), true);
+  assert.equal(run('locateSignal.aborted'), false);
+
+  // Wheel inside stream cancels restore and aborts in-flight locate immediately.
+  run("hlCancelReadingRestore({ type: 'wheel', target: innerNode });");
+  assert.equal(run('HL_READING_STREAM.restoring'), false);
+  assert.equal(run('locateSignal.aborted'), true);
+  assert.equal(run('HL_JUMP'), null);
+  run("releaseLocate({ status: 'ok', id: 'msg_8', seq: 8 });");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(run('scrolled.length'), 0, 'cancelled reading restore never pulls viewport after late locate');
+
+  // Cancelling via scroll key before the microtask even fires prevents starting restore altogether.
+  run(`
+    globalThis.latestCalls = 0;
+    globalThis.locateSignal = null;
+    const next2 = channel('top_two', [historyMessage(100)]);
+    next2.before = 100;
+    store.set('reading-message:top_two', { mid: 'msg_5', off: 12 });
+    HL.topic = next2; S.thread = 'top_two';
+    RENDER_BEFORE.forEach(fn => fn());
+    render();
+    hlCancelReadingRestore({ type: 'keydown', key: 'PageUp', target: {} });
+  `);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(run('HL_READING_STREAM.restoring'), false);
+  assert.equal(run('HL_JUMP'), null);
+  assert.equal(run('locateSignal'), null);
+});
+
+test('rotating notice CSS makes only the active item interactive while preserving hover pause and fade transition', () => {
+  const streamCss = read('pdl/library/css/stream.css');
+  assert.match(streamCss, /@property --rot-d \{ syntax: '<integer>'; inherits: true; initial-value: 0; \}/);
+  assert.match(streamCss, /\[data-rot\] \{[^}]*pointer-events: none;/);
+  assert.match(streamCss, /\[data-rot\]:hover \{ animation-play-state: paused; \}/);
+  assert.match(streamCss, /\[data-rot\] > \* \{[^}]*pointer-events: none;/);
+  assert.match(streamCss, /\[data-rot\] > \* > \* \{ pointer-events: auto; \}/);
+  assert.match(streamCss, /@container style\(--rot-d: 1\) \{\s*\[data-rot\] > \* > \* \{ pointer-events: none; visibility: hidden;/);
+});
