@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync }
 import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
-import { HttpError, isNativeFileName, object, queryScope, removePath, renamePath, resourceField, revealFile } from 'hostlet/sdk';
+import { createFileLock, HttpError, isNativeFileName, object, queryScope, removePath, renamePath, resourceField, revealFile } from 'hostlet/sdk';
 import type { Ctx, ResourceChange, ResourceRef, ResourceRetention, ResourceView, ViewerCapabilities } from 'hostlet/sdk';
 import { fileResource, insideFileRoot, locateFile, previewFile, projectWriteAccess, relativeFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
@@ -78,6 +78,7 @@ export function registerProjectFiles(
      /files return: `works.roots` per topic, `works.files` per queryScope({ id, root, dir }). A topic gone or a folder
      no longer there lists nothing. */
   const push = ctx.get('push');
+  const fileLock = createFileLock();
   const live = (id: string) => { const topic = topics.get(id); return !!topic && topic.deletedAt === null; };
   const listRoots = (id: string) => {
     const roots = rootsOf(id);
@@ -215,19 +216,22 @@ export function registerProjectFiles(
     input: object({ id, root: rootId, path: treePath, name }, ['id', 'path', 'name']),
     http: ['POST', '/api/topics/:id/files/rename'], topic: 'id',
     async run({ id, root = TOPIC_ROOT, path, name }) {
-      const { full, resourceAt } = treeTarget(id, root, path, 'canEdit');
-      const next = childPath(dirname(full), name);
-      if (full === next) return;
-      const ensureFree = () => {
-        // A change of case can name the same entry on a case-insensitive filesystem.
-        const existing = lstatSync(next, { throwIfNoEntry: false });
-        if (existing && (existing.isSymbolicLink() || realpathSync.native(next) !== realpathSync.native(full))) {
-          throw new HttpError(409, '同名文件或文件夹已存在');
-        }
-      };
-      await renamePath(full, next, { prepare: ensureFree });
-      changed({ topicId: id, kind: 'moved', resource: resourceAt(full), nextResource: resourceAt(next),
-        entry: { path: full, nextPath: next } });
+      const initial = treeTarget(id, root, path, 'canEdit');
+      const next = childPath(dirname(initial.full), name);
+      if (initial.full === next) return;
+      await fileLock([initial.full, next], async () => {
+        const { full, resourceAt } = treeTarget(id, root, path, 'canEdit');
+        const ensureFree = () => {
+          // A change of case can name the same entry on a case-insensitive filesystem.
+          const existing = lstatSync(next, { throwIfNoEntry: false });
+          if (existing && (existing.isSymbolicLink() || realpathSync.native(next) !== realpathSync.native(full))) {
+            throw new HttpError(409, '同名文件或文件夹已存在');
+          }
+        };
+        await renamePath(full, next, { prepare: ensureFree });
+        changed({ topicId: id, kind: 'moved', resource: resourceAt(full), nextResource: resourceAt(next),
+          entry: { path: full, nextPath: next } });
+      });
     },
   }));
   ctx.effect(entry.op({
@@ -235,9 +239,12 @@ export function registerProjectFiles(
     input: object({ id, root: rootId, path: treePath }, ['id', 'path']),
     http: ['DELETE', '/api/topics/:id/files'], topic: 'id',
     async run({ id, root = TOPIC_ROOT, path }) {
-      const { full, resourceAt } = treeTarget(id, root, path, 'canEdit');
-      await removePath(full, { recursive: true });
-      changed({ topicId: id, kind: 'deleted', resource: resourceAt(full), entry: { path: full } });
+      const { full } = treeTarget(id, root, path, 'canEdit');
+      await fileLock(full, async () => {
+        const { full: current, resourceAt } = treeTarget(id, root, path, 'canEdit');
+        await removePath(current, { recursive: true });
+        changed({ topicId: id, kind: 'deleted', resource: resourceAt(current), entry: { path: current } });
+      });
     },
   }));
   ctx.effect(entry.op({

@@ -135,6 +135,7 @@ export function openStorage(root: string) {
         if (pending) return pending;
         const loading = load().then(async (value) => {
           if (refreshing.get(path) !== loading) return value;
+          const discarded = new Error('缓存刷新已作废');
           try {
             writable(paths.cache);
             const stage = temporary('cache-write');
@@ -142,12 +143,14 @@ export function openStorage(root: string) {
               const file = join(stage.path, 'data.json');
               writeFileSync(file, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
               if (stat(path)?.isSymbolicLink()) throw new Error(`缓存文件是符号链接：${path}`);
-              await renamePath(file, path);
+              await renamePath(file, path, { prepare: () => {
+                if (refreshing.get(path) !== loading) throw discarded;
+              } });
             } finally {
               stage.release();
             }
           } catch (error) {
-            log('storage', '写入缓存失败', errorText(error));
+            if (error !== discarded) log('storage', '写入缓存失败', errorText(error));
           }
           return value;
         }, (error) => {

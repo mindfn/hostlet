@@ -105,6 +105,26 @@ test('Windows atomic replace retries transient locks, re-verifies before retry, 
 
   await assert.rejects(() => lock('C:\\Topic\\Artifacts\\Notes.md', async () => { throw new Error('boom'); }), /boom/);
   assert.equal(await lock('c:\\topic\\artifacts\\notes.md', async () => 'recovered'), 'recovered');
+
+  // Locking several paths serializes tasks that share any of them and cannot deadlock on order.
+  const multi = createFileLock('linux');
+  const events: string[] = [];
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const first = multi(['a', 'b'], async () => {
+    events.push('first:start');
+    await started;
+    events.push('first:end');
+  });
+  const second = multi(['b', 'c'], async () => { events.push('second'); });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(events, ['first:start']);
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(events, ['first:start', 'first:end', 'second']);
 });
 
 test('Windows path rename/remove retries transient locks with async and sync backoff', async () => {
@@ -115,7 +135,7 @@ test('Windows path rename/remove retries transient locks with async and sync bac
   await renamePath('from', 'to', {
     platform: 'win32', delays: [5, 10, 20, 40], sleep: async (ms) => { asyncSleeps.push(ms); },
     prepare: () => { prepares++; },
-    rename: async () => { if (renameFailures.length) throw renameFailures.shift()!; },
+    rename: () => { if (renameFailures.length) throw renameFailures.shift()!; },
   });
   assert.equal(prepares, 4);
   assert.deepEqual(asyncSleeps, [5, 10, 20]);
@@ -126,7 +146,7 @@ test('Windows path rename/remove retries transient locks with async and sync bac
   await assert.rejects(() => renamePath('from', 'to', {
     platform: 'win32', delays: [5, 10], sleep: async (ms) => { conflictSleeps.push(ms); },
     prepare: () => { if (++prepareCalls === 2) throw conflict; },
-    rename: async () => { throw errno('EPERM'); },
+    rename: () => { throw errno('EPERM'); },
   }), (error) => error === conflict);
   assert.equal(prepareCalls, 2);
   assert.deepEqual(conflictSleeps, [5]);
@@ -134,14 +154,14 @@ test('Windows path rename/remove retries transient locks with async and sync bac
   let posixCalls = 0;
   await assert.rejects(() => renamePath('from', 'to', {
     platform: 'linux', delays: [5], sleep: async () => { assert.fail('non-Windows rename should not sleep'); },
-    rename: async () => { posixCalls++; throw errno('EPERM'); },
+    rename: () => { posixCalls++; throw errno('EPERM'); },
   }), { code: 'EPERM' });
   assert.equal(posixCalls, 1);
 
   let deterministicCalls = 0;
   await assert.rejects(() => renamePath('from', 'to', {
     platform: 'win32', delays: [5], sleep: async () => { assert.fail('ENOENT is not transient'); },
-    rename: async () => { deterministicCalls++; throw errno('ENOENT'); },
+    rename: () => { deterministicCalls++; throw errno('ENOENT'); },
   }), { code: 'ENOENT' });
   assert.equal(deterministicCalls, 1);
 
@@ -161,6 +181,16 @@ test('Windows path rename/remove retries transient locks with async and sync bac
     remove: async () => { exhausted++; throw errno('EPERM'); },
   }), { code: 'EPERM' });
   assert.equal(exhausted, 3);
+
+  const changed = new Error('target changed');
+  let removePrepares = 0, removeAttempts = 0;
+  await assert.rejects(() => removePath('file', {
+    platform: 'win32', delays: [1, 2], sleep: async () => {},
+    prepare: () => { if (++removePrepares === 2) throw changed; },
+    remove: async () => { removeAttempts++; throw errno('EBUSY'); },
+  }), (error) => error === changed);
+  assert.equal(removeAttempts, 1);
+  assert.equal(removePrepares, 2);
 
   const syncSleeps: number[] = [];
   let syncRenames = 0;
@@ -200,6 +230,28 @@ test('renamePath and removePath use the host filesystem by default', async () =>
     assert.equal(existsSync(target), false);
     await removePath(dir, { recursive: true, force: true });
     assert.equal(existsSync(dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent renamePath to the same target rejects the loser before overwriting it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-platform-collision-'));
+  try {
+    const a = join(dir, 'a.txt'), b = join(dir, 'b.txt'), z = join(dir, 'z.txt');
+    writeFileSync(a, 'a');
+    writeFileSync(b, 'b');
+    const conflict = new Error('target exists');
+    const rename = (from: string) => renamePath(from, z, {
+      prepare: () => { if (existsSync(z)) throw conflict; },
+    });
+    const results = await Promise.allSettled([rename(a), rename(b)]);
+    assert.equal(results[0].status, 'fulfilled');
+    assert.equal(results[1].status, 'rejected');
+    assert.equal((results[1] as PromiseRejectedResult).reason, conflict);
+    assert.equal(readFileSync(z, 'utf8'), 'a');
+    assert.equal(readFileSync(b, 'utf8'), 'b');
+    assert.equal(existsSync(a), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

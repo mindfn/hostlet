@@ -1,5 +1,5 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
-import { realpathSync, type Dirent, type Stats } from 'node:fs';
+import { lstatSync, realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { dirVersion, fileVersion, measureTree, parseResource, removePath, resourceWithin, topicPathResource } from 'hostlet/sdk';
 import type { MeasureTreeOptions, ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, SystemTopicRecord, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
@@ -299,6 +299,7 @@ export async function removeVerifiedTarget(
   catch (error) { if (disappeared(error)) return; throw error; }
   if (real !== file) return;
 
+  const stale = new Error('cleanup target changed');
   if (latest.isDirectory()) {
     if (zone === 'attachments') return;
     if (hasProtectedDescendant(resource, policy.marks)) return;
@@ -311,9 +312,15 @@ export async function removeVerifiedTarget(
     // Git is judged last, after the slow walk, so a repository made around the target meanwhile still stops removal.
     if ((await measureUnit(file, latest, { stopAtMarker: true })).gitAny || await isCheckout(file) || await insideCheckout(base, file)) return;
     try {
-      await removePath(file, { recursive: true, force: true });
+      await removePath(file, {
+        recursive: true, force: true,
+        prepare: () => {
+          const current = lstatSync(file, { throwIfNoEntry: false });
+          if (!current?.isDirectory() || current.dev !== dev || current.ino !== ino || current.mtimeMs !== mtimeMs) throw stale;
+        },
+      });
     } catch (error) {
-      if (disappeared(error)) return;
+      if (error === stale || disappeared(error)) return;
       throw error;
     }
     return {
@@ -326,9 +333,14 @@ export async function removeVerifiedTarget(
     if (fileVersion(latest) !== target.version) return;
     if (await insideCheckout(base, file)) return;
     try {
-      await removePath(file);
+      await removePath(file, {
+        prepare: () => {
+          const current = lstatSync(file, { throwIfNoEntry: false });
+          if (!current?.isFile() || fileVersion(current) !== target.version) throw stale;
+        },
+      });
     } catch (error) {
-      if (disappeared(error)) return;
+      if (error === stale || disappeared(error)) return;
       throw error;
     }
     return {

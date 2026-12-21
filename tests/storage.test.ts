@@ -633,6 +633,16 @@ test('cacheFile.read refreshes idle mtime on the opened handle and refuses symli
   assert.equal(lstatSync(outside).mtimeMs, targetMtime, 'symlink target mtime stays untouched');
 });
 
+test('discarding a cache while refresh is committing leaves no stale value', async () => {
+  const home = openHome(['--home', testDirectory('hostlet-cache-discard-')]);
+  const cache = home.storage.cacheFile<{ ok: boolean }>('probe', 'discard');
+  const first = cache.refresh(async () => ({ ok: true }));
+  await Promise.resolve();
+  cache.discard();
+  await first;
+  assert.equal(cache.read(), undefined);
+});
+
 test('backup snapshots are listed whole, deleted only at the confirmed version and links are never followed', async () => {
   const t = await testHost();
   const backups = join(t.home, 'backups');

@@ -1,28 +1,33 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { rename as fsRename, rm as fsRm } from 'node:fs/promises';
+import { rm as fsRm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const WINDOWS_RETRY_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RETRYABLE_REMOVE_CODES = new Set([...RETRYABLE_RENAME_CODES, 'ENOTEMPTY']);
 
-/** Serialize async commits touching the same canonical file so retries cannot interleave. */
+/** Serialize async commits touching the same canonical file(s) so retries cannot interleave. */
 export function createFileLock(platform: NodeJS.Platform = process.platform) {
   const tails = new Map<string, Promise<void>>();
-  return async function withFileLock<T>(file: string, task: () => Promise<T>): Promise<T> {
-    const key = platform === 'win32' ? file.toLowerCase() : file;
-    const prior = tails.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const tail = prior.then(() => gate);
-    tails.set(key, tail);
-    await prior;
+  return async function withFileLock<T>(files: string | readonly string[], task: () => Promise<T>): Promise<T> {
+    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => platform === 'win32' ? file.toLowerCase() : file))].sort();
+    const waits = keys.map((key) => {
+      const prior = tails.get(key) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const tail = prior.then(() => gate);
+      tails.set(key, tail);
+      return { key, prior, tail, release };
+    });
     try {
+      for (const wait of waits) await wait.prior;
       return await task();
     } finally {
-      release();
-      if (tails.get(key) === tail) tails.delete(key);
+      for (const wait of waits.reverse()) {
+        wait.release();
+        if (tails.get(wait.key) === wait.tail) tails.delete(wait.key);
+      }
     }
   };
 }
@@ -45,7 +50,7 @@ export interface ReplaceFileOptions extends AsyncRetryTiming {
 }
 
 export interface RenamePathOptions extends AsyncRetryTiming {
-  rename?: (from: string, to: string) => Promise<void>;
+  rename?: (from: string, to: string) => void;
   /** Re-verify caller preconditions before every attempt; throwing stops retries. */
   prepare?: () => void;
 }
@@ -54,6 +59,8 @@ export interface RemovePathOptions extends AsyncRetryTiming {
   recursive?: boolean;
   force?: boolean;
   remove?: (path: string, options: { recursive: boolean; force: boolean }) => Promise<void>;
+  /** Re-verify caller preconditions before every attempt; throwing stops retries. */
+  prepare?: () => void;
 }
 
 export interface RenamePathSyncOptions extends SyncRetryTiming {
@@ -127,17 +134,19 @@ export async function replaceFile<T>(
  * Rename a file or directory. On Windows, transient sharing violations from external readers
  * (Defender, indexers) are retried with async backoff so the event loop can drain; other
  * platforms fail immediately. `prepare` runs before every attempt and its errors are not retried.
+ * Each attempt renames synchronously right after `prepare`, so the precondition check and commit
+ * cannot interleave with other work on the event loop.
  */
 export async function renamePath(from: string, to: string, options: RenamePathOptions = {}): Promise<void> {
-  const rename = options.rename ?? fsRename;
+  const rename = options.rename ?? fsRenameSync;
   await retryAsync(() => rename(from, to), options.prepare, options, RETRYABLE_RENAME_CODES);
 }
 
-/** Remove a file or directory with the same transient-lock retry policy as `renamePath`. */
+/** Remove a file or directory with the same transient-lock retry policy as `renamePath`; `prepare` re-verifies before each attempt. */
 export async function removePath(path: string, options: RemovePathOptions = {}): Promise<void> {
   const flags = { recursive: options.recursive ?? false, force: options.force ?? false };
   const remove = options.remove ?? ((target, rmOptions) => fsRm(target, rmOptions));
-  await retryAsync(() => remove(path, flags), undefined, options, RETRYABLE_REMOVE_CODES);
+  await retryAsync(() => remove(path, flags), options.prepare, options, RETRYABLE_REMOVE_CODES);
 }
 
 /** Synchronous `renamePath` for callers whose existing contract or atomic section cannot yield. */
