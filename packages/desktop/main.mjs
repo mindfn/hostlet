@@ -295,6 +295,11 @@ async function smoke() {
   await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
   const otherUrl = `http://127.0.0.1:${other.address().port}/`;
   await new Promise((resolve) => mainWindow.webContents.once('did-finish-load', resolve));
+  // On a slow machine the console reloads itself once while its first screen comes in: wait for its scripts.
+  for (let ready = false, at = Date.now(); !ready; await new Promise((resolve) => setTimeout(resolve, 500))) {
+    ready = await mainWindow.webContents.executeJavaScript("typeof webLocalConsole === 'function'").catch(() => false);
+    if (!ready && Date.now() - at > 120_000) throw new Error('the console did not finish loading');
+  }
   // The console may reload itself once while its first screen loads (slow machines, e.g. an emulated VM): wait until
   // the loaded page is the console, with its scripts run, before checking anything from it.
   for (let i = 0; i < 240; i++) {
