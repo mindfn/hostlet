@@ -166,8 +166,9 @@ button.avatar { border: 0; padding: 0; cursor: pointer; }
 .pop-top { display: grid; justify-items: center; align-content: start; padding: var(--sp-s); }
 .pop-inline { display: contents; }
 /* 唯一的遮罩：在最上面一个声明了 focus 的东西下面一层（弹窗：--u-sz 是它的栈位置；区域占用：在占用内容下面；就地聚焦的节点：在它下面）。出现、消失只淡入淡出 */
-#scrim { position: fixed; inset: 0; z-index: calc(var(--z-menu) + var(--u-sz, 0) * 2 - 1); background: var(--bg-scrim); -webkit-backdrop-filter: blur(var(--blur-scrim)); backdrop-filter: blur(var(--blur-scrim)); opacity: 0; pointer-events: none; transition: opacity var(--dur-med) ease; }
-#scrim.on { opacity: 1; pointer-events: auto; }
+#scrim { position: fixed; inset: 0; z-index: calc(var(--z-menu) + var(--u-sz, 0) * 2 - 1); background: var(--bg-scrim); -webkit-backdrop-filter: blur(var(--blur-scrim)); backdrop-filter: blur(var(--blur-scrim)); opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--dur-med) ease, visibility 0s linear var(--dur-med); }
+#scrim:not(.on) { -webkit-backdrop-filter: none; backdrop-filter: none; }
+#scrim.on { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--dur-med) ease, visibility 0s; }
 #scrim.occ, #scrim.spot { z-index: calc(var(--z-float-top) - 1); }
 [data-focus] { position: relative; z-index: var(--z-float-top); visibility: visible; }   /* 就地聚焦（聚光灯）：布局不动，只把层抬到遮罩上面 */
 .vw-focus-slot { anchor-name: --spot; anchor-scope: --spot; min-width: 0; }

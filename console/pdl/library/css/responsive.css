@@ -48,8 +48,32 @@
     height: var(--visual-height, 100dvh);
   }
   #app :is(input, textarea, select, [contenteditable="true"]) { font-size: max(16px, var(--fs-l)); }
+  /* Pinned opaque top safe-area cap outside inner scroll/backdrop containers so iOS 26/27 WebKit
+     detects a solid top fixed edge and suppresses the native Liquid Glass progressive blur over headers. */
+  .app::before {
+    content: "";
+    position: fixed;
+    top: var(--visual-top, 0);
+    left: 0;
+    right: 0;
+    height: env(safe-area-inset-top, 0px);
+    z-index: var(--z-sticky);
+    background: var(--bg-page);
+    pointer-events: none;
+  }
   .main-col, .main:not(.split-host) {
     padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) var(--safe-bottom, env(safe-area-inset-bottom, 0px)) env(safe-area-inset-left, 0);
+  }
+  .main-col:has(> .layer:not(.layer-covered) > .vw-view[data-view="page.topic"] > .chat-head) {
+    padding-top: 0;
+  }
+  .main-col > .layer:not(.layer-covered) > .vw-view[data-view="page.topic"] > .chat-head {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
+    height: calc(var(--row-h) + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    background: var(--bg-page);
   }
   .rail {
     padding-top: calc(var(--sp-m) + env(safe-area-inset-top, 0));

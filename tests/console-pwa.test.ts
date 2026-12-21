@@ -374,3 +374,20 @@ test('registerConsoleBundles fails closed to original HTML when an asset is temp
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('iOS PWA top edge paints root html, clears idle scrim backdrop-filter, and pins opaque top safe-area and chat header', () => {
+  const baseCss = asset('pdl/library/css/base.css').toString();
+  const controlsCss = asset('pdl/library/css/controls.css').toString();
+  const responsiveCss = asset('pdl/library/css/responsive.css').toString();
+
+  assert.match(baseCss, /html\s*\{\s*background:\s*var\(--bg-page\);\s*\}/);
+
+  assert.match(controlsCss, /#scrim\s*\{[^}]*visibility:\s*hidden;/);
+  assert.match(controlsCss, /#scrim:not\(\.on\)\s*\{[^}]*-webkit-backdrop-filter:\s*none;[^}]*backdrop-filter:\s*none;/);
+  assert.match(controlsCss, /#scrim\.on\s*\{[^}]*visibility:\s*visible;/);
+
+  const coarse = responsiveCss.slice(responsiveCss.indexOf('@media (pointer: coarse)'));
+  assert.match(coarse, /\.app::before\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--visual-top,\s*0\);[^}]*height:\s*env\(safe-area-inset-top,\s*0px\);[^}]*z-index:\s*var\(--z-sticky\);[^}]*background:\s*var\(--bg-page\);/);
+  assert.match(coarse, /\.main-col:has\(>\s*\.layer:not\(\.layer-covered\)\s*>\s*\.vw-view\[data-view="page\.topic"\]\s*>\s*\.chat-head\)\s*\{\s*padding-top:\s*0;\s*\}/);
+  assert.match(coarse, /\.main-col\s*>\s*\.layer:not\(\.layer-covered\)\s*>\s*\.vw-view\[data-view="page\.topic"\]\s*>\s*\.chat-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*z-index:\s*var\(--z-sticky\);[^}]*height:\s*calc\(var\(--row-h\)\s*\+\s*env\(safe-area-inset-top,\s*0px\)\);[^}]*padding-top:\s*env\(safe-area-inset-top,\s*0px\);[^}]*background:\s*var\(--bg-page\);/);
+});
