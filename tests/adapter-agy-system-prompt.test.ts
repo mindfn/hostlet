@@ -9,6 +9,7 @@ import { mention, testDirectory, testHost, until } from './helpers.ts';
 const fakeScript = fileURLToPath(new URL('./fake-acp.ts', import.meta.url));
 const heading = '以下为更新后的完整规则，替换此前的规则。';
 const identity = '你是 Hostlet 成员 Gemini (@gemini)';
+const scoped = '以下为 Hostlet 规则。如有多份 Hostlet 规则，仅最后一份完整生效。\n\n' + identity;
 
 function fakeAgyCommand(...fixtureArgs: string[]) {
   const windows = process.platform === 'win32';
@@ -36,35 +37,43 @@ async function agyScene(t: { after(fn: () => unknown): void }, ...fixtureArgs: s
     const sessionId = host.instances.session(topic.id, member.id)!;
     return { sessionId, kept: store.read()[sessionId]! };
   };
-  const editRules = (marker: string) => {
-    const rules = join(host.home, 'prompts/rules.md');
-    writeFileSync(rules, `${readFileSync(rules, 'utf8')}\n${marker}\n`);
-  };
+  const rulesFile = join(host.home, 'prompts/rules.md');
+  const original = readFileSync(rulesFile, 'utf8');
+  const editRules = (marker?: string) => writeFileSync(rulesFile, marker ? `${original}\n${marker}\n` : original);
   const stop = () => host.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
   return { turn, editRules, stop };
 }
 
-test('agy takes the rules through its system prompt channel and sends them again on every reopen', async (t) => {
+test('agy keeps one scoped text for its rules, so a deleted rule stays out across reopens', async (t) => {
   const { turn, editRules, stop } = await agyScene(t, '--fixture-system-append');
 
+  editRules('REMOVED RULE MARKER');
   const first = await turn('START');
-  assert.ok(first.kept.system?.startsWith(identity), 'session/new carries the rules');
+  assert.ok(first.kept.system?.startsWith(scoped), 'session/new carries the scoped rules');
+  assert.ok(first.kept.system?.includes('REMOVED RULE MARKER'));
   assert.ok(!first.kept.heard[0]!.includes(identity), 'the first turn is not prefixed with the rules');
 
-  editRules('CUSTOM RULE MARKER');
+  await stop();
+  const same = await turn('SAME');
+  assert.equal(same.sessionId, first.sessionId);
+  assert.equal(same.kept.reopenedSystem, undefined, 'an unchanged reopen gives the same text, which the client drops');
+
+  editRules();
   const edited = await turn('EDITED');
   assert.equal(edited.sessionId, first.sessionId);
   assert.equal(edited.kept.system, first.kept.system, 'what session/new gave stays as the client stored it');
-  assert.ok(edited.kept.reopenedSystem?.startsWith(heading + '\n\n'), 'a changed prompt says it replaces the earlier rules');
-  assert.ok(edited.kept.reopenedSystem?.includes('CUSTOM RULE MARKER'));
-  assert.ok(!edited.kept.heard[1]!.includes(heading), 'the turn itself carries no rules');
+  assert.ok(edited.kept.reopenedSystem?.startsWith(scoped), 'the later set says it is the one in effect');
+  assert.ok(!edited.kept.reopenedSystem?.includes('REMOVED RULE MARKER'));
+  assert.ok(!edited.kept.reopenedSystem?.includes(heading));
+  assert.ok(!edited.kept.heard[2]!.includes(heading), 'the turn itself carries no rules');
 
+  // The second reopen after a deletion: nothing changed since the last turn, and the stored text still has the rule.
   await stop();
   const resumed = await turn('RESUMED');
   assert.equal(resumed.sessionId, first.sessionId);
-  assert.ok(!resumed.kept.reopenedSystem?.startsWith(heading), 'an unchanged prompt is sent as is');
-  assert.ok(resumed.kept.reopenedSystem?.includes('CUSTOM RULE MARKER'), 'the current rules are sent again for the new process');
-  assert.ok(!resumed.kept.heard[2]!.includes('CUSTOM RULE MARKER'));
+  assert.ok(resumed.kept.system?.includes('REMOVED RULE MARKER'), 'the client still holds the text it was opened with');
+  assert.equal(resumed.kept.reopenedSystem, edited.kept.reopenedSystem, 'the same scoped set follows it again');
+  assert.ok(!resumed.kept.heard[3]!.includes(heading));
 });
 
 test('agy without the system prompt channel keeps the rules in front of the first turn', async (t) => {

@@ -9,7 +9,7 @@ export interface KeptSession {
   loadError?: string;
   reopened?: 'session/load' | 'session/resume'; // how the last client process reopened it
   system?: string; // the system prompt text given with session/new
-  reopenedSystem?: string; // the system prompt text the last session/load added for its process
+  reopenedSystem?: string; // the system prompt text the last session/load added for its process, unless the same as `system`
 }
 
 /** The fake client and its test process can read and commit independently, including on Windows. */

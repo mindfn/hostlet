@@ -230,7 +230,9 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
     send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 4200, size: 10000 } } });
     const { reopenedSystem: _, ...rest } = kept;
     const system = appended(_meta);
-    sessions.set(sessionId, { ...rest, cwd, reopened: 'session/load', ...(system === undefined ? {} : { reopenedSystem: system }) });
+    // agy drops the text when it is the one the session was opened with.
+    const added = system === undefined || system === kept.system ? {} : { reopenedSystem: system };
+    sessions.set(sessionId, { ...rest, cwd, reopened: 'session/load', ...added });
     return {};
   },
   // dsh 0.2.2-rc.5: no history replay, and both refusals are -32602 without data.

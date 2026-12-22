@@ -80,7 +80,8 @@ export interface AcpClient {
   /**
    * The `_meta` that hands the member-level text to the client's own system prompt in `session/new`,
    * `session/load` and `session/resume`, when its greeting (`agentCapabilities`) says it takes it there.
-   * Text handed over this way is sent with every one of those requests and is not put in front of a turn.
+   * Text handed over this way is the same in every one of those requests and is not put in front of a turn. It says
+   * that only the last set of Hostlet rules is in effect, since a client may keep the text a session was opened with.
    */
   systemPromptMeta?(can: AcpMeta, text: string): AcpMeta | undefined;
   /** For a client that can run with an API key: the protocols it takes, and how a model's id is written as a value of its model option. `prepare` is handed the key, the model and its context window. */
@@ -636,13 +637,16 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           ? { type: 'http', name: server.name, url: server.url, headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })) }
           : { name: server.name, command: server.command ?? '', args: server.args ?? [], env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })) },
       );
-      const updated = !input.opening && !!input.changed?.includes('prompt');
       const heading = input.lang === 'en'
         ? 'The following complete set of updated rules replaces the previous rules.'
         : '以下为更新后的完整规则，替换此前的规则。';
-      const rules = prepared?.system || !input.systemPrompt ? undefined
-        : updated ? `${heading}\n\n${input.systemPrompt}` : input.systemPrompt;
-      const system = rules && client.systemPromptMeta?.(started.can, rules);
+      const scope = input.lang === 'en'
+        ? 'Hostlet rules follow. Where there is more than one set of Hostlet rules, only the last complete set is in effect.'
+        : '以下为 Hostlet 规则。如有多份 Hostlet 规则，仅最后一份完整生效。';
+      const rules = prepared?.system ? undefined : input.systemPrompt;
+      // A session can keep the text it was opened with and add each reopen's after it. One text for both says which
+      // set is in effect, and lets the client drop a reopen's text when it is the same.
+      const system = rules && client.systemPromptMeta?.(started.can, `${scope}\n\n${rules}`);
       const params = { cwd: input.cwd, mcpServers, ...(system ? { _meta: system } : {}) };
       const reopen = continueMethod(started.can);
       const opened = await (input.sessionId
@@ -666,7 +670,10 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       sessionId = input.sessionId || opened.sessionId;
       const reported = modelOf(opened);
       if (reported) sessionModel = { name: reported };
-      if (rules && !system && (input.opening || updated)) preface = rules;
+      if (rules && !system) {
+        if (input.opening) preface = rules;
+        else if (input.changed?.includes('prompt')) preface = `${heading}\n\n${rules}`;
+      }
 
       for (const option of (opened?.configOptions ?? []) as ConfigOption[]) {
         const modelOption = isModelOption(option);
