@@ -162,8 +162,8 @@ test('a limited gather inside a public floor keeps its summary and final reply l
   assert.match(detail.text, new RegExp(`${reply.id}[^）]*仅 ANN、BEN 可见`));
 });
 
-test('three recipients wake the sender once after a directed answer, silence, and an outage retry', async (t) => {
-  const f = await fixture(offline());
+test('a failure is final for the gather; its later retry is ordinary work and the receipt is sent once', async (t) => {
+  const f = await fixture();
   t.after(() => f.lab.close());
   const s = await f.post('three recipients', ['ben', f.c.id, '@dee']);
   const [b, c, d] = await Promise.all([f.next(f.b), f.next(f.c), f.next(f.d)]);
@@ -171,48 +171,59 @@ test('three recipients wake the sender once after a directed answer, silence, an
   b.finish('@ann answered');
   c.finish('NO_REPLY');
   d.finish(undefined, 'failed');
-  assert.ok(f.runtime.get('recovery').waiting(dReply, d.input.turnId));
-  await turnOfLoop();
-  assert.equal(f.wakeups().length, 0);
-  assert.equal(f.receipts(s).length, 0);
-  assert.ok(!f.addressed(f.a).includes(f.turns(f.b)[0]!.replyId));
-  await retryAll(f.lab, dReply, (replyId) => f.runtime.get('recovery').waiting(replyId, d.input.turnId));
-  const retry = await f.next(f.d, 2);
-  assert.equal(f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.d.id)?.messageId, dReply);
-  assert.equal(f.wakeups().length, 0);
-  retry.finish('done after retry');
   const a = await f.next(f.a);
   assert.match(a.input.text, /BEN：已回复/);
   assert.match(a.input.text, /CY：静默/);
-  assert.match(a.input.text, /DEE：已回复/);
-  assert.deepEqual(f.receipts(s).map(({ thread, to, visibility, read, replyTo }) => ({ thread, to, visibility, read, replyTo })),
-    [{ thread: s.id, to: [f.a.id], visibility: undefined, read: [], replyTo: s.id }]);
-  assert.deepEqual(f.addressed(f.a), [f.receipts(s)[0]!.id]);
-  assert.deepEqual(f.receipts(s, owner.id), f.receipts(s));
+  assert.match(a.input.text, /DEE：异常中止/);
+  assert.equal(f.receipts(s).length, 1);
   a.finish('NO_REPLY');
-  assert.deepEqual(f.addressed(f.a), []);
+  // Retried later, by a person or by a plugin, it answers like any other reply.
+  f.lab.a2a.retry(f.topic.id, dReply, d.input.turnId);
+  const retry = await f.next(f.d, 2);
+  retry.finish('@ann done after retry');
+  const again = await f.next(f.a, 2);
+  assert.match(again.input.text, /done after retry/);
+  assert.equal(f.receipts(s).length, 1);
+  again.finish('NO_REPLY');
   await turnOfLoop();
-  assert.equal(f.wakeups().length, 1);
+  assert.equal(f.wakeups().length, 2);
 });
 
-test('recovery abandonment is durable and the canceled attempt waits for its reserved cleanup', async (t) => {
-  const home = testDirectory('gather-abandon-');
-  writePluginSettings(home, 'recovery', { endpoints: [] });
-  const f = await fixture(home);
+test('a retry of a settled target answers at once even while the gather still waits for others', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const s = await f.post('two recipients', ['ben', '@dee']);
+  const [b, d] = await Promise.all([f.next(f.b), f.next(f.d)]);
+  const dReply = f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.d.id)!.messageId;
+  d.finish(undefined, 'failed');
+  await turnOfLoop();
+  assert.equal(f.receipts(s).length, 0);
+  f.lab.a2a.retry(f.topic.id, dReply, d.input.turnId);
+  const retry = await f.next(f.d, 2);
+  retry.finish('@ann done after retry');
+  const early = await f.next(f.a);
+  assert.match(early.input.text, /done after retry/);
+  assert.equal(f.receipts(s).length, 0);
+  early.finish('NO_REPLY');
+  b.finish('@ann answered');
+  const summary = await f.next(f.a, 2);
+  assert.match(summary.input.text, /BEN：已回复/);
+  assert.match(summary.input.text, /DEE：异常中止/);
+  assert.equal(f.receipts(s).length, 1);
+  summary.finish('NO_REPLY');
+});
+
+test('a failed attempt is final for the gather and a canceled one waits for its reserved cleanup', async (t) => {
+  const f = await fixture();
   t.after(() => f.lab.close());
   const s = await f.post('no more retries', [f.b.id, f.c.id]);
   const [b, c] = await Promise.all([f.next(f.b), f.next(f.c)]);
-  const abandoned: Events['recovery.gaveUp'][] = [];
-  f.runtime._listen('recovery.gaveUp', (event) => { abandoned.push(event as Events['recovery.gaveUp']); });
   onPhase(f.lab.pluginContext, Phase.TURN_ENDED, (event) => {
     if (event.turn.id === c.input.turnId) assert.equal(event.followUp('cleanup only'), true);
   });
   b.finish(undefined, 'failed');
   c.finish(undefined, 'canceled');
   const cleanup = await f.next(f.c, 2);
-  const [failed] = f.turns(f.b);
-  assert.deepEqual(abandoned.map(({ turnId }) => turnId), [b.input.turnId]);
-  assert.equal(f.runtime.get('recovery').gaveUp(failed!.replyId, failed!.id), true);
   assert.equal(f.receipts(s).length, 0);
   cleanup.finish('cleanup finished');
   await f.next(f.a);
@@ -253,13 +264,16 @@ test('two same-floor gathers hold only related callbacks and deliver unrelated p
   f.lab.a2a.retry(f.topic.id, old.replyId, old.id);
   const rerun = await f.next(f.b, 2);
   rerun.finish('@ann a new result at the same address');
-  await turnOfLoop();
+  // B's failure settled B in both gathers. Its retry is ordinary work, even though the second gather still waits for D.
+  const rerunSeen = await f.next(f.a, 3);
   assert.equal(f.turns(f.b)[0]!.replyId, old.replyId);
-  assert.ok(!f.addressed(f.a).includes(old.replyId));
-  assert.equal(f.wakeups().length, 2);
+  assert.ok(rerunSeen.input.text.includes('a new result at the same address'));
+  assert.equal(f.receipts(head).length, 1);
+  rerunSeen.finish('NO_REPLY');
   d.finish('second answer');
-  const two = await f.next(f.a, 3);
+  const two = await f.next(f.a, 4);
   assert.ok(two.input.text.includes(second.id));
+  assert.match(two.input.text, /BEN：异常中止/);
   assert.equal(f.receipts(head).length, 2);
   assert.deepEqual(f.addressed(f.a), [f.receipts(head)[1]!.id]);
   two.finish('NO_REPLY');
@@ -545,8 +559,8 @@ test('an unsolicited mention wakes the author immediately while an unanswered cr
   assert.deepEqual(f.addressed(f.a), []);
 });
 
-test('a failed callback to another trigger stays held until the gathered source recovers', async (t) => {
-  const f = await fixture(offline());
+test('a failure carrying an appended gathered source settles the gather, and its retry answers as ordinary work', async (t) => {
+  const f = await fixture();
   t.after(() => f.lab.close());
   const first = f.send('trigger', { targets: [f.b.id] });
   const b = await f.next(f.b);
@@ -556,17 +570,18 @@ test('a failed callback to another trigger stays held until the gathered source 
   const failed = f.turns(f.b)[0]!;
   const callback = f.lab.messages.get(failed.replyId)!;
   assert.equal(callback.replyTo, first.id);
-  assert.deepEqual(callback.read, []);
-  assert.deepEqual(f.addressed(f.a), []);
-  await retryAll(f.lab, failed.replyId, (replyId) => f.runtime.get('recovery').waiting(replyId, failed.id));
+  const a = await f.next(f.a);
+  assert.match(a.input.text, /BEN：异常中止/);
+  assert.equal(f.receipts(s).length, 1);
+  a.finish('NO_REPLY');
+  f.lab.a2a.retry(f.topic.id, failed.replyId, failed.id);
   const retry = await f.next(f.b, 2);
-  assert.equal(f.wakeups().length, 0);
   f.send('exact result', { from: from(f.b), replyTo: s.id, targets: [f.a.id] });
   retry.finish('first task done');
-  const a = await f.next(f.a);
-  assert.deepEqual(f.addressed(f.a), [f.receipts(s)[0]!.id]);
-  assert.deepEqual(f.turns(f.a)[0]!.trace?.delivered, f.addressed(f.a));
-  a.finish('NO_REPLY');
+  const again = await f.next(f.a, 2);
+  assert.match(again.input.text, /exact result/);
+  assert.equal(f.receipts(s).length, 1);
+  again.finish('NO_REPLY');
 });
 
 test('reopening an ordinary reply withdraws an in-flight failure callback even without a gather', async (t) => {

@@ -258,7 +258,11 @@ export interface AdapterImplementation {
   adapter: Adapter;
 }
 
-type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<InstanceEvent, { type: 'ask' }>) => boolean;
+/**
+ * Asks a person for a client's permission. `answer` gives the choice back to the client that asked: it takes effect once,
+ * and only while that turn is still running on that instance. Returns whether the question could be put.
+ */
+type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<InstanceEvent, { type: 'ask' }>, answer: (optionId: string) => void) => boolean;
 
 /**
  * (topic, member) → at most one instance. Instances are created, continued, stopped and reclaimed here and
@@ -634,12 +638,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
       queueMicrotask(flush);
     };
 
-    ctx.on('card.answered', ({ message, card, answer }) => {
-      if (card.ask === undefined) return;
-      const handle = handles.get(key(message.topicId, message.from.id));
-      if (handle && handle.busyTurn === message.turnId) handle.instance.answer(card.ask, answer.picked![0]!);
-    });
-
     const AUTO_SEALED_SESSION_HINT = '宿主已自动封存原会话，重试或继续发送消息将开启新会话。';
     const ADOPTED_SESSION_FAILURE_HINT = '当前会话为外部接管会话，宿主已保留绑定、未自动封存；如需继续，请手动封存会话后重试。';
     const appendSessionFailureHint = (error: string | undefined, hint: string) => {
@@ -656,7 +654,14 @@ export const instancesPlugin = (home: Home): Plugin => ({
           return;
         }
         const promptPermission = ctx.runtime.implementation('permission-prompt')?.value;
-        if (!promptPermission?.(handle.topicId, handle.memberId, event)) {
+        const { turn, askId } = event;
+        let answered = false;
+        const answer = (optionId: string) => {
+          if (answered || handles.get(k) !== handle || handle.busyTurn !== turn) return;
+          answered = true;
+          handle.instance.answer(askId, optionId);
+        };
+        if (!promptPermission?.(handle.topicId, handle.memberId, event, answer)) {
           void stopHandle(handle, true, '客户端需要人工确认，但没有权限确认入口').then(() => changed());
           return;
         }

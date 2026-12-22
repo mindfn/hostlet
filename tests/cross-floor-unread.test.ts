@@ -356,7 +356,8 @@ test('an oversized oldest request retains its full body, and hidden tasks wait t
 test('requests consume the shared Unicode budget before paths or observers and newest requests fill the remaining room', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
-  f.lab.config.set('settings', 'a2a.inputBudget', 780);
+  // Each request costs its text and two code points: 258 + 259 + 257. The oldest and the newest fit, not all three.
+  f.lab.config.set('settings', 'a2a.inputBudget', 700);
   f.lab.a2a.hold(true);
   const oldest = f.say('FIRST ' + '🌕'.repeat(250));
   const middle = f.say('MIDDLE ' + 'm'.repeat(250));
@@ -377,15 +378,14 @@ test('requests consume the shared Unicode budget before paths or observers and n
   two.finish();
 });
 
-test('adding the first child of a main-line request must fit the floor lookup too', async (t) => {
+test('the window counts what messages say, not how the prompt lays them out', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
   f.lab.a2a.hold(true);
   const request = f.say('ROOT_REQUEST');
   const child = f.send('NEAR_CHILD', { replyTo: request.id });
-  const price = f.lab.host.runtime.get('turnBlocks')(f.topic.id, f.member, request.visibility, 1);
-  // Both message bodies fit, but the floor link that appears when grouping them does not.
-  const budget = price(request, 'request') + price(child, 'related');
+  // Each message costs its text and two code points. The child does not fit one short of that.
+  const budget = [...request.content].length + 2 + [...child.content].length + 2 - 1;
   f.lab.config.set('settings', 'a2a.inputBudget', budget);
   f.lab.a2a.hold(false);
   const input = await f.next(1);

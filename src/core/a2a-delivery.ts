@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { removePathSync } from '#platform';
 import type { Ctx } from '../runtime/runtime.ts';
 import { EMPTY_PARTS, Phase, type PromptPart } from '../sdk/hooks.ts';
-import { deliveryWindow } from './a2a-window.ts';
+import { ANCHOR_PREVIEW, deliveryWindow } from './a2a-window.ts';
 import { deliveryWaits } from './a2a-waits.ts';
 import { address } from './address.ts';
 import { MAX_ATTACHMENT_BYTES } from './attachments.ts';
@@ -16,7 +16,7 @@ import { HttpError } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
-import { relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
+import { messageGist, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, withExcerpts } from './parts.ts';
 import { topicOwnership } from './topics.ts';
 import type { Member, Message, Part, Sender, SessionRefresh, Topic } from './types.ts';
@@ -433,12 +433,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const project = (topicId: string, memberId: string, batch: Message[], candidates: Message[], start: number) => {
     const scope = batch[0]!.visibility;
-    const measure = ctx.when('turnBlocks')?.(topicId, members.get(memberId)!, scope, batch.length);
     const reader = messages.forMember(memberId);
+    // The budget chooses what goes in by what the messages say, not by how a prompt lays them out: a request or a
+    // related message in full, an anchor by its preview. What the turn finally renders is not bounded by it.
     return deliveryWindow(batch, candidates, config.get<number>('settings', 'a2a.inputBudget'),
-      (m, kind, lookup) => {
+      (m, kind) => {
+        if (kind === 'anchor') return Math.min([...messageGist(m).replace(/\s+/g, ' ').trim()].length, ANCHOR_PREVIEW) + 2;
         const input = kind === 'request' ? waits.input(m, memberId) : m;
-        return measure ? measure(input, kind, lookup) : [...withExcerpts(input, input.content)].length + 2;
+        return [...withExcerpts(input, input.content)].length + 2;
       }, (id) => {
         const m = reader.get(id);
         if (!m || m.topicId !== topicId || m.seq === null || !visibleInTurn(m.visibility, memberId, scope)) return undefined;
@@ -518,6 +520,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     let cutoff: number | undefined;
     let context: ReturnType<typeof deliveryWindow> | undefined;
     let batch: Message[];
+    // A retry whose inputs were partly settled elsewhere (handed to another member) states what is left, never "go on".
+    let narrowed = false;
     if (Array.isArray(input)) {
       const first = input[0]!;
       const split = input.findIndex((m) => !sameVisibility(m.visibility, first.visibility));
@@ -534,8 +538,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const sources = attempt.delivered;
       postponed = new Set(attempt.deferred);
       const again = sources.length || !reply.replyTo ? sources : [reply.replyTo];
-      batch = again.filter((id) => !postponed.has(id) && isUnreadAddressed.get(topicId, member.id, id))
+      // What this attempt still owed: not postponed, not already answered by its own exact replies.
+      const owed = again.filter((id) => !postponed.has(id) && !attempt.read.includes(id));
+      batch = owed.filter((id) => isUnreadAddressed.get(topicId, member.id, id))
         .map((id) => messages.stored(id)).filter((m): m is Message => !!m);
+      narrowed = batch.length < owed.length;
       options = {
         replyTo: reply.replyTo ?? sources[0], thread: reply.thread ?? undefined, visibility: reply.visibility, previous: input,
       };
@@ -544,7 +551,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const ids = batch.map((m) => m.id);
     const own = ids.filter(atDefault(options.replyTo, options.thread, options.visibility));
     const previous = options.previous?.turn;
-    const mode: RetryMode = previous && previous.dispatchedAt !== null && previous.sessionId && previous.sessionId === sessionId
+    const mode: RetryMode = previous && !narrowed && previous.dispatchedAt !== null && previous.sessionId && previous.sessionId === sessionId
       && !opening && kernel.latestTurnId(topicId, member.id) === previous.id
       ? 'continue' : 'replay';
     const pair = key(topicId, member.id);
@@ -1183,7 +1190,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const methods: Pick<A2A, 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
-    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'markSeen' | 'defer'> = {
+    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'settleFailed' | 'markSeen' | 'defer'> = {
   checkNewTopicSend(input, defaultMember) {
     const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
     const { to } = sendRecipients({ defaultMember }, { ...input, targets: resolveTargets(input.targets) },
@@ -1329,6 +1336,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     });
     channelUpdated(topicId);
     return taken.length;
+  },
+  settleFailed(topicId, memberId, turnId, messageIds) {
+    let taken: string[] = [];
+    store.tx(() => {
+      const owed = [...new Set(messageIds)].filter((id) => isUnreadAddressed.get(topicId, memberId, id)
+        && kernel.failedAttempt(topicId, memberId, id)?.id === turnId);
+      taken = read(memberId, owed);
+    });
+    if (taken.length) channelUpdated(topicId);
+    return taken;
   },
   markSeen(topicId, memberId, messageIds) {
     const live = kernel.liveSlot(topicId, memberId);

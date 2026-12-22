@@ -42,6 +42,8 @@ export interface PluginManifest {
   foundation?: boolean;
   /** Capability group IDs implemented by this plugin (declared in CAPABILITY_GROUPS). */
   implements?: string[];
+  /** MCP server names this plugin's tools use. They stay reserved while it is switched off. */
+  mcpServers?: string[];
   /** Offer a switch per topic. Built-in packages default to false, external packages to true. Object form also sets its default and short discovery labels. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   /** Image path inside the package. Used for member identities without their own image. */
@@ -430,19 +432,10 @@ declare module '../runtime/runtime.ts' {
   }
 }
 
-// Recovery progress.
+// Recovery progress, for its own console page. Nothing else depends on it.
 declare module '../runtime/runtime.ts' {
-  interface Services {
-    recovery: {
-      waiting(replyId: string, turnId: string): boolean;
-      gaveUp(replyId: string, turnId: string): boolean;
-      /** The owner settled this attempt another way (handed over, paused): stop waiting and never retry it automatically. */
-      withdraw(replyId: string, turnId: string): void;
-    };
-  }
   interface Events {
     'recovery.changed': Record<string, never>;
-    'recovery.gaveUp': { topicId: string; memberId: string; replyId: string; turnId: string };
   }
 }
 
@@ -657,6 +650,8 @@ export interface Tools {
   servers(topicId?: string): ToolServerSummary[];
   /** All named tools must be visible in this group, with the group's topic switch on. */
   available(topicId: string, server: string, ...names: [string, ...string[]]): boolean;
+  /** Server names no other source may take: every name in use now, and every name an installed plugin declares. */
+  reservedServers(): string[];
   /** Connect to one of the host's own MCP endpoints over HTTP and list its tools. */
   probe(server: string): Promise<ProbedTool[]>;
   /** Record something that happened on the host for host.events. */

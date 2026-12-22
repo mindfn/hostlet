@@ -420,8 +420,14 @@ export default function memberHealthPlugin(home: Home): Plugin {
         });
       };
 
-      // Work the owner handed over or paused must not also come back through an automatic network retry.
-      const settled = ({ replyId, turnId }: Reference) => ctx.when('recovery')?.withdraw(replyId, turnId);
+      /* Work handed to another member is settled for the one whose attempt failed, by exactly what was handed over and only
+         while that failed attempt still owes it. Anyone who would retry the old attempt then finds nothing left to do. */
+      const settleHanded = ({ topicId, memberId, turnId }: Reference, ids: readonly string[]) => a2a.settleFailed(topicId, memberId, turnId, ids);
+      const assignmentOf = (planId: string, topicId: string) => {
+        const at = ctx.when('plans')?.source(planId)?.assignment;
+        const [topic, id] = at?.replace(/^chat-/, '').split('/') ?? [];
+        return topic === topicId && id ? id : undefined;
+      };
 
       // Pausing stops the member everywhere, so it needs the owner to have seen every current attempt, and hands all of them over.
       function requireCurrentAttempts(memberId: string, attempts: Attempt[]) {
@@ -571,10 +577,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
             ...(group.visibility !== undefined ? { visibility: group.visibility } : {}),
             content: lines.join('\n'),
           });
-          for (const item of group.items) {
-            pending.delete(item.active.ref.replyId);
-            settled(item.active.ref);
-          }
+          for (const item of group.items) pending.delete(item.active.ref.replyId);
           const topic = topics.get(group.topicId)!.title;
           const names = message.to.map((memberId) => members.get(memberId)?.name ?? memberId).join('、');
           feedback.push(message.to.length
@@ -658,8 +661,13 @@ export default function memberHealthPlugin(home: Home): Plugin {
             }
             assigning.add(work);
             try {
+              // A retry accepted while this hand-over was being prepared took the work back; do not give it twice.
+              const stillOwed = () => !!forAttempt(memberId, { replyId, turnId: active.ref.turnId });
               if (plan) {
+                const assignment = assignmentOf(plan.id, active.ref.topicId);
+                if (!stillOwed()) throw stale();
                 await entry.invoke('plans.set', { id: plan.id, member: to });
+                if (assignment) settleHanded(active.ref, [assignment]);
               } else {
                 const sources = sourceFor(active, to);
                 const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
@@ -676,16 +684,17 @@ export default function memberHealthPlugin(home: Home): Plugin {
                   ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
                 ];
                 const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
+                if (!stillOwed()) throw stale();
                 a2a.send({
                   topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
                   ...(fromThread ? { fromThread } : {}),
                   visibility,
                   content: lines.join('\n'),
                 });
+                settleHanded(active.ref, sources.map(({ id }) => id));
                 pending.delete(replyId);
               }
               handed.push(replyId);
-              settled(active.ref);
             } catch (error) {
               skipped.push({ replyId, reason: errorText(error) });
             } finally {

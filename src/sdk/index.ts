@@ -88,6 +88,7 @@ export { fileMime, sandboxUserContent, SOCKET_HOST, LISTEN_KEY_HEADER } from '..
 export { findMentions } from '../core/mentions.ts';
 export { hasContent, messageGist, relayBrief, visibleInTurn, visibleTo, withoutLeadingAttachments } from '../core/messages.ts';
 export { encodedPath } from '../core/resource.ts';
+export { ANCHOR_PREVIEW } from '../core/a2a-window.ts';
 export type { TurnSummary } from '../core/a2a.ts';
 export type { InstanceInfo } from '../core/instances.ts';
 export type { CardAnswer, DirRef } from '../core/types.ts';

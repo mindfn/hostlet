@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,18 @@ import * as sdk from '../src/sdk/index.ts';
 import { sessionStore, type KeptSession } from './fixtures/acp-sessions.ts';
 import type { TurnEndContext } from '../src/sdk/hooks.ts';
 import { checkUsageSummary, mention, onPhase, testDirectory, testHost, until } from './helpers.ts';
+
+/** What recovery keeps about a failure, read from its own records: nothing else in the host asks it. */
+type RecoveryHost = { home: string; host: { runtime: { get(name: 'store'): { db: { prepare(sql: string): { get(...args: string[]): unknown } } } } } };
+const recoveryWaiting = (t: RecoveryHost, replyId: string, turnId: string) => {
+  const file = join(t.home, 'plugins', 'recovery', 'pending.json');
+  if (!existsSync(file)) return false;
+  const saved = JSON.parse(readFileSync(file, 'utf8')) as { items?: { replyId: string; turnId: string }[]; candidates?: { replyId: string; turnId: string }[] };
+  return [...saved.items ?? [], ...saved.candidates ?? []].some((item) => item.replyId === replyId && item.turnId === turnId);
+};
+const recoveryGaveUp = (t: RecoveryHost, replyId: string, turnId: string) =>
+  !!t.host.runtime.get('store').db.prepare('SELECT 1 FROM recovery_gave_up WHERE turn_id = ? AND reply_id = ?').get(turnId, replyId);
+
 
 const { acpClientPlugin } = await import('@hostlet/adapter-kit');
 const fakeScript = fileURLToPath(new URL('./fake-acp.ts', import.meta.url));
@@ -1156,7 +1168,7 @@ test('agy preserves executor reports on the failed turn and raises one member-he
       assert.equal(turn!.failure, undefined, label);
       assert.equal(t.messages.get(turn!.replyId)!.terminal?.reason, report, label);
       assert.equal(t.a2a.turns(topic.id).length, 1, label);
-      assert.equal(t.host.runtime.get('recovery').waiting(turn!.replyId, turn!.id), false, label);
+      assert.equal(recoveryWaiting(t, turn!.replyId, turn!.id), false, label);
       const card = healthCard(member.id);
       assert.equal(card?.open, `chat-${topic.id}/${turn!.replyId}`, label);
       assert.ok(card?.text.replace(/\\/g, '').includes(report), label);

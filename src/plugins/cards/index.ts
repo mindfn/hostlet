@@ -236,8 +236,17 @@ const cardsPlugin: Plugin = {
         tell: tell.filter((id) => members.canReceive(id)),
       });
     };
+    /* A client waiting on a permission question, by its turn and question: the instance's answer goes back once. */
+    const askers = new Map<string, (optionId: string) => void>();
+    const askerKey = (turnId: string | null, askId: string) => (turnId ?? '') + '\0' + askId;
     const recordAnswer = (message: Message, card: Card, answer: CardAnswer, tell?: string[]) => {
       const now = put(message, { ...card, state: 'answered', answer }, tell);
+      if (card.ask !== undefined) {
+        const key = askerKey(message.turnId, card.ask);
+        const respond = askers.get(key);
+        askers.delete(key);
+        if (respond && answer.picked?.[0]) respond(answer.picked[0]);
+      }
       const answered = { message: now, card: cardOf(now, card.ask)!, answer };
       ctx.runtime.emit('card.answered', answered);
       return answered;
@@ -468,7 +477,7 @@ const cardsPlugin: Plugin = {
       recordAnswer(asking, card, { by: message.from.id, at: message.createdAt, picked: [], text: message.content.trim() });
     });
 
-    const withdrawPermissionPrompt = ctx.implement('permission-prompt', (topicId, memberId, event) => {
+    const withdrawPermissionPrompt = ctx.implement('permission-prompt', (topicId, memberId, event, answer) => {
       const replyId = a2a.live(topicId).find((turn) => turn.turnId === event.turn)?.messageId;
       const previous = replyId ? cardOf(messages.stored(replyId), event.askId) : undefined;
       const card: CardPart = {
@@ -477,15 +486,19 @@ const cardsPlugin: Plugin = {
         data: { kinds: Object.fromEntries(event.options.map(({ id, kind }) => [id, kind])) },
         ...(event.details ? { items: [{ id: event.askId, ...event.details }] } : {}),
       };
-      return !!a2a.reviseReply(topicId, memberId, event.turn, (parts) => [...parts, card]);
+      const put = !!a2a.reviseReply(topicId, memberId, event.turn, (parts) => [...parts, card]);
+      if (put) askers.set(askerKey(event.turn, event.askId), answer);
+      return put;
     });
     ctx.on('turn.closing', ({ turn }) => {
+      for (const key of askers.keys()) if (key.startsWith(turn.turnId + '\0')) askers.delete(key);
       if (turn.parts.some(pendingAsk)) {
         a2a.reviseReply(turn.topicId, turn.memberId, turn.turnId, (parts) => parts.map(closedAsk));
       }
     });
     ctx.effect(async () => {
       withdrawPermissionPrompt();
+      askers.clear();
       const waiting = cards.pending().filter((message) => message.status === 'processing');
       const turns = new Map(waiting.map((message) => [message.turnId, message]));
       await Promise.all([...turns.values()].map((message) => a2a.stop(message.topicId, message.from.id, { force: true })));
