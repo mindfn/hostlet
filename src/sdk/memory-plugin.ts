@@ -12,6 +12,7 @@ import type {
   MemoryEngine, MemoryHit, MemoryKind, MemoryNote, MemoryScope, MemorySearchFilters, MemorySearchMode,
   MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NotesService, RankedDoc, ToolCaller as Caller,
 } from './contracts.ts';
+import { Phase } from './hooks.ts';
 import { mountMemoryAnchors } from './memory-anchors.ts';
 import { createMemoryCorpus } from './memory-corpus.ts';
 import type { MemoryCorpus, MemoryCorpusChange } from './memory-corpus.ts';
@@ -442,11 +443,19 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
 
   ctx.implement('memory', service);
 
-  ctx.note('session.init', { title: '两句常驻规则：先查记忆核对，后记可复用决定', when: '每段会话开头' });
-  ctx.hook('session.init', ({ topicId }) => {
-    if (!ctx.when('tools')?.available(topicId, 'hostlet', 'memory_search', 'memory_get', 'memory_note')) return;
-    return MEMORY_SESSION_HINT[ctx.get('i18n').lang()];
-  }, { order: 10 });
+  ctx.use({
+    phase: Phase.SESSION_INIT,
+    order: 10,
+    handle(sessionCtx) {
+      if (!ctx.when('tools')?.available(sessionCtx.topicId, 'hostlet', 'memory_search', 'memory_get', 'memory_note')) return;
+      sessionCtx.systemPrompt.append(MEMORY_SESSION_HINT[sessionCtx.lang]);
+    },
+    get: () => ({
+      title: '两句常驻规则：先查记忆核对，后记可复用决定',
+      when: '每段会话开头',
+      content: MEMORY_SESSION_HINT[ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh'],
+    }),
+  });
   mountMemoryAnchors(ctx, async (name, topicId, deadline) => {
     if (closed || !opened || sync.state !== 'ready' || searches >= RANKED_SEARCHES || performance.now() >= deadline) return [];
     searches++;
@@ -466,7 +475,6 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
       searches--;
     }
   });
-  ctx.note('turn.ended', { title: '异步同步主题产物文件', when: '成员完成一轮后' });
 
   if (opts.skillsDir) {
     const dir = opts.skillsDir;

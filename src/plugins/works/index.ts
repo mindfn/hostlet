@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:p
 import { fileURLToPath } from 'node:url';
 import {
   array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
-  object, packageRoot, parseResource, refResource, removePath, removePathSync, replaceFile, resourceField, resourceWithin,
+  object, packageRoot, parseResource, Phase, refResource, removePath, removePathSync, replaceFile, resourceField, resourceWithin,
   sandboxUserContent, sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
 import type {
@@ -1454,31 +1454,45 @@ export default function worksPlugin(home: Home): Plugin {
           }
         });
       });
-      ctx.on('turn.ended', ({ turn }) => {
-        enqueue(turn.topicId, async () => {
-          const topic = topics.get(turn.topicId);
-          const state = fileTurns.get(turn.topicId);
-          let latestBook: Book | undefined;
-          try {
-            if (state?.active.has(turn.id)) {
-              try {
-                if (topic && topic.deletedAt === null && topic.archivedAt === null) latestBook = await captureGuarded(topic, state);
-              } finally {
-                state.active.delete(turn.id);
-                if (!state.active.size) fileTurns.delete(turn.topicId);
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn }) {
+          enqueue(turn.topicId, async () => {
+            const topic = topics.get(turn.topicId);
+            const state = fileTurns.get(turn.topicId);
+            let latestBook: Book | undefined;
+            try {
+              if (state?.active.has(turn.id)) {
+                try {
+                  if (topic && topic.deletedAt === null && topic.archivedAt === null) latestBook = await captureGuarded(topic, state);
+                } finally {
+                  state.active.delete(turn.id);
+                  if (!state.active.size) fileTurns.delete(turn.topicId);
+                }
               }
+            } finally {
+              const live = topics.get(turn.topicId);
+              if (live && live.deletedAt === null && live.archivedAt === null) await claimCommits(live, turn.memberId, latestBook);
             }
-          } finally {
-            const live = topics.get(turn.topicId);
-            if (live && live.deletedAt === null && live.archivedAt === null) await claimCommits(live, turn.memberId, latestBook);
-          }
-        });
+          });
+        },
+        get: () => ({
+          title: '异步捕捉本轮新增/修改的文件署名与引用仓库提交归属',
+          when: '成员完成一轮后（异步排队，不阻塞主队列）',
+        }),
       });
       /* A CLI must not write before its opening file baseline and git checkpoint exist: the first turn of a burst
          waits for the queued opening snapshot, without adding anything to its prompt. */
-      ctx.hook('turn.init', async ({ topicId, append }) => {
-        if (!append) await tails.get(topicId);
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        order: -50,
+        async handle({ topicId, append }) {
+          if (!append) await tails.get(topicId);
+        },
+        get: () => ({
+          title: '等待本主题开场文件基线与 Git 检查点就绪',
+          when: '新回合开始前（不向提示词追加正文）',
+        }),
       });
 
       const workLine = (topic: Topic, w: Work) => {
@@ -1653,26 +1667,34 @@ export default function worksPlugin(home: Home): Plugin {
           { id: 'shared-materials', title: '共享素材', rows: shared.filter((w) => !w.current), scope: 'shared' },
         ];
       };
-      ctx.note('topic.context', { title: '本主题产物清单以及素材和共享条目数量', when: '成员查看主题说明或进入主题首轮时，按需用 works.list 查明细' });
-      ctx.hook('topic.context', async ({ topicId }) => {
-        const topic = topics.get(topicId);
-        if (!topic) return;
-        const line = (w: Work) => `- ${w.title}（${w.id}）：${workSubtitle(topic, w)}`;
-        return (await groupsForAsync(topic)).flatMap(({ id, title, rows, scope }): ContextBlock[] => {
-          if (id === 'works') {
-            // The topic's standard documents (artifacts/rfc-*.md) are where its design is read: never trimmed.
-            const rfc = rows.filter((w) => w.kind === 'file' && /^rfc-.*\.md$/i.test(basename(w.path ?? '')));
-            const compactRfc = (w: Work) => {
-              const chars = [...w.title.replace(/\s+/g, ' ').trim()];
-              return `- ${w.id}　· ${chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : chars.join('')}`;
-            };
-            return [
-              ...(rfc.length ? [{ section: 'topic' as const, title: '正式 RFC', lines: rfc.map(line), compact: rfc.map(compactRfc), keep: true, more: `用 host_invoke 调 works.list(id: "${topicId}", scope: "own") 查看` }] : []),
-              ...(rows.length > rfc.length || !rfc.length ? [{ section: 'topic' as const, title, lines: rows.filter((w) => !rfc.includes(w)).map(line), more: `用 host_invoke 调 works.list(id: "${topicId}", scope: "own") 查看` }] : []),
-            ];
-          }
-          return rows.length ? [{ section: 'topic', lines: [`${title}：${rows.length} 份（需要时用 host_invoke 调 works.list(scope: "${scope}") 查看）`] }] : [];
-        });
+      ctx.use({
+        phase: Phase.TOPIC_CONTEXT,
+        order: -10,
+        async handle(topicCtx) {
+          const { topicId } = topicCtx;
+          const topic = topics.get(topicId);
+          if (!topic) return;
+          const line = (w: Work) => `- ${w.title}（${w.id}）：${workSubtitle(topic, w)}`;
+          topicCtx.appendBlock((await groupsForAsync(topic)).flatMap(({ id, title, rows, scope }): ContextBlock[] => {
+            if (id === 'works') {
+              // The topic's standard documents (artifacts/rfc-*.md) are where its design is read: never trimmed.
+              const rfc = rows.filter((w) => w.kind === 'file' && /^rfc-.*\.md$/i.test(basename(w.path ?? '')));
+              const compactRfc = (w: Work) => {
+                const chars = [...w.title.replace(/\s+/g, ' ').trim()];
+                return `- ${w.id}　· ${chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : chars.join('')}`;
+              };
+              return [
+                ...(rfc.length ? [{ section: 'topic' as const, title: '正式 RFC', lines: rfc.map(line), compact: rfc.map(compactRfc), keep: true, more: `用 host_invoke 调 works.list(id: "${topicId}", scope: "own") 查看` }] : []),
+                ...(rows.length > rfc.length || !rfc.length ? [{ section: 'topic' as const, title, lines: rows.filter((w) => !rfc.includes(w)).map(line), more: `用 host_invoke 调 works.list(id: "${topicId}", scope: "own") 查看` }] : []),
+              ];
+            }
+            return rows.length ? [{ section: 'topic', lines: [`${title}：${rows.length} 份（需要时用 host_invoke 调 works.list(scope: "${scope}") 查看）`] }] : [];
+          }));
+        },
+        get: () => ({
+          title: '本主题产物清单以及素材和共享条目数量',
+          when: '成员查看主题说明或进入主题首轮时，按需用 works.list 查明细',
+        }),
       });
       ctx.hook('memory.sources', () => ({
         event: 'resource.changed' as const,

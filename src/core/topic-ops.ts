@@ -5,8 +5,9 @@ import { ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { stripMentionMarks } from './mentions.ts';
 import { array, object, type Schema } from './ops.ts';
-import { blockText, contextBlocks, topicText } from '../sdk/topic-text.ts';
-import { draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, type TopicAbout, type TreeChange } from './topics.ts';
+import { blockText, topicText } from '../sdk/topic-text.ts';
+import { Phase } from '../sdk/hooks.ts';
+import { createTopicCapsContext, createTopicContext, draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, type TopicAbout, type TreeChange } from './topics.ts';
 import { dirRefSchema as dirRef, isDirRef, isTopicRef, topicRefSchema as topicRef, topicSchema } from './types.ts';
 import type { Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
 
@@ -128,7 +129,11 @@ export function topicOps(ctx: Ctx): void {
     return foldCapText(query).split(' ').every((term) => text.includes(term));
   };
   const capsOf = async (id: string, query?: string) => {
-    const contributed = (await ctx.runtime.serial('topic.caps', { topicId: id, ...(query ? { query } : {}) })).flat().filter((cap) => !cap.id.startsWith('plugin:'));
+    const topic = topics.get(id);
+    if (!topic) return [];
+    const capsCtx = createTopicCapsContext(topic, query);
+    await ctx.runtime.runPipeline(Phase.TOPIC_CAPS, capsCtx);
+    const contributed = capsCtx.caps.filter((cap) => !cap.id.startsWith('plugin:'));
     const caps = [...new Map([...contributed, ...topics.pluginCaps()].map((cap) => [cap.id, cap])).values()];
     return query ? caps.filter((cap) => capMatches(cap, query)) : caps;
   };
@@ -218,7 +223,19 @@ export function topicOps(ctx: Ctx): void {
     const query = chars.slice(0, low).join('');
     return `${text}${tail}${queryText(query)}${withAction ? actionText : ''}`;
   };
-  ctx.hook('topic.context', async ({ topicId, opening }) => opening === true ? disabledText(topicId) : undefined);
+  ctx.use({
+    phase: Phase.TOPIC_CONTEXT,
+    order: -20,
+    async handle(topicCtx) {
+      if (!topicCtx.opening) return;
+      const text = await disabledText(topicCtx.topicId);
+      if (text) topicCtx.appendBlock(text);
+    },
+    get: () => ({
+      title: '本主题已装未启用的能力提示与启用入口',
+      when: '新会话首轮，且存在已装未启用能力时',
+    }),
+  });
   const lastTidy = new WeakMap<Topic, string>();
   const tidied = (topic: Topic, change: TreeChange, had?: Map<string, string>) => {
     // Remember the commit before any asynchronous capability lookup can let a later write pass it.
@@ -506,8 +523,11 @@ export function topicOps(ctx: Ctx): void {
     output: topicAboutOutput, sdk: true,
     http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about', true),
     run: async (args: { id: string }) => (await aboutPush.read(need(args.id).id))[0]!,
-    text: async (about: TopicAbout) => topicText(about, contextBlocks(await ctx.runtime.serial('topic.context', { topicId: about.topic.id }))
-      .filter((block) => block.section === 'topic').map((block) => blockText(block))),
+    text: async (about: TopicAbout) => {
+      const topicCtx = createTopicContext({ topic: about.topic, opening: false });
+      await ctx.runtime.runPipeline(Phase.TOPIC_CONTEXT, topicCtx);
+      return topicText(about, topicCtx.blocks.filter((block) => block.section === 'topic').map((block) => blockText(block)));
+    },
   });
   op({
     name: 'topics.caps', about: '一个主题可以启用或停用的东西（skill、MCP 服务、工具组和主题能力）：每一项现在开没开（on），和这个主题自己说的（own，没说过是 null，跟着上面的主题）。query 按名称、用途或 labels 过滤，并附 installed 与启用入口；目录中的未安装包也可查到。',

@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFile
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { renamePath } from '#platform';
-import { mention, testDirectory, testHost, until } from './helpers.ts';
+import { mention, runTopicContext, testDirectory, testHost, until } from './helpers.ts';
 import { topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
 import { localFiles, localFilesAsync, snapshotFiles } from '../src/plugins/works/files.ts';
 import type { Plugin, ResourceChange, Work, WorkOp } from 'hostlet/sdk';
@@ -349,7 +349,7 @@ test('works.list and topic.context do not read fallback file bytes while files.r
     assert.equal(row?.detail, `文件 artifacts/${name}`, `${name} says what it is`);
   }
 
-  const blocks = await t.host.runtime.serial('topic.context', { topicId: topic.id });
+  const { blocks } = await runTopicContext(t.host.runtime, { topicId: topic.id });
   assert.ok(blocks.length > 0, 'topic.context succeeds asynchronously without reading fallback bytes');
 
   const readTextRes = await entry.invoke('files.read', { id: topic.id, resource: topicResource(topic.id, 'script.py') }) as { kind: string; text?: string };

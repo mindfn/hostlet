@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { object } from 'hostlet/sdk';
-import { testDirectory, testHost, topicContext } from './helpers.ts';
+import { object, Phase } from 'hostlet/sdk';
+import { runSessionMcp, testDirectory, testHost, topicContext } from './helpers.ts';
 
 type Cap = {
   id: string;
@@ -45,9 +45,9 @@ test('topic capability declarations drive default-off discovery, inheritance and
   const entry = lab.host.runtime.get('entry');
   const caps = async (query?: string) => await entry.invoke('topics.caps', { id: child.id, ...(query ? { query } : {}) }, caller) as Cap[];
   const opening = async () => (await topicContext(lab.host.runtime, { topicId: child.id, member, opening: true })).join('\n');
-  const servers = async () => (await lab.host.runtime.serial('session.mcp', caller)).flat().map((server) => server.name);
+  const servers = async () => (await runSessionMcp(lab.host.runtime, caller)).map((server) => server.name);
   const callSkill = async () => {
-    const hostlet = (await lab.host.runtime.serial('session.mcp', caller)).flat().find((server) => server.name === 'hostlet')!;
+    const hostlet = (await runSessionMcp(lab.host.runtime, caller)).find((server) => server.name === 'hostlet')!;
     const response = await fetch(hostlet.url!, {
       method: 'POST', headers: { 'content-type': 'application/json', ...hostlet.headers },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'skill_read', arguments: { name: 'travel-guide' } } }),
@@ -101,9 +101,15 @@ test('opening capability index stays on one bounded line and folds the remainder
   await lab.host.runtime.load({
     name: 'many-capabilities',
     start(ctx) {
-      ctx.hook('topic.caps', () => Array.from({ length: 40 }, (_, index) => ({
-        id: `skill:vertical-${index}`, title: `垂类${index}`, labels: ['行程规划', '地图天气'], group: 'Skill', default: false,
-      })));
+      ctx.use({
+        phase: Phase.TOPIC_CAPS,
+        handle(capsCtx) {
+          capsCtx.addCaps(Array.from({ length: 40 }, (_, index) => ({
+            id: `skill:vertical-${index}`, title: `垂类${index}`, labels: ['行程规划', '地图天气'], group: 'Skill', default: false,
+          })));
+        },
+        get: () => ({ title: 'test many capabilities' }),
+      });
     },
   });
   const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });

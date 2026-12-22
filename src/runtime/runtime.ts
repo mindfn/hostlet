@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../sdk/capability-groups.ts';
+import {
+  STAMP_OWNER,
+  type HookEntry, type LifecycleHook, type PhaseInfo, type PhaseInjection, type StampableContext,
+} from '../sdk/hooks.ts';
 
 /** Service name → service type. Modules extend it by declaration merging. */
 export type SpanAttributes = Record<string, string | number | boolean>;
@@ -25,11 +29,20 @@ export interface CapabilityEntry<K extends keyof Capabilities & string = keyof C
   readonly plugin: string;
   readonly value: Capabilities[K];
 }
-/** Serial hooks: name → [input, what one listener may return]. Registration order unless the point opts in. */
+/** Serial hooks: name → [input, what one listener may return]. Used for horizontal extension points and `host.ready`. */
 export interface Hooks {
   /** The initial plugins and their hooks have all been restored. */
   'host.ready': [Record<string, never>, void];
 }
+
+/** Pipeline lifecycle phases: phase name → mutable Context type. Executed serially with `await`. */
+export interface PipelinePhases {}
+/** Event lifecycle phases: phase name → Context type. Dispatched synchronously in order; Promises are error-isolated and never awaited. */
+export interface EventPhases {}
+export type LifecyclePhases = PipelinePhases & EventPhases;
+export type PipelinePhase = keyof PipelinePhases & string;
+export type EventPhase = keyof EventPhases & string;
+export type LifecyclePhase = keyof LifecyclePhases & string;
 
 export type Disposer = () => void | Promise<void>;
 
@@ -42,23 +55,6 @@ export interface Action {
   ask?: { id: string; label: string; value?: string; area?: boolean; req?: boolean; dir?: boolean; /** Pairs of value and label. */ options?: string[][]; help?: string }[];
   call: { method: string; path: string; body?: Record<string, unknown> };
   danger?: boolean;
-}
-
-/** A point in the life of a session where plugins add something: a hook or an event, described by whoever owns it. */
-export interface PointInfo {
-  title: string;
-  group: string;
-  about: string;
-  order: number;
-  /** Order hook contributions by declared rank and plugin ID, even after a reload. */
-  stable?: boolean;
-}
-
-/** What one plugin adds at a point, in words: what, on what condition, and what a person can change about it. */
-export interface PointNote {
-  title: string;
-  when?: string;
-  actions?: Action[];
 }
 
 export interface Plugin {
@@ -207,14 +203,28 @@ export class Ctx {
     return dispose;
   }
 
-  /** Describe a hook or event this plugin owns as a point of the session's life, so what is added there can be shown. */
-  point(name: (keyof Hooks | keyof Events) & string, info: PointInfo): void {
-    this.effect(this.runtime._point(name, info));
+  /** Declare a lifecycle phase owned by this core module or plugin. */
+  phase<P extends PipelinePhase>(name: P, info: PhaseInfo<'pipeline'>): void;
+  phase<P extends EventPhase>(name: P, info: PhaseInfo<'event'>): void;
+  phase(name: string, info: PhaseInfo): void {
+    this.effect(this.runtime._phase(name, info));
   }
 
-  /** Say in words what this plugin adds at a point (it must also listen there to be listed). */
-  note(name: (keyof Hooks | keyof Events) & string, note: PointNote | (() => PointNote)): void {
-    this.effect(this.runtime._note(name, this.entry, note));
+  /** Register a unified lifecycle hook. Automatically withdrawn on plugin unload, disable, or reload. */
+  use<P extends LifecyclePhase>(hook: LifecycleHook<P>): Disposer {
+    if (!this.active) throw new Error(`plugin no longer active: ${this.name}`);
+    const off = this.runtime._use(hook, this.entry);
+    const scope = binding.getStore();
+    const dispose: Disposer = () => {
+      off();
+      if (scope?.owner === this) scope.effects.delete(dispose);
+      else {
+        const at = this.entry.disposers.indexOf(dispose);
+        if (at >= 0) this.entry.disposers.splice(at, 1);
+      }
+    };
+    this.effect(dispose);
+    return dispose;
   }
 
   hook<K extends keyof Hooks & string>(
@@ -269,8 +279,9 @@ export class Runtime {
   private readonly listeners = new Map<string, ((payload: unknown) => unknown)[]>();
   private readonly hookOwners = new WeakMap<(payload: unknown) => unknown, Entry>();
   private readonly hookOrder = new WeakMap<(payload: unknown) => unknown, number>();
-  private readonly points = new Map<string, PointInfo>();
-  private readonly notes = new Map<string, Map<Entry, PointNote | (() => PointNote)>>();
+  private readonly phases = new Map<string, PhaseInfo>();
+  private readonly phaseHooks = new Map<string, { hook: LifecycleHook<any>; owner: Entry; seq: number }[]>();
+  private phaseRegSeq = 0;
   onError: (where: string, error: unknown) => void = (where, error) => console.error(`[runtime] ${where}`, error);
 
   span<T>(name: string, attributes: SpanAttributes, run: () => T, traceparent?: string): T {
@@ -486,16 +497,7 @@ export class Runtime {
   }
 
   private hookListeners(name: string) {
-    const hooks = [...(this.listeners.get(`hook:${name}`) ?? [])];
-    if (this.points.get(name)?.stable) {
-      hooks.sort((a, b) => {
-        const byOrder = (this.hookOrder.get(a) ?? 0) - (this.hookOrder.get(b) ?? 0);
-        const left = this.hookOwners.get(a)?.plugin.name ?? '';
-        const right = this.hookOwners.get(b)?.plugin.name ?? '';
-        return byOrder || (left < right ? -1 : left > right ? 1 : 0);
-      });
-    }
-    return hooks;
+    return [...(this.listeners.get(`hook:${name}`) ?? [])];
   }
 
   /** The same, with the plugin each answer came from. A named read visits only that contributor. */
@@ -520,37 +522,111 @@ export class Runtime {
     return out;
   }
 
-  /**
-   * Every described point with the plugins that listen there, and what each says it adds. This is the whole
-   * answer to "what is put into a member's context, where, by whom": nothing reaches a member any other way.
-   */
-  injections(): (PointInfo & { name: string; by: ({ plugin: string; pluginTitle: string } & Partial<PointNote>)[] })[] {
-    return [...this.points.entries()].sort((a, b) => a[1].order - b[1].order).map(([name, info]) => {
-      const owners = new Set<Entry>();
-      for (const fn of [...(this.listeners.get(name) ?? []), ...this.hookListeners(name)]) {
-        const owner = this.hookOwners.get(fn);
-        if (owner) owners.add(owner);
-      }
-      return {
-        name, ...info,
-        by: [...owners].map((owner) => {
-          const said = this.notes.get(name)?.get(owner);
-          return { plugin: owner.plugin.name, pluginTitle: owner.plugin.title ?? owner.plugin.name, ...(typeof said === 'function' ? said() : said) };
-        }),
-      };
+  private sortedPhaseHooks(phase: string) {
+    const list = [...(this.phaseHooks.get(phase) ?? [])];
+    list.sort((a, b) => {
+      const byOrder = (a.hook.order ?? 0) - (b.hook.order ?? 0);
+      if (byOrder) return byOrder;
+      const left = a.owner.plugin.name;
+      const right = b.owner.plugin.name;
+      if (left !== right) return left < right ? -1 : 1;
+      return a.seq - b.seq;
     });
+    return list;
   }
 
-  _point(name: string, info: PointInfo): Disposer {
-    this.points.set(name, info);
-    return () => void this.points.delete(name);
+  /** Execute a pipeline lifecycle phase serially with `await`, mutating `context` in place. */
+  async runPipeline<P extends PipelinePhase>(phase: P, context: PipelinePhases[P]): Promise<void> {
+    const isolate = this.phases.get(phase)?.isolate === true;
+    const stamp = context && typeof context === 'object' && STAMP_OWNER in context
+      ? (context as unknown as StampableContext)[STAMP_OWNER]
+      : undefined;
+    for (const { hook, owner } of this.sortedPhaseHooks(phase)) {
+      const plugin = owner.plugin.name;
+      try {
+        await this.span('hook.dispatch', { hook: phase, plugin }, () => hook.handle(context));
+      } catch (error) {
+        if (!isolate) throw error;
+        this.onError(`hook ${phase} in ${plugin}`, error);
+      } finally {
+        stamp?.call(context, plugin);
+      }
+    }
   }
 
-  _note(name: string, owner: Entry, note: PointNote | (() => PointNote)): Disposer {
-    const at = this.notes.get(name) ?? new Map<Entry, PointNote | (() => PointNote)>();
-    at.set(owner, note);
-    this.notes.set(name, at);
-    return () => void at.delete(owner);
+  /**
+   * Dispatch an event lifecycle phase synchronously in deterministic order so hooks can make sync decisions
+   * (e.g. `followUp`, `hold`). Returned Promises are error-isolated via `onError` and never awaited.
+   */
+  emitPhase<P extends EventPhase>(phase: P, context: EventPhases[P]): void {
+    for (const { hook, owner } of this.sortedPhaseHooks(phase)) {
+      const plugin = owner.plugin.name;
+      try {
+        const result = this.span('event.dispatch', { event: phase, plugin }, () => hook.handle(context));
+        if (result instanceof Promise) void result.catch((error) => this.onError(`hook ${phase} in ${plugin}`, error));
+      } catch (error) {
+        this.onError(`hook ${phase} in ${plugin}`, error);
+      }
+    }
+  }
+
+  /** Whether any lifecycle hook, or one owned by the given plugin, is registered on `phase`. */
+  hasPhaseHook(phase: LifecyclePhase, plugin?: string): boolean {
+    return (this.phaseHooks.get(phase) ?? []).some((rec) => plugin === undefined || rec.owner.plugin.name === plugin);
+  }
+
+  /**
+   * Every declared lifecycle phase with the hooks registered there, inspected via each hook's `get()`.
+   * Failures inside `get()` are isolated per hook so one broken plugin never breaks `/api/hooks`.
+   */
+  injections(): PhaseInjection[] {
+    return [...this.phases.entries()]
+      .sort((a, b) => a[1].order - b[1].order)
+      .map(([name, info]) => {
+        const by: HookEntry[] = [];
+        for (const { hook, owner } of this.sortedPhaseHooks(name)) {
+          try {
+            const meta = hook.get();
+            by.push({
+              plugin: owner.plugin.name,
+              pluginTitle: owner.plugin.title ?? owner.plugin.name,
+              ...(hook.order !== undefined ? { order: hook.order } : {}),
+              title: meta.title,
+              ...(meta.when !== undefined ? { when: meta.when } : {}),
+              ...(meta.content !== undefined ? { content: meta.content } : {}),
+              ...(meta.actions !== undefined ? { actions: meta.actions } : {}),
+            });
+          } catch (error) {
+            this.onError(`hook get() for ${name} in ${owner.plugin.name}`, error);
+          }
+        }
+        return {
+          name,
+          title: info.title,
+          group: info.group,
+          about: info.about,
+          order: info.order,
+          mode: info.mode,
+          by,
+        };
+      });
+  }
+
+  _phase(name: string, info: PhaseInfo): Disposer {
+    this.phases.set(name, info);
+    return () => void this.phases.delete(name);
+  }
+
+  _use(hook: LifecycleHook<any>, owner: Entry): Disposer {
+    const list = this.phaseHooks.get(hook.phase) ?? [];
+    const record = { hook, owner, seq: ++this.phaseRegSeq };
+    list.push(record);
+    this.phaseHooks.set(hook.phase, list);
+    return () => {
+      const at = list.indexOf(record);
+      if (at >= 0) list.splice(at, 1);
+      if (!list.length) this.phaseHooks.delete(hook.phase);
+    };
   }
 
   list(): PluginInfo[] {

@@ -11,13 +11,14 @@ import type { Plugin } from '../src/runtime/runtime.ts';
 import { fitOpening, openingText } from '../src/plugins/prompt/opening.ts';
 import { registerMessageSearchText } from '../src/core/message-search.ts';
 import { dropAutoHandoff, memberNotes } from '../scripts/drop-auto-handoff.ts';
-import { mention, testHost, until } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { mention, runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
 async function callMemberTool(t: T, topicId: string, memberId: string, name: string, args: unknown, server = 'hostlet') {
   const member = t.members.get(memberId)!;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const { url, headers } = servers.find((s) => s.name === server)!;
   const res = await fetch(url!, {
     method: 'POST',
@@ -413,11 +414,17 @@ test('topic_about renders only the topic section of the shared context', async (
   const topic = t.topics.create({ title: '说明' });
   await t.host.runtime.load({
     name: 'blocks', start(ctx) {
-      ctx.hook('topic.context', (): ContextBlock[] => [
-        { section: 'topic', title: '结构化', lines: ['- 第一条', '- 第二条'], more: '用 x 查' },
-        { section: 'pickup', lines: ['PICKUP_ONLY'] },
-        { section: 'resume', lines: ['RESUME_ONLY'] },
-      ]);
+      ctx.use({
+        phase: Phase.TOPIC_CONTEXT,
+        handle(topicCtx) {
+          topicCtx.appendBlock([
+            { section: 'topic', title: '结构化', lines: ['- 第一条', '- 第二条'], more: '用 x 查' },
+            { section: 'pickup', lines: ['PICKUP_ONLY'] },
+            { section: 'resume', lines: ['RESUME_ONLY'] },
+          ]);
+        },
+        get: () => ({ title: 'test blocks' }),
+      });
     },
   });
   const { text: rendered } = await callMemberTool(t, topic.id, ann.id, 'topic_about', { id: topic.id });

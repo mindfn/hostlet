@@ -1,6 +1,11 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Disposer, Plugin } from '../runtime/runtime.ts';
+import {
+  EMPTY_PARTS, Phase, STAMP_OWNER, createPartsList, promptFingerprintRuns,
+  type PartsList, type PromptPart, type StampableContext,
+} from '../sdk/hooks.ts';
+import type { Lang } from './i18n.ts';
 import { HttpError } from './entry.ts';
 import { createReadCache } from './read-cache.ts';
 import { object, type FromSchema } from './ops.ts';
@@ -8,7 +13,7 @@ import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
-import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
+import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, Topic, TurnInput } from './types.ts';
 import { layerEnv, proxyEnv, withoutProxy } from './spawn.ts';
 import { errorText, log } from './util.ts';
 
@@ -25,28 +30,69 @@ export type InstanceInfo = FromSchema<typeof instanceOutput>;
 export type { ApplyDimension } from './types.ts';
 export type StartFingerprints = Record<ApplyDimension, string>;
 
-export interface SessionInitPluginMetric {
-  plugin: string;
-  chars: number;
-  bytes: number;
+export interface SessionFingerprintEntry {
+  readonly source: string;
+  readonly value: string;
 }
 
-export interface StartInputMetrics {
-  topicId: string;
-  memberId: string;
-  at: number;
-  totalChars: number;
-  totalBytes: number;
-  mcpServers: number;
-  byPlugin: SessionInitPluginMetric[];
+/**
+ * Shared public context across `session.prepare`, `session.init`, `session.mcp`, and `session.input`.
+ * Resolved credentials (`key` / `env` / `memberEnv`) and redactions stay private inside `instances`.
+ */
+export interface SessionContext {
+  readonly topicId: string;
+  readonly topic: Topic;
+  readonly member: Member;
+  readonly lang: Lang;
+  /** Ordered static prompt parts written by `session.init` hooks. */
+  readonly systemPrompt: PartsList;
+  /** MCP servers contributed by `session.mcp` hooks. */
+  readonly mcpServers: readonly McpServer[];
+  addMcpServers(servers: readonly McpServer[]): void;
+  /** Non-text static fingerprints contributed by `session.input` hooks, keyed by apply dimension. */
+  readonly extraFingerprints: Readonly<Record<ApplyDimension, readonly SessionFingerprintEntry[]>>;
+  addFingerprint(dimension: ApplyDimension, value: string): void;
 }
 
-export interface PromptMetricsSummary {
-  latest?: StartInputMetrics;
-  byPlugin: Record<string, SessionInitPluginMetric & { at: number }>;
+export interface SessionEndContext {
+  readonly topicId: string;
+  readonly memberId: string;
+  readonly sessionId: string;
+  readonly reason: SessionEndReason;
+  readonly adapter?: string;
+  readonly at: number;
 }
 
 const DIMENSIONS: readonly ApplyDimension[] = ['prompt', 'tools', 'model', 'options'];
+
+export function createSessionContext(topic: Topic, member: Member, lang: Lang): SessionContext & StampableContext {
+  const systemPrompt = createPartsList();
+  const mcpServers: McpServer[] = [];
+  const extraFingerprints: Record<ApplyDimension, { source: string; value: string }[]> = {
+    prompt: [], tools: [], model: [], options: [],
+  };
+  return {
+    topicId: topic.id,
+    topic,
+    member,
+    lang,
+    systemPrompt,
+    get mcpServers() { return mcpServers; },
+    addMcpServers(servers) { mcpServers.push(...servers); },
+    extraFingerprints,
+    addFingerprint(dimension, value) {
+      extraFingerprints[dimension].push({ source: '', value });
+    },
+    [STAMP_OWNER](plugin: string) {
+      systemPrompt[STAMP_OWNER](plugin);
+      for (const dim of DIMENSIONS) {
+        for (const entry of extraFingerprints[dim]) {
+          if (entry.source === '') entry.source = plugin;
+        }
+      }
+    },
+  };
+}
 const APPLY_RANK: Record<ApplyMode, number> = { live: 0, restart: 1, 'new-session': 2 };
 /** Sessions older than 15 days open a fresh session on next launch (shorter than the 30-day MCP key overlap). */
 export const SESSION_MAX_AGE_MS = 15 * 86_400_000;
@@ -240,10 +286,8 @@ export interface Instances {
    */
   stop(scope: StopScope, opts: { force: boolean; reason?: string; startingOnly?: boolean; retire?: boolean; expectedTurnId?: string }): Promise<InstanceInfo[]>;
   list(): InstanceInfo[];
-  /** Latest measured StartInput size for one (topic, member) pair. */
-  startMetrics(topicId: string, memberId: string): StartInputMetrics | undefined;
-  /** Latest observed StartInput size breakdown across plugins. */
-  promptMetrics(): PromptMetricsSummary;
+  /** Frozen read-only snapshot of `session.init` prompt parts for this pair's open instance (empty if unopened). */
+  sessionPromptParts(topicId: string, memberId: string): readonly PromptPart[];
   /** The topic's saved sessions and live instances, including sessions no longer usable by the member. */
   topicSessions(topicId: string): TopicSessionInfo[];
   sessionEnds(topicId: string): SessionEndInfo[];
@@ -287,24 +331,28 @@ declare module '../runtime/runtime.ts' {
     /** What a topic's sessions query shows changed: a saved session or a live instance there. Coalesced per tick. */
     'sessions.changed': { topicId: string };
     'instance.event': { topicId: string; memberId: string; event: InstanceEvent; adapter?: string };
-    /** A pair's client session ended (sealed, switched adapter/account, expired, gone, prompt reset, or replaced by adopt). */
-    'session.ended': { topicId: string; memberId: string; sessionId: string; reason: SessionEndReason; adapter?: string; at: number };
     /** A credential changed in place (edited, removed, logged in or out): what resolves for its id is different now. */
     'key.changed': { id: string };
     /** The active registration of this adapter changed. */
     'adapter.changed': { name: string };
   }
   interface Hooks {
-    /** Pure, read-only static prompt segments for a session; joined in order and hashed into the `prompt` fingerprint. */
-    'session.init': [{ topicId: string; member: Member }, string];
-    /** Pure, read-only MCP servers to hand to a member's CLI when its instance starts. */
-    'session.mcp': [{ topicId: string; member: Member }, McpServer[]];
-    /** Pure, read-only state fingerprints for non-text static inputs (e.g. client-read skill links or native MCP files), keyed by apply dimension. */
-    'session.input': [{ topicId: string; member: Member }, Partial<Record<ApplyDimension, string>>];
-    /** Side-effecting preparation run right before starting or restarting an instance (e.g. syncing skill symlinks or reconciling notices). Never called during change checks. */
-    'session.prepare': [{ topicId: string; member: Member }, void];
     /** The API key behind an id a member names. Whoever keeps the keys answers. */
     'key.resolve': [{ id: string }, ResolvedKey];
+  }
+  interface PipelinePhases {
+    /** Pure, read-only static prompt segments for a session; joined in order and hashed into the `prompt` fingerprint. */
+    'session.init': SessionContext;
+    /** Pure, read-only MCP servers to hand to a member's CLI when its instance starts. */
+    'session.mcp': SessionContext;
+    /** Pure, read-only state fingerprints for non-text static inputs (e.g. client-read skill links or native MCP files), keyed by apply dimension. */
+    'session.input': SessionContext;
+    /** Side-effecting preparation run right before starting or restarting an instance (e.g. syncing skill symlinks or reconciling notices). Never called during change checks. */
+    'session.prepare': SessionContext;
+  }
+  interface EventPhases {
+    /** A pair's client session ended (sealed, switched adapter/account, expired, gone, prompt reset, or replaced by adopt). */
+    'session.ended': SessionEndContext;
   }
 }
 
@@ -338,6 +386,7 @@ interface Handle {
   fingerprints?: StartFingerprints;
   liveToolsFingerprint?: string;
   liveEnvFingerprint?: string;
+  systemPromptParts?: readonly PromptPart[];
   redactions?: string[];
   errorRedactions?: string[];
   pendingStream?: PendingStream;
@@ -448,21 +497,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
     }
     const handles = new Map<string, Handle>();
     const externalMcpStarts = new Map<string, Map<string, string>>();
-    const metricsByPair = new Map<string, StartInputMetrics>();
-    const metricsByPlugin = new Map<string, SessionInitPluginMetric & { at: number }>();
-    let latestMetrics: StartInputMetrics | undefined;
     const starting = new Map<string, Promise<Handle | undefined>>();
     // A ready instance still needs protection from reclamation until its awaited send can take it.
     const delivering = new Map<string, string>();
     const stopping = new Map<string, Promise<void>>();
     const key = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
-    /* The latest start input and each plugin's share of it, one row pushed in the shape GET
-       /api/instances/start-input returns to the console. */
-    const startInput = () => ({
-      latest: latestMetrics ?? null,
-      byPlugin: Object.fromEntries(metricsByPlugin.entries()),
-    });
-    const pushedStartInput = ctx.get('push').collection('instances.start_input', { list: () => [startInput()], key: () => 'start' });
     const push = ctx.get('push');
     const selectSession = db.prepare('SELECT topic_id, member_id, session_id, adapter, adopted, updated_at FROM sessions WHERE topic_id = ? AND member_id = ?');
     const selectAdopted = db.prepare('SELECT 1 FROM sessions WHERE member_id = ? AND adopted = 1 AND session_id IS NOT NULL LIMIT 1');
@@ -505,7 +544,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         : upsertSessionEnd.run(topicId, memberId, sessionId, reason, at);
       if (ifAbsent && Number(result.changes) === 0) return;
       changed(topicId);
-      ctx.runtime.emit('session.ended', { topicId, memberId, sessionId, reason, ...(adapter ? { adapter } : {}), at });
+      ctx.runtime.emitPhase(Phase.SESSION_ENDED, { topicId, memberId, sessionId, reason, ...(adapter ? { adapter } : {}), at });
     };
     const clearSessionEnd = (topicId: string, memberId: string, sessionId: string) => {
       deleteSessionEnd.run(topicId, memberId, sessionId);
@@ -833,13 +872,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
     /** Where the member's env is not involved, a login's proxy simply stays with its env. */
     const clientEnv = ({ env, proxyEnv: proxy }: { env?: NodeJS.ProcessEnv; proxyEnv?: NodeJS.ProcessEnv }) => env && proxy ? layerEnv(proxy, env) : env;
 
-    const collectStartInput = async (topicId: string, member: Member, recordMetrics: boolean) => {
-      const topic = topics.get(topicId);
-      if (!topic || topic.deletedAt) throw new Error(`没有这个 topic：${topicId}`);
-      const lang = currentLang();
-      const pieces = await ctx.runtime.serialBy('session.init', { topicId, member });
-      const servers = await ctx.runtime.serialBy('session.mcp', { topicId, member });
-      const extras = await ctx.runtime.serialBy('session.input', { topicId, member });
+    const resolveCredentials = async (member: Member) => {
       const { proxyEnv: credentialProxy, ...keyInput } = await keyOf(member.adapter, member.key);
       const resolvedMemberEnv = config.resolveMemberEnv(member.env ?? {});
       const memberEnv = layerEnv(credentialProxy, resolvedMemberEnv.env);
@@ -847,48 +880,34 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const liveEnv = layerEnv(proxyEnv(process.env), memberEnv);
       const redactions = [...new Set(resolvedMemberEnv.redactions)];
       const errorRedactions = [...new Set([...redactions, ...(keyInput.key?.apiKey ? [keyInput.key.apiKey] : []), ...proxySecrets(liveEnv)])];
+      return { keyInput, memberEnv, liveEnv, redactions, errorRedactions };
+    };
 
-      // Aggregate session.init contributions per plugin and measure observed size without dropping any segment.
-      const grouped: { plugin: string; text: string }[] = [];
-      const indexByPlugin = new Map<string, number>();
-      for (const { plugin, value } of pieces) {
-        const idx = indexByPlugin.get(plugin);
-        if (idx === undefined) {
-          indexByPlugin.set(plugin, grouped.length);
-          grouped.push({ plugin, text: value });
-        } else {
-          grouped[idx]!.text = `${grouped[idx]!.text}\n\n${value}`;
-        }
-      }
-      const byPlugin: SessionInitPluginMetric[] = grouped.map(({ plugin, text }) => ({
-        plugin,
-        chars: text.length,
-        bytes: Buffer.byteLength(text, 'utf8'),
-      }));
-      const systemPrompt = grouped.length ? grouped.map(({ text }) => text).join('\n\n') : undefined;
-      const totalChars = systemPrompt?.length ?? 0;
-      const totalBytes = systemPrompt ? Buffer.byteLength(systemPrompt, 'utf8') : 0;
-      const mcpServers = servers.flatMap(({ value }) => value).map(normalizeServer);
-      const now = Date.now();
-      const metrics: StartInputMetrics = {
-        topicId, memberId: member.id, at: now,
-        totalChars, totalBytes, mcpServers: mcpServers.length,
-        byPlugin,
-      };
-      if (recordMetrics) {
-        metricsByPair.set(key(topicId, member.id), metrics);
-        latestMetrics = metrics;
-        for (const item of byPlugin) metricsByPlugin.set(item.plugin, { ...item, at: now });
-        pushedStartInput.sync();
-      }
+    const collectStartInput = async (
+      topicId: string,
+      member: Member,
+      prepared?: { credentials: Awaited<ReturnType<typeof resolveCredentials>>; context: SessionContext & StampableContext },
+    ) => {
+      const topic = topics.get(topicId);
+      if (!topic || topic.deletedAt) throw new Error(`没有这个 topic：${topicId}`);
+      const lang = prepared?.context.lang ?? currentLang();
+      const sessionCtx = prepared?.context ?? createSessionContext(topic, member, lang);
+      const credentials = prepared?.credentials ?? await resolveCredentials(member);
+      await ctx.runtime.runPipeline(Phase.SESSION_INIT, sessionCtx);
+      await ctx.runtime.runPipeline(Phase.SESSION_MCP, sessionCtx);
+      await ctx.runtime.runPipeline(Phase.SESSION_INPUT, sessionCtx);
 
-      const extraFor = (dim: ApplyDimension) => extras
-        .filter(({ value }) => value[dim] !== undefined)
-        .map(({ plugin, value }) => [plugin, value[dim]!] as const)
+      const { keyInput, memberEnv, liveEnv, redactions, errorRedactions } = credentials;
+      const systemPromptParts = sessionCtx.systemPrompt.snapshot();
+      const systemPrompt = sessionCtx.systemPrompt.isEmpty ? undefined : sessionCtx.systemPrompt.join('\n\n');
+      const mcpServers = sessionCtx.mcpServers.map(normalizeServer);
+
+      const extraFor = (dim: ApplyDimension) => sessionCtx.extraFingerprints[dim]
+        .map(({ source, value }) => [source, value] as const)
         .sort(([a], [b]) => a.localeCompare(b));
       const dirs = topics.refsOf(topicId).map((ref) => ref.path);
       const { model, ...otherOptions } = member.options;
-      const promptParts = grouped.map(({ plugin, text }) => [plugin, text] as const);
+      const promptParts = promptFingerprintRuns(systemPromptParts);
       const fingerprints: StartFingerprints = {
         prompt: digest({ pieces: promptParts, extra: extraFor('prompt') }),
         tools: digest({ servers: sortServers(mcpServers.map(stableServer)), extra: extraFor('tools') }),
@@ -912,7 +931,8 @@ export const instancesPlugin = (home: Home): Plugin => ({
           ...(systemPrompt !== undefined ? { systemPrompt, lang } : {}),
           mcpServers, ...keyInput, ...(Object.keys(memberEnv).length ? { memberEnv } : {}), options: member.options,
         },
-        fingerprints, liveToolsFingerprint, liveEnvFingerprint, redactions, errorRedactions, metrics,
+        systemPromptParts,
+        fingerprints, liveToolsFingerprint, liveEnvFingerprint, redactions, errorRedactions,
       };
     };
 
@@ -977,7 +997,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           }
         }
         if (member && adapter && (baseline || missingSavedFp) && topic && !topic.deletedAt && topic.archivedAt === null) {
-          const collected = await collectStartInput(topicId, member, false);
+          const collected = await collectStartInput(topicId, member);
           if (!missingSavedFp && baseline) changedDims = DIMENSIONS.filter((dim) => baseline[dim] !== collected.fingerprints[dim]);
           let action: ApplyMode = 'live';
           for (const dim of changedDims) {
@@ -1046,9 +1066,15 @@ export const instancesPlugin = (home: Home): Plugin => ({
             if (member.key) await resolveKey(member.key);
             throw new Error(`成员 ${member.name} 用的适配器 ${member.adapter} 没有加载`);
           }
+          // Resolve credentials & member env privately BEFORE `session.prepare` so invalid keys/env fail fast without touching disk.
+          const credentials = await resolveCredentials(member);
+          const currentTopic = topics.get(topicId);
+          if (!currentTopic || currentTopic.deletedAt) throw new Error(`没有这个 topic：${topicId}`);
           const handle: Handle = {
             topicId, memberId, adapter: member.adapter, startedAt: Date.now(), lastUsedAt: Date.now(),
             canAppend: adapter.append === true,
+            redactions: credentials.redactions,
+            errorRedactions: credentials.errorRedactions,
             ...(sessionId ? {} : { awaitingOpening: true }),
             instance: undefined as unknown as Instance,
           };
@@ -1061,13 +1087,16 @@ export const instancesPlugin = (home: Home): Plugin => ({
           handles.set(k, handle);
           let collected: Awaited<ReturnType<typeof collectStartInput>> | undefined;
           try {
-            // Side-effecting preparation runs only when an instance is actually starting or restarting.
-            await ctx.runtime.serial('session.prepare', { topicId, member });
+            const sessionCtx = createSessionContext(currentTopic, member, currentLang());
+            // Side-effecting preparation runs only when an instance is actually starting or restarting,
+            // strictly before read-only session.init / session.mcp / session.input so disk symlinks are hashed accurately.
+            await ctx.runtime.runPipeline(Phase.SESSION_PREPARE, sessionCtx);
             if (handles.get(k) !== handle) throw new Error('实例已停止');
-            collected = await collectStartInput(topicId, member, true);
+            collected = await collectStartInput(topicId, member, { credentials, context: sessionCtx });
             handle.fingerprints = collected.fingerprints;
             handle.liveToolsFingerprint = collected.liveToolsFingerprint;
             handle.liveEnvFingerprint = collected.liveEnvFingerprint;
+            handle.systemPromptParts = collected.systemPromptParts;
             handle.redactions = collected.redactions;
             handle.errorRedactions = collected.errorRedactions;
             if (handles.get(k) !== handle) throw new Error('实例已停止');
@@ -1345,11 +1374,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         return busy;
       },
       list: () => pushed.list(),
-      startMetrics: (topicId, memberId) => metricsByPair.get(key(topicId, memberId)),
-      promptMetrics: () => ({
-        ...(latestMetrics ? { latest: latestMetrics } : {}),
-        byPlugin: Object.fromEntries(metricsByPlugin.entries()),
-      }),
+      sessionPromptParts: (topicId, memberId) => handles.get(key(topicId, memberId))?.systemPromptParts ?? EMPTY_PARTS,
       topicSessions(topicId) {
         const sessions = new Map<string, TopicSessionInfo>();
         for (const row of selectTopicSessions.all(topicId) as SessionRow[]) {
@@ -1448,11 +1473,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
         await stopped;
       },
     };
-    ctx.point('session.init', { title: '会话开始', group: '一段会话', about: '纯只读的静态提示词片段：汇总后计入 prompt 指纹并统计各插件体量，变更时按适配器能力刷新。', order: 10, stable: true });
-    ctx.point('session.mcp', { title: '交给客户端的工具', group: '一段会话', about: '纯只读的 MCP 服务清单：实例启动时交给客户端，并计入 tools 指纹。', order: 20 });
-    ctx.point('session.input', { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入（如客户端自读 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22 });
-    ctx.point('session.prepare', { title: '启动前准备', group: '一段会话', about: '仅在真正拉起或重启实例前执行的准备工作（如同步工作目录软链、对账来源提示），变更检查阶段不触碰磁盘。', order: 25 });
-    ctx.point('session.ended', { title: '会话结束', group: '一段会话', about: '某主题的成员客户端会话因封存、切换客户端或账号、失效或过期结束时触发。', order: 30 });
+    ctx.phase(Phase.SESSION_INIT, { title: '会话开始', group: '一段会话', about: '纯只读的静态提示词片段：汇总后计入 prompt 指纹，变更时按适配器能力刷新。', order: 10, mode: 'pipeline' });
+    ctx.phase(Phase.SESSION_MCP, { title: '交给客户端的工具', group: '一段会话', about: '纯只读的 MCP 服务清单：实例启动时交给客户端，并计入 tools 指纹。', order: 20, mode: 'pipeline' });
+    ctx.phase(Phase.SESSION_INPUT, { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入（如客户端自读 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22, mode: 'pipeline' });
+    ctx.phase(Phase.SESSION_PREPARE, { title: '启动前准备', group: '一段会话', about: '仅在真正拉起或重启实例前执行的准备工作（如同步工作目录软链、对账来源提示），变更检查阶段不触碰磁盘。', order: 25, mode: 'pipeline' });
+    ctx.phase(Phase.SESSION_ENDED, { title: '会话结束', group: '一段会话', about: '某主题的成员客户端会话因封存、切换客户端或账号、失效或过期结束时触发。', order: 30, mode: 'event' });
     ctx.on('capability.changed', ({ group, kind, value }) => {
       if (group !== 'adapter') return;
       const registration = value as AdapterImplementation;
@@ -1718,21 +1743,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
 
     ctx.effect(entry.group('instances', '运行中的实例、外部会话、交接和后台任务'));
     ctx.effect(entry.op({ name: 'instances.list', about: '查看宿主的实例及其运行状态。', http: ['GET', '/api/instances'], agent: true, run: () => instances.list() }));
-    ctx.effect(entry.op({
-      name: 'instances.start_input',
-      about: '查看最近一次会话启动输入的体量观测及各插件字符数分布。',
-      http: ['GET', '/api/instances/start-input'],
-      agent: true,
-      run: (_args, caller) => {
-        const summary = instances.promptMetrics();
-        const current = caller.topicId && caller.member ? instances.startMetrics(caller.topicId, caller.member.id) : undefined;
-        return {
-          latest: summary.latest ?? null,
-          byPlugin: summary.byPlugin,
-          ...(caller.topicId && caller.member ? { current: current ?? null } : {}),
-        };
-      },
-    }));
     ctx.effect(entry.op({
       name: 'instances.stop', about: '停止指定范围的实例。默认只停空闲实例，返回仍忙的实例。',
       input: object({

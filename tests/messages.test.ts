@@ -10,11 +10,11 @@ import type { LiveTurn, TurnRecord } from '../src/core/a2a.ts';
 import { messageGist, withFiles, withoutLeadingAttachments } from '../src/core/messages.ts';
 import type { MessageLocation, Messages } from '../src/core/messages.ts';
 import type { Member, Message, Part } from '../src/core/types.ts';
-import type { MemoryHit } from 'hostlet/sdk';
+import { Phase, type MemoryHit, type TurnEndContext } from 'hostlet/sdk';
 import type { Events } from '../src/runtime/runtime.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { writeTurnTrace } from '../src/core/turn-traces.ts';
-import { consumeCards, mention, pauseTurnInput, testDirectory, testHost, until } from './helpers.ts';
+import { consumeCards, mention, onPhase, pauseTurnInput, runSessionMcp, runTurnInit, testDirectory, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type WithRefs<T> = T & { replyToDeleted?: true; threadDeleted?: true };
@@ -208,7 +208,7 @@ test('cross-topic hand-offs and forwards select an eligible default or sender an
 });
 
 async function memberTool(t: Host, topicId: string, member: Member) {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const { url, headers } = servers.find((server) => server.name === 'hostlet')!;
   return async (name: string, args: unknown) => {
     const response = await fetch(url!, {
@@ -1266,7 +1266,7 @@ test('a standalone NO_REPLY quietly records the completed turn and read receipts
   const reader = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
   const topic = t.topics.create({ title: 'FYI' });
   const streamed: string[] = [];
-  const ended: Events['turn.ended'][] = [];
+  const ended: TurnEndContext[] = [];
   const unlisten = t.watchPush('turn.stream', (event) => {
     const { part, delta, index } = event as { part?: Part; delta?: string; index: number };
     if (part?.type === 'text') {
@@ -1276,7 +1276,7 @@ test('a standalone NO_REPLY quietly records the completed turn and read receipts
     }
     if (delta !== undefined) streamed.push(delta);
   });
-  const unlistenEnd = t.host.runtime._listen('turn.ended', (event) => ended.push(event as Events['turn.ended']));
+  const unlistenEnd = onPhase(t.pluginContext, Phase.TURN_ENDED, (event) => { ended.push(event); });
   const input = t.a2a.send({
     topicId: topic.id, from: { kind: 'member', id: sender.id }, targets: [reader.id],
     content: 'FYI，已完成。\n!tool\n!say NO_REPLY',
@@ -1353,10 +1353,20 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
   const member = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
   const cards = t.host.runtime.get('cards');
   t.config.set('settings', 'a2a.autoAllow', false);
-  const after = <K extends 'message.changed' | 'turn.ended'>(name: K, matches: (event: Events[K]) => boolean) => {
-    const event = Promise.withResolvers<Events[K]>();
-    const off = t.host.runtime._listen(name, (value) => {
-      const payload = value as Events[K];
+  const afterMessage = (matches: (event: Events['message.changed']) => boolean) => {
+    const event = Promise.withResolvers<Events['message.changed']>();
+    const off = t.host.runtime._listen('message.changed', (value) => {
+      const payload = value as Events['message.changed'];
+      if (!matches(payload)) return;
+      off();
+      event.resolve(payload);
+    });
+    ctx.after(off);
+    return event.promise;
+  };
+  const afterTurnEnded = (matches: (event: TurnEndContext) => boolean) => {
+    const event = Promise.withResolvers<TurnEndContext>();
+    const off = onPhase(t.pluginContext, Phase.TURN_ENDED, (payload) => {
       if (!matches(payload)) return;
       off();
       event.resolve(payload);
@@ -1369,7 +1379,7 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     const topic = t.topics.create({ title: tail || '空正文' });
     const topicId = topic.id;
     const tool = await memberTool(t, topicId, member);
-    const permissionReady = after('message.changed', ({ message }) => message.topicId === topicId
+    const permissionReady = afterMessage(({ message }) => message.topicId === topicId
       && message.from.id === member.id && message.parts.some((part) => part.type === 'card' && part.ask !== undefined));
     const original = t.say(topicId, `${mention('pat')} 有个问题\n!ask\n!tool\n!say ${tail}`).message;
     const { message: asking } = await permissionReady;
@@ -1393,7 +1403,7 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     const channel = join(topic.dir, 'channel.jsonl');
     const before = readFileSync(channel, 'utf8');
     const ended: unknown[] = [];
-    const settled = after('turn.ended', ({ turn, message, discardedReplyId }) => {
+    const settled = afterTurnEnded(({ turn, message, discardedReplyId }) => {
       if (turn.topicId !== topicId) return false;
       ended.push([turn.replyId, message?.id, discardedReplyId]);
       return turn.id === live.turnId;
@@ -1424,7 +1434,7 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     if (tail) {
       const [choice] = posted.parts;
       assert.ok(choice?.type === 'card' && choice.ask === undefined);
-      const followup = after('turn.ended', ({ turn }) => turn.topicId === topicId && turn.id !== live.turnId);
+      const followup = afterTurnEnded(({ turn }) => turn.topicId === topicId && turn.id !== live.turnId);
       const answered = cards.answer(posted.id, 'owner', { rev: choice.rev, picked: ['1'] });
       const [first, ...steps] = answered.parts;
       assert.ok(first?.type === 'card' && first.state === 'answered');
@@ -1594,10 +1604,13 @@ test('deleting input while an instance starts keeps it out of the turn it is abo
   const t = await testHost(undefined, [{
     name: 'test-delayed-session',
     start(ctx) {
-      ctx.hook('session.init', async () => {
-        starting.resolve();
-        await release.promise;
-        return undefined;
+      ctx.use({
+        phase: Phase.SESSION_INIT,
+        async handle() {
+          starting.resolve();
+          await release.promise;
+        },
+        get: () => ({ title: 'test delayed session' }),
       });
     },
   }]);
@@ -1678,7 +1691,7 @@ test('message tools, prompt references, plans and memory hide the body and attac
   const history = await tool('topic_read', { after: 0 });
   assert.match(history.text, /visible reply/);
   assert.doesNotMatch(history.text, /obsolete clue|hidden-file\.txt|Distinct Author/);
-  const prompt = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_messages_prompt', member: ann, messages: [survivor], addressed: [survivor.id], append: false })).join('\n');
+  const prompt = (await runTurnInit(t.host.runtime, { topicId: topic.id, turnId: 'turn_messages_prompt', member: ann, messages: [survivor], addressed: [survivor.id], append: false })).input.join('\n');
   assert.ok(prompt.includes(`${hidden.id}（已删除）`));
   assert.doesNotMatch(prompt, /obsolete clue|hidden-file\.txt|Distinct Author/);
   const plans = await json<{ sourceDeleted?: boolean; messageSource?: unknown }[]>(t, '/api/plans');

@@ -9,7 +9,8 @@ import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 import type { Events } from '../src/runtime/runtime.ts';
 import * as sdk from '../src/sdk/index.ts';
 import { sessionStore, type KeptSession } from './fixtures/acp-sessions.ts';
-import { checkUsageSummary, mention, testDirectory, testHost, until } from './helpers.ts';
+import type { TurnEndContext } from '../src/sdk/hooks.ts';
+import { checkUsageSummary, mention, onPhase, testDirectory, testHost, until } from './helpers.ts';
 
 const { acpClientPlugin } = await import('@hostlet/adapter-kit');
 const fakeScript = fileURLToPath(new URL('./fake-acp.ts', import.meta.url));
@@ -250,9 +251,12 @@ test('ACP refuses append locally while a permission request is pending and deliv
   const t = await testHost(undefined, [{
     name: 'test-append-probe',
     start(ctx) {
-      ctx.hook('turn.init', ({ append }) => {
-        if (append) attemptedAppend = true;
-        return undefined;
+      ctx.use({
+        phase: sdk.Phase.TURN_INIT,
+        handle({ append }) {
+          if (append) attemptedAppend = true;
+        },
+        get: () => ({ title: 'test append probe' }),
       });
     },
   }]);
@@ -497,8 +501,8 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
   }))]);
   const agent = t.members.save({ name: 'Fake', adapter: 'fake' });
   const topic = t.topics.create({ title: 'Turn outcome' }).id;
-  const finished: Events['turn.ended'][] = [];
-  const off = t.host.runtime._listen('turn.ended', (event) => finished.push(event as Events['turn.ended']));
+  const finished: TurnEndContext[] = [];
+  const off = onPhase(t.pluginContext, sdk.Phase.TURN_ENDED, (event) => { finished.push(event); });
   const cases: readonly (readonly [string, Evidence, 'completed' | 'failed' | 'canceled', string | null, sdk.TurnFailure | undefined])[] = [
     ['!acp-no-usage', reason, 'failed', reason, undefined],
     ['!acp-no-usage', { error: reason, failure: 'session' }, 'failed', reason + '\n宿主已自动封存原会话，重试或继续发送消息将开启新会话。', 'session'],
@@ -521,11 +525,14 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
         await t.a2a.stop(topic, agent.id);
       }
       await until(() => finished.length > count, `${input} to end`);
-      const { turn, message, ...reported } = finished[count]!;
+      const { turn, message, systemPromptParts, inputParts, followUp, ...reported } = finished[count]!;
       assert.equal(turn.status, status, input);
       assert.equal(turn.error, error, input);
       assert.equal(turn.failure, failure, input);
       assert.equal('retryAt' in turn, false, input);
+      assert.equal(Object.isFrozen(systemPromptParts), true, input);
+      assert.equal(Object.isFrozen(inputParts), true, input);
+      assert.equal(typeof followUp, 'function', input);
       assert.deepEqual(message?.terminal, status === 'completed' ? undefined : { status, reason: error }, input);
       assert.deepEqual(reported, {}, input);
     }

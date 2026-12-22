@@ -8,7 +8,8 @@ import { mentions } from 'hostlet/sdk';
 import type { Card, Message, TurnInput } from '../src/core/types.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
-import { mention, testHost, until } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { mention, onPhase, runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -562,12 +563,15 @@ test('a message prepared for append waits if its recipient leaves the topic list
   const t = await testHost(undefined, [{
     name: 'test-prepare-append',
     start(ctx) {
-      ctx.hook('turn.init', async ({ append }) => {
-        if (append) {
-          started.resolve();
-          await release.promise;
-        }
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        async handle({ append }) {
+          if (append) {
+            started.resolve();
+            await release.promise;
+          }
+        },
+        get: () => ({ title: 'test prepare append' }),
       });
     },
   }]);
@@ -730,10 +734,13 @@ test('stopping a turn or disabling its member cancels it while it is still prepa
   const t = await testHost(undefined, [{
     name: 'test-prepare-turn',
     start(ctx) {
-      ctx.hook('turn.init', async () => {
-        preparing++;
-        await release.promise;
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        async handle() {
+          preparing++;
+          await release.promise;
+        },
+        get: () => ({ title: 'test prepare turn' }),
       });
     },
   }]);
@@ -772,10 +779,13 @@ test('stopping a topic without a member stops every running turn in it', async (
   const t = await testHost(undefined, [{
     name: 'test-prepare-topic-stop',
     start(ctx) {
-      ctx.hook('turn.init', async () => {
-        preparing++;
-        await release.promise;
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        async handle() {
+          preparing++;
+          await release.promise;
+        },
+        get: () => ({ title: 'test prepare topic stop' }),
       });
     },
   }]);
@@ -809,12 +819,15 @@ test('stopping a turn during preparation keeps the instance from the previous tu
   const t = await testHost(undefined, [{
     name: 'test-prepare-second-turn',
     start(ctx) {
-      ctx.hook('turn.init', async ({ trigger }) => {
-        if (trigger?.content === '@ann second') {
-          preparing.resolve();
-          await release.promise;
-        }
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        async handle({ trigger }) {
+          if (trigger?.content === '@ann second') {
+            preparing.resolve();
+            await release.promise;
+          }
+        },
+        get: () => ({ title: 'test prepare second turn' }),
       });
     },
   }]);
@@ -1451,12 +1464,15 @@ test('another turn getting an instance does not reclaim an instance that is stil
   const t = await testHost(undefined, [{
     name: 'test-slow-instance',
     start(ctx) {
-      ctx.hook('session.init', async ({ member }) => {
-        if (member.handle === 'ann') {
-          entered.resolve();
-          await release.promise;
-        }
-        return undefined;
+      ctx.use({
+        phase: Phase.SESSION_INIT,
+        async handle({ member }) {
+          if (member.handle === 'ann') {
+            entered.resolve();
+            await release.promise;
+          }
+        },
+        get: () => ({ title: 'test slow instance' }),
       });
     },
   }]);
@@ -1483,10 +1499,13 @@ test('two instances that finish starting together each receive their own turn be
   const t = await testHost(undefined, [{
     name: 'test-concurrent-instance-start',
     start(ctx) {
-      ctx.hook('session.init', async () => {
-        if (++starting === 2) entered.resolve();
-        await release.promise;
-        return undefined;
+      ctx.use({
+        phase: Phase.SESSION_INIT,
+        async handle() {
+          if (++starting === 2) entered.resolve();
+          await release.promise;
+        },
+        get: () => ({ title: 'test concurrent instance start' }),
       });
     },
   }]);
@@ -1601,9 +1620,12 @@ test('channel.send resolves before deferred turn.started listeners and turn.init
       ctx.on('turn.started', ({ turn }) => {
         events.push(`turn.started:${turn.turnId}`);
       });
-      ctx.hook('turn.init', ({ turnId, append }) => {
-        events.push(`turn.init:${append ? 'append' : 'open'}:${turnId}`);
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        handle({ turnId, append }) {
+          events.push(`turn.init:${append ? 'append' : 'open'}:${turnId}`);
+        },
+        get: () => ({ title: 'test send deferral probe' }),
       });
     },
   };
@@ -1644,7 +1666,11 @@ test('canceling a turn before deferred turn.started runs never emits turn.starte
     name: 'cancel-before-emit-probe',
     start(ctx) {
       ctx.on('turn.started', ({ turn }) => events.push(`started:${turn.turnId}`));
-      ctx.on('turn.ended', ({ turn }) => events.push(`ended:${turn.id}`));
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn }) { events.push(`ended:${turn.id}`); },
+        get: () => ({ title: 'test cancel before emit probe' }),
+      });
     },
   };
   const t = await testHost(undefined, [plugin]);
@@ -1711,7 +1737,7 @@ test('directed message lifecycle covers m1~m4, budget split, cross-floor, D3, fa
   lab.config.set('settings', 'a2a.inputBudget', 6000);
 
   const callTool = async (topicId: string, name: string, args: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId, member })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId, member })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...srv.headers },
@@ -1736,8 +1762,7 @@ test('directed message lifecycle covers m1~m4, budget split, cross-floor, D3, fa
     const queue = () => a2a.unread(topicId).filter((x) => x.memberId === memberId).map((x) => label(x.messageId));
     const live = () => a2a.live(topicId).find((x) => x.memberId === memberId);
     const events: { status: string; read: string[]; queue: string[] }[] = [];
-    const off = lab.host.runtime._listen('turn.ended', (payload) => {
-      const { turn } = payload as Events['turn.ended'];
+    const off = onPhase(lab.pluginContext, Phase.TURN_ENDED, ({ turn }) => {
       if (turn.topicId !== topicId) return;
       events.push({ status: turn.status, read: labels(turn.trace?.read ?? []), queue: queue() });
     });
@@ -1870,7 +1895,7 @@ test('claiming default scope strips narration even when other-floor work remains
   const from = { kind: 'member', id: 'owner' } as const;
 
   const mcpCall = async (method: string, params: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member: pat })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId: topic.id, member: pat })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...srv.headers },
@@ -1936,7 +1961,7 @@ test('post_to_topic without replyTo opens a main-line floor with origin link for
   await until(() => cards.pending({ topicId: hub.id }).length === 1, 'pat running in origin floor');
 
   const callTool = async (topicId: string, member: typeof pat, name: string, args: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId, member })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId, member })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...srv.headers },
@@ -2042,7 +2067,7 @@ test('independent relay receipt never hijacks quiet default settlement or gather
   const from = { kind: 'member', id: 'owner' } as const;
 
   const callTool = async (member: typeof ann, name: string, args: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: here.id, member })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId: here.id, member })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...srv.headers },
@@ -2286,7 +2311,7 @@ test('gather completion notice on canceled recipient wakes only the requester wi
   const topic = lab.topics.create({ title: 'gather-cancel' });
   const from = { kind: 'member', id: 'owner' } as const;
   const callTool = async (member: typeof ann, name: string, args: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId: topic.id, member })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
@@ -2364,7 +2389,7 @@ test('targeted gather wakes serialize with ordinary wakes so busy author receive
   const topic = lab.topics.create({ title: 'gather-overlap' });
   const from = { kind: 'member', id: 'owner' } as const;
   const callTool = async (member: typeof ann, name: string, args: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId: topic.id, member })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
@@ -2437,7 +2462,7 @@ test('main-line partial replay keeps original floor anchor and defer hint when o
   const topic = lab.topics.create({ title: 'main-replay' });
   const from = { kind: 'member', id: 'owner' } as const;
   const callTool = async (name: string, args: Record<string, unknown>) => {
-    const srv = (await lab.host.runtime.serial('session.mcp', { topicId: topic.id, member: pat })).flat().find((s) => s.name === 'hostlet')!;
+    const srv = (await runSessionMcp(lab.host.runtime, { topicId: topic.id, member: pat })).find((s) => s.name === 'hostlet')!;
     const res = await fetch(srv.url!, {
       method: 'POST', headers: { 'content-type': 'application/json', ...srv.headers },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),

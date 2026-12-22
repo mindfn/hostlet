@@ -1,4 +1,4 @@
-import type { TurnInit, TurnRecord } from '../core/a2a.ts';
+import type { TurnRecord } from '../core/a2a.ts';
 import type { Op } from '../core/entry.ts';
 import type { Notice } from '../core/notices.ts';
 import type { Locator, ResourceChange, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
@@ -494,8 +494,6 @@ declare module '../runtime/runtime.ts' {
     'skills.dirs': [Record<string, never>, string];
     /** Names at a topic's root that a plugin writes and keeps (`works.json`, `.claude`): storage cleanup never treats them as `other`. */
     'topic.records': [Record<string, never>, string | TopicRecordDecl | readonly (string | TopicRecordDecl)[]];
-    /** Optional whole lines, placed and charged by the prompt's turn.init hook. */
-    'turn.context': [TurnInit, { heading: string; lines: string[]; included?(count: number): void }];
   }
 }
 
@@ -665,19 +663,30 @@ export interface Tools {
   recordEvent(type: string, summary: string): void;
 }
 
+export interface ToolResultNote {
+  readonly text: string;
+  /** Claim check executed immediately before appending to the MCP response. */
+  active?(): boolean;
+  /** Delivery confirmation fired on HTTP response `finish` / `close`. */
+  finished?(sent: boolean): void;
+}
+
+/** Shared context for `tools.result` (preserves active/finished delivery confirmation semantics). */
+export interface ToolResultContext {
+  readonly topicId: string;
+  readonly memberId: string;
+  readonly turnId: string;
+  readonly notes: readonly ToolResultNote[];
+  appendNote(note: ToolResultNote): void;
+}
+
 declare module '../runtime/runtime.ts' {
   interface Services {
     tools: Tools;
   }
-  interface Hooks {
+  interface PipelinePhases {
     /** Optional text appended after a local tool result on the same running turn. */
-    'tools.result': [{ topicId: string; memberId: string; turnId: string }, {
-      text: string;
-      /** Check or claim this contribution immediately before adding it to the result. */
-      active?: () => boolean;
-      /** Whether the response finished writing on the same turn. */
-      finished?: (sent: boolean) => void;
-    }];
+    'tools.result': ToolResultContext;
   }
 }
 

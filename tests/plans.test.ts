@@ -13,7 +13,8 @@ import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.t
 import { planProgress } from '../src/plugins/plans/progress.ts';
 import { directoryDigest, directoryDigestAsync, directoryDigestCached } from '../src/plugins/plans/acceptance.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
-import { pauseTurnInput, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { pauseTurnInput, runSessionInit, runSessionMcp, runTurnInit, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 
@@ -50,7 +51,7 @@ test('the plans page and workbench share search, counted states, lineage and row
 
 /** A member's tool, called at the MCP address the host would hand to its CLI. */
 async function tool(t: Host, topicId: string, memberId: string, server: string, name: string, args: unknown = {}) {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member: t.members.get(memberId)! });
   const { url, headers } = servers.find((s) => s.name === server)!;
   const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
   return ((await res.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text;
@@ -689,8 +690,8 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
   assert.equal((await api(t, 'GET', '/api/plans?closed=true')).body[0].sourceDeleted, true);
   assert.equal((await api(t, 'PATCH', path, { state: 'later', trigger: '' })).body.trigger, undefined);
   assert.deepEqual(await pages(), ['page:' + moved!.id + ':plans']);
-  const prompts = await t.host.runtime.serialBy('session.init', { topicId: home!.id, member: ann });
-  const segment = prompts.find(({ plugin }) => plugin === 'plans')?.value;
+  const prompts = (await runSessionInit(t.host.runtime, { topicId: home!.id, member: ann })).systemPrompt.snapshot();
+  const segment = prompts.find(({ source }) => source === 'plans')?.content;
   assert.ok(segment);
   const lines = segment.split('\n');
   assert.equal(lines.length, 2);
@@ -1252,7 +1253,7 @@ test('the travel review at hop eleven reaches Dex once in its own floor through 
   assert.equal(kept(t, work.id)[0]?.reminder, address.message(work.id, nudge.id));
   assert.ok(t.a2a.unread(work.id).some((item) => item.memberId === dex.id && item.messageId === nudge.id));
   assert.equal(t.inbox('owner').length, 0);
-  t.host.runtime.emit('a2a.handoffBlocked', { id: h.id, sourceTopicId: work.id, topicId: work.id, hold() {} });
+  t.host.runtime.emitPhase(Phase.HANDOFF_BLOCKED, { id: h.id, sourceTopicId: work.id, topicId: work.id, hold() {} });
   assert.equal(nudges().length, 1);
   const home = t.home;
   await t.close(true);
@@ -1855,7 +1856,7 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
   const handoff = t.messages.page(work.id).find((m) => m.content.startsWith('开始做一条规划'))!;
   assert.match(handoff.content, /验收项.*\n.*\[自验·待验\] npm test → run the full suite → all pass/);
-  const turn = (await t.host.runtime.serial('turn.init', { topicId: work.id, turnId: 'turn_plans_prompt', member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  const turn = (await runTurnInit(t.host.runtime, { topicId: work.id, turnId: 'turn_plans_prompt', member: ann, messages: [], append: false, addressed: [] })).input.join('\n');
   assert.match(turn, /「Accepted work」.*还有验收项没通过[\s\S]*\[机主验·待验\] 4170 plans page/);
   const get = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan & { acceptance: { id: string; state: string; checked?: { by: string; host: string } }[] }) => p.id === noted.id);
   const check = (memberId: string, body: Record<string, unknown>) => tool(t, work.id, memberId, 'plans', 'plan_set', { id: noted.id, ...body });
@@ -1873,7 +1874,7 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   const wrongOn = await check(pat.id, { check: { id: member, state: 'passed', on: { host: 'http://127.0.0.1:4366', commit: 'other' } } });
   assert.match(wrongOn, /验收环境与 .* 当前运行版本不符。期望 on 为 \{.*"host"/);
   assert.equal(((await get()).acceptance.find((item: { id: string }) => item.id === member) as { state: string }).state, 'pending', 'a rejected check records nothing');
-  const turnNow = (await t.host.runtime.serial('turn.init', { topicId: work.id, turnId: 'turn_plans_prompt_now', member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  const turnNow = (await runTurnInit(t.host.runtime, { topicId: work.id, turnId: 'turn_plans_prompt_now', member: ann, messages: [], append: false, addressed: [] })).input.join('\n');
   assert.match(turnNow, /\[成员验·待验\] plans page/, 'the turn lists it as not passed');
   await check(pat.id, { check: { id: member, state: 'passed' } });
   const checked = (await get()).acceptance.find((item: { id: string }) => item.id === self)!;
@@ -3070,7 +3071,7 @@ test('the member-facing plan_note and plan_set schemas stay small', async (ctx) 
   ctx.after(() => t.close());
   const topic = t.topics.create({ title: 'x' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(ann.id)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: t.members.get(ann.id)! });
   const { url, headers } = servers.find((s) => s.name === 'plans')!;
   const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
   const { result } = (await res.json()) as { result: { tools: { name: string; inputSchema: unknown }[] } };

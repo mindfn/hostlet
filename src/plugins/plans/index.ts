@@ -3,8 +3,8 @@ import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
-import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
+import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, visibleTo } from 'hostlet/sdk';
+import type { Answered, Caller, ExternalPluginContext, Home, Lang, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
 import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, requestTopic, resolveDeliveryPlace, sharedVisibility, topicAudience, watchPlanProgress, type EscalationAction, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { PatrolStore } from './patrol.ts';
 import { migratePlansV2OnStart } from './migrate.ts';
@@ -2271,30 +2271,48 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       },
     });
 
-    ctx.note('session.init', { title: '规划的基本原则：什么事要记、怎么流转和收口', when: '每段会话开头' });
-    ctx.hook('session.init', ({ topicId }) => {
-      if (!ctx.when('tools')?.available(topicId, 'plans', 'plan_note', 'plan_set')) return;
-      return (i18n.lang() === 'en' ? [
-        'Record deferred work and any change requests you accept from the owner this turn as plans. Link the original message.',
-        'Keep the same plan ID through completion and link the receipt. Ask the owner via a question card when needed. See tool instructions for acceptance.',
-      ] : [
-        '延后要做的事和当轮接下的机主改动请求，带原消息出处登记规划。',
-        '从交办到结项沿用原规划编号。结项附回执；中途等机主自发提问卡，需要验收时查工具说明。',
-      ]).join('\n');
-    }, { order: -20 });
+    const plansSessionHint = (lang: Lang) => (lang === 'en' ? [
+      'Record deferred work and any change requests you accept from the owner this turn as plans. Link the original message.',
+      'Keep the same plan ID through completion and link the receipt. Ask the owner via a question card when needed. See tool instructions for acceptance.',
+    ] : [
+      '延后要做的事和当轮接下的机主改动请求，带原消息出处登记规划。',
+      '从交办到结项沿用原规划编号。结项附回执；中途等机主自发提问卡，需要验收时查工具说明。',
+    ]).join('\n');
+    ctx.use({
+      phase: Phase.SESSION_INIT,
+      order: -20,
+      handle(sessionCtx) {
+        if (!ctx.when('tools')?.available(sessionCtx.topicId, 'plans', 'plan_note', 'plan_set')) return;
+        sessionCtx.systemPrompt.append(plansSessionHint(sessionCtx.lang));
+      },
+      get: () => ({
+        title: '规划的基本原则：什么事要记、怎么流转和收口',
+        when: '每段会话开头',
+        content: plansSessionHint(i18n.lang()),
+      }),
+    });
     // Each turn of a member on a plan it follows here lists the acceptance items not passed yet.
-    ctx.hook('turn.init', ({ topicId, member, append }) => {
-      if (append) return undefined;
-      const activePlans = () => ledger.forTopic(topicId)
-        .filter(({ topic: home, plan }) => home.archivedAt === null && plan.state === 'doing' && plan.at === topicId && assigneeOf(plan) === member.id)
-        .map(({ plan }) => plan);
-      let mine = activePlans();
-      if (mine.some((plan) => hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) mine = activePlans();
-      const lines = mine.flatMap((plan) => {
-        const open = unmet(plan.acceptance, running);
-        return open.length ? [`「${plan.title}」（${plan.id}）还有验收项没通过：`, ...open.map((item) => `- ${acceptanceLine(item, running)}`)] : [];
-      });
-      return lines.length ? lines.join('\n') : undefined;
+    ctx.use({
+      phase: Phase.TURN_INIT,
+      order: 10,
+      handle(turnCtx) {
+        const { topicId, member, append } = turnCtx;
+        if (append) return;
+        const activePlans = () => ledger.forTopic(topicId)
+          .filter(({ topic: home, plan }) => home.archivedAt === null && plan.state === 'doing' && plan.at === topicId && assigneeOf(plan) === member.id)
+          .map(({ plan }) => plan);
+        let mine = activePlans();
+        if (mine.some((plan) => hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) mine = activePlans();
+        const lines = mine.flatMap((plan) => {
+          const open = unmet(plan.acceptance, running);
+          return open.length ? [`「${plan.title}」（${plan.id}）还有验收项没通过：`, ...open.map((item) => `- ${acceptanceLine(item, running)}`)] : [];
+        });
+        if (lines.length) turnCtx.input.append(lines.join('\n'));
+      },
+      get: () => ({
+        title: '提醒跟进成员当前规划尚未通过的验收项',
+        when: '本主题存在由该成员跟进、状态为在做且含未过验收项的规划时',
+      }),
     });
 
     // ── for topic context and memory ───────────────────────────────────────
@@ -2324,45 +2342,53 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         closedCount: closed.length,
       };
     };
-    ctx.note('topic.context', { title: '② 我名下未挂起的未了结规划（附在等谁）；③ 其余未了结规划，及已了结规划的数量提示', when: '成员查看主题说明或进入主题首轮时；② 只在首轮（已了结规划明细按需用 plan_list(closed: true) 查）' });
-    ctx.hook('topic.context', ({ topicId, member, opening }) => {
-      const entries = entriesFor(topicId, member?.id, false);
-      if (!entries) return undefined;
-      const me = opening === true ? member?.id : undefined;
-      const mine = entries.open.filter((row) => me && row.assignee === me);
-      const rest = entries.open.filter((row) => !mine.includes(row));
-      const clip = (text: string, max: number) => {
-        const compact = text.replace(/\s+/g, ' ').trim();
-        const chars = [...compact];
-        return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : compact;
-      };
-      const line = (row: typeof rest[number]) => `- ${clip(row.title, 120)}（${row.id}）：${row.sub}`;
-      const notes = [
-        ...(mine.length ? [`另有我名下 ${mine.length} 条见接手点`] : []),
-        ...(entries.closedCount ? [`已了结的规划：${entries.closedCount} 条（需要时用 plan_list(topic: "${topicId}", closed: true) 查看）`] : []),
-      ];
-      return [
-        ...(mine.length ? [{
-          section: 'pickup' as const, title: '我名下的规划', keep: true, more: `用 plan_list(topic: "${topicId}") 查看`,
-          lines: mine.map((row) => {
-            if (!row.waiting) return line(row);
-            const targetText = isExternalWaiting(row.waiting)
-              ? `外部条件（${row.waiting.check.label || row.waiting.check.op}）`
-              : nameOf(row.waiting.on);
-            return `${line(row)}　· 在等 ${targetText}：${clip(row.waiting.why, 160)}`;
-          }),
-          compact: mine.map((row) => {
-            const targetText = !row.waiting ? ''
-              : isExternalWaiting(row.waiting)
-                ? `外部条件(${clip(row.waiting.check.label || row.waiting.check.op, 20)})`
+    ctx.use({
+      phase: Phase.TOPIC_CONTEXT,
+      order: 0,
+      handle(topicCtx) {
+        const { topicId, member, opening } = topicCtx;
+        const entries = entriesFor(topicId, member?.id, false);
+        if (!entries) return;
+        const me = opening ? member?.id : undefined;
+        const mine = entries.open.filter((row) => me && row.assignee === me);
+        const rest = entries.open.filter((row) => !mine.includes(row));
+        const clip = (text: string, max: number) => {
+          const compact = text.replace(/\s+/g, ' ').trim();
+          const chars = [...compact];
+          return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : compact;
+        };
+        const line = (row: typeof rest[number]) => `- ${clip(row.title, 120)}（${row.id}）：${row.sub}`;
+        const notes = [
+          ...(mine.length ? [`另有我名下 ${mine.length} 条见接手点`] : []),
+          ...(entries.closedCount ? [`已了结的规划：${entries.closedCount} 条（需要时用 plan_list(topic: "${topicId}", closed: true) 查看）`] : []),
+        ];
+        topicCtx.appendBlock([
+          ...(mine.length ? [{
+            section: 'pickup' as const, title: '我名下的规划', keep: true, more: `用 plan_list(topic: "${topicId}") 查看`,
+            lines: mine.map((row) => {
+              if (!row.waiting) return line(row);
+              const targetText = isExternalWaiting(row.waiting)
+                ? `外部条件（${row.waiting.check.label || row.waiting.check.op}）`
                 : nameOf(row.waiting.on);
-            const wait = row.waiting ? `　· 在等 ${targetText}${row.waiting.why.trim() ? `：${clip(row.waiting.why, 24)}` : ''}` : '';
-            return `- ${row.id}${wait}　· ${clip(row.title, 24)}`;
-          }),
-        }] : []),
-        ...(rest.length || !mine.length ? [{ section: 'topic' as const, title: '规划', lines: rest.map(line), more: `用 plan_list(topic: "${topicId}") 查看` }] : []),
-        ...(notes.length ? [{ section: 'topic' as const, lines: notes, keep: true, more: `用 plan_list(topic: "${topicId}", closed: true) 查看` }] : []),
-      ];
+              return `${line(row)}　· 在等 ${targetText}：${clip(row.waiting.why, 160)}`;
+            }),
+            compact: mine.map((row) => {
+              const targetText = !row.waiting ? ''
+                : isExternalWaiting(row.waiting)
+                  ? `外部条件(${clip(row.waiting.check.label || row.waiting.check.op, 20)})`
+                  : nameOf(row.waiting.on);
+              const wait = row.waiting ? `　· 在等 ${targetText}${row.waiting.why.trim() ? `：${clip(row.waiting.why, 24)}` : ''}` : '';
+              return `- ${row.id}${wait}　· ${clip(row.title, 24)}`;
+            }),
+          }] : []),
+          ...(rest.length || !mine.length ? [{ section: 'topic' as const, title: '规划', lines: rest.map(line), more: `用 plan_list(topic: "${topicId}") 查看` }] : []),
+          ...(notes.length ? [{ section: 'topic' as const, lines: notes, keep: true, more: `用 plan_list(topic: "${topicId}", closed: true) 查看` }] : []),
+        ]);
+      },
+      get: () => ({
+        title: '② 我名下未挂起的未了结规划（附在等谁）；③ 其余未了结规划，及已了结规划的数量提示',
+        when: '成员查看主题说明或进入主题首轮时；② 只在首轮（已了结规划明细按需用 plan_list(closed: true) 查）',
+      }),
     });
     ctx.hook('memory.sources', () => ({
       event: 'plans.changed' as const,
@@ -2924,9 +2950,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return true;
     };
     if (!hostHome.checkOnly) {
-      ctx.on('a2a.handoffBlocked', (event) => {
-        if (observeBlocked(event)) event.hold();
-        else heldHandoffs.delete(event.id);
+      ctx.use({
+        phase: Phase.HANDOFF_BLOCKED,
+        handle(event) {
+          if (observeBlocked(event)) event.hold();
+          else heldHandoffs.delete(event.id);
+        },
+        get: () => ({
+          title: '接管被接力深度拦住的规划等待交办并跟进恢复',
+          when: '规划在等待受阻交办的对应成员时',
+        }),
       });
       ctx.on('plans.changed', () => {
         for (const held of heldHandoffs.values()) {

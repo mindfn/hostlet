@@ -15,7 +15,7 @@ import {
 } from '../src/plugins/tools/token.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { assertPrivateFile } from './file-permissions.ts';
-import { mention, plainFetch, testDirectory, testHost, until } from './helpers.ts';
+import { mention, plainFetch, runSessionMcp, testDirectory, testHost, until } from './helpers.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -116,7 +116,7 @@ test('persistent MCP tokens survive host restart and key rotation while enforcin
   const topic = t.topics.create({ title: 'Persistent MCP' });
   const getHeaders = async (host: typeof t) => {
     const member = host.members.get(ann.id)!;
-    const servers = (await host.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat();
+    const servers = await runSessionMcp(host.host.runtime, { topicId: topic.id, member });
     return servers.find((s) => s.name === 'hostlet')!.headers!;
   };
   const mcpPost = (host: typeof t, server: string, headers: Record<string, string>, body: unknown) =>

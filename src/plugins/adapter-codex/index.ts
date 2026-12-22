@@ -6,7 +6,7 @@ import {
   keyedModel, keyedOptions, modelWindowFill, homebrewUpgrade, npmUpgrade, windowTokens, RpcFailure, startRpc, stopRpc,
   type ClientSetup, type ClientSetupController, type RpcPeer,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, HttpError, onPath, SessionGoneError, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, Phase, SessionGoneError, startChild } from 'hostlet/sdk';
 import type {
   Adapter, ApiKey, AskOption, ClientSession, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
   ConfigField, Plugin, QuotaContext, QuotaWindow, TurnInput, Usage,
@@ -767,8 +767,16 @@ export const codexAdapterPlugin: Plugin = {
   start(ctx) {
     ctx.implement('adapter', { name: 'codex', adapter: codexAdapter });
     // An older adapter may have fingerprinted the current text without ever delivering it on resume.
-    ctx.note('session.input', { title: 'Codex 续接时写入宿主说明的方式', when: '投递方式变化时，在原会话补发当前说明' });
-    ctx.hook('session.input', ({ member }) => member.adapter === 'codex' ? { prompt: RESUME_INSTRUCTIONS_METHOD } : undefined);
+    ctx.use({
+      phase: Phase.SESSION_INPUT,
+      handle(sessionCtx) {
+        if (sessionCtx.member.adapter === 'codex') sessionCtx.addFingerprint('prompt', RESUME_INSTRUCTIONS_METHOD);
+      },
+      get: () => ({
+        title: 'Codex 续接时写入宿主说明的方式',
+        when: '投递方式变化时，在原会话补发当前说明',
+      }),
+    });
   },
 };
 

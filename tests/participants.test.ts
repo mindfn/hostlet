@@ -7,7 +7,8 @@ import type { TurnRecord } from '../src/core/a2a.ts';
 import { OWNER_ID } from '../src/core/members.ts';
 import type { Adapter, InstanceContext } from '../src/core/types.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { mention, testHost, until } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { mention, runSessionMcp, testHost, until } from './helpers.ts';
 
 type TestHost = Awaited<ReturnType<typeof testHost>>;
 const owner = { kind: 'member', id: OWNER_ID } as const;
@@ -88,7 +89,7 @@ test('only work in the topic establishes participation, including for cross-topi
   t.messages.publish({ topicId: there.id, from: { kind: 'system', id: 'host' }, content: 'a system message' });
   assert.deepEqual(await participants(t, there.id), []);
 
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: here.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: here.id, member: ann });
   const { url, headers } = servers.find((server) => server.name === 'hostlet')!;
   const response = await fetch(url!, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers },
@@ -439,12 +440,15 @@ test('preparing turns align with session counts across sessionId and withoutSess
   const blocker: Plugin = {
     name: 'pause-turn-init-test',
     start(ctx) {
-      ctx.hook('turn.init', async () => {
-        if (!holdNext) return '';
-        holdNext = false;
-        paused?.();
-        await new Promise<void>((resolve) => { release = resolve; });
-        return '';
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        async handle() {
+          if (!holdNext) return;
+          holdNext = false;
+          paused?.();
+          await new Promise<void>((resolve) => { release = resolve; });
+        },
+        get: () => ({ title: 'test pause turn init' }),
       });
     },
   };

@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { address, errorText, hasContent, ljoin, log, ltext, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
+import { address, errorText, hasContent, ljoin, log, ltext, OWNER_ID, Phase, readJson, writeDocuments } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Message, NoticeAction, Plugin } from 'hostlet/sdk';
 import { networkReachable, parseEndpoints, type ProbeInput } from './probe.ts';
 
@@ -427,44 +427,46 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       }));
 
       if (home.checkOnly) return;
-      ctx.note('turn.ended', {
-        title: '回合失败后探测网络，断网时汇总等待项，恢复后原位重试',
-        when: '成员回合以失败结束时',
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn, message, discardedReplyId }) {
+          if (stopped) return;
+          if (turn.status === 'completed') {
+            forget(turn.replyId, true);
+            return;
+          }
+          if (turn.status !== 'failed' || !message || message.seq === null || discardedReplyId) return;
+          const located = history.locate(turn.topicId, turn.replyId);
+          const floorSeq = located.status === 'ok' ? located.floorSeq : message.seq;
+          const item: Failure = {
+            topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
+            failedAt: turn.endedAt ?? Date.now(), reason: turn.error,
+            ...(typeof floorSeq === 'number' ? { afterSeq: floorSeq } : {}),
+          };
+          if (!current(item)) {
+            abandon(item);
+            return;
+          }
+          const eligible = mayRetry(item.replyId);
+          if (outage && eligible) {
+            if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
+            pending.set(item.replyId, item);
+            persistPending();
+            return;
+          }
+          if (eligible) {
+            candidates.set(item.replyId, item);
+            save();
+          } else {
+            abandon(item);
+          }
+          if (detects && (eligible || maxRetries === 0) && !dispatching) background(check());
+        },
+        get: () => ({
+          title: '回合失败后探测网络，断网时汇总等待项，恢复后原位重试',
+          when: '成员回合以失败结束时',
+        }),
       });
-      ctx.on('turn.ended', ({ turn, message, discardedReplyId }) => {
-        if (stopped) return;
-        if (turn.status === 'completed') {
-          forget(turn.replyId, true);
-          return;
-        }
-        if (turn.status !== 'failed' || !message || message.seq === null || discardedReplyId) return;
-        const located = history.locate(turn.topicId, turn.replyId);
-        const floorSeq = located.status === 'ok' ? located.floorSeq : message.seq;
-        const item: Failure = {
-          topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
-          failedAt: turn.endedAt ?? Date.now(), reason: turn.error,
-          ...(typeof floorSeq === 'number' ? { afterSeq: floorSeq } : {}),
-        };
-        if (!current(item)) {
-          abandon(item);
-          return;
-        }
-        const eligible = mayRetry(item.replyId);
-        if (outage && eligible) {
-          if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
-          pending.set(item.replyId, item);
-          persistPending();
-          return;
-        }
-        if (eligible) {
-          candidates.set(item.replyId, item);
-          save();
-        } else {
-          abandon(item);
-        }
-        if (detects && (eligible || maxRetries === 0) && !dispatching) background(check());
-      });
-      ctx.note('notice.dismissed', { title: '机主删除或清空断网汇总卡时持久化忽略状态，不再随轮询、重载或重启复活', when: '通知是断网汇总卡时' });
       ctx.on('notice.dismissed', ({ notices: dismissed }) => {
         if (dismissed.some((notice) => notice.key === outageKey) && !outageDismissed) {
           outageDismissed = true;

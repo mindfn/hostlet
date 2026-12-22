@@ -12,7 +12,8 @@ import type { LiveTurn, QueuedRetry, TurnRecord, Unread } from '../src/core/a2a.
 import type { InstanceContext, Message, Part, TurnInput } from '../src/core/types.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { checkUsageSummary, mention, testHost, until } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { checkUsageSummary, mention, onPhase, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 const owner = { kind: 'member', id: 'owner' } as const;
@@ -53,7 +54,7 @@ test('a failed mixed batch retains both items and a partial replay never repeats
   const { a2a, messages } = lab;
   const pending = () => a2a.pending({ topicId, memberId: member.id }).map(({ messageId }) => messageId);
   const ended: string[][] = [];
-  lab.host.runtime._listen('turn.ended', () => { ended.push(pending()); });
+  onPhase(lab.pluginContext, Phase.TURN_ENDED, () => { ended.push(pending()); });
   const send = (content: string, replyTo?: string) => a2a.send({ topicId, from: owner, content, replyTo, targets: replyTo ? [member.id] : [] }).message;
   a2a.hold(true);
   const a = send('floor A'), b = send('floor B');
@@ -253,10 +254,14 @@ test('before dispatch, retry replays all the original read messages in order', a
   const t = await testHost(undefined, [{
     name: 'fail-once-before-dispatch',
     start(ctx) {
-      ctx.hook('turn.init', () => {
-        if (!fail) return undefined;
-        fail = false;
-        throw new Error('failed before the instance was called');
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        handle() {
+          if (!fail) return;
+          fail = false;
+          throw new Error('failed before the instance was called');
+        },
+        get: () => ({ title: 'test fail once before dispatch' }),
       });
     },
   }]);
@@ -1038,8 +1043,13 @@ test('an unexpected host exit resumes turns in place with their saved output and
     const host = await startHost(['--home', process.argv[1]], [echoAdapterPlugin, {
       name: 'pause-before-dispatch',
       start(ctx) {
-        ctx.hook('turn.init', ({ messages }) =>
-          messages.some((m) => m.content === '@ann UNSENT REQUEST') ? new Promise(() => {}) : undefined);
+        ctx.use({
+          phase: 'turn.init',
+          handle({ messages }) {
+            return messages.some((m) => m.content === '@ann UNSENT REQUEST') ? new Promise(() => {}) : undefined;
+          },
+          get: () => ({ title: 'test pause before dispatch' }),
+        });
       },
     }]);
     if (host.problems.length) throw new Error(host.problems.join('\\n'));

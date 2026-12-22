@@ -1124,7 +1124,6 @@ export const messagesPlugin: Plugin = {
         }));
       },
     };
-    ctx.point('message.appended', { title: '消息进入 channel', group: '每一轮', about: '任何一条消息（人说的、成员的回复、插件发的）落进 channel 的那一刻。', order: 40 });
     ctx.provide('messages', messages);
 
     const entry = ctx.get('entry');

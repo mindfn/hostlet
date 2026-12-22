@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  archivePath, ArgsError, array, defaultI18n, HttpError, linkDirectory, ltext, object, readJson, renamePathSync,
+  archivePath, ArgsError, array, defaultI18n, HttpError, linkDirectory, ltext, object, Phase, readJson, renamePathSync,
   sourceChoiceOf, sourceChoices, writeJson,
 } from 'hostlet/sdk';
 import type {
@@ -226,22 +226,30 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const active = all.filter((skill) => topics.uses(topic.id, `skill:${skill.name}`, skill.enabled));
         return { all, active, conflicts, followed, decisions };
       };
-      ctx.hook('topic.caps', async ({ topicId }) => {
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return [];
-        const locations = await dirs(topicId);
-        const available = scanDirectories(locations.filter(({ plugin }) => topics.pluginEnabled(topicId, plugin)));
-        const availableNames = new Set(available.map(({ nearest }) => nearest.name));
-        const blocked = scanDirectories(locations).filter(({ nearest }) => !availableNames.has(nearest.name));
-        return [...forTopic(topic, available).all, ...forTopic(topic, blocked).all].map((s) => ({
-          id: `skill:${s.name}`, title: s.name, group: 'Skill', default: s.enabled,
-          about: [from(s, topicId), s.hides ? `盖住了${s.hides}同名的那个` : ''].filter(Boolean).reduce((text, more) => `${text}（${more}）`, s.description),
-          ...(s.labels ? { labels: s.labels } : {}),
-          ...(!topics.pluginEnabled(topicId, s.plugin) ? {
-            blockedByPlugin: true,
-            enable: { op: 'topics.cap_set', args: { id: `plugin:${s.plugin}`, on: true } },
-          } : {}),
-        }));
+      ctx.use({
+        phase: Phase.TOPIC_CAPS,
+        order: -10,
+        async handle(capsCtx) {
+          const topic = topics.get(capsCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          const locations = await dirs(capsCtx.topicId);
+          const available = scanDirectories(locations.filter(({ plugin }) => topics.pluginEnabled(capsCtx.topicId, plugin)));
+          const availableNames = new Set(available.map(({ nearest }) => nearest.name));
+          const blocked = scanDirectories(locations).filter(({ nearest }) => !availableNames.has(nearest.name));
+          capsCtx.addCaps([...forTopic(topic, available).all, ...forTopic(topic, blocked).all].map((s) => ({
+            id: `skill:${s.name}`, title: s.name, group: 'Skill', default: s.enabled,
+            about: [from(s, capsCtx.topicId), s.hides ? `盖住了${s.hides}同名的那个` : ''].filter(Boolean).reduce((text, more) => `${text}（${more}）`, s.description),
+            ...(s.labels ? { labels: s.labels } : {}),
+            ...(!topics.pluginEnabled(capsCtx.topicId, s.plugin) ? {
+              blockedByPlugin: true,
+              enable: { op: 'topics.cap_set', args: { id: `plugin:${s.plugin}`, on: true } },
+            } : {}),
+          })));
+        },
+        get: () => ({
+          title: '本主题可见的 Skill 开关清单',
+          when: '查询主题可用能力时',
+        }),
       });
       const placeOf = (adapter: string) => instances.adapters().find((a) => a.name === adapter)?.adapter.skillsDir;
       const clientEntries = (topic: Topic, place: string) => {
@@ -365,47 +373,73 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         section: 'topic' as const, title: '可以用的 skill（要用哪个，先用 hostlet 的 skill_read 读它的全文再照着做；后续新增可用 skills.list 查看）',
         lines: on.map((s) => `- ${s.name}：${s.description}`), more: '用 host_invoke 调 skills.list 查看',
       } : undefined;
-      ctx.note('topic.context', { title: '未声明客户端原生 Skill 目录时，在开场主题上下文提供可用 Skill 清单', when: '新会话首轮（纯只读）' });
-      ctx.hook('topic.context', async ({ topicId, member, opening }) => {
-        if (opening !== true || !member || placeOf(member.adapter)) return undefined;
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return undefined;
-        const { active } = await inspectSkills(topic);
-        return openingText(active);
+      ctx.use({
+        phase: Phase.TOPIC_CONTEXT,
+        order: 30,
+        async handle(topicCtx) {
+          if (!topicCtx.opening || !topicCtx.member || placeOf(topicCtx.member.adapter)) return;
+          const topic = topics.get(topicCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          const { active } = await inspectSkills(topic);
+          const block = openingText(active);
+          if (block) topicCtx.appendBlock(block);
+        },
+        get: () => ({
+          title: '未声明客户端原生 Skill 目录时，在开场主题上下文提供可用 Skill 清单',
+          when: '新会话首轮（纯只读）',
+        }),
       });
-      ctx.note('session.input', { title: '客户端原生 Skill 来源、版本与目录链接状态的只读指纹', when: '适配器声明原生 Skill 目录时（纯只读，参与 tools 维度刷新）' });
-      ctx.hook('session.input', async ({ topicId, member }) => {
-        const place = placeOf(member.adapter);
-        if (!place) return undefined;
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return undefined;
-        const { signature } = await inspectSkills(topic, place);
-        return signature ? { tools: signature } : undefined;
+      ctx.use({
+        phase: Phase.SESSION_INPUT,
+        async handle(sessionCtx) {
+          const place = placeOf(sessionCtx.member.adapter);
+          if (!place) return;
+          const topic = topics.get(sessionCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          const { signature } = await inspectSkills(topic, place);
+          if (signature) sessionCtx.addFingerprint('tools', signature);
+        },
+        get: () => ({
+          title: '客户端原生 Skill 来源、版本与目录链接状态的只读指纹',
+          when: '适配器声明原生 Skill 目录时（纯只读，参与 tools 维度刷新）',
+        }),
       });
-      ctx.note('session.prepare', { title: '同步客户端原生 Skill 目录符号链接并核对同名来源卡', when: '仅在真正拉起或重启实例前执行，只写主题目录' });
-      ctx.hook('session.prepare', async ({ topicId, member }) => {
-        const place = placeOf(member.adapter);
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return;
-        const { plan } = await inspectSkills(topic, place);
-        await sources.refresh(topic);
-        if (place && plan) {
-          try {
-            for (const name of plan.drop) unlinkSync(join(plan.dir, name));
-            if (plan.add.length) mkdirSync(plan.dir, { recursive: true });
-            for (const [name, source] of plan.add) linkDirectory(source, join(plan.dir, name));
-          } catch (problem) {
-            ctx.runtime.onError('skills: linking into the topic folder', problem);
+      ctx.use({
+        phase: Phase.SESSION_PREPARE,
+        async handle(sessionCtx) {
+          const place = placeOf(sessionCtx.member.adapter);
+          const topic = topics.get(sessionCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          const { plan } = await inspectSkills(topic, place);
+          await sources.refresh(topic);
+          if (place && plan) {
+            try {
+              for (const name of plan.drop) unlinkSync(join(plan.dir, name));
+              if (plan.add.length) mkdirSync(plan.dir, { recursive: true });
+              for (const [name, source] of plan.add) linkDirectory(source, join(plan.dir, name));
+            } catch (problem) {
+              ctx.runtime.onError('skills: linking into the topic folder', problem);
+            }
           }
-        }
+        },
+        get: () => ({
+          title: '同步客户端原生 Skill 目录符号链接并核对同名来源卡',
+          when: '仅在真正拉起或重启实例前执行，只写主题目录',
+        }),
       });
-      ctx.note('turn.init', { title: '核对被本地覆盖的上游 Skill 同名版本卡', when: '主题开始新回合时（不改变回合文本，不碰工作目录软链）' });
-      ctx.hook('turn.init', async ({ topicId, append }) => {
-        if (append) return undefined;
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return undefined;
-        await sources.refresh(topic);
-        return undefined;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        order: -50,
+        async handle(turnCtx) {
+          if (turnCtx.append) return;
+          const topic = topics.get(turnCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          await sources.refresh(topic);
+        },
+        get: () => ({
+          title: '核对被本地覆盖的上游 Skill 同名版本卡',
+          when: '主题开始新回合时（不改变回合文本，不碰工作目录软链）',
+        }),
       });
       ctx.when('tools', (tools) => tools.register('hostlet', {
         name: 'skill_read',

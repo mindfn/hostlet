@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
-import { testHost } from './helpers.ts';
+import { runSessionMcp, testHost } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -23,7 +23,7 @@ const quotaAdapterPlugin: Plugin = {
 
 async function hostletTool(t: T, topicId: string, memberId: string) {
   const member = t.members.get(memberId)!;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const { url, headers } = servers.find((server) => server.name === 'hostlet')!;
   return async (name: string, args: unknown = {}) => {
     const res = await fetch(url!, {

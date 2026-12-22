@@ -8,7 +8,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, test } from 'node:test';
 import { check } from '../src/core/ops.ts';
 import type { McpServer, Message } from '../src/core/types.ts';
-import type { Events } from '../src/runtime/runtime.ts';
 import type { Transport } from '../src/sdk/transport.ts';
 import { installSdkMemoryAndBridge, installSdkSamples } from './fixtures/sdk-samples.ts';
 
@@ -251,8 +250,16 @@ test('the built SDK serves its public contract over HTTP and in process, with us
         writeFileSync(join(localDir, 'SKILL.md'), local);
 
         for (const [topic, expected] of [[ordinary, bundled], [customized, local]] as const) {
-          const servers = (await host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat();
-          const result = await callTool(servers.find((one) => one.name === 'hostlet'), 'skill_read', { name });
+          const mcpServers: McpServer[] = [];
+          await host.runtime.runPipeline('session.mcp', {
+            topicId: topic.id, topic, member: ann, lang: 'zh',
+            systemPrompt: undefined as never,
+            get mcpServers() { return mcpServers; },
+            addMcpServers(items: readonly McpServer[]) { mcpServers.push(...items); },
+            extraFingerprints: { prompt: [], tools: [], model: [], options: [] },
+            addFingerprint() {},
+          });
+          const result = await callTool(mcpServers.find((one) => one.name === 'hostlet'), 'skill_read', { name });
           assert.deepEqual(result, { content: [{ type: 'text', text: expected }] }, `${topic.title} (${name})`);
         }
       }
@@ -304,7 +311,15 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       const { paths } = await call<{ paths: Record<string, string> }>('host.status');
       assert.equal(paths.codeRoot, project);
       assert.equal(paths.codeMode, 'package');
-      const prompt = (await host.runtime.serial('session.init', { topicId: id, member: ann }))[0]!;
+      const sdkBuilt = await import(pathToFileURL(join(project, 'dist', 'sdk', 'index.js')).href) as { createPartsList(): import('../src/sdk/hooks.ts').PartsList };
+      const topicObj = host.runtime.get('topics').get(id)!;
+      const systemPrompt = sdkBuilt.createPartsList();
+      await host.runtime.runPipeline('session.init', {
+        topicId: id, topic: topicObj, member: ann, lang: 'zh', systemPrompt,
+        mcpServers: [], addMcpServers() {},
+        extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
+      });
+      const prompt = systemPrompt.join('\n\n');
       assert.ok(prompt.includes(`| host ${project} (package) home ${paths.home} logs ${paths.hostLog}`));
 
       const posted = await call<{ message: { id: string; from: object }; targets: string[]; open: string }>('channel.send', {
@@ -425,8 +440,27 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
   assert.equal(plugins.get(memory.name), 'started');
   assert.equal(plugins.get(bridge.name), 'started');
   const member = host.runtime.get('members').save({ name: 'Tester', handle: 'tester', adapter: 'echo' });
-  const servers = async (topicId: string) => (await host.runtime.serial('session.mcp', { topicId, member })).flat();
-  const opening = async (topicId: string) => (await host.runtime.serial('session.init', { topicId, member })).join('\n');
+  const sdkBuilt = await import(pathToFileURL(join(project, 'dist', 'sdk', 'index.js')).href) as { createPartsList(): import('../src/sdk/hooks.ts').PartsList };
+  const servers = async (topicId: string) => {
+    const topic = host.runtime.get('topics').get(topicId)!;
+    const mcpServers: McpServer[] = [];
+    await host.runtime.runPipeline('session.mcp', {
+      topicId, topic, member, lang: 'zh', systemPrompt: sdkBuilt.createPartsList(),
+      get mcpServers() { return mcpServers; }, addMcpServers(items: readonly McpServer[]) { mcpServers.push(...items); },
+      extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
+    });
+    return mcpServers;
+  };
+  const opening = async (topicId: string) => {
+    const topic = host.runtime.get('topics').get(topicId)!;
+    const systemPrompt = sdkBuilt.createPartsList();
+    await host.runtime.runPipeline('session.init', {
+      topicId, topic, member, lang: 'zh', systemPrompt,
+      mcpServers: [], addMcpServers() {},
+      extraFingerprints: { prompt: [], tools: [], model: [], options: [] }, addFingerprint() {},
+    });
+    return systemPrompt.join('\n');
+  };
   const pdl = async () => Object.fromEntries((await json<(ConsolePdl & { plugin: string })[]>('/api/console/pdl')).map((row) => [row.plugin, row]));
   const skills = async () => (await json<{ skills: { name: string; file: string }[] }>('/api/skills')).skills;
 
@@ -479,9 +513,18 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
     const instance = () => host.runtime.get('instances').list().find((one) => one.topicId === topic.id && one.memberId === member.id);
     const reply = async () => {
       const { promise, resolve } = Promise.withResolvers<Message | undefined>();
-      const unlisten = host.runtime._listen('turn.ended', (event) => {
-        const { turn, message } = event as Events['turn.ended'];
-        if (turn.topicId === topic.id && turn.memberId === member.id) resolve(message);
+      let unlisten: (() => void) | undefined;
+      await host.runtime.load({
+        name: `sdk-turn-observer-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        start(ctx) {
+          unlisten = ctx.use({
+            phase: 'turn.ended',
+            handle({ turn, message }) {
+              if (turn.topicId === topic.id && turn.memberId === member.id) resolve(message);
+            },
+            get: () => ({ title: 'sdk test observer' }),
+          });
+        },
       });
       try {
         a2a.send({
@@ -493,7 +536,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
         assert.equal(message.status, 'completed', message.terminal?.reason ?? undefined);
         return message.content;
       } finally {
-        await unlisten();
+        unlisten?.();
       }
     };
 

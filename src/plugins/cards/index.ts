@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import {
-  address, errorText, HttpError, log, newId, object, OWNER_ID, sendUserFile, visibleInTurn, visibleTo,
+  address, errorText, HttpError, log, newId, object, OWNER_ID, Phase, sendUserFile, visibleInTurn, visibleTo,
 } from 'hostlet/sdk';
 import type {
   Answered, Card, CardAnswer, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
@@ -497,21 +497,31 @@ const cardsPlugin: Plugin = {
       }
     }
 
-    ctx.note('topic.context', { title: '② 和我有关、还没了结的卡片：我发起的待答卡片，邀我会签而我还没签的卡片', when: '新会话首轮' });
-    ctx.hook('topic.context', ({ topicId, member, opening, visibility }) => {
-      if (opening !== true || !member) return undefined;
-      const lines = cards.pending({ topicId }).flatMap((message) => {
-        const card = cardOf(message);
-        if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility)) return [];
-        const at = `#${address.message(topicId, message.id)}`;
-        if (askerOf(message.from, card.by) === member.id) return [`- 我发起的「${card.title}」，等 ${(card.to ?? message.to).map(name).join('、') || '机主'} 答复：${at}`];
-        const quorum = card.quorum;
-        if (quorum?.openedAt !== undefined && !quorum.blocked && quorum.who.includes(member.id) && !card.signs?.some((one) => one.by === member.id)) {
-          return [`- 「${card.title}」邀我会签，还没签（已签 ${card.signs?.length ?? 0}，需 ${quorum.need} 票通过）：${at}`];
+    ctx.use({
+      phase: Phase.TOPIC_CONTEXT,
+      order: 10,
+      handle(topicCtx) {
+        const { topicId, member, opening, visibility } = topicCtx;
+        if (!opening || !member) return;
+        const lines = cards.pending({ topicId }).flatMap((message) => {
+          const card = cardOf(message);
+          if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility)) return [];
+          const at = `#${address.message(topicId, message.id)}`;
+          if (askerOf(message.from, card.by) === member.id) return [`- 我发起的「${card.title}」，等 ${(card.to ?? message.to).map(name).join('、') || '机主'} 答复：${at}`];
+          const quorum = card.quorum;
+          if (quorum?.openedAt !== undefined && !quorum.blocked && quorum.who.includes(member.id) && !card.signs?.some((one) => one.by === member.id)) {
+            return [`- 「${card.title}」邀我会签，还没签（已签 ${card.signs?.length ?? 0}，需 ${quorum.need} 票通过）：${at}`];
+          }
+          return [];
+        });
+        if (lines.length) {
+          topicCtx.appendBlock({ section: 'pickup', title: '和我有关的卡片', lines, more: '用 topic_read 在频道里查看' });
         }
-        return [];
-      });
-      return lines.length ? { section: 'pickup' as const, title: '和我有关的卡片', lines, more: '用 topic_read 在频道里查看' } : undefined;
+      },
+      get: () => ({
+        title: '② 和我有关、还没了结的卡片：我发起的待答卡片，邀我会签而我还没签的卡片',
+        when: '新会话首轮',
+      }),
     });
     const pendingForOwner = (topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => m.to.includes(OWNER_ID) && visibleTo(m.visibility, OWNER_ID));
@@ -555,7 +565,14 @@ const cardsPlugin: Plugin = {
     ctx.on('message.appended', refreshCards);
     ctx.on('message.changed', refreshCards);
     ctx.on('message.deleted', ({ topicId }) => cardsChanged(topicId));
-    ctx.on('turn.ended', ({ turn }) => cardsChanged(turn.topicId));
+    ctx.use({
+      phase: Phase.TURN_ENDED,
+      handle({ turn }) { cardsChanged(turn.topicId); },
+      get: () => ({
+        title: '刷新本主题待答卡片列表与收件箱角标',
+        when: '成员回合结束后',
+      }),
+    });
     ctx.effect(entry.group('cards', '等人答复的选项卡、审批卡和回合里的权限确认'));
     ctx.effect(entry.op({
       name: 'cards.pending',

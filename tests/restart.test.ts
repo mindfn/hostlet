@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import type { Member } from '../src/core/types.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import type { Events } from '../src/runtime/runtime.ts';
-import { mention, pauseTurnInput, testHost, until, writePluginSettings } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { mention, pauseTurnInput, runSessionMcp, testHost, until, writePluginSettings } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -25,7 +26,7 @@ function setup(t: T) {
 }
 
 async function memberOp(t: T, topicId: string, member: Member, name: string, args: Record<string, unknown>) {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const res = await fetch(url!, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers },
@@ -1060,8 +1061,12 @@ test('restart: asked for by a member with its tool, the code is tried first; the
   const back = await testHost(t.home, [{
     name: 'observe-restart-wakeup',
     start(ctx) {
-      ctx.on('turn.ended', ({ turn }) => {
-        if (turn.topicId === topic.id && turn.memberId === ann.id) woke.resolve();
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn }) {
+          if (turn.topicId === topic.id && turn.memberId === ann.id) woke.resolve();
+        },
+        get: () => ({ title: 'test observe restart wakeup' }),
       });
     },
   }]);

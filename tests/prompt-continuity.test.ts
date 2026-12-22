@@ -11,7 +11,7 @@ import * as sdk from '../src/sdk/index.ts';
 import type { AcpClient } from '@hostlet/adapter-kit';
 import type { Adapter, InstanceContext } from '../src/core/types.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { mention, testDirectory, testHost, until } from './helpers.ts';
+import { mention, runSessionMcp, testDirectory, testHost, until } from './helpers.ts';
 
 const fakeScript = fileURLToPath(new URL('./fake-acp.ts', import.meta.url));
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -138,7 +138,7 @@ function fpCount(t: Host, topicId: string, memberId: string, sessionId: string) 
 
 async function hostTool(t: Host, topicId: string, memberId: string, name: string, args: Record<string, unknown>) {
   const member = t.members.get(memberId)!;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const server = servers.find((item) => item.name === 'hostlet')!;
   const response = await fetch(server.url!, {
     method: 'POST', headers: { 'content-type': 'application/json', ...server.headers },

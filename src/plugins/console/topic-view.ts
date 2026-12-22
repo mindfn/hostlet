@@ -3,7 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, readSync, realp
 import type { FSWatcher } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { TextDecoder } from 'node:util';
-import { HttpError, object, openNoFollow, renamePathSync, sendUserFile } from 'hostlet/sdk';
+import { HttpError, object, openNoFollow, Phase, renamePathSync, sendUserFile } from 'hostlet/sdk';
 import type { Ctx, Topic } from 'hostlet/sdk';
 
 const VIEW = 'view.json';
@@ -316,9 +316,16 @@ export function registerTopicViews(ctx: Ctx): void {
     const active = watching.get(topic.id);
     if (active && topic.deletedAt) close(topic.id, active);
   });
-  ctx.on('turn.ended', ({ turn }) => {
-    const active = watching.get(turn.topicId);
-    if (active) refresh(turn.topicId, active);
+  ctx.use({
+    phase: Phase.TURN_ENDED,
+    handle({ turn }) {
+      const active = watching.get(turn.topicId);
+      if (active) refresh(turn.topicId, active);
+    },
+    get: () => ({
+      title: '回合结束后刷新正在查看的主题自定义 PDL 视图数据',
+      when: '有控制台客户端正在打开该主题自定义视图时',
+    }),
   });
 
   ctx.effect(entry.group('topic_view', '主题自己的 PDL 视图和本地数据'));

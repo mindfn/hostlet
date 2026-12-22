@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TurnRecord } from '../src/core/a2a.ts';
-import { mention, testHost, until } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { emitTurnEnded, mention, onPhase, runTurnInit, testHost, until } from './helpers.ts';
 
 async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha summary' }) {
   const t = await testHost();
@@ -16,16 +17,16 @@ async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha su
     const message = t.messages.publish({ topicId: topic.id, from: owner, to: [ann.id], content: `please handle ${++n}` });
     const turnId = `turn-ref-${n}`;
     lastTurnId = turnId;
-    const text = (await t.host.runtime.serial('turn.init', {
+    const text = (await runTurnInit(t.host.runtime, {
       topicId: topic.id, turnId, member: ann, trigger: message, messages: [message], addressed: [message.id],
       append: append ?? false, opening,
-    })).join('\n\n');
+    })).input.join('\n\n');
     return { text, turnId, message };
   };
   const compose = async (opts: { opening?: boolean; append?: boolean } = {}) => (await composeTurn(opts)).text;
   const end = (status: 'completed' | 'failed' | 'canceled' = 'completed', turnId = lastTurnId) => {
     const at = Date.now();
-    t.host.runtime.emit('turn.ended', {
+    emitTurnEnded(t.host.runtime, {
       turn: {
         id: turnId, topicId: topic.id, memberId: ann.id, status, origin: 'host', replyId: 'msg_test',
         inputText: '', model: null, usage: null, error: null, depth: 0, startedAt: at, endedAt: at, dispatchedAt: at, sessionId: null,
@@ -229,13 +230,12 @@ test('an opening confirms the snapshot shown in the scene, not an edit during co
   const { t, refs, topic, compose, end } = await fixture({ Alpha: 'alpha opening race before' });
   t.topics.setSummary(topic.id, 'own opening race before');
   let edited = false;
-  const off = t.host.runtime._listen('hook:topic.context', (payload) => {
-    const { topicId } = payload as { topicId: string };
+  const off = onPhase(t.pluginContext, Phase.TOPIC_CONTEXT, ({ topicId }) => {
     if (topicId !== topic.id || edited) return;
     edited = true;
     t.topics.setSummary(topic.id, 'own opening race after');
     t.topics.setSummary(refs[0]!.id, 'alpha opening race after');
-  });
+  }, 100);
   const opening = await compose({ opening: true });
   off();
   assert.ok(edited, 'the edit happened while topic.context was being composed');
@@ -261,13 +261,12 @@ test('a stale composition of a canceled turn cannot confirm the snapshot of its 
   const gate = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   let first = true;
-  const off = t.host.runtime._listen('hook:topic.context', async (payload) => {
-    const { topicId } = payload as { topicId: string };
+  const off = onPhase(t.pluginContext, Phase.TOPIC_CONTEXT, async ({ topicId }) => {
     if (topicId !== topic.id || !first) return;
     first = false;
     entered.resolve();
     await gate.promise;
-  });
+  }, 100);
   const turns = () => t.a2a.turns(topic.id);
   const record = (messageId: string) => turns().find((turn) => t.messages.stored(turn.replyId, { includeDeleted: true })?.replyTo === messageId);
   const say = (label: string, slow = false) => t.say(topic.id, `${mention('ann')} ${label}\n!say ok\n!slow ${slow ? '600' : '1'}`).message.id;
@@ -400,17 +399,15 @@ test('a canceled opening finishing after its replacement cannot erase the confir
   const drained = Promise.withResolvers<void>();
   let first = true;
   let canceledId = '';
-  const offContext = t.host.runtime._listen('hook:topic.context', async (payload) => {
-    const { topicId } = payload as { topicId: string };
+  const offContext = onPhase(t.pluginContext, Phase.TOPIC_CONTEXT, async ({ topicId }) => {
     if (topicId !== topic.id || !first) return;
     first = false;
     entered.resolve();
     await release.promise;
-  });
-  const offTurn = t.host.runtime._listen('hook:turn.init', (payload) => {
-    const { turnId } = payload as { turnId: string };
+  }, 100);
+  const offTurn = onPhase(t.pluginContext, Phase.TURN_INIT, ({ turnId }) => {
     if (turnId === canceledId) drained.resolve();
-  });
+  }, 100);
   try {
     await http(`/api/topics/${topic.id}/refs`, 'POST', { topicId: linked.id });
     const old = send('old');
@@ -451,13 +448,12 @@ test('a reference whose turn never dispatched leaves no removal notice when with
     const quiet = await deliver('quiet');
     await http(`/api/topics/${topic.id}/refs`, 'POST', { topicId: linked.id });
     let first = true;
-    off = t.host.runtime._listen('hook:turn.init', async (payload) => {
-      const { topicId } = payload as { topicId: string };
+    off = onPhase(t.pluginContext, Phase.TURN_INIT, async ({ topicId }) => {
       if (topicId !== topic.id || !first) return;
       first = false;
       entered.resolve();
       await release.promise;
-    });
+    }, 100);
     const old = send('delta prepared but canceled');
     await entered.promise;
     const canceled = await cancel(old);

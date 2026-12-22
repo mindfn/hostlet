@@ -5,11 +5,16 @@ import { after } from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import type { Ctx, Events, Hooks, Plugin, Runtime } from '../src/runtime/runtime.ts';
+import type { Ctx, Events, LifecyclePhase, LifecyclePhases, Plugin, Runtime } from '../src/runtime/runtime.ts';
 import type { ModelFamilyResolver } from '../src/sdk/contracts.ts';
-import { blockText, contextBlocks } from '../src/sdk/topic-text.ts';
-import type { Adapter } from '../src/core/types.ts';
-import type { TurnRecord } from '../src/core/a2a.ts';
+import { EMPTY_PARTS, Phase } from '../src/sdk/hooks.ts';
+import { blockText } from '../src/sdk/topic-text.ts';
+import type { Adapter, Member, Message } from '../src/core/types.ts';
+import type { Lang } from '../src/core/i18n.ts';
+import type { TurnContextInput, TurnEndContext, TurnRecord } from '../src/core/a2a-types.ts';
+import { createTurnContext } from '../src/core/a2a-types.ts';
+import { createSessionContext } from '../src/core/instances.ts';
+import { createTopicCapsContext, createTopicContext } from '../src/core/topics.ts';
 import type { PluginMember } from '../src/core/members.ts';
 import { inboxFor } from '../src/plugins/inbox/index.ts';
 import { topicParticipants } from '../src/plugins/sessions/participants.ts';
@@ -193,7 +198,7 @@ export async function registerTestNotifier(t: Awaited<ReturnType<typeof testHost
 /** Leave a turn open during an independent send, before giving its input to the adapter. */
 export function pauseTurnInput(t: Awaited<ReturnType<typeof testHost>>) {
   const ready = Promise.withResolvers<void>();
-  const off = t.host.runtime._listen('hook:turn.init', () => ready.promise);
+  const off = onPhase(t.pluginContext, Phase.TURN_INIT, () => ready.promise);
   return () => { off(); ready.resolve(); };
 }
 
@@ -217,7 +222,89 @@ export async function until(check: () => boolean, what: string, timeoutMs = 10_0
   }
 }
 
+export function onPhase<P extends LifecyclePhase>(
+  ctx: Ctx,
+  phase: P,
+  handle: (context: LifecyclePhases[P]) => void | Promise<void>,
+  order?: number,
+) {
+  return ctx.use({ phase, ...(order !== undefined ? { order } : {}), handle, get: () => ({ title: `test ${phase}` }) });
+}
+
+export async function runSessionInit(runtime: Runtime, input: { topicId: string; member: Member; lang?: Lang }) {
+  const topic = runtime.get('topics').get(input.topicId)!;
+  const lang = input.lang ?? (runtime.has('i18n') ? runtime.get('i18n').lang() : 'zh');
+  const ctx = createSessionContext(topic, input.member, lang);
+  await runtime.runPipeline(Phase.SESSION_INIT, ctx);
+  return ctx;
+}
+
+export async function runSessionMcp(runtime: Runtime, input: { topicId: string; member: Member; lang?: Lang }) {
+  const topic = runtime.get('topics').get(input.topicId)!;
+  const lang = input.lang ?? (runtime.has('i18n') ? runtime.get('i18n').lang() : 'zh');
+  const ctx = createSessionContext(topic, input.member, lang);
+  await runtime.runPipeline(Phase.SESSION_MCP, ctx);
+  return [...ctx.mcpServers];
+}
+
+export async function runSessionInput(runtime: Runtime, input: { topicId: string; member: Member; lang?: Lang }) {
+  const topic = runtime.get('topics').get(input.topicId)!;
+  const lang = input.lang ?? (runtime.has('i18n') ? runtime.get('i18n').lang() : 'zh');
+  const ctx = createSessionContext(topic, input.member, lang);
+  await runtime.runPipeline(Phase.SESSION_INPUT, ctx);
+  return ctx.extraFingerprints;
+}
+
+export async function runSessionPrepare(runtime: Runtime, input: { topicId: string; member: Member; lang?: Lang }) {
+  const topic = runtime.get('topics').get(input.topicId)!;
+  const lang = input.lang ?? (runtime.has('i18n') ? runtime.get('i18n').lang() : 'zh');
+  const ctx = createSessionContext(topic, input.member, lang);
+  await runtime.runPipeline(Phase.SESSION_PREPARE, ctx);
+  return ctx;
+}
+
+export async function runTurnInit(runtime: Runtime, input: TurnContextInput) {
+  const topic = input.topic ?? runtime.get('topics').get(input.topicId)!;
+  const ctx = createTurnContext({ ...input, topic });
+  await runtime.runPipeline(Phase.TURN_INIT, ctx);
+  return ctx;
+}
+
+export async function runTurnContext(runtime: Runtime, input: TurnContextInput) {
+  const topic = input.topic ?? runtime.get('topics').get(input.topicId)!;
+  const ctx = createTurnContext({ ...input, topic });
+  await runtime.runPipeline(Phase.TURN_CONTEXT, ctx);
+  return ctx;
+}
+
+export function emitTurnEnded(runtime: Runtime, input: Pick<TurnEndContext, 'turn'> & Partial<Omit<TurnEndContext, 'turn'>>): TurnEndContext {
+  const ctx: TurnEndContext = {
+    turn: input.turn,
+    message: input.message,
+    discardedReplyId: input.discardedReplyId,
+    systemPromptParts: input.systemPromptParts ?? EMPTY_PARTS,
+    inputParts: input.inputParts ?? EMPTY_PARTS,
+    followUp: input.followUp ?? (() => false),
+  };
+  runtime.emitPhase(Phase.TURN_ENDED, ctx);
+  return ctx;
+}
+
+export async function runTopicContext(runtime: Runtime, input: { topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }) {
+  const topic = runtime.get('topics').get(input.topicId)!;
+  const ctx = createTopicContext({ topic, member: input.member, opening: input.opening, floor: input.floor, visibility: input.visibility });
+  await runtime.runPipeline(Phase.TOPIC_CONTEXT, ctx);
+  return ctx;
+}
+
+export async function runTopicCaps(runtime: Runtime, input: { topicId: string; query?: string }) {
+  const topic = runtime.get('topics').get(input.topicId)!;
+  const ctx = createTopicCapsContext(topic, input.query);
+  await runtime.runPipeline(Phase.TOPIC_CAPS, ctx);
+  return [...ctx.caps];
+}
+
 /** What `topic.context` contributors return, each block in words. */
-export async function topicContext(runtime: Runtime, input: Hooks['topic.context'][0]): Promise<string[]> {
-  return contextBlocks(await runtime.serial('topic.context', input)).map((block) => blockText(block));
+export async function topicContext(runtime: Runtime, input: { topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }): Promise<string[]> {
+  return (await runTopicContext(runtime, input)).blocks.map((block) => blockText(block));
 }

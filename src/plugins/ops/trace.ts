@@ -1,4 +1,4 @@
-import { array, HttpError, object } from 'hostlet/sdk';
+import { array, HttpError, object, Phase } from 'hostlet/sdk';
 import type { Ctx } from 'hostlet/sdk';
 import { collector, validId } from './collector.ts';
 import type { RecordedSpan } from './collector.ts';
@@ -66,12 +66,19 @@ export function startTrace(ctx: Ctx, directory: string, settings: OpsSettingsRea
     turn.firstText = true;
     tracing.finish(tracing.begin('turn.first_text', {}, turn.span, turn.span.start));
   });
-  ctx.on('turn.ended', ({ turn }) => {
-    const open = turns.get(turn.id);
-    if (!open) return;
-    turns.delete(turn.id);
-    open.span.attributes.outcome = turn.status;
-    tracing.finish(open.span, turn.status === 'failed', turn.endedAt ?? undefined);
+  ctx.use({
+    phase: Phase.TURN_ENDED,
+    handle({ turn }) {
+      const open = turns.get(turn.id);
+      if (!open) return;
+      turns.delete(turn.id);
+      open.span.attributes.outcome = turn.status;
+      tracing.finish(open.span, turn.status === 'failed', turn.endedAt ?? undefined);
+    },
+    get: () => ({
+      title: '结束本轮执行追踪 span 并记录终态与耗时',
+      when: '开启运行追踪时',
+    }),
   });
 
   ctx.effect(entry.op({

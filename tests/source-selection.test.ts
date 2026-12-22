@@ -9,7 +9,7 @@ import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { sourceChoices } from '../src/sdk/source-choice.ts';
 import { assertPrivateFile } from './file-permissions.ts';
-import { mention, testDirectory, testHost, until } from './helpers.ts';
+import { mention, runSessionMcp, testDirectory, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 
@@ -48,7 +48,7 @@ async function turn(t: Host, topic: Topic, member: Member) {
 }
 
 async function skillRead(t: Host, topic: Topic, member: Member, name: string) {
-  const server = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat().find((s) => s.name === 'hostlet')!;
+  const server = (await runSessionMcp(t.host.runtime, { topicId: topic.id, member })).find((s) => s.name === 'hostlet')!;
   const res = await fetch(server.url!, {
     method: 'POST', headers: { ...server.headers, 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'skill_read', arguments: { name } } }),

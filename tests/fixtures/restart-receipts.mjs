@@ -26,7 +26,15 @@ async function api(method, suffix = '', body) {
 async function operations() {
   const member = host.runtime.get('members').save({ name: 'Review', handle: 'review', adapter: 'codex' });
   const topic = host.runtime.get('topics').create({ title: 'Review receipts' });
-  const servers = (await host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat();
+  const servers = [];
+  await host.runtime.runPipeline('session.mcp', {
+    topicId: topic.id, topic, member, lang: 'zh',
+    systemPrompt: null,
+    get mcpServers() { return servers; },
+    addMcpServers(items) { servers.push(...items); },
+    extraFingerprints: { prompt: [], tools: [], model: [], options: [] },
+    addFingerprint() {},
+  });
   const endpoint = servers.find((server) => server.name === 'hostlet');
   return async (name, args) => {
     const res = await fetch(endpoint.url, {

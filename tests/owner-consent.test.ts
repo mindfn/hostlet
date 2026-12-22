@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { object } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
-import { testHost, until } from './helpers.ts';
+import { runSessionMcp, testHost, until } from './helpers.ts';
 
 const state = { runs: [] as string[], version: 1 };
 
@@ -214,7 +214,7 @@ test('the owner\'s "no" replying to a card declines it on their words, and nothi
 test('the owner picking the second plan of a card in words runs that plan', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: t.topic.id, member: t.ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: t.topic.id, member: t.ann });
   const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
   const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_invoke', arguments: { title: '翻哪个', why: '二选一', options: [

@@ -5663,7 +5663,7 @@ test('prompt rules use real navigation edges: failed reads do not spin and re-en
         if (globalThis.__failFirst) return Promise.reject(new Error('hooks offline'));
         return new Promise((resolve) => globalThis.__hookReads.push(resolve));
       }
-      if (method === 'GET' && path === '/api/instances/start-input') {
+      if (method === 'GET' && path === '/api/prompts/metrics') {
         globalThis.__inputAttempts++;
         if (globalThis.__failFirst) return Promise.reject(new Error('measurements offline'));
         return new Promise((resolve) => globalThis.__inputReads.push(resolve));
@@ -5686,26 +5686,26 @@ test('prompt rules use real navigation edges: failed reads do not spin and re-en
   assert.equal(nav.run('globalThis.__hookAttempts'), 2, 'leaving and returning refreshes through the same module');
   assert.equal(nav.run('globalThis.__hookReads.length'), 1);
   nav.run(`
-    globalThis.__inputReads[0]({ byPlugin: {} });
+    globalThis.__inputReads[0]({ phases: {} });
     globalThis.__hookReads[0]([{ name: 'session.init', group: 'Session', title: 'Recovered', by: [] }]);
   `);
   await flushConsolePromises();
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Recovered');
 });
 
-test('prompt rules read hooks and start input once, then follow their pushes', async () => {
+test('prompt rules read hooks and prompt metrics once, then follow their pushes', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {}; areaValue = (value) => value;');
   mountConsolePlugin(nav, 'prompt');
   const hook = (title: string, text: string) => ({ name: 'session.init', group: 'Session', title, order: 1, by: [
-    { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true, value: text }], call: { method: 'POST', path: '/api/hooks/save' } }] },
+    { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', content: text, actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true, value: text }], call: { method: 'POST', path: '/api/hooks/save' } }] },
   ] });
   nav.run(`
     globalThis.__reads = [];
     globalThis.__posts = 0;
     hlFetch = (method, path) => {
       if (method === 'GET' && path === '/api/hooks') { __reads.push(path); return Promise.resolve([${JSON.stringify(hook('Initial', 'initial text'))}]); }
-      if (method === 'GET' && path === '/api/instances/start-input') { __reads.push(path); return Promise.resolve({ latest: null, byPlugin: {} }); }
+      if (method === 'GET' && path === '/api/prompts/metrics') { __reads.push(path); return Promise.resolve({ phases: {} }); }
       if (method === 'POST' && path === '/api/hooks/save') { __posts++; return Promise.resolve({ ok: true }); }
       return Promise.resolve({});
     };
@@ -5722,17 +5722,18 @@ test('prompt rules read hooks and start input once, then follow their pushes', a
   assert.equal(nav.run('__reads.length'), 2, 'coming back within the grace period reads nothing again');
 
   corePush(nav, 'hooks', { op: 'upsert', items: [hook('Pushed', 'pushed text')] });
-  corePush(nav, 'instances.start_input', { op: 'upsert', items: [{ latest: null, byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } }] });
+  corePush(nav, 'prompt.metrics', { op: 'upsert', items: [{ phases: { 'session.init': { latest: null, byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } } } }] });
   const pushed = nav.run("VM['plugin:prompt/rules']().stage") as any;
   assert.equal(pushed.name, 'Pushed');
   assert.match(pushed.groups[0].items[0].sub, /4321/);
+  assert.equal(pushed.groups[0].items[0].content, 'pushed text');
 
   nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
   assert.equal(nav.run('S.dialog.fields[0].value'), 'pushed text', 'the dialog uses the pushed hook value');
   nav.run('dialogSubmit()');
   await flushConsolePromises();
   assert.equal(nav.run('__posts'), 1);
-  assert.equal(nav.run('__reads.length'), 2, 'a save is followed by the push, not a read');
+  assert.equal(nav.run('__reads.length'), 3, 'a hook edit action re-reads hooks once so dynamic get() content refreshes immediately');
 });
 
 test('unmounting prompt removes the rules route, nav insert, and plugin-owned dialog', async () => {
@@ -5748,7 +5749,7 @@ test('unmounting prompt removes the rules route, nav insert, and plugin-owned di
     ] }];
     hlFetch = (method, path) => {
       if (method === 'GET' && path === '/api/hooks') return Promise.resolve(hooks);
-      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      if (method === 'GET' && path === '/api/prompts/metrics') return Promise.resolve({ phases: {} });
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
@@ -5780,7 +5781,7 @@ test('a deferred plugin hook save cannot close a replacement dialog or refresh a
         globalThis.__hookGets++;
         return Promise.resolve(hooks);
       }
-      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      if (method === 'GET' && path === '/api/prompts/metrics') return Promise.resolve({ phases: {} });
       if (method === 'POST' && path === '/api/hooks/save') {
         globalThis.__posts.push(path);
         return new Promise((resolve) => { globalThis.__postResolve = resolve; });
@@ -5818,18 +5819,18 @@ test('hook rows use the action icon or the text supplied by the plugin', async (
   const hooks = [{
     name: 'session.init', group: 'Session', title: 'Start',
     by: [
-      { plugin: 'editor', pluginTitle: 'Rules', title: 'Shared rules', actions: [{ label: 'Edit shared rules', icon: 'edit', call }] },
+      { plugin: 'editor', pluginTitle: 'Rules', title: 'Shared rules', content: '@literal\nRule line 2', actions: [{ label: 'Edit shared rules', icon: 'edit', call }] },
       { plugin: 'details', pluginTitle: 'Details', title: 'Hook details', actions: [{ label: 'Open details', icon: 'right', call }] },
       { plugin: 'check', pluginTitle: 'Check', title: 'Hook status', actions: [{ label: 'Check the status', call }] },
       { plugin: 'note', pluginTitle: 'Note', title: 'Hook note', when: 'On start' },
     ],
   }];
-  const startInput = { latest: null, byPlugin: { note: { plugin: 'note', chars: 1234, bytes: 2400, at: 1 } } };
+  const metrics = { phases: { 'session.init': { latest: null, byPlugin: { note: { plugin: 'note', chars: 1234, bytes: 2400, at: 1 } } } } };
   nav.run(`
-    const hooks = ${JSON.stringify(hooks)}, startInput = ${JSON.stringify(startInput)};
+    const hooks = ${JSON.stringify(hooks)}, metrics = ${JSON.stringify(metrics)};
     hlFetch = (method, path) => {
       if (method === 'GET' && path === '/api/hooks') return Promise.resolve(hooks);
-      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve(startInput);
+      if (method === 'GET' && path === '/api/prompts/metrics') return Promise.resolve(metrics);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
@@ -5843,10 +5844,18 @@ test('hook rows use the action icon or the text supplied by the plugin', async (
   const edit = nav.run('hookRow(0)') as string;
   assert.match(edit, /class="lr-acts"><button[^>]*data-act="plugin:prompt\/hookAction"[^>]*data-i="0"[^>]*aria-label="Edit shared rules"[^>]*data-tip="Edit shared rules"[^>]*><svg[^>]*data-i="pen"/);
   assert.doesNotMatch(edit, />Edit shared rules<\/button>/);
-  assert.match(nav.run('hookRow(1)') as string, /class="lr-acts"><button[^>]*aria-label="Open details"[^>]*><svg[^>]*data-i="right"/);
+  assert.match(edit, /data-act="fold"[^>]*data-f="row"/, 'row with content is expandable');
+  assert.doesNotMatch(edit, /<pre class="vw-code mono">/, 'collapsed row does not render preview');
+  nav.run(`ROW_OPEN.set(VM['plugin:prompt/rules']().stage.list + '|' + VM['plugin:prompt/rules']().stage.groups[0].items[0].key, true)`);
+  const expanded = nav.run('hookRow(0)') as string;
+  assert.match(expanded, /<pre class="vw-code mono">@literal\nRule line 2<\/pre>/, 'expanded row renders raw content verbatim without expression evaluation');
+  const detailsRow = nav.run('hookRow(1)') as string;
+  assert.match(detailsRow, /class="lr-acts"><button[^>]*aria-label="Open details"[^>]*><svg[^>]*data-i="right"/);
+  assert.doesNotMatch(detailsRow, /data-act="fold"/, 'row without content is not expandable');
   assert.match(nav.run('hookRow(2)') as string, /class="lr-ctl[^"]*"[^>]*>.*<button[^>]*data-act="plugin:prompt\/hookAction"[^>]*data-i="2"[^>]*>Check the status<\/button>/);
   const noteRow = nav.run('hookRow(3)') as string;
   assert.doesNotMatch(noteRow, /data-act="plugin:prompt\/hookAction"/);
+  assert.doesNotMatch(noteRow, /data-act="fold"/);
   assert.match(noteRow, /1234/);
 });
 
@@ -16001,7 +16010,7 @@ test('core pages fold instructional copy into help tips, keep section heads vali
     const hooks = [{ name: 'session.init', group: '会话', title: '会话开始', about: '新会话首轮前注入', by: [] }];
     hlFetch = (method, path) => {
       if (method === 'GET' && path === '/api/hooks') return Promise.resolve(hooks);
-      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      if (method === 'GET' && path === '/api/prompts/metrics') return Promise.resolve({ phases: {} });
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
@@ -22002,7 +22011,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
         if (hooksDeferred) return hooksDeferred.promise;
         return Promise.resolve([{ name: 'session.init', group: 'Core', title: hookTitle, about: 'init', by: [{ plugin: 'p1', pluginTitle: 'P1', title: hookTitle }] }]);
       }
-      if (path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      if (path === '/api/prompts/metrics') return Promise.resolve({ phases: {} });
       if (path === '/api/topics/top_files/roots') {
         if (rootsDeferred) return rootsDeferred.promise;
         return Promise.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);

@@ -24,11 +24,20 @@ export {
   topicResource, validateLocator, workResource,
 } from '../core/resource.ts';
 export { firstLine, firstLineSync, layerEnv, onPath, spawnEnv, startChild } from '../core/spawn.ts';
-export { requireTopic } from '../core/topics.ts';
+export { createTopicCapsContext, createTopicContext, requireTopic } from '../core/topics.ts';
 export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
 export { blockText, contextBlocks, topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
+export {
+  EMPTY_PARTS, Phase, createPartsList, defineHook, measureParts, promptFingerprintRuns,
+} from './hooks.ts';
+export type {
+  EventPhase, EventPhases, HandoffBlockedContext, HookEntry, HookInfo, LifecycleHook, LifecyclePhase, LifecyclePhases,
+  PartInsertPosition, PartSelector, PartSourceMetric, PartsList, PhaseInfo, PhaseInjection, PhaseMode, PipelinePhase,
+  PipelinePhases, PromptPart, SessionContext, SessionEndContext, SessionFingerprintEntry, ToolResultContext, ToolResultNote,
+  TopicBaseContext, TopicCapsContext, TopicContext, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext,
+} from './hooks.ts';
 export { CAPABILITY_GROUPS, capabilityGroup } from './capability-groups.ts';
 export type { CapabilityCardinality, CapabilityGroup, CapabilityGroupId } from './capability-groups.ts';
 export {
@@ -51,7 +60,7 @@ export type * from '../core/config-schema.ts';
 export type { Caller, Entry, Op, PolicyEntry, PolicySource, PreparedOp, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
-export type { AdapterImplementation, ApplyDimension, Instances, PromptMetricsSummary, SessionEndInfo, SessionEndReason, SessionInitPluginMetric, StartFingerprints, StartInputMetrics } from '../core/instances.ts';
+export type { AdapterImplementation, ApplyDimension, Instances, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';
 export type { Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply } from '../core/members.ts';
 export type { Messages, SavedAttachment } from '../core/messages.ts';
 export { mentions } from '../../console/sdk-browser/mentions.mjs';

@@ -1,4 +1,4 @@
-import { address, hasContent, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import { address, hasContent, ltext, OWNER_ID, Phase, visibleTo } from 'hostlet/sdk';
 import type { Ctx, LText, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
 import { isExternalWaiting, isMemberWaiting } from './external-check.ts';
 import type { Plan } from './index.ts';
@@ -1506,7 +1506,14 @@ export function watchPlanProgress(
   ctx.on('message.changed', ({ message }) => changedTopic(message.topicId));
   ctx.on('message.deleted', ({ topicId }) => changedTopic(topicId));
   ctx.on('turn.started', ({ turn }) => changedTopic(turn.topicId));
-  ctx.on('turn.ended', ({ turn }) => changedTopic(turn.topicId));
+  ctx.use({
+    phase: Phase.TURN_ENDED,
+    handle({ turn }) { changedTopic(turn.topicId); },
+    get: () => ({
+      title: '刷新本主题规划的活跃进度与停滞判断',
+      when: '成员回合结束后',
+    }),
+  });
   ctx.on('background.started', ({ topicId }) => changedTopic(topicId));
   ctx.on('background.finished', ({ topicId }) => changedTopic(topicId));
   const stop = () => {

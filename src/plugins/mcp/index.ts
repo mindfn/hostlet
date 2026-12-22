@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { commandLine, commandText } from '@hostlet/adapter-kit';
-import { ArgsError, errorText, HttpError, ltext, object, readJson, sourceChoiceOf, sourceChoices, writeDocuments, writeJson } from 'hostlet/sdk';
+import { ArgsError, errorText, HttpError, ltext, object, Phase, readJson, sourceChoiceOf, sourceChoices, writeDocuments, writeJson } from 'hostlet/sdk';
 import type {
   Caller, Home, McpChange, McpServer, Plugin, SourceChoice as Choice, SourceConflict, SourceDecisions, Topic,
 } from 'hostlet/sdk';
@@ -248,39 +248,78 @@ export function mcpPlugin(home: Home): Plugin {
         const files = native.length ? hash('sha256', JSON.stringify(native.sort(([a], [b]) => a.localeCompare(b)))) : undefined;
         return { servers, files };
       };
-      ctx.hook('topic.caps', ({ topicId }) => {
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return [];
-        return sourcesFor(topic).sources.map(({ name, effective, upstream }) => {
-          const managed = effective.kind === 'native' ? upstream!.server : effective.server;
-          return {
-            id: `mcp:${name}`, title: name, about: managed.description || targetOf(managed), group: '外部 MCP 服务', default: managed.enabled,
-            ...(managed.labels ? { labels: managed.labels } : {}),
-          };
-        });
+      ctx.use({
+        phase: Phase.TOPIC_CAPS,
+        order: 0,
+        handle(capsCtx) {
+          const topic = topics.get(capsCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          capsCtx.addCaps(sourcesFor(topic).sources.map(({ name, effective, upstream }) => {
+            const managed = effective.kind === 'native' ? upstream!.server : effective.server;
+            return {
+              id: `mcp:${name}`, title: name, about: managed.description || targetOf(managed), group: '外部 MCP 服务', default: managed.enabled,
+              ...(managed.labels ? { labels: managed.labels } : {}),
+            };
+          }));
+        },
+        get: () => ({
+          title: '当前主题可用的外部 MCP 服务开关',
+          when: '查询主题可用能力时',
+        }),
       });
-      ctx.note('session.mcp', { title: '这个主题选用的外部 MCP 服务', when: '按主题开关和来源选择下发（纯只读）' });
-      ctx.hook('session.mcp', ({ topicId }) => serversFor(topicId).servers);
-      ctx.note('session.input', { title: '客户端原生 .mcp.json 同名配置的只读指纹', when: '本主题存在生效的原生 MCP 覆盖时（参与 tools 维度刷新）' });
-      ctx.hook('session.input', ({ topicId }) => {
-        const { files } = serversFor(topicId);
-        return files ? { tools: files } : undefined;
+      ctx.use({
+        phase: Phase.SESSION_MCP,
+        order: 0,
+        handle(sessionCtx) {
+          sessionCtx.addMcpServers(serversFor(sessionCtx.topicId).servers);
+        },
+        get: () => ({
+          title: '这个主题选用的外部 MCP 服务',
+          when: '按主题开关和来源选择下发（纯只读）',
+        }),
       });
-      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡并清理失效选择', when: '仅在真正拉起或重启实例前执行' });
-      ctx.hook('session.prepare', async ({ topicId }) => {
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return;
-        await sources.refresh(topic);
+      ctx.use({
+        phase: Phase.SESSION_INPUT,
+        handle(sessionCtx) {
+          const { files } = serversFor(sessionCtx.topicId);
+          if (files) sessionCtx.addFingerprint('tools', files);
+        },
+        get: () => ({
+          title: '客户端原生 .mcp.json 同名配置的只读指纹',
+          when: '本主题存在生效的原生 MCP 覆盖时（参与 tools 维度刷新）',
+        }),
       });
-      ctx.note('turn.init', { title: '提示实际生效的外部 MCP 刷新并核对同名版本卡', when: '启动成功后的本轮输入按真实续接结果列出变化服务；同一回合重复组装不重复提示' });
-      ctx.hook('turn.init', async ({ topicId, append, refreshed }) => {
-        if (append) return undefined;
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt) return undefined;
-        await sources.refresh(topic);
-        if (!refreshed?.mcpChanged.length) return undefined;
-        const session = refreshed.continued ? 'MCP 刷新会保留原会话续接' : '原会话未续接，本轮已开启新会话';
-        return `[系统] 外部 MCP 配置已变化（${refreshed.mcpChanged.join('、')}）。本轮已换进程并装入最新连接与凭据；${session}，旧回合不会被中途打断。`;
+      ctx.use({
+        phase: Phase.SESSION_PREPARE,
+        async handle(sessionCtx) {
+          const topic = topics.get(sessionCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          await sources.refresh(topic);
+        },
+        get: () => ({
+          title: '核对外部 MCP 同名来源卡并清理失效选择',
+          when: '仅在真正拉起或重启实例前执行',
+        }),
+      });
+      const mcpRefreshTemplate = (names: string, session: string) =>
+        `[系统] 外部 MCP 配置已变化（${names}）。本轮已换进程并装入最新连接与凭据；${session}，旧回合不会被中途打断。`;
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        order: 20,
+        async handle(turnCtx) {
+          if (turnCtx.append) return;
+          const topic = topics.get(turnCtx.topicId);
+          if (!topic || topic.deletedAt) return;
+          await sources.refresh(topic);
+          if (!turnCtx.refreshed?.mcpChanged.length) return;
+          const session = turnCtx.refreshed.continued ? 'MCP 刷新会保留原会话续接' : '原会话未续接，本轮已开启新会话';
+          turnCtx.input.append(mcpRefreshTemplate(turnCtx.refreshed.mcpChanged.join('、'), session));
+        },
+        get: () => ({
+          title: '提示实际生效的外部 MCP 刷新并核对同名版本卡',
+          when: '启动成功后的本轮输入按真实续接结果列出变化服务；同一回合重复组装不重复提示',
+          content: mcpRefreshTemplate('<变化的服务名>', 'MCP 刷新会保留原会话续接 / 原会话未续接，本轮已开启新会话'),
+        }),
       });
       ctx.on('topic.updated', ({ topic, capsChanged }) => {
         for (const { id, on } of capsChanged ?? []) {

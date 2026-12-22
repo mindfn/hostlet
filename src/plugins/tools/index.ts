@@ -3,11 +3,11 @@ import { request } from 'node:http';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, referenceMark, SOCKET_HOST, LISTEN_KEY_HEADER,
+  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, Phase, referenceMark, SOCKET_HOST, LISTEN_KEY_HEADER,
   findMentions, messageGist, requireTopic, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type {
-  Home, McpServer, Member, Message, MountedServer, Op, Plugin, Schema, Tool, Tools, ToolSource,
+  Home, McpServer, Member, Message, MountedServer, Op, Plugin, Schema, Tool, ToolResultNote, Tools, ToolSource,
 } from 'hostlet/sdk';
 import { createMcpTokenAuthority, type IssuedMcpToken } from './token.ts';
 
@@ -34,8 +34,8 @@ export function toolsPlugin(home: Home): Plugin {
       const authority = createMcpTokenAuthority(home);
       const cachedTokens = new Map<string, IssuedMcpToken>();
       const probeTokens = new Set<string>();
-      ctx.point('tools.result', {
-        title: '宿主工具回包附注', group: '每一轮', order: 45,
+      ctx.phase(Phase.TOOLS_RESULT, {
+        title: '宿主工具回包附注', group: '每一轮', order: 45, mode: 'pipeline', isolate: true,
         about: '向同一运行回合的宿主工具结果追加独立文本块，原结果原样发送。',
       });
       const rotationTimer = setInterval(() => {
@@ -214,32 +214,55 @@ export function toolsPlugin(home: Home): Plugin {
           };
         });
       };
-      ctx.note('session.mcp', { title: '平台自己的工具组，每组一个 MCP 地址', when: '这个主题启用的工具组。每次调用带着一个持久签名 token（HTTP header），说明是哪个主题、哪个成员，调用按它归属。' });
-      ctx.hook('session.mcp', ({ topicId, member }) => serversFor(topicId, member));
+      ctx.use({
+        phase: Phase.SESSION_MCP,
+        order: -10,
+        handle(sessionCtx) {
+          sessionCtx.addMcpServers(serversFor(sessionCtx.topicId, sessionCtx.member));
+        },
+        get: () => ({
+          title: '平台自己的工具组，每组一个 MCP 地址',
+          when: '这个主题启用的工具组。每次调用带着一个持久签名 token（HTTP header），说明是哪个主题、哪个成员，调用按它归属。',
+        }),
+      });
       // A stable endpoint can gain or lose local tools without changing its URL.
       // Remote handlers manage their own catalogue; probing them is never part of session startup.
-      ctx.note('session.input', { title: '已启用工具组中的本地工具声明和主题插件开关', when: '在工具、参数或有效插件开关变化后按客户端策略刷新' });
-      ctx.hook('session.input', ({ topicId }) => {
-        const ops = declared();
-        const catalogue = enabledServers(topicId, ops).filter((server) => !mounted.has(server)).map((server) => [
-          server, visible(groupOf(server, ops), topicId).map(({ tool }) => tool).sort((a, b) => a.name.localeCompare(b.name))
-            .map(({ name, description, input }) => [name, description, input]),
-        ]);
-        const switches = new Set(topics.path(topicId).flatMap(({ caps }) => Object.keys(caps)));
-        const disabled = [...switches].filter((key) => key.startsWith('plugin:') && !topics.pluginEnabled(topicId, key.slice('plugin:'.length))).sort();
-        return { tools: createHash('sha256').update(JSON.stringify(disabled.length ? { catalogue, disabled } : catalogue)).digest('hex') };
+      ctx.use({
+        phase: Phase.SESSION_INPUT,
+        handle(sessionCtx) {
+          const ops = declared();
+          const catalogue = enabledServers(sessionCtx.topicId, ops).filter((server) => !mounted.has(server)).map((server) => [
+            server, visible(groupOf(server, ops), sessionCtx.topicId).map(({ tool }) => tool).sort((a, b) => a.name.localeCompare(b.name))
+              .map(({ name, description, input }) => [name, description, input]),
+          ]);
+          const switches = new Set(topics.path(sessionCtx.topicId).flatMap(({ caps }) => Object.keys(caps)));
+          const disabled = [...switches].filter((key) => key.startsWith('plugin:') && !topics.pluginEnabled(sessionCtx.topicId, key.slice('plugin:'.length))).sort();
+          sessionCtx.addFingerprint('tools', createHash('sha256').update(JSON.stringify(disabled.length ? { catalogue, disabled } : catalogue)).digest('hex'));
+        },
+        get: () => ({
+          title: '已启用工具组中的本地工具声明和主题插件开关',
+          when: '在工具、参数或有效插件开关变化后按客户端策略刷新',
+        }),
       });
-      ctx.hook('topic.caps', ({ topicId }) => {
-        const ops = declared();
-        return tools.servers().map(({ server, tools: list }) => {
-          const blocked = !hasVisibleTools(server, topicId, ops);
-          const owners = blocked ? disabledOwners(server, topicId, ops) : [];
-          return {
-            id: `tools:${server}`, title: server, about: list.map((t) => t.name).join('、'), group: '平台工具', default: true,
-            ...(blocked ? { blockedByPlugin: true } : {}),
-            ...(owners.length === 1 ? { enable: { op: 'topics.cap_set', args: { id: `plugin:${owners[0]}`, on: true } } } : {}),
-          };
-        });
+      ctx.use({
+        phase: Phase.TOPIC_CAPS,
+        order: -20,
+        handle(capsCtx) {
+          const ops = declared();
+          capsCtx.addCaps(tools.servers().map(({ server, tools: list }) => {
+            const blocked = !hasVisibleTools(server, capsCtx.topicId, ops);
+            const owners = blocked ? disabledOwners(server, capsCtx.topicId, ops) : [];
+            return {
+              id: `tools:${server}`, title: server, about: list.map((t) => t.name).join('、'), group: '平台工具', default: true,
+              ...(blocked ? { blockedByPlugin: true } : {}),
+              ...(owners.length === 1 ? { enable: { op: 'topics.cap_set', args: { id: `plugin:${owners[0]}`, on: true } } } : {}),
+            };
+          }));
+        },
+        get: () => ({
+          title: '平台内置与插件注册的 MCP 工具组开关',
+          when: '查询主题可用能力时',
+        }),
       });
 
       // Streamable HTTP without a stream: answers are plain JSON, so a client asking to open one is told no.
@@ -318,7 +341,7 @@ export function toolsPlugin(home: Home): Plugin {
             const { topicId, memberId } = who!;
             const currentTurn = () => a2a.live(topicId).find((turn) => turn.memberId === memberId);
             const activeTurn = currentTurn();
-            const turnId = ctx.runtime.hasHook('tools.result') ? activeTurn?.turnId : undefined;
+            const turnId = ctx.runtime.hasPhaseHook(Phase.TOOLS_RESULT) ? activeTurn?.turnId : undefined;
             const messageId = activeTurn?.replyTo ?? activeTurn?.read.at(-1);
             let result: { isError?: true; content: { type: 'text'; text: string }[] };
             try {
@@ -334,7 +357,12 @@ export function toolsPlugin(home: Home): Plugin {
             }
             if (turnId && currentTurn()?.turnId === turnId) {
               try {
-                const notes = await ctx.runtime.serial('tools.result', { topicId, memberId, turnId });
+                const notes: ToolResultNote[] = [];
+                await ctx.runtime.runPipeline(Phase.TOOLS_RESULT, {
+                  topicId, memberId, turnId,
+                  get notes() { return notes; },
+                  appendNote(note) { notes.push(note); },
+                });
                 if (currentTurn()?.turnId === turnId && !res.destroyed) {
                   const active = notes.filter((note) => {
                     try { return note.active?.() ?? true; }

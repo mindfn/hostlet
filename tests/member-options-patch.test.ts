@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Adapter, Card, Member } from '../src/core/types.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { testHost, until } from './helpers.ts';
+import { runSessionMcp, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 
 async function hostletTool(host: Host, topicId: string, memberId: string) {
-  const servers = (await host.host.runtime.serial('session.mcp', { topicId, member: host.members.get(memberId)! })).flat();
+  const servers = await runSessionMcp(host.host.runtime, { topicId, member: host.members.get(memberId)! });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   return async (name: string, args: unknown = {}) => {
     const res = await fetch(url!, {

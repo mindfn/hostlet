@@ -4,7 +4,7 @@ import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { topicText } from 'hostlet/sdk';
 import type { TopicAbout } from '../src/core/topics.ts';
-import { mention, testHost, until } from './helpers.ts';
+import { mention, runTurnInit, testHost, until } from './helpers.ts';
 
 test('a topic is a node of a tree with its own folder; moving it changes only its parent, and every change can be undone', async () => {
   const t = await testHost();
@@ -93,7 +93,7 @@ test('a file given with a message is kept in the topic\'s folder and named to wh
   assert.equal((await send({ content: `${mention('ann')} 看这个`, attachments: ['../../etc/passwd'] })).status, 400, 'only files that were given to this topic');
   const sent = (await (await send({ content: `${mention('ann')} 看这个`, attachments: [first.path] })).json()) as { message: { id: string; attachments: string[] } };
   assert.deepEqual(sent.message.attachments, [first.path]);
-  const told = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_topics_prompt', member: ann, trigger: t.messages.get(sent.message.id)!, messages: [t.messages.get(sent.message.id)!], addressed: [sent.message.id], append: false })).join('\n');
+  const told = (await runTurnInit(t.host.runtime, { topicId: topic.id, turnId: 'turn_topics_prompt', member: ann, trigger: t.messages.get(sent.message.id)!, messages: [t.messages.get(sent.message.id)!], addressed: [sent.message.id], append: false })).input.join('\n');
   assert.ok(told.includes(join(topic.dir, first.path)), 'the reader is told where the file is');
   assert.equal(await (await fetch(`${base}/api/topics/${topic.id}/attachments/${encodeURIComponent('发票 2023.txt')}`)).text(), 'one', 'the page can show the file');
   assert.equal((await fetch(`${base}/api/topics/${topic.id}/attachments/nothing.txt`)).status, 404);
@@ -101,7 +101,7 @@ test('a file given with a message is kept in the topic\'s folder and named to wh
   // The text points at a file where it speaks of it: the reader gets the path there, and only the others after.
   const pointed = (await (await send({ content: `${mention('ann')} 对比 [${again.name}] 和 [图片9]`, attachments: [first.path, again.path] })).json()) as { message: { id: string } };
   const message = t.messages.get(pointed.message.id)!;
-  const said = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_topics_message', member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).join('\n');
+  const said = (await runTurnInit(t.host.runtime, { topicId: topic.id, turnId: 'turn_topics_message', member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).input.join('\n');
   assert.ok(said.includes(`对比 [${again.name}：${join(topic.dir, again.path)}] 和 [图片9]`), 'the mark is said with the path; a mark for no file stays as written');
   assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）\n\n未展开 0 条。`), 'the unreferenced file follows the body before the unread count');
 
@@ -640,9 +640,9 @@ test('untitled topics keep autoTitle through first-message naming, prompt topic-
 
   // After clearing autoTitle, a fresh session opening no longer gets the hint.
   const seed = t.messages.publish({ topicId: fresh.id, from: { kind: 'member', id: 'owner' }, content: '新会话' });
-  const afterClear = (await t.host.runtime.serial('turn.init', {
+  const afterClear = (await runTurnInit(t.host.runtime, {
     topicId: fresh.id, turnId: 'turn_after_clear', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false,
-  })).join('\n\n');
+  })).input.join('\n\n');
   assert.doesNotMatch(afterClear, /标题提示：/);
 
   // English mode emits the English opening hint, and autoTitle survives host restart until renamed.
@@ -654,9 +654,9 @@ test('untitled topics keep autoTitle through first-message naming, prompt topic-
   again.config.set('settings', 'host.lang', 'en');
   const annAgain = again.members.get(ann.id)!;
   const enSeed = again.messages.publish({ topicId: enTopic.id, from: { kind: 'member', id: 'owner' }, content: 'hello' });
-  const enOpening = (await again.host.runtime.serial('turn.init', {
+  const enOpening = (await runTurnInit(again.host.runtime, {
     topicId: enTopic.id, turnId: 'turn_en_auto_title', member: annAgain, opening: true, trigger: enSeed, messages: [enSeed], addressed: [enSeed.id], append: false,
-  })).join('\n\n');
+  })).input.join('\n\n');
   assert.match(enOpening, /Title note: this title was auto-generated as a placeholder; read `topic-tidy` first/);
 
   // Explicit rename to a new title clears autoTitle and persists across disk.

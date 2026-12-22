@@ -1,6 +1,7 @@
 /** The a2a plugin: the single way in for every input. The facade wires the turn kernel (a2a-kernel.ts) and
  * delivery (a2a-delivery.ts) together, owns the public service surface, and declares the operations. */
 import type { Plugin } from '../runtime/runtime.ts';
+import { Phase } from '../sdk/hooks.ts';
 import { address } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
@@ -16,7 +17,7 @@ import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { TRACE_DIR } from './turn-traces.ts';
 import { errorText, log } from './util.ts';
 
-export type { A2A, LiveTurn, QueuedRetry, SettledUsage, TurnInit, TurnRecord, TurnSummary, Unread } from './a2a-types.ts';
+export type { A2A, LiveTurn, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnRecord, TurnSummary, Unread } from './a2a-types.ts';
 
 const stringValue = { type: 'string' } as const;
 const numberValue = { type: 'number' } as const;
@@ -58,6 +59,7 @@ export const a2aPlugin: Plugin = {
     ]) ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [declaration] }));
 
     let delivery!: DeliveryModule;
+    let onTurnEndedUi: ((topicId: string) => void) | undefined;
     const hooks: TurnKernelHooks = {
       resolveReplyRelay: (live, input) => delivery.kernelHooks.resolveReplyRelay(live, input),
       onReplyClosed: (live, message, relay) => delivery.kernelHooks.onReplyClosed(live, message, relay),
@@ -65,6 +67,10 @@ export const a2aPlugin: Plugin = {
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
       onTurnIdle: (topicId, opts) => delivery.kernelHooks.onTurnIdle(topicId, opts),
       onTurnSettled: (live, outcome, settled) => delivery.kernelHooks.onTurnSettled(live, outcome, settled),
+      onTurnEnded: (turn) => {
+        onTurnEndedUi?.(turn.topicId);
+        delivery.kernelHooks.onTurnEnded(turn);
+      },
       isHeld: () => delivery.kernelHooks.isHeld(),
       canAcceptSelfTurn: (topicId, memberId) => delivery.kernelHooks.canAcceptSelfTurn(topicId, memberId),
       canFollowUp: (topicId, memberId) => delivery.kernelHooks.canFollowUp(topicId, memberId),
@@ -121,7 +127,6 @@ export const a2aPlugin: Plugin = {
         return all.filter(({ messageId }) => history.get(messageId));
       },
       appendNote: (turn, text) => kernel.appendNote(turn, text),
-      reserveFollowUp: (turn, text) => kernel.reserveFollowUp(turn, text),
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
       reviseReply: (topicId, memberId, turnId, revise) => kernel.reviseReply(topicId, memberId, turnId, revise),
       withReplyModels: kernel.withReplyModels,
@@ -146,9 +151,9 @@ export const a2aPlugin: Plugin = {
       defer: delivery.defer,
     };
     ctx.hook('topic.records', () => ({ name: TRACE_DIR, about: '成员回合执行轨迹' }));
-    ctx.point('turn.init', { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30 });
-    ctx.point('turn.dispatched', { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40 });
-    ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默完成的回合同样带回复消息和执行记录。', order: 50 });
+    ctx.phase(Phase.TURN_INIT, { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30, mode: 'pipeline' });
+    ctx.phase(Phase.TURN_DISPATCHED, { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40, mode: 'event' });
+    ctx.phase(Phase.TURN_ENDED, { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默完成的回合同样带回复消息和执行记录。', order: 50, mode: 'event' });
     ctx.effect(topics.status.source('unread', (ids) => delivery.unreadCounts(OWNER_ID, ids)));
     ctx.effect(topics.status.source('running', (ids) => {
       const active = new Map<string, Set<string>>();
@@ -164,7 +169,6 @@ export const a2aPlugin: Plugin = {
     }));
     const statusRunning = (id: string) => topics.status.refresh('running', id);
     ctx.on('turn.started', ({ turn }) => statusRunning(turn.topicId));
-    ctx.on('turn.ended', ({ turn }) => statusRunning(turn.topicId));
     ctx.provide('a2a', a2a);
 
     // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
@@ -257,7 +261,10 @@ export const a2aPlugin: Plugin = {
     };
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
-    ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
+    onTurnEndedUi = (topicId) => {
+      statusRunning(topicId);
+      touch(topicId);
+    };
     ctx.effect(entry.op({
       name: 'channel.state', workload: 'local', about: '查看一个主题正在运行的回合及其当前内容、排队重试的回复和等成员读的消息。',
       input: object({

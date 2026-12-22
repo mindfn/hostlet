@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { HttpError, log, object, OWNER_ID, requireTopic } from 'hostlet/sdk';
+import { HttpError, log, object, OWNER_ID, Phase, requireTopic } from 'hostlet/sdk';
 import type { ClientSession, Plugin } from 'hostlet/sdk';
 import { topicParticipants } from './participants.ts';
 
@@ -84,7 +84,14 @@ export const sessionsPlugin: Plugin = {
     ctx.on('sessions.changed', ({ topicId }) => touch(topicId));
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
-    ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
+    ctx.use({
+      phase: Phase.TURN_ENDED,
+      handle({ turn }) { touch(turn.topicId); },
+      get: () => ({
+        title: '刷新本主题参与者面板的最近回合与上下文状态',
+        when: '成员回合结束后',
+      }),
+    });
     /* Who may take a turn here and their context marks follow members, settings and plugins: every topic a list was
        last sent for is checked again (an unchanged one is not sent). A topic's own update matters only when its member
        list changed or it was deleted, for a topic a console holds; a touch (a new message) does not. */
@@ -152,7 +159,7 @@ export const sessionsPlugin: Plugin = {
     /* A topic's adoptable sessions are pushed per topic as the query returns them: who can adopt (members, plugins),
        their current session (turns), the topic's folders, and what was last looked for there. */
     const sessionViews = ctx.get('push').scoped('topic.sessions', { list: (topicId) => topics.get(topicId) && !topics.get(topicId)!.deletedAt ? [sessionsView(topicId)] : [] });
-    for (const event of ['members.changed', 'plugin.changed', 'sessions.changed', 'turn.started', 'turn.ended'] as const) ctx.on(event, () => sessionViews.sync());
+    for (const event of ['members.changed', 'plugin.changed', 'sessions.changed', 'turn.started'] as const) ctx.on(event, () => sessionViews.sync());
     /* What the view shows of a topic is its folders and whether it is gone: a plain touch changes neither. */
     ctx.on('topic.updated', ({ topic, refsBefore, tree, trashChanged }) => {
       if (refsBefore || tree || trashChanged?.length || topic.deletedAt !== null) sessionViews.sync();
