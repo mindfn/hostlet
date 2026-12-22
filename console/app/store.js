@@ -36,26 +36,25 @@ S.navW = store.get('navW', null);
     const de = typeof document !== 'undefined' ? document.documentElement : null;
     const cs = de && typeof getComputedStyle === 'function' ? getComputedStyle(de) : null;
     const raw = cs ? cs.getPropertyValue(n).trim() : '';
+    if (/^\d+(?:\.\d+)?px$/i.test(raw)) return parseFloat(raw);
+    let m = /^calc\(\s*(\d+(?:\.\d+)?)\s*\*\s*(\d+(?:\.\d+)?)px\s*\)$/i.exec(raw)
+      || /^calc\(\s*(\d+(?:\.\d+)?)px\s*\*\s*(\d+(?:\.\d+)?)\s*\)$/i.exec(raw);
+    if (m) return parseFloat(m[1]) * parseFloat(m[2]);
     const unit = cs ? cs.getPropertyValue('--unit').trim() : '';
+    if ((m = /^calc\(\s*(\d+(?:\.\d+)?)\s*\*\s*var\(--unit\)\s*\)$/i.exec(raw)) && /^\d+(?:\.\d+)?px$/i.test(unit)) {
+      return parseFloat(m[1]) * parseFloat(unit);
+    }
     const fs = cs ? cs.fontSize : '';
-    const vw = /v[whib]|%/.test(raw) && typeof window !== 'undefined' ? window.innerWidth + 'x' + window.innerHeight : '';
-    const key = raw + '|' + unit + '|' + fs + '|' + vw;
+    const bfs = cs && document.body ? getComputedStyle(document.body)?.fontSize || '' : '';
+    const vp = typeof window !== 'undefined' ? window.innerWidth + 'x' + window.innerHeight : '';
+    const key = raw + '|' + unit + '|' + fs + '|' + bfs + '|' + vp;
     const hit = raw && tokCache.get(n);
     if (hit && hit.key === key) return hit.px;
-    let w;
-    if (/^-?\d+(?:\.\d+)?px$/.test(raw)) {
-      w = parseFloat(raw);
-    } else {
-      const m = /^calc\(\s*(-?\d+(?:\.\d+)?)\s*\*\s*var\(--unit\)\s*\)$/.exec(raw);
-      if (m && /^-?\d+(?:\.\d+)?px$/.test(unit)) w = parseFloat(m[1]) * parseFloat(unit);
-    }
-    if (w === undefined) {
-      const el = document.createElement('div');
-      el.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;width:var(' + n + ')';
-      document.body.appendChild(el);
-      w = el.getBoundingClientRect().width;
-      el.remove();
-    }
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;width:var(' + n + ')';
+    document.body.appendChild(el);
+    const w = el.getBoundingClientRect().width;
+    el.remove();
     if (raw) tokCache.set(n, { key: key, px: w });
     return w;
   };

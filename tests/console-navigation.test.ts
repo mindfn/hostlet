@@ -22614,11 +22614,13 @@ test('RESIZERS.nav resolves CSS length tokens without mutating document.body on 
     globalThis.__appends = 0;
     globalThis.__cssVars = { '--unit': '4px', '--nav-w0': 'calc(62 * var(--unit))', '--nav-min': 'calc(50 * var(--unit))', '--nav-max': 'calc(105 * var(--unit))' };
     globalThis.__fontSize = '16px';
+    globalThis.__bodyFontSize = '14px';
     globalThis.__measured = 280;
-    window.innerWidth = 1280;
+    window.innerWidth = 1440;
+    window.innerHeight = 900;
     document.documentElement = document.documentElement || {};
-    globalThis.getComputedStyle = () => ({
-      fontSize: __fontSize,
+    globalThis.getComputedStyle = (el) => ({
+      fontSize: el === document.body ? __bodyFontSize : __fontSize,
       getPropertyValue: (k) => __cssVars[k] || '',
     });
     document.createElement = () => ({ style: {} });
@@ -22631,16 +22633,46 @@ test('RESIZERS.nav resolves CSS length tokens without mutating document.body on 
   assert.equal(nav.run('RESIZERS.nav.min'), 200);
   assert.equal(nav.run('RESIZERS.nav.max()'), 420);
   assert.equal(nav.run('RESIZERS.nav.width()'), 248);
-  assert.equal(nav.run('__appends'), 0, 'standard calc(N * var(--unit)) tokens never append probe nodes to document.body');
+  assert.equal(nav.run('__appends'), 0, 'unexpanded calc(N * var(--unit)) tokens never append probe nodes to document.body');
 
-  // Complex CSS expressions measure once and cache across repeated reads until token or viewport changes.
-  nav.run(`__cssVars['--nav-min'] = 'clamp(180px, 20vw, 300px)'; __measured = 256;`);
-  assert.equal(nav.run('RESIZERS.nav.min'), 256);
-  assert.equal(nav.run('RESIZERS.nav.min'), 256);
-  assert.equal(nav.run('__appends'), 1, 'complex token caches after a single probe');
+  // Chrome expands custom properties inside calc() to concrete px lengths (e.g. calc(50 * 5px)).
+  nav.run(`__cssVars['--nav-min'] = 'calc(50 * 5px)'; __cssVars['--nav-max'] = 'calc(5px * 105)'; __cssVars['--nav-w0'] = '260PX';`);
+  assert.equal(nav.run('RESIZERS.nav.min'), 250);
+  assert.equal(nav.run('RESIZERS.nav.max()'), 525);
+  assert.equal(nav.run('RESIZERS.nav.width()'), 260);
+  assert.equal(nav.run('__appends'), 0, 'Chrome-expanded calc(N * Mpx) and plain px tokens never append probe nodes even on first read');
 
-  nav.run(`window.innerWidth = 900; __measured = 180;`);
-  assert.equal(nav.run('RESIZERS.nav.min'), 180, 'viewport-relative token re-measures when innerWidth changes');
+  // Complex CSS expressions measure once per viewport/font/token state and always invalidate on viewport resize
+  // regardless of CSS unit casing or function syntax (vmin, vmax, uppercase VW, clamp, etc.).
+  for (const [css, firstW, resizedW] of [
+    ['25vmin', 225, 175],
+    ['15vmax', 216, 180],
+    ['20VW', 288, 240],
+    ['clamp(150px,30vmin,400px)', 270, 210],
+  ] as const) {
+    nav.run(`
+      __appends = 0;
+      window.innerWidth = 1440;
+      window.innerHeight = 900;
+      __cssVars['--nav-min'] = ${JSON.stringify(css)};
+      __measured = ${firstW};
+    `);
+    assert.equal(nav.run('RESIZERS.nav.min'), firstW, `${css} measures initial viewport`);
+    assert.equal(nav.run('RESIZERS.nav.min'), firstW, `${css} reuses cache within same viewport`);
+    assert.equal(nav.run('__appends'), 1, `${css} probes once before caching`);
+
+    nav.run(`window.innerWidth = 1200; window.innerHeight = 700; __measured = ${resizedW};`);
+    assert.equal(nav.run('RESIZERS.nav.min'), resizedW, `${css} invalidates cache on viewport resize`);
+    assert.equal(nav.run('__appends'), 2, `${css} re-measures after viewport resize`);
+  }
+
+  // Body font-size changes also invalidate DOM-measured tokens (e.g. em units).
+  nav.run(`__appends = 0; __cssVars['--nav-min'] = '15em'; __measured = 210;`);
+  assert.equal(nav.run('RESIZERS.nav.min'), 210);
+  assert.equal(nav.run('RESIZERS.nav.min'), 210);
+  assert.equal(nav.run('__appends'), 1);
+  nav.run(`__bodyFontSize = '18px'; __measured = 270;`);
+  assert.equal(nav.run('RESIZERS.nav.min'), 270);
   assert.equal(nav.run('__appends'), 2);
 });
 
