@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { configOwnership } from '../src/core/config.ts';
@@ -479,7 +479,8 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.ok(field('plugin:console', 'browser')?.options?.some((one: { value: string }) => one.value === 'system'));
   assert.equal(field('plugin:console', 'browser')?.managedBy, 'console.browser_set');
   assert.deepEqual(field('plugin:console', 'browser')?.managedCall, { method: 'PUT', path: '/api/console/browser', key: 'browser' });
-  const pagesSource = readFileSync(new URL('../console/app/pages.js', import.meta.url), 'utf8');
+  const pagesDir = new URL('../console/app/pages/', import.meta.url);
+  const pagesSource = readdirSync(pagesDir).filter((f) => f.endsWith('.js')).map((f) => readFileSync(new URL(f, pagesDir), 'utf8')).join('\n');
   assert.doesNotMatch(pagesSource, /plugin:console|browserForm|\/api\/console\/browser/);
   assert.equal(field('plugin:adapter-acp', 'clients')?.recordFields?.length, 7);
   assert.ok(field('plugin:adapter-acp', 'clients')?.recordFields?.some((one: Record<string, any>) => one.key === 'outputExcludesThought'));

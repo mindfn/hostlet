@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -302,10 +302,11 @@ test('console session labels treat reason=session as sealed with zh/en reason st
   assert.ok(theme.i18n.zh.hl.run.sessReasonSession);
   assert.ok(theme.i18n.en.hl.run.sessReasonSession);
 
-  const pagesJs = readFileSync(fileURLToPath(new URL('../console/app/pages.js', import.meta.url)), 'utf8');
+  const pagesDir = new URL('../console/app/pages/', import.meta.url);
+  const pagesJs = readdirSync(pagesDir).filter((f) => f.endsWith('.js')).map((f) => readFileSync(new URL(f, pagesDir), 'utf8')).join('\n');
   const start = pagesJs.indexOf('const HL_RUN_SESSION_LABEL_KEYS');
   const end = pagesJs.indexOf('function hlRunTurnsMessage', start);
-  assert.ok(start > 0 && end > start, 'expected session title helpers in console/app/pages.js');
+  assert.ok(start > 0 && end > start, 'expected session title helpers in console/app/pages/');
   const snippet = pagesJs.slice(start, end);
 
   const dict = theme.i18n.zh.hl.run;

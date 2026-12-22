@@ -9,6 +9,9 @@ import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
 
 const read = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url), 'utf8');
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
+/** The page scripts (console/app/pages/*.js), in the order console/index.html loads them; each runs as its own script. */
+const pageScripts = [...read('index.html').matchAll(/<script src="\/(app\/pages\/[^"]+\.js)"><\/script>/g)].map((m) => m[1]);
+const readPages = () => pageScripts.map(read).join('\n');
 const { pdl, i18n: themeI18n } = JSON.parse(read('theme/theme.json'));
 const promptPdl = JSON.parse(readPlugin('prompt/console/pdl.json'));
 const worksPdl = JSON.parse(readPlugin('works/console/pdl.json'));
@@ -66,7 +69,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
   load('pdl/library/registry.js', 'pdl/library/fold.js');
   if (withTopicViews) {
     load(...early);
-    load('pdl/library/icons.js', 'pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+    load('pdl/library/icons.js', 'pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', ...pageScripts);
     run('ENGINE_PARTS.md = mdLite');
     run('ENGINE_PARTS.openTab = () => {};');
     load('pdl/library/label-search.js');
@@ -381,11 +384,24 @@ test('the terminal widget talks on the io channel it is given; without one it on
   assert.equal(nav.run("TERMS.has(termKey('b', 'x'))"), true);
 });
 
+test('the page scripts are the files in console/app/pages, each loaded once by index.html and each in strict mode', () => {
+  const dir = fileURLToPath(new URL('../console/app/pages/', import.meta.url));
+  const files = readdirSync(dir).filter((f) => f.endsWith('.js')).map((f) => 'app/pages/' + f).sort();
+  assert.deepEqual([...pageScripts].sort(), files, 'every page file is loaded, and nothing else under app/pages');
+  assert.equal(new Set(pageScripts).size, pageScripts.length);
+  assert.equal(existsSync(new URL('../console/app/pages.js', import.meta.url)), false);
+  for (const file of pageScripts) {
+    const [about, strict] = read(file).split('\n');
+    assert.match(about, /^\/\* .+ \*\/$/, `${file} says what it holds`);
+    assert.equal(strict, "'use strict';", `${file} runs in strict mode on its own`);
+  }
+});
+
 test('the shell names no plugin: frame observations, terminal results, cap groups and the terminal widget are generic', () => {
   const src = (file: string) => readFileSync(new URL('../console/' + file, import.meta.url), 'utf8');
   assert.doesNotMatch(src('app/config-form.js'), /terminal|\/api\/terminals\//);
   assert.doesNotMatch(src('app/compose-quote.js'), /works\.observe/);
-  assert.doesNotMatch(src('app/pages.js'), /\/skill\/i|\/mcp\/i/);
+  assert.doesNotMatch(readPages(), /\/skill\/i|\/mcp\/i/);
   assert.doesNotMatch(src('pdl/library/code.js'), /'terminal:/);
   assert.doesNotMatch(src('app/api.js'), /hlResource\('(memory|notes|approvals\.ops)'/);
   const sdk = src('app/plugins.js');
@@ -8971,7 +8987,7 @@ test('the restart plugin declares its waiting inserts and the shell stays generi
   assert.equal(fragment.views['restart.waiting'].blocks[0].title, 't:ops.waitList');
   assert.ok(readPlugin('ops/plugin.yaml').includes('console: console/'));
 
-  const pages = read('app/pages.js');
+  const pages = readPages();
   const api = read('app/api.js');
   const plugins = read('app/plugins.js');
   const theme = JSON.stringify(pdl);
@@ -17688,9 +17704,9 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
 
 test('background console frontend is fully decoupled into src/plugins/background/console with zero globals and clean enable/disable lifecycle', async () => {
   // 1. Static decoupling guard: console/app/ and theme.json contain zero background-specific logic
-  const appFiles = ['api.js', 'boot.js', 'pages.js', 'plugins.js', 'topic-nav.js'];
+  const appFiles = ['app/api.js', 'app/boot.js', ...pageScripts, 'app/plugins.js', 'app/topic-nav.js'];
   for (const file of appFiles) {
-    const src = read('app/' + file);
+    const src = read(file);
     assert.doesNotMatch(src, /\/api\/jobs|background\.changed|hlRunRefreshJobs|hlRunReadJobs|hlRunStopJob|hlRunMoreJobs|hlOpenJobAddress|jobRunners|liveByMessage/, `${file} has no background-specific code`);
   }
   const themeSrc = read('theme/theme.json');
@@ -18612,7 +18628,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
   assert.equal(existsSync(`${consoleRoot}app/cards.js`), false, 'console/app/cards.js must be deleted');
   assert.doesNotMatch(readFileSync(`${consoleRoot}index.html`, 'utf8'), /app\/cards\.js/);
   assert.doesNotMatch(readFileSync(`${consoleRoot}app/plugins.js`, 'utf8'), /\bcards\s*:\s*\{/);
-  for (const file of readdirSync(`${consoleRoot}app`).filter((f) => f.endsWith('.js'))) {
+  for (const file of readdirSync(`${consoleRoot}app`, { recursive: true }).map(String).filter((f) => f.endsWith('.js'))) {
     const src = readFileSync(`${consoleRoot}app/${file}`, 'utf8');
     assert.doesNotMatch(src, /\/api\/cards|plugin:cards|\bHLC\b|\bHL\.cards\b|\bhlCard\w*\b/, `console/app/${file} must not hardcode cards logic`);
   }
@@ -18724,7 +18740,7 @@ test('console shell keeps zero hardcoded works routes or views and works/console
 
   const appDir = fileURLToPath(new URL('../console/app', import.meta.url));
   const forbidden = /\b(HLF|HL_FILES|HL_PREVIEW|hlFilesFor|hlFileOpen|hlFileModel|hlPreviewShow|hlLocalWorkViewer|hlRestoreFileMode)\b|\/works\/|\/api\/fs\/dirs|\/roots\b|\/preview-source\b/;
-  for (const file of readdirSync(appDir).filter((name) => name.endsWith('.js'))) {
+  for (const file of readdirSync(appDir, { recursive: true }).map(String).filter((name) => name.endsWith('.js'))) {
     const code = readFileSync(new URL('../console/app/' + file, import.meta.url), 'utf8');
     assert.doesNotMatch(code, forbidden, `console/app/${file} must not hardcode works plugin symbols or routes`);
   }
@@ -18842,7 +18858,7 @@ test('external message excerpts render safe Markdown without mentions, internal 
     'pdl/library/markdown.js',
     'pdl/library/charts.js',
     'app/store.js',
-    'app/pages.js',
+    ...pageScripts,
     'pdl/library/icons.js',
     'pdl/library/buttons.js',
     'pdl/library/message.js',
@@ -20241,7 +20257,7 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
       if (_origAdd) return _origAdd.call(document, type, fn, cap);
     };
   `);
-  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', ...pageScripts);
   nav.run(`
     HL.members = [
       { id: 'm1', name: 'Pollux', handle: 'pollux', enabled: true, canReceive: true, kind: 'agent' },
@@ -20372,7 +20388,7 @@ test('stick-end uses top-down flow with single-writer bottom anchor and stream p
     };
     var _nh = _nearHandlers, _wh = _wheelHandlers;
   `);
-  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', ...pageScripts);
   const pageRes = JSON.parse(nav.run(`(() => {
     let calls = 0, held = true, auto = true, finish = null;
     HL.topic = { id: 't1', more: true, earlierPromise: null, messages: [] };
@@ -20521,7 +20537,7 @@ test('unit anchors keep content position across async scrolling, scroll events r
     const origAdd = document.addEventListener;
     document.addEventListener = (type, fn, opts) => { if (type === 'scroll') _scrollHandlers.push(fn); if (origAdd) origAdd.call(document, type, fn, opts); };
   `);
-  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', ...pageScripts);
   const paging = JSON.parse(nav.run(`(() => {
     let calls = 0;
     HL.topic = { id: 't1', more: true, earlierPromise: null, messages: [] };

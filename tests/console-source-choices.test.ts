@@ -6,6 +6,8 @@ import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
 
 const read = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url), 'utf8');
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
+/** The page scripts (console/app/pages/*.js), in the order console/index.html loads them. */
+const pageScripts = [...read('index.html').matchAll(/<script src="\/(app\/pages\/[^"]+\.js)"><\/script>/g)].map((m) => m[1]);
 const { pdl, i18n: themeI18n } = JSON.parse(read('theme/theme.json'));
 const skillPdl = JSON.parse(readPlugin('skills/console/pdl.json'));
 const mcpPdl = JSON.parse(readPlugin('mcp/console/pdl.json'));
@@ -68,7 +70,7 @@ function consoleNav() {
   run('hlMentionSyntax = mentionSyntax;');
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
-  load('pdl/library/icons.js', 'pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  load('pdl/library/icons.js', 'pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', ...pageScripts);
   run('ENGINE_PARTS.md = mdLite');
   run('ENGINE_PARTS.openTab = () => {};');
   load('pdl/library/label-search.js');
