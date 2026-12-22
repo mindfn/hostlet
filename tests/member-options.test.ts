@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, symlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -195,12 +195,30 @@ test('Kimi applies a context override only in key mode and otherwise uses its ow
 });
 
 test('Claude trims a hand-entered model ID for the first and continued turns', async (t) => {
+  const binDir = testDirectory('claude-path-');
+  if (process.platform === 'win32') {
+    writeFileSync(join(binDir, 'claude.cmd'), `@echo off\r\n"${process.execPath}" "${fixture}" claude %*\r\n`);
+  } else {
+    const quoted = [process.execPath, fixture, 'claude'].map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
+    const bin = join(binDir, 'claude');
+    writeFileSync(bin, `#!/bin/sh\nexec ${quoted} "$@"\n`);
+    chmodSync(bin, 0o755);
+  }
+  const previousPath = process.env.PATH;
+  const sep = process.platform === 'win32' ? ';' : ':';
+  process.env.PATH = `${binDir}${previousPath ? `${sep}${previousPath}` : ''}`;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+
   const host = await testHost();
   t.after(() => host.close());
   const options = await form(host, 'claude');
   const model = options.find(({ key }) => key === 'model')!;
   assert.equal(model.kind, 'string');
-  assert.deepEqual(model.suggestions?.map(({ value }) => value), ['', 'sonnet', 'opus', 'haiku']);
+  assert.equal(model.error, undefined);
+  assert.deepEqual(model.suggestions?.map(({ value }) => value), ['', 'sonnet', 'claude-fable-5-2[1m]', 'opus', 'haiku']);
   assert.equal(options.find(({ key }) => key === 'contextWindow')?.readonly, true);
   const member = await save(host, { name: 'Claude', adapter: 'claude', options: { command: command('claude'), model: ' \tcustom-claude-id \n' } });
   const { id } = await reply(host, member);
