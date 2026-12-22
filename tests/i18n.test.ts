@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { addressRules } from '../src/core/address.ts';
 import { CORE_I18N_PACKS } from '../src/core/i18n.ts';
 import { promptFingerprintRuns } from '../src/sdk/hooks.ts';
 import { testHost, mention, runSessionInit, until } from './helpers.ts';
@@ -112,6 +113,7 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     assert.match(String(promptZh), /共享状态与预期不符时，先用 topic_read 查本主题近期消息/);
     assert.match(String(promptZh), /回到归属主题.*沿用原楼.*按职责分别交办.*在各自主题内修改/);
     assert.match(String(promptZh), /阶段结论、现行约定和产物留在归属主题.*在用户发起请求的那一楼回复结果/);
+    assert.ok(String(promptZh).includes(addressRules('zh')));
 
     const putRes = await fetch(`${base}/api/config`, {
       method: 'PUT',
@@ -139,6 +141,14 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     assert.match(String(promptEn), /first use topic_read to check recent messages across this topic/);
     assert.match(String(promptEn), /in the owning topic.*existing thread.*hand each part to the responsible topic and make the changes there/);
     assert.match(String(promptEn), /deliverables in the owning topic.*in the thread where the user made the request/);
+    assert.ok(String(promptEn).includes(addressRules('en')));
+    assert.match(addressRules('en'), /#<route>\[\/<id>\].*#chat-<topic>.*#chat-<topic>\/<message>.*#<page>\[\/<id>\]/);
+    assert.match(addressRules('en'), /res:<kind>\/<owner>\/<path>.*res:topic\/<topic>\/<path>.*res:ref\/<ref>\/<path>.*res:work\/<topic>\/<work>/);
+    assert.match(addressRules('en'), /Bare canonical addresses auto-render as clickable titles; use \[label\]\(address\) for custom text/);
+    assert.doesNotMatch(addressRules('en'), /[一-龥]/);
+    const enHooks = await (await fetch(`${base}/api/hooks`)).json() as { name: string; by: { plugin: string; content?: string }[] }[];
+    const enPromptPreview = enHooks.find((group) => group.name === 'session.init')?.by.find((entry) => entry.plugin === 'prompt')?.content ?? '';
+    assert.ok(enPromptPreview.includes(addressRules('en')));
     for (const [pieces, wording] of [[zhParts, /当前状态的快照/], [enParts, /snapshot/i]] as const) {
       const platform = pieces.find(p => p.plugin === 'prompt')!.value;
       assert.match(platform, /topics\.caps.*host\.plugin_catalog.*host-self-sense.*hostlet-plugin-dev.*host-ops/);

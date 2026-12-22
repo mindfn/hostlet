@@ -123,7 +123,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
   writeFileSync(join(project, 'sdk.mjs'), "export * from 'hostlet/sdk';\n");
   writeFileSync(join(project, 'consumer.ts'), `
     import {
-      createClient, address, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
+      createClient, address, addressRules, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
       conditionSchema, readCondition, evaluateCondition, describeCondition, readConditionPath,
       createMemoryCorpus, mountMemoryPlugin, tokenize,
       type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
@@ -135,6 +135,10 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     } from 'hostlet/sdk';
     void createMemoryCorpus;
     void tokenize;
+    const defaultRules: string = addressRules();
+    const enRules: string = addressRules('en');
+    void defaultRules;
+    void enRules;
     type _CorpusCheck = MemoryCorpus;
     type _ServiceCheck = MemoryService;
     import { acpClientPlugin, quotaEnvironment, contextWindowOption } from 'hostlet/adapter-kit';
@@ -228,8 +232,12 @@ test('the built SDK serves its public contract over HTTP and in process, with us
   const sdk = await import(pathToFileURL(join(project, 'sdk.mjs')).href) as {
     createClient(transport: Transport): SdkClient;
     address: { item(kind: string, name: string): string };
+    addressRules(lang?: 'zh' | 'en'): string;
   };
   assert.equal(sdk.address.item('views', 'an example'), 'views/an%20example');
+  assert.equal(sdk.addressRules(), sdk.addressRules('zh'));
+  assert.match(sdk.addressRules('zh'), /#<路由>\[\/<编号>\][\s\S]*res:<类型>\/<属主>\/<路径>/);
+  assert.match(sdk.addressRules('en'), /#<route>\[\/<id>\][\s\S]*res:<kind>\/<owner>\/<path>/);
   const host = await startHost(['--home', join(project, 'home')]);
   try {
     assert.deepEqual(host.problems, []);
