@@ -1,3 +1,5 @@
+import type { Lang } from './i18n.ts';
+
 /**
  * Everything that can be referred to has an address: the part after `#` in the console's address bar. Whoever
  * points at something (a notice, a row on a topic's page, a member writing to a person) uses these and nothing
@@ -24,15 +26,19 @@ declare module '../runtime/runtime.ts' {
   }
 }
 
-export function addressRules(): string {
-  return [
-    '平台里的地址可以直接跳到对应的内容。',
-    '- 用 `#chat-<主题编号>` 打开主题，用 `#chat-<主题编号>/<消息编号>` 打开一条消息。编号可从主题说明和消息历史里查看。',
-    '- 用 `res:topic/<主题编号>/<路径>`、`res:ref/<引用编号>/<路径>` 或 `res:work/<主题编号>/<产物编号>` 打开主题文档、引用目录文件或产物。',
-    '- 用 `#trash` 打开垃圾桶，查看、恢复或清理已删除的主题。',
-    '- 用 `#<页面名>` 打开设置页，用 `#<页面名>/<条目名>` 打开其中一项。',
-    '在回复里可写成链接 `[说它是什么](#chat-top_xxx/msg_yyy)`。请使用实际看到的编号。',
-  ].join('\n');
+export function addressRules(lang: Lang = 'zh'): string {
+  const en = lang === 'en';
+  const topic = en ? '<topic>' : '<主题编号>';
+  const message = en ? '<message>' : '<消息编号>';
+  return (en ? [
+    `- Link in-app objects with #<route>[/<id>] (topic #${address.topic(topic)}, message #${address.message(topic, message)}, page or item #<page>[/<id>]). Use actual IDs.`,
+    `- Link resources with res:<kind>/<owner>/<path> (e.g. res:topic/${topic}/<path>, res:ref/<ref>/<path>, res:work/${topic}/<work>).`,
+    '- Bare canonical addresses auto-render as clickable titles; use [label](address) for custom text. Omit unnecessary backticks and do not mix addresses with other words in inline code or code blocks.',
+  ] : [
+    `- 站内对象用 #<路由>[/<编号>]（主题 #${address.topic(topic)}、消息 #${address.message(topic, message)}、页面或条目 #<页面>[/<编号>]），使用实际编号。`,
+    `- 资源用 res:<类型>/<属主>/<路径>（如 res:topic/${topic}/<路径>、res:ref/<引用编号>/<路径>、res:work/${topic}/<产物编号>）。`,
+    '- 规范地址裸写自动显示可点标题，自定义文案用 [说明](地址)；无需包反引号，勿与文字混写进反引号或代码块。',
+  ]).join('\n');
 }
 
 /** A Markdown link to an in-app address that fits on one list line. */

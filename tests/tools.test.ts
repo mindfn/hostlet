@@ -1364,24 +1364,34 @@ test('when a session opens, the skills its topic uses are put where that member\
 
 test('members are told how things are addressed, and are given the numbers an address is made of', async () => {
   const t = await testHost();
-  const { address } = await import('../src/core/address.ts');
+  const { address, addressRules } = await import('../src/core/address.ts');
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
   const said = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '看这一条' });
   assert.equal(address.message(topic.id, said.id), `chat-${topic.id}/${said.id}`);
   assert.equal(address.item('skills', 'topic tidy'), 'skills/topic%20tidy');
+  assert.equal(addressRules(), addressRules('zh'));
   const platform = async () => (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.parts
     .map((p) => p.content)
     .find((part) => part.includes('平台说明'))!;
   const basePlatform = await platform();
+  assert.ok(basePlatform.includes(addressRules('zh')), 'session.init shares the single-source addressRules(zh) contract');
+  assert.match(basePlatform, /#<路由>\[\/<编号>\]/);
   assert.match(basePlatform, /#chat-<主题编号>\/<消息编号>/, 'the rule is part of what every member is told');
+  assert.match(basePlatform, /#<页面>\[\/<编号>\]/);
   assert.match(basePlatform, /post_to_topic.*新任务.*replyTo.*目标主题/);
+  assert.match(basePlatform, /res:<类型>\/<属主>\/<路径>/);
   assert.match(basePlatform, /res:topic\/<主题编号>\/<路径>/);
   assert.match(basePlatform, /res:ref\/<引用编号>\/<路径>/);
   assert.match(basePlatform, /res:work\/<主题编号>\/<产物编号>/);
+  assert.match(basePlatform, /裸写自动显示可点标题.*\[说明\]\(地址\).*无需包反引号.*勿与文字混写进反引号或代码块/);
   assert.doesNotMatch(basePlatform, /#trash|变更生效|回合中追加：|Skill 发现/);
-  assert.doesNotMatch(basePlatform, /`#plans/);
-  assert.doesNotMatch(basePlatform, /`#schedule`/);
+  assert.doesNotMatch(basePlatform, /#plans|#schedule/);
+  assert.doesNotMatch(addressRules('zh'), /#plans|#schedule|#trash/);
+  assert.doesNotMatch(addressRules('en'), /#plans|#schedule|#trash/);
+  const hooks = await (await fetch(`${t.host.url}/api/hooks`)).json() as { name: string; by: { plugin: string; content?: string }[] }[];
+  const promptPreview = hooks.find((group) => group.name === 'session.init')?.by.find((entry) => entry.plugin === 'prompt')?.content ?? '';
+  assert.ok(promptPreview.includes(addressRules('zh')), 'Hook Injection preview stays aligned with addressRules(zh)');
   await t.host.runtime.disable('plans');
   assert.equal(await platform(), basePlatform);
   await t.host.runtime.disable('schedule');
