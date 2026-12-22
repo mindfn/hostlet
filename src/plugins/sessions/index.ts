@@ -159,7 +159,7 @@ export const sessionsPlugin: Plugin = {
     /* A topic's adoptable sessions are pushed per topic as the query returns them: who can adopt (members, plugins),
        their current session (turns), the topic's folders, and what was last looked for there. */
     const sessionViews = ctx.get('push').scoped('topic.sessions', { list: (topicId) => topics.get(topicId) && !topics.get(topicId)!.deletedAt ? [sessionsView(topicId)] : [] });
-    for (const event of ['members.changed', 'plugin.changed', 'sessions.changed', 'turn.started', 'turn.ended'] as const) ctx.on(event, () => sessionViews.sync());
+    for (const event of ['members.changed', 'plugin.changed', 'sessions.changed', 'turn.started'] as const) ctx.on(event, () => sessionViews.sync());
     /* What the view shows of a topic is its folders and whether it is gone: a plain touch changes neither. */
     ctx.on('topic.updated', ({ topic, refsBefore, tree, trashChanged }) => {
       if (refsBefore || tree || trashChanged?.length || topic.deletedAt !== null) sessionViews.sync();
