@@ -429,12 +429,10 @@ function hlPluginBind(pk, registration, module) {
   };
   const touchScope = function (scope) {
     if (Array.isArray(scope)) {
-      let touched = false;
-      for (const s of scope) if (s && typeof s === 'string') { HL_PLUGIN_VER.touch(pk + ':' + s); touched = true; }
-      if (!touched) HL_PLUGIN_VER.touch(pk);
+      for (const s of scope) if (s && typeof s === 'string') HL_PLUGIN_VER.touch(pk + ':' + s);
       return;
     }
-    HL_PLUGIN_VER.touch(scope && typeof scope === 'string' ? pk + ':' + scope : pk);
+    if (scope && typeof scope === 'string') HL_PLUGIN_VER.touch(pk + ':' + scope);
   };
   /* A resource shared by the whole page (see hlResource). What this plugin listens to or holds is let go when the
      plugin stops. `hold(viewId)` keeps it while that view is shown; a function `hold(scope => …)` says so itself. */
@@ -548,7 +546,7 @@ function hlPluginBind(pk, registration, module) {
     reads: function (name, spec) { return pdlReads('plugin:' + pk + ':' + String(name || 'reads'), spec); },
     rowOpen: function (listId, rowKey) { return typeof rowOpen === 'function' && rowOpen(listId, rowKey); },
     openRow: function (listId, rowKey) { if (typeof FOLD_ROW === 'string') S.folds[FOLD_ROW + listId] = rowKey; },
-    vm: function (name, arg) { return typeof vmRead === 'function' ? vmRead(name, arg) : undefined; },
+    vm: function (name) { return typeof vmRead === 'function' ? vmRead.apply(null, arguments) : undefined; },
     hasAction: function (name) { return typeof A[name] === 'function'; },
     pluginState: function (topicId) { return (S.plug[pk] ||= Object.create(null))[topicId] ||= Object.create(null); },
     pluginData: function (spec) { return typeof VM.plugin === 'function' ? VM.plugin(pk, spec) : {}; },
@@ -898,7 +896,6 @@ function hlPluginBind(pk, registration, module) {
   Object.entries(ui.models || {}).forEach(function ([id, fn]) {
     const name = key(id);
     VM[name] = function () {
-      HL_PLUGIN_VER.get(pk);
       HL_PLUGIN_VER.get(pk + ':' + id);
       return fn.apply(this, arguments);
     };

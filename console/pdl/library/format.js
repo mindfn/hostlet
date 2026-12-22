@@ -50,4 +50,10 @@ const FORMATS = {
   bytes: function (n) { const r = function (d) { return Math.round(n / d * 10) / 10; }; return n >= 1073741824 ? tc('format.gb', r(1073741824)) : n >= 1048576 ? tc('format.mb', r(1048576)) : tc('format.kb', r(1024)); }
 };
 ENGINE_PARTS.format = function (kind, v) { return FORMATS[kind](v); };
+ENGINE_PARTS.formatTs = fmtTs;
+ENGINE_PARTS.tickContext = function () { return WHO_DATA.me().timeZone || ''; };
 ENGINE_PARTS.duration = function (sec) { sec = Math.round(sec); return sec >= 60 ? tc('format.duration.minutesSeconds', Math.floor(sec / 60), sec % 60) : tc('format.duration.seconds', sec); };
+['ago', 'day', 'at'].forEach(function (kind) {
+  TICK_TEXT[kind] = function (node) { return FORMATS[kind](Number(node.dataset.ts)); };
+  TICK_SLOW.add(kind);
+});

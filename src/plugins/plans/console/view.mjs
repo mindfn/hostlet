@@ -354,10 +354,11 @@ export default function (ui) {
     const boardTouched = applyBoardChange(change);
     if (HL_OVERVIEW.inflight) HL_OVERVIEW.inflight.queued.push(change);
     const overviewTouched = applyOverviewChange(change);
-    const overviewNeedsPrereqRender = !overviewTouched && boardTouched && ui.shown('overview') && !!HL_OVERVIEW.items?.some(function (p) {
-      return p.prerequisites?.length && ui.rowOpen(HL_OVERVIEW_LIST, p.id);
-    });
-    if ((boardTouched && ui.shown('plans')) || ((overviewTouched || overviewNeedsPrereqRender) && ui.shown('overview'))) {
+    const overviewPrereqRows = !overviewTouched && boardTouched && ui.shown('overview')
+      ? (HL_OVERVIEW.items || []).filter(function (p) { return p.prerequisites?.length && ui.rowOpen(HL_OVERVIEW_LIST, p.id); })
+      : [];
+    for (const p of overviewPrereqRows) HL_OVERVIEW_ROW.touch(p.id);
+    if ((boardTouched && ui.shown('plans')) || ((overviewTouched || overviewPrereqRows.length > 0) && ui.shown('overview'))) {
       ui.render();
     }
   }

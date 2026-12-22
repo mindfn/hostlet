@@ -5,7 +5,7 @@ const HL_NAV_ROW = pdlKeyed('hlNavRow');
 const HL_NAV_BRANCH = pdlKeyed('hlNavBranch');
 const HL_TOPIC_LABEL = pdlReads('hlTopicLabel', { title: function (id) { return hlTopicRef(id)?.title; } });
 let HL_NAV_EXTRAS = new Map();
-let HL_NAV_CUR_ID = '', HL_NAV_MINUTE = 0;
+let HL_NAV_CUR_ID = '';
 function hlNavTouch(id) { if (id) HL_NAV_ROW.touch(id); }
 function hlNavTouchPath(id) {
   if (!id) return;
@@ -25,11 +25,6 @@ function hlNavSyncSelected() {
   for (const [parent, id] of HL_NAV_EXTRAS) if (extras.get(parent) !== id) HL_NAV_BRANCH.touch(parent);
   for (const [parent, id] of extras) if (HL_NAV_EXTRAS.get(parent) !== id) HL_NAV_BRANCH.touch(parent);
   HL_NAV_EXTRAS = extras;
-  const min = Math.floor(ioNow() / 60000);
-  if (min !== HL_NAV_MINUTE) {
-    if (HL_NAV_MINUTE) HL_NAV_ROW.touchAll();
-    HL_NAV_MINUTE = min;
-  }
 }
 beforeRender(hlNavSyncSelected);
 const HL_NAV_DEPTH = [];

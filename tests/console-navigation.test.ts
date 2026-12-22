@@ -2989,6 +2989,7 @@ test('bulk folding leaves other views alone and locating reveals the current top
     document.getElementById = id => id === 'hl-nav-scroll' ? sidebar : null;
     globalThis.CSS = { escape: id => id };
     render = keep => RENDER_AFTER.forEach(fn => fn(keep));
+    hlReload = () => Promise.resolve();
     HL.topic = { id: 'leaf', text: '草稿', addressMid: 'msg_here' };
     navHash();
     HU.topicQ = '别的标题';
@@ -23114,4 +23115,286 @@ test('storage console lives in the storage plugin: no shell storage code, a vali
   await flushConsolePromises();
   assert.equal(nav.run('globalThis.__cleanReads'), 2, 'a reconnect reads the cleaning job again');
   assert.deepEqual(section().cleanRows, [], 'no job on the host clears the stale row');
+});
+
+test('cards reconnect keeps pending cards until atomic snapshot replacement and skips identical redraws', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'a', name: 'A', handle: 'a', enabled: true, kind: 'agent', canReceive: true }];
+    fixtureTopics([{ id: 'top_a', title: '主题 A', archivedAt: null }]);
+    globalThis.__draws = 0;
+    globalThis.__resetPrefixes = [];
+    globalThis.hlDrawSoon = () => { __draws++; };
+    globalThis.render = () => {};
+    globalThis.cfResetPrefix = (prefix) => { __resetPrefixes.push(prefix); };
+  `);
+  mountConsolePlugin(nav, 'cards');
+  mountConsolePlugin(nav, 'inbox');
+  const card1 = {
+    id: 'msg_c1', topicId: 'top_a', createdAt: 100, from: { kind: 'member', id: 'a' }, to: ['owner'],
+    parts: [{ type: 'card', kind: 'choice', state: 'pending', rev: 1, title: 'Pick one', options: [{ id: 'o1', label: 'One' }], to: ['owner'] }],
+  };
+  const card2 = {
+    id: 'msg_c2', topicId: 'top_a', createdAt: 200, from: { kind: 'member', id: 'a' }, to: ['owner'],
+    parts: [{ type: 'card', kind: 'choice', state: 'pending', rev: 1, title: 'Pick two', options: [{ id: 'o2', label: 'Two' }], to: ['owner'] }],
+  };
+  nav.run(`
+    const cardsUi = PLUG_INDEX.get('cards').ui;
+    cardsUi.events.cards({ op: 'replace', items: [${JSON.stringify(card1)}] });
+    cardsUi.actions.pick({ card: 'msg_c1', v: 'o1' });
+    __draws = 0;
+  `);
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 1);
+
+  // 1. Reconnect open() must NOT clear pendingCards or flash a redraw before the snapshot arrives.
+  nav.run("PLUG_INDEX.get('cards').ui.events.open();");
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 1, 'pending card remains visible during reconnect gap');
+  assert.equal(nav.run('__draws'), 0, 'open() does not trigger a clear-flash redraw');
+
+  // 2. Identical snapshot skips redundant redraw and preserves in-progress draft pick.
+  nav.run(`PLUG_INDEX.get('cards').ui.events.cards({ op: 'replace', items: [${JSON.stringify(card1)}] });`);
+  assert.equal(nav.run('__draws'), 0, 'identical cards snapshot does not schedule a redundant redraw');
+  assert.equal(nav.run("hlInboxSections().find(s => s.id === 'cards').items[0].card.cur"), 'o1', 'draft pick survives reconnect');
+
+  // 3. Snapshot replacing card1 with card2 atomically swaps cards, drops stale draft, and redraws once.
+  nav.run(`
+    PLUG_INDEX.get('cards').ui.events.open();
+    PLUG_INDEX.get('cards').ui.events.cards({ op: 'replace', items: [${JSON.stringify(card2)}] });
+  `);
+  assert.equal(nav.run('__draws'), 1, 'changed cards snapshot triggers one redraw');
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(hlInboxSections().find(s => s.id === 'cards').items.map(i => i.id))") as string),
+    ['msg_c2'],
+  );
+  // Re-adding card1 later must start with clean draft (old pick cleared when card1 left).
+  nav.run(`PLUG_INDEX.get('cards').ui.events.cards({ op: 'replace', items: [${JSON.stringify(card1)}] });`);
+  assert.equal(nav.run("hlInboxSections().find(s => s.id === 'cards').items[0].card.cur"), '');
+});
+
+test('keys statusPushed ignores untouched or identical rows and visibilitychange avoids duplicate foreground render', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    let visHandler = null;
+    document.addEventListener = (name, fn) => { if (name === 'visibilitychange') visHandler = fn; };
+    globalThis.__triggerVis = () => visHandler?.();
+    globalThis.__draws = 0;
+    globalThis.__renders = 0;
+    globalThis.hlDrawSoon = () => { __draws++; };
+    globalThis.render = () => { __renders++; };
+    const account = { id: 'acct_1', name: 'Work', adapter: 'echo', adapterTitle: 'Echo', method: 'login', dir: '/tmp/a' };
+    globalThis.hlFetch = async (_m, path) => {
+      if (path === '/api/keys') return [account];
+      if (path === '/api/keys/acct_1/status') return { loggedIn: false, quota: false, canLogin: true };
+      return [];
+    };
+  `);
+  mountConsolePlugin(nav, 'keys');
+
+  // 1. Off the keys page (statusStore empty), statusPushed upsert & remove do not schedule a redraw.
+  nav.run(`
+    __draws = 0;
+    const ev = PLUG_INDEX.get('keys').ui.events['keys.status'];
+    ev({ op: 'upsert', items: [{ id: 'acct_1', loggedIn: true, quota: false }] });
+    ev({ op: 'remove', ids: ['acct_1'] });
+  `);
+  assert.equal(nav.run('__draws'), 0, 'unrelated keys.status push triggers zero redraws');
+
+  // 2. On the keys page with acct_1 held: identical push skips redraw, changed push triggers one redraw.
+  nav.run("go('keys'); PLUG_INDEX.get('keys').ui.update();");
+  await new Promise((r) => setTimeout(r, 20));
+  nav.run('__draws = 0; __renders = 0;');
+  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.status']({ op: 'upsert', items: [{ id: 'acct_1', loggedIn: false, quota: false, canLogin: true }] });`);
+  assert.equal(nav.run('__draws'), 0, 'identical statusPushed snapshot skips redraw');
+  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.status']({ op: 'upsert', items: [{ id: 'acct_1', loggedIn: true, quota: false, canLogin: true }] });`);
+  assert.equal(nav.run('__draws'), 1, 'changed statusPushed snapshot schedules one redraw');
+
+  // 3. visibilitychange returning to visible while already open (or on chat) does not call ui.render().
+  nav.run("document.visibilityState = 'visible'; __renders = 0; __triggerVis();");
+  assert.equal(nav.run('__renders'), 0, 'keys visibilitychange does not duplicate foreground ui.render()');
+  nav.run("go('chat'); document.visibilityState = 'hidden'; __triggerVis(); document.visibilityState = 'visible'; __renders = 0; __triggerVis();");
+  assert.equal(nav.run('__renders'), 0, 'keys visibilitychange on chat triggers zero renders');
+});
+
+test('unscoped plugin ui.render/drawSoon never touches plugin-wide HL_PLUGIN_VER and redraws only changed models', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    globalThis.__touched = [];
+    const origTouch = HL_PLUGIN_VER.touch.bind(HL_PLUGIN_VER);
+    HL_PLUGIN_VER.touch = (k) => { __touched.push(k); return origTouch(k); };
+    globalThis.__a = 1;
+    globalThis.__b = 10;
+    const reg = { revision: 1, routes: [] };
+    hlPluginBind('dual', reg, {
+      default: (ui) => ({
+        models: {
+          alpha: () => ({ v: __a }),
+          beta: () => ({ v: __b }),
+        },
+        actions: {
+          bumpA() { __a++; ui.render(); },
+          touchB() { ui.render('beta'); },
+          soonA() { __a++; ui.drawSoon(); },
+        },
+      }),
+    });
+    PLUG_INDEX.set('dual', reg);
+
+    // Prime VM_SEEN and record what each model's ctLeaf reads.
+    const alphaReads = new Set(), betaReads = new Set();
+    READ_SCOPES.push(alphaReads);
+    VM['plugin:dual/alpha']();
+    READ_SCOPES.pop();
+    READ_SCOPES.push(betaReads);
+    VM['plugin:dual/beta']();
+    READ_SCOPES.pop();
+    globalThis.__alphaReads = Array.from(alphaReads);
+    globalThis.__betaReads = Array.from(betaReads);
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+  `);
+
+  // Models subscribe only to their own per-model HL_PLUGIN_VER key, never the plugin-wide key.
+  const alphaReads = JSON.parse(nav.run('JSON.stringify(__alphaReads)') as string) as string[];
+  const betaReads = JSON.parse(nav.run('JSON.stringify(__betaReads)') as string) as string[];
+  assert.equal(alphaReads.includes('~k:"plugin"|"dual"'), false, 'alpha does not subscribe to plugin-wide key');
+  assert.equal(alphaReads.includes('~k:"plugin"|"dual:alpha"'), true, 'alpha keeps per-model scope key');
+  assert.equal(betaReads.includes('~k:"plugin"|"dual"'), false, 'beta does not subscribe to plugin-wide key');
+
+  // Unscoped ui.render() / ui.drawSoon() produces zero HL_PLUGIN_VER touches, and vmChanged flags only alpha.
+  nav.run("__touched.length = 0; keyedChanged(); A['plugin:dual/bumpA']();");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
+  const changedAfterA = JSON.parse(nav.run('JSON.stringify(keyedChanged().concat(vmChanged()))') as string) as string[];
+  assert.equal(changedAfterA.includes('~vm:vm:plugin:dual/alpha'), true, 'vmChanged detects alpha change');
+  assert.equal(changedAfterA.includes('~vm:vm:plugin:dual/beta'), false, 'unchanged beta is untouched');
+
+  // Explicit scoped ui.render('beta') still touches only dual:beta.
+  nav.run("__touched.length = 0; A['plugin:dual/touchB']();");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['dual:beta']);
+  const kd = JSON.parse(nav.run('JSON.stringify(keyedChanged())') as string) as string[];
+  assert.deepEqual(kd, ['~k:"plugin"|"dual:beta"']);
+
+  // Works temp views go through ui.vm so VM_SEEN tracks them without whole-plugin HL_PLUGIN_VER touches.
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
+    HL.topic = { id: 'top_w', title: 'W', dir: '/tmp/w', archivedAt: null };
+    fixtureTopics([HL.topic]);
+    A['plugin:works/hlPreviewNew']();
+    const previewEntry = Array.from(VIEW_ENTRIES.values()).find(v => v.id.startsWith('preview:'));
+    const tempReads = new Set();
+    READ_SCOPES.push(tempReads);
+    previewEntry.data();
+    READ_SCOPES.pop();
+    globalThis.__tempReads = Array.from(tempReads);
+  `);
+  const tempReads = JSON.parse(nav.run('JSON.stringify(__tempReads)') as string) as string[];
+  assert.equal(tempReads.some((r) => r.startsWith('~vm:vm:plugin:works/hlPreview')), true, 'temp preview tab is tracked in VM_SEEN');
+});
+
+test('page-entry reads run via onRender(hlSyncPageReads) instead of setTimeout inside pure view models', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.ready = true;
+    HL.members = [{ id: 'agent_1', kind: 'agent', name: 'Agent', handle: 'agent', adapter: 'echo', enabled: true, options: {} }];
+    globalThis.__timeouts = 0;
+    globalThis.__reloads = [];
+    const origTimeout = setTimeout;
+    globalThis.setTimeout = (...args) => { __timeouts++; return origTimeout(...args); };
+    globalThis.hlReload = (what) => { __reloads.push(what); return Promise.resolve(); };
+    globalThis.render = (keep) => RENDER_AFTER.forEach((fn) => fn(keep));
+  `);
+  assert.equal(nav.run("typeof hlEnsure"), 'undefined', 'legacy hlEnsure helper is removed');
+
+  // 1. Calling view models directly is pure: zero setTimeout, zero reloads.
+  nav.run(`
+    VM.hlHostAbout();
+    VM.hlSystem();
+    VM.hlMembers();
+    VM.hlExt();
+  `);
+  assert.equal(nav.run('__timeouts'), 0, 'pure VMs schedule zero setTimeout calls');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__reloads)') as string), [], 'pure VMs trigger zero fetches');
+
+  // 2. Navigating triggers page reads synchronously in onRender, once per route+NAV.seq.
+  nav.run("go('about'); render(true);");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__reloads)') as string), ['about'], 'about loads once on entry');
+  nav.run("__reloads.length = 0; go('member-owner');");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__reloads)') as string), [], 'owner detail skips member/instance reload');
+  nav.run("__reloads.length = 0; go('member-agent_1'); render(true);");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__reloads)') as string), ['members', 'instances']);
+  nav.run("__reloads.length = 0; go('plugins'); render(true);");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__reloads)') as string), ['settings', 'hooks', 'pluginCatalog', 'pluginJobs']);
+  nav.run("__reloads.length = 0; go('system'); render(true);");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__reloads)') as string), ['system']);
+  assert.equal(nav.run('__timeouts'), 0, 'onRender page reads use zero setTimeout(0)');
+});
+
+test('relative time uses lightweight data-tick updates with zero 60s full-page setInterval redraws', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/i18n.js', 'pdl/library/identity.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js');
+  nav.run(`
+    let nowMs = 1_700_000_000_000;
+    IO.port = { now: () => nowMs };
+    globalThis.__setNow = (ms) => { nowMs = ms; };
+    globalThis.__intervals = 0;
+    globalThis.__draws = 0;
+    globalThis.setInterval = () => { __intervals++; return 1; };
+    globalThis.hlDrawSoon = () => { __draws++; };
+    globalThis.hlConnect = () => {};
+    globalThis.hlViewChanged = () => {};
+    hlListen();
+  `);
+  assert.equal(nav.run('__intervals'), 0, 'hlListen no longer installs a 60s full-page setInterval');
+
+  // 1. PDL renders { of, fmt: 'ago' } and { of, fmt: 'at' } with data-tick and data-ts attributes.
+  const agoHtml = nav.run(`pvPart({ text: { of: '@time', fmt: 'ago' }, variant: 'meta' }, { time: 1_700_000_000_000 }, {})`) as string;
+  assert.match(agoHtml, /class="vw-meta"/);
+  assert.match(agoHtml, /data-tick="ago"/);
+  assert.match(agoHtml, /data-ts="1700000000000"/);
+
+  const atHtml = nav.run(`pvPart({ of: '@at', fmt: 'at' }, { at: 1_700_000_000_000 }, {})`) as string;
+  assert.match(atHtml, /data-tick="at"/);
+  assert.match(atHtml, /data-ts="1700000000000"/);
+
+  // 2. tickSync updates data-tick="ago" in place on minute rollover without calling hlDrawSoon/render.
+  nav.run(`
+    const agoNode = { dataset: { tick: 'ago', ts: '1700000000000' }, textContent: '刚刚' };
+    const elapsedNode = { dataset: { tick: 'elapsed', since: '1700000000000' }, textContent: '00:00' };
+    let agoWrites = 0;
+    let agoText = '刚刚';
+    Object.defineProperty(agoNode, 'textContent', {
+      get: () => agoText,
+      set: (v) => { agoWrites++; agoText = v; },
+    });
+    globalThis.__agoText = () => agoText;
+    globalThis.__agoWrites = () => agoWrites;
+    globalThis.__elapsedText = () => elapsedNode.textContent;
+    document.visibilityState = 'visible';
+    document.querySelectorAll = (sel) => sel === '[data-tick]' ? [agoNode, elapsedNode] : [];
+    // Initial sync establishes minute baseline.
+    tickSync();
+    // +10s within same minute: elapsed updates, ago is skipped.
+    __setNow(1_700_000_010_000);
+    tickSync();
+    globalThis.__writesMidMinute = agoWrites;
+    // +2m: minute changes -> ago updates in place to 2 minutes ago with zero draws.
+    __setNow(1_700_000_120_000);
+    tickSync();
+    globalThis.__textAfter2m = agoText;
+    // Language switch updates ago text immediately when tickSync / PAINT_SYNC runs.
+    S.lang = 'en';
+    PAINT_SYNC.forEach((fn) => fn());
+    globalThis.__textEn = agoText;
+    // Hidden tab skips all tick updates.
+    document.visibilityState = 'hidden';
+    __setNow(1_700_000_240_000);
+    tickSync();
+    globalThis.__textWhileHidden = agoText;
+  `);
+  assert.equal(nav.run('__draws'), 0, 'tickSync never triggers a full-page hlDrawSoon');
+  assert.equal(nav.run('__writesMidMinute'), 0, 'slow ago tick does not write DOM within the same minute');
+  assert.equal(nav.run('__elapsedText()'), '2:00');
+  assert.equal(nav.run('__textAfter2m'), '2分');
+  assert.equal(nav.run('__textEn'), '2m');
+  assert.equal(nav.run('__textWhileHidden'), '2m', 'hidden tab pauses tickSync DOM updates');
 });

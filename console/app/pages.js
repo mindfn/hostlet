@@ -5158,9 +5158,38 @@ function hlReload(what) {
 PAGES.member = function () { return pdlView('page.members'); };
 ['members', 'plugins', 'theme', 'system', 'about'].forEach(function (route) { PAGES[route] = function () { return pdlView('page.' + route); }; });
 PDL_PAGES.system = Object.assign(PDL_PAGES.system || {}, { routeItem: true });
-/* Reading starts when a page is opened from its entry; drawing happens with what is there. */
-const HL_SEEN = {};
-function hlEnsure(what) { if (HL_SEEN[what] === S.route + ':' + NAV.seq) return; HL_SEEN[what] = S.route + ':' + NAV.seq; setTimeout(function () { hlReload(what).catch(hlFail); }, 0); }
+/* Reading starts after a page renders at its entry; view models stay pure and draw what is held. */
+const HL_PAGE_SEEN = {};
+function hlReadPageOnce(what) {
+  const key = S.route + ':' + NAV.seq;
+  if (HL_PAGE_SEEN[what] === key) return;
+  HL_PAGE_SEEN[what] = key;
+  hlReload(what).catch(hlFail);
+}
+function hlSyncPageReads() {
+  if (!HL.ready) return;
+  if (S.route === 'members') {
+    hlReadPageOnce('members');
+    hlReadPageOnce('instances');
+  } else if (S.route === 'member') {
+    const id = navArg('p');
+    const identity = id && hlIdentity(id), member = hlHasMemberSettings(identity) ? identity : null;
+    if (member && member !== HL.owner) {
+      hlReadPageOnce('members');
+      hlReadPageOnce('instances');
+    }
+  } else if (S.route === 'plugins') {
+    hlReadPageOnce('settings');
+    hlReadPageOnce('hooks');
+    hlReadPageOnce('pluginCatalog');
+    hlReadPageOnce('pluginJobs');
+  } else if (S.route === 'about') {
+    hlReadPageOnce('about');
+  } else if (S.route === 'system') {
+    hlReadPageOnce('system');
+  }
+}
+onRender(hlSyncPageReads);
 BADGES.hlPanelChat = function () {
   if (!HL.topic || hlStreamVisible(HL.topic.id)) return 0;
   const tid = HL.topic.id;
@@ -5183,10 +5212,6 @@ VM.hlMembers = function () {
   const id = S.route === 'member' && navArg('p');
   const identity = id && hlIdentity(id), member = hlHasMemberSettings(identity) ? identity : null;
   const ownerDetail = member === HL.owner;
-  if (!id || (member && !ownerDetail)) {
-    hlEnsure('members');
-    hlEnsure('instances');
-  }
   const list = id ? 'hl-member-' + id : 'hl-members';
   if (member?.adapter && !Object.hasOwn(S.folds, FOLD_ROW + list)) S.folds[FOLD_ROW + list] = id;
   const members = id ? (member && !ownerDetail ? [member] : []) : HL.members.filter(hlHasMemberSettings).sort(hlCompareMemberSettings);
@@ -5374,7 +5399,6 @@ function hlExtCatalogEntries(installedByPkg, installedById) {
   return { report: report, sources: sources, failed: failed, entries: entries, byId: byId, byPkg: byPkg };
 }
 VM.hlExt = function () {
-  hlEnsure('settings'); hlEnsure('hooks'); hlEnsure('pluginCatalog'); hlEnsure('pluginJobs');
   const q = HU.extQ.plugins.trim().toLowerCase(), all = hlExtItems(), want = HU.extSel.plugins;
   const installedByPkg = new Map(), installedById = new Map();
   all.forEach(function (x) {
@@ -5684,13 +5708,11 @@ A.hlPluginUninstall = function (d) {
 };
 A.hlExtToggle = function (d, el) { return A.hlPluginToggle({ name: d.k.slice(2) }, el); };
 VM.hlHostAbout = function () {
-  hlEnsure('about');
   const info = HLP.hostAbout;
   return { version: info ? [info.version, info.commit].filter(Boolean).join(' · ') : tc(info === null ? 'hl.about.unavailable' : 'common.loading') };
 };
 /* 系统配置: the settings that take effect at once, and the ones that need a restart. */
 VM.hlSystem = function () {
-  hlEnsure('system');
   const storage = HLP.storage;
   const dirRow = function (target, label, help, envName) {
     if (!storage) return null;

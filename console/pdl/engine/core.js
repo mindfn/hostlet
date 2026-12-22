@@ -1393,8 +1393,30 @@ function dialogSubmit() {
    会走的字是一种通用节点：画的时候标 data-tick="名字"，字由 TICK_TEXT[名字]() 给（应用登记）；tickSync() 只改这些节点的字。
    层的版本（frame.js layerVer）不算这些字——它们每拍都变，不是界面状态 */
 function elapsedClock(since) { return clockText(Math.floor((ioNow() - since) / 1000)); }
-const RUN_TICK = [tickSync], TICK_TEXT = { elapsed: (node) => elapsedClock(Number(node.dataset.since)) };
-function tickSync() { document.querySelectorAll('[data-tick]').forEach(function (n) { const f = TICK_TEXT[n.dataset.tick]; if (f) n.textContent = f(n); }); }
+const RUN_TICK = [tickSync], TICK_TEXT = { elapsed: (node) => elapsedClock(Number(node.dataset.since)) }, TICK_SLOW = new Set();
+let TICK_SLOW_KEY = '';
+function tickSlowKey() {
+  return Math.floor(ioNow() / 60000) + '|' + S.lang + '|' + (ENGINE_PARTS.tickContext ? ENGINE_PARTS.tickContext() : '');
+}
+function tickSync(forceSlow) {
+  if (typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+  const slowKey = tickSlowKey();
+  const runSlow = forceSlow === true || slowKey !== TICK_SLOW_KEY;
+  if (runSlow) TICK_SLOW_KEY = slowKey;
+  document.querySelectorAll('[data-tick]').forEach(function (n) {
+    const kind = n.dataset.tick;
+    if (!runSlow && TICK_SLOW.has(kind)) return;
+    const f = TICK_TEXT[kind];
+    if (!f) return;
+    const next = f(n);
+    if (n.textContent !== next) n.textContent = next;
+  });
+}
+PAINT_SYNC.push(function () {
+  const slowKey = tickSlowKey();
+  if (!TICK_SLOW_KEY) TICK_SLOW_KEY = slowKey;
+  else if (slowKey !== TICK_SLOW_KEY) tickSync(true);
+});
 onStart('boot', function () { setInterval(function () { RUN_TICK.forEach(function (f) { f(); }); }, ms('--beat')); });
 
 
@@ -1629,9 +1651,9 @@ function whoText(x, o) { return ENGINE_PARTS.whoText(x, o); }
 const VM_ERR = {};
 function vmFailed(name) { return !!VM_ERR[name]; }
 /* 读一份视图模型：抛错给 null，读它的视图 / 块画出错状态（vmFailed），别处按空画 */
-function vmRead(name, arg) {   /* arg：按渲染类型取到的模板，它的视图模型收到这一项的数据（见组件库的 typed 块） */
+function vmRead(name) {   /* arg：按渲染类型取到的模板，它的视图模型收到这一项的数据（见组件库的 typed 块） */
   if (!VM[name]) return null;
-  try { const r = VM[name](arg); delete VM_ERR[name]; return r; }
+  try { const r = VM[name].apply(null, Array.prototype.slice.call(arguments, 1)); delete VM_ERR[name]; return r; }
   catch (e) { const m = String((e && e.message) || e); if (VM_ERR[name] !== m) console.error(e); VM_ERR[name] = m; return null; }
 }
 function framePost(key, data) { return ENGINE_PARTS.framePost(key, data); }   /* 往指定的框发一条命令，只发一次（组件按 key 找框，见 blocks.js） */   /* 身份的显示文字（名字，o.handle 时带句柄） */

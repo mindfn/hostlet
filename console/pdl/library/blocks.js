@@ -267,13 +267,25 @@ const PDL_CATALOG = {
 const ICON_STEP = { xs: 12, s: 14, m: 16, l: 20 };
 /* 片段的角色（PDL_ROLES.part）：meta 次要信息、badge 短代码徽标（颜色来自 tone）、twisty 跟着展开状态转的箭头 */
 const PART_ROLE = { meta: 'vw-meta', badge: 'vw-badge', twisty: 'vw-ic vw-turn' };
+function pvTimeTick(v, sc, root) {
+  if (!v || typeof v !== 'object' || !('of' in v) || !v.fmt || !TICK_SLOW.has(v.fmt)) return '';
+  if (v.map || v.item || v.sep != null || v.slice || v.max || v.case || v.gte != null) return '';
+  const ts = ENGINE_PARTS.formatTs?.(pv(v.of, sc, root));
+  return isFinite(ts) ? ' data-tick="' + h(v.fmt) + '" data-ts="' + ts + '"' : '';
+}
 function pvPart(p, sc, root) {
   if (p == null) return '';
   if (typeof p === 'string') return pvText(p, sc, root);
   if (typeof p !== 'object') return h(String(p));   /* 数字、布尔（插件和接口的数据里常有）按文字画 */
   if (!pvOk(p.when, sc, root)) return '';
   if (p.lit != null) return h(String(p.lit));
-  if ('of' in p) { const x = pv(p, sc, root); return x == null ? '' : typeof x === 'object' ? pvPart(x, sc, root) : h(String(x)); }   /* 值的写法 / 值映射当片段：取到字就转义，取到片段就照片段画 */
+  if ('of' in p) {
+    const x = pv(p, sc, root);
+    if (x == null) return '';
+    if (typeof x === 'object') return pvPart(x, sc, root);
+    const tick = pvTimeTick(p, sc, root);
+    return tick ? '<span' + tick + '>' + h(String(x)) + '</span>' : h(String(x));
+  }   /* 值的写法 / 值映射当片段：取到字就转义，取到片段就照片段画 */
   if (p.use) { const f = pdlComponent(p.use); if (!f) console.error(tc('engine.part.error', p.use)); return f ? f(pv(p.props, sc, root), sc, root) : ''; }
   if (p.control) return typeof p.control === 'string' ? pvControls(p.control, sc, root) : pvControl(p.control, sc, root);   /* 写成路径：控件来自数据（行自己的勾选这类） */
   if (p.roll) {   /* 轮换的一行：先显示 a（当前动作），停 --roll-hold 后向上滚成 b（累计数）；a 变了节点就重画，动画从头开始。at = 这个动作开始的时刻（生成 HTML 时才算过去了多久，视图模型被缓存也照样接着走；旧的 t = 秒数仍认） */
@@ -315,8 +327,9 @@ function pvPart(p, sc, root) {
   const t0 = pvText(p.text, sc, root);
   if (p.mark) return t0 ? '<mark>' + t0 + '</mark>' : '';
   if (p.strong) return '<b class="vw-strong">' + t0 + '</b>';
+  const tick = t0 ? pvTimeTick(p.text, sc, root) : '';
   const tone = pv(p.tone, sc, root), tip = pv(p.tip, sc, root), cls = (p.variant ? PART_ROLE[p.variant] || '' : '') + (tone ? ' vw-t-' + tone : '');
-  const t = cls.trim() || tip ? '<span' + (cls.trim() ? ' class="' + cls.trim() + '"' : '') + (tip ? ' data-tip="' + h(tip) + '"' : '') + '>' + t0 + '</span>' : t0;
+  const t = cls.trim() || tip || tick ? '<span' + (cls.trim() ? ' class="' + cls.trim() + '"' : '') + (tip ? ' data-tip="' + h(tip) + '"' : '') + tick + '>' + t0 + '</span>' : t0;
   return pv(p.mono, sc, root) ? '<span class="mono">' + t + '</span>'  : p.num ? '<span class="num">' + t + '</span>' : t;
 }
 /* 片段列表：数组或 { parts, sep }；默认用空格连接 */
@@ -1331,7 +1344,9 @@ Object.assign(PDL_BLOCKS, {
       const xs = pvList(b.from, sc, root); if (!xs.length) return '';
       return lrText(xs.map(function (x) { return '<span' + (b.tip ? ' data-tip="' + pvText(b.tip, x, root) + '"' : '') + '>' + pvParts(b.parts, x, root) + '</span>'; }).join(b.sep == null ? ' · ' : b.sep), tone);
     }
-    const t = b.from ? pvLit(pv(b.from, sc, root), sc, root) : b.parts ? (v ? (!Array.isArray(b.parts) && b.parts.parts ? pvParts(b.parts, sc, root) : pvJoin(b.parts, sc, root, '')) : pvParts(b.parts, sc, root)) : pvText(b.text, sc, root);   /* parts 可以是 { sep, parts }：片段之间用 sep 连 */
+    const rawText = !b.from && !b.parts ? pvText(b.text, sc, root) : '';
+    const textTick = rawText ? pvTimeTick(b.text, sc, root) : '';
+    const t = b.from ? pvLit(pv(b.from, sc, root), sc, root) : b.parts ? (v ? (!Array.isArray(b.parts) && b.parts.parts ? pvParts(b.parts, sc, root) : pvJoin(b.parts, sc, root, '')) : pvParts(b.parts, sc, root)) : (textTick ? '<span' + textTick + '>' + rawText + '</span>' : rawText);   /* parts 可以是 { sep, parts }：片段之间用 sep 连 */
     if (v === 'para') return t ? '<p class="vw-para' + (tone ? ' vw-t-' + tone : '') + '">' + t + help + '</p>' : '';
     if (v === 'meta') return t ? '<div class="vw-label below' + (tone ? ' vw-t-' + tone : '') + '">' + t + help + '</div>' : '';
     if (v === 'title') return t ? '<div class="vw-card-t">' + t + annotLabel(pvAnnot(b.label, sc, root), 'after') + help + annotLabel(pvAnnot(b.label, sc, root), 'corner') + '</div>' : '';

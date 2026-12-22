@@ -43,7 +43,10 @@ export default function (ui) {
     if (at >= 0) statusQueue.splice(at, 1);
   }
   /* A status row (asked for or pushed) as the row shows it: a client that cannot tell is that row's error. */
-  function statusEntry(row) { return row.error ? { error: row.error } : Object.assign({ ready: true }, row); }
+  function statusEntry(row) {
+    const { id: _id, ...rest } = row;
+    return rest.error ? { error: rest.error } : Object.assign({ ready: true }, rest);
+  }
   function cancelCredentialStatus(id, clear, value) {
     const job = statusJobs.get(id);
     if (job) {
@@ -120,12 +123,26 @@ export default function (ui) {
   /* The host pushes the statuses consoles asked for when a login, the clients loaded or a key's users change: a row
      shown here takes it at once (a read still on its way is dropped); one not shown is not taken. */
   function statusPushed(change) {
-    if (change?.op === 'remove') (change.ids || []).forEach(function (id) { if (statusStore.peek(id)) cancelCredentialStatus(id, true); });
-    else (change?.items || []).forEach(function (row) {
-      if (!statusStore.peek(row.id) && !statusJobs.has(row.id)) return;
-      cancelCredentialStatus(row.id, false, row);
-      statusStore.set(row.id, statusEntry(row));
-    });
+    let changed = false;
+    if (change?.op === 'remove') {
+      (change.ids || []).forEach(function (id) {
+        if (!statusStore.peek(id) && !statusJobs.has(id)) return;
+        cancelCredentialStatus(id, true);
+        changed = true;
+      });
+    } else {
+      (change?.items || []).forEach(function (row) {
+        const hadJob = statusJobs.has(row.id);
+        const prev = statusStore.peek(row.id);
+        if (!prev && !hadJob) return;
+        const next = statusEntry(row);
+        if (!hadJob && prev && JSON.stringify(prev) === JSON.stringify(next)) return;
+        cancelCredentialStatus(row.id, false, row);
+        statusStore.set(row.id, next);
+        changed = true;
+      });
+    }
+    if (!changed) return;
     syncQuotaTargets();
     ui.drawSoon();
   }
@@ -835,7 +852,6 @@ actions.hlKeyRemove = function (d) {
   }
   document.addEventListener('visibilitychange', function () {
     update();
-    if (document.visibilityState !== 'hidden') ui.render();
   }, { signal: ui.signal });
 
   function update() {

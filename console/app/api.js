@@ -1726,11 +1726,12 @@ function hlListen() {
   }
   document.addEventListener('visibilitychange', function () {
     hlViewChanged();
-    if (document.visibilityState === 'visible') { hlDrawSoon(); reconnect(); }
+    if (document.visibilityState === 'visible') {
+      if (typeof tickSync === 'function') tickSync(true);
+      hlDrawSoon();
+      reconnect();
+    }
   });
-  setInterval(function () {
-    if (document.visibilityState === 'visible' && S.space === 'workspace') hlDrawSoon();
-  }, 60_000);
   window.addEventListener('pagehide', disconnect);
   window.addEventListener('pageshow', function (event) { if (event.persisted || !HL_EVENTS.active()) reconnect(); });
   window.addEventListener('online', reconnect);

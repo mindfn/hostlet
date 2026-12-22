@@ -259,18 +259,25 @@ export default function (ui) {
       if (!c || c.state !== 'pending' || isStaleCard(m, c)) continue;
       incoming.push(m);
     }
+    const incomingKeys = new Set(incoming.map((m) => cardKey(m.id, cardOf(m)?.ask)));
     for (const old of pendingCards) {
       const c = cardOf(old);
+      const key = cardKey(old.id, c?.ask);
+      if (!incomingKeys.has(key)) {
+        delete drafts[key];
+        delete busy[key];
+      }
       if (c?.items?.some((item) => item.inputs?.length) && !incoming.some((m) => m.id === old.id && cardOf(m)?.rev === c.rev)) {
         ui.config.resetPrefix('card-input:' + old.id + ':');
       }
     }
+    const changed = JSON.stringify(pendingCards) !== JSON.stringify(incoming);
     pendingCards = incoming;
     for (const m of pendingCards) {
       const c = cardOf(m);
       if (c) maxRev.set(cardKey(m.id, c.ask), Math.max(maxRev.get(cardKey(m.id, c.ask)) ?? -1, c.rev));
     }
-    ui.drawSoon();
+    if (changed) ui.drawSoon();
   }
 
   function hydratePendingCards(list) {
@@ -625,10 +632,6 @@ export default function (ui) {
       open() {
         hydrated = false;
         maxRev.clear();
-        if (pendingCards.length) {
-          pendingCards = [];
-          ui.drawSoon();
-        }
       },
       cards(change) {
         if (change?.op !== 'replace') return;

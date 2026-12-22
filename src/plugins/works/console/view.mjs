@@ -440,7 +440,7 @@ export default function (ui) {
     const id = 'file:' + path;
     ui.registerTempView({
       id, view: 'ws.file', title: (filesState.files[path]?.path || parseKey(path).path).split('/').pop(), icon: 'file',
-      data: function () { return models.hlFile(path, filesState.topic); },
+      data: function () { return ui.vm(ui.key('hlFile'), path, filesState.topic); },
     });
     return id;
   }
@@ -1039,7 +1039,7 @@ export default function (ui) {
     ui.registerTempView({
       id: key, view: 'ws.preview', title: 't:hl.preview.newTab', icon: 'globe', preview,
       panelTitle: function () { return preview.addresses[preview.at]?.input; },
-      data: function () { return models.hlPreview(key); },
+      data: function () { return ui.vm(ui.key('hlPreview'), key); },
     });
     ui.panel.openTab(key, {
       from: null,
