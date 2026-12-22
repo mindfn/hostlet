@@ -1599,10 +1599,6 @@ function hlPushHandlers(es) {
     hlRunTouchMember(d.turn.memberId);
     hlStreamMarkDirty();
   });
-  on('storage.clean', function (change) {
-    const job = change.op === 'replace' ? change.items?.[0] : null;
-    return job && typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(job) : false;
-  });
   on('turn.model', function (d) {
     const t = HL.topic?.id === d.topicId ? HL.topic : null, turn = t?.live[d.messageId];
     if (!turn || turn.turnId !== d.turnId || turn.model === d.model) return false;

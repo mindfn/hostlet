@@ -1,5 +1,6 @@
 pluginId: storage
 foundation: true
+console: console/
 name: 存储空间
 description:
   default: 宿主存储空间盘点、渐进加载、后台清理与主题根目录保留白名单。
