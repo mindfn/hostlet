@@ -1,61 +1,63 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError } from 'hostlet/sdk';
 import type { Home } from 'hostlet/sdk';
 
 export interface WatchGuardContext {
   home: Pick<Home, 'root' | 'bootstrapRoot' | 'topicsDir'>;
-  topicDir: string;
   entryUrl?: string;
-  entrySocket?: string;
 }
 
 const IS_WIN = process.platform === 'win32';
 
-/** Host-level exclusive state files that must never be polled by `watch` regardless of path construction. */
-const HOST_EXCLUSIVE_FILES = new Set([
+/** Host-exclusive database files that must never be polled by `watch` regardless of path construction. */
+const HOST_DB_FILES = new Set([
   'hostlet.db',
   'hostlet.db-wal',
   'hostlet.db-shm',
-  '.hostlet.lock',
-  'plugin-members.json',
 ]);
 
-/** Topic-root host/plugin state files that `watch` must not poll (user scripts under `tmp/` / `artifacts/` stay allowed). */
-const TOPIC_INTERNAL_FILES = new Set([
-  'topic.json',
-  'channel.jsonl',
+/** Named topic internal state files (user workspaces under `tmp/` / `artifacts/` / `attachments/` stay allowed). */
+const TOPIC_STATE_FILES = new Set([
   'plans.json',
+  'channel.jsonl',
   'background.jsonl',
+  'topic.json',
   'works.json',
   'works.jsonl',
   'annotations.json',
   'notes.jsonl',
-  '.attachment-refs',
 ]);
 
-/** Topic-root host/plugin internal directories and files only blocked when referenced with an explicit path separator or root prefix. */
-const TOPIC_PATH_ONLY_INTERNAL = new Set([
-  'summary.md',
-  'traces',
-  'handoff',
-]);
+/** Named topic internal subdirectories (only blocked with an explicit path separator and host/topic scope). */
+const TOPIC_STATE_DIRS = new Set(['traces', 'handoff']);
+
+/** Named host plugin state files for background/schedule polling. */
+const HOST_PLUGIN_STATE_SUFFIX = /(?:^|\/)plugins\/(?:background\/open\.json|schedule\/tasks\.json)$/i;
+
+/** Only block polling internal cross-topic/plan/job endpoints on this host; allow ops/status/plugins/memory probes. */
+const INTERNAL_API_PATH = /^\/api\/(?:plans|jobs|topics)(?:\/|$)/i;
+
+const WORKSPACE_SEGMENT = /(?:^|\/)(?:tmp|artifacts|attachments)\//i;
+const TOPIC_DIR_SUFFIX = /(?:^|\/)top_[a-z0-9]+\/$/i;
+const HAS_CD_COMMAND = /(?:^|[\s;&|(])cd(?:\s|$)/;
 
 const normalizeSlashes = (value: string) => value.replaceAll('\\', '/');
-const canonicalKey = (value: string) => {
-  const normalized = normalizeSlashes(resolve(value)).replace(/\/+$/, '') || '/';
-  return IS_WIN ? normalized.toLowerCase() : normalized;
+const canonicalPrefix = (value: string) => {
+  const normalized = normalizeSlashes(resolve(value)).replace(/\/+$/, '');
+  const withSlash = normalized ? `${normalized}/` : '/';
+  return IS_WIN ? withSlash.toLowerCase() : withSlash;
 };
 
-function addRootVariants(target: Set<string>, dir?: string): void {
+function addRootPrefixes(target: Set<string>, dir?: string): void {
   if (!dir) return;
   const resolved = resolve(dir);
-  target.add(resolved);
+  target.add(canonicalPrefix(resolved));
   if (existsSync(resolved)) {
     try {
-      target.add(realpathSync.native(resolved));
+      target.add(canonicalPrefix(realpathSync.native(resolved)));
     } catch {
       // Ignore unreadable directories during path normalization.
     }
@@ -75,21 +77,18 @@ function extractCandidates(command: string): string[] {
   const addWithAssignment = (part: string) => {
     if (!part) return;
     add(part);
-    // Also inspect the RHS of `key=value` flags (e.g. `--file=plans.json`), skipping URLs with query strings.
     const eq = part.indexOf('=');
     if (eq > 0 && !/^[a-z][a-z0-9+.-]*:\/\//i.test(part)) add(part.slice(eq + 1));
   };
   const splitTokens = (text: string) => {
     // Preserve shell words with `${VAR}` and IPv6 `[::1]:port` intact before fine-grained code-punctuation splitting.
     for (const word of text.split(/\s+/)) {
-      const cleaned = word.replace(/^['"`(<>|&;]+|['"`()<>|&;]+$/g, '');
-      addWithAssignment(cleaned);
+      addWithAssignment(word.replace(/^['"`(<>|&;]+|['"`()<>|&;]+$/g, ''));
     }
     for (const part of text.split(/[\s'"`()[\]{};,|&<>]+/)) {
       addWithAssignment(part);
     }
   };
-  // Collect explicit URLs (including IPv6 `[::1]:port`) and quoted strings (preserving spaces in paths).
   for (const match of command.matchAll(/(?:https?|file):\/\/[^\s'"`()<>{};,|&]+/gi)) add(match[0]);
   for (const match of command.matchAll(/(?:^|[\s'"`()={};,|&])((?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):\d+(?:\/[^\s'"`()<>{};,|&]*)?)/gi)) {
     if (match[1]) add(match[1]);
@@ -105,7 +104,7 @@ function extractCandidates(command: string): string[] {
   return [...found];
 }
 
-function matchesEntryUrl(raw: string, entryUrl?: string): string | undefined {
+function matchesInternalApi(raw: string, entryUrl?: string): string | undefined {
   if (!entryUrl) return undefined;
   let own: URL;
   try {
@@ -129,10 +128,11 @@ function matchesEntryUrl(raw: string, entryUrl?: string): string | undefined {
   const ownPort = own.port || (own.protocol === 'https:' ? '443' : '80');
   const targetPort = target.port || (target.protocol === 'https:' ? '443' : '80');
   if (targetPort !== ownPort) return undefined;
+  if (!INTERNAL_API_PATH.test(target.pathname)) return undefined;
   return `${target.origin}${target.pathname}`;
 }
 
-function expandPathCandidate(raw: string, ctx: WatchGuardContext): { path: string; hasExplicitPrefix: boolean } | undefined {
+function expandWrittenPath(raw: string, ctx: WatchGuardContext): string | undefined {
   let text = raw.trim();
   if (!text) return undefined;
   if (/^file:/i.test(text)) {
@@ -143,7 +143,6 @@ function expandPathCandidate(raw: string, ctx: WatchGuardContext): { path: strin
         return undefined;
       }
     } else {
-      // SQLite URI form such as `file:../../hostlet.db?mode=ro`.
       text = text.slice(5).split(/[?#]/)[0]!;
     }
     if (!text) return undefined;
@@ -151,8 +150,6 @@ function expandPathCandidate(raw: string, ctx: WatchGuardContext): { path: strin
     return undefined;
   }
   const userHome = homedir();
-  let expanded = text;
-  let hasEnvPrefix = false;
   const replacements: [RegExp, string][] = [
     [/^~(?=[\\/]|$)/, userHome],
     [/^\$\{?HOME\}?(?=[\\/]|$)/, userHome],
@@ -166,100 +163,96 @@ function expandPathCandidate(raw: string, ctx: WatchGuardContext): { path: strin
     [/^\$env:HOSTLET_TOPICS_DIR(?=[\\/]|$)/i, ctx.home.topicsDir],
   ];
   for (const [pattern, target] of replacements) {
-    if (pattern.test(expanded)) {
-      expanded = expanded.replace(pattern, target);
-      hasEnvPrefix = true;
+    if (pattern.test(text)) {
+      text = text.replace(pattern, target);
       break;
     }
   }
-  // On POSIX, collapse shell-escaped spaces (`\ `) while normalizing Windows backslashes for cross-platform safety.
-  const normalized = IS_WIN ? expanded : expanded.replace(/\\ /g, ' ').replaceAll('\\', '/');
-  const hasExplicitPrefix = hasEnvPrefix || normalized.includes('/') || raw.includes('\\');
-  return { path: normalized, hasExplicitPrefix };
+  const normalized = IS_WIN ? normalizeSlashes(text) : normalizeSlashes(text.replace(/\\ /g, ' '));
+  return normalized.replace(/\/+/g, '/');
 }
 
-function relativeWithin(root: string, target: string): string | undefined {
-  const from = IS_WIN ? resolve(root).toLowerCase() : resolve(root);
-  const to = IS_WIN ? resolve(target).toLowerCase() : resolve(target);
-  const rel = relative(from, to);
-  if (rel === '') return '';
-  const posix = normalizeSlashes(rel);
-  if (posix === '..' || posix.startsWith('../') || isAbsolute(rel)) return undefined;
-  return posix;
+function isHostScopedPrefix(prefix: string, rootPrefixes: readonly string[]): boolean {
+  const cmp = IS_WIN ? prefix.toLowerCase() : prefix;
+  if (rootPrefixes.some((root) => cmp.startsWith(root))) return true;
+  if (/(?:^|\/)\.hostlet\//i.test(prefix)) return true;
+  if (TOPIC_DIR_SUFFIX.test(prefix)) return true;
+  return false;
 }
 
-function classifyHostPath(
-  resolvedTarget: string,
-  hasExplicitPrefix: boolean,
-  homeRoots: readonly string[],
-  topicsRoots: readonly string[],
-  socketTargets: readonly string[],
-): string | undefined {
-  const key = canonicalKey(resolvedTarget);
-  if (socketTargets.some((sock) => canonicalKey(sock) === key)) {
-    return basename(resolvedTarget);
+function stripRootPrefix(written: string, rootPrefixes: readonly string[]): string | undefined {
+  const cmp = IS_WIN ? written.toLowerCase() : written;
+  let longest = 0;
+  for (const root of rootPrefixes) {
+    if (cmp.startsWith(root) && root.length > longest) longest = root.length;
   }
-  // Check topic roots first so user scripts under `<topicsDir>/<topicId>/tmp/` or `artifacts/` stay allowed even when `topicsDir` lives inside `home.root`.
-  for (const topicsRoot of topicsRoots) {
-    const rel = relativeWithin(topicsRoot, resolvedTarget);
-    if (rel === undefined) continue;
-    if (rel === '') return 'topics/';
-    const segments = rel.split('/');
-    if (segments.length === 1) return undefined;
-    const entry = segments[1]!.toLowerCase();
-    if (TOPIC_INTERNAL_FILES.has(entry)) return segments.slice(1).join('/');
-    if (hasExplicitPrefix && TOPIC_PATH_ONLY_INTERNAL.has(entry)) return segments.slice(1).join('/');
+  return longest > 0 ? written.slice(longest) : undefined;
+}
+
+function matchInternalStatePath(written: string, hasCd: boolean, rootPrefixes: readonly string[]): string | undefined {
+  // Strip known host/topics root prefixes before checking workspace folders so hosts mounted under `/tmp/...` (e.g. Linux CI) still match.
+  const underRoot = stripRootPrefix(written, rootPrefixes);
+  const workspaceScope = underRoot ?? written;
+  if (WORKSPACE_SEGMENT.test(workspaceScope)) return undefined;
+  const trimmed = written.replace(/\/+$/, '');
+  if (!trimmed) return undefined;
+  const slash = trimmed.lastIndexOf('/');
+  const prefix = slash >= 0 ? trimmed.slice(0, slash + 1) : '';
+  const leaf = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toLowerCase();
+
+  if (HOST_DB_FILES.has(leaf)) return leaf;
+
+  const pluginMatch = HOST_PLUGIN_STATE_SUFFIX.exec(trimmed);
+  if (pluginMatch) return pluginMatch[0].replace(/^\//, '');
+
+  if (TOPIC_STATE_FILES.has(leaf)) {
+    if (prefix === '' || prefix === './') return hasCd ? undefined : leaf;
+    if (isHostScopedPrefix(prefix, rootPrefixes)) return leaf;
     return undefined;
   }
-  for (const homeRoot of homeRoots) {
-    const rel = relativeWithin(homeRoot, resolvedTarget);
-    if (rel === undefined) continue;
-    return rel || basename(homeRoot);
+
+  // Named topic internal directories (`traces/`, `handoff/`): require a slash so bare words never match.
+  if (written.includes('/')) {
+    const segments = trimmed.split('/');
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!.toLowerCase();
+      if (!TOPIC_STATE_DIRS.has(seg)) continue;
+      const before = i === 0 ? '' : `${segments.slice(0, i).join('/')}/`;
+      const beforeScope = stripRootPrefix(before, rootPrefixes) ?? before;
+      if (WORKSPACE_SEGMENT.test(beforeScope)) continue;
+      if (before === '' || before === './') {
+        if (!hasCd) return segments.slice(i).join('/');
+      } else if (isHostScopedPrefix(before, rootPrefixes)) {
+        return segments.slice(i).join('/');
+      }
+    }
   }
   return undefined;
 }
 
 /**
- * Reject `job_start(watch: true)` commands that poll Hostlet's own internal state files or loopback API,
- * while continuing to allow external probes and user probe scripts kept in a topic's `tmp/` or `artifacts/`.
+ * Reject `job_start(watch: true)` commands that poll named Hostlet internal state files or internal
+ * plans/jobs/topics APIs on this host, judged strictly on written paths without guessing `cwd` across `cd`.
  */
 export function assertExternalWatchCommand(command: string, ctx: WatchGuardContext): void {
-  const homeRootSet = new Set<string>();
-  addRootVariants(homeRootSet, ctx.home.root);
-  addRootVariants(homeRootSet, ctx.home.bootstrapRoot);
-  addRootVariants(homeRootSet, join(homedir(), '.hostlet'));
-  const homeRoots = [...homeRootSet];
-
-  const topicsRootSet = new Set<string>();
-  addRootVariants(topicsRootSet, ctx.home.topicsDir);
-  for (const root of homeRoots) addRootVariants(topicsRootSet, join(root, 'topics'));
-  const topicsRoots = [...topicsRootSet];
-
-  const topicDirSet = new Set<string>();
-  addRootVariants(topicDirSet, ctx.topicDir);
-  const topicDirs = [...topicDirSet];
-
-  const socketSet = new Set<string>();
-  if (ctx.entrySocket) addRootVariants(socketSet, ctx.entrySocket);
-  const socketTargets = [...socketSet];
+  const rootPrefixSet = new Set<string>();
+  addRootPrefixes(rootPrefixSet, ctx.home.root);
+  addRootPrefixes(rootPrefixSet, ctx.home.bootstrapRoot);
+  addRootPrefixes(rootPrefixSet, ctx.home.topicsDir);
+  addRootPrefixes(rootPrefixSet, `${homedir()}/.hostlet`);
+  const rootPrefixes = [...rootPrefixSet];
+  const hasCd = HAS_CD_COMMAND.test(command);
 
   for (const candidate of extractCandidates(command)) {
-    const ownApi = matchesEntryUrl(candidate, ctx.entryUrl);
+    const ownApi = matchesInternalApi(candidate, ctx.entryUrl);
     if (ownApi) {
-      throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询本宿主接口（${ownApi}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check。`);
+      throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询本宿主内部状态接口（${ownApi}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check。`);
     }
-    const expanded = expandPathCandidate(candidate, ctx);
-    if (!expanded) continue;
-    const leaf = basename(normalizeSlashes(expanded.path)).toLowerCase();
-    if (HOST_EXCLUSIVE_FILES.has(leaf)) {
-      throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询宿主内部状态（${leaf}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check，不要用 watch 轮询内部文件。`);
-    }
-    for (const baseDir of topicDirs) {
-      const resolved = resolve(baseDir, expanded.path);
-      const hit = classifyHostPath(resolved, expanded.hasExplicitPrefix, homeRoots, topicsRoots, socketTargets);
-      if (hit) {
-        throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询宿主内部状态（${hit}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check，不要用 watch 轮询内部文件。`);
-      }
+    const written = expandWrittenPath(candidate, ctx);
+    if (!written) continue;
+    const hit = matchInternalStatePath(written, hasCd, rootPrefixes);
+    if (hit) {
+      throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询宿主内部状态（${hit}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check，不要用 watch 轮询内部文件。`);
     }
   }
 }

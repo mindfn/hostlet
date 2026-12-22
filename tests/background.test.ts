@@ -1729,18 +1729,18 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
     'cat notes.jsonl',
     'ls traces/turn_1.jsonl',
     'cat ./handoff/note.md',
-    `cat ../${topicB.id}/summary.md`,
-    // Host root internal DB and plugin state via relative, env var, tilde, SQLite URI, and path.join
+    // Explicit host-scoped path is still blocked even when command also uses cd
+    `cd /tmp && cat ${JSON.stringify(join(topicB.dir, 'plans.json'))}`,
+    // Host DB and named background/schedule plugin state files via relative, env var, tilde, SQLite URI, and path.join
     'sqlite3 ../../hostlet.db "select 1"',
     'sqlite3 "file:../../hostlet.db?mode=ro" "select 1"',
     'cat ~/.hostlet/topics/top_abc/plans.json',
     'cat $HOME/.hostlet/hostlet.db',
     'cat ${HOME}/.hostlet/plugins/background/open.json',
     'cat "$HOSTLET_HOME/plugins/schedule/tasks.json"',
-    'cat ${HOSTLET_HOME}/members.json',
     `cat ${JSON.stringify(join(t.home, 'plugins', 'background', 'open.json'))}`,
     'node -e \'const p=require("node:path"); p.join(require("node:os").homedir(), ".hostlet", "hostlet.db")\'',
-    // Own host loopback HTTP API (with and without scheme, IPv4/localhost/IPv6)
+    // Own host loopback internal plans/jobs/topics APIs (with and without scheme, IPv4/localhost/IPv6)
     `curl -fsS http://127.0.0.1:${ownPort}/api/plans/plan_123`,
     `curl -fsS http://localhost:${ownPort}/api/jobs`,
     `curl -fsS http://[::1]:${ownPort}/api/topics/${topicB.id}/messages`,
@@ -1761,10 +1761,9 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
   }
   assert.deepEqual(await jobs(t, topicA.id, true), [], 'rejected watch commands leave no job records');
 
-  // Guard helper also allows legitimate scripts inside topic tmp/ and artifacts/, external URLs, other ports, and bare words.
+  // Guard helper allows legitimate external/ops probes, topic tmp/artifacts scripts, cd + relative paths, and jq `..`.
   const guardCtx = {
     home: { root: t.home, bootstrapRoot: t.home, topicsDir: join(t.home, 'topics') },
-    topicDir: topicA.dir,
     entryUrl: t.host.url,
   };
   const allowedCommands = [
@@ -1772,9 +1771,22 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
     `python3 ${JSON.stringify(join(topicA.dir, 'tmp', 'candidate', 'watch_benchsite.py'))} job_1`,
     `node ${JSON.stringify(join(topicA.dir, 'artifacts', 'check.mjs'))}`,
     `cd ${JSON.stringify(topicA.dir)} && test -f tmp/done.flag`,
+    // Real-world regressions caught by 4170 history replay:
+    'set -euo pipefail; cd "$PWD/tmp/run-dir" && shasum -a 256 -c ../../artifacts/release-gates.zip',
+    'ls -d ~/.hostlet/cards/a5_97_32-[0-7].d 2>/dev/null || ssh host check-npu',
+    'python3 -c \'import json; tok=json.load(open("/Users/lang/.hostlet/secrets/mcp.json")); print(tok)\' && curl -fsS https://cannbench.com/api/jobs/1',
+    'grep -q "\\[console\\] MARK" ~/.hostlet/logs/host.log',
+    'test -d ~/.hostlet/data/memory-atlas && cmp -s ~/.hostlet/plugins/memory-atlas/plugin.yaml tmp/plugin.yaml',
+    `curl -fsS http://127.0.0.1:${ownPort}/api/host/status`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/plugins`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/console/about`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/memory`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/adapters`,
+    'curl -fsS https://example.com/status | jq ".. | .ready? // empty"',
+    'cd /tmp/external-repo && test -s plans.json',
     'curl -fsS https://example.com/api/plans.json | jq ".traces | length > 0"',
-    `curl -fsS http://127.0.0.1:${otherPort}/api/host/status`,
-    `curl -fsS http://127.0.0.1:${prefixPort}/status`,
+    `curl -fsS http://127.0.0.1:${otherPort}/api/plans`,
+    `curl -fsS http://127.0.0.1:${prefixPort}/api/plans`,
     'cd /tmp/external-repo && test -f summary.md',
     'cat /tmp/external-repo/plans.json',
     'echo handoff',
@@ -1782,6 +1794,15 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
   for (const command of allowedCommands) {
     assert.doesNotThrow(() => assertExternalWatchCommand(command, guardCtx), `should allow: ${command}`);
   }
+
+  // Hosts mounted under `/tmp/...` (such as Linux CI) still block internal state files while allowing topic `tmp/` scripts.
+  const tmpMountedCtx = {
+    home: { root: '/tmp/hostlet-ci-home', bootstrapRoot: '/tmp/hostlet-ci-home', topicsDir: '/tmp/hostlet-ci-home/topics' },
+    entryUrl: 'http://127.0.0.1:4199',
+  };
+  assert.throws(() => assertExternalWatchCommand('cat /tmp/hostlet-ci-home/topics/top_abc/plans.json', tmpMountedCtx), /不允许轮询/);
+  assert.throws(() => assertExternalWatchCommand('sqlite3 /tmp/hostlet-ci-home/hostlet.db "select 1"', tmpMountedCtx), /不允许轮询/);
+  assert.doesNotThrow(() => assertExternalWatchCommand('python3 /tmp/hostlet-ci-home/topics/top_abc/tmp/probe.py', tmpMountedCtx));
 
   // Non-watch one-shot background commands may still inspect host files, and watch in tmp/ runs & reports anti-polling text.
   mkdirSync(join(topicA.dir, 'tmp'), { recursive: true });

@@ -566,12 +566,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           const readiness = serviceReadiness(service, probeInput);
           if (watch && service) throw new HttpError(400, '外部等待不能与 service 同传');
           if (watch) {
-            assertExternalWatchCommand(command, {
-              home,
-              topicDir: topic.dir,
-              entryUrl: entry.url,
-              entrySocket: entry.socket,
-            });
+            assertExternalWatchCommand(command, { home, entryUrl: entry.url });
           }
           let mode: JobMode;
           if (service) {
