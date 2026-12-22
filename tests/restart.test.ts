@@ -543,6 +543,163 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
   await t.close();
 });
 
+/** Declare an operation of the restart plugin, so that it cannot start. */
+const takeCancel = (t: T) => t.host.runtime.get('entry').op({ name: 'host.restart_cancel', about: 'taken', http: ['DELETE', '/api/host/restart'], run: () => undefined });
+
+test('restart: loading the plugin again keeps every asker, the deadline and the wakeups', async (test) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  let work: string | undefined = 'a long background job';
+  const t = await testHost(undefined, [{
+    name: 'busy-during-restart',
+    start(ctx) { ctx.hook('restart.busy', () => work); },
+  }]);
+  const { call, choose, asked, pending } = setup(t);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const one = t.topics.create({ title: 'one' });
+  const two = t.topics.create({ title: 'two' });
+  const notices = () => t.host.runtime.get('notices').list().filter(({ key }) => key === 'restart.waiting');
+  assert.equal((await call('POST', { check: false, note: 'core changed' })).status, 200);
+  await tool(t, one.id, ann, 'ann runs the tests');
+  await tool(t, two.id, bob, 'bob looks at the page');
+  const before = (await call('GET')).body.waiting;
+  const card = notices()[0]!;
+
+  writePluginSettings(t.home, 'ops', { autoRestartMinutes: 5 });
+  const reloaded = await memberOp(t, one.id, ann, 'host.plugin_reload', { name: 'ops' });
+  assert.equal(reloaded.isError === true, false, reloaded.content[0]?.text);
+  assert.match(reloaded.content[0]!.text, /重启已排队（未生效）/);
+  const after = (await call('GET')).body.waiting;
+  assert.deepEqual(after.askers, before.askers);
+  assert.equal(after.next, before.next, 'the deadline set by the first request stands');
+  assert.equal(after.phase, 'pending');
+  assert.ok(!existsSync(pending), 'the plugin that took the request up owns it again');
+  await until(() => notices().length === 1, 'the card is back');
+  assert.equal(notices()[0]!.text, card.text);
+
+  await test.test('code that does not start leaves the request for the code that does', async () => {
+    await t.host.runtime.disable('ops');
+    const free = takeCancel(t);
+    await t.host.runtime.enable('ops');
+    assert.equal(t.host.runtime.list().find(({ name }) => name === 'ops')?.state, 'failed');
+    void free();
+    await t.host.runtime.enable('ops');
+    assert.deepEqual((await call('GET')).body.waiting.askers, before.askers);
+  });
+
+  assert.equal((await choose('idle')).status, 200);
+  await t.host.runtime.reload('ops');
+  assert.equal(asked(), 0);
+  work = undefined;
+  await until(() => asked() === 1, 'the host goes once nothing runs');
+  await t.close(true);
+
+  const back = await testHost(t.home);
+  await until(() => back.history(one.id).some((line) => /^ops: 宿主重启好了[\s\S]*ann runs the tests/.test(line)), 'ann is told in its topic, with its note', 6000);
+  await until(() => back.history(two.id).some((line) => /^ops: 宿主重启好了[\s\S]*bob looks at the page/.test(line)), 'bob in its topic, with its note', 6000);
+  await until(() => back.host.runtime.get('notices').list().some((n) => /宿主重启好了[\s\S]*core changed/.test(n.text)), 'the person is told', 6000);
+  await back.close();
+});
+
+test('restart: loading the plugin again leaves a dismissed or snoozed card away', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  const { call, choose } = setup(t);
+  const notices = () => t.host.runtime.get('notices').list().filter(({ key }) => key === 'restart.waiting');
+  assert.equal((await call('POST', { check: false })).status, 200);
+  assert.ok((await fetch(`${t.host.url}/api/notices/${notices()[0]!.id}`, { method: 'DELETE' })).ok);
+  await t.host.runtime.reload('ops');
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal((await call('GET')).body.waiting.phase, 'pending');
+  assert.equal(notices().length, 0);
+  assert.equal((await choose('later')).status, 200);
+  const { next } = (await call('GET')).body.waiting;
+  await t.host.runtime.reload('ops');
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const { waiting } = (await call('GET')).body;
+  assert.deepEqual([waiting.phase, waiting.next], ['snoozed', next]);
+  assert.equal(notices().length, 0);
+  await t.close();
+});
+
+test('restart: loading the plugin again goes on with a wrap-up', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  const { call, choose } = setup(t);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'one' });
+  t.say(topic.id, `${mention('ann')} first\n!slow 20000`);
+  await until(() => t.a2a.live(topic.id)[0]?.dispatchedAt !== undefined && t.instances.canAppend(topic.id, ann.id), 'ann at work');
+  assert.equal((await call('POST', { check: false })).status, 200);
+  assert.equal((await choose('now')).status, 200);
+  const requests = () => t.history(topic.id).filter((line) => line.startsWith('ops: 宿主要重启')).length;
+  await until(() => requests() === 1, 'ann is asked to end its turn');
+  const before = (await call('GET')).body.waiting;
+  t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const two = t.topics.create({ title: 'two' });
+  t.say(two.id, `${mention('bob')} hello`);
+
+  await t.host.runtime.reload('ops');
+  assert.equal(t.a2a.held(), true, 'delivery is still paused');
+  const after = (await call('GET')).body.waiting;
+  assert.deepEqual([after.phase, after.next, after.asked], ['holding', before.next, before.asked]);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(requests(), 1, 'ann is not asked twice');
+  assert.equal(t.a2a.turns(two.id).length, 0, 'what was held back did not start in between');
+
+  // Another plugin declares one of the operations as soon as the old code has let go of it.
+  let free: (() => unknown) | undefined;
+  const stop = t.host.runtime._listen('restart.changed', () => { free ??= takeCancel(t); });
+  await t.host.runtime.reload('ops');
+  void stop();
+  assert.equal(t.host.runtime.list().find(({ name }) => name === 'ops')?.state, 'failed');
+  await until(() => t.history(two.id).some((line) => line.startsWith('bob: ')), 'delivery resumes when the plugin does not come back');
+  assert.equal(t.a2a.held(), false);
+  void free!();
+  await t.host.runtime.enable('ops');
+  assert.equal(t.a2a.held(), true, 'and pauses again with the request');
+  await t.host.runtime.disable('ops');
+  await until(() => !t.a2a.held(), 'a plugin that is off pauses nothing');
+  await t.close();
+});
+
+test('restart: loading the plugin again while the host is about to go without waiting still goes, once', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const { t, asked, pending, release } = await gatedBusy();
+  await t.host.runtime.reload('ops');
+  await until(() => asked() === 1, 'the plugin that was loaded goes');
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(asked(), 1, 'the code that was replaced does not go as well');
+  assert.deepEqual(JSON.parse(readFileSync(pending, 'utf8')).askers.map((asker: any) => asker.note), ['']);
+  await t.close();
+});
+
+test('restart: a host stopped some other way still wakes everyone who waited for a restart', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost(undefined, [{
+    name: 'busy-during-restart',
+    start(ctx) { ctx.hook('restart.busy', () => 'a long background job'); },
+  }]);
+  const { call, asked, pending } = setup(t);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'one' });
+  assert.equal((await call('POST', { check: false })).status, 200);
+  await tool(t, topic.id, ann, 'ann runs the tests');
+  await t.close(true);
+  assert.equal(asked(), 0);
+  // The next host is another process.
+  const saved = JSON.parse(readFileSync(pending, 'utf8'));
+  saved.waiting.process--;
+  writeFileSync(pending, JSON.stringify(saved));
+
+  const back = await testHost(t.home);
+  assert.equal((await setup(back).call('GET')).body.waiting, null, 'the restart that was asked for has happened');
+  await until(() => back.history(topic.id).some((line) => /^ops: 宿主重启好了[\s\S]*ann runs the tests/.test(line)), 'ann is told', 6000);
+  await until(() => !existsSync(pending), 'the record is used up');
+  await back.close();
+});
+
 test('restart: the inbox replaces the queue notice, respects dismissal and keeps receipts', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost(undefined, [{

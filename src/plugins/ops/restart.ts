@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, extname, join } from 'node:path';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, removePathSync, startChild, topicLink,
+  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, readJson, removePathSync, startChild, topicLink, writeJson,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Ctx, RestartAsker as Asker,
@@ -26,6 +26,8 @@ interface Saved {
   stoppedAt: number;
   /** The code that was running when it was first asked for. */
   was?: string;
+  /** Set when this plugin was unloaded while the request still waited, rather than the host going for it. */
+  waiting?: Waiting;
 }
 
 /** Something that would be lost if the host stopped now. */
@@ -58,6 +60,16 @@ interface Queue {
   going?: boolean;
   /** A person said not to wait for what runs. Holds until the host goes or the code it would go with does not come up. */
   forced?: true;
+}
+
+/**
+ * A request that outlives this plugin's code. Loaded again in the same host process, the plugin takes it up where it
+ * was; in a later process the host has started again, which is what was asked for.
+ */
+interface Waiting {
+  process: number;
+  queue: Omit<Queue, 'askers' | 'was' | 'timer' | 'viewKey' | 'shown' | 'going'>;
+  passed?: string;
 }
 
 const waitingNotice = 'restart.waiting';
@@ -388,7 +400,15 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     q.noticed = phase;
     changed(current);
   };
-  const unread = (one: { topicId: string; memberId: string; messageId: string }) => a2a.unread(one.topicId).some((u) => u.messageId === one.messageId && u.memberId === one.memberId);
+  /** Those who read that they should end their turn. What nobody read is taken back. */
+  const readers = (stage: Stage): Stopped[] => {
+    const asked = stage.phase === 'holding' ? stage.asked ?? [] : [];
+    return asked.flatMap(({ messageId, ...one }) => {
+      if (!a2a.unread(one.topicId).some((u) => u.messageId === messageId && u.memberId === one.memberId)) return [one];
+      a2a.markRead(one.topicId, one.memberId, messageId);
+      return [];
+    });
+  };
 
   /**
    * The code as it is now is tried, unless it is what came up last time. One trial at a time. Code that changed while
@@ -442,14 +462,8 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   /** Turns start again. Whoever was asked to end its turn and read that is told to go on; what nobody read is taken back. */
   const lift = (q: Queue, why: string) => {
     const text = `${why}\n刚才请你为重启结束那一轮，现在不用了：没做完的接着做。`;
-    const notify: { topicId: string; memberId: string; text: string }[] = [];
-    const closing = q.stage.phase === 'holding' ? q.stage : undefined;
-    for (const one of closing?.asked ?? []) {
-      if (unread(one)) a2a.markRead(one.topicId, one.memberId, one.messageId);
-      else notify.push({ topicId: one.topicId, memberId: one.memberId, text });
-    }
-    sayGrouped(notify);
-    if (closing) delete closing.asked;
+    sayGrouped(readers(q.stage).map(({ topicId, memberId }) => ({ topicId, memberId, text })));
+    if (q.stage.phase === 'holding') delete q.stage.asked;
     a2a.hold(false);
   };
   /** The host goes, unless the code changed since it was tried and no longer comes up, or something started meanwhile. */
@@ -500,11 +514,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       publishQueue(q, still);
       return false;
     }
-    const stopped = new Map<string, Stopped>();
-    for (const { messageId, ...one } of closing?.asked ?? []) {
-      if (unread({ ...one, messageId })) a2a.markRead(one.topicId, one.memberId, messageId);
-      else stopped.set(`${one.topicId}:${one.memberId}`, one);
-    }
+    const stopped = new Map(readers(q.stage).map((one) => [`${one.topicId}:${one.memberId}`, one]));
     for (const { turn } of still) if (turn) stopped.set(`${turn.topicId}:${turn.memberId}`, {
       topicId: turn.topicId, memberId: turn.memberId, turnId: turn.turnId, cut: true,
     });
@@ -512,8 +522,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     finishPreviousRestart?.();
     clearInterval(q.timer);
     queue = undefined;
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ askers: q.askers, stopped: [...stopped.values()], stoppedAt: Date.now(), ...(q.was ? { was: q.was } : {}) } satisfies Saved));
+    writeJson(file, { askers: q.askers, stopped: [...stopped.values()], stoppedAt: Date.now(), was: q.was } satisfies Saved);
     notices.removeKey(waitingNotice);
     log('restart', `stopping to start again, asked for by ${q.askers.map(by).join(', ')}`);
     changed();
@@ -570,6 +579,14 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     finally { polling = false; }
   };
 
+  /** Keep the request and look twice a second whether the host can go for it. */
+  const wait = (request: Omit<Queue, 'timer'>): Queue => {
+    const timer = setInterval(() => void poll().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
+    timer.unref();
+    return queue = { ...request, timer };
+  };
+  const goNow = (q: Queue) => void go(q).catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
+
   const request = async (input: { by?: { topicId: string; memberId: string }; note?: string; force?: boolean; check?: boolean }): Promise<{ now: boolean; waitingFor: string[]; with: string[] }> => {
     if (!supervised) throw new Error('这个宿主不是用 bin/hostlet.js（npm start）起的，退出后没有人把它拉起来。先在终端里用它重新起一次，之后才能从里面重启。');
     if (input.check === false) passed = stamp();
@@ -580,24 +597,22 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     if (!active) throw new Error('重启插件已停用');
     if (!queue) {
       const was = bootCore ?? version();
-      const timer = setInterval(() => void poll().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
-      timer.unref();
       const enqueuedAt = Date.now();
       const minutes = Number(ext.config.get('autoRestartMinutes') ?? 120);
       const deadline = minutes > 0 ? enqueuedAt + minutes * 60_000 : null;
-      queue = {
-        askers: [], timer, enqueuedAt, deadline, stage: { phase: 'pending' },
+      wait({
+        askers: [], enqueuedAt, deadline, stage: { phase: 'pending' },
         reminderStep: reminderStep(deadline, enqueuedAt), ...(was ? { was } : {}),
-      };
+      });
     }
-    const q = queue;
+    const q = queue!;
     const others = q.askers.filter((a) => a.topicId !== input.by?.topicId || a.memberId !== input.by?.memberId);
     q.askers = [...others, { ...input.by, note: input.note ?? '', askedAt: Date.now() }];
     if (input.force) {
       // Accepted here; trying changed code and reading what runs happen afterwards. The restart panel and the inbox
       // show the check, and what went wrong if the code does not come up.
       q.forced = true;
-      void go(q).catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
+      goNow(q);
       return { now: false, waitingFor: (q.shown ?? []).map((b) => b.text), with: others.map(by) };
     }
     const still = queue === q ? await look(q) : [];
@@ -639,11 +654,23 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     active = false;
     const q = queue;
     if (!q && !trying) return;
-    queue = undefined;
     if (q) {
       clearInterval(q.timer);
-      if (q.stage.phase === 'holding' || q.going) a2a.hold(false);
+      // Delivery stays paused while this plugin is only loaded again. Nobody else would resume it if it does not come back.
+      if (q.stage.phase === 'holding' || q.going) void ctx.runtime.reloaded().then(() => {
+        if (ctx.runtime.list().find(({ name }) => name === ctx.name)?.state !== 'started') a2a.hold(false);
+      });
+      const dismissed = !queueNotice();
       notices.removeKey(waitingNotice);
+      finishPreviousRestart?.();
+      const { askers, was, timer, viewKey, shown, going, noticed, ...rest } = q;
+      // The host may be going already for a request before this one.
+      const left = readJson<Saved | undefined>(file, undefined);
+      writeJson(file, (left ? { ...left, askers: [...left.askers, ...askers] } : {
+        askers, stopped: [], stoppedAt: Date.now(), was,
+        waiting: { process: performance.timeOrigin, passed, queue: { ...rest, ...(dismissed ? { noticed } : {}) } },
+      }) satisfies Saved);
+      queue = undefined;
     }
     const cleared = snapshot(undefined, []);
     ctx.runtime.emit('restart.changed', cleared);
@@ -656,12 +683,24 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     if (notices.list().some((notice) => notice.key === 'restart' && /^(宿主要重启（|还没有重启：)/.test(notice.text))) notices.removeKey('restart');
   }
 
+  const saved = home.checkOnly ? undefined : readJson<Saved | undefined>(file, undefined);
+  const sameHost = saved?.waiting?.process === performance.timeOrigin;
+  if (saved?.waiting && sameHost) {
+    // Only this plugin was loaded again. The next look shows the request and goes on with it.
+    wait({ askers: saved.askers, ...saved.waiting.queue, ...(saved.was ? { was: saved.was } : {}) });
+    passed = saved.waiting.passed;
+    removePathSync(file, { force: true });
+  }
+  const paused = !!queue && !queue.refused && (!!queue.forced || queue.stage.phase === 'holding');
+  if (a2a.held() !== paused) a2a.hold(paused);
+  if (queue?.forced) goNow(queue);
+
   // The restart that was asked for has happened: this is the host that came back.
-  if (!home.checkOnly && existsSync(file)) {
+  if (saved && !sameHost) {
     const startedAt = Date.now();
     // Read as the host comes up, not when the receipts go out: the code may move on in between.
     const running = version();
-    const saved = JSON.parse(readFileSync(file, 'utf8')) as Saved;
+    if (saved.waiting) saved.stopped = readers(saved.waiting.queue.stage);
     const durationText = (ms: number, decimal = false): LText => {
       const safe = Math.max(0, ms);
       if (decimal ? safe < 59_950 : Math.round(safe / 1000) < 60) {
