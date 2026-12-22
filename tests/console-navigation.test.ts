@@ -22198,6 +22198,31 @@ test('what nobody holds is dropped after the grace period at the next push; resi
   assert.deepEqual(nav.json('[loose.ready(), held.list().length, kept.list().length]'), [false, 2, 2]);
 });
 
+test('a list read while its change is told does not hold it: a page left behind lets it go, and stops taking it', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    globalThis.day = hlResource('t.day', { scoped: true, read: () => Promise.resolve([{ id: 'd', n: 0 }]) });
+    globalThis.shown = true;
+    day.hold((scope) => shown && scope === 'date=x');
+    day.on((_items, _change, scope) => { day.list(scope); });   /* a view that reads what it shows on every change */
+    await day.load('date=x');
+    globalThis.takenWhileShown = hlSubscriptionWanted().events.includes('t.day');
+    shown = false;
+    for (let i = 1; i <= 4; i++) {
+      now += HL_RESOURCE_GRACE_MS / 3;
+      push('t.day', { op: 'upsert', scope: 'date=x', items: [{ id: 'd', n: i }] });
+    }
+    globalThis.takenAfter = hlSubscriptionWanted().events.includes('t.day');
+    Date.now = realNow;
+  })()`);
+  assert.equal(nav.json('takenWhileShown'), true);
+  assert.equal(nav.json('day.ready("date=x")'), false, 'the pushes it was told of did not keep it');
+  assert.equal(nav.json('takenAfter'), false);
+});
+
 test('a plugin loaded again asks a read on its way once more, and its old listeners and holds are let go', async () => {
   const nav = resourceNav();
   await nav.run(`(async () => {

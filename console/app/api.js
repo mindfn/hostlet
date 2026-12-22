@@ -336,10 +336,16 @@ function hlResource(name, spec, owner = '') {
   const keyOf = function (item) { return def.key ? def.key(item) : item.id; };
   const states = new Map(), listeners = new Set(), holders = new Set();
   const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
+  /* What a listener asks for while it is told of a change does not hold it: a list that changes on its own would
+     otherwise keep itself held past its grace period, and keep being pushed to a page that no longer shows it. */
+  let telling = 0;
   const notify = function (state, change) {
-    listeners.forEach(function (fn) {
-      try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
-    });
+    telling++;
+    try {
+      listeners.forEach(function (fn) {
+        try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
+      });
+    } finally { telling--; }
   };
   const index = function (state) { state.byKey = new Map(state.items.map(function (item) { return [keyOf(item), item]; })); };
   /* A state that was read whole takes every pushed item; one filled only by ids (ensure) keeps in step what it holds
@@ -429,7 +435,7 @@ function hlResource(name, spec, owner = '') {
   /* Asked for without waiting: starts the first read when there is a query for the whole list. */
   const touch = function (scope) {
     const state = stateFor(scope, true);
-    state.heldAt = Date.now();
+    if (!telling) state.heldAt = Date.now();
     if (def.read && !state.reading) load(scope).catch(function () {});
     return state;
   };
