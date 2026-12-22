@@ -19,7 +19,7 @@ onStart('boot', function () {
   document.addEventListener('pointerdown', function (e) {
     if (!S.navOpen) return;
     const t = e.target;
-    if (t && t.closest && (t.closest('.nav') || t.closest('.nav-toggle') || t.closest('.pop-host, .dialog, .menu'))) return;
+    if (t && t.closest && t.closest('.nav, .nav-toggle, .pop-host, .dialog, .menu, #scrim')) return;   /* 点遮罩只是挡住，和弹窗一样不算点外面 */
     S.navOpen = false;
     render(true);
   }, true);
@@ -44,11 +44,12 @@ function navItem(to, ic, label, trail, block) {
   return navRow({ label: label, icon: ic, attrs: (block ? ' data-block="' + block + '"' : '') + ' data-act="open" data-page="' + to + '"', current: cur, trail: trail ? '<span class="trail num">' + trail + '</span>' : '' });
 }
 
-/* o.trail 可替代 o.title；o.acts 标题操作；o.top 固定在滚动区上方；o.foot 底部入口 */
+/* o.trail 可替代 o.title；o.acts 标题操作；o.top 固定在滚动区上方；o.foot 底部入口。
+   看不见的侧栏（收起了，或抽屉没拉出来）是 inert：从它里面打开的浮层由引擎连带关掉（frame.js popCascade） */
 function navShell(o) {
-  const cls = o.hidden ? 'pdl-hidden' : o.cls;
+  const cls = o.hidden ? 'pdl-hidden' : o.cls, unseen = o.hidden || (VIEWPORT.drawer && !S.navOpen);
   const head = o.head != null ? o.head : (o.trail ? breadcrumbs(o.trail) : '<span class="nav-title">' + o.title + '</span>') + (o.acts || '');
-  return '<aside class="nav' + (cls ? ' ' + cls : '') + '"' + regionAttrs('nav') + ' aria-label="' + o.label + '">' + '<div class="nav-head">' + head + '</div>' +
+  return '<aside class="nav' + (cls ? ' ' + cls : '') + '"' + regionAttrs('nav') + (unseen ? ' inert' : '') + ' aria-label="' + o.label + '">' + '<div class="nav-head">' + head + '</div>' +
     (o.top ? '<div class="nav-top">' + o.top + '</div>' : '') + '<div class="nav-scroll scroll"' + (o.scrollId ? ' id="' + o.scrollId + '"' : '') + '>' + o.body + '</div>' + (o.foot ? '<div class="nav-foot">' + o.foot + '</div>' : '') +
     resizeHandle({ which: 'nav', side: 'end', label: tc('frame.navResize'), tip: tc('frame.navResizeTip'), now: Math.round(RESIZERS.nav.width()), min: Math.round(RESIZERS.nav.min), max: Math.round(RESIZERS.nav.max()) }) + '</aside>';
 }

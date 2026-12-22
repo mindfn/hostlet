@@ -19539,6 +19539,33 @@ test('a card asked on a member\'s behalf offers Reply even though its sender doe
   assert.equal(nav.run('HU.floor.mid'), 'c1');
 });
 
+test('a sidebar out of view is inert, so popups opened from it close with it, and the scrim leaves the drawer open', () => {
+  const nav = consoleNav(true);
+  nav.run('const shellBoot = START.boot.length');
+  nav.load('pdl/library/shell.js');
+  const { run } = nav;
+  run(`
+    const listeners = {};
+    document.addEventListener = (type, fn) => { listeners[type] = fn; };
+    START.boot.slice(shellBoot).forEach(fn => fn());
+    render = () => {};
+    RESIZERS.nav = { width: () => 240, min: 200, max: () => 400 };
+    const aside = o => /^<aside[^>]*>/.exec(navShell(Object.assign({ label: 'nav', title: 'Nav', body: '' }, o)))[0];
+    const at = sel => ({ closest: list => list.split(', ').includes(sel) ? {} : null });
+  `);
+  assert.doesNotMatch(run("VIEWPORT.drawer = false; S.navOpen = false; aside({})") as string, /\binert\b/, 'a desktop sidebar in place stays live');
+  assert.match(run("aside({ hidden: true })") as string, /\binert\b/, 'a collapsed desktop sidebar is out of view');
+  assert.match(run("VIEWPORT.drawer = true; aside({})") as string, /\binert\b/, 'a drawer pushed off screen is out of view');
+  assert.doesNotMatch(run("S.navOpen = true; aside({})") as string, /\binert\b/, 'an open drawer is live');
+
+  run("listeners.pointerdown({ target: at('#scrim') })");
+  assert.equal(run('S.navOpen'), true, 'pressing the scrim of a dialog opened from the drawer only blocks the page behind it');
+  run("listeners.pointerdown({ target: at('.pop-host') })");
+  assert.equal(run('S.navOpen'), true);
+  run("listeners.pointerdown({ target: at('.main') })");
+  assert.equal(run('S.navOpen'), false, 'pressing the main window closes the drawer');
+});
+
 test('narrow drawers close on reverse swipe, respecting horizontal scroll and open popups', () => {
   const nav = consoleNav(true);
   nav.run('const shellBoot = START.boot.length');
