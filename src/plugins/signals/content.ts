@@ -1,5 +1,9 @@
+import { createHash } from 'node:crypto';
+import { open } from 'node:fs/promises';
+
 const BODY_BYTES = 64 * 1024;
 const ARTICLE_BYTES = 2 * 1024 * 1024;
+const ORIGINAL_BYTES = 100 * 1024 * 1024;
 
 const MEDIA_EXTENSIONS = {
   video: /\.(mp4|m4v|webm|mov|ogv|mpeg|mpg)$/i,
@@ -131,18 +135,10 @@ export function readFeed(xml: string, feedUrl?: string): { title: string; entrie
   };
 }
 
-/** Read ordinary HTML. The feed remains the reading source when the page cannot supply a body. */
-export async function fetchArticle(url: string): Promise<string | undefined> {
-  if (!webUrl(url)) return;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(8_000), headers: { 'user-agent': 'hostlet-signals', accept: 'text/html, application/xhtml+xml' },
-  });
-  const type = res.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
-  if (!res.ok || !res.body || (type !== 'text/html' && type !== 'application/xhtml+xml')) {
-    await res.body?.cancel();
-    return;
-  }
-  const reader = res.body.getReader(), decode = new TextDecoder();
+const isHtml = (res: Response) => /^\s*(text\/html|application\/xhtml\+xml)\s*(;|$)/i.test(res.headers.get('content-type') ?? '');
+
+async function readHtml(body: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = body.getReader(), decode = new TextDecoder();
   let bytes = 0, html = '';
   while (true) {
     const { done, value } = await reader.read();
@@ -155,9 +151,69 @@ export async function fetchArticle(url: string): Promise<string | undefined> {
       break;
     }
   }
-  html += decode.decode();
-  const cleaned = visibleHtml(html).replace(/<(nav|footer|aside|form|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  return html + decode.decode();
+}
+
+/** Read ordinary HTML. The feed remains the reading source when the page cannot supply a body. */
+export async function fetchArticle(url: string): Promise<string | undefined> {
+  if (!webUrl(url)) return;
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(8_000), headers: { 'user-agent': 'hostlet-signals', accept: 'text/html, application/xhtml+xml' },
+  });
+  if (!res.ok || !res.body || !isHtml(res)) {
+    await res.body?.cancel();
+    return;
+  }
+  const cleaned = visibleHtml(await readHtml(res.body)).replace(/<(nav|footer|aside|form|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
   const body = inside(cleaned, 'body') || cleaned;
   const main = inside(body, 'main') || body;
   return markdown(inside(main, 'article') || main, res.url) || undefined;
+}
+
+/** The PDF a publisher's page names as the paper itself, in the tag scholarly indexers read. */
+function citedPdf(html: string, base: string): string | undefined {
+  for (const [, attrs] of html.matchAll(/<meta\b([^>]*)>/gi)) {
+    const { name, content } = attributes(attrs!);
+    if (name?.toLowerCase() === 'citation_pdf_url' && content) return webUrl(content, base)?.href;
+  }
+}
+
+/** Save the publisher's own PDF to `file`, byte for byte. `url` is the PDF or a page that names one. */
+export async function saveOriginal(url: string, file: string, stop: AbortSignal): Promise<{ url: string; bytes: number; sha256: string }> {
+  const signal = AbortSignal.any([stop, AbortSignal.timeout(180_000)]);
+  const get = async (address: string) => {
+    if (!webUrl(address)) throw new Error('没有可下载的网页地址');
+    const res = await fetch(address, { signal, headers: { 'user-agent': 'hostlet-signals', accept: 'application/pdf, text/html;q=0.9' } });
+    if (res.ok && res.body) return res as Response & { body: ReadableStream<Uint8Array> };
+    await res.body?.cancel();
+    throw new Error(`发布方返回 HTTP ${res.status}`);
+  };
+  try {
+    let res = await get(url);
+    if (isHtml(res)) {
+      const pdf = citedPdf(await readHtml(res.body), res.url);
+      if (!pdf) throw new Error('发布页没有提供正式 PDF');
+      res = await get(pdf);
+    }
+    const out = await open(file, 'w+');
+    try {
+      const hash = createHash('sha256');
+      let bytes = 0;
+      for await (const chunk of res.body) {
+        bytes += chunk.byteLength;
+        if (bytes > ORIGINAL_BYTES) throw new Error('原件超过 100 MB');
+        hash.update(chunk);
+        await out.writeFile(chunk);
+      }
+      const { buffer } = await out.read(Buffer.alloc(5), 0, 5, 0);
+      if (buffer.toString('latin1') !== '%PDF-') throw new Error('下载到的内容不是 PDF');
+      return { url: res.url, bytes, sha256: hash.digest('hex') };
+    } finally {
+      await out.close();
+    }
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') throw new Error('下载超时（3 分钟）');
+    if (error instanceof TypeError) throw new Error('下载中断或无法连接发布方', { cause: error });
+    throw error;
+  }
 }

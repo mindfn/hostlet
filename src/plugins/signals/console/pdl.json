@@ -54,8 +54,15 @@
    "feedName": "名称（选填）",
    "fetchError": "上次抓取失败",
    "neverFetched": "尚未抓取",
-   "original": "打开原文",
-   "openPdf": "打开 PDF",
+   "original": "前往发布页",
+   "originalFile": "原件",
+   "notArchived": "未归档",
+   "archiving": "归档中",
+   "archived": "已归档",
+   "archiveFailed": "归档失败",
+   "archiveOpen": "归档并打开",
+   "openOriginal": "打开原件",
+   "retryArchive": "重试归档",
    "mark": "标记",
    "unmark": "取消标记",
    "dismiss": "不看了",
@@ -117,8 +124,15 @@
    "feedName": "Name (optional)",
    "fetchError": "Last fetch failed",
    "neverFetched": "Not fetched yet",
-   "original": "Open original",
-   "openPdf": "Open PDF",
+   "original": "Go to source page",
+   "originalFile": "Original file",
+   "notArchived": "Not archived",
+   "archiving": "Archiving",
+   "archived": "Archived",
+   "archiveFailed": "Archiving failed",
+   "archiveOpen": "Archive and open",
+   "openOriginal": "Open original",
+   "retryArchive": "Try again",
    "mark": "Star",
    "unmark": "Unstar",
    "dismiss": "Dismiss",
@@ -433,15 +447,6 @@
          }
         },
         {
-         "type": "button",
-         "label": "t:signals.openPdf",
-         "act": "openUrl",
-         "args": {
-          "url": "$.detail.pdf"
-         },
-         "when": "$.detail.pdf"
-        },
-        {
          "type": "grow"
         },
         {
@@ -491,6 +496,74 @@
        "use": "media",
        "props": "$.detail.player",
        "when": "$.detail.player"
+      },
+      {
+       "type": "section",
+       "title": "t:signals.originalFile",
+       "blocks": [
+        {
+         "type": "toolbar",
+         "items": [
+          {
+           "type": "text",
+           "variant": "meta",
+           "tone": {
+            "of": "$.detail.originalState",
+            "map": {
+             "failed": "danger"
+            }
+           },
+           "parts": {
+            "parts": [
+             {
+              "of": "$.detail.originalState",
+              "map": {
+               "none": "t:signals.notArchived",
+               "archiving": "t:signals.archiving",
+               "archived": "t:signals.archived",
+               "failed": "t:signals.archiveFailed"
+              }
+             },
+             "$.detail.originalProblem",
+             {
+              "of": "$.detail.original.at",
+              "fmt": "at"
+             },
+             {
+              "of": "$.detail.original.bytes",
+              "fmt": "bytes"
+             },
+             "$.detail.originalSum"
+            ],
+            "sep": " · "
+           }
+          },
+          {
+           "type": "grow"
+          },
+          {
+           "type": "button",
+           "label": {
+            "of": "$.detail.originalState",
+            "map": {
+             "archived": "t:signals.openOriginal",
+             "failed": "t:signals.retryArchive",
+             "archiving": "t:signals.archiving",
+             "_": "t:signals.archiveOpen"
+            }
+           },
+           "act": "plugin:signals/openOriginal",
+           "args": {
+            "item": "$.detail.id",
+            "topicId": "$.detail.itemTopicId"
+           },
+           "when": "$.detail.canOpenOriginal",
+           "disabled": "$.detail.archiving",
+           "busy": "$.detail.archiving"
+          }
+         ]
+        }
+       ]
       },
       {
        "type": "section",

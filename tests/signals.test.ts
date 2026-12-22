@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -490,6 +491,131 @@ test('a summary request is an ordinary message; only a writeback naming it from 
   assert.deepEqual([shown.aiSummary?.by, shown.summaryPending], [second.id, undefined]);
 });
 
+test('the publisher PDF is archived once on request and shared read-only by its resource address', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const paper = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0, 255, 128, 13, 10, 7]), Buffer.from('\n%%EOF\n')]);
+  const served = { page: 0, pdf: 0 };
+  let extra = 0, body = paper, release: (() => void) | undefined;
+  const site = createServer((req, res) => {
+    if (req.url === '/abs/1') {
+      served.page++;
+      return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(
+        '<head><meta content="/pdf/1?a=1&amp;b=2" name="citation_pdf_url"></head><article><p>The abstract in full.</p></article>');
+    }
+    if (req.url === '/pdf/1?a=1&b=2') {
+      served.pdf++;
+      res.writeHead(200, { 'content-type': 'application/pdf' });
+      release = () => { res.end(body); };
+      return;
+    }
+    res.end(`<rss><channel><item><title>Paper</title><link>/abs/1</link><description>The abstract.</description>
+      <pubDate>${new Date(Date.UTC(2020, 0, 1)).toUTCString()}</pubDate></item>${Array.from({ length: extra }, (_, i) =>
+        `<item><title>Later ${i}</title><link>/later/${i}</link></item>`).join('')}</channel></rss>`);
+  });
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
+  test.after(() => { site.closeAllConnections(); site.close(); });
+  const url = 'http://127.0.0.1:' + (site.address() as { port: number }).port;
+  const inbox = t.topics.all().find(({ plugin }) => plugin === 'signals')!;
+  const group = t.topics.create({ title: 'Papers' });
+  const { invoke } = t.host.runtime.get('entry');
+  await invoke('signals.source_add', { id: group.id, url });
+  await invoke('signals.refresh', { id: group.id });
+  const { items: [{ id: item }] } = await invoke('signals.book', { id: group.id }) as { items: [{ id: string }] };
+  type Archived = { resource: string; path: string; page: string; url: string; bytes: number; sha256: string };
+  type Detail = { original?: Archived; archiving: boolean; originalError?: string; resource: string };
+  const detail = async () => (await invoke('signals.inbox', { topicId: inbox.id, selected: item }) as { detail: [Detail] }).detail[0];
+
+  const reading = await invoke('signals.read', { id: group.id, item }) as { doc: string; resource: string };
+  const text = readFileSync(join(inbox.dir, reading.doc), 'utf8');
+  const quote = await invoke('annotations.create', { id: inbox.id, resource: reading.resource, body: 'Check this', locator: { text: 'abstract' } }) as { id: string };
+  assert.deepEqual([(await detail()).original, (await detail()).archiving, served.pdf], [undefined, false, 0], 'refreshing and reading archive nothing');
+  assert.equal(existsSync(join(inbox.dir, 'signals/originals')), false);
+
+  const archive = () => invoke('signals.archive', { id: group.id, item }) as Promise<Archived>;
+  const both = Promise.all([archive(), archive()]);
+  await until(() => !!release, 'the PDF request');
+  assert.equal((await detail()).archiving, true);
+  release!();
+  const [original, same] = await both;
+  assert.deepEqual(same, original);
+  assert.deepEqual([original.resource, original.page, original.url, original.bytes, original.sha256], [
+    topicPathResource(inbox.id, `signals/originals/${item}.pdf`), url + '/abs/1', url + '/pdf/1?a=1&b=2',
+    paper.length, createHash('sha256').update(paper).digest('hex'),
+  ]);
+  body = Buffer.from('%PDF-1.7 a later version');
+  assert.deepEqual(await archive(), original);
+  assert.equal(served.pdf, 1, 'one download serves concurrent and later requests');
+  assert.deepEqual(readFileSync(join(inbox.dir, original.path)), paper);
+  assert.deepEqual(readdirSync(join(inbox.dir, 'signals/originals')), [item + '.pdf']);
+  const shown = await detail();
+  assert.deepEqual([shown.original!.resource, shown.archiving, shown.resource], [original.resource, false, reading.resource]);
+  assert.equal(readFileSync(join(inbox.dir, reading.doc), 'utf8'), text);
+  const { cards } = await invoke('annotations.list', { topicId: inbox.id, resource: reading.resource }) as { cards: { id: string }[] };
+  assert.deepEqual(cards.map(({ id }) => id), [quote.id]);
+
+  // Topics that reference 信号 open the one file in place; any other topic is sent to 信号.
+  const open = (id: string) => invoke('works.resource', { id, resource: original.resource, sourceTopicId: id }) as Promise<{
+    topicId?: string; content: string; open: { renderer: string }; capabilities: { editable: boolean };
+  }>;
+  for (const title of ['Diagram', 'Video']) {
+    const topic = t.topics.create({ title });
+    assert.equal((await open(topic.id)).topicId, inbox.id);
+    await invoke('topics.ref_add', { id: topic.id, topicId: inbox.id });
+    const view = await open(topic.id);
+    assert.deepEqual([view.topicId, view.open.renderer, view.capabilities.editable], [undefined, 'pdf', false]);
+    assert.deepEqual(Buffer.from(await (await fetch(t.host.url + view.content)).arrayBuffer()), paper);
+    await assert.rejects(invoke('files.edit', { id: topic.id, resource: original.resource }), { status: 403 });
+    assert.deepEqual(readdirSync(topic.dir).filter((name) => name === 'signals'), []);
+  }
+  await assert.rejects(invoke('files.remove', { id: inbox.id, root: '0', path: join(realpathSync.native(inbox.dir), original.path) }), { status: 403 });
+
+  extra = 502;
+  await invoke('signals.refresh', { id: group.id });
+  assert.ok((await invoke('signals.book', { id: group.id }) as { items: { id: string }[] }).items.some(({ id }) => id === item));
+});
+
+test('an original that cannot be archived says why, leaves nothing behind and can be tried again', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const page = (pdf: string) => `<head><meta name="citation_pdf_url" content="${pdf}"></head>`;
+  let abs: string | undefined = '<article>No file here.</article>';
+  const site = createServer((req, res) => {
+    if (req.url === '/abs') return res.writeHead(abs ? 200 : 503, { 'content-type': 'text/html' }).end(abs);
+    if (req.url === '/login') return res.writeHead(200, { 'content-type': 'application/pdf' }).end('<html>Sign in</html>');
+    if (req.url === '/cut') {
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': 4096 });
+      return res.write('%PDF-1.7 half', () => res.destroy());
+    }
+    return res.writeHead(200, { 'content-type': 'application/pdf' }).end('%PDF-1.7 whole');
+  });
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
+  test.after(() => { site.closeAllConnections(); site.close(); });
+  const url = 'http://127.0.0.1:' + (site.address() as { port: number }).port;
+  const inbox = t.topics.all().find(({ plugin }) => plugin === 'signals')!;
+  const { invoke } = t.host.runtime.get('entry');
+  const { id: item } = await invoke('signals.add', { id: inbox.id, title: 'Paper', url: url + '/abs' }) as { id: string };
+  const detail = async () => (await invoke('signals.inbox', { topicId: inbox.id, selected: item }) as {
+    detail: [{ original?: unknown; archiving: boolean; originalError?: string; originalUrl: string }];
+  }).detail[0];
+  const archive = () => invoke('signals.archive', { id: inbox.id, item });
+  for (const [served, reason] of [
+    ['<article>No file here.</article>', /没有提供正式 PDF/], [undefined, /HTTP 503/], [page('/login'), /不是 PDF/], [page('/cut'), /下载中断/],
+  ] as const) {
+    abs = served;
+    await assert.rejects(archive(), (error: Error & { status: number }) => error.status === 502 && reason.test(error.message));
+    const shown = await detail();
+    assert.match(shown.originalError!, reason);
+    assert.deepEqual([shown.original, shown.archiving, shown.originalUrl], [undefined, false, url + '/abs']);
+    assert.deepEqual(readdirSync(join(inbox.dir, 'signals/originals')), []);
+  }
+  abs = page('/whole');
+  await archive();
+  const shown = await detail();
+  assert.ok(shown.original);
+  assert.equal(shown.originalError, undefined);
+});
+
 test('notes protect older entries from the per-group retention limit', async (test) => {
   const t = await testHost();
   test.after(() => t.close());
@@ -530,6 +656,7 @@ test('signals.inbox detail keeps a single detail head and wraps subsections in s
 
   const leftSections = split.left.filter((block) => block.type === 'section');
   assert.deepEqual(leftSections.map((section) => [section.title, section.keep]), [
+    ['t:signals.originalFile', undefined],
     ['t:signals.body', true],
   ]);
 

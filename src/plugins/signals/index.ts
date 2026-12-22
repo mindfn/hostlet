@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { address, errorText, HttpError, newId, object, queryScope, renamePathSync, topicPathResource } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, Topic } from 'hostlet/sdk';
-import { fetchArticle, mediaOf, readFeed, webUrl } from './content.ts';
+import { fetchArticle, mediaOf, readFeed, saveOriginal, webUrl } from './content.ts';
 import type { FeedEntry } from './content.ts';
 
 interface Source {
@@ -14,11 +14,26 @@ interface Source {
   fetchedAt?: number;
   error?: string;
 }
+/** The publisher's file as it was downloaded. `path` is below 信号's folder; the bytes are never written again. */
+interface Original {
+  path: string;
+  type: 'application/pdf';
+  /** The page it was published on and the address the bytes came from. */
+  page: string;
+  url: string;
+  at: number;
+  bytes: number;
+  sha256: string;
+}
 interface Item extends FeedEntry {
   id: string;
   source: string;
   state: 'new' | 'marked' | 'dismissed';
+  /** The Markdown reading copy, extracted from the article or the feed. */
   doc?: string;
+  original?: Original;
+  /** Why the last attempt to save the original failed. */
+  originalError?: string;
   /** A note created this file from the feed before the first expansion. */
   previewOnly?: true;
   /** Manual entries and entries kept after their source was removed. */
@@ -36,6 +51,7 @@ interface Book {
   items: Item[];
   topicDigestBy: Record<string, string>;
 }
+type Archived = Original & { topicId: string; resource: string };
 type Feed = ReturnType<typeof readFeed>;
 const readModes = ['expand', 'preview', 'refresh'] as const;
 type ReadMode = typeof readModes[number];
@@ -77,7 +93,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
   start(ctx) {
     ctx.hook('topic.records', () => [
       { name: 'signals.json', about: '主题信号源订阅配置' },
-      { name: 'signals', about: '信号源抓取内容缓存目录' },
+      { name: 'signals', about: '信号精读稿与发布者原件' },
     ]);
     const topics = ctx.get('topics'), members = ctx.get('members');
     const entry = ctx.get('entry'), a2a = ctx.get('a2a'), push = ctx.get('push');
@@ -170,13 +186,15 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       return item;
     };
 
+    /** Originals being downloaded now, by item. */
+    const archiving = new Map<string, Promise<Archived>>();
     const prune = (book: Book) => {
       if (book.items.length <= KEEP) return;
       const sourceById = sourceMap(book);
       const links = new Set((ctx.when('works')?.links(sourcePrefix) ?? []).map(({ url }) => url));
       const ordinary = new Map<string, number>();
       book.items = book.items.filter((item) => {
-        if (item.state === 'marked' || item.topicId || item.doc ||
+        if (item.state === 'marked' || item.topicId || item.doc || item.original || archiving.has(item.id) ||
             item.aiSummary || item.summaryRequest || links.has(itemLink(item.id))) return true;
         const topic = topicOf(item, sourceById, inboxId);
         const n = ordinary.get(topic) ?? 0;
@@ -305,6 +323,49 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       return reading;
     };
 
+    const originalOf = ({ original }: Item): Archived | undefined =>
+      original && existsSync(join(need(inboxId).dir, original.path))
+        ? { ...original, topicId: inboxId, resource: topicPathResource(inboxId, original.path) } : undefined;
+    const stopped = new AbortController();
+    ctx.effect(() => stopped.abort());
+    const download = async ({ id, title, media, originalUrl, url }: Item): Promise<Archived> => {
+      const path = `signals/originals/${id}.pdf`, file = join(inboxTopic.dir, path), part = file + '.part';
+      const page = originalUrl ?? url;
+      /* The outcome reaches the item in one save, after the download has left `archiving`. */
+      const settle = (outcome: { original: Original } | { originalError: string }) => {
+        archiving.delete(id);
+        const book = bookOf(), item = itemOf(book, id);
+        delete item.originalError;
+        Object.assign(item, outcome);
+        save(book);
+        return item;
+      };
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        const saved = await saveOriginal(media?.kind === 'pdf' ? media.url : page, part, stopped.signal);
+        need(inboxId, true);
+        renamePathSync(part, file);
+        // As 信号's own material it is shared by the rules every topic's works follow, and opens read-only where shared.
+        if (ctx.when('works')) await entry.invoke('works.add', { id: inboxId, title, path: file });
+        return originalOf(settle({ original: { path, type: 'application/pdf', page, ...saved, at: Date.now() } }))!;
+      } catch (error) {
+        rmSync(part, { force: true });
+        if (!stopped.signal.aborted) settle({ originalError: errorText(error) });
+        throw error;
+      }
+    };
+    const archive = (item: Item) => {
+      const pending = archiving.get(item.id);
+      if (pending) return pending;
+      const kept = originalOf(item);
+      if (kept) return kept;
+      need(inboxId, true);
+      const task = download(item);
+      archiving.set(item.id, task);
+      publish();
+      return task;
+    };
+
     ctx.effect(entry.op({
       name: 'signals.inbox', about: '读信号工作台的分组、讯息列表和当前条目。',
       input: object({
@@ -380,6 +441,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
             detail.push({
               ...row, url: item.url, originalUrl: item.originalUrl ?? item.url, text: item.text,
               doc: item.doc, resource: item.doc && readingOf(item.doc).resource,
+              original: originalOf(item), archiving: archiving.has(item.id), originalError: item.originalError,
               media: item.media, marked: item.state === 'marked', editable, directTopicId,
               related: [...related].map((id) => ({ id, title: need(id).title })),
               digestBy: digestMember(group, book)?.id, aiSummary: item.aiSummary,
@@ -414,6 +476,19 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       text: ({ doc, topicId }) => `正文已在「信号」（${topicId}）的 \`${doc}\` 保存。请阅读该文件。`,
     }));
     ctx.effect(entry.op({
+      name: 'signals.archive', workload: 'external',
+      about: '把发布方的正式 PDF 原样保存到「信号」，返回只读的规范资源地址。只在机主要打开或精读原件时调用，整理、刷新和摘要都不用。已归档的直接返回原有地址。',
+      input: object(itemArgs, ['id', 'item']),
+      http: ['POST', '/api/plugins/signals/archive'], topic: 'id', agent: true,
+      async run({ id, item: ref }) {
+        const item = itemOf(bookOf(), ref, id);
+        need(id, !originalOf(item));
+        try { return await archive(item); }
+        catch (error) { throw new HttpError(502, `原件没有归档：${errorText(error)}。可前往发布页阅读：${item.originalUrl ?? item.url}`); }
+      },
+      text: ({ resource, page, sha256 }: Archived) => `原件在 ${resource}（发布页 ${page}，SHA-256 ${sha256}）。产物引用原件时链接到这个地址，不要另存副本。`,
+    }));
+    ctx.effect(entry.op({
       name: 'signals.book', about: '看当前主题分组的来源和收到的条目。「信号」主题对应全局分组。',
       input: object({ id: string, state: { type: 'string', enum: ['new', 'marked'] } }, ['id']),
       http: ['GET', '/api/topics/:id/signals'], topic: 'id', agent: true,
@@ -430,7 +505,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         const names = sourceMap(book);
         const sources = book.sources.map((s) => `- ${s.name}（${s.id}） · ${s.url}${s.error ? ` · 上次没读到：${s.error}` : ''}`);
         const items = book.items.filter((i) => i.state !== 'dismissed').slice(0, 60).map((i) =>
-          `- ${i.title}（${i.id}）${i.state === 'marked' ? ' ★' : ''}${i.topicId ? ` 讨论在 ${i.topicId}` : ''}\n  ${names.get(i.source)?.name ?? i.source} · ${new Date(i.at).toLocaleDateString()} · ${i.url}${i.text ? `\n  ${i.text.slice(0, 200)}` : ''}`);
+          `- ${i.title}（${i.id}）${i.state === 'marked' ? ' ★' : ''}${i.topicId ? ` 讨论在 ${i.topicId}` : ''}${originalOf(i) ? ` 原件 ${originalOf(i)!.resource}` : ''}\n  ${names.get(i.source)?.name ?? i.source} · ${new Date(i.at).toLocaleDateString()} · ${i.url}${i.text ? `\n  ${i.text.slice(0, 200)}` : ''}`);
         return `来源\n${sources.join('\n') || '（还没有来源）'}\n\n条目\n${items.join('\n') || '（没有）'}`;
       },
     }));

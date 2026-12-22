@@ -24,5 +24,12 @@ description: 在 Hostlet 里查看、添加、移除 RSS 或 Atom 信号源，�
 | `signals.mark` / `signals.dismiss` | 用 `item` 指定条目，标记值得看的或划掉不相关的 |
 | `signals.discuss` | 用 `item` 为单条开讨论主题；仅在机主明确要求展开讨论时调用，自动整理信号时不默认开主题 |
 | `signals.read` | 用 `item` 按需获得已保存 Markdown 的主题与路径。摘要任务按通知携带 `request` |
+| `signals.archive` | 用 `item` 把发布方的正式 PDF 原样存进「信号」，返回规范资源地址。仅在机主要打开或精读原件时调用，已归档的直接返回原有地址 |
 
 添加后告知关联主题或全局分组、来源和首轮读取结果。后续信号的收件箱提醒指向分组主题，并按该主题的整理成员或全局默认成员唤醒可用成员。自动整理新信号时只做 `signals.mark` / `signals.dismiss` 并向机主汇报推荐清单，不要默认批量调 `signals.discuss` 开子主题。
+
+## 引用原件
+
+`signals.read` 给的是抽取的 Markdown，抓取失败时只有订阅摘录，不能当作原件引用。原件只在「信号」存一份，由 `signals.archive` 取得。解读、图解、互动页面和视频放业务主题的 `artifacts/`，用返回的 `res:topic/…/signals/originals/….pdf` 链接指向原件，不要把 PDF 复制进主题。
+
+业务主题用 `topics.ref_add` 引用「信号」主题后，链接在当前主题只读打开；没有引用时会切到「信号」打开。没有正式 PDF 或下载失败时操作会说明原因，改为链接发布页，并写明原件未归档。
