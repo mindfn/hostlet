@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { claudeAdapter, claudeArgs, isPreludeResult, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
+import { claudeAdapter, claudeArgs, isPreludeResult, readClaudeLine, resolveClaudeAlias, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
+import { claudeModelSuggestions, parseClaudeInitModels } from '../src/plugins/adapter-claude/models.ts';
 
 test('claude stream-json lines become instance events', () => {
   const state = {};
@@ -220,4 +221,119 @@ test('a member\'s effort is passed to the CLI only when it is set, after the mod
   assert.deepEqual(field.options!.map((one) => one.value), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepEqual(field.label, { default: '思考强度', translations: { zh: '思考强度', en: 'Effort' } });
   assert.ok(field.options!.slice(1).every((one) => one.label === one.value), 'the levels themselves stay as the CLI spells them');
+});
+
+test('resolveClaudeAlias resolves family aliases, context suffixes and undated IDs without masking mismatches', () => {
+  assert.equal(resolveClaudeAlias('sonnet', 'claude-sonnet-5-6'), 'claude-sonnet-5-6');
+  assert.equal(resolveClaudeAlias('opus', 'claude-opus-5-6'), 'claude-opus-5-6');
+  assert.equal(resolveClaudeAlias('haiku', 'claude-haiku-5-5'), 'claude-haiku-5-5');
+  assert.equal(resolveClaudeAlias('fable', 'claude-fable-5-2'), 'claude-fable-5-2');
+  assert.equal(resolveClaudeAlias('nova', 'claude-nova-6-0'), 'claude-nova-6-0');
+  assert.equal(resolveClaudeAlias('claude-fable-5-2[1m]', 'claude-fable-5-2'), 'claude-fable-5-2');
+  assert.equal(resolveClaudeAlias('sonnet[1m]', 'claude-sonnet-5-6'), 'claude-sonnet-5-6');
+  assert.equal(resolveClaudeAlias('fable[1m]', 'claude-fable-5-2'), 'claude-fable-5-2');
+  assert.equal(resolveClaudeAlias('CLAUDE-OPUS-5-6', 'claude-opus-5-6'), 'claude-opus-5-6');
+  assert.equal(resolveClaudeAlias('claude-opus-5-6', 'claude-opus-5-6'), undefined, 'exact match needs no override');
+  assert.equal(resolveClaudeAlias('default', 'claude-sonnet-5-6'), 'claude-sonnet-5-6');
+  assert.equal(resolveClaudeAlias('sonnet', 'claude-3-5-sonnet-20241022'), 'claude-3-5-sonnet-20241022');
+  assert.equal(resolveClaudeAlias('opus', 'claude-3-opus-20240229'), 'claude-3-opus-20240229');
+  assert.equal(resolveClaudeAlias('claude-haiku-4-5', 'claude-haiku-4-5-20251001'), 'claude-haiku-4-5-20251001');
+
+  assert.equal(resolveClaudeAlias('opus', 'claude-sonnet-5-6'), undefined);
+  assert.equal(resolveClaudeAlias('fable', 'claude-sonnet-5-6'), undefined);
+  assert.equal(resolveClaudeAlias('claude-fable-5-2[1m]', 'claude-sonnet-5-6'), undefined);
+  assert.equal(resolveClaudeAlias('claude-opus-4-6', 'claude-opus-5-6'), undefined);
+  assert.equal(resolveClaudeAlias('latest', 'claude-3-5-sonnet-latest'), undefined);
+  assert.equal(resolveClaudeAlias('explicit-loses-to-report', 'claude-main'), undefined);
+  assert.equal(resolveClaudeAlias('fable', '<synthetic>'), undefined);
+  assert.equal(resolveClaudeAlias('', 'claude-sonnet-5-6'), undefined);
+});
+
+test('parseClaudeInitModels and claudeModelSuggestions map live CLI models and effort levels cleanly', () => {
+  assert.deepEqual(parseClaudeInitModels({ type: 'system', subtype: 'init' }, 'req_1'), { status: 'ignore' });
+  assert.deepEqual(parseClaudeInitModels({ type: 'control_response', response: { subtype: 'success', request_id: 'other', response: { models: [] } } }, 'req_1'), { status: 'ignore' });
+  assert.deepEqual(parseClaudeInitModels({ type: 'control_response', response: { subtype: 'error', request_id: 'req_1' } }, 'req_1'), { status: 'error' });
+  assert.deepEqual(parseClaudeInitModels({ type: 'control_response', response: { subtype: 'success', request_id: 'req_1', response: { models: [] } } }, 'req_1'), { status: 'error' });
+  assert.deepEqual(parseClaudeInitModels({ type: 'result', is_error: true, result: 'unsupported' }, 'req_1'), { status: 'error' });
+
+  const parsed = parseClaudeInitModels({
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: 'req_1',
+      response: {
+        models: [
+          {
+            value: 'default', resolvedModel: 'claude-sonnet-5-6', displayName: 'Default (recommended)',
+            description: 'Sonnet 5.6 · Most efficient for simpler tasks',
+            supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+          },
+          {
+            value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet',
+            description: 'Sonnet 5.6 · Most efficient for simpler tasks',
+            supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+          },
+          {
+            value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Duplicate Sonnet',
+          },
+          {
+            value: 'claude-fable-5-2[1m]', resolvedModel: 'claude-fable-5-2', displayName: 'Fable',
+            description: 'Fable 5.2 · Most capable · $8/$40 per Mtok',
+            supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'ultra'],
+          },
+          {
+            value: 'haiku', resolvedModel: 'claude-haiku-5-5', displayName: 'Haiku',
+            description: 'Haiku 5.5 · Fastest',
+            supportsEffort: false,
+          },
+        ],
+      },
+    },
+  }, 'req_1');
+  assert.equal(parsed.status, 'ok');
+  const suggestions = claudeModelSuggestions(parsed.models, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(suggestions, [
+    {
+      value: '',
+      label: {
+        default: '跟随 Claude Code 的默认（Sonnet 5.6）',
+        translations: { zh: '跟随 Claude Code 的默认（Sonnet 5.6）', en: "Follow Claude Code's default (Sonnet 5.6)" },
+      },
+      hint: 'Sonnet 5.6 · Most efficient for simpler tasks',
+      fill: { contextWindow: '' },
+      allowedValues: { effort: ['', 'low', 'medium', 'high', 'xhigh', 'max'] },
+    },
+    {
+      value: 'sonnet',
+      label: 'Sonnet 5.6 · claude-sonnet-5-6',
+      hint: 'Sonnet 5.6 · Most efficient for simpler tasks',
+      fill: { contextWindow: '' },
+      allowedValues: { effort: ['', 'low', 'medium', 'high', 'xhigh', 'max'] },
+    },
+    {
+      value: 'claude-fable-5-2[1m]',
+      label: 'Fable 5.2',
+      hint: 'Fable 5.2 · Most capable · $8/$40 per Mtok',
+      fill: { contextWindow: '' },
+      allowedValues: { effort: ['', 'low', 'medium', 'high'] },
+    },
+    {
+      value: 'haiku',
+      label: 'Haiku 5.5 · claude-haiku-5-5',
+      hint: 'Haiku 5.5 · Fastest',
+      fill: { contextWindow: '' },
+      allowedValues: { effort: [''] },
+    },
+  ]);
+
+  const unauth = claudeModelSuggestions([
+    { value: 'default', resolvedModel: 'claude-opus-5-6', displayName: 'Default (recommended)', description: 'Use the default model (currently Opus 5.6) · $4/$20 per Mtok' },
+    { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus', description: 'Opus 5.6 · Complex work' },
+    { value: 'fable', resolvedModel: 'claude-fable-5-2', displayName: 'Fable', description: 'Fable is our strongest model' },
+  ], ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(unauth[0]?.label, {
+    default: '跟随 Claude Code 的默认（Opus 5.6）',
+    translations: { zh: '跟随 Claude Code 的默认（Opus 5.6）', en: "Follow Claude Code's default (Opus 5.6)" },
+  });
+  assert.equal(unauth[2]?.label, 'Fable · claude-fable-5-2', 'sentence descriptions without middle dot do not replace displayName');
 });

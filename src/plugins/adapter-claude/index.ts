@@ -11,6 +11,7 @@ import type {
   StartInput, Usage,
 } from 'hostlet/sdk';
 import { claudeQuota } from './quota.ts';
+import { CLAUDE_MODELS_UNAVAILABLE, claudeModelSuggestions, probeClaudeModels } from './models.ts';
 
 const runClaude = promisify(execFile);
 
@@ -30,6 +31,29 @@ const CLAUDE_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
 function reportedModel(value: unknown): string | undefined {
   const model = typeof value === 'string' ? value.trim() : '';
   return model && model !== '<synthetic>' ? model : undefined;
+}
+
+/**
+ * Resolves a configured Claude model alias or context-window modifier (such as `sonnet`, `fable`, `sonnet[1m]`,
+ * `claude-fable-5-2[1m]`, or an undated snapshot ID) against the concrete model reported in `system/init`.
+ */
+export function resolveClaudeAlias(configured: string, reported: string | undefined): string | undefined {
+  const raw = configured.trim();
+  const actual = reportedModel(reported);
+  if (!raw || !actual) return undefined;
+  const base = raw.replace(/\[[^\]]+\]$/, '').toLowerCase();
+  const actualLower = actual.toLowerCase();
+  if (!base) return undefined;
+  if (actualLower === base) return raw === actual ? undefined : actual;
+  if (base === 'default' && actualLower.startsWith('claude-')) return actual;
+  const legacyFamily = /^claude-\d+(?:-\d+)*-([a-z]+)(?:-|$)/.exec(actualLower)?.[1];
+  if (/^[a-z]+$/.test(base) && (actualLower.startsWith(`claude-${base}-`) || legacyFamily === base)) {
+    return actual;
+  }
+  if (actualLower.startsWith(`${base}-`) && /^\d{8}$/.test(actualLower.slice(base.length + 1))) {
+    return actual;
+  }
+  return undefined;
 }
 
 type ClaudeText = 'text' | 'thinking';
@@ -362,9 +386,8 @@ function open(ctx: InstanceContext): Instance {
             } catch {
               return;
             }
-            if (line.type === 'system' && line.subtype === 'init' && ['sonnet', 'opus', 'haiku'].includes(model)) {
-              const startupModel = reportedModel(line.model);
-              if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
+            if (line.type === 'system' && line.subtype === 'init') {
+              alias = resolveClaudeAlias(model, line.model) ?? alias;
             }
             // A quiet frame before this turn has shown anything is the notification `--resume` replays, not the answer.
             const quiet = isPreludeResult(line) && !answered;
@@ -437,8 +460,15 @@ function open(ctx: InstanceContext): Instance {
 }
 
 const CLAUDE_LOCAL_MODEL_FIELD: ConfigField = {
-  key: 'model', label: '模型', kind: 'string', default: '',
-  suggestions: ['', 'sonnet', 'opus', 'haiku'].map((v) => ({ value: v, label: v || '跟随 Claude Code 的默认', fill: modelWindowFill() })),
+  key: 'model',
+  label: { default: '模型', translations: { zh: '模型', en: 'Model' } },
+  kind: 'string',
+  default: '',
+  suggestions: ['', 'sonnet', 'opus', 'haiku'].map((v) => ({
+    value: v,
+    label: v || { default: '跟随 Claude Code 的默认', translations: { zh: '跟随 Claude Code 的默认', en: "Follow Claude Code's default" } },
+    fill: modelWindowFill(),
+  })),
 };
 
 const CLAUDE_STATIC_OPTIONS: readonly ConfigField[] = [
@@ -501,12 +531,28 @@ export const claudeAdapter: Adapter = {
       },
     ],
   },
-  async options(_fresh, key) {
+  async options(_fresh, key, env) {
     const window = contextWindowOption(false);
-    return [
-      ...(key ? await keyedOptions(key, window) : [CLAUDE_LOCAL_MODEL_FIELD, window]),
-      ...CLAUDE_STATIC_OPTIONS,
-    ];
+    if (key) {
+      return [
+        ...await keyedOptions(key, window),
+        ...CLAUDE_STATIC_OPTIONS,
+      ];
+    }
+    let modelField: ConfigField;
+    try {
+      const models = await probeClaudeModels(env);
+      modelField = {
+        ...CLAUDE_LOCAL_MODEL_FIELD,
+        suggestions: claudeModelSuggestions(models, CLAUDE_EFFORTS),
+      };
+    } catch {
+      modelField = {
+        ...CLAUDE_LOCAL_MODEL_FIELD,
+        error: CLAUDE_MODELS_UNAVAILABLE,
+      };
+    }
+    return [modelField, window, ...CLAUDE_STATIC_OPTIONS];
   },
   quota: claudeQuota,
   applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },

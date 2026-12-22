@@ -200,7 +200,10 @@ test('Claude trims a hand-entered model ID for the first and continued turns', a
   const options = await form(host, 'claude');
   const model = options.find(({ key }) => key === 'model')!;
   assert.equal(model.kind, 'string');
-  assert.deepEqual(model.suggestions?.map(({ value }) => value), ['', 'sonnet', 'opus', 'haiku']);
+  assert.equal(model.suggestions?.[0]?.value, '');
+  for (const alias of ['sonnet', 'opus', 'haiku']) {
+    assert.ok(model.suggestions?.some(({ value }) => value === alias), `expected ${alias} suggestion`);
+  }
   assert.equal(options.find(({ key }) => key === 'contextWindow')?.readonly, true);
   const member = await save(host, { name: 'Claude', adapter: 'claude', options: { command: command('claude'), model: ' \tcustom-claude-id \n' } });
   const { id } = await reply(host, member);
