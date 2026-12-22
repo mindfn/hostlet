@@ -119,18 +119,41 @@ export default function (ui) {
   const offOpened = ui.io('address.opened', close);
   ui.beforeRender(() => { if (ui.popIsOpen('inbox.drawer')) syncRows(); });
 
+  let lastBadge = null;
+  function badgeCount() {
+    return ui.inboxSections().reduce(function (n, section) { return n + section.items.length; }, 0);
+  }
+  /* Only touch the inbox badge when the count actually changes and the drawer when it is open;
+     avoid invalidating the workspace sidebar shell on every notice/draft text push. */
+  function schedule({ attention = false, drawerOnly = false } = {}) {
+    const open = ui.popIsOpen('inbox.drawer');
+    if (open) syncRows();
+    const scopes = [];
+    if (open) scopes.push('drawer');
+    if (!drawerOnly) {
+      const nextBadge = badgeCount();
+      if (lastBadge === null || nextBadge !== lastBadge) {
+        lastBadge = nextBadge;
+        scopes.push('badge');
+      }
+    }
+    if (scopes.length) ui.drawSoon(scopes);
+    else if (attention) ui.drawSoon('drawer');
+  }
+
   function setMentions(list) {
     mentionHydrated = true;
-    mentions = ui.visibleUnread(list || []);
-    syncRows();
-    ui.drawSoon();
+    const next = ui.visibleUnread(list || []);
+    const changed = JSON.stringify(next) !== JSON.stringify(mentions);
+    mentions = next;
+    if (changed || lastBadge === null) schedule({ attention: changed });
   }
   /* Notices, mute rules and drafts are resources the shell always holds: read once, then each push carries the
      changed rows themselves. */
   const noticeList = ui.resource('notices', { read: () => ui.request('GET', '/api/notices'), resident: true });
-  noticeList.on((items) => { notices = items; syncRows(); ui.drawSoon(); });
+  noticeList.on((items) => { notices = items; schedule(); });
   const mutedList = ui.resource('notices.muted', { read: () => ui.request('GET', '/api/notices/muted'), resident: true });
-  mutedList.on((items) => { mutedNotices = items; syncRows(); ui.drawSoon(); });
+  mutedList.on((items) => { mutedNotices = items; schedule({ drawerOnly: true }); });
   let draftReadSeq = 0, draftReadSnap = null;
   const draftList = ui.resource('drafts', {
     key: (d) => d.topicId,
@@ -148,8 +171,7 @@ export default function (ui) {
     const snap = draftReadSnap;
     draftReadSnap = null;
     ui.drafts.sync(items, snap);
-    syncRows();
-    ui.drawSoon();
+    schedule();
   });
   function draftSourceAt(el, key) {
     if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
@@ -248,7 +270,8 @@ export default function (ui) {
       groups: groups };
   }
   function badge() {
-    return ui.inboxSections().reduce(function (n, section) { return n + section.items.length; }, 0);
+    lastBadge = badgeCount();
+    return lastBadge;
   }
 
   /* Hydrate once only when hot-reloaded or enabled after the SSE stream is already open. */
@@ -264,12 +287,12 @@ export default function (ui) {
     const el = document.getElementById('hl-inb-' + key);
     const content = String((el ? el.value : EDIT.peek(key)?.text) || '').trim();
     if (!content || SENDING.peek(key)) return;
-    SENDING.set(key, true); ui.render();
+    SENDING.set(key, true); ui.render('drawer');
     const body = { content: content }; if (replyTo) body.replyTo = replyTo;
     return ui.request('POST', '/api/topics/' + topicId + '/messages', body).then(function () {
       EDIT.delete(key);
     }).catch(function (error) { ui.fail(error); }).then(function () {
-      SENDING.delete(key); ui.render();
+      SENDING.delete(key); ui.render('drawer');
     });
   }
   function draftSendAction(d) {
@@ -278,11 +301,11 @@ export default function (ui) {
     const source = editing?.source || draftSourceAt(document.getElementById('hl-inb-' + key), key);
     const raw = (editing?.text ?? source?.text ?? '').trim();
     if (!source || (!raw && !(source.refs || []).length) || SENDING.peek(key)) return;
-    SENDING.set(key, true); ui.render();
+    SENDING.set(key, true); ui.render('drawer');
     return ui.drafts.send(topicId, source, raw, !!editing).then(function (sent) {
       if (sent) EDIT.delete(key);
     }).catch(ui.fail).finally(function () {
-      SENDING.delete(key); ui.render();
+      SENDING.delete(key); ui.render('drawer');
     });
   }
 
@@ -390,8 +413,7 @@ export default function (ui) {
         if (mentions.length) {
           mentions = [];
           mentionHydrated = false;
-          syncRows();
-          ui.drawSoon();
+          schedule({ attention: true });
         }
       },
       inbox(change) { if (change?.op === 'replace') setMentions(change.items); },
@@ -400,13 +422,13 @@ export default function (ui) {
         const next = mentions.filter(item => item.messageId !== d.id);
         if (next.length !== mentions.length) {
           mentions = next;
-          syncRows();
-          ui.drawSoon();
+          schedule({ attention: true });
         }
       },
     },
     dispose() {
       offOpened();
+      lastBadge = null;
       mentions = [];
       notices = [];
       mutedNotices = [];

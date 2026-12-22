@@ -261,18 +261,26 @@ export default function (ui) {
   function quotaPushed(change) {
     const rows = change?.op === 'upsert' || change?.op === 'replace' ? change.items : [];
     const gone = new Set(change?.op === 'remove' ? change.ids : []);
+    let dirty = false;
     wanted.forEach(function (target) {
       const known = quotaState(target.rep);
       if (!known?.id) return;
       const row = rows.find(function (one) { return one.id === known.id; });
       if (row) {
         if (row.updatedAt != null && known.updatedAt != null && row.updatedAt < known.updatedAt) return;
-        setQuotaEntry(target.rep, known.fingerprint, { windows: row.windows, updatedAt: row.updatedAt, failure: row.failure, refreshing: row.refreshing });
-        ui.drawSoon();
+        const next = { windows: row.windows, updatedAt: row.updatedAt, failure: row.failure, refreshing: row.refreshing };
+        const same = known.updatedAt === next.updatedAt
+          && known.refreshing === next.refreshing
+          && JSON.stringify(known.windows) === JSON.stringify(next.windows)
+          && JSON.stringify(known.failure ?? null) === JSON.stringify(next.failure ?? null);
+        if (same) return;
+        setQuotaEntry(target.rep, known.fingerprint, next);
+        dirty = true;
       } else if (gone.has(known.id) || (change?.op === 'replace' && (known.updatedAt != null || known.refreshing))) {
         rereadQuota(target.rep);   /* what is shown is no longer held by the host */
       }
     });
+    if (dirty) ui.drawSoon();
   }
   function clearQuota(id) { quotaStore.delete(id); wanted.delete(id); cancelJob(pending.get(id)); }
   function clearPending(id) {

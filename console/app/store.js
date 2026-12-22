@@ -31,12 +31,32 @@ ENGINE_PARTS.navRestore = function () {};
 /* Width of the side column: kept on this device, dragged at its edge. */
 S.navW = store.get('navW', null);
 (function () {
+  const tokCache = new Map();
   const tokPx = function (n) {
-    const el = document.createElement('div');
-    el.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;width:var(' + n + ')';
-    document.body.appendChild(el);
-    const w = el.getBoundingClientRect().width;
-    el.remove();
+    const de = typeof document !== 'undefined' ? document.documentElement : null;
+    const cs = de && typeof getComputedStyle === 'function' ? getComputedStyle(de) : null;
+    const raw = cs ? cs.getPropertyValue(n).trim() : '';
+    const unit = cs ? cs.getPropertyValue('--unit').trim() : '';
+    const fs = cs ? cs.fontSize : '';
+    const vw = /v[whib]|%/.test(raw) && typeof window !== 'undefined' ? window.innerWidth + 'x' + window.innerHeight : '';
+    const key = raw + '|' + unit + '|' + fs + '|' + vw;
+    const hit = raw && tokCache.get(n);
+    if (hit && hit.key === key) return hit.px;
+    let w;
+    if (/^-?\d+(?:\.\d+)?px$/.test(raw)) {
+      w = parseFloat(raw);
+    } else {
+      const m = /^calc\(\s*(-?\d+(?:\.\d+)?)\s*\*\s*var\(--unit\)\s*\)$/.exec(raw);
+      if (m && /^-?\d+(?:\.\d+)?px$/.test(unit)) w = parseFloat(m[1]) * parseFloat(unit);
+    }
+    if (w === undefined) {
+      const el = document.createElement('div');
+      el.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;width:var(' + n + ')';
+      document.body.appendChild(el);
+      w = el.getBoundingClientRect().width;
+      el.remove();
+    }
+    if (raw) tokCache.set(n, { key: key, px: w });
     return w;
   };
   const setW = function (w) {

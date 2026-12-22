@@ -22538,3 +22538,154 @@ test('viewport auto-read batches visible ordinary messages, skips pending cards,
   );
   run('hlViewportReadCancelAll();');
 });
+
+test('inbox scopes redraws so unchanged closed-drawer notices/drafts/muted pushes do not touch nav.workspace.shell', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'ops', name: '运维', handle: 'ops', enabled: true, kind: 'plugin', canReceive: false }];
+    fixtureTopics([{ id: 'top_a', title: '主题 A', archivedAt: null }]);
+    HL.drafts = [];
+    globalThis.__draws = 0;
+    globalThis.__touched = [];
+    const origTouch = HL_PLUGIN_VER.touch.bind(HL_PLUGIN_VER);
+    HL_PLUGIN_VER.touch = (k) => { __touched.push(k); return origTouch(k); };
+    globalThis.hlDrawSoon = () => { __draws++; };
+    globalThis.render = () => {};
+    globalThis.hlFetch = (method, path) => {
+      if (path === '/api/notices') return Promise.resolve([{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 1', at: 1 }]);
+      if (path === '/api/notices/muted') return Promise.resolve([]);
+      if (path === '/api/drafts') return Promise.resolve([{ topicId: 'top_a', revision: 1, text: 'draft 1', updatedAt: 1 }]);
+      return Promise.resolve([]);
+    };
+  `);
+  mountConsolePlugin(nav, 'inbox');
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  nav.run(`
+    // Prime rendered badge count (1 notice + 1 draft = 2) and clear counters.
+    globalThis.__initialBadge = VM['plugin:inbox/badge']();
+    __draws = 0;
+    __touched.length = 0;
+  `);
+  assert.equal(nav.run('__initialBadge'), 2);
+
+  // 1. Same-key notice text update while drawer is closed and count stays 2 -> 0 draws, 0 plugin touches.
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 2', at: 2 }] });
+  assert.equal(nav.run('__draws'), 0, 'no-op notice text update with closed drawer does not schedule a redraw');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), [], 'does not touch plugin:inbox or plugin:inbox:badge');
+
+  // 2. Draft text update while drawer is closed and count stays 2 -> 0 draws, 0 plugin touches.
+  pluginPush(nav, 'inbox', 'drafts', { op: 'upsert', items: [{ topicId: 'top_a', revision: 2, text: 'draft 2', updatedAt: 2 }] });
+  assert.equal(nav.run('__draws'), 0, 'draft autosave with unchanged badge count and closed drawer does not schedule a redraw');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
+
+  // 3. Muted list update while drawer is closed -> 0 draws, 0 plugin touches.
+  pluginPush(nav, 'inbox', 'notices.muted', { op: 'replace', items: [{ id: 'm1', from: { kind: 'member', id: 'ops' }, key: 'k', label: 'l', scope: 'item', at: 3 }] });
+  assert.equal(nav.run('__draws'), 0, 'muted list push while drawer is closed does not schedule a redraw');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
+
+  // 4. Adding a second notice changes badge count 2 -> 3: touches only inbox:badge (not unscoped inbox).
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n2', key: 'other', from: { kind: 'member', id: 'ops' }, text: 'new notice', at: 4 }] });
+  assert.equal(nav.run('__draws'), 1);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:badge']);
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 3);
+
+  // 5. While drawer is open, notice text update with unchanged count touches only inbox:drawer (never nav shell badge).
+  nav.run(`S.popOn['inbox.drawer'] = true; __draws = 0; __touched.length = 0;`);
+  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 3', at: 5 }] });
+  assert.equal(nav.run('__draws'), 1);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:drawer']);
+
+  // 6. Mentions swapped with unchanged count while drawer is closed still schedules composer news refresh via drawer scope (not badge/unscoped).
+  nav.run(`
+    delete S.popOn['inbox.drawer'];
+    PLUG_INDEX.get('inbox').ui.events.inbox({ op: 'replace', items: [{ messageId: 'm1', topicId: 'top_a', from: { kind: 'member', id: 'ops' }, excerpt: 'one', content: 'one', mentioned: true, createdAt: 1 }] });
+    VM['plugin:inbox/badge']();
+    __draws = 0; __touched.length = 0;
+    PLUG_INDEX.get('inbox').ui.events.inbox({ op: 'replace', items: [{ messageId: 'm2', topicId: 'top_a', from: { kind: 'member', id: 'ops' }, excerpt: 'two', content: 'two', mentioned: true, createdAt: 2 }] });
+  `);
+  assert.equal(nav.run('__draws'), 1, 'swapped mention still wakes composer news');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:drawer'], 'does not touch inbox:badge or unscoped inbox');
+});
+
+test('RESIZERS.nav resolves CSS length tokens without mutating document.body on repeated renders', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    globalThis.__appends = 0;
+    globalThis.__cssVars = { '--unit': '4px', '--nav-w0': 'calc(62 * var(--unit))', '--nav-min': 'calc(50 * var(--unit))', '--nav-max': 'calc(105 * var(--unit))' };
+    globalThis.__fontSize = '16px';
+    globalThis.__measured = 280;
+    window.innerWidth = 1280;
+    document.documentElement = document.documentElement || {};
+    globalThis.getComputedStyle = () => ({
+      fontSize: __fontSize,
+      getPropertyValue: (k) => __cssVars[k] || '',
+    });
+    document.createElement = () => ({ style: {} });
+    document.body.appendChild = (el) => { __appends++; el.getBoundingClientRect = () => ({ width: __measured }); el.remove = () => {}; return el; };
+    document.querySelector = () => null;
+    S.navW = null;
+  `);
+  nav.load('app/store.js');
+
+  assert.equal(nav.run('RESIZERS.nav.min'), 200);
+  assert.equal(nav.run('RESIZERS.nav.max()'), 420);
+  assert.equal(nav.run('RESIZERS.nav.width()'), 248);
+  assert.equal(nav.run('__appends'), 0, 'standard calc(N * var(--unit)) tokens never append probe nodes to document.body');
+
+  // Complex CSS expressions measure once and cache across repeated reads until token or viewport changes.
+  nav.run(`__cssVars['--nav-min'] = 'clamp(180px, 20vw, 300px)'; __measured = 256;`);
+  assert.equal(nav.run('RESIZERS.nav.min'), 256);
+  assert.equal(nav.run('RESIZERS.nav.min'), 256);
+  assert.equal(nav.run('__appends'), 1, 'complex token caches after a single probe');
+
+  nav.run(`window.innerWidth = 900; __measured = 180;`);
+  assert.equal(nav.run('RESIZERS.nav.min'), 180, 'viewport-relative token re-measures when innerWidth changes');
+  assert.equal(nav.run('__appends'), 2);
+});
+
+test('keys quotaPushed skips identical snapshots and batches redraws once per push', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    HL.members = [
+      { id: 'm0', name: 'm0', handle: 'm0', adapter: 'echo', key: '', options: {}, enabled: true },
+      { id: 'm1', name: 'm1', handle: 'm1', adapter: 'echo', key: '', options: {}, enabled: true },
+    ];
+    const markers = ['m0', 'm1'].map(id => ({ getAttribute: (name) => name === 'data-quota-member' ? id : null, getClientRects: () => [{}] }));
+    document.querySelectorAll = (selector) => selector === '[data-quota-member]' ? markers : [];
+    globalThis.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; }
+      observe(el) { this.cb([{ target: el, isIntersecting: true }]); }
+      unobserve() {}
+      disconnect() {}
+    };
+    globalThis.__draws = 0;
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => { __draws++; };
+    globalThis.hlFetch = (method, path) => {
+      if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
+      if (path.includes('member=m0')) return Promise.resolve({ id: 'acct0', windows: [{ label: '5h', usedPercent: 10 }], updatedAt: 1000, refreshing: false });
+      if (path.includes('member=m1')) return Promise.resolve({ id: 'acct1', windows: [{ label: '5h', usedPercent: 20 }], updatedAt: 1000, refreshing: false });
+      return Promise.resolve([]);
+    };
+  `);
+  mountConsolePlugin(nav, 'keys');
+  nav.run("PAGES.members = PAGES.members || (() => {}); go('members')");
+  await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 20)))");
+  nav.run('__draws = 0;');
+
+  // 1. Identical push does not schedule a redraw.
+  nav.run(`PLUG_INDEX.get('keys').ui.events['adapters.quota']({ op: 'replace', items: [
+    { id: 'acct0', windows: [{ label: '5h', usedPercent: 10 }], updatedAt: 1000, refreshing: false },
+    { id: 'acct1', windows: [{ label: '5h', usedPercent: 20 }], updatedAt: 1000, refreshing: false },
+  ] })`);
+  assert.equal(nav.run('__draws'), 0, 'identical quota snapshot does not schedule a redraw');
+
+  // 2. Changed snapshots across multiple targets batch into one hlDrawSoon call.
+  nav.run(`PLUG_INDEX.get('keys').ui.events['adapters.quota']({ op: 'replace', items: [
+    { id: 'acct0', windows: [{ label: '5h', usedPercent: 15 }], updatedAt: 2000, refreshing: false },
+    { id: 'acct1', windows: [{ label: '5h', usedPercent: 25 }], updatedAt: 2000, refreshing: false },
+  ] })`);
+  assert.equal(nav.run('__draws'), 1, 'multiple changed quota rows batch into a single redraw');
+});
