@@ -459,12 +459,6 @@ const CLAUDE_STATIC_OPTIONS: readonly ConfigField[] = [
     description: 'Claude Code 的权限规则，每行一条，例如 Bash(scripts/release.sh:*)。命中的调用直接执行，不再询问。' },
 ];
 
-const CLAUDE_LOCAL_OPTION_FIELDS: readonly ConfigField[] = [
-  CLAUDE_LOCAL_MODEL_FIELD,
-  contextWindowOption(false),
-  ...CLAUDE_STATIC_OPTIONS,
-];
-
 export const claudeAdapter: Adapter = {
   title: 'Claude Code',
   memberTemplate: { name: 'Clay', color: { primary: '#C96A4B' }, avatarPath: '/avatars/claude.svg', options: { handoffAt: 0.85 } },
@@ -507,7 +501,6 @@ export const claudeAdapter: Adapter = {
       },
     ],
   },
-  optionFields: CLAUDE_LOCAL_OPTION_FIELDS,
   async options(_fresh, key) {
     const window = contextWindowOption(false);
     return [

@@ -11,7 +11,7 @@ description: 需要只读自感知自身身份与宿主运行状态、查看主�
 
 - **自身身份与宿主路径**：调 `host.status` 读取当前成员 `you`、`yourAdapter`、当前主题 `topic`、宿主目录 `paths` 与保留策略 `retention`，用来确认自己是谁、使用什么适配器、处于哪个主题（注意 `host.status` **不返回宿主发行版本**）。
 - **在跑实例与启动输入分布**：调 `instances.list` 看自己和其他成员在哪些主题运行；调 `instances.start_input` 查看最近一次启动输入的**体量统计及各插件字符数占比**（不返回完整提示词正文）；要查各注入点注册了哪些插件调 `host.hooks`，查成员可用工具列表调 `host.tools`。
-- **成员、额度与画像**：调 `members.list` 看成员、适配器与非敏感 `options` 摘要，调 `members.get` 按编号或 `@handle` 查单个成员的结构化配置（含非敏感 `options` 与已配置环境变量名 `envKeys`，不回显环境变量值或敏感选项），`members.adapter_quota` 查额度余量与重置时间，`profiles.get` 查模型与客户端实测画像。
+- **成员、额度与画像**：调 `members.list` 看成员、适配器与 `options` 摘要，调 `members.get` 按编号或 `@handle` 查单个成员的结构化配置（含 `options` 与已配置环境变量名 `envKeys`，不回显环境变量值），`members.adapter_quota` 查额度余量与重置时间，`profiles.get` 查模型与客户端实测画像。
 - **异常与近期事件**：调 `recovery.status` 查近期网络或回合异常恢复状态，`host.events` 查近期配置修改、成员增减与启停记录。
 
 ## 2. 查看主题视图与已有工作台事件（只读）
