@@ -4,7 +4,7 @@ import type { Plugin } from '../runtime/runtime.ts';
 import { address } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
-import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord, TurnSources } from './a2a-types.ts';
+import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord, TurnRef } from './a2a-types.ts';
 import { briefSteps, turnPreview } from './a2a-types.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HttpError } from './entry.ts';
@@ -77,14 +77,26 @@ export const a2aPlugin: Plugin = {
     delivery.start(interruptedTurns);
     kernel.start();
 
-    /* Who may see a turn: its reply's audience; a turn without a stored reply, the audience of everything it was handed. */
-    const canSee = (id: string, memberId: string) => {
-      const routing = messages.storedRouting(id);
-      return !!routing && visibleTo(routing.visibility, memberId);
+    /* Which of these turns a member cannot see: one with a stored reply goes by the reply's audience, one without by
+       the audience of everything it was handed (and with nothing handed, nobody's). Routes are read in batches. */
+    const hiddenFrom = (memberId: string) => (turns: TurnRef[]): Set<string> => {
+      const hidden = new Set<string>();
+      const replies = messages.unseen(turns.map(({ replyId }) => replyId), memberId);
+      const orphans = turns.filter(({ id, replyId }) => {
+        const unseen = replies.get(replyId);
+        if (unseen === 'hidden') hidden.add(id);
+        return unseen === 'missing';
+      });
+      if (!orphans.length) return hidden;
+      const handed = kernel.turnInputs(orphans.filter(({ inputs }) => !inputs).map(({ id }) => id));
+      const inputsOf = (turn: TurnRef) => turn.inputs ?? handed.get(turn.id) ?? [];
+      const sources = messages.unseen([...new Set(orphans.flatMap(inputsOf))], memberId);
+      for (const turn of orphans) {
+        const inputs = inputsOf(turn);
+        if (!inputs.length || inputs.some((id) => sources.has(id))) hidden.add(turn.id);
+      }
+      return hidden;
     };
-    const turnSeenBy = (memberId: string) => ({ replyId, read, delivered }: TurnSources) => messages.storedRouting(replyId)
-      ? canSee(replyId, memberId)
-      : [...read, ...delivered].length > 0 && [...read, ...delivered].every((id) => canSee(id, memberId));
     const a2a: A2A = {
       blockedHandoffs: delivery.handoffs.blockedHandoffs,
       claimBlockedHandoff: delivery.handoffs.claimBlockedHandoff,
@@ -95,8 +107,9 @@ export const a2aPlugin: Plugin = {
       pending: delivery.pending,
       turnSummaries: kernel.turnSummaries,
       participantTurnHistory: (topicId, opts) => kernel.participantTurnHistory(topicId, {
-        ...opts, ...(opts?.viewer === undefined ? {} : { visible: turnSeenBy(opts.viewer) }),
+        ...opts, ...(opts?.viewer === undefined ? {} : { hidden: hiddenFrom(opts.viewer) }),
       }),
+      failedAttempt: (topicId, memberId, messageId) => kernel.failedAttempt(topicId, memberId, messageId),
       settledUsage: kernel.settledUsage,
       usageBatches: kernel.usageBatches,
       lastModel: kernel.lastModel,
@@ -158,14 +171,17 @@ export const a2aPlugin: Plugin = {
     // Only a source that can still be opened is an address; a deleted one leaves the turn without one.
     const anchorOf = (turn: TurnRecord) => messages.storedRouting(turn.replyId) ? {}
       : { anchor: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []].find((id) => messages.stored(id)) ?? null };
-    const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => turnSeenBy(memberId)({ replyId: turn.replyId, read: turn.trace?.read ?? [], delivered: turn.trace?.delivered ?? [] }))
-      .map((turn) => {
+    const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => {
+      const hidden = hiddenFrom(memberId)(turns.map((turn) => ({
+        id: turn.id, replyId: turn.replyId, inputs: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []],
+      })));
+      return turns.filter((turn) => !hidden.has(turn.id)).map((turn) => {
         const anchor = anchorOf(turn);
         if (summary) return { ...turnPreview(turn), ...anchor };
         const { trace, ...record } = turn;
         return { ...record, ...anchor };
       });
+    };
     const entry = ctx.get('entry');
     ctx.effect(entry.group('channel', '主题的消息、回合、草稿、收件箱和通知'));
     const topicId = { type: 'string', description: '主题编号' } as const;

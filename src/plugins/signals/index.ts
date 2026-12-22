@@ -642,16 +642,24 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         return item.aiSummary;
       },
     }));
-    /* A request settled without a writeback (the member answered or ended its turn otherwise) leaves the item, and
-       every view held on it follows. */
+    /* The item keeps only the requests still out. One settled without a writeback (the member answered otherwise,
+       or the other of two settled) leaves it, and every view held on it follows to what remains. */
     requestsOut = existsSync(bookPath) && bookOf().items.some((item) => item.summaryRequest);
     ctx.on('channel.updated', ({ topicId }) => {
       if (topicId !== inboxId || !requestsOut) return;
       const book = bookOf();
-      const settled = book.items.filter((item) => item.summaryRequest && !openRequests(item).length);
-      if (!settled.length) return;
-      for (const item of settled) delete item.summaryRequest;
-      save(book);
+      let changed = false;
+      for (const item of book.items) {
+        const request = item.summaryRequest;
+        if (!request) continue;
+        const open = openRequests(item);
+        if (open.length === (request.replaces ? 2 : 1)) continue;
+        const [first, second] = open;
+        if (first) item.summaryRequest = second ? { ...first, replaces: second } : first;
+        else delete item.summaryRequest;
+        changed = true;
+      }
+      if (changed) save(book);
     });
     ctx.when('schedule', (schedule) => schedule.register({
       key: REFRESH_KEY, when: { kind: 'daily', time: '09:00' },

@@ -52,11 +52,8 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
   };
   const holding = (topicId: string, memberId: string, messageId: string) =>
     a2a.live(topicId).find((turn) => turn.memberId === memberId && turn.delivered.includes(messageId));
-  /** The last turn handed this waiting request, when it failed: a retry continues that reply. */
-  const failedTurn = (topicId: string, memberId: string, messageId: string) => {
-    const last = a2a.turns(topicId, { memberId, summary: true, limit: 20 }).find((turn) => turn.trace?.delivered.includes(messageId));
-    return last && (last.status === 'failed' || last.status === 'canceled') ? last : undefined;
-  };
+  /** The last attempt handed this waiting request, when it failed: a retry continues that reply. */
+  const failedTurn = (topicId: string, memberId: string, messageId: string) => a2a.failedAttempt(topicId, memberId, messageId);
   const note = (cardId: string, memberId: string, attempt?: Attempt) => {
     const attempts = noted.get(cardId) ?? new Map<string, Attempt>();
     if (attempt) attempts.set(memberId, attempt);
@@ -70,10 +67,15 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
     if (open.length !== (card.asks?.length ?? 0)) cards.keepAsks(topicId, card.id, open);
   };
 
-  /** The plugin tells which cards have requests out, when they load and whenever one is saved. */
+  /** The plugin tells which cards have requests out whenever one is saved (a new request is not waiting yet then). */
   const track = (topicId: string, card: Discussion) => {
     if (card.asks?.length) asked.set(card.id, { topicId, asks: card.asks });
     else asked.delete(card.id);
+  };
+  /** A card read from disk keeps only requests someone still has to read: a send that rolled back left none. */
+  const load = (topicId: string, card: Discussion) => {
+    track(topicId, card);
+    prune(topicId, card);
   };
   const cardsIn = (topicId: string, holds: (asks: readonly string[]) => boolean = () => true) =>
     [...asked].filter(([, one]) => one.topicId === topicId && holds(one.asks)).map(([id]) => id);
@@ -89,9 +91,8 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
       const card = cards.read(turn.topicId, cardId);
       const messageId = card?.asks?.find((id) => delivered.includes(id));
       if (!card || !messageId) continue;
-      const wrote = card.entries.some((entry) => entry.request === messageId && entry.by === turn.memberId);
-      const stillWaiting = waiting(turn.topicId, [messageId]).get(turn.memberId) === messageId;
-      note(cardId, turn.memberId, !wrote && turn.status === 'completed' && !stillWaiting
+      // A writeback settles its request outside the turn; one the turn itself took (its reply, a claim) was not written.
+      note(cardId, turn.memberId, turn.status === 'completed' && turn.trace?.read.includes(messageId)
         ? { status: 'unwritten', messageId, turnId: turn.id } : undefined);
       prune(turn.topicId, card);
       changed.push(cardId);
@@ -127,9 +128,11 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
     for (const [memberId, attempt] of noted.get(card.id) ?? []) if (!shown.has(memberId)) shown.set(memberId, attempt);
     if (!shown.size) return;
     const history = messages.forMember(viewer);
-    const targets = [...shown].map(([memberId, { status, messageId, turnId, error }]) => ({
-      memberId, status, ...(turnId && messageId && history.get(messageId) ? { turnId } : {}), ...(error ? { error } : {}),
-    }));
+    // A reader who cannot open the request is told its state, not which turn ran it nor what went wrong there.
+    const targets = [...shown].map(([memberId, { status, messageId, turnId, error }]) => {
+      const readable = !!messageId && !!history.get(messageId);
+      return { memberId, status, ...(readable && turnId ? { turnId } : {}), ...(readable && error ? { error } : {}) };
+    });
     return { status: statusOrder.find((status) => targets.some((target) => target.status === status)), targets };
   }
 
@@ -151,7 +154,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
       if (!messageId) return [];
       const failed = holding(topic.id, id, messageId) ? undefined : failedTurn(topic.id, id, messageId);
       if (!failed) throw new HttpError(409, '这张批注已有发给该成员的追问');
-      return [failed];
+      return [{ ...failed, memberId: id }];
     });
     for (const failed of retry) a2a.retry(topic.id, failed.replyId, failed.id);
     const fresh = targets.filter((id) => !open.has(id));
@@ -165,8 +168,16 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
         `[打开这条批注](#${address.topic(topic.id)}?source=${source})　批注编号 ${card.id} · request: ${request}`,
         `请用 annotations.read 读这张批注的全文。写回用 annotations.append，或用 annotations.edit_entry 订正指定条目，都带上 request: ${request}。写回即结清这条追问，本轮其他事项照常处理。`,
       ].join('\n\n');
-      const sent = a2a.send({ id: request, topicId: topic.id, from: { kind: 'member', id: actor.id }, targets: fresh, requireRecipient: true, content },
-        { recordChange: () => save([...openAsks(topic.id, card.asks), request]) });
+      let sent: ReturnType<typeof a2a.send>;
+      try {
+        sent = a2a.send({ id: request, topicId: topic.id, from: { kind: 'member', id: actor.id }, targets: fresh, requireRecipient: true, content },
+          { recordChange: () => save([...openAsks(topic.id, card.asks), request]) });
+      } catch (error) {
+        // The card may already hold the id of the request that rolled back.
+        const saved = cards.read(topic.id, card.id);
+        if (saved) prune(topic.id, saved);
+        throw error;
+      }
       for (const id of fresh) note(card.id, id, sent.targets.includes(id) ? undefined : { status: 'unreached' });
     }
     for (const failed of retry) note(card.id, failed.memberId);
@@ -188,5 +199,5 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
     return openAsks(topicId, card.asks);
   }
   const remove = (id: string) => { asked.delete(id); noted.delete(id); };
-  return { ask, candidates, defaultTarget, present, claim, answered, track, remove };
+  return { ask, candidates, defaultTarget, present, claim, answered, track, load, remove };
 }

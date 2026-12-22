@@ -116,6 +116,8 @@ export interface Messages extends MessageReader {
   stored: MessageReader['get'];
   /** The recorded audience, including for a deleted reply retained in the turn history. */
   storedRouting(id: string): Routing | undefined;
+  /** Of these ids, the ones a member cannot see: stored for others only (`hidden`) or not stored at all (`missing`). */
+  unseen(ids: readonly string[], memberId: string): Map<string, 'hidden' | 'missing'>;
   /** Save one binary attachment into the topic's attachments folder, numbering collisions. */
   saveAttachment(topicId: string, name: string, data: Uint8Array): SavedAttachment;
   /** Resolve a topic-bound attachment name for validation, reading and preview. */
@@ -606,6 +608,10 @@ export const messagesPlugin: Plugin = {
       return row ? read(row) : undefined;
     };
     const messageRouting = db.prepare('SELECT to_members FROM messages WHERE id = ?');
+    // Public rows store a plain list, so only an object route can hide a message; the prefix test skips the rest.
+    const unseenAmong = db.prepare(`SELECT ids.value AS id, m.id IS NULL AS missing FROM json_each(?) AS ids
+      LEFT JOIN messages AS m ON m.id = ids.value
+      WHERE m.id IS NULL OR (m.to_members LIKE '{%' AND NOT message_visible(m.to_members, ?))`);
     const lastSeq = (topicId: string) =>
       ((db.prepare('SELECT MAX(seq) AS seq FROM messages WHERE topic_id = ?').get(topicId) as Row).seq as number | null) ?? 0;
     // Only messages with something to read contribute to unread counts and background context.
@@ -903,6 +909,14 @@ export const messagesPlugin: Plugin = {
       storedRouting(id) {
         const row = messageRouting.get(id) as { to_members: string } | undefined;
         return row && routing(row.to_members);
+      },
+      unseen(ids, memberId) {
+        const found = new Map<string, 'hidden' | 'missing'>();
+        if (!ids.length) return found;
+        for (const row of unseenAmong.iterate(JSON.stringify(ids), memberId) as Iterable<{ id: string; missing: number }>) {
+          found.set(row.id, row.missing ? 'missing' : 'hidden');
+        }
+        return found;
       },
       saveAttachment(topicId, rawName, data) {
         const topic = requireTopic(topics, topicId);

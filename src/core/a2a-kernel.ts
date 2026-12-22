@@ -14,7 +14,7 @@ import { appendTurnTrace, readTurnTrace, startTurnTrace, writeTurnTrace } from '
 import { TurnFailureError } from './types.ts';
 import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInput, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
-import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSources, TurnSummary, TurnTrace } from './a2a-types.ts';
+import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnRef, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage,
@@ -70,6 +70,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_session ON a2a_turns (topic_id, member_id, session_id, started_at, ended_at);
     CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_latest ON a2a_turns (topic_id, member_id, started_at);
     CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_usage ON a2a_turns (topic_id, member_id, session_id, started_at) WHERE usage IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS a2a_turns_topic_replies ON a2a_turns (topic_id, reply_id, id);
     ${turnClientsSchema}
   `);
   const key = pairKey;
@@ -186,10 +187,34 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
   const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
-  /** What a topic's participants are told about each attempt, oldest first; its sources only for the visibility rule. */
-  const selectParticipantTurns = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage,
-    json_extract(trace, '$.read') AS read, json_extract(trace, '$.delivered') AS delivered
-    FROM a2a_turns WHERE topic_id = ? ORDER BY started_at, rowid`);
+  // A participant's turns, counted as the reader may see them: `hidden` (JSON ids) are left out. With nothing hidden the
+  // statements stay on their covering indexes.
+  const turnsSeen = (hidden: boolean) => hidden ? ' AND id NOT IN (SELECT value FROM json_each(?))' : '';
+  const participantStatements = (hidden: boolean) => ({
+    sessionStats: db.prepare(`SELECT member_id, session_id,
+      COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
+      FROM a2a_turns WHERE topic_id = ?${turnsSeen(hidden)} GROUP BY member_id, session_id`),
+    sessionStatsExcluding: db.prepare(`SELECT session_id,
+      COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
+      FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id != ?${turnsSeen(hidden)} GROUP BY session_id`),
+    latestTurn: db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id
+      FROM a2a_turns WHERE topic_id = ? AND member_id = ?${turnsSeen(hidden)} ORDER BY started_at DESC, rowid DESC LIMIT 1`),
+    latestUsage: db.prepare(`SELECT usage
+      FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND session_id = ? AND usage IS NOT NULL${turnsSeen(hidden)}
+      ORDER BY started_at DESC, rowid DESC LIMIT 1`),
+  });
+  const participantQueries = { all: participantStatements(false), seen: participantStatements(true) };
+  const selectTopicTurnReplies = db.prepare('SELECT id, reply_id FROM a2a_turns WHERE topic_id = ?');
+  const selectTurnInputs = db.prepare(`SELECT id, json_extract(trace, '$.read') AS read, json_extract(trace, '$.delivered') AS delivered
+    FROM a2a_turns WHERE id IN (SELECT value FROM json_each(?))`);
+  const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
+  // The last failed attempt a member was handed an input in, then whether a later attempt took it again.
+  const lastFailedWith = db.prepare(`SELECT rowid AS n, id, status, reply_id, error, started_at, ended_at, session_id, json_extract(trace, '$.deferred') AS postponed
+    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' AND status IN ('failed', 'canceled', 'interrupted')
+      AND EXISTS (SELECT 1 FROM json_each(trace, '$.delivered') WHERE value = ?)
+    ORDER BY rowid DESC LIMIT 1`);
+  const laterWith = db.prepare(`SELECT 1 FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' AND rowid > ?
+      AND EXISTS (SELECT 1 FROM json_each(trace, '$.delivered') WHERE value = ?) LIMIT 1`);
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
       json_extract(t.trace, '$.modelMismatch') AS model_mismatch
@@ -903,29 +928,90 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     participantTurnHistory(
       topicId: string,
-      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; visible?: (turn: TurnSources) => boolean },
+      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; hidden?: (turns: TurnRef[]) => ReadonlySet<string> },
     ) {
-      type Bucket = { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number };
-      const members = new Map<string, { buckets: Map<string | null, Bucket>; latest: Row; usage?: Row }>();
-      const ids = (raw: unknown) => (typeof raw === 'string' ? JSON.parse(raw) as string[] : []);
-      for (const row of selectParticipantTurns.iterate(topicId) as Iterable<Row>) {
-        if (opts?.visible && !opts.visible({ replyId: row.reply_id as string, read: ids(row.read), delivered: ids(row.delivered) })) continue;
+      const hiddenIds = opts?.hidden ? [...opts.hidden((selectTopicTurnReplies.all(topicId) as Row[])
+        .map((row) => ({ id: row.id as string, replyId: row.reply_id as string })))] : [];
+      const q = hiddenIds.length ? participantQueries.seen : participantQueries.all;
+      const seen = hiddenIds.length ? [JSON.stringify(hiddenIds)] : [];
+      const grouped = new Map<string, Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>>();
+      const mergeRow = (
+        map: Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>,
+        sessionId: string | null,
+        turnCount: number,
+        firstAt: number,
+        lastAt: number,
+      ) => {
+        const existing = map.get(sessionId);
+        if (existing) {
+          existing.turnCount += turnCount;
+          existing.firstAt = Math.min(existing.firstAt, firstAt);
+          existing.lastAt = Math.max(existing.lastAt, lastAt);
+        } else {
+          map.set(sessionId, { sessionId, turnCount, firstAt, lastAt });
+        }
+      };
+      for (const row of q.sessionStats.all(topicId, ...seen) as Row[]) {
         const memberId = row.member_id as string;
-        const current = opts?.currentSessions?.get(memberId) || null;
-        // A live turn whose session_id has not been written yet belongs to the member's current session.
-        const sessionId = (row.session_id as string | null) || (current && opts?.liveTurns?.get(memberId) === row.id ? current : null);
-        const entry = members.get(memberId) ?? { buckets: new Map<string | null, Bucket>(), latest: row };
-        members.set(memberId, entry);
-        entry.latest = row;
-        const startedAt = row.started_at as number, lastAt = Math.max(startedAt, (row.ended_at as number | null) ?? 0);
-        const bucket = entry.buckets.get(sessionId);
-        if (bucket) { bucket.turnCount++; bucket.firstAt = Math.min(bucket.firstAt, startedAt); bucket.lastAt = Math.max(bucket.lastAt, lastAt); }
-        else entry.buckets.set(sessionId, { sessionId, turnCount: 1, firstAt: startedAt, lastAt });
-        if (current && row.session_id === current && row.usage !== null) entry.usage = row;
+        let map = grouped.get(memberId);
+        if (!map) {
+          map = new Map();
+          grouped.set(memberId, map);
+        }
+        const sid = (row.session_id as string | null) || null;
+        mergeRow(map, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
       }
-      return [...members].map(([memberId, { buckets, latest, usage }]) => ({
-        memberId, latest: readTurnSummary(latest), usage: usage ? readUsage(usage) : null, sessions: [...buckets.values()],
-      }));
+      const results: {
+        memberId: string;
+        latest: TurnSummary;
+        usage: Usage | null;
+        sessions: { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }[];
+      }[] = [];
+      for (const [memberId, groups] of grouped) {
+        const latestRow = q.latestTurn.get(topicId, memberId, ...seen) as Row | undefined;
+        if (!latestRow) continue;
+        const latest = readTurnSummary(latestRow);
+        const current = opts?.currentSessions?.get(memberId) || null;
+        const liveTurnId = opts?.liveTurns?.get(memberId);
+        let memberGroups = groups;
+        // A live turn whose session_id has not been written yet belongs to the member's current session bucket.
+        if (current && liveTurnId && !hiddenIds.includes(liveTurnId)) {
+          const liveRow = latest.id === liveTurnId
+            ? { session_id: latest.sessionId, started_at: latest.startedAt, ended_at: latest.endedAt }
+            : selectTurnTiming.get(topicId, memberId, liveTurnId) as Row | undefined;
+          if (liveRow && !((liveRow.session_id as string | null) || null)) {
+            memberGroups = new Map();
+            for (const row of q.sessionStatsExcluding.all(topicId, memberId, liveTurnId, ...seen) as Row[]) {
+              const sid = (row.session_id as string | null) || null;
+              mergeRow(memberGroups, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
+            }
+            const startedAt = liveRow.started_at as number;
+            const endedAt = (liveRow.ended_at as number | null) ?? 0;
+            mergeRow(memberGroups, current, 1, startedAt, Math.max(startedAt, endedAt));
+          }
+        }
+        const usageRow = current ? q.latestUsage.get(topicId, memberId, current, ...seen) as Row | undefined : undefined;
+        results.push({
+          memberId,
+          latest,
+          usage: usageRow ? readUsage(usageRow) : null,
+          sessions: [...memberGroups.values()],
+        });
+      }
+      return results;
+    },
+    /** What these turns were handed, for turns that have no stored reply to tell who may see them. */
+    turnInputs(ids: readonly string[]) {
+      const found = new Map<string, string[]>();
+      if (!ids.length) return found;
+      const list = (raw: unknown) => (typeof raw === 'string' ? JSON.parse(raw) as string[] : []);
+      for (const row of selectTurnInputs.iterate(JSON.stringify(ids)) as Iterable<Row>) found.set(row.id as string, [...list(row.read), ...list(row.delivered)]);
+      return found;
+    },
+    failedAttempt(topicId: string, memberId: string, messageId: string): TurnSummary | undefined {
+      const row = lastFailedWith.get(topicId, memberId, messageId) as Row | undefined;
+      if (!row || (JSON.parse((row.postponed as string | null) ?? '[]') as string[]).includes(messageId)) return;
+      return laterWith.get(topicId, memberId, row.n, messageId) ? undefined : readTurnSummary(row);
     },
     *settledUsage(from: number, until: number) {
       for (const row of settledBills.iterate(from, until) as Iterable<Row>) {

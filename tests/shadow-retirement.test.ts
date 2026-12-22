@@ -1,4 +1,4 @@
-// Regression cases from Dex (@codex)'s review of the shadow retirement (0c1d979f), plus the offline conversion.
+// Regression cases from Dex (@codex)'s reviews of the shadow retirement (0c1d979f, 84d0ebc1), plus the offline conversion.
 import { test, type TestContext } from 'node:test';
 import type { InstanceContext, Member, TurnInput } from 'hostlet/sdk';
 import assert from 'node:assert/strict';
@@ -269,4 +269,120 @@ test('stored shadow messages convert offline to their recipients or author, noth
   assert.ok(!after.join('\n').includes('"visibility":"shadow"'));
   assert.ok(existsSync(join(h.home, 'hostlet.db')) && readFileSync(channel, 'utf8').includes('"visibility":"shadow"'), 'HOME is only read');
   await assert.rejects(migrateShadowVisibility(h.home, out), /还不存在/);
+});
+
+test('a failed request is still retryable after another 20 turns by its recipient',async (t: TestContext)=>{
+  const {h,a,id,calls,card,ask,run,pending,end}=await fixture(t);
+  const ref=await card();
+  await ask(ref,a!); await until(()=>calls.length===1,'ask');
+  const [request]=pending(), {messageId:reply,turnId:original}=h.a2a.live(id)[0]!;
+  end(0,'failed');
+  await until(()=>!h.a2a.live(id).length,'failed');
+  const status=async()=>(await run('read',ref)).delivery?.status as string | undefined;
+  const states=[await status()];
+  for (let i=1;i<=20;i++) {
+    h.a2a.send({topicId:id,from:{kind:'member',id:'owner'},targets:[a!.id],content:'other '+i});
+    await until(()=>calls.length===i+1,'real ordinary turn '+i);
+    assert.equal(h.a2a.live(id)[0]!.delivered.includes(request!),false);
+    end(i);await until(()=>!h.a2a.live(id).length,'settle '+i);
+    if(i>=19)states.push(await status());
+  }
+  assert.deepEqual(pending(),[request]);
+  await h.host.runtime.reload('annotations');
+  states.push(await status());
+  let error: string | undefined;
+  try {await ask(ref,a!);} catch(e){ error=(e as Error).message; }
+  let retried=h.a2a.live(id)[0]?.messageId===reply;
+  const direct=error? JSON.stringify(h.a2a.retry(id,reply,original)) : undefined;
+  console.log('older-retry', JSON.stringify({states,unsettled:pending().includes(request),retried,error,direct}));
+  assert.equal(retried,true);
+});
+
+test('a restricted failed request only shows its error to its readers',async (t: TestContext)=>{
+  const {h,a,b,c,id,calls,card,ask,run,pending,end}=await fixture(t);
+  const ref=await card();
+  h.a2a.send({topicId:id,from:{kind:'member',id:'owner'},targets:[a!.id],visibility:[a!.id,b!.id],content:'narrow scope'});
+  await until(()=>calls.length===1,'scoped turn');
+  await ask(ref,b!,a);
+  await until(()=>calls.length===2,'b dispatched');
+  const [request]=pending(b!);
+  assert.ok(request && !h.messages.forMember('owner').get(request));
+  const reply=h.a2a.live(id).find(x=>x.memberId===b!.id)!.messageId;
+  end(1,'failed');end(0);
+  await until(()=>!h.a2a.live(id).length,'failure');
+  const delivery=async(who?: Member)=>(await run('read',ref,who)).delivery?.targets.find((e: any)=>e.memberId===b!.id);
+  const allowed=await delivery(b!), owner=await delivery(), other=await delivery(c!);
+  console.log('failed-display',JSON.stringify({ownerSeesReply:!!h.messages.forMember('owner').get(reply), allowedError:allowed?.error, ownerError:owner?.error, otherError:other?.error, ownerTurn:!!owner?.turnId}));
+  assert.equal(allowed.error,'fixture failure');
+  assert.equal(owner?.error,undefined);
+  assert.equal(other?.error,undefined);
+});
+
+test('the held signal detail switches to the remaining request if the newer one settles without writing',async (t: TestContext)=>{
+  const {h,a,b,topicId,ask,read,pending,path,disk,calls,end}=await signals(t);
+  h.a2a.hold(true);
+  await ask(a!); const prior=disk().summaryRequest;
+  const fresh=h.a2a.send({topicId,from:{kind:'system',id:'fixture'},targets:[b!.id],content:'second'}).message;
+  const saved=JSON.parse(readFileSync(path,'utf8'));
+  saved.items[0].summaryRequest={messageId:fresh.id,by:b!.id,replaces:prior};
+  writeFileSync(path,JSON.stringify(saved));
+  assert.equal(pending().length,2);
+  const views: any[]=[];
+  const off=h.watchPush('signals.inbox',(event: any)=>{if(event.op==='replace'&&event.items[0]?.detail[0])views.push(event.items[0].detail[0]);});
+  const previous=await read();
+  assert.equal(previous.summaryPending,b!.id);
+  h.a2a.hold(false);
+  await until(()=>calls.length===2,'both');
+  const n=calls.findIndex(c=>c.input.turnId===h.a2a.live(topicId).find(x=>x.memberId===b!.id)!.turnId);
+  end(n);
+  await until(()=>h.a2a.live(topicId).length===1,'b ended');
+  await new Promise(resolve=>setTimeout(resolve,450));
+  (off as () => void)();
+  const latest=views.at(-1)??previous;
+  const now=await read();
+  console.log('signal-switch',JSON.stringify({open:pending().length,viewStillB:latest.summaryPending===b!.id,queryIsA:now.summaryPending===a!.id,pushes:views.length}));
+  end(1-n);
+  assert.equal(now.summaryPending,a!.id);
+  assert.equal(latest.summaryPending,now.summaryPending);
+});
+
+test('edit_entry by a recipient who did not author the entry also counts as a writeback',async (t: TestContext)=>{
+  const {h,a,b,id,calls,card,run,pending,end}=await fixture(t);
+  const ref=await card();
+  const entry=(await run('read',ref)).entries[0];
+  await run('ask',{...ref,to:[a!.id,b!.id]});
+  await until(()=>calls.length===2,'both dispatched');
+  const [request]=pending(a!);
+  const aTurn=h.a2a.live(id).find(turn=>turn.memberId===a!.id)!;
+  const n=calls.findIndex(c=>c.input.turnId===aTurn.turnId);
+  await run('edit_entry',{...ref,entryId:entry.id,body:'edit by A',request},a);
+  assert.deepEqual(pending(a!),[]);
+  assert.deepEqual(pending(b!),[request]);
+  end(n);
+  await until(()=>h.a2a.live(id).length===1,'A ended');
+  const shown=await run('read',ref);
+  const edit=shown.entries.find((e: any)=>e.id===entry.id);
+  const status=(who: Member)=>shown.delivery?.targets.find((m: any)=>m.memberId===who.id)?.status;
+  console.log('edit-written',JSON.stringify({edited:edit.editedBy===a!.id,originalAuthor:edit.by===entry.by,requestSaved:edit.request===request,turnSaved:edit.turnId===aTurn.turnId,a:status(a!)??null,b:status(b!)??null}));
+  end(1-n);
+  assert.equal(edit.turnId,aTurn.turnId);
+  assert.equal(status(a!),undefined);
+});
+
+test('a rolled-back send is not tracked as an active card after reload',async (t: TestContext)=>{
+  const {h,a,id,topic,card,ask,run,pending}=await fixture(t);
+  const ref=await card();
+  h.a2a.hold(true);
+  const fail=h.messages.onAppend(m=>{if(m.topicId===id)throw Error('fixture: abort after file save');});
+  try{await assert.rejects(ask(ref,a!),/abort after file save/);}finally{fail();}
+  assert.deepEqual(pending(),[]);
+  await h.host.runtime.reload('annotations');
+  await new Promise(resolve=>setTimeout(resolve,80));
+  const seen: string[]=[];
+  const off=h.watchPush('annotations',(change: any)=>{if(change.items?.some((c: any)=>c.id===ref.annotationId))seen.push(change.op);});
+  for(let i=0;i<3;i++) h.a2a.send({topicId:id,from:{kind:'member',id:'owner'},targets:[],content:'other '+i});
+  await new Promise(resolve=>setTimeout(resolve,80));(off as () => void)();
+  const disk=JSON.parse(readFileSync(join(topic.dir,'annotations.json'),'utf8'))[0];
+  console.log('abort-asks',JSON.stringify({pending:pending().length,status:(await run('read',ref)).delivery?.status??null,asks:disk.asks?.length??0,pushes:seen.length}));
+  assert.equal(seen.length,0);
 });

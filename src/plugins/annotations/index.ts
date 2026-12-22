@@ -169,7 +169,7 @@ const annotations: Plugin = {
       if (existsSync(path)) {
         const cards = JSON.parse(readFileSync(path, 'utf8')) as Card[];
         books.set(topic.id, new Map(cards.map((card) => [card.id, card])));
-        for (const card of cards) followups.track(topic.id, card);
+        for (const card of cards) followups.load(topic.id, card);
       }
     }
 

@@ -217,8 +217,8 @@ export interface ParticipantSessionTurns {
   lastAt: number;
 }
 
-/** A turn as the visibility rule reads it: its reply, and what it was handed. */
-export interface TurnSources { replyId: string; read: string[]; delivered: string[] }
+/** A turn as the visibility rule reads it: its reply, and (when it has none stored) what it was handed. */
+export interface TurnRef { id: string; replyId: string; inputs?: string[] }
 
 export interface ParticipantTurnHistory {
   memberId: string;
@@ -272,6 +272,8 @@ export interface A2A extends HandoffConsumer {
     /** With a viewer, only the turns that viewer can see, by the same rule as the turn history. */
     opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; viewer?: string },
   ): ParticipantTurnHistory[];
+  /** The last attempt this member was handed the input in, when that attempt failed or was canceled: retry it there. */
+  failedAttempt(topicId: string, memberId: string, messageId: string): TurnSummary | undefined;
   /** One final bill per ended attempt in the half-open interval, without content or trace payloads. */
   settledUsage(from: number, until: number): Iterable<SettledUsage>;
   /** Narrow, cooperative batches from a single read snapshot; no diagnostic metadata. */
