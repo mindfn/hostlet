@@ -273,6 +273,7 @@ function popCascade() {
 onRender(popCascade);
 function popTopFocus() { for (let i = S.popOrder.length - 1; i >= 0; i--) if ((PDL_POPUPS[S.popOrder[i]] || {}).focus) return i; return -1; }
 let SPOT_LAYERS = [];
+const SPOT_OWNED = new Set();   /* 由这里设上 popover 的节点：只给它们摘属性（浮窗自带的 popover 不归这里管，关掉后也不能摘） */
 function scrimSync() {
   document.documentElement.toggleAttribute('data-pops', S.popOrder.length > 0);   /* 有弹层开着：根上一个标记，样式按它选（比 :has() 便宜，重画时不连带整页重新算样式） */
   let el = document.getElementById('scrim');
@@ -309,12 +310,17 @@ function scrimSync() {
   }
   if (order.length === SPOT_LAYERS.length && order.every(function (n, k) { return n === SPOT_LAYERS[k] && n.matches(':popover-open'); })) return;
   const active = document.activeElement;
-  /* 浮窗自己常驻 popover="manual"（它按 :popover-open 判断开没开），只摘下再按顺序放回，不动属性 */
-  const own = function (n) { return TOP_WINDOWS.some(function (w) { return w.frame === n; }); };
-  SPOT_LAYERS.concat(order).forEach(function (n) { if (n.matches(':popover-open')) n.hidePopover(); if (!own(n)) n.removeAttribute('popover'); });
-  order.forEach(function (n) { if (!own(n)) n.setAttribute('popover', 'manual'); n.showPopover(); });
+  /* 浮窗自己常驻 popover="manual"（它按 :popover-open 判断开没开）：只摘下再按顺序放回，属性只动这里设上的 */
+  SPOT_LAYERS.concat(order).forEach(function (n) {
+    if (n.matches(':popover-open')) n.hidePopover();
+    if (SPOT_OWNED.delete(n)) n.removeAttribute('popover');
+  });
+  order.forEach(function (n) {
+    if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); SPOT_OWNED.add(n); }
+    n.showPopover();
+  });
   SPOT_LAYERS = order;
-  if (active.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
+  if (active && active.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
 }
 treeMatch('[data-focus]', scrimSync, true);
 

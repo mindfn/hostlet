@@ -464,6 +464,42 @@ test('a floating window takes a place in the one top-layer order: Escape closes 
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(closed)') as string), ['t.esc']);
 });
 
+test('the top layer keeps a floating window a popover through close and reopen, and puts the scrim under a newer modal', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    globalThis.shown = [];
+    /* Elements with the browser's popover rules: showing needs the attribute and a closed popover. */
+    const el = (name, attrs = {}) => {
+      const a = new Map(Object.entries(attrs));
+      let open = false;
+      return { name, isConnected: true, dataset: {}, style: { setProperty() {} }, classList: { toggle() {} }, toggleAttribute() {},
+        getAttribute: (k) => a.get(k) ?? null, setAttribute: (k, v) => { a.set(k, String(v)); }, removeAttribute: (k) => { a.delete(k); }, hasAttribute: (k) => a.has(k),
+        matches: (q) => q === ':popover-open' && open, querySelector: () => null, closest: () => null, getBoundingClientRect: () => ({ height: 0 }),
+        showPopover() { if (!a.has('popover')) throw new Error('NotSupportedError: ' + name); if (open) throw new Error('InvalidStateError: ' + name); open = true; shown.push(name); },
+        hidePopover() { if (!open) throw new Error('InvalidStateError: ' + name); open = false; } };
+    };
+    globalThis.scrim = el('scrim');
+    globalThis.modal = el('modal');
+    globalThis.win = el('window', { popover: 'manual' });
+    document.documentElement = { toggleAttribute() {} };
+    document.getElementById = (id) => id === 'scrim' ? scrim : null;
+    document.querySelector = (sel) => sel === POP_SEL + '[data-pop="' + CSS.escape('t.modal') + '"]' ? modal : null;
+    document.querySelectorAll = () => [];
+    document.activeElement = null;
+    PDL_POPUPS['t.modal'] = { focus: true, exit: ['esc'] };
+    S.popOrder = [];
+    globalThis.openWin = () => { win.showPopover(); return ENGINE_PARTS.topWindow.open(win, () => {}); };
+  `);
+  nav.run(`globalThis.leave = openWin(); shown.length = 0; popPush('t.modal', {}); scrimSync();`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(shown)') as string), ['window', 'scrim', 'modal'], 'a modal opened after the window goes above it, its scrim between them');
+  nav.run(`S.popOrder = []; scrimSync();`);
+  assert.equal(nav.run("scrim.hasAttribute('popover') || modal.hasAttribute('popover')"), false, 'what the top layer made a popover goes back');
+  nav.run(`win.hidePopover(); leave();`);
+  assert.equal(nav.run("win.getAttribute('popover')"), 'manual', 'a closed window stays a popover');
+  nav.run(`globalThis.leave = openWin(); win.hidePopover(); leave(); globalThis.leave = openWin();`);   /* as floatingWindow hides: off the top layer, then leave */
+  assert.equal(nav.run("win.matches(':popover-open')"), true, 'the same window opens again');
+});
+
 test('unified config restores operation status once and unlocks its button on repaint', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
