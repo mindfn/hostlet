@@ -1481,8 +1481,8 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
   const watched = await connectSse(url);
   const unwatched = await connectSse(url);
   try {
-    await fetch(`${url}/api/events/subscription`, json('PUT', { client: watched.id, topics: [], resources: ['storage.scan'] }));
-    await fetch(`${url}/api/events/subscription`, json('PUT', { client: unwatched.id, topics: [], resources: [] }));
+    await fetch(`${url}/api/events/subscription`, json('PUT', { client: watched.id, topics: [], events: ['storage.scan'] }));
+    await fetch(`${url}/api/events/subscription`, json('PUT', { client: unwatched.id, topics: [], events: [] }));
 
     // Initially no snapshot exists.
     assert.deepEqual(await (await fetch(`${url}/api/host/storage/scan`)).json(), []);

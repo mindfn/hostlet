@@ -141,12 +141,13 @@ function hlFetch(method, path, body, signal) {
   const gate = method === 'GET' ? hlSubscribe() : null;
   return gate ? gate.then(function () { return hlRequest(method, path, request); }) : hlRequest(method, path, request);
 }
-/* What this page looks at, said to the host (PUT /api/events/subscription) so that its pushes about other topics and
-   resources stop reaching it: the topic open or being opened, the topics of the lists it holds (a scoped resource
-   held or in its grace period, a plugin read it shows), and the resources it holds. Worked out again before every
-   read and after every render. A read waits until a changed set has been said, so what is pushed after it is read
-   reaches the page; what was pushed before it the read brings. */
-let hlSubClient = '', hlSubSaid = '', hlSubGate = null, hlSubOpening = '';
+/* What this page takes, said to the host (PUT /api/events/subscription) so that the rest of its pushes stop reaching
+   it: the events it listens to (HL_EVENTS.names, and the resources it holds) and the topics it looks at (the topic
+   open or being opened, the topics of the lists it holds: a scoped resource held or in its grace period, a plugin read
+   it shows). The stream opens with what it takes then in its address (hlConnect); it is said again when the events
+   listened to change, before every read and after every render. A read waits until a changed set has been said, so
+   what is pushed after it is read reaches the page; what was pushed before it the read brings. */
+let hlSubClient = '', hlSubSaid = '', hlSubOpened = '', hlSubGate = null, hlSubOpening = '', hlSubSoon = false;
 /* The topic a pushed scope belongs to, as the host works it out (scopeTopic in src/core/push.ts). */
 function hlScopeTopic(scope) {
   scope = String(scope ?? '');
@@ -156,24 +157,31 @@ function hlScopeTopic(scope) {
   return id?.startsWith('top_') ? id : '';
 }
 function hlSubscriptionWanted() {
-  const topics = new Set(), resources = new Set();
+  const topics = new Set(), events = new Set(HL_EVENTS.names());
   if (HL.topic?.id) topics.add(HL.topic.id);
   if (hlSubOpening) topics.add(hlSubOpening);
-  HL_RESOURCES.forEach(function (resource) { if (resource.watching(topics)) resources.add(resource.name); });
+  HL_RESOURCES.forEach(function (resource) { if (resource.watching(topics)) events.add(resource.name); });
   if (typeof plugWatchedTopics === 'function') plugWatchedTopics(topics);
-  return { topics: [...topics].sort(), resources: [...resources].sort() };
+  return { topics: [...topics].sort(), events: [...events].sort() };
 }
 function hlSubscribe() {
   if (!hlSubClient) return hlSubGate;
   const want = hlSubscriptionWanted(), said = JSON.stringify(want);
   if (said === hlSubSaid) return hlSubGate;
   hlSubSaid = said;
-  const gate = new Promise(function (resolve) { resolve(hlFetch('PUT', '/api/events/subscription', { client: hlSubClient, topics: want.topics, resources: want.resources })); })
+  const gate = new Promise(function (resolve) { resolve(hlFetch('PUT', '/api/events/subscription', { client: hlSubClient, topics: want.topics, events: want.events })); })
     .catch(function () { if (hlSubSaid === said) hlSubSaid = ''; })   /* said again with the next read or render */
     .then(function () { if (hlSubGate === gate) hlSubGate = null; });
   hlSubGate = gate;
   return gate;
 }
+/* An event listened to first or no more, or a held list that lapsed: said once for all that changed in this task. */
+function hlSubscribeSoon() {
+  if (hlSubSoon) return;
+  hlSubSoon = true;
+  queueMicrotask(function () { hlSubSoon = false; hlSubscribe(); });
+}
+const HL_EVENTS = hlPushStream(hlSubscribeSoon);
 onRender(function () { hlSubscribe(); });
 let hlLocalFilePickerOpen = false;
 let hlBrowserFilePickerSeq = 0;
@@ -315,6 +323,12 @@ function hlMsgRemoved(d) {
    neither holds for a while, the next push or reconnect drops it instead of keeping it in step. */
 const HL_RESOURCES = new Map();
 const HL_RESOURCE_GRACE_MS = 30000;
+/* How many resources are telling their listeners of a change. What a listener reads then (of any resource) only looks
+   at what is held: it does not hold it longer, bring back one let go, or start a read. A view that reads several lists
+   on every change would otherwise keep all of them held, and pushed to a page that no longer shows them. What the
+   page draws meanwhile (a listener that renders) is asked for as usual. */
+let HL_RESOURCE_TELLING = 0;
+function hlResourceAsked() { return !HL_RESOURCE_TELLING || (typeof RENDER_ACTIVE !== 'undefined' && RENDER_ACTIVE); }
 /* `owner` is the plugin that defines it ('' for the console itself). Only its owner may define it again (a plugin
    loaded again brings its read function again); anyone else uses it as defined. */
 function hlResource(name, spec, owner = '') {
@@ -330,9 +344,12 @@ function hlResource(name, spec, owner = '') {
   const states = new Map(), listeners = new Set(), holders = new Set();
   const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
   const notify = function (state, change) {
-    listeners.forEach(function (fn) {
-      try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
-    });
+    HL_RESOURCE_TELLING++;
+    try {
+      listeners.forEach(function (fn) {
+        try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
+      });
+    } finally { HL_RESOURCE_TELLING--; }
   };
   const index = function (state) { state.byKey = new Map(state.items.map(function (item) { return [keyOf(item), item]; })); };
   /* A state that was read whole takes every pushed item; one filled only by ids (ensure) keeps in step what it holds
@@ -376,6 +393,7 @@ function hlResource(name, spec, owner = '') {
     if (held) state.heldAt = now;
     if (now - state.heldAt < HL_RESOURCE_GRACE_MS) return true;
     states.delete(k);
+    hlSubscribeSoon();   /* the page may take it no more */
     return false;
   };
   /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a read
@@ -425,15 +443,16 @@ function hlResource(name, spec, owner = '') {
     if (def.read && !state.reading) load(scope).catch(function () {});
     return state;
   };
-  HL_CORE_PUSH.listen(name, function (change) {
+  /* Its pushes are taken while the page holds some of it (watching), not because it listens to them. */
+  HL_EVENTS.listen(name, function (change) {
     if (!change) return;
     const state = stateFor(change.scope, false);
     if (!state || !alive(scopeOf(change.scope), state)) return;   /* nobody on this page holds that list */
     if (state.inFlight) state.queued.push(change);
     if (!state.ready && def.read && state.reading) return;   /* the read on its way brings it */
     if (apply(state, change)) notify(state, change);
-  });
-  HL_CORE_PUSH.listen('push.connected', function () {
+  }, { counted: false });
+  HL_EVENTS.listen('push.connected', function () {
     states.forEach(function (state, k) {
       if (!alive(k, state)) return;
       if (def.read && state.reading) read(state).catch(function () {});
@@ -449,7 +468,7 @@ function hlResource(name, spec, owner = '') {
       states.forEach(function (state) { if (state.inFlight && def.read) read(state).catch(function () {}); });
     },
     /* What is held for the scope (empty until the first read returns; asking starts that read). */
-    list: function (scope) { return touch(scope).items; },
+    list: function (scope) { return (hlResourceAsked() ? touch(scope) : stateFor(scope, false))?.items || []; },
     ready: function (scope) { return !!stateFor(scope, false)?.ready; },
     load: load,
     /* Read again on request (a reload the person asked for, or after a failed read). */
@@ -459,8 +478,8 @@ function hlResource(name, spec, owner = '') {
       return def.read ? read(state) : reread(state);
     },
     get: function (id, scope) {
-      const state = touch(scope);
-      return id == null ? undefined : state.byKey.get(id);
+      const state = hlResourceAsked() ? touch(scope) : stateFor(scope, false);
+      return id == null || !state ? undefined : state.byKey.get(id);
     },
     /* Fetch the ids not held yet in one query by ids (asked together within a tick). An id on its way is not asked
        again; one the query does not return is remembered as missing until a push or a fresh read brings it. */
@@ -533,22 +552,14 @@ function hlResource(name, spec, owner = '') {
   HL_RESOURCES.set(name, resource);
   return resource;
 }
-let HL_EVENTS = null;
-/* Core resources are made when the console loads and listen on its own push stream, bound each time it opens. */
-const HL_CORE_LISTENERS = [];
-const HL_CORE_PUSH = {
-  listen: function (event, fn) {
-    const listener = function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
-    HL_CORE_LISTENERS.push([event, listener]);
-    if (HL_EVENTS) HL_EVENTS.addEventListener(event, listener);
-  },
-};
-/* A new connection is sent everything until it says what it looks at. */
-HL_CORE_PUSH.listen('push.connected', function (connected) {
+/* A new connection takes what its address said until the page says otherwise; the open topic is read again once that
+   is said, replacing what was last seen with the host's live state. */
+HL_EVENTS.listen('push.connected', function (connected) {
   hlSubClient = connected?.id || '';
-  hlSubSaid = '';
+  hlSubSaid = hlSubOpened;
   hlSubGate = null;
   hlSubscribe();
+  void hlResyncTopic();
 });
 /* The host's instances, keyed by topic and member. The member pages redraw when any instance changed. Who is at work
    in a topic is its participants (pushed on their own) and the side column's running status, not an instance. */
@@ -791,7 +802,7 @@ function hlParticipantsApply(topic, participants) {
 }
 /* The host pushes the open topic's whole participant list (in the query's shape) when its sessions change. It is
    applied at once; a read still on its way may be older or newer, so its result is set aside and read once more. */
-HL_CORE_PUSH.listen('participants', function (change) {
+HL_EVENTS.listen('participants', function (change) {
   const topic = HL.topic;
   if (!topic || !change || change.scope !== topic.id || change.op !== 'replace') return;
   if (topic.participantsReading) topic.participantsReading.overtaken = true;
@@ -801,7 +812,7 @@ HL_CORE_PUSH.listen('participants', function (change) {
    the channel state the host pushes for a topic as they move, in that query's shape. The open topic takes them in
    place and redraws only when something changed. */
 function hlChannelPush(name, apply) {
-  HL_CORE_PUSH.listen(name, function (change) {
+  HL_EVENTS.listen(name, function (change) {
     const t = HL.topic;
     if (!t || !change || change.scope !== t.id || change.op !== 'replace') return;
     if (apply(t, change.items || [])) { hlStreamMarkDirty(); hlDrawSoon(); }
@@ -1406,42 +1417,102 @@ function hlDrawSoon() {
    the back-forward cache with its stream open, so a few visits in the same tab hold every connection the browser gives
    one host and the next page cannot read anything. Close it when this page is put away; open it again when the same
    page comes back, and the host can release what the old subscription held. */
-/* Deliver each named push once to its subscribers so the receive span measures the whole dispatch.
-   Keep native EventTarget semantics for listener exceptions and removal during dispatch. */
-function hlPushStream(url) {
-  const source = new EventSource(url), listeners = new Map();
-  return {
-    addEventListener(name, fn) {
+/* The page's one push stream. Its listeners stay as it closes and opens again: `open(url)` and `close()` change only
+   the EventSource under it. Each named push is delivered once to its listeners so the receive span measures the whole
+   dispatch, with native EventTarget semantics for listener exceptions and removal during dispatch; `{ signal }`
+   removes a listener when it aborts. `names()` are the pushes listened to, which the page takes (hlSubscribe), and
+   `changed` is called when one is listened to first or no more. A listener added with `{ counted: false }` does not
+   make the page take its push (a resource takes its own while it is held), and neither do the stream's own events. */
+function hlPushStream(changed) {
+  const own = new Set(['open', 'error', 'message', 'push.connected']), listeners = new Map(), counts = new Map();
+  let source = null, connected = false;
+  const dispatch = function (name, e) {
+    const group = listeners.get(name);
+    if (!group?.size) return;
+    span('sse.receive', { event: name }, function () {
+      for (const listener of [...group.keys()]) {
+        if (!group.has(listener)) continue;
+        try { listener(e); } catch (error) { reportError(error); }
+      }
+    });
+  };
+  const bind = function (name) { source?.addEventListener(name, function (e) { dispatch(name, e); }); };
+  const count = function (name, by) {
+    if (own.has(name)) return;
+    const was = counts.get(name) || 0, now = was + by;
+    if (now) counts.set(name, now); else counts.delete(name);
+    if (!was !== !now) changed?.();
+  };
+  const stream = {
+    addEventListener: function (name, fn, options) {
+      const signal = options?.signal;
+      if (signal?.aborted) return;
       let group = listeners.get(name);
       if (!group) {
-        group = new Set();
+        group = new Map();
         listeners.set(name, group);
-        source.addEventListener(name, e => span('sse.receive', { event: name }, () => {
-          for (const listener of [...group]) {
-            if (!group.has(listener)) continue;
-            try { listener(e); } catch (error) { reportError(error); }
-          }
-        }));
+        bind(name);
       }
-      group.add(fn);
+      if (group.has(fn)) return;
+      const counted = options?.counted !== false;
+      group.set(fn, counted);
+      if (counted) count(name, 1);
+      signal?.addEventListener('abort', function () { stream.removeEventListener(name, fn); }, { once: true });
     },
-    removeEventListener(name, fn) { listeners.get(name)?.delete(fn); },
-    close() { source.close(); },
+    removeEventListener: function (name, fn) {
+      const group = listeners.get(name);
+      if (!group?.has(fn)) return;
+      const counted = group.get(fn);
+      group.delete(fn);
+      if (counted) count(name, -1);
+    },
+    /* fn(payload) for each push of that name. */
+    listen: function (name, fn, options) {
+      stream.addEventListener(name, function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); }, options);
+    },
+    names: function () { return [...counts.keys()].sort(); },
+    /* Whether a stream is open (or opening), and whether it has opened. */
+    active: function () { return !!source; },
+    connected: function () { return connected; },
+    open: function (url) {
+      source?.close?.();
+      connected = false;
+      const mine = source = new EventSource(url);
+      mine.addEventListener('open', function () { if (source === mine) connected = true; });
+      listeners.forEach(function (_, name) { bind(name); });
+    },
+    close: function () {
+      source?.close?.();
+      source = null;
+      connected = false;
+    },
+    dispatch: dispatch,
   };
+  return stream;
 }
+/* The page's handlers go on its stream once; each connection opens with what the page takes in its address, so what
+   it listens to reaches it from the start. */
+let hlPushHandled = false;
 function hlConnect() {
-  if (HL_EVENTS) return;
+  if (HL_EVENTS.active()) return;
+  if (!hlPushHandled) {
+    hlPushHandled = true;
+    hlPushHandlers(HL_EVENTS);
+  }
+  const want = hlSubscriptionWanted();
+  hlSubClient = '';
+  hlSubOpened = JSON.stringify(want);
+  HL_EVENTS.open('/api/events?' + new URLSearchParams({ events: want.events.join(','), topics: want.topics.join(',') }));
+}
+function hlPushHandlers(es) {
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
-  const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
-  HL_CORE_LISTENERS.forEach(function ([event, listener]) { es.addEventListener(event, listener); });
+  const on = function (name, fn) { es.listen(name, function (data) { if (fn(data) !== false) hlDrawSoon(); }); };
   es.addEventListener('error', function () {
     // EventSource hides HTTP status. Check the session even if this page is otherwise idle.
-    if (HL_EVENTS === es && navigator.onLine) hlFetch('GET', '/api/console/about').catch(function () {});
+    if (es.active() && navigator.onLine) hlFetch('GET', '/api/console/about').catch(function () {});
   });
   referenceLabelsListen(es);
   hlNavListen(es);
-  es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
-  hlPluginListen(es);
   hlTopicViewListen(es);
   /* The saved theme document and the installed packs come pushed as they change: what was saved is taken as is, and a
      pack installed again (or removed) under the one this page runs makes it load again. */
@@ -1649,8 +1720,7 @@ function hlListen() {
   let resume;
   function disconnect() {
     clearTimeout(resume);
-    HL_EVENTS?.close();
-    HL_EVENTS = null;
+    HL_EVENTS.close();
   }
   function reconnect() {
     if (document.visibilityState === 'hidden') return;
@@ -1666,7 +1736,7 @@ function hlListen() {
     if (document.visibilityState === 'visible' && S.space === 'workspace') hlDrawSoon();
   }, 60_000);
   window.addEventListener('pagehide', disconnect);
-  window.addEventListener('pageshow', function (event) { if (event.persisted || !HL_EVENTS) reconnect(); });
+  window.addEventListener('pageshow', function (event) { if (event.persisted || !HL_EVENTS.active()) reconnect(); });
   window.addEventListener('online', reconnect);
   hlConnect();
 }

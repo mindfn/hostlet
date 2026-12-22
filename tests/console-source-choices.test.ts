@@ -156,7 +156,7 @@ function sourceConsole() {
         escapeHtml: h,
         resource: function (name, spec) { return hlResource(name, spec, pk); },
       };
-      globalThis.pushed = function (name, change) { HL_CORE_LISTENERS.filter(function (l) { return l[0] === name; }).forEach(function (l) { l[1]({ data: JSON.stringify(change) }); }); };
+      globalThis.pushed = function (name, change) { HL_EVENTS.dispatch(name, { data: JSON.stringify(change) }); };
       api.sourceChoices = function (spec) { return hlSourceChoiceView(api, spec); };
       return api;
     }

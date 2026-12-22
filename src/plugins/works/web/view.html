@@ -1305,9 +1305,51 @@ function applyOwner(change) {
   if (change.op !== 'remove' && change.items?.[0]) viewerOwner = change.items[0];
   documentTools?.update();
 }
+/* This page's push stream. The host sends it only the pushes it listens to, about this topic: said in its address as
+   it opens, and again when a document tool starts or stops listening to one. `{ signal }` removes a listener. */
+function viewerStream() {
+  const own = new Set(['open', 'error', 'message', 'push.connected']), listeners = new Map();
+  let source, client = '', said = '', opened = '';
+  const names = () => [...listeners].filter(([name, group]) => group.size && !own.has(name)).map(([name]) => name).sort().join(',');
+  const say = () => {
+    const events = names();
+    if (!client || events === said) return;
+    said = events;
+    fetch('/api/events/subscription', {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client, topics: [topic], events: events ? events.split(',') : [] }),
+    }).catch(() => { if (said === events) said = ''; });
+  };
+  const bind = (name) => source?.addEventListener(name, (e) => { for (const fn of [...listeners.get(name)]) fn(e); });
+  const stream = {
+    addEventListener(name, fn, options) {
+      if (options?.signal?.aborted) return;
+      if (!listeners.has(name)) { listeners.set(name, new Set()); bind(name); }
+      listeners.get(name).add(fn);
+      options?.signal?.addEventListener('abort', () => stream.removeEventListener(name, fn), { once: true });
+      say();
+    },
+    removeEventListener(name, fn) {
+      if (listeners.get(name)?.delete(fn)) say();
+    },
+    open() {
+      opened = names();
+      source = new EventSource('/api/events?' + new URLSearchParams({ events: opened, topics: topic }));
+      /* A connection, the browser's reconnects too, takes what the address said until it is told otherwise. */
+      source.addEventListener('push.connected', (event) => {
+        client = JSON.parse(event.data).id;
+        said = opened;
+        say();
+      });
+      for (const name of listeners.keys()) bind(name);
+    },
+    close() { source?.close(); },
+  };
+  return stream;
+}
 function connectViewer() {
   if (viewerEvents) return;
-  const stream = viewerEvents = new EventSource('/api/events');
+  const stream = viewerEvents = viewerStream();
   referenceLabelsListen(stream);
   if (receiveCommand) stream.addEventListener('works.op', receiveCommand);
   const readTools = () => syncDocumentTools(stream).catch((error) => { $('notice').textContent = error.message; });
@@ -1325,11 +1367,6 @@ function connectViewer() {
       const state = await response.json();
       if (viewerEvents === stream) updateTopicState(state);
     }).catch((error) => { $('notice').textContent = error.message; });
-  });
-  /* This page shows one topic and no page-wide resource: the host stops sending it pushes about the others. */
-  stream.addEventListener('push.connected', (event) => {
-    const { id } = JSON.parse(event.data);
-    fetch('/api/events/subscription', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client: id, topics: [topic], resources: [] }) }).catch(() => {});
   });
   stream.addEventListener('members', (event) => applyMembers(JSON.parse(event.data)));
   stream.addEventListener('owner', (event) => applyOwner(JSON.parse(event.data)));
@@ -1382,6 +1419,7 @@ function connectViewer() {
     } else if (change.kind === 'deleted' && change.entry &&
         (resource === change.resource || resource?.startsWith(change.resource + '/'))) location.reload();
   });
+  stream.open();
 }
 if (sourceReady || (resource && annotationId)) {
   if (sourceReady && !dispatchedOpen) say('open');

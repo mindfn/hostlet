@@ -104,7 +104,7 @@ export function notesPlugin(home: Home): Plugin {
           return true;
         },
       };
-      const pushed = push.collection('notes', { list: () => service.list({ scope: 'all' }), key: (item) => item.id, resource: true });
+      const pushed = push.collection('notes', { list: () => service.list({ scope: 'all' }), key: (item) => item.id });
       /* The list leaves out notes of topics in the trash: it changes when topics go in or out of it. */
       ctx.on('topic.updated', ({ trashChanged }) => { if (trashChanged?.length) pushed.sync(); });
       ctx.on('topic.purged', ({ topicIds }) => {

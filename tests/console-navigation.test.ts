@@ -171,16 +171,13 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string, fixt
   `);
 }
 
-/** Deliver a push the way the event stream does, to every listener a plugin registered for it (events and collections). */
 /** One event on the push stream, as the plugin's listeners and the page's shared resources both hear it. */
-function pluginPush(nav: ReturnType<typeof consoleNav>, plugin: string, name: string, data?: unknown) {
-  const frame = `{ data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} }`;
-  nav.run(`for (const [e, l] of PLUG_INDEX.get(${JSON.stringify(plugin)}).events) if (e === ${JSON.stringify(name)}) l(${frame})`);
-  nav.run(`for (const [e, l] of HL_CORE_LISTENERS) if (e === ${JSON.stringify(name)}) l(${frame})`);
+function pluginPush(nav: ReturnType<typeof consoleNav>, name: string, data?: unknown) {
+  nav.run(`HL_EVENTS.dispatch(${JSON.stringify(name)}, { data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} })`);
 }
 /** A reconnect: pushed collections read their query again. */
 function noticesReread(nav: ReturnType<typeof consoleNav>) {
-  pluginPush(nav, 'inbox', 'push.connected', { id: 'sse_test' });
+  pluginPush(nav, 'push.connected', { id: 'sse_test' });
 }
 
 function inboxEvent(nav: ReturnType<typeof consoleNav>, name: string, data?: unknown) {
@@ -192,7 +189,7 @@ function openConsoleAddress(nav: ReturnType<typeof consoleNav>, address: string)
 }
 
 function corePush(nav: ReturnType<typeof consoleNav>, name: string, change: unknown) {
-  nav.run(`HL_CORE_LISTENERS.filter(([event]) => event === ${JSON.stringify(name)}).forEach(([, fn]) => fn({ data: ${JSON.stringify(JSON.stringify(change))} }))`);
+  nav.run(`HL_EVENTS.dispatch(${JSON.stringify(name)}, { data: ${JSON.stringify(JSON.stringify(change))} })`);
 }
 
 async function flushConsolePromises() {
@@ -1597,7 +1594,7 @@ test('pushed plugins and console indexes apply the plugin index without reading 
     globalThis.gets = []; globalThis.applied = [];
     hlFetch = (method, path) => { gets.push(path); return Promise.resolve(path === '/api/plugins' ? [{ name: 'a', state: 'started' }] : [{ plugin: 'a', revision: 'r1' }]); };
     hlPluginIndexApply = (plugins, index) => { applied.push([plugins.map((p) => p.name), index]); };
-    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    globalThis.push = (name, change) => HL_EVENTS.dispatch(name, { data: JSON.stringify(change) });
   `);
   await nav.run('hlPluginIndexStart()');
   await nav.run("Promise.all(START.pdl.map((fn) => fn()))");
@@ -1975,7 +1972,7 @@ test('adapters are read once, kept in step by pushes, and probed again on reques
   run(`
     globalThis.requests = [];
     hlFetch = () => new Promise(resolve => requests.push(resolve));
-    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    globalThis.push = (name, change) => HL_EVENTS.dispatch(name, { data: JSON.stringify(change) });
   `);
   const first = run('hlAdaptersRead()');
   run('hlAdaptersRead()');
@@ -2819,13 +2816,9 @@ test('an appended message advances topic activity and reorders activity lists wi
     HL.topic = { id: 'top_elsewhere', messages: [], live: {} };
     let draws = 0;
     hlDrawSoon = () => { draws++; };
-    const listeners = new Map();
-    hlPushStream = () => ({
-      addEventListener(name, fn) { listeners.set(name, (listeners.get(name) || []).concat(fn)); },
-      removeEventListener() {}, close() {},
-    });
+    globalThis.EventSource = class { addEventListener() {} close() {} };
     hlConnect();
-    const emit = (name, payload) => listeners.get(name).forEach(fn => fn({ data: JSON.stringify(payload) }));
+    const emit = (name, payload) => HL_EVENTS.dispatch(name, { data: JSON.stringify(payload) });
   `);
   assert.deepEqual(nav.value('treeOrder("__archived__")'), ['top_b', 'top_a']);
   nav.run(`
@@ -2847,11 +2840,7 @@ test('an appended message advances topic activity and reorders activity lists wi
 test('the saved themes and theme packs are taken from their pushes, without reading them again', () => {
   const nav = topicNav();
   nav.run(`
-    const listeners = new Map();
-    hlPushStream = () => ({
-      addEventListener(name, fn) { listeners.set(name, (listeners.get(name) || []).concat(fn)); },
-      removeEventListener() {}, close() {},
-    });
+    globalThis.EventSource = class { addEventListener() {} close() {} };
     const reads = [];
     THEME_DOCS = { read() { reads.push('themes'); return Promise.resolve(null); } };
     THEME_PACKS = { list() { reads.push('packs'); return Promise.resolve([]); } };
@@ -2860,7 +2849,7 @@ test('the saved themes and theme packs are taken from their pushes, without read
     pdlThemesRefresh = (next) => { themes.push(next); };
     pdlPacksRefresh = (list, changed) => { packs.push([list.map(p => p.id + '@' + p.version), changed]); PACK_LIST = list; };
     hlConnect();
-    const emit = (name, payload) => listeners.get(name).forEach(fn => fn({ data: JSON.stringify(payload) }));
+    const emit = (name, payload) => HL_EVENTS.dispatch(name, { data: JSON.stringify(payload) });
   `);
   nav.run(`emit('console.themes', { op: 'upsert', items: [{ themes: { active: 'sys:2', customs: [] } }] })`);
   assert.deepEqual(nav.value('themes'), [{ active: 'sys:2', customs: [] }]);
@@ -6621,11 +6610,11 @@ test('a pushed collection reads once, then applies pushed changes without fetchi
   const titles = () => run("JSON.stringify(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices')?.items.map(i => i.id).sort() || [])");
   assert.equal(titles(), '["n1"]');
 
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n2', from: { kind: 'system', id: 'host' }, text: 'two', at: 2 }] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n2', from: { kind: 'system', id: 'host' }, text: 'two', at: 2 }] });
   await flushConsolePromises();
   assert.equal(titles(), '["n1","n2"]');
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n1', from: { kind: 'system', id: 'host' }, text: 'one, edited', at: 3 }] });
-  pluginPush(nav, 'inbox', 'notices', { op: 'remove', ids: ['n2'] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n1', from: { kind: 'system', id: 'host' }, text: 'one, edited', at: 3 }] });
+  pluginPush(nav, 'notices', { op: 'remove', ids: ['n2'] });
   await flushConsolePromises();
   assert.equal(titles(), '["n1"]');
   assert.equal(run('globalThis.__noticeReads'), reads, 'pushed changes never fetch the list again');
@@ -6651,14 +6640,14 @@ test('a pushed collection keeps changes pushed while a read is on its way, on th
 
   // A read is on its way (reconnect); a notice is pushed meanwhile; the read returns a snapshot taken before it.
   noticesReread(nav);
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [n('n2', 2)] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [n('n2', 2)] });
   run(`__answer(${JSON.stringify([n('n1', 1)])})`);
   await flushConsolePromises();
   assert.equal(ids(), '["n1","n2"]', 'the pushed notice survives the older snapshot');
 
   // While the page already shows rows, a reread is on its way and a removal is pushed: shown at once, kept after.
   noticesReread(nav);
-  pluginPush(nav, 'inbox', 'notices', { op: 'remove', ids: ['n1'] });
+  pluginPush(nav, 'notices', { op: 'remove', ids: ['n1'] });
   await flushConsolePromises();
   assert.equal(ids(), '["n2"]', 'a page that already holds rows applies the push at once');
   run(`__answer(${JSON.stringify([n('n1', 1), n('n2', 2)])})`);
@@ -6669,7 +6658,7 @@ test('a pushed collection keeps changes pushed while a read is on its way, on th
   run("hlFetch = (method, path) => path === '/api/notices' ? Promise.reject(new Error('offline')) : Promise.resolve([])");
   noticesReread(nav);
   await flushConsolePromises();
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [n('n3', 3)] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [n('n3', 3)] });
   await flushConsolePromises();
   assert.equal(ids(), '["n2","n3"]');
 
@@ -6702,7 +6691,7 @@ test('inbox drafts collection applies pushed upsert and remove without refetchin
   assert.equal(draftText('top_1'), 'initial');
 
   // Pushed upsert and remove update inbox drafts with zero additional /api/drafts fetches.
-  pluginPush(nav, 'inbox', 'drafts', {
+  pluginPush(nav, 'drafts', {
     op: 'upsert',
     items: [{ topicId: 'top_2', revision: 1, text: 'remote draft', replyTo: null, quote: null, refs: [], updatedAt: 20 }],
   });
@@ -6712,7 +6701,7 @@ test('inbox drafts collection applies pushed upsert and remove without refetchin
 
   // Local pending edit on top_1 survives an older/unrelated push.
   run(`HL.drafts.find(d => d.topicId === 'top_1').text = 'local typing'; HL.drafts.find(d => d.topicId === 'top_1').pending = true;`);
-  pluginPush(nav, 'inbox', 'drafts', {
+  pluginPush(nav, 'drafts', {
     op: 'upsert',
     items: [{ topicId: 'top_1', revision: 1, text: 'older server copy', replyTo: null, quote: null, refs: [], updatedAt: 15 }],
   });
@@ -6720,7 +6709,7 @@ test('inbox drafts collection applies pushed upsert and remove without refetchin
   assert.equal(draftText('top_1'), 'local typing', 'pending local edit is preserved over server push');
 
   // Removing top_2 via push clears it without fetching.
-  pluginPush(nav, 'inbox', 'drafts', { op: 'remove', ids: ['top_2'] });
+  pluginPush(nav, 'drafts', { op: 'remove', ids: ['top_2'] });
   await flushConsolePromises();
   assert.equal(draftIds(), '["top_1"]');
   assert.equal(run('globalThis.__draftReads'), reads, 'remove push must not fetch /api/drafts');
@@ -6743,6 +6732,7 @@ test('the inbox reads everything at once through one host operation and leaves n
       if (method === 'POST') calls.push([method, path]);
       if (path === '/api/inbox/read') return { read: 3 };
       if (path === '/api/notices') return [notice];
+      if (path.includes('/state?')) return { through: 0, live: [], messages: [], unread: [], turns: [] };   /* the open topic read again on connecting */
       return [];
     };
   `);
@@ -7882,8 +7872,8 @@ test('plugin members use notice avatars unless they declare a conversational per
       { id: 'notice', from: noticeSender, text: '后台任务结束', at: 1 },
       { id: 'persona', from: personaSender, text: 'East replied', at: 2 }
     ];
-    hlFetch = async (method, path) => path === '/api/notices' ? noticeList : [];
-    for (const [e, l] of HL_CORE_LISTENERS) if (e === 'push.connected') l({ data: '{}' });
+    hlFetch = async (method, path) => path === '/api/notices' ? noticeList : path.includes('/state?') ? { through: 0, live: [], messages: [], unread: [], turns: [] } : [];
+    HL_EVENTS.dispatch('push.connected', { data: '{}' });
     const renderAuthor = from => msgFrame({ frame: 'msg', mid: 'posted', from, body: '<pre>output</pre>' });
     const inboxAvatar = sender => who(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items.find(item => item.who === sender.id).who, 'avatar');
   `);
@@ -8586,6 +8576,7 @@ function runPanel(withSchedule = false) {
       const make = replies.get(path);
       if (make) return Promise.resolve(make());
       if (path.endsWith('/state')) return Promise.resolve({ live: [], unread: [] });
+      if (path.includes('/state?')) return Promise.resolve({ through: 0, live: [], messages: [], unread: [], turns: [] });
       if (path.endsWith('/draft')) return Promise.resolve({ text: '' });
       return Promise.resolve([]);
     };
@@ -8946,7 +8937,7 @@ test('the restart console fragment reads its status once and waits on restart ev
     });
     for (const [id, model] of Object.entries(restart.models)) VM['plugin:ops/' + id] = model;
     for (const [id, act] of Object.entries(restart.actions)) A['plugin:ops/' + id] = act;
-    for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
+    for (const [event, listen] of Object.entries(restart.events)) HL_EVENTS.listen(event, listen);
     const path = topicPath('first', 'state');
     const pending = { messageId: 'older-owner-message', memberId: 'agy', from: { kind: 'member', id: 'owner' } };
     const memberMessage = { messageId: 'member-message', memberId: 'agy', from: { kind: 'member', id: 'astra' } };
@@ -9028,7 +9019,7 @@ async function restartRacePanel() {
       closePop: popClose,
     });
     for (const [id, model] of Object.entries(restart.models)) VM['plugin:ops/' + id] = model;
-    for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
+    for (const [event, listen] of Object.entries(restart.events)) HL_EVENTS.listen(event, listen);
     const path = topicPath('first', 'state');
     const pending = { messageId: 'owner-message', memberId: 'agy', from: { kind: 'member', id: 'owner' } };
     const saved = [pending];
@@ -9099,7 +9090,7 @@ test('the restart waiting dialog follows the waiting detail and its actions call
     });
     for (const [id, model] of Object.entries(restart.models)) VM['plugin:ops/' + id] = model;
     for (const [id, act] of Object.entries(restart.actions)) A['plugin:ops/' + id] = act;
-    for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
+    for (const [event, listen] of Object.entries(restart.events)) HL_EVENTS.listen(event, listen);
     reply('/api/host/restart', { supervised: true, checking: false, waiting: null });
     reply('DELETE /api/host/restart', { ok: true });
     reply('POST /api/host/restart/choose', { ok: true });
@@ -11063,7 +11054,7 @@ test('fts-tree memory tab uses generic seg for overview, search, notes, and insp
       engine: { state: 'ready', label: '零模型', tone: 'ok', rows: [{ label: '文档数', value: '17' }] },
     });
     let searchOverride = null;
-    const emitPush = (name, data) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(data) }));
+    const emitPush = (name, data) => HL_EVENTS.dispatch(name, { data: JSON.stringify(data) });
     render = () => {};
     const memory = mountFtsTree({
       shown: () => true, key: id => id, dialog: () => {}, fail: error => { throw error; },
@@ -13736,7 +13727,7 @@ test('switching host.lang re-renders historical notices, inbox, composer, and pl
       i18n: { key: 'host.notice.defaultMember.changedTo', args: { name: 'Sample' } },
       open: 'memory',
     };
-    hlFetch = (method, path) => Promise.resolve(path === '/api/notices' ? [globalThis.__langNotice] : []);
+    hlFetch = (method, path) => Promise.resolve(path === '/api/notices' ? [globalThis.__langNotice] : path.includes('/state?') ? { through: 0, live: [], messages: [], unread: [], turns: [] } : []);
     fixtureTopics([{ id: 'top_1', title: 'Demo', archivedAt: null }]);
     HL.topic = { id: 'top_1', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set() };
   `);
@@ -14098,7 +14089,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
       { id: 'account_c', name: 'Codex Work', adapter: 'codex', adapterTitle: 'Codex', method: 'login', methodName: '浏览器登录', dir: '/profiles/codex-work', icon: '/clients/codex.svg', color: '#123C34' }
     );
     S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';
-    for (const [e, l] of HL_CORE_LISTENERS) if (e === 'keys') l({ data: JSON.stringify({ op: 'upsert', items: __extraKeys }) });`);
+    HL_EVENTS.dispatch('keys', { data: JSON.stringify({ op: 'upsert', items: __extraKeys }) });`);
   await new Promise((r) => setTimeout(r, 10));
   await new Promise((r) => setTimeout(r, 10));
   const together = nav.run("pdlView('page.keys')") as string;
@@ -15957,7 +15948,7 @@ test('recovery console view applies recovery pushes in place without refetching 
   assert.equal(nav.run('globalThis.__recReads'), 1);
   assert.equal(nav.run("PLUG_INDEX.get('recovery').ui.models.status().hasItems"), false);
 
-  pluginPush(nav, 'recovery', 'recovery', {
+  pluginPush(nav, 'recovery', {
     op: 'replace',
     items: [{
       outage: true,
@@ -15977,7 +15968,7 @@ test('recovery console view applies recovery pushes in place without refetching 
   assert.equal(pushed.status[0]?.tone, 'warn');
 
   nav.run('globalThis.__recPayload = { outage: false, lastProbeAt: 6000, nextProbeAt: null, items: [] }');
-  pluginPush(nav, 'recovery', 'push.connected', { id: 'sse_re' });
+  pluginPush(nav, 'push.connected', { id: 'sse_re' });
   await flushConsolePromises();
   assert.equal(nav.run('globalThis.__recReads'), 2, 'reconnect rereads /api/recovery once');
   assert.equal(nav.run("PLUG_INDEX.get('recovery').ui.models.status().hasItems"), false);
@@ -17056,7 +17047,7 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
   assert.equal(noCatVm.catalogCount, 0);
   // npm jobs: the ones this console saw running stay until dismissed; a 409 offers to overwrite, a finished one to open.
-  const jobsPushed = (change: unknown) => nav.run(`HL_CORE_LISTENERS.filter(([event]) => event === 'plugin.jobs').forEach(([, fn]) => fn({ data: ${JSON.stringify(JSON.stringify(change))} }))`);
+  const jobsPushed = (change: unknown) => nav.run(`HL_EVENTS.dispatch('plugin.jobs', { data: ${JSON.stringify(JSON.stringify(change))} })`);
   await nav.run(`(() => {
     const realFetch = hlFetch;
     hlFetch = (method, path) => path === '/api/plugin-jobs'
@@ -17351,7 +17342,7 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
 
   // Dropping Ann's group from 2 notices down to 1 unwraps it cleanly back to a single flat row.
   nav.run("globalThis.__notices = globalThis.__notices.filter(n => n.id !== 'ntc_a1')");
-  pluginPush(nav, 'inbox', 'notices', { op: 'remove', ids: ['ntc_a1'] });
+  pluginPush(nav, 'notices', { op: 'remove', ids: ['ntc_a1'] });
   await flushConsolePromises();
   const afterDrop = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const annSingle = afterDrop.groups.find((g: { key: string }) => g.key === 'notices').items.find((x: { id?: string }) => x.id === 'ntc_a2');
@@ -21998,7 +21989,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
   mountConsolePlugin(nav, 'prompt');
   mountConsolePlugin(nav, 'works');
   const res = JSON.parse(await nav.run(`(async () => {
-    HL.topic = { id: 'top_files', title: 'Files', archivedAt: null, deletedAt: null };
+    HL.topic = { id: 'top_files', title: 'Files', archivedAt: null, deletedAt: null, messages: [], live: {}, turns: {}, unread: [] };
     fixtureTopicAdd(HL.topic);
     let hooksDeferred = null;
     let rootsDeferred = null;
@@ -22025,6 +22016,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
         if (fileDeferred) return fileDeferred.promise;
         return Promise.resolve({ path: 'notes.md', kind: 'text', text: 'hello', viewer: fileViewer });
       }
+      if (path.includes('/state?')) return Promise.resolve({ through: 0, live: [], messages: [], unread: [], turns: [] });
       return Promise.resolve([]);
     };
 
@@ -22040,7 +22032,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
     worksUi.models.hlFiles();
     await new Promise(r => setTimeout(r, 20));
     const beforeFiles = worksUi.models.hlFiles();
-    const push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    const push = (name, change) => HL_EVENTS.dispatch(name, { data: JSON.stringify(change) });
     const readsBefore = fileReads;
     push('works.files', { op: 'replace', scope: 'id=top_files&root=0', items: [{ path: 'notes.md', name: 'notes.md', dir: false, size: 6 }] });
     const sameViewer = fileReads - readsBefore;
@@ -22055,7 +22047,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
     // A reconnect reads the roots and listings again in place.
     rootsDeferred = Promise.withResolvers();
     filesDeferred = Promise.withResolvers();
-    HL_CORE_LISTENERS.filter(([event]) => event === 'push.connected').forEach(([, fn]) => fn({ data: '{}' }));
+    HL_EVENTS.dispatch('push.connected', { data: '{}' });
     const reconnecting = worksUi.models.hlFiles().tree['']?.length ?? 0;
     rootsDeferred.resolve([{ root: '0', label: 'Topic', dir: '/tmp/top_files', writable: true }]);
     filesDeferred.resolve([{ path: 'notes.md', name: 'notes.md', dir: false, capabilities: { edit: true } }]);
@@ -22069,7 +22061,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
     await new Promise(r => setTimeout(r, 20));
     const beforeRules = VM['plugin:prompt/rules']();
     hooksDeferred = Promise.withResolvers();
-    HL_CORE_LISTENERS.filter(([event]) => event === 'push.connected').forEach(([, fn]) => fn({ data: '{}' }));
+    HL_EVENTS.dispatch('push.connected', { data: '{}' });
     const duringRules = VM['plugin:prompt/rules']();
     hookTitle = 'Updated Hook';
     hooksDeferred.resolve([{ name: 'session.init', group: 'Core', title: hookTitle, about: 'init', by: [{ plugin: 'p1', pluginTitle: 'P1', title: hookTitle }] }]);
@@ -22111,7 +22103,7 @@ test('prompt rules and works file tree refresh in place on reconnect, and an ope
 function resourceNav() {
   const nav = consoleNav(true);
   nav.run(`
-    globalThis.push = (name, change) => HL_CORE_LISTENERS.filter(([event]) => event === name).forEach(([, fn]) => fn({ data: JSON.stringify(change) }));
+    globalThis.push = (name, change) => HL_EVENTS.dispatch(name, { data: JSON.stringify(change) });
     globalThis.deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
   `);
   return { ...nav, json: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')') as string) };
@@ -22223,6 +22215,71 @@ test('what nobody holds is dropped after the grace period at the next push; resi
   assert.deepEqual(nav.json('[loose.ready(), held.list().length, kept.list().length]'), [false, 2, 2]);
 });
 
+test('a list read while its change is told does not hold it: a page left behind lets it go, and stops taking it', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    globalThis.day = hlResource('t.day', { scoped: true, read: () => Promise.resolve([{ id: 'd', n: 0 }]) });
+    globalThis.shown = true;
+    day.hold((scope) => shown && scope === 'date=x');
+    day.on((_items, _change, scope) => { day.list(scope); });   /* a view that reads what it shows on every change */
+    await day.load('date=x');
+    globalThis.takenWhileShown = hlSubscriptionWanted().events.includes('t.day');
+    shown = false;
+    for (let i = 1; i <= 4; i++) {
+      now += HL_RESOURCE_GRACE_MS / 3;
+      push('t.day', { op: 'upsert', scope: 'date=x', items: [{ id: 'd', n: i }] });
+    }
+    globalThis.takenAfter = hlSubscriptionWanted().events.includes('t.day');
+    Date.now = realNow;
+  })()`);
+  assert.equal(nav.json('takenWhileShown'), true);
+  assert.equal(nav.json('day.ready("date=x")'), false, 'the pushes it was told of did not keep it');
+  assert.equal(nav.json('takenAfter'), false);
+});
+
+test('what listeners read while another list changes neither holds it nor brings it back, unless the page draws it', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    globalThis.dayReads = 0;
+    globalThis.tasks = hlResource('t.tasks', { scoped: true, read: () => Promise.resolve([{ id: 't' }]) });
+    globalThis.day = hlResource('t.day2', { scoped: true, read: () => { dayReads++; return Promise.resolve([{ id: 'd' }]); } });
+    globalThis.drawn = hlResource('t.drawn', { scoped: true, read: () => Promise.resolve([{ id: 'w' }]) });
+    tasks.hold(() => true);   /* another pane keeps the task list shown */
+    /* One view reads every list it shows whenever any of them changes, as the schedule page does. */
+    const apply = () => { tasks.list('all'); day.list('date=x'); };
+    tasks.on(apply); day.on(apply);
+    /* Another one draws while it is told: what it draws is asked for. */
+    tasks.on(() => { RENDER_ACTIVE = true; try { drawn.list('topicId=top_w'); } finally { RENDER_ACTIVE = false; } });
+    await Promise.all([tasks.load('all'), day.load('date=x'), drawn.load('topicId=top_w')]);
+    for (let i = 1; i <= 4; i++) {
+      now += HL_RESOURCE_GRACE_MS / 3;
+      push('t.tasks', { op: 'upsert', scope: 'all', items: [{ id: 't', n: i }] });
+      push('t.day2', { op: 'upsert', scope: 'date=x', items: [{ id: 'd', n: i }] });
+    }
+    globalThis.events = hlSubscriptionWanted().events;   /* what lapsed is let go as the page works out what it takes */
+    globalThis.dayHeld = day.ready('date=x');
+    globalThis.drawnHeld = drawn.ready('topicId=top_w');
+    /* Let go: a change to the list still shown does not bring it back or read it again. */
+    push('t.tasks', { op: 'upsert', scope: 'all', items: [{ id: 't', n: 5 }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    globalThis.back = day.ready('date=x') || hlSubscriptionWanted().events.includes('t.day2');
+    Date.now = realNow;
+  })()`);
+  assert.equal(nav.json('dayHeld'), false, 'pushes to the lists it is read with did not keep it');
+  assert.equal(nav.json('events').includes('t.day2'), false);
+  assert.equal(nav.json('events').includes('t.tasks'), true);
+  assert.equal(nav.json('drawnHeld'), true, 'what is drawn while told is still asked for');
+  assert.equal(nav.json('events').includes('t.drawn'), true);
+  assert.equal(nav.json('back'), false);
+  assert.equal(nav.json('dayReads'), 1);
+});
+
 test('a plugin loaded again asks a read on its way once more, and its old listeners and holds are let go', async () => {
   const nav = resourceNav();
   await nav.run(`(async () => {
@@ -22275,14 +22332,15 @@ test('the page says what it looks at once connected, and a read that widens it w
   await nav.run(`(async () => {
     globalThis.calls = []; globalThis.answers = [];
     hlRequest = (method, path, request) => {
-      calls.push(method + ' ' + path);
+      calls.push(method + ' ' + path.split('?')[0]);
+      if (path.includes('/state?')) return Promise.resolve({ through: 0, live: [], messages: [], unread: [], turns: [] });
       if (method !== 'PUT') return Promise.resolve([{ id: 'row' }]);
       const answer = deferred();
       answers.push(answer);
       globalThis.said = JSON.parse(request.body);
       return answer.promise;
     };
-    HL.topic = { id: 'top_open' };
+    HL.topic = { id: 'top_open', messages: [], live: {}, turns: {}, unread: [] };
     globalThis.perTopic = hlResource('t.per_topic', { scoped: true, read: (scope) => hlFetch('GET', '/t?' + scope) });
     perTopic.hold((scope) => scope === 'topicId=top_held');
     push('push.connected', { id: 'sse_1' });
@@ -22298,10 +22356,86 @@ test('the page says what it looks at once connected, and a read that widens it w
   assert.equal(nav.json('first.client'), 'sse_1');
   assert.deepEqual(nav.json('first.topics'), ['top_open']);
   assert.deepEqual(nav.json('said.topics'), ['top_held', 'top_open']);
-  assert.ok(nav.json('said.resources').includes('t.per_topic'));
-  assert.deepEqual(nav.json('waiting'), ['PUT /api/events/subscription', 'PUT /api/events/subscription'], 'the read waits for the wider subscription');
-  assert.deepEqual(nav.json('calls'), ['PUT /api/events/subscription', 'PUT /api/events/subscription', 'GET /t?topicId=top_held']);
+  assert.ok(nav.json('said.events').includes('t.per_topic'));
+  assert.ok(!nav.json('first.events').includes('t.per_topic'), 'a resource is taken while some of it is held');
+  /* The open conversation is read again once the connection's subscription is said, and a read that widens it waits. */
+  const said = ['PUT /api/events/subscription', 'GET /api/topics/top_open/state', 'GET /api/topics/top_open/participants', 'PUT /api/events/subscription'];
+  assert.deepEqual(nav.json('waiting'), said, 'the read waits for the wider subscription');
+  assert.deepEqual(nav.json('calls'), [...said, 'GET /t']);
   assert.deepEqual(nav.json('perTopic.list("topicId=top_held")'), [{ id: 'row' }]);
+});
+
+test('the page keeps one push stream: listeners stay across connections, it counts what it listens to, and a signal lets one go', () => {
+  const nav = resourceNav();
+  nav.run(`
+    globalThis.sources = [];
+    globalThis.EventSource = class {
+      constructor(url) { this.url = url; this.on = new Map(); sources.push(this); }
+      addEventListener(name, fn) { this.on.set(name, (this.on.get(name) || []).concat(fn)); }
+      close() { this.closed = true; }
+      fire(name, data) { (this.on.get(name) || []).forEach((fn) => fn({ data: data === undefined ? undefined : JSON.stringify(data) })); }
+    };
+    globalThis.changes = 0;
+    globalThis.got = [];
+    globalThis.stream = hlPushStream(() => { changes++; });
+    globalThis.controller = new AbortController();
+    stream.listen('a', (d) => got.push(['a', d]));
+    stream.listen('b', (d) => got.push(['b', d]), { signal: controller.signal });
+    stream.listen('a', (d) => got.push(['a again', d]));
+    stream.listen('held', (d) => got.push(['held', d]), { counted: false });
+    stream.listen('push.connected', () => got.push(['connected']));
+    stream.open('/one');
+    sources[0].fire('a', 1);
+    sources[0].fire('held', 2);
+  `);
+  assert.deepEqual(nav.json('stream.names()'), ['a', 'b'], 'held and the own events of the stream are not counted');
+  assert.equal(nav.json('changes'), 2);
+  assert.equal(nav.json('stream.connected()'), false);
+  nav.run(`sources[0].fire('open'); globalThis.opened = stream.connected(); stream.close(); stream.open('/two'); sources[1].fire('b', 3); sources[1].fire('push.connected', {})`);
+  assert.equal(nav.json('opened'), true);
+  assert.equal(nav.json('stream.connected()'), false, 'a new connection has not opened yet');
+  assert.equal(nav.json('sources[0].closed'), true);
+  assert.deepEqual(nav.json('got'), [['a', 1], ['a again', 1], ['held', 2], ['b', 3], ['connected']]);
+  nav.run(`controller.abort(); sources[1].fire('b', 4); stream.listen('c', () => {}, { signal: controller.signal })`);
+  assert.deepEqual(nav.json('stream.names()'), ['a']);
+  assert.equal(nav.json('changes'), 3, 'only a name listened to first or no more is a change');
+  assert.equal(nav.json('got.length'), 5);
+});
+
+test('a connection opens with what the page takes in its address, and is told again only what changed', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    globalThis.sources = [];
+    globalThis.EventSource = class {
+      constructor(url) { this.url = url; this.on = new Map(); sources.push(this); }
+      addEventListener(name, fn) { this.on.set(name, (this.on.get(name) || []).concat(fn)); }
+      close() {}
+      fire(name, data) { (this.on.get(name) || []).forEach((fn) => fn({ data: JSON.stringify(data) })); }
+    };
+    globalThis.said = [];
+    hlRequest = (method, path, request) => {
+      if (path === '/api/events/subscription') said.push(JSON.parse(request.body));
+      if (path.includes('/state?')) return Promise.resolve({ through: 0, live: [], messages: [], unread: [], turns: [] });
+      return Promise.resolve(method === 'PUT' ? { subscribed: true } : []);
+    };
+    HL.topic = { id: 'top_open', messages: [], live: {}, turns: {}, unread: [] };
+    hlConnect();
+    const address = new URL(sources[0].url, 'http://host');
+    globalThis.opened = { path: address.pathname, events: address.searchParams.get('events').split(','), topics: address.searchParams.get('topics') };
+    sources[0].fire('push.connected', { id: 'sse_1' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    globalThis.afterConnect = said.length;
+    HL_EVENTS.listen('t.new', () => {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  })()`);
+  assert.equal(nav.json('opened.path'), '/api/events');
+  assert.ok(nav.json('opened.events').includes('message.appended'));
+  assert.ok(!nav.json('opened.events').includes('push.connected'));
+  assert.equal(nav.json('opened.topics'), 'top_open');
+  assert.equal(nav.json('afterConnect'), 0, 'what the address said is not said again');
+  assert.equal(nav.json('said.length'), 1);
+  assert.equal(nav.json('said[0].client'), 'sse_1');
+  assert.ok(nav.json('said[0].events').includes('t.new'));
 });
 
 test('a session lists its newest turns cut short, loads earlier ones on request, and reads a picked step\'s turn whole', async () => {
@@ -22762,29 +22896,29 @@ test('inbox scopes redraws so unchanged closed-drawer notices/drafts/muted pushe
   assert.equal(nav.run('__initialBadge'), 2);
 
   // 1. Same-key notice text update while drawer is closed and count stays 2 -> 0 draws, 0 plugin touches.
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 2', at: 2 }] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 2', at: 2 }] });
   assert.equal(nav.run('__draws'), 0, 'no-op notice text update with closed drawer does not schedule a redraw');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), [], 'does not touch plugin:inbox or plugin:inbox:badge');
 
   // 2. Draft text update while drawer is closed and count stays 2 -> 0 draws, 0 plugin touches.
-  pluginPush(nav, 'inbox', 'drafts', { op: 'upsert', items: [{ topicId: 'top_a', revision: 2, text: 'draft 2', updatedAt: 2 }] });
+  pluginPush(nav, 'drafts', { op: 'upsert', items: [{ topicId: 'top_a', revision: 2, text: 'draft 2', updatedAt: 2 }] });
   assert.equal(nav.run('__draws'), 0, 'draft autosave with unchanged badge count and closed drawer does not schedule a redraw');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
 
   // 3. Muted list update while drawer is closed -> 0 draws, 0 plugin touches.
-  pluginPush(nav, 'inbox', 'notices.muted', { op: 'replace', items: [{ id: 'm1', from: { kind: 'member', id: 'ops' }, key: 'k', label: 'l', scope: 'item', at: 3 }] });
+  pluginPush(nav, 'notices.muted', { op: 'replace', items: [{ id: 'm1', from: { kind: 'member', id: 'ops' }, key: 'k', label: 'l', scope: 'item', at: 3 }] });
   assert.equal(nav.run('__draws'), 0, 'muted list push while drawer is closed does not schedule a redraw');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
 
   // 4. Adding a second notice changes badge count 2 -> 3: touches only inbox:badge (not unscoped inbox).
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n2', key: 'other', from: { kind: 'member', id: 'ops' }, text: 'new notice', at: 4 }] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n2', key: 'other', from: { kind: 'member', id: 'ops' }, text: 'new notice', at: 4 }] });
   assert.equal(nav.run('__draws'), 1);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:badge']);
   assert.equal(nav.run("VM['plugin:inbox/badge']()"), 3);
 
   // 5. While drawer is open, notice text update with unchanged count touches only inbox:drawer (never nav shell badge).
   nav.run(`S.popOn['inbox.drawer'] = true; __draws = 0; __touched.length = 0;`);
-  pluginPush(nav, 'inbox', 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 3', at: 5 }] });
+  pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 3', at: 5 }] });
   assert.equal(nav.run('__draws'), 1);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:drawer']);
 

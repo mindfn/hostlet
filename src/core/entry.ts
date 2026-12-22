@@ -1005,18 +1005,21 @@ export function entryPlugin(home: Home): Plugin {
       const pushedHooks = push.collection('hooks', { list: () => ctx.runtime.injections(), key: (point) => point.name });
       ctx.on('plugin.changed', () => { pushedApprovalOps.sync(); pushedHooks.sync(); });
       ctx.on('config.changed', () => pushedApprovalOps.sync());
-      route('GET', '/api/events', ({ res }) => {
-        push.connect(res);
+      /* A page can say what it takes as it connects (`?events=a,b&topics=top_x`), so it is not sent everything until its
+         first subscription arrives. Without `events` it gets everything until it subscribes; an empty one is nothing. */
+      const listed = (value: string | null) => (value ?? '').split(',').filter(Boolean);
+      route('GET', '/api/events', ({ res, query }) => {
+        push.connect(res, query.has('events') ? { events: listed(query.get('events')), topics: listed(query.get('topics')) } : undefined);
         return HANDLED;
       });
-      /* A page says what it looks at (the topics open on it, the page-wide resources it shows), replacing what it said
-         last: pushes about anything else stop reaching it. It reads what it starts looking at after this returns. */
+      /* A page says what it takes (the events it listens to, the topics open on it), replacing what it said last: other
+         pushes stop reaching it. It reads what it starts looking at after this returns. */
       const strings = { type: 'array', items: { type: 'string' } } as const;
       entry.op({
-        name: 'events.subscribe', about: '控制台连接登记它正在看的主题和整页资源，宿主只把相关推送发给它。',
-        input: object({ client: { type: 'string', description: 'push.connected 给的连接编号' }, topics: strings, resources: strings }, ['client', 'topics', 'resources']),
+        name: 'events.subscribe', about: '控制台连接登记它在听的事件和正在看的主题，宿主只把这些推送发给它。',
+        input: object({ client: { type: 'string', description: 'push.connected 给的连接编号' }, topics: strings, events: strings }, ['client', 'topics', 'events']),
         http: ['PUT', '/api/events/subscription'],
-        run: ({ client, topics, resources }) => ({ subscribed: push.subscribe(client, { topics: [...topics], resources: [...resources] }) }),
+        run: ({ client, topics, events }) => ({ subscribed: push.subscribe(client, { topics: [...topics], events: [...events] }) }),
       });
       route('GET', '/api/openapi.json', () => openapi([...groups].map(([name, about]) => ({ name, about })), [...table.values()], { title: 'hostlet', version }));
       log('entry', `listening on ${url}`);

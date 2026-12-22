@@ -13,7 +13,7 @@ S.plug = Object.create(null);
 
 const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), PLUG_PENDING = new Map();
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
-let plugBootIndex, plugIndexStarted = false, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false;
+let plugBootIndex, plugIndexStarted = false, plugReads = new Set(), plugProjected = new Set();
 const PLUG_EVENTS = new Map();
 const HL_RESOURCE_OPENERS = new Map();
 let hlDocumentPlugins = {};
@@ -48,14 +48,6 @@ onStart('pdl', function () {
   plugIndexStarted = true;
   if (snapshot) return hlPluginIndexApply(...snapshot);
 });
-function hlPluginListen(es) {
-  plugEvents = es;
-  plugEventsOpen = false;
-  PLUG_INDEX.forEach(function (registration) {
-    for (const [event, listener] of registration.events || []) es.addEventListener(event, listener);
-  });
-  es.addEventListener('open', function () { plugEventsOpen = true; });
-}
 function hlPluginRejected(pk) {
   return (PDL_SLOT_REJECTS[pk] || []).some(function (r) { return r.reason !== 'host'; });
 }
@@ -506,7 +498,7 @@ function hlPluginBind(pk, registration, module) {
     escapeHtml: function (s) { return typeof h === 'function' ? h(s) : String(s ?? ''); },
     markdown: function (text) { return text && typeof mdHtml === 'function' ? mdHtml(text) : ''; },
     actionArgs: function (el) { return typeof actionArgs === 'function' ? actionArgs(el) : {}; },
-    eventsConnected: function () { return plugEventsOpen; },
+    eventsConnected: function () { return HL_EVENTS.connected(); },
     visibleUnread: hlVisibleUnread,
     readMessage: function (topicId, mid) { if (!controller.signal.aborted) return hlReadMessage(topicId, mid); },
     deleteMessage: function (mid) { if (!controller.signal.aborted) return A.hlMsgDelete({ mid: mid }); },
@@ -921,12 +913,12 @@ function hlPluginBind(pk, registration, module) {
   });
   registration.events = Object.entries(ui.events || {}).map(function ([event, fn]) {
     const listener = function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
-    plugEvents?.addEventListener(event, listener);
+    HL_EVENTS.addEventListener(event, listener);
     return [event, listener];
   });
   registration.dispose = function () {
     controller.abort();
-    for (const [event, listener] of registration.events) plugEvents?.removeEventListener(event, listener);
+    for (const [event, listener] of registration.events) HL_EVENTS.removeEventListener(event, listener);
     ui.dispose?.();
     unbind.forEach(function (release) { release(); });
     if (ownDialog && S.dialog === ownDialog) S.dialog = null;
@@ -1110,6 +1102,7 @@ function plugInvalidate(event, data) {
   if (changed) hlDrawSoon();
 }
 beforeRender(function () { plugReads = pdlReadSet(); });
+/* The reads shown listen to their events before they are read, so the read waits until the page takes them. */
 onRender(function () {
   const current = new Set(), events = new Set();
   plugReads.forEach(function (key) {
@@ -1117,6 +1110,20 @@ onRender(function () {
     if (!read) return;
     current.add(key);
     read.events.forEach(function (event) { events.add(event); });
+  });
+  PLUG_EVENTS.forEach(function (listener, event) {
+    if (events.has(event)) return;
+    HL_EVENTS.removeEventListener(event, listener);
+    PLUG_EVENTS.delete(event);
+  });
+  events.forEach(function (event) {
+    if (PLUG_EVENTS.has(event)) return;
+    const listener = function (e) { plugInvalidate(event, JSON.parse(e.data)); };
+    HL_EVENTS.addEventListener(event, listener);
+    PLUG_EVENTS.set(event, listener);
+  });
+  current.forEach(function (key) {
+    const read = PLUG_CACHE.get(key);
     if (!plugProjected.has(key) || read.dirty || read.sent !== JSON.stringify(read.query)) plugRead(read);
   });
   PLUG_CACHE.forEach(function (read, key) {
@@ -1125,18 +1132,6 @@ onRender(function () {
     PLUG_CACHE.delete(key);
   });
   plugProjected = current;
-  if (!plugEvents) return;
-  PLUG_EVENTS.forEach(function (listener, event) {
-    if (events.has(event)) return;
-    plugEvents.removeEventListener(event, listener);
-    PLUG_EVENTS.delete(event);
-  });
-  events.forEach(function (event) {
-    if (PLUG_EVENTS.has(event)) return;
-    const listener = function (e) { plugInvalidate(event, JSON.parse(e.data)); };
-    plugEvents.addEventListener(event, listener);
-    PLUG_EVENTS.set(event, listener);
-  });
 });
 
 VM.hlPluginTopic = function () { return hlTopic(plugTopicId()) || null; };
