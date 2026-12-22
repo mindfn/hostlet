@@ -1060,9 +1060,9 @@ test('topic storage inventory and cleanup treat mcp.json, mcp-sources.json and .
     topics: [{ topicId: topic.id, category: 'file', revision: row.categories.file!.revision }],
   });
   let cleanDone = false;
-  const offClean = t.host.runtime._listen('storage.clean.changed', (event) => {
-    const job = event as { id: string; status: string };
-    if (job.id === cleanJob.id && job.status === 'done') cleanDone = true;
+  const offClean = t.watchPush('storage.clean', (event) => {
+    const job = (event as { items?: { id: string; status: string }[] }).items?.[0];
+    if (job?.id === cleanJob.id && job.status === 'done') cleanDone = true;
   });
   try {
     const current = await request<{ job: { id: string; status: string } | null }>(t, '/api/host/storage/clean');

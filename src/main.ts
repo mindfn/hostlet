@@ -12,7 +12,7 @@ import { membersPlugin } from './core/members.ts';
 import { messagesPlugin } from './core/messages.ts';
 import { noticesPlugin } from './core/notices.ts';
 import { pushPlugin } from './core/push.ts';
-import { storagePlugin } from './core/storage.ts';
+import { homePlugin } from './core/storage.ts';
 import { storePlugin } from './core/store.ts';
 import { topicsPlugin } from './core/topics.ts';
 import { errorText, log, setLogWriter } from './core/util.ts';
@@ -53,7 +53,7 @@ async function startServices(home: Home, runtime: Runtime, extra: Plugin[]) {
   const packages = pluginPackages(home, runtime);
   const core: Plugin[] = [
     storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), proxyPlugin, i18nPlugin, noticesPlugin(home), membersPlugin(home),
-    topicsPlugin(home), messagesPlugin, instancesPlugin(home), storagePlugin(home), a2aPlugin, packages.plugin,
+    topicsPlugin(home), messagesPlugin, instancesPlugin(home), homePlugin(home), a2aPlugin, packages.plugin,
   ];
   for (const plugin of core) await runtime.load(plugin);
   coreStarting = false;

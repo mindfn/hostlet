@@ -1,16 +1,9 @@
-import { createHash } from 'node:crypto';
 import { lstat, readdir, statfs } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { removePath } from '#platform';
-import type { AccountStorageEntry, StorageCategory, TopicCleanupEntry, TopicScanResult } from '../sdk/contracts.ts';
-import { measureEntry, measurePath } from './disk-usage.ts';
-import type { Home } from './home.ts';
-import type { Topic } from './types.ts';
+import { cleanupPreview, measureEntry, measurePath, removePath } from 'hostlet/sdk';
+import type { AccountStorageEntry, Home, Reclaimable, StorageCategory, StorageUsage, Topic, TopicCleanupEntry, TopicScanResult } from 'hostlet/sdk';
 
-export interface StorageUsage {
-  files: number;
-  bytes: number;
-}
+export type { Reclaimable, StorageUsage };
 
 export interface StorageArea extends StorageUsage {
   path: string;
@@ -34,31 +27,12 @@ export interface StorageVolumes {
   topics?: DiskVolumeInfo;
 }
 
-export interface Reclaimable extends StorageUsage {
-  /** Number of top-level cleanup units (files + whole directories) in this set. */
-  units?: number;
-  revision?: string;
-}
-
-interface CleanupEntry {
-  id: string;
-  files: number;
-  bytes: number;
-}
-
 const empty = (): StorageUsage => ({ files: 0, bytes: 0 });
 const add = (total: StorageUsage, value: StorageUsage) => {
   total.files += value.files;
   total.bytes += value.bytes;
   return total;
 };
-
-export function cleanupPreview(entries: readonly CleanupEntry[]): Reclaimable {
-  const total = entries.reduce(add, empty());
-  if (!entries.length) return { ...total, units: 0 };
-  const identities = entries.map(({ id, files, bytes }) => JSON.stringify([id, files, bytes])).sort();
-  return { ...total, units: entries.length, revision: createHash('sha256').update(JSON.stringify(identities)).digest('hex') };
-}
 
 const IGNORABLE_FS_CODES = new Set(['ENOENT', 'ENOTDIR', 'EPERM', 'EACCES', 'EBUSY']);
 

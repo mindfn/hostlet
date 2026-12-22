@@ -1,0 +1,23 @@
+pluginId: storage
+foundation: true
+name: 存储空间
+description:
+  default: 宿主存储空间盘点、渐进加载、后台清理与主题根目录保留白名单。
+  translations:
+    zh: 宿主存储空间盘点、渐进加载、后台清理与主题根目录保留白名单。
+    en: Storage inventory, progressive scan, background cleanup, and topic-root retention whitelist.
+configuration:
+  - key: topicWhitelist
+    kind: list
+    default: []
+    hidden: true
+    label:
+      default: 主题根目录保留白名单
+      translations:
+        zh: 主题根目录保留白名单
+        en: Topic root retention whitelist
+    description:
+      default: 存储盘点清理主题根目录 other 时忽略的文件或目录名称；支持简单 * 前后缀通配。在「存储空间 → 白名单」里管理。
+      translations:
+        zh: 存储盘点清理主题根目录 other 时忽略的文件或目录名称；支持简单 * 前后缀通配。在「存储空间 → 白名单」里管理。
+        en: File or folder names ignored by storage cleanup at each topic root (other); simple * prefix/suffix globs are allowed. Managed in Storage → Whitelist.

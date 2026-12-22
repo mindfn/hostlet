@@ -882,8 +882,7 @@ export default function worksPlugin(home: Home): Plugin {
           const name = entry.name.trim();
           if (!name) return;
           const existing = seen.get(name);
-          if (!existing) seen.set(name, { ...entry, name });
-          else if (!existing.about && entry.about) existing.about = entry.about;
+          if (!existing || (!existing.about && entry.about)) seen.set(name, { ...entry, name });
         };
         for (const entry of coreRecordEntries) put(entry);
         for (const { plugin, title, value } of await ctx.runtime.serialBy('topic.records', {})) {
@@ -899,12 +898,8 @@ export default function worksPlugin(home: Home): Plugin {
         }
         return [...seen.values()];
       };
-      const whitelist = () => {
-        const entries = ctx.get('config').get<unknown>('settings', 'storage.topicWhitelist');
-        return Array.isArray(entries) ? entries.filter((entry): entry is string => typeof entry === 'string') : [];
-      };
-      /** Everything cleanup never treats as undeclared `other`: system records plus the owner's global whitelist. */
-      const records = async () => [...new Set([...(await systemRecords()).map((entry) => entry.name), ...whitelist()])];
+      /** Everything cleanup never treats as undeclared `other`: host records and everything plugins declare via `topic.records`. */
+      const records = async () => (await systemRecords()).map((entry) => entry.name);
       const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
         (!!ctx.when('background')?.running(topicId).length);
       ctx.provide('storage.topicResources', {

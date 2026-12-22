@@ -5,15 +5,12 @@ import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile, rem
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
-import { measureEntry, fileVersion } from './disk-usage.ts';
+import { cleanupPreview, fileVersion, measureEntry } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
 import { membersInternal } from './members.ts';
 import { object, type Schema } from './ops.ts';
-import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanJob, type StorageCleanTotals } from './storage-clean.ts';
-import { cleanupPreview, storageCategories } from './storage-inventory.ts';
-import { createStorageScanManager } from './storage-scan.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
 import { errorText, log } from './util.ts';
@@ -30,13 +27,6 @@ const CACHE_NAME = /^hostlet-[a-z0-9-]+-[a-f0-9]{64}\.json$/;
 const ARCHIVE_NAME = /^host\.log\.(\d{13})\.[a-f0-9]{12}$/;
 const CACHE_DAYS = 'storage.cacheIdleDays';
 const LOG_DAYS = 'storage.logKeepDays';
-const TOPIC_WHITELIST = 'storage.topicWhitelist';
-/** A custom topic-root whitelist entry: a file or folder name, with optional simple `*` prefix/suffix glob. */
-const whitelistEntryValid = (entry: string) => {
-  if (!entry || entry === '.' || entry === '..' || /[/\\\0]/.test(entry)) return false;
-  const literal = entry.replace(/^\*/, '').replace(/\*$/, '');
-  return literal.length > 0 && !literal.includes('*');
-};
 const managedKinds = ['tmp', 'cache', 'logs'] as const;
 type Kind = typeof managedKinds[number];
 const storageChanged = () => new HttpError(409, '可清理项已变化，请重新盘点后确认。');
@@ -292,7 +282,7 @@ export function openStorage(root: string) {
       revision: string,
       options?: {
         signal?: AbortSignal;
-        onPlan?: (plan: StorageCleanTotals) => void;
+        onPlan?: (plan: { units: number; files: number; bytes: number }) => void;
         onProgress?: (step: { outcome: 'removed' | 'failed'; name: string; files: number; bytes: number }) => void;
       },
     ) {
@@ -349,12 +339,10 @@ const hostStatusOutput = object({
   topic: topicOutput,
 }, ['paths', 'retention']);
 
-const DEFAULT_STORAGE_SCAN_TIMEOUT_MS = 120_000;
-
-export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number; scanStaleMs?: number; scanThrottleMs?: number }): Plugin {
+export function homePlugin(home: Home): Plugin {
   const { storage } = home;
   return {
-    name: 'storage',
+    name: 'home',
     core: true,
     start(ctx) {
       const config = configOwnership(ctx.get('config'));
@@ -363,7 +351,6 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number; sc
       const members = ctx.get('members');
       const topics = ctx.get('topics');
       const notices = ctx.get('notices');
-      const push = ctx.get('push');
 
       const validationMessages: Record<PathValidationError, string> = {
         pathAbsolute: '目录路径必须是完整的绝对路径',
@@ -465,162 +452,6 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number; sc
           return { ...updated, paths: currentPaths() };
         },
       }));
-      const topicResources = () => ctx.when('storage.topicResources');
-      const accountStorage = () => ctx.when('storage.accounts');
-      const scanTimeoutMs = options?.scanTimeoutMs ?? DEFAULT_STORAGE_SCAN_TIMEOUT_MS;
-      const cleaner = createStorageCleanManager({
-        home,
-        topics,
-        notices,
-        topicResources,
-        accountStorage,
-        cleanArea: (kind, revision, cleanOptions) => storage.clean(kind, revision, cleanOptions),
-        emit: (job) => {
-          if ((job.status === 'done' || job.status === 'cancelled') && job.done.units > 0) {
-            scanner.invalidate();
-          }
-          ctx.runtime.emit('storage.clean.changed', job);
-          publishClean(job);
-        },
-      });
-      const scanner = createStorageScanManager({
-        home,
-        topics,
-        cleanupPreviews: () => storage.cleanupPreviews(),
-        rememberInventory: (report) => cleaner.rememberInventory(report),
-        rememberPartial: (partial) => cleaner.rememberPartial(partial),
-        topicResources,
-        accountStorage,
-        push,
-        span: (name, attrs, run) => ctx.runtime.span(name, attrs, run),
-        scanTimeoutMs,
-        staleAfterMs: options?.scanStaleMs,
-        throttleMs: options?.scanThrottleMs,
-      });
-      /* The cleaning job as a one-row collection `storage.clean`: the job GET /api/host/storage/clean returns. */
-      function publishClean(job: StorageCleanJob, client?: string) { push.send('storage.clean', { op: 'replace', items: [job] }, client); }
-      ctx.effect(() => cleaner.dispose());
-      ctx.effect(() => scanner.dispose());
-      ctx.on('topic.purged', () => scanner.invalidate());
-      ctx.on('push.connected', ({ id }) => {
-        const current = cleaner.status();
-        if (current) publishClean(current, id);
-      });
-      ctx.effect(entry.op({
-        name: 'host.storage', about: '按需只读盘点宿主占用：磁盘占比、缓存与暂存、主题数据（按主题和目录列出可清理量）、备份快照、成员账号目录（按账号列出可清理的缓存、日志和会话历史）、插件数据、数据库和其他数据。',
-        http: ['GET', '/api/host/storage'], agent: true,
-        run: () => scanner.runToCompletion(),
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_scan_status',
-        about: '读取当前内存中的存储空间渐进盘点快照（集合 storage.scan 的全量条目）；尚未盘点或已失效时返回空数组。',
-        http: ['GET', '/api/host/storage/scan'],
-        run: () => scanner.items(),
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_scan',
-        about: '启动或复用渐进式存储盘点并立即返回当前快照条目；未传 refresh 时若存在 10 分钟内的完整内存快照则直接返回，否则在后台渐进扫描并经资源集合 storage.scan 增量推送。',
-        input: object({ refresh: { type: 'boolean' } }),
-        http: ['POST', '/api/host/storage/scan'],
-        run: ({ refresh }) => scanner.start({ refresh }),
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_scan_cancel',
-        about: '中止当前进行中的渐进式存储盘点，保留已盘点出的分区、账号与主题结果。',
-        http: ['POST', '/api/host/storage/scan/cancel'],
-        run: () => scanner.cancel(),
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_clean',
-        about: '提交宿主后台存储清理任务并立即返回任务快照。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accounts 清理所选成员账号目录里的缓存、日志或会话历史。同一时间只运行一个清理任务，实际删除在后台逐单元复查版本后异步执行，进度经单行集合 storage.clean 推送。',
-        input: object({
-          area: { type: 'string', enum: [...managedKinds] },
-          revision: { type: 'string' },
-          topics: { type: 'array', items: object({
-            topicId: { type: 'string' },
-            category: { type: 'string', enum: [...storageCategories] },
-            revision: { type: 'string' },
-          }, ['topicId', 'category', 'revision']) },
-          topicId: { type: 'string' },
-          items: { type: 'array', items: object({
-            resource: { type: 'string' },
-            version: { type: 'string' },
-          }, ['resource', 'version']) },
-          backups: { type: 'array', items: object({
-            name: { type: 'string' },
-            version: { type: 'string' },
-          }, ['name', 'version']) },
-          accounts: { type: 'array', items: object({
-            accountId: { type: 'string' },
-            items: { type: 'array', items: object({
-              path: { type: 'string' },
-              version: { type: 'string' },
-            }, ['path', 'version']) },
-          }, ['accountId', 'items']) },
-        }),
-        http: ['POST', '/api/host/storage/clean'],
-        run({ area, revision, topics: picked, topicId, items, backups, accounts }) {
-          return cleaner.start({
-            area: area as ManagedStorageKind | undefined,
-            revision,
-            topics: picked,
-            topicId,
-            items,
-            backups,
-            accounts,
-          });
-        },
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_clean_status',
-        about: '查询当前或最近一次后台存储清理任务的状态、已清理与剩余量。',
-        http: ['GET', '/api/host/storage/clean'],
-        run: () => ({ job: cleaner.status() }),
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_clean_cancel',
-        about: '请求中止当前进行中的后台存储清理任务（完成当前清理单元后停止）。',
-        http: ['POST', '/api/host/storage/clean/cancel'],
-        run: () => ({ job: cleaner.cancel() }),
-      }));
-
-      const readWhitelist = () => {
-        const value = config.get<unknown>('settings', TOPIC_WHITELIST);
-        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
-      };
-      ctx.effect(entry.op({
-        name: 'host.storage_whitelist',
-        about: '读取主题根目录保留白名单：返回只读的宿主与插件系统记录（system，含来源与说明）以及全局自定义白名单（entries）。',
-        http: ['GET', '/api/host/storage/whitelist'],
-        run: async () => ({
-          system: await topicResources()?.systemRecords() ?? [],
-          entries: readWhitelist(),
-        }),
-      }));
-      ctx.effect(entry.op({
-        name: 'host.storage_whitelist_set',
-        about: '保存全局自定义保留白名单（对每个主题根目录的 other 生效）。每项是文件或目录名称，支持精确名称和简单 * 前后缀通配（如 .venv-*、*.local）。',
-        input: object({ entries: { type: 'array', items: { type: 'string' } } }, ['entries']),
-        http: ['PUT', '/api/host/storage/whitelist'],
-        async run({ entries }) {
-          const list = [...new Set(entries.map((entry) => entry.trim()))];
-          const invalid = list.find((entry) => !whitelistEntryValid(entry));
-          if (invalid !== undefined) {
-            throw new HttpError(400, `白名单项无效：${JSON.stringify(invalid)}（不能为空，不能含 /、\\ 或 ..，* 只能出现在开头或结尾）`);
-          }
-          config.set('settings', TOPIC_WHITELIST, list);
-          scanner.invalidate();
-          return {
-            system: await topicResources()?.systemRecords() ?? [],
-            entries: list,
-          };
-        },
-      }));
-      ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
-        key: TOPIC_WHITELIST, kind: 'list', default: [], hidden: true,
-        label: { default: '主题根目录保留白名单', translations: { zh: '主题根目录保留白名单', en: 'Topic root retention whitelist' } },
-        description: { default: '存储盘点清理主题根目录 other 时忽略的文件或目录名称；支持简单 * 前后缀通配。在「存储空间 → 白名单」里管理。', translations: { zh: '存储盘点清理主题根目录 other 时忽略的文件或目录名称；支持简单 * 前后缀通配。在「存储空间 → 白名单」里管理。', en: 'File or folder names ignored by storage cleanup at each topic root (other); simple * prefix/suffix globs are allowed. Managed in Storage → Whitelist.' } },
-      }] }));
       ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
         key: CACHE_DAYS, kind: 'number', default: 7, minimum: 0, maximum: 365, unit: 'days', presets: [0, 1, 3, 7, 14, 30, 90], section: 'storage',
         label: { default: '缓存闲置保留', translations: { zh: '缓存闲置保留', en: 'Cache idle retention' } },

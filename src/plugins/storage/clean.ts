@@ -1,12 +1,6 @@
-import type { AccountStorageEntry, StorageCategory, TopicCleanupEntry } from '../sdk/contracts.ts';
-import type { Services } from '../runtime/runtime.ts';
-import { HttpError } from './entry.ts';
-import type { Home } from './home.ts';
-import { ljoin, ltext, type LText } from './i18n.ts';
-import type { Notices } from './notices.ts';
-import { cleanBackups, topicCleanupPreview, type BackupSnapshot, type Reclaimable, type StorageReport, type TopicStorageRow } from './storage-inventory.ts';
-import type { Topic } from './types.ts';
-import { errorText, log, newId } from './util.ts';
+import { errorText, HttpError, ljoin, log, ltext, newId } from 'hostlet/sdk';
+import type { AccountStorageEntry, Home, LText, Notices, Reclaimable, Services, StorageCategory, Topic, TopicCleanupEntry } from 'hostlet/sdk';
+import { cleanBackups, topicCleanupPreview, type BackupSnapshot, type StorageReport, type TopicStorageRow } from './inventory.ts';
 
 export type ManagedStorageKind = 'tmp' | 'cache' | 'logs';
 export type StorageCleanKind = 'area' | 'topics' | 'topic' | 'backups' | 'accounts';
@@ -45,12 +39,6 @@ export interface StorageCleanInput {
   items?: readonly { resource: string; version: string }[];
   backups?: readonly { name: string; version: string }[];
   accounts?: readonly { accountId: string; items: readonly { path: string; version: string }[] }[];
-}
-
-declare module '../runtime/runtime.ts' {
-  interface Events {
-    'storage.clean.changed': StorageCleanJob;
-  }
 }
 
 type InventoryReport = StorageReport;

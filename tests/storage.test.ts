@@ -5,29 +5,55 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { measureTree } from '../src/core/disk-usage.ts';
 import { openHome } from '../src/core/home.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { startChild } from '../src/core/spawn.ts';
-import { storagePlugin } from '../src/core/storage.ts';
-import type { StorageCleanJob } from '../src/core/storage-clean.ts';
-import { cleanBackups, type storageInventory } from '../src/core/storage-inventory.ts';
-import type { StorageScanItem } from '../src/core/storage-scan.ts';
+import { homePlugin } from '../src/core/storage.ts';
 import { a2aPlugin } from '../src/core/a2a.ts';
-import { configPlugin } from '../src/core/config.ts';
+import { configOwnership, configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
 import { i18nPlugin } from '../src/core/i18n.ts';
 import { instancesPlugin } from '../src/core/instances.ts';
 import { membersPlugin } from '../src/core/members.ts';
 import { messagesPlugin } from '../src/core/messages.ts';
 import { noticesPlugin } from '../src/core/notices.ts';
+import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import { pushPlugin } from '../src/core/push.ts';
 import { storePlugin } from '../src/core/store.ts';
 import { topicsPlugin } from '../src/core/topics.ts';
 import { setLogWriter } from '../src/core/util.ts';
+import { storagePlugin } from '../src/plugins/storage/index.ts';
+import type { StorageCleanJob } from '../src/plugins/storage/clean.ts';
+import { cleanBackups, type storageInventory } from '../src/plugins/storage/inventory.ts';
+import type { StorageScanItem } from '../src/plugins/storage/scan.ts';
 import { isRecordName } from '../src/plugins/works/retention.ts';
 import { Runtime } from '../src/runtime/runtime.ts';
+import type { ExternalPluginContext } from '../src/sdk/index.ts';
 import { testDirectory, testHost, until } from './helpers.ts';
+
+const storageManifestDir = fileURLToPath(new URL('../src/plugins/storage', import.meta.url));
+function storageTestExt(runtime: Runtime): ExternalPluginContext {
+  const { manifest } = readPluginPackage(storageManifestDir);
+  const cfg = configOwnership(runtime.get('config'));
+  cfg.declare({ scope: 'plugin:storage', owner: 'storage', source: 'builtin', fields: manifest?.configuration ?? [] }, 'manifest');
+  return {
+    id: 'storage',
+    dir: storageManifestDir,
+    manifest,
+    config: {
+      get: (key) => cfg.get('plugin:storage', key, { owner: 'storage' }),
+      all: () => cfg.all('plugin:storage', { owner: 'storage' }) as never,
+      set: (key, value) => cfg.set('plugin:storage', key, value, { owner: 'storage' }),
+      declare: (fields) => cfg.declare({ scope: 'plugin:storage', owner: 'storage', fields }),
+      applyOperation: async () => ({ saved: true as const, scope: 'plugin:storage' }),
+    },
+    secrets: { get: (key) => cfg.get('plugin:storage', key, { owner: 'storage', includeSecret: true }) },
+    topic: () => { throw new Error('unused'); },
+    reload: () => {},
+  };
+}
 
 const DAY = 86_400_000;
 const ago = (path: string, ms: number) => {
@@ -797,9 +823,10 @@ test('host.storage logs phase timings, emits spans, times out a stuck single-fli
   const core = [
     storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), i18nPlugin, noticesPlugin(home),
     membersPlugin(home), topicsPlugin(home), messagesPlugin, instancesPlugin(home),
-    storagePlugin(home, { scanTimeoutMs: 80 }),
+    homePlugin(home),
   ];
   for (const plugin of core) await runtime.load(plugin);
+  await runtime.load(storagePlugin(home, storageTestExt(runtime), { scanTimeoutMs: 80 }));
   await runtime.load({
     name: 'storage-scan-fixture',
     start(ctx) {
@@ -937,7 +964,10 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
   };
 
   const events: StorageCleanJob[] = [];
-  const off = t.host.runtime._listen('storage.clean.changed', (job) => events.push(job as StorageCleanJob));
+  const off = t.watchPush('storage.clean', (payload) => {
+    const job = (payload as { items?: StorageCleanJob[] }).items?.[0];
+    if (job) events.push(job);
+  });
   try {
     const started = await fetch(`${t.host.url}/api/host/storage/clean`, json('POST', {
       topics: [
@@ -1060,15 +1090,25 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   assert.deepEqual(saved.entries, ['.venv-*', '*.local', 'foo..bar']);
   assert.deepEqual(saved.system, initialWl.system);
   assert.deepEqual((await getWhitelist()).entries, ['.venv-*', '*.local', 'foo..bar']);
-  const settings = () => JSON.parse(readFileSync(join(t.home, 'settings.json'), 'utf8')) as Record<string, unknown>;
-  assert.deepEqual(settings()['storage.topicWhitelist'], ['.venv-*', '*.local', 'foo..bar']);
+  const pluginSettings = () => JSON.parse(readFileSync(join(t.home, 'plugins', 'storage', 'settings.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(pluginSettings().topicWhitelist, ['.venv-*', '*.local', 'foo..bar']);
+  // Adding a system record name to custom whitelist does not drop or hijack its system attribution.
+  const overlapRes = await put(['.venv-*', '*.local', 'foo..bar', 'plans.json']);
+  assert.equal(overlapRes.status, 200);
+  const overlap = await overlapRes.json() as {
+    system: { name: string; owner: string; ownerTitle?: string; about?: string }[];
+    entries: string[];
+  };
+  assert.equal(overlap.system.find((item) => item.name === 'plans.json')?.owner, 'plans');
+  assert.equal(overlap.system.some((item) => item.owner === 'storage'), false);
+  assert.equal((await put(['.venv-*', '*.local', 'foo..bar'])).status, 200);
   report = await scan();
   assert.deepEqual(row(report, one.id).items.map((item) => item.path), ['drop.log']);
   assert.deepEqual(row(report, two.id).items.map((item) => item.path), ['other.txt']);
   for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'a*b', '*', '**']) {
     assert.equal((await put([bad])).status, 400, `invalid whitelist entry should be rejected: ${JSON.stringify(bad)}`);
   }
-  assert.deepEqual(settings()['storage.topicWhitelist'], ['.venv-*', '*.local', 'foo..bar'], 'invalid saves leave the stored list unchanged');
+  assert.deepEqual(pluginSettings().topicWhitelist, ['.venv-*', '*.local', 'foo..bar'], 'invalid saves leave the stored list unchanged');
   // Direct removal (the cleanup recheck path) also keeps a whitelisted file at its scanned version.
   const resources = t.host.runtime.get('storage.topicResources');
   const stat = lstatSync(join(one.dir, 'keep.local'));
@@ -1088,13 +1128,13 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   assert.ok(row(report, one.id).items.some((item) => item.path === 'foo..bar'));
   assert.ok(row(report, two.id).items.some((item) => item.path === '.venv-b'));
   // The hidden setting is readable for the storage dialog but not writable through the generic config route.
-  const config = await (await fetch(`${url}/api/config?scope=settings&key=storage.topicWhitelist`)).json() as {
+  const config = await (await fetch(`${url}/api/config?scope=plugin:storage&key=topicWhitelist`)).json() as {
     groups: { fields: { hidden?: boolean; value: unknown }[] }[];
   };
   const field = config.groups[0]!.fields[0]!;
   assert.equal(field.hidden, true);
   assert.deepEqual(field.value, ['*.local']);
-  assert.equal((await fetch(`${url}/api/config`, json('PUT', { scope: 'settings', updates: { 'storage.topicWhitelist': [] } }))).status, 403);
+  assert.equal((await fetch(`${url}/api/config`, json('PUT', { scope: 'plugin:storage', updates: { topicWhitelist: [] } }))).status, 403);
   await t.close();
 });
 
@@ -1359,9 +1399,10 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
   const core = [
     storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), i18nPlugin, noticesPlugin(home),
     membersPlugin(home), topicsPlugin(home), messagesPlugin, instancesPlugin(home), a2aPlugin,
-    storagePlugin(home, { scanStaleMs: 90, scanThrottleMs: 10 }),
+    homePlugin(home),
   ];
   for (const plugin of core) await runtime.load(plugin);
+  await runtime.load(storagePlugin(home, storageTestExt(runtime), { scanStaleMs: 90, scanThrottleMs: 10 }));
   const { default: worksPlugin } = await import('../src/plugins/works/index.ts');
   await runtime.load(worksPlugin(home));
   await runtime.finishStart();
@@ -1556,5 +1597,85 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
     await watched.close();
     await unwatched.close();
     await runtime.shutdown(true);
+  }
+});
+
+test('storage runs as a foundation built-in plugin that hot-reloads and supports replace override/restore without losing whitelist', async () => {
+  const t = await testHost();
+  const url = t.host.url;
+  const detail = async () => await (await fetch(`${url}/api/plugins/storage`)).json() as {
+    name: string; core: boolean; foundation?: true; state: string; overrides?: string;
+  };
+  try {
+    const initial = await detail();
+    assert.equal(initial.name, 'storage');
+    assert.equal(initial.core, false);
+    assert.equal(initial.foundation, true);
+    assert.equal(initial.state, 'started');
+    assert.equal(initial.overrides, undefined);
+
+    // Save custom whitelist, hot-reload the built-in plugin, and confirm routes + whitelist survive.
+    assert.equal((await fetch(`${url}/api/host/storage/whitelist`, json('PUT', { entries: ['*.keep'] }))).status, 200);
+    const reloadRes = await fetch(`${url}/api/plugins/storage/reload`, { method: 'POST' });
+    assert.equal(reloadRes.status, 200);
+    assert.equal((await detail()).state, 'started');
+    const afterReload = await (await fetch(`${url}/api/host/storage/whitelist`)).json() as { entries: string[] };
+    assert.deepEqual(afterReload.entries, ['*.keep']);
+    assert.equal((await inventory(url)).checkedAt > 0, true);
+
+    // Override with a local directory package (`replace: true`), verify override marker + behavior, then restore builtin.
+    const overrideDir = testDirectory('storage-override-');
+    writeFileSync(join(overrideDir, 'plugin.yaml'), [
+      'pluginId: storage',
+      'foundation: true',
+      'name: 存储空间（覆盖测试）',
+      'configuration:',
+      '  - key: topicWhitelist',
+      '    kind: list',
+      '    default: []',
+      '    hidden: true',
+    ].join('\n'));
+    writeFileSync(join(overrideDir, 'index.ts'), [
+      "import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';",
+      'export default function (_home: Home, ext: ExternalPluginContext): Plugin {',
+      '  return {',
+      '    name: ext.id,',
+      '    start(ctx) {',
+      "      ctx.effect(ctx.get('entry').op({",
+      "        name: 'host.storage_whitelist', about: 'override fixture', http: ['GET', '/api/host/storage/whitelist'],",
+      "        run: () => ({ system: [], entries: ext.config.get('topicWhitelist') ?? [], overridden: true }),",
+      '      }));',
+      '    },',
+      '  };',
+      '}',
+    ].join('\n'));
+    const installRes = await fetch(`${url}/api/plugins/install`, json('POST', {
+      source: { kind: 'local-directory', path: overrideDir },
+      replace: true,
+    }));
+    assert.equal(installRes.status, 200);
+    const overridden = await detail();
+    assert.equal(overridden.overrides, 'builtin');
+    assert.equal(overridden.foundation, true);
+    assert.equal(overridden.state, 'started');
+    const overrideWl = await (await fetch(`${url}/api/host/storage/whitelist`)).json() as { entries: string[]; overridden?: boolean };
+    assert.equal(overrideWl.overridden, true);
+    assert.deepEqual(overrideWl.entries, ['*.keep']);
+
+    const restoreRes = await fetch(`${url}/api/plugins/storage`, { method: 'DELETE' });
+    assert.equal(restoreRes.status, 200);
+    const restored = await detail();
+    assert.equal(restored.overrides, undefined);
+    assert.equal(restored.foundation, true);
+    assert.equal(restored.state, 'started');
+    const restoredWl = await (await fetch(`${url}/api/host/storage/whitelist`)).json() as {
+      system: { name: string }[]; entries: string[]; overridden?: boolean;
+    };
+    assert.equal(restoredWl.overridden, undefined);
+    assert.deepEqual(restoredWl.entries, ['*.keep']);
+    assert.ok(restoredWl.system.some((item) => item.name === 'topic.json'));
+    assert.equal((await inventory(url)).checkedAt > 0, true);
+  } finally {
+    await t.close();
   }
 });

@@ -1530,9 +1530,9 @@ test('resource.changed reports registration, writes, removal, cleanup and a rena
   await until(() => t.a2a.live(topic.id)[0]?.dispatchedAt !== undefined, 'the host to take the opening file snapshot');
   const cleanJob = await entry.invoke('host.storage_clean', { topics: [{ topicId: topic.id, category: 'file', revision }] }) as { id: string };
   let cleanDone = false;
-  const offClean = t.host.runtime._listen('storage.clean.changed', (event) => {
-    const job = event as { id: string; status: string };
-    if (job.id === cleanJob.id && job.status === 'done') cleanDone = true;
+  const offClean = t.watchPush('storage.clean', (event) => {
+    const job = (event as { items?: { id: string; status: string }[] }).items?.[0];
+    if (job?.id === cleanJob.id && job.status === 'done') cleanDone = true;
   });
   try {
     const current = await entry.invoke('host.storage_clean_status', {}) as { job: { id: string; status: string } | null };

@@ -495,8 +495,9 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.equal(field('settings', 'host.lang')?.section, 'general');
   assert.equal(field('settings', 'storage.cacheIdleDays')?.section, 'storage');
   assert.equal(field('settings', 'storage.logKeepDays')?.section, 'storage');
+  assert.equal(field('plugin:storage', 'topicWhitelist')?.hidden, true);
 
-  for (const id of ['background', 'signals', 'schedule', 'plans', 'recovery', 'handoff', 'works', 'fts-tree', 'skills', 'console', 'adapter-acp', 'ops']) {
+  for (const id of ['background', 'signals', 'schedule', 'plans', 'recovery', 'handoff', 'works', 'fts-tree', 'skills', 'console', 'adapter-acp', 'ops', 'storage']) {
     const source = readFileSync(new URL(`../src/plugins/${id}/plugin.yaml`, import.meta.url), 'utf8');
     assert.doesNotMatch(source, /^\s*t:/m, `${id} has no stale t: translation key`);
   }

@@ -9,7 +9,7 @@ import { Worker } from 'node:worker_threads';
 import { topicPathResource } from '../src/core/resource.ts';
 import { measureEntry } from '../src/core/disk-usage.ts';
 import { openStorage } from '../src/core/storage.ts';
-import { backupSnapshots, cleanBackups, type BackupSnapshot } from '../src/core/storage-inventory.ts';
+import { backupSnapshots, cleanBackups, type BackupSnapshot } from '../src/plugins/storage/inventory.ts';
 import { accountUsage, cleanAccount } from '../src/plugins/keys/account-storage.ts';
 import type { AccountStorageItem } from '../src/sdk/contracts.ts';
 import { cleanupCandidates, removeVerifiedTarget } from '../src/plugins/works/retention.ts';

@@ -2296,7 +2296,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
       'a2a.autoAllow', 'instances.keepAlive', 'instances.idleMinutes', 'instances.max',
       'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars', 'topics.locateFollow',
       'owner.name', 'owner.handle',
-      'storage.cacheIdleDays', 'storage.logKeepDays', 'storage.topicWhitelist',
+      'storage.cacheIdleDays', 'storage.logKeepDays',
       'host.lang', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
       'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire',
     ]);

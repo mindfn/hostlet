@@ -953,9 +953,9 @@ test('storage cleanup never scans artifacts even across shared topics, while ret
   assert.equal(clean.status, 200);
   const cleanJob = await clean.json() as { id: string };
   let cleanDone = false;
-  const offClean = t.host.runtime._listen('storage.clean.changed', (event) => {
-    const job = event as { id: string; status: string };
-    if (job.id === cleanJob.id && job.status === 'done') cleanDone = true;
+  const offClean = t.watchPush('storage.clean', (event) => {
+    const job = (event as { items?: { id: string; status: string }[] }).items?.[0];
+    if (job?.id === cleanJob.id && job.status === 'done') cleanDone = true;
   });
   try {
     const current = await (await fetch(t.host.url + '/api/host/storage/clean')).json() as { job: { id: string; status: string } | null };
