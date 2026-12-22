@@ -2488,6 +2488,23 @@ test('topic PDL uses the shared vocabulary and resolves row templates without mu
     '/api/topics/top_here/view/files/artifacts%2Fpreview.html');
 });
 
+test('the JSON client preserves interrupted success bodies, empty 204s and HTTP error handling', async () => {
+  const { run } = consoleNav();
+  run(`
+    const interrupted = new TypeError('body interrupted');
+    let reply = { ok: true, status: 200, json: async () => { throw interrupted; } };
+    globalThis.fetch = async () => reply;
+    const read = () => hlRequest('GET', '/api/console/themes', {});
+    const redirects = [];
+    location.replace = path => redirects.push(path);
+  `);
+  assert.equal(await run('read().catch(e => e === interrupted)'), true);
+  assert.equal(await run('reply.status = 204; read().then(JSON.stringify)'), '{}');
+  assert.equal(await run('reply.ok = false; reply.status = 503; read().catch(e => e.status)'), 503);
+  assert.equal(await run("reply.status = 401; reply.json = async () => ({ redirect: '/' }); read().catch(e => e.status)"), 401);
+  assert.equal(run("redirects.join()"), '/');
+});
+
 test('the built-in theme colors share the live layout and a different component pack reloads after saving', async () => {
   const { load, run } = consoleNav();
   load('pdl/engine/pdl-doc.js');

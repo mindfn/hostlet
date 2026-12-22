@@ -28,7 +28,8 @@ if (typeof THEME_DOCS !== 'undefined') {
   THEME_DOCS = {
     read: function () {
       return hlFetch('GET', '/api/console/themes').then(function (r) {
-        if (r && r.themes) return r.themes;
+        // Only an explicit empty record authorizes migration from this browser.
+        if (r?.themes !== null) return r?.themes ?? null;
         const local = store.get('pdl-themes-v1', null);
         if (!local || typeof local.active !== 'string' || !Array.isArray(local.customs)) return null;
         const customs = local.customs.filter(function (c) { return c && c.id && c.name && c.base && c.full && !c.full.place; });
@@ -44,16 +45,27 @@ if (typeof THEME_DOCS !== 'undefined') {
   };
 }
 const HL_DEFAULT_PACK_META = { id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true };
+async function hlThemeJson(path) {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(path + ' HTTP ' + response.status);
+  return response.json();
+}
 THEME_PACKS = {
-  read: function (id) {
+  read: async function (id) {
     if (!id || id === 'default') {
-      return Promise.all([fetch('/theme/tokens.json').then(function (r) { return r.json(); }), fetch('/theme/theme.json').then(function (r) { return r.json(); })])
-        .then(function (r) { return Object.assign({}, HL_DEFAULT_PACK_META, { uses: [], components: {}, assets: {}, i18n: r[1].i18n, pdl: Object.assign({}, r[0], r[1].pdl) }); });
+      const [tokens, theme] = await Promise.all([hlThemeJson('/theme/tokens.json'), hlThemeJson('/theme/theme.json')]);
+      if (!tokens?.sysThemes?.length || !tokens.tokens || !theme?.pdl?.layout?.tree || !theme.pdl.views) {
+        throw new Error('Incomplete built-in theme');
+      }
+      return { ...HL_DEFAULT_PACK_META, uses: [], components: {}, assets: {}, i18n: theme.i18n, pdl: { ...tokens, ...theme.pdl } };
     }
-    return hlFetch('GET', '/api/console/theme-packs/' + encodeURIComponent(id));
+    const pack = await hlFetch('GET', '/api/console/theme-packs/' + encodeURIComponent(id));
+    if (!pack?.pdl || !pack.components || !pack.i18n) throw new Error('Incomplete theme pack ' + id);
+    return pack;
   },
-  list: function () {
-    return hlFetch('GET', '/api/console/theme-packs').catch(function () { return [HL_DEFAULT_PACK_META]; });
+  list: async function () {
+    const list = await hlFetch('GET', '/api/console/theme-packs').catch(() => null);
+    return Array.isArray(list) ? list : [HL_DEFAULT_PACK_META];
   },
   install: function (file) {
     return file.arrayBuffer().then(function (buf) {
@@ -87,17 +99,17 @@ THEME_PACKS = {
 };
 A.hlRefreshShell = function () { location.reload(); };
 let hlMentionSyntax;
-onStart('data', hlLoadShared);
+onStart('data', hlLoadShared, { required: true });
 onStart('data', function () {
   return import('/sdk-browser/mentions.mjs').then(function (syntax) { hlMentionSyntax = syntax; });
 });
 onStart('boot', function () {
   applyThemeVals();
   applyAssets();
+  openAddress(location.hash.slice(1), hlTakeViewerQuote());
   hlListen();
   if (typeof hlInstallShell === 'function') hlInstallShell().catch(hlFail);
-  openAddress(location.hash.slice(1), hlTakeViewerQuote());
-});
+}, { required: true });
 /* Everything that can be referred to has an address, and it is what the address bar shows after `#`:
      chat-<topic>              a topic
      chat-<topic>/<message>    a message in it

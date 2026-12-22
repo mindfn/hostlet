@@ -155,8 +155,19 @@ const PDL_SYS_THEMES = [];   /* 系统主题描述由当前主题的数据登记
 function pdlPackThemes() { return THEME_SRC.packs().map(function (t) { return { id: 'pack:' + t.id, name: t.name, src: t.src, skin: 'default', palette: t.id }; }); }
 /* 主题文档放在哪：应用登记 THEME_DOCS = { read() → Promise<主题|null>, write(主题) }（宿主保存，清缓存也还在）；没登记时存在浏览器里。启动时先读回来（theme 阶段：最先，读完主题文档再读主题包） */
 let THEME_DOCS = null, THEMES_HELD = null, THEMES_WRITE = Promise.resolve();
-function pdlThemes() { return (THEME_DOCS ? THEMES_HELD && pdlClone(THEMES_HELD) : store.get('pdl-themes-v1', null)) || { active: PDL_SYS_THEMES[0].id, customs: [] }; }   /* 每次给一份副本（和读存储一样）：改了要 pdlThemesSave 才算数 */
-function pdlThemesSave(t) { if (THEME_DOCS) { const j = JSON.stringify(t); if (j === JSON.stringify(pdlThemes())) return; THEMES_HELD = JSON.parse(j); THEMES_WRITE = Promise.resolve(THEME_DOCS.write(t)); }   /* 没变就不写宿主（启动时的整理多半什么都没改） */ else store.set('pdl-themes-v1', t); }
+function pdlThemes({ stored = false } = {}) {
+  const t = (THEME_DOCS ? THEMES_HELD && pdlClone(THEMES_HELD) : store.get('pdl-themes-v1', null)) || { active: PDL_SYS_THEMES[0].id, customs: [] };
+  /* 只在本页使用的副本上回落。原选择留给下次启动，也避免在错误的基线上编辑派生文档。 */
+  if (!stored && PACK_FAILED && pdlActivePack(t) === PACK_FAILED) t.active = PDL_SYS_THEMES[0].id;
+  return t;
+}
+function pdlThemesSave(t) {
+  if (!THEME_DOCS) { store.set('pdl-themes-v1', t); return; }
+  const j = JSON.stringify(t);
+  if (j === JSON.stringify(pdlThemes({ stored: true }))) return;
+  THEMES_HELD = JSON.parse(j);
+  THEMES_WRITE = Promise.resolve(THEME_DOCS.write(t));
+}
 /* 主题包（spec 主题包）：所有主题都是主题包，一套加载规则。包在两处：内置的随代码发布（只读），导入的由后端解开、按主题 id 存成目录；后端两处一起列出（builtin 标出内置）。
    应用登记 THEME_PACKS = { list() → Promise<[{ id, name, version, contractVersion, builtin }]>,
    read(id) → Promise<包：pdl、uses 用到的组件包代码 components、文案 i18n、素材 assets（地址）>, install(文件) → Promise<{ id } | { custom: 自定义主题 }>,
@@ -164,10 +175,13 @@ function pdlThemesSave(t) { if (THEME_DOCS) { const j = JSON.stringify(t); if (j
    启动时先读内置的底包 default，当前主题是别的包再读它盖在上面（依次是它用到的组件包、文案、素材、pdl；同 id 盖过底包，缺的回落底包）；当前主题的包读不到就只用底包。
    底包在主题页里就是系统主题（它的几套配色），不另列一行。
    同一包内切换外观时同步当前文档；换包时等选择存好，再重新启动页面以加载组件。 */
-let THEME_PACKS = null, PACK_LIST = [], PACK_LOADED = null;
+let THEME_PACKS = null, PACK_LIST = [], PACK_LOADED = null, PACK_FAILED = null;
 const PACK_BASE = 'default';
 function pdlThemePacks() { return PACK_LIST.map(function (p) { return { id: 'pkg:' + p.id, name: p.name, src: p.version, skin: 'default', palette: defaultPalette(), theme: p.id, builtin: !!p.builtin }; }); }
-function pdlActivePack(t) { const x = t.customs.find(function (c) { return c.id === t.active; }) || pdlSysTheme(t.active) || {}; return PACK_LIST.some(function (p) { return p.id === x.theme; }) ? x.theme : null; }
+function pdlActivePack(t) {
+  const id = t.customs.find(c => c.id === t.active)?.theme || (t.active.startsWith('pkg:') ? t.active.slice(4) : null);
+  return id === PACK_BASE ? null : id;
+}
 function pdlPackApply(p) {
   const add = function (tag, text) { const el = document.createElement(tag); el.textContent = text; document.head.appendChild(el); };
   Object.keys(p.components).forEach(function (u) { p.components[u].css.forEach(function (x) { add('style', x); }); p.components[u].js.forEach(function (x) { add('script', x); }); });
@@ -175,40 +189,47 @@ function pdlPackApply(p) {
   Object.assign(ASSETS, p.assets);
   pdlThemeLoad(pdlReadThemeNames(p.pdl), { id: p.id, name: p.name, version: p.version, contractVersion: p.contractVersion }); pdlBaseTake();
 }
-function pdlPackBoot() {
-  return THEME_PACKS.list().then(function (list) {
-    PACK_LIST = list.filter(function (p) { return p.id !== PACK_BASE; });
-    return THEME_PACKS.read(PACK_BASE).then(pdlPackApply).then(function () {
-      const id = pdlActivePack(pdlThemes()); if (!id) return;
-      return THEME_PACKS.read(id).then(function (p) { pdlPackApply(p); PACK_LOADED = id; }, function () { /* 当前主题的包不在了：只用底包 */ });
-    });
-  });
+async function pdlPackBoot() {
+  PACK_LIST = (await THEME_PACKS.list()).filter(p => p.id !== PACK_BASE);
+  pdlPackApply(await THEME_PACKS.read(PACK_BASE));
+  const id = pdlActivePack(pdlThemes({ stored: true }));
+  if (!id) return;
+  /* 只在应用覆盖包前回落。已开始登记组件和视图时，不能把半成品当作底包继续启动。 */
+  const pack = PACK_LIST.some(p => p.id === id) && await THEME_PACKS.read(id).catch(() => null);
+  if (!pack) { PACK_FAILED = id; return; }
+  pdlPackApply(pack);
+  PACK_LOADED = id;
 }
 function pdlThemeGo(t) {
+  PACK_FAILED = null;
   pdlThemesSave(t);
   if (pdlThemeSync()) render(true);
 }
 function pdlThemesRefresh(next) {
   const normalized = next || null;
   if (JSON.stringify(normalized) === JSON.stringify(THEMES_HELD)) return false;
+  if (normalized?.active !== THEMES_HELD?.active) PACK_FAILED = null;
   THEMES_HELD = normalized ? pdlClone(normalized) : null;
   if (pdlThemeSync()) render(true);
   return true;
 }
 function pdlPacksRefresh(list, changedId) {
   PACK_LIST = (list || []).filter(function (p) { return p.id !== PACK_BASE; });
+  if (PACK_FAILED && changedId === PACK_FAILED && PACK_LIST.some(p => p.id === changedId)) {
+    PACK_FAILED = null;
+    if (!pdlThemeSync()) return;
+  }
   if (PACK_LOADED && (PACK_LOADED === changedId || !PACK_LIST.some(function (p) { return p.id === PACK_LOADED; }))) {
-    const t = pdlThemes();
-    if (!PACK_LIST.some(function (p) { return p.id === PACK_LOADED; }) && pdlActivePack(t) === PACK_LOADED) {
-      t.active = PDL_SYS_THEMES[0].id;
-      pdlThemesSave(t);
-    }
+    /* 卸载时由宿主更新选择。仅凭清单里缺一项不能改写用户偏好。 */
     THEMES_WRITE.then(function () { location.reload(); });
     return;
   }
   render(true);
 }
-onStart('theme', function () { if (!THEME_DOCS) return pdlPackBoot(); return THEME_DOCS.read().then(function (t) { THEMES_HELD = t; return pdlPackBoot(); }); });
+onStart('theme', async function () {
+  if (THEME_DOCS) THEMES_HELD = await THEME_DOCS.read();
+  await pdlPackBoot();
+}, { required: true });
 function pdlSysTheme(id) { return PDL_SYS_THEMES.concat(pdlPackThemes(), pdlThemePacks()).find(function (x) { return x.id === id; }) || null; }   /* 只读主题：系统主题 + 主题插件带来的主题 + 装好的主题包 */
 /* 当前主题的名字（主题页、主题计算器标题都用它） */
 function pdlRoName(d) { return d.name || pdlText(BUILTIN_PALETTES.find(function (p) { return p.id === d.palette; })?.name) || tc('pdlDoc.sysName', d.n); }
@@ -221,8 +242,10 @@ function pdlArchive() { return store.get('pdl-archive-v1', []) || []; }
 /* 启动：每个自定义主题的基线版本落后就升级；失败 → 那份文档存档（出现在 主题 › 入口布局 里，选中就重试），它原来是当前主题就退回系统主题 1。
    系统主题不用升级：它就是基线 */
 function pdlDocBoot() {
+  if (PACK_FAILED) return pdlThemeSync();
   const t = pdlThemes(), keep = [];
   t.customs.forEach(function (c) {
+    if ((c.theme || PACK_BASE) !== (PACK_LOADED || PACK_BASE)) { keep.push(c); return; }
     if (!c.base || !c.full || c.full.place) { if (c.id === t.active) t.active = PDL_SYS_THEMES[0].id; return; }   /* 旧格式（按插槽存键列表）：作废 */
     if (pdlBaseSame(c.base)) { keep.push(c); return; }   /* 主题变了（换了版本，或者同一版里删了内置节点）才升级 */
     try {
@@ -279,7 +302,7 @@ function pdlThemeUndoCopy(id) {
   const t = pdlThemes(), c = t.customs.find(function (x) { return x.id === id; }); if (!c) return;
   t.customs = t.customs.filter(function (x) { return x.id !== id; }); t.active = c.from || PDL_SYS_THEMES[0].id; S.pdlCopied = null; pdlThemeGo(t);
 }
-A.pdlThemeUse = function (d) { const t = pdlThemes(); if (t.active === d.id) return; t.active = d.id; pdlThemeGo(t); };
+A.pdlThemeUse = function (d) { const t = pdlThemes(); if (t.active === d.id && !PACK_FAILED) return; t.active = d.id; pdlThemeGo(t); };
 A.pdlThemeDup = function (d) {   /* 复制为新主题（系统主题也能复制） */
   const t = pdlThemes(), src = t.customs.find(function (x) { return x.id === d.id; }), sys = pdlSysTheme(d.id);
   const c = { id: 'c' + Date.now(), name: pdlUniqueName(t, src ? src.name : pdlRoName(sys || PDL_SYS_THEMES[0])), skin: src ? src.skin : sys ? sys.skin : 'default', palette: src ? src.palette : sys ? sys.palette : defaultPalette(), theme: (src || sys || {}).theme, full: src ? pdlClone(src.full) : {}, base: src ? pdlClone(src.base) : pdlBaseNew() };
@@ -288,10 +311,10 @@ A.pdlThemeDup = function (d) {   /* 复制为新主题（系统主题也能复�
 /* 自定义主题：改名（只有自定义主题能改名）、删除（能撤回：回到列表里原来的位置，正在用的话再用回它） */
 ENT.theme = {
   coll: function () { return pdlThemes().customs; }, inlineEdit: 'theme', title: function () { return tc('common.rename'); },
-  rename: function (c, v) { const t = pdlThemes(), x = t.customs.find(function (y) { return y.id === c.id; }); if (x) { x.name = pdlUniqueName(t, v, x.id); pdlThemesSave(t); } },
+  rename: function (c, v) { const t = pdlThemes({ stored: true }), x = t.customs.find(function (y) { return y.id === c.id; }); if (x) { x.name = pdlUniqueName(t, v, x.id); pdlThemesSave(t); } },
   undo: true, undoText: function (op, c) { return tc('pdlDoc.themeDropped', c.name); },
   remove: function (c) {
-    const t = pdlThemes(), i = t.customs.findIndex(function (x) { return x.id === c.id; }), was = t.active;
+    const t = pdlThemes({ stored: true }), i = t.customs.findIndex(function (x) { return x.id === c.id; }), was = t.active;
     t.customs.splice(i, 1);
     if (t.active === c.id) t.active = PDL_SYS_THEMES[0].id;
     pdlThemesSave(t); pdlThemeSync();
@@ -343,7 +366,7 @@ function pdlThemePackWhy(o) {
   return '';
 }
 function pdlThemeAdd(o) {
-  const t = pdlThemes();
+  const t = pdlThemes({ stored: true });
   const base = PACK_LIST.some(function (p) { return p.id === o.extends; }) ? o.extends : undefined;
   const c = { id: 'c' + Date.now(), name: pdlUniqueName(t, o.name ? String(o.name) : pdlRoName(PDL_SYS_THEMES[0])), skin: o.pdl.skin || 'default', palette: o.pdl.palette, theme: base,
     full: pdlReadThemeNames(pdlClone(o.pdl.doc)), base: pdlReadThemeNames(pdlClone(o.pdl.base)) };
@@ -360,7 +383,7 @@ A.pdlThemeImport = function () {
   } });
 };
 /* 恢复默认 = 切回系统主题 1（自定义主题留在列表里） */
-onStart('doc', pdlDocBoot);
+onStart('doc', pdlDocBoot, { required: true });
 
 /* 存档的布局：选中就用当前基线重新合并一次；成功就成为当前布局，仍失败就留在列表里并标出原因 */
 A.pdlArchiveApply = function (d) {
