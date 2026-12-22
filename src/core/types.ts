@@ -14,7 +14,9 @@ const record = { type: 'object' } as const;
 /** A channel identity. Only members backed by an adapter have an instance. */
 export const memberSchema = object({
   id: stringValue, kind: { type: 'string', enum: ['agent', 'person', 'plugin'] }, name: stringValue, handle: stringValue,
-  adapter: stringValue, options: record, key: stringValue,
+  adapter: stringValue,
+  options: { ...record, description: '非敏感的客户端设置：宿主只存储、回显并原样交给适配器，不解析；凭据走 key，敏感环境变量走 env' },
+  key: stringValue,
   env: { type: 'object', additionalProperties: stringValue },
   color: { ...object({ primary: stringValue }, ['primary']), type: ['string', 'object'] },
   avatarPath: stringValue, enabled: booleanValue,
@@ -477,11 +479,6 @@ export interface Adapter {
   /** The client product's own mark, a console asset path (`/clients/claude.svg`). Absent: places that show the client use its initial. */
   icon?: string;
   detect?(): Promise<{ installed: boolean; version?: string; note?: string }>;
-  /**
-   * Local, probe-free field declarations for this adapter's member options (kinds and visibility).
-   * Reused by `options()` and read by the host to classify stored option keys without external probes.
-   */
-  optionFields?: readonly ConfigField[] | (() => readonly ConfigField[]);
   /** What can be chosen for a member. Answers may be remembered for a while; `fresh` asks the client again, which also shows whether it can be used at all. */
   options?(fresh?: boolean, key?: ApiKey, env?: NodeJS.ProcessEnv): Promise<ConfigField[]>;
   /** The command line that starts this client (`kimi acp`). A member may state another (a path, a wrapper). Absent: the client is not a command. */

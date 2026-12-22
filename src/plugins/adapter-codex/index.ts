@@ -645,13 +645,6 @@ const CODEX_STATIC_OPTIONS: readonly ConfigField[] = [
   { key: 'sandbox', label: '沙箱', kind: 'select', default: 'workspace-write', options: [{ value: 'read-only', label: '只读' }, { value: 'workspace-write', label: '可写项目目录' }, { value: 'danger-full-access', label: '不限制' }] },
 ];
 
-const CODEX_LOCAL_OPTION_FIELDS: readonly ConfigField[] = [
-  { key: 'model', label: '模型', kind: 'string', default: '' },
-  contextWindowOption(true),
-  ...modelControls([], false).fields,
-  ...CODEX_STATIC_OPTIONS,
-];
-
 export const codexAdapter: Adapter = {
   title: 'Codex',
   memberTemplate: { name: 'Dex', color: { primary: '#123C34' }, avatarPath: '/avatars/codex.svg', options: { handoffAt: 0.85 } },
@@ -701,7 +694,6 @@ export const codexAdapter: Adapter = {
       return sessions;
     }, { command: commandLine(options.command, COMMAND), env });
   },
-  optionFields: CODEX_LOCAL_OPTION_FIELDS,
   async options(fresh, key, env): Promise<ConfigField[]> {
     const [catalog, keyFields]: [ModelCatalog & { error?: string }, ConfigField[]] = await Promise.all([
       modelCatalog(fresh, key, env).catch(() => ({

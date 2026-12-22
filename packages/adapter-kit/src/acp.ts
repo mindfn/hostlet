@@ -90,8 +90,6 @@ export interface AcpClient {
   keys?: { protocols: ApiKey['protocol'][]; value?(id: string): string; contextWindow?: boolean };
   /** Optional context sizes from the local client's model catalog, keyed by its actual model option values. */
   modelWindows?(env?: NodeJS.ProcessEnv): Promise<ReadonlyMap<string, number | undefined>>;
-  /** Optional local field declarations beyond `command`/`model`/`contextWindow` (e.g. client-known ACP configOptions). */
-  optionFields?: readonly ConfigField[];
 }
 
 const CLIENT_INFO = { name: 'hostlet', version: '0.1.0' };
@@ -847,18 +845,10 @@ export function acpAdapter(host: AcpHost, client: AcpClient): Adapter {
       default: false,
     },
   ];
-  const localOptionFields: readonly ConfigField[] = fixedCommand
-    ? [
-        { key: 'model', label: '模型', kind: 'string', default: '' },
-        contextWindowOption(client.keys?.contextWindow === true),
-        ...(client.optionFields ?? []),
-      ]
-    : genericOptionFields;
   return {
     title: client.title,
     memberTemplate: client.memberTemplate,
     icon: client.icon,
-    optionFields: localOptionFields,
     ...(fixedCommand ? { detect: () => detectCommand(fixedCommand, host) } : {}),
     // ACP lists a client's models only in the answer to session/new, so this opens a throwaway session.
     ...(fixedCommand ? { command: commandText([client.command, ...client.args]) } : { requiresCommand: true }),

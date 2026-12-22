@@ -6819,7 +6819,7 @@ async function hlMemberEditSave(popup) {
       const next = hlMemberBaseOptions(edit, edit.adapter, key);
       configFields.forEach(function (field) {
         if (field.key === 'env') return; // This control writes member.env separately from the adapter's options.
-        if (field.readonly || field.kind === 'operation' || field.visibility === 'private') { delete next[field.key]; return; }
+        if (field.readonly || field.kind === 'operation') { delete next[field.key]; return; }
         const value = values[field.key];
         if (field.kind === 'secret') {
           if (value !== '' && value != null) next[field.key] = value;
@@ -6867,7 +6867,7 @@ async function hlMemberEditSave(popup) {
       let contextWindowUpdated = false;
       configFields.forEach(function (field) {
         if (field.key === 'env') return;
-        if (field.readonly || field.kind === 'operation' || field.visibility === 'private') return;
+        if (field.readonly || field.kind === 'operation') return;
         const value = values[field.key];
         if (field.kind === 'secret') {
           if (value !== '' && value != null) optionsPatch[field.key] = value;

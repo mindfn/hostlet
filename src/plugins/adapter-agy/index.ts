@@ -107,7 +107,6 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
       }],
     },
     inputExcludesCache: true,
-    optionFields: [{ key: 'thought_level', label: '思考强度', kind: 'select', default: '' }],
     sessionFailure: agySessionFailure,
     quota: createAgyQuota(home.storage.temporary),
     systemPromptMeta: agySystemPromptMeta,

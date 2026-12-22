@@ -9,7 +9,6 @@ import { cleanupPreview, fileVersion, measureEntry } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
-import { membersInternal } from './members.ts';
 import { object, type Schema } from './ops.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
@@ -348,7 +347,6 @@ export function homePlugin(home: Home): Plugin {
       const config = configOwnership(ctx.get('config'));
       const entry = ctx.get('entry');
       const instances = ctx.get('instances');
-      const members = ctx.get('members');
       const topics = ctx.get('topics');
       const notices = ctx.get('notices');
 
@@ -401,15 +399,14 @@ export function homePlugin(home: Home): Plugin {
         name: 'host.status', about: '宿主代码根目录和运行模式、数据、主题、暂存、缓存、日志和配置文件的路径（paths），以及当前的轮转和保留期限（retention）。成员调的还有它自己的配置、会话、实例、适配器能力和所在主题。',
         output: hostStatusOutput, sdk: true,
         http: ['GET', '/api/host/status'], agent: true,
-        async run(_args, { topicId, member }) {
+        run(_args, { topicId, member }) {
           const paths = currentPaths();
           const retention = storage.retention();
           if (!member || !topicId) return { paths, retention };
           const instance = instances.list().find((i) => i.topicId === topicId && i.memberId === member.id);
           const adapter = instances.adapters().find((a) => a.name === member.adapter)?.adapter;
-          const options = await membersInternal(members).publicOptions(member.adapter, member.options, member.key ?? '');
           return {
-            you: { name: member.name, handle: `@${member.handle}`, adapter: member.adapter, options, session: instances.session(topicId, member.id) ?? null, instance: instance ?? null },
+            you: { name: member.name, handle: `@${member.handle}`, adapter: member.adapter, options: member.options, session: instances.session(topicId, member.id) ?? null, instance: instance ?? null },
             yourAdapter: adapter ? { title: adapter.title, changesApply: adapter.applies, canAppendToRunningTurn: instance?.canAppend ?? null } : null,
             topic: topics.get(topicId),
             paths, retention,
