@@ -129,6 +129,9 @@ export function toolsPlugin(home: Home): Plugin {
             return registered && allowed(topicId, registered);
           });
         },
+        reservedServers() {
+          return [...new Set([...names(), ...ctx.runtime.list().flatMap((plugin) => plugin.mcpServers ?? [])])];
+        },
         servers(topicId) {
           const ops = declared();
           return names(ops).flatMap((server) => {

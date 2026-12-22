@@ -137,16 +137,6 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       const gaveUpQuery = db.prepare('SELECT 1 FROM recovery_gave_up WHERE turn_id = ? AND reply_id = ?');
       const recordGiveUp = db.prepare('INSERT OR IGNORE INTO recovery_gave_up (turn_id, reply_id) VALUES (?, ?)');
       const gaveUp = (replyId: string, turnId: string) => !!gaveUpQuery.get(turnId, replyId);
-      ctx.provide('recovery', {
-        waiting: (replyId, turnId) => (pending.get(replyId) ?? candidates.get(replyId))?.turnId === turnId,
-        gaveUp,
-        withdraw(replyId, turnId) {
-          const item = pending.get(replyId) ?? candidates.get(replyId);
-          if (item?.turnId !== turnId) return;
-          forget(replyId, true);
-          abandon(item);
-        },
-      });
       const status = (viewerId = OWNER_ID) => {
         const visible = messages.forMember(viewerId);
         return {
@@ -204,12 +194,17 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       };
       const hasQueuedRetry = (topicId: string, replyId: string, turnId: string) =>
         a2a.queuedRetries(topicId, OWNER_ID).some((retry) => retry.replyId === replyId && retry.turnId === turnId);
-      const abandon = ({ topicId, memberId, replyId, turnId }: Failure) => {
+      const abandon = ({ topicId, replyId, turnId }: Failure) => {
         const retrying = a2a.live(topicId).some((turn) => turn.messageId === replyId && turn.turnId !== turnId);
-        if (retrying || hasQueuedRetry(topicId, replyId, turnId) || !recordGiveUp.run(turnId, replyId).changes) return;
-        queueMicrotask(() => { if (!stopped) ctx.runtime.emit('recovery.gaveUp', { topicId, memberId, replyId, turnId }); });
+        if (retrying || hasQueuedRetry(topicId, replyId, turnId)) return;
+        recordGiveUp.run(turnId, replyId);
       };
-      const current = (item: Failure) => failedReply(item.replyId)?.turnId === item.turnId && !gaveUp(item.replyId, item.turnId);
+      /* Like a person who retries after the network is back: only a failure that is still the latest attempt of its reply
+         and still owes work. Work handed to someone else has been settled in the channel, so nothing is owed for it. */
+      const owingTurns = (topicId: string, memberId: string) => new Set(a2a.pending({ topicId, memberId })
+        .map(({ messageId }) => a2a.failedAttempt(topicId, memberId, messageId)?.id));
+      const owes = ({ topicId, memberId, turnId }: Failure) => owingTurns(topicId, memberId).has(turnId);
+      const current = (item: Failure) => failedReply(item.replyId)?.turnId === item.turnId && !gaveUp(item.replyId, item.turnId) && owes(item);
       const action = (key: string, path: string, body?: Record<string, unknown>): NoticeAction => {
         const labelI18n = ltext(id + '.' + key);
         return { label: i18n.render(labelI18n), labelI18n, method: 'POST', path, ...(body ? { body } : {}) };
@@ -474,6 +469,17 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         }
       });
       ctx.on('turn.retryQueued', ({ replyId }) => forget(replyId, false));
+      // Work settled elsewhere (handed to another member) leaves the waiting list as soon as the channel says so.
+      ctx.on('channel.updated', ({ topicId }) => {
+        const owing = new Map<string, Set<string | undefined>>();
+        const owed = ({ memberId, turnId }: Failure) => {
+          let turns = owing.get(memberId);
+          if (!turns) owing.set(memberId, turns = owingTurns(topicId, memberId));
+          return turns.has(turnId);
+        };
+        const settled = [...candidates.values(), ...pending.values()].filter((item) => item.topicId === topicId && !owed(item));
+        for (const item of settled) forget(item.replyId, true, true);
+      });
       ctx.on('turn.started', ({ turn }) => forget(turn.messageId, false));
       ctx.on('message.deleted', ({ id: replyId }) => forget(replyId, true, true));
       ctx.on('message.appended', ({ message }) => {

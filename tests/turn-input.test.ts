@@ -269,12 +269,11 @@ test('background lookup starts at the last displayed visible message, directed l
   assert.ok(!text.includes(omitted.id));
 });
 
-test('terminal markers survive empty replies, use the same budget as rendered and never imply outstanding work', async (test) => {
+test('terminal markers survive empty replies and never imply outstanding work', async (test) => {
   const { t, topic, ann, bob, owner, say, turn } = await scene();
   test.after(() => t.close());
   const raw = say({ from: { kind: 'member', id: bob.id }, content: '' });
   const ask = say({ from: owner, content: 'follow up', to: [ann.id], replyTo: raw.id });
-  const measure = t.host.runtime.get('turnBlocks')(topic.id, ann, ask.visibility, 1);
   for (const [status, reason, label, english] of [
     ['failed', 'quota exceeded', '（失败：quota exceeded）', '(failed: quota exceeded)'],
     ['failed', null, '（失败）', '(failed)'],
@@ -283,14 +282,8 @@ test('terminal markers survive empty replies, use the same budget as rendered an
     const parent: Message = { ...raw, terminal: { status, reason } };
     const input = { topicId: topic.id, turnId: 'outcome', member: ann, trigger: ask, messages: [ask, parent],
       addressed: [ask.id], append: false, trees: [{ anchor: ask.id, ids: [ask.id, parent.id] }] };
-    for (const kind of ['anchor', 'related'] as const) {
-      assert.equal(measure(parent, kind) - measure(raw, kind), [...label].length + 1);
-    }
     const direct = await turn({ messages: [parent], addressed: [parent] });
     assert.ok(direct.includes(label), direct);
-    // Failed requests also have a different relationship line. Measure the whole displayed request.
-    const block = direct.slice(direct.indexOf('①'), direct.indexOf(label) + label.length);
-    assert.equal(measure(parent, 'request'), [...block].length + 2);
     for (const full of [new Set<string>(), new Set([raw.id])]) {
       const text = (await runTurnInit(t.host.runtime, { ...input, full })).input.join('\n');
       assert.ok(text.includes(label), text);

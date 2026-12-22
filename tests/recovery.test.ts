@@ -19,6 +19,18 @@ import { networkReachable, parseEndpoints } from '../src/plugins/recovery/probe.
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
+/** What recovery keeps about a failure, read from its own records: nothing else in the host asks it. */
+type RecoveryHost = { home: string; host: { runtime: { get(name: 'store'): { db: { prepare(sql: string): { get(...args: string[]): unknown } } } } } };
+const recoveryWaiting = (t: RecoveryHost, replyId: string, turnId: string) => {
+  const file = join(t.home, 'plugins', 'recovery', 'pending.json');
+  if (!existsSync(file)) return false;
+  const saved = JSON.parse(readFileSync(file, 'utf8')) as { items?: { replyId: string; turnId: string }[]; candidates?: { replyId: string; turnId: string }[] };
+  return [...saved.items ?? [], ...saved.candidates ?? []].some((item) => item.replyId === replyId && item.turnId === turnId);
+};
+const recoveryGaveUp = (t: RecoveryHost, replyId: string, turnId: string) =>
+  !!t.host.runtime.get('store').db.prepare('SELECT 1 FROM recovery_gave_up WHERE turn_id = ? AND reply_id = ?').get(turnId, replyId);
+
+
 // Probes take the proxy from the environment they are given; keep the developer's real proxy out of the host tests.
 const proxyVars = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'];
 for (const name of proxyVars) delete process.env[name];
@@ -190,7 +202,7 @@ async function reply(t: Host, calls: Call[], topicId: string, member: Member, ou
   return { messageId, turnId };
 }
 
-test('plans observe the exact attempt waiting for network recovery and leave unclassified failures for manual handling', async (ctx) => {
+test('plans see a failure waiting for the network as a failure, and its retry as progress', async (ctx) => {
   let reachable = false;
   const { t, calls } = await fixture({ probe: async () => reachable, backoffMs: [10_000] });
   ctx.after(() => t.close());
@@ -208,7 +220,9 @@ test('plans observe the exact attempt waiting for network recovery and leave unc
   await until(() => calls.length === 1, 'the plan to reach its member');
   finish(calls[0]!, 'failed');
   await until(() => !!notice(t, 'recovery.outage'), 'the network outage to be confirmed');
-  assert.deepEqual((await plan(first)).activity, { kind: 'recovering', reason: 'recovery' });
+  // Plans do not know recovery: a failed attempt is a failure, as it would be for a person, until it is retried.
+  assert.equal((await plan(first)).activity?.kind, 'blocked');
+  assert.equal((await plan(first)).activity?.reason, 'failure');
   assert.equal(notice(t, 'plans.item:' + first), undefined);
   reachable = true;
   await api(t, 'POST', '/api/recovery/probe');
@@ -223,13 +237,12 @@ test('plans observe the exact attempt waiting for network recovery and leave unc
   const secondReplyId = t.a2a.live(home.id)[0]!.messageId;
   emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: 'provider quota exceeded' });
   // The network answers, so this failure is not recovery's: it stays with the member-health notice for the owner.
-  await until(() => !t.host.runtime.get('recovery').waiting(secondReplyId, input.turnId), 'the reachable probe to release the failure');
+  await until(() => !recoveryWaiting(t, secondReplyId, input.turnId), 'the reachable probe to release the failure');
   for (let tries = 0; (await plan(second)).activity?.kind !== 'blocked'; tries++) {
     if (tries > 300) throw new Error('timed out waiting for the failure to appear as blocked');
     await sleep(10);
   }
   assert.deepEqual((await plan(second)).activity, { kind: 'blocked', reason: 'failure', detail: 'provider quota exceeded' });
-  assert.notEqual((await plan(first)).activity?.kind, 'recovering', 'the recovered assignment is no longer waiting for the network');
   const failCard = notice(t, failKey(secondReplyId));
   assert.ok(failCard, 'the failure notifies the inbox through member health');
   assert.equal(failCard.open, 'chat-' + home.id + '/' + secondReplyId);
@@ -251,10 +264,10 @@ test('a reachable probe leaves failures to member health: no automatic retry, no
   assert.deepEqual(await entry.invoke('recovery.status', {}, credential), { outage: false, lastProbeAt: null, nextProbeAt: null, items: [] });
   await assert.rejects(entry.invoke('recovery.probe', {}, credential), { status: 403 });
   assert.equal(signals.length, 1, 'concurrent failures share one probe');
-  assert.ok(t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'the failure waits for the probe');
+  assert.ok(recoveryWaiting(t, first.messageId, first.turnId), 'the failure waits for the probe');
   checked.resolve(true);
-  await until(() => !t.host.runtime.get('recovery').waiting(second.messageId, second.turnId), 'the reachable probe to release both');
-  assert.equal(t.host.runtime.get('recovery').gaveUp(first.messageId, first.turnId), true);
+  await until(() => !recoveryWaiting(t, second.messageId, second.turnId), 'the reachable probe to release both');
+  assert.equal(recoveryGaveUp(t, first.messageId, first.turnId), true);
   assert.deepEqual((await status(t)).items, []);
   assert.equal(notice(t, 'recovery.outage'), undefined);
   await sleep(40);
@@ -456,7 +469,7 @@ test('every failure gets one member-health notice that clears on retry, queue, d
     return { call: calls[start]!, messageId: live.messageId, turnId: live.turnId };
   };
   const released = (replyId: string, turnId: string) =>
-    until(() => !t.host.runtime.get('recovery').waiting(replyId, turnId), 'the reachable probe to release the failure');
+    until(() => !recoveryWaiting(t, replyId, turnId), 'the reachable probe to release the failure');
 
   // 1. Any failure -> one notice grouped by member, with jump, pause and retry; no recovery card when the network is up.
   const emptyTurn = await startTurn(topic.id, ann);
@@ -711,7 +724,7 @@ test('new floor progress cancels outage recovery, while unrelated or non-progres
   calls.find((call) => call.input.turnId === quietTurn.turnId)!.emit({ type: 'turn_end', turn: quietTurn.turnId, outcome: 'completed' });
   await until(() => !t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to settle');
   await sleep(40);
-  assert.equal(t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId), true, 'an empty reply does not cancel the wait');
+  assert.equal(recoveryWaiting(t, quiet.messageId, quiet.turnId), true, 'an empty reply does not cancel the wait');
   t.messages.publish({ topicId: quietTopic.id, from: owner, content: 'handled', replyTo: quiet.root.id });
   await untilStatus(t, (value) => !value.items.some((item) => item.replyId === quiet.messageId), 'owner progress to cancel the quiet wait');
 
@@ -723,7 +736,7 @@ test('new floor progress cancels outage recovery, while unrelated or non-progres
   await untilStatus(t, (value) => value.items.some((item) => item.replyId === network.messageId), 'network failure to enter outage recovery');
   t.messages.publish({ topicId: networkTopic.id, from: owner, content: 'handled in the floor', replyTo: network.root.id });
   await untilStatus(t, (value) => !value.items.some((item) => item.replyId === network.messageId), 'floor progress to prune outage pending');
-  assert.equal(t.host.runtime.get('recovery').gaveUp(network.messageId, network.turnId), true);
+  assert.equal(recoveryGaveUp(t, network.messageId, network.turnId), true);
   reachable = true;
   await api(t, 'POST', '/api/recovery/probe');
   await sleep(80);
@@ -775,7 +788,7 @@ test('afterSeq ignores floor messages predating an in-place second failure', asy
   await until(() => calls.length === 2, 'the in-place retry to start');
   const secondTurnId = calls[1]!.input.turnId;
   failTurn(calls[1]!, 'second quota failure');
-  await until(() => t.host.runtime.get('recovery').waiting(first.messageId, secondTurnId), 'second failure to wait for the network');
+  await until(() => recoveryWaiting(t, first.messageId, secondTurnId), 'second failure to wait for the network');
   assert.equal((await status(t)).items.length, 1, 'the older human message does not block the second failure');
 });
 
@@ -922,4 +935,174 @@ test('recovery pushes its GET /api/recovery status directly without forwarding r
   assert.equal(clearedSnapshot.outage, false);
   assert.deepEqual(clearedSnapshot.items, []);
   assert.equal(legacyConsolePushes, 0, 'legacy recovery.changed signal is no longer forwarded to consoles');
+});
+
+test('a plan handed over from a failed turn settles only its assignment; the rest is retried alone, also after a reload', async (ctx) => {
+  let online = false;
+  const { t, calls } = await fixture({ probe: async () => online, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Work' });
+  const source = t.messages.publish({ topicId: home.id, from: owner, content: 'Where the plan came from' });
+  t.a2a.hold(true);
+  const { id: planId } = await api<{ id: string }>(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Plan work', message: source.id });
+  await api(t, 'POST', '/api/plans/' + planId + '/start', { topic: home.id, member: ann.id });
+  const other = t.a2a.send({ topicId: home.id, from: owner, targets: [ann.id], content: 'OTHER WORK in the same turn' }).message;
+  t.a2a.hold(false);
+  await until(() => calls.length === 1, 'one turn with both');
+  const failed = t.a2a.live(home.id)[0]!;
+  const assignment = failed.delivered.find((id) => id !== other.id)!;
+  assert.deepEqual(new Set(failed.delivered), new Set([assignment, other.id]));
+  assert.notEqual(assignment, source.id, 'the plan was handed over by its own message, not where it came from');
+  finish(calls[0]!, 'failed');
+  await untilStatus(t, (value) => value.items.length === 1, 'the failure to wait in the outage');
+
+  const card = memberNotice(t, ann.id)!;
+  const handoff = (card.groupActions ?? card.actions)!.find((action) => action.path?.endsWith('/handoff'))!;
+  const result = await api<{ handed: string[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+  assert.deepEqual(result.handed, [failed.messageId]);
+  const waiting = () => t.a2a.pending({ topicId: home.id, memberId: ann.id }).map(({ messageId }) => messageId);
+  // The plan's old assignment is settled for Ann; the other work of that turn is not. (Plans may tell her of the move.)
+  assert.ok(!waiting().includes(assignment), 'the plan assignment is settled for Ann');
+  assert.ok(waiting().includes(other.id), 'the other work of the failed turn is still hers');
+  assert.deepEqual((await status(t)).items.map(({ replyId }) => replyId), [failed.messageId], 'the other work still waits');
+
+  await t.host.runtime.reload('recovery');
+  assert.deepEqual((await status(t)).items.map(({ replyId }) => replyId), [failed.messageId], 'and still after a reload');
+  online = true;
+  await api(t, 'POST', '/api/recovery/probe');
+  // Plans may have told Ann of the move in an ordinary turn of her own; the retry is the turn on the failed reply.
+  const retried = () => t.a2a.live(home.id).find((live) => live.memberId === ann.id && live.messageId === failed.messageId);
+  const finished = new Set<string>();
+  await until(() => {
+    for (const live of t.a2a.live(home.id)) {
+      const call = calls.find((one) => one.input.turnId === live.turnId);
+      if (live.memberId === ann.id && live.messageId !== failed.messageId && call && !finished.has(live.turnId)) {
+        finished.add(live.turnId);
+        finish(call, 'completed');
+      }
+    }
+    return !!retried() && calls.some((call) => call.input.turnId === retried()!.turnId);
+  }, 'Ann retries the failed reply');
+  const retry = calls.find((call) => call.input.turnId === retried()!.turnId)!;
+  assert.deepEqual(retried()!.delivered, [other.id]);
+  assert.match(retry.input.text, /OTHER WORK in the same turn/, 'the retry states what is left');
+  assert.doesNotMatch(retry.input.text, /接着刚才中断/, 'a narrowed retry is replayed, not continued');
+  finish(retry, 'completed');
+});
+
+test('a handoff refuses an attempt whose retry is already queued: no second assignment, nothing settled', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'queued' });
+  const failed = await reply(t, calls, topic.id, ann, 'failed');
+  const card = notice(t, failKey(failed.messageId))!;
+  const handoff = card.actions!.find((action) => action.path?.endsWith('/handoff'))!;
+  // Ann is busy here, so a retry of the failed attempt waits in the queue.
+  t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'something else first' });
+  await until(() => calls.length === 2, 'Ann busy');
+  assert.ok('queued' in t.a2a.retry(topic.id, failed.messageId, failed.turnId));
+  const response = await fetch(t.host.url + handoff.path!, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...handoff.body, to: bob.id }) });
+  const result = await response.json() as { handed?: string[]; skipped?: unknown[] };
+  assert.ok(response.status === 409 || (result.handed ?? []).length === 0, JSON.stringify(result));
+  assert.equal(t.messages.page(topic.id).filter((m) => m.from.id === 'member-health' && m.to.includes(bob.id)).length, 0, 'Bob gets nothing');
+  assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).length > 0, 'Ann still owes the work');
+  finish(calls[1]!, 'completed');
+});
+
+const handoffOf = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/handoff'))!;
+const handedTo = (t: Host, topicId: string, memberId: string) =>
+  t.messages.page(topicId).filter((m) => m.from.id === 'member-health' && m.to.includes(memberId)).map((m) => m.content);
+const waitingFor = (t: Host, topicId: string, memberId: string) => t.a2a.pending({ topicId, memberId }).map(({ messageId }) => messageId);
+const liveOf = (t: Host, topicId: string, memberId: string) => t.a2a.live(topicId).find((live) => live.memberId === memberId);
+
+test('a handoff gives only what the failed attempt still owes: a deferred input the next turn took stays with its member', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'deferred' });
+  t.a2a.hold(true);
+  const x = t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'X to hand over' }).message;
+  const y = t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'Y put off' }).message;
+  t.a2a.hold(false);
+  await until(() => calls.length === 1, 'one turn with both');
+  const failed = liveOf(t, topic.id, ann.id)!;
+  assert.deepEqual(failed.delivered, [x.id, y.id]);
+  t.a2a.defer(topic.id, ann.id, [y.id]);
+  finish(calls[0]!, 'failed');
+  await until(() => calls.length === 2, 'the next turn takes Y');
+  assert.deepEqual(liveOf(t, topic.id, ann.id)!.delivered, [y.id]);
+
+  const handoff = handoffOf(notice(t, failKey(failed.messageId))!);
+  const result = await api<{ handed: string[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+  assert.deepEqual(result.handed, [failed.messageId]);
+  const handed = handedTo(t, topic.id, bob.id);
+  assert.equal(handed.length, 1);
+  assert.ok(handed[0]!.includes(x.id) && !handed[0]!.includes(y.id), handed[0]);
+  const waiting = waitingFor(t, topic.id, ann.id);
+  assert.ok(!waiting.includes(x.id), 'X went to Bob');
+  assert.ok(waiting.includes(y.id), 'Y stays with the turn that has it');
+  finish(calls[1]!, 'completed');
+});
+
+test('a handoff skips a failure that no longer owes anything: its input settled, or taken by reading now', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  for (const how of ['settled', 'read now'] as const) {
+    const topic = t.topics.create({ title: how });
+    const failed = await reply(t, calls, topic.id, ann, 'failed');
+    const [input] = waitingFor(t, topic.id, ann.id);
+    const handoff = handoffOf(notice(t, failKey(failed.messageId))!);
+    let taken: ReturnType<typeof liveOf>;
+    if (how === 'settled') assert.equal(t.a2a.markRead(topic.id, ann.id, input), 1);
+    else {
+      const start = calls.length;
+      await t.a2a.readNow(topic.id, ann.id);
+      await until(() => calls.length > start, 'a new reply reads it now');
+      taken = liveOf(t, topic.id, ann.id);
+      assert.deepEqual(taken?.delivered, [input]);
+    }
+    const result = await api<{ handed: string[]; skipped: { replyId: string }[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+    assert.deepEqual(result.handed, [], how);
+    assert.deepEqual(result.skipped.map(({ replyId }) => replyId), [failed.messageId], how);
+    assert.deepEqual(handedTo(t, topic.id, bob.id), [], how + ': Bob gets nothing');
+    if (how === 'settled') assert.deepEqual(waitingFor(t, topic.id, ann.id), []);
+    else {
+      assert.deepEqual(waitingFor(t, topic.id, ann.id), [input], 'the new reply still has it');
+      assert.deepEqual(liveOf(t, topic.id, ann.id), taken);
+      finish(calls.at(-1)!, 'completed');
+    }
+  }
+});
+
+test('an old failure card cannot reassign a plan whose assignment a newer attempt of its member took', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Work' });
+  const source = t.messages.publish({ topicId: home.id, from: owner, content: 'Plan first agreed here' });
+  const { id: planId } = await api<{ id: string }>(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Transfer case', message: source.id });
+  await api(t, 'POST', '/api/plans/' + planId + '/start', { topic: home.id, member: ann.id });
+  await until(() => calls.length === 1, 'the assignment reaches Ann');
+  const [assignment] = liveOf(t, home.id, ann.id)!.delivered;
+  finish(calls[0]!, 'failed');
+  await until(() => !!memberNotice(t, ann.id), 'the failure notice');
+  const handoff = handoffOf(memberNotice(t, ann.id)!);
+  await t.a2a.readNow(home.id, ann.id);
+  await until(() => calls.length === 2, 'a new reply reads the assignment now');
+  assert.ok(liveOf(t, home.id, ann.id)!.delivered.includes(assignment!));
+
+  const result = await api<{ handed: string[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+  assert.deepEqual(result.handed, []);
+  assert.equal((await api<{ assignee?: string }>(t, 'GET', '/api/plans/' + planId)).assignee, ann.id, 'the plan stays with Ann');
+  assert.equal(t.messages.page(home.id).filter((m) => m.to.includes(bob.id)).length, 0, 'Bob gets nothing');
+  assert.ok(waitingFor(t, home.id, ann.id).includes(assignment!), 'the new reply still has the assignment');
+  finish(calls[1]!, 'completed');
 });

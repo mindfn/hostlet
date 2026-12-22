@@ -5,8 +5,8 @@ import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
 import type { EscalationLevel, PatrolStore } from './patrol.ts';
 
-export const activityKinds = ['advancing', 'recovering', 'waiting', 'stalled', 'blocked'] as const;
-export const activityReasons = ['turn', 'unread', 'background', 'retry', 'recovery', 'silent', 'idle', 'unstarted', 'declared', 'external', 'failure', 'unavailable'] as const;
+export const activityKinds = ['advancing', 'waiting', 'stalled', 'blocked'] as const;
+export const activityReasons = ['turn', 'unread', 'background', 'retry', 'silent', 'idle', 'unstarted', 'declared', 'external', 'failure', 'unavailable'] as const;
 export type LaterBucket = 'ready' | 'conditions' | 'parked';
 
 export interface PlanSignals {
@@ -55,8 +55,6 @@ interface Observation {
   answered?: PlanAnswer;
   /** A declared wait whose expected recovery time has arrived. */
   waitDue?: true;
-  /** True when the plan's latest turn ended in failure (the only state affected by recovery.changed). */
-  failedTurn?: true;
 }
 
 type MessageHead = Pick<Message, 'id' | 'seq' | 'from' | 'to' | 'replyTo' | 'thread' | 'content' | 'status' | 'createdAt'>;
@@ -620,7 +618,6 @@ export function planProgress(
   const viewerId = viewer ?? OWNER_ID;
   const a2a = runtime.get('a2a'), topics = runtime.get('topics'), members = runtime.get('members');
   const history = runtime.get('messages').forMember(viewerId);
-  const recovery = ctx.when('recovery');
   const health = ctx.when('memberHealth');
   const background = ctx.when('background');
   const i18n = runtime.get('i18n');
@@ -1031,7 +1028,6 @@ export function planProgress(
       roundKey: string,
       issue: { failedAt: number; reason?: string | null },
       workedAt?: number,
-      failedTurn?: true,
     ): Observation => {
       const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, issue.failedAt, workPrefix);
       const clockBase = curLevel === 0 ? Math.max(issue.failedAt, baselineAt ?? 0) : curLastAt;
@@ -1040,11 +1036,10 @@ export function planProgress(
         ...signals,
         activity: { kind: 'blocked', reason: 'failure', ...(issue.reason ? { detail: issue.reason } : {}) },
       };
-      if (curLevel < 4 && nextAt > now) return { signals: stateSignals, nextAt, roundKey, ...(failedTurn ? { failedTurn } : {}) };
+      if (curLevel < 4 && nextAt > now) return { signals: stateSignals, nextAt, roundKey };
       return {
         signals: stateSignals,
         roundKey,
-        ...(failedTurn ? { failedTurn } : {}),
         ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员回合失败', workedAt),
       };
     };
@@ -1075,15 +1070,12 @@ export function planProgress(
       signals.lastWorkAt = endedAt;
       worked = found;
       if (turn.status === 'failed') {
-        if (recovery?.waiting(turn.replyId, turn.id)) {
-          return { signals: { ...signals, activity: { kind: 'recovering', reason: 'recovery' } }, failedTurn: true };
-        }
-        if (facts.retries.some((retry) => retry.turnId === turn.id)) return { ...advancing('retry'), failedTurn: true };
+        if (facts.retries.some((retry) => retry.turnId === turn.id)) return advancing('retry');
         const issue = health?.status(found.memberId, viewerId).failures.find((one) => one.topicId === topic.id && one.replyId === turn.replyId && one.turnId === turn.id);
-        if (issue) return escalateIssue(`work:${since}:${endedAt}`, issue, endedAt, true);
+        if (issue) return escalateIssue(`work:${since}:${endedAt}`, issue, endedAt);
         const queued = unreadAt > endedAt ? pending(unreadAt) : undefined;
-        if (queued) return { ...queued, failedTurn: true };
-        return { ...blocked('failure', turn.error ?? undefined), failedTurn: true };
+        if (queued) return queued;
+        return blocked('failure', turn.error ?? undefined);
       }
       silent = !!anchor && found.turn.status === 'completed' && !hasContent(found.reply) && found.reply.read.includes(anchor);
     }
@@ -1185,7 +1177,7 @@ export function watchPlanProgress(
   let pending = false, stopped = false, hasInitialized = false;
   const memberSigs = new Map<string, { status: string; name: string }>();
   let memberSigsSeeded = false;
-  const PROGRESS_PLUGINS = new Set(['recovery', 'member-health', 'background']);
+  const PROGRESS_PLUGINS = new Set(['member-health', 'background']);
   const memberSnapshot = (id: string): { status: string; name: string } => {
     const member = members.get(id);
     if (!member) return { status: 'gone', name: '' };
@@ -1467,21 +1459,6 @@ export function watchPlanProgress(
       if (markMemberPlans(id)) shouldSchedule = true;
     }
     if (shouldSchedule) schedule();
-  });
-  ctx.on('recovery.changed', () => {
-    if (!hasInitialized) {
-      markAll();
-      return;
-    }
-    let hit = false;
-    for (const [planId, { plan, obs }] of observations) {
-      if (plan.state !== 'doing') continue;
-      if (obs.failedTurn) {
-        dirtyPlans.add(planId);
-        hit = true;
-      }
-    }
-    if (hit) schedule();
   });
   ctx.on('memberHealth.changed', (event) => {
     if (!hasInitialized) {

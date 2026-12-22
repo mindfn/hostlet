@@ -71,6 +71,8 @@ export interface Plugin {
   core?: boolean;
   /** Capability group IDs declared by this plugin (populated from `plugin.yaml` by the package loader). */
   implements?: readonly string[];
+  /** MCP server names declared in `plugin.yaml` (populated by the package loader); reserved while it is off. */
+  mcpServers?: readonly string[];
   /** Per-topic switch resolved from the package declaration and its installation source. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   start(ctx: Ctx): void | Promise<void>;
@@ -86,6 +88,7 @@ export interface PluginInfo {
   caution?: string;
   core: boolean;
   implements?: string[];
+  mcpServers?: string[];
   topicSwitch?: true;
   topicCap?: { default?: boolean; labels?: string[] };
   state: 'starting' | 'started' | 'failed' | 'stopped';
@@ -639,6 +642,7 @@ export class Runtime {
       ...(entry.plugin.caution ? { caution: entry.plugin.caution } : {}),
       core: entry.plugin.core ?? false,
       ...(entry.plugin.implements?.length ? { implements: [...entry.plugin.implements] } : {}),
+      ...(entry.plugin.mcpServers?.length ? { mcpServers: [...entry.plugin.mcpServers] } : {}),
       ...(!entry.plugin.core && entry.plugin.topicSwitch ? { topicSwitch: true } : {}),
       ...(!entry.plugin.core && typeof entry.plugin.topicSwitch === 'object' ? { topicCap: entry.plugin.topicSwitch } : {}),
       state: entry.state,

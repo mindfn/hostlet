@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  addressRules, ArgsError, createTopicContext, defaultI18n, EXCERPT_MARK, HttpError, measureParts, messageGist, object, Phase, referenceMark,
+  addressRules, ANCHOR_PREVIEW, ArgsError, createTopicContext, defaultI18n, EXCERPT_MARK, HttpError, measureParts, messageGist, object, Phase, referenceMark,
   shorten, visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Lang, Member, Message, Part, PartSourceMetric, Plugin } from 'hostlet/sdk';
@@ -33,7 +33,7 @@ const NO_REPLY_RULE: Record<Lang, string> = {
 };
 
 const DEFAULT_FLOOR_WARN_AT = 25;
-const PREVIEW_LIMIT = 60;
+const PREVIEW_LIMIT = ANCHOR_PREVIEW;
 const DEFAULT_OPENING_BUDGET = 6000;
 const OPENING_HEADS: Record<Lang, Record<Section, string>> = {
   zh: { pickup: '[接手点：你在本主题还挂着的事]', topic: '[你所在的主题]', resume: '[续接：你在本主题的上一段会话]' },
@@ -275,10 +275,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           }],
         }),
       });
-      // Admission and rendering share the exact same message blocks. The host owns ordering and receipts.
+      // The host chooses the messages and owns ordering and receipts; this lays them out.
       const format = (topicId: string, member: Member, turnVisibility: Message['visibility'], bounded: boolean, messages: readonly Message[] = []) => {
         const lang = currentLang(), en = lang === 'en';
-        // Mark only the outcome of this turn. The same text is measured before admission.
+        // Mark only the outcome of this turn.
         const terminal = (m: Message, brief = false) => {
           if (!m.terminal) return '';
           if (m.terminal.status === 'canceled') return en ? '(canceled)' : '（已取消）';
@@ -380,19 +380,6 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         };
         return { said, byPerson, given, reader, expanded, referenceMessage, named, where, anchor, request };
       };
-      ctx.provide('turnBlocks', (topicId, member, scope, count) => {
-        const en = currentLang() === 'en';
-        const sampleTag = count > 1
-          ? (en ? 'outside default scope (kept for next turn if unanswered)' : '触发本轮（默认结清，不可延后）')
-          : '';
-        const { request, anchor } = format(topicId, member, scope, true);
-        return (m, kind, lookup) => {
-          const block = kind === 'request' ? request(m, count - 1, count > 1, '', sampleTag) : anchor(m, kind === 'related');
-          const link = lookup ? 'topic_read(thread=' + lookup + ')\n' : '';
-          // Reserve six spaces per reply. A gap uses the same six characters (a line of ellipsis and depth one).
-          return [...(link + block)].length + 2 + (m.replyTo ? 6 : 0);
-        };
-      });
       ctx.phase(Phase.TURN_CONTEXT, { title: '可选回合线索', group: '每一轮', about: '在消息投影的余量内按完整行补充短线索。', order: 31, mode: 'pipeline', isolate: true });
       ctx.use({
         phase: Phase.TURN_INIT,

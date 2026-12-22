@@ -107,7 +107,7 @@ export default function (ui) {
   function hlPlanDoingBucket(p) {
     if (hlPlanHandler(p) === 'owner') return 'owner';
     if (p.activity?.kind === 'blocked' || p.activity?.kind === 'stalled' || (p.escalation?.level >= 2)) return 'stuck';
-    if (p.activity?.kind === 'advancing' || p.activity?.kind === 'recovering') return 'running';
+    if (p.activity?.kind === 'advancing') return 'running';
     if (p.waiting && p.waiting.check) return 'external';
     return 'member';
   }
@@ -465,7 +465,7 @@ export default function (ui) {
   }
   const openState = function (state) { return state === 'later' || state === 'doing'; };
   const progressSteps = new Set(['noted', 'started', 'done', 'dropped', 'reopened']);
-  const activityLabels = { advancing: 'advancing', recovering: 'recovering', waiting: 'waiting', stalled: 'stalled', blocked: 'blocked' };
+  const activityLabels = { advancing: 'advancing', waiting: 'waiting', stalled: 'stalled', blocked: 'blocked' };
   const activityDetails = { turn: 'workTurn', unread: 'workUnread', background: 'workJob', retry: 'workRetry',
     silent: 'workSilent', unstarted: 'workUnstarted', failure: 'workFailed', unavailable: 'workUnavailable' };
   function hlPlanAttention(p, workDetail, workSummary) {

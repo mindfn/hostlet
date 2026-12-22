@@ -150,6 +150,8 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         ];
       });
       const changed = (change: SkillChange) => ctx.runtime.emit('skills.changed', change);
+      // Whoever says the Skills changed (this plugin, or a plugin that brings its own), what topics can do changed too.
+      ctx.on('skills.changed', () => ctx.runtime.emit('topic.capsChanged', {}));
       const disabledSkills = () => (ext.config.get('disabled') as string[] | undefined) ?? [];
       const setDefaults = (next: Set<string>) => {
         const previous = new Set(disabledSkills());

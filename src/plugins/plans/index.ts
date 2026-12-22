@@ -1788,7 +1788,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       text(list: View[]) {
         const groups = new Map<string, View[]>();
         for (const plan of list) groups.set(plan.topicId, [...(groups.get(plan.topicId) ?? []), plan]);
-        const activity = { advancing: '推进中', recovering: '等待恢复', waiting: '等回应', stalled: '停滞', blocked: '受阻' };
+        const activity = { advancing: '推进中', waiting: '等回应', stalled: '停滞', blocked: '受阻' };
         const describe = (plan: View) => {
           const status = plan.activity;
           return [

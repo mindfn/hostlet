@@ -18,6 +18,8 @@ declare module '../runtime/runtime.ts' {
   interface Events {
     /** The latest member tidy of a topic. Every committed change remains in the tree log. */
     'topic.tidied': { change: TreeChange; gained?: string[]; lost?: string[] };
+    /** A plugin's contribution to what topics can do changed (its sources, its servers). Topics read their caps again. */
+    'topic.capsChanged': Record<string, never>;
   }
 }
 
@@ -170,7 +172,7 @@ export function topicOps(ctx: Ctx): void {
   ctx.on('topic.purged', () => trashPush.sync());
   /* A summary.md edited on disk (not through topics.setSummary) moves the overviews that show it. */
   ctx.on('resource.changed', ({ resource }) => { if (/^res:topic\/[^/]+\/summary\.md$/.test(resource)) aboutPush.sync(); });
-  for (const event of ['plugin.changed', 'config.changed', 'skills.changed', 'mcp.changed'] as const) ctx.on(event, () => capsPush.sync());
+  for (const event of ['plugin.changed', 'config.changed', 'topic.capsChanged'] as const) ctx.on(event, () => capsPush.sync());
   ctx.on('config.changed', ({ scope, key }) => {
     if (scope !== 'settings') return;
     if (!key || key === 'topics.trashKeepDays') trashPush.sync();   /* how long the trash keeps them */

@@ -315,6 +315,11 @@ export interface A2A extends HandoffConsumer {
    * This does not add to a live turn's delivery list. Looking up a message alone does not settle it.
    */
   markRead(topicId: string, memberId: string, messageId?: string | string[]): number;
+  /**
+   * Settle, of these inputs, those that still wait for the member because of this failed attempt (its last attempt with
+   * them, not postponed). The work was handled elsewhere, so no turn is touched. Returns the settled ids.
+   */
+  settleFailed(topicId: string, memberId: string, turnId: string, messageIds: readonly string[]): string[];
   /** The member looked these up in its running turn without answering them. Those still waiting for it, on the same floor
    * and in the turn's visibility, deepen the turn as a hand-over would; they stay waiting. Handled ones do not count. */
   markSeen(topicId: string, memberId: string, messageIds: readonly string[]): void;
@@ -444,9 +449,6 @@ export interface TurnEndContext {
 
 declare module '../runtime/runtime.ts' {
   interface Services {
-    /** Optional synchronous projection of the code-point cost of a message block. */
-    turnBlocks: (topicId: string, member: Member, scope: Message['visibility'], count: number) =>
-      (message: Message, kind: import('./a2a-window.ts').BlockKind, lookup?: string) => number;
     a2a: A2A;
   }
   interface Events {

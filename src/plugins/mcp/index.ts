@@ -81,7 +81,10 @@ export function mcpPlugin(home: Home): Plugin {
       const { sender } = ctx.get('members').register(ctx, { name: '外部 MCP 服务', handle: 'mcp', icon: 'net', color: { primary: '#687889' } });
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
-      const changed = (change: McpChange) => ctx.runtime.emit('mcp.changed', change);
+      const changed = (change: McpChange) => {
+        ctx.runtime.emit('mcp.changed', change);
+        ctx.runtime.emit('topic.capsChanged', {});
+      };
       const secretsFile = home.path('secrets', 'mcp.json');
       const doc = (topic?: Topic, filename = 'mcp.json') => topic ? join(topic.dir, filename) : home.path('plugins', 'mcp', filename);
       const list = (topic?: Topic) => readJson<Saved[]>(doc(topic), []);
@@ -117,8 +120,8 @@ export function mcpPlugin(home: Home): Plugin {
       };
       const activeTopics = new Set(topics.list().map((topic) => topic.id));
       dropSecrets((key) => key.startsWith('topic:') && !activeTopics.has(key.split(':')[1]!));
-      // Reserve the distributed service names even when their registrars are switched off.
-      const platformNames = () => new Set(['hostlet', 'plans', ...(ctx.when('tools')?.servers() ?? []).map((s) => s.server)]);
+      // The platform's server names, including those of plugins switched off, belong to the tools service.
+      const platformNames = () => new Set(ctx.when('tools')?.reservedServers() ?? []);
       const managed = (server: Saved, topic: Topic | undefined, kind: ManagedSource['kind']): ManagedSource =>
         ({ kind, path: doc(topic), topicId: topic?.id, server });
       const choiceDoc = (topic: Topic) => doc(topic, 'mcp-sources.json');

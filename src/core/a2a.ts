@@ -147,6 +147,7 @@ export const a2aPlugin: Plugin = {
       retry: delivery.retry,
       claimInterrupted: delivery.claimInterrupted,
       markRead: delivery.markRead,
+      settleFailed: delivery.settleFailed,
       markSeen: delivery.markSeen,
       defer: delivery.defer,
     };

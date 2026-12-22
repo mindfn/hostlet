@@ -1,5 +1,6 @@
 pluginId: plans
 foundation: true
+mcpServers: [plans]
 console: console/
 name: 规划
 description:

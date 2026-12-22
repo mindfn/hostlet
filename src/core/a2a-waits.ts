@@ -34,6 +34,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   const requests = db.prepare('SELECT DISTINCT source, topic, author FROM a2a_waits WHERE topic = ? AND receipt IS NULL');
   const targets = db.prepare('SELECT * FROM a2a_waits WHERE source = ? ORDER BY rowid');
   const bySender = db.prepare('SELECT * FROM a2a_waits WHERE topic = ? AND member = ? AND author = ? AND receipt IS NULL');
+  const pendingBySender = db.prepare("SELECT * FROM a2a_waits WHERE topic = ? AND member = ? AND author = ? AND receipt IS NULL AND state = 'pending'");
   const bind = db.prepare("UPDATE a2a_waits SET attempt = ? WHERE source = ? AND member = ? AND state = 'pending' AND result IS NULL");
   const claim = db.prepare("UPDATE a2a_waits SET attempt = ?, result = ? WHERE source = ? AND member = ? AND state = 'pending'");
   const finish = db.prepare("UPDATE a2a_waits SET state = ?, result = ? WHERE source = ? AND member = ? AND state = 'pending'");
@@ -59,8 +60,12 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   const related = (message: Message, target: Target) => message.from.kind === 'member' && message.from.id === target.member
     && (message.replyTo === target.source || message.read.includes(target.source) || message.id === target.result
       || (message.status === 'failed' && message.turnId !== null && message.turnId === target.attempt));
+  const relatedTo = (rows: Target[], message: Message) => rows.some((t) => related(message, t));
+  /** Held back from the requester: an answer for a target still pending. A target already settled answers anew as ordinary work. */
   const isResult = (message: Message, to: string) => message.from.kind === 'member'
-    && (bySender.all(message.topicId, message.from.id, to) as Target[]).some((t) => related(message, t));
+    && relatedTo(pendingBySender.all(message.topicId, message.from.id, to) as Target[], message);
+  const inOpenRequest = (message: Message, to: string) => message.from.kind === 'member'
+    && relatedTo(bySender.all(message.topicId, message.from.id, to) as Target[], message);
 
   function recordClaim(message: Message) {
     if (message.turnId || !message.replyTo || !message.read.includes(message.replyTo) || message.from.kind !== 'member') return;
@@ -94,8 +99,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       const result = output && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;
       return { state: result ? 'replied' as const : 'silent' as const, result };
     }
-    const recovery = ctx.when('recovery');
-    if (recovery?.waiting(turn.replyId, turn.id) && !recovery.gaveUp(turn.replyId, turn.id)) return;
+    // A failure is final for the request. Whoever retries it later, a person or a plugin, starts ordinary work.
     return { state: 'aborted' as const, result: null };
   }
 
@@ -111,7 +115,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       ctx.get('store').tx(() => {
         drop.run(source);
         for (const m of history.range(topic, 0)) {
-          if (m.to.includes(author) && rows.some((t) => related(m, t)) && !isResult(m, author))
+          if (m.to.includes(author) && rows.some((t) => related(m, t)) && !inOpenRequest(m, author))
             enqueue.run(topic, m.id, author, m.seq);
         }
       });
@@ -138,7 +142,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     void ops.wake(topic, author);
   }
 
-  // Resolve after turn.ended listeners have reserved cleanup or requested recovery.
+  // Resolve after turn.ended listeners have reserved cleanup or queued a retry.
   const scheduled = new Set<string>();
   function schedule(topic: string) {
     if (scheduled.has(topic) || !ctx.runtime.ready) return;
@@ -154,7 +158,6 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   }
   const refresh = () => { for (const row of open.all()) schedule(row.topic as string); };
   ctx.on('host.started', refresh);
-  ctx.on('recovery.gaveUp', ({ topicId }) => schedule(topicId));
   ctx.on('message.deleted', ({ topicId, id }) => {
     db.prepare('DELETE FROM a2a_waits WHERE receipt = ?').run(id);
     schedule(topicId);

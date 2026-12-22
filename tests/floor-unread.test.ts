@@ -951,7 +951,8 @@ test('an omission notice lets coverage pass over the omitted background', async 
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'omission notice coverage' }).id;
-  t.config.set('settings','a2a.inputBudget',245);
+  // The request and its head fit; the two notes (about twenty code points each) do not.
+  t.config.set('settings','a2a.inputBudget',45);
   const send = (content: string, args: Record<string, unknown> = {}) =>
     t.a2a.send({ topicId, from: owner, targets: [ann.id], content, ...args }).message;
   const turns = () => t.a2a.turns(topicId).filter((turn) => turn.memberId === ann.id).sort((a, b) => a.startedAt - b.startedAt);
@@ -1003,7 +1004,8 @@ test('fifty unread nodes: directed trees come first and only two old parent exce
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'bounded trees' }).id;
-  t.config.set('settings','a2a.inputBudget',1600);
+  // Messages cost what they say, anchors their preview: this leaves no room for the oldest background.
+  t.config.set('settings','a2a.inputBudget',400);
   const note = (content: string, replyTo?: string) => t.messages.publish({ topicId, from: owner, content, replyTo });
   const head = note('OLD_ROOT_SECRET');
   const prior = note('OLD_GRAND', head.id);
