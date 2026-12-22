@@ -20249,6 +20249,7 @@ test('stick-end uses top-down flow with single-writer bottom anchor and stream p
     clientHeight = 380;
     stickEndSync([sc]);
     const afterShrink = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+    anchorScrolled(sc);   // the scroll event the browser fires for the engine's own writes
 
     // User scrolls all the way to top (scrollTop = 0): must anchor on msg_1, NOT { top: true }!
     scrollTop = 0;
@@ -20332,6 +20333,180 @@ test('stick-end uses top-down flow with single-writer bottom anchor and stream p
     afterReenter: 2,
     afterWheelDown: 2,
     afterWheelUp: 3,
+  });
+});
+
+test('unit anchors keep content position across async scrolling, scroll events restore pending shifts, and touch scrolling keeps paging', () => {
+  // iOS momentum scrolling is asynchronous: scrollTop moves before its scroll event arrives, and WebKit often dispatches the scroll
+  // event before the size notification. The unit anchor is a content position, so neither ordering may drop or undo a shift.
+  const { run } = consoleNav();
+  const res = JSON.parse(run(`(() => {
+    let scrollTop = 2000, above = 0;
+    const sc = {
+      id: 'stream', isConnected: true,
+      get scrollHeight() { return 6000 + above; }, clientHeight: 500,
+      get scrollTop() { return scrollTop; },
+      set scrollTop(v) { scrollTop = Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, v)); },
+      classList: { contains: k => k === 'stick-end' || k === 'scroll' },
+      getBoundingClientRect: () => ({ top: 0, bottom: 500 }),
+      contains: n => n === msg,
+      querySelectorAll: () => [msg],
+    };
+    const msg = {
+      dataset: { mid: 'msg_1' }, isConnected: true,
+      parentElement: { dataset: { stream: 'chat' }, hasAttribute: k => k === 'data-stream', parentElement: sc },
+      matches: () => true,
+      getBoundingClientRect() { const top = 2020 + above - scrollTop; return { top, bottom: top + 120, height: 120 }; },
+    };
+    sc.firstElementChild = msg;
+    const view = () => Math.round(msg.getBoundingClientRect().top);
+    ANCHOR.set(sc, anchorTake(sc));   // reading msg_1 at 20px from the top
+    // 1. Momentum moved 100px up before its scroll event; an older page (+3000) lands in that frame.
+    scrollTop = 1900; above = 3000;
+    anchorKeep(sc);
+    const prepend = { st: scrollTop, view: view() };   // shift restored, the user's 100px kept
+    anchorKeep(sc);
+    const again = { st: scrollTop, view: view() };
+    // 2. A row above grows (+500) and the user's scroll event (-50) arrives before the size notification.
+    above = 3500; scrollTop -= 50;
+    anchorScrolled(sc);
+    const scrolled = { st: scrollTop, view: view() };
+    // 3. A residual the engine could not reach (clamped at the top) is not chased by the next user scroll.
+    scrollTop = 0; above = 0;
+    const want = { st: 0, y: 2300, refs: [anchorRef(sc, msg)] };   // needs scrollTop -280
+    anchorApply(sc, want);
+    ANCHOR.set(sc, want);
+    scrollTop = 30;
+    anchorScrolled(sc);
+    const clamped = { st: scrollTop };
+    // 4. Bottom anchors are positions: momentum away from the bottom is not pulled back when content grows.
+    scrollTop = sc.scrollHeight - 500; ANCHOR.set(sc, anchorTake(sc));
+    const bottom = !!ANCHOR.get(sc).bottom;
+    scrollTop -= 300; above += 400;
+    anchorKeep(sc);
+    const leftBottom = { bottom, fromEnd: sc.scrollHeight - 500 - scrollTop };
+    // 5. iOS lands every script write a frame or two late and reports it back in write order; before landing it still reports its own
+    //    momentum position once. Loading an older page writes three times in a row (placeholder, a batch, the rest): neither late report
+    //    may be taken as the user's scroll, or the next write is measured from it and the reading position jumps a whole page.
+    ANCHOR_TOUCH = true;                                   // the last scroll input was a touch
+    above = 0; scrollTop = 2000; ANCHOR_SELF.delete(sc); ANCHOR.set(sc, anchorTake(sc));
+    above = 220; anchorKeep(sc); const A = scrollTop;      // write A (placeholder above) during momentum
+    scrollTop = 1990; anchorScrolled(sc);                  // the momentum position the other side reported before A landed
+    const landing = scrollTop;
+    scrollTop = 1975;                                      // another one (A is waiting behind a long layout task), read by the next measurement first
+    above = 3220; anchorKeep(sc); const B = scrollTop;     // write B (a batch of older rows)
+    scrollTop = A; anchorScrolled(sc);                     // A's echo arrives after B
+    const putBack = scrollTop;
+    above = 3320; anchorKeep(sc); const C = scrollTop;     // write C (the rest)
+    scrollTop = B; anchorScrolled(sc);                     // B's echo after C
+    scrollTop = C; anchorScrolled(sc);                     // C's echo: settled
+    const lateEcho = { landing, putBack, st: scrollTop, view: view() };
+    scrollTop = B; anchorScrolled(sc);                     // later the user scrolls onto B's old value: it is the user's
+    const later = scrollTop;
+    // The user's scrolling on top of the written position is the user's, not a late report.
+    above = 3620; anchorKeep(sc); const D = scrollTop;
+    scrollTop = D - 40; anchorScrolled(sc);
+    const onTop = D - scrollTop;
+    // Wheels, keys and scrollbars never report from before a write: a wheel step as large as the compensation stays the user's.
+    ANCHOR_TOUCH = false;
+    above = 3920; anchorKeep(sc); const E = scrollTop;
+    scrollTop = E - 290; anchorScrolled(sc);
+    const wheel = E - scrollTop;
+    return JSON.stringify({ prepend, again, scrolled, clamped, leftBottom, lateEcho, later, onTop, wheel });
+  })()`));
+  assert.deepEqual(res, {
+    prepend: { st: 4900, view: 120 },
+    again: { st: 4900, view: 120 },
+    scrolled: { st: 5350, view: 170 },
+    clamped: { st: 30 },
+    leftBottom: { bottom: true, fromEnd: 700 },
+    lateEcho: { landing: 2220, putBack: 5220, st: 5320, view: 20 },
+    later: 5220,
+    onTop: 40,
+    wheel: 290,
+  });
+
+  // Touch has no wheel: an upward scroll (drag, momentum, bounce) while the earlier-page control is near asks for the next page.
+  const nav = consoleNav(false);
+  nav.run(`
+    var _scrollHandlers = [];
+    nearView = () => {};
+    const origAdd = document.addEventListener;
+    document.addEventListener = (type, fn, opts) => { if (type === 'scroll') _scrollHandlers.push(fn); if (origAdd) origAdd.call(document, type, fn, opts); };
+  `);
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  const paging = JSON.parse(nav.run(`(() => {
+    let calls = 0;
+    HL.topic = { id: 't1', more: true, earlierPromise: null, messages: [] };
+    hlEarlierLoad = (done) => { calls++; done(); return true; };
+    const earlierEl = { isConnected: true, __near: true, hasAttribute: k => k === 'data-auto', checkVisibility: () => true, closest: () => sc };
+    const sc = { id: 'stream', scrollTop: 500, querySelector: sel => sel === '.hl-earlier' ? earlierEl : null };
+    const fire = (st) => { sc.scrollTop = st; _scrollHandlers.forEach(fn => fn({ target: sc })); return calls; };
+    const first = fire(500), up = fire(420), down = fire(460), bounce = fire(-30);
+    earlierEl.__near = false;
+    const far = fire(-60);
+    return JSON.stringify({ first, up, down, bounce, far });
+  })()`));
+  assert.deepEqual(paging, { first: 0, up: 1, down: 1, bounce: 2, far: 2 });
+});
+
+test('on touch devices stream rows are laid out at their real size before content-visibility may skip them', () => {
+  const css = read('pdl/library/css/stream.css');
+  const row = /\.stream-inner \.stream-list > \.stream-message\[data-mid\^="msg_"\] > \.stream-message-inner \{([^}]*)\}/.exec(css)?.[1] || '';
+  const skip = /\.stream-inner \.stream-list > \.stream-message\[data-mid\^="msg_"\]:not\(\[data-measure\], \[data-scroll-target\]\) > \.stream-message-inner \{([^}]*)\}/.exec(css)?.[1] || '';
+  assert.match(row, /contain-intrinsic-block-size:\s*auto 180px/, 'every row keeps intrinsic-size auto, so the measured height is remembered');
+  assert.match(row, /contain:\s*layout style paint/, 'measuring uses the same containment as an unskipped auto row');
+  assert.doesNotMatch(row, /content-visibility/);
+  assert.match(skip, /content-visibility:\s*auto/, 'rows being measured (touch) or scrolled to are laid out, the rest may be skipped');
+  // Rows still to be drawn (progressive fill) are always older ones above the reader: their placeholder takes no height,
+  // so loading a page changes the height above the reader in whole batches only.
+  assert.match(read('pdl/library/blocks.js'), /heldHtml: function \(\) \{ return '<div class="units-held" data-units-held hidden><\/div>'; \}/);
+
+  // Mouse and trackpad scrolling is restored before paint: no extra layout pass there.
+  const desk = consoleNav(false);
+  desk.run(`var __tm = []; treeMatch = (sel, fn) => __tm.push({ sel, fn }); matchMedia = q => ({ matches: false, addEventListener() {} });`);
+  desk.load('pdl/library/stream.js');
+  assert.equal(desk.run(`String(STREAM_MEASURE === null && !__tm.some(x => x.sel === STREAM_ROW))`), 'true');
+
+  const nav = consoleNav(false);
+  nav.run(`
+    matchMedia = q => ({ matches: q === '(any-pointer: coarse)', addEventListener() {} });
+    var __ro = null, __mo = null, __tm = [], __observed = new Set();
+    ResizeObserver = class { constructor(fn) { if (!__ro) __ro = fn; } observe(el) { __observed.add(el); } unobserve(el) { __observed.delete(el); } disconnect() {} };
+    MutationObserver = class { constructor(fn) { if (!__mo) __mo = fn; } observe() {} disconnect() {} };
+    const raf = [];
+    requestAnimationFrame = fn => { raf.push(fn); return raf.length; };
+    var __flush = () => raf.splice(0).forEach(fn => fn());
+    treeMatch = (sel, fn) => __tm.push({ sel, fn });
+  `);
+  nav.load('pdl/library/stream.js');
+  const out = JSON.parse(nav.run(`(() => {
+    const attrs = new Set();
+    const row = { setAttribute: k => attrs.add(k), removeAttribute: k => attrs.delete(k), hasAttribute: k => attrs.has(k) };
+    const rowReg = __tm.find(x => x.sel === STREAM_ROW);
+    rowReg.fn(row);
+    const inserted = { measuring: row.hasAttribute('data-measure'), observed: __observed.has(row) };
+    __ro([{ target: row, contentRect: { height: 0 } }]);
+    const hidden = row.hasAttribute('data-measure');
+    __ro([{ target: row, contentRect: { height: 640 } }]);
+    const sameFrame = row.hasAttribute('data-measure');
+    __flush();
+    const measured = { measuring: row.hasAttribute('data-measure'), observed: __observed.has(row) };
+    rowReg.fn(row);   // a reused node entering the tree again
+    const reused = row.hasAttribute('data-measure');
+    const text = { nodeType: 3, parentElement: { closest: () => row } };
+    __mo([{ type: 'characterData', target: text }]);
+    const changed = row.hasAttribute('data-measure');
+    __mo([{ type: 'attributes', attributeName: 'data-measure', target: { nodeType: 1, closest: () => row } }]);
+    return JSON.stringify({ inserted, hidden, sameFrame, measured, reused, changed });
+  })()`));
+  assert.deepEqual(out, {
+    inserted: { measuring: true, observed: true },
+    hidden: true,
+    sameFrame: true,
+    measured: { measuring: false, observed: false },
+    reused: false,
+    changed: true,
   });
 });
 
