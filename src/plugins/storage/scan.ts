@@ -93,7 +93,7 @@ interface ActiveRun {
 }
 
 /**
- * Progressive, single-flight storage inventory coordinator backed by a resource-scoped `storage.scan` push collection.
+ * Progressive, single-flight storage inventory coordinator backed by the `storage.scan` push collection.
  * Serves both instant/progressive console scans (`GET/POST /api/host/storage/scan` + cancel) and the blocking full
  * report (`GET /api/host/storage`) through one shared scan pass and in-memory snapshot.
  */
@@ -159,7 +159,6 @@ export function createStorageScanManager(deps: StorageScanDeps) {
   }
 
   const collection = deps.push.collection<StorageScanItem>('storage.scan', {
-    resource: true,
     key: (item) => item.key,
     list: listItems,
   });

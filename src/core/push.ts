@@ -31,13 +31,17 @@ export interface Collection<T> {
   sync(): void;
 }
 
-/** What a collection is built on. `key` names an item (the id `remove` sends) and enables `sync`. */
+/**
+ * What a collection is built on. `key` names an item (the id `remove` sends) and enables `sync`. A collection nobody
+ * takes (see Push.wants) is not read: it sends the whole list again when someone does.
+ */
 export interface CollectionSpec<T> {
   list: () => T[];
-  /** A page-wide resource: sent only to connections that show it (or never subscribed). */
-  resource?: boolean;
   key?: (item: T) => string;
-  /** After `sync` sends a difference: the items it upserted, and the items (as last sent) it removed. */
+  /**
+   * After `sync` sends a difference: the items it upserted, and the items (as last sent) it removed. A collection with
+   * it is read on every sync, taken or not, so that what follows from a change keeps happening.
+   */
   synced?: (diff: { upserted: T[]; removed: T[] }) => void;
 }
 
@@ -79,25 +83,27 @@ export function queryScope(args: Record<string, unknown>): string {
 }
 
 /**
- * What a push is about, for connections that said what they look at (`subscribe`): a topic, or a page-wide resource.
- * A connection whose subscription leaves it out gets `light` instead when given (what its side column needs), else
+ * What a push is about, for connections that said what they look at (`subscribe`): the topic it belongs to. A
+ * connection that does not look at the topic gets `light` instead when given (what its side column needs), else
  * nothing. A connection that never subscribed gets every push whole.
  */
 export interface PushAbout {
   topic?: string;
-  resource?: string;
   light?: unknown;
 }
 
-/** What a connection looks at: the topics open on its page and the page-wide resources it shows. Replaces the last. */
+/**
+ * What a connection takes: the events its page listens to, and the topics open on it. A push whose event is not
+ * listed is not sent there, apart from `push.connected` (how a connection learns its id). Replaces the last.
+ */
 export interface Subscription {
   topics: string[];
-  resources: string[];
+  events: string[];
 }
 
 /**
  * The topic a scope belongs to: the scope itself when it is a topic id, or a query's `id` / `topicId` when that is
- * one. A scope with no topic (a global list, '') belongs to none and is pushed to every connection.
+ * one. A scope with no topic (a global list, '') belongs to none: every connection that takes the event gets it.
  */
 export function scopeTopic(scope: string): string | undefined {
   if (scope.startsWith('top_') && !scope.includes('=')) return scope;
@@ -115,15 +121,17 @@ export interface Push {
   scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }): ScopedCollection<T>;
   /** Send to all consoles, or to one connection identified by push.connected. `about` narrows it (see PushAbout). */
   send(event: string, payload: unknown, client?: string, about?: PushAbout): void;
-  /** A connection says what it looks at; false when it is not connected. */
+  /** A connection says what it takes; false when it is not connected. */
   subscribe(client: string, subscription: Subscription): boolean;
   /**
-   * Whether some connection may show the topic: false only when every connection has subscribed and none of them
-   * looks at it (no connection at all counts as may: tests and tools listen without one).
+   * Whether some connection may take the event (about the topic, when given): false only when every connection has
+   * subscribed and none of them both lists the event and looks at the topic. No connection at all counts as may:
+   * tests and tools listen without one.
    */
-  watched(topic: string): boolean;
+  wants(event: string, topic?: string): boolean;
   forward(event: keyof Events & string): Disposer;
-  connect(res: ServerResponse): void;
+  /** A new connection; `subscription` is what it takes from the start, else it gets everything until it subscribes. */
+  connect(res: ServerResponse, subscription?: Subscription): void;
   /** Associate work with a live browser connection. Replacing it or disconnecting releases it. */
   follow(client: string, key: string, acquire?: () => Disposer): boolean;
 }
@@ -144,7 +152,9 @@ export const pushPlugin: Plugin = {
   name: 'push',
   core: true,
   start(ctx) {
-    type Client = { res: ServerResponse; held: Map<string, Disposer>; sub?: { topics: Set<string>; resources: Set<string> } };
+    type Sub = { topics: Set<string>; events: Set<string> };
+    type Client = { res: ServerResponse; held: Map<string, Disposer>; sub?: Sub };
+    const subOf = ({ topics, events }: Subscription): Sub => ({ topics: new Set(topics), events: new Set(events) });
     const clients = new Map<string, Client>();
     // A transport can end an event stream before Node delivers its close event.
     const write = (res: ServerResponse | undefined, frame: string) => {
@@ -152,10 +162,10 @@ export const pushPlugin: Plugin = {
     };
     const frameOf = (name: string, payload: unknown) => `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
     /* Which form a connection gets: the whole push, its light form, or none. */
-    const formFor = (one: Client, about?: PushAbout): 'whole' | 'light' | 'none' => {
-      if (!about || !one.sub) return 'whole';
-      if (about.resource !== undefined && !one.sub.resources.has(about.resource)) return 'none';
-      if (about.topic !== undefined && !one.sub.topics.has(about.topic)) return about.light === undefined ? 'none' : 'light';
+    const formFor = (one: Client, name: string, about?: PushAbout): 'whole' | 'light' | 'none' => {
+      if (!one.sub || name === 'push.connected') return 'whole';
+      if (!one.sub.events.has(name)) return 'none';
+      if (about?.topic !== undefined && !one.sub.topics.has(about.topic)) return about.light === undefined ? 'none' : 'light';
       return 'whole';
     };
     const send = (name: string, payload: unknown, client?: string, about?: PushAbout) => {
@@ -163,16 +173,18 @@ export const pushPlugin: Plugin = {
       let whole: string | undefined, light: string | undefined;
       const deliver = (one: Client | undefined) => {
         if (!one) return;
-        const form = formFor(one, about);
+        const form = formFor(one, name, about);
         if (form === 'whole') write(one.res, whole ??= frameOf(name, payload));
         else if (form === 'light') write(one.res, light ??= frameOf(name, about!.light));
       };
       if (client !== undefined) deliver(clients.get(client));
       else for (const one of clients.values()) deliver(one);
     };
-    const watched = (topic: string) => {
+    const wants = (event: string, topic?: string) => {
       if (!clients.size) return true;
-      for (const { sub } of clients.values()) if (!sub || sub.topics.has(topic)) return true;
+      for (const { sub } of clients.values()) {
+        if (!sub || (sub.events.has(event) && (topic === undefined || sub.topics.has(topic)))) return true;
+      }
       return false;
     };
     let active = true;
@@ -181,16 +193,17 @@ export const pushPlugin: Plugin = {
       scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live?: () => boolean): ScopedCollection<T>;
     } = {
       send,
-      watched,
-      subscribe(client, { topics, resources }) {
+      wants,
+      subscribe(client, subscription) {
         const one = clients.get(client);
         if (!one) return false;
-        one.sub = { topics: new Set(topics), resources: new Set(resources) };
+        one.sub = subOf(subscription);
         return true;
       },
       collection<T>(name: string, spec: CollectionSpec<T>, live: () => boolean = () => active): Collection<T> {
-        const about = spec.resource ? { resource: name } : undefined;
-        const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client, about);
+        const change = (data: CollectionChange<T>, client?: string) => push.send(name, data, client);
+        /* Nobody takes it: not read, and what was last sent is forgotten, so the next one taken is the whole list. */
+        const untaken = () => !spec.synced && !wants(name);
         const { key } = spec;
         /* With a key: what every console was last sent, by key. Unknown until the first whole list goes out. */
         let sent: Map<string, { json: string; item: T }> | undefined;
@@ -199,6 +212,7 @@ export const pushPlugin: Plugin = {
         const flush = () => {
           queued = false;
           if (!live()) return;
+          if (untaken()) { sent = undefined; return; }
           let items: T[];
           try {
             items = spec.list();
@@ -224,6 +238,7 @@ export const pushPlugin: Plugin = {
           name,
           list: spec.list,
           replace: (client) => {
+            if (client === undefined && untaken()) { sent = undefined; return; }
             const items = spec.list();
             if (key && client === undefined) sent = snapshot(items);
             change({ op: 'replace', items }, client);
@@ -251,11 +266,9 @@ export const pushPlugin: Plugin = {
           const topic = data.scope === undefined ? undefined : scopeTopic(data.scope);
           push.send(name, data, client, topic === undefined ? undefined : { topic });
         };
-        /* A topic no connection looks at is not read again for everyone; its next read (when one opens it) is sent. */
-        const unwatched = (scope: string) => {
-          const topic = scopeTopic(scope);
-          return topic !== undefined && !watched(topic);
-        };
+        /* A scope nobody takes (the event, or the topic it belongs to) is not read again for everyone; its next read
+           (when one opens it) is sent. */
+        const untaken = (scope: string) => !wants(name, scopeTopic(scope));
         /* Per scope: the latest whole list being read for everyone (an older read that returns later is dropped), and
            what was last sent to everyone (the same list is not sent again). Kept for the most recent scopes only. */
         const reading = new Map<string, number>();
@@ -278,7 +291,7 @@ export const pushPlugin: Plugin = {
               if (live()) change({ op: 'replace', scope, items }, client);
               return;
             }
-            if (unwatched(scope)) { reading.delete(scope); remember(scope, undefined); return; }
+            if (untaken(scope)) { reading.delete(scope); remember(scope, undefined); return; }
             const mine = ++readSeq;
             reading.set(scope, mine);
             let items;
@@ -300,7 +313,7 @@ export const pushPlugin: Plugin = {
           remove: (scope, ids) => { if (ids.length) { remember(scope, undefined); change({ op: 'remove', scope, ids }); } },
           async read(scope) {
             const items = await spec.list(scope);
-            if (live() && !reading.has(scope)) remember(scope, JSON.stringify(items));
+            if (live() && !reading.has(scope) && !untaken(scope)) remember(scope, JSON.stringify(items));
             return items;
           },
           sync(only) {
@@ -321,10 +334,10 @@ export const pushPlugin: Plugin = {
         return collection;
       },
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),
-      connect(res) {
+      connect(res, subscription) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         const id = newId('sse'), held = new Map<string, Disposer>();
-        clients.set(id, { res, held });
+        clients.set(id, { res, held, ...(subscription && { sub: subOf(subscription) }) });
         res.once('close', () => {
           clients.delete(id);
           for (const release of held.values()) release();

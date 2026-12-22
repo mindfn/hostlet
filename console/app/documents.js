@@ -49,7 +49,7 @@ function hlDocumentFrameFor(topicId, resource) {
   });
 }
 function hlDocumentListen(event, handler, signal) {
-  plugEvents?.addEventListener(event, function (e) {
+  HL_EVENTS.addEventListener(event, function (e) {
     handler(e.data ? JSON.parse(e.data) : {});
   }, { signal: signal });
 }

@@ -8,9 +8,9 @@ const owner = { kind: 'member', id: 'owner' } as const;
 type Frame = { event: string; data: any };
 
 /* One console connection: its id (push.connected), and the frames it has been sent. */
-async function connect(url: string) {
+async function connect(url: string, query = '') {
   const controller = new AbortController();
-  const response = await fetch(url + '/api/events', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
+  const response = await fetch(url + '/api/events' + query, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
   const frames: Frame[] = [];
   let buffer = '';
@@ -65,10 +65,12 @@ test('a subscribed connection gets the whole push only for its topics, the light
   const narrow = await connect(t.host.url);
   const wide = await connect(t.host.url);
   try {
-    const answer = await subscribe(t.host.url, { client: narrow.id, topics: [open.id], resources: [] });
+    const events = ['message.appended', 'message.changed', 'turn.started', 'turn.stream', 'turn.ended', 'marker'];
+    const answer = await subscribe(t.host.url, { client: narrow.id, topics: [open.id], events });
     assert.deepEqual(await answer.json(), { subscribed: true });
-    assert.equal((await subscribe(t.host.url, { client: 'sse_gone', topics: [], resources: [] }).then((r) => r.json())).subscribed, false);
-    assert.equal((await subscribe(t.host.url, { client: narrow.id, topics: 'x', resources: [] })).status, 400);
+    assert.equal((await subscribe(t.host.url, { client: 'sse_gone', topics: [], events: [] }).then((r) => r.json())).subscribed, false);
+    assert.equal((await subscribe(t.host.url, { client: narrow.id, topics: 'x', events: [] })).status, 400);
+    assert.equal((await subscribe(t.host.url, { client: narrow.id, topics: [] })).status, 400);
 
     const there = t.messages.publish({ topicId: other.id, from: owner, content: 'elsewhere' });
     t.messages.revise(there.id, { content: 'elsewhere, revised', parts: [] });
@@ -104,44 +106,129 @@ test('a subscribed connection gets the whole push only for its topics, the light
   }
 });
 
-test('a page-wide resource reaches only the connections that hold it, and a topic nobody looks at is not read again', async () => {
+test('a subscribed connection gets only the events it lists, sent to all or to it alone; push.connected always arrives', async () => {
+  const t = await testHost();
+  const push = t.host.runtime.get('push');
+  const listed = await connect(t.host.url);
+  const fromUrl = await connect(t.host.url, '?events=marker,test.wanted');
+  const none = await connect(t.host.url, '?events=');
+  const all = await connect(t.host.url);
+  try {
+    /* Connected with an empty list: push.connected still told it its id. */
+    assert.match(none.id, /^sse_/);
+    await subscribe(t.host.url, { client: listed.id, topics: [], events: ['marker', 'test.wanted'] });
+    push.send('test.other', { n: 1 });
+    push.send('test.other', { n: 2 }, listed.id);
+    push.send('test.other', { n: 3 }, fromUrl.id);
+    push.send('test.wanted', { n: 4 }, listed.id);
+    push.send('test.wanted', { n: 5 });
+    push.send('marker', {});
+    push.send('marker', {}, none.id);
+    await listed.until(() => listed.named('marker').length > 0);
+    await fromUrl.until(() => fromUrl.named('marker').length > 0);
+    await all.until(() => all.named('marker').length > 0);
+    assert.deepEqual(listed.named('test.other'), []);
+    assert.deepEqual(listed.named('test.wanted'), [{ n: 4 }, { n: 5 }]);
+    assert.deepEqual(fromUrl.named('test.other'), []);
+    assert.deepEqual(fromUrl.named('test.wanted'), [{ n: 5 }]);
+    assert.deepEqual(all.named('test.other'), [{ n: 1 }]);
+    assert.deepEqual(all.named('test.wanted'), [{ n: 5 }]);
+    /* The marker sent to `none` alone came after everything above: it got nothing of it. */
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(none.frames.map((f) => f.event), ['push.connected']);
+
+    /* Subscribing replaces what the address said. */
+    await subscribe(t.host.url, { client: none.id, topics: [], events: ['test.other'] });
+    push.send('test.other', { n: 6 });
+    await none.until(() => none.named('test.other').length > 0);
+    assert.deepEqual(none.named('test.other'), [{ n: 6 }]);
+  } finally {
+    await listed.close();
+    await fromUrl.close();
+    await none.close();
+    await all.close();
+    await t.close();
+  }
+});
+
+test('what nobody takes is not read: a collection, a scope, and what a read would remember', async () => {
   const t = await testHost();
   const push = t.host.runtime.get('push');
   const shown = t.topics.create({ title: 'Shown' });
   const hidden = t.topics.create({ title: 'Hidden' });
-  const status = push.collection('test.status', { list: () => [{ id: 'one', n: Date.now() }], key: (row) => row.id, resource: true });
+  let statusReads = 0, syncedReads = 0;
+  const status = push.collection('test.status', { list: () => [{ id: 'one', n: ++statusReads }], key: (row) => row.id });
+  const counted: unknown[] = [];
+  const followed = push.collection('test.followed', {
+    list: () => [{ id: 'one', n: ++syncedReads }], key: (row) => row.id, synced: (diff) => counted.push(diff),
+  });
   const reads: string[] = [];
-  const perTopic = push.scoped('test.per_topic', { list: (scope) => { reads.push(scope); return [{ id: scope, at: reads.length }]; } });
+  const perTopic = push.scoped('test.per_topic', { list: (scope) => { reads.push(scope); return [{ id: scope }]; } });
   const a = await connect(t.host.url);
   const b = await connect(t.host.url);
   try {
-    /* While one connection has not subscribed, every topic may be shown: it is read. */
-    await subscribe(t.host.url, { client: a.id, topics: [shown.id], resources: ['test.status'] });
+    /* With no subscriptions at all, everything may be taken. */
+    assert.equal(push.wants('test.anything', hidden.id), true);
+    await subscribe(t.host.url, { client: a.id, topics: [shown.id], events: ['test.status', 'test.per_topic', 'marker'] });
+    /* `b` has not subscribed yet: it may take anything. */
+    assert.equal(push.wants('test.anything', hidden.id), true);
     await perTopic.replace(hidden.id);
     assert.deepEqual(reads, [hidden.id]);
-    assert.equal(push.watched(hidden.id), true);
 
-    await subscribe(t.host.url, { client: b.id, topics: [], resources: [] });
-    assert.equal(push.watched(hidden.id), false);
-    assert.equal(push.watched(shown.id), true);
+    await subscribe(t.host.url, { client: b.id, topics: [hidden.id], events: ['marker'] });
+    assert.equal(push.wants('test.per_topic', hidden.id), false);
+    assert.equal(push.wants('test.per_topic', shown.id), true);
+    assert.equal(push.wants('test.per_topic'), true);
+    assert.equal(push.wants('marker', hidden.id), true);
+    assert.equal(push.wants('test.anything'), false);
     await perTopic.replace(hidden.id);
     await perTopic.replace(shown.id);
-    await perTopic.replace('');   /* a scope with no topic is always read and sent */
+    await perTopic.replace('');   /* a scope with no topic is read while someone takes the event */
     assert.deepEqual(reads, [hidden.id, shown.id, '']);
 
     status.sync();
+    followed.sync();
     push.send('marker', {});
     await a.until(() => a.named('marker').length > 0);
     await b.until(() => b.named('marker').length > 0);
-    assert.ok(a.named('test.status').length > 0);
+    assert.equal(statusReads, 1);
+    assert.deepEqual(a.named('test.status'), [{ op: 'replace', items: [{ id: 'one', n: 1 }] }]);
     assert.equal(b.named('test.status').length, 0);
     assert.deepEqual(a.named('test.per_topic').map((d) => d.scope), [shown.id, '']);
-    assert.deepEqual(b.named('test.per_topic').map((d) => d.scope), [hidden.id, '']);
+    /* What `b` got of it came while it had not subscribed. */
+    assert.deepEqual(b.named('test.per_topic').map((d) => d.scope), [hidden.id]);
 
-    /* Opening it again: the topic's next read goes out, though the list did not change since the skipped one. */
-    await subscribe(t.host.url, { client: b.id, topics: [hidden.id], resources: [] });
+    /* Nobody takes test.status now: syncing it does not read it. A collection with `synced` is read all the same,
+       though no connection takes what it sends. */
+    await subscribe(t.host.url, { client: a.id, topics: [shown.id], events: ['test.per_topic', 'marker'] });
+    status.sync();
+    status.replace();
+    followed.sync();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(statusReads, 1);
+    assert.equal(syncedReads, 2);
+    assert.equal(counted.length, 2);
+    assert.equal(a.named('test.followed').length + b.named('test.followed').length, 0);
+
+    /* Taken again: the next sync sends the whole list, not a difference against what was sent before. */
+    await subscribe(t.host.url, { client: a.id, topics: [shown.id], events: ['test.status', 'test.per_topic', 'marker'] });
+    status.sync();
+    push.send('marker', {});
+    await a.until(() => a.named('marker').length > 1);
+    assert.deepEqual(a.named('test.status').at(-1), { op: 'replace', items: [{ id: 'one', n: 2 }] });
+
+    /* A read for a scope nobody takes is not remembered: once someone takes it, the next read goes out though the list
+       is the same. */
+    await perTopic.read(hidden.id);
+    await subscribe(t.host.url, { client: b.id, topics: [hidden.id], events: ['test.per_topic', 'marker'] });
     await perTopic.replace(hidden.id);
-    await b.until(() => b.named('test.per_topic').filter((d) => d.scope === hidden.id).length === 2);
+    await b.until(() => b.named('test.per_topic').length === 2);
+    /* While taken, a read is remembered: the same list is not sent again. */
+    await perTopic.read(hidden.id);
+    await perTopic.replace(hidden.id);
+    push.send('marker', {});
+    await b.until(() => b.named('marker').length > 1);
+    assert.equal(b.named('test.per_topic').length, 2);
   } finally {
     await a.close();
     await b.close();
