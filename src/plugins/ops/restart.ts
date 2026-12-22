@@ -466,6 +466,8 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     if (q.stage.phase === 'holding') delete q.stage.asked;
     a2a.hold(false);
   };
+  /** Only a plugin that runs lets the host go. One that still starts looks again; one that is unloaded leaves the request. */
+  const running = () => ctx.runtime.list().find(({ name }) => name === ctx.name)?.state === 'started';
   /** The host goes, unless the code changed since it was tried and no longer comes up, or something started meanwhile. */
   const go = async (q: Queue) => {
     if (q.going) return false;
@@ -491,6 +493,10 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       }
       if (queue !== q) return false;
       if (problem || stamp() === code) break;
+    }
+    if (!running()) {
+      q.going = false;
+      return false;
     }
     const closing = q.stage.phase === 'holding' ? q.stage : undefined;
     if (problem) {
@@ -575,17 +581,17 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const poll = async () => {
     if (polling || !queue) return;
     polling = true;
-    try { await look(queue); }
+    try { await (queue.forced ? go(queue) : look(queue)); }
+    catch (problem) { ctx.runtime.onError('restart: looking whether it can go', problem); }
     finally { polling = false; }
   };
 
   /** Keep the request and look twice a second whether the host can go for it. */
   const wait = (request: Omit<Queue, 'timer'>): Queue => {
-    const timer = setInterval(() => void poll().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
+    const timer = setInterval(poll, 500);
     timer.unref();
     return queue = { ...request, timer };
   };
-  const goNow = (q: Queue) => void go(q).catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
 
   const request = async (input: { by?: { topicId: string; memberId: string }; note?: string; force?: boolean; check?: boolean }): Promise<{ now: boolean; waitingFor: string[]; with: string[] }> => {
     if (!supervised) throw new Error('这个宿主不是用 bin/hostlet.js（npm start）起的，退出后没有人把它拉起来。先在终端里用它重新起一次，之后才能从里面重启。');
@@ -612,7 +618,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       // Accepted here; trying changed code and reading what runs happen afterwards. The restart panel and the inbox
       // show the check, and what went wrong if the code does not come up.
       q.forced = true;
-      goNow(q);
+      void go(q).catch((problem) => ctx.runtime.onError('restart: going without waiting', problem));
       return { now: false, waitingFor: (q.shown ?? []).map((b) => b.text), with: others.map(by) };
     }
     const still = queue === q ? await look(q) : [];
@@ -657,9 +663,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     if (q) {
       clearInterval(q.timer);
       // Delivery stays paused while this plugin is only loaded again. Nobody else would resume it if it does not come back.
-      if (q.stage.phase === 'holding' || q.going) void ctx.runtime.reloaded().then(() => {
-        if (ctx.runtime.list().find(({ name }) => name === ctx.name)?.state !== 'started') a2a.hold(false);
-      });
+      if (a2a.held()) void ctx.runtime.reloaded().then(() => { if (!running()) a2a.hold(false); });
       const dismissed = !queueNotice();
       notices.removeKey(waitingNotice);
       finishPreviousRestart?.();
@@ -686,14 +690,14 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const saved = home.checkOnly ? undefined : readJson<Saved | undefined>(file, undefined);
   const sameHost = saved?.waiting?.process === performance.timeOrigin;
   if (saved?.waiting && sameHost) {
-    // Only this plugin was loaded again. The next look shows the request and goes on with it.
+    // Only this plugin was loaded again. It shows the request and goes on with it once it has started.
     wait({ askers: saved.askers, ...saved.waiting.queue, ...(saved.was ? { was: saved.was } : {}) });
     passed = saved.waiting.passed;
     removePathSync(file, { force: true });
+    void ctx.runtime.reloaded().then(poll);
   }
   const paused = !!queue && !queue.refused && (!!queue.forced || queue.stage.phase === 'holding');
   if (a2a.held() !== paused) a2a.hold(paused);
-  if (queue?.forced) goNow(queue);
 
   // The restart that was asked for has happened: this is the host that came back.
   if (saved && !sameHost) {

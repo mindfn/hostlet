@@ -543,8 +543,17 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
   await t.close();
 });
 
-/** Declare an operation of the restart plugin, so that it cannot start. */
-const takeCancel = (t: T) => t.host.runtime.get('entry').op({ name: 'host.restart_cancel', about: 'taken', http: ['DELETE', '/api/host/restart'], run: () => undefined });
+/** Declare an operation of the ops plugin, so that it cannot start. */
+const take = (t: T, name = 'host.restart_cancel') => t.host.runtime.get('entry').op({ name, about: 'taken', http: ['GET', '/api/taken'], run: () => undefined });
+/** Load the plugin again as code that does not start: the operation is taken as soon as the old code has let go of it. */
+async function reloadBroken(t: T, name?: string) {
+  let free: (() => unknown) | undefined;
+  const stop = t.host.runtime._listen('restart.changed', () => { free ??= take(t, name); });
+  await t.host.runtime.reload('ops');
+  void stop();
+  assert.equal(t.host.runtime.list().find((plugin) => plugin.name === 'ops')?.state, 'failed');
+  return () => void free!();
+}
 
 test('restart: loading the plugin again keeps every asker, the deadline and the wakeups', async (test) => {
   process.env.HOSTLET_SUPERVISED = '1';
@@ -579,7 +588,7 @@ test('restart: loading the plugin again keeps every asker, the deadline and the 
 
   await test.test('code that does not start leaves the request for the code that does', async () => {
     await t.host.runtime.disable('ops');
-    const free = takeCancel(t);
+    const free = take(t);
     await t.host.runtime.enable('ops');
     assert.equal(t.host.runtime.list().find(({ name }) => name === 'ops')?.state, 'failed');
     void free();
@@ -647,15 +656,10 @@ test('restart: loading the plugin again goes on with a wrap-up', async () => {
   assert.equal(requests(), 1, 'ann is not asked twice');
   assert.equal(t.a2a.turns(two.id).length, 0, 'what was held back did not start in between');
 
-  // Another plugin declares one of the operations as soon as the old code has let go of it.
-  let free: (() => unknown) | undefined;
-  const stop = t.host.runtime._listen('restart.changed', () => { free ??= takeCancel(t); });
-  await t.host.runtime.reload('ops');
-  void stop();
-  assert.equal(t.host.runtime.list().find(({ name }) => name === 'ops')?.state, 'failed');
+  const free = await reloadBroken(t);
   await until(() => t.history(two.id).some((line) => line.startsWith('bob: ')), 'delivery resumes when the plugin does not come back');
   assert.equal(t.a2a.held(), false);
-  void free!();
+  free();
   await t.host.runtime.enable('ops');
   assert.equal(t.a2a.held(), true, 'and pauses again with the request');
   await t.host.runtime.disable('ops');
@@ -674,6 +678,26 @@ test('restart: loading the plugin again while the host is about to go without wa
   assert.deepEqual(JSON.parse(readFileSync(pending, 'utf8')).askers.map((asker: any) => asker.note), ['']);
   await t.close();
 });
+
+// The first is declared by the restart part itself, the second once that part has started.
+for (const taken of ['host.restart_cancel', 'ops.trace']) {
+  test(`restart: code that does not start (${taken}) does not let the host go; the request goes once, when the code starts`, async () => {
+    process.env.HOSTLET_SUPERVISED = '1';
+    const { t, asked, pending, release } = await gatedBusy();
+    const free = await reloadBroken(t, taken);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(asked(), 0);
+    assert.equal(t.a2a.held(), false, 'delivery resumes');
+    assert.equal(JSON.parse(readFileSync(pending, 'utf8')).waiting.queue.forced, true, 'the request is kept');
+    free();
+    await t.host.runtime.enable('ops');
+    await until(() => asked() === 1, 'the host goes');
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(asked(), 1);
+    await t.close();
+  });
+}
 
 test('restart: a host stopped some other way still wakes everyone who waited for a restart', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
