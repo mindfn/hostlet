@@ -213,7 +213,7 @@ test('a member\'s effort is passed to the CLI only when it is set, after the mod
   assert.equal(effort({ effort: 'turbo' }), undefined, 'a level the CLI does not take is not passed');
   assert.ok(claudeArgs({ ...base, options: { effort: 'high' } }).includes('--resume'), 'a changed effort still resumes the session');
 
-  const fields = await claudeAdapter.options!(false);
+  const fields = await claudeAdapter.options!(false, undefined, { PATH: '', Path: '' });
   const keys = fields.map((field) => field.key);
   assert.ok(keys.indexOf('contextWindow') < keys.indexOf('effort') && keys.indexOf('effort') < keys.indexOf('permissionMode'), keys.join(','));
   const field = fields.find((one) => one.key === 'effort')!;
