@@ -1478,7 +1478,7 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   assert.equal((await client.tool('hostlet', 'post_to_topic', { topicId: 'top_nope', content: 'x' })).isError, true);
 
   const sent = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing' });
-  assert.deepEqual([sent.isError, sent.text], [false, '已发到主题「there」，并叫了 Ann。']);
+  assert.deepEqual([sent.isError, sent.text], [false, '已发到主题「there」，并叫了 Ann。已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。']);
   await until(() => t.history(there.id).length === 2 && t.a2a.live(there.id).length === 0, 'ann answers in the other topic');
   const [handed] = t.messages.page(there.id, { limit: 10 });
   const receipt = t.messages.page(here.id)[0]!;
@@ -1510,6 +1510,7 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   assert.match(refused.text, /接力深度已达上限/);
   const toPerson = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@me 这个要你定' });
   assert.equal(toPerson.isError, false, 'asking a person is not a hand-over between agents');
+  assert.doesNotMatch(toPerson.text, /已在目标主题触发新回合/, 'relaying only to the owner does not claim an agent turn was triggered');
   t.config.set('settings', 'a2a.maxDepth', 0);
   const unlimited = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@bob unlimited hop' });
   assert.equal(unlimited.isError, false, '0 disables the relay depth cap');

@@ -1677,6 +1677,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     }
 
     // ── what can be asked ─────────────────────────────────────────────────
+    const CROSS_TOPIC_HANDOFF_HINT = '已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。';
+    const crossTopicHandoffs = new WeakSet<object>();
     ctx.effect(entry.group('plans', '规划：各主题延后要做的事和当轮接下的明确改动，每条带出处、状态和承接主题'));
     const op = (decl: Op) => ctx.effect(entry.op(decl));
     op({
@@ -1712,17 +1714,20 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         editPrerequisites(plan, args);
         if (args.dispatch) plan.dispatch = checkedDispatch(args.dispatch);
         if (args.at && args.state !== 'doing') throw new Error('只有在做的规划可以交办');
+        let woke: string[] = [];
         if (args.state === 'doing' && plan.dispatch) {
-          launch(topic, plan, caller, { topic: args.at, member: plan.dispatch.member });
+          woke = launch(topic, plan, caller, { topic: args.at, member: plan.dispatch.member }).woke;
         } else if (args.state === 'doing') {
           const target = need(args.at ?? caller.topicId ?? topic.id);
           const self = !!caller.member && target.id === caller.topicId;
-          assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller));
+          woke = assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller)).woke;
         }
         save([[topic, [...bookOf(topic), plan]]], [plan.at]);
-        return view(topic, plan, undefined, who(caller));
+        const result = view(topic, plan, undefined, who(caller));
+        if (caller.member && plan.at && plan.at !== caller.topicId && woke.length > 0) crossTopicHandoffs.add(result);
+        return result;
       },
-      text: (plan: View) => `记下了：「${plan.title}」，编号 ${plan.id}，在主题「${pathText(plan.topicId)}」里。`,
+      text: (plan: View) => `记下了：「${plan.title}」，编号 ${plan.id}，在主题「${pathText(plan.topicId)}」里。${crossTopicHandoffs.has(plan) ? CROSS_TOPIC_HANDOFF_HINT : ''}`,
     });
     let progressTracker: ProgressTracker | undefined;
     const signalsForView = (home: Topic, plan: Plan, viewer: string, read?: ReturnType<typeof planProgress>) => {
@@ -2153,12 +2158,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           }
         }
         let closeWhy = why;
+        let handedOffAcrossTopics = false;
         if (state === 'doing' && (state !== plan.state || reassigned)) {
           const destination = args.at ?? (args.member ? plan.at : undefined);
           if (!destination && !next.dispatch) throw new Error('在做的规划要选择承接主题或执行安排');
           const assignment = launch(target, next, caller, { topic: destination, member: args.member ?? next.dispatch?.member });
           const work = assignment.target;
           where = assignment.where;
+          handedOffAcrossTopics = !!caller.member && work.id !== caller.topicId && assignment.woke.length > 0;
           said.push(`交给主题 ${link(work.title, where ?? address.topic(work.id))}`);
         } else if (state !== plan.state && state !== 'doing') {
           where = decision;
@@ -2225,16 +2232,19 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         } else if (said.length) {
           tell(home, caller, line(said), where ?? decision);
         }
-        return view(target, next, undefined, who(caller));
+        const result = view(target, next, undefined, who(caller));
+        if (handedOffAcrossTopics) crossTopicHandoffs.add(result);
+        return result;
       },
-      text: (plan: View) => {
+      text: (plan: View, args: { waiting?: { check?: unknown } | null }) => {
         const waitText = !plan.waiting ? ''
           : isExternalWaiting(plan.waiting)
-            ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}（每 ${plan.waiting.check.everyMinutes ?? 5} 分钟检查，满足后${(plan.waiting.check.onMet ?? 'done') === 'wake' ? '唤醒负责人' : '自动结项'}）${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
+            ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}（每 ${plan.waiting.check.everyMinutes ?? 5} 分钟检查，满足后${(plan.waiting.check.onMet ?? 'done') === 'wake' ? '唤醒负责人' : '自动结项'}）${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。${args.waiting?.check ? '已登记等待，本轮请直接收尾，勿重复轮询。' : ''}`
             : plan.waiting.on === OWNER_ID && plan.waiting.accept === true
               ? `已提交机主确认结项：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
               : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
-        return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${pathText(plan.topicId)}」里。${waitText}`;
+        const handoffHint = crossTopicHandoffs.has(plan) ? CROSS_TOPIC_HANDOFF_HINT : '';
+        return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${pathText(plan.topicId)}」里。${waitText}${handoffHint}`;
       },
     });
     op({
@@ -2261,13 +2271,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (target.id !== home.id) tell(home, caller, `${nameOf(who(caller))} 开始做规划${planLink(plan)}：在主题 ${link(target.title, where ?? address.topic(target.id))}。`, where);
         return { ...view(home, next, undefined, who(caller)), woke, created };
       },
-      text: (plan: View & { woke: string[]; created?: boolean }) => {
+      text: (plan: View & { woke: string[]; created?: boolean }, _args, caller) => {
+        const handoffHint = caller.member && plan.at && plan.at !== caller.topicId && plan.woke.length > 0 ? CROSS_TOPIC_HANDOFF_HINT : '';
         if (plan.created) {
           const parentId = plan.at ? topics.get(plan.at)?.parentId : undefined;
           const parent = parentId ? topics.get(parentId) : undefined;
-          return `开始了：「${plan.title}」（${plan.id}）新开子主题${placeText(plan)}，父主题「${parent?.title ?? parentId ?? '顶层'}」${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
+          return `开始了：「${plan.title}」（${plan.id}）新开子主题${placeText(plan)}，父主题「${parent?.title ?? parentId ?? '顶层'}」${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。${handoffHint}`;
         }
-        return `开始了：「${plan.title}」（${plan.id}）在主题${placeText(plan)}里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
+        return `开始了：「${plan.title}」（${plan.id}）在主题${placeText(plan)}里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。${handoffHint}`;
       },
     });
 

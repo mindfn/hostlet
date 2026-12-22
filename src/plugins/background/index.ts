@@ -6,6 +6,7 @@ import {
 import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Lang, Message, Part, Plugin } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
 import { MAX_READY_SECONDS, serviceReadiness, watchReadiness, type ReadinessInput } from './readiness.ts';
+import { assertExternalWatchCommand } from './watch-guard.ts';
 
 interface CheckSettings {
   checkEvery: number;
@@ -564,6 +565,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           }
           const readiness = serviceReadiness(service, probeInput);
           if (watch && service) throw new HttpError(400, '外部等待不能与 service 同传');
+          if (watch) {
+            assertExternalWatchCommand(command, { home, entryUrl: entry.url });
+          }
           let mode: JobMode;
           if (service) {
             if (checkEvery !== undefined || timeout !== undefined) throw new HttpError(400, '常驻服务不能同时设置 checkEvery 或 timeout');
@@ -706,9 +710,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           note: { type: 'string', description: '随完成消息附上的备注' },
           replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）' },
           checkEvery: { type: 'number', minimum: 1, description: '检查间隔（分钟），省略时沿用插件配置' },
-          timeout: { type: 'number', minimum: 0, description: '超时上限（分钟），0 为不限，省略时沿用插件配置' },
+          timeout: { type: 'number', minimum: 0, description: '超时上限（分钟），省略时沿用插件默认上限，仅确需跨天等待的外部任务才传 0（不限）' },
           service: { type: 'boolean', description: '托管常驻服务，可声明启动就绪探测，不阻塞宿主重启，不能与 checkEvery 或 timeout 同传' },
-          watch: { type: 'boolean', description: '外部等待：把 command 当作探测命令，宿主立即并每隔 checkEvery 分钟在主题目录执行一次，退出码 0 时通知收件人一次并结束，未满足期间不唤醒任何成员；到 timeout 仍未满足回报超时。不托管常驻进程，宿主用自己的定时器按节奏探测，重启后继续等待。不能与 service 或就绪探测同传' },
+          watch: { type: 'boolean', description: '外部等待：把 command 当作探测命令，宿主立即并每隔 checkEvery 分钟在主题目录执行一次，退出码 0 时通知收件人一次并结束，未满足期间不唤醒任何成员；到 timeout 仍未满足回报超时。仅用于等待外部系统或外部进程，禁止轮询宿主内部状态文件或本宿主接口。不托管常驻进程，宿主用自己的定时器按节奏探测，重启后继续等待。不能与 service 或就绪探测同传' },
           readyCommand: { type: 'string', description: '仅限常驻服务。在主题目录轮询的探测命令，退出码 0 表示就绪。两种探测先满足其一即通知收件人' },
           readyPattern: { type: 'string', description: '仅限常驻服务。stdout 或 stderr 包含此固定文本时就绪，区分大小写' },
           readyTimeout: { type: 'integer', minimum: 1, maximum: MAX_READY_SECONDS, description: '启动就绪期限（秒），有探测时默认 60。超时停止服务并回报' },
@@ -741,7 +745,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           };
         },
         text: ({ id, status, watch }: { id: string; status?: string; watch?: boolean }) => watch
-          ? `已开始外部等待，任务号 ${id}。条件满足、超时或停止时会通知收件人，现在可以结束这一轮。`
+          ? `已登记外部等待，任务号 ${id}。条件满足、超时或停止时会自动通知收件人，本轮请直接收尾，勿在当前回合继续轮询。`
           : status === 'starting'
             ? `常驻服务启动中，任务号 ${id}。就绪或启动失败时会通知收件人。`
             : `已启动，任务号 ${id}。现在可以结束这一轮，结束后会有消息叫你。`,
@@ -828,13 +832,32 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         },
       }));
       ctx.effect(entry.op({
-        name: 'instances.job_stop', about: '停止一个后台任务。成员可以停止当前主题里的任务。',
+        name: 'instances.job_stop', about: '停止一个后台任务。成员可以直接停止当前主题里的任务；跨主题停止须带 why 提请机主审批。',
         input: object({ id: { type: 'string', description: '任务编号' } }, ['id']),
-        http: ['POST', '/api/jobs/:id/stop'], agent: true,
-        run({ id }: { id: string }, { member, topicId }) {
+        http: ['POST', '/api/jobs/:id/stop'], agent: true, reach: 'own',
+        targets: ({ id }: { id: string }) => {
+          const job = jobs.get(id);
+          return job ? [job.topicId] : [];
+        },
+        validate({ id }: { id: string }) {
+          if (!jobs.get(id)) throw new HttpError(404, '没有这个任务，可能已经结束。');
+        },
+        approval({ id }: { id: string }) {
+          const job = jobs.get(id);
+          const kind = job?.service ? '常驻服务' : job?.watch ? '外部等待' : '后台命令';
+          const topic = job ? topics.get(job.topicId)?.title ?? job.topicId : undefined;
+          return {
+            title: '停止后台任务',
+            target: job
+              ? `${kind} ${id}（主题「${topic}」，\`${commandSummary(job.command)}\`）`
+              : id,
+            impact: '立即停止该后台任务并在原主题记录取消状态',
+          };
+        },
+        run({ id }: { id: string }, { member, topicId, approved }) {
           const job = jobs.get(id);
           if (!job) throw new HttpError(404, '没有这个任务，可能已经结束。');
-          if (member && job.topicId !== topicId) throw new HttpError(403, '成员只能停止当前主题的后台任务。');
+          if (member && !approved && job.topicId !== topicId) throw new HttpError(403, '成员只能停止当前主题的后台任务。');
           stop(job);
         },
         text: () => '已停止。',

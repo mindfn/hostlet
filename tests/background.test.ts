@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Events } from '../src/runtime/runtime.ts';
 import { JobHistory } from '../src/plugins/background/history.ts';
+import { assertExternalWatchCommand } from '../src/plugins/background/watch-guard.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import { liveProcess } from './fixtures/live-process.ts';
 import { mention, pauseTurnInput, runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
@@ -1699,4 +1700,230 @@ test('instances.job_get returns live and historical job status with member topic
 
   const missingRes = await fetch(`${t.host.url}/api/jobs/job_missing`);
   assert.equal(missingRes.status, 404);
+});
+
+test('watch rejects polling Hostlet internal state files and own loopback API while allowing topic tmp scripts and external probes', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topicA = t.topics.create({ title: 'watch guard A' });
+  const topicB = t.topics.create({ title: 'watch guard B' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  const ownPort = new URL(t.host.url).port;
+  const otherPort = String(Number(ownPort) + 1);
+  const prefixPort = `${ownPort}0`;
+
+  const blockedCommands = [
+    // Actual incident command reading plans.json via absolute path inside node -e
+    `node -e 'const fs=require("node:fs"); JSON.parse(fs.readFileSync(${JSON.stringify(join(topicB.dir, 'plans.json'))},"utf8"))'`,
+    // Relative topic internal state files (current & sibling topic)
+    'grep -q done plans.json',
+    'cat ./channel.jsonl',
+    `cat ../${topicB.id}/plans.json`,
+    `cat ../${topicB.id}/channel.jsonl`,
+    'cat background.jsonl',
+    'cat topic.json',
+    'cat works.json',
+    'cat works.jsonl',
+    'cat annotations.json',
+    'cat notes.jsonl',
+    'ls traces/turn_1.jsonl',
+    'cat ./handoff/note.md',
+    // Explicit host-scoped path is still blocked even when command also uses cd
+    `cd /tmp && cat ${JSON.stringify(join(topicB.dir, 'plans.json'))}`,
+    // Host DB and named background/schedule plugin state files via relative, env var, tilde, SQLite URI, and path.join
+    'sqlite3 ../../hostlet.db "select 1"',
+    'sqlite3 "file:../../hostlet.db?mode=ro" "select 1"',
+    'cat ~/.hostlet/topics/top_abc/plans.json',
+    'cat $HOME/.hostlet/hostlet.db',
+    'cat ${HOME}/.hostlet/plugins/background/open.json',
+    'cat "$HOSTLET_HOME/plugins/schedule/tasks.json"',
+    `cat ${JSON.stringify(join(t.home, 'plugins', 'background', 'open.json'))}`,
+    'node -e \'const p=require("node:path"); p.join(require("node:os").homedir(), ".hostlet", "hostlet.db")\'',
+    // Own host loopback internal plans/jobs/topics APIs (with and without scheme, IPv4/localhost/IPv6)
+    `curl -fsS http://127.0.0.1:${ownPort}/api/plans/plan_123`,
+    `curl -fsS http://localhost:${ownPort}/api/jobs`,
+    `curl -fsS http://[::1]:${ownPort}/api/topics/${topicB.id}/messages`,
+    `curl -fsS 127.0.0.1:${ownPort}/api/plans`,
+  ];
+
+  for (const command of blockedCommands) {
+    await assert.rejects(
+      () => Promise.resolve(entry.invoke('instances.job_start', {
+        watch: true, checkEvery: 1, command,
+      }, { topicId: topicA.id, member: ann })),
+      (error: unknown) => {
+        assert.equal((error as { status?: number }).status, 400, `expected 400 for: ${command}`);
+        assert.match(String((error as Error).message), /外部等待（watch: true）.*不允许轮询/, command);
+        return true;
+      },
+    );
+  }
+  assert.deepEqual(await jobs(t, topicA.id, true), [], 'rejected watch commands leave no job records');
+
+  // Guard helper allows legitimate external/ops probes, topic tmp/artifacts scripts, cd + relative paths, and jq `..`.
+  const guardCtx = {
+    home: { root: t.home, bootstrapRoot: t.home, topicsDir: join(t.home, 'topics') },
+    entryUrl: t.host.url,
+  };
+  const allowedCommands = [
+    'python3 -B tmp/monitor-hidden-a.py job_9741e0f4195c',
+    `python3 ${JSON.stringify(join(topicA.dir, 'tmp', 'candidate', 'watch_benchsite.py'))} job_1`,
+    `node ${JSON.stringify(join(topicA.dir, 'artifacts', 'check.mjs'))}`,
+    `cd ${JSON.stringify(topicA.dir)} && test -f tmp/done.flag`,
+    // Real-world regressions caught by 4170 history replay:
+    'set -euo pipefail; cd "$PWD/tmp/run-dir" && shasum -a 256 -c ../../artifacts/release-gates.zip',
+    'ls -d ~/.hostlet/cards/a5_97_32-[0-7].d 2>/dev/null || ssh host check-npu',
+    'python3 -c \'import json; tok=json.load(open("/Users/lang/.hostlet/secrets/mcp.json")); print(tok)\' && curl -fsS https://cannbench.com/api/jobs/1',
+    'grep -q "\\[console\\] MARK" ~/.hostlet/logs/host.log',
+    'test -d ~/.hostlet/data/memory-atlas && cmp -s ~/.hostlet/plugins/memory-atlas/plugin.yaml tmp/plugin.yaml',
+    `curl -fsS http://127.0.0.1:${ownPort}/api/host/status`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/plugins`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/console/about`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/memory`,
+    `curl -fsS http://127.0.0.1:${ownPort}/api/adapters`,
+    'curl -fsS https://example.com/status | jq ".. | .ready? // empty"',
+    'cd /tmp/external-repo && test -s plans.json',
+    'curl -fsS https://example.com/api/plans.json | jq ".traces | length > 0"',
+    `curl -fsS http://127.0.0.1:${otherPort}/api/plans`,
+    `curl -fsS http://127.0.0.1:${prefixPort}/api/plans`,
+    'cd /tmp/external-repo && test -f summary.md',
+    'cat /tmp/external-repo/plans.json',
+    'echo handoff',
+  ];
+  for (const command of allowedCommands) {
+    assert.doesNotThrow(() => assertExternalWatchCommand(command, guardCtx), `should allow: ${command}`);
+  }
+
+  // Hosts mounted under `/tmp/...` (such as Linux CI) still block internal state files while allowing topic `tmp/` scripts.
+  const tmpMountedCtx = {
+    home: { root: '/tmp/hostlet-ci-home', bootstrapRoot: '/tmp/hostlet-ci-home', topicsDir: '/tmp/hostlet-ci-home/topics' },
+    entryUrl: 'http://127.0.0.1:4199',
+  };
+  assert.throws(() => assertExternalWatchCommand('cat /tmp/hostlet-ci-home/topics/top_abc/plans.json', tmpMountedCtx), /不允许轮询/);
+  assert.throws(() => assertExternalWatchCommand('sqlite3 /tmp/hostlet-ci-home/hostlet.db "select 1"', tmpMountedCtx), /不允许轮询/);
+  assert.doesNotThrow(() => assertExternalWatchCommand('python3 /tmp/hostlet-ci-home/topics/top_abc/tmp/probe.py', tmpMountedCtx));
+
+  // Non-watch one-shot background commands may still inspect host files, and watch in tmp/ runs & reports anti-polling text.
+  mkdirSync(join(topicA.dir, 'tmp'), { recursive: true });
+  writeFileSync(join(topicA.dir, 'tmp', 'ok.cjs'), 'process.exit(0);\n');
+  const watchText = await entry.say('instances.job_start', {
+    watch: true, checkEvery: 1, command: `"${process.execPath}" tmp/ok.cjs`,
+  }, { topicId: topicA.id, member: ann });
+  assert.match(String(watchText), /已登记外部等待，任务号 job_\w+.*本轮请直接收尾，勿在当前回合继续轮询/);
+  const watchJobId = /job_\w+/.exec(String(watchText))![0];
+  await until(() => !t.host.runtime.get('background').get(watchJobId), 'allowed tmp watch to finish');
+
+  const normalJob = await entry.invoke('instances.job_start', {
+    command: `"${process.execPath}" -e "process.exit(require('node:fs').existsSync('topic.json') ? 0 : 1)"`,
+  }, { topicId: topicA.id, member: ann }) as { id: string };
+  await until(() => !t.host.runtime.get('background').get(normalJob.id), 'non-watch job reading topic.json to finish');
+  const history = await jobs(t, topicA.id, true);
+  assert.equal(history.find((row) => row.id === normalJob.id)?.status, 'completed');
+});
+
+test('instances.job_stop supports cross-topic owner approval standalone and in multi-step option cards alongside channel.stop', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const hub = t.topics.create({ title: 'hub' });
+  const remote = t.topics.create({ title: 'remote work' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+  const servers = await runSessionMcp(t.host.runtime, { topicId: hub.id, member: ann });
+  const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
+  const callHostlet = async (name: string, args: Record<string, unknown>) => {
+    const res = await fetch(url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    return { text: result.content[0]?.text ?? '', isError: result.isError === true };
+  };
+  const answerCard = async (cardId: string, body: Record<string, unknown>) => {
+    const res = await fetch(`${t.host.url}/api/cards/${cardId}/answer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: t.host.url },
+      body: JSON.stringify({ rev: 0, ...body }),
+    });
+    assert.equal(res.status, 200, await res.text());
+  };
+
+  // 1) Standalone cross-topic job_stop requires why; with why it opens an approval card and stops the remote watch upon owner approval.
+  const { id: remoteWatch1 } = await entry.invoke('instances.job_start', {
+    topicId: remote.id, memberId: bob.id, watch: true, checkEvery: 60, command: 'exit 1',
+  }) as { id: string };
+  await until(() => background.get(remoteWatch1)?.child === undefined, 'first watch probe to settle');
+
+  const noWhy = await callHostlet('host_invoke', { name: 'instances.job_stop', args: { id: remoteWatch1 } });
+  assert.equal(noWhy.isError, true);
+  assert.match(noWhy.text, /超出你的直接操作范围.*why/);
+  assert.ok(background.get(remoteWatch1), 'unapproved cross-topic stop must not stop the job');
+
+  const missing = await callHostlet('host_invoke', { name: 'instances.job_stop', args: { id: 'job_missing' }, why: '清理不存在任务' });
+  assert.equal(missing.isError, true);
+  assert.match(missing.text, /没有这个任务/);
+
+  const asked = await callHostlet('host_invoke', { name: 'instances.job_stop', args: { id: remoteWatch1 }, why: '停掉远端空转等待' });
+  assert.equal(asked.isError, false, asked.text);
+  const cardId1 = /msg_\w+/.exec(asked.text)![0];
+  const cardMsg1 = t.messages.get(cardId1)!;
+  const cardPart1 = cardMsg1.parts[0] as { type: string; title?: string; items?: { fields?: { label: string; value: string }[] }[] };
+  assert.equal(cardPart1.title, '停止后台任务');
+  assert.match(cardPart1.items?.[0]?.fields?.find((f) => f.label === '目标')?.value ?? '', new RegExp(`外部等待 ${remoteWatch1}（主题「remote work」`));
+
+  await answerCard(cardId1, { approved: true });
+  await until(() => !background.get(remoteWatch1), 'approved cross-topic job_stop to settle the remote watch');
+  const afterCard1 = t.messages.get(cardId1)!.parts[0] as { outcome?: { ok: boolean; text?: string } };
+  assert.equal(afterCard1.outcome?.ok, true, afterCard1.outcome?.text);
+
+  // 2) Multi-step option card combining channel.stop + instances.job_stop (the incident scenario) succeeds end-to-end.
+  t.a2a.send({ topicId: remote.id, from: { kind: 'member', id: ann.id }, targets: [bob.id], content: '!ask' });
+  await until(() => t.a2a.live(remote.id).some((turn) => turn.memberId === bob.id), 'bob live turn in remote topic');
+  const liveTurn = t.a2a.live(remote.id).find((turn) => turn.memberId === bob.id)!;
+  const { id: remoteWatch2 } = await entry.invoke('instances.job_start', {
+    topicId: remote.id, memberId: bob.id, watch: true, checkEvery: 60, command: 'exit 1',
+  }) as { id: string };
+  await until(() => background.get(remoteWatch2)?.child === undefined, 'second watch probe to settle');
+
+  const multiAsked = await callHostlet('host_invoke', {
+    title: '止血：停掉远端空转回合与外部等待',
+    why: '远端回合与外部等待正在空转',
+    options: [
+      {
+        label: '一键止血',
+        steps: [
+          { name: 'channel.stop', args: { id: remote.id, memberId: '@bob', turnId: liveTurn.turnId } },
+          { name: 'instances.job_stop', args: { id: remoteWatch2 } },
+        ],
+      },
+      { label: '暂不干预', steps: [] },
+    ],
+  });
+  assert.equal(multiAsked.isError, false, multiAsked.text);
+  const cardId2 = /msg_\w+/.exec(multiAsked.text)![0];
+  await answerCard(cardId2, { approved: true, picked: ['1'] });
+  await until(() => t.a2a.live(remote.id).length === 0 && !background.get(remoteWatch2), 'both channel.stop and cross-topic job_stop to complete');
+  const afterCard2 = t.messages.get(cardId2)!.parts[0] as { outcome?: { ok: boolean; text?: string } };
+  assert.equal(afterCard2.outcome?.ok, true, afterCard2.outcome?.text);
+
+  // 3) If the job already ended before owner approval, replay reports a clean 404 failure rather than target mismatch.
+  const { id: remoteWatch3 } = await entry.invoke('instances.job_start', {
+    topicId: remote.id, memberId: bob.id, watch: true, checkEvery: 60, command: 'exit 1',
+  }) as { id: string };
+  await until(() => background.get(remoteWatch3)?.child === undefined, 'third watch probe to settle');
+  const asked3 = await callHostlet('host_invoke', { name: 'instances.job_stop', args: { id: remoteWatch3 }, why: '停掉第三个远端等待' });
+  assert.equal(asked3.isError, false, asked3.text);
+  const cardId3 = /msg_\w+/.exec(asked3.text)![0];
+  await entry.invoke('instances.job_stop', { id: remoteWatch3 });
+  await until(() => !background.get(remoteWatch3), 'third watch stopped before approval');
+  await answerCard(cardId3, { approved: true });
+  await until(() => {
+    const part = t.messages.get(cardId3)!.parts[0] as { outcome?: { ok: boolean; text?: string } };
+    return part.outcome !== undefined;
+  }, 'stale job_stop approval card to record failure');
+  const afterCard3 = t.messages.get(cardId3)!.parts[0] as { outcome?: { ok: boolean; text?: string } };
+  assert.equal(afterCard3.outcome?.ok, false);
+  assert.match(afterCard3.outcome?.text ?? '', /没有这个任务/);
 });

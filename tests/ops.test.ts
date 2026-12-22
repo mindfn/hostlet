@@ -1685,7 +1685,7 @@ test('members list and stop jobs in their own topic, and a person can stop jobs 
   const stop = (id: string) => tool('host_invoke', { name: 'instances.job_stop', args: { id } });
   const refused = await stop(remote);
   assert.equal(refused.isError, true);
-  assert.match(refused.text, /只能停止当前主题/);
+  assert.match(refused.text, /超出你的直接操作范围.*why/);
   await assert.rejects(t.host.runtime.get('entry').invoke('instances.job_stop', { id: remote }, { member: ann, topicId: here.id }), { status: 403 });
   assert.deepEqual(await stop(local), { text: '已停止。', isError: false });
   const stopped = await fetch(`${t.host.url}/api/jobs/${remote}/stop`, { method: 'POST' });

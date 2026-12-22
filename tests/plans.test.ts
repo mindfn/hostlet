@@ -199,7 +199,7 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
 
   // A member in a topic kept for arranging the work hands one to a topic that is there: the hand-over is its own, said from where it is.
   const handed = await invoke(t, desk.id, ann.id, 'plans.start', { id: second, topic: home.id, member: 'pat' });
-  assert.equal(handed, `开始了：「第二件」（${second}）在主题「提的地方」（${home.id}）里做，叫了 Pat。`);
+  assert.equal(handed, `开始了：「第二件」（${second}）在主题「提的地方」（${home.id}）里做，叫了 Pat。已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。`);
   await until(() => t.a2a.live(home.id).length === 0 && t.history(home.id).some((line) => line.startsWith('pat: ')), 'the member there to answer');
   const delivered = t.history(home.id).find((line) => line.startsWith(`ann: 开始做一条规划：「第二件」（${second}）`))!;
   const source = delivered.match(/- 出处：\[提的地方 › summary\.md「没做」\]\(#([^)]*)\)/)?.[1];
@@ -4823,4 +4823,67 @@ test('plan nudges and escalations include original floor, verifiable state, late
   assert.match(nudgeEn.content, new RegExp(`Latest visible receipt: #chat-${work.id}/${enReceipt.id} \\(Bob: "CI passed on PR #42"\\)`));
   assert.match(nudgeEn.content, new RegExp(`Before acting, check plans\\.get \\(id: "${notedEn.id}"\\)`));
   assert.equal(/[\u4e00-\u9fff]/.test(nudgeEn.content), false, 'English nudge contains no hardcoded Chinese');
+});
+
+test('cross-topic plan handoffs and external wait declarations remind the caller to wrap up without polling', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const review = t.topics.create({ title: '审查主题' });
+  const impl = t.topics.create({ title: '实施主题' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+
+  // 1) plan_note staying in the same topic has no cross-topic polling reminder.
+  const localNote = await tool(t, review.id, ann.id, 'plans', 'plan_note', {
+    title: '本主题自建自做', state: 'doing', doc: summaryDoc(review),
+  });
+  assert.doesNotMatch(localNote, /已在目标主题触发新回合/);
+  const planId = /plan_\w+/.exec(localNote)![0];
+
+  // 2) plan_set(at) handing a doing plan to another topic (including to self) appends the anti-polling reminder.
+  const selfHandoff = await tool(t, review.id, ann.id, 'plans', 'plan_set', {
+    id: planId, at: impl.id, member: '@ann',
+  });
+  assert.match(selfHandoff, /已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。/);
+  await until(() => t.a2a.live(impl.id).length === 0 && t.history(impl.id).some((line) => line.startsWith('ann: ')), 'ann turn in impl');
+
+  // 3) Metadata-only plan_set from another topic does not claim a new turn was triggered.
+  const metaOnly = await tool(t, review.id, ann.id, 'plans', 'plan_set', {
+    id: planId, description: '补充一段描述',
+  });
+  assert.doesNotMatch(metaOnly, /已在目标主题触发新回合/);
+
+  // 4) plan_set(at, member) handing to another member across topics appends the reminder.
+  const peerHandoff = await tool(t, impl.id, ann.id, 'plans', 'plan_set', {
+    id: planId, at: review.id, member: '@pat',
+  });
+  assert.match(peerHandoff, /已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。/);
+  await until(() => t.a2a.live(review.id).length === 0 && t.history(review.id).some((line) => line.startsWith('pat: ')), 'pat turn in review');
+
+  // 5) plan_note(state: 'doing', at: otherTopic) also appends the reminder.
+  const remoteNote = await tool(t, review.id, ann.id, 'plans', 'plan_note', {
+    title: '直接跨题开工', state: 'doing', at: impl.id, doc: summaryDoc(review),
+  });
+  assert.match(remoteNote, /已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。/);
+  await until(() => t.a2a.live(impl.id).length === 0, 'remote note handoff settled');
+
+  // 6) plan_set(waiting: { check }) appends the waiting wrap-up reminder.
+  const { id: watchJob } = await t.host.runtime.get('entry').invoke('instances.job_start', {
+    topicId: review.id, memberId: pat.id, watch: true, checkEvery: 60, command: 'exit 1',
+  }) as { id: string };
+  await until(() => t.host.runtime.get('background').get(watchJob)?.child === undefined, 'watch probe settled');
+  const waitText = await tool(t, review.id, pat.id, 'plans', 'plan_set', {
+    id: planId,
+    waiting: {
+      check: {
+        op: 'instances.job_get',
+        args: { id: watchJob },
+        when: { path: 'status', equals: 'completed' },
+        onMet: 'wake',
+      },
+      why: '等待外部任务结束',
+    },
+  });
+  assert.match(waitText, /已登记等待，本轮请直接收尾，勿重复轮询。/);
+  await t.host.runtime.get('entry').invoke('instances.job_stop', { id: watchJob });
 });
