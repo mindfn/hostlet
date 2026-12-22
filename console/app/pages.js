@@ -2597,7 +2597,6 @@ A.hlDelete = function (d) {
     });
   }).catch(hlFail);
 };
-PAGES.trash = function () { return pdlView('page.trash'); };
 /* The approval table (ops members may call, and the problems of the current exceptions), one row pushed in the
    query's shape; read when the approvals page first needs it. */
 const HL_APPROVAL_OPS = hlResource('approvals.ops', {
@@ -2838,6 +2837,7 @@ CHANGES.hlApprovalRuleTier = function (e) {
   if (S.dialog) S.dialog.error = '';
   render(true);
 };
+PAGES.trash = function () { return pdlView('page.trash'); };
 VM.hlTrash = function () {
   const days = hlTrashDays(), now = Date.now();
   const q = labelSearchValue('trash', { defaultScope: false }).q.trim().toLowerCase();
@@ -2879,13 +2879,6 @@ A.hlTrashPurge = function (d) {
 A.hlTrashEmpty = function () {
   dialog({ title: tc('hl.trash.emptyTitle'), text: tc('hl.trash.emptyText', HL.trash.length),
     ok: tc('hl.trash.emptyOk'), danger: true, on: function () { return hlFetch('POST', '/api/trash/empty'); } });
-};
-A.hlSeal = function (d) {
-  const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
-  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function () {
-    toast(tc('hl.chat.sealed', m.name));
-    render(true);
-  }, hlFail);
 };
 /* Open the composer for a new topic. */
 let hlNewCreated = null;
@@ -3498,7 +3491,7 @@ document.addEventListener('compositionstart', function (e) {
   }, { once: true });
 });
 // Offer navigation to the candidate list before moving across draft marks.
-KEY_FNS.push(hlComposerPickerKey);
+KEY_FNS.push(function (e) { return hlComposerPickerKey(e); });   /* defined with the composer's picker, further on */
 KEY_FNS.push(function (e) {
   const el = e.target, left = e.key === 'ArrowLeft';
   if (!hlIsComposer(el.id) || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || (!left && e.key !== 'ArrowRight')) return false;
@@ -4701,6 +4694,13 @@ VM.hlRun = function () {
     traj: sess ? sess.traj : [], trajNone: sess ? sess.trajNone : true, trajEmpty: sess ? sess.trajEmpty : '',
     trajDetail: sess ? sess.trajDetail : { none: true, kv: [], go: '' }, hasTrajDetail: !!(sess && !sess.trajDetail.none) };
 };
+A.hlSeal = function (d) {
+  const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
+  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function () {
+    toast(tc('hl.chat.sealed', m.name));
+    render(true);
+  }, hlFail);
+};
 /* What a member is doing in a topic, and how full its context is. One place decides the words. */
 function hlMemberState(tid, m) {
   const t = HL.topic && HL.topic.id === tid ? HL.topic : null, live = t ? Object.keys(t.live).map(function (k) { return t.live[k]; }).filter(function (x) { return x.memberId === m.id; })[0] : null;
@@ -5137,7 +5137,7 @@ HL_HOST_PATHS.on(function (items) { HLP.hostPaths = items[0] || null; hlDrawSoon
 const HL_HOOKS = hlResource('hooks', { key: function (point) { return point.name; }, resident: true, read: function () { return hlFetch('GET', '/api/hooks'); } });
 HL_HOOKS.on(function (items) { HLP.hooks = items; hlDrawSoon(); });
 const HL_PLUGIN_JOB_LIST = hlResource('plugin.jobs', { resident: true, read: function () { return hlFetch('GET', '/api/plugin-jobs'); } });
-HL_PLUGIN_JOB_LIST.on(hlPluginJobsHeld);
+HL_PLUGIN_JOB_LIST.on(function (items, change) { return hlPluginJobsHeld(items, change); });   /* defined with the plugins page */
 function hlReload(what) {
   const reads = {
     members: function () { return Promise.all([hlAdaptersRead(), hlConfigRefresh()]); },
