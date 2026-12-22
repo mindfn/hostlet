@@ -424,6 +424,46 @@ test('a frame document.observe message reaches the resource provider, which owns
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(observed)') as string), [['top_obs', 'open', 'http://localhost:4170/works/view.html?x=1']]);
 });
 
+test('a floating window takes a place in the one top-layer order: Escape closes whichever opened last', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    scrimSync = () => {};   /* the top-layer order itself needs a real page; this checks the sequence and Escape */
+    globalThis.closed = [];
+    const frame = (name) => {
+      let open = true;
+      return { name, isConnected: true, matches: (q) => q === ':popover-open' && open, showPopover() { open = true; }, hidePopover() { open = false; },
+        setAttribute() {}, removeAttribute() {}, getBoundingClientRect: () => ({ height: 0 }) };
+    };
+    PDL_POPUPS['t.esc'] = { exit: ['esc'], close: 't.close' };
+    PDL_POPUPS['t.stuck'] = { exit: [] };
+    A['t.close'] = (d) => { closed.push(d.k); S.popOrder = S.popOrder.filter((k) => k !== d.k); };
+    globalThis.win = (name) => ENGINE_PARTS.topWindow.open(frame(name), () => closed.push(name));
+    globalThis.esc = () => popEsc();
+  `);
+  // A window alone: Escape closes it.
+  nav.run(`globalThis.leaveA = win('A'); esc(); leaveA();`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(closed)') as string), ['A']);
+
+  // A popup opened after the window is closed first, then the window.
+  nav.run(`closed.length = 0; globalThis.leaveB = win('B'); popPush('t.esc', {}); esc(); esc(); leaveB();`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(closed)') as string), ['t.esc', 'B']);
+
+  // A window opened after the popup is closed first.
+  nav.run(`closed.length = 0; popPush('t.esc', {}); globalThis.leaveC = win('C'); esc(); leaveC(); esc();`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(closed)') as string), ['C', 't.esc']);
+
+  // A newer popup that Escape may not close does not let it through to the window beneath.
+  nav.run(`closed.length = 0; globalThis.leaveD = win('D'); popPush('t.stuck', {}); globalThis.passed = esc();`);
+  assert.equal(nav.run('passed'), false);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(closed)') as string), []);
+
+  // Raising an older popup above the window gives it a newer place.
+  nav.run(`S.popOrder = []; closed.length = 0; leaveD(); popPush('t.esc', {}); globalThis.leaveE = win('E'); popRaise('t.esc');`);
+  assert.equal(nav.run("POP_SEQ['t.esc'] > TOP_WINDOWS.at(-1).seq"), true);
+  nav.run('esc()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(closed)') as string), ['t.esc']);
+});
+
 test('unified config restores operation status once and unlocks its button on repaint', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',

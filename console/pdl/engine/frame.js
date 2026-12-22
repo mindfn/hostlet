@@ -170,18 +170,33 @@ function popLayer() {
   const declarations = Object.assign({}, POPUPS, PDL_POPUPS);
   Object.keys(POP_READS).forEach(function (k) { if (!Object.hasOwn(declarations, k)) delete POP_READS[k]; });
   Object.keys(declarations).forEach(function (k) { const html = popRead(k); if (html) open[k] = html; });
-  S.popOrder = S.popOrder.filter(function (k) { if (!open[k]) anchorTo(k, null); return open[k]; });
+  S.popOrder = S.popOrder.filter(function (k) { if (!open[k]) { anchorTo(k, null); delete POP_SEQ[k]; } return open[k]; });
   Object.keys(open).forEach(function (k) { if (S.popOrder.indexOf(k) < 0) popPush(k, open); });
   return S.popOrder.map(function (k, i) { return ctKid({ key: 'popup:' + k, html: popHost(k, open[k], i) }); }).join('') + ctKid({ key: 'overlays:end', html: '' });
 }
 /* 弹窗的外壳。data-pop 是弹窗名；触发按钮上的同名参数不算 */
 const POP_SEL = '.pop-host[data-pop]';
+/* 顶层的先后只有一份：弹窗进栈、被按到最上面时取一个号，组件库的浮窗（floating-window.mjs）经 ENGINE_PARTS.topWindow
+   打开时也取一个号。号大的在上：晚于某个浮窗打开的弹窗跟它一起进顶层、排在它上面，Esc 也先关号大的那个。 */
+let LAYER_SEQ = 0;
+const POP_SEQ = {};
+const TOP_WINDOWS = [];   /* 开着的浮窗 { frame, seq, dismiss }，按打开先后 */
+ENGINE_PARTS.topWindow = {
+  /* 浮窗打开了（它自己已 showPopover）：登记，返回关掉时调用的撤销 */
+  open: function (frame, dismiss) {
+    const w = { frame: frame, seq: ++LAYER_SEQ, dismiss: dismiss };
+    TOP_WINDOWS.push(w);
+    scrimSync();
+    return function () { const at = TOP_WINDOWS.indexOf(w); if (at < 0) return; TOP_WINDOWS.splice(at, 1); scrimSync(); };
+  },
+};
 /* 进栈：触发它的元素是这次动作的来源（ACT_FROM，点击分发记下的）；它属于谁：
    声明了 state → 那个状态；触发元素在某个弹窗里 → 那个弹窗（那个弹窗已经因为这一下关了——选了一项——就交给那个弹窗的主人）；
    否则 → 触发元素所在的容器（最近的视图 / 树键）。程序打开的（没有触发元素）不属于谁 */
 function popPush(k, open) {
   const d = PDL_POPUPS[k] || {}, t = ACT_FROM && ACT_FROM.closest ? ACT_FROM : null;
   S.popOrder.push(k);
+  POP_SEQ[k] = ++LAYER_SEQ;
   POP_TRIG[k] = t ? anchorOf(t) : null;
   if (d.at === 'trigger' && t && !ANCHORED[k]) popAnchor(k, t);   /* 跟着触发它的元素（打开它的动作已经指定了锚点的除外：程序打开、锚在输入框上） */
   if (t && t.dataset.spot && SPOTS[t.dataset.spot]) SPOTS[t.dataset.spot].pop = k;   /* 看不见的锚点（anchor.js）：跟着用它的弹窗走 */
@@ -213,7 +228,7 @@ function popRefresh(k) {
   SHELL.ov = null;   /* 浮层就地改过：下一次整页画浮层时不能按上次画的 HTML 当作没变 */
   if (host && html) { const t = document.createElement('template'); t.innerHTML = html; patchKids(host, t.content); const a = ANCHORED[k]; if (a) host.style.setProperty('--u-anchor', a.name); keySelShow(host); return; }
   if (host) {
-    host.remove(); anchorTo(k, null); S.popOrder = S.popOrder.filter(function (x) { return x !== k; });
+    host.remove(); anchorTo(k, null); delete POP_SEQ[k]; S.popOrder = S.popOrder.filter(function (x) { return x !== k; });
   }
   else if (html) { const open = {}; open[k] = 1; S.popOrder.forEach(function (x) { open[x] = 1; }); popPush(k, open); const layer = SHELL.el.nextElementSibling, t = document.createElement('template'); t.innerHTML = ctKid({ key: 'popup:' + k, html: popHost(k, html, S.popOrder.length - 1) }); layer.insertBefore(t.content, groupsOf(layer).find(function (g) { return g.key === 'overlays:end'; }).mark); recordSegs(layer); }
   scrimSync(); popSnap(); anchorCheck(); popCascade();
@@ -236,8 +251,12 @@ function popZ() { document.querySelectorAll(POP_SEL).forEach(function (h) { h.st
 function popRaise(k) {
   const o = S.popOrder, i = o.indexOf(k); if (i < 0) return;
   let j = o.length; for (let n = i + 1; n < o.length; n++) if ((PDL_POPUPS[o[n]] || {}).fixLayer) { j = n; break; }
-  if (j - 1 === i) return;
-  o.splice(i, 1); o.splice(j - 1, 0, k); popZ();
+  if (j - 1 === i) {
+    /* 已经是最上面的弹窗，但压在一个更晚开的浮窗下面：取个新号，升到浮窗上面 */
+    if (j === o.length && TOP_WINDOWS.some(function (w) { return w.seq > (POP_SEQ[k] || 0); })) { POP_SEQ[k] = ++LAYER_SEQ; scrimSync(); }
+    return;
+  }
+  o.splice(i, 1); o.splice(j - 1, 0, k); POP_SEQ[k] = ++LAYER_SEQ; popZ();
 }
 document.addEventListener('pointerdown', function (e) { const host = e.target.closest && e.target.closest(POP_SEL); if (host) popRaise(host.dataset.pop); }, true);
 /* 连带关闭：主人关了（弹窗出栈、容器不在了、状态结束了），属于它的弹窗一起关（不再问未保存：离开主人时已经问过）。
@@ -275,11 +294,25 @@ function scrimSync() {
   focused.forEach(function (n) { n.parentElement.style.setProperty('--u-focus-h', n.getBoundingClientRect().height + 'px'); });
   const pops = focused.length ? S.popOrder.map(function (k) { return document.querySelector(POP_SEL + '[data-pop="' + CSS.escape(k) + '"]'); }) : [];
   const groupEnd = pops.findLastIndex(function (n) { return !!n.querySelector('[data-focus]'); }) + 1;
-  const order = !focused.length ? [] : i < 0 ? pops.slice(0, groupEnd).concat(focused, pops.slice(groupEnd)) : pops.slice(0, i).concat(focused, [el], pops.slice(i));
+  let order = !focused.length ? [] : i < 0 ? pops.slice(0, groupEnd).concat(focused, pops.slice(groupEnd)) : pops.slice(0, i).concat(focused, [el], pops.slice(i));
+  /* 开着浮窗时：晚于最早那个浮窗打开的弹窗一起进顶层，和浮窗按号排；最上面的聚焦弹窗晚于浮窗时，遮罩也进顶层、垫在它下面，
+     盖住底下的浮窗。早于浮窗的弹窗照旧（普通层叠，或上面聚光灯排好的），都在浮窗下面 */
+  const wins = TOP_WINDOWS.filter(function (w) { return w.frame.isConnected; });
+  if (wins.length) {
+    const first = wins[0].seq, popEl = function (k) { return document.querySelector(POP_SEL + '[data-pop="' + CSS.escape(k) + '"]'); };
+    const upper = S.popOrder.filter(function (k) { return (POP_SEQ[k] || 0) > first && popEl(k); }).map(function (k) { return { seq: POP_SEQ[k], el: popEl(k), k: k }; });
+    const items = upper.concat(wins.map(function (w) { return { seq: w.seq, el: w.frame }; })).sort(function (a, b) { return a.seq - b.seq; });
+    const top = i >= 0 ? S.popOrder[i] : null;
+    const under = top && (POP_SEQ[top] || 0) > first ? items.findIndex(function (x) { return x.k === top; }) : -1;
+    if (under >= 0) items.splice(under, 0, { el: el });
+    order = order.filter(function (n) { return !items.some(function (x) { return x.el === n; }); }).concat(items.map(function (x) { return x.el; }));
+  }
   if (order.length === SPOT_LAYERS.length && order.every(function (n, k) { return n === SPOT_LAYERS[k] && n.matches(':popover-open'); })) return;
   const active = document.activeElement;
-  SPOT_LAYERS.forEach(function (n) { if (n.matches(':popover-open')) n.hidePopover(); n.removeAttribute('popover'); });
-  order.forEach(function (n) { n.setAttribute('popover', 'manual'); n.showPopover(); });
+  /* 浮窗自己常驻 popover="manual"（它按 :popover-open 判断开没开），只摘下再按顺序放回，不动属性 */
+  const own = function (n) { return TOP_WINDOWS.some(function (w) { return w.frame === n; }); };
+  SPOT_LAYERS.concat(order).forEach(function (n) { if (n.matches(':popover-open')) n.hidePopover(); if (!own(n)) n.removeAttribute('popover'); });
+  order.forEach(function (n) { if (!own(n)) n.setAttribute('popover', 'manual'); n.showPopover(); });
   SPOT_LAYERS = order;
   if (active.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
 }
@@ -337,7 +370,12 @@ function popClose(k, force) {
   if (force) shut(); else leave(host, shut);
 }
 /* Esc：只关最上面一个弹窗，而且它要声明了 esc */
-function popEsc() { const k = S.popOrder[S.popOrder.length - 1]; if (!k || !popExits(k, 'esc')) return false; popClose(k); return true; }
+function popEsc() {
+  const k = S.popOrder[S.popOrder.length - 1], w = TOP_WINDOWS[TOP_WINDOWS.length - 1];
+  if (w && (!k || w.seq > (POP_SEQ[k] || 0))) { w.dismiss(); return true; }   /* 浮窗比最上面的弹窗晚开：先关它 */
+  if (!k || !popExits(k, 'esc')) return false;   /* 最上面的弹窗不让 Esc 关：也不穿过它去关底下的浮窗 */
+  popClose(k); return true;
+}
 /* 点击在弹窗 k 里：点在它自己里，或者点在属于它的弹窗里（从它里面打开的） */
 function popWithin(k, t) {
   const host = t.closest(POP_SEL);
