@@ -62,7 +62,15 @@ const annotations: Plugin = {
     ctx.effect(entry.files('/annotations/ui/', fileURLToPath(new URL('./console', import.meta.url))));
     const books = new Map<string, Map<string, Card>>();
     const structures = new Map<string, string>();
-    const followups = annotationFollowups(ctx, (topicId, cardIds) => { if (topicId) publish(topicId, cardIds); });
+    const followups = annotationFollowups(ctx, (topicId, cardIds) => { if (topicId) publish(topicId, cardIds); }, {
+      read: (topicId, id) => books.get(topicId)?.get(id),
+      keepAsks: (topicId, id, asks) => {
+        const topic = topics.get(topicId), card = books.get(topicId)?.get(id);
+        if (!topic || topic.deletedAt !== null || !card) return;
+        const { asks: _asks, ...rest } = card;
+        change(topic, (asks.length ? { ...rest, asks } : rest) as Card);
+      },
+    });
     /* Cards carry member ids only: the page names them from its own member list. A reader is pointed at a follow-up
        request, and at the turn that answered it, only when they can open that request. */
     const present = (topic: Topic, card: Card, viewer: string, candidates = followups.candidates(topic)) => {

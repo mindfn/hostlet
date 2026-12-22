@@ -14,7 +14,7 @@ import { appendTurnTrace, readTurnTrace, startTurnTrace, writeTurnTrace } from '
 import { TurnFailureError } from './types.ts';
 import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInput, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
-import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSummary, TurnTrace } from './a2a-types.ts';
+import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSources, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage,
@@ -186,20 +186,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
   const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
-  // ?1 is the viewer (null for everyone's turns): a turn counts for a viewer who can see its reply.
-  const seenBy = `(?1 IS NULL OR COALESCE((SELECT message_visible(m.to_members, ?1) FROM messages AS m WHERE m.id = a2a_turns.reply_id), 1))`;
-  const selectTopicSessionStats = db.prepare(`SELECT member_id, session_id,
-    COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
-    FROM a2a_turns WHERE topic_id = ?2 AND ${seenBy} GROUP BY member_id, session_id`);
-  const selectMemberSessionStatsExcluding = db.prepare(`SELECT session_id,
-    COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
-    FROM a2a_turns WHERE topic_id = ?2 AND member_id = ?3 AND id != ?4 AND ${seenBy} GROUP BY session_id`);
-  const selectLatestMemberTurn = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id
-    FROM a2a_turns WHERE topic_id = ?2 AND member_id = ?3 AND ${seenBy} ORDER BY started_at DESC, rowid DESC LIMIT 1`);
-  const selectLatestSessionUsage = db.prepare(`SELECT usage
-    FROM a2a_turns WHERE topic_id = ?2 AND member_id = ?3 AND session_id = ?4 AND usage IS NOT NULL AND ${seenBy}
-    ORDER BY started_at DESC, rowid DESC LIMIT 1`);
-  const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
+  /** What a topic's participants are told about each attempt, oldest first; its sources only for the visibility rule. */
+  const selectParticipantTurns = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage,
+    json_extract(trace, '$.read') AS read, json_extract(trace, '$.delivered') AS delivered
+    FROM a2a_turns WHERE topic_id = ? ORDER BY started_at, rowid`);
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
       json_extract(t.trace, '$.modelMismatch') AS model_mismatch
@@ -913,74 +903,29 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     participantTurnHistory(
       topicId: string,
-      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; viewer?: string },
+      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; visible?: (turn: TurnSources) => boolean },
     ) {
-      const viewer = opts?.viewer ?? null;
-      const grouped = new Map<string, Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>>();
-      const mergeRow = (
-        map: Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>,
-        sessionId: string | null,
-        turnCount: number,
-        firstAt: number,
-        lastAt: number,
-      ) => {
-        const existing = map.get(sessionId);
-        if (existing) {
-          existing.turnCount += turnCount;
-          existing.firstAt = Math.min(existing.firstAt, firstAt);
-          existing.lastAt = Math.max(existing.lastAt, lastAt);
-        } else {
-          map.set(sessionId, { sessionId, turnCount, firstAt, lastAt });
-        }
-      };
-      for (const row of selectTopicSessionStats.all(viewer, topicId) as Row[]) {
+      type Bucket = { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number };
+      const members = new Map<string, { buckets: Map<string | null, Bucket>; latest: Row; usage?: Row }>();
+      const ids = (raw: unknown) => (typeof raw === 'string' ? JSON.parse(raw) as string[] : []);
+      for (const row of selectParticipantTurns.iterate(topicId) as Iterable<Row>) {
+        if (opts?.visible && !opts.visible({ replyId: row.reply_id as string, read: ids(row.read), delivered: ids(row.delivered) })) continue;
         const memberId = row.member_id as string;
-        let map = grouped.get(memberId);
-        if (!map) {
-          map = new Map();
-          grouped.set(memberId, map);
-        }
-        const sid = (row.session_id as string | null) || null;
-        mergeRow(map, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
-      }
-      const results: {
-        memberId: string;
-        latest: TurnSummary;
-        usage: Usage | null;
-        sessions: { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }[];
-      }[] = [];
-      for (const [memberId, groups] of grouped) {
-        const latestRow = selectLatestMemberTurn.get(viewer, topicId, memberId) as Row | undefined;
-        if (!latestRow) continue;
-        const latest = readTurnSummary(latestRow);
         const current = opts?.currentSessions?.get(memberId) || null;
-        const liveTurnId = opts?.liveTurns?.get(memberId);
-        let memberGroups = groups;
-        // A live turn whose session_id has not been written yet belongs to the member's current session bucket.
-        if (current && liveTurnId) {
-          const liveRow = latest.id === liveTurnId
-            ? { session_id: latest.sessionId, started_at: latest.startedAt, ended_at: latest.endedAt }
-            : selectTurnTiming.get(topicId, memberId, liveTurnId) as Row | undefined;
-          if (liveRow && !((liveRow.session_id as string | null) || null)) {
-            memberGroups = new Map();
-            for (const row of selectMemberSessionStatsExcluding.all(viewer, topicId, memberId, liveTurnId) as Row[]) {
-              const sid = (row.session_id as string | null) || null;
-              mergeRow(memberGroups, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
-            }
-            const startedAt = liveRow.started_at as number;
-            const endedAt = (liveRow.ended_at as number | null) ?? 0;
-            mergeRow(memberGroups, current, 1, startedAt, Math.max(startedAt, endedAt));
-          }
-        }
-        const usageRow = current ? selectLatestSessionUsage.get(viewer, topicId, memberId, current) as Row | undefined : undefined;
-        results.push({
-          memberId,
-          latest,
-          usage: usageRow ? readUsage(usageRow) : null,
-          sessions: [...memberGroups.values()],
-        });
+        // A live turn whose session_id has not been written yet belongs to the member's current session.
+        const sessionId = (row.session_id as string | null) || (current && opts?.liveTurns?.get(memberId) === row.id ? current : null);
+        const entry = members.get(memberId) ?? { buckets: new Map<string | null, Bucket>(), latest: row };
+        members.set(memberId, entry);
+        entry.latest = row;
+        const startedAt = row.started_at as number, lastAt = Math.max(startedAt, (row.ended_at as number | null) ?? 0);
+        const bucket = entry.buckets.get(sessionId);
+        if (bucket) { bucket.turnCount++; bucket.firstAt = Math.min(bucket.firstAt, startedAt); bucket.lastAt = Math.max(bucket.lastAt, lastAt); }
+        else entry.buckets.set(sessionId, { sessionId, turnCount: 1, firstAt: startedAt, lastAt });
+        if (current && row.session_id === current && row.usage !== null) entry.usage = row;
       }
-      return results;
+      return [...members].map(([memberId, { buckets, latest, usage }]) => ({
+        memberId, latest: readTurnSummary(latest), usage: usage ? readUsage(usage) : null, sessions: [...buckets.values()],
+      }));
     },
     *settledUsage(from: number, until: number) {
       for (const row of settledBills.iterate(from, until) as Iterable<Row>) {

@@ -217,6 +217,9 @@ export interface ParticipantSessionTurns {
   lastAt: number;
 }
 
+/** A turn as the visibility rule reads it: its reply, and what it was handed. */
+export interface TurnSources { replyId: string; read: string[]; delivered: string[] }
+
 export interface ParticipantTurnHistory {
   memberId: string;
   latest: TurnSummary;
@@ -266,7 +269,7 @@ export interface A2A extends HandoffConsumer {
   /** Aggregated per-member session counts, latest turn and latest usage for the active session. */
   participantTurnHistory(
     topicId: string,
-    /** With a viewer, only turns whose reply that viewer can see (a turn without a stored reply counts). */
+    /** With a viewer, only the turns that viewer can see, by the same rule as the turn history. */
     opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; viewer?: string },
   ): ParticipantTurnHistory[];
   /** One final bill per ended attempt in the half-open interval, without content or trace payloads. */

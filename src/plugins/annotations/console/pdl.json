@@ -43,7 +43,8 @@
  "documentTools": {
   "module": "/annotations/ui/window.mjs",
   "actions": [
-   "annotate"
+   "annotate",
+   "reveal"
   ],
   "references": [
    "annotation"

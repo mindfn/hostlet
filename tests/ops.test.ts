@@ -1133,10 +1133,12 @@ test('annotation follow-ups are ordinary requests that a writeback naming them s
   const [job] = t.a2a.unread(topic.id);
   const input = t.messages.stored(job!.messageId)!;
   assert.deepEqual([input.visibility, input.to], [undefined, [author.id]]);
-  for (const word of [anchor.resource, card.id, 'annotations.read', 'annotations.edit_entry', `request: ${input.id}`, `#chat-${topic.id}?source=`]) {
+  for (const word of [card.id, 'annotations.read', 'annotations.edit_entry', `request: ${input.id}`, `#chat-${topic.id}?source=`]) {
     assert(input.content.includes(word), word);
   }
-  for (const word of ['Explain the second term', 'Author explains the term', 'NO_REPLY']) assert(!input.content.includes(word), word);
+  const link = JSON.parse(decodeURIComponent(/\?source=([^)\s]+)\)/.exec(input.content)![1]!));
+  assert.deepEqual(link, { resource: anchor.resource, locator: { annotation: card.id } }, 'the link names the card, not its passage');
+  for (const word of ['Explain the second term', 'Author explains the term', 'Second ', 'NO_REPLY']) assert(!decodeURIComponent(input.content).includes(word), word);
   assert.deepEqual(onDisk(card.id).asks, [input.id]);
   t.a2a.hold(false);
   await until(() => calls.length === 1, 'the question starts');

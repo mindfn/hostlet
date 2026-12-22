@@ -133,9 +133,12 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       writeFileSync(temp, content);
       renamePathSync(temp, path);
     };
+    /** Whether any item has a summary request out: only then can a change in 信号's channel settle one. */
+    let requestsOut = false;
     const save = (book: Book) => {
       need(inboxId, true);
       atomicWrite(bookPath, `${JSON.stringify(book, null, 2)}\n`);
+      requestsOut = book.items.some((item) => item.summaryRequest);
       publish();
     };
     const sourceMap = (book: Pick<Book, 'sources'>) => new Map(book.sources.map((source) => [source.id, source]));
@@ -594,7 +597,11 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         const who = selectedMember(member, inboxId);
         if (!who) throw new Error('这个成员目前无法在「信号」工作');
         const book = bookOf(), item = itemOf(book, ref, id);
-        const [prior] = openRequests(item);
+        const open = openRequests(item);
+        // Two requests still out (a reassignment stopped before the old one was settled): either writeback settles
+        // both, and a third would have no place on the item.
+        if (open.length > 1) throw new HttpError(409, '这篇讯息还有两份摘要请求未结清，等其中一份写回或结束后再改派');
+        const [prior] = open;
         if (prior && a2a.live(inboxId).some((turn) => turn.memberId === prior.by)) {
           throw new HttpError(409, `${members.get(prior.by)?.name ?? prior.by} 正在处理这条请求，稍后再改派`);
         }
@@ -635,6 +642,17 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         return item.aiSummary;
       },
     }));
+    /* A request settled without a writeback (the member answered or ended its turn otherwise) leaves the item, and
+       every view held on it follows. */
+    requestsOut = existsSync(bookPath) && bookOf().items.some((item) => item.summaryRequest);
+    ctx.on('channel.updated', ({ topicId }) => {
+      if (topicId !== inboxId || !requestsOut) return;
+      const book = bookOf();
+      const settled = book.items.filter((item) => item.summaryRequest && !openRequests(item).length);
+      if (!settled.length) return;
+      for (const item of settled) delete item.summaryRequest;
+      save(book);
+    });
     ctx.when('schedule', (schedule) => schedule.register({
       key: REFRESH_KEY, when: { kind: 'daily', time: '09:00' },
       op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: address.topic(inboxId),

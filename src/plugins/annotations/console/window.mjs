@@ -211,8 +211,16 @@ export function mount(container, adapter) {
     open(false);
     reload();
   });
+  /** Open one card by id (a link to it, while this document is already open). */
+  function reveal(id) {
+    const card = rows.find((one) => one.id === id);
+    if (card) { open(true); found.reveal(card.id); markSeen(card); return true; }
+    openingId = id;
+    reload();
+    return true;
+  }
   return {
-    actions: { annotate: begin }, update,
+    actions: { annotate: begin, reveal }, update,
     dispose() { closeInline(); resizes.disconnect(); if (external) external.set([]); else paint(container, []); },
   };
 }
