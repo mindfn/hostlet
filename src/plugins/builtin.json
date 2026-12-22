@@ -6,6 +6,7 @@
     {"id": "ask-choice", "version": null, "source": {"kind": "builtin", "path": "./ask-choice"}, "installedAt": 0, "updatedAt": 0},
     {"id": "models", "version": null, "source": {"kind": "builtin", "path": "./models"}, "installedAt": 0, "updatedAt": 0},
     {"id": "host-api", "version": null, "source": {"kind": "builtin", "path": "./host-api"}, "installedAt": 0, "updatedAt": 0},
+    {"id": "storage", "version": null, "source": {"kind": "builtin", "path": "./storage"}, "installedAt": 0, "updatedAt": 0},
     {"id": "topic-tools", "version": null, "source": {"kind": "builtin", "path": "./topic-tools"}, "installedAt": 0, "updatedAt": 0},
     {"id": "inbox", "version": null, "source": {"kind": "builtin", "path": "./inbox"}, "installedAt": 0, "updatedAt": 0},
     {"id": "works", "version": null, "source": {"kind": "builtin", "path": "./works"}, "installedAt": 0, "updatedAt": 0},

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
@@ -61,6 +62,29 @@ export function fileVersion(stat: Stats): string {
 /** Directory unit identity: device, inode, mtime and measured file/byte totals. */
 export function dirVersion(stat: Stats, files: number, bytes: number, newest: number): string {
   return ['dir', stat.dev, stat.ino, stat.mtimeMs, files, bytes, newest].join(':');
+}
+
+export interface StorageUsage {
+  files: number;
+  bytes: number;
+}
+
+export interface Reclaimable extends StorageUsage {
+  /** Number of top-level cleanup units (files + whole directories) in this set. */
+  units?: number;
+  revision?: string;
+}
+
+/** Hash and sum one cleanup set by its entries' identities, file counts and byte sizes. */
+export function cleanupPreview(entries: readonly { id: string; files: number; bytes: number }[]): Reclaimable {
+  let files = 0, bytes = 0;
+  for (const entry of entries) {
+    files += entry.files;
+    bytes += entry.bytes;
+  }
+  if (!entries.length) return { files, bytes, units: 0 };
+  const identities = entries.map(({ id, files, bytes }) => JSON.stringify([id, files, bytes])).sort();
+  return { files, bytes, units: entries.length, revision: createHash('sha256').update(JSON.stringify(identities)).digest('hex') };
 }
 
 const WORKER_FILE = new URL(`./disk-usage-worker${extname(fileURLToPath(import.meta.url))}`, import.meta.url);
