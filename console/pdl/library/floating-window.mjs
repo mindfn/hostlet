@@ -1,5 +1,8 @@
-// A top-layer window for DOM-rendered views, including standalone viewers.
+// A top-layer window for DOM-rendered views, including standalone viewers. In the console it takes its place in the
+// engine's one top-layer order (ENGINE_PARTS.topWindow): popups opened after it go above it, and Escape closes whichever
+// opened last. A standalone viewer has no engine and keeps its own stack.
 const stack = [];
+const engine = typeof ENGINE_PARTS !== 'undefined' ? ENGINE_PARTS.topWindow : undefined;
 const pad = 8;
 const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
 
@@ -20,7 +23,7 @@ export function floatingWindow(frame, heading, { signal, dismiss }) {
   const viewport = () => ({ width: document.documentElement.clientWidth, height: document.documentElement.clientHeight });
   const rect = () => frame.getBoundingClientRect();
   const restoreWidth = frame.style.width;
-  let drag, adjusted = false;
+  let drag, adjusted = false, leave;
 
   function position(left, top, width = rect().width, height = rect().height) {
     const view = viewport();
@@ -39,6 +42,8 @@ export function floatingWindow(frame, heading, { signal, dismiss }) {
     const at = stack.indexOf(frame);
     if (at >= 0) stack.splice(at, 1);
     if (frame.matches(':popover-open')) frame.hidePopover();
+    leave?.();
+    leave = undefined;
     drag = undefined;
   }
   function show(anchor, align) {
@@ -48,7 +53,8 @@ export function floatingWindow(frame, heading, { signal, dismiss }) {
       frame.style.height = '';
       frame.style.maxHeight = '';
       frame.showPopover();
-      stack.push(frame);
+      if (engine) leave = engine.open(frame, dismiss);
+      else stack.push(frame);
     }
     if (anchor) place(anchor, align);
     else if (!adjusted) {
@@ -83,7 +89,7 @@ export function floatingWindow(frame, heading, { signal, dismiss }) {
     position(left, top, right - left, bottom - top);
   }, { signal });
   frame.addEventListener('lostpointercapture', () => { drag = undefined; }, { signal });
-  document.addEventListener('keydown', (event) => {
+  if (!engine) document.addEventListener('keydown', (event) => {
     if (stack.at(-1) !== frame || event.key !== 'Escape' || event.isComposing) return;
     event.preventDefault();
     event.stopImmediatePropagation();
