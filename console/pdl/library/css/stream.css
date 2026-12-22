@@ -2,12 +2,15 @@
 /* 消息流：跳转强调、到达、投递状态、弹窗框架的层 */
 /* ───────── 消息流（视图渲染）：跳转强调、投递状态、插件认领的工具结果 ───────── */
 .stream-inner > .vw-view { display: contents; }
-/* 屏幕外的历史正文可以跳过排版，外层仍可作为滚动锚点。定位目标先恢复排版，滚动时才能使用它的实际尺寸。 */
-.stream-inner .stream-list > .stream-message[data-mid^="msg_"]:not([data-scroll-target]) > .stream-message-inner {
-  content-visibility: auto;
+/* 屏幕外的历史正文可以跳过排版，外层仍可作为滚动锚点。跳过时用的是它上一次排出来的高度。
+   定位目标先恢复排版，滚动时才能使用它的实际尺寸（data-scroll-target）。触屏上每条消息进树先按真实尺寸排一次（data-measure，stream.js）再允许跳过。
+   这两种情况只停掉“跳过”这一项：auto 不跳过时本来就带的隔离（contain）照常生效，排出来的高度和之后一样；记高度的 auto 也要带着，浏览器只给带它的元素记 */
+.stream-inner .stream-list > .stream-message[data-mid^="msg_"] > .stream-message-inner {
+  contain: layout style paint;
   contain-intrinsic-block-size: auto 180px;
   overflow-clip-margin: 48px;
 }
+.stream-inner .stream-list > .stream-message[data-mid^="msg_"]:not([data-measure], [data-scroll-target]) > .stream-message-inner { content-visibility: auto; }
 /* 跳转强调：强调消息卡片本身（猫的正文卡片、你的气泡、来信 / 提问 / 系统卡片），边框闪一圈主题色后淡出 */
 /* 强调贴着实际的卡片区域、用卡片圆角：猫的消息是竖线右侧的正文区（不压住竖线），气泡就是气泡，卡片就是卡片 */
 .stream-message.emph :is(.peer-bubble, .bubble, .letter, .stream-system-note, .vw-card) { position: relative; }

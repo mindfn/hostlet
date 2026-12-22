@@ -1633,6 +1633,9 @@ Object.assign(PDL_BLOCKS, {
       keyOf: streamUnitKey,
       root: root,
       progressive: true,
+      /* 压着没画的总是阅读位置上面更早的消息：不画骨架占位（加载提示在最上面的「更早的消息」里），少一次上方的高度变化——
+         iOS 惯性滚动里连着两次小的位置补偿分不清用户滚动和还没落地的报告（见 core.js ANCHOR_SELF），先来一整批就分得清 */
+      heldHtml: function () { return '<div class="units-held" data-units-held hidden></div>'; },
       draw: function (raw, r) {
         const it = unitsItem(b, raw, r), t = pdlTyped(slot, it.kind);
         return t ? pvNode(t, it, r) : '';

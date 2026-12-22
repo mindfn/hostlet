@@ -2384,12 +2384,24 @@ if (typeof nearView === 'function') {
     hlEarlierRun(el);
   });
 }
-document.addEventListener('wheel', function (e) {
-  if (e.deltaY >= 0) return;
-  const sc = e.target?.closest?.('#stream');
+/* 已经在附近还在往上翻：接着读更早的一页（附近的通知只在进出附近时来一次，读完还停在附近就靠这里）。
+   往上翻 = 滚轮往上（滚到顶时没有滚动事件），或者消息流往上滚了（触摸拖动、惯性、回弹、键盘）。手机上没有滚轮，只认滚轮时读完一页还停在顶上就再也不读了。
+   只认往上：读完后引擎补偿位置是往下挪，不会连着触发 */
+function hlEarlierNudge(sc) {
   const el = sc && sc.querySelector('.hl-earlier');
   if (el && el.__near) hlEarlierRun(el);
+}
+document.addEventListener('wheel', function (e) {
+  if (e.deltaY < 0) hlEarlierNudge(e.target?.closest?.('#stream'));
 }, { passive: true });
+const HL_STREAM_TOP = new WeakMap();
+document.addEventListener('scroll', function (e) {
+  const sc = e.target;
+  if (sc?.id !== 'stream') return;
+  const was = HL_STREAM_TOP.get(sc), st = sc.scrollTop;
+  HL_STREAM_TOP.set(sc, st);
+  if (was != null && st < was) hlEarlierNudge(sc);
+}, { capture: true, passive: true });
 function hlSelectableMessage(topic, message) {
   return message.seq != null && message.status !== 'processing' && !topic.live?.[message.id];
 }

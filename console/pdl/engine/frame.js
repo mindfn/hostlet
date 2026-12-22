@@ -909,7 +909,7 @@ function renderAll(keep) {
   scKeys().forEach(function (x) {
     const el = x[0], k = x[1];
     if (JUMP_WAIT && JUMP_WAIT.stream === el) return;
-    if (anchors[k]?.bottom) { el.scrollTop = scrollMax(el); ANCHOR_SELF.set(el, el.scrollTop); return; }
+    if (anchors[k]?.bottom) { const from = el.scrollTop; el.scrollTop = scrollMax(el); anchorWrote(el, from); return; }
     if (sc[k] != null) { el.scrollTop = sc[k]; if (el.scrollTop < sc[k] - 1) short.push([el, sc[k]]); }
   });
   scKeys('.scroll-x').forEach(function (x) { const o = sx[x[1]]; if (!o || sxSel(x[0]) !== o.sel) return; x[0].scrollLeft = o.l; });
@@ -1274,8 +1274,9 @@ function layerScrollKeys(el) { const n = {}; return Array.prototype.map.call(el.
 function layerScrollOf(x) { return x.classList?.contains('stick-end') && (ANCHOR.get(x)?.bottom || scrollAtBottom(x)) ? { bottom: true } : x.scrollTop; }
 function layerScrollPut(x, v) {
   if (v && v.bottom) {
+    const from = x.scrollTop;
     x.scrollTop = scrollMax(x);
-    ANCHOR_SELF.set(x, x.scrollTop);
+    anchorWrote(x, from);
     ANCHOR.set(x, { bottom: true, st: x.scrollTop });
     return;
   }

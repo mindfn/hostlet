@@ -476,7 +476,9 @@ function reuseApply(old) {
    · 否则：锚点是窗口里第一张完整可见的单位（带身份的最外层节点：消息、行……）的上沿，它不动，变化都往它下面长；
      它被删掉了，就由紧挨着它的下一张接到它原来的位置；
    · 窗口里没有完整可见的单位（一张卡比一屏还高）：用第一张部分可见的单位保持阅读位置。
-   用户（或 streamScrollTo / scrollToMessage）滚动后重新取锚点；尺寸变化和增删由一个观察器统一还原。滚动位置只有这一个写入者（浏览器的原生锚定关掉）。 */
+   用户（或 streamScrollTo / scrollToMessage）滚动后重新取锚点；尺寸变化和增删由一个观察器统一还原。滚动位置只有这一个写入者（浏览器的原生锚定关掉）。
+   单位锚点量的是它在内容里的位置（取锚点时的视口偏移 y + 当时的 scrollTop）：滚动只改 scrollTop、不改内容位置，还原时只补内容自己的位移。
+   iOS 的惯性滚动是异步的，scrollTop 先变、滚动事件晚一帧才到；这期间来的尺寸变化照样按内容位置还原，也不会把用户这一帧的滚动退回去 */
 const KEYED_SEL = '[id], [data-island], [data-mid], [data-id], [data-k]';
 const ANCHOR = new WeakMap();
 /* 节点身份所在的那个属性（找同身份的节点时只按它原生查找，再比身份和所在的树） */
@@ -517,26 +519,70 @@ function anchorFind(sc, ref) { return ref.el.isConnected && sc.contains(ref.el) 
 function anchorMeasure(sc, a) {
   if (!a || !sc.isConnected) return null;
   if (a.bottom) {
-    const top = sc.scrollTop, target = scrollMax(sc);
+    const top = anchorNow(sc), target = scrollMax(sc);
     return { scroll: sc, anchor: a, top: top, delta: target - top };
   }
   if (!a.refs) return null;
   for (let i = 0; i < a.refs.length; i++) {
     const ref = a.refs[i], n = anchorFind(sc, ref), r = n?.getBoundingClientRect();
     if (!r?.height) continue;
-    const d = r.top - sc.getBoundingClientRect().top - (ref.y ?? a.y);
+    const d = r.top - sc.getBoundingClientRect().top - (ref.y ?? a.y) + (sc.scrollTop - a.st);   /* 内容位置的变化：视口偏移的变化减去期间滚过的距离 */
     ref.el = n;
     if (i) a.refs = a.refs.slice(i);
-    return { scroll: sc, anchor: a, top: sc.scrollTop, delta: d };
+    return { scroll: sc, anchor: a, top: anchorNow(sc), delta: d };   /* 从现在的位置补：引擎刚写下、还没落地的位置算现在的 */
   }
   return null;
 }
+/* 引擎自己写下的滚动位置（每个滚动区一串，按写入顺序，连同写之前的位置）：滚动事件报回的是其中一个就是引擎自己的，不当成用户的滚动。
+   触屏滚动时（iOS）滚动在另一个进程里：脚本写下的位置要等这一轮排版画完才交过去，落地后再被报回来，按写入的先后到；交过去之前那边还在惯性滚，
+   照样报它自己的位置（接着写之前的位置往下走），盖掉脚本刚写的值。读完一页更早的消息要连着补几次（一批、再一批），中间隔着排版的长任务：
+   把这些晚到的报告当成现在的位置，下一次补偿就从错的位置算起，一下跳掉一页。所以触屏滚动时：
+   · 最新那次还没落地，读到紧挨着写之前的位置（在这次写入挪动距离的四分之一以内）= 落地之前的报告：现在的位置按最新写下的算（anchorNow），滚动事件里放回去；
+   · 报回更早的某次（迟到的回声）：放回最新的。
+   报回最新的那次 = 都落地了（更早的回声已经到过）；都不是 = 用户的滚动。滚轮、键盘、拖滚动条时浏览器报的都是在写下的位置上接着滚，
+   这两条不用（一格滚轮常和一次补偿差不多大，会把用户这一格退回去）。等不到回声的（浏览器不报、用户接着滚了）过几次滚动事件就作废 */
 const ANCHOR_SELF = new WeakMap();
+let ANCHOR_TOUCH = false;   /* 最近一次滚动输入是触摸 */
+document.addEventListener('pointerdown', function (e) { ANCHOR_TOUCH = e.pointerType === 'touch'; }, { capture: true, passive: true });
+['wheel', 'keydown'].forEach(function (type) { document.addEventListener(type, function () { ANCHOR_TOUCH = false; }, { capture: true, passive: true }); });
+function anchorWrote(sc, from) {
+  const own = ANCHOR_SELF.get(sc) || [];
+  own.push({ st: sc.scrollTop, from: from, left: 3 });
+  ANCHOR_SELF.set(sc, own);
+}
+function anchorPending(sc) {   /* 触屏滚动时，现在读到的是某次还没落地的写入之前的报告：返回最新写下的那次 */
+  const own = ANCHOR_TOUCH && ANCHOR_SELF.get(sc), st = sc.scrollTop;
+  return own && own.some(function (w) { return w.from != null && Math.abs(st - w.from) * 4 < Math.abs(w.st - w.from); }) ? own[own.length - 1] : null;
+}
+function anchorNow(sc) { const w = anchorPending(sc); return w ? w.st : sc.scrollTop; }
+function anchorEcho(sc) {
+  const own = ANCHOR_SELF.get(sc); if (!own) return false;
+  const st = sc.scrollTop, last = own[own.length - 1];
+  let i = own.length; while (i-- && Math.abs(st - own[i].st) > 1);   /* 报回的是第几次（同一个位置写过几次的，认最后一次） */
+  if (i === own.length - 1) { last.from = null; if (own.length > 1) ANCHOR_SELF.set(sc, [last]); return true; }
+  if (ANCHOR_TOUCH && i >= 0) own.slice(0, i + 1).forEach(function (w) { w.from = null; });   /* 这次和更早的都落地了 */
+  else if (anchorPending(sc)) { if (!--last.left) own.forEach(function (w) { w.from = null; }); }
+  else {
+    const rest = own.filter(function (w) { return --w.left > 0; });
+    if (rest.length) ANCHOR_SELF.set(sc, rest); else ANCHOR_SELF.delete(sc);
+    return false;
+  }
+  sc.scrollTop = last.st;
+  return true;
+}
 function anchorCommit(plans) {
-  plans.forEach(function (p) { if (Math.abs(p.delta) >= 0.5) p.scroll.scrollTop = p.top + p.delta; });
+  plans.forEach(function (p) { if (Math.abs(p.top + p.delta - p.scroll.scrollTop) >= 0.5) p.scroll.scrollTop = p.top + p.delta; });
   plans.forEach(function (p) {
-    const st = p.anchor.st = p.scroll.scrollTop;
-    if (st !== p.top) ANCHOR_SELF.set(p.scroll, st);
+    const a = p.anchor, st = p.scroll.scrollTop, moved = a.st - p.top;
+    if (a.refs) {
+      if (moved) {   /* 取锚点之后、还没取到的那段滚动：视口偏移换算到现在的 scrollTop 上，内容位置不变 */
+        if (a.y != null) a.y += moved;
+        a.refs.forEach(function (ref) { if (ref.y != null) ref.y += moved; });
+      }
+      a.slack = p.top + p.delta - st;   /* 滚到头没能补上的那一截：之后的尺寸变化接着补，滚动事件里不追 */
+    }
+    a.st = st;
+    if (st !== p.top) anchorWrote(p.scroll, p.top);
   });
 }
 function anchorApply(sc, a) {
@@ -547,10 +593,11 @@ function anchorApply(sc, a) {
 }
 /* 内容变了（进树、尺寸变化：引擎唯一的进树通知 treeMatch 交过来）：按变化前取的锚点还原。
    一次布局的多个尺寸通知沿用同一个锚点；滚动之后才换到另一个单位。
-   取锚点之后滚动位置被别人改过（脚本滚动还没来得及取）：那是新的位置，不按旧锚点挪，重新取 */
+   底和顶是按滚动位置定的锚点：取锚点之后滚动位置被改过（用户的惯性滚动、脚本滚动还没来得及取），那是新的位置，不按旧锚点挪，重新取；
+   单位锚点量的是内容位置，期间的滚动不影响它，照样还原 */
 function anchorKeepAll(scrolls, previous = function (sc) {
   const a = ANCHOR.get(sc);
-  return a && sc.scrollTop === a.st ? a : undefined;
+  return a && (a.refs || anchorNow(sc) === a.st) ? a : undefined;
 }) {
   const plans = [];
   scrolls.forEach(function (sc) {
@@ -570,8 +617,9 @@ function stickEndSync(els) {
     if (!ANCHOR.has(sc)) {
       const target = scrollMax(sc);
       if (target > 0 && sc.scrollTop !== target) {
+        const from = sc.scrollTop;
         sc.scrollTop = target;
-        ANCHOR_SELF.set(sc, sc.scrollTop);
+        anchorWrote(sc, from);
       }
       ANCHOR.set(sc, { bottom: true, st: sc.scrollTop });
       return;
@@ -607,8 +655,16 @@ function anchorPin(el) {
     ANCHOR.set(sc, { st: sc.scrollTop, y: refs[0].y, refs: refs });
   }
 }
-/* 滚动后立刻重新取锚点（滚动事件每帧一次，在尺寸观察之前到）；引擎自己为了还原而改的那一下不算 */
-document.addEventListener('scroll', function (e) { const sc = e.target; if (!sc.classList || !sc.classList.contains('scroll')) return; if (JUMP_WAIT && JUMP_WAIT.stream === sc) return; const own = ANCHOR_SELF.get(sc); ANCHOR_SELF.delete(sc); if (own != null && Math.abs(sc.scrollTop - own) <= 1) return; ANCHOR.set(sc, anchorTake(sc)); }, true);
+/* 滚动后立刻重新取锚点；引擎自己为了还原而改的那一下不算。取之前先按旧锚点还原内容自己的位移：
+   排版变化和滚动事件谁先到因浏览器而异（WebKit 的滚动事件常常排在尺寸通知前面），没还原的位移不能当成新的阅读位置收下 */
+function anchorScrolled(sc) {
+  if (JUMP_WAIT && JUMP_WAIT.stream === sc) return;
+  if (anchorEcho(sc)) return;
+  const a = ANCHOR.get(sc), plan = a && a.refs && anchorMeasure(sc, a);
+  if (plan) { plan.delta -= a.slack || 0; anchorCommit([plan]); }
+  ANCHOR.set(sc, anchorTake(sc));
+}
+document.addEventListener('scroll', function (e) { const sc = e.target; if (sc.classList && sc.classList.contains('scroll')) anchorScrolled(sc); }, true);
 /* 把消息流放到某个位置（null = 到底）：到最新、从查找返回、返回原处都走这里，和 scrollToMessage 一起是唯一主动改 #stream 位置的地方；之后的锚点由上面的规则重新取。
    消息流是 stick-end：正向坐标 scrollTop ∈ [0, max]，scrollMax(s) 就是底 */
 function streamRoot() { return document.querySelector('#stream:not(:is([hidden], [inert], .layer-covered) *)'); }
@@ -635,12 +691,12 @@ function streamPrepareTarget(el) {
   el.setAttribute('data-scroll-target', '');
 }
 function streamAnchorAt(s, el, y, restore) {
-  const a = { st: s.scrollTop, y: y, refs: [anchorRef(s, el)] };
+  const from = s.scrollTop, a = { st: from, y: y, refs: [anchorRef(s, el)] };
   anchorApply(s, a);
   if (restore) el.removeAttribute('data-scroll-target');
   // scrollIntoView also queues a scroll event when the target was already centered before the correction.
   a.st = s.scrollTop;
-  ANCHOR_SELF.set(s, a.st);
+  anchorWrote(s, from);
   // A jumped or restored target may be clamped at the end while surrounding rows still have placeholder heights.
   // Always keep the requested row as the anchor rather than degrading stick-end to { bottom: true }.
   ANCHOR.set(s, a);
@@ -654,9 +710,9 @@ function streamScrollTo(top) {
     streamAnchorAt(s, el, top.off, true);
     return;
   }
-  const atEnd = top == null && s.classList.contains('stick-end');
+  const atEnd = top == null && s.classList.contains('stick-end'), from = s.scrollTop;
   s.scrollTop = atEnd ? scrollMax(s) : top == null ? 0 : typeof top === 'object' ? top.top : top;
-  ANCHOR_SELF.set(s, s.scrollTop);
+  anchorWrote(s, from);
   ANCHOR.set(s, atEnd ? { bottom: true, st: s.scrollTop } : anchorTake(s));
 }
 /* 跳到某条消息（跳到原文、点引用、补充消息的跳到原文、跨对话落点、查找命中……都走这一个）：

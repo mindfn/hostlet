@@ -7,6 +7,48 @@ KEY_FNS.push(function (e) {
   const ticks = Array.from(document.querySelectorAll('button.stream-tick')), k = keyStep(e, ticks.indexOf(t), ticks.length, { page: true });
   if (k == null) return false; e.preventDefault(); ticks[k].focus(); return true;
 });
+/* 触屏上消息按真实尺寸排过才跳过排版（组件库）：stream.css 让屏幕外的消息跳过排版，跳过时用它上一次排出来的高度（contain-intrinsic-size: auto）。
+   新进树的消息、内容在原地变了的消息（重画只改了几个字、多了一行……跳过时浏览器不重排）带 data-measure 不跳过，
+   尺寸观察报出高度时浏览器已记下这个高度，下一帧去掉。复用回来的节点（重画时换回原节点也会再进一次树）已经排过，不再标。
+   只在触屏上这样做：触屏的惯性滚动是异步的（iOS），Safari 只在消息到了滚动区边上才排版，180px 占位或改之前的高度在滚动途中才换成真的，
+   每次都要补一下位置，而脚本一写位置惯性就停、还会被晚到的位置报告盖掉（见 core.js ANCHOR_SELF），画面一顿一跳。
+   鼠标和触控板的滚动在绘制前就补好了、看不出来，不为它多排一遍（打开长对话、往上翻一页各多几十毫秒） */
+const STREAM_ROW = '.stream-inner .stream-list > .stream-message[data-mid^="msg_"]';
+const STREAM_MEASURED = new WeakSet();
+const STREAM_MEASURE = typeof ResizeObserver === 'function' && typeof matchMedia === 'function' && matchMedia('(any-pointer: coarse)').matches ? new ResizeObserver(function (es) {
+  es.forEach(function (e) {
+    const el = e.target;
+    if (!e.contentRect.height) return;
+    STREAM_MEASURE.unobserve(el);
+    STREAM_MEASURED.add(el);
+    requestAnimationFrame(function () { el.removeAttribute('data-measure'); });
+  });
+}) : null;
+function streamUnmeasure(el) { STREAM_MEASURE.unobserve(el); }
+function streamMeasure(el) {
+  if (el.hasAttribute('data-measure')) return;
+  el.setAttribute('data-measure', '');
+  STREAM_MEASURE.observe(el);
+  treeDispose(el, streamUnmeasure);
+}
+if (STREAM_MEASURE) {
+  const changed = new MutationObserver(function (ms) {
+    ms.forEach(function (m) {
+      if (m.attributeName === 'data-measure') return;
+      const t = m.target.nodeType === 1 ? m.target : m.target.parentElement, row = t && t.closest(STREAM_ROW);
+      if (row && STREAM_MEASURED.has(row)) streamMeasure(row);
+    });
+  });
+  treeMatch('.stream-inner .stream-list', function (list) { changed.observe(list, { subtree: true, childList: true, characterData: true, attributes: true }); });
+  treeMatch(STREAM_ROW, function (el) {
+    if (!STREAM_MEASURED.has(el)) streamMeasure(el);
+  });
+}
+/* 本地更新记版本时：排版标记是进树后写上的，不算内容 */
+LOCAL_NORM.push(function (root) {
+  if (root.removeAttribute) root.removeAttribute('data-measure');
+  root.querySelectorAll('[data-measure]').forEach(function (el) { el.removeAttribute('data-measure'); });
+});
 /* 消息导航的当前位置（组件库）：消息在消息流的视口里时，导航里对应的那一格带 data-vis（高亮）。由视口观察驱动，不在滚动事件里逐帧量；
    观察器跟着消息流走：消息流、消息、刻度进了文档时由引擎的进树通知（treeMatch）接上。只改刻度上的一个属性，不重画 */
 const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set(), read: new Set(), onScroll: null, ro: null };
