@@ -369,11 +369,21 @@ export default function memberHealthPlugin(home: Home): Plugin {
         return { ...(floor ? { floor } : {}), plans, ...(receipt ? { receipt } : {}) };
       };
 
+      const inputsOf = ({ turn, reply }: Active) => {
+        const ids = new Set(turn.trace?.delivered ?? turn.trace?.read ?? reply.read);
+        if (reply.replyTo) ids.add(reply.replyTo);
+        return ids;
+      };
+      /* Of these inputs, what the failed attempt still owes: unread, and that attempt is still the last one handed them.
+         A later attempt (read now, the next turn after a deferral) or whoever settled them has them now, not this failure. */
+      const owedBy = ({ ref: { topicId, memberId, turnId } }: Active, ids: Iterable<string>) => {
+        const unread = new Set(a2a.pending({ topicId, memberId }).map(({ messageId }) => messageId));
+        return new Set([...ids].filter((id) => unread.has(id) && a2a.failedAttempt(topicId, memberId, id)?.id === turnId));
+      };
       function sourceFor(active: Active, replacement: string) {
         const seen = messages.forMember(replacement);
         if (active.reply.thread && !seen.get(active.reply.thread)) return [];
-        const ids = new Set(active.turn.trace?.delivered ?? active.turn.trace?.read ?? active.reply.read);
-        if (active.reply.replyTo) ids.add(active.reply.replyTo);
+        const ids = inputsOf(active);
         // An invitation to sign is for the invited member only: its failure goes back to the requester, who withdraws
         // the card and asks another member. Handing it over would give the work to someone who cannot sign.
         const invited = (message: Message) => message.parts.some((part) => part.type === 'card' && part.quorum?.who.includes(active.ref.memberId));
@@ -663,13 +673,21 @@ export default function memberHealthPlugin(home: Home): Plugin {
             try {
               // A retry accepted while this hand-over was being prepared took the work back; do not give it twice.
               const stillOwed = () => !!forAttempt(memberId, { replyId, turnId: active.ref.turnId });
+              // Only what this failure still owes is handed over: what another attempt took or someone settled stays with them.
+              const owedSources = () => {
+                const all = sourceFor(active, to), owed = owedBy(active, all.map(({ id }) => id));
+                return all.filter(({ id }) => owed.has(id));
+              };
               if (plan) {
                 const assignment = assignmentOf(plan.id, active.ref.topicId);
-                if (!stillOwed()) throw stale();
+                const inputs = inputsOf(active), owed = owedBy(active, inputs);
+                // The plan goes with this failure while it owes some input, and the assignment itself when it was one.
+                if (!stillOwed() || (inputs.size && !owed.size) || (assignment && inputs.has(assignment) && !owed.has(assignment))) throw stale();
                 await entry.invoke('plans.set', { id: plan.id, member: to });
                 if (assignment) settleHanded(active.ref, [assignment]);
               } else {
-                const sources = sourceFor(active, to);
+                const sources = owedSources();
+                if (!sources.length) throw stale();
                 const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
                 const visibility: Message['visibility'] = sources.every((source) => isPublic(source.visibility))
                   && isPublic(active.reply.visibility)
@@ -684,7 +702,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
                   ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
                 ];
                 const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
-                if (!stillOwed()) throw stale();
+                // Looking up the context waited; if a retry or another attempt took any of it meanwhile, this selection is stale.
+                if (!stillOwed() || owedSources().map(({ id }) => id).join() !== sources.map(({ id }) => id).join()) throw stale();
                 a2a.send({
                   topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
                   ...(fromThread ? { fromThread } : {}),

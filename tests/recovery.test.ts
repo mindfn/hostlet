@@ -1012,3 +1012,97 @@ test('a handoff refuses an attempt whose retry is already queued: no second assi
   assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).length > 0, 'Ann still owes the work');
   finish(calls[1]!, 'completed');
 });
+
+const handoffOf = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/handoff'))!;
+const handedTo = (t: Host, topicId: string, memberId: string) =>
+  t.messages.page(topicId).filter((m) => m.from.id === 'member-health' && m.to.includes(memberId)).map((m) => m.content);
+const waitingFor = (t: Host, topicId: string, memberId: string) => t.a2a.pending({ topicId, memberId }).map(({ messageId }) => messageId);
+const liveOf = (t: Host, topicId: string, memberId: string) => t.a2a.live(topicId).find((live) => live.memberId === memberId);
+
+test('a handoff gives only what the failed attempt still owes: a deferred input the next turn took stays with its member', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'deferred' });
+  t.a2a.hold(true);
+  const x = t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'X to hand over' }).message;
+  const y = t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'Y put off' }).message;
+  t.a2a.hold(false);
+  await until(() => calls.length === 1, 'one turn with both');
+  const failed = liveOf(t, topic.id, ann.id)!;
+  assert.deepEqual(failed.delivered, [x.id, y.id]);
+  t.a2a.defer(topic.id, ann.id, [y.id]);
+  finish(calls[0]!, 'failed');
+  await until(() => calls.length === 2, 'the next turn takes Y');
+  assert.deepEqual(liveOf(t, topic.id, ann.id)!.delivered, [y.id]);
+
+  const handoff = handoffOf(notice(t, failKey(failed.messageId))!);
+  const result = await api<{ handed: string[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+  assert.deepEqual(result.handed, [failed.messageId]);
+  const handed = handedTo(t, topic.id, bob.id);
+  assert.equal(handed.length, 1);
+  assert.ok(handed[0]!.includes(x.id) && !handed[0]!.includes(y.id), handed[0]);
+  const waiting = waitingFor(t, topic.id, ann.id);
+  assert.ok(!waiting.includes(x.id), 'X went to Bob');
+  assert.ok(waiting.includes(y.id), 'Y stays with the turn that has it');
+  finish(calls[1]!, 'completed');
+});
+
+test('a handoff skips a failure that no longer owes anything: its input settled, or taken by reading now', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  for (const how of ['settled', 'read now'] as const) {
+    const topic = t.topics.create({ title: how });
+    const failed = await reply(t, calls, topic.id, ann, 'failed');
+    const [input] = waitingFor(t, topic.id, ann.id);
+    const handoff = handoffOf(notice(t, failKey(failed.messageId))!);
+    let taken: ReturnType<typeof liveOf>;
+    if (how === 'settled') assert.equal(t.a2a.markRead(topic.id, ann.id, input), 1);
+    else {
+      const start = calls.length;
+      await t.a2a.readNow(topic.id, ann.id);
+      await until(() => calls.length > start, 'a new reply reads it now');
+      taken = liveOf(t, topic.id, ann.id);
+      assert.deepEqual(taken?.delivered, [input]);
+    }
+    const result = await api<{ handed: string[]; skipped: { replyId: string }[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+    assert.deepEqual(result.handed, [], how);
+    assert.deepEqual(result.skipped.map(({ replyId }) => replyId), [failed.messageId], how);
+    assert.deepEqual(handedTo(t, topic.id, bob.id), [], how + ': Bob gets nothing');
+    if (how === 'settled') assert.deepEqual(waitingFor(t, topic.id, ann.id), []);
+    else {
+      assert.deepEqual(waitingFor(t, topic.id, ann.id), [input], 'the new reply still has it');
+      assert.deepEqual(liveOf(t, topic.id, ann.id), taken);
+      finish(calls.at(-1)!, 'completed');
+    }
+  }
+});
+
+test('an old failure card cannot reassign a plan whose assignment a newer attempt of its member took', async (ctx) => {
+  const { t, calls } = await fixture({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Work' });
+  const source = t.messages.publish({ topicId: home.id, from: owner, content: 'Plan first agreed here' });
+  const { id: planId } = await api<{ id: string }>(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Transfer case', message: source.id });
+  await api(t, 'POST', '/api/plans/' + planId + '/start', { topic: home.id, member: ann.id });
+  await until(() => calls.length === 1, 'the assignment reaches Ann');
+  const [assignment] = liveOf(t, home.id, ann.id)!.delivered;
+  finish(calls[0]!, 'failed');
+  await until(() => !!memberNotice(t, ann.id), 'the failure notice');
+  const handoff = handoffOf(memberNotice(t, ann.id)!);
+  await t.a2a.readNow(home.id, ann.id);
+  await until(() => calls.length === 2, 'a new reply reads the assignment now');
+  assert.ok(liveOf(t, home.id, ann.id)!.delivered.includes(assignment!));
+
+  const result = await api<{ handed: string[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
+  assert.deepEqual(result.handed, []);
+  assert.equal((await api<{ assignee?: string }>(t, 'GET', '/api/plans/' + planId)).assignee, ann.id, 'the plan stays with Ann');
+  assert.equal(t.messages.page(home.id).filter((m) => m.to.includes(bob.id)).length, 0, 'Bob gets nothing');
+  assert.ok(waitingFor(t, home.id, ann.id).includes(assignment!), 'the new reply still has the assignment');
+  finish(calls[1]!, 'completed');
+});

@@ -201,8 +201,9 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       };
       /* Like a person who retries after the network is back: only a failure that is still the latest attempt of its reply
          and still owes work. Work handed to someone else has been settled in the channel, so nothing is owed for it. */
-      const owes = ({ topicId, memberId, turnId }: Failure) => a2a.pending({ topicId, memberId })
-        .some(({ messageId }) => a2a.failedAttempt(topicId, memberId, messageId)?.id === turnId);
+      const owingTurns = (topicId: string, memberId: string) => new Set(a2a.pending({ topicId, memberId })
+        .map(({ messageId }) => a2a.failedAttempt(topicId, memberId, messageId)?.id));
+      const owes = ({ topicId, memberId, turnId }: Failure) => owingTurns(topicId, memberId).has(turnId);
       const current = (item: Failure) => failedReply(item.replyId)?.turnId === item.turnId && !gaveUp(item.replyId, item.turnId) && owes(item);
       const action = (key: string, path: string, body?: Record<string, unknown>): NoticeAction => {
         const labelI18n = ltext(id + '.' + key);
@@ -470,7 +471,13 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       ctx.on('turn.retryQueued', ({ replyId }) => forget(replyId, false));
       // Work settled elsewhere (handed to another member) leaves the waiting list as soon as the channel says so.
       ctx.on('channel.updated', ({ topicId }) => {
-        const settled = [...candidates.values(), ...pending.values()].filter((item) => item.topicId === topicId && !owes(item));
+        const owing = new Map<string, Set<string | undefined>>();
+        const owed = ({ memberId, turnId }: Failure) => {
+          let turns = owing.get(memberId);
+          if (!turns) owing.set(memberId, turns = owingTurns(topicId, memberId));
+          return turns.has(turnId);
+        };
+        const settled = [...candidates.values(), ...pending.values()].filter((item) => item.topicId === topicId && !owed(item));
         for (const item of settled) forget(item.replyId, true, true);
       });
       ctx.on('turn.started', ({ turn }) => forget(turn.messageId, false));
