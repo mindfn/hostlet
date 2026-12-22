@@ -547,7 +547,12 @@ export function toolsPlugin(home: Home): Plugin {
           return { ...sent, open: address.message(topicId, sent.message.id) };
         },
         approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),
-        text: (sent: { message: Message; targets: string[] }) => `已发到主题「${topics.get(sent.message.topicId)?.title ?? sent.message.topicId}」${calls(sent)}。`,
+        text: (sent: { message: Message; targets: string[] }, _args, caller) => {
+          const title = topics.get(sent.message.topicId)?.title ?? sent.message.topicId;
+          const wokeAgent = !!caller.member && sent.targets.some((id) => members.get(id)?.kind === 'agent');
+          const reminder = wokeAgent ? '已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。' : '';
+          return `已发到主题「${title}」${calls(sent)}。${reminder}`;
+        },
       }));
       core({
         name: 'defer_message',
