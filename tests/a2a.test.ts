@@ -1276,7 +1276,8 @@ test('a topic started from a sentence is called by that sentence, without the na
 
 test('a member new to a topic, or back after a handoff, is given what was said lately once; later turns only what is new', async () => {
   const t = await testHost();
-  t.config.set('settings', 'a2a.inputBudget', 370);
+  // Messages cost what they say (an anchor its 60-point preview): this budget holds the request and the recent history only.
+  t.config.set('settings', 'a2a.inputBudget', 250);
   const { a, b, topic, idle } = setup(t);
   for (const text of ['第一件事', '第二件事', '第三件事', '第四件事']) {
     t.say(topic.id, `${mention('ann')} ${text}`);
@@ -1304,7 +1305,8 @@ test('a member new to a topic, or back after a handoff, is given what was said l
 
 test('read or unread is kept per message and per member; the position only says where the next window starts', async () => {
   const t = await testHost();
-  t.config.set('settings', 'a2a.inputBudget', 780);
+  // About ten code points per passing message: the window takes the requests and the last dozen or so of them.
+  t.config.set('settings', 'a2a.inputBudget', 200);
   const { a, b, topic, idle } = setup(t);
   t.say(topic.id, `${mention('ann')} 开个头`);
   await until(idle, 'ann to answer');
