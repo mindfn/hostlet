@@ -174,8 +174,164 @@ function startPage({ mode, code = 200, storage = new Map<string, string>() }: {
     setTimeout() {}, clearTimeout() {},
   };
   runInNewContext(startup, context);
-  return { launch, actions, status, button, label, window, render() { mounted = true; paint(); } };
+  return { launch, actions, status, button, label, window, context, render() { mounted = true; paint(); } };
 }
+
+// Run the actual startup shell, stage registrations and pack reader in the same page.
+// Rendering and the host are stand-ins. Only the two built-in JSON files use fetch.
+function startConsole(storage = new Map<string, string>(), options: {
+  resource?: (path: string) => Response | undefined;
+  shared?: () => void;
+  themes?: unknown;
+  pack?: unknown;
+} = {}) {
+  const page = startPage({ mode: 'late', storage });
+  const { actions, context } = page;
+  const errors: unknown[] = [];
+  const probe = context.fetch;
+  Object.assign(context.location, { hash: '#theme' });
+  Object.assign(context, {
+    referenceLabelFallback: null, referenceLabelResourceLookup: null, referenceLabelMount() {},
+    REFERENCE_LABEL_SELECTOR: '', OWN: {}, treeMatch() {}, setInterval() {},
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    PDL_SLOTS: {}, PDL_VIEWS: {}, ASSETS: {}, THEME_SRC: { packs: () => [] },
+    pdlClone: structuredClone, defineI18n() {}, defaultPalette: () => 'cream',
+    BUILTIN_PALETTES: [], pdlText() {}, tc(key: string) { return key; },
+    applyThemeVals() {}, applyAssets() {}, hlTakeViewerQuote() {}, hlFail(error: unknown) { throw error; },
+    hlLoadShared() { actions.push('data'); return options.shared?.(); },
+    hlListen() { actions.push('listen'); },
+    console: { error(error: unknown) { errors.push(error); } },
+    async hlFetch(method: string, path: string) {
+      if (method === 'PUT') { actions.push('write'); return {}; }
+      if (path === '/api/console/themes') return { themes: options.themes };
+      if (path === '/api/console/theme-packs') return [{ id: 'mist' }];
+      if (path === '/api/console/theme-packs/mist' && options.pack) return options.pack;
+      throw new Error('unavailable ' + path);
+    },
+    async fetch(path: string) {
+      if (path === '/api/console/about') return probe(path);
+      return options.resource?.(path) ?? new Response(asset(path.slice(1)));
+    },
+  });
+  const run = (source: string) => runInNewContext(source, context);
+  for (const file of ['pdl/engine/core.js', 'pdl/engine/tree.js', 'pdl/engine/pdl-doc.js', 'app/boot.js']) {
+    runInNewContext(asset(file).toString(), context, { filename: file });
+  }
+  run('function pdlThemeLoad(pdl) { PDL_SYS_THEMES.push(...pdl.sysThemes); }');
+  Object.assign(context, { pdlTreeChanged() {}, navStale() {}, render() {}, openAddress() { actions.push('open'); } });
+  return { ...page, run, errors };
+}
+
+test('a 200 theme response interrupted mid-body stops PDL and enters bounded PWA recovery', async () => {
+  const storage = new Map<string, string>();
+  const cut = new TypeError('connection lost during theme.json');
+  function resource(path: string) {
+    if (path !== '/theme/theme.json') return;
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(asset('theme/theme.json').subarray(0, 118 * 1024)); },
+      pull(controller) { controller.error(cut); },
+    }));
+  }
+  const first = startConsole(storage, { resource });
+  await first.launch();
+  assert.deepEqual(first.actions, ['/api/console/about', 'reload']);
+  assert.equal(first.errors[0], cut);
+  assert.equal(first.run('START_WAIT'), 0);
+  assert.equal(first.run('START_BOOT'), false);
+  const again = startConsole(storage, { resource });
+  await again.launch();
+  assert.deepEqual(again.actions, ['/api/console/about']);
+  assert.equal(again.label.textContent, 'failed');
+  assert.equal(again.button.hidden, false);
+  again.button.form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(again.actions, ['/api/console/about', 'reload']);
+  const recovered = startConsole(storage);
+  await recovered.launch();
+  assert.deepEqual(recovered.actions, ['data', 'open', 'listen']);
+  assert.equal(storage.size, 1);
+  recovered.render();
+  assert.equal(storage.size, 0);
+});
+
+test('HTTP errors and incomplete built-in packs never start shared reads', async () => {
+  for (const path of ['/theme/theme.json', '/theme/tokens.json']) {
+    for (const status of [200, 503]) {
+      const page = startConsole(undefined, { resource: url => url === path
+        ? new Response(status === 200 ? '{}' : asset(path.slice(1)), { status }) : undefined });
+      await page.launch();
+      assert.deepEqual(page.actions, ['/api/console/about', 'reload'], path + ' ' + status);
+      assert.equal(page.run('START_WAIT'), 0);
+    }
+  }
+});
+
+test('critical hooks propagate sync and async failures after sibling tasks settle, helpers stay optional', async () => {
+  const failure = new Error('shared data');
+  for (const shared of [() => { throw failure; }, async () => { throw failure; }]) {
+    const page = startConsole(undefined, { shared });
+    Object.assign(page.context, { sibling: () => new Promise<void>(resolve => setImmediate(() => {
+      page.actions.push('sibling');
+      resolve();
+    })) });
+    page.run("onStart('data', sibling)");
+    await page.launch();
+    assert.deepEqual(page.actions, ['data', 'sibling', '/api/console/about', 'reload']);
+    assert.equal(page.errors.at(-1), failure);
+    assert.equal(page.run('START_WAIT'), 0);
+    assert.equal(page.run('START_BOOT'), false);
+  }
+  const page = startConsole();
+  page.run("onStart('data', () => { throw 'optional'; }); onStart('pdl', () => Promise.reject('fragment'))");
+  await page.launch();
+  assert.deepEqual(page.actions, ['data', 'open', 'listen']);
+  assert.ok(page.errors.includes('optional') && page.errors.includes('fragment'));
+});
+
+test('broken document initialization or first navigation returns to the shell before starting the event stream', async () => {
+  for (const inject of [
+    "PDL_THEME_SYNC.push(() => { throw new Error('doc'); })",
+    "openAddress = () => { throw new Error('open'); }",
+  ]) {
+    const page = startConsole();
+    page.run(inject);
+    await page.launch();
+    assert.deepEqual(page.actions, ['data', '/api/console/about', 'reload']);
+    assert.equal(page.run('START_BOOT'), false);
+    assert.equal(page.run('START_WAIT'), 0);
+  }
+});
+
+test('an unavailable optional pack uses the built-in theme without reload or rewriting derived documents', async () => {
+  for (const active of ['pkg:mist', 'c123']) {
+    const themes = { active, customs: [{ id: 'c123', name: 'My theme', theme: 'mist', full: {}, base: { v: 3 } }] };
+    const page = startConsole(undefined, { themes, pack: active === 'c123' ? {} : undefined });
+    await page.launch();
+    assert.deepEqual(page.actions, ['data', 'open', 'listen']);
+    assert.equal(page.run('S.pdlDoc'), null);
+    assert.equal(page.run('pdlThemes().active'), 'sys:1');
+    assert.equal(page.run('JSON.stringify(THEMES_HELD)'), JSON.stringify(themes));
+    page.run('pdlPacksRefresh(PACK_LIST); pdlThemesRefresh(THEMES_HELD)');
+    await page.run('THEMES_WRITE');
+    assert.deepEqual(page.actions, ['data', 'open', 'listen']);
+    page.run(active === 'c123' ? 'A.pdlThemeUse({ id: THEMES_HELD.active })' : "pdlPacksRefresh(PACK_LIST, 'mist')");
+    await page.run('THEMES_WRITE');
+    assert.deepEqual(page.actions, ['data', 'open', 'listen', 'reload']);
+  }
+});
+
+test('a failed pack stays selected on rename but can be explicitly replaced with the fallback', async () => {
+  const themes = { active: 'c1', customs: [{ id: 'c1', theme: 'mist', full: {}, name: 'Draft', base: { v: 3 } }] };
+  const page = startConsole(undefined, { themes });
+  await page.launch();
+  page.run("ENT.theme.rename({ id: 'c1' }, 'Edited')");
+  await page.run('THEMES_WRITE');
+  assert.equal(page.run('THEMES_HELD.active'), 'c1');
+  assert.equal(page.run('THEMES_HELD.customs[0].name'), 'Edited');
+  page.run("A.pdlThemeUse({ id: 'sys:1' })");
+  await page.run('THEMES_WRITE');
+  assert.equal(page.run('THEMES_HELD.active'), 'sys:1');
+  assert.deepEqual(page.actions, ['data', 'open', 'listen', 'write', 'write']);
+});
 
 test('startup recovery bounds reloads across navigations, keeps a manual retry and resets on first render', async () => {
   const storage = new Map<string, string>();

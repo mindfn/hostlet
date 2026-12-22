@@ -17,13 +17,32 @@ function h(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c
    data 应用从接口读数据 → early 应用里依赖数据的初始化（PDL 之前的那些模块）→ pdl 插件的 PDL 片段 → doc 主题文档（当前主题、升级）→
    late 依赖主题文档的初始化（工作台的各个面板）→ boot 打开第一屏。返回 Promise 的函数要等它完成才进下一阶段。同一阶段里按登记的先后跑（就是脚本的加载顺序：engine → platform → library → theme → app） */
 const START = { theme: [], data: [], early: [], pdl: [], doc: [], late: [], boot: [] };   /* theme 最先：主题包读完之前别的阶段都不开始（界面、配色、文案都来自主题） */
-function onStart(phase, fn) { START[phase].push(fn); }
+/* 只有首屏依赖的任务标 required。辅助任务单独报错，同阶段的其他任务仍按登记顺序启动。 */
+function onStart(phase, fn, { required = false } = {}) {
+  START[phase].push(function () {
+    try {
+      const work = fn();
+      if (typeof work?.then === 'function') return required ? work : Promise.resolve(work).catch(console.error);
+    } catch (error) {
+      if (required) return Promise.reject(error);
+      console.error(error);
+    }
+  });
+}
 let START_WAIT = 0, START_BOOT = false;   /* START_BOOT：进入最后一个阶段（boot，画第一屏）之前，任何地方调 render 都不画 */   /* 正在等某个阶段返回的异步读（静止信号把它算作忙） */
 async function pdlStart() {
   for (const p of Object.keys(START)) {
     if (p === 'boot') START_BOOT = true;
-    const ps = START[p].map(function (fn) { try { return fn(); } catch (e) { console.error(e); } }).filter(function (r) { return r && typeof r.then === 'function'; });   /* 同步的阶段照旧同步跑；一步失败报出来，其余照常 */
-    if (ps.length) { START_WAIT++; (await Promise.allSettled(ps)).forEach(function (r) { if (r.status === 'rejected') console.error(r.reason); }); START_WAIT--; }   /* 只有真的返回了 Promise 才等 */
+    const ps = START[p].map(fn => fn()).filter(Boolean);
+    if (!ps.length) continue;
+    START_WAIT++;
+    try {
+      const failed = (await Promise.allSettled(ps)).find(r => r.status === 'rejected');
+      if (failed) {
+        START_BOOT = false;
+        throw failed.reason;
+      }
+    } finally { START_WAIT--; }
   }
 }   /* 一个阶段里的函数可以返回 Promise：下一个阶段等它（第一屏要用的本地素材先读完再画） */
 /* ───────────── State ───────────── */

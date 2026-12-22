@@ -204,8 +204,9 @@ function hlRequest(method, path, request) {
     }
     return fetch(path, { ...request, method })
       .then(function (res) {
+        // A 200 can still lose its body in transit. Let the caller handle the failed read.
+        if (res.ok) return res.status === 204 ? {} : res.json();
         return res.json().catch(function () { return {}; }).then(function (data) {
-          if (res.ok) return data;
           if (res.status === 401 && data.redirect === '/') {
             location.replace('/');
             throw Object.assign(new Error(data.error), { status: 401 });

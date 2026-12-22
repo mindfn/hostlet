@@ -13,7 +13,7 @@ function pdlNodeId(x) { return x.type ? x.key || null : x.id || x.key || x.ref |
    被当前自定义主题改过的按 id 换成文档里的那份；换完重新套一遍插件的插入。读的地方不用分辨。 */
 const PDL_BASE = {};
 function pdlBaseTake() { Object.keys(PDL_ROOTS).forEach(function (kind) { PDL_BASE[kind] = Object.assign({}, PDL_ROOTS[kind]()); }); }
-onStart('data', pdlBaseTake);
+onStart('data', pdlBaseTake, { required: true });
 function pdlEffectiveSync(previous) {
   const full = S.pdlDoc && S.pdlDoc.full;
   Object.keys(PDL_BASE).forEach(function (kind) {
