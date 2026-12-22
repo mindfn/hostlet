@@ -60,6 +60,8 @@ test('Codex commentary and a standalone final NO_REPLY stay out of the live and 
     assert.deepEqual(turn.trace?.read, [input.id]);
     assert.deepEqual(turn.trace?.parts.map((part) => part.type === 'tool' ? part.name : part.type), ['thinking', ...tools]);
     assert.deepEqual(turn.trace?.parts[0], { type: 'thinking', text: narration });
+    /* A command execution says what it does (ACP's ToolKind), so the console need not guess from the name. */
+    for (const part of turn.trace?.parts ?? []) if (part.type === 'tool') assert.equal(part.kind, 'execute', scenario);
   }
 });
 

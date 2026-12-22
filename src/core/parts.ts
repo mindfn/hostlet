@@ -85,6 +85,7 @@ export function foldEvent(parts: Part[], event: InstanceEvent, startText = false
       const part = parts[index] as Extract<Part, { type: 'tool' }>;
       if (event.name) part.name = event.name;
       if (event.agent) part.agent = true;
+      if (event.kind) part.kind = event.kind;
       if (event.input !== undefined) part.input = event.input;
       if (event.output !== undefined) part.output = event.output;
       if (event.phase === 'end') part.status = event.failed ? 'failed' : 'done';

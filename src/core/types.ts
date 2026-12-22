@@ -230,6 +230,10 @@ type LocalizedCard = {
 };
 export type Card = FromSchema<typeof cardSchema> & LocalizedCard;
 
+/** What a tool call does, in the vocabulary ACP clients report (ToolKind); the console picks its icon by it. */
+export const TOOL_KINDS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'other'] as const;
+export type ToolKind = (typeof TOOL_KINDS)[number];
+
 const partSchema = {
   type: 'object',
   properties: { type: { type: 'string', enum: ['text', 'thinking', 'tool', 'card', 'reference', 'excerpt'] } },
@@ -239,7 +243,7 @@ const partSchema = {
     object({ type: { type: 'string', enum: ['text', 'thinking'] }, text: stringValue, answerTo: stringValue }, ['type', 'text']),
     object({
       type: { type: 'string', enum: ['tool'] }, id: stringValue, name: stringValue, input: stringValue, output: stringValue,
-      status: { type: 'string', enum: ['running', 'done', 'failed'] }, agent: booleanValue,
+      status: { type: 'string', enum: ['running', 'done', 'failed'] }, agent: booleanValue, kind: { type: 'string', enum: TOOL_KINDS },
     }, ['type', 'id', 'name', 'status']),
     object({ type: { type: 'string', enum: ['card'] }, ...cardSchema.properties }, ['type', ...cardSchema.required]),
     object({
@@ -403,7 +407,7 @@ export type InstanceEvent =
   | { type: 'text'; turn: string; delta: string; message?: string }
   | { type: 'thinking'; turn: string; delta: string }
   /** `message` names the client's own message the call belongs to, when it says: that message's text is process. */
-  | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean; message?: string }
+  | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean; kind?: ToolKind; message?: string }
   | { type: 'ask'; turn: string; askId: string; title: string; options: AskOption[]; details?: Pick<CardItem, 'fields' | 'code'> }
   | { type: 'usage'; turn?: string; usage: Usage; turnOutputTokens?: number }
   | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure }

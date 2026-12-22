@@ -491,9 +491,12 @@ A.hlFileShow = function (d) {
   dialog({ kind: 'hlMedia',
     args: { name: hlFileName(d.path), media: { id: 'att:' + d.path, kind: 'image', src: hlFileUrl(d.path), label: hlFileName(d.path), marks: [], zoom: true } } });
 };
+/* A tool call's icon by what the client says it does (its kind, ACP's ToolKind); one without a kind (older messages,
+   MCP tools) gets the plain one. */
+const HL_TOOL_ICONS = { execute: 'terminal', edit: 'pen', delete: 'pen', move: 'pen', read: 'file', search: 'globe', fetch: 'globe', think: 'spark' };
 function hlStep(p, key) {
   if (p.type === 'thinking') return { key: key, kind: 'think', icon: 'spark', title: tc('hl.msg.think'), sub: hlLine(p.text, 110), text: p.text, trimmed: !!p.trimmed };
-  const tone = p.status === 'failed' ? 'danger' : '', icon = p.agent ? 'robot' : p.name === 'shell' ? 'terminal' : p.name === 'edit' ? 'pen' : /search|fetch/i.test(p.name) ? 'globe' : 'wrench';
+  const tone = p.status === 'failed' ? 'danger' : '', icon = p.agent ? 'robot' : HL_TOOL_ICONS[p.kind] || 'wrench';
   return { key: key, kind: 'tool', icon: icon, title: (p.agent ? tc('hl.msg.subagentPrefix') : '') + p.name, sub: hlLine(p.input, 110), state: p.status === 'running' ? tc('hl.common.running') : p.status === 'failed' ? tc('hl.common.failed') : '', tone: tone, running: p.status === 'running', input: p.input || '', output: p.output || '', trimmed: !!p.trimmed };
 }
 function hlReceived(topic, turn, key) {

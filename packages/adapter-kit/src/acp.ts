@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import type { ToolKind } from 'hostlet/sdk';
 import type { Adapter, ApiKey, ClientSession, Instance, InstanceContext, ConfigField, Plugin, QuotaContext, QuotaWindow, SessionGoneError, TempDirectory, TurnFailure, TurnInput, Usage } from 'hostlet/sdk';
 import { commandLine, commandText, detectCommand } from './command.ts';
 import { readTurnImages } from './images.ts';
@@ -7,7 +8,7 @@ import { configuredContextWindow, contextWindowOption, keyedModel, keyedOptions,
 import { RpcFailure, startRpc, stopRpc, type RpcPeer } from './rpc.ts';
 
 /** Host services stay with the calling adapter, including process-tree supervision and failure identity. */
-type AcpHost = Pick<typeof import('hostlet/sdk'), 'startChild' | 'firstLine' | 'onPath' | 'TurnFailureError' | 'SessionGoneError' | 'errorText'>;
+type AcpHost = Pick<typeof import('hostlet/sdk'), 'startChild' | 'firstLine' | 'onPath' | 'TurnFailureError' | 'SessionGoneError' | 'errorText' | 'TOOL_KINDS'>;
 
 // ACP adapter creation.
 export type AcpCommand = ReturnType<typeof commandLine>;
@@ -354,6 +355,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     return texts.length ? texts.join('\n').slice(-4000) : undefined;
   };
 
+  /* The client's kind of a tool call, when it is one of ACP's ToolKind values: an unknown one is not passed on. */
+  const toolKind = (kind: unknown): ToolKind | undefined => (host.TOOL_KINDS as readonly unknown[]).includes(kind) ? kind as ToolKind : undefined;
   const inputOf = (raw: any): string | undefined => {
     if (raw === undefined || raw === null) return undefined;
     if (typeof raw === 'string') return raw;
@@ -394,19 +397,20 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
         return;
       case 'tool_call': {
         turn.reply?.flush(ctx, id, false);
+        const kind = toolKind(update.kind);
         const input = inputOf(update.rawInput);
         // ACP has no kind for handing work to a sub-agent; clients name that tool Task or Agent.
         const agent = /^(task|agent|sub-?agent)\b/i.test(update.title ?? '');
-        ctx.emit({ type: 'tool', turn: id, id: update.toolCallId, phase: 'start', name: update.title || update.kind || 'tool', ...(input ? { input } : {}), ...(agent ? { agent: true } : {}) });
+        ctx.emit({ type: 'tool', turn: id, id: update.toolCallId, phase: 'start', name: update.title || update.kind || 'tool', ...(input ? { input } : {}), ...(agent ? { agent: true } : {}), ...(kind ? { kind } : {}) });
         return;
       }
       case 'tool_call_update': {
         const done = update.status === 'completed' || update.status === 'failed';
         const output = outputOf(update.content);
-        const input = inputOf(update.rawInput);
+        const input = inputOf(update.rawInput), kind = toolKind(update.kind);
         ctx.emit({
           type: 'tool', turn: id, id: update.toolCallId, phase: done ? 'end' : 'start',
-          ...(update.title ? { name: update.title } : {}), ...(input ? { input } : {}), ...(output ? { output } : {}),
+          ...(update.title ? { name: update.title } : {}), ...(input ? { input } : {}), ...(output ? { output } : {}), ...(kind ? { kind } : {}),
           ...(update.status === 'failed' ? { failed: true } : {}),
         });
         return;

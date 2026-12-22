@@ -25,7 +25,8 @@ export {
 } from '../core/resource.ts';
 export { firstLine, firstLineSync, layerEnv, onPath, spawnEnv, startChild } from '../core/spawn.ts';
 export { createTopicCapsContext, createTopicContext, requireTopic } from '../core/topics.ts';
-export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
+export { SessionGoneError, TOOL_KINDS, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
+export type { ToolKind } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
 export { blockText, contextBlocks, topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';

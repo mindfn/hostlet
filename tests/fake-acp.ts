@@ -324,9 +324,11 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
         else process.once('SIGTERM', holdUntilRelease);
         holdShutdown = holdUntilRelease;
       }
-      const tool = { toolCallId: 'read-checkpoint', kind: 'read', title: 'Read checkpoint' };
-      send({ method: 'session/update', params: { sessionId, update: { ...tool, sessionUpdate: 'tool_call', status: 'in_progress' } } });
-      send({ method: 'session/update', params: { sessionId, update: { ...tool, sessionUpdate: 'tool_call_update', status: recover ? 'failed' : 'completed', content: [{ content: { type: 'text', text: 'checkpoint read' } }] } } });
+      const tool = { toolCallId: 'read-checkpoint', title: 'Read checkpoint' };
+      // A kind outside ACP's ToolKind is never passed on (first and last); the one an update brings is (middle).
+      send({ method: 'session/update', params: { sessionId, update: { ...tool, kind: 'checkpoint', sessionUpdate: 'tool_call', status: 'in_progress' } } });
+      send({ method: 'session/update', params: { sessionId, update: { ...tool, kind: 'read', sessionUpdate: 'tool_call_update', status: 'in_progress' } } });
+      send({ method: 'session/update', params: { sessionId, update: { ...tool, kind: 'bogus', sessionUpdate: 'tool_call_update', status: recover ? 'failed' : 'completed', content: [{ content: { type: 'text', text: 'checkpoint read' } }] } } });
       if (partial || literalAfterTool) update(sessionId, 'agent_message_chunk', '## Review\nThe change at pages.js#L');
       if (literalAfterTool) {
         if (sharedLiteral) {
