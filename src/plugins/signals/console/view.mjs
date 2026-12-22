@@ -113,9 +113,19 @@ export default function (ui) {
     return groups;
   }
 
+  /** The publisher's own file is archived when the owner first asks to open it, never by a refresh. */
+  function originalFor({ original, archiving, originalError, editable }) {
+    const state = archiving ? 'archiving' : original ? 'archived' : originalError ? 'failed' : 'none';
+    return {
+      originalState: state, archiving,
+      originalSum: original && 'SHA-256 ' + original.sha256.slice(0, 12),
+      originalProblem: state === 'failed' ? originalError : null,
+      canOpenOriginal: !!original || editable,
+    };
+  }
+
   function itemDetail(item, inboxId, state) {
     const media = item.media;
-    const pdf = media?.kind === 'pdf';
     const full = state.full?.item === item.id && state.full.doc;
     const reading = state.reading?.item === item.id;
     const pool = candidates(inboxId);
@@ -126,8 +136,8 @@ export default function (ui) {
       newTopicLabel: t(item.itemTopicId === inboxId ? 'newTopic' : 'newChild'),
       dismissed: item.state === 'dismissed',
       reader: full ? ui.fileModel('0:' + full, inboxId) : null,
-      player: media && !pdf ? { id: item.id, kind: media.kind, src: media.url, label: item.title } : null,
-      pdf: pdf && media.url !== item.url ? media.url : null,
+      player: media && media.kind !== 'pdf' ? { id: item.id, kind: media.kind, src: media.url, label: item.title } : null,
+      ...originalFor(item),
       summaryLabel: item.digestBy ? name(item.digestBy) : t('noMember'),
       summaryOptions: pool,
       canSummarize: item.editable && pool.length > 0,
@@ -264,6 +274,14 @@ export default function (ui) {
           if (state.reading === request) delete state.reading;
           ui.render();
         }
+      },
+      async openOriginal({ item, topicId }) {
+        const here = ui.topic().id;
+        try {
+          const { resource } = await ui.request('POST', endpoint('archive'), { id: topicId, item });
+          // The download can outlast the reader's interest: open it only where it was asked for.
+          if (ui.topic()?.id === here && stateFor(here).selected === item) return ui.documents.openSource(here, { resource });
+        } catch (error) { ui.fail(error); }
       },
       async directDiscuss({ item, topicId }) {
         try {
