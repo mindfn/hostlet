@@ -2598,6 +2598,18 @@ A.hlDelete = function (d) {
   }).catch(hlFail);
 };
 PAGES.trash = function () { return pdlView('page.trash'); };
+/* The approval table (ops members may call, and the problems of the current exceptions), one row pushed in the
+   query's shape; read when the approvals page first needs it. */
+const HL_APPROVAL_OPS = hlResource('approvals.ops', {
+  key: function () { return 'ops'; }, resident: true,
+  read: function () { return hlFetch('GET', '/api/approvals/ops').then(function (data) { return [data]; }); },
+});
+HL_APPROVAL_OPS.on(function (items) { HLP.approvalOps = items[0] || null; hlDrawSoon(); });
+function hlApprovalOpsRead() {
+  return HL_APPROVAL_OPS.load().then(function () { return HLP.approvalOps; }, function (error) {
+    if (error && error.status !== 404) hlFail(error);
+  });
+}
 PAGES.approvals = function () {
   if (!HLP.approvalOps) hlApprovalOpsRead();
   return pdlView('page.approvals');
@@ -3937,7 +3949,8 @@ function hlTopicSetCapsRead(id) {
     return list;
   }, hlFail);
 }
-/* 扩展能力: what the topic is set to use, one group at a time — plugin config panels register via PDL inserts. */
+/* 扩展能力: what the topic is set to use, one group at a time, in the order the host lists them (topic.caps hook order)
+   — plugin config panels register via PDL inserts. */
 VM.hlTopicConfig = function (topicId) {
   const id = topicId || HU.topicSet?.id || HL.topic?.id;
   const caps = hlTopicSetCaps(id);
@@ -3951,8 +3964,6 @@ VM.hlTopicConfig = function (topicId) {
     g.items.push({ id: c.id, title: c.title, sub: [c.about, status].filter(Boolean).join(' · '),
       on: c.on, reset: own && !c.blockedByPlugin, blocked: !!c.blockedByPlugin });
   });
-  const rank = function (g) { return /skill/i.test(g.title) ? 0 : /mcp/i.test(g.title) ? 1 : 2; };   /* skills and MCP servers first: they are what is switched most */
-  capGroups.sort(function (a, b) { return rank(a) - rank(b); });
   const tabs = capGroups.map(function (g) { return { v: 'g:' + g.title, label: g.title }; });
   const tab = tabs.some(function (x) { return x.v === HU.capTab; }) ? HU.capTab : (tabs[0] || {}).v || '';
   const shown = capGroups.filter(function (g) { return 'g:' + g.title === tab; });
@@ -5004,7 +5015,6 @@ function hlDraftEntries() {
     return Object.assign({}, draft, { cachedAttachments: hlReadCachedAttachments(draft.topicId).map(function (file) { return { path: file.path }; }) });
   });
 }
-let HL_DRAFT_ENTRIES_READ = 0;
 function hlDraftSnapshot() {
   return {
     before: new Map(HL.drafts.map(function (d) { return [d.topicId, [d, d.revision]]; })),
@@ -5028,14 +5038,26 @@ function hlDraftReconcile(drafts, snap) {
   HL.drafts = Array.from(byTopic.values()).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
   return HL.drafts;
 }
-function hlRefreshDraftEntries(signal) {
-  const read = ++HL_DRAFT_ENTRIES_READ;
-  const snap = hlDraftSnapshot();
-  return hlFetch('GET', '/api/drafts', undefined, signal).then(function (drafts) {
-    if (read !== HL_DRAFT_ENTRIES_READ || signal.aborted) return;
-    hlDraftReconcile(drafts, snap);
-  });
-}
+/* Every topic's draft as the host keeps it (pushed as they change), merged into HL.drafts with what this page is still
+   editing, sending or clearing. A read takes note of what was being written as it started, so the list it brings
+   cannot undo an edit made meanwhile. Whoever lists the drafts (the inbox) loads it and listens after this. */
+let hlDraftReadSeq = 0, hlDraftReadSnap = null;
+const HL_DRAFTS = hlResource('drafts', {
+  key: function (d) { return d.topicId; },
+  resident: true,
+  read: function () {
+    const seq = ++hlDraftReadSeq, snap = hlDraftSnapshot();
+    return hlFetch('GET', '/api/drafts').then(function (list) {
+      if (seq === hlDraftReadSeq) hlDraftReadSnap = snap;
+      return list;
+    });
+  },
+});
+HL_DRAFTS.on(function (items, change) {
+  let snap = null;
+  if (change?.op === 'replace') { snap = hlDraftReadSnap; hlDraftReadSnap = null; }
+  hlDraftReconcile(items, snap);
+});
 function hlDraftClearNow(topicId) {
   const wasSending = hlTopicSending(topicId);
   const initialTopic = !wasSending && HL.topic?.id === topicId ? HL.topic : null;

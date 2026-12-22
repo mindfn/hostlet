@@ -1,4 +1,7 @@
 {
+ "results": {
+  "terminal": { "view": "ws.terminal", "layout": "viewport" }
+ },
  "topicViews": [
   {
    "id": "terminal",

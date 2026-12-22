@@ -279,11 +279,14 @@ test('plugin configuration buttons advance to polling, roll back on timeout and 
   ]);
 });
 
-test('plugin configuration operations with terminal resultRender open ws.terminal dialog and refresh status on exit', async () => {
+test('plugin configuration operations with terminal resultRender open the view the terminal plugin declares and refresh status on exit', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
     'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
   await nav.run(`
+    /* The terminal plugin is running: its fragment says which view shows a terminal result. */
+    PDL_PLUGIN_FRAGS.terminal = ${readPlugin('terminal/console/pdl.json')};
+    S.plugins.terminal = { installed: true, on: true };
     const opened = [], sent = [];
     let adapterReads = 0;
     render = () => {};
@@ -326,11 +329,13 @@ test('plugin configuration operations with terminal resultRender open ws.termina
   assert.equal(nav.run('opened.length'), 1);
   assert.equal(nav.run('opened[0].layout'), 'viewport');
   assert.equal(nav.run('opened[0].body.id'), 'ws.terminal');
-  assert.equal(nav.run('opened[0].commandTerminal.path'), '/api/terminals/term-1');
+  assert.equal(nav.run('opened[0].result.kind'), 'terminal');
+  assert.equal(nav.run('opened[0].result.data.path'), '/api/terminals/term-1');
+  assert.equal(nav.run('opened[0].result.title'), '升级 Demo');
   assert.equal(nav.run('opened[0].text'), '关闭窗口不会中断后台升级');
 
   // Exiting the terminal triggers adapter refresh and status re-read.
-  await nav.run('opened[0].commandTerminal.onExit()');
+  await nav.run('opened[0].result.onExit()');
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(nav.run('adapterReads'), 1);
 
@@ -340,6 +345,67 @@ test('plugin configuration operations with terminal resultRender open ws.termina
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(sent)')), [
     ['POST', '/status'], ['POST', '/upgrade'], ['POST', '/status'], ['POST', '/check'], ['POST', '/status'],
   ]);
+
+  // With the terminal plugin off nothing declares how a terminal result is shown: the result stays a plain one.
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport' });
+  nav.run('S.plugins.terminal.on = false');
+  assert.equal(nav.run("hlResultView('terminal')"), null);
+});
+
+test('the terminal widget talks on the io channel it is given; without one it only shows', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/code.js');
+  nav.run(`
+    globalThis.heard = [];
+    for (const name of ['a:input', 'a:resize', 'a:error', 'terminal:input', 'terminal:resize']) ioOn(name, (e) => heard.push(name));
+    globalThis.htmlA = PDL_COMPONENTS.terminal({ channel: 'a', id: 'x', mine: true, status: 'connected', output: '' });
+    globalThis.htmlB = PDL_COMPONENTS.terminal({ channel: 'b', id: 'x', mine: true, status: 'connected', output: '' });
+    globalThis.htmlNone = PDL_COMPONENTS.terminal({ id: 'x', mine: false, status: 'running', output: 'old' });
+    ioSend('a:output', { id: 'x', data: 'hi' });
+    PDL_COMPONENTS.terminal({ channel: 'a', id: 'x', mine: true, status: 'connected', output: '' });   /* drawn again: still one listener */
+    ioSend('a:output', { id: 'x', data: '!' });
+  `);
+  assert.match(nav.run('htmlA') as string, /data-channel="a"/);
+  assert.notEqual(nav.run('htmlA'), nav.run('htmlB'), 'the same id on two channels is two screens');
+  assert.equal(nav.run("TERMS.get(termKey('a', 'x')).output"), 'hi!', 'one listener per channel, however often it is drawn');
+  assert.equal(nav.run("TERMS.get(termKey('b', 'x')).output"), '');
+  assert.equal(nav.run("TERMS.get(termKey('', 'x')).output"), 'old');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify([...TERM_CHANNELS])') as string), ['a', 'b'], 'a terminal without a channel listens to nothing');
+  nav.run(`
+    termSend(TERMS.get(termKey('a', 'x')), 'input', { data: 'ls' });
+    termSend(TERMS.get(termKey('', 'x')), 'input', { data: 'ls' });
+    ioSend('a:detach', { id: 'x' });
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(heard)') as string), ['a:input']);
+  assert.equal(nav.run("TERMS.has(termKey('a', 'x'))"), false);
+  assert.equal(nav.run("TERMS.has(termKey('b', 'x'))"), true);
+});
+
+test('the shell names no plugin: frame observations, terminal results, cap groups and the terminal widget are generic', () => {
+  const src = (file: string) => readFileSync(new URL('../console/' + file, import.meta.url), 'utf8');
+  assert.doesNotMatch(src('app/config-form.js'), /terminal|\/api\/terminals\//);
+  assert.doesNotMatch(src('app/compose-quote.js'), /works\.observe/);
+  assert.doesNotMatch(src('app/pages.js'), /\/skill\/i|\/mcp\/i/);
+  assert.doesNotMatch(src('pdl/library/code.js'), /'terminal:/);
+  assert.doesNotMatch(src('app/api.js'), /hlResource\('(memory|notes|approvals\.ops)'/);
+  const sdk = src('app/plugins.js');
+  assert.doesNotMatch(sdk, /visibleUnread|snapshot: function \(\) \{ return hlDraftSnapshot|hlRefreshDraftEntries/);
+});
+
+test('a frame document.observe message reaches the resource provider, which owns the observation', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    globalThis.observed = [];
+    HL.topic = { id: 'top_obs', messages: [], live: {}, turns: {}, unread: [] };
+    go('chat', { p: 'top_obs' });
+    hlResourceProvider = () => ({ observe: (topicId, input) => { observed.push([topicId, input.event, input.target]); return Promise.resolve(); } });
+    hlFrameVisible = () => true;
+    getComputedStyle = () => ({ visibility: 'visible' });
+    const frame = { src: 'http://localhost:4170/works/view.html?x=1', dataset: {} };
+    A.hlFrameMessage({ channel: 'hostlet-frame/v1', type: 'document.observe', event: 'open' }, frame, { origin: 'http://localhost:4170' });
+    A.hlFrameMessage({ channel: 'hostlet-frame/v1', type: 'works.observe', event: 'open' }, frame, { origin: 'http://localhost:4170' });
+  })()`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(observed)') as string), [['top_obs', 'open', 'http://localhost:4170/works/view.html?x=1']]);
 });
 
 test('unified config restores operation status once and unlocks its button on repaint', async () => {
@@ -4589,7 +4655,7 @@ test('new-topic send still completes and unlocks when painting the sending state
   assert.equal(nav.run('posts.filter(p => p.method === "POST" && p.path === "/api/topics").length'), 2);
 });
 
-test('a draft list request started before a local clear cannot resurrect the draft', async () => {
+test('a drafts read started before a local clear cannot resurrect the draft', async () => {
   const { run } = consoleNav(true);
   const remaining = await run(`(async () => {
     const cleared = { topicId: 'cleared', revision: 1, text: 'old draft' };
@@ -4599,7 +4665,7 @@ test('a draft list request started before a local clear cannot resurrect the dra
     hlFetch = (method, path) => path === '/api/drafts'
       ? new Promise(resolve => { answer = resolve; })
       : Promise.resolve({ revision: 2 });
-    const loading = hlRefreshDraftEntries(new AbortController().signal);
+    const loading = HL_DRAFTS.refresh();   /* the shell's drafts resource: its read notes what is being written */
     await hlDraftClearNow('cleared');
     answer([cleared, remote]);
     await loading;
@@ -13868,18 +13934,19 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
   nav.run("go('keys')");
   await nav.run("A['plugin:keys/readQuotaAccounts']()");
   await nav.run("A['plugin:keys/hlAccountLogin']({ id: 'account_a' })");
-  assert.equal(nav.run('S.dialog.commandTerminal.path'), '/api/terminals/fixture');
+  assert.equal(nav.run('S.dialog.result.kind'), 'terminal');
+  assert.equal(nav.run('S.dialog.result.data.path'), '/api/terminals/fixture');
   assert.equal(nav.run('S.dialog.layout'), 'viewport');
   assert.match(nav.run('S.dialog.text') as string, /profiles\/work/);
   assert.equal(nav.run('S.dialog.body.id'), 'ws.terminal');
-  await nav.run('S.dialog.commandTerminal.onExit({code: 0})');
+  await nav.run('S.dialog.result.onExit({code: 0})');
   assert.ok(nav.run('S.dialog'), 'an exit without a saved credential keeps its terminal');
-  await nav.run('saved = true; S.dialog.commandTerminal.onExit({code: 1})');
+  await nav.run('saved = true; S.dialog.result.onExit({code: 1})');
   assert.ok(nav.run('S.dialog'), 'an error exit remains visible');
 
   await nav.run(`(async () => {
     deferStatus = true;
-    const done = S.dialog.commandTerminal.onExit({ code: 0 });
+    const done = S.dialog.result.onExit({ code: 0 });
     await new Promise((resolve) => setTimeout(resolve, 0));
     if (!pendingStatus) throw new Error('terminal confirmation did not read status');
     if (pendingStatus.signal?.aborted) throw new Error('terminal confirmation was tied to the row queue');
@@ -13894,14 +13961,14 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__loginToasts)') as string), ['已登录「Work」']);
 
   await nav.run("A['plugin:keys/hlAccountLogin']({ id: 'account_a' })");
-  assert.ok(nav.run('S.dialog.commandTerminal'));
+  assert.ok(nav.run('S.dialog.result'));
   await new Promise((r) => setTimeout(r, 10));
   const beforeHidden = Number(nav.run('__statusCalls()'));
   await nav.run(`(async () => {
     document.visibilityState = 'hidden';
     __visibilityChanged();
     deferStatus = true;
-    const done = S.dialog.commandTerminal.onExit({ code: 0 });
+    const done = S.dialog.result.onExit({ code: 0 });
     await new Promise((resolve) => setTimeout(resolve, 0));
     if (!pendingStatus) throw new Error('hidden terminal confirmation did not read status');
     const confirmation = pendingStatus;

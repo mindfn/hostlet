@@ -231,6 +231,15 @@ let HL_RESOURCE_PROVIDER = null;
 const HL_EXPORT_DESTINATIONS = new Map();
 let hlPluginLastTopicId = '';
 let HL_PLUGIN_MSG_EPOCH = 0;
+/* Resources of the host SDK's memory contract (src/sdk/memory-plugin.ts mountMemoryPlugin, and the notes plugin): the
+   memory engine's status (one row) and the notes, as GET /api/memory and GET /api/notes?scope=all return them. The
+   memory pages are a unique group (fts-tree, memory-atlas…): whichever is on pushes them and holds them by name, so
+   switching memory plugins in the same page changes who pushes, not the definition. */
+hlResource('memory', {
+  key: function () { return 'status'; },
+  read: function () { return hlFetch('GET', '/api/memory').then(function (status) { return [status]; }); },
+});
+hlResource('notes', { read: function () { return hlFetch('GET', '/api/notes?scope=all'); } });
 function hlResourceProvider() {
   return HL_RESOURCE_PROVIDER && plugOn(HL_RESOURCE_PROVIDER.plugin) ? HL_RESOURCE_PROVIDER.provider : null;
 }
@@ -241,6 +250,14 @@ function hlExportDestinations(topic) {
     if (!entry.dest.available || entry.dest.available(topic)) out.push(entry.dest);
   });
   return out;
+}
+/* The view a running plugin declares for showing an operation result of some kind (its pdl `results`), and how. */
+function hlResultView(kind) {
+  for (const pk of Object.keys(PDL_PLUGIN_FRAGS)) {
+    const shows = plugOn(pk) && PDL_PLUGIN_FRAGS[pk].results?.[kind];
+    if (shows && typeof shows.view === 'string') return { view: shows.view, layout: shows.layout };
+  }
+  return null;
 }
 function hlInboxSources() {
   return [...HL_INBOX_SOURCES].filter(entry => plugOn(entry.plugin)).map(entry => entry.source).sort((a, b) => a.order - b.order);
@@ -497,7 +514,6 @@ function hlPluginBind(pk, registration, module) {
     markdown: function (text) { return text && typeof mdHtml === 'function' ? mdHtml(text) : ''; },
     actionArgs: function (el) { return typeof actionArgs === 'function' ? actionArgs(el) : {}; },
     eventsConnected: function () { return HL_EVENTS.connected(); },
-    visibleUnread: hlVisibleUnread,
     readMessage: function (topicId, mid) { if (!controller.signal.aborted) return hlReadMessage(topicId, mid); },
     deleteMessage: function (mid) { if (!controller.signal.aborted) return A.hlMsgDelete({ mid: mid }); },
     inboxSections: hlInboxSections,
@@ -508,11 +524,10 @@ function hlPluginBind(pk, registration, module) {
         if (at >= 0) RENDER_BEFORE.splice(at, 1);
       });
     },
+    /* The composer's drafts of every topic: listed with what this page is still editing, sent or cleared as the
+       composer would. Listen to the `drafts` resource to hear when they change. */
     drafts: {
       entries: function () { return hlDraftEntries(); },
-      refresh: function () { return hlRefreshDraftEntries(controller.signal); },
-      snapshot: function () { return hlDraftSnapshot(); },
-      sync: function (items, snap) { return hlDraftReconcile(items, snap); },
       send: function (topicId, source, text, edited) { return hlSendDraftSnapshot(topicId, source, text, edited); },
       clear: function (topicId) { return hlDraftClearNow(topicId); },
     },

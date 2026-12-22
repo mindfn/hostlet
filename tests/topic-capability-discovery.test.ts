@@ -259,3 +259,25 @@ test('disabled external MCP calls return the existing enable operation', async (
     /外部 MCP 服务 docs 已配置但本主题未启用.*mcp:docs/,
   );
 });
+
+test('topic capabilities come in the order the topic page shows their groups: skills, MCP servers, platform tools, plugins', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const topic = lab.topics.create({ title: 'Cap order' });
+  const skillDir = testDirectory('topic-capability-order-');
+  mkdirSync(join(skillDir, 'order-guide'));
+  writeFileSync(join(skillDir, 'order-guide', 'SKILL.md'), '---\nname: order-guide\ndescription: Order\n---\n\nBody\n');
+  await lab.host.runtime.load({
+    name: 'order', title: '排序插件', about: 'order',
+    topicSwitch: { default: true },
+    start(ctx) { ctx.hook('skills.dirs', () => skillDir); },
+  });
+  const entry = lab.host.runtime.get('entry');
+  await entry.invoke('mcp.save', { name: 'docs', target: 'https://example.test/mcp' }, {});
+  const caps = await entry.invoke('topics.caps', { id: topic.id }, {}) as Cap[];
+  const kind = (cap: Cap) => cap.id.split(':')[0];
+  const firstOf = (k: string) => caps.findIndex((cap) => kind(cap) === k);
+  const order = ['skill', 'mcp', 'tools', 'plugin'].map(firstOf);
+  assert.ok(order.every((at) => at >= 0), `every group is listed: ${JSON.stringify(order)}`);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'groups come in display order');
+});

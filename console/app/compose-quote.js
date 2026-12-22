@@ -117,7 +117,7 @@ A.hlFrameMessage = A.pluginFrameMessage = function (message, frame, event) {
   }
   if (message.topicId && message.topicId !== HL.topic.id) return;
   if (!hlFrameVisible(frame)) return;
-  if (message.type === 'works.observe') return hlFrameObserve(message, frame, event.origin, HL.topic.id);
+  if (message.type === 'document.observe') return hlFrameObserve(message, frame, event.origin, HL.topic.id);
   if (event.origin !== location.origin || URL.parse(frame.src)?.origin !== location.origin) return;
   if (message.type === 'compose.quote' && message.ref) {
     A.composeQuote(Object.assign({}, message.ref, { source: Object.assign({}, message.ref.source, { url: frame.src }) }));

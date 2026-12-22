@@ -3,11 +3,28 @@
 'use strict';
 
 /* ───────── 终端 ─────────
-   { id, mine, status, owner, output: 原始输出快照, focus }
-   同一 io 口：terminal:output {id,data} 追加输出；terminal:input {id,data} 发原始输入；terminal:resize {id,cols,rows}。
+   { channel, id, mine, status, owner, output: 原始输出快照, focus }
+   收发走 io 口，口名由用它的一方给（channel，如 'x'）：x:output {id,data} 追加输出、x:focus {id}、x:detach {id} 是收；
+   x:input {id,data} 原始输入、x:resize {id,cols,rows}、x:error {id,error} 是发。没给 channel 的终端只显示，不收不发。
    终端仿真由平台的终端口（PLATFORM.terminal）做；连接、鉴权及输出留存归宿主。
    页面上只画一个空的屏幕节点，快照和光标状态不写进 HTML：整页重画时节点按版本原样复用，终端不重建。颜色、字体来自主题 token（换主题时同步）。 */
-const TERMS = new Map();   /* 连接 id → 屏幕、快照与终端实例 */
+const TERMS = new Map();   /* 口名\0连接 id → 屏幕、快照与终端实例 */
+const TERM_CHANNELS = new Set();   /* 已经在收的口：io 口收了就不退，一个口只收一次 */
+function termKey(channel, id) { return channel + '\0' + id; }
+function termListen(channel) {
+  if (!channel || TERM_CHANNELS.has(channel)) return;
+  TERM_CHANNELS.add(channel);
+  ioOn(channel + ':output', function (e) {
+    const t = TERMS.get(termKey(channel, e.id)); if (!t) return;
+    t.output = (t.output + e.data).slice(-TERM_REPLAY_LIMIT);
+    t.term?.write(e.data);
+  });
+  ioOn(channel + ':focus', function (e) { TERMS.get(termKey(channel, e.id))?.term?.focus(); });
+  ioOn(channel + ':detach', function (e) {
+    const k = termKey(channel, e.id), t = TERMS.get(k); if (!t) return;
+    TERMS.delete(k); t.el = null; t.term?.dispose();
+  });
+}
 const TERM_REPLAY_LIMIT = 256 * 1024;
 function termTheme(el) {
   const probe = document.createElement('span'); el.appendChild(probe);
@@ -19,28 +36,32 @@ function termTheme(el) {
   probe.remove(); return t;
 }
 PDL_COMPONENTS.terminal = function (p) {
-  let t = TERMS.get(p.id);
-  if (!t) TERMS.set(p.id, t = { gen: 0 });
+  const channel = p.channel || '', k = termKey(channel, p.id);
+  termListen(channel);
+  let t = TERMS.get(k);
+  if (!t) TERMS.set(k, t = { gen: 0, channel: channel, id: p.id });
   if (t.snapshot !== p.output) { t.gen++; t.snapshot = t.output = p.output; }
   t.focus = p.focus && !t.focused;
   t.caret = p.mine ? p.status === 'connected' ? 'live' : null : p.status === 'running' ? 'idle' : null;
   if (t.term) termCaret(t);
-  return '<div class="tm' + (p.mine ? '' : ' ro') + (p.mine && p.status !== 'connected' ? ' off' : '') + '"><div class="tm-screen" data-island="terminal:' + h(p.id) + ':' + t.gen + '" data-terminal="' + h(p.id) + '" role="' + (p.mine ? 'textbox' : 'log') + '"' +
-    ' aria-label="' + h(p.label || p.owner) + '"' + (p.mine ? '' : ' aria-readonly="true"') + '></div></div>';
+  return '<div class="tm' + (p.mine ? '' : ' ro') + (p.mine && p.status !== 'connected' ? ' off' : '') + '"><div class="tm-screen" data-island="terminal:' + h(channel) + ':' + h(p.id) + ':' + t.gen + '" data-terminal="' + h(p.id) + '" role="' + (p.mine ? 'textbox' : 'log') + '"' +
+    ' data-channel="' + h(channel) + '" aria-label="' + h(p.label || p.owner) + '"' + (p.mine ? '' : ' aria-readonly="true"') + '></div></div>';
 };
 function termCaret(t) { t.term.set({ disableStdin: t.caret !== 'live', cursorBlink: t.caret === 'live', cursorInactiveStyle: t.caret ? 'outline' : 'none' }); }
-function termFit(id, t) {
+/* 发给用这个终端的一方（没给口名就不发） */
+function termSend(t, what, data) { if (t.channel) ioSend(t.channel + ':' + what, Object.assign({ id: t.id }, data)); }
+function termFit(t) {
   if (!t.term || !t.el.getClientRects().length) return;
   const { cols, rows } = t.term.fit();
   if (t.caret !== 'live' || (cols === t.cols && rows === t.rows)) return;
   t.cols = cols; t.rows = rows;
-  ioSend('terminal:resize', { id: id, cols: cols, rows: rows });
+  termSend(t, 'resize', { cols: cols, rows: rows });
 }
 /* 屏幕节点进了页面：同一节点只开一次终端，写入快照；尺寸变了重算行列 */
 function terminalMount(el) {
-  const id = el.dataset.terminal, t = TERMS.get(id);
+  const t = TERMS.get(termKey(el.dataset.channel || '', el.dataset.terminal));
   if (!t || !el.isConnected) return;
-  if (t.el === el) { termFit(id, t); return; }
+  if (t.el === el) { termFit(t); return; }
   t.term?.dispose();
   t.el = el; t.term = null;
   const css = getComputedStyle(el);
@@ -48,25 +69,15 @@ function terminalMount(el) {
     if (t.el !== el || !el.isConnected) { term.dispose(); return; }
     t.term = term;
     termCaret(t);
-    termFit(id, t);
+    termFit(t);
     term.write(t.output);
-    term.onData(function (data) { if (t.el === el && el.isConnected && t.caret === 'live') ioSend('terminal:input', { id: id, data: data }); });
+    term.onData(function (data) { if (t.el === el && el.isConnected && t.caret === 'live') termSend(t, 'input', { data: data }); });
     if (t.focus && t.caret === 'live') { t.focused = true; term.focus(); }
   }).catch(function (error) {
-    if (t.el === el) ioSend('terminal:error', { id: id, error: error });
+    if (t.el === el) termSend(t, 'error', { error: error });
   });
 }
 treeMatch('.tm-screen[data-terminal]', terminalMount, true);
-ioOn('terminal:output', function (e) {
-  const t = TERMS.get(e.id); if (!t) return;
-  t.output = (t.output + e.data).slice(-TERM_REPLAY_LIMIT);
-  t.term?.write(e.data);
-});
-ioOn('terminal:focus', function (e) { TERMS.get(e.id)?.term?.focus(); });
-ioOn('terminal:detach', function (e) {
-  const t = TERMS.get(e.id); if (!t) return;
-  TERMS.delete(e.id); t.el = null; t.term?.dispose();
-});
 PDL_THEME_SYNC.push(function () { TERMS.forEach(function (t) { if (t.term && t.el.isConnected) t.term.set({ theme: termTheme(t.el) }); }); });
 
 /* ───────── 差异：合并 / 并排 ─────────

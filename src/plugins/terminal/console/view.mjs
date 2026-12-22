@@ -4,9 +4,14 @@ export default function (ui) {
   /* The visible terminal pane owns its connection. The terminal plugin owns the shell. */
   let hlTerminal;
 
+  /* A dialog showing an operation's `terminal` result (this plugin's pdl `results`): the host session it names. */
+  function dialogTerminal() {
+    const shown = ui.dialogState()?.result;
+    return shown?.kind === 'terminal' && typeof shown.data?.path === 'string' && shown.data.path.startsWith('/api/terminals/') ? shown : null;
+  }
   function hlTerminalShown() {
-    const cmd = ui.dialogState()?.commandTerminal;
-    if (cmd) return cmd.path;
+    const cmd = dialogTerminal();
+    if (cmd) return cmd.data.path;
     const tid = ui.topic()?.id;
     if (tid && ui.shown('terminal') && ui.viewVisible('terminal', ui.effectiveMain() === 'terminal' ? 'main' : 'panel', tid)) {
       return '/api/topics/' + encodeURIComponent(tid) + '/terminal';
@@ -22,7 +27,7 @@ export default function (ui) {
     return {
       message: message, screen: t?.screen,
       tone: state === 'connected' ? 'ok' : null,
-      canOpen: !ui.dialogState()?.commandTerminal && (state === 'empty' || state === 'ended'), canAttach: state === 'disconnected', canClose: state === 'connected',
+      canOpen: !dialogTerminal() && (state === 'empty' || state === 'ended'), canAttach: state === 'disconnected', canClose: state === 'connected',
     };
   };
 
@@ -50,7 +55,7 @@ export default function (ui) {
   }
   function hlTerminalFrame(t, frame) {
     if (frame.type === 'ready') {
-      t.screen = { label: ui.dialogState()?.commandTerminal?.title || ui.tc('wsTerminal.mine'), id: frame.attachment, mine: true, status: 'connected', output: frame.output, focus: t.focus };
+      t.screen = { channel: 'terminal', label: dialogTerminal()?.title || ui.tc('wsTerminal.mine'), id: frame.attachment, mine: true, status: 'connected', output: frame.output, focus: t.focus };
       t.state = 'connected';
       ui.render();   /* Register the screen before consuming any output frames in this chunk. */
     } else if (frame.type === 'output') {
@@ -59,8 +64,8 @@ export default function (ui) {
       t.message = t.state === 'closing' ? ui.tc('wsTerminal.ended') : frame.signal ? ui.tc('wsTerminal.signal', frame.signal) : ui.tc('wsTerminal.exitCode', frame.code);
       t.state = t.screen.status = 'ended';
       ui.drawSoon();
-      const command = ui.dialogState()?.commandTerminal;
-      if (command?.path === t.path) command.onExit?.(frame)?.catch(ui.fail);
+      const command = dialogTerminal();
+      if (command?.data.path === t.path) command.onExit?.(frame)?.catch(ui.fail);
     }
   }
   async function hlTerminalRead(t, open) {
@@ -97,7 +102,7 @@ export default function (ui) {
   function update() {
     const id = hlTerminalShown();
     if (id === hlTerminal?.path) return;
-    if (id) hlTerminalConnect(id, false, !!ui.dialogState()?.commandTerminal);
+    if (id) hlTerminalConnect(id, false, !!dialogTerminal());
     else hlTerminalRelease();
   }
 

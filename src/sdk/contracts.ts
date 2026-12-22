@@ -123,6 +123,11 @@ export interface ConsoleFragment {
   topicViews?: TopicView[];
   /** Canonical res:<kind>/<owner>/<path> resource URI kinds contributed by this plugin. */
   resources?: Record<string, ResourceKindSpec>;
+  /**
+   * Operation results of a kind (a config field's `resultRender`) this plugin shows: the console opens a dialog with
+   * `view` (and `layout`) and hands it the result as `ui.dialogState().result` ({ kind, data, title, onExit }).
+   */
+  results?: Record<string, { view: string; layout?: string }>;
   icons?: Record<string, unknown>;
   i18n?: Record<string, unknown>;
   rows?: Record<string, unknown>;

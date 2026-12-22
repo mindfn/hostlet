@@ -250,7 +250,7 @@ export function mcpPlugin(home: Home): Plugin {
       };
       ctx.use({
         phase: Phase.TOPIC_CAPS,
-        order: 0,
+        order: -20,   /* after skills, before the platform tools */
         handle(capsCtx) {
           const topic = topics.get(capsCtx.topicId);
           if (!topic || topic.deletedAt) return;
