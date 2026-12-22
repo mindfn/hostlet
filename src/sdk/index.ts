@@ -23,7 +23,7 @@ export {
   inTopicArtifacts, locatorField, parseResource, refResource, resourceField, resourceWithin, topicPathResource,
   topicResource, validateLocator, workResource,
 } from '../core/resource.ts';
-export { firstLine, firstLineSync, onPath, startChild } from '../core/spawn.ts';
+export { firstLine, firstLineSync, layerEnv, onPath, spawnEnv, startChild } from '../core/spawn.ts';
 export { requireTopic } from '../core/topics.ts';
 export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';

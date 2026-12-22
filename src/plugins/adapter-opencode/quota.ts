@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { commandLine, quotaEnvironment } from 'hostlet/adapter-kit';
+import { spawnEnv } from 'hostlet/sdk';
 import type { QuotaContext, QuotaWindow } from 'hostlet/sdk';
 
 export const OPENCODE_COMMAND = 'opencode';
@@ -229,7 +230,7 @@ export async function opencodeQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> 
       [...prefix, '--standalone', 'api', 'get', '/api/experimental/usage/limits'],
       {
         cwd: tmpdir(),
-        env: { ...process.env, ...env, OPENCODE_DISABLE_MODELS_FETCH: '1' },
+        env: spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }),
         timeout: CLI_TIMEOUT_MS,
         encoding: 'utf8',
       },

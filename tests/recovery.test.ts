@@ -19,7 +19,7 @@ import { networkReachable, parseEndpoints } from '../src/plugins/recovery/probe.
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
-// Exercise the process/home precedence without sending requests through the developer's real proxy.
+// Probes take the proxy from the environment they are given; keep the developer's real proxy out of the host tests.
 const proxyVars = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'];
 for (const name of proxyVars) delete process.env[name];
 
@@ -39,8 +39,8 @@ async function listen(t: TestContext, server: Server): Promise<number> {
   });
   return (server.address() as AddressInfo).port;
 }
-const probe = (urls: string[], homeEnv: Record<string, string> = {}, timeoutMs = 500) =>
-  networkReachable({ endpoints: parseEndpoints(urls), timeoutMs, homeEnv, signal: new AbortController().signal });
+const probe = (urls: string[], env: Record<string, string> = {}, timeoutMs = 500) =>
+  networkReachable({ endpoints: parseEndpoints(urls), timeoutMs, env, signal: new AbortController().signal });
 
 test('probes use HTTP and authenticated HTTPS CONNECT, and NO_PROXY selects a direct HEAD', async (t) => {
   const certificate = readFileSync(new URL('./fixtures/recovery/tls-cert.pem', import.meta.url), 'utf8');
@@ -94,16 +94,11 @@ test('probes use HTTP and authenticated HTTPS CONNECT, and NO_PROXY selects a di
   assert.equal(await probe([direct], { ...env, NO_PROXY: '127.0.0.1:' + proxyPort }), true);
   assert.equal(requests.length, 2, 'a rule for a different port does not bypass the proxy');
 
-  process.env.http_proxy = env.HTTP_PROXY;
-  process.env.no_proxy = '*';
-  try {
-    assert.equal(await probe([direct], { HTTP_PROXY: 'invalid', NO_PROXY: '' }), true);
-    assert.equal(requests.length, 2);
-    assert.equal(targets.length, 3, 'the process environment wins over the home environment');
-  } finally {
-    delete process.env.http_proxy;
-    delete process.env.no_proxy;
-  }
+  assert.equal(await probe([direct], { http_proxy: env.HTTP_PROXY, no_proxy: '*' }), true);
+  assert.equal(requests.length, 2);
+  assert.equal(targets.length, 3, 'lowercase names count, and NO_PROXY=* sends everything direct');
+  assert.equal(await probe([direct], { HTTP_PROXY: 'not a proxy' }), true);
+  assert.equal(targets.length, 4, 'a value that is not an address is ignored, as Node does');
 });
 
 test('probes stop slow sources on the first HTTP response and time out when all fail', async (t) => {

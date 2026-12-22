@@ -526,7 +526,7 @@ async function withMcpSession<T>(
     }
     const peer = startRpc(server.command ?? '', server.args ?? [], {
       cwd: tmpdir(),
-      env: { ...process.env, ...kept.env },
+      env: kept.env,
       tagged: true,
       startChild,
       onNotification() {},

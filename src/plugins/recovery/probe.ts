@@ -1,17 +1,13 @@
-import { once } from 'node:events';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
-import type { RequestOptions } from 'node:https';
-import { isIP } from 'node:net';
-import type { Duplex } from 'node:stream';
-import { connect as tlsConnect } from 'node:tls';
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
 export interface ProbeInput {
   endpoints: readonly URL[];
   timeoutMs: number;
-  homeEnv: Env;
+  /** Where the proxy variables come from; the host's environment carries its system proxy settings. */
+  env?: Env;
   signal: AbortSignal;
 }
 
@@ -36,98 +32,25 @@ export function parseEndpoints(values: readonly unknown[]): URL[] {
   return [...endpoints.values()];
 }
 
-const defaultPort = (url: URL) => url.protocol === 'https:' ? '443' : '80';
-const hostname = (value: string) => value.toLowerCase().replace(/^\[|\]$|\.$/g, '');
-
-function bypassProxy(url: URL, noProxy: string) {
-  const host = hostname(url.hostname), port = url.port || defaultPort(url);
-  return noProxy.split(/[\s,]+/).filter(Boolean).some((rule) => {
-    if (rule === '*') return true;
-    const withPort = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(rule);
-    if (withPort && Number(withPort[2]) !== Number(port)) return false;
-    const pattern = hostname(withPort?.[1] ?? rule);
-    if (!pattern.startsWith('.') && !pattern.startsWith('*.')) return pattern === host;
-    const suffix = pattern.replace(/^\*?\./, '');
-    return host === suffix || host.endsWith('.' + suffix);
-  });
-}
-
-function proxyFor(target: URL, homeEnv: Env) {
-  const value = (key: string) => {
-    const lower = key.toLowerCase();
-    return (process.env[key] ?? process.env[lower] ?? homeEnv[key] ?? homeEnv[lower])?.trim();
-  };
-  if (bypassProxy(target, value('NO_PROXY') ?? '')) return;
-  const http = value('HTTP_PROXY');
-  const selected = target.protocol === 'https:' ? value('HTTPS_PROXY') ?? http : http;
-  if (!selected) return;
-  const url = httpUrl(selected);
-  const auth = url.username || url.password
-    ? 'Basic ' + Buffer.from(decodeURIComponent(url.username) + ':' + decodeURIComponent(url.password)).toString('base64')
-    : undefined;
-  url.username = '';
-  url.password = '';
-  return { url, auth };
-}
-
-const transport = (url: URL) => url.protocol === 'https:' ? httpsRequest : httpRequest;
-
-function head(url: URL, signal: AbortSignal, options: RequestOptions = {}): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const request = transport(url)(url, { method: 'HEAD', agent: false, signal, ...options }, (response) => {
+/** A HEAD through the proxy the environment names for this address (Node's own agent applies `NO_PROXY`), on a fresh connection. */
+async function head(url: URL, env: Env, signal: AbortSignal): Promise<void> {
+  const Agent = url.protocol === 'https:' ? HttpsAgent : HttpAgent;
+  const agent = new Agent({ proxyEnv: { ...env } });
+  return new Promise<void>((resolve, reject) => {
+    const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, { method: 'HEAD', agent, signal }, (response) => {
       response.destroy();
       resolve();
     });
     request.once('error', reject);
     request.end();
-  });
-}
-
-function tunnel(proxy: URL, authority: string, headers: Record<string, string>, signal: AbortSignal): Promise<Duplex> {
-  return new Promise((resolve, reject) => {
-    const request = transport(proxy)(proxy, {
-      method: 'CONNECT', path: authority, headers: { ...headers, Host: authority }, agent: false, signal,
-    });
-    request.once('connect', (response, socket, buffered) => {
-      const status = response.statusCode ?? 0;
-      if (status < 200 || status >= 300) {
-        socket.destroy();
-        reject(new Error('Proxy refused the tunnel'));
-        return;
-      }
-      if (buffered.length) socket.unshift(buffered);
-      resolve(socket);
-    });
-    request.once('error', reject);
-    request.end();
-  });
-}
-
-async function probeTarget(target: URL, homeEnv: Env, signal: AbortSignal) {
-  const proxy = proxyFor(target, homeEnv);
-  if (!proxy) return head(target, signal);
-  const headers: Record<string, string> = proxy.auth ? { 'Proxy-Authorization': proxy.auth } : {};
-  if (target.protocol === 'http:') {
-    return head(proxy.url, signal, { path: target.origin + target.pathname + target.search, headers: { ...headers, Host: target.host } });
-  }
-
-  const socket = await tunnel(proxy.url, target.hostname + ':' + (target.port || defaultPort(target)), headers, signal);
-  const host = hostname(target.hostname);
-  const secure = tlsConnect({ socket, host, servername: isIP(host) ? undefined : host });
-  try {
-    await once(secure, 'secureConnect', { signal });
-    // The TLS socket already traverses the proxy. Supplying it bypasses the global agent.
-    await head(target, signal, { agent: undefined, createConnection: () => secure });
-  } finally {
-    secure.destroy();
-  }
+  }).finally(() => agent.destroy());
 }
 
 /** Resolve on the first usable source. Individual timeouts cover DNS, CONNECT and TLS as well as HEAD. */
-export async function networkReachable({ endpoints, timeoutMs, homeEnv, signal }: ProbeInput): Promise<boolean> {
+export async function networkReachable({ endpoints, timeoutMs, env = process.env, signal }: ProbeInput): Promise<boolean> {
   const remaining = new AbortController();
   try {
-    await Promise.any(endpoints.map((target) => probeTarget(target, homeEnv,
+    await Promise.any(endpoints.map((target) => head(target, env,
       AbortSignal.any([signal, remaining.signal, AbortSignal.timeout(timeoutMs)]))));
     return true;
   } catch {

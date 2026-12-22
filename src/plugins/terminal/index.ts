@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { errorText, HANDLED, HttpError, interactiveShell, object, packageRoot } from 'hostlet/sdk';
+import { errorText, HANDLED, HttpError, interactiveShell, object, packageRoot, spawnEnv } from 'hostlet/sdk';
 import type { CommandExit, CommandOutput, Plugin } from 'hostlet/sdk';
 
 const REPLAY_LIMIT = 256 * 1024;
@@ -53,8 +53,7 @@ function close(session: Session): Promise<CommandExit> {
 
 function start(command: [string, ...string[]], cwd: string, env?: NodeJS.ProcessEnv, onOutput?: CommandOutput): Session {
   const [file, ...args] = command;
-  const variables = env ? { ...process.env, ...env } : undefined;
-  if (variables) for (const name of Object.keys(variables)) if (variables[name] === undefined) delete variables[name];
+  const variables = spawnEnv(env);
   // Load the optional native binding only when someone opens a terminal.
   let pty: Pty;
   try { pty = require('node-pty').spawn(file, args, { cwd, env: variables, name: 'xterm-256color', cols: 80, rows: 24 }); }

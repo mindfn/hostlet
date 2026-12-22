@@ -83,7 +83,11 @@ export interface ClientAccountStorage {
 }
 
 /** The two possible results of resolving a member's selected credential. */
-export type ResolvedKey = ApiKey | { adapter: string; env: NodeJS.ProcessEnv };
+/**
+ * What a credential id resolves to. Either kind may carry variables for the client's process, such as the credential's
+ * proxy under the standard names; a login's `env` also places its sign-in.
+ */
+export type ResolvedKey = (ApiKey & { env?: NodeJS.ProcessEnv }) | { adapter: string; env: NodeJS.ProcessEnv };
 
 /** A working directory, which its descendants can use too. */
 export const dirRefSchema = object({ refId: stringValue, path: stringValue, note: stringValue }, ['refId', 'path']);

@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { Runtime, type Plugin } from './runtime/runtime.ts';
 import { a2aPlugin } from './core/a2a.ts';
 import { configPlugin } from './core/config.ts';
+import { proxyPlugin } from './core/proxy.ts';
 import { entryPlugin } from './core/entry.ts';
 import { prepareHome, type Home, type MigrationOptions } from './core/home.ts';
 import { i18nPlugin } from './core/i18n.ts';
@@ -51,7 +52,7 @@ async function startServices(home: Home, runtime: Runtime, extra: Plugin[]) {
   runtime.onError = (where, error) => log('runtime', where, error, { terminal: !coreStarting });
   const packages = pluginPackages(home, runtime);
   const core: Plugin[] = [
-    storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), i18nPlugin, noticesPlugin(home), membersPlugin(home),
+    storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), proxyPlugin, i18nPlugin, noticesPlugin(home), membersPlugin(home),
     topicsPlugin(home), messagesPlugin, instancesPlugin(home), storagePlugin(home), a2aPlugin, packages.plugin,
   ];
   for (const plugin of core) await runtime.load(plugin);

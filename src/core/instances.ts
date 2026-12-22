@@ -10,6 +10,7 @@ import type { Home } from './home.ts';
 import { membersInternal } from './members.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
+import { layerEnv, proxyEnv, withoutProxy } from './spawn.ts';
 import { errorText, log } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -63,6 +64,13 @@ function canonical(value: unknown): unknown {
 }
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+
+/** A proxy address with a password, and the password itself, are kept out of error text. */
+const proxySecrets = (env: NodeJS.ProcessEnv) => Object.values(proxyEnv(env) ?? {}).flatMap((value) => {
+  if (!value || !URL.canParse(value)) return [];
+  const { password } = new URL(value);
+  return password ? [value, password, decodeURIComponent(password)] : [];
+});
 
 const ACCOUNT_LEGACY_KEYS = ['login', 'logout', 'credentialFile', 'checkLogin', 'loginBrowser', 'token'] as const;
 
@@ -812,14 +820,23 @@ export const instancesPlugin = (home: Home): Plugin => ({
 
     /** The key a member names, for its client; a member naming a key that is gone is not started without it. */
     const resolveKey = async (id: string) => (await ctx.runtime.serial('key.resolve', { id }))[0];
-    const keyOf = async (adapter: string, id?: string, purpose: 'client' | 'quota' = 'client'): Promise<Pick<QuotaContext, 'key' | 'env'>> => {
+    /**
+     * The credential a member names, for its client. Its proxy variables come apart as `proxyEnv`, which goes beneath the
+     * member's own env (one credential serves several members); the rest of what a login sets stays above it.
+     */
+    const keyOf = async (adapter: string, id?: string, purpose: 'client' | 'quota' = 'client'): Promise<Pick<QuotaContext, 'key' | 'env'> & { proxyEnv?: NodeJS.ProcessEnv }> => {
       if (!id) return {};
       const key = await resolveKey(id);
       if (!key) throw new HttpError(404, '所选密钥或账号不在了，到成员的「编辑」里重新选择');
       // Quota probes decide which API keys have a subscription. A native login always belongs to one client.
       if ('adapter' in key || purpose === 'client') instances.accepts(adapter, key);
-      return 'env' in key ? { env: key.env } : { key };
+      const proxy = proxyEnv(key.env);
+      if ('adapter' in key) return { env: withoutProxy(key.env), ...(proxy ? { proxyEnv: proxy } : {}) };
+      const { env: _env, ...apiKey } = key;
+      return { key: apiKey, ...(proxy ? { proxyEnv: proxy } : {}) };
     };
+    /** Where the member's env is not involved, a login's proxy simply stays with its env. */
+    const clientEnv = ({ env, proxyEnv: proxy }: { env?: NodeJS.ProcessEnv; proxyEnv?: NodeJS.ProcessEnv }) => env && proxy ? layerEnv(proxy, env) : env;
 
     const collectStartInput = async (topicId: string, member: Member, recordMetrics: boolean) => {
       const topic = topics.get(topicId);
@@ -828,11 +845,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const pieces = await ctx.runtime.serialBy('session.init', { topicId, member });
       const servers = await ctx.runtime.serialBy('session.mcp', { topicId, member });
       const extras = await ctx.runtime.serialBy('session.input', { topicId, member });
-      const keyInput = await keyOf(member.adapter, member.key);
+      const { proxyEnv: credentialProxy, ...keyInput } = await keyOf(member.adapter, member.key);
       const resolvedMemberEnv = config.resolveMemberEnv(member.env ?? {});
-      const memberEnv = resolvedMemberEnv.env;
+      const memberEnv = layerEnv(credentialProxy, resolvedMemberEnv.env);
+      // What the client's proxy variables come to: the host's (process and system settings), then the credential's and the member's.
+      const liveEnv = layerEnv(proxyEnv(process.env), memberEnv);
       const redactions = [...new Set(resolvedMemberEnv.redactions)];
-      const errorRedactions = [...new Set([...redactions, ...(keyInput.key?.apiKey ? [keyInput.key.apiKey] : [])])];
+      const errorRedactions = [...new Set([...redactions, ...(keyInput.key?.apiKey ? [keyInput.key.apiKey] : []), ...proxySecrets(liveEnv)])];
 
       // Aggregate session.init contributions per plugin and measure observed size without dropping any segment.
       const grouped: { plugin: string; text: string }[] = [];
@@ -891,7 +910,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         }),
       };
       const liveToolsFingerprint = digest({ servers: sortServers(mcpServers), extra: extraFor('tools') });
-      const liveEnvFingerprint = digest(Object.entries(memberEnv).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => [key, digest(value)]));
+      const liveEnvFingerprint = digest(Object.entries(liveEnv).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => [key, value === undefined ? null : digest(value)]));
       return {
         startInputBase: {
           cwd: topic.dir, dirs,
@@ -1385,7 +1404,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       async sessions(memberId, cwd) {
         const { member, adapter } = outside(memberId);
         const used = new Map((db.prepare('SELECT session_id, topic_id FROM sessions WHERE session_id IS NOT NULL').all() as Row[]).map((r) => [r.session_id as string, r.topic_id as string]));
-        const { env } = await keyOf(member.adapter, member.key);
+        const env = clientEnv(await keyOf(member.adapter, member.key));
         return (await adapter.sessions!(cwd, member.options, env)).map((s) => ({ ...s, ...(used.has(s.id) ? { topicId: used.get(s.id)! } : {}) }));
       },
       async adopt(topicId, memberId, sessionId) {
@@ -1637,7 +1656,8 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const adapter = instances.adapters().find((a) => a.name === name)?.adapter;
         if (!adapter) throw new HttpError(404, '没有这个适配器');
         // With a key, the choices (the models above all) are what that key can use.
-        const { key, env } = await keyOf(name, keyId);
+        const credential = await keyOf(name, keyId);
+        const { key } = credential, env = clientEnv(credential);
         const options = await readAdapterOptions(name, adapter, keyId ?? '', fresh === '1', key, env).catch((error) => {
           throw new HttpError(400, errorText(error));
         });
@@ -1756,19 +1776,21 @@ export const instancesPlugin = (home: Home): Plugin => ({
       let quota: QuotaContext | undefined;
       try {
         if (target.memberSupplied) {
-          quota = {
-            ...await keyOf(name, target.credential, 'quota'),
-            options: target.options,
-            ...(target.memberEnv && { memberEnv: target.memberEnv }),
-          };
-        } else if (target.credential) quota = await keyOf(name, target.credential, 'quota');
+          const { proxyEnv: credentialProxy, ...credential } = await keyOf(name, target.credential, 'quota');
+          const memberEnv = credentialProxy ? layerEnv(credentialProxy, target.memberEnv) : target.memberEnv;
+          quota = { ...credential, options: target.options, ...(memberEnv && { memberEnv }) };
+        } else if (target.credential) {
+          const { proxyEnv: credentialProxy, ...credential } = await keyOf(name, target.credential, 'quota');
+          quota = { ...credential, ...(credentialProxy && { memberEnv: credentialProxy }) };
+        }
         return await (quota ? adapter.quota!(quota) : adapter.quota!());
       } catch (error) {
         const accountValues = (adapter.quotaAccountEnv ?? []).flatMap((name) => {
           const value = quota?.env?.[name] ?? target.memberEnv?.[name];
           return value ? [value] : [];
         });
-        const message = redactText(errorText(error), [...target.redactions, ...accountValues]);
+        const proxies = proxySecrets(layerEnv(proxyEnv(process.env), quota?.memberEnv));
+        const message = redactText(errorText(error), [...target.redactions, ...accountValues, ...proxies]);
         const apiKey = quota?.key?.apiKey;
         throw new HttpError(error instanceof HttpError ? error.status : 400, apiKey ? message.replaceAll(apiKey, '[已隐藏]') : message);
       }

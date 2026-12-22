@@ -872,6 +872,8 @@
     },
     "system": {
      "generalTitle": "通用",
+     "networkTitle": "网络代理",
+     "networkHelp": "用标准变量名设置宿主的默认代理，改了立刻生效：宿主自己的请求马上切换，空闲成员下一回合按新环境重开。留空沿用宿主进程的同名环境变量；API 密钥和客户端账号可在密钥页单独选直连或指定代理，成员 env 再覆盖它们。",
      "langTitle": "语言",
      "langLabel": "界面与代理语言",
      "browser": "外部链接浏览器",
@@ -2485,6 +2487,8 @@
     },
     "system": {
      "generalTitle": "General",
+     "networkTitle": "Network proxy",
+     "networkHelp": "The host's default proxy, under the standard variable names. Changes apply at once: the host's own requests switch immediately and idle members restart with the new environment on their next turn. Leave blank to keep the host process's variables; API keys and client accounts can go direct or use their own proxy on the Keys page, and a member's env goes over them.",
      "langTitle": "Language",
      "langLabel": "Console and agent language",
      "browser": "External link browser",
@@ -5221,6 +5225,21 @@
         "data": {
          "scope": "settings",
          "section": "runtime"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "title": "t:hl.system.networkTitle",
+      "help": "t:hl.system.networkHelp",
+      "blocks": [
+       {
+        "type": "view",
+        "id": "config.group",
+        "data": {
+         "scope": "settings",
+         "section": "network"
         }
        }
       ]

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, newId, object, readJson, removePathSync, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, errorText, HttpError, layerEnv, newId, object, readJson, removePathSync, spawnEnv, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -17,7 +17,27 @@ interface Listed {
   name: string;
   protocol: ApiKey['protocol'];
   endpoint?: string;
+  /** See `proxyVariables`. */
+  proxy?: string;
 }
+
+/**
+ * A credential's own proxy, under the standard names. Absent follows the host's (process environment and system settings);
+ * `direct` removes the proxy variables; otherwise the address serves HTTP, HTTPS and other protocols alike. A member's own env
+ * still goes over it.
+ */
+function proxyVariables(proxy: string | undefined): NodeJS.ProcessEnv | undefined {
+  if (!proxy) return undefined;
+  if (proxy === 'direct') return { HTTP_PROXY: undefined, HTTPS_PROXY: undefined, ALL_PROXY: undefined };
+  return { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, ALL_PROXY: proxy };
+}
+
+/** What lists show of a proxy address: its password masked, the way the console sends it back unchanged. */
+function shownProxy(proxy: string): string {
+  return proxy.replace(/^([a-z][a-z0-9+.-]*:\/\/[^:@/]*:)[^@/]+@/i, '$1****@');
+}
+const shown = <T extends { proxy?: string }>(item: T): T => item.proxy ? { ...item, proxy: shownProxy(item.proxy) } : item;
+const PROXY_URL = /^(https?|socks4a?|socks5h?):\/\/\S+$/i;
 const runCommand = promisify(execFile);
 const PROTOCOLS: ApiKey['protocol'][] = ['openai', 'openai-responses', 'anthropic', 'gemini'];
 
@@ -26,7 +46,7 @@ async function runLogout(logout: ClientLogoutCommand, directory: string, env: No
     const result = typeof logout === 'function' ? logout(env) : logout;
     if (!result) return; // already signed out when the command is built
     const [command, ...args] = result;
-    await runCommand(command, args, { cwd: directory, env: { ...process.env, ...env }, timeout: 15_000 });
+    await runCommand(command, args, { cwd: directory, env: spawnEnv(env), timeout: 15_000 });
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw new HttpError(400, '客户端注销失败，请检查客户端后重试');
@@ -131,6 +151,9 @@ export default function keysPlugin(home: Home): Plugin {
         account.method ? '使用的登录方式已不可用，请重新创建账号'
           : client.methods.length ? '未选择登录方式，请选择登录方式'
             : '所在客户端没有可用的登录方式';
+      /** What an account's client runs with: its own sign-in variables, and the account's proxy. */
+      const accountEnv = async (account: Account, client: ClientAccount, directory: string) =>
+        layerEnv(await client.env(directory), proxyVariables(account.proxy));
       const signedIn = (file: string) => {
         try {
           const stat = statSync(file, { throwIfNoEntry: false });
@@ -147,7 +170,7 @@ export default function keysPlugin(home: Home): Plugin {
         if (method.token) return Boolean(secrets()[account.id]);
         if (method.checkLogin) {
           try {
-            const env = precomputedEnv ?? await client.env(directory);
+            const env = precomputedEnv ?? await accountEnv(account, client, directory);
             return await method.checkLogin(directory, env);
           } catch {
             return null;
@@ -157,7 +180,7 @@ export default function keysPlugin(home: Home): Plugin {
       };
       /** The registered account facts every reader may see; status is read separately per row. When display fields are absent, use the stable client id and account directory without consulting adapters. */
       const accountRecord = (account: Account, tiers = readTiers()) => ({
-        ...account,
+        ...shown(account),
         adapterTitle: account.adapterTitle || account.adapter,
         dir: dir(account),
         ...(tiers[account.id] ? { tier: tiers[account.id] } : {}),
@@ -193,7 +216,10 @@ export default function keysPlugin(home: Home): Plugin {
         await cleaning.get(id);
         const item = list().find((k) => k.id === id);
         if (!item) return;
-        if (!('adapter' in item)) return apiKeyOf(item);
+        if (!('adapter' in item)) {
+          const key = apiKeyOf(item), env = proxyVariables(item.proxy);
+          return key && env ? { ...key, env } : key;
+        }
         const client = capability(item.adapter);
         if (!client) throw new Error(`账号「${item.name}」的客户端「${item.adapterTitle || item.adapter}」未加载账号支持，请启用适配器或到成员设置换用账号`);
         const directory = dir(item);
@@ -204,10 +230,10 @@ export default function keysPlugin(home: Home): Plugin {
           if (changing.has(id) || !token) {
             throw new Error(`账号「${item.name}」未配置订阅 Token 或已清除，请到密钥页重新配置`);
           }
-          const env = await method.token.env(directory, token);
+          const env = layerEnv(await method.token.env(directory, token), proxyVariables(item.proxy));
           return { adapter: item.adapter, env };
         }
-        const env = await client.env(directory);
+        const env = await accountEnv(item, client, directory);
         const saved = await accountSignedIn(item, client, directory, env);
         if (saved === null) throw new Error(`无法读取账号「${item.name}」的登录状态，请检查 ${directory} 的访问权限或客户端安装`);
         if (changing.has(id) || !saved) {
@@ -290,7 +316,7 @@ export default function keysPlugin(home: Home): Plugin {
       const id = { type: 'string' as const, description: '密钥的编号' };
       function listRows() {
         const tiers = readTiers();
-        return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : item);
+        return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : shown(item));
       }
       const tierRows = () => Object.entries(readTiers()).map(([key, tier]) => ({ key, tier }));
       /* The keys domain, pushed as collections in the shape each query returns. */
@@ -560,7 +586,7 @@ export default function keysPlugin(home: Home): Plugin {
           if (prior) return { path: prior.path };
           const service = ctx.when('terminal');
           if (!service) throw new HttpError(409, '请先启用工作台终端插件');
-          const env = await client.env(dir(account));
+          const env = await accountEnv(account, client, dir(account));
           const browser = method.loginBrowser;
           const open = browser && openLoginLink(browser.endpoint, (url) => entry.invoke('console.open_browser', { url }));
           const login = typeof method.login === 'function' ? method.login(env) : method.login;
@@ -595,7 +621,7 @@ export default function keysPlugin(home: Home): Plugin {
           let warning: string | undefined;
           let env: NodeJS.ProcessEnv | undefined;
           try {
-            env = await client.env(directory);
+            env = await accountEnv(account, client, directory);
           } catch {
             // If this login method has a local credential file, we can still clear it below.
           }
@@ -655,12 +681,12 @@ export default function keysPlugin(home: Home): Plugin {
           if (!nextProtocol) throw new Error('请选择接口协议');
           if (endpoint && !/^https?:\/\//.test(endpoint)) throw new Error('地址要以 http:// 或 https:// 开头；用这个协议通常的地址就留空');
           if (!apiKey) throw new Error('填上 API key');
-          const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol, ...(endpoint ? { endpoint } : {}) };
-          if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return existing;
+          const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol, ...(endpoint ? { endpoint } : {}), ...(existing?.proxy ? { proxy: existing.proxy } : {}) };
+          if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return shown(existing);
           writeList(existing ? all.map((k) => (k.id === key.id ? key : k)) : [...all, key]);
           writeSecrets({ ...secrets(), [key.id]: apiKey });
           restart(key.id);
-          return key;
+          return shown(key);
         },
       }));
       ctx.effect(entry.op({
@@ -690,7 +716,7 @@ export default function keysPlugin(home: Home): Plugin {
                   let env: NodeJS.ProcessEnv | undefined;
                   try {
                     const token = method.token ? secrets()[id] : undefined;
-                    env = method.token && token ? await method.token.env(directory, token) : await client.env(directory);
+                    env = layerEnv(method.token && token ? await method.token.env(directory, token) : await client.env(directory), proxyVariables(item.proxy));
                   } catch {
                     warning = '客户端注销未成功，已直接清理本地目录与登记';
                   }
@@ -723,6 +749,30 @@ export default function keysPlugin(home: Home): Plugin {
         name: 'keys.tiers', about: '查看各账号手工登记的订阅档位。',
         http: ['GET', '/api/keys/tiers'], agent: true, workload: 'local',
         run: tierRows,
+      }));
+      ctx.effect(entry.op({
+        name: 'keys.proxy_set',
+        about: '设置一条凭据（API 密钥或客户端账号）自己的代理：null 或空字符串跟随宿主（进程环境变量与系统设置），direct 直连，或填代理地址（http、https、socks）。成员 env 里的同名变量仍会覆盖它。改后停掉用它的空闲实例。',
+        input: object({ id, proxy: { type: ['string', 'null'], description: 'null 或空字符串跟随宿主，direct 直连，或代理地址如 http://127.0.0.1:7890' } }, ['id', 'proxy']),
+        http: ['POST', '/api/keys/:id/proxy'],
+        run({ id, proxy: raw }: { id: string; proxy: string | null }) {
+          const all = list();
+          const item = all.find((one) => one.id === id);
+          if (!item) throw new HttpError(404, '没有这条凭据');
+          const asked = (raw ?? '').trim();
+          // A masked address sent back unchanged keeps the saved one.
+          const proxy = item.proxy && asked === shownProxy(item.proxy) ? item.proxy : asked.toLowerCase() === 'direct' ? 'direct' : asked;
+          if (proxy && proxy !== 'direct' && (!PROXY_URL.test(proxy) || !URL.canParse(proxy))) {
+            throw new HttpError(400, '代理地址要以 http://、https:// 或 socks5:// 等开头；跟随宿主就留空，直连填 direct');
+          }
+          const record = (one: Listed | Account) => 'adapter' in one ? accountRecord(one) : shown(one);
+          if ((item.proxy ?? '') === proxy) return record(item);
+          const next: Listed | Account = { ...item, proxy: proxy || undefined };
+          if (!proxy) delete next.proxy;
+          writeList(all.map((one) => one.id === id ? next : one));
+          restart(id);
+          return record(next);
+        },
       }));
       ctx.effect(entry.op({
         name: 'keys.tier_set', about: '设置或清除一个账号的订阅档位说明。',

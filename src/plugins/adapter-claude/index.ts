@@ -5,7 +5,7 @@ import {
   createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
   homebrewUpgrade, npmLatestVersion, npmUpgrade, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, HttpError, onPath, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, spawnEnv, startChild } from 'hostlet/sdk';
 import type {
   Adapter, Child, ConfigField, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
   StartInput, Usage,
@@ -484,7 +484,7 @@ export const claudeAdapter: Adapter = {
           let stdout = '';
           try {
             ({ stdout } = await runClaude('claude', ['auth', 'status', '--json'], {
-              cwd: dir, env: { ...process.env, ...env }, timeout: 10_000,
+              cwd: dir, env: spawnEnv(env), timeout: 10_000,
             }));
           } catch (error: any) {
             if (typeof error?.stdout === 'string' && error.stdout.trim()) stdout = error.stdout;

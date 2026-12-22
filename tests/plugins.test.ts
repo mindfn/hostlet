@@ -2297,7 +2297,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
       'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars', 'topics.locateFollow',
       'owner.name', 'owner.handle',
       'storage.cacheIdleDays', 'storage.logKeepDays', 'storage.topicWhitelist',
-      'host.lang',
+      'host.lang', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
       'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire',
     ]);
     const settingsFields = configRes.groups.find((group) => group.scope === 'settings')!.fields as {
