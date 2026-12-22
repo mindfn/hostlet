@@ -659,18 +659,6 @@ function hlConfigRefresh() {
     return HLP.config;
   });
 }
-/* The approval table (ops members may call, and the problems of the current exceptions), one row pushed in the
-   query's shape; read when the approvals page first needs it. */
-const HL_APPROVAL_OPS = hlResource('approvals.ops', {
-  key: function () { return 'ops'; }, resident: true,
-  read: function () { return hlFetch('GET', '/api/approvals/ops').then(function (data) { return [data]; }); },
-});
-HL_APPROVAL_OPS.on(function (items) { HLP.approvalOps = items[0] || null; hlDrawSoon(); });
-function hlApprovalOpsRead() {
-  return HL_APPROVAL_OPS.load().then(function () { return HLP.approvalOps; }, function (error) {
-    if (error && error.status !== 404) hlFail(error);
-  });
-}
 function hlTrashDays() { return hlConfigField('settings', HL_TRASH_KEEP)?.value; }
 /* The trash, pushed as a collection in the shape GET /api/trash returns. */
 const HL_TRASH = hlResource('trash', { read: function () { return hlFetch('GET', '/api/trash'); }, resident: true });
@@ -715,14 +703,6 @@ HL_OWNER.on(function (items) {
   hlSetOwner(items[0]);
   if (HL.ready) render(true);
 });
-/* The memory engine's status (one row) and the notes, as GET /api/memory and GET /api/notes?scope=all return them.
-   Defined here once for whichever memory plugin is on: each one pushes them and its page only holds them by name, so
-   switching memory plugins in the same page changes who pushes, not the definition. */
-hlResource('memory', {
-  key: function () { return 'status'; },
-  read: function () { return hlFetch('GET', '/api/memory').then(function (status) { return [status]; }); },
-});
-hlResource('notes', { read: function () { return hlFetch('GET', '/api/notes?scope=all'); } });
 function hlLoadShared() {
   return Promise.all([hlNavStart(), HL_MEMBERS.load(), hlConfigRefresh(), HL_OWNER.load(), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
     .then(function ([, , config, , i18nData]) { Object.assign(HL, { members: HL_MEMBERS.list(), ready: true }); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });

@@ -246,7 +246,7 @@ export function toolsPlugin(home: Home): Plugin {
       });
       ctx.use({
         phase: Phase.TOPIC_CAPS,
-        order: -20,
+        order: -10,   /* after skills and MCP servers: the topic page lists the groups in this order */
         handle(capsCtx) {
           const ops = declared();
           capsCtx.addCaps(tools.servers().map(({ server, tools: list }) => {

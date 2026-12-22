@@ -143,7 +143,7 @@ export default function (ui) {
 
   function setMentions(list) {
     mentionHydrated = true;
-    const next = ui.visibleUnread(list || []);
+    const next = (list || []).filter((item) => !ui.isMessageDeleted(item.messageId));
     const changed = JSON.stringify(next) !== JSON.stringify(mentions);
     mentions = next;
     if (changed || lastBadge === null) schedule({ attention: changed });
@@ -154,25 +154,9 @@ export default function (ui) {
   noticeList.on((items) => { notices = items; schedule(); });
   const mutedList = ui.resource('notices.muted', { read: () => ui.request('GET', '/api/notices/muted'), resident: true });
   mutedList.on((items) => { mutedNotices = items; schedule({ drawerOnly: true }); });
-  let draftReadSeq = 0, draftReadSnap = null;
-  const draftList = ui.resource('drafts', {
-    key: (d) => d.topicId,
-    resident: true,
-    read() {
-      const seq = ++draftReadSeq;
-      const snap = ui.drafts.snapshot();
-      return ui.request('GET', '/api/drafts').then(function (list) {
-        if (seq === draftReadSeq) draftReadSnap = snap;
-        return list;
-      });
-    },
-  });
-  draftList.on((items) => {
-    const snap = draftReadSnap;
-    draftReadSnap = null;
-    ui.drafts.sync(items, snap);
-    schedule();
-  });
+  /* The drafts are the composer's (the shell merges what is still being edited); the drawer lists them as they change. */
+  const draftList = ui.resource('drafts');
+  draftList.on(() => schedule());
   function draftSourceAt(el, key) {
     if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
     return draftSource(ROW.peek(key) || ui.drafts.entries().find(d => 'd:' + d.topicId === key));

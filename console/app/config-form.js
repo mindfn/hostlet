@@ -721,10 +721,14 @@ function pcfOperationResult(state, op, from, result) {
   const kind = result.render || from?.resultRender;
   if (kind === 'img' && /^(?:data:image\/(?:png|jpeg|gif|webp);base64,|https:\/\/)/i.test(result.data?.url || '')) op.image = result.data.url;
   if (kind === 'text') op.text = result.data;
-  if (kind === 'terminal' && typeof result.data?.path === 'string' && result.data.path.startsWith('/api/terminals/')) {
+  /* Any other kind is shown by the view a running plugin declares for it (its pdl `results`), in a dialog that hands
+     the view the result; when the view says it is done, the field's status is read again. */
+  const shows = kind && kind !== 'img' && kind !== 'text' && result.data && typeof hlResultView === 'function' ? hlResultView(kind) : null;
+  if (shows) {
     const title = result.data.title || from?.label || op.field.label || '';
-    const command = {
-      path: result.data.path,
+    const shown = {
+      kind: kind,
+      data: result.data,
       title: title,
       onExit: function () {
         if (typeof hlAdaptersRead === 'function') hlAdaptersRead(true).catch(function () {});
@@ -733,7 +737,7 @@ function pcfOperationResult(state, op, from, result) {
         }
       },
     };
-    dialog({ title: title, layout: 'viewport', text: result.data.note || '', commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
+    dialog({ title: title, layout: shows.layout, text: result.data.note || '', result: shown, body: { type: 'view', id: shows.view } });
   }
   if (result.label !== undefined) op.label = result.label;
   if (result.saved) {

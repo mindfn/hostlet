@@ -228,7 +228,7 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.use({
         phase: Phase.TOPIC_CAPS,
-        order: -10,
+        order: -30,   /* first on the topic page: skills are what is switched most */
         async handle(capsCtx) {
           const topic = topics.get(capsCtx.topicId);
           if (!topic || topic.deletedAt) return;
