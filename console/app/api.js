@@ -322,6 +322,12 @@ function hlMsgRemoved(d) {
    neither holds for a while, the next push or reconnect drops it instead of keeping it in step. */
 const HL_RESOURCES = new Map();
 const HL_RESOURCE_GRACE_MS = 30000;
+/* How many resources are telling their listeners of a change. What a listener reads then (of any resource) only looks
+   at what is held: it does not hold it longer, bring back one let go, or start a read. A view that reads several lists
+   on every change would otherwise keep all of them held, and pushed to a page that no longer shows them. What the
+   page draws meanwhile (a listener that renders) is asked for as usual. */
+let HL_RESOURCE_TELLING = 0;
+function hlResourceAsked() { return !HL_RESOURCE_TELLING || (typeof RENDER_ACTIVE !== 'undefined' && RENDER_ACTIVE); }
 /* `owner` is the plugin that defines it ('' for the console itself). Only its owner may define it again (a plugin
    loaded again brings its read function again); anyone else uses it as defined. */
 function hlResource(name, spec, owner = '') {
@@ -336,16 +342,13 @@ function hlResource(name, spec, owner = '') {
   const keyOf = function (item) { return def.key ? def.key(item) : item.id; };
   const states = new Map(), listeners = new Set(), holders = new Set();
   const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
-  /* What a listener asks for while it is told of a change does not hold it: a list that changes on its own would
-     otherwise keep itself held past its grace period, and keep being pushed to a page that no longer shows it. */
-  let telling = 0;
   const notify = function (state, change) {
-    telling++;
+    HL_RESOURCE_TELLING++;
     try {
       listeners.forEach(function (fn) {
         try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
       });
-    } finally { telling--; }
+    } finally { HL_RESOURCE_TELLING--; }
   };
   const index = function (state) { state.byKey = new Map(state.items.map(function (item) { return [keyOf(item), item]; })); };
   /* A state that was read whole takes every pushed item; one filled only by ids (ensure) keeps in step what it holds
@@ -435,7 +438,7 @@ function hlResource(name, spec, owner = '') {
   /* Asked for without waiting: starts the first read when there is a query for the whole list. */
   const touch = function (scope) {
     const state = stateFor(scope, true);
-    if (!telling) state.heldAt = Date.now();
+    state.heldAt = Date.now();
     if (def.read && !state.reading) load(scope).catch(function () {});
     return state;
   };
@@ -464,7 +467,7 @@ function hlResource(name, spec, owner = '') {
       states.forEach(function (state) { if (state.inFlight && def.read) read(state).catch(function () {}); });
     },
     /* What is held for the scope (empty until the first read returns; asking starts that read). */
-    list: function (scope) { return touch(scope).items; },
+    list: function (scope) { return (hlResourceAsked() ? touch(scope) : stateFor(scope, false))?.items || []; },
     ready: function (scope) { return !!stateFor(scope, false)?.ready; },
     load: load,
     /* Read again on request (a reload the person asked for, or after a failed read). */
@@ -474,8 +477,8 @@ function hlResource(name, spec, owner = '') {
       return def.read ? read(state) : reread(state);
     },
     get: function (id, scope) {
-      const state = touch(scope);
-      return id == null ? undefined : state.byKey.get(id);
+      const state = hlResourceAsked() ? touch(scope) : stateFor(scope, false);
+      return id == null || !state ? undefined : state.byKey.get(id);
     },
     /* Fetch the ids not held yet in one query by ids (asked together within a tick). An id on its way is not asked
        again; one the query does not return is remembered as missing until a push or a fresh read brings it. */

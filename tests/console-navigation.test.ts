@@ -22223,6 +22223,46 @@ test('a list read while its change is told does not hold it: a page left behind 
   assert.equal(nav.json('takenAfter'), false);
 });
 
+test('what listeners read while another list changes neither holds it nor brings it back, unless the page draws it', async () => {
+  const nav = resourceNav();
+  await nav.run(`(async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    globalThis.dayReads = 0;
+    globalThis.tasks = hlResource('t.tasks', { scoped: true, read: () => Promise.resolve([{ id: 't' }]) });
+    globalThis.day = hlResource('t.day2', { scoped: true, read: () => { dayReads++; return Promise.resolve([{ id: 'd' }]); } });
+    globalThis.drawn = hlResource('t.drawn', { scoped: true, read: () => Promise.resolve([{ id: 'w' }]) });
+    tasks.hold(() => true);   /* another pane keeps the task list shown */
+    /* One view reads every list it shows whenever any of them changes, as the schedule page does. */
+    const apply = () => { tasks.list('all'); day.list('date=x'); };
+    tasks.on(apply); day.on(apply);
+    /* Another one draws while it is told: what it draws is asked for. */
+    tasks.on(() => { RENDER_ACTIVE = true; try { drawn.list('topicId=top_w'); } finally { RENDER_ACTIVE = false; } });
+    await Promise.all([tasks.load('all'), day.load('date=x'), drawn.load('topicId=top_w')]);
+    for (let i = 1; i <= 4; i++) {
+      now += HL_RESOURCE_GRACE_MS / 3;
+      push('t.tasks', { op: 'upsert', scope: 'all', items: [{ id: 't', n: i }] });
+      push('t.day2', { op: 'upsert', scope: 'date=x', items: [{ id: 'd', n: i }] });
+    }
+    globalThis.events = hlSubscriptionWanted().events;   /* what lapsed is let go as the page works out what it takes */
+    globalThis.dayHeld = day.ready('date=x');
+    globalThis.drawnHeld = drawn.ready('topicId=top_w');
+    /* Let go: a change to the list still shown does not bring it back or read it again. */
+    push('t.tasks', { op: 'upsert', scope: 'all', items: [{ id: 't', n: 5 }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    globalThis.back = day.ready('date=x') || hlSubscriptionWanted().events.includes('t.day2');
+    Date.now = realNow;
+  })()`);
+  assert.equal(nav.json('dayHeld'), false, 'pushes to the lists it is read with did not keep it');
+  assert.equal(nav.json('events').includes('t.day2'), false);
+  assert.equal(nav.json('events').includes('t.tasks'), true);
+  assert.equal(nav.json('drawnHeld'), true, 'what is drawn while told is still asked for');
+  assert.equal(nav.json('events').includes('t.drawn'), true);
+  assert.equal(nav.json('back'), false);
+  assert.equal(nav.json('dayReads'), 1);
+});
+
 test('a plugin loaded again asks a read on its way once more, and its old listeners and holds are let go', async () => {
   const nav = resourceNav();
   await nav.run(`(async () => {
