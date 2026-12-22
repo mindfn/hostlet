@@ -594,8 +594,8 @@ for (const partial of [false, true]) {
       assert.equal(reply.content, `${prefix}⚠ ${warning}`);
       assert.deepEqual(reply.terminal, { status: 'failed', reason });
       assert.deepEqual(failed!.trace?.parts.find((part) => part.type === 'tool'), {
-        type: 'tool', id: 'read-checkpoint', name: 'Read checkpoint', status: 'done', output: 'checkpoint read',
-      });
+        type: 'tool', id: 'read-checkpoint', name: 'Read checkpoint', status: 'done', kind: 'read', output: 'checkpoint read',
+      }, 'the kind an update brings is kept; ones outside ACP ToolKind are not');
       assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 0 });
 
       const oldPid = partial ? outside.kept()[failed!.sessionId!]!.held : t.instances.list()[0]?.pid;

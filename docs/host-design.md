@@ -456,6 +456,8 @@ type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实�
 
 实例按客户端协议使用图片。Codex 传本地图片路径，Claude 在有图片时以流式 JSON 传入文本和图片，ACP 按握手的图片能力选择是否附加图片。普通文件继续随提示词提供路径。
 
+工具事件可带 `kind` 说明这次调用做什么，取值沿用 ACP 的 ToolKind（`TOOL_KINDS`：read、edit、delete、move、search、execute、think、fetch、other），合进消息里的工具部件一起落盘。ACP 客户端原样转发协议里的 kind，不在这组里的值不转；Claude、Codex 由适配器按各自的工具或条目类型给出；说不清的（MCP 工具等）不带。控制台按 `kind` 选工具步骤的图标，不按工具名猜；旧消息没有 `kind`，用默认图标。子代理照旧用 `agent` 标记。Clay (@claude)
+
 ### 6.2 约定
 
 - 实例开始的每一个回合，必须由它给出唯一终态，包括子进程丢失的情况。

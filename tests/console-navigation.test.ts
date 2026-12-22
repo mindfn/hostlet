@@ -397,6 +397,19 @@ test('the page scripts are the files in console/app/pages, each loaded once by i
   }
 });
 
+test('a tool step takes its icon from the kind its client gave, never from its name', () => {
+  const nav = consoleNav(true);
+  const icon = (part: object) => nav.run(`hlStep(${JSON.stringify({ type: 'tool', id: 't', status: 'done', ...part })}, 'k').icon`);
+  assert.equal(icon({ name: 'Bash', kind: 'execute' }), 'terminal');
+  assert.equal(icon({ name: 'apply_patch', kind: 'edit' }), 'pen');
+  assert.equal(icon({ name: 'Read', kind: 'read' }), 'file');
+  assert.equal(icon({ name: 'web search', kind: 'search' }), 'globe');
+  assert.equal(icon({ name: 'WebFetch', kind: 'fetch' }), 'globe');
+  assert.equal(icon({ name: 'shell' }), 'wrench', 'a step with no kind (an older message) is not guessed from its name');
+  assert.equal(icon({ name: 'mcp.tool', kind: 'other' }), 'wrench');
+  assert.equal(icon({ name: 'Task', agent: true, kind: 'execute' }), 'robot', 'a sub-agent stays a sub-agent');
+});
+
 test('the shell names no plugin: frame observations, terminal results, cap groups and the terminal widget are generic', () => {
   const src = (file: string) => readFileSync(new URL('../console/' + file, import.meta.url), 'utf8');
   assert.doesNotMatch(src('app/config-form.js'), /terminal|\/api\/terminals\//);

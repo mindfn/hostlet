@@ -8,7 +8,7 @@ import {
 import { errorText, firstLine, HttpError, onPath, spawnEnv, startChild } from 'hostlet/sdk';
 import type {
   Adapter, Child, ConfigField, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
-  StartInput, Usage,
+  StartInput, ToolKind, Usage,
 } from 'hostlet/sdk';
 import { claudeQuota } from './quota.ts';
 import { CLAUDE_MODELS_UNAVAILABLE, claudeModelSuggestions, probeClaudeModels } from './models.ts';
@@ -111,7 +111,7 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): In
       const block = event.content_block;
       if (block?.type === 'tool_use') {
         message.tools.set(event.index, { id: block.id, name: block.name, json: '' });
-        out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, ...(message.id === undefined ? {} : { message: message.id }) });
+        out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, ...toolKindOf(block.name), ...(message.id === undefined ? {} : { message: message.id }) });
       } else if (block?.type === 'text' || block?.type === 'thinking') {
         writeStream(message, event.index, block.type, block[block.type] ?? '');
       }
@@ -128,7 +128,7 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): In
     } else if (event.type === 'content_block_stop') {
       const tool = message.tools.get(event.index);
       if (tool) {
-        out.push({ type: 'tool', turn, id: tool.id, phase: 'start', name: tool.name, input: toolInput(tool.json),
+        out.push({ type: 'tool', turn, id: tool.id, phase: 'start', name: tool.name, input: toolInput(tool.json), ...toolKindOf(tool.name),
           ...(message.id === undefined ? {} : { message: message.id }) });
       }
     }
@@ -153,7 +153,7 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): In
       } else if (block.type === 'tool_use') {
         const tool = message && [...message.tools.values()].find(({ id }) => id === block.id);
         if (tool) tool.json ||= JSON.stringify(block.input);
-        else out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, input: toolInput(JSON.stringify(block.input)),
+        else out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, input: toolInput(JSON.stringify(block.input)), ...toolKindOf(block.name),
           ...(message?.id === undefined ? {} : { message: message.id }) });
       }
     }
@@ -193,6 +193,16 @@ export function isPreludeResult(line: any): boolean {
   if (line?.type !== 'result' || line?.parent_tool_use_id != null) return false;
   if (line?.subtype !== 'success' || line?.is_error === true) return false;
   return !String(line?.result ?? '').trim();
+}
+
+/* What Claude Code's own tools do (ACP's ToolKind); other tools (MCP servers, Task) carry none. */
+const CLAUDE_TOOL_KINDS: Record<string, ToolKind> = {
+  Bash: 'execute', Edit: 'edit', MultiEdit: 'edit', Write: 'edit', NotebookEdit: 'edit',
+  Read: 'read', Grep: 'search', Glob: 'search', WebSearch: 'search', WebFetch: 'fetch',
+};
+function toolKindOf(name: string | undefined): { kind?: ToolKind } {
+  const kind = name ? CLAUDE_TOOL_KINDS[name] : undefined;
+  return kind ? { kind } : {};
 }
 
 function toolInput(json: string): string {

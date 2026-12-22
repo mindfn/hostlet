@@ -9,7 +9,7 @@ import {
 import { errorText, firstLine, HttpError, onPath, Phase, SessionGoneError, startChild } from 'hostlet/sdk';
 import type {
   Adapter, ApiKey, AskOption, ClientSession, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
-  ConfigField, Plugin, QuotaContext, QuotaWindow, TurnInput, Usage,
+  ConfigField, Plugin, QuotaContext, QuotaWindow, ToolKind, TurnInput, Usage,
 } from 'hostlet/sdk';
 import { ResponsesModels, responsesTracing } from './responses-model.ts';
 
@@ -239,16 +239,16 @@ function open(ctx: InstanceContext): Instance {
     for (const [method, params, receivedAt] of current.afterEnd) onNotification(method, params, receivedAt);
   };
 
-  const toolOf = (item: any): { name: string; input?: string; output?: string; failed?: boolean; agent?: boolean } | undefined => {
+  const toolOf = (item: any): { name: string; input?: string; output?: string; failed?: boolean; agent?: boolean; kind?: ToolKind } | undefined => {
     switch (item.type) {
       case 'commandExecution':
-        return { name: 'shell', input: String(item.command ?? ''), output: item.aggregatedOutput ?? undefined, failed: item.status === 'failed' || (item.exitCode ?? 0) !== 0 };
+        return { name: 'shell', kind: 'execute', input: String(item.command ?? ''), output: item.aggregatedOutput ?? undefined, failed: item.status === 'failed' || (item.exitCode ?? 0) !== 0 };
       case 'fileChange':
-        return { name: 'edit', input: (item.changes ?? []).map((c: any) => c.path).join('\n'), failed: item.status === 'failed' };
+        return { name: 'edit', kind: 'edit', input: (item.changes ?? []).map((c: any) => c.path).join('\n'), failed: item.status === 'failed' };
       case 'mcpToolCall':
         return { name: `${item.server}.${item.tool}`, input: JSON.stringify(item.arguments ?? {}), failed: item.status === 'failed' };
       case 'webSearch':
-        return { name: 'web search', input: String(item.query ?? '') };
+        return { name: 'web search', kind: 'search', input: String(item.query ?? '') };
       case 'collabToolCall':
       case 'collabAgentToolCall':
         return { name: String(item.tool ?? 'agent'), agent: true, input: String(item.prompt ?? ''), failed: item.status === 'failed' };
@@ -356,7 +356,7 @@ function open(ctx: InstanceContext): Instance {
           return;
         }
         const tool = toolOf(item);
-        if (tool) ctx.emit({ type: 'tool', turn: current.id, id: item.id, phase: 'start', name: tool.name, ...(tool.input ? { input: tool.input } : {}), ...(tool.agent ? { agent: true } : {}) });
+        if (tool) ctx.emit({ type: 'tool', turn: current.id, id: item.id, phase: 'start', name: tool.name, ...(tool.input ? { input: tool.input } : {}), ...(tool.agent ? { agent: true } : {}), ...(tool.kind ? { kind: tool.kind } : {}) });
         return;
       }
       case 'item/completed': {

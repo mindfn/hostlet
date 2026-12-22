@@ -10,10 +10,10 @@ test('claude stream-json lines become instance events', () => {
   assert.deepEqual(read({ type: 'system', subtype: 'init', session_id: 's-1' }), [{ type: 'session', id: 's-1' }]);
   assert.deepEqual(read({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '好' } } }), [{ type: 'text', turn: 't1', delta: '好' }]);
   assert.deepEqual(read({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu1', name: 'Bash' } } }),
-    [{ type: 'tool', turn: 't1', id: 'tu1', phase: 'start', name: 'Bash' }]);
+    [{ type: 'tool', turn: 't1', id: 'tu1', phase: 'start', name: 'Bash', kind: 'execute' }]);
   read({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"command":"ls' } } });
   read({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: ' -a"}' } } });
-  assert.deepEqual(read({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } }), [{ type: 'tool', turn: 't1', id: 'tu1', phase: 'start', name: 'Bash', input: 'ls -a' }]);
+  assert.deepEqual(read({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } }), [{ type: 'tool', turn: 't1', id: 'tu1', phase: 'start', name: 'Bash', input: 'ls -a', kind: 'execute' }]);
   assert.deepEqual(read({ type: 'assistant', message: { content: [{ type: 'text', text: '好' }] } }), [], 'text that was streamed is not repeated');
   assert.deepEqual(read({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: 'a\nb' }] }] } }),
     [{ type: 'tool', turn: 't1', id: 'tu1', phase: 'end', output: 'a\nb' }]);
@@ -81,7 +81,7 @@ test('Claude reports the original main message IDs across text blocks, native th
   assert.deepEqual(assistant('message-empty-child', [], 'tool-parent'), []);
   const tool = { type: 'tool_use', id: 'child-tool', name: 'Read', input: { file_path: 'fixture.txt' } };
   assert.deepEqual(assistant('message-child', [tool], 'tool-parent'),
-    [{ type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt' }]);
+    [{ type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', kind: 'read' }]);
   assert.deepEqual(stream({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'NO_' } }),
     [{ type: 'text', turn: 't1', message: 'message-main', delta: 'NO_' }]);
   assert.deepEqual(assistant('message-main', [text('First.'), thinking, text('NO_REPLY')]),
@@ -90,12 +90,12 @@ test('Claude reports the original main message IDs across text blocks, native th
   assert.deepEqual(assistant('message-last', [text('NO_REPLY'), tool]), [
     boundary('message-last'),
     { type: 'text', turn: 't1', message: 'message-last', delta: 'NO_REPLY' },
-    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', message: 'message-last' },
+    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', kind: 'read', message: 'message-last' },
   ]);
   // A tool block can come before the words of the same top-level message; both carry that message's id.
   assert.deepEqual(assistant('message-tool-first', [tool, text('Checking.')]), [
     boundary('message-tool-first'),
-    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', message: 'message-tool-first' },
+    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', kind: 'read', message: 'message-tool-first' },
     { type: 'text', turn: 't1', message: 'message-tool-first', delta: 'Checking.' },
   ]);
   assert.deepEqual(stream({ type: 'message_start', message: { id: 'message-empty', content: [] } }),
