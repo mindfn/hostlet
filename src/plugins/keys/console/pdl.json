@@ -104,6 +104,15 @@
                     "when": "@canEditTier"
                   },
                   {
+                    "label": "t:keys.setProxy",
+                    "icon": "link",
+                    "act": "plugin:keys/hlKeyProxy",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@canEditProxy"
+                  },
+                  {
                     "label": "t:keys.refreshQuota",
                     "icon": "refresh",
                     "act": "plugin:keys/hlKeyQuotaRefresh",
@@ -250,6 +259,15 @@
                     "label": "t:hl.pdl.s186",
                     "icon": "edit",
                     "act": "plugin:keys/hlKeyEdit",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "$.manageKeys"
+                  },
+                  {
+                    "label": "t:keys.setProxy",
+                    "icon": "link",
+                    "act": "plugin:keys/hlKeyProxy",
                     "args": {
                       "id": "@id"
                     },
@@ -451,7 +469,19 @@
       "tierTitle": "订阅档位：{0}",
       "tierHelp": "填写订阅档位说明，留空清除。",
       "tierSaved": "已保存订阅档位",
-      "tierCleared": "已清除订阅档位"
+      "tierCleared": "已清除订阅档位",
+      "setProxy": "代理",
+      "proxyTitle": "代理：{0}",
+      "proxyText": "这条凭据自己的代理，作用于用它的成员客户端和登录终端。成员 env 里写的同名变量仍会覆盖它。",
+      "proxyMode": "走哪条路",
+      "proxyFollow": "跟随系统设置",
+      "proxyDirect": "直连",
+      "proxyCustom": "指定代理",
+      "proxyUrl": "代理地址",
+      "proxyUrlHelp": "如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890。宿主自己查模型列表等请求仍走系统设置。",
+      "proxyUrlMissing": "请填写代理地址",
+      "proxySaved": "已保存代理设置",
+      "kvProxy": "代理"
     },
     "en": {
       "accounts": "Client accounts",
@@ -540,7 +570,19 @@
       "tierTitle": "Subscription tier: {0}",
       "tierHelp": "Enter a subscription tier note. Leave blank to clear.",
       "tierSaved": "Subscription tier saved",
-      "tierCleared": "Subscription tier cleared"
+      "tierCleared": "Subscription tier cleared",
+      "setProxy": "Proxy",
+      "proxyTitle": "Proxy: {0}",
+      "proxyText": "This credential's own proxy, used by the member clients and sign-in terminals that run with it. A member's env still goes over it.",
+      "proxyMode": "Route",
+      "proxyFollow": "Follow system settings",
+      "proxyDirect": "Direct",
+      "proxyCustom": "Use a proxy",
+      "proxyUrl": "Proxy address",
+      "proxyUrlHelp": "e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:7890. The host's own requests, such as listing models, still follow the system settings.",
+      "proxyUrlMissing": "Enter a proxy address",
+      "proxySaved": "Proxy saved",
+      "kvProxy": "Proxy"
     }
   }
 }

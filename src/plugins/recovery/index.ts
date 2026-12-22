@@ -350,7 +350,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         if (!endpoints.length || dispatching || stopped || home.checkOnly) return Promise.resolve(null);
         clearPoll();
         const control = new AbortController(), { signal } = control;
-        const task = Promise.resolve().then(() => probe({ endpoints, timeoutMs, homeEnv: home.env, signal })).then((reachable) => {
+        const task = Promise.resolve().then(() => probe({ endpoints, timeoutMs, signal })).then((reachable) => {
           if (signal.aborted) return null;
           lastProbeAt = Date.now();
           // Reachable means this failure was not the network's: the member-health notice stays for the owner.

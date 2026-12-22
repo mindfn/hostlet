@@ -499,6 +499,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     if (tier) kv.push({ k: t('setTier'), v: tier });
     if (account?.methodName) kv.push({ k: t('authMode'), v: account.methodName });
     if (account) kv.push({ k: t('accountDir'), v: account.dir, copy: true });
+    if (account?.proxy) kv.push({ k: t('kvProxy'), v: proxyLabel(account.proxy) });
     kv.push({ k: t('kvMembers'), v: g.members.map(function (m) {
       return m.name + ' (@' + m.handle + ')' + (m.enabled ? '' : ui.tc('hl.members.disabledTag'));
     }).join(sep) || t('notUsed') });
@@ -531,6 +532,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
       clearToken: canManage && !statusPending && !statusError && isToken && !!status?.loggedIn,
       remove: canManage,
       canEditTier: !readOnly,
+      canEditProxy: canManage,
     };
   });
   const keyItems = allKeys.filter(function (k) { return k.protocol; }).map(function (k) {
@@ -543,7 +545,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     return {
       id: k.id,
       name: k.name,
-      sub: k.protocol + ' · ' + (k.endpoint || t('defaultEndpoint')) + ' · ' + (users.length ? t('usedBy', users.map(function (m) { return m.name; }).join(sep)) : t('notUsed')),
+      sub: k.protocol + ' · ' + (k.endpoint || t('defaultEndpoint')) + (k.proxy ? ' · ' + t('kvProxy') + ' ' + proxyLabel(k.proxy) : '') + ' · ' + (users.length ? t('usedBy', users.map(function (m) { return m.name; }).join(sep)) : t('notUsed')),
       quota: rings,
       quotas: quotas, client: quotaRep?.adapter,
       quotaRefreshing: !!quotaRep && quotaLoading(quotaRep),
@@ -717,6 +719,25 @@ actions.hlAccountLogout = function (d) {
       setRowError(account.id, '');
       if (result?.warning) ui.toast(result.warning);
     } });
+};
+function proxyLabel(proxy) { return proxy === 'direct' ? t('proxyDirect') : proxy; }
+actions.hlKeyProxy = function (d) {
+  const item = d?.id && keys.find(function (k) { return k.id === d.id; });
+  if (!item) return;
+  const saved = item.proxy || '';
+  ui.dialog({ title: t('proxyTitle', item.name), ok: ui.tc('hl.common.save'), text: t('proxyText'), fields: [
+    { id: 'hl-key-proxy-mode', label: t('proxyMode'), value: !saved ? 'follow' : saved === 'direct' ? 'direct' : 'custom',
+      options: [['follow', t('proxyFollow')], ['direct', t('proxyDirect')], ['custom', t('proxyCustom')]] },
+    { id: 'hl-key-proxy-url', label: t('proxyUrl'), value: saved === 'direct' ? '' : saved, placeholder: 'http://127.0.0.1:7890', help: t('proxyUrlHelp') }
+  ], on: function () {
+    const mode = ui.val('hl-key-proxy-mode'), url = ui.val('hl-key-proxy-url');
+    if (mode === 'custom' && !url) { ui.toast(t('proxyUrlMissing')); return false; }
+    const proxy = mode === 'follow' ? null : mode === 'direct' ? 'direct' : url;
+    return (async function () {
+      await ui.request('POST', '/api/keys/' + item.id + '/proxy', { proxy: proxy });
+      ui.toast(t('proxySaved'));
+    })();
+  } });
 };
 actions.hlAccountTier = function (d) {
   if (!d?.key) return;

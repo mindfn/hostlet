@@ -16,6 +16,8 @@ export interface Account {
   dir?: string;
   icon?: string;
   color?: string;
+  /** The account's own proxy: see `keys.proxy_set`. */
+  proxy?: string;
 }
 
 /** Resolve existing ancestors too, so two spellings of the same folder cannot hold separate accounts. */
