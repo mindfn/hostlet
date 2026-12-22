@@ -435,7 +435,7 @@ test('the offline script strips automatic handoff parts and withdraws undelivere
   const topic = t.topics.create({ title: '旧数据' });
   t.a2a.hold(true);
   const notice = t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, content: 'Ann 已记录本主题的进度并封存客户端会话。' });
-  const request = t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id], visibility: 'shadow', content: '当前客户端会话即将封存。' }).message;
+  const request = t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id], visibility: [ann.id], content: '当前客户端会话即将封存。' }).message;
   assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some((u) => u.messageId === request.id));
   mkdirSync(join(topic.dir, 'handoff'), { recursive: true });
   writeFileSync(join(topic.dir, 'handoff', 'ann.md'), '手写\n\n---\n\n[宿主自动结构化交接]\n- 原因\n');
@@ -460,11 +460,11 @@ test('the offline script strips automatic handoff parts and withdraws undelivere
   assert.ok(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').includes(`"op":"delete","id":"${request.id}"`));
   assert.deepEqual(dropAutoHandoff(home, topicsDir), { requests: [], stripped: 0, removed: 0 }, 'a second run finds nothing');
 
-  // Reopen the host on the cleaned home: the withdrawn shadow request must not fire; only the next real delivery opens a session.
+  // Reopen the host on the cleaned home: the withdrawn seal request must not fire; only the next real delivery opens a session.
   const reopened = await testHost(home);
   try {
     await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(reopened.a2a.turns(topic.id).length, 0, 'withdrawn shadow seal request does not run after restart');
+    assert.equal(reopened.a2a.turns(topic.id).length, 0, 'withdrawn seal request does not run after restart');
     assert.equal(reopened.instances.session(topic.id, ann.id), undefined);
     reopened.say(topic.id, `${mention('ann')} 重启后首轮真实投递`);
     await until(() => !reopened.a2a.live(topic.id).length && reopened.a2a.turns(topic.id).length === 1, 'first real delivery opens a session');
@@ -535,11 +535,11 @@ test('an interrupted offline withdrawal heals both channel.jsonl and SQLite on r
   t.a2a.hold(true);
   const req1 = t.a2a.send({
     topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
-    visibility: 'shadow', content: '当前客户端会话即将封存。',
+    visibility: [ann.id], content: '当前客户端会话即将封存。',
   }).message;
   const req2 = t.a2a.send({
     topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
-    visibility: 'shadow', content: '当前客户端会话即将封存。',
+    visibility: [ann.id], content: '当前客户端会话即将封存。',
   }).message;
   await t.close(true);
   const topicsDir = join(topic.dir, '..');
@@ -669,7 +669,7 @@ test('offline withdrawal refuses missing channel logs, repairs truncated appends
   const notice = t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, content: 'Ann 已记录本主题的进度并封存客户端会话。' });
   const request = t.a2a.send({
     topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
-    visibility: 'shadow', content: '当前客户端会话即将封存。',
+    visibility: [ann.id], content: '当前客户端会话即将封存。',
   }).message;
   await t.close(true);
 
@@ -704,9 +704,9 @@ test('offline withdrawal refuses missing channel logs, repairs truncated appends
   const rebuilt = await testHost(t.home);
   try {
     await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(rebuilt.messages.get(request.id), undefined, 'withdrawn shadow request stays deleted after index rebuild');
+    assert.equal(rebuilt.messages.get(request.id), undefined, 'withdrawn seal request stays deleted after index rebuild');
     assert.ok(rebuilt.messages.get(notice.id), 'historical public notice survives index rebuild');
-    assert.equal(rebuilt.a2a.turns(topic.id).length, 0, 'withdrawn shadow request does not trigger after index rebuild');
+    assert.equal(rebuilt.a2a.turns(topic.id).length, 0, 'withdrawn seal request does not trigger after index rebuild');
     assert.equal(rebuilt.a2a.pending({ topicId: topic.id, memberId: ann.id }).length, 0);
   } finally {
     await rebuilt.close(true);

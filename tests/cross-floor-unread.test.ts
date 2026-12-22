@@ -45,7 +45,7 @@ async function fixture(home = testDirectory('cross-floor-')) {
     lab.a2a.send({ from: owner, content, topicId: topic.id, targets: [], ...opts }).message;
   const say = (content: string, thread?: Message) => send(content, { targets: [member.id], ...(thread ? { replyTo: thread.id } : {}) });
   const pad = (seq: number) => {
-    while (lab.messages.lastSeq(topic.id) < seq) lab.messages.publish({ topicId: topic.id, from: system, content: '', visibility: 'shadow' });
+    while (lab.messages.lastSeq(topic.id) < seq) lab.messages.publish({ topicId: topic.id, from: system, content: '', visibility: [] });
   };
   const next = async (number: number) => {
     await until(() => attempts.length >= number, `turn ${number} to reach the client`);

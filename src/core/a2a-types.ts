@@ -259,13 +259,15 @@ export interface A2A extends HandoffConsumer {
   /** Channel browsing counts since the viewer's cursor, independent of addressed receipts. */
   unreadCount(topicId: string, memberId: string): number;
   unreadCounts(memberId: string): Map<string, number>;
-  live(topicId: string): LiveTurn[];
+  /** Running turns; with a viewer, only those whose reply the viewer can see (what every view of "at work" shows them). */
+  live(topicId: string, opts?: { viewer?: string }): LiveTurn[];
   /** Per-attempt facts, newest first, without prompt text or trace payloads. */
   turnSummaries(topicId: string): Iterable<{ memberId: string; turn: TurnSummary; usage: Usage | null }>;
   /** Aggregated per-member session counts, latest turn and latest usage for the active session. */
   participantTurnHistory(
     topicId: string,
-    opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string> },
+    /** With a viewer, only turns whose reply that viewer can see (a turn without a stored reply counts). */
+    opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; viewer?: string },
   ): ParticipantTurnHistory[];
   /** One final bill per ended attempt in the half-open interval, without content or trace payloads. */
   settledUsage(from: number, until: number): Iterable<SettledUsage>;

@@ -46,7 +46,6 @@ export const a2aPlugin: Plugin = {
     const members = ctx.get('members');
     const topics = ctx.get('topics');
     const messages = ctx.get('messages');
-    const instances = ctx.get('instances');
     const push = ctx.get('push');
     for (const declaration of [
       { key: 'chat.floorFoldAt', kind: 'number' as const, default: 3, minimum: 1, maximum: 100, unit: 'items' as const, presets: [1, 3, 4, 6, 8, 10, 15, 20], section: 'general', label: { default: '楼内回复折叠条数', translations: { zh: '楼内回复折叠条数', en: 'Fold floors at' } }, description: { default: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', translations: { zh: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', en: 'When a topic opens, a floor with at least this many replies starts folded (manual expand/collapse stays in memory for the current visit and resets when switching topics or refreshing). Replies that arrive while you are reading never fold it.' } } },
@@ -92,7 +91,12 @@ export const a2aPlugin: Plugin = {
       usageBatches: kernel.usageBatches,
       lastModel: kernel.lastModel,
       turnModel: kernel.turnModel,
-      live: kernel.live,
+      live: (topicId, opts) => {
+        const all = kernel.live(topicId);
+        if (opts?.viewer === undefined) return all;
+        const history = messages.forMember(opts.viewer);
+        return all.filter(({ messageId }) => history.get(messageId));
+      },
       appendNote: (turn, text) => kernel.appendNote(turn, text),
       reserveFollowUp: (turn, text) => kernel.reserveFollowUp(turn, text),
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
@@ -131,14 +135,13 @@ export const a2aPlugin: Plugin = {
         people.add(memberId);
         active.set(topicId, people);
       };
-      for (const turn of kernel.runningValues()) add(turn);
-      for (const instance of instances.list()) if (instance.busy) add(instance);
+      const owner = messages.forMember(OWNER_ID);
+      for (const turn of kernel.runningValues()) if (owner.get(turn.messageId)) add(turn);
       return new Map([...active].map(([id, people]) => [id, [...people].sort()]));
     }));
     const statusRunning = (id: string) => topics.status.refresh('running', id);
     ctx.on('turn.started', ({ turn }) => statusRunning(turn.topicId));
     ctx.on('turn.ended', ({ turn }) => statusRunning(turn.topicId));
-    ctx.on('instances.busy_changed', ({ topicId }) => statusRunning(topicId));
     ctx.provide('a2a', a2a);
 
     // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
@@ -198,10 +201,6 @@ export const a2aPlugin: Plugin = {
       },
     }));
     /* What channel.state shows a viewer, part by part: the running turns and the unread messages they can see. */
-    const visibleLive = (topicId: string, viewerId: string) => {
-      const history = messages.forMember(viewerId);
-      return a2a.live(topicId).filter(({ messageId }) => history.get(messageId));
-    };
     const visibleUnread = (topicId: string, viewerId: string) => {
       const history = messages.forMember(viewerId);
       return a2a.unread(topicId).filter(({ messageId }) => history.get(messageId));
@@ -215,7 +214,7 @@ export const a2aPlugin: Plugin = {
     const pushed = [
       push.scoped('channel.unread', { list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
       push.scoped('channel.retries', { list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
-      push.scoped('channel.live', { list: (topicId) => visibleLive(topicId, OWNER_ID).map(cursorsOf) }),
+      push.scoped('channel.live', { list: (topicId) => a2a.live(topicId, { viewer: OWNER_ID }).map(cursorsOf) }),
     ];
     const touched = new Set<string>();
     let flushing = false, active = true;
@@ -252,7 +251,7 @@ export const a2aPlugin: Plugin = {
         const memberId = caller.member?.id ?? OWNER_ID;
         const history = messages.forMember(memberId);
         return {
-          live: withDeletedRefs(messages, visibleLive(topic.id, memberId)),
+          live: withDeletedRefs(messages, a2a.live(topic.id, { viewer: memberId })),
           unread: visibleUnread(topic.id, memberId),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {

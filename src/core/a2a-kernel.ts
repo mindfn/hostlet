@@ -186,16 +186,18 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
   const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
+  // ?1 is the viewer (null for everyone's turns): a turn counts for a viewer who can see its reply.
+  const seenBy = `(?1 IS NULL OR COALESCE((SELECT message_visible(m.to_members, ?1) FROM messages AS m WHERE m.id = a2a_turns.reply_id), 1))`;
   const selectTopicSessionStats = db.prepare(`SELECT member_id, session_id,
     COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
-    FROM a2a_turns WHERE topic_id = ? GROUP BY member_id, session_id`);
+    FROM a2a_turns WHERE topic_id = ?2 AND ${seenBy} GROUP BY member_id, session_id`);
   const selectMemberSessionStatsExcluding = db.prepare(`SELECT session_id,
     COUNT(*) AS turn_count, MIN(started_at) AS first_at, MAX(MAX(started_at, COALESCE(ended_at, 0))) AS last_at
-    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id != ? GROUP BY session_id`);
+    FROM a2a_turns WHERE topic_id = ?2 AND member_id = ?3 AND id != ?4 AND ${seenBy} GROUP BY session_id`);
   const selectLatestMemberTurn = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id
-    FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`);
+    FROM a2a_turns WHERE topic_id = ?2 AND member_id = ?3 AND ${seenBy} ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const selectLatestSessionUsage = db.prepare(`SELECT usage
-    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND session_id = ? AND usage IS NOT NULL
+    FROM a2a_turns WHERE topic_id = ?2 AND member_id = ?3 AND session_id = ?4 AND usage IS NOT NULL AND ${seenBy}
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
   const replyModels = db.prepare(`
@@ -911,8 +913,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     participantTurnHistory(
       topicId: string,
-      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string> },
+      opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; viewer?: string },
     ) {
+      const viewer = opts?.viewer ?? null;
       const grouped = new Map<string, Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>>();
       const mergeRow = (
         map: Map<string | null, { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }>,
@@ -930,7 +933,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           map.set(sessionId, { sessionId, turnCount, firstAt, lastAt });
         }
       };
-      for (const row of selectTopicSessionStats.all(topicId) as Row[]) {
+      for (const row of selectTopicSessionStats.all(viewer, topicId) as Row[]) {
         const memberId = row.member_id as string;
         let map = grouped.get(memberId);
         if (!map) {
@@ -947,7 +950,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         sessions: { sessionId: string | null; turnCount: number; firstAt: number; lastAt: number }[];
       }[] = [];
       for (const [memberId, groups] of grouped) {
-        const latestRow = selectLatestMemberTurn.get(topicId, memberId) as Row | undefined;
+        const latestRow = selectLatestMemberTurn.get(viewer, topicId, memberId) as Row | undefined;
         if (!latestRow) continue;
         const latest = readTurnSummary(latestRow);
         const current = opts?.currentSessions?.get(memberId) || null;
@@ -960,7 +963,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
             : selectTurnTiming.get(topicId, memberId, liveTurnId) as Row | undefined;
           if (liveRow && !((liveRow.session_id as string | null) || null)) {
             memberGroups = new Map();
-            for (const row of selectMemberSessionStatsExcluding.all(topicId, memberId, liveTurnId) as Row[]) {
+            for (const row of selectMemberSessionStatsExcluding.all(viewer, topicId, memberId, liveTurnId) as Row[]) {
               const sid = (row.session_id as string | null) || null;
               mergeRow(memberGroups, sid, row.turn_count as number, row.first_at as number, row.last_at as number);
             }
@@ -969,7 +972,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
             mergeRow(memberGroups, current, 1, startedAt, Math.max(startedAt, endedAt));
           }
         }
-        const usageRow = current ? selectLatestSessionUsage.get(topicId, memberId, current) as Row | undefined : undefined;
+        const usageRow = current ? selectLatestSessionUsage.get(viewer, topicId, memberId, current) as Row | undefined : undefined;
         results.push({
           memberId,
           latest,

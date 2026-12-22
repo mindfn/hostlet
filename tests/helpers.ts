@@ -141,7 +141,7 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
     messages: get('messages'),
     a2a: get('a2a'),
     inbox: (memberId: string) => inboxFor(plainCtx!, memberId),
-    participants: (topicId: string) => topicParticipants(host.runtime, topicId),
+    participants: (topicId: string, viewer = 'owner') => topicParticipants(host.runtime, topicId, viewer),
     instances: get('instances'),
     pluginContext: plainCtx!,
     registerAdapter: (name: string, adapter: Adapter) => plainCtx!.implement('adapter', { name, adapter }),

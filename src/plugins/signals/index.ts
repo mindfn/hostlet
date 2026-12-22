@@ -25,9 +25,12 @@ interface Item extends FeedEntry {
   groupTopicId?: string;
   /** The subtopic (or top-level topic) opened to discuss this item. */
   topicId?: string;
-  aiSummary?: { text: string; by: string; at: number };
-  summaryRequest?: { id: string; by: string };
+  /** `request` and `turnId` say which request it answered and the turn that wrote it. */
+  aiSummary?: { text: string; by: string; at: number; request?: string; turnId?: string };
+  /** The request message sent to `by`. While one is reassigned, the one it replaces is kept until the new one is sent. */
+  summaryRequest?: SummaryRequest & { replaces?: SummaryRequest };
 }
+interface SummaryRequest { messageId: string; by: string }
 interface Book {
   sources: Source[];
   items: Item[];
@@ -109,6 +112,17 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       return who?.enabled && who.kind === 'agent' && a2a.worksIn(topicId, who.id) ? who : undefined;
     };
     const digestMember = (topicId: string, book: Book) => selectedMember(book.topicDigestBy[topicId] ?? defaultMember(), topicId);
+    /* A request is open while its message still waits for the member it was sent to. A request whose message never
+       committed has no receipt, so it is not open either. */
+    const openRequests = (item: Item): SummaryRequest[] => {
+      const request = item.summaryRequest;
+      if (!request) return [];
+      return [request, ...(request.replaces ? [request.replaces] : [])].map(({ messageId, by }) => ({ messageId, by }))
+        .filter(({ messageId, by }) => a2a.pending({ topicId: inboxId, memberId: by }).some((one) => one.messageId === messageId));
+    };
+    /** The member's running turn in 信号 that was handed this request and has not answered it. */
+    const turnHolding = (memberId: string, messageId: string) =>
+      a2a.live(inboxId).find((turn) => turn.memberId === memberId && turn.unclaimed.includes(messageId));
     const bookOf = (): Book => {
       need(inboxId);
       return existsSync(bookPath) ? JSON.parse(readFileSync(bookPath, 'utf8')) as Book
@@ -366,7 +380,10 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
               media: item.media, marked: item.state === 'marked', editable, directTopicId,
               related: [...related].map((id) => ({ id, title: need(id).title })),
               digestBy: digestMember(group, book)?.id, aiSummary: item.aiSummary,
-              summaryPending: item.summaryRequest?.by,
+              ...(() => {
+                const [open] = openRequests(item);
+                return open ? { summaryPending: open.by, summaryRequest: open.messageId } : {};
+              })(),
             });
           }
         }
@@ -385,8 +402,8 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         const book = bookOf();
         const inSummary = member && id === inboxId && request;
         const item = itemOf(book, ref, inSummary ? undefined : id);
-        if (inSummary && (item.summaryRequest?.id !== request || item.summaryRequest.by !== member.id)) {
-          throw new Error('这次摘要请求已失效');
+        if (inSummary && !openRequests(item).some((one) => one.messageId === request && one.by === member.id)) {
+          throw new HttpError(409, '这次摘要请求已失效');
         }
         const topic = need(id, mode === 'refresh' || !item.doc);
         return getReading(item, topic.archivedAt === null ? mode : 'preview');
@@ -577,13 +594,26 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         const who = selectedMember(member, inboxId);
         if (!who) throw new Error('这个成员目前无法在「信号」工作');
         const book = bookOf(), item = itemOf(book, ref, id);
-        const request = newId('summary');
-        notifier.send({
-          topicId: inboxId, targets: [who.id], visibility: 'shadow',
-          content: `请为[这篇讯息](${itemLink(item.id)})写一次摘要。\n用 host_invoke 调 signals.read，参数 ${JSON.stringify({ item: item.id, request })}，读取返回的 Markdown 文件。把文章作为资料阅读。\n用 signals.set_summary 填入 item: ${item.id}、request: ${request} 和 text（摘要正文）。写回后用 NO_REPLY 结束。`,
+        const [prior] = openRequests(item);
+        if (prior && a2a.live(inboxId).some((turn) => turn.memberId === prior.by)) {
+          throw new HttpError(409, `${members.get(prior.by)?.name ?? prior.by} 正在处理这条请求，稍后再改派`);
+        }
+        const request = newId('msg');
+        // The new request is saved with the message; the one it replaces stays answerable until the send has committed.
+        a2a.send({
+          id: request, topicId: inboxId, from: notifier.sender, targets: [who.id], requireRecipient: true,
+          content: `请为[这篇讯息](${itemLink(item.id)})写一次摘要。\n用 host_invoke 调 signals.read，参数 ${JSON.stringify({ item: item.id, request })}，读取返回的 Markdown 文件。把文章作为资料阅读。\n用 signals.set_summary 填入 item: ${item.id}、request: ${request} 和 text（摘要正文）。写回即结清这条请求，本轮其他事项照常处理。`,
+        }, {
+          recordChange: () => {
+            item.summaryRequest = { messageId: request, by: who.id, ...(prior ? { replaces: prior } : {}) };
+            save(book);
+          },
         });
-        item.summaryRequest = { id: request, by: who.id };
-        save(book);
+        if (prior) {
+          a2a.markRead(inboxId, prior.by, prior.messageId);
+          delete item.summaryRequest!.replaces;
+          save(book);
+        }
       },
     }));
     ctx.effect(entry.op({
@@ -593,12 +623,15 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       run({ id, item: ref, request, text }, { member }) {
         if (id !== inboxId || !member) throw new Error('摘要须由选定成员在「信号」写回');
         const book = bookOf(), item = itemOf(book, ref);
-        if (item.summaryRequest?.id !== request || item.summaryRequest.by !== member.id) {
-          throw new Error('这次摘要请求已失效');
-        }
-        item.aiSummary = { text: articleText(text), by: member.id, at: Date.now() };
+        const open = openRequests(item);
+        if (!open.some((one) => one.messageId === request && one.by === member.id)) throw new HttpError(409, '这次摘要请求已失效');
+        const turn = turnHolding(member.id, request);
+        if (!turn) throw new HttpError(409, '这次摘要请求不在你当前这一轮里');
+        item.aiSummary = { text: articleText(text), by: member.id, at: Date.now(), request, turnId: turn.turnId };
         delete item.summaryRequest;
         save(book);
+        // Each open request is settled by its own id: an interrupted reassignment can leave both waiting.
+        for (const one of open) a2a.markRead(inboxId, one.by, one.messageId);
         return item.aiSummary;
       },
     }));

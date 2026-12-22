@@ -229,7 +229,6 @@ export const dispatchTargetArchived = (topics: TopicLookup, home: Topic, dispatc
 };
 
 export function sharedVisibility(scopes: Message['visibility'][]): Message['visibility'] {
-  if (scopes.includes('shadow')) return 'shadow';
   return scopes.find((scope): scope is string[] => Array.isArray(scope))?.filter((id) => scopes.every((scope) => visibleTo(scope, id)));
 }
 
@@ -264,7 +263,6 @@ function createPlaceVisibility(runtime: Ctx['runtime'], recipientId: string, pla
     const topic = topics.get(msg.topicId);
     if (!topic || topic.deletedAt !== null) return false;
     if (!a2a.worksIn(msg.topicId, recipientId) || !visibleTo(msg.visibility, recipientId)) return false;
-    if (place.visibility === 'shadow') return false;
     if (Array.isArray(place.visibility)) {
       return place.visibility.every((id) =>
         visibleTo(msg.visibility, id) && (isPerson(id) || a2a.worksIn(msg.topicId, id)));

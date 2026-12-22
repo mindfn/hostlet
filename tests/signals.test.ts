@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { readFeed } from '../src/plugins/signals/content.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { queryScope } from '../src/core/push.ts';
-import { testHost } from './helpers.ts';
+import { testHost, until } from './helpers.ts';
+import { echoAdapter } from './fixtures/echo-adapter.ts';
+import type { InstanceContext, Plugin, TurnInput } from 'hostlet/sdk';
 
 test('signal feeds keep the plain preview, format full HTML bodies and recognize media', () => {
   const feed = readFeed(`<rss><channel><title>RSS &amp; Atom</title>
@@ -392,42 +394,100 @@ test('whole-document notes follow the shared article resource when reading or mo
   assert.equal(t.topics.get(globalDiscussion.topicId)?.parentId, null);
 });
 
-test('one summary request grants writeback to the selected member for that article and attempt only', async (test) => {
-  const t = await testHost();
+/** An agent whose turns stay open until the test ends them, so a writeback can be made from inside one. */
+function heldAgents(calls: { input: TurnInput; emit: InstanceContext['emit'] }[]): Plugin {
+  return { name: 'held-agents', start(ctx) {
+    ctx.implement('adapter', { name: 'held', adapter: { ...echoAdapter, open(c) {
+      return { ...echoAdapter.open(c), send(input: TurnInput) { calls.push({ input, emit: c.emit }); } };
+    } } });
+  } };
+}
+const finish = ({ input, emit }: { input: TurnInput; emit: InstanceContext['emit'] }, text = 'NO_REPLY') => {
+  emit({ type: 'text', turn: input.turnId, delta: text });
+  emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+};
+
+test('a summary request is an ordinary message; only a writeback naming it from the turn holding it settles it', async (test) => {
+  const calls: { input: TurnInput; emit: InstanceContext['emit'] }[] = [];
+  const t = await testHost(undefined, [heldAgents(calls)]);
   test.after(() => t.close());
-  t.a2a.hold(true);
   const inbox = t.topics.all().find(({ plugin }) => plugin === 'signals')!;
   const group = t.topics.create({ title: 'Group' });
   const { invoke } = t.host.runtime.get('entry');
-  const first = t.members.save({ name: 'First', handle: 'first', adapter: 'echo' });
-  const second = t.members.save({ name: 'Second', handle: 'second', adapter: 'echo' });
+  const first = t.members.save({ name: 'First', handle: 'first', adapter: 'held' });
+  const second = t.members.save({ name: 'Second', handle: 'second', adapter: 'held' });
   const { id: item } = await invoke('signals.add', { id: group.id, title: 'Story', url: 'https://example.test/article' }) as { id: string };
   const trigger = (member: string) => invoke('signals.summarize', { id: group.id, item, member });
-  const pending = () => JSON.parse(readFileSync(join(inbox.dir, 'signals.json'), 'utf8')).items[0].summaryRequest.id as string;
+  const book = () => JSON.parse(readFileSync(join(inbox.dir, 'signals.json'), 'utf8'));
+  const requested = () => book().items[0].summaryRequest as { messageId: string; by: string; replaces?: unknown } | undefined;
   const write = (request: string, member: typeof first, topicId = inbox.id) =>
     invoke('signals.set_summary', { item, request, text: 'Summary' }, { member, topicId });
-  const pushed: { detail: { aiSummary?: { text: string } }[] }[] = [];
-  t.watchPush('signals.inbox', (data) => { const change = data as { op: string; items: typeof pushed }; if (change.op === 'replace') pushed.push(change.items[0]!); });
-  await invoke('signals.inbox', { topicId: inbox.id, selected: item });   /* a console holds this view */
+  const waiting = (memberId: string) => t.a2a.pending({ topicId: inbox.id, memberId }).map(({ messageId }) => messageId);
+  const detail = async () => (await invoke('signals.inbox', { topicId: inbox.id, selected: item }) as {
+    detail: { aiSummary?: { text: string; by: string; request?: string; turnId?: string }; summaryPending?: string; summaryRequest?: string }[];
+  }).detail[0]!;
+
+  // 1. The request is the message the member reads: the same id, visible to the owner, addressed only to the member.
   await trigger(first.id);
-  const stale = pending();
-  assert.equal(t.a2a.unread(inbox.id)[0]?.memberId, first.id);
+  const one = requested()!;
+  const message = t.messages.forMember('owner').get(one.messageId)!;
+  assert.deepEqual([message.to, message.visibility], [[first.id], undefined]);
+  assert.match(message.content, new RegExp(`request: ${one.messageId}`));
+  assert.doesNotMatch(message.content, /NO_REPLY/);
+  assert.deepEqual(waiting('owner'), [], 'it waits for the member, not in the owner inbox');
+  assert.deepEqual([(await detail()).summaryPending, (await detail()).summaryRequest], [first.id, one.messageId]);
+  await until(() => calls.length === 1, 'first starts on it');
+
+  // 2. While first holds it, it is not reassigned; a writeback outside the turn's topic or for another id is refused.
+  await assert.rejects(trigger(second.id), /正在处理这条请求/);
+  assert.equal(requested()!.messageId, one.messageId);
+  await assert.rejects(write(one.messageId, first, group.id), /在「信号」写回/);
+  await assert.rejects(write('msg_unknown', first), /请求已失效/);
+  await assert.rejects(write(one.messageId, second), /请求已失效/);
+  const written = await write(one.messageId, first) as { request: string; turnId: string };
+  assert.deepEqual([written.request, written.turnId], [one.messageId, calls[0]!.input.turnId]);
+  assert.deepEqual(waiting(first.id), [], 'exactly that request is settled');
+  await assert.rejects(write(one.messageId, first), /请求已失效/, 'a replay changes nothing');
+  finish(calls[0]!);
+  await until(() => !t.a2a.live(inbox.id).length, 'first ends');
+  assert.equal((await detail()).aiSummary?.turnId, calls[0]!.input.turnId);
+
+  // 3. Reassigning a request nobody holds settles the old one once the new one is sent.
+  t.a2a.hold(true);
+  await trigger(first.id);
+  const old = requested()!.messageId;
   await trigger(second.id);
-  const request = pending();
-  await assert.rejects(write(stale, first), /请求已失效/);
-  await assert.rejects(write(request, first), /请求已失效/);
-  await assert.rejects(write(request, second, group.id), /在「信号」写回/);
-  await write(request, second);
-  await assert.rejects(write(request, second), /请求已失效/);
-  const { detail: [detail] } = await invoke('signals.inbox', { topicId: inbox.id, selected: item }) as {
-    detail: { aiSummary: { text: string; by: string }; summaryPending?: string; digestBy?: string }[];
-  };
-  assert.equal(detail!.aiSummary.text, 'Summary');
-  assert.equal(detail!.aiSummary.by, second.id);
-  assert.equal(detail!.summaryPending, undefined);
-  assert.equal(detail!.digestBy, undefined);
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(pushed.at(-1)?.detail[0]?.aiSummary?.text, 'Summary', 'the summary written back is pushed to the held view');
+  const fresh = requested()!;
+  assert.deepEqual([fresh.by, fresh.replaces], [second.id, undefined]);
+  assert.deepEqual([waiting(first.id), waiting(second.id)], [[], [fresh.messageId]]);
+  await assert.rejects(write(old, first), /请求已失效/);
+
+  // 4. A send whose saving fails leaves the request it would replace in place.
+  chmodSync(inbox.dir, 0o555);
+  try {
+    await assert.rejects(trigger(first.id));
+  } finally {
+    chmodSync(inbox.dir, 0o755);
+  }
+  assert.equal(requested()!.messageId, fresh.messageId);
+  assert.deepEqual([waiting(first.id), waiting(second.id)], [[], [fresh.messageId]]);
+
+  // 5. If the old request was never settled (the host stopped in between), the first writeback settles both.
+  const stranded = t.a2a.send({ topicId: inbox.id, from: { kind: 'system', id: 'fixture' }, targets: [first.id], content: 'left over' }).message;
+  const saved = book();
+  saved.items[0].summaryRequest = { ...fresh, replaces: { messageId: stranded.id, by: first.id } };
+  writeFileSync(join(inbox.dir, 'signals.json'), JSON.stringify(saved));
+  t.a2a.hold(false);
+  await until(() => calls.length >= 3, 'both members start');
+  const secondCall = calls.find(({ input }) => t.a2a.live(inbox.id).some((turn) => turn.turnId === input.turnId && turn.memberId === second.id))!;
+  await write(fresh.messageId, second);
+  assert.deepEqual([waiting(first.id), waiting(second.id)], [[], []]);
+  assert.equal(requested(), undefined);
+  await assert.rejects(write(stranded.id, first), /请求已失效/);
+  for (const call of calls.slice(1)) if (t.a2a.live(inbox.id).some((turn) => turn.turnId === call.input.turnId)) finish(call);
+  assert.ok(secondCall);
+  const shown = await detail();
+  assert.deepEqual([shown.aiSummary?.by, shown.summaryPending], [second.id, undefined]);
 });
 
 test('notes protect older entries from the per-group retention limit', async (test) => {

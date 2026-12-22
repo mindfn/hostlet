@@ -20702,9 +20702,9 @@ test('participants and instances follow their pushes: host activity reads neithe
     await new Promise(r => setTimeout(r, 120));
     const afterChanged = { participantsAdded: partCount() - beforeChanged, draws };
 
-    // 4. An instance that goes away is removed by key; busy follows the pushed rows, and nothing is read again.
+    // 4. An instance that goes away is removed by key, and nothing is read again.
     emit('instances', { op: 'remove', ids: ['other:b'] });
-    const afterRemove = { instances: HLP.instances.map(i => i.topicId + ':' + i.memberId), otherBusy: !!HL.busy.other };
+    const afterRemove = { instances: HLP.instances.map(i => i.topicId + ':' + i.memberId) };
 
     // 5. Pushed participants (the query's rows, scoped to a topic) replace the open topic's list without a read.
     const beforePushed = partCount();
@@ -20743,7 +20743,7 @@ test('participants and instances follow their pushes: host activity reads neithe
   assert.deepEqual(res.afterBg, { participantsAdded: 0, draws: 0 }, 'unrelated background topic SSE must not fetch /participants or redraw');
   assert.equal(res.afterUnchangedBurst.participantsAdded, 0, 'turn, channel and instance events read no participants: they are pushed');
   assert.equal(res.afterChanged.participantsAdded, 0, 'an instance push does not read the participants again');
-  assert.deepEqual(res.afterRemove, { instances: ['first:a'], otherBusy: false });
+  assert.deepEqual(res.afterRemove, { instances: ['first:a'] });
   assert.deepEqual(res.afterChannel, { cursors: [['q1'], ['q1'], []], retries: ['r1'], unread: ['q2'], stateReads: 0 }, 'channel pushes apply in place without reading /state');
   assert.deepEqual(res.afterOvertaken, { reads: 2, pushedState: 'running', final: 'idle' }, 'a read overtaken by a push is not applied, and is read again');
   assert.deepEqual(res.afterPushed, { participantsAdded: 0, states: ['a:sealed'] }, 'a pushed participant list for the open topic is applied; another topic\'s is ignored');

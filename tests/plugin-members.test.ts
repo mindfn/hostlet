@@ -140,14 +140,14 @@ test('a conversation reply uses the quoted author and stays in the scope of its 
   assert.equal(notice.status, 200, JSON.stringify(notice.body));
   assert.deepEqual([notice.body.to, notice.body.replyTo], [[], noticeSource.id]);
 
-  const noticeInThread = (scope: 'all' | 'shadow') => sendFromAccount(host, {
+  const noticeInThread = (scope: 'all' | string[]) => sendFromAccount(host, {
     topicId: topic.id, replyTo: source.id, content: 'Delivery update', targets: [agent.id, west], visibility: scope,
   }, 'east');
   const inThread = await noticeInThread('all');
   assert.deepEqual([inThread.thread, inThread.visibility, inThread.to], [source.id, visibility, [agent.id]]);
   assert.equal(host.messages.forMember(west).get(inThread.id), undefined);
-  const hidden = await noticeInThread('shadow');
-  assert.deepEqual([hidden.thread, hidden.visibility, hidden.to], [source.id, 'shadow', [agent.id]]);
+  const narrowed = await noticeInThread([agent.id]);
+  assert.deepEqual([narrowed.thread, narrowed.visibility, narrowed.to], [source.id, [agent.id], [agent.id]]);
 });
 
 test('an installed package receives scoped channel messages and can return one reply per delivery', async () => {

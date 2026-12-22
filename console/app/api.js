@@ -1,6 +1,6 @@
 /* Data layer: reads over fetch, pushes over server-sent events. Everything the pages show is in HL. */
 'use strict';
-const HL = { topics: new Map(), trash: [], members: [], adapters: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, busy: {}, drafts: [], topic: null, ready: false };
+const HL = { topics: new Map(), trash: [], members: [], adapters: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, drafts: [], topic: null, ready: false };
 /* What is open on screen (popups): kept where the engine watches, so opening and closing draws only what changed. */
 const HU = pdlTrack({ pop: null, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
@@ -304,15 +304,6 @@ function hlMsgRemoved(d) {
     hlDropDeletedDraftTarget(d.topicId, d.id);
   }
 }
-function hlRunner(byTopic, topicId, memberId, running) {
-  const ids = byTopic[topicId] || [];
-  if (running) {
-    if (!ids.includes(memberId)) byTopic[topicId] = ids.concat(memberId).sort();
-  } else {
-    const rest = ids.filter(function (id) { return id !== memberId; });
-    if (rest.length) byTopic[topicId] = rest; else delete byTopic[topicId];
-  }
-}
 /* A resource: one kind of data the host serves (see Push.collection / Push.scoped), cached on this page by key and
    kept in step from pushes. A push carries items in the query's own shape, so nothing is fetched again; only a
    reconnect, which may have missed changes, reads what is held once more. Every part of the page shares one cache per
@@ -558,8 +549,8 @@ HL_CORE_PUSH.listen('push.connected', function (connected) {
   hlSubGate = null;
   hlSubscribe();
 });
-/* The host's instances, keyed by topic and member. Who is busy follows them, and the member pages redraw when any
-   instance changed. (The open topic's participants are pushed on their own.) */
+/* The host's instances, keyed by topic and member. The member pages redraw when any instance changed. Who is at work
+   in a topic is its participants (pushed on their own) and the side column's running status, not an instance. */
 const HL_INSTANCES = hlResource('instances', {
   read: function () { return hlFetch('GET', '/api/instances'); },
   key: function (i) { return i.topicId + ':' + i.memberId; },
@@ -568,9 +559,6 @@ const HL_INSTANCES = hlResource('instances', {
 HL_INSTANCES.on(function (list) {
   const instancesChanged = JSON.stringify(HLP.instances || []) !== JSON.stringify(list);
   HLP.instances = list;
-  const busy = {};
-  list.forEach(function (i) { if (i.busy) hlRunner(busy, i.topicId, i.memberId, true); });
-  HL.busy = busy;
   if (instancesChanged && (S.route === 'members' || S.route === 'member')) hlDrawSoon();
 });
 function hlBusy() { return HL_INSTANCES.load(); }
@@ -1530,7 +1518,6 @@ function hlConnect() {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
     const active = t?.live[d.turn.messageId];
     if (t?.turns[hlTurnId(d.turn)]?.endedAt != null || (active && (active.turnId === d.turn.turnId || active.startedAt > d.turn.startedAt))) return false;
-    hlRunner(HL.busy, d.turn.topicId, d.turn.memberId, true);
     if (!t) return false;
     hlSyncChanged(t);
     hlLiveStampActivity(t, d.turn, Date.now());
@@ -1583,9 +1570,6 @@ function hlConnect() {
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
     const id = d.turn.replyId, tid = hlTurnId(d.turn), mid = d.discardedReplyId || id;
     const active = t?.live[mid];
-    if (!t || !Object.values(t.live).some(function (turn) { return turn.memberId === d.turn.memberId && turn.turnId !== tid; })) {
-      hlRunner(HL.busy, d.turn.topicId, d.turn.memberId, false);
-    }
     if (!t) return false;
     hlSyncChanged(t);
     if (d.message) hlUpdateMessage(t, d.message);

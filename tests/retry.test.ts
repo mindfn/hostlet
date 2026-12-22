@@ -231,7 +231,7 @@ test('a dispatched failure continues the same session and leaves its retry in th
     t.messages.publish({ topicId: topic.id, from: owner, content: 'While disconnected ' + index }));
   const deleted = t.messages.publish({ topicId: topic.id, from: owner, content: 'Deleted while disconnected' });
   t.messages.remove(deleted.id, owner.id);
-  const hidden = t.messages.publish({ topicId: topic.id, from: owner, visibility: 'shadow', content: 'Private' });
+  const hidden = t.messages.publish({ topicId: topic.id, from: owner, visibility: [], content: 'Private' });
   // Reconnect on a fresh socket. The synchronous history fixture can outlive an idle fetch connection.
   const responseState = await new Promise<IncomingMessage>((resolve, reject) => {
     get(`${t.host.url}/api/topics/${topic.id}/state?from=${initial.seq}`, { agent: false }, resolve).once('error', reject);

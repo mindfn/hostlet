@@ -20,6 +20,7 @@
    "summary": "自动摘要",
    "chooseSummaryMember": "选择本篇摘要的成员",
    "summaryPending": "已请求 {0} 生成摘要",
+   "summaryRun": "处理回合",
    "notes": "笔记",
    "addNote": "添加笔记",
    "editNote": "修改笔记",
@@ -82,6 +83,7 @@
    "summary": "Automatic summary",
    "chooseSummaryMember": "Select a member for this article's summary",
    "summaryPending": "Summary requested from {0}",
+   "summaryRun": "Turn that wrote it",
    "notes": "Notes",
    "addNote": "Add note",
    "editNote": "Edit note",
@@ -659,8 +661,7 @@
        ],
        "blocks": [
         {
-         "type": "text",
-         "variant": "meta",
+         "type": "markdown",
          "text": "$.detail.summaryPendingLabel",
          "when": "$.detail.summaryPending"
         },
@@ -678,6 +679,11 @@
           ],
           "sep": " · "
          }
+        },
+        {
+         "type": "markdown",
+         "text": "$.detail.summaryRun",
+         "when": "$.detail.summaryRun"
         },
         {
          "type": "markdown",

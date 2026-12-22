@@ -285,7 +285,6 @@ declare module '../runtime/runtime.ts' {
     'permission-prompt': PermissionPrompt;
   }
   interface Events {
-    'instances.busy_changed': { topicId: string };
     /** What a topic's sessions query shows changed: a saved session or a live instance there. Coalesced per tick. */
     'sessions.changed': { topicId: string };
     'instance.event': { topicId: string; memberId: string; event: InstanceEvent; adapter?: string };
@@ -688,9 +687,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
         }
       }
       if (sessionChanged || event.type === 'turn_end' || event.type === 'exit' || event.type === 'turn_start') changed();
-      if (event.type === 'turn_start' || event.type === 'turn_end' || event.type === 'exit') {
-        ctx.runtime.emit('instances.busy_changed', { topicId: handle.topicId });
-      }
       if (event.type === 'turn_end' && !config.get<boolean>('settings', 'instances.keepAlive')) {
         void instances.stop({ topicId: handle.topicId, memberId: handle.memberId }, { force: false });
       }
@@ -1182,7 +1178,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
           topicId: handle.topicId, memberId: handle.memberId, adapter: handle.adapter,
           event: { type: 'turn_end', turn, outcome: 'canceled', error: redactText(reason, handle.redactions ?? []) },
         });
-        ctx.runtime.emit('instances.busy_changed', { topicId: handle.topicId });
       } else {
         handle.pendingStream = undefined;
       }
@@ -1282,7 +1277,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
           handle.adoptedFirstTurn = adoptedSessionId ? { turnId: input.turnId, sessionId: adoptedSessionId } : undefined;
           handle.lastUsedAt = Date.now();
           changed();
-          ctx.runtime.emit('instances.busy_changed', { topicId });
           reclaim();
           if (adoptedSessionId) {
             db.prepare('UPDATE sessions SET adopted = 0 WHERE topic_id = ? AND member_id = ? AND session_id = ? AND adopted = 1')
@@ -1299,7 +1293,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
               handle.adoptedFirstTurn = undefined;
             }
             changed();
-            ctx.runtime.emit('instances.busy_changed', { topicId });
           }
           throw redactError(error, handle?.errorRedactions ?? handle?.redactions ?? handles.get(k)?.errorRedactions ?? handles.get(k)?.redactions ?? []);
         } finally {

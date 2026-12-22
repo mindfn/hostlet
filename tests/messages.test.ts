@@ -190,8 +190,6 @@ test('cross-topic hand-offs and forwards select an eligible default or sender an
   const restricted = { topicId: target.id, fromTopic: source.id, from: { kind: 'member', id: ann.id } as const, content: 'private' };
   const privateTurn = t.a2a.send({ ...restricted, visibility: [ann.id] });
   assert.deepEqual(privateTurn.targets, [ann.id], 'check visibility before choosing a default');
-  assert.throws(() => t.a2a.send({ ...restricted, visibility: 'shadow' }), /没有可见且能接收/);
-  assert.deepEqual(t.a2a.send({ ...restricted, visibility: 'shadow', targets: [cat.id] }).targets, [cat.id]);
 
   t.topics.update(target.id, { members: [cat.id], defaultMember: '' });
   const counts = () => [t.messages.lastSeq(source.id), t.messages.lastSeq(target.id), t.a2a.unread(target.id).length];
@@ -791,7 +789,7 @@ test('conversation search pages full visible history and uses authors and persis
   const lookalike = publish('needle+[x] from a plugin', { from: { kind: 'system', id: 'owner' } });
   const privateToOwner = publish('needle+[x] visible to owner', { to: ['owner'], visibility: ['owner'] });
   publish('needle+[x] hidden from owner', { to: ['owner'], visibility: [ann.id] });
-  publish('needle+[x] shadow', { visibility: 'shadow' });
+  publish('needle+[x] for nobody', { visibility: [] });
   const deleted = publish('needle+[x] deleted message');
   await remove(t, deleted.id);
   const deletedTopic = publish('needle+[x] deleted topic', { topicId: trash.id });
@@ -939,7 +937,6 @@ test('history applies the caller’s visibility before paging and finding messag
   const old = publish('old-public');
   const listed = publish('ann-only', [ann.id]);
   const nobody = publish('empty-list', []);
-  const shadow = publish('shadow-input', 'shadow');
   const publicMessage = publish('explicit-public', 'all');
   const ownerMessage = publish('owner-only', [owner.id]);
   const url = `/api/topics/${topic.id}/messages`;
@@ -947,16 +944,16 @@ test('history applies the caller’s visibility before paging and finding messag
   assert.deepEqual(await json<Message[]>(t, `${url}?limit=2`), [publicMessage, ownerMessage].map(out));
   assert.deepEqual(await json(t, `${url}/${listed.id}/locate`), { status: 'missing' });
   const a = await memberTool(t, topic.id, ann), b = await memberTool(t, topic.id, bob);
-  const ids = [listed.id, nobody.id, shadow.id, ownerMessage.id];
+  const ids = [listed.id, nobody.id, ownerMessage.id];
   assert.match((await a('topic_read', { after: old.seq, limit: 2 })).text, /ann-only[\s\S]+explicit-public/);
-  assert.doesNotMatch((await b('topic_read', {})).text, /ann-only|empty-list|shadow-input|owner-only/);
+  assert.doesNotMatch((await b('topic_read', {})).text, /ann-only|empty-list|owner-only/);
   assert.match((await a('message_get', { ids })).text, /ann-only/);
-  assert.doesNotMatch((await b('message_get', { ids })).text, /ann-only|empty-list|shadow-input|owner-only/);
+  assert.doesNotMatch((await b('message_get', { ids })).text, /ann-only|empty-list|owner-only/);
   const inbox = await json<{ messageId: string }[]>(t, '/api/inbox');
   assert.deepEqual(inbox.map((item) => item.messageId), [old.id, publicMessage.id, ownerMessage.id]);
   const shared = await a('host_invoke', { name: 'channel.inbox', args: {} });
   assert.match(shared.text, /explicit-public/);
-  assert.doesNotMatch(shared.text, /ann-only|owner-only|empty-list|shadow-input/);
+  assert.doesNotMatch(shared.text, /ann-only|owner-only|empty-list/);
   await t.close(true);
   const restored = await testHost(t.home);
   assert.deepEqual(await json<Message[]>(restored, `${url}?from=1`), [old, publicMessage, ownerMessage].map(out));
@@ -964,7 +961,7 @@ test('history applies the caller’s visibility before paging and finding messag
   await restored.close();
 });
 
-test('shadow is handed only to its target and its full turn is read through explicit console review', async () => {
+test('a turn scoped away from the owner stays out of the ordinary console and is read through explicit console review', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'Execution review' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -976,25 +973,26 @@ test('shadow is handed only to its target and its full turn is read through expl
   const send = (content: string, targets: string[], visibility?: Message['visibility']) =>
     t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content, targets, visibility });
   t.a2a.hold(true);
-  const hidden = send('shadow-private\n!tool\n!say shadow-output', [ann.id, owner.id], 'shadow');
+  const hidden = send('scoped-private\n!tool\n!say scoped-output', [ann.id, owner.id], [ann.id]);
   const publicMessage = send('public-request\n!say public-output', [ann.id, bob.id]);
   assert.deepEqual(hidden.targets, [ann.id]);
   t.a2a.hold(false);
-  await until(() => t.a2a.turns(topic.id).filter((turn) => turn.status === 'completed').length === 3, 'the shadow and public turns to settle');
+  await until(() => t.a2a.turns(topic.id).filter((turn) => turn.status === 'completed').length === 3, 'the scoped and public turns to settle');
   const url = `/api/topics/${topic.id}`;
   const ordinary = await json<TurnRecord[]>(t, `${url}/turns`);
   const ordinaryPreviews = await json<Record<string, unknown>[]>(t, `${url}/turns?summary=true`);
   assert.deepEqual(new Set(ordinary.map(({ memberId }) => memberId)), new Set([ann.id, bob.id]));
-  assert.doesNotMatch(JSON.stringify(ordinary), /shadow-private|shadow-output/);
-  assert.doesNotMatch(JSON.stringify(ordinaryPreviews), /shadow-private|shadow-output/);
+  assert.doesNotMatch(JSON.stringify(ordinary), /scoped-private|scoped-output/);
+  assert.doesNotMatch(JSON.stringify(ordinaryPreviews), /scoped-private|scoped-output/);
   assert.deepEqual((await json<Message[]>(t, `${url}/messages`)).map((message) => message.content).sort(),
     [publicMessage.message.content, 'public-output', 'public-output'].sort());
   const review = await json<(TurnRecord & { reply?: Message })[]>(t, `${url}/turns?detail=true`);
   const turn = review.find((item) => item.trace?.delivered.includes(hidden.message.id))!;
   assert.equal(turn.reply?.replyTo, null);
   assert.deepEqual(turn.reply?.read, [hidden.message.id]);
-  assert.deepEqual([turn.memberId, turn.status, turn.reply?.content], [ann.id, 'completed', 'shadow-output']);
-  assert.match(turn.inputText, /shadow-private/);
+  assert.deepEqual([turn.memberId, turn.status, turn.reply?.content], [ann.id, 'completed', 'scoped-output']);
+  assert.deepEqual(turn.reply?.visibility, [ann.id]);
+  assert.match(turn.inputText, /scoped-private/);
   assert.equal(turn.trace?.parts.some(({ type }) => type === 'tool'), true);
   assert.equal(turn.reply?.parts.some(({ type }) => type === 'tool'), false);
   assert.deepEqual(turn.reply?.steps, { count: 1, tools: 1, failed: 0 });
@@ -1012,10 +1010,12 @@ test('shadow is handed only to its target and its full turn is read through expl
   const updates = JSON.stringify(pushed);
   assert.ok(updates.includes(publicMessage.message.id), 'the ordinary console received public updates');
   for (const id of [hidden.message.id, turn.id, turn.replyId]) {
-    assert.ok(!updates.includes(id), 'no shadow message or turn was sent to the ordinary console');
+    assert.ok(!updates.includes(id), 'no scoped message or turn was sent to the ordinary console');
   }
-  const tool = await memberTool(t, topic.id, ann);
-  assert.doesNotMatch((await tool('host_invoke', { name: 'channel.turns', args: { detail: true } })).text, /shadow-private|shadow-output/);
+  const outsider = await memberTool(t, topic.id, bob);
+  assert.doesNotMatch((await outsider('host_invoke', { name: 'channel.turns', args: { detail: true } })).text, /scoped-private|scoped-output/);
+  const insider = await memberTool(t, topic.id, ann);
+  assert.match((await insider('host_invoke', { name: 'channel.turns', args: {} })).text, /scoped-output/, 'the member on the list reads its own turn');
   await t.close();
 });
 

@@ -131,8 +131,11 @@ export default function (ui) {
       summaryLabel: item.digestBy ? name(item.digestBy) : t('noMember'),
       summaryOptions: pool,
       canSummarize: item.editable && pool.length > 0,
-      summaryPendingLabel: item.summaryPending && t('summaryPending', name(item.summaryPending)),
+      // The request and the turn that answered it are links: what a member is asked to do is in the channel.
+      summaryPendingLabel: item.summaryPending
+        && '[' + t('summaryPending', name(item.summaryPending)) + '](#chat-' + inboxId + '/' + item.summaryRequest + ')',
       summaryAuthor: item.aiSummary && name(item.aiSummary.by),
+      summaryRun: item.aiSummary?.turnId && '[' + t('summaryRun') + '](#chat-' + inboxId + '?turn=' + encodeURIComponent(item.aiSummary.turnId) + ')',
       ...notesFor(item, inboxId),
     };
   }

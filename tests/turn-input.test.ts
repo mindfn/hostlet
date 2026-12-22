@@ -385,14 +385,14 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
   for (let i = 1; i <= 24; i++) {
     last = say({ from: owner, to: [ann.id], content: `第 ${i} 条回复`, replyTo: last.id });
   }
-  // Scoped shadow reply inside the floor must not count toward a public turn's floor reply total
+  // A scoped reply inside the floor must not count toward a public turn's floor reply total
   t.messages.publish({
     topicId: topic.id,
     from: { kind: 'member', id: bob.id },
     to: [ann.id],
     content: '私密侧带消息',
     replyTo: last.id,
-    visibility: 'shadow',
+    visibility: [bob.id, ann.id],
   });
   const under = await turn({ messages: [last], addressed: [last], reply: { replyTo: last.id, thread: head.id } });
   assert.doesNotMatch(under, /\[长楼提醒\]/);

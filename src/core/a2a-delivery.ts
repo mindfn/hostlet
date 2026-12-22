@@ -245,13 +245,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const here = admittedTo(topic);
     const sender = from.kind === 'member' ? from.id : undefined;
     const available = (id: string) => usable(id) && here(id);
-    const eligible = (id: string) => available(id) && (visibility === 'shadow' ? !isPerson(id) : visibleTo(visibility, id));
-    const route = visibility === 'shadow'
-      ? { to: targets ?? [] }
-      : personRoute?.() ?? { to: targets ?? namedIn(content, from, handedOver ? undefined : (id) => id !== sender && available(id)) };
+    const eligible = (id: string) => available(id) && visibleTo(visibility, id);
+    const route = personRoute?.() ?? { to: targets ?? namedIn(content, from, handedOver ? undefined : (id) => id !== sender && available(id)) };
     const to = [...new Set(route.to)].filter(eligible);
     // A forward supplies the names from its new note, even when that list is empty.
-    if (handedOver && !route.to.length && visibility !== 'shadow') {
+    if (handedOver && !route.to.length) {
       const candidates = [topic.defaultMember, config.get<string>('settings', 'a2a.defaultMember'), sender];
       const handler = candidates.find((id): id is string => !!id && !isPerson(id) && eligible(id));
       if (handler) to.push(handler);
@@ -365,8 +363,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     saveGrant.run(credential, topicId, id, memberId, newId('msg'));
     return credential;
   };
-  const deliveryVisible = (message: Message, memberId: string) =>
-    message.visibility === 'shadow' ? message.to.includes(memberId) : visibleTo(message.visibility, memberId);
+  const deliveryVisible = (message: Message, memberId: string) => visibleTo(message.visibility, memberId);
   const markDelivered = (message: Message, memberId: string) => {
     if (!read(memberId, [message.id]).length) return;
     setCursor(message.topicId, memberId, message.seq!);
@@ -813,7 +810,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
     // The destination parent fixes placement. The floor root bounds both the message and its receipt.
     const boundary = source && answered?.thread ? messages.storedRouting(answered.thread) : answered;
-    if (replyTo !== undefined && (answered?.topicId !== topicId || !boundary || (source && boundary.visibility === 'shadow'))) {
+    if (replyTo !== undefined && (answered?.topicId !== topicId || !boundary)) {
       throw new Error(`这个主题里没有这条消息：${replyTo}`);
     }
     const floor = !quote && answered ? answered.thread ?? answered.id : undefined;
@@ -822,13 +819,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       : sameTopicSourceRef;
     const audience = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
     const replyScope = (source || plugin) && Array.isArray(boundary?.visibility) ? boundary.visibility : undefined;
-    const visibility = replyScope && audience !== 'shadow' ? replyScope.filter((id) => visibleTo(audience, id)) : audience;
+    const visibility = replyScope ? replyScope.filter((id) => visibleTo(audience, id)) : audience;
     const person = sender?.kind === 'person';
     // Replies from an IM carry a parsed list, even when it is empty. A plugin can acknowledge a
     // delivery on the same floor by omitting the list.
     const findNext = !source && ((person && given === undefined) || (incoming && !given?.length && (!returning || given !== undefined)));
-    const explicit = given ?? (explicitOnly && !findNext ? [] : undefined);
-    const targets = replyScope && visibility === 'shadow' ? explicit?.filter((id) => replyScope.includes(id)) : explicit;
+    const targets = given ?? (explicitOnly && !findNext ? [] : undefined);
     const { to, note: routingNote } = sendRecipients(topic, { ...input, targets }, visibility, !!source,
       findNext ? () => conversationTargets(topic, from, content, answered, quote !== undefined) : undefined);
     if (agent && !source && !quote && given === undefined && !to.length && content.trim()
@@ -952,7 +948,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     visibility: Message['visibility'],
     parts?: readonly Part[],
   ): boolean => {
-    if (visibility === 'shadow' || !visibleTo(visibility, OWNER_ID)) return false;
+    if (!visibleTo(visibility, OWNER_ID)) return false;
     if (parts?.some((part) => part.type === 'card' && part.state === 'pending')) return false;
     if (answeredIds.some((id) => {
       const m = messages.stored(id);

@@ -8,7 +8,8 @@ import { HANDLED, HttpError, OperationReceiptError, operationErrorText } from '.
 import { check, httpArgs, memberInput, object, type Schema } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
-import type { Work, WorkOp } from 'hostlet/sdk';
+import type { InstanceContext, TurnInput, Work, WorkOp } from 'hostlet/sdk';
+import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { recentEvents } from '../src/plugins/works/events.ts';
 import { refResource, topicPathResource, topicResource } from '../src/core/resource.ts';
 import { mention, plainFetch, readPluginSettings, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
@@ -1084,17 +1085,33 @@ test('people and members can revise any annotation entry and remove the last ent
   assert.deepEqual(JSON.parse(readFileSync(join(topic.dir, 'annotations.json'), 'utf8')), []);
 });
 
-test('annotation follow-ups are shadow turns with writeback, terminal status and retry on the same card', async (test) => {
-  const t = await testHost();
+/** An agent whose turns stay open until the test ends them, so a writeback can be made from inside one. */
+function heldAgents(calls: { input: TurnInput; emit: InstanceContext['emit'] }[]): Plugin {
+  return { name: 'held-agents', start(ctx) {
+    ctx.implement('adapter', { name: 'held', adapter: { ...echoAdapter, open(c) {
+      return { ...echoAdapter.open(c), send(input: TurnInput) { calls.push({ input, emit: c.emit }); } };
+    } } });
+  } };
+}
+
+test('annotation follow-ups are ordinary requests that a writeback naming them settles, with status and retry on the card', async (test) => {
+  const calls: { input: TurnInput; emit: InstanceContext['emit'] }[] = [];
+  const t = await testHost(undefined, [heldAgents(calls)]);
   test.after(() => t.close());
-  const author = t.members.save({ name: 'Reviewer', handle: 'reviewer', adapter: 'echo' });
-  const second = t.members.save({ name: 'Second', handle: 'second', adapter: 'echo' });
-  const outside = t.members.save({ name: 'Outside', handle: 'outside', adapter: 'echo' });
+  const end = (index: number, text = 'NO_REPLY', outcome: 'completed' | 'failed' = 'completed') => {
+    const { input, emit } = calls[index]!;
+    if (outcome === 'completed') emit({ type: 'text', turn: input.turnId, delta: text });
+    emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: 'boom' } : {}) });
+  };
+  const author = t.members.save({ name: 'Reviewer', handle: 'reviewer', adapter: 'held' });
+  const second = t.members.save({ name: 'Second', handle: 'second', adapter: 'held' });
+  const outside = t.members.save({ name: 'Outside', handle: 'outside', adapter: 'held' });
   const topic = t.topics.create({ title: 'Article', defaultMember: second.id });
   t.topics.update(topic.id, { members: [author.id, second.id] });
   const tool = await memberOperations(t, topic.id, author.id);
   const entry = t.host.runtime.get('entry');
   const run = async (name: string, args: object): Promise<any> => entry.invoke('annotations.' + name, { id: topic.id, ...args });
+  const onDisk = (id: string) => (JSON.parse(readFileSync(join(topic.dir, 'annotations.json'), 'utf8')) as any[]).find((card) => card.id === id);
   writeFileSync(join(topic.dir, 'artifacts', 'article.md'), 'First term. Second term.');
   const anchor = { resource: topicResource(topic.id, 'article.md'), locator: { text: 'term', prefix: 'Second ' } };
   const card = JSON.parse(await tool.say('annotations.create', { ...anchor, body: 'Author explains the term' }));
@@ -1107,65 +1124,113 @@ test('annotation follow-ups are shadow turns with writeback, terminal status and
   assert.deepEqual(t.a2a.turns(topic.id), []);
   assert.deepEqual(t.a2a.unread(topic.id), []);
 
+  // 1. The request is a public message that only links back to the card; the card keeps its id, never shows it.
   t.a2a.hold(true);
-  const asked = await run('append', { ...ref, ask: true, body: 'Explain the second term\n!say NO_REPLY\n!slow 180' });
+  const asked = await run('append', { ...ref, ask: true, body: 'Explain the second term' });
   assert.equal(asked.delivery.status, 'pending');
   assert.equal(asked.delivery.targets[0].memberId, author.id);
+  assert.equal('asks' in asked, false);
   const [job] = t.a2a.unread(topic.id);
   const input = t.messages.stored(job!.messageId)!;
-  assert.equal(input.visibility, 'shadow');
-  for (const word of [anchor.resource, card.id, card.entries[0].id, 'Explain the second term', 'annotations.edit_entry', 'NO_REPLY']) {
+  assert.deepEqual([input.visibility, input.to], [undefined, [author.id]]);
+  for (const word of [anchor.resource, card.id, 'annotations.read', 'annotations.edit_entry', `request: ${input.id}`, `#chat-${topic.id}?source=`]) {
     assert(input.content.includes(word), word);
   }
+  for (const word of ['Explain the second term', 'Author explains the term', 'NO_REPLY']) assert(!input.content.includes(word), word);
+  assert.deepEqual(onDisk(card.id).asks, [input.id]);
   t.a2a.hold(false);
-  await until(() => !!t.a2a.live(topic.id)[0], 'the shadow question starts');
+  await until(() => calls.length === 1, 'the question starts');
   const running = await run('read', ref);
   assert.equal(running.delivery.status, 'running');
-  assert.equal(running.delivery.targets[0].turnId, t.a2a.live(topic.id)[0]?.turnId);
+  assert.equal(running.delivery.targets[0].turnId, calls[0]!.input.turnId);
   await run('append', { ...ref, body: 'Owner adds another thought' });
-  assert.equal((await run('read', ref)).delivery.status, 'running');
-  const written = JSON.parse(await tool.say('annotations.append', { ...ref, body: 'Write the explanation here' }));
+  assert.equal((await run('read', ref)).delivery.status, 'running', 'an ordinary edit settles no follow-up');
+  assert.match((await tool.invoke('annotations.append', { ...ref, body: 'Wrong', request: 'msg_nope' })).text, /不属于这张批注/);
+  const written = JSON.parse(await tool.say('annotations.append', { ...ref, body: 'Write the explanation here', request: input.id }));
+  assert.deepEqual([written.entries.at(-1).request, written.entries.at(-1).turnId], [input.id, calls[0]!.input.turnId]);
   assert.equal(written.delivery, undefined);
-  await until(() => !t.a2a.live(topic.id).length, 'the successful shadow turn ends');
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: author.id }), [], 'exactly that request is settled');
+  assert.equal(onDisk(card.id).asks, undefined);
+  assert.match((await tool.invoke('annotations.append', { ...ref, body: 'Replay', request: input.id })).text, /不属于这张批注|已结清/);
+  assert.equal((await run('read', ref)).entries.length, written.entries.length, 'a replay writes nothing');
+  end(0);
+  await until(() => !t.a2a.live(topic.id).length, 'the answered turn ends');
   assert.equal((await run('read', ref)).delivery, undefined);
 
-  const withoutAnswer = await run('create', { ...anchor, body: 'Ignored question\n!say NO_REPLY' });
+  // 2. A turn that settles the request without a writeback leaves it unwritten; asking again while one waits is refused.
+  const withoutAnswer = await run('create', { ...anchor, body: 'Ignored question' });
   const without = { annotationId: withoutAnswer.id };
-  const ignored = await run('ask', { ...without, to: [second.id] });
-  await until(() => t.a2a.turns(topic.id, { memberId: second.id }).some((turn) => turn.status === 'completed'), 'unwritten shadow turn');
+  await run('ask', { ...without, to: [second.id] });
+  await until(() => calls.length === 2, 'the ignored question starts');
+  end(1, 'Answered in the channel instead');
+  await until(() => t.a2a.turns(topic.id, { memberId: second.id }).some((turn) => turn.status === 'completed'), 'unwritten turn');
   const unwritten = (await run('read', without)).delivery;
-  assert.equal(unwritten.status, 'unwritten');
-  assert.equal(unwritten.targets[0].memberId, second.id);
-  assert.equal(unwritten.targets[0].turnId, ignored.delivery.targets[0].turnId);
-  const turnsPath = t.host.url + '/api/topics/' + topic.id + '/turns?turnId=' + unwritten.targets[0].turnId;
-  assert.deepEqual(await fetch(turnsPath).then((response) => response.json()), []);
-  const [trace] = await fetch(turnsPath + '&detail=true').then((response) => response.json()) as any[];
-  assert.equal(trace.id, unwritten.targets[0].turnId);
-  assert.match(trace.inputText, /Ignored question/);
+  assert.deepEqual([unwritten.status, unwritten.targets[0].memberId, unwritten.targets[0].turnId], ['unwritten', second.id, calls[1]!.input.turnId]);
+  t.a2a.hold(true);
+  await run('ask', { ...without, to: [second.id] });
+  await assert.rejects(run('ask', { ...without, to: [second.id] }), /已有发给该成员的追问/);
 
-  const broken = await run('create', { ...anchor, body: 'Failed question\n!say Halt\n!fail' });
+  // 3. Its open request survives a reload of the plugin: still pending, still answerable, asked once.
+  await t.host.runtime.reload('annotations');
+  assert.equal((await run('read', without)).delivery.status, 'pending');
+  await assert.rejects(run('ask', { ...without, to: [second.id] }), /已有发给该成员的追问/);
+  assert.equal(t.a2a.pending({ topicId: topic.id, memberId: second.id }).length, 1);
+  const reopened = onDisk(withoutAnswer.id).asks[0];
+  t.a2a.hold(false);
+  await until(() => calls.length === 3, 'the second question starts');
+  const secondTool = await memberOperations(t, topic.id, second.id);
+  await secondTool.say('annotations.append', { ...without, body: 'Now written back', request: reopened });
+  end(2);
+  await until(() => !t.a2a.live(topic.id).length, 'the written turn ends');
+  assert.equal((await run('read', without)).delivery, undefined);
+
+  // 4. A failed attempt reports on the card and retries in place.
+  const broken = await run('create', { ...anchor, body: 'Failed question' });
   const failureRef = { annotationId: broken.id };
   await run('ask', { ...failureRef, to: [second.id] });
-  await until(() => t.a2a.turns(topic.id, { memberId: second.id })[0]?.status === 'failed', 'failed shadow turn');
+  await until(() => calls.length === 4, 'the failing question starts');
+  end(3, '', 'failed');
+  await until(() => t.a2a.turns(topic.id, { memberId: second.id })[0]?.status === 'failed', 'failed turn');
   const failed = await run('read', failureRef);
   assert.equal(failed.delivery.status, 'failed');
-  assert.equal(failed.delivery.targets[0].error, '按要求失败');
   const originalAttempt = t.a2a.turns(topic.id, { memberId: second.id })[0]!;
   const outstanding = () => t.a2a.pending({ topicId: topic.id, memberId: second.id }).map(({ messageId }) => messageId);
   assert.deepEqual(outstanding(), originalAttempt.trace!.delivered);
-  assert.deepEqual(originalAttempt.trace!.read, []);
-  await t.instances.seal(topic.id, second.id); // Force replay of the same failing input.
   const retry = await run('ask', { ...failureRef, to: [second.id] });
   assert.deepEqual(retry.entries, failed.entries);
-  assert.deepEqual(outstanding(), originalAttempt.trace!.delivered);
-  await until(() => t.a2a.turns(topic.id, { memberId: second.id })[0]?.status === 'failed' &&
-    t.a2a.turns(topic.id, { memberId: second.id })[0]?.id !== failed.delivery.targets[0].turnId, 'new retry turn');
-  assert.equal((await run('read', failureRef)).delivery.status, 'failed');
+  await until(() => calls.length === 5, 'the retry starts');
   const replay = t.a2a.turns(topic.id, { memberId: second.id })[0]!;
   assert.equal(replay.replyId, originalAttempt.replyId);
-  assert.deepEqual(replay.trace!.delivered, originalAttempt.trace!.delivered);
-  assert.deepEqual(outstanding(), replay.trace!.delivered);
-  assert.deepEqual(await fetch(t.host.url + '/api/topics/' + topic.id + '/messages').then((response) => response.json()), []);
+  assert.equal((await run('read', failureRef)).delivery.status, 'running');
+  await secondTool.say('annotations.append', { ...failureRef, body: 'Answered on retry', request: originalAttempt.trace!.delivered[0] });
+  end(4);
+  await until(() => !t.a2a.live(topic.id).length, 'the retry ends');
+  assert.deepEqual(outstanding(), []);
+
+  // 5. A request scoped away from a reader is not pointed at for them: not in read, list, nor what the console is pushed.
+  const pushed: unknown[] = [];
+  t.watchPush('annotations', (change) => pushed.push(change));
+  const scoped = await run('create', { ...anchor, body: 'Scoped question' });
+  const scopedRef = { annotationId: scoped.id };
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [second.id], visibility: [second.id, author.id], content: 'look at the scoped card' });
+  await until(() => calls.length === 6, 'second works in the scoped turn');
+  await secondTool.say('annotations.ask', { ...scopedRef, to: [author.id] });
+  const request = onDisk(scoped.id).asks[0] as string;
+  assert.deepEqual(t.messages.stored(request)!.visibility, [second.id, author.id]);
+  await until(() => calls.length === 7, 'author works on the scoped request');
+  await tool.say('annotations.append', { ...scopedRef, body: 'Scoped answer', request });
+  const forOwner = await run('read', scopedRef);
+  assert.equal(forOwner.entries.at(-1).request, undefined);
+  assert.equal(forOwner.entries.at(-1).turnId, undefined);
+  const forAuthor = JSON.parse(await tool.say('annotations.read', scopedRef));
+  assert.equal(forAuthor.entries.at(-1).request, request);
+  const listed = await entry.invoke('annotations.list', { topicId: topic.id }) as { cards: unknown[] };
+  for (const text of [JSON.stringify(forOwner), JSON.stringify(listed), JSON.stringify(pushed)]) {
+    assert(!text.includes(request), 'the scoped request id does not reach the owner');
+    assert(!text.includes('"asks"'), 'the saved request ids are never shown');
+  }
+  end(6);
+  end(5);
 });
 
 test('annotation subscriptions follow source and topic lifecycle by their original ids', async () => {

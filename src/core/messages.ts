@@ -328,7 +328,6 @@ function sameVisibilityScope(a: Message['visibility'], b: Message['visibility'])
 /** May a message with this visibility appear in the background of a turn with that visibility? */
 export function visibleInTurn(messageVisibility: Message['visibility'], memberId: string, turnVisibility?: Message['visibility']): boolean {
   if (!visibleTo(messageVisibility, memberId)) return false;
-  if (turnVisibility === 'shadow') return true;
   if (Array.isArray(turnVisibility)) return turnVisibility.every((id) => visibleTo(messageVisibility, id));
   return visibleTo(messageVisibility, null);
 }
