@@ -1831,7 +1831,7 @@ test('instances.job_stop supports cross-topic owner approval standalone and in m
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const entry = t.host.runtime.get('entry');
   const background = t.host.runtime.get('background');
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: hub.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: hub.id, member: ann });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const callHostlet = async (name: string, args: Record<string, unknown>) => {
     const res = await fetch(url!, {
