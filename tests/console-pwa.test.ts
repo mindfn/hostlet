@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -546,4 +547,145 @@ test('iOS PWA top edge paints root html, clears idle scrim backdrop-filter, and 
   assert.match(coarse, /\.app::before\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--visual-top,\s*0\);[^}]*height:\s*env\(safe-area-inset-top,\s*0px\);[^}]*z-index:\s*var\(--z-sticky\);[^}]*background:\s*var\(--bg-page\);/);
   assert.match(coarse, /\.main-col:has\(>\s*\.layer:not\(\.layer-covered\)\s*>\s*\.vw-view\[data-view="page\.topic"\]\s*>\s*\.chat-head\)\s*\{\s*padding-top:\s*0;\s*\}/);
   assert.match(coarse, /\.main-col\s*>\s*\.layer:not\(\.layer-covered\)\s*>\s*\.vw-view\[data-view="page\.topic"\]\s*>\s*\.chat-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*z-index:\s*var\(--z-sticky\);[^}]*height:\s*calc\(var\(--row-h\)\s*\+\s*env\(safe-area-inset-top,\s*0px\)\);[^}]*padding-top:\s*env\(safe-area-inset-top,\s*0px\);[^}]*background:\s*var\(--bg-page\);/);
+});
+
+test('bundled console JS uses root-absolute dynamic imports so richRender loads /pdl/platform/rich-markdown.mjs', async t => {
+  const { buildConsoleBundle } = await import('../src/plugins/console/bundle.ts');
+  const consoleDir = fileURLToPath(new URL('../console', import.meta.url));
+  const built = buildConsoleBundle(consoleDir);
+  assert.ok(built);
+  const bundledJs = built.jsAsset.raw.toString('utf8');
+  assert.doesNotMatch(bundledJs, /\bimport\s*\(\s*['"]\.\.?\//, 'bundled /assets/console.<hash>.js must not contain relative dynamic imports');
+  assert.match(bundledJs, /import\('\/pdl\/platform\/rich-markdown\.mjs'\)/);
+
+  const f = await testHost();
+  t.after(() => f.close());
+  const okRes = await plainFetch(f.host.url + '/pdl/platform/rich-markdown.mjs');
+  assert.equal(okRes.status, 200);
+  assert.match(okRes.headers.get('content-type') || '', /javascript/);
+  const richMarkdownSource = await okRes.text();
+  const missRes = await plainFetch(f.host.url + '/assets/rich-markdown.mjs');
+  assert.equal(missRes.status, 404);
+
+  const bundleUrl = `${f.host.url}/assets/${built.jsAsset.file}?bundle-test=${Date.now()}`;
+  const richMarkdownUrl = `${f.host.url}/pdl/platform/rich-markdown.mjs`;
+  const imported: string[] = [];
+  let provided: { richRender: (kind: string, src: string, inline?: boolean) => Promise<string> } | undefined;
+  const saved = {
+    WHEN: (globalThis as Record<string, unknown>).WHEN,
+    window: (globalThis as Record<string, unknown>).window,
+    platformProvide: (globalThis as Record<string, unknown>).platformProvide,
+  };
+  (globalThis as Record<string, unknown>).WHEN = {};
+  (globalThis as Record<string, unknown>).window = { addEventListener() {} };
+  (globalThis as Record<string, unknown>).platformProvide = (spec: typeof provided) => { provided = spec; };
+
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === bundleUrl) return { url: bundleUrl, shortCircuit: true };
+      if (context.parentURL === bundleUrl) {
+        const resolved = new URL(specifier, context.parentURL).href;
+        imported.push(resolved);
+        return { url: resolved, shortCircuit: true };
+      }
+      if (context.parentURL === richMarkdownUrl && specifier.includes('/katex@') && specifier.endsWith('/katex.mjs')) {
+        return { url: 'test-bundle://katex', shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (url === bundleUrl) {
+        return { format: 'module', source: asset('pdl/platform/web.js').toString('utf8'), shortCircuit: true };
+      }
+      if (url === richMarkdownUrl) {
+        return { format: 'module', source: richMarkdownSource, shortCircuit: true };
+      }
+      if (url.startsWith(f.host.url + '/')) {
+        throw new Error(`HTTP 404 for ${url}`);
+      }
+      if (url === 'test-bundle://katex') {
+        return {
+          format: 'module',
+          source: 'export default { renderToString(src, opts) { return `<math data-display="${opts.displayMode}">${src}</math>`; } };',
+          shortCircuit: true,
+        };
+      }
+      return next(url, context);
+    },
+  });
+  try {
+    await import(bundleUrl);
+    assert.ok(provided);
+    assert.equal(await provided.richRender('math', 'x^2', true), '<math data-display="false">x^2</math>');
+    assert.deepEqual(imported, [richMarkdownUrl]);
+  } finally {
+    hook.deregister();
+    for (const [key, val] of Object.entries(saved)) {
+      if (val === undefined) delete (globalThis as Record<string, unknown>)[key];
+      else (globalThis as Record<string, unknown>)[key] = val;
+    }
+  }
+});
+
+test('rich-markdown clears failed katex and mermaid import promises so later renders retry and cache on success', async () => {
+  let katexAttempts = 0;
+  let mermaidAttempts = 0;
+  const prevDocument = globalThis.document;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  (globalThis as Record<string, unknown>).document = { documentElement: {} };
+  (globalThis as Record<string, unknown>).getComputedStyle = () => ({ colorScheme: 'light' });
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier.includes('/katex@') && specifier.endsWith('/katex.mjs')) {
+        return { url: `test-rich://katex?attempt=${++katexAttempts}`, shortCircuit: true };
+      }
+      if (specifier.includes('/mermaid@') && specifier.endsWith('/mermaid.esm.min.mjs')) {
+        return { url: `test-rich://mermaid?attempt=${++mermaidAttempts}`, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (url.startsWith('test-rich://katex')) {
+        if (url.endsWith('=1')) throw new Error('katex CDN offline');
+        return {
+          format: 'module',
+          source: 'export default { renderToString(src, opts) { return `<math data-display="${opts.displayMode}">${src}</math>`; } };',
+          shortCircuit: true,
+        };
+      }
+      if (url.startsWith('test-rich://mermaid')) {
+        if (url.endsWith('=1')) throw new Error('mermaid CDN offline');
+        return {
+          format: 'module',
+          source: 'let cfg; export default { initialize(c) { cfg = c; }, async render(id, src) { return { svg: `<svg id="${id}" data-theme="${cfg.theme}">${src}</svg>` }; } };',
+          shortCircuit: true,
+        };
+      }
+      return next(url, context);
+    },
+  });
+  try {
+    const modUrl = new URL('../console/pdl/platform/rich-markdown.mjs?retry-test=' + Date.now(), import.meta.url).href;
+    const { renderRichMarkdown } = await import(modUrl);
+
+    await assert.rejects(() => renderRichMarkdown('math', 'a+b', true), /katex CDN offline/);
+    assert.equal(katexAttempts, 1);
+    assert.equal(await renderRichMarkdown('math', 'a+b', true), '<math data-display="false">a+b</math>');
+    assert.equal(katexAttempts, 2);
+    assert.equal(await renderRichMarkdown('math', 'c+d', false), '<math data-display="true">c+d</math>');
+    assert.equal(katexAttempts, 2, 'successful katex import stays cached');
+
+    await assert.rejects(() => renderRichMarkdown('mermaid', 'graph TD;A-->B', false), /mermaid CDN offline/);
+    assert.equal(mermaidAttempts, 1);
+    assert.equal(await renderRichMarkdown('mermaid', 'graph TD;A-->B', false), '<svg id="md-mermaid-1" data-theme="neutral">graph TD;A-->B</svg>');
+    assert.equal(mermaidAttempts, 2);
+    assert.equal(await renderRichMarkdown('mermaid', 'graph LR;B-->C', false), '<svg id="md-mermaid-2" data-theme="neutral">graph LR;B-->C</svg>');
+    assert.equal(mermaidAttempts, 2, 'successful mermaid import stays cached');
+  } finally {
+    hook.deregister();
+    if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = prevDocument;
+    if (prevGetComputedStyle === undefined) delete (globalThis as Record<string, unknown>).getComputedStyle;
+    else (globalThis as Record<string, unknown>).getComputedStyle = prevGetComputedStyle;
+  }
 });

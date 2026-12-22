@@ -96,7 +96,7 @@ function webSelectFiles({ accept, multiple = false, signal } = {}) {
   });
 }
 platformProvide({
-  richRender: function (kind, src, inline) { return import('./rich-markdown.mjs').then(({ renderRichMarkdown }) => renderRichMarkdown(kind, src, inline)); },
+  richRender: function (kind, src, inline) { return import('/pdl/platform/rich-markdown.mjs').then(({ renderRichMarkdown }) => renderRichMarkdown(kind, src, inline)); },
   assets: { get: webAssetGet, put: webAssetPut, remove: webAssetRemove },
   clipboard: function (text) { try { navigator.clipboard.writeText(text); } catch (e) { /* 剪贴板不可用时忽略 */ } },
   /* PNG 图片（base64）写进剪贴板：内容来自插件面板，这里校验一次（PNG、不超过 8 MB） */
