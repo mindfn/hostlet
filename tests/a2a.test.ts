@@ -2559,3 +2559,40 @@ test('channel.read marks single or batched messageIds atomically and rejects inv
   assert.deepEqual(pending(), [], 'valid batch marks all listed messages read at once');
   assert.equal(t.a2a.unreadCount(topic.id, 'owner'), beforeCursor, 'batch read leaves channel cursor untouched');
 });
+
+test('every view of who is at work shows the viewer only the turns they can see', async (ctx) => {
+  const calls: { input: TurnInput; emit: (event: any) => void }[] = [];
+  const t = await testHost(undefined, [{ name: 'held-agents', start(c) {
+    c.implement('adapter', { name: 'held', adapter: { ...echoAdapter, open(i) {
+      return { ...echoAdapter.open(i), send(input: TurnInput) { calls.push({ input, emit: i.emit }); } };
+    } } });
+  } }]);
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'held' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'held' });
+  const topic = t.topics.create({ title: 'Scoped work' });
+  const running = () => (t.topics.status.snapshot().operations.find((op) => op.path.at(-1) === topic.id)?.values.running ?? []) as string[];
+  const state = async (viewer?: string) => (await (await fetch(`${t.host.url}/api/topics/${topic.id}/state`)).json()).live as unknown[];
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], visibility: [ann.id, bob.id], content: 'scoped work' });
+  await until(() => calls.length === 1, 'ann starts the scoped turn');
+  assert.equal(t.a2a.live(topic.id).length, 1);
+  assert.deepEqual(t.a2a.live(topic.id, { viewer: 'owner' }), []);
+  assert.equal(t.a2a.live(topic.id, { viewer: bob.id }).length, 1);
+  assert.deepEqual(await state(), [], 'the console chat and composer');
+  const [forOwner] = t.participants(topic.id).filter((p) => p.memberId === ann.id);
+  assert.deepEqual([forOwner?.state, forOwner?.turnCount, forOwner?.lastTurn, forOwner?.unreadCount], ['idle', 0, null, 0],
+    'the execution panel shows the owner no running turn, count or last turn of hers');
+  const [forBob] = t.participants(topic.id, bob.id).filter((p) => p.memberId === ann.id);
+  assert.deepEqual([forBob?.state, forBob?.turnCount, forBob?.lastTurn?.status], ['running', 1, 'running']);
+  assert.deepEqual(running(), [], 'the side column');
+  calls[0]!.emit({ type: 'text', turn: calls[0]!.input.turnId, delta: 'done' });
+  calls[0]!.emit({ type: 'turn_end', turn: calls[0]!.input.turnId, outcome: 'completed' });
+  await until(() => !t.a2a.live(topic.id).length, 'the scoped turn ends');
+  t.say(topic.id, `${mention('ann')} public work`);
+  await until(() => calls.length === 2, 'ann starts a public turn');
+  assert.equal((await state()).length, 1);
+  const [now] = t.participants(topic.id).filter((p) => p.memberId === ann.id);
+  assert.deepEqual([now?.state, now?.turnCount], ['running', 1], 'only the turn the owner can see is counted');
+  assert.deepEqual(running(), [ann.id]);
+  calls[1]!.emit({ type: 'turn_end', turn: calls[1]!.input.turnId, outcome: 'completed' });
+});

@@ -152,7 +152,7 @@ test('unplanned refusals return to the sender first and surface one owner inbox 
   assert.equal(t.inbox('owner').length, 0);
 });
 
-test('a partial recovery keeps the other missed target, and an unproven or shadow handoff never creates a public continuation', async (ctx) => {
+test('a partial recovery keeps the other missed target, and an unproven or private handoff never creates a public continuation', async (ctx) => {
   const t = await testHost(undefined, [workflow]);
   ctx.after(() => t.close());
   t.a2a.hold(true);
@@ -176,9 +176,9 @@ test('a partial recovery keeps the other missed target, and an unproven or shado
   const unknown = t.a2a.blockedHandoffs(topic.id, ann.id).find((f) => f.content === 'unanchored')!;
   assert.equal(unknown.authority, null);
   assert.equal(t.a2a.claimBlockedHandoff(unknown.id, request), undefined);
-  const shadow = { topicId: topic.id, from: actor(ann.id), replyTo: hop.id, targets: [bob.id], content: 'shadow body', visibility: 'shadow' as const };
-  assert.throws(() => t.a2a.send(shadow), /未送达/);
-  assert.ok(!t.a2a.blockedHandoffs(topic.id, 'owner').some((f) => f.content === shadow.content));
+  const hidden = { topicId: topic.id, from: actor(ann.id), replyTo: hop.id, targets: [bob.id], content: 'private body', visibility: [ann.id, bob.id] };
+  assert.throws(() => t.a2a.send(hidden), /未送达/);
+  assert.ok(!t.a2a.blockedHandoffs(topic.id, 'owner').some((f) => f.content === hidden.content));
   assert.deepEqual(t.inbox('owner'), []);
 });
 

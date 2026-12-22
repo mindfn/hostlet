@@ -133,7 +133,11 @@ import { documentEdit } from './document-edit.js';
 import { keepReadingPosition } from './reading-position.js';
 
 const q = new URLSearchParams(location.search), topic = q.get('topic');
-const annotationId = q.get('annotation'), linkedLocator = locatorFromParam(q.get('locator'));
+/* A link to one annotation carries only its id (`annotation`, or `locator.annotation` from an in-app address); the
+   passage it is anchored to is read from the card, never from the link. */
+const askedLocator = locatorFromParam(q.get('locator'));
+const annotationOf = (locator) => typeof locator?.annotation === 'string' ? locator.annotation : null;
+const annotationId = q.get('annotation') || annotationOf(askedLocator), linkedLocator = annotationOf(askedLocator) ? null : askedLocator;
 let resource = q.get('resource'), linkedReference, capabilities = {};
 const api = '/api/topics/' + encodeURIComponent(topic) + '/works';
 const stage = document.getElementById('stage'), $ = (id) => document.getElementById(id);
@@ -1388,7 +1392,11 @@ if (sourceReady || (resource && annotationId)) {
     const command = event.data;
     if (event.source !== window.parent || event.origin !== location.origin ||
         command?.channel !== 'hostlet-frame/v1' || command.type !== 'document.goto' || command.resource !== resource) return;
-    restoreLocator(command.locator ?? {}).catch((error) => { $('notice').textContent = error.message; });
+    const card = annotationOf(command.locator);
+    const going = card
+      ? annotationReference(card).then((found) => restoreLocator(found?.locator ?? {})).then(() => documentTools?.run('reveal', card))
+      : restoreLocator(command.locator ?? {});
+    going.catch((error) => { $('notice').textContent = error.message; });
   });
   window.addEventListener('pagehide', () => {
     documentTools?.dispose();

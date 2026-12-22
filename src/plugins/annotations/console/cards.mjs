@@ -13,7 +13,7 @@ const labels = {
     reply: '回复', replyBody: '回复正文', create: '加批注', atPosition: '在当前位置加批注',
     body: '批注正文', save: '保存', cancel: '取消', link: '链接',
     recipient: '追问对象', pickRecipient: '选择成员',
-    pending: '等待回复', running: '正在回复…', failed: '这次尝试失败', unwritten: '回合已结束，批注未更新',
+    pending: '等待回复', running: '正在回复…', failed: '这次尝试失败', unwritten: '回合已结束，批注未更新', unreached: '未投到',
     retry: '重试', viewRun: '查看执行', edit: '编辑', editBody: '编辑批注条目', remove: '删除',
     edited: (name) => '由 ' + name + ' 编辑',
   },
@@ -28,7 +28,7 @@ const labels = {
     reply: 'Reply', replyBody: 'Reply body', create: 'Add annotation', atPosition: 'Annotate this position',
     body: 'Annotation body', save: 'Save', cancel: 'Cancel', link: 'Link',
     recipient: 'Ask whom', pickRecipient: 'Choose a member',
-    pending: 'Waiting for a reply', running: 'Replying…', failed: 'This attempt failed', unwritten: 'Turn finished without a writeback',
+    pending: 'Waiting for a reply', running: 'Replying…', failed: 'This attempt failed', unwritten: 'Turn finished without a writeback', unreached: 'Not delivered',
     retry: 'Retry', viewRun: 'View execution', edit: 'Edit', editBody: 'Edit annotation entry', remove: 'Delete',
     edited: (name) => 'Edited by ' + name,
   },
@@ -172,7 +172,7 @@ function setTime(node, date, at) {
 function entryBody() { return element('div', 'annotation-body'); }
 
 function entryRow(options, cardId, id, syncActions) {
-  const { t, api, updated, date, who } = options;
+  const { t, api, updated, date, who, openRun } = options;
   const node = element('li'), caption = element('div', 'annotation-entry-meta');
   const author = element('strong'), when = element('time'), body = entryBody();
   const controls = element('span', 'annotation-entry-controls');
@@ -208,7 +208,10 @@ function entryRow(options, cardId, id, syncActions) {
     finally { remove.disabled = false; }
   });
   controls.append(edit, remove);
-  caption.append(author, when, controls);
+  // An entry that answered a follow-up opens the turn that wrote it.
+  const run = button(t.viewRun, () => openRun?.(entry));
+  run.hidden = true;
+  caption.append(author, when, run, controls);
   node.dataset.annotationEntry = id;
   node.append(caption, history, body, problem);
 
@@ -218,6 +221,7 @@ function entryRow(options, cardId, id, syncActions) {
     node.dataset.annotationRole = data.role;
     author.textContent = who(data.by);
     setTime(when, date, data.at);
+    run.hidden = !data.turnId || !openRun;
     controls.hidden = readOnly;
     if (readOnly && draft) close();
     history.hidden = !data.history?.length;
@@ -331,7 +335,7 @@ function cardRow(options) {
       line.dataset.status = target.status;
       line.append(status);
       if (target.turnId && openRun) line.append(button(t.viewRun, () => openRun(target)));
-      if (!data.readOnly && (target.status === 'failed' || target.status === 'unwritten')) {
+      if (!data.readOnly && ['failed', 'unwritten', 'unreached'].includes(target.status)) {
         const retry = button(t.retry, async () => {
           retry.disabled = true;
           problem.textContent = '';

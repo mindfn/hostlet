@@ -586,6 +586,9 @@ test('participants queries use SQLite covering indexes and match empty/deleted r
     topic.id, dev.id, 'made-1',
   );
   assert.match(usagePlan, /INDEX a2a_turns_topic_member_usage/);
+  // Which turns a reader may see starts from the topic's replies, read from an index alone.
+  const repliesPlan = planOf('SELECT id, reply_id FROM a2a_turns WHERE topic_id = ?', topic.id);
+  assert.match(repliesPlan, /COVERING INDEX a2a_turns_topic_replies/);
   const repliersPlan = planOf(
     `SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND ((content != '' OR parts != '[]' OR attachments != '[]')) = 1 GROUP BY from_id ORDER BY MAX(seq) DESC`,
     topic.id,

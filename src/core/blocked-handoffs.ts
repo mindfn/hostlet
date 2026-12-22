@@ -179,7 +179,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
       || members.get(memberId)?.kind === 'person' || !visibleTo(h.visibility, memberId)
       || !ops.worksIn(h.topicId, memberId) || !members.canReceive(memberId)) return;
     const visibility = Array.isArray(requested) ? requested.filter((id) => visibleTo(h.visibility, id)) : h.visibility;
-    if (requested === 'shadow' || !visibleTo(visibility, memberId) || !visibleTo(visibility, viewerId)) return;
+    if (!visibleTo(visibility, memberId) || !visibleTo(visibility, viewerId)) return;
     const parent = h.thread ? h.kind === 'reply' ? h.sourceMessageId : h.replyTo : undefined;
     const replyTo = parent && messages.forMember(from.id).get(parent) ? parent : undefined;
     const source = h.sourceTopicId !== h.topicId && h.sourceMessageId && messages.forMember(memberId).get(h.sourceMessageId);
@@ -207,7 +207,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     const input = h.authority && messages.stored(h.authority);
     const assigned = input ? input.to.filter((id) => members.get(id)?.kind === 'agent') : [];
     const eligible = (id: string) => members.canReceive(id) && ops.worksIn(h.sourceTopicId, id)
-      && (h.visibility === 'shadow' ? id === h.from : visibleTo(h.visibility, id))
+      && visibleTo(h.visibility, id)
       && (id === h.from || !h.sourceMessageId || !!messages.forMember(id).get(h.sourceMessageId));
     const responsible = assigned.length === 1 && eligible(assigned[0]!) && !h.contacts?.[assigned[0]!] ? assigned[0]! : h.from;
     const canReturn = eligible(responsible);
@@ -364,7 +364,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
         ...[attempt.sourceMessageId, ...(attempt.sourceIds ?? [])].flatMap((id) => id ? [messages.storedRouting(id)?.visibility] : []),
       ];
       const group = scopes.find(Array.isArray);
-      const visibility = scopes.includes('shadow') ? 'shadow' : group?.filter((id) => scopes.every((scope) => visibleTo(scope, id))) ?? attempt.visibility;
+      const visibility = group?.filter((id) => scopes.every((scope) => visibleTo(scope, id))) ?? attempt.visibility;
       const input = { ...attempt, visibility };
       // Two relays can answer different requests on one floor with the same text.
       const destination = input.kind === 'relay' ? input.replyTo : input.thread;

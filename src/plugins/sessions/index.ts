@@ -30,7 +30,7 @@ export const sessionsPlugin: Plugin = {
     /** A topic's participants as one member sees them: a failed turn whose reply that member cannot see shows no error. */
     const participantsAs = (topicId: string, viewerId: string) => {
       const history = messages.forMember(viewerId);
-      return Promise.all(topicParticipants(ctx.runtime, topicId).map(async (participant) => {
+      return Promise.all(topicParticipants(ctx.runtime, topicId, viewerId).map(async (participant) => {
         const last = participant.lastTurn;
         const member = members.get(participant.memberId);
         const contextMark = member ? (await ctx.runtime.serial('member.contextMark', { member })).find(Boolean) : undefined;

@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  array, HttpError, locatorField, newId, object, parseResource, removePathSync, renamePathSync, resourceField, resourceWithin,
+  array, HttpError, locatorField, newId, object, OWNER_ID, parseResource, removePathSync, renamePathSync, resourceField, resourceWithin,
   validateLocator,
 } from 'hostlet/sdk';
 import type { Locator, Member, Plugin, ResourceRef, Schema, Topic } from 'hostlet/sdk';
@@ -13,9 +13,12 @@ const outcomes = ['accepted', 'rejected'] as const;
 type Outcome = typeof outcomes[number];
 type Decision = { outcome: Outcome; by: string; at: number };
 type Revision = { by: string; role: Member['kind']; body: string; at: number };
-type Entry = Revision & { id: string; editedBy?: string; editedAt?: number; history?: Revision[] };
+/** `request` and `turnId`: the follow-up this entry answered, and the turn that wrote it. */
+type Entry = Revision & { id: string; editedBy?: string; editedAt?: number; history?: Revision[]; request?: string; turnId?: string };
 type Card = {
   id: string; topicId: string; resource: ResourceRef; excerpt: string; entries: Entry[];
+  /** The follow-up requests sent from this card that someone still has to read. Never shown. */
+  asks?: string[];
 } & ({ kind: 'comment'; locator?: Locator } | { kind: 'review'; locator: Locator; decision?: Decision });
 
 const FILE = 'annotations.json';
@@ -32,6 +35,7 @@ const to = array({ type: 'string', member: true, description: '追问的成员' 
 const kind = { type: 'string', enum: [...kinds], description: 'comment：批注，默认。review：可接受或拒绝的审阅意见。' } satisfies Schema;
 const outcome = { type: 'string', enum: [...outcomes] } satisfies Schema;
 const body = { type: 'string', description: '条目正文' } as const;
+const request = { type: 'string', description: '写回追问时填追问消息里的 request；普通编辑不填' } as const;
 const json = (value: unknown) => JSON.stringify(value);
 const structural = (topic: Topic) => json([topic.parentId, topic.archivedAt, topic.deletedAt, topic.refs, topic.members, topic.defaultMember]);
 
@@ -58,21 +62,34 @@ const annotations: Plugin = {
     ctx.effect(entry.files('/annotations/ui/', fileURLToPath(new URL('./console', import.meta.url))));
     const books = new Map<string, Map<string, Card>>();
     const structures = new Map<string, string>();
-    const followups = annotationFollowups(ctx, (topicId, cardIds) => { if (topicId) publish(topicId, cardIds); });
-    /* Cards carry member ids only: the page names them from its own member list. */
-    const present = (topic: Topic, card: Card, candidates = followups.candidates(topic)) => {
+    const followups = annotationFollowups(ctx, (topicId, cardIds) => { if (topicId) publish(topicId, cardIds); }, {
+      read: (topicId, id) => books.get(topicId)?.get(id),
+      keepAsks: (topicId, id, asks) => {
+        const topic = topics.get(topicId), card = books.get(topicId)?.get(id);
+        if (!topic || topic.deletedAt !== null || !card) return;
+        const { asks: _asks, ...rest } = card;
+        change(topic, (asks.length ? { ...rest, asks } : rest) as Card);
+      },
+    });
+    /* Cards carry member ids only: the page names them from its own member list. A reader is pointed at a follow-up
+       request, and at the turn that answered it, only when they can open that request. */
+    const present = (topic: Topic, card: Card, viewer: string, candidates = followups.candidates(topic)) => {
       const view = works().open(topic, card.resource);
       const address = !view ? parseResource(card.resource) : undefined;
-      const delivery = followups.present(topic.id, card.id);
+      const { asks: _asks, ...shown } = card;
+      const delivery = followups.present(topic.id, card, viewer);
       const defaultId = followups.defaultTarget(card.entries, candidates);
+      const history = ctx.get('messages').forMember(viewer);
+      const entries = card.entries.map(({ request, turnId, ...entry }) =>
+        request && history.get(request) ? { ...entry, request, ...(turnId ? { turnId } : {}) } : entry);
       return {
-        ...card, available: !!view, title: view?.title ?? (address && address.kind !== 'work' ? basename(address.path) : card.resource),
+        ...shown, entries, available: !!view, title: view?.title ?? (address && address.kind !== 'work' ? basename(address.path) : card.resource),
         readOnly: topic.archivedAt !== null,
         followup: { options: candidates.options, ...(defaultId !== undefined ? { defaultId } : {}) },
         ...(delivery ? { delivery } : {}),
       };
     };
-    const listScope = (topicIds: string[], resource?: string) => topicIds.flatMap((id) => {
+    const listScope = (topicIds: string[], viewer: string, resource?: string) => topicIds.flatMap((id) => {
       const records = books.get(id);
       if (!records?.size) return [];
       const owner = topics.get(id);
@@ -80,15 +97,15 @@ const annotations: Plugin = {
       const candidates = followups.candidates(owner);
       return [...records.values()]
         .filter((card) => resource === undefined || card.resource === resource)
-        .map((card) => present(owner, card, candidates));
+        .map((card) => present(owner, card, viewer, candidates));
     }).sort((a, b) => b.entries[0]!.at - a.entries[0]!.at);
     const pushed = push.collection('annotations', {
-      list: () => (ctx.when('works') ? listScope(topics.all().filter((t) => t.deletedAt === null).map((t) => t.id)) : []),
+      list: () => (ctx.when('works') ? listScope(topics.all().filter((t) => t.deletedAt === null).map((t) => t.id), OWNER_ID) : []),
     });
     const publishUpsert = (topic: Topic | undefined, cards: Card[]) => {
       if (!topic || topic.deletedAt !== null || !cards.length || !ctx.when('works')) return;
       const candidates = followups.candidates(topic);
-      pushed.upsert(cards.map((card) => present(topic, card, candidates)));
+      pushed.upsert(cards.map((card) => present(topic, card, OWNER_ID, candidates)));
     };
     const publish = (topicId: string, cardIds?: string[]) => {
       if (!ctx.when('works')) return;
@@ -122,12 +139,22 @@ const annotations: Plugin = {
       }
       books.set(topic.id, cards);
     };
-    const change = (topic: Topic, card: Card, writer?: Member) => {
+    const change = (topic: Topic, card: Card) => {
       const next = new Map(cardsOf(topic)).set(card.id, card);
       save(topic, next);
-      if (writer) followups.wrote(card.id, writer);
+      followups.track(topic.id, card);
       publishUpsert(topic, [card]);
       return card;
+    };
+    /* A writeback that names a follow-up request is checked against it, saved with it, and then settles exactly it. */
+    const writeBack = (topic: Topic, card: Card, actor: Member, ask: string | undefined, write: (answer: Pick<Entry, 'request' | 'turnId'>) => Card) => {
+      if (ask === undefined) return change(topic, write({}));
+      const turnId = followups.claim(topic.id, card, actor.id, ask);
+      const saved = change(topic, write({ request: ask, turnId }));
+      const asks = followups.answered(topic.id, saved, actor.id, ask);
+      if (asks.length === (saved.asks?.length ?? 0)) return saved;
+      const { asks: _asks, ...rest } = saved;
+      return change(topic, asks.length ? { ...rest, asks } as Card : rest as Card);
     };
     const erase = (topic: Topic, id: string) => {
       const next = new Map(cardsOf(topic));
@@ -142,6 +169,7 @@ const annotations: Plugin = {
       if (existsSync(path)) {
         const cards = JSON.parse(readFileSync(path, 'utf8')) as Card[];
         books.set(topic.id, new Map(cards.map((card) => [card.id, card])));
+        for (const card of cards) followups.load(topic.id, card);
       }
     }
 
@@ -201,10 +229,12 @@ const annotations: Plugin = {
       return at;
     };
     const askFor = (topic: Topic, card: Card, actor: Member, to?: string[]) => {
-      const discussion = present(topic, card);
-      followups.ask(topic, discussion, actor, to);
-      return { ...discussion, delivery: followups.present(topic.id, card.id) };
+      let current = card;
+      const title = present(topic, card, actor.id).title;
+      followups.ask(topic, { ...card, title }, actor, to, (asks) => { current = change(topic, { ...card, asks }); });
+      return present(topic, current, actor.id);
     };
+    const viewerOf = (caller: { member?: Member }) => caller.member?.id ?? OWNER_ID;
     const section = { id, annotationId };
     const comment = { ...section, entryId };
     ctx.effect(entry.group('annotations', '产物与项目文件的笔记、批注和审阅意见。按所属主题读写。'));
@@ -216,20 +246,20 @@ const annotations: Plugin = {
         resource: resourceField,
       }, ['topicId']),
       http: ['GET', '/api/annotations'], topic: 'topicId', agent: true, text: ({ cards }) => json(cards),
-      run({ topicId, scope = 'topic', resource }: ListQuery) {
+      run({ topicId, scope = 'topic', resource }: ListQuery, caller) {
         const topic = need(topicId);
         const view = resource === undefined ? undefined : works().open(topic, resource);
         const document = view && { id: view.resource, label: view.title };
-        const cards = listScope(topics.scopeIds(topicId, scope), resource);
+        const cards = listScope(topics.scopeIds(topicId, scope), viewerOf(caller), resource);
         return { cards, document };
       },
     }));
     ctx.effect(entry.op({
       name: 'annotations.read', about: '按原批注编号读取卡片及全部条目。',
       input: object(section, ['id', 'annotationId']), http: ['GET', PATH + '/:annotationId'], topic: 'id', agent: true, text: json,
-      run({ id, annotationId }) {
+      run({ id, annotationId }, caller) {
         const topic = need(id);
-        return present(topic, read(topic, annotationId));
+        return present(topic, read(topic, annotationId), viewerOf(caller));
       },
     }));
     ctx.effect(entry.op({
@@ -252,18 +282,20 @@ const annotations: Plugin = {
           id: newId('ann'), topicId: id, resource: view.resource, ...source,
           excerpt: anchor ? (excerpt ?? anchor.text ?? '').slice(0, 600) : '',
           entries: [{ id: newId('ent'), by: actor.id, role: actor.kind, body: bodyText(body), at: Date.now() }],
-        }));
+        }), actor.id);
       },
     }));
     ctx.effect(entry.op({
-      name: 'annotations.append', about: '向批注卡追加一条。ask 为 true 时保存后追问成员。投递失败后可用 annotations.ask 重试。',
-      input: object({ ...section, body, ask: { type: 'boolean' }, to }, ['id', 'annotationId', 'body']),
+      name: 'annotations.append', about: '向批注卡追加一条。回答追问时带上追问里的 request。ask 为 true 时保存后追问成员。投递失败后可用 annotations.ask 重试。',
+      input: object({ ...section, body, request, ask: { type: 'boolean' }, to }, ['id', 'annotationId', 'body']),
       http: ['POST', PATH + '/:annotationId/entries'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
-      run({ id, annotationId, body, ask, to }, caller) {
+      run({ id, annotationId, body, request: answering, ask, to }, caller) {
         const topic = need(id, true), card = read(topic, annotationId), actor = caller.member ?? members.people()[0]!;
-        const item = { id: newId('ent'), by: actor.id, role: actor.kind, body: bodyText(body), at: Date.now() };
-        const updated = change(topic, { ...card, entries: [...card.entries, item] }, actor);
-        return ask ? askFor(topic, updated, actor, to) : present(topic, updated);
+        const text = bodyText(body);
+        const updated = writeBack(topic, card, actor, answering, (answer) => ({
+          ...card, entries: [...card.entries, { id: newId('ent'), by: actor.id, role: actor.kind, body: text, at: Date.now(), ...answer }],
+        }));
+        return ask ? askFor(topic, updated, actor, to) : present(topic, updated, actor.id);
       },
     }));
     ctx.effect(entry.op({
@@ -276,22 +308,23 @@ const annotations: Plugin = {
       },
     }));
     ctx.effect(entry.op({
-      name: 'annotations.edit_entry', about: '订正一条批注正文，并保留改前的版本。',
-      input: object({ ...comment, body }, ['id', 'annotationId', 'entryId', 'body']),
+      name: 'annotations.edit_entry', about: '订正一条批注正文，并保留改前的版本。以订正回答追问时带上追问里的 request。',
+      input: object({ ...comment, body, request }, ['id', 'annotationId', 'entryId', 'body']),
       http: ['PATCH', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
-      run({ id, annotationId, entryId, body }, caller) {
+      run({ id, annotationId, entryId, body, request: answering }, caller) {
         const topic = need(id, true), card = read(topic, annotationId), at = entryAt(card, entryId);
         const one = card.entries[at]!, updated = bodyText(body);
-        if (updated === one.body) return present(topic, card);
         const actor = caller.member ?? members.people()[0]!;
+        if (updated === one.body && answering === undefined) return present(topic, card, actor.id);
         const prior: Revision = {
           body: one.body, by: one.editedBy ?? one.by, at: one.editedAt ?? one.at,
           role: one.editedBy ? members.get(one.editedBy)?.kind ?? 'agent' : one.role,
         };
-        const entries = card.entries.with(at, {
-          ...one, body: updated, editedBy: actor.id, editedAt: Date.now(), history: [...(one.history ?? []), prior],
-        });
-        return present(topic, change(topic, { ...card, entries }, actor));
+        return present(topic, writeBack(topic, card, actor, answering, (answer) => ({
+          ...card, entries: card.entries.with(at, {
+            ...one, body: updated, editedBy: actor.id, editedAt: Date.now(), history: [...(one.history ?? []), prior], ...answer,
+          }),
+        })), actor.id);
       },
     }));
     ctx.effect(entry.op({
@@ -315,10 +348,10 @@ const annotations: Plugin = {
         if (card.kind !== 'review') throw new HttpError(400, '只有审阅意见可以接受或拒绝');
         if (card.decision) {
           if (card.decision.outcome !== outcome) throw new HttpError(409, '这条审阅意见已有决定');
-          return present(topic, card);
+          return present(topic, card, viewerOf(caller));
         }
         const actor = caller.member ?? members.people()[0]!;
-        return present(topic, change(topic, { ...card, decision: { outcome, by: actor.id, at: Date.now() } }));
+        return present(topic, change(topic, { ...card, decision: { outcome, by: actor.id, at: Date.now() } }), actor.id);
       },
     }));
     ctx.effect(entry.op({

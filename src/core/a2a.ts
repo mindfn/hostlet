@@ -4,7 +4,7 @@ import type { Plugin } from '../runtime/runtime.ts';
 import { address } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
-import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord } from './a2a-types.ts';
+import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord, TurnRef } from './a2a-types.ts';
 import { briefSteps, turnPreview } from './a2a-types.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HttpError } from './entry.ts';
@@ -46,7 +46,6 @@ export const a2aPlugin: Plugin = {
     const members = ctx.get('members');
     const topics = ctx.get('topics');
     const messages = ctx.get('messages');
-    const instances = ctx.get('instances');
     const push = ctx.get('push');
     for (const declaration of [
       { key: 'chat.floorFoldAt', kind: 'number' as const, default: 3, minimum: 1, maximum: 100, unit: 'items' as const, presets: [1, 3, 4, 6, 8, 10, 15, 20], section: 'general', label: { default: '楼内回复折叠条数', translations: { zh: '楼内回复折叠条数', en: 'Fold floors at' } }, description: { default: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', translations: { zh: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', en: 'When a topic opens, a floor with at least this many replies starts folded (manual expand/collapse stays in memory for the current visit and resets when switching topics or refreshing). Replies that arrive while you are reading never fold it.' } } },
@@ -78,6 +77,26 @@ export const a2aPlugin: Plugin = {
     delivery.start(interruptedTurns);
     kernel.start();
 
+    /* Which of these turns a member cannot see: one with a stored reply goes by the reply's audience, one without by
+       the audience of everything it was handed (and with nothing handed, nobody's). Routes are read in batches. */
+    const hiddenFrom = (memberId: string) => (turns: TurnRef[]): Set<string> => {
+      const hidden = new Set<string>();
+      const replies = messages.unseen(turns.map(({ replyId }) => replyId), memberId);
+      const orphans = turns.filter(({ id, replyId }) => {
+        const unseen = replies.get(replyId);
+        if (unseen === 'hidden') hidden.add(id);
+        return unseen === 'missing';
+      });
+      if (!orphans.length) return hidden;
+      const handed = kernel.turnInputs(orphans.filter(({ inputs }) => !inputs).map(({ id }) => id));
+      const inputsOf = (turn: TurnRef) => turn.inputs ?? handed.get(turn.id) ?? [];
+      const sources = messages.unseen([...new Set(orphans.flatMap(inputsOf))], memberId);
+      for (const turn of orphans) {
+        const inputs = inputsOf(turn);
+        if (!inputs.length || inputs.some((id) => sources.has(id))) hidden.add(turn.id);
+      }
+      return hidden;
+    };
     const a2a: A2A = {
       blockedHandoffs: delivery.handoffs.blockedHandoffs,
       claimBlockedHandoff: delivery.handoffs.claimBlockedHandoff,
@@ -87,12 +106,20 @@ export const a2aPlugin: Plugin = {
       recentContacts: delivery.recentContacts,
       pending: delivery.pending,
       turnSummaries: kernel.turnSummaries,
-      participantTurnHistory: kernel.participantTurnHistory,
+      participantTurnHistory: (topicId, opts) => kernel.participantTurnHistory(topicId, {
+        ...opts, ...(opts?.viewer === undefined ? {} : { hidden: hiddenFrom(opts.viewer) }),
+      }),
+      failedAttempt: (topicId, memberId, messageId) => kernel.failedAttempt(topicId, memberId, messageId),
       settledUsage: kernel.settledUsage,
       usageBatches: kernel.usageBatches,
       lastModel: kernel.lastModel,
       turnModel: kernel.turnModel,
-      live: kernel.live,
+      live: (topicId, opts) => {
+        const all = kernel.live(topicId);
+        if (opts?.viewer === undefined) return all;
+        const history = messages.forMember(opts.viewer);
+        return all.filter(({ messageId }) => history.get(messageId));
+      },
       appendNote: (turn, text) => kernel.appendNote(turn, text),
       reserveFollowUp: (turn, text) => kernel.reserveFollowUp(turn, text),
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
@@ -131,34 +158,30 @@ export const a2aPlugin: Plugin = {
         people.add(memberId);
         active.set(topicId, people);
       };
-      for (const turn of kernel.runningValues()) add(turn);
-      for (const instance of instances.list()) if (instance.busy) add(instance);
+      const owner = messages.forMember(OWNER_ID);
+      for (const turn of kernel.runningValues()) if (owner.get(turn.messageId)) add(turn);
       return new Map([...active].map(([id, people]) => [id, [...people].sort()]));
     }));
     const statusRunning = (id: string) => topics.status.refresh('running', id);
     ctx.on('turn.started', ({ turn }) => statusRunning(turn.topicId));
     ctx.on('turn.ended', ({ turn }) => statusRunning(turn.topicId));
-    ctx.on('instances.busy_changed', ({ topicId }) => statusRunning(topicId));
     ctx.provide('a2a', a2a);
 
     // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
     // Only a source that can still be opened is an address; a deleted one leaves the turn without one.
     const anchorOf = (turn: TurnRecord) => messages.storedRouting(turn.replyId) ? {}
       : { anchor: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []].find((id) => messages.stored(id)) ?? null };
-    const canSee = (id: string, memberId: string) => {
-      const routing = messages.storedRouting(id);
-      return !!routing && visibleTo(routing.visibility, memberId);
-    };
-    const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => messages.storedRouting(turn.replyId) ? canSee(turn.replyId, memberId)
-        : !!turn.trace && [...turn.trace.read, ...turn.trace.delivered].length > 0
-          && [...turn.trace.read, ...turn.trace.delivered].every((id) => canSee(id, memberId)))
-      .map((turn) => {
+    const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => {
+      const hidden = hiddenFrom(memberId)(turns.map((turn) => ({
+        id: turn.id, replyId: turn.replyId, inputs: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []],
+      })));
+      return turns.filter((turn) => !hidden.has(turn.id)).map((turn) => {
         const anchor = anchorOf(turn);
         if (summary) return { ...turnPreview(turn), ...anchor };
         const { trace, ...record } = turn;
         return { ...record, ...anchor };
       });
+    };
     const entry = ctx.get('entry');
     ctx.effect(entry.group('channel', '主题的消息、回合、草稿、收件箱和通知'));
     const topicId = { type: 'string', description: '主题编号' } as const;
@@ -198,10 +221,6 @@ export const a2aPlugin: Plugin = {
       },
     }));
     /* What channel.state shows a viewer, part by part: the running turns and the unread messages they can see. */
-    const visibleLive = (topicId: string, viewerId: string) => {
-      const history = messages.forMember(viewerId);
-      return a2a.live(topicId).filter(({ messageId }) => history.get(messageId));
-    };
     const visibleUnread = (topicId: string, viewerId: string) => {
       const history = messages.forMember(viewerId);
       return a2a.unread(topicId).filter(({ messageId }) => history.get(messageId));
@@ -215,7 +234,7 @@ export const a2aPlugin: Plugin = {
     const pushed = [
       push.scoped('channel.unread', { list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
       push.scoped('channel.retries', { list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
-      push.scoped('channel.live', { list: (topicId) => visibleLive(topicId, OWNER_ID).map(cursorsOf) }),
+      push.scoped('channel.live', { list: (topicId) => a2a.live(topicId, { viewer: OWNER_ID }).map(cursorsOf) }),
     ];
     const touched = new Set<string>();
     let flushing = false, active = true;
@@ -252,7 +271,7 @@ export const a2aPlugin: Plugin = {
         const memberId = caller.member?.id ?? OWNER_ID;
         const history = messages.forMember(memberId);
         return {
-          live: withDeletedRefs(messages, visibleLive(topic.id, memberId)),
+          live: withDeletedRefs(messages, a2a.live(topic.id, { viewer: memberId })),
           unread: visibleUnread(topic.id, memberId),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {

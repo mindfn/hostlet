@@ -268,7 +268,7 @@ export const messageSchema = object({
   id: stringValue, topicId: stringValue, seq: { type: ['integer', 'null'] },
   from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, floorEarlier: countValue, threadable: booleanValue, attachments: strings,
   content: stringValue, parts: partsSchema, steps: stepsSchema,
-  visibility: { oneOf: [{ type: 'string', enum: ['all', 'shadow'] }, strings] },
+  visibility: { oneOf: [{ type: 'string', enum: ['all'] }, strings] },
   status: { type: ['string', 'null'], enum: [...messageStatusSchema.enum, null] },
   turnId: nullableString, retryOf: nullableString, note: nullableString, terminal: replyTerminalSchema, read: strings, createdAt: numberValue,
   deletedAt: numberValue, deletedBy: stringValue,

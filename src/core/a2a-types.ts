@@ -217,6 +217,9 @@ export interface ParticipantSessionTurns {
   lastAt: number;
 }
 
+/** A turn as the visibility rule reads it: its reply, and (when it has none stored) what it was handed. */
+export interface TurnRef { id: string; replyId: string; inputs?: string[] }
+
 export interface ParticipantTurnHistory {
   memberId: string;
   latest: TurnSummary;
@@ -259,14 +262,18 @@ export interface A2A extends HandoffConsumer {
   /** Channel browsing counts since the viewer's cursor, independent of addressed receipts. */
   unreadCount(topicId: string, memberId: string): number;
   unreadCounts(memberId: string): Map<string, number>;
-  live(topicId: string): LiveTurn[];
+  /** Running turns; with a viewer, only those whose reply the viewer can see (what every view of "at work" shows them). */
+  live(topicId: string, opts?: { viewer?: string }): LiveTurn[];
   /** Per-attempt facts, newest first, without prompt text or trace payloads. */
   turnSummaries(topicId: string): Iterable<{ memberId: string; turn: TurnSummary; usage: Usage | null }>;
   /** Aggregated per-member session counts, latest turn and latest usage for the active session. */
   participantTurnHistory(
     topicId: string,
-    opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string> },
+    /** With a viewer, only the turns that viewer can see, by the same rule as the turn history. */
+    opts?: { currentSessions?: ReadonlyMap<string, string | null>; liveTurns?: ReadonlyMap<string, string>; viewer?: string },
   ): ParticipantTurnHistory[];
+  /** The last attempt this member was handed the input in, when that attempt failed or was canceled: retry it there. */
+  failedAttempt(topicId: string, memberId: string, messageId: string): TurnSummary | undefined;
   /** One final bill per ended attempt in the half-open interval, without content or trace payloads. */
   settledUsage(from: number, until: number): Iterable<SettledUsage>;
   /** Narrow, cooperative batches from a single read snapshot; no diagnostic metadata. */
