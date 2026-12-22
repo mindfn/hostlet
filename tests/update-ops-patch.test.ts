@@ -7,7 +7,7 @@ import { prepareInputs } from '../src/core/approval-inputs.ts';
 import { check, memberInput, object, openapi, type Schema } from '../src/core/ops.ts';
 import type { Events } from '../src/runtime/runtime.ts';
 import type { Card, Member } from '../src/core/types.ts';
-import { testHost, until } from './helpers.ts';
+import { runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -24,7 +24,7 @@ const blackPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAA
 const pluginMembersFixture = fileURLToPath(new URL('./fixtures/plugin-members', import.meta.url));
 
 async function hostlet(t: T, topicId: string, memberId: string) {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member: t.members.get(memberId)! });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   return async (name: string, args: unknown = {}) => {
     const res = await fetch(url!, {

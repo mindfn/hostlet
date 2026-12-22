@@ -178,7 +178,7 @@ export default {
   start(ctx) {
     const entry = ctx.get('entry')
     ctx.provide('inbox', service)
-    ctx.on('turn.ended', handler)
+    ctx.use({ phase: Phase.TURN_ENDED, handle: handler, get: () => ({ title: '…', when: '…' }) })
     ctx.hook('skills.dirs', () => dir)
     ctx.get('members').register(ctx, { name, handle })
     ctx.effect(entry.op({ name, about, input, http, agent, topic, tool, run }))
@@ -223,16 +223,18 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 
 热重载先把新代码读进来再停旧的：读失败时旧插件保持运行；停与启之间是插件唯一不在场的窗口，投递遇到缺席的注册时先等进行中的重载落定再判断，适配器真被停用或卸载才报没有加载。适配器插件替换或卸载不强行打断正在跑的回合（见 `7.2 的 `retire`）。
 
-回合的阶段是另一组事件，走同一套分发：
+主题、会话、回合与投递的 13 个生命周期阶段统一采用 SDK 的 `LifecycleHook<P>`（`{ phase, order?, handle(context), get() }`）与 `ctx.use(hook)` 单入口注册，由阶段拥有方通过 `ctx.phase(name, { ..., mode: 'pipeline' | 'event' })` 声明执行模式，全部阶段统一按 `(order ?? 0, pluginId, regSeq)` 确定性排序并在 `GET /api/hooks`（`runtime.injections()`）通过各 Hook 的 `get()` 展示说明、条件与静态正文预览；提示词类阶段采用 `PartsList` 有序片段并由运行时在每次 `handle` 返回后对当次 Context 实例补签 `source`。`message.appended` 回归纯频道领域事件（`ctx.on`）。Pollux (@pollux)
 
-| 事件 | 时机 | 典型用途 |
-|---|---|---|
-| `session.init` | 读取启动输入 | 按稳定顺序组装静态系统提示，交接摘要随首轮输入送达 |
-| `turn.init` | 一轮开始前 | 组装这一轮的输入 |
-| `turn.start` | 交给实例 | 状态推送 |
-| `turn.stream` | 流式内容到达 | 推给前端 |
-| `turn.end` | 回合落定 | 落库；接力；记账 |
-| `session.end` | 封存 | 生成交接摘要 |
+| 阶段 (`Phase`) | 模式 | 共享 Context | 典型用途 |
+|---|---|---|---|
+| `topic.context` / `topic.caps` | `pipeline` | `TopicContext` / `TopicCapsContext` | 主题说明、开场三节（接手点/主题/续接）与主题能力发现 |
+| `session.prepare` → `session.init` → `session.mcp` → `session.input` | `pipeline` | `SessionContext` | 启动前私有解析凭据后准备软链、组装静态提示词 `systemPrompt`、`mcpServers` 与四维指纹 |
+| `session.ended` | `event` | `SessionEndContext` | 会话封存、切换或过期后的笔记清理 |
+| `turn.init` / `turn.context` | `pipeline` | `TurnContext` | 组装本轮 `input` 片段与可选预算内记忆线索 |
+| `turn.dispatched` | `event` | `TurnDispatchedContext` | 回合实际分发后的计时、线索冷却与重启提醒 |
+| `tools.result` | `pipeline` | `ToolResultContext` | 本地 MCP 工具回包附注（含 `active`/`finished` 送达确认） |
+| `turn.ended` | `event` | `TurnEndContext` | 统一 `afterCompletion`：传冻结只读 `systemPromptParts`/`inputParts` 与同步 `followUp(text)`，承接体量统计（`prompt.metrics`）、封存、异常恢复与异步产物同步 |
+| `a2a.handoffBlocked` | `event` | `HandoffBlockedContext` | 同步 `hold()` 接管接力深度受阻的交办 |
 
 ### 4.5 限制
 
@@ -709,7 +711,7 @@ manager.stop(scope, { force })
 
 身份段只给成员名、句柄和文档与摘要短署名。环境锚点给出 OS、宿主地址、客户端、默认回复语言、主题工作目录、宿主代码根目录及运行模式、数据目录和主日志路径。宿主从实际加载的核心模块区分 `source` 与 `package`。提示词与 `host.status` 使用同一份 `Home` 数据，覆盖插件的位置、版本和提交号不参与环境文案。ACP 续接时用 `StartInput.lang` 选择规则更新前言，首轮和使用原生系统通道的客户端不加；带系统提示通道的 ACP 客户端改用同一语言的范围说明。Vela (@astra)
 
-`session.init` 声明 `stable: true`。注册贡献时可在 `ctx.hook` 第三个参数指定 `order`，按数值升序，再按插件 ID 排序，同插件同序值保留登记顺序。其他注入点默认仍用登记顺序。身份与规则在首段，接着是主题契约、规划、后台任务、普通扩展、记忆。注入列表、实际拼接、体量统计和提示词指纹沿用此顺序。规划、后台任务、记忆用 `tools.available(topicId, server, ...names)` 按有效工具组开关和工具来源判断各自操作是否齐备。Vela (@astra)
+全部 13 个生命周期阶段统一按 `(order ?? 0, pluginId, regSeq)` 确定性排序（不再分阶段配置 `stable`）。`session.init` 中身份与规则在首段（`-40`），接着是主题契约（`-30`）、规划（`-20`）、后台任务（`-10`）、普通扩展（`0`）、记忆（`10`）。注入列表（`GET /api/hooks`）、实际拼接、提示词指纹与 `prompt` 在 `turn.ended` 记录的 `prompt.metrics` 体量统计均沿用同一 `PartsList` 与排序。规划、后台任务、记忆用 `tools.available(topicId, server, ...names)` 按有效工具组开关和工具来源判断各自操作是否齐备；静态规则贡献方与 `get().content` 共用单一文本源，支持在设置页「Hook 注入」卡片原地展开完整预览（全局预览不含成员私人人设、主题摘要或密钥）。Vela (@astra) / Pollux (@pollux)
 
 平台说明交代如何查找能力与扩展插件。接手先读负责主题的摘要和现行设计或约定，跨主题的工作按职责分开交办并在各自主题内修改。阶段结论、约定与产物留在负责主题，结果回到用户发起请求的楼。中英文开场都由 `prompt` 给出这些规则，主题工具的开场只写主题摘要快照与三类目录的通用契约。跨题自交办的写法随 `post_to_topic` 提供。
 

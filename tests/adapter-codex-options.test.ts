@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import type { Member } from '../src/core/types.ts';
 import { codexAdapter, codexAdapterPlugin } from '../src/plugins/adapter-codex/index.ts';
-import { testDirectory, testHost, until } from './helpers.ts';
+import { runSessionInit, testDirectory, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 const script = fileURLToPath(new URL('./fake-codex-options.ts', import.meta.url));
@@ -140,7 +140,7 @@ test('Codex replaces the Hostlet instructions in the original thread only on a p
     'thread/start', 'turn/start', 'thread/resume', 'thread/inject_items', 'turn/start',
     'turn/start', 'thread/resume', 'turn/start',
   ]);
-  const prompt = (await host.host.runtime.serial('session.init', { topicId: topic.id, member })).join('\n\n');
+  const prompt = (await runSessionInit(host.host.runtime, { topicId: topic.id, member })).systemPrompt.join('\n\n');
   const { threadId, items } = trace[3].params;
   assert.equal(threadId, session);
   assert.equal(items.length, 1);
@@ -162,7 +162,7 @@ test('upgrading Codex refreshes an existing thread whose fingerprint already con
     ...codexAdapterPlugin,
     start(ctx) { ctx.implement('adapter', { name: 'codex', adapter: codexAdapter }); },
   });
-  const prompt = (await runtime.serial('session.init', { topicId: topic.id, member })).join('\n\n');
+  const prompt = (await runSessionInit(runtime, { topicId: topic.id, member })).systemPrompt.join('\n\n');
   const session = await sendTurn(host, topic.id, member);
   await runtime.unload(codexAdapterPlugin.name);
   await runtime.load(codexAdapterPlugin);
@@ -172,7 +172,7 @@ test('upgrading Codex refreshes an existing thread whose fingerprint already con
   assert.deepEqual(trace.map((row) => row.method), [
     'thread/start', 'turn/start', 'thread/resume', 'thread/inject_items', 'turn/start', 'turn/start',
   ]);
-  assert.equal((await runtime.serial('session.init', { topicId: topic.id, member })).join('\n\n'), prompt);
+  assert.equal((await runSessionInit(runtime, { topicId: topic.id, member })).systemPrompt.join('\n\n'), prompt);
   assert.ok(trace[3].params.items[0].content[0].text.endsWith('\n\n' + prompt));
 });
 

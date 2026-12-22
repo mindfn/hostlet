@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { removePathSync } from '#platform';
 import type { Ctx } from '../runtime/runtime.ts';
+import { EMPTY_PARTS, Phase, type PromptPart } from '../sdk/hooks.ts';
 import { deliveryWindow } from './a2a-window.ts';
 import { deliveryWaits } from './a2a-waits.ts';
 import { address } from './address.ts';
@@ -24,9 +25,9 @@ import type { TurnKernel } from './a2a-kernel.ts';
 import type {
   A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
   PreparedInput, PriorAttempt, QueuedRetry, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
-  TurnInit, TurnKernelHooks, TurnRecord, Unread,
+  TurnContextInput, TurnKernelHooks, TurnRecord, Unread,
 } from './a2a-types.ts';
-import { floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
+import { createTurnContext, floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
 
 export type DeliveryModule = ReturnType<typeof createDeliveryModule>;
 
@@ -258,14 +259,23 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return { ...route, to };
   };
 
-  const compose = async (init: TurnInit): Promise<string> => {
-    const pieces = await ctx.runtime.serial('turn.init', init);
-    if (pieces.length) return pieces.join('\n\n');
-    return [init.note, ...init.messages.map((m) => withExcerpts(m, m.content))].filter(Boolean).join('\n\n');
+  const compose = async (init: TurnContextInput): Promise<{ text: string; parts: readonly PromptPart[] }> => {
+    const topic = init.topic ?? topics.get(init.topicId);
+    if (topic) {
+      const turnCtx = createTurnContext({ ...init, topic });
+      await ctx.runtime.runPipeline(Phase.TURN_INIT, turnCtx);
+      if (!turnCtx.input.isEmpty) {
+        return { text: turnCtx.input.join('\n\n'), parts: turnCtx.input.snapshot() };
+      }
+    }
+    return {
+      text: [init.note, ...init.messages.map((m) => withExcerpts(m, m.content))].filter(Boolean).join('\n\n'),
+      parts: EMPTY_PARTS,
+    };
   };
   let deletionVersion = 0;
   /** A prompt assembled before a deletion may still be waiting for a hook or for the client to start. */
-  const prepareInput = (init: Omit<TurnInit, 'addressed'>, addressed: Message[]) => {
+  const prepareInput = (init: Omit<TurnContextInput, 'addressed'>, addressed: Message[]) => {
     const ids = new Set(addressed.map((m) => m.id));
     for (const m of init.messages) {
       ids.add(m.id);
@@ -274,7 +284,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     }
     if (init.reply?.thread) ids.add(init.reply.thread);
     const peers = () => {
-      const running: NonNullable<TurnInit['running']> = [];
+      const running: Pick<LiveTurn, 'memberId' | 'replyTo'>[] = [];
       const allowed = (id: string) => {
         const m = messages.stored(id);
         return m && visibleInTurn(m.visibility, init.member.id, init.reply?.visibility);
@@ -309,12 +319,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
           input = undefined;
           return;
         }
-        const text = await compose({
+        const composed = await compose({
           ...init, running, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible).map(render),
           addressed: delivered.map((m) => m.id),
         });
         const attachmentPaths = delivered.filter((m) => deliveryVisible(m, init.member.id)).flatMap((m) => m.attachments);
-        input = { text, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
+        input = { text: composed.text, parts: composed.parts, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
       }
     };
   };
@@ -564,9 +574,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const changed = instances.session(topicId, member.id) !== sessionId || instances.opening(topicId, member.id) !== opening;
       if (mode === 'continue' && !changed) {
         const note = instruction('，请接着刚才中断的地方继续完成，不要重复已经完成的部分。');
-        const text = refreshed ? await compose({ topicId, turnId: live.turnId, member, messages: [], addressed: [], opening: false, append: false,
-          reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) }, note, refreshed }) : note;
-        return { text };
+        if (!refreshed) return { text: note, parts: EMPTY_PARTS };
+        const composed = await compose({ topicId, turnId: live.turnId, member, messages: [], addressed: [], opening: false, append: false,
+          reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) }, note, refreshed });
+        return { text: composed.text, parts: composed.parts };
       }
       const sceneNeeded = opening || changed;
       if (!prepare || withScene !== sceneNeeded) {
@@ -1027,6 +1038,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (outcome !== 'completed') for (const id of live.unclaimed) failed.add(id);
       if (failed.size) stalled.set(pair, failed);
       else stalled.delete(pair);
+    },
+    onTurnEnded(turn) {
+      waits.schedule(turn.topicId);
+      handoffs.schedule();
     },
     isHeld: () => held,
     canAcceptSelfTurn: (topicId, memberId) => canWake(topicId) && !held && !interrupted.has(key(topicId, memberId)),

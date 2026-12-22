@@ -16,8 +16,9 @@ import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../src/sdk/capability-groups.ts';
 import { topicOwnership } from '../src/core/topics.ts';
 import { Runtime, type Events, type Plugin } from '../src/runtime/runtime.ts';
+import { Phase, promptFingerprintRuns } from '../src/sdk/hooks.ts';
 import { assertPrivateFile } from './file-permissions.ts';
-import { mention, plainFetch, tarArchive, testDirectory, testHost, until } from './helpers.ts';
+import { mention, plainFetch, runSessionInit, runSessionMcp, tarArchive, testDirectory, testHost, until } from './helpers.ts';
 
 function nextReload(runtime: { _listen(key: string, fn: (payload: unknown) => unknown): () => void }, id: string): Promise<void> {
   return new Promise((resolve) => {
@@ -101,7 +102,7 @@ test('a plugin switched off at run time takes its tools with it, stays off after
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const servers = async () => (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat().map((s) => s.name).sort();
+  const servers = async () => (await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann })).map((s) => s.name).sort();
   const hostletTools = () => t.host.runtime.get('tools').servers().find((s) => s.server === 'hostlet')?.tools.map((x) => x.name) ?? [];
   const post = (path: string, body: object) => fetch(`${t.host.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -480,11 +481,14 @@ test('a dispatch that looked up the adapter before the reload still waits for it
     await runtime.load({
       name: 'prepared-input-barrier',
       start(ctx) {
-        ctx.hook('session.init', async ({ member: inputMember }) => {
-          if (inputMember.id !== member.id) return;
-          preparing.resolve();
-          await allowPreparation.promise;
-          return undefined;
+        ctx.use({
+          phase: Phase.SESSION_INIT,
+          async handle({ member: inputMember }) {
+            if (inputMember.id !== member.id) return;
+            preparing.resolve();
+            await allowPreparation.promise;
+          },
+          get: () => ({ title: 'test prepared input barrier' }),
         });
       },
     });
@@ -584,11 +588,14 @@ test('a registration withdrawn while it judged a change does not end the session
     await runtime.load({
       name: 'polarity-input-barrier',
       start(ctx) {
-        ctx.hook('session.init', async ({ member: inputMember }) => {
-          if (inputMember.id !== member.id) return;
-          preparing.resolve();
-          await allowPreparation.promise;
-          return undefined;
+        ctx.use({
+          phase: Phase.SESSION_INIT,
+          async handle({ member: inputMember }) {
+            if (inputMember.id !== member.id) return;
+            preparing.resolve();
+            await allowPreparation.promise;
+          },
+          get: () => ({ title: 'test polarity input barrier' }),
         });
       },
     });
@@ -775,7 +782,7 @@ test('sealing on request: the session is closed quietly and the next one opens w
   assert.equal(t.instances.session(topic.id, ann.id), undefined);
   assert.equal(t.history(topic.id).length, 2, 'sealing adds nothing to public history');
   assert.equal(t.instances.list().length, 0);
-  const told = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
+  const told = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n');
   assert.match(told, /你是 Hostlet 成员 Ann \(@ann\)。文档与摘要短署名是「Ann \(@ann\)」。/, 'the member receives its identity and short signature');
   assert.doesNotMatch(told, /各主题中使用同一个成员身份/, 'redundant cross-topic identity wording is removed');
   assert.doesNotMatch(told, /post_to_topic 写成交办/, 'self-handoff details belong in the tool description');
@@ -816,8 +823,8 @@ test('the shared rules editor reads the file verbatim and session prompts keep t
   const padded = '\n \t\n' + text + ' \t\n\n';
   const topic = t.topics.create({ title: 'Rules editor' });
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const opening = async () => (await t.host.runtime.serial('session.init', { topicId: topic.id, member }))
-    .find((part) => part?.includes(text));
+  const opening = async () => promptFingerprintRuns((await runSessionInit(t.host.runtime, { topicId: topic.id, member })).systemPrompt.snapshot())
+    .map(([, value]) => value).find((part) => part.includes(text));
   writeFileSync(file, text);
   const expectedPrompt = await opening();
   assert.ok(expectedPrompt?.endsWith(text));
@@ -1014,7 +1021,7 @@ test('an installed manifest-free plugin rereads its entry when switched back on;
 
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const servers = async () => (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat().map((s) => s.name);
+  const servers = async () => (await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann })).map((s) => s.name);
   await turn('tools', 'disable');
   assert.deepEqual(await servers(), [], 'the plugins that need it stopped with it');
   await turn('tools', 'enable');

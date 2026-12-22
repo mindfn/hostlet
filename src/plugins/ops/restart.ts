@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, readJson, removePathSync, startChild, topicLink, writeJson,
+  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Ctx, RestartAsker as Asker,
@@ -569,12 +569,26 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   };
   const refreshTurns = async () => { if (queue) await look(queue); };
   ctx.on('turn.started', refreshTurns);
-  ctx.on('turn.ended', refreshTurns);
-  ctx.on('turn.dispatched', ({ topicId, memberId, turnId }) => {
-    const q = queue;
-    if (!q || q.going || q.refused || q.stage.phase !== 'holding' || !a2a.held()) return;
-    const turn = a2a.live(topicId).find((item) => item.turnId === turnId && item.memberId === memberId);
-    if (turn && askToWrapUp(q, [{ text: '', turn }])) return look(q);
+  ctx.use({
+    phase: HookPhase.TURN_ENDED,
+    handle() { return refreshTurns(); },
+    get: () => ({
+      title: '推进排队中的宿主重启检查，回合清空后放行重启',
+      when: '存在等待中的宿主重启队列时',
+    }),
+  });
+  ctx.use({
+    phase: HookPhase.TURN_DISPATCHED,
+    handle({ topicId, memberId, turnId }) {
+      const q = queue;
+      if (!q || q.going || q.refused || q.stage.phase !== 'holding' || !a2a.held()) return;
+      const turn = a2a.live(topicId).find((item) => item.turnId === turnId && item.memberId === memberId);
+      if (turn && askToWrapUp(q, [{ text: '', turn }])) return look(q).then(() => undefined);
+    },
+    get: () => ({
+      title: '重启等待收尾期间，向新分发的回合发出收尾提醒',
+      when: '宿主处于重启收尾等待阶段时',
+    }),
   });
 
   let polling = false;

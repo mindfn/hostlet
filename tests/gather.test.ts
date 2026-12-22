@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { setImmediate as turnOfLoop } from 'node:timers/promises';
 import type { Adapter, InstanceContext, Member, Message, TurnInput } from '../src/core/types.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
-import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { onPhase, runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 const owner = { kind: 'member', id: 'owner' } as const;
 const from = (member: Member) => ({ kind: 'member' as const, id: member.id });
@@ -70,7 +71,7 @@ async function fixture(home = testDirectory('gather-')) {
     topicId: topic.id, from: owner, targets: [], content, ...input,
   }).message;
   const call = async (member: Member, name: string, args: unknown) => {
-    const server = (await runtime.serial('session.mcp', { topicId: topic.id, member })).flat().find(({ name }) => name === 'hostlet');
+    const server = (await runSessionMcp(runtime, { topicId: topic.id, member })).find(({ name }) => name === 'hostlet');
     assert.ok(server?.url);
     const response = await fetch(server.url, {
       method: 'POST', headers: { 'content-type': 'application/json', ...server.headers },
@@ -203,9 +204,8 @@ test('recovery abandonment is durable and the canceled attempt waits for its res
   const [b, c] = await Promise.all([f.next(f.b), f.next(f.c)]);
   const abandoned: Events['recovery.gaveUp'][] = [];
   f.runtime._listen('recovery.gaveUp', (event) => { abandoned.push(event as Events['recovery.gaveUp']); });
-  f.runtime._listen('turn.ended', (event) => {
-    const { turn } = event as Events['turn.ended'];
-    if (turn.id === c.input.turnId) assert.equal(f.lab.a2a.reserveFollowUp(turn, 'cleanup only'), true);
+  onPhase(f.lab.pluginContext, Phase.TURN_ENDED, (event) => {
+    if (event.turn.id === c.input.turnId) assert.equal(event.followUp('cleanup only'), true);
   });
   b.finish(undefined, 'failed');
   c.finish(undefined, 'canceled');

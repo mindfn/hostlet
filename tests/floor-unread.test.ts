@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import type { Member } from '../src/core/types.ts';
-import { mention, registerTestNotifier, testHost, until } from './helpers.ts';
+import { mention, registerTestNotifier, runSessionMcp, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 
@@ -18,7 +18,7 @@ const inputOf = (t: Host, topicId: string, memberId: string, index = -1) => {
 /** Call the MCP address the host would hand to this member's CLI. */
 async function mcp(t: Host, topicId: string, memberId: string) {
   const member = t.members.get(memberId)!;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const call = async (server: string, method: string, params: unknown = {}) => {
     const { url, headers } = servers.find((s) => s.name === server)!;
     const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });

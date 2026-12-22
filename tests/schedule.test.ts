@@ -13,7 +13,7 @@ import {
 } from '../src/plugins/schedule/notify.ts';
 import { between, describe, lastDue, nextAfter, readWhen } from '../src/plugins/schedule/when.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { mention, pauseTurnInput, testHost, until } from './helpers.ts';
+import { mention, pauseTurnInput, runSessionMcp, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type RunView = Run & { outcome: string; late: boolean };
@@ -42,7 +42,7 @@ async function create(t: Host, fields: object, when = nextHour()): Promise<Task>
 }
 
 async function wake(t: Host, topicId: string, memberId: string, minutes: number) {
-  const [server] = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat().filter((one) => one.name === 'hostlet');
+  const [server] = (await runSessionMcp(t.host.runtime, { topicId, member: t.members.get(memberId)! })).filter((one) => one.name === 'hostlet');
   const { body } = await apiWithToken(server!.url!, server!.headers!, { minutes, note: 'check again' });
   const text = body.result.content[0].text;
   assert.match(text, /已约定/);
@@ -168,7 +168,7 @@ test('wake_later lands on main line with source floor link by default, breaks ch
   assert.equal(defaultTask?.args?.thread, undefined);
   assert.equal(defaultTask?.args?.fromThread, root.id);
   // Explicit replyTo puts the reminder inside the target floor.
-  const server = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(member.id)! })).flat().find((s) => s.name === 'hostlet')!;
+  const server = (await runSessionMcp(t.host.runtime, { topicId: topic.id, member: t.members.get(member.id)! })).find((s) => s.name === 'hostlet')!;
   const callWake = async (args: Record<string, unknown>) => {
     const res = await fetch(server.url!, {
       method: 'POST',

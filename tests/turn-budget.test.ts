@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import type { Adapter, InstanceContext, TurnInput } from '../src/core/types.ts';
-import type { Events, Plugin } from '../src/runtime/runtime.ts';
-import { mention, pauseTurnInput, testDirectory, testHost, writePluginSettings } from './helpers.ts';
+import type { Plugin } from '../src/runtime/runtime.ts';
+import type { TurnDispatchedContext } from '../src/core/a2a-types.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { mention, onPhase, pauseTurnInput, runSessionMcp, testDirectory, testHost, writePluginSettings } from './helpers.ts';
 
 const cap = 'plugin:turn-budget';
 const isPosix = { skip: process.platform === 'win32' };
@@ -87,7 +89,7 @@ async function fixture(options: {
   const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'budget-fixture' });
   const topic = lab.topics.create({ title: 'Budget scope' });
   if (options.enabled !== false) await runtime.get('entry').invoke('topics.cap_set', { topic: topic.id, id: cap, on: true }, {});
-  const [server] = (await runtime.serial('session.mcp', { topicId: topic.id, member })).flat().filter((item) => item.name === 'hostlet');
+  const [server] = (await runSessionMcp(runtime, { topicId: topic.id, member })).filter((item) => item.name === 'hostlet');
   assert.ok(server?.url);
   const call = async (id = 1, name = 'budget_fixture') => {
     const res = await fetch(server.url!, {
@@ -116,8 +118,8 @@ async function fixture(options: {
 test('elapsed budget starts once at dispatch even when preparation overruns and the client stays silent', isPosix, async (t) => {
   const f = await fixture({ append: true, settings: { toolSteps: 0, elapsedMinutes: 1 } });
   const release = pauseTurnInput(f.lab);
-  const dispatched: Events['turn.dispatched'][] = [];
-  f.runtime._listen('turn.dispatched', (event) => { dispatched.push(event as Events['turn.dispatched']); });
+  const dispatched: TurnDispatchedContext[] = [];
+  const offDispatched = onPhase(f.lab.pluginContext, Phase.TURN_DISPATCHED, (event) => { dispatched.push(event); });
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   try {
     f.say('prepare first');
@@ -230,10 +232,14 @@ test('MCP holds the original result, and an asynchronous tail from an old turn c
     await f.runtime.load({
       name: 'budget-delay-note',
       start(ctx) {
-        ctx.hook('tools.result', async () => {
-          entered.resolve();
-          await release.promise;
-          return { text: 'stale fixture note' };
+        ctx.use({
+          phase: Phase.TOOLS_RESULT,
+          async handle(resCtx) {
+            entered.resolve();
+            await release.promise;
+            resCtx.appendNote({ text: 'stale fixture note' });
+          },
+          get: () => ({ title: 'budget delay note' }),
         });
       },
     });
@@ -367,18 +373,18 @@ test('restart keeps an interrupted follow-up record and delivers the queued ordi
     const seed = f.say('original');
     const active = await f.next(1);
     const queued = f.say('ordinary after restart', seed.id);
-    f.runtime._listen('turn.ended', (payload) => {
-      const { turn } = payload as Events['turn.ended'];
-      if (turn.id !== active.input.turnId) return;
-      assert.equal(f.lab.a2a.reserveFollowUp({ ...turn, id: turn.id + '-other' }, 'wrong turn'), false);
-      assert.equal(f.lab.a2a.reserveFollowUp(turn, 'follow-up that may be interrupted'), true);
-      assert.equal(f.lab.a2a.reserveFollowUp(turn, 'duplicate follow-up'), false);
+    let savedFollowUp: ((text: string) => boolean) | undefined;
+    const offEnd = onPhase(f.lab.pluginContext, Phase.TURN_ENDED, (endCtx) => {
+      if (endCtx.turn.id !== active.input.turnId) return;
+      savedFollowUp = endCtx.followUp;
+      assert.equal(endCtx.followUp('follow-up that may be interrupted'), true);
+      assert.equal(endCtx.followUp('duplicate follow-up'), false);
     });
     active.stop('canceled');
     const next = await f.next(2);
     assert.equal(next.input.text, 'follow-up that may be interrupted');
-    const canceled = f.lab.a2a.turns(f.topic.id, { turnId: active.input.turnId })[0]!;
-    assert.equal(f.lab.a2a.reserveFollowUp(canceled, 'late follow-up'), false);
+    assert.equal(savedFollowUp?.('late follow-up'), false);
+    offEnd();
     await f.lab.close(true);
 
     restarted = await testHost(f.lab.home, [f.fixturePlugin]);

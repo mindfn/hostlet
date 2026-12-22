@@ -3,6 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import type { Ctx } from '../runtime/runtime.ts';
+import { EMPTY_PARTS, Phase } from '../sdk/hooks.ts';
 import { turnAttachments } from './attachments.ts';
 import { HttpError } from './entry.ts';
 import type { StopScope } from './instances.ts';
@@ -17,7 +18,7 @@ import { errorText, log, newId } from './util.ts';
 import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnRef, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
-  processMessages, replyVisibility, revisedReply, stopReason, textMessage,
+  processMessages, replyVisibility, revisedReply, stopReason, textMessage, turnInputParts, turnSessionParts,
 } from './a2a-types.ts';
 
 function paragraphEnd(text: string, from: number): number {
@@ -78,7 +79,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const saveTurnClient = db.prepare('INSERT INTO a2a_turn_clients (turn_id, client) VALUES (?, ?)');
 
   const running = new Map<string, RunningTurn>();
-  const settling = new Map<string, { turnId: string; registerFollowUp?: (text: string) => boolean }>();
+  const settling = new Set<string>();
 
   const idleWaiters = new Map<string, (() => void)[]>();
   const textMessageOf = new WeakMap<Part, string>();
@@ -501,6 +502,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         [deferred]: new Set(),
         [processMessages]: new Set(),
         [independent]: { posted: [], claimed: new Set(), outsideRead: new Set() },
+        [turnInputParts]: EMPTY_PARTS,
+        ...(origin === 'self' ? { [turnSessionParts]: instances.sessionPromptParts(topicId, memberId) } : {}),
       };
       db.prepare('INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(turnId, topicId, memberId, 'running', origin, reply.id, depth, startedAt, JSON.stringify(savedMetaOf(attempt)));
@@ -522,7 +525,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, sessionId?: string) => {
     const k = key(live.topicId, live.memberId);
     if (stopped || running.get(k) !== live || settling.has(k)) return;
-    settling.set(k, { turnId: live.turnId });
+    settling.add(k);
     let replyStatus: Message['status'] | undefined;
     try {
       replyStatus = settleTurn(live, outcome, error, failure, sessionId);
@@ -637,18 +640,24 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       ...(target ? { discardedReplyId: live.messageId } : {}),
     };
     pushTurn(live, 'turn.ended', event);
-    const settlement = settling.get(k)!;
     let nextInput: string | undefined;
+    let closed = false;
     const available = () => !stopped && hooks.canFollowUp(topicId, memberId);
-    if (outcome === 'canceled' && !live.followUpOf) {
-      settlement.registerFollowUp = (text) => {
-        if (nextInput !== undefined || !available()) return false;
+    const canReserve = outcome === 'canceled' && !live.followUpOf;
+    const systemPromptParts = live[turnSessionParts] ?? instances.sessionPromptParts(topicId, memberId);
+    const inputParts = live[turnInputParts];
+    ctx.runtime.emitPhase(Phase.TURN_ENDED, {
+      ...event,
+      systemPromptParts,
+      inputParts,
+      followUp(text: string): boolean {
+        if (closed || !canReserve || nextInput !== undefined || !available()) return false;
         nextInput = text;
         return true;
-      };
-    }
-    ctx.runtime.emit('turn.ended', event);
-    delete settlement.registerFollowUp;
+      },
+    });
+    closed = true;
+    hooks.onTurnEnded(turn);
     if (target || previous) hooks.onChannelUpdated(live.topicId);
     if (tooDeep) hooks.onReplyTooDeep(live, visibility);
     for (const wakeUp of idleWaiters.get(k) ?? []) wakeUp();
@@ -659,7 +668,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const next = openTurn(topicId, memberId, 'host', live.depth, {
         replyTo: turn.replyId, thread: message?.thread ?? message?.id, visibility, followUpOf: turnId,
       });
-      sendTurn(next, async () => ({ text: input }));
+      sendTurn(next, async () => ({ text: input, parts: EMPTY_PARTS }));
     }
     return message.status;
   };
@@ -679,7 +688,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     db.prepare('UPDATE a2a_turns SET dispatched_at = ?, session_id = ?, trace = ? WHERE id = ?')
       .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
         JSON.stringify(savedMetaOf(live)), live.turnId);
-    ctx.runtime.emit('turn.dispatched', { topicId: live.topicId, memberId: live.memberId, turnId: live.turnId, dispatchedAt: live.dispatchedAt });
+    ctx.runtime.emitPhase(Phase.TURN_DISPATCHED, { topicId: live.topicId, memberId: live.memberId, turnId: live.turnId, dispatchedAt: live.dispatchedAt });
   };
   const adapterInput = ({ topicId, turnId }: RunningTurn, { text, attachmentPaths }: PreparedInput): TurnInput => {
     const attachments = attachmentPaths ? turnAttachments(topics.get(topicId)!.dir, attachmentPaths) : [];
@@ -704,9 +713,13 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
           const input = await ready(refreshed);
           if (!input) return;
+          live[turnInputParts] = input.parts ?? EMPTY_PARTS;
           db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
           return adapterInput(live, input);
-        }, adapter => { saveTurnClient.run(turnId, adapter); });
+        }, adapter => {
+          live[turnSessionParts] = instances.sessionPromptParts(topicId, memberId);
+          saveTurnClient.run(turnId, adapter);
+        });
         if (current()) markDispatched(live);
       })().catch((error) => {
         if (current()) finalize(
@@ -868,6 +881,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     if (stopped || running.get(key(topicId, memberId)) !== live) return false;
     store.tx(() => {
       onCommitted?.(live);
+      if (input.parts?.length) {
+        live[turnInputParts] = Object.freeze([...live[turnInputParts], ...input.parts]);
+      }
       db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${input.text}`, turnId);
     });
     return true;
@@ -1084,10 +1100,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const live = running.get(key(topicId, memberId));
       if (hooks.isHeld() || live?.turnId !== turnId || live.stopping || !instances.canAppend(topicId, memberId)) return false;
       return appendToTurn(live, { text });
-    },
-    reserveFollowUp({ topicId, memberId, id }: { topicId: string; memberId: string; id: string }, text: string) {
-      const settlement = settling.get(key(topicId, memberId));
-      return settlement?.turnId === id && settlement.registerFollowUp?.(text) === true;
     },
     reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]) {
       const live = running.get(key(topicId, memberId));

@@ -1,4 +1,4 @@
-import { address, HttpError, newId } from 'hostlet/sdk';
+import { address, HttpError, newId, Phase } from 'hostlet/sdk';
 import type { Ctx, Member, Topic } from 'hostlet/sdk';
 
 type Comment = { id: string; by: string; role: Member['kind']; body: string; request?: string };
@@ -84,20 +84,27 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
     const ids = cardsIn(turn.topicId, (asks) => asks.some((id) => turn.delivered.includes(id)));
     if (ids.length) publish(turn.topicId, ids);
   });
-  ctx.on('turn.ended', ({ turn }) => {
-    const delivered = turn.trace?.delivered ?? [];
-    const changed: string[] = [];
-    for (const cardId of cardsIn(turn.topicId, (asks) => asks.some((id) => delivered.includes(id)))) {
-      const card = cards.read(turn.topicId, cardId);
-      const messageId = card?.asks?.find((id) => delivered.includes(id));
-      if (!card || !messageId) continue;
-      // A writeback settles its request outside the turn; one the turn itself took (its reply, a claim) was not written.
-      note(cardId, turn.memberId, turn.status === 'completed' && turn.trace?.read.includes(messageId)
-        ? { status: 'unwritten', messageId, turnId: turn.id } : undefined);
-      prune(turn.topicId, card);
-      changed.push(cardId);
-    }
-    if (changed.length) publish(turn.topicId, changed);
+  ctx.use({
+    phase: Phase.TURN_ENDED,
+    handle({ turn }) {
+      const delivered = turn.trace?.delivered ?? [];
+      const changed: string[] = [];
+      for (const cardId of cardsIn(turn.topicId, (asks) => asks.some((id) => delivered.includes(id)))) {
+        const card = cards.read(turn.topicId, cardId);
+        const messageId = card?.asks?.find((id) => delivered.includes(id));
+        if (!card || !messageId) continue;
+        // A writeback settles its request outside the turn; one the turn itself took (its reply, a claim) was not written.
+        note(cardId, turn.memberId, turn.status === 'completed' && turn.trace?.read.includes(messageId)
+          ? { status: 'unwritten', messageId, turnId: turn.id } : undefined);
+        prune(turn.topicId, card);
+        changed.push(cardId);
+      }
+      if (changed.length) publish(turn.topicId, changed);
+    },
+    get: () => ({
+      title: '根据成员回合结果更新批注交办卡的送达与执行状态',
+      when: '存在待跟进的批注交办时',
+    }),
   });
   /* A waiting request settles when its member reads it, which moves the topic's channel. */
   ctx.on('channel.updated', ({ topicId }) => {

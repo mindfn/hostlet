@@ -5,8 +5,9 @@ import { test } from 'node:test';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import type { Adapter, ApplyMode, StartInput } from '../src/core/types.ts';
 import { SessionGoneError } from '../src/core/types.ts';
+import { Phase } from '../src/sdk/hooks.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
-import { mention, testDirectory, testHost, until, topicContext } from './helpers.ts';
+import { mention, runSessionInit, runSessionMcp, testDirectory, testHost, until, topicContext } from './helpers.ts';
 
 async function fixture(skillsDir?: string) {
   const starts: StartInput[] = [];
@@ -238,12 +239,16 @@ test('external MCP notices use the actual StartInput collected after preparation
     name: 'fixture-mcp-race',
     start(ctx) {
       ctx.implement('adapter', { name: 'fixture-mcp-race', adapter: adapter });
-      ctx.hook('session.prepare', async () => {
-        prepareRuns++;
-        if (prepareRuns === 2) {
-          announcePrepared();
-          await release;
-        }
+      ctx.use({
+        phase: Phase.SESSION_PREPARE,
+        async handle() {
+          prepareRuns++;
+          if (prepareRuns === 2) {
+            announcePrepared();
+            await release;
+          }
+        },
+        get: () => ({ title: 'fixture mcp race prepare' }),
       });
     },
   }]);
@@ -435,8 +440,8 @@ test('external MCP eagerTools survives patch saves and refreshes StartInput', as
   const t = await fixture();
   const { child, member } = t;
   const handed = (input: StartInput, name: string) => input.mcpServers.find((server) => server.name === name);
-  const current = async (name: string) => (await t.host.runtime.serial('session.mcp', { topicId: child.id, member }))
-    .flat().find((server) => server.name === name);
+  const current = async (name: string) => (await runSessionMcp(t.host.runtime, { topicId: child.id, member }))
+    .find((server) => server.name === name);
   const url = 'https://example.test/mcp';
   await t.post('/api/mcp', { name: 'lazy-external', target: url });
   let started = await t.turn(true);
@@ -473,7 +478,11 @@ test('empty eager lists match omitted declarations in StartInput', async () => {
   await t.host.runtime.load({
     name: 'fixture-empty-eager',
     start(ctx) {
-      ctx.hook('session.mcp', () => [{ name: 'sdk-lazy-fixture', external: true, url: 'https://example.test/mcp', ...(eager ? { eager } : {}) }]);
+      ctx.use({
+        phase: Phase.SESSION_MCP,
+        handle(s) { s.addMcpServers([{ name: 'sdk-lazy-fixture', external: true, url: 'https://example.test/mcp', ...(eager ? { eager } : {}) }]); },
+        get: () => ({ title: 'fixture empty eager' }),
+      });
     },
   });
   let started = await t.turn(true);
@@ -527,7 +536,7 @@ for (const skillsDir of [undefined, '.recording/skills']) {
     };
     const openingContext = async () => (await topicContext(t.host.runtime, { topicId: child.id, member: t.member, opening: true })).join('\n');
     const skillText = async (name: string) => {
-      const servers = (await t.host.runtime.serial('session.mcp', { topicId: child.id, member: t.member })).flat();
+      const servers = await runSessionMcp(t.host.runtime, { topicId: child.id, member: t.member });
       const hostlet = servers.find((server) => server.name === 'hostlet')!;
       const response = await fetch(hostlet.url!, {
         method: 'POST', headers: { 'content-type': 'application/json', ...hostlet.headers },
@@ -659,7 +668,7 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
   let prepareRuns = 0;
   const prepareCounter = (): Plugin => ({
     name: 'test-prepare-counter',
-    start(ctx) { ctx.hook('session.prepare', () => { prepareRuns++; }); },
+    start(ctx) { ctx.use({ phase: Phase.SESSION_PREPARE, handle() { prepareRuns++; }, get: () => ({ title: 'prepare counter' }) }); },
   });
 
   let t = await testHost(home, [acp.plugin, liveModel.plugin, prepareCounter()]);
@@ -756,14 +765,17 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
   await t.close();
 });
 
-test('StartInput measures per-plugin sizes via instances.start_input without dropping segments or mutating host.hooks', async () => {
+test('prompt.metrics measures per-plugin sizes via GET /api/prompts/metrics without dropping segments or mutating host.hooks', async () => {
   const largePayload = 'L'.repeat(20_000);
   const plugins: Plugin[] = [
     {
       name: 'test-large-prompt',
       start(ctx) {
-        ctx.note('session.init', { title: 'large test segment' });
-        ctx.hook('session.init', () => largePayload);
+        ctx.use({
+          phase: Phase.SESSION_INIT,
+          handle(s) { s.systemPrompt.append(largePayload); },
+          get: () => ({ title: 'large test segment', content: largePayload }),
+        });
       },
     },
   ];
@@ -790,32 +802,35 @@ test('StartInput measures per-plugin sizes via instances.start_input without dro
   assert.ok(prompt.includes(largePayload), 'all session.init segments are preserved without silent skipping or truncation');
   assert.match(prompt, /环境锚点：/, 'normal core prompt segments remain intact');
 
-  const metrics = t.instances.startMetrics(topic.id, member.id)!;
-  assert.equal(metrics.totalChars, prompt.length);
-  assert.equal(metrics.totalBytes, Buffer.byteLength(prompt, 'utf8'));
-  const measuredLarge = metrics.byPlugin.find((p) => p.plugin === 'test-large-prompt');
-  assert.deepEqual(measuredLarge, { plugin: 'test-large-prompt', chars: largePayload.length, bytes: Buffer.byteLength(largePayload, 'utf8') });
-
-  // host.hooks stays pure without injecting instances metrics.
+  // host.hooks exposes hook content via get(), without mixing runtime metrics in.
   const hooks = await (await fetch(`${t.host.url}/api/hooks`)).json() as {
     name: string;
     budget?: unknown;
     latest?: unknown;
-    by: { plugin: string; metrics?: unknown }[];
+    by: { plugin: string; content?: string; metrics?: unknown }[];
   }[];
   const initHook = hooks.find((h) => h.name === 'session.init')!;
   assert.equal(initHook.budget, undefined);
   assert.equal(initHook.latest, undefined);
-  assert.equal(initHook.by.find((b) => b.plugin === 'test-large-prompt')?.metrics, undefined);
+  const largeEntry = initHook.by.find((b) => b.plugin === 'test-large-prompt');
+  assert.equal(largeEntry?.metrics, undefined);
+  assert.equal(largeEntry?.content, largePayload);
 
-  // instances.start_input exposes the observed StartInput volume directly.
-  const observed = await (await fetch(`${t.host.url}/api/instances/start-input`)).json() as {
-    latest: { totalChars: number; totalBytes: number; byPlugin: { plugin: string; chars: number; bytes: number }[] } | null;
-    byPlugin: Record<string, { plugin: string; chars: number; bytes: number; at: number }>;
+  // prompt.metrics exposes observed session.init and turn.init volumes directly.
+  const observed = await (await fetch(`${t.host.url}/api/prompts/metrics`)).json() as {
+    phases: Record<string, {
+      latest: { totalChars: number; totalBytes: number; byPlugin: { plugin: string; chars: number; bytes: number }[] } | null;
+      byPlugin: Record<string, { plugin: string; chars: number; bytes: number; at: number }>;
+    }>;
   };
-  assert.equal(observed.latest?.totalChars, prompt.length);
-  assert.equal(observed.byPlugin['test-large-prompt']?.chars, largePayload.length);
-  assert.equal(observed.byPlugin['test-large-prompt']?.bytes, Buffer.byteLength(largePayload, 'utf8'));
+  const sessionObs = observed.phases['session.init']!;
+  assert.equal(sessionObs.latest?.totalChars, prompt.length);
+  assert.equal(sessionObs.latest?.totalBytes, Buffer.byteLength(prompt, 'utf8'));
+  assert.equal(sessionObs.byPlugin['test-large-prompt']?.chars, largePayload.length);
+  assert.equal(sessionObs.byPlugin['test-large-prompt']?.bytes, Buffer.byteLength(largePayload, 'utf8'));
+  const turnObs = observed.phases['turn.init']!;
+  assert.ok((turnObs.latest?.totalChars ?? 0) > 0, 'turn.init volume is also observed on turn.ended');
+  assert.ok((turnObs.byPlugin['prompt']?.chars ?? 0) > 0);
   await t.close();
 });
 
@@ -846,7 +861,7 @@ test('topic context lists every formal artifact and gives counts for the other t
   const docs = await source!.value.docs(child.id);
   assert.deepEqual(docs.map((doc) => [doc.title, doc.rowIds?.length]), [['产物', 8], ['共享产物', 1], ['素材', 1], ['共享素材', 1]]);
   // Slim default session.init stays compact (under 4 KB chars).
-  const initLen = (await t.host.runtime.serial('session.init', { topicId: child.id, member: ann })).join('\n\n').length;
+  const initLen = (await runSessionInit(t.host.runtime, { topicId: child.id, member: ann })).systemPrompt.join('\n\n').length;
   assert.ok(initLen < 4_000, `expected slim session.init < 4000 chars, got ${initLen}`);
   await t.close();
 });
@@ -856,21 +871,25 @@ test('session.init order, metrics and fingerprint survive plugin reloads', async
   test.after(() => t.close());
   const runtime = t.host.runtime;
   const point = () => runtime.injections().find(p => p.name === 'session.init')!.by.map(p => p.plugin);
-  const render = async () => (await runtime.serial('session.init', { topicId: t.child.id, member: t.member })).join('\n\n');
+  const render = async () => (await runSessionInit(runtime, { topicId: t.child.id, member: t.member })).systemPrompt.join('\n\n');
   for (const name of ['z-last', 'a-first']) {
     await runtime.load({ name, start(ctx) {
-      ctx.hook('session.init', () => name + '-one');
-      ctx.hook('session.init', () => name + '-two');
+      ctx.use({ phase: Phase.SESSION_INIT, handle(s) { s.systemPrompt.append(name + '-one'); }, get: () => ({ title: `${name} one` }) });
+      ctx.use({ phase: Phase.SESSION_INIT, handle(s) { s.systemPrompt.append(name + '-two'); }, get: () => ({ title: `${name} two` }) });
     } });
   }
   const before = await t.turn(true);
-  const expected = ['prompt', 'topic-tools', 'plans', 'background', 'a-first', 'z-last', 'fts-tree'];
-  assert.deepEqual(point(), expected);
-  assert.deepEqual(t.instances.startMetrics(t.child.id, t.member.id)!.byPlugin.map(p => p.plugin), expected);
+  const expectedHooks = ['prompt', 'topic-tools', 'plans', 'background', 'a-first', 'a-first', 'z-last', 'z-last', 'fts-tree'];
+  const expectedPlugins = ['prompt', 'topic-tools', 'plans', 'background', 'a-first', 'z-last', 'fts-tree'];
+  assert.deepEqual(point(), expectedHooks);
+  const observed = await (await fetch(`${t.host.url}/api/prompts/metrics`)).json() as {
+    phases: { 'session.init': { latest: { byPlugin: { plugin: string }[] } | null } };
+  };
+  assert.deepEqual(observed.phases['session.init'].latest!.byPlugin.map(p => p.plugin), expectedPlugins);
   assert.match(before.systemPrompt!, /a-first-one\n\na-first-two\n\nz-last-one\n\nz-last-two/);
   assert.equal(await render(), before.systemPrompt);
   for (const name of ['a-first', 'background', 'topic-tools', 'prompt']) await runtime.reload(name);
-  assert.deepEqual(point(), expected);
+  assert.deepEqual(point(), expectedHooks);
   assert.equal(await render(), before.systemPrompt);
   await t.turn(false);
 });
@@ -879,7 +898,7 @@ test('session hints follow effective topic tool groups, active plugins and the s
   const t = await fixture();
   test.after(() => t.close());
   const rt = t.host.runtime;
-  const parts = async () => (await rt.serialBy('session.init', { topicId: t.child.id, member: t.member })).map(p => p.plugin);
+  const parts = async () => [...new Set((await runSessionInit(rt, { topicId: t.child.id, member: t.member })).systemPrompt.parts.map(p => p.source))];
   const base = ['prompt', 'topic-tools'];
   const all = [...base, 'plans', 'background', 'fts-tree'];
   assert.deepEqual(await parts(), all);
@@ -911,14 +930,15 @@ test('the background plugin tells every member that client background tasks do n
     const topic = t.topics.create({ title: 'Background line' });
     for (const adapter of ['echo', 'plain']) {
       const member = t.members.save({ name: `Bg ${adapter}`, handle: `bg-${adapter}`, adapter });
-      const parts = await t.host.runtime.serialBy('session.init', { topicId: topic.id, member });
-      const line = String(parts.find((p) => p.plugin === 'background')?.value ?? '');
+      const parts = (await runSessionInit(t.host.runtime, { topicId: topic.id, member })).systemPrompt.parts;
+      const line = parts.find((p) => p.source === 'background')?.content ?? '';
       assert.equal(line, '- 耗时命令用 job_start，结束后会通知主题。客户端自带的后台任务重启可能中断，结果也不会回到主题。');
-      assert.doesNotMatch(String(parts.find((p) => p.plugin === 'prompt')!.value), /后台任务/);
+      const promptText = parts.filter((p) => p.source === 'prompt').map((p) => p.content).join('\n\n');
+      assert.doesNotMatch(promptText, /后台任务/);
     }
     // Without the tool group that carries job_start, here or inherited from a parent, the line is not given.
     const member = t.members.save({ name: 'Bg off', handle: 'bg-off', adapter: 'echo' });
-    const lineIn = async (topicId: string) => (await t.host.runtime.serialBy('session.init', { topicId, member })).some((p) => p.plugin === 'background');
+    const lineIn = async (topicId: string) => (await runSessionInit(t.host.runtime, { topicId, member })).systemPrompt.parts.some((p) => p.source === 'background');
     const child = t.topics.create({ title: 'Background child', parentId: topic.id });
     assert.equal(await lineIn(child.id), true);
     t.topics.update(topic.id, { caps: { 'tools:hostlet': false } });

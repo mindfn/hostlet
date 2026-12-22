@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { cardText } from '../src/plugins/cards/index.ts';
 import type { Answered } from 'hostlet/sdk';
 import type { Card, Message } from '../src/core/types.ts';
-import { consumeCards, mention, pauseTurnInput, registerTestNotifier, testHost, until } from './helpers.ts';
+import { consumeCards, mention, pauseTurnInput, registerTestNotifier, runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -291,7 +291,7 @@ test('ask_choice follows its floor turn by default and allows replyTo null/empty
   const t = await testHost();
   const { a, topic, cards, idle, card } = setup(t);
   // The tool, called as the member's client would: at the address and with the headers the host hands over.
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(a.id)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: t.members.get(a.id)! });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const tool = async (name: string, args: unknown) => {
     const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
@@ -573,7 +573,7 @@ test('host_invoke approval cards follow their floor turn by default and allow re
   const t = await testHost();
   ctx.after(() => t.close());
   const { a, topic, cards, idle } = setup(t);
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(a.id)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: t.members.get(a.id)! });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const tool = async (name: string, args: unknown) => {
     const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });

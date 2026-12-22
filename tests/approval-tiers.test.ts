@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { object } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
-import { testDirectory, testHost, until } from './helpers.ts';
+import { runSessionMcp, testDirectory, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -60,7 +60,7 @@ const demo: Plugin = {
 };
 
 async function hostlet(t: T, topicId: string, memberId: string) {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member: t.members.get(memberId)! });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   return async (name: string, args: unknown = {}) => {
     const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });

@@ -1,3 +1,4 @@
+import { STAMP_OWNER, createPartsList, type PartsList, type PromptPart, type StampableContext } from '../sdk/hooks.ts';
 import type { HandoffConsumer } from './blocked-handoffs.ts';
 import type { PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberReply } from './members.ts';
 import { messageGist } from './messages.ts';
@@ -170,7 +171,7 @@ export interface QueuedRetry extends RetryRequest {
 }
 export type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: QueuedRetry; mode: 'replay' };
 export type PriorAttempt = { turn: TurnRecord; reply: Message };
-export type PreparedInput = { text: string; attachmentPaths?: string[] };
+export type PreparedInput = { text: string; parts?: readonly PromptPart[]; attachmentPaths?: string[] };
 export type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
   turnId?: string; client?: string; previous?: PriorAttempt; followUpOf?: string;
   /** What this attempt is handed, and which of it its default reply can settle. */
@@ -294,8 +295,6 @@ export interface A2A extends HandoffConsumer {
   appendDuringHold(turn: Pick<LiveTurn, 'topicId' | 'memberId' | 'turnId'>, input: Pick<SendInput, 'from' | 'content'>): Message | undefined;
   /** Append text to the exact running turn without creating a channel message or claiming input. */
   appendNote(turn: Pick<LiveTurn, 'topicId' | 'memberId' | 'turnId'>, text: string): Promise<boolean>;
-  /** Reserve one same-floor follow-up synchronously during the specified turn's canceled event. */
-  reserveFollowUp(turn: Pick<TurnRecord, 'id' | 'topicId' | 'memberId'>, text: string): boolean;
   /** Interrupt the member's turn so that it reads what waits for it now. */
   readNow(topicId: string, memberId: string): Promise<void>;
   /** Interrupt the member's turn; with `force`, end its instance. Without `memberId`, every running turn in the topic. */
@@ -323,44 +322,124 @@ export interface A2A extends HandoffConsumer {
   defer(topicId: string, memberId: string, messageIds: string[]): { deferred: string[]; remaining: number; outside: number };
 }
 
-export interface TurnInit {
-  topicId: string;
+export interface TurnClue {
+  readonly heading: string;
+  readonly lines: readonly string[];
+  included?(count: number): void;
+}
+
+/** Shared context across `turn.init` and `turn.context`. */
+export interface TurnContext {
+  readonly topicId: string;
+  readonly topic: Topic;
   /** The turn this input is composed for. */
-  turnId: string;
-  member: Member;
+  readonly turnId: string;
+  readonly member: Member;
   /** True on the first turn a session has here (a new session, or one adopted from outside). */
-  opening?: boolean;
+  readonly opening: boolean;
   /** Present only while composing after an instance start succeeded. */
-  refreshed?: SessionRefresh;
+  readonly refreshed?: SessionRefresh;
   /** The message that woke the member, when there is one. */
-  trigger?: Message;
+  readonly trigger?: Message;
   /** Where the turn's default reply will appear. */
-  reply?: Pick<LiveTurn, 'replyTo' | 'thread'> & { visibility?: Message['visibility'] };
+  readonly reply?: Pick<LiveTurn, 'replyTo' | 'thread'> & { visibility?: Message['visibility'] };
   /** Addressed inputs in channel order followed by the selected public background. */
-  messages: Message[];
+  readonly messages: readonly Message[];
   /**
    * The ids among `messages` that this batch hands to the member: what it is to deal with now. The rest is context.
    * `Message.to` is not the same thing: a revision can add recipients to a message that was said before.
    */
-  addressed: string[];
+  readonly addressed: readonly string[];
   /** Other members actually executing in this topic, with only anchors the turn is allowed to cite. */
-  running?: Pick<LiveTurn, 'memberId' | 'replyTo'>[];
+  readonly running: readonly Pick<LiveTurn, 'memberId' | 'replyTo'>[];
   /** Unused Unicode code points after projecting the initial delivery, for optional context. */
-  remainingBudget?: number;
+  readonly remainingBudget?: number;
   /** Selected paths in newest-activity order. Presentation never decides which work is settled. */
-  trees?: { anchor?: string; ids: string[] }[];
+  readonly trees?: readonly { anchor?: string; ids: string[] }[];
   /** Related context shown in full, never a receipt or an attachment grant. */
-  full?: ReadonlySet<string>;
+  readonly full?: ReadonlySet<string>;
   /** Visible unread nodes omitted by the projection. Omitted requests remain pending. */
-  skipped?: { count: number; from: number; to: number; addressed?: number };
+  readonly skipped?: { count: number; from: number; to: number; addressed?: number };
   /** Addressed message ids in this batch settled by the turn's default reply unless claimed or deferred. */
-  defaultRead?: string[];
+  readonly defaultRead?: readonly string[];
   /** Some addressed item in this delivery needs an independent reply away from the default position. */
-  crossFloor?: boolean;
+  readonly crossFloor?: boolean;
   /** True when this input joins a turn that is already running. */
-  append: boolean;
+  readonly append: boolean;
   /** System instruction before the messages being replayed. */
-  note?: string;
+  readonly note?: string;
+  /** Ordered prompt fragments assembled during `turn.init` (joined by consumer on send). */
+  readonly input: PartsList;
+  /** Optional structured clues contributed during `turn.context` within `remainingBudget`. */
+  readonly clues: readonly TurnClue[];
+  addClue(clue: TurnClue): void;
+}
+
+export type TurnContextInput = Omit<TurnContext, 'topic' | 'opening' | 'running' | 'input' | 'clues' | 'addClue'> & {
+  topic?: Topic;
+  opening?: boolean;
+  running?: readonly Pick<LiveTurn, 'memberId' | 'replyTo'>[];
+};
+
+export function createTurnContext(input: TurnContextInput & { topic: Topic }): TurnContext & StampableContext {
+  const parts = createPartsList();
+  const clues: TurnClue[] = [];
+  return {
+    topicId: input.topicId,
+    topic: input.topic,
+    turnId: input.turnId,
+    member: input.member,
+    opening: input.opening === true,
+    ...(input.refreshed !== undefined ? { refreshed: input.refreshed } : {}),
+    ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
+    ...(input.reply !== undefined ? { reply: input.reply } : {}),
+    messages: input.messages,
+    addressed: input.addressed,
+    running: input.running ?? [],
+    ...(input.remainingBudget !== undefined ? { remainingBudget: input.remainingBudget } : {}),
+    ...(input.trees !== undefined ? { trees: input.trees } : {}),
+    ...(input.full !== undefined ? { full: input.full } : {}),
+    ...(input.skipped !== undefined ? { skipped: input.skipped } : {}),
+    ...(input.defaultRead !== undefined ? { defaultRead: input.defaultRead } : {}),
+    ...(input.crossFloor !== undefined ? { crossFloor: input.crossFloor } : {}),
+    append: input.append,
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    input: parts,
+    get clues() { return clues; },
+    addClue(clue) { clues.push(clue); },
+    [STAMP_OWNER](plugin: string) {
+      parts[STAMP_OWNER](plugin);
+    },
+  };
+}
+
+/** Lightweight dispatch notification context for `turn.dispatched`. */
+export interface TurnDispatchedContext {
+  readonly topicId: string;
+  readonly memberId: string;
+  readonly turnId: string;
+  readonly dispatchedAt: number;
+}
+
+/**
+ * Unified `afterCompletion` context for `turn.ended`.
+ * Carries frozen read-only snapshots of the prompt parts actually sent (`systemPromptParts`, `inputParts`)
+ * plus explicit synchronous `followUp(text)`.
+ */
+export interface TurnEndContext {
+  readonly turn: TurnRecord;
+  readonly message?: Message;
+  readonly discardedReplyId?: string;
+  /** Immutable snapshot of `session.init` parts sent for the session this turn ran on (empty if unopened). */
+  readonly systemPromptParts: readonly PromptPart[];
+  /** Immutable snapshot of `turn.init` parts assembled for this turn (empty if none). */
+  readonly inputParts: readonly PromptPart[];
+  /**
+   * Reserve one same-floor follow-up turn synchronously during `turn.ended` (e.g. `turn-budget` cleanup turn).
+   * Succeeds only synchronously during `emitPhase('turn.ended')` on a non-followUp canceled turn when host is available;
+   * returns `false` if called asynchronously or already reserved.
+   */
+  followUp(text: string): boolean;
 }
 
 declare module '../runtime/runtime.ts' {
@@ -376,14 +455,18 @@ declare module '../runtime/runtime.ts' {
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };
     'turn.started': { turn: LiveTurn };
-    'turn.dispatched': { topicId: string; memberId: string; turnId: string; dispatchedAt: number };
     /** The last synchronous changes to a processing reply before it is settled. */
     'turn.closing': { turn: LiveTurn };
-    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string };
   }
-  interface Hooks {
-    /** Text for one turn's input; the pieces are joined in order. */
-    'turn.init': [TurnInit, string];
+  interface PipelinePhases {
+    /** Ordered text fragments for one turn's input; joined in order on send. */
+    'turn.init': TurnContext;
+    /** Optional whole lines, placed and charged by the prompt's `turn.init` hook. */
+    'turn.context': TurnContext;
+  }
+  interface EventPhases {
+    'turn.dispatched': TurnDispatchedContext;
+    'turn.ended': TurnEndContext;
   }
 }
 
@@ -402,6 +485,8 @@ export const priorReply = Symbol('prior reply');
 export const revisedReply = Symbol('revised reply');
 export const deferred = Symbol('deferred messages');
 export const stopReason = Symbol('stop reason');
+export const turnInputParts = Symbol('turn input parts');
+export const turnSessionParts = Symbol('turn session prompt parts');
 export type TextMessage = { id: string | undefined; start: number; prefix?: string };
 export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
   [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string> };
@@ -413,6 +498,8 @@ export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
   [revisedReply]?: true;
   [deferred]: Set<string>;
   [stopReason]?: string;
+  [turnInputParts]: readonly PromptPart[];
+  [turnSessionParts]?: readonly PromptPart[];
 };
 
 /** What delivery decides for one settling reply: who it calls, at what depth, and what was blocked. */
@@ -445,6 +532,8 @@ export interface TurnKernelHooks {
    * default reply's share on success and empty otherwise; exact independent replies settled when they were posted.
    */
   onTurnSettled(live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', settled: readonly string[]): void;
+  /** Runs synchronously right after `emitPhase('turn.ended')` for a2a's own internal settlement updates. */
+  onTurnEnded(turn: TurnRecord): void;
   isHeld(): boolean;
   canAcceptSelfTurn(topicId: string, memberId: string): boolean;
   canFollowUp(topicId: string, memberId: string): boolean;

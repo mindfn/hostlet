@@ -1,3 +1,4 @@
+import { Phase } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, LiveTurn, Plugin } from 'hostlet/sdk';
 
 const name = 'turn-budget';
@@ -66,9 +67,6 @@ export default function turnBudgetPlugin(home: Home, plugin: ExternalPluginConte
           label: '触发中断的漏答数', description: '每次有效提醒后再次开启操作至多记一次。',
         },
       ]));
-      ctx.note('turn.dispatched', { title: '按本轮预算计时', when: '主题启用回合预算' });
-      ctx.note('tools.result', { title: '在宿主工具结果附回合收尾说明', when: '当前回合达到软线且实例不能追加' });
-      ctx.note('turn.ended', { title: '按已结算回合登记一次清场', when: '不可追加的回合由本插件中断' });
       if (home.checkOnly || process.platform === 'win32') return;
 
       const a2a = ctx.get('a2a'), instances = ctx.get('instances'), members = ctx.get('members'), topics = ctx.get('topics');
@@ -159,25 +157,32 @@ export default function turnBudgetPlugin(home: Home, plugin: ExternalPluginConte
           groups: 0, missed: 0, due: false, incompleteTools: false,
         });
       });
-      ctx.on('turn.dispatched', ({ turnId, dispatchedAt }) => {
-        const watch = watches.get(turnId);
-        if (!watch || !current(watch)) return;
-        const settings: BudgetSettings = {
-          toolSteps: Number(plugin.config.get('toolSteps')),
-          elapsedMinutes: Number(plugin.config.get('elapsedMinutes')),
-          outputTokens: Number(plugin.config.get('outputTokens')),
-          hardStop: plugin.config.get('hardStop') === true,
-          missedReminders: Number(plugin.config.get('missedReminders')),
-        };
-        watch.settings = settings;
-        const time = watch.cleanup ? cleanupMs : settings.elapsedMinutes * 60_000;
-        if (time > 0) {
-          watch.elapsed = setTimeout(() => {
-            watch.due = true;
-            intervene(watch);
-          }, Math.max(0, dispatchedAt + time - Date.now()));
-          watch.elapsed.unref();
-        }
+      ctx.use({
+        phase: Phase.TURN_DISPATCHED,
+        handle({ turnId, dispatchedAt }) {
+          const watch = watches.get(turnId);
+          if (!watch || !current(watch)) return;
+          const settings: BudgetSettings = {
+            toolSteps: Number(plugin.config.get('toolSteps')),
+            elapsedMinutes: Number(plugin.config.get('elapsedMinutes')),
+            outputTokens: Number(plugin.config.get('outputTokens')),
+            hardStop: plugin.config.get('hardStop') === true,
+            missedReminders: Number(plugin.config.get('missedReminders')),
+          };
+          watch.settings = settings;
+          const time = watch.cleanup ? cleanupMs : settings.elapsedMinutes * 60_000;
+          if (time > 0) {
+            watch.elapsed = setTimeout(() => {
+              watch.due = true;
+              intervene(watch);
+            }, Math.max(0, dispatchedAt + time - Date.now()));
+            watch.elapsed.unref();
+          }
+        },
+        get: () => ({
+          title: '按本轮预算计时',
+          when: '主题启用回合预算',
+        }),
       });
       ctx.on('instance.event', ({ event }) => {
         if (!('turn' in event) || !event.turn) return;
@@ -229,32 +234,50 @@ export default function turnBudgetPlugin(home: Home, plugin: ExternalPluginConte
         if (members.get(id)?.enabled) return;
         for (const watch of watches.values()) if (watch.turn.memberId === id) release(watch);
       });
-      ctx.on('turn.ended', ({ turn }) => {
-        const watch = watches.get(turn.id);
-        if (!watch) return;
-        release(watch);
-        if (turn.status === 'canceled' && turn.error === budgetStop && watch.stop?.cleanupAfter
-          && enabled(turn.topicId) && !a2a.held() && a2a.reserveFollowUp(turn,
-            '[系统] 这是一轮清场收尾。请只核对上一轮的资源释放和进度落盘，必要时补完已有收尾，随后简短汇报并结束。'
-            + '\n上一轮回复 #chat-' + turn.topicId + '/' + turn.replyId,
-          )) {
-          cleanups.add(turn.id);
-          queueMicrotask(() => cleanups.delete(turn.id));
-        }
+      const cleanupNotice = '[系统] 这是一轮清场收尾。请只核对上一轮的资源释放和进度落盘，必要时补完已有收尾，随后简短汇报并结束。';
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle(endCtx) {
+          const { turn } = endCtx;
+          const watch = watches.get(turn.id);
+          if (!watch) return;
+          release(watch);
+          if (turn.status === 'canceled' && turn.error === budgetStop && watch.stop?.cleanupAfter
+            && enabled(turn.topicId) && !a2a.held() && endCtx.followUp(
+              cleanupNotice + '\n上一轮回复 #chat-' + turn.topicId + '/' + turn.replyId,
+            )) {
+            cleanups.add(turn.id);
+            queueMicrotask(() => cleanups.delete(turn.id));
+          }
+        },
+        get: () => ({
+          title: '按已结算回合登记一次清场',
+          when: '不可追加的回合由本插件中断',
+          content: cleanupNotice,
+        }),
       });
-      ctx.hook('tools.result', ({ topicId, memberId, turnId }) => {
-        const watch = watches.get(turnId);
-        if (!watch || !mayRemind(watch) || instances.canAppend(topicId, memberId)) return;
-        const ticket = Symbol();
-        return {
-          text: notice,
-          active() {
-            if (!mayRemind(watch) || instances.canAppend(topicId, memberId)) return false;
-            watch.offering = ticket;
-            return true;
-          },
-          finished(sent) { finishOffer(watch, ticket, sent); },
-        };
+      ctx.use({
+        phase: Phase.TOOLS_RESULT,
+        handle(toolCtx) {
+          const { topicId, memberId, turnId } = toolCtx;
+          const watch = watches.get(turnId);
+          if (!watch || !mayRemind(watch) || instances.canAppend(topicId, memberId)) return;
+          const ticket = Symbol();
+          toolCtx.appendNote({
+            text: notice,
+            active() {
+              if (!mayRemind(watch) || instances.canAppend(topicId, memberId)) return false;
+              watch.offering = ticket;
+              return true;
+            },
+            finished(sent) { finishOffer(watch, ticket, sent); },
+          });
+        },
+        get: () => ({
+          title: '在宿主工具结果附回合收尾说明',
+          when: '当前回合达到软线且实例不能追加',
+          content: notice,
+        }),
       });
     },
   };

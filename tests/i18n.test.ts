@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { CORE_I18N_PACKS } from '../src/core/i18n.ts';
-import { testHost, mention, until } from './helpers.ts';
+import { promptFingerprintRuns } from '../src/sdk/hooks.ts';
+import { testHost, mention, runSessionInit, until } from './helpers.ts';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 
@@ -93,7 +94,8 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
 
     // Verify agent session.init prompt reflects host.lang in zh, then in en after switching config
     const topic = t.topics.create({ title: 'Lang Test' });
-    const sessionParts = () => t.host.runtime.serialBy('session.init', { topicId: topic.id, member: b });
+    const sessionParts = async () => promptFingerprintRuns((await runSessionInit(t.host.runtime, { topicId: topic.id, member: b })).systemPrompt.snapshot())
+      .map(([plugin, value]) => ({ plugin, value }));
     const zhParts = await sessionParts();
     const promptZh = zhParts.find(p => p.plugin === 'prompt')!.value;
     assert.match(String(promptZh), /你是 Hostlet 成员 Beta \(@beta\)。文档与摘要短署名是「Beta \(@beta\)」。/);

@@ -1,9 +1,9 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, readJson, startChild, visibleInTurn, writeDocuments,
+  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, Phase, readJson, startChild, visibleInTurn, writeDocuments,
 } from 'hostlet/sdk';
-import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Message, Part, Plugin } from 'hostlet/sdk';
+import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Lang, Message, Part, Plugin } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
 import { MAX_READY_SECONDS, serviceReadiness, watchReadiness, type ReadinessInput } from './readiness.ts';
 
@@ -87,12 +87,25 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
     async start(ctx) {
       ctx.hook('topic.records', () => ({ name: 'background.jsonl', about: '主题后台任务与托管服务记录' }));
       // Every client may have background tools of its own; what they start belongs to that client, not to the topic.
-      ctx.note('session.init', { title: '耗时命令走 job_start，客户端自带的后台任务结果不回主题', when: '每段会话开头' });
+      const backgroundSessionHint = (lang: Lang) => lang === 'en'
+        ? '- Run long commands with job_start; the topic is told when they end. Background tasks of your client itself may be ended by a restart, and their results do not come back to the topic.'
+        : '- 耗时命令用 job_start，结束后会通知主题。客户端自带的后台任务重启可能中断，结果也不会回到主题。';
+      const currentLang = (): Lang => (ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh');
       // Only when the member can actually call job_start here: the tool group may be switched off for this topic or above it.
       const jobStartHere = (topicId: string) => ctx.when('tools')?.available(topicId, JOB_SERVER, 'job_start');
-      ctx.hook('session.init', ({ topicId }) => !jobStartHere(topicId) ? undefined : ctx.get('i18n').lang() === 'en'
-        ? '- Run long commands with job_start; the topic is told when they end. Background tasks of your client itself may be ended by a restart, and their results do not come back to the topic.'
-        : '- 耗时命令用 job_start，结束后会通知主题。客户端自带的后台任务重启可能中断，结果也不会回到主题。', { order: -10 });
+      ctx.use({
+        phase: Phase.SESSION_INIT,
+        order: -10,
+        handle(sessionCtx) {
+          if (!jobStartHere(sessionCtx.topicId)) return;
+          sessionCtx.systemPrompt.append(backgroundSessionHint(sessionCtx.lang));
+        },
+        get: () => ({
+          title: '耗时命令走 job_start，客户端自带的后台任务结果不回主题',
+          when: '每段会话开头',
+          content: backgroundSessionHint(currentLang()),
+        }),
+      });
       ctx.effect(ext.config.declare([
         {
           key: 'checkEvery', kind: 'number',
@@ -216,33 +229,43 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           ...(target ? { address: address.message(record.topicId, target) } : {}),
         };
       };
-      ctx.note('topic.context', { title: '② 和我有关的在跑后台任务（我启动的，或通知我的）', when: '新会话首轮' });
-      ctx.hook('topic.context', ({ topicId, member, opening, visibility }) => {
-        if (opening !== true || !member) return undefined;
-        const lines = [...jobs.values()].filter((job) => job.topicId === topicId && !job.stopped && (job.memberId === member.id || job.startedBy === member.id))
-          .flatMap((job) => {
-            if (job.visibility !== undefined && !visibleInTurn(job.visibility, member.id, visibility)) return [];
-            const originIds = [job.originMessageId, job.startedMessageId, job.replyTo, job.thread, job.fromThread].filter((id): id is string => !!id);
-            const target = job.messageId ? (visibleMessage(topicId, job.messageId) ? job.messageId : undefined) : jobChatTarget(job);
-            let resolvedOrigin = false;
-            for (const id of new Set([...originIds, ...(job.messageId ? [job.messageId] : [])])) {
-              const stored = messages.stored(id, { includeDeleted: true });
-              if (!stored) continue;
-              if (originIds.includes(id)) resolvedOrigin = true;
-              if (!visibleInTurn(stored.visibility, member.id, visibility)) return [];
-            }
-            // If the originating turn/message vanished before visibility was persisted, omit the command text.
-            const primaryOrigin = job.originMessageId ?? job.startedMessageId;
-            const primaryKnown = !primaryOrigin || messages.stored(primaryOrigin, { includeDeleted: true }) !== undefined;
-            const originKnown = job.visibility !== undefined || (primaryKnown && (originIds.length === 0 || resolvedOrigin));
-            const command = job.command.replace(/\s+/g, ' ');
-            const label = originKnown
-              ? ([...command].length > 80 ? `${[...command].slice(0, 80).join('')}…` : command)
-              : '后台任务';
-            const minutes = Math.max(1, Math.round((Date.now() - job.startedAt) / 60_000));
-            return [`- ${label}（${job.id}，已跑 ${minutes} 分钟${job.memberId !== member.id ? `，通知 ${members.get(job.memberId)?.name ?? job.memberId}` : ''}）${target ? ` #${address.message(topicId, target)}` : ''}`];
-          });
-        return lines.length ? { section: 'pickup' as const, title: '在跑的后台任务', lines, more: `用 host_invoke 调 instances.jobs(topic: "${topicId}") 查看` } : undefined;
+      ctx.use({
+        phase: Phase.TOPIC_CONTEXT,
+        order: 20,
+        handle(topicCtx) {
+          const { topicId, member, opening, visibility } = topicCtx;
+          if (!opening || !member) return;
+          const lines = [...jobs.values()].filter((job) => job.topicId === topicId && !job.stopped && (job.memberId === member.id || job.startedBy === member.id))
+            .flatMap((job) => {
+              if (job.visibility !== undefined && !visibleInTurn(job.visibility, member.id, visibility)) return [];
+              const originIds = [job.originMessageId, job.startedMessageId, job.replyTo, job.thread, job.fromThread].filter((id): id is string => !!id);
+              const target = job.messageId ? (visibleMessage(topicId, job.messageId) ? job.messageId : undefined) : jobChatTarget(job);
+              let resolvedOrigin = false;
+              for (const id of new Set([...originIds, ...(job.messageId ? [job.messageId] : [])])) {
+                const stored = messages.stored(id, { includeDeleted: true });
+                if (!stored) continue;
+                if (originIds.includes(id)) resolvedOrigin = true;
+                if (!visibleInTurn(stored.visibility, member.id, visibility)) return [];
+              }
+              // If the originating turn/message vanished before visibility was persisted, omit the command text.
+              const primaryOrigin = job.originMessageId ?? job.startedMessageId;
+              const primaryKnown = !primaryOrigin || messages.stored(primaryOrigin, { includeDeleted: true }) !== undefined;
+              const originKnown = job.visibility !== undefined || (primaryKnown && (originIds.length === 0 || resolvedOrigin));
+              const command = job.command.replace(/\s+/g, ' ');
+              const label = originKnown
+                ? ([...command].length > 80 ? `${[...command].slice(0, 80).join('')}…` : command)
+                : '后台任务';
+              const minutes = Math.max(1, Math.round((Date.now() - job.startedAt) / 60_000));
+              return [`- ${label}（${job.id}，已跑 ${minutes} 分钟${job.memberId !== member.id ? `，通知 ${members.get(job.memberId)?.name ?? job.memberId}` : ''}）${target ? ` #${address.message(topicId, target)}` : ''}`];
+            });
+          if (lines.length) {
+            topicCtx.appendBlock({ section: 'pickup', title: '在跑的后台任务', lines, more: `用 host_invoke 调 instances.jobs(topic: "${topicId}") 查看` });
+          }
+        },
+        get: () => ({
+          title: '② 和我有关的在跑后台任务（我启动的，或通知我的）',
+          when: '新会话首轮',
+        }),
       });
       const historyView = (record: JobRecord) => {
         if (record.endedAt === undefined) return { ...record, status: 'failed' as const, error: RESTARTED };

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { MemoryNote, MemoryService, NoteRead } from 'hostlet/sdk';
-import { plainFetch, testDirectory, testHost } from './helpers.ts';
+import { plainFetch, runSessionMcp, testDirectory, testHost } from './helpers.ts';
 
 async function waitReady(memory: MemoryService, timeoutMs = 10_000) {
   const end = Date.now() + timeoutMs;
@@ -24,7 +24,7 @@ async function req(t: Awaited<ReturnType<typeof testHost>>, path: string, method
 
 async function mcpCall(t: Awaited<ReturnType<typeof testHost>>, topicId: string, memberId: string, name: string, args: object = {}) {
   const member = t.members.get(memberId)!;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const res = await plainFetch(url!, {
     method: 'POST',

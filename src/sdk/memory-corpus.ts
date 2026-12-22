@@ -10,6 +10,7 @@ import type { ResourceChange } from '../core/resource.ts';
 import { isDirRef, isTopicRef } from '../core/types.ts';
 import type { Message, Topic } from '../core/types.ts';
 import type { Ctx, Disposer } from '../runtime/runtime.ts';
+import { Phase } from './hooks.ts';
 import type {
   MemoryDoc, MemoryKind, MemoryNote, MemoryRead, MemorySearchFilters, MemorySearchResult,
 } from './contracts.ts';
@@ -607,18 +608,27 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
       }
     });
   });
-  ctx.on('turn.ended', ({ turn, message }) => submit(async (engine) => {
-    if (message) await syncMessage(engine, message.id, message.topicId);
-    const topic = live(turn.topicId);
-    if (topic) await refresh(engine, topic, 'files');
-    if (engine.onTurnEnded) {
-      try {
-        await engine.onTurnEnded({ turn, message });
-      } catch (error) {
-        ctx.runtime.onError(`memory engine ${engine.id ?? ctx.name} onTurnEnded`, error);
-      }
-    }
-  }));
+  ctx.use({
+    phase: Phase.TURN_ENDED,
+    handle({ turn, message }) {
+      submit(async (engine) => {
+        if (message) await syncMessage(engine, message.id, message.topicId);
+        const topic = live(turn.topicId);
+        if (topic) await refresh(engine, topic, 'files');
+        if (engine.onTurnEnded) {
+          try {
+            await engine.onTurnEnded({ turn, message });
+          } catch (error) {
+            ctx.runtime.onError(`memory engine ${engine.id ?? ctx.name} onTurnEnded`, error);
+          }
+        }
+      });
+    },
+    get: () => ({
+      title: '异步同步本轮回复消息与主题产物文件至记忆索引',
+      when: '成员完成一轮后（异步排队，不阻塞主队列）',
+    }),
+  });
   ctx.effect(() => {
     for (const timer of pages.values()) clearTimeout(timer);
     pages.clear();

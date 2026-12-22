@@ -1904,7 +1904,7 @@ test('profiles.get and profiles.book compute stats on read without ever rewritin
     const beforeRaw = readFileSync(profilesFile, 'utf8');
 
     const now = Date.now();
-    t.host.runtime.emit('turn.ended', {
+    t.host.runtime.emitPhase('turn.ended', {
       turn: {
         id: 't_ondemand_1', topicId: workTopic.id, memberId: dev.id, replyId: 'r_od_1',
         model: 'gpt-6.2-sol', status: 'completed', startedAt: now - 3000, endedAt: now - 1000,

@@ -8,17 +8,17 @@ import { HANDLED, HttpError, OperationReceiptError, operationErrorText } from '.
 import { check, httpArgs, memberInput, object, type Schema } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
-import type { InstanceContext, TurnInput, Work, WorkOp } from 'hostlet/sdk';
+import { Phase, type InstanceContext, type TurnInput, type Work, type WorkOp } from 'hostlet/sdk';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { recentEvents } from '../src/plugins/works/events.ts';
 import { refResource, topicPathResource, topicResource } from '../src/core/resource.ts';
-import { mention, plainFetch, readPluginSettings, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { mention, plainFetch, readPluginSettings, runSessionMcp, runSessionPrepare, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
 /** A member's tools, called as its client would: at the address and with the headers the host hands over. */
 async function hostlet(t: T, topicId: string, memberId: string, server = 'hostlet') {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member: t.members.get(memberId)! });
   const { url, headers } = servers.find((s) => s.name === server)!;
   return async (name: string, args: unknown = {}) => {
     const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
@@ -87,7 +87,7 @@ test('the token that says which member is calling goes in a header, not in the a
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   assert.equal(url, `${t.host.url}/mcp/hostlet`);
   const token = /^Bearer (\S+)$/.exec(headers!.Authorization!)![1]!;
@@ -160,7 +160,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(missing, /^没有 nope 这一组，有：/);
   const listed = missing.split('有：')[1]!.split('、').filter((name) => name !== 'memory_fts_tree').sort();
   assert.deepEqual(listed,
-    ['annotations', 'cards', 'channel', 'console', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
+    ['annotations', 'cards', 'channel', 'console', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'prompt', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
   const info = (await tool('host_api_info', { name: 'demo.echo' })).text;
   assert.match(info, /^demo\.echo — 把给的原样给回来/);
   assert.match(info, /"required":\["id"\]/);
@@ -552,7 +552,7 @@ test('channel, instances and files declare the console routes and member access'
     'DELETE /api/notices/{id}': ['channel.notice_remove', null],
     'DELETE /api/notices': ['channel.notices_clear', null],
     'GET /api/instances': ['instances.list', true],
-    'GET /api/instances/start-input': ['instances.start_input', true],
+    'GET /api/prompts/metrics': ['prompt.metrics', true],
     'POST /api/instances/stop': ['instances.stop', null],
     'GET /api/topics/{id}/sessions': ['instances.sessions_list', null],
     'POST /api/topics/{id}/sessions/find': ['instances.session_find', null],
@@ -587,7 +587,7 @@ test('channel, instances and files declare the console routes and member access'
   const routes = Object.entries(doc.paths).flatMap(([path, methods]) =>
     Object.entries(methods).map(([method, op]) => [`${method.toUpperCase()} ${path}`, op] as const));
   const actual = Object.fromEntries(routes
-    .filter(([, op]) => /^(channel|instances|files)\./.test(op.operationId))
+    .filter(([, op]) => /^(channel|instances|prompt|files)\./.test(op.operationId))
     .map(([route, op]) => [route, [op.operationId, op['x-agent'] ?? null]]));
   assert.deepEqual(actual, want);
   assert.equal(doc.paths['/api/topics/{id}/attachments'], undefined);
@@ -1701,7 +1701,7 @@ test('plan_note is generated from the declaration, with the topic filled in cent
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const here = t.topics.create({ title: 'here' });
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: here.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: here.id, member: ann });
   const { url, headers } = servers.find((server) => server.name === 'plans')!;
   const listed = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
@@ -2279,7 +2279,7 @@ test('a member cannot submit a secret to an approval, and the console can write 
   assert.deepEqual(t.pending(), []);
 
   assert.equal((await t.post('/api/mcp', args)).status, 200);
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: t.topic.id, member: t.ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: t.topic.id, member: t.ann });
   assert.deepEqual(servers.find((server) => server.name === 'docs')?.headers, { DOCS_TOKEN: 'secret-value' });
   assert.equal((await t.post('/api/skills/host-ops/disable')).status, 200);
   assert.deepEqual(readPluginSettings(t.home, 'skills').disabled ?? [], ['host-ops']);
@@ -2390,7 +2390,7 @@ test('owner inputs reach their target once and stay out of card revisions, event
 test('owner inputs use the MCP credential store and optional edits keep the original value', async (test) => {
   const t = await approvalHost();
   test.after(() => t.close());
-  const list = async () => (await t.host.runtime.serial('session.mcp', { topicId: t.topic.id, member: t.ann })).flat();
+  const list = async () => runSessionMcp(t.host.runtime, { topicId: t.topic.id, member: t.ann });
   for (const [operation, name] of [['mcp.save', 'global-form'], ['mcp.topic_save', 'topic-form']] as const) {
     const marker = 'fixture-only-' + name;
     for (const required of [true, false]) {
@@ -2650,12 +2650,15 @@ async function pauseMovedCaps(t: T, movedId: string, parentId: string) {
     name: 'move-notice-race',
     start(ctx) {
       ctx.on('topic.tidied', (event) => { events.push(event); });
-      ctx.hook('topic.caps', async ({ topicId }) => {
-        if (topicId === movedId && t.topics.get(movedId)!.parentId === parentId) {
-          entered.resolve();
-          await resume.promise;
-        }
-        return [];
+      ctx.use({
+        phase: Phase.TOPIC_CAPS,
+        async handle({ topicId }) {
+          if (topicId === movedId && t.topics.get(movedId)!.parentId === parentId) {
+            entered.resolve();
+            await resume.promise;
+          }
+        },
+        get: () => ({ title: 'test move notice race' }),
       });
     },
   });
@@ -2855,7 +2858,7 @@ test('what is done to a topic a member does to the one it is in: the declaration
   assert.deepEqual(await post(`${other.id}/below`), [200, { id: other.id, by: 'person' }]);
 
   // The one declared as a tool too is a tool of that group: the same name there, arguments as a member is shown them, the same way in.
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: mine.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: mine.id, member: ann });
   const { url, headers } = servers.find((s) => s.name === 'demo')!;
   const rpc = async (method: string, params: unknown = {}) => ((await (await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: any }).result;
   assert.deepEqual((await rpc('tools/list')).tools, [{ name: 'demo_here', description: '对一个主题做的。', inputSchema: object({ note: { type: 'string' } }) }]);
@@ -2865,7 +2868,7 @@ test('what is done to a topic a member does to the one it is in: the declaration
   assert.ok(((await (await fetch(`${t.host.url}/api/tools`)).json()) as { server: string }[]).some((one) => one.server === 'demo'));
   assert.match(readFileSync(join(t.home, 'logs', 'host.log'), 'utf8'), new RegExp(`\\[op\\] demo\\.here by @ann in ${mine.id}: ok`), 'called as a tool, it is counted as the operation it is');
   await t.host.runtime.disable('demo');
-  assert.ok(!(await t.host.runtime.serial('session.mcp', { topicId: mine.id, member: ann })).flat().some((s) => s.name === 'demo'), 'and it goes with the plugin that declared it');
+  assert.ok(!(await runSessionMcp(t.host.runtime, { topicId: mine.id, member: ann })).some((s) => s.name === 'demo'), 'and it goes with the plugin that declared it');
   await t.close();
 });
 
@@ -2906,7 +2909,7 @@ test('the tree of topics is the same operations for the console and for members;
   assert.deepEqual((await json('GET', '/api/tree/log?limit=1')).body.map((c: { topicId: string; by: string }) => [c.topicId, c.by]), [[b.id, 'owner']]);
 
   // A member, in b. Its tools are the same operations: the topic is its own, and a new one goes under it.
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: b.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: b.id, member: ann });
   const call = (server: string) => async (name: string, args: unknown = {}) => {
     const { url, headers } = servers.find((s) => s.name === server)!;
     const { result } = (await (await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: name === 'tools/list' ? name : 'tools/call', params: { name, arguments: args } }) })).json()) as { result: any };
@@ -3055,7 +3058,7 @@ test('skills that ship with the host come with the plugin they explain, are ther
   const topic = t.topics.create({ title: 't' });
   const listed = async () => ((await (await fetch(`${t.host.url}/api/skills`)).json()) as { skills: { name: string; file: string; plugin?: string; hides?: string; enabled: boolean }[] }).skills;
   const at = (name: string) => join(topic.dir, '.plain', 'skills', name);
-  const prepare = () => t.host.runtime.serial('session.prepare', { topicId: topic.id, member: pat });
+  const prepare = () => runSessionPrepare(t.host.runtime, { topicId: topic.id, member: pat });
 
   assert.deepEqual((await listed()).map((s) => [s.name, s.plugin, s.enabled]), [
     ['fts-tree', 'fts-tree', true],

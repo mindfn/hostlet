@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Ctx } from '../runtime/runtime.ts';
+import { Phase } from '../sdk/hooks.ts';
 import { address } from './address.ts';
 import { OWNER_ID, type PluginMember } from './members.ts';
 import { relayBrief, visibleInTurn, visibleTo } from './messages.ts';
@@ -58,10 +59,18 @@ export interface HandoffConsumer {
   resolveBlockedHandoff(id: string, viewerId: string, memberId?: string): void;
 }
 
+export interface HandoffBlockedContext {
+  readonly id: string;
+  readonly sourceTopicId: string;
+  readonly topicId: string;
+  /** Synchronously claim this blocked handoff so core skips its automatic fallback ping. */
+  hold(): void;
+}
+
 declare module '../runtime/runtime.ts' {
-  interface Events {
+  interface EventPhases {
     /** An active workflow may take responsibility synchronously, then use the persisted receipt. */
-    'a2a.handoffBlocked': { id: string; sourceTopicId: string; topicId: string; hold(): void };
+    'a2a.handoffBlocked': HandoffBlockedContext;
   }
 }
 
@@ -260,7 +269,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
         if (!current(h)) { state(h, 'handled'); continue; }
         if (h.turnId && ops.running(h.turnId)) continue;
         let held = false;
-        ctx.runtime.emit('a2a.handoffBlocked', { id: h.id, sourceTopicId: h.sourceTopicId, topicId: h.topicId, hold() { held = true; } });
+        ctx.runtime.emitPhase(Phase.HANDOFF_BLOCKED, { id: h.id, sourceTopicId: h.sourceTopicId, topicId: h.topicId, hold() { held = true; } });
         if (!held && get(h.id)?.state === 'pending') {
           try { fallback(h); } catch (error) { ctx.runtime.onError('blocked handoff ' + h.id, error); }
         }
@@ -337,7 +346,6 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     }
     db.prepare('DELETE FROM a2a_relay_origins WHERE message_id = ? AND action IS NULL').run(id);
   });
-  ctx.on('turn.ended', schedule);
   ctx.on('members.changed', schedule);
   ctx.on('topic.updated', ({ topic }) => {
     if (topic.archivedAt === null && topic.deletedAt === null) return;
@@ -354,8 +362,9 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     const ids = JSON.stringify(topicIds);
     db.prepare('DELETE FROM a2a_blocked_handoffs WHERE source_topic IN (SELECT value FROM json_each(?)) OR destination IN (SELECT value FROM json_each(?))').run(ids, ids);
   });
-  ctx.point('a2a.handoffBlocked', { title: '成员接力未送达', group: '投递', about: '工作流可在原发起授权内接续实际被拦的交办。', order: 51 });
+  ctx.phase(Phase.HANDOFF_BLOCKED, { title: '成员接力未送达', group: '投递', about: '工作流可在原发起授权内接续实际被拦的交办。', order: 51, mode: 'event' });
   return {
+    schedule,
     originOf,
     inherit(messageId: string, authority: string | null) { if (authority) remember.run(messageId, authority); },
     record(attempt: Attempt, sourceScope?: Visibility) {

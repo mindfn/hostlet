@@ -1,5 +1,6 @@
-import type { TurnInit } from '../core/a2a-types.ts';
+import type { TurnContext } from '../core/a2a-types.ts';
 import type { Ctx, Runtime } from '../runtime/runtime.ts';
+import { Phase } from './hooks.ts';
 import type { RankedDoc } from './contracts.ts';
 import { isMemoryArtifact, memorySummaryId } from './memory-origin.ts';
 
@@ -41,7 +42,7 @@ function usableIdentifier(name: string): boolean {
   return true;
 }
 
-function addressedText(init: TurnInit): string {
+function addressedText(init: TurnContext): string {
   const addressed = new Set(init.addressed);
   return init.messages.filter((message) => addressed.has(message.id)).map((message) =>
     message.content
@@ -53,7 +54,7 @@ function addressedText(init: TurnInit): string {
   ).join('\n');
 }
 
-function extractCues(init: TurnInit, ctx: Ctx): Cue[] {
+function extractCues(init: TurnContext, ctx: Ctx): Cue[] {
   const text = addressedText(init);
   if (!text.trim()) return [];
   const tools = new Set((ctx.when('tools')?.servers(init.topicId) ?? []).flatMap((server) => server.tools.map((tool) => tool.name.toLowerCase())));
@@ -87,7 +88,7 @@ function extractCues(init: TurnInit, ctx: Ctx): Cue[] {
   return [...cues.values()].sort((a, b) => a.rank - b.rank).slice(0, 2);
 }
 
-function floorVisibleText(init: TurnInit, ctx: Ctx): string | undefined {
+function floorVisibleText(init: TurnContext, ctx: Ctx): string | undefined {
   const chunks = init.messages.map((message) => message.content);
   const addressed = new Set(init.addressed);
   const latest = new Map<string, typeof init.messages[number]>();
@@ -140,7 +141,7 @@ function fileStem(path: string): string {
 }
 
 // Exact local titles precede incidental references in a broad local RFC.
-function candidate(doc: RankedDoc, cue: Cue, init: TurnInit, ctx: Ctx, order: number): Anchor | undefined {
+function candidate(doc: RankedDoc, cue: Cue, init: TurnContext, ctx: Ctx, order: number): Anchor | undefined {
   if (doc.state !== 'active' || !liveTopic(doc, ctx)) return;
   const exact = tokenPattern(cue.name);
   const local = doc.topicId !== null && doc.topicId === init.topicId;
@@ -203,7 +204,7 @@ function candidate(doc: RankedDoc, cue: Cue, init: TurnInit, ctx: Ctx, order: nu
   return { id, topicId: doc.topicId, title, at, quality, cue: cue.name, order, resource: doc.origin.resource, url, filename: doc.origin.doc?.split('/').at(-1) };
 }
 
-function bestPerCue(init: TurnInit, cue: Cue, hits: RankedDoc[], ctx: Ctx): Anchor[] {
+function bestPerCue(init: TurnContext, cue: Cue, hits: RankedDoc[], ctx: Ctx): Anchor[] {
   const anchors = new Map<string, Anchor>();
   const seenDocs = new Set<string>();
   for (const doc of hits) {
@@ -217,7 +218,7 @@ function bestPerCue(init: TurnInit, cue: Cue, hits: RankedDoc[], ctx: Ctx): Anch
   return best === 0 || best === 2 ? sorted.filter((anchor) => anchor.quality === best).slice(0, 3) : sorted.slice(0, 1);
 }
 
-async function collect(init: TurnInit, cues: Cue[], lookup: (name: string, topicId: string, deadline: number) => Promise<RankedDoc[]>, ctx: Ctx): Promise<Anchor[] | undefined> {
+async function collect(init: TurnContext, cues: Cue[], lookup: (name: string, topicId: string, deadline: number) => Promise<RankedDoc[]>, ctx: Ctx): Promise<Anchor[] | undefined> {
   const deadline = performance.now() + DEADLINE_MS;
   const chosen = new Map<string, Anchor>();
   const perCue: Anchor[] = [];
@@ -269,53 +270,72 @@ export function mountMemoryAnchors(ctx: Ctx, lookup: (name: string, topicId: str
     return map;
   };
 
-  ctx.on('turn.dispatched', ({ turnId }) => {
-    const item = pending.get(turnId);
-    if (!item) return;
-    const map = committed();
-    const now = Date.now();
-    for (const id of item.ids) map.set(`${item.memberId}\0${item.topicId}\0${id}`, now);
-    pending.delete(turnId);
-  });
-  ctx.on('turn.ended', ({ turn }) => {
-    pending.delete(turn.id);
-  });
-
-  ctx.note('turn.context', { title: '为新点名里的显式标识符最多补三条记忆线索', when: '非追加输入；同名同成员同主题 24 小时内不重复' });
-  ctx.hook('turn.context', async (init) => {
-    pending.delete(init.turnId);
-    if (init.append || !init.addressed.length || !ctx.get('topics').pluginEnabled(init.topicId, ctx.name)) return;
-    try {
-      const cues = extractCues(init, ctx);
-      if (!cues.length) return;
-      const anchors = await collect(init, cues, lookup, ctx);
-      if (!anchors?.length) return;
+  ctx.use({
+    phase: Phase.TURN_DISPATCHED,
+    handle({ turnId }) {
+      const item = pending.get(turnId);
+      if (!item) return;
       const map = committed();
       const now = Date.now();
-      const fresh = anchors.filter((anchor) => {
-        const at = map.get(`${init.member.id}\0${init.topicId}\0${anchor.id}`);
-        return at === undefined || now - at >= DAY;
-      });
-      if (!fresh.length) return;
-      const en = ctx.get('i18n').lang() === 'en';
-      const heading = en ? 'Memory pointers: verify only, originals unread' : '记忆线索：仅供核对，未读原文';
-      const lines = fresh.map((anchor) => {
-        const topic = anchor.topicId === null ? '全局' : clean(ctx.get('topics').get(anchor.topicId)?.title ?? anchor.topicId, 24);
-        return `- ${anchor.id} · ${topic} · ${new Date(anchor.at).toISOString().slice(0, 10)} · ${anchor.title}`;
-      });
-      return {
-        heading,
-        lines,
-        included(count) {
-          if (count) pending.set(init.turnId, {
-            topicId: init.topicId, memberId: init.member.id,
-            ids: fresh.slice(0, count).map((anchor) => anchor.id),
-          });
-        },
-      };
-    } catch (error) {
-      ctx.runtime.onError('memory anchors', error);
-      return;
-    }
+      for (const id of item.ids) map.set(`${item.memberId}\0${item.topicId}\0${id}`, now);
+      pending.delete(turnId);
+    },
+    get: () => ({
+      title: '确认本轮附带的记忆线索已投递，计入 24 小时冷却期',
+      when: '本轮附带了记忆线索且实际分发时',
+    }),
+  });
+  ctx.use({
+    phase: Phase.TURN_ENDED,
+    handle({ turn }) {
+      pending.delete(turn.id);
+    },
+    get: () => ({
+      title: '清理未分发的记忆线索暂存状态',
+      when: '成员回合结束后',
+    }),
+  });
+
+  ctx.use({
+    phase: Phase.TURN_CONTEXT,
+    async handle(init) {
+      pending.delete(init.turnId);
+      if (init.append || !init.addressed.length || !ctx.get('topics').pluginEnabled(init.topicId, ctx.name)) return;
+      try {
+        const cues = extractCues(init, ctx);
+        if (!cues.length) return;
+        const anchors = await collect(init, cues, lookup, ctx);
+        if (!anchors?.length) return;
+        const map = committed();
+        const now = Date.now();
+        const fresh = anchors.filter((anchor) => {
+          const at = map.get(`${init.member.id}\0${init.topicId}\0${anchor.id}`);
+          return at === undefined || now - at >= DAY;
+        });
+        if (!fresh.length) return;
+        const en = ctx.get('i18n').lang() === 'en';
+        const heading = en ? 'Memory pointers: verify only, originals unread' : '记忆线索：仅供核对，未读原文';
+        const lines = fresh.map((anchor) => {
+          const topic = anchor.topicId === null ? '全局' : clean(ctx.get('topics').get(anchor.topicId)?.title ?? anchor.topicId, 24);
+          return `- ${anchor.id} · ${topic} · ${new Date(anchor.at).toISOString().slice(0, 10)} · ${anchor.title}`;
+        });
+        init.addClue({
+          heading,
+          lines,
+          included(count) {
+            if (count) pending.set(init.turnId, {
+              topicId: init.topicId, memberId: init.member.id,
+              ids: fresh.slice(0, count).map((anchor) => anchor.id),
+            });
+          },
+        });
+      } catch (error) {
+        ctx.runtime.onError('memory anchors', error);
+      }
+    },
+    get: () => ({
+      title: '为新点名里的显式标识符最多补三条记忆线索',
+      when: '非追加输入；同名同成员同主题 24 小时内不重复',
+    }),
   });
 }

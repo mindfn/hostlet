@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import type { TurnInit } from '../src/core/a2a.ts';
+import type { TurnContext, TurnRecord } from '../src/core/a2a.ts';
 import type { Message } from '../src/core/types.ts';
-import type { Events, Plugin } from '../src/runtime/runtime.ts';
+import type { Plugin } from '../src/runtime/runtime.ts';
+import { Phase } from '../src/sdk/hooks.ts';
 import { testHost, until } from './helpers.ts';
 
 const owner = { kind: 'member', id: 'owner' } as const;
@@ -48,8 +49,8 @@ test('notifications keep their body and get one empty reply per reading turn, wi
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'PR updates' }).id;
   const url = `${t.host.url}/api/topics/${topicId}`;
-  const ended: Events['turn.ended'][] = [];
-  t.watchPush('turn.ended', (e) => ended.push(e as Events['turn.ended']));
+  const ended: { turn: TurnRecord; message?: Message; discardedReplyId?: string }[] = [];
+  t.watchPush('turn.ended', (e) => ended.push(e as { turn: TurnRecord; message?: Message; discardedReplyId?: string }));
   t.a2a.hold(true);
   const content = '!tool\n!say NO_REPLY\nGitHub PR #330 更新\n第二行详情';
   const { message: source } = t.a2a.send({ topicId, from: fixtures.notifier().sender, targets: [ann.id, bob.id, owner.id], content });
@@ -137,13 +138,14 @@ test('a turn that ended without a stored reply stays listed and opens at the mes
 
 test('a new session keeps the single background position and separates failed notices from silent receipts', async () => {
   const fixtures = testPlugins();
-  const seenInits: TurnInit[] = [];
+  const seenInits: TurnContext[] = [];
   const spyPlugin: Plugin = {
     name: 'opening-context-spy',
     start(ctx) {
-      ctx.hook('turn.init', (init) => {
-        seenInits.push(init);
-        return '';
+      ctx.use({
+        phase: Phase.TURN_INIT,
+        handle(init) { seenInits.push(init); },
+        get: () => ({ title: 'test opening context spy' }),
       });
     },
   };

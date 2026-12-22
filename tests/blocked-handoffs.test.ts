@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Plugin } from 'hostlet/sdk';
+import { Phase, type Plugin } from 'hostlet/sdk';
 import { mention, registerTestNotifier, testHost, until } from './helpers.ts';
 
 const workflow: Plugin = {
   name: 'test-handoff-workflow',
-  start(ctx) { ctx.on('a2a.handoffBlocked', (event) => event.hold()); },
+  start(ctx) {
+    ctx.use({ phase: Phase.HANDOFF_BLOCKED, handle: (event) => event.hold(), get: () => ({ title: 'test hold' }) });
+  },
 };
 const actor = (id: string) => ({ kind: 'member' as const, id });
 

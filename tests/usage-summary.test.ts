@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Usage } from '../src/core/types.ts';
-import { testHost, until } from './helpers.ts';
+import { runSessionMcp, testHost, until } from './helpers.ts';
 
 test('usage groups ended attempts by the host calendar, includes missing fields and uses saved client attribution', async (test) => {
   const previousZone = process.env.TZ;
@@ -112,7 +112,7 @@ test('usage groups ended attempts by the host calendar, includes missing fields 
   assert.deepEqual(await read(scope + '&scope=all'), await read('&groupBy=topic'));
 
   // Members can discover and call ops.usage via MCP host_invoke, using @handles and current-topic defaults without UI choices payload.
-  const mcpServers = (await t.host.runtime.serial('session.mcp', { topicId: first.id, member: ann })).flat();
+  const mcpServers = await runSessionMcp(t.host.runtime, { topicId: first.id, member: ann });
   const hostletMcp = mcpServers.find((s) => s.name === 'hostlet')!;
   const callTool = async (name: string, args: unknown = {}) => {
     const res = await fetch(hostletMcp.url!, {

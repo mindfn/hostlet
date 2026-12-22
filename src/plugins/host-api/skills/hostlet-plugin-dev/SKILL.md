@@ -39,6 +39,30 @@ my-plugin/
 
 在拥有业务行为的插件里用 `entry.op` 声明参数、执行和权限。只读与安全操作用 `agent: true`；涉及删除、外发、消费或全局变更的操作必须标 `agent: 'approve'`（并写清 `approval()` 的目标、影响与风险）；仅供机主调用的操作省略 `agent`。成员先用 `host_apis` 找操作组，再用 `host_api_info` 读目标操作的参数，最后调用 `host_invoke`。只有高频且需要在工具列表里直达的操作，才在同一条声明上加 `tool: { server, name }`。注意外部插件作为受信任的本机 Node.js 代码在宿主进程内运行，开发与引入依赖时须审慎并做好输入校验。
 
+## 挂载生命周期 Hook
+
+参与主题、会话、回合或投递生命周期（如 `Phase.SESSION_INIT`、`Phase.SESSION_MCP`、`Phase.TURN_INIT`、`Phase.TURN_ENDED`、`Phase.TOPIC_CONTEXT`、`Phase.TOPIC_CAPS` 等）的插件，统一通过 `ctx.use(hook)` 注册一个 `LifecycleHook<P>` 对象（从 `hostlet/sdk` 引入 `Phase` 和可选辅助函数 `defineHook`），不再分离登记 `ctx.hook` 与 `ctx.note`：
+
+```ts
+import { Phase } from 'hostlet/sdk';
+
+const hintText = (lang: 'zh' | 'en') => (lang === 'en' ? '...' : '...');
+ctx.use({
+  phase: Phase.SESSION_INIT,
+  order: 0,
+  handle(sessionCtx) {
+    sessionCtx.systemPrompt.append(hintText(sessionCtx.lang));
+  },
+  get: () => ({
+    title: '一句话说明这个 Hook 做什么',
+    when: '生效时机或条件',
+    content: hintText(currentLang()), // 静态提示词/固定模板与 handle 共用同一来源，供设置页「Hook 注入」展开预览；全局预览不得读取成员人设、主题摘要或密钥
+  }),
+});
+```
+
+所有生命周期阶段统一按 `(order ?? 0, pluginId, regSeq)` 排序；管线阶段（`mode: 'pipeline'`）按序 `await` 修改共享 Context（如 `sessionCtx.systemPrompt`、`turnCtx.input`），事件阶段（`mode: 'event'`）同步派发、不等待异步 Promise（`turn.ended` 提供冻结只读 `systemPromptParts`/`inputParts` 与同步 `followUp(text)`）。纯频道/业务事件继续用 `ctx.on`；横向扩展查询（如 `skills.dirs`）仍用对应扩展入口。
+
 ## 随包交付使用 Skill
 
 给插件使用者的 Skill 放在包内 `skills/<name>/SKILL.md`，借 `ctx.hook('skills.dirs', () => join(ext.dir, 'skills'))` 提供目录。使用 Skill 从人的请求写起，说明先查什么、怎样推导参数、调用后如何读回结果。先读当前主题和它的引用仓库。例如处理 fork 的上游 PR，先核对当前工作树的 `origin` 与 `upstream`，从实际 PR 所在的远端确定仓库和编号，再按操作声明填参数。只在缺少会改变目标或权限范围的信息时追问。可参考宿主内置的 `signal-sources` Skill（通过 `skill_read` 查看）。

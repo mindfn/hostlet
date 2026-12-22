@@ -1,20 +1,24 @@
 export default function (ui) {
   let hooks = null;
-  let startInput = null;
+  let promptMetrics = null;
   let stage = 0;
   let visible = false;
   const personaReads = new WeakMap();
-  /* The injection points and the latest start input, each pushed in its query's shape; kept while the rules tab
+  /* The injection points and latest prompt metrics, each pushed in its query's shape; kept while the rules tab
      shows them. */
   const hookList = ui.resource('hooks');   /* the shell's resident list of injection points */
-  const startList = ui.resource('instances.start_input', {
-    key: () => 'start', read: () => ui.request('GET', '/api/instances/start-input').then((row) => [row]),
+  const metricsList = ui.resource('prompt.metrics', {
+    key: () => 'metrics', read: () => ui.request('GET', '/api/prompts/metrics').then((row) => [row]),
   });
-  for (const list of [hookList, startList]) list.hold(() => visible);
+  for (const list of [hookList, metricsList]) list.hold(() => visible);
   hookList.on((items) => { hooks = items.slice().sort((a, b) => a.order - b.order); if (visible) ui.render(); });
-  startList.on((items) => { startInput = items[0] ?? null; if (visible) ui.render(); });
-  function refresh() {
-    return Promise.all([hookList.load(), startList.load()]).catch(ui.fail);
+  metricsList.on((items) => { promptMetrics = items[0] ?? null; if (visible) ui.render(); });
+  function load() {
+    return Promise.all([hookList.load(), metricsList.load()]).catch(ui.fail);
+  }
+  function refreshHooks() {
+    if (ui.signal.aborted) return;
+    return hookList.refresh().catch(ui.fail);
   }
 
   function rules() {
@@ -22,7 +26,7 @@ export default function (ui) {
     const points = hooks;
     const cur = points[stage] || points[0];
     const groups = [];
-    const byPlugin = cur?.name === 'session.init' ? (startInput?.byPlugin || null) : null;
+    const byPlugin = (cur && promptMetrics?.phases?.[cur.name]?.byPlugin) || null;
     points.forEach(function (p, i) {
       let g = groups.find(function (x) { return x.title === p.group; });
       if (!g) groups.push(g = { icon: 'chat', title: p.group, items: [{ nodes: [] }] });
@@ -40,11 +44,12 @@ export default function (ui) {
           const measured = byPlugin && byPlugin[x.plugin];
           const sizeNote = measured ? ui.t('hookSize', measured.chars) : '';
           return {
-            key: cur.name + ':' + x.plugin,
+            key: cur.name + ':' + x.plugin + ':' + i,
             i: i,
             title: x.title || ui.t('hookNoDesc'),
             sub: [x.when || '', sizeNote].filter(Boolean).join(' · '),
             source: x.pluginTitle,
+            content: x.content || '',
             actionLabel: action?.label,
             actionIcon: action?.icon,
           };
@@ -97,14 +102,14 @@ export default function (ui) {
       hookAction(d) {
         const p = hooks?.[stage] || hooks?.[0];
         const x = p && p.by[+d.i];
-        return ui.config.runAction(x && (x.actions || [])[0], refresh, ui.dialog);
+        return ui.config.runAction(x && (x.actions || [])[0], refreshHooks, ui.dialog);
       },
     },
     update() {
       const shown = ui.shown('rules');
       if (visible === shown) return;
       visible = shown;
-      if (shown) return refresh();
+      if (shown) return load();
     },
   };
 }

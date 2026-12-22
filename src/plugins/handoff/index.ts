@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { object, removePathSync } from 'hostlet/sdk';
+import { object, Phase, removePathSync } from 'hostlet/sdk';
 import type { Member, Plugin, SessionEndReason } from 'hostlet/sdk';
 
 /**
@@ -85,22 +85,30 @@ export default function handoffPlugin(): Plugin {
       };
       const open = (topicId: string) => !topics.get(topicId)?.deletedAt && !topics.isArchived(topicId);
 
-      ctx.note('topic.context', { title: '④ 续接：本成员在本主题最近一次结束的会话（时间、原因、会话编号、回查写法）和为那段会话留的笔记', when: '新会话首轮，且本成员在本主题有已结束的会话时' });
-      ctx.hook('topic.context', ({ topicId, member, opening }) => {
-        if (opening !== true || !member) return undefined;
-        const end = instances.sessionEnds(topicId).filter((item) => item.memberId === member.id).sort((a, b) => a.at - b.at).at(-1);
-        if (!end) return undefined;
-        const notes = notesOf(topicId, member.id);
-        const lookup = `host_invoke 调 channel.turns({ id: "${topicId}", memberId: "${member.id}", sessionId: "${end.sessionId}", summary: true })`;
-        return {
-          section: 'resume' as const, title: '上一段会话',
-          lines: [
-            `- ${new Date(end.at).toLocaleString()} 结束，原因：${REASON_LABELS[end.reason] ?? end.reason}，会话 ${end.sessionId}`,
-            `- 回查那段会话做了什么：${lookup}`,
-            ...(notes?.text && notes.sessionId === end.sessionId ? [`- 你为那段会话留的笔记：\n${notes.text}`] : []),
-          ],
-          more: `用 ${lookup} 回查`,
-        };
+      ctx.use({
+        phase: Phase.TOPIC_CONTEXT,
+        order: 40,
+        handle(topicCtx) {
+          const { topicId, member, opening } = topicCtx;
+          if (!opening || !member) return;
+          const end = instances.sessionEnds(topicId).filter((item) => item.memberId === member.id).sort((a, b) => a.at - b.at).at(-1);
+          if (!end) return;
+          const notes = notesOf(topicId, member.id);
+          const lookup = `host_invoke 调 channel.turns({ id: "${topicId}", memberId: "${member.id}", sessionId: "${end.sessionId}", summary: true })`;
+          topicCtx.appendBlock({
+            section: 'resume', title: '上一段会话',
+            lines: [
+              `- ${new Date(end.at).toLocaleString()} 结束，原因：${REASON_LABELS[end.reason] ?? end.reason}，会话 ${end.sessionId}`,
+              `- 回查那段会话做了什么：${lookup}`,
+              ...(notes?.text && notes.sessionId === end.sessionId ? [`- 你为那段会话留的笔记：\n${notes.text}`] : []),
+            ],
+            more: `用 ${lookup} 回查`,
+          });
+        },
+        get: () => ({
+          title: '④ 续接：本成员在本主题最近一次结束的会话（时间、原因、会话编号、回查写法）和为那段会话留的笔记',
+          when: '新会话首轮，且本成员在本主题有已结束的会话时',
+        }),
       });
 
       ctx.when('tools', (tools) => tools.register('hostlet', {
@@ -123,26 +131,38 @@ export default function handoffPlugin(): Plugin {
         },
       }));
 
-      ctx.note('session.ended', { title: '会话结束时清掉不属于它的旧笔记，笔记只带到下一段会话开场', when: '任一会话结束时' });
-      ctx.on('session.ended', ({ topicId, memberId, sessionId }) => {
-        const notes = notesOf(topicId, memberId);
-        if (notes && notes.sessionId !== sessionId) removePathSync(notes.file, { force: true });
+      ctx.use({
+        phase: Phase.SESSION_ENDED,
+        handle({ topicId, memberId, sessionId }) {
+          const notes = notesOf(topicId, memberId);
+          if (notes && notes.sessionId !== sessionId) removePathSync(notes.file, { force: true });
+        },
+        get: () => ({
+          title: '会话结束时清掉不属于它的旧笔记，笔记只带到下一段会话开场',
+          when: '任一会话结束时',
+        }),
       });
 
-      ctx.note('turn.ended', { title: '成员留了笔记或上下文用到阈值时，在回合结束后直接封存会话', when: '成员可覆盖客户端模板的默认阈值。' });
-      ctx.on('turn.ended', ({ turn }) => {
-        const key = `${turn.topicId}:${turn.memberId}`;
-        if (leaving.delete(key)) {
-          if (open(turn.topicId)) void instances.seal(turn.topicId, turn.memberId);
-          return;
-        }
-        // Use the same session context that the adapter reports to the execution panel; seal only the session this turn used.
-        const limit = thresholdOf(members.get(turn.memberId));
-        const { contextUsed, contextSize } = turn.usage ?? {};
-        if (limit > 0 && contextUsed && contextSize && contextUsed / contextSize >= limit && turn.status === 'completed'
-          && turn.sessionId && turn.sessionId === instances.session(turn.topicId, turn.memberId) && open(turn.topicId)) {
-          void instances.seal(turn.topicId, turn.memberId, 'threshold');
-        }
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn }) {
+          const key = `${turn.topicId}:${turn.memberId}`;
+          if (leaving.delete(key)) {
+            if (open(turn.topicId)) void instances.seal(turn.topicId, turn.memberId);
+            return;
+          }
+          // Use the same session context that the adapter reports to the execution panel; seal only the session this turn used.
+          const limit = thresholdOf(members.get(turn.memberId));
+          const { contextUsed, contextSize } = turn.usage ?? {};
+          if (limit > 0 && contextUsed && contextSize && contextUsed / contextSize >= limit && turn.status === 'completed'
+            && turn.sessionId && turn.sessionId === instances.session(turn.topicId, turn.memberId) && open(turn.topicId)) {
+            void instances.seal(turn.topicId, turn.memberId, 'threshold');
+          }
+        },
+        get: () => ({
+          title: '成员留了笔记或上下文用到阈值时，在回合结束后直接封存会话',
+          when: '成员可覆盖客户端模板的默认阈值。',
+        }),
       });
 
       ctx.effect(ctx.get('entry').op({

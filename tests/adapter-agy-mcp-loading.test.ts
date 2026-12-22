@@ -14,7 +14,7 @@ import {
   withAgyMcpLoading,
   type AgyMcpServer,
 } from '../src/plugins/adapter-agy/mcp-loading.ts';
-import { testDirectory, testHost } from './helpers.ts';
+import { runSessionMcp, testDirectory, testHost } from './helpers.ts';
 
 function makeDir(t: { after(fn: () => void): void }): string {
   const dir = testDirectory('hostlet-agy-mcp-loading-');
@@ -501,7 +501,7 @@ test('real host McpServer.eager declarations flow through withAgyMcpLoading and 
     await post('/api/mcp', { name: 'benchsite-mcp', target: 'https://bench.example/mcp', eagerTools: ['submit_kernel'] });
     await post('/api/mcp', { name: 'lazy-external', target: 'https://lazy.example/mcp' });
 
-    const collectServers = async () => (await host.host.runtime.serial('session.mcp', { topicId: topic.id, member })).flat();
+    const collectServers = async () => runSessionMcp(host.host.runtime, { topicId: topic.id, member });
     const servers = await collectServers();
     const byName = (name: string) => servers.find((s) => s.name === name);
     const hostletEager = byName('hostlet')?.eager;

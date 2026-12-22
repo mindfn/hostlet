@@ -1,5 +1,5 @@
 import {
-  address, array, errorText, HttpError, ljoin, ltext, object, OWNER_ID, readJson,
+  address, array, errorText, HttpError, ljoin, ltext, object, OWNER_ID, Phase, readJson,
   writeDocuments,
 } from 'hostlet/sdk';
 import type {
@@ -707,13 +707,19 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (shuttingDown) return;
         for (const notice of notices.list()) if (notice.key?.startsWith(noticePrefix)) notices.removeKey(notice.key);
       });
-      ctx.note('turn.ended', { title: '回合失败时发一条通知，按成员分组，带重试、换成员和暂停', when: '成员回合以失败结束时' });
-      ctx.on('turn.ended', ({ turn, message }) => {
-        if (!message || turn.status !== 'failed') return;
-        const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
-        if (!resolve(ref)) return;
-        pending.set(ref.replyId, ref);
-        publish(ref.memberId, true);
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn, message }) {
+          if (!message || turn.status !== 'failed') return;
+          const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
+          if (!resolve(ref)) return;
+          pending.set(ref.replyId, ref);
+          publish(ref.memberId, true);
+        },
+        get: () => ({
+          title: '回合失败时发一条通知，按成员分组，带重试、换成员和暂停',
+          when: '成员回合以失败结束时',
+        }),
       });
       const checkReply = (replyId: string) => {
         const ref = pending.get(replyId);
@@ -724,7 +730,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
           publish(memberId);
         }
       };
-      ctx.note('notice.dismissed', { title: '机主删除、按组清除或清空异常通知时将对应项标为已忽略，保留成员健康事实但不再重建通知', when: '通知属于成员异常时' });
       ctx.on('notice.dismissed', ({ notices: dismissed }) => {
         const affected = new Set<string>();
         for (const notice of dismissed) {

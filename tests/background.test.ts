@@ -8,7 +8,7 @@ import type { Events } from '../src/runtime/runtime.ts';
 import { JobHistory } from '../src/plugins/background/history.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import { liveProcess } from './fixtures/live-process.ts';
-import { mention, pauseTurnInput, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { mention, pauseTurnInput, runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type JobRow = {
@@ -1622,7 +1622,7 @@ test('job_start from a floor turn lands on main line with source floor link by d
   const resume = pauseTurnInput(t);
   ctx.after(resume);
   const root = t.say(topic.id, `${mention('ann')} 跑个后台命令\n!say NO_REPLY`).message;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(ann.id)! })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: t.members.get(ann.id)! });
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const callJobStart = async (args: Record<string, unknown>) => {
     const res = await fetch(url!, {

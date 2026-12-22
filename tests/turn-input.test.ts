@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Message } from 'hostlet/sdk';
-import { testHost } from './helpers.ts';
+import type { TurnContextInput } from '../src/core/a2a-types.ts';
+import { Phase } from '../src/sdk/hooks.ts';
+import { emitTurnEnded, runSessionInit, runTurnInit, testHost } from './helpers.ts';
 
 /** What a member reads at a turn: what is for it first, with its floor around it; what is only to be known after. */
 async function scene() {
@@ -17,15 +19,15 @@ async function scene() {
     messages: Message[]; addressed: Message[]; trigger?: Message; append?: boolean; reply?: { replyTo?: string; thread?: string };
     opening?: boolean; skipped?: { count: number; from: number; to: number }; remainingBudget?: number;
   }) =>
-    (await t.host.runtime.serial('turn.init', {
+    (await runTurnInit(t.host.runtime, {
       topicId: topic.id, turnId: `turn-input-${++turnN}`, member: ann, trigger: init.trigger ?? init.addressed[0], messages: init.messages,
       addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening, remainingBudget: init.remainingBudget,
       skipped: init.skipped, ...(init.reply ? { reply: init.reply } : {}),
-    })).join('\n\n');
+    })).input.join('\n\n');
   // These cases compose ordinary turns of an established session; confirm an empty opening first
   // so the reference baseline does not add noise to message-format assertions.
   await turn({ messages: [], addressed: [], opening: true });
-  t.host.runtime.emit('turn.ended', {
+  emitTurnEnded(t.host.runtime, {
     turn: {
       id: 'turn-input-1', topicId: topic.id, memberId: ann.id, status: 'completed', adapter: 'echo', model: '', openedAt: new Date().toISOString(),
       input: '', trigger: null, batch: [], replyTo: null, thread: null, visibility: null, endedAt: new Date().toISOString(), error: null,
@@ -70,12 +72,22 @@ test('turn.context contributions share the remaining input budget as whole lines
   const { t, ann, owner, say, turn } = await scene();
   const accepted: string[] = [];
   let enabled = true;
-  t.pluginContext.hook('turn.context', () => enabled ? {
-    heading: 'A', lines: ['- 😀', '- 😀'], included: (count) => { accepted.push(`a${count}`); },
-  } : undefined);
-  t.pluginContext.hook('turn.context', () => enabled ? {
-    heading: 'B', lines: ['- 😀', '- 😀'], included: (count) => { accepted.push(`b${count}`); },
-  } : undefined);
+  t.pluginContext.use({
+    phase: Phase.TURN_CONTEXT,
+    handle(c) {
+      if (!enabled) return;
+      c.addClue({ heading: 'A', lines: ['- 😀', '- 😀'], included: (count) => { accepted.push(`a${count}`); } });
+    },
+    get: () => ({ title: 'clue A' }),
+  });
+  t.pluginContext.use({
+    phase: Phase.TURN_CONTEXT,
+    handle(c) {
+      if (!enabled) return;
+      c.addClue({ heading: 'B', lines: ['- 😀', '- 😀'], included: (count) => { accepted.push(`b${count}`); } });
+    },
+    get: () => ({ title: 'clue B' }),
+  });
 
   const one = say({ from: owner, to: [ann.id], content: '请处理这件事' });
   accepted.length = 0;
@@ -247,11 +259,11 @@ test('background lookup starts at the last displayed visible message, directed l
   const omitted = say({ from: owner, content: 'not projected', replyTo: last.id });
   const ask = say({ from: owner, content: 'do this', to: [ann.id] });
   const later = say({ from: owner, content: 'later', replyTo: ask.id });
-  const text = (await t.host.runtime.serial('turn.init', {
+  const text = (await runTurnInit(t.host.runtime, {
     topicId: topic.id, turnId: 'displayed', member: ann, trigger: ask, addressed: [ask.id],
     messages: [ask, last, root, reply, later], append: false, reply: { replyTo: ask.id, thread: ask.id },
     trees: [{ ids: [last.id, omitted.id, reply.id, root.id] }, { anchor: ask.id, ids: [later.id, ask.id] }],
-  })).join('\n');
+  })).input.join('\n');
   assert.deepEqual(text.match(/topic_read\(thread=\w+\)/g), [`topic_read(thread=${ask.id})`, `topic_read(thread=${last.id})`]);
   assert.ok(text.includes('replyTo=' + ask.id));
   assert.ok(!text.includes(omitted.id));
@@ -280,12 +292,12 @@ test('terminal markers survive empty replies, use the same budget as rendered an
     const block = direct.slice(direct.indexOf('①'), direct.indexOf(label) + label.length);
     assert.equal(measure(parent, 'request'), [...block].length + 2);
     for (const full of [new Set<string>(), new Set([raw.id])]) {
-      const text = (await t.host.runtime.serial('turn.init', { ...input, full })).join('\n');
+      const text = (await runTurnInit(t.host.runtime, { ...input, full })).input.join('\n');
       assert.ok(text.includes(label), text);
       assert.doesNotMatch(text, /没有做完|未办完|未回复/);
     }
     t.host.runtime.get('i18n').setLang('en');
-    assert.ok((await t.host.runtime.serial('turn.init', input)).join('\n').includes(english));
+    assert.ok((await runTurnInit(t.host.runtime, input)).input.join('\n').includes(english));
     t.host.runtime.get('i18n').setLang('zh');
   }
   const reason = 'quota\n' + '🌱'.repeat(80);
@@ -439,8 +451,8 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
 
 test('turn.init marks trigger vs default-scope vs outside-default items including single-person appends and documents gather', async () => {
   const { t, ann, topic, owner, say } = await scene();
-  const compose = async (init: Parameters<typeof t.host.runtime.serial<'turn.init'>>[1]) =>
-    (await t.host.runtime.serial('turn.init', init)).join('\n\n');
+  const compose = async (init: TurnContextInput) =>
+    (await runTurnInit(t.host.runtime, init)).input.join('\n\n');
 
   const m1 = say({ from: owner, to: [ann.id], content: '主线问题一' });
   const m2 = say({ from: owner, to: [ann.id], content: '主线问题二' });
@@ -502,10 +514,10 @@ test('turn.init marks trigger vs default-scope vs outside-default items includin
   assert.match(mainReplay, /defer_message/);
 
   // 6. Platform guide documents gather: true in zh and en.
-  const zhSession = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n\n');
+  const zhSession = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n\n');
   assert.match(zhSession, /post_message\(targets, gather: true\).*普通行首 @ 与 post_to_topic 不会登记汇聚.*已答、已延后或允许静默后再输出 NO_REPLY/);
   t.host.runtime.get('i18n').setLang('en');
-  const enSession = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n\n');
+  const enSession = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n\n');
   assert.match(enSession, /post_message\(targets, gather: true\).*plain leading @ and post_to_topic do not register a gather.*answered, deferred, or allowed to stay silent/);
   t.host.runtime.get('i18n').setLang('zh');
 

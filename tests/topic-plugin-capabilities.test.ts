@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { object } from 'hostlet/sdk';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
-import { testDirectory, testHost } from './helpers.ts';
+import { runSessionInput, runSessionMcp, runSessionPrepare, testDirectory, testHost } from './helpers.ts';
 
 declare module '../src/runtime/runtime.ts' {
   interface Services {
@@ -149,9 +149,9 @@ test('topic plugin switches are inherited and apply to all registered contributi
   });
 
   const caller = (topicId: string) => ({ topicId, member });
-  const servers = async (topicId: string) => (await runtime.serial('session.mcp', caller(topicId))).flat();
+  const servers = async (topicId: string) => runSessionMcp(runtime, caller(topicId));
   const fingerprint = async (topicId: string) =>
-    (await runtime.serialBy('session.input', caller(topicId))).find(({ plugin }) => plugin === 'tools')?.value?.tools;
+    (await runSessionInput(runtime, caller(topicId))).tools.find(({ source }) => source === 'tools')?.value;
   const caps = async (topicId: string) => await (await fetch(`${t.host.url}/api/topics/${topicId}/caps`)).json() as
     { id: string; on: boolean; own: boolean | null; blockedByPlugin?: boolean }[];
   const capSet = (topicId: string, id: string, on: boolean | null) => fetch(`${t.host.url}/api/topics/${topicId}/caps`, {
@@ -173,7 +173,7 @@ test('topic plugin switches are inherited and apply to all registered contributi
   const listShared = async () => (await (await rpc('shared-fixtures', 'tools/list')).json()).result.tools.map(({ name }: { name: string }) => name);
   const listedSkills = async (topicId: string) =>
     (await entry.invoke('skills.list', {}, caller(topicId)) as { skills: { name: string; plugin?: string; source?: string }[] }).skills;
-  const prepare = (topicId: string) => runtime.serial('session.prepare', caller(topicId));
+  const prepare = (topicId: string) => runSessionPrepare(runtime, caller(topicId));
   const skillLink = join(child.dir, '.plain', 'skills', 'fixture-guide');
   const switches = ['fixture-api', 'fixture-skill', 'fixture-tools', 'fixture-view'].map((name) => `plugin:${name}`);
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import type { McpServer } from '../src/core/types.ts';
-import { testDirectory, testHost } from './helpers.ts';
+import { runSessionMcp, testDirectory, testHost } from './helpers.ts';
 
 const BRIDGE = fileURLToPath(new URL('../bin/hostlet-mcp.js', import.meta.url));
 
@@ -53,7 +53,7 @@ test('a host on a local socket opens no TCP port, answers only as `app`, and giv
   // A member gets the bridge command instead of a URL, and the bridge reaches the host's tools through the socket.
   const topic = t.topics.create({ title: 'Socket tools' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat() as McpServer[];
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const hostlet = servers.find((one) => one.name === 'hostlet');
   assert.ok(hostlet, JSON.stringify(servers));
   assert.equal(hostlet.url, undefined);
@@ -189,7 +189,7 @@ test('with a listen key, every request over the socket carries it; Windows takes
   // Members' bridge and the owner's probe carry the key too.
   const topic = t.topics.create({ title: 'Keyed tools' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat() as McpServer[];
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const hostlet = servers.find((one) => one.name === 'hostlet')!;
   assert.equal(hostlet.env?.HOSTLET_LISTEN_KEY, key);
   const bridge = spawn(hostlet.command!, hostlet.args!, { env: { ...process.env, ...hostlet.env }, stdio: ['pipe', 'pipe', 'inherit'] });

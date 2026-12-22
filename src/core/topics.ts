@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { removePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
+import { Phase } from '../sdk/hooks.ts';
 import { address } from './address.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
@@ -244,6 +245,74 @@ export function requireTopic(topics: Topics, id: string): Topic {
   return topic;
 }
 
+export interface TopicBaseContext {
+  readonly topicId: string;
+  readonly topic: Topic;
+}
+
+/** Shared context for `topic.context` (used by `topics.about` and opening `turn.init`). */
+export interface TopicContext extends TopicBaseContext {
+  readonly member?: Member;
+  readonly opening: boolean;
+  readonly floor?: string | null;
+  readonly visibility?: Message['visibility'];
+  /** Structured blocks preserving `section` ('pickup' | 'topic' | 'resume'), `lines`, `compact`, `keep`, `more`. */
+  readonly blocks: readonly ContextBlock[];
+  /** Append structured block(s) or a plain string (wrapped as a `topic` block). */
+  appendBlock(block: string | ContextBlock | readonly ContextBlock[]): void;
+}
+
+/** Shared context for `topic.caps`. */
+export interface TopicCapsContext extends TopicBaseContext {
+  readonly query?: string;
+  readonly caps: readonly TopicCap[];
+  addCaps(caps: readonly TopicCap[]): void;
+}
+
+export function createTopicContext(input: {
+  topic: Topic;
+  member?: Member;
+  opening?: boolean;
+  floor?: string | null;
+  visibility?: Message['visibility'];
+}): TopicContext {
+  const blocks: ContextBlock[] = [];
+  return {
+    topicId: input.topic.id,
+    topic: input.topic,
+    ...(input.member !== undefined ? { member: input.member } : {}),
+    opening: input.opening === true,
+    ...(input.floor !== undefined ? { floor: input.floor } : {}),
+    ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
+    get blocks() { return blocks; },
+    appendBlock(block) {
+      if (typeof block === 'string') {
+        const trimmed = block.trim();
+        if (trimmed) blocks.push({ section: 'topic', lines: [trimmed] });
+        return;
+      }
+      if (Array.isArray(block)) {
+        for (const item of block) blocks.push(item);
+        return;
+      }
+      blocks.push(block as ContextBlock);
+    },
+  };
+}
+
+export function createTopicCapsContext(topic: Topic, query?: string): TopicCapsContext {
+  const caps: TopicCap[] = [];
+  return {
+    topicId: topic.id,
+    topic,
+    ...(query !== undefined ? { query } : {}),
+    get caps() { return caps; },
+    addCaps(items) {
+      caps.push(...items);
+    },
+  };
+}
+
 declare module '../runtime/runtime.ts' {
   interface Services {
     topics: Topics;
@@ -262,14 +331,14 @@ declare module '../runtime/runtime.ts' {
     };
     'topic.purged': { topicIds: string[] };
   }
-  interface Hooks {
+  interface PipelinePhases {
     /** What a plugin has that a topic can use or not. */
-    'topic.caps': [{ topicId: string; query?: string }, TopicCap[]];
+    'topic.caps': TopicCapsContext;
     /**
      * Topic context contributed by plugins for `topic_about` and new-session opening turns. A string is one `topic`
      * block that can only be dropped whole; `pickup` and `resume` blocks are read on opening turns only.
      */
-    'topic.context': [{ topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }, string | ContextBlock | ContextBlock[]];
+    'topic.context': TopicContext;
   }
 }
 
@@ -982,8 +1051,8 @@ export function topicsPlugin(home: Home): Plugin {
       });
       const sweep = setInterval(topics.purgeExpired, 15 * 60_000).unref();
       ctx.effect(() => clearInterval(sweep));
-      ctx.point('topic.context', { title: '主题说明的补充上下文', group: '主题页', about: '供成员查看主题说明和进入主题首轮时附加的纯文本上下文（如产物、规划）。', order: 90 });
-      ctx.point('topic.caps', { title: '主题可用的能力', group: '主题页', about: '一个主题可以启用或停用的东西：skill、MCP 服务、工具组和主题能力。', order: 91 });
+      ctx.phase(Phase.TOPIC_CONTEXT, { title: '主题说明的补充上下文', group: '主题页', about: '供成员查看主题说明和进入主题首轮时附加的结构化上下文（如产物、规划）。', order: 90, mode: 'pipeline' });
+      ctx.phase(Phase.TOPIC_CAPS, { title: '主题可用的能力', group: '主题页', about: '一个主题可以启用或停用的东西：skill、MCP 服务、工具组和主题能力。', order: 91, mode: 'pipeline' });
       ownerships.set(topics, {
         create: (input, plugin) => createTopic(input, `plugin:${plugin}`, { plugin }),
         ensureSystem() {

@@ -154,7 +154,6 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   }
   const refresh = () => { for (const row of open.all()) schedule(row.topic as string); };
   ctx.on('host.started', refresh);
-  ctx.on('turn.ended', ({ turn }) => schedule(turn.topicId));
   ctx.on('recovery.gaveUp', ({ topicId }) => schedule(topicId));
   ctx.on('message.deleted', ({ topicId, id }) => {
     db.prepare('DELETE FROM a2a_waits WHERE receipt = ?').run(id);
@@ -181,5 +180,5 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     });
     return { ...message, content: [message.content, ...lines].join('\n') };
   }
-  return { register, recordClaim, isResult, settled, input };
+  return { register, recordClaim, isResult, settled, input, schedule };
 }

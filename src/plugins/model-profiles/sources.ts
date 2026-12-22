@@ -1,4 +1,4 @@
-import { address, ArgsError, OWNER_ID } from 'hostlet/sdk';
+import { address, ArgsError, OWNER_ID, Phase } from 'hostlet/sdk';
 import type { Ctx, Entry, Member, Messages, SettledUsage, Topics, TurnRecord } from 'hostlet/sdk';
 import { createReviewSource } from './review-source.ts';
 import { RECENT_MODEL_MS, type Observation, type ProfileRole, type SourceModule } from './types.ts';
@@ -276,8 +276,15 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
     start(ctx, record) {
       const topics = ctx.get('topics');
       const members = ctx.get('members');
-      ctx.on('turn.ended', ({ turn }) => {
-        record(turnToObservation(recordToInput(turn, members), topics));
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn }) {
+          record(turnToObservation(recordToInput(turn, members), topics));
+        },
+        get: () => ({
+          title: '记录本轮执行结果、耗时与用量到模型画像观测库',
+          when: '成员回合结束后',
+        }),
       });
     },
     rebuild(ctx, since) {
@@ -299,9 +306,16 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
     start(ctx, record) {
       const topics = ctx.get('topics');
       const members = ctx.get('members');
-      ctx.on('turn.ended', ({ turn }) => {
-        const obs = mismatchToObservation(recordToInput(turn, members), topics);
-        if (obs) record(obs);
+      ctx.use({
+        phase: Phase.TURN_ENDED,
+        handle({ turn }) {
+          const obs = mismatchToObservation(recordToInput(turn, members), topics);
+          if (obs) record(obs);
+        },
+        get: () => ({
+          title: '记录实际运行模型与配置模型不一致的观测条目',
+          when: '回合报告的模型与配置不一致时',
+        }),
       });
     },
     rebuild(ctx, since) {

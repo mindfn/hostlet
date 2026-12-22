@@ -8,14 +8,15 @@ import { MENTION_MARK } from '../src/core/mentions.ts';
 import type { PluginMember } from '../src/core/members.ts';
 import { referenceMark } from '../src/core/messages.ts';
 import { refResource, topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
+import { Phase } from '../src/sdk/hooks.ts';
 import type { Message, Work, WorkOp } from 'hostlet/sdk';
 import type { MemoryStatus } from 'hostlet/sdk';
-import { pauseTurnInput, plainFetch, mention, registerTestNotifier, testDirectory, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
+import { pauseTurnInput, plainFetch, mention, registerTestNotifier, runSessionInit, runSessionMcp, runSessionPrepare, runTurnInit, testDirectory, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
 
 /** Call the MCP address the host would hand to this member's CLI. */
 async function mcp(t: Awaited<ReturnType<typeof testHost>>, topicId: string, memberId: string) {
   const member = t.members.get(memberId)!;
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const call = async (server: string, method: string, params: unknown = {}) => {
     const { url, headers } = servers.find((s) => s.name === server)!;
     const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
@@ -256,7 +257,7 @@ test('skills are listed to a member in opening topic context and read in full th
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
   const context = async (opening?: boolean) => (await topicContext(t.host.runtime, { topicId: topic.id, member: ann, ...(opening === undefined ? {} : { opening }) })).join('\n');
-  const init = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
+  const init = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n');
   assert.doesNotMatch(init, /- release：how to release/);
   assert.doesNotMatch(init, /- review：how to review/);
   const opening = await context(true);
@@ -283,7 +284,7 @@ test('an MCP server the owner added is handed to members while it is switched on
   const post = (body: unknown) => fetch(`${base}/api/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   assert.equal((await post({ name: 'docs', target: 'npx -y some-docs-mcp --stdio', env: 'DOCS_TOKEN=s3cret' })).status, 200);
   assert.equal((await post({ name: 'hostlet', target: 'http://127.0.0.1:1/mcp' })).status, 400, 'the host\'s own server names are taken');
-  const handed = async () => (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat().find((s) => s.name === 'docs');
+  const handed = async () => (await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann })).find((s) => s.name === 'docs');
   assert.deepEqual(await handed(), { name: 'docs', external: true, command: 'npx', args: ['-y', 'some-docs-mcp', '--stdio'], env: { DOCS_TOKEN: 's3cret' } });
   const listed = await (await fetch(`${base}/api/mcp`)).text();
   assert.match(listed, /DOCS_TOKEN/);
@@ -436,8 +437,8 @@ test('a member is told which topic it is in and can move it, write the summary a
   const top = t.topics.create({});
   // What a topic is reaches a member with the first turn of a new session, not with the session's opening text.
   const seed = t.messages.publish({ topicId: top.id, from: { kind: 'member', id: 'owner' }, content: '开始' });
-  const told = async () => (await t.host.runtime.serial('turn.init', { topicId: top.id, turnId: 'turn_tools_prompt', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false })).join('\n\n');
-  const opening = (await t.host.runtime.serial('session.init', { topicId: top.id, member: ann })).join('\n');
+  const told = async () => (await runTurnInit(t.host.runtime, { topicId: top.id, turnId: 'turn_tools_prompt', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false })).input.join('\n\n');
+  const opening = (await runSessionInit(t.host.runtime, { topicId: top.id, member: ann })).systemPrompt.join('\n');
   assert.ok(opening.includes(top.dir), 'the environment anchor states the current topic directory');
   assert.match(opening, /topic-tidy/);
   const first = await told();
@@ -599,10 +600,10 @@ test('a member hands itself off: its notes are kept, and its session starts over
   await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) === undefined, 'the session to be closed after the turn');
   assert.equal(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner').length, 0, 'nobody is asked to confirm anything');
   assert.equal(t.host.runtime.get('cards').pending({ topicId: topic.id }).length, 0, 'no confirmation card is created');
-  const staticInit = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
+  const staticInit = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n');
   assert.doesNotMatch(staticInit, /未完成：2024/, 'handoff notes are injected on opening turns rather than static session.init');
   const seed = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '继续' });
-  const openingTurn = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_tools_opening', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false })).join('\n');
+  const openingTurn = (await runTurnInit(t.host.runtime, { topicId: topic.id, turnId: 'turn_tools_opening', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false })).input.join('\n');
   assert.match(openingTurn, /未完成：2024/);
   await t.close();
 });
@@ -621,8 +622,8 @@ test('a topic says what it uses: skills, tool groups and page sections follow th
   const cap = async (id: string, name: string) => (await caps(id)).find((c) => c.id === name);
   const set = (id: string, name: string, on: boolean | null) => fetch(`${base}/api/topics/${id}/caps`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: name, on }) });
   const opening = async (id: string) => (await topicContext(t.host.runtime, { topicId: id, member: ann, opening: true })).join('\n');
-  const init = async (id: string) => (await t.host.runtime.serial('session.init', { topicId: id, member: ann })).join('\n');
-  const servers = async (id: string) => (await t.host.runtime.serial('session.mcp', { topicId: id, member: ann })).flat().map((s) => s.name);
+  const init = async (id: string) => (await runSessionInit(t.host.runtime, { topicId: id, member: ann })).systemPrompt.join('\n');
+  const servers = async (id: string) => (await runSessionMcp(t.host.runtime, { topicId: id, member: ann })).map((s) => s.name);
   const aboutText = (id: string) => t.host.runtime.get('entry').say('topics.about', { id }, {}).then(String);
 
   assert.deepEqual(await cap(child.id, 'skill:review'), { id: 'skill:review', title: 'review', about: 'how to review', group: 'Skill', default: true, on: true, own: null });
@@ -1245,7 +1246,7 @@ test('a member\'s persona is read and written through the prompt plugin and reac
   const source = '\n  说话简短，先给结论。  \n\n';
   await fetch(`${t.host.url}/api/prompts/file`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ edit: 'persona', member: ann.id, text: source }) });
   assert.equal((await persona()).text, source);
-  const opening = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
+  const opening = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n');
   assert.ok(opening.includes(source.trim()));
   assert.ok(!opening.includes(source));
   await t.close();
@@ -1256,7 +1257,7 @@ test('the default collaboration rules and new sessions tell members how to attri
   const ann = t.members.save({ name: 'Ann Liu', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
   const rules = readFileSync(join(t.home, 'prompts', 'rules.md'), 'utf8');
-  const opening = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
+  const opening = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.join('\n');
 
   assert.match(opening, /短署名是「Ann Liu \(@ann\)」/);
   assert.doesNotMatch(opening, /普通聊天由宿主显示发送者|回复正文无需署名/);
@@ -1277,7 +1278,7 @@ test('a new session supplies attribution rules without rewriting the owner\'s sh
   const t = await testHost(home);
   const pat = t.members.save({ name: 'Pat Chen', handle: 'pat', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const opening = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: pat })).join('\n');
+  const opening = (await runSessionInit(t.host.runtime, { topicId: topic.id, member: pat })).systemPrompt.join('\n');
 
   assert.equal(readFileSync(path, 'utf8'), custom);
   assert.ok(opening.includes(custom.trim()));
@@ -1292,7 +1293,7 @@ test('English shared attribution rules appear once, including a partially custom
   const member = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const { id: topicId } = t.topics.create({ title: 'Photos' });
   const file = join(t.home, 'prompts', 'rules.md');
-  const render = async () => (await t.host.runtime.serial('session.init', { topicId, member })).join('\n');
+  const render = async () => (await runSessionInit(t.host.runtime, { topicId, member })).systemPrompt.join('\n');
   const canonical = (await render()).split('\n').filter((line) => line.startsWith('- When drafting') || line.startsWith('- When editing'));
   assert.equal(canonical.length, 2);
   for (const lines of [[canonical[0]!], canonical]) {
@@ -1320,9 +1321,9 @@ test('when a session opens, the skills its topic uses are put where that member\
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't', refs: [{ path: project }] });
   mkdirSync(join(topic.dir, '.plain', 'skills', 'release'), { recursive: true }); // something by that name is already there, and is not the host's
-  const init = async (member: typeof pat) => (await t.host.runtime.serial('session.init', { topicId: topic.id, member })).join('\n');
+  const init = async (member: typeof pat) => (await runSessionInit(t.host.runtime, { topicId: topic.id, member })).systemPrompt.join('\n');
   const opening = async (member: typeof pat) => (await topicContext(t.host.runtime, { topicId: topic.id, member, opening: true })).join('\n');
-  const prepare = async (member: typeof pat) => { await t.host.runtime.serial('session.prepare', { topicId: topic.id, member }); };
+  const prepare = async (member: typeof pat) => { await runSessionPrepare(t.host.runtime, { topicId: topic.id, member }); };
   const at = (name: string) => join(topic.dir, '.plain', 'skills', name);
 
   assert.doesNotMatch(await init(ann), /how to review/, 'session.init stays static for a client that does not look for skills');
@@ -1369,7 +1370,8 @@ test('members are told how things are addressed, and are given the numbers an ad
   const said = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '看这一条' });
   assert.equal(address.message(topic.id, said.id), `chat-${topic.id}/${said.id}`);
   assert.equal(address.item('skills', 'topic tidy'), 'skills/topic%20tidy');
-  const platform = async () => (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann }))
+  const platform = async () => (await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann })).systemPrompt.parts
+    .map((p) => p.content)
     .find((part) => part.includes('平台说明'))!;
   const basePlatform = await platform();
   assert.match(basePlatform, /#chat-<主题编号>\/<消息编号>/, 'the rule is part of what every member is told');
@@ -1435,8 +1437,8 @@ test('external messages clean excerpts once and deliver only to the selected mem
   const clipped = bounded.map((part) => part.type === 'excerpt' ? part.text : '');
   assert.ok(clipped.length < 3 && clipped.every((value) => value.endsWith('…') && [...value].length <= 500 && !value.includes('�')));
   assert.ok(clipped.reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) <= 2500);
-  const session = await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann });
-  assert.match(session.join('\n'), /\[external excerpt\].*宿主权限/);
+  const session = await runSessionInit(t.host.runtime, { topicId: topic.id, member: ann });
+  assert.match(session.systemPrompt.join('\n'), /\[external excerpt\].*宿主权限/);
 
   t.a2a.hold(false);
   await until(() => t.a2a.turns(topic.id).some((turn) => turn.status === 'completed'), 'excerpt handed to Ann');
@@ -2298,7 +2300,7 @@ test('topic_read and message_get surface terminal failure and cancellation reaso
 
 test('both rejected MCP tools retain their destinations and share one original continuation across topics', async (ctx) => {
   const t = await testHost(undefined, [{ name: 'test-handoff-wait', start(ctx) {
-    ctx.on('a2a.handoffBlocked', (event) => event.hold());
+    ctx.use({ phase: Phase.HANDOFF_BLOCKED, handle(event) { event.hold(); }, get: () => ({ title: 'test handoff wait' }) });
   } }]);
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });

@@ -6,13 +6,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { TurnRecord } from '../src/core/a2a.ts';
-import type { TurnInit } from '../src/core/a2a-types.ts';
+import type { TurnContextInput } from '../src/core/a2a-types.ts';
 import type { Member, Message } from '../src/core/types.ts';
+import { Phase } from '../src/sdk/hooks.ts';
 import { NoteStore } from '../src/plugins/notes/store.ts';
 import { MEMORY_SESSION_HINT, mountMemoryPlugin, resolveSource } from 'hostlet/sdk';
 import type { MemoryDoc, MemoryEngine, MemoryNote, MemoryPluginOptions, MemoryRead, MemorySearchResult, MemoryService, MemoryStatus } from 'hostlet/sdk';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { consumeCards, mention, registerTestNotifier, testDirectory, testHost, until } from './helpers.ts';
+import { consumeCards, emitTurnEnded, mention, registerTestNotifier, runSessionInit, runSessionMcp, runSessionPrepare, runTurnContext, runTurnInit, testDirectory, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 const owner = { kind: 'member', id: 'owner' } as const;
@@ -74,7 +75,7 @@ const search = (t: Host, q: string, opts?: Record<string, string>) =>
   json<MemorySearchResult>(t, '/api/memory/search?' + new URLSearchParams({ q, ...opts }));
 
 async function mcp(t: Host, topicId: string, member: Member) {
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId, member });
   const { url, headers } = servers.find((server) => server.name === 'hostlet')!;
   return async (method: string, params: object) => {
     const res = await fetch(url!, {
@@ -93,7 +94,7 @@ function ended(t: Host, message: Message, topicId = message.topicId): { turn: Tu
     endedAt: Date.now(), dispatchedAt: message.createdAt, sessionId: null,
   };
   const payload = { turn, message };
-  t.host.runtime.emit('turn.ended', payload);
+  emitTurnEnded(t.host.runtime, payload);
   return payload;
 }
 
@@ -295,18 +296,18 @@ test('memory anchors add verify-only pointers for explicit new-input identifiers
 
   let turnN = 0;
   const say = (content: string) => t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content });
-  const initFor = (message: Message, turnId = `memory-anchor-${++turnN}`, overrides: Partial<TurnInit> = {}): TurnInit => ({
+  const initFor = (message: Message, turnId = `memory-anchor-${++turnN}`, overrides: Partial<TurnContextInput> = {}): TurnContextInput => ({
     ...overrides,
     topicId: overrides.topicId ?? topic.id, turnId, member: overrides.member ?? member,
     messages: overrides.messages ?? [message], addressed: overrides.addressed ?? [message.id],
     append: overrides.append ?? false, remainingBudget: overrides.remainingBudget ?? 360,
   });
-  const anchors = async (init: TurnInit) => {
-    const blocks = (await rt.serialBy('turn.context', init, 'fts-tree')).flatMap(({ value }) => value ? [value] : []);
+  const anchors = async (init: TurnContextInput) => {
+    const blocks = (await runTurnContext(rt, init)).clues;
     for (const value of blocks) value.included?.(value.lines.length);
     return blocks.map((value) => [value.heading, ...value.lines].join('\n')).join('\n');
   };
-  const anchorsFor = async (content: string, overrides: Partial<TurnInit> = {}) => anchors(initFor(say(content), undefined, overrides));
+  const anchorsFor = async (content: string, overrides: Partial<TurnContextInput> = {}) => anchors(initFor(say(content), undefined, overrides));
 
   const firstMessage = say('请核对 defer_message 和 fts-tree。');
   const firstInit = initFor(firstMessage, 'memory-anchor-cooldown');
@@ -318,7 +319,7 @@ test('memory anchors add verify-only pointers for explicit new-input identifiers
   assert.equal((first.match(/defer_message/g) ?? []).length, 1, 'only the pointer title mentions the mechanism');
   assert.equal(await anchors(firstInit), first, 'recomposing the same turn keeps the cues');
 
-  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: firstInit.turnId, dispatchedAt: Date.now() });
+  rt.emitPhase(Phase.TURN_DISPATCHED, { topicId: topic.id, memberId: member.id, turnId: firstInit.turnId, dispatchedAt: Date.now() });
   assert.equal(await anchorsFor('请再核对 defer_message。'), '', 'a dispatched member/topic/id tuple cools down for 24h');
   const otherInit = initFor(say('请核对 defer_message。'), `memory-anchor-${++turnN}`, { member: otherMember });
   assert.ok((await anchors(otherInit)).includes(note.id), 'another member is not cooled down');
@@ -339,14 +340,14 @@ test('memory anchors add verify-only pointers for explicit new-input identifiers
   const endedMessage = say('请核对 `anchor_mech`。');
   const endedInit = initFor(endedMessage, 'memory-anchor-ended');
   assert.ok((await anchors(endedInit)).includes('rfc-anchor.md'));
-  rt.emit('turn.ended', {
+  emitTurnEnded(rt, {
     turn: {
       id: endedInit.turnId, topicId: topic.id, memberId: member.id, status: 'completed', origin: 'host',
       replyId: endedMessage.id, inputText: '', model: null, usage: null, error: null, depth: 0,
       startedAt: endedMessage.createdAt, endedAt: Date.now(), dispatchedAt: null, sessionId: null,
     },
   });
-  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: endedInit.turnId, dispatchedAt: Date.now() });
+  rt.emitPhase(Phase.TURN_DISPATCHED, { topicId: topic.id, memberId: member.id, turnId: endedInit.turnId, dispatchedAt: Date.now() });
   assert.ok((await anchorsFor('请核对 `anchor_mech`。')).includes('rfc-anchor.md'), 'an ended turn cannot commit a late dispatch');
   assert.equal(await anchorsFor('没有命中 `missing_mech`。'), '', 'no header on a miss');
   assert.equal(await anchorsFor('请核对 defer_message。', { append: true }), '', 'append input is not augmented');
@@ -380,11 +381,11 @@ test('memory anchors add verify-only pointers for explicit new-input identifiers
   assert.ok(otherSummary.includes(`page:${summaryTopic.id}:summary`), otherSummary);
   assert.ok(!otherSummary.includes('摘要正文细节'), otherSummary);
   const partialInit = initFor(say('部分采用 `shared_mech`。'), 'memory-anchor-partial');
-  const partialBlock = (await rt.serialBy('turn.context', partialInit, 'fts-tree')).flatMap(({ value }) => value ? [value] : [])[0]!;
+  const partialBlock = (await runTurnContext(rt, partialInit)).clues[0]!;
   assert.ok(partialBlock.lines.length > 1, partialBlock.lines.join('\n'));
   const partialId = partialBlock.lines[0]!.match(/note_[\w-]+/)![0];
   partialBlock.included?.(1);
-  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: partialInit.turnId, dispatchedAt: Date.now() });
+  rt.emitPhase(Phase.TURN_DISPATCHED, { topicId: topic.id, memberId: member.id, turnId: partialInit.turnId, dispatchedAt: Date.now() });
   const afterPartial = await anchorsFor('再次核对 `shared_mech`。');
   assert.ok(!afterPartial.includes(partialId), 'only the accepted leading line cools down');
   assert.ok(afterPartial.includes('shared_mech'), 'unaccepted lines remain eligible');
@@ -452,9 +453,9 @@ test('memory anchors use provider row anchors and skip unrelated pages and openi
   await waitMemoryState(memoryOf(t));
   const say = (content: string) => t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content });
   const anchors = async (message: Message, turnId: string, opening = false) => {
-    const blocks = (await rt.serialBy('turn.context', {
+    const blocks = (await runTurnContext(rt, {
       topicId: topic.id, turnId, member, messages: [message], addressed: [message.id], append: false, opening,
-    }, 'fts-tree')).flatMap(({ value }) => value ? [value] : []);
+    })).clues;
     for (const value of blocks) value.included?.(value.lines.length);
     return blocks.map((value) => [value.heading, ...value.lines].join('\n')).join('\n');
   };
@@ -464,7 +465,7 @@ test('memory anchors use provider row anchors and skip unrelated pages and openi
   assert.ok(!shown.includes('rfc-mechanisms.md'), 'the more specific row title precedes an incidental RFC body mention');
   assert.ok(!shown.includes('unrelated') && !shown.includes('plain mention'), shown);
   assert.equal(await anchors(say('开场核对 `open_mech`。'), 'memory-anchor-rows-opening', true), '', 'current-topic opening rows are already in opening context');
-  rt.emit('turn.dispatched', { topicId: topic.id, memberId: member.id, turnId: 'memory-anchor-rows', dispatchedAt: Date.now() });
+  rt.emitPhase(Phase.TURN_DISPATCHED, { topicId: topic.id, memberId: member.id, turnId: 'memory-anchor-rows', dispatchedAt: Date.now() });
   const rfc = await anchors(say('请核对 `other_mech`。'), 'memory-anchor-rfc');
   assert.ok(rfc.includes('rfc-mechanisms.md'), rfc);
 });
@@ -493,22 +494,22 @@ test('memory anchors fail open when the engine lookup errors', async (ctx) => {
   await mountCustomMemory(t, 'anchor-error-memory', engine);
   await waitMemoryState(memoryOf(t));
   const message = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content: '请核对 defer_message。' });
-  const result = await t.host.runtime.serialBy('turn.context', {
+  const result = (await runTurnContext(t.host.runtime, {
     topicId: topic.id, turnId: 'memory-anchor-error', member, messages: [message], addressed: [message.id], append: false,
-  }, 'anchor-error-memory');
+  })).clues;
   assert.deepEqual(result, []);
   assert.ok(errors.some((line) => line.includes('memory anchors') && line.includes('lookup boom')), errors.join('\n'));
   const slowMessage = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content: '请核对 `slow_mech`。' });
   try {
-    const slow = await t.host.runtime.serialBy('turn.context', {
+    const slow = (await runTurnContext(t.host.runtime, {
       topicId: topic.id, turnId: 'memory-anchor-slow', member, messages: [slowMessage], addressed: [slowMessage.id], append: false,
-    }, 'anchor-error-memory');
+    })).clues;
     assert.deepEqual(slow, []);
     assert.equal(stalledSettled, false, 'the optional hook does not wait for a hung engine search');
-    const delivered = await t.host.runtime.serial('turn.init', {
+    const delivered = (await runTurnInit(t.host.runtime, {
       topicId: topic.id, turnId: 'memory-anchor-slow-prompt', member, messages: [slowMessage], addressed: [slowMessage.id], append: false, remainingBudget: 360,
-    });
-    assert.ok(delivered.join('\n').includes('请核对 `slow_mech`。'), 'prompt delivery continues without the optional memory block');
+    })).input.join('\n');
+    assert.ok(delivered.includes('请核对 `slow_mech`。'), 'prompt delivery continues without the optional memory block');
     assert.equal(stalledSettled, false, 'prompt delivery does not wait for a hung engine search');
   } finally {
     releaseStalled({ by: 'lexical', total: 0, hits: [] });
@@ -542,11 +543,11 @@ test('memory anchors skip lookup while the memory index is not ready', async (ct
     },
   });
   const message = t.messages.publish({ topicId: topic.id, from: owner, to: [member.id], content: '请核对 defer_message。' });
-  let result: unknown[] = [];
+  let result: readonly unknown[] = [];
   try {
-    result = await t.host.runtime.serialBy('turn.context', {
+    result = (await runTurnContext(t.host.runtime, {
       topicId: topic.id, turnId: 'memory-anchor-pending', member, messages: [message], addressed: [message.id], append: false,
-    }, 'anchor-pending-memory');
+    })).clues;
   } finally {
     releaseOpen();
   }
@@ -633,7 +634,7 @@ export default function altMemory(home, ext) {
   const inspect = '/api/memory/engines/fts-tree/inspect';
   const route = '/api/alternate/inspect';
   const schema = async () => (await json<{ paths: Record<string, unknown> }>(t, '/api/openapi.json')).paths;
-  const servers = async () => (await rt.serial('session.mcp', session)).flat();
+  const servers = async () => runSessionMcp(rt, session);
   const rpc = await mcp(t, topic.id, member);
   const readSkill = (name: string) => rpc('tools/call', { name: 'skill_read', arguments: { name } });
   const fragments = async () => Object.fromEntries((await json<{ plugin: string; views: Record<string, unknown> }[]>(t, '/api/console/pdl')).map((row) => [row.plugin, row]));
@@ -648,8 +649,8 @@ export default function altMemory(home, ext) {
   assert.ok((await fragments())['fts-tree']?.views['page.memory']);
   assert.match((await readSkill('fts-tree')).content![0]!.text, /memory_search/);
   assert.equal((await readSkill('alt-mem-skill')).isError, true);
-  const hints = await rt.serialBy('session.init', session);
-  assert.equal(hints.find((h) => h.plugin === 'fts-tree')?.value, MEMORY_SESSION_HINT.zh);
+  const hints = (await runSessionInit(rt, session)).systemPrompt.parts;
+  assert.equal(hints.find((h) => h.source === 'fts-tree')?.content, MEMORY_SESSION_HINT.zh);
 
   // Installing a second memory plugin keeps fts-tree active until explicitly switched.
   await json(t, '/api/plugins/install', 'POST', { source: { kind: 'local-directory', path: pkgDir } });
@@ -673,11 +674,11 @@ export default function altMemory(home, ext) {
   assert.match((await readSkill('alt-mem-skill')).content![0]!.text, /Alternate memory instructions/);
   assert.equal((await readSkill('fts-tree')).isError, true);
   assert.ok((await servers()).some((s) => s.name === 'alt-memory'));
-  await rt.serial('session.prepare', session);
+  await runSessionPrepare(rt, session);
   assert.ok(existsSync(nativeAltSkill));
   assert.equal(existsSync(nativeFtsSkill), false);
-  const altHints = await rt.serialBy('session.init', session);
-  assert.equal(altHints.find((h) => h.plugin === 'alt-memory')?.value, MEMORY_SESSION_HINT.zh);
+  const altHints = (await runSessionInit(rt, session)).systemPrompt.parts;
+  assert.equal(altHints.find((h) => h.source === 'alt-memory')?.content, MEMORY_SESSION_HINT.zh);
 
   // Disabling alt-memory confirms and restores built-in fts-tree cleanly.
   const disableFirst = await request(t, '/api/plugins/alt-memory/switch', 'POST', { action: 'disable' });
@@ -694,7 +695,7 @@ export default function altMemory(home, ext) {
   assert.equal(entry.ops().groups.some((g) => g.name === 'alternate'), false);
   assert.equal((await servers()).some((s) => s.name === 'alt-memory'), false);
   assert.equal((await readSkill('alt-mem-skill')).isError, true);
-  await rt.serial('session.prepare', session);
+  await runSessionPrepare(rt, session);
   assert.equal(existsSync(nativeAltSkill), false);
   assert.ok(existsSync(nativeFtsSkill));
 });
@@ -1169,8 +1170,8 @@ test('onRead attributes final MCP hits and reads to each caller, excluding brows
   await search(h, 'probe');
   await memory.search('probe');
   await memory.get(root.id);
-  await rt.serialBy('turn.context', { topicId: topic.id, turnId: 'read-hint', member, messages: [reply],
-    addressed: [reply.id], append: false }, 'read-probe');
+  await runTurnContext(rt, { topicId: topic.id, turnId: 'read-hint', member, messages: [reply],
+    addressed: [reply.id], append: false });
   const rpc = await mcp(h, topic.id, member);
   const call = (name: string, args: object) => rpc('tools/call', { name, arguments: args });
   assert.ok((await call('memory_search', { topicId: topic.id })).content![0]!.text.includes(root.id));
@@ -1751,7 +1752,7 @@ test('resource.changed updates artifact content and works page without a turn wh
 
   // Direct disk write outside works/files is still reconciled on turn.ended.
   writeFileSync(join(topic.dir, 'artifacts', 'direct.md'), '# Direct\ndirect_disk_fallback_token\n');
-  t.host.runtime.emit('turn.ended', {
+  emitTurnEnded(t.host.runtime, {
     turn: { id: 'turn_x', topicId: topic.id, memberId: 'mem_x', startedAt: Date.now(), endedAt: Date.now(), status: 'completed', content: '', parts: [], steps: [] } as never,
   });
   assert.equal((await memory.search('direct_disk_fallback_token', { topicId: topic.id, kinds: ['file'] })).hits.length, 1);

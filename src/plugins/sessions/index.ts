@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { HttpError, log, object, OWNER_ID, requireTopic } from 'hostlet/sdk';
+import { HttpError, log, object, OWNER_ID, Phase, requireTopic } from 'hostlet/sdk';
 import type { ClientSession, Plugin } from 'hostlet/sdk';
 import { topicParticipants } from './participants.ts';
 
@@ -84,7 +84,14 @@ export const sessionsPlugin: Plugin = {
     ctx.on('sessions.changed', ({ topicId }) => touch(topicId));
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
-    ctx.on('turn.ended', ({ turn }) => touch(turn.topicId));
+    ctx.use({
+      phase: Phase.TURN_ENDED,
+      handle({ turn }) { touch(turn.topicId); },
+      get: () => ({
+        title: '刷新本主题参与者面板的最近回合与上下文状态',
+        when: '成员回合结束后',
+      }),
+    });
     /* Who may take a turn here and their context marks follow members, settings and plugins: every topic a list was
        last sent for is checked again (an unchanged one is not sent). A topic's own update matters only when its member
        list changed or it was deleted, for a topic a console holds; a touch (a new message) does not. */

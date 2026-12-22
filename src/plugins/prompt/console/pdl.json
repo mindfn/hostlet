@@ -33,12 +33,20 @@
        "type": "list",
        "id": "$.stage.list",
        "groups": "$.stage.groups",
+       "expand": "many",
        "when": "$.stage",
        "row": {
         "layout": "two",
         "key": "@key",
         "title": "@title",
         "sub": "@sub",
+        "expandWhen": "@content",
+        "expand": [
+         {
+          "type": "pre",
+          "text": "@content"
+         }
+        ],
         "cols": [
          {
           "v": "@source",
