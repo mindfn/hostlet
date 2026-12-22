@@ -8,6 +8,8 @@ export interface KeptSession {
   held?: number | null; // null means the holder's PID is unknown
   loadError?: string;
   reopened?: 'session/load' | 'session/resume'; // how the last client process reopened it
+  system?: string; // the system prompt text given with session/new
+  reopenedSystem?: string; // the system prompt text the last session/load added for its process
 }
 
 /** The fake client and its test process can read and commit independently, including on Windows. */

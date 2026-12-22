@@ -77,6 +77,12 @@ export interface AcpClient {
     /** Called before each prompt. A client can confirm an execution failure even if it reports `end_turn`. */
     watchFailure?: WatchFailure;
   };
+  /**
+   * The `_meta` that hands the member-level text to the client's own system prompt in `session/new`,
+   * `session/load` and `session/resume`, when its greeting (`agentCapabilities`) says it takes it there.
+   * Text handed over this way is sent with every one of those requests and is not put in front of a turn.
+   */
+  systemPromptMeta?(can: AcpMeta, text: string): AcpMeta | undefined;
   /** For a client that can run with an API key: the protocols it takes, and how a model's id is written as a value of its model option. `prepare` is handed the key, the model and its context window. */
   /** Where this client looks for skills inside a working directory. */
   skillsDir?: string;
@@ -630,9 +636,17 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           ? { type: 'http', name: server.name, url: server.url, headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })) }
           : { name: server.name, command: server.command ?? '', args: server.args ?? [], env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })) },
       );
+      const updated = !input.opening && !!input.changed?.includes('prompt');
+      const heading = input.lang === 'en'
+        ? 'The following complete set of updated rules replaces the previous rules.'
+        : '以下为更新后的完整规则，替换此前的规则。';
+      const rules = prepared?.system || !input.systemPrompt ? undefined
+        : updated ? `${heading}\n\n${input.systemPrompt}` : input.systemPrompt;
+      const system = rules && client.systemPromptMeta?.(started.can, rules);
+      const params = { cwd: input.cwd, mcpServers, ...(system ? { _meta: system } : {}) };
       const reopen = continueMethod(started.can);
       const opened = await (input.sessionId
-        ? started.request(reopen, { sessionId: input.sessionId, cwd: input.cwd, mcpServers }, 120_000).catch((error) => {
+        ? started.request(reopen, { sessionId: input.sessionId, ...params }, 120_000).catch((error) => {
             if (error instanceof RpcFailure && acpFailure(client, error)) classify(error);
             const mapped = error instanceof RpcFailure ? client.loadError?.(error.data ?? {}, clientError(error)) : undefined;
             if (mapped instanceof Error) throw mapped;
@@ -648,19 +662,11 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
             ))) throw new host.SessionGoneError(error.message, { cause: error });
             throw error;
           })
-        : started.request('session/new', { cwd: input.cwd, mcpServers }, 120_000)).catch(classify);
+        : started.request('session/new', params, 120_000)).catch(classify);
       sessionId = input.sessionId || opened.sessionId;
       const reported = modelOf(opened);
       if (reported) sessionModel = { name: reported };
-      if (!prepared?.system && input.systemPrompt) {
-        if (input.opening) preface = input.systemPrompt;
-        else if (input.changed?.includes('prompt')) {
-          const heading = input.lang === 'en'
-            ? 'The following complete set of updated rules replaces the previous rules.'
-            : '以下为更新后的完整规则，替换此前的规则。';
-          preface = `${heading}\n\n${input.systemPrompt}`;
-        }
-      }
+      if (rules && !system && (input.opening || updated)) preface = rules;
 
       for (const option of (opened?.configOptions ?? []) as ConfigOption[]) {
         const modelOption = isModelOption(option);

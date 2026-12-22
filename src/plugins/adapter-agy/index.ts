@@ -67,6 +67,16 @@ function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string):
   if (client.check) ctx.effect(entry.op({ name: 'adapter_agy.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
 }
 
+/**
+ * agy 1.5+ greets with `_meta.antigravity.systemPrompt.append` and then adds that text to its system prompt.
+ * Verified on 1.6.1: the text given to `session/new` stays with the conversation; the text given to `session/load`
+ * applies to that process only, after the stored one, and is dropped when it is the same text.
+ */
+const agySystemPromptMeta: NonNullable<AcpClient['systemPromptMeta']> = (can, append) => {
+  const antigravity = (can._meta as { antigravity?: { systemPrompt?: { append?: unknown } } } | undefined)?.antigravity;
+  return antigravity?.systemPrompt?.append === true ? { antigravity: { systemPrompt: { append } } } : undefined;
+};
+
 /** A prompt sent during an agy turn takes over its remaining output and final result (verified on 1.5.16 and 1.5.20). */
 export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugin => {
   const client: AcpClient = {
@@ -100,6 +110,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
     optionFields: [{ key: 'thought_level', label: '思考强度', kind: 'select', default: '' }],
     sessionFailure: agySessionFailure,
     quota: createAgyQuota(home.storage.temporary),
+    systemPromptMeta: agySystemPromptMeta,
   };
   const adapter = {
     ...acpAdapter(sdk, client),

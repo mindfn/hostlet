@@ -27,6 +27,9 @@ const isAgy = argv.includes('--fixture-agy');
 const resumeOnly = argv.includes('--fixture-resume-only');
 // Answers an unknown session the ACP v1 way instead of dsh's -32602.
 const v1Unknown = argv.includes('--fixture-v1-unknown');
+// agy 1.5+: the greeting offers a system prompt channel, given with session/new and session/load.
+const systemAppend = argv.includes('--fixture-system-append');
+const appended = (meta: any): string | undefined => systemAppend ? meta?.antigravity?.systemPrompt?.append : undefined;
 const logOptions = argv.flatMap((arg, index) => {
   const flag = /^(--log-file|--cli_log_file)(?:=(.*))?$/.exec(arg);
   return flag ? [flag[2] ?? argv[index + 1]!] : [];
@@ -194,9 +197,10 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
       }
     }
     if (resumeOnly) return { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } };
-    return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
+    const meta = systemAppend ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {};
+    return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} }, ...meta } };
   },
-  'session/new'({ cwd }) {
+  'session/new'({ cwd, _meta }) {
     let sessionId: string;
     if (isAgy) sessionId = randomUUID();
     else {
@@ -206,12 +210,13 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
       writeFileSync(counterFile, String(next + 1));
     }
     traceStep(sessionId);
-    sessions.set(sessionId, { cwd, updatedAt: new Date().toISOString(), heard: [] });
+    const system = appended(_meta);
+    sessions.set(sessionId, { cwd, updatedAt: new Date().toISOString(), heard: [], ...(system === undefined ? {} : { system }) });
     recordAgyStartup('session/new', sessionId);
     if (process.env.FAKE_ACP_EXIT_AFTER_NEW) setImmediate(() => process.exit(0));
     return { sessionId };
   },
-  'session/load'({ sessionId, cwd }) {
+  'session/load'({ sessionId, cwd, _meta }) {
     if (resumeOnly) throw { code: -32601, message: '"Method not found": session/load', data: { method: 'session/load' } };
     const kept = sessions.read()[sessionId];
     if (!kept || (!process.env.FAKE_ACP_LOAD_EMPTY && !kept.heard.length)) throw { code: -32016, message: 'Session not found', data: { 'cognition.ai/errorKind': 'session_not_found' } };
@@ -223,7 +228,9 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
     recordAgyStartup('session/load', sessionId);
     for (const text of kept.heard) update(sessionId, 'user_message_chunk', text);   // what was said before is played back
     send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 4200, size: 10000 } } });
-    sessions.set(sessionId, { ...kept, cwd, reopened: 'session/load' });
+    const { reopenedSystem: _, ...rest } = kept;
+    const system = appended(_meta);
+    sessions.set(sessionId, { ...rest, cwd, reopened: 'session/load', ...(system === undefined ? {} : { reopenedSystem: system }) });
     return {};
   },
   // dsh 0.2.2-rc.5: no history replay, and both refusals are -32602 without data.
