@@ -1,0 +1,862 @@
+{
+ "ns": "storage",
+ "inserts": [
+  {
+   "id": "section",
+   "anchor": "hl-storage-paths-section",
+   "at": "after",
+   "node": {
+    "type": "view",
+    "id": "storage.section"
+   }
+  }
+ ],
+ "views": {
+  "storage.section": {
+   "vm": "plugin:storage/section",
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:storage.sectionTitle",
+     "help": "t:storage.sectionHelp",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:storage.open",
+         "act": "plugin:storage/open"
+        }
+       ]
+      },
+      {
+       "type": "list",
+       "from": "$.cleanRows",
+       "when": "$.cleanRows.length",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "tone": "@rowTone",
+        "lead": [
+         {
+          "dot": "@dotTone"
+         }
+        ],
+        "bar": {
+         "pct": "@pct",
+         "tone": "@barTone"
+        },
+        "cols": [
+         {
+          "control": {
+           "type": "button",
+           "label": "@actLabel",
+           "danger": "@danger",
+           "disabled": "@busy",
+           "busy": "@busy",
+           "act": {
+            "of": "@act",
+            "map": {
+             "cleanCancel": "plugin:storage/cleanCancel",
+             "cleanDismiss": "plugin:storage/cleanDismiss"
+            }
+           }
+          },
+          "when": "@act",
+          "w": "ctl"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "dlg.hlStorage": {
+   "vm": "plugin:storage/dialog",
+   "title": "t:storage.title",
+   "wide": true,
+   "blocks": [
+    {
+     "type": "list",
+     "from": "$.cleanRows",
+     "when": "$.cleanRows.length",
+     "row": {
+      "layout": "two",
+      "key": "@key",
+      "title": "@title",
+      "sub": "@sub",
+      "tone": "@rowTone",
+      "lead": [
+       {
+        "dot": "@dotTone"
+       }
+      ],
+      "bar": {
+       "pct": "@pct",
+       "tone": "@barTone"
+      },
+      "cols": [
+       {
+        "control": {
+         "type": "button",
+         "label": "@actLabel",
+         "danger": "@danger",
+         "disabled": "@busy",
+         "busy": "@busy",
+         "act": {
+          "of": "@act",
+          "map": {
+           "cleanCancel": "plugin:storage/cleanCancel",
+           "cleanDismiss": "plugin:storage/cleanDismiss"
+          }
+         }
+        },
+        "when": "@act",
+        "w": "ctl"
+       }
+      ]
+     }
+    },
+    {
+     "type": "list",
+     "from": "$.scanRows",
+     "when": "$.scanRows.length",
+     "row": {
+      "layout": "two",
+      "key": "@key",
+      "title": "@title",
+      "sub": "@sub",
+      "tone": "@rowTone",
+      "lead": [
+       {
+        "dot": "@dotTone"
+       }
+      ],
+      "bar": {
+       "pct": "@pct",
+       "tone": "@barTone"
+      },
+      "cols": [
+       {
+        "control": {
+         "type": "button",
+         "label": "@actLabel",
+         "danger": "@danger",
+         "disabled": "@busy",
+         "busy": "@busy",
+         "act": {
+          "of": "@act",
+          "map": {
+           "scanCancel": "plugin:storage/scanCancel",
+           "refresh": "plugin:storage/refresh"
+          }
+         }
+        },
+        "when": "@act",
+        "w": "ctl"
+       }
+      ]
+     }
+    },
+    {
+     "type": "component",
+     "use": "loadingStatus",
+     "props": "t:storage.loading",
+     "when": "$.loading"
+    },
+    {
+     "type": "box",
+     "when": "$.overview",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "icon": "bookmark",
+         "label": "t:storage.whitelist",
+         "act": "plugin:storage/whitelist"
+        },
+        {
+         "type": "button",
+         "icon": "refresh",
+         "label": "t:storage.refresh",
+         "busy": "$.refreshBusy",
+         "disabled": "$.refreshBusy",
+         "act": "plugin:storage/refresh"
+        },
+        {
+         "type": "grow"
+        },
+        {
+         "type": "text",
+         "variant": "meta",
+         "text": {
+          "t": "storage.checkedAt",
+          "args": [
+           {
+            "of": "$.checkedAt",
+            "fmt": "at"
+           }
+          ]
+         },
+         "when": "$.checkedAt"
+        }
+       ]
+      },
+      {
+       "type": "stats",
+       "from": "$.stats"
+      },
+      {
+       "type": "list",
+       "from": "$.disks",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "bar": {
+         "pct": "@pct",
+         "tone": "@tone"
+        }
+       }
+      },
+      {
+       "type": "list",
+       "from": "$.categories",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cols": [
+         {
+          "control": {
+           "type": "button",
+           "label": "@actLabel",
+           "primary": "@primary",
+           "disabled": "@idle",
+           "act": {
+            "of": "@act",
+            "map": {
+             "askKind": "plugin:storage/askKind",
+             "manage": "plugin:storage/manage",
+             "manageBackups": "plugin:storage/manageBackups",
+             "manageAccounts": "plugin:storage/manageAccounts"
+            }
+           },
+           "args": {
+            "key": "@key"
+           }
+          },
+          "when": "@act",
+          "w": "ctl"
+         }
+        ],
+        "inline": [
+         {
+          "text": "@size",
+          "variant": "meta"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "type": "toolbar",
+     "when": "$.manage",
+     "items": [
+      {
+       "type": "button",
+       "icon": "back",
+       "label": "t:storage.back",
+       "act": "plugin:storage/back"
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "each",
+       "from": "$.cats",
+       "control": {
+        "type": "chip",
+        "label": "@label",
+        "pressed": "@on",
+        "act": "plugin:storage/cat",
+        "args": {
+         "cat": "@cat"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "type": "empty",
+     "text": "t:storage.noTopics",
+     "when": "$.manageEmpty"
+    },
+    {
+     "type": "box",
+     "variant": "scroll",
+     "when": "$.manageTree",
+     "blocks": [
+      {
+       "type": "tree",
+       "id": "hl-storage-tree",
+       "nodes": "$.tree",
+       "ready": true,
+       "row": {
+        "layout": "tree",
+        "key": "@path",
+        "title": "@name",
+        "sub": "@summary",
+        "lead": [
+         {
+          "control": {
+           "type": "check",
+           "variant": "row",
+           "value": "@on",
+           "label": "@name",
+           "act": "plugin:storage/tick",
+           "args": {
+            "id": "@path"
+           }
+          }
+         }
+        ],
+        "cols": [
+         {
+          "v": "@size",
+          "w": "money"
+         },
+         {
+          "control": {
+           "type": "button",
+           "label": "t:storage.inspect",
+           "act": "plugin:storage/inspect",
+           "args": {
+            "id": "@path"
+           }
+          },
+          "when": "@hasItems",
+          "w": "ctl"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "type": "toolbar",
+     "when": "$.detail",
+     "items": [
+      {
+       "type": "button",
+       "icon": "back",
+       "label": "t:storage.back",
+       "act": "plugin:storage/back"
+      },
+      {
+       "type": "text",
+       "text": "$.topicTitle"
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "each",
+       "from": "$.cats",
+       "control": {
+        "type": "chip",
+        "label": "@label",
+        "pressed": "@on",
+        "act": "plugin:storage/cat",
+        "args": {
+         "cat": "@cat"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "type": "empty",
+     "text": "t:storage.noItems",
+     "when": "$.detailEmpty"
+    },
+    {
+     "type": "list",
+     "id": "hl-storage-items",
+     "scroll": true,
+     "from": "$.items",
+     "when": "$.detailItems",
+     "row": {
+      "layout": "two",
+      "key": "@resource",
+      "title": "@name",
+      "sub": "@sub",
+      "lead": [
+       {
+        "control": {
+         "type": "check",
+         "variant": "row",
+         "value": "@on",
+         "label": "@name",
+         "act": "plugin:storage/itemTick",
+         "args": {
+          "resource": "@resource"
+         }
+        }
+       }
+      ],
+      "inline": [
+       {
+        "text": "@size",
+        "variant": "meta"
+       }
+      ]
+     }
+    },
+    {
+     "type": "toolbar",
+     "when": "$.subPage",
+     "items": [
+      {
+       "type": "button",
+       "icon": "back",
+       "label": "t:storage.back",
+       "act": "plugin:storage/back"
+      },
+      {
+       "type": "text",
+       "text": "$.subTitle"
+      },
+      {
+       "type": "grow",
+       "when": "$.whitelistPage"
+      },
+      {
+       "type": "input",
+       "add": true,
+       "when": "$.whitelistPage",
+       "id": "hl-storage-wl-in",
+       "label": "t:storage.whitelistAddLabel",
+       "placeholder": "t:storage.whitelistAddPh",
+       "go": "plugin:storage/whitelistAdd",
+       "goLabel": "t:storage.whitelistAdd",
+       "busy": "$.whitelistBusy"
+      }
+     ]
+    },
+    {
+     "type": "list",
+     "id": "hl-storage-whitelist",
+     "scroll": true,
+     "from": "$.whitelistRows",
+     "when": "$.whitelistPage",
+     "row": {
+      "layout": "two",
+      "key": "@key",
+      "title": "@name",
+      "sub": "@sub",
+      "cols": [
+       {
+        "control": {
+         "type": "button",
+         "label": "t:storage.whitelistRemove",
+         "disabled": "@busy",
+         "act": "plugin:storage/whitelistRemove",
+         "args": {
+          "entry": "@entry"
+         }
+        },
+        "when": "@removable",
+        "w": "ctl"
+       }
+      ]
+     }
+    },
+    {
+     "type": "empty",
+     "text": "t:storage.noBackups",
+     "when": "$.backupsEmpty"
+    },
+    {
+     "type": "list",
+     "id": "hl-storage-backups",
+     "scroll": true,
+     "from": "$.backups",
+     "when": "$.backupsList",
+     "row": {
+      "layout": "two",
+      "key": "@key",
+      "title": "@name",
+      "sub": {
+       "t": "storage.backupSub",
+       "args": [
+        {
+         "of": "@modifiedAt",
+         "fmt": "datetime"
+        },
+        "@files"
+       ]
+      },
+      "lead": [
+       {
+        "control": {
+         "type": "check",
+         "variant": "row",
+         "value": "@on",
+         "label": "@name",
+         "act": "plugin:storage/backupTick",
+         "args": {
+          "name": "@key"
+         }
+        }
+       }
+      ],
+      "inline": [
+       {
+        "text": "@size",
+        "variant": "meta"
+       }
+      ]
+     }
+    },
+    {
+     "type": "empty",
+     "text": "t:storage.noAccounts",
+     "when": "$.accountsEmpty"
+    },
+    {
+     "type": "list",
+     "id": "hl-storage-accounts",
+     "scroll": true,
+     "groups": "$.accountGroups",
+     "when": "$.accountsList",
+     "row": {
+      "layout": "two",
+      "key": "@key",
+      "title": "@name",
+      "sub": "@sub",
+      "lead": [
+       {
+        "control": {
+         "type": "check",
+         "variant": "row",
+         "value": "@on",
+         "label": "@name",
+         "act": "plugin:storage/accountTick",
+         "args": {
+          "key": "@key"
+         }
+        }
+       }
+      ],
+      "inline": [
+       {
+        "text": "@size",
+        "variant": "meta"
+       }
+      ]
+     }
+    },
+    {
+     "type": "toolbar",
+     "when": "$.bar",
+     "items": [
+      {
+       "type": "check",
+       "value": "$.allOn",
+       "label": "t:storage.all",
+       "act": "plugin:storage/tickAll"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.barText"
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "button",
+       "label": "$.cleanLabel",
+       "danger": true,
+       "primary": true,
+       "disabled": "$.cleanOff",
+       "act": {
+        "of": "$.cleanAct",
+        "map": {
+         "askTopics": "plugin:storage/askTopics",
+         "askTopic": "plugin:storage/askTopic",
+         "askBackups": "plugin:storage/askBackups",
+         "askAccounts": "plugin:storage/askAccounts"
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "dlg.hlStorageConfirm": {
+   "vm": "plugin:storage/confirm",
+   "title": "t:storage.confirmTitle",
+   "blocks": [
+    {
+     "type": "text",
+     "variant": "para",
+     "text": "$.text"
+    },
+    {
+     "type": "toolbar",
+     "items": [
+      {
+       "type": "grow"
+      },
+      {
+       "type": "button",
+       "label": "t:common.cancel",
+       "disabled": "$.busy",
+       "act": "plugin:storage/confirmCancel"
+      },
+      {
+       "type": "button",
+       "label": "$.confirmLabel",
+       "danger": true,
+       "primary": true,
+       "busy": "$.busy",
+       "disabled": "$.busy",
+       "act": "plugin:storage/confirmRun"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "i18n": {
+  "zh": {
+   "open": "查看存储空间",
+   "title": "存储空间",
+   "loading": "正在盘点存储空间…",
+   "back": "返回",
+   "used": "Hostlet 已用空间",
+   "diskShare": "占磁盘",
+   "diskFree": "磁盘可用",
+   "disk": "磁盘",
+   "diskSub": "Hostlet {0} · 其他已用 {1} · 可用 {2}",
+   "topics": "主题数据",
+   "topicsSub": "各主题的暂存、附件和根目录里的其他文件，可清理 {0}。正式产物（artifacts/）、对话记录和白名单不清理。",
+   "backups": "备份",
+   "backupsSub": "迁移和改造前留下的数据快照，共 {0} 份。它们是回滚点，删除前逐份勾选。",
+   "other": "其他",
+   "otherSub": "密钥、配置、成员头像等运行必需的其他文件。",
+   "clean": "清理",
+   "cleaning": "正在清理…",
+   "manage": "管理",
+   "inspect": "查看",
+   "whitelist": "白名单",
+   "refresh": "刷新",
+   "whitelistCore": "宿主",
+   "whitelistCustom": "自定义",
+   "whitelistAddLabel": "新增保留项",
+   "whitelistAddPh": "例如 .venv-* 或 *.local",
+   "whitelistAdd": "添加",
+   "whitelistRemove": "移除",
+   "catImage": "图片",
+   "catMedia": "富媒体",
+   "catFile": "文件",
+   "zoneTmp": "暂存",
+   "zoneAttachments": "附件",
+   "zoneOther": "其他",
+   "dirSub": "目录 · {0} · {1} 个文件 · {2}",
+   "fileSub": "{0} · {1} · {2}",
+   "noTopics": "没有可清理的主题数据",
+   "noItems": "当前筛选下没有可清理的文件",
+   "all": "全选",
+   "selected": "已选 {0} 个主题，可清理 {1}",
+   "topicSummary": "已选 {0}/{1} 项，将清理 {2}（未勾选保留）",
+   "cleanTopic": "清理所选",
+   "confirmTitle": "确认清理",
+   "confirmTopics": "将永久删除所选 {0} 个主题里的 {1}（共 {2} 个文件），无法撤销。确认继续？",
+   "confirmTopic": "将永久删除「{0}」里选中的 {1}（共 {2} 项），无法撤销。确认继续？",
+   "confirm": "确认清理",
+   "done": "已清理 {0} 个文件，释放 {1}",
+   "diskTopics": "主题目录所在磁盘",
+   "changed": "盘点后文件有变化，已重新盘点，请再确认一次。",
+   "kindTmp": "暂存",
+   "kindTmpSub": "宿主和子进程都已退出、闲置超过 1 小时的暂存目录。可清理 {0}。",
+   "kindCache": "缓存",
+   "kindCacheSub": "外部 MCP 探测结果等可重建的缓存，按闲置天数到期。可清理 {0}。",
+   "kindLogs": "日志",
+   "kindLogsSub": "宿主诊断日志。正在写的 host.log 保留，已轮转的旧卷可清理 {0}。",
+   "node": "可清理 {0}",
+   "nodeTree": "可清理 {0}，含子主题 {1}",
+   "confirmKind": "将永久删除可清理的{0}（{1}），无法撤销。确认继续？",
+   "accounts": "成员账号目录",
+   "accountsSub": "成员客户端的独立登录目录。缓存和日志可清理 {0}，会话历史 {1}；登录凭据和配置不清理。",
+   "plugins": "插件数据",
+   "pluginsSub": "插件自己的数据和设置（data/、plugins/）。",
+   "database": "数据库",
+   "databaseSub": "宿主和插件的数据库（hostlet.db、data.db）。",
+   "backupSub": "{0} · {1} 个文件",
+   "backupSelected": "已选 {0} 份，将删除 {1}",
+   "noBackups": "没有备份",
+   "noAccounts": "没有成员账号目录",
+   "accCache": "缓存",
+   "accLog": "日志",
+   "accSessions": "会话历史",
+   "accItemSub": "{0} · {1} 个文件",
+   "accSessionsNote": "清理后成员下一轮会开新会话，主题里的对话不受影响",
+   "accBusy": "使用中，暂不可清理",
+   "accKept": "有接入的外部会话，会话历史保留",
+   "accSelected": "已选 {0} 项，将清理 {1}",
+   "confirmBackups": "将永久删除所选 {0} 份备份（{1}），之后无法再回滚到这些快照。确认继续？",
+   "confirmAccounts": "将永久删除 {0} 个账号目录里选中的 {1} 项（{2}），无法撤销。确认继续？",
+   "cleanRunning": "正在清理存储空间 · {0}%",
+   "cleanVerifying": "正在核对清理项…",
+   "cleanCancelling": "正在中止清理… · {0}%",
+   "cleanDoneTitle": "存储清理完成",
+   "cleanCancelledTitle": "已中止存储清理",
+   "cleanFailedTitle": "存储清理未完成",
+   "cleanProgressSub": "已清理 {0}（{1} 个文件） · 剩余 {2}（{3} 个文件）",
+   "cleanProgressCurrent": "{0} · 当前：{1}",
+   "cleanDoneSub": "已删除 {0} 个文件，释放 {1}",
+   "cleanDoneSkippedTopics": "跳过 {0} 个已变化主题",
+   "cleanDoneSkippedItems": "跳过 {0} 项",
+   "cleanDoneFailedItems": "失败 {0} 项",
+   "cleanCancelledSub": "已删除 {0} 个文件（释放 {1}），剩余 {2} 个文件（{3}）未清理",
+   "cleanStop": "中止",
+   "cleanStopping": "中止中…",
+   "cleanDismiss": "关闭",
+   "cleanStarted": "已开始后台清理，可在「存储空间」下查看进度或中止。",
+   "cleanBusy": "已有存储清理任务正在进行中",
+   "scanRunning": "正在盘点存储空间 · {0}%",
+   "scanProgressSub": "已盘点 {0}/{1} 个主题 · {2} 个账号 · 已发现 {3}",
+   "scanStop": "停止",
+   "scanStopping": "停止中…",
+   "scanCancelledTitle": "已停止盘点（仅显示已盘点部分）",
+   "scanFailedTitle": "存储盘点未完成",
+   "scanRetry": "重新盘点",
+   "checkedAt": "盘点于 {0}",
+   "topicsScanningSub": "盘点中（{0}/{1} 个主题），目前已发现可清理 {2}。",
+   "accountsScanningSub": "盘点中（已发现 {0} 个账号），目前缓存和日志可清理 {1}。",
+   "sectionTitle": "存储空间",
+   "sectionHelp": "查看 Hostlet 占用的空间，按类别清理暂存、缓存、日志，以及主题里的暂存、附件和其他文件。"
+  },
+  "en": {
+   "open": "View storage",
+   "title": "Storage",
+   "loading": "Scanning storage…",
+   "back": "Back",
+   "used": "Used by Hostlet",
+   "diskShare": "Of disk",
+   "diskFree": "Disk free",
+   "disk": "Disk",
+   "diskSub": "Hostlet {0} · other used {1} · free {2}",
+   "topics": "Topic data",
+   "topicsSub": "Each topic's scratch, attachments and other files at its root: {0} can be cleaned. Artifacts, conversations and kept files are never cleaned.",
+   "backups": "Backups",
+   "backupsSub": "Data snapshots left before migrations and rework: {0}. They are rollback points; tick each one to delete.",
+   "other": "Other",
+   "otherSub": "Secrets, settings, member icons and other files Hostlet needs to run.",
+   "clean": "Clean",
+   "cleaning": "Cleaning…",
+   "manage": "Manage",
+   "inspect": "View",
+   "whitelist": "Whitelist",
+   "refresh": "Refresh",
+   "whitelistCore": "Host",
+   "whitelistCustom": "Custom",
+   "whitelistAddLabel": "Add kept name",
+   "whitelistAddPh": "e.g. .venv-* or *.local",
+   "whitelistAdd": "Add",
+   "whitelistRemove": "Remove",
+   "catImage": "Images",
+   "catMedia": "Media",
+   "catFile": "Files",
+   "zoneTmp": "Scratch",
+   "zoneAttachments": "Attachments",
+   "zoneOther": "Other",
+   "dirSub": "Folder · {0} · {1} files · {2}",
+   "fileSub": "{0} · {1} · {2}",
+   "noTopics": "No topic data to clean",
+   "noItems": "No cleanable files match the selected categories",
+   "all": "Select all",
+   "selected": "{0} topics selected, {1} can be cleaned",
+   "topicSummary": "{0}/{1} selected to clean, {2} (unchecked kept)",
+   "cleanTopic": "Clean selected",
+   "confirmTitle": "Confirm cleanup",
+   "confirmTopics": "Permanently delete {1} ({2} files) from {0} selected topic(s)? This cannot be undone.",
+   "confirmTopic": "Permanently delete {1} ({2} selected items) from “{0}”? This cannot be undone.",
+   "confirm": "Clean now",
+   "done": "Removed {0} files, freed {1}",
+   "diskTopics": "Disk holding the topics folder",
+   "changed": "Files changed since the scan. Storage was scanned again; please confirm once more.",
+   "kindTmp": "Scratch",
+   "kindTmpSub": "Scratch folders idle for over an hour after their host and child processes exited. {0} can be cleaned.",
+   "kindCache": "Cache",
+   "kindCacheSub": "Rebuildable cache such as external MCP probes, expiring after idle days. {0} can be cleaned.",
+   "kindLogs": "Logs",
+   "kindLogsSub": "Host diagnostic logs. The live host.log stays; rotated volumes: {0} can be cleaned.",
+   "node": "{0} can be cleaned",
+   "nodeTree": "{0} can be cleaned, {1} with subtopics",
+   "confirmKind": "Permanently delete cleanable {0} ({1})? This cannot be undone.",
+   "accounts": "Member account folders",
+   "accountsSub": "Each client login's own folder. Cache and logs: {0} can be cleaned; session history: {1}. Credentials and settings stay.",
+   "plugins": "Plugin data",
+   "pluginsSub": "Plugins' own data and settings (data/, plugins/).",
+   "database": "Databases",
+   "databaseSub": "Host and plugin databases (hostlet.db, data.db).",
+   "backupSub": "{0} · {1} files",
+   "backupSelected": "{0} selected, {1} will be deleted",
+   "noBackups": "No backups",
+   "noAccounts": "No member account folders",
+   "accCache": "Cache",
+   "accLog": "Logs",
+   "accSessions": "Session history",
+   "accItemSub": "{0} · {1} files",
+   "accSessionsNote": "The member opens a new session next turn; the topic's conversation is unaffected",
+   "accBusy": "in use, cannot be cleaned now",
+   "accKept": "holds an adopted outside session; session history kept",
+   "accSelected": "{0} selected, {1} will be cleaned",
+   "confirmBackups": "Permanently delete {0} selected backup(s) ({1})? You can no longer roll back to them.",
+   "confirmAccounts": "Permanently delete {1} selected item(s) ({2}) from {0} account folder(s)? This cannot be undone.",
+   "cleanRunning": "Cleaning storage · {0}%",
+   "cleanVerifying": "Checking items to clean…",
+   "cleanCancelling": "Stopping cleanup… · {0}%",
+   "cleanDoneTitle": "Storage cleanup finished",
+   "cleanCancelledTitle": "Storage cleanup stopped",
+   "cleanFailedTitle": "Storage cleanup did not complete",
+   "cleanProgressSub": "Cleaned {0} ({1} files) · {2} ({3} files) left",
+   "cleanProgressCurrent": "{0} · Current: {1}",
+   "cleanDoneSub": "Removed {0} files, freed {1}",
+   "cleanDoneSkippedTopics": "{0} changed topic(s) skipped",
+   "cleanDoneSkippedItems": "{0} item(s) skipped",
+   "cleanDoneFailedItems": "{0} failed",
+   "cleanCancelledSub": "Removed {0} files ({1} freed); {2} files ({3}) left untouched",
+   "cleanStop": "Stop",
+   "cleanStopping": "Stopping…",
+   "cleanDismiss": "Dismiss",
+   "cleanStarted": "Cleanup started in the background. Track progress or stop it under Storage.",
+   "cleanBusy": "A storage cleanup is already running",
+   "scanRunning": "Scanning storage · {0}%",
+   "scanProgressSub": "Scanned {0}/{1} topics · {2} account(s) · {3} found",
+   "scanStop": "Stop",
+   "scanStopping": "Stopping…",
+   "scanCancelledTitle": "Scan stopped (showing partial results)",
+   "scanFailedTitle": "Storage scan did not finish",
+   "scanRetry": "Scan again",
+   "checkedAt": "Scanned {0}",
+   "topicsScanningSub": "Scanning ({0}/{1} topics); {2} cleanable found so far.",
+   "accountsScanningSub": "Scanning ({0} account(s) found); {1} cache/log cleanable so far.",
+   "sectionTitle": "Storage",
+   "sectionHelp": "See how much space Hostlet uses and clean scratch, cache and logs, and topics' scratch, attachments and other files."
+  }
+ }
+}

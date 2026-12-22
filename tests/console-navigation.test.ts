@@ -15977,10 +15977,12 @@ test('recovery console view applies recovery pushes in place without refetching 
 test('core pages fold instructional copy into help tips, keep section heads valid, and give standalone kv blocks the group surface', async () => {
   // 1. Core views move instructional text(meta) into help tips rather than bare body copy.
   const systemDataDir = pdl.views['page.system'].blocks[2];
-  const systemStorage = pdl.views['page.system'].blocks[3];
+  const storagePdl = JSON.parse(readPlugin('storage/console/pdl.json'));
+  const systemStorage = storagePdl.views['storage.section'].blocks[0];
+  assert.equal(systemDataDir.id, 'hl-storage-paths-section');
   assert.equal(systemDataDir.help, '$.storageBehavior');
   assert.equal(systemDataDir.blocks.some((b: { type?: string; variant?: string }) => b.type === 'text' && b.variant === 'meta'), false);
-  assert.equal(systemStorage.help, 't:hl.pdl.s115');
+  assert.equal(systemStorage.help, 't:storage.sectionHelp');
   assert.equal(systemStorage.blocks.some((b: { type?: string; variant?: string }) => b.type === 'text' && b.variant === 'meta'), false);
 
   const rulesSection = promptPdl.views['prompt.rules'].blocks[1];
@@ -23046,4 +23048,61 @@ test('keys quotaPushed skips identical snapshots and batches redraws once per pu
     { id: 'acct1', windows: [{ label: '5h', usedPercent: 25 }], updatedAt: 2000, refreshing: false },
   ] })`);
   assert.equal(nav.run('__draws'), 1, 'multiple changed quota rows batch into a single redraw');
+});
+
+test('storage console lives in the storage plugin: no shell storage code, a valid fragment, and the cleaning job pushed into its section', async () => {
+  const bare = consoleNav(true);
+  assert.equal(bare.run("typeof A.hlStorageOpen + typeof VM.hlStorage + typeof hlStorageCleanUpdated"), 'undefinedundefinedundefined');
+  assert.equal(JSON.stringify(pdl.views['page.system']).includes('storage'), true, 'the data directory section stays in the shell');
+  assert.equal(JSON.stringify(pdl.views['page.system']).includes('hlStorageOpen'), false);
+  assert.equal(pdl.views['dlg.hlStorage'], undefined);
+
+  const nav = consoleNav(true);
+  nav.run('render = () => {};');
+  mountConsolePlugin(nav, 'storage');
+  const fragment = readPlugin('storage/console/pdl.json');
+  assert.equal(nav.run(`JSON.stringify(pdlPluginRejects(${fragment}, 'storage'))`), '[]', 'every action in the fragment is the plugin\'s own');
+  nav.run(`
+    globalThis.__toasts = [];
+    toast = (m) => globalThis.__toasts.push(m);
+    globalThis.__cleanReads = 0;
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/host/storage/clean') { globalThis.__cleanReads++; return Promise.resolve({ job: null }); }
+      return Promise.resolve({});
+    };
+  `);
+  const section = () => JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('storage').ui.models.section())") as string) as {
+    cleanRows: { act: string; title: string; busy: boolean }[];
+  };
+  assert.deepEqual(section().cleanRows, []);
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__cleanReads'), 1, 'the section reads the cleaning job once');
+
+  const job = (status: string, percent: number) => ({
+    id: 'job_1', status, phase: 'deleting', percent, startedAt: 1, total: { units: 2, files: 2, bytes: 2048 },
+    done: { units: 1, files: 1, bytes: 1024 }, remaining: { units: 1, files: 1, bytes: 1024 }, skipped: 0, skippedTopics: 0, failed: 0,
+  });
+  pluginPush(nav, 'storage.clean', { op: 'replace', items: [job('running', 50)] });
+  await flushConsolePromises();
+  const running = section().cleanRows[0]!;
+  assert.equal(running.act, 'cleanCancel');
+  assert.match(running.title, /50/);
+  assert.equal(nav.run('globalThis.__toasts.length'), 0);
+
+  pluginPush(nav, 'storage.clean', { op: 'replace', items: [job('done', 100)] });
+  await flushConsolePromises();
+  assert.equal(section().cleanRows[0]!.act, 'cleanDismiss');
+  assert.equal(nav.run('globalThis.__toasts.length'), 1, 'a job seen running here announces its end once');
+  nav.run("A['plugin:storage/cleanDismiss']()");
+  assert.deepEqual(section().cleanRows, []);
+  assert.equal(nav.run('globalThis.__cleanReads'), 1, 'pushes update the job without reading it again');
+
+  // A job still shown when the host restarts: the reread after reconnecting finds none and the row goes.
+  pluginPush(nav, 'storage.clean', { op: 'replace', items: [{ ...job('running', 30), id: 'job_2' }] });
+  await flushConsolePromises();
+  assert.equal(section().cleanRows.length, 1);
+  pluginPush(nav, 'push.connected', { id: 'sse_restarted' });
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__cleanReads'), 2, 'a reconnect reads the cleaning job again');
+  assert.deepEqual(section().cleanRows, [], 'no job on the host clears the stale row');
 });
