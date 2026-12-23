@@ -1850,7 +1850,7 @@ test('answered choice cards fold their options and open the original controls wi
   assert.equal(run('PDL_SCHEMA.choices.ro'), 1);
   run(`
     HL.owner.name = 'Lang';
-    const request = { type: 'card', kind: 'choice', title: '选一项', state: 'pending', rev: 0,
+    const request = { type: 'card', kind: 'choice', title: '选一项', to: ['owner'], state: 'pending', rev: 0,
       options: [{ id: 'a', label: '甲', detail: '甲的说明' }, { id: 'b', label: '乙' }, { id: 'c', label: '丙' }] };
     const choice = { id: 'msg_choice', topicId: 'top_c', to: ['owner'], parts: [request] };
     HL.topic = { id: 'top_c', messages: [choice], live: {} };
@@ -1883,7 +1883,7 @@ test('answered choice cards fold their options and open the original controls wi
   const { expanded: textOnly } = openCardResult(run, "show([], false, '自己答')");
   assertReadonlyChoices(textOnly, 'radio', [false, false, false]);
   assert.match(textOnly, /Lang 已答[\s\S]*自己答<\/textarea>/);
-  assertReadonlyChoices(run("drawCard({ ...choice, id: 'msg_other', to: ['other'] })"), 'radio', [false, false, false]);
+  assertReadonlyChoices(run("drawCard({ ...choice, id: 'msg_other', to: ['other'], parts: [{ ...request, to: ['other'] }] })"), 'radio', [false, false, false]);
 });
 
 test('answered approvals with alternatives fold the options and open them with the approved choice and note', () => {
@@ -2001,11 +2001,11 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
       { id: 'mem_clay', name: 'Clay', handle: 'clay', kind: 'agent', tint: 4 }
     ];
     const base = {
-      type: 'card', kind: 'approval', title: '复核候选提交', by: 'mem_clay', state: 'pending', rev: 0,
+      type: 'card', kind: 'approval', title: '复核候选提交', by: 'mem_clay', to: ['owner'], state: 'pending', rev: 0,
       approve: '批准并执行', reject: '不批准',
       items: [{ id: '1', fields: [{ label: '理由', value: '优化会签卡' }] }]
     };
-    const show = (extra, to = ['owner']) => drawCard({ id: 'msg_q', to, parts: [{ ...base, ...extra }] });
+    const show = (extra, to = ['owner']) => drawCard({ id: 'msg_q', to, parts: [{ ...base, to, ...extra }] });
   `);
 
   const single = run("show({ quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } })") as string;
@@ -2075,7 +2075,7 @@ test('permission cards share approval facts, payload disclosure and decision sty
   const pending = run(`
     HL.owner.name = 'Lang';
     const call = {
-      type: 'card', kind: 'choice.ask', ask: 'req', title: '执行命令', state: 'pending', rev: 0, other: false,
+      type: 'card', kind: 'choice.ask', ask: 'req', title: '执行命令', to: ['owner'], state: 'pending', rev: 0, other: false,
       items: [{ id: 'req', fields: [{ label: '工作目录', value: '/refs/a' }],
         code: { label: '命令', text: 'echo ' + 'long '.repeat(150) + 'end' } }],
       options: [{ id: 'yes', label: '允许一次' }, { id: 'no', label: '拒绝' }],
@@ -8411,7 +8411,7 @@ test('composer news uses only the current topic while it has inbox items, includ
     append('other-recipient', { to: ['other'], content: '@me 只是正文' });
     append('old-floor', { to: ['owner'] });
     append('visible-at-tail', { thread: tail.id, to: ['owner'] });
-    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
+    const choice = { type: 'card', kind: 'choice.test', to: ['owner'], state: 'pending', rev: 0, title: '请确认', options: [] };
     const pending = append('choice-card', { to: ['owner'], parts: [choice] });
     const current = ['old-floor', 'visible-at-tail', 'choice-card'].map(id => receipt(id));
     const others = ['a', 'b', 'c', 'd', 'e'].map(id => receipt(id, 'elsewhere'));
@@ -8432,7 +8432,7 @@ test('composer news uses only the current topic while it has inbox items, includ
 test('dismissing a composer hint leaves the card waiting in the inbox through revisions', () => {
   const run = inboxNewsEvents();
   run(`
-    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
+    const choice = { type: 'card', kind: 'choice.test', to: ['owner'], state: 'pending', rev: 0, title: '请确认', options: [] };
     append('someone-elses-card', { to: ['owner'], parts: [{ ...choice, to: ['guest'] }] });
     const pending = append('choice-card', { from: { kind: 'member', id: 'fixture' }, to: ['owner'], parts: [choice] });
     inboxChanged([receipt('elsewhere-message', 'elsewhere')]);
@@ -18657,7 +18657,7 @@ test('disabling cards plugin leaves console shell error-free with readable histo
     const choiceMsg = {
       id: 'msg_c1', topicId: 'top_1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'helper' }, to: ['owner'],
       content: '［选项卡 · 单选 · 等答复］选哪一个\\n1. 甲',
-      parts: [{ type: 'card', kind: 'choice', title: '选哪一个', state: 'pending', rev: 0, options: [{ id: 'a', label: '甲' }] }],
+      parts: [{ type: 'card', kind: 'choice', title: '选哪一个', to: ['owner'], state: 'pending', rev: 0, options: [{ id: 'a', label: '甲' }] }],
     };
     const permMsg = {
       id: 'msg_p1', topicId: 'top_1', seq: 2, createdAt: 2, from: { kind: 'member', id: 'helper' }, to: ['owner'],
@@ -18740,7 +18740,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     const card = {
       id: 'msg_hot', topicId: 'first', seq: 1, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
       replyTo: null, thread: null, attachments: [], content: 'Hot', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 1,
-      parts: [{ type: 'card', kind: 'approval', title: '热重载审批', rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
+      parts: [{ type: 'card', kind: 'approval', title: '热重载审批', to: ['owner'], rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
     };
     reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
     reply('/api/console/pdl', [Object.assign({ plugin: 'cards', revision: 'test' }, cardsFrag)]);
@@ -18766,7 +18766,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     const race = {
       id: 'msg_race', topicId: 'first', seq: 2, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
       replyTo: null, thread: null, attachments: [], content: 'Race', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 2,
-      parts: [{ type: 'card', kind: 'choice', title: '晚到快照', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }] }],
+      parts: [{ type: 'card', kind: 'choice', title: '晚到快照', to: ['owner'], rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }] }],
     };
     const answered = { ...race, parts: [{ ...race.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', at: 3, picked: ['a'] } }] };
     HL.topic = { id: 'first', messages: [race], live: {}, unread: [], turns: {} };
@@ -18788,7 +18788,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     const posted = [];
     const freeMsg = {
       id: 'msg_free', topicId: 'first', seq: 3, from: { kind: 'member', id: 'helper' }, to: ['owner'],
-      createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
+      createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', to: ['owner'], rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
     };
     HL.topic.messages.push(freeMsg);
     emit('cards', { op: 'replace', items: [freeMsg] });

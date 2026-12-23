@@ -949,7 +949,7 @@ test('a live permission card waits for a current answer through cards.answer and
   const [card] = pending!.parts;
   assert.ok(card?.type === 'card');
   assert.deepEqual(card, {
-    type: 'card', kind: 'choice.ask', ask: 'a1', title: 'echo.tool', other: false, rev: 0, state: 'pending',
+    type: 'card', kind: 'choice.ask', ask: 'a1', title: 'echo.tool', by: a.id, other: false, rev: 0, state: 'pending',
     to: ['owner'], options: [{ id: 'yes', label: '允许' }, { id: 'no', label: '拒绝' }], data: { kinds: { yes: 'allow_once', no: 'reject_once' } },
     items: [{ id: 'a1', fields: [{ label: '目标', value: 'build' }], code: { label: '命令', text: 'rm -rf build' } }],
   });

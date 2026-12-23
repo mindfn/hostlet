@@ -79,7 +79,7 @@ export type { TempDirectory } from '../core/storage.ts';
 export type { Store } from '../core/store.ts';
 export type { ContextBlock, Topics } from '../core/topics.ts';
 export type {
-  Adapter, ApiKey, AskOption, Card, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginCommand, ClientLoginMethod, ClientLogoutCommand, ClientSession, ResolvedKey, Instance, InstanceContext,
+  Adapter, ApiKey, AskOption, Card, CardCloseReason, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginCommand, ClientLoginMethod, ClientLogoutCommand, ClientSession, ResolvedKey, Instance, InstanceContext,
   InstanceEvent, McpServer, Member, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
   StartInput, Topic, TurnAttachment, TurnFailure, TurnInput, Usage,
 } from '../core/types.ts';

@@ -1,11 +1,12 @@
 import { address } from 'hostlet/sdk';
-import type { BlockedHandoff, Ctx, Topic } from 'hostlet/sdk';
+import type { BlockedHandoff, Ctx, Message, Topic } from 'hostlet/sdk';
 import type { Plan, Step } from './index.ts';
 import { planRefs } from './dependencies.ts';
 import { requestTopic } from './progress.ts';
 
 type Book = { topic: Topic; plan: Plan };
 export type BlockedWait = { fact: BlockedHandoff; step: Step };
+export type BlockedWaitAnswer = Pick<Message, 'topicId' | 'id' | 'from' | 'createdAt'>;
 
 /** A floor can contain many revisions. Only a declaration about this particular rejected delivery can take it over. */
 export function blockedPlanWaits(ctx: Ctx, books: () => Book[]) {
@@ -60,4 +61,27 @@ export function receivedHandoff(ctx: Ctx, fact: BlockedHandoff, memberId: string
   // A person can explicitly quote this handoff on another floor. Only the transport's individual receipt proves that link.
   if ((message.thread ?? undefined) !== fact.thread && fact.receipts?.[memberId]?.messageId !== message.id) return;
   return address.message(message.topicId, message.id);
+}
+
+/**
+ * Check whether the receiver of a claimed or manually delivered blocked handoff has replied to that recovered message.
+ * Only applies to transport-recovered blocked handoffs (normal stall nudges use `approval.plan-action` cards).
+ */
+export function answeredBlockedWait(ctx: Ctx, blocked: BlockedWait, waitingOn: string): BlockedWaitAnswer | undefined {
+  const where = receivedHandoff(ctx, blocked.fact, waitingOn);
+  if (!where) return undefined;
+  const msgId = where.split('/')[1];
+  if (!msgId) return undefined;
+  const messages = ctx.get('messages');
+  const a2a = ctx.get('a2a');
+  const reader = messages.forMember(waitingOn);
+  const sent = reader.get(msgId);
+  if (!sent || sent.seq === null || !sent.to.includes(waitingOn) || !a2a.worksIn(sent.topicId, waitingOn)) return undefined;
+  const answer = reader.heads(sent.topicId, sent.createdAt).find((head) => head.seq !== null
+    && head.seq > sent.seq!
+    && head.from.kind === 'member' && head.from.id === waitingOn
+    && head.status !== 'failed' && head.status !== 'canceled'
+    && head.content.trim()
+    && (head.replyTo === sent.id || head.thread === sent.id || !!reader.get(head.id)?.read.includes(sent.id)));
+  return answer ? { topicId: sent.topicId, id: answer.id, from: answer.from, createdAt: answer.createdAt } : undefined;
 }

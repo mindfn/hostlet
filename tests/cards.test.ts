@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { cardText } from '../src/plugins/cards/index.ts';
 import type { Answered } from 'hostlet/sdk';
-import type { Card, Message } from '../src/core/types.ts';
+import type { Card, Message, Sender } from '../src/core/types.ts';
 import { consumeCards, mention, pauseTurnInput, registerTestNotifier, runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
@@ -125,7 +125,7 @@ test('only the requester can withdraw a pending approval or choice, keeping the 
     await withdraw({ id: source.id, note });
     const current = t.messages.get(source.id)!;
     assert.deepEqual([current.id, current.seq, current.thread], [source.id, source.seq, source.thread]);
-    assert.deepEqual(card(current), { ...source.parts[0], state: 'closed', rev: 1, note });
+    assert.deepEqual(card(current), { ...source.parts[0], state: 'closed', rev: 1, note, closeReason: 'withdrawn' });
     assert.ok(current.content.includes(`已撤回：${note}`));
   }
   refused(() => cards.answer(approval!.id, 'owner', { rev: 0, approved: true }), 409, /已经关了/);
@@ -642,4 +642,198 @@ test('immediately opened quorum card delivers its own id and rev in the invited 
   assert.ok(cardText(sent.parts[0] as Card, (id) => t.members.get(id)!.name, sent.id).includes(`cards.answer（id=${sent.id}、rev=0、approved、text）`));
   await until(() => t.a2a.turns(topic.id).length === 1 && idle(), 'invited signer turn to run');
   assert.ok(t.a2a.turns(topic.id)[0]!.inputText.includes(expected), 'delivered turn input carries the exact id and rev');
+});
+
+test('unified triad persists card.by/card.to, enforces single allowAgentTarget gate, and isolates agent cards from owner inbox', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const { a, topic, cards, card, refused } = setup(t);
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const { sender: plugin } = await registerTestNotifier(t, 'tracker');
+
+  // 1. Direct agent card persists `by = from.id` and `to = ['owner']` cleanly without `{by} 提请：` prefix.
+  const direct = cards.send({
+    topicId: topic.id, from: { kind: 'member', id: a.id },
+    card: { kind: 'choice', title: '选路线', options: [{ label: '甲' }] },
+  });
+  assert.equal(card(direct).by, a.id);
+  assert.deepEqual(card(direct).to, ['owner']);
+  assert.equal(card(direct).answerTo, a.id);
+  assert.ok(!direct.content.includes('提请：'), 'direct agent card should not prefix requester');
+
+  // 2. Clay Red Line #1: agent target requires explicit allowAgentTarget: true,
+  //    and strictly forbids approval / choice / choice.ask / inputs / remember / quorum.
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id],
+    card: { kind: 'approval.plan-action', title: '未声明放行', items: [{ id: 's1', title: '待处理' }], options: [{ id: 'ok', label: '好' }] },
+  }), 400, /发给人的/);
+  for (const cardSpec of [
+    { kind: 'approval', title: '禁发给成员', items: [{ id: 's1', title: '待批' }] },
+    { kind: 'choice', title: '禁发给成员', options: [{ id: 'ok', label: '好' }] },
+    { kind: 'choice.ask', title: '禁发给成员', options: [{ id: 'ok', label: '好' }] },
+  ]) {
+    refused(() => cards.send({
+      topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+      card: cardSpec,
+    }), 400, /不能发给成员/);
+  }
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '带 remember', items: [{ id: 's1', title: '待批' }], remember: '以后都允许' },
+  }), 400, /不能发给成员/);
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: {
+      kind: 'approval.plan-action', title: '带 inputs',
+      items: [{ id: 's1', title: '填项', inputs: [{ path: '/x', label: 'X', required: true, secret: false }] }],
+    },
+  }), 400, /不能发给成员/);
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '带 quorum', items: [{ id: 's1', title: '待批' }], quorum: { need: 1, who: [a.id] } },
+  }), 400, /不能发给成员/);
+
+  // Explicit allowAgentTarget: true succeeds on a clean subtype card.
+  const custom = cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '成员推进卡', by: a.id, items: [{ id: 's1', title: '跟进' }], options: [{ id: 'continue', label: '继续' }] },
+  });
+  assert.deepEqual(card(custom).to, [bob.id]);
+  assert.equal(card(custom).by, a.id);
+  assert.equal(card(custom).answerTo, a.id);
+  assert.ok(custom.content.includes(`id=${custom.id}`), 'pending agent card prints exact id/rev guide');
+  assert.ok(!t.inbox('owner').some((m) => m.messageId === custom.id), 'agent card never leaks into owner inbox');
+
+  // Agent cannot use remember or inputs when answering.
+  refused(() => cards.answer(custom.id, bob.id, { rev: 0, approved: true, picked: ['continue'], remember: true }), 403, /人本人/);
+  refused(() => cards.answer(custom.id, bob.id, { rev: 0, approved: true, picked: ['continue'], inputs: { x: { '/a': '1' } } }), 403, /收件人本人/);
+  // Consumer returning `{ outcome, tell: false }` updates outcome without waking `card.by`.
+  t.pluginContext.on('card.answering', ({ message, accept }) => {
+    if (message.id === custom.id) accept(() => ({ outcome: { ok: true, text: '已确认继续' }, tell: false }));
+  });
+  cards.answer(custom.id, bob.id, { rev: 0, approved: true, picked: ['continue'] });
+  await until(() => card(t.messages.get(custom.id)!).outcome?.text === '已确认继续', 'outcome saved');
+  assert.ok(!t.messages.get(custom.id)!.to.includes(a.id), 'tell: false suppresses auto wake of card.by');
+});
+
+test('ApprovalInput.options validates schema boundaries and enforces server-side membership on submit', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { topic, cards, card, refused } = setup(t);
+  const { sender: plugin } = await registerTestNotifier(t, 'picker');
+
+  // Schema rejects secret+options, empty options, and duplicate option values.
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin,
+    card: {
+      kind: 'approval.pick', title: '非法敏感下拉',
+      items: [{ id: 'i1', title: '选成员', inputs: [{ path: '/m', label: '成员', required: true, secret: true, options: [{ value: 'a', label: 'A' }] }] }],
+    },
+  }), 400, /secret/);
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin,
+    card: {
+      kind: 'approval.pick', title: '空下拉',
+      items: [{ id: 'i1', title: '选成员', inputs: [{ path: '/m', label: '成员', required: true, secret: false, options: [] }] }],
+    },
+  }), 400, /不能为空/);
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin,
+    card: {
+      kind: 'approval.pick', title: '重复下拉值',
+      items: [{ id: 'i1', title: '选成员', inputs: [{ path: '/m', label: '成员', required: true, secret: false, options: [{ value: 'a', label: 'A' }, { value: 'a', label: 'A2' }] }] }],
+    },
+  }), 400, /重复/);
+
+  let receivedValue = '';
+  let pickerSender!: Sender;
+  await t.host.runtime.load({
+    name: 'picker-inputs',
+    start(pluginCtx) {
+      pickerSender = pluginCtx.get('members').register(pluginCtx, { name: 'Picker', handle: 'picker-inputs' }).sender;
+      pluginCtx.on('card.answering', ({ message, acceptInputs }) => {
+        if (message.from.id !== pickerSender.id) return;
+        acceptInputs?.(pluginCtx, (inputs) => {
+          receivedValue = inputs.i1?.['/m'] ?? '';
+          return () => ({ ok: true, text: `已选 ${receivedValue}` });
+        });
+      });
+    },
+  });
+  const valid = cards.send({
+    topicId: topic.id, from: pickerSender,
+    card: {
+      kind: 'approval.pick', title: '改派成员',
+      options: [{ id: 'reassign', label: '改派' }, { id: 'skip', label: '忽略' }],
+      items: [{
+        id: 'i1', option: 'reassign', title: '选接手人',
+        inputs: [{ path: '/m', label: '接手人', required: true, secret: false, options: [{ value: 'm1', label: 'Ann' }, { value: 'm2', label: 'Bob' }] }],
+      }],
+    },
+  });
+  // Server rejects value not in field.options.
+  refused(() => cards.answer(valid.id, 'owner', {
+    rev: 0, approved: true, picked: ['reassign'], inputs: { i1: { '/m': 'forged' } },
+  }), 400, /不在可选列表内/);
+  assert.equal(card(t.messages.get(valid.id)!).state, 'pending');
+
+  // Valid value succeeds.
+  cards.answer(valid.id, 'owner', {
+    rev: 0, approved: true, picked: ['reassign'], inputs: { i1: { '/m': 'm2' } },
+  });
+  assert.equal(receivedValue, 'm2');
+  await until(() => card(t.messages.get(valid.id)!).outcome?.text === '已选 m2', 'dropdown answer executed');
+});
+
+test('cards auto-close on expiresAt and target_unavailable (disable/remove from topic), waking direct agent but not plugin cards', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const { a, topic, cards, card, refused } = setup(t);
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const { sender: plugin } = await registerTestNotifier(t, 'notifier');
+  const closedEvents: { id: string; reason?: string }[] = [];
+  t.pluginContext.on('card.closed', ({ message, reason }) => closedEvents.push({ id: message.id, reason }));
+
+  // 1. Direct agent card expiring wakes card.by (`a.id`).
+  const directExp = cards.send({
+    topicId: topic.id, from: { kind: 'member', id: a.id },
+    card: { kind: 'choice', title: '限时选择', options: [{ label: '好' }], expiresAt: Date.now() + 80 },
+  });
+  // 2. Plugin card expiring emits card.closed({ reason: 'expired' }) without double-waking card.by.
+  const pluginExp = cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '插件推进卡', by: a.id, items: [{ id: 's1', title: '跟进' }], options: [{ id: 'continue', label: '继续' }], expiresAt: Date.now() + 80 },
+  });
+  await until(() => card(t.messages.get(directExp.id)!).state === 'closed' && card(t.messages.get(pluginExp.id)!).state === 'closed', 'both cards to expire');
+  assert.equal(card(t.messages.get(directExp.id)!).closeReason, 'expired');
+  assert.equal(card(t.messages.get(pluginExp.id)!).closeReason, 'expired');
+  assert.ok(t.messages.get(directExp.id)!.to.includes(a.id), 'expired direct agent card tells card.by');
+  assert.ok(!t.messages.get(pluginExp.id)!.to.includes(a.id), 'expired plugin card leaves escalation to plugin via card.closed');
+  assert.ok(closedEvents.some((e) => e.id === pluginExp.id && e.reason === 'expired'));
+
+  // 3. Disabling target agent closes pending card with `target_unavailable`, and sending to disabled target throws 409.
+  const liveAgentCard = cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '跟进卡', by: a.id, items: [{ id: 's1', title: '跟进' }], options: [{ id: 'continue', label: '继续' }] },
+  });
+  t.members.save({ ...bob, enabled: false });
+  await until(() => card(t.messages.get(liveAgentCard.id)!).state === 'closed', 'disabled target card to close');
+  assert.equal(card(t.messages.get(liveAgentCard.id)!).closeReason, 'target_unavailable');
+  assert.ok(closedEvents.some((e) => e.id === liveAgentCard.id && e.reason === 'target_unavailable'));
+  refused(() => cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '不可达目标', items: [{ id: 's1', title: '跟进' }], options: [{ id: 'continue', label: '继续' }] },
+  }), 409, /没有可见且能接收/);
+
+  // 4. Removing target agent from topic members closes pending card with `target_unavailable`.
+  t.members.save({ ...bob, enabled: true });
+  const topicScoped = cards.send({
+    topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
+    card: { kind: 'approval.plan-action', title: '主题成员卡', by: a.id, items: [{ id: 's1', title: '跟进' }], options: [{ id: 'continue', label: '继续' }] },
+  });
+  t.topics.update(topic.id, { members: [a.id] });
+  await until(() => card(t.messages.get(topicScoped.id)!).state === 'closed', 'removed-from-topic card to close');
+  assert.equal(card(t.messages.get(topicScoped.id)!).closeReason, 'target_unavailable');
 });

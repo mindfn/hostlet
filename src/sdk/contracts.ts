@@ -3,7 +3,7 @@ import type { Op } from '../core/entry.ts';
 import type { Notice } from '../core/notices.ts';
 import type { Locator, ResourceChange, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
 import type { Child } from '../core/spawn.ts';
-import type { Card, CardAnswer, CardItem, CardResult, ClientAccountStorage, InputValues, Member, Message, Sender, Signature, Topic, TopicView as PluginTopicView } from '../core/types.ts';
+import type { Card, CardAnswer, CardCloseReason, CardItem, CardResult, ClientAccountStorage, InputValues, Member, Message, Sender, Signature, Topic, TopicView as PluginTopicView } from '../core/types.ts';
 import type { Action, Ctx, Disposer, Events } from '../runtime/runtime.ts';
 import type {
   ConfigDeclaration, ConfigField, ConfigSaveResult, ConfigurationStep, ConfigurationVariants, LocalizedText,
@@ -234,7 +234,7 @@ declare module '../runtime/runtime.ts' {
 
 // Card producers and consumers.
 /** A card as its sender gives it: what is asked. Options and items given without an id are numbered. */
-export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'signs' | 'options' | 'items' | 'answerTo'> & {
+export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'closeReason' | 'signs' | 'options' | 'items' | 'answerTo'> & {
   options?: (Omit<NonNullable<Card['options']>[number], 'id'> & { id?: string })[];
   items?: (Omit<CardItem, 'id' | 'result'> & { id?: string })[];
 };
@@ -252,17 +252,20 @@ export interface Answered {
  * A card is a message in the channel or part of a live reply. What becomes of it is kept on it.
  */
 export interface Cards {
-  /** Put a card in a topic's channel, for the people it asks (the owner, when nobody is named). */
-  send(input: { topicId: string; from: Sender; card: NewCard; to?: string[]; replyTo?: string | null; fromThread?: string; inbox?: false }): Message;
+  /** Put a card in a topic's channel, for the targets it asks (the owner, when nobody is named). */
+  send(input: {
+    topicId: string; from: Sender; card: NewCard; to?: string[]; replyTo?: string | null;
+    fromThread?: string; inbox?: false; visibility?: Message['visibility']; allowAgentTarget?: boolean;
+  }): Message;
   /** Change what is asked (one more thing to approve, other words). Only while it waits for its answer. */
   update(id: string, patch: Partial<NewCard>): Message;
   /** Once it is answered: write on the card what was done about it. `tell`: hand the card to these members to read. */
   report(id: string, report: { results?: Record<string, CardResult>; outcome?: CardResult; tell?: string[] }): Message;
-  /** Withdraw a standalone card that still waits, leaving it in the channel and clearing its inbox receipts. */
-  close(id: string, note?: string): Message;
+  /** Close a standalone card that still waits, leaving it in the channel and clearing its inbox receipts. */
+  close(id: string, note?: string, opts?: { reason?: CardCloseReason }): Message;
   /**
-   * A person answers, or an invited member signs. Only one who was asked, only once, and only the card as it is now
-   * (`rev`). A person's answer settles it; members' votes settle it once `quorum.need` approve, and a dissent blocks
+   * A target answers, or an invited member signs. Only one who was asked, only once, and only the card as it is now
+   * (`rev`). A target's answer settles it; members' votes settle it once `quorum.need` approve, and a dissent blocks
    * them or rejects it. The settled answer goes back to the member, the plugin's handler, or the adapter waiting.
    */
   answer(id: string, by: string, answer: {
@@ -283,7 +286,8 @@ export interface Cards {
 /** Sees every waiting card the owner is about to answer; it refreshes only the ones its sender sent. */
 export type CardRefresher = (message: Message) => void | Promise<void>;
 
-export type Consumer = (answered: Answered) => CardResult | void | Promise<CardResult | void>;
+export type ConsumerOutcome = CardResult | { outcome?: CardResult; tell?: false };
+export type Consumer = (answered: Answered) => ConsumerOutcome | void | Promise<ConsumerOutcome | void>;
 /** The source plugin validates the private submission before the public answer is committed. */
 export type InputConsumer = (inputs: InputValues) => Consumer;
 
@@ -324,8 +328,8 @@ declare module '../runtime/runtime.ts' {
     };
     /** A member's vote was kept on a card that still waits (or now waits for the people it asks). */
     'card.signed': { message: Message; card: Card; signature: Signature };
-    /** A pending standalone card was closed (withdrawn, expired or stale). */
-    'card.closed': { message: Message; card: Card; note?: string };
+    /** A pending standalone card was closed (withdrawn, expired, target_unavailable or superseded). */
+    'card.closed': { message: Message; card: Card; note?: string; reason?: CardCloseReason };
     'approval.requested': ApprovalRequestedEvent;
     'approval.settled': ApprovalSettledEvent;
   }

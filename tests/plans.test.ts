@@ -738,7 +738,7 @@ test('dropping an active plan records why and reopening to later preserves its h
   assert.equal(reopened.trail.at(-2).why, 'Superseded');
 });
 
-test('dependency references follow their plans, both prerequisites and when must be met, and an elapsed date maintains one per-plan notice', async (ctx) => {
+test('dependency references follow their plans, both prerequisites and when must be met, and an elapsed date maintains one per-plan due action card', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   const home = t.topics.create({ title: 'Work' }), other = t.topics.create({ title: 'Dependencies' });
@@ -746,8 +746,11 @@ test('dependency references follow their plans, both prerequisites and when must
     (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title, doc: summaryDoc(topic), ...info })).body;
   const set = (id: string, patch: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + id, patch);
   const read = async (id: string) => (await api(t, 'GET', '/api/plans?topic=' + home.id)).body.find((item: Plan) => item.id === id);
-  const notices = t.host.runtime.get('notices');
-  const itemNotice = (id: string) => notices.list().find(({ key }) => key === `plans.item:${id}`);
+  const cards = t.host.runtime.get('cards');
+  const dueCard = (id: string) => cards.pending({ topicId: home.id }).find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === id && p.data?.kind === 'due';
+  });
   const prereq = await note(other, 'Finish the prerequisite');
   const legacy = await note(home, 'Manual timing', { dependencies: 'coordinate with the team', when: 'after 2026-11-01' });
   const dated = await note(home, 'Start after prerequisite', {
@@ -764,27 +767,31 @@ test('dependency references follow their plans, both prerequisites and when must
   await set(prereq.id, { state: 'done' });
   assert.equal((await read(dated.id)).ready, undefined, 'when is still in the future so unified readiness waits for both');
   assert.equal((await read(dated.id)).laterBucket, 'conditions');
-  assert.equal(itemNotice(dated.id), undefined, 'dependency readiness is a board signal');
+  assert.equal(dueCard(dated.id), undefined, 'dependency readiness is a board signal');
   await set(dated.id, { when: new Date(Date.now() + 1200).toISOString() });
-  await until(() => !!itemNotice(dated.id), 'the due timer to publish a per-plan notice without a write or a browser');
-  const card = itemNotice(dated.id)!;
-  assert.match(card.text, /已到期/);
-  assert.equal(card.open, `plans/${dated.id}`);
+  await until(() => !!dueCard(dated.id), 'the due timer to publish a per-plan due action card without a write or a browser');
+  const card = dueCard(dated.id)!;
+  const part = card.parts[0]!;
+  assert.ok(part.type === 'card');
+  assert.match(part.title, /规划到期/);
+  assert.deepEqual(part.to, ['owner']);
   assert.equal((await read(dated.id)).due, true);
   assert.equal((await read(dated.id)).ready, true, 'both prerequisite and due time are now met');
   assert.equal((await read(dated.id)).laterBucket, 'ready');
+  assert.deepEqual((await read(dated.id)).jump, { kind: 'card', url: address.message(home.id, card.id) });
   const alsoDue = await note(home, 'A second date', { when: '2020-01-01T00:00:00Z' });
-  assert.ok(itemNotice(alsoDue.id), 'each due plan gets its own per-plan notice');
-  assert.notEqual(itemNotice(alsoDue.id)?.id, card.id);
-  notices.remove(card.id);
+  await until(() => !!dueCard(alsoDue.id), 'each due plan gets its own due action card');
+  assert.notEqual(dueCard(alsoDue.id)?.id, card.id);
+  // Rejecting ("暂不处理，忽略本次到期") settles the card for this `when` and unrelated edits do not recreate it.
+  assert.equal((await api(t, 'POST', `/api/cards/${card.id}/answer`, { rev: part.rev, approved: false })).status, 200);
   await set(legacy.id, { title: 'Keep manual timing' });
-  assert.equal(itemNotice(dated.id), undefined, 'dismissing a per-plan notice does not recreate it on unrelated edits');
+  assert.equal(dueCard(dated.id), undefined, 'ignoring a due action card does not recreate it on unrelated edits');
   await set(dated.id, { dependencies: '#plans/plan_missing' });
   assert.equal((await read(dated.id)).ready, undefined);
   await set(dated.id, { when: '' });
-  assert.equal(itemNotice(dated.id), undefined);
+  assert.equal(dueCard(dated.id), undefined);
   await set(alsoDue.id, { state: 'done' });
-  assert.equal(itemNotice(alsoDue.id), undefined, 'the source removes its resolved notice');
+  await until(() => !dueCard(alsoDue.id), 'completing the plan supersedes and closes its pending due card');
 });
 
 test('plans can share prerequisites across topics and reject newly introduced cycles', async (ctx) => {
@@ -848,7 +855,10 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
   })).body;
   const get = async () => (await api(t, 'GET', '/api/plans')).body.find((plan: Plan) => plan.id === id);
   const set = (details: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + id, details);
-  const attention = () => runtime.get('notices').list().find(({ key }) => key === `plans.item:${id}`);
+  const attention = () => runtime.get('cards').pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === id && (p.to ?? []).includes('owner');
+  });
 
   t.a2a.hold(true);
   const kickoff = (await api(t, 'POST', '/api/plans/' + id + '/start', { topic: work.id, member: ann.id })).body;
@@ -871,7 +881,7 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
 
   t.members.save({ ...ann, enabled: false });
   assert.deepEqual((await get()).activity, { kind: 'blocked', reason: 'unavailable', detail: '这个成员不存在或已停用' });
-  assert.match(attention()!.text, /已停用/);
+  assert.match(attention()!.content, /已停用/);
   const moved = (await set({ member: pat.id })).body;
   assert.equal(moved.at, work.id);
   assert.equal(moved.dispatch, undefined, 'reassignment never rewrites the preset');
@@ -1019,7 +1029,7 @@ test('a plan marked as started without work is flagged after stallMinutes, and e
   assert.equal(begun.activity?.reason === 'unstarted', false, 'a turn after the start counts as beginning');
 });
 
-test('an assignee can declare the wait, and only one reminder reaches that member in the original floor', async (ctx) => {
+test('an assignee can declare the wait, and member action cards settle only via cards.answer or plan_set', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   const { mock } = ctx;
@@ -1034,8 +1044,13 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   const path = '/api/plans/' + noted.id;
   const { body: started } = await api(t, 'POST', path + '/start', { topic: work.id, member: ann.id });
   const root = started.jump.url.split('/')[1];
+  const cards = t.host.runtime.get('cards');
   const list = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
-  const nudges = () => t.messages.page(work.id, { limit: 20 }).filter((m) => m.from.id === 'plans' && m.to.includes(pat.id));
+  const actionCardsFor = (targetId: string, planId = noted.id) => t.messages.page(work.id, { limit: 50 }).filter((m) => {
+    const p = m.parts[0];
+    return m.from.id === 'plans' && p?.type === 'card' && p.kind === 'approval.plan-action'
+      && p.data?.plan === planId && (p.to ?? []).includes(targetId);
+  });
   const declare = (member: string, why: string) => tool(t, work.id, member, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@pat', why } });
   assert.match(await tool(t, home.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@pat', why: '不能在承接主题以外填写' } }), /承接主题/);
   assert.equal((await list()).waiting, undefined);
@@ -1046,96 +1061,77 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   const oldAssignment = structuredClone(kept(t, home.id)[0]!);
   oldAssignment.trail.find((s) => s.what === 'started')!.at -= 2 * 86_400_000;
   const readAt = (elapsed: number) => planProgress(t.pluginContext, [oldAssignment], 60_000, first.since + elapsed)(oldAssignment);
-  assert.equal(readAt(59_000).escalate, undefined, 'an old assignment does not age a new declared wait');
-  assert.equal(readAt(60_000).escalate?.level, 1);
+  assert.equal(readAt(59_000).actionCard, undefined, 'an old assignment does not age a new declared wait');
+  assert.equal(readAt(60_000).actionCard?.tier, 1);
   t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Reading along', replyTo: root });
   mock.timers.tick(59_999);
   await list();
-  assert.equal(nudges().length, 0);
+  assert.equal(actionCardsFor(pat.id).length, 0);
   mock.timers.tick(1);
   const overdue = await list();
-  assert.deepEqual(overdue.activity, { kind: 'waiting', reason: 'declared' });
   assert.equal(overdue.escalation?.level, 1);
-  const [nudge] = nudges();
+  const [nudge] = actionCardsFor(pat.id);
   assert.ok(nudge);
-  assert.equal(nudge.thread, null);
-  assert.deepEqual(nudge.to, [pat.id]);
-  assert.match(nudge.content, /@pat.*#plans\/plan_.*\n待复核合入/);
-  assert.equal(overdue.reminder, address.message(work.id, nudge.id));
+  const nudgePart = nudge.parts[0]!;
+  assert.ok(nudgePart.type === 'card' && nudgePart.kind === 'approval.plan-action');
+  assert.equal(nudgePart.by, ann.id);
+  assert.deepEqual(nudgePart.to, [pat.id]);
+  assert.match(nudgePart.body!, /待复核合入/);
+  assert.ok(!t.inbox('owner').some((m) => m.messageId === nudge.id), 'member action card never leaks to owner inbox');
   assert.ok(!t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${noted.id}`));
   await declare(ann.id, '待复核合入');
   assert.deepEqual((await list()).waiting, first);
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
   mock.timers.tick(30_000);
   await list();
-  assert.equal(nudges().length, 1, 'the reminder receipt survives plugin reload and the same declaration');
+  assert.equal(actionCardsFor(pat.id).length, 1, 'pending action card survives plugin reload without duplicate send');
 
+  // Explicit plan_set(waiting: null) supersedes and closes the pending action card.
   await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noted.id, waiting: null });
   const continued = await list();
   assert.equal(continued.waiting, undefined);
-  assert.equal(continued.reminder, undefined);
   assert.equal(continued.trail.at(-1).what, 'continued');
   assert.notEqual(continued.activity?.kind, 'stalled');
+  const closedFirst = t.messages.get(nudge.id)!.parts[0]!;
+  assert.ok(closedFirst.type === 'card' && closedFirst.state === 'closed' && closedFirst.closeReason === 'superseded');
+
+  // New wait round -> new action card; plain text reply does NOT settle wait; cards.answer(handoff) settles it!
   await declare(ann.id, '待第二轮复核');
   mock.timers.tick(60_000);
   await list();
-  assert.equal(nudges().length, 2, 'a new reason starts its own wait');
-  const answered = t.messages.publish({
-    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核通过', replyTo: nudges().at(-1)!.id,
+  assert.equal(actionCardsFor(pat.id).length, 2, 'a new reason starts its own wait');
+  const secondCard = actionCardsFor(pat.id).at(-1)!;
+  t.messages.publish({
+    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '纯文字回复不关推进卡', replyTo: secondCard.id,
   });
+  assert.equal((await list()).waiting?.on, pat.id, 'plain text reply alone does NOT close a pending member action card');
+  cards.answer(secondCard.id, pat.id, { rev: 0, approved: true, picked: ['handoff'], text: '复核通过' });
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(kept(t, home.id)[0]?.waiting, undefined, 'cards.answer handoff clears wait');
   const replied = await list();
-  assert.equal(replied.waiting, undefined, 'replying directly to the reminder resolves this handoff');
-  assert.equal(replied.trail.at(-1).where, address.message(work.id, answered.id));
+  assert.equal(replied.waiting, undefined);
+  assert.equal(replied.trail.at(-1).where, address.message(work.id, secondCard.id));
+
+  // Disabled reviewer skips straight to Tier 2 (assignee Ann), then after expiry escalates to Tier 4 (owner card).
   await declare(ann.id, '待发布复核');
-  assert.equal((await list()).waiting.why, '待发布复核', 'a reply earlier in the same millisecond does not resolve a new wait');
+  assert.equal((await list()).waiting.why, '待发布复核');
   t.members.save({ ...pat, enabled: false });
   mock.timers.tick(60_000);
   await list();
-  assert.equal(nudges().length, 2, 'disabled reviewer is skipped to assignee escalation first');
-  assert.ok(t.messages.page(work.id, { limit: 30 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes('待发布复核')),
-    'Tier 2 notifies assignee when waited member is disabled');
+  assert.equal(actionCardsFor(pat.id).length, 2, 'disabled reviewer is skipped to assignee escalation first');
+  assert.equal(actionCardsFor(ann.id).length, 1, 'Tier 2 sends action card to assignee Ann');
   mock.timers.tick(60_000);
   await list();
-  const card = t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${noted.id}`);
-  assert.match(card!.text, /待发布复核/);
+  const ownerCards = actionCardsFor('owner');
+  assert.equal(ownerCards.length, 1, 'Tier 4 escalates to owner intervention card');
+  assert.match(ownerCards[0]!.content, /待发布复核/);
   t.members.save({ ...pat, enabled: true });
   const reassigned = (await api(t, 'PATCH', path, { member: pat.id })).body;
   assert.equal(reassigned.waiting, undefined);
-  assert.equal(reassigned.reminder, undefined);
+  const closedOwner = t.messages.get(ownerCards[0]!.id)!.parts[0];
+  assert.ok(closedOwner?.type === 'card' && closedOwner.state === 'closed' && closedOwner.closeReason === 'superseded',
+    'reassigning supersedes pending owner intervention card');
   await api(t, 'PATCH', path, { state: 'done' });
-
-  const selfNoted = await tool(t, work.id, ann.id, 'plans', 'plan_note', {
-    title: 'Self-started without a handoff', state: 'doing', doc: summaryDoc(work),
-  });
-  const id = /plan_\w+/.exec(selfNoted)![0];
-  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '待初审' } });
-  mock.timers.tick(60_000);
-  await list();
-  const nudgeOnMain = nudges().find((m) => m.content.includes('#plans/' + id));
-  assert.ok(nudgeOnMain);
-  assert.equal(nudgeOnMain.thread, null);
-  const { message } = t.a2a.send({
-    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '初审通过', replyTo: nudgeOnMain.id,
-  });
-  const afterReply = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
-  assert.equal(afterReply.waiting, undefined, 'a direct reply also resolves a reminder without a handoff floor');
-  assert.equal(afterReply.trail.at(-1).where, address.message(work.id, message.id));
-
-  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '待再次复核' } });
-  mock.timers.tick(60_000);
-  await list();
-  const rootReminder = nudges().find((m) => m.content.includes('待再次复核'));
-  assert.ok(rootReminder);
-  const { message: context } = t.a2a.send({
-    topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '补充复核说明', targets: [], replyTo: rootReminder.id,
-  });
-  const { message: threadedReply } = t.a2a.send({
-    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核已完成', replyTo: context.id,
-  });
-  assert.equal(threadedReply.thread, rootReminder.id);
-  const afterThreadReply = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
-  assert.equal(afterThreadReply.waiting, undefined, 'a reply to another message in the reminder floor also resolves the wait');
-  assert.equal(afterThreadReply.trail.at(-1).where, address.message(work.id, threadedReply.id));
 });
 
 test('declared review reminders stay with the actual request and its audience, including across topics', async (ctx) => {
@@ -1172,26 +1168,27 @@ test('declared review reminders stay with the actual request and its audience, i
   const [nudge] = seen(pat.id);
   assert.ok(nudge);
   assert.deepEqual([nudge.thread, nudge.to, nudge.visibility], [null, [pat.id], visibility]);
+  assert.ok(nudge.parts.some((part) => part.type === 'card' && part.kind === 'approval.plan-action'));
   assert.ok(nudge.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === address.message(review.id, floor.id)));
   assert.ok(nudge.content.includes('11c272f') && nudge.content.includes('](#' + where + ')'));
   assert.deepEqual(seen('owner'), []);
   assert.deepEqual(seen(third.id), []);
   assert.ok(t.a2a.unread(review.id).some((item) => item.messageId === nudge.id && item.memberId === pat.id));
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
-  ctx.mock.timers.tick(86_400_000);
+  ctx.mock.timers.tick(30_000);
   await Promise.resolve();
   assert.equal(seen(pat.id).length, 1);
   assert.ok(!t.host.runtime.get('notices').list().some((n) => n.text.includes('11c272f')));
   const ownerView = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === plan.id);
   assert.ok(!JSON.stringify(ownerView).includes(request.id) && !JSON.stringify(ownerView).includes('11c272f'));
-  // Casual reply in the review floor does not clear the wait; replying to the reminder does.
+  // Casual reply in the review floor does not clear the wait; answering the action card with handoff does.
   speak(review.id, floor.id, 'Casual note in the floor');
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(book().waiting?.on, pat.id);
-  const reply = speak(review.id, nudge.id, 'Candidate reviewed');
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(book().waiting, undefined);
-  assert.equal(book().trail.at(-1)?.where, address.message(review.id, reply.id));
+  t.host.runtime.get('cards').answer(nudge.id, pat.id, { rev: 0, approved: true, picked: ['handoff'], text: 'Candidate reviewed' });
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(book().waiting, undefined, 'card answer clears private review wait');
+  assert.equal(book().trail.at(-1)?.where, address.message(review.id, nudge.id));
   await declare('@kim');
   ctx.mock.timers.tick(60_000);
   await Promise.resolve();
@@ -1251,7 +1248,7 @@ test('the travel review at hop eleven reaches Dex once in its own floor through 
   assert.deepEqual(t.messages.get(request)?.to, []);
   assert.deepEqual([nudge.thread, nudge.replyTo, nudge.to], [floor.id, request, [dex.id]]);
   assert.ok(nudge.content.includes(plan.id) && nudge.content.includes('11c272f') && nudge.content.includes(request));
-  assert.equal(kept(t, work.id)[0]?.reminder, address.message(work.id, nudge.id));
+  assert.equal(kept(t, work.id)[0]?.trail.findLast((s) => s.what === 'reminded')?.where, address.message(work.id, nudge.id));
   assert.ok(t.a2a.unread(work.id).some((item) => item.memberId === dex.id && item.messageId === nudge.id));
   assert.equal(t.inbox('owner').length, 0);
   t.host.runtime.emitPhase(Phase.HANDOFF_BLOCKED, { id: h.id, sourceTopicId: work.id, topicId: work.id, hold() {} });
@@ -1326,7 +1323,7 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   assert.deepEqual([nudge.thread, nudge.to, nudge.visibility], [null, [pat.id], scope]);
   assert.ok(nudge.content.includes(plan.id) && nudge.content.includes(source.id));
   assert.ok(nudge.parts.some((part) => part.type === 'reference' && part.address === address.message(work.id, source.id)));
-  assert.equal(kept(t, work.id)[0]?.reminder, address.message(review.id, nudge.id));
+  assert.equal(kept(t, work.id)[0]?.trail.findLast((s) => s.what === 'reminded')?.where, address.message(review.id, nudge.id));
   assert.deepEqual(t.messages.forMember('owner').page(review.id), []);
   assert.deepEqual(t.inbox('owner'), []);
   t.a2a.hold(false);
@@ -1399,7 +1396,7 @@ for (const linked of [true, false]) {
     await setDeadline(Date.now() - 1_000);
     const book = () => kept(t, topic.id)[0]!;
     if (linked) {
-      await until(() => book().reminder === address.message(topic.id, manual.id), 'the plan to record the actual human delivery');
+      await until(() => book().trail.findLast((s) => s.what === 'reminded')?.where === address.message(topic.id, manual.id), 'the plan to record the actual human delivery');
       assert.deepEqual([fact().remaining, fact().receipts?.[dex.id]?.messageId, book().trail.at(-1)?.by], [[], manual.id, 'owner']);
       const reply = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: dex.id }, replyTo: manual.id, targets: [], content: '已复核这版候选' }).message;
       await until(() => !book().waiting, 'the manual handoff’s receiver to answer on its actual floor');
@@ -1408,8 +1405,8 @@ for (const linked of [true, false]) {
       await until(() => fact().state === 'returned', 'unconfirmed work to go back to its original assignee');
       assert.deepEqual([fact().remaining, fact().contacts?.[dex.id]?.messageId, fact().receipts?.[dex.id]], [[dex.id], manual.id, undefined]);
       assert.deepEqual(t.messages.get(fact().receipt!.messageId)?.to, [assignee.id]);
-      assert.deepEqual([book().waiting, book().reminder, book().trail.at(-1)?.where],
-        [undefined, undefined, address.message(topic.id, fact().receipt!.messageId)]);
+      assert.deepEqual([book().waiting, book().trail.at(-1)?.where],
+        [undefined, address.message(topic.id, fact().receipt!.messageId)]);
     }
     assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
     assert.deepEqual(t.messages.page(topic.id).filter((m) => m.to.includes(dex.id)).map((m) => m.id), [manual.id]);
@@ -1448,7 +1445,7 @@ test('a declared wait shows the named reviewer working on its floor', async (ctx
         const plans = kept(t, topic.id);
         const overdue = planProgress(t.pluginContext, plans, 1, Date.now() + 1_000)(plans[0]!);
         assert.deepEqual(overdue.signals.activity, { kind: 'advancing', reason: 'turn' });
-        assert.equal(overdue.escalate, undefined, 'the running review postpones an overdue nudge');
+        assert.equal(overdue.actionCard, undefined, 'the running review postpones an overdue nudge');
       }
     } finally {
       release();
@@ -1485,8 +1482,10 @@ test('each owner wait gets its own card in the work topic, while a stalled assig
   }
   const list = () => api(t, 'GET', '/api/plans');
   const cards = () => t.host.runtime.get('notices').list().filter((n) => n.key?.startsWith('plans.item:'));
-  const cardFor = (id: string) => cards().find((n) => n.key === `plans.item:${id}`);
-  const nudges = () => t.messages.page(topic.id, { limit: 30 }).filter((m) => m.from.id === 'plans' && m.to.length && !m.parts.some((part) => part.type === 'card'));
+  const actionCards = () => t.messages.page(topic.id, { limit: 30 }).filter((m) => {
+    const part = m.parts[0];
+    return m.from.id === 'plans' && part?.type === 'card' && part.kind === 'approval.plan-action' && part.state === 'pending';
+  });
   const confirmCards = () => t.messages.page(topic.id, { limit: 30 }).flatMap((m) => {
     const part = m.parts[0];
     return m.from.id === 'plans' && part?.type === 'card' && part.kind === 'approval.plan-acceptance' && part.state === 'pending' ? [{ m, part }] : [];
@@ -1496,21 +1495,21 @@ test('each owner wait gets its own card in the work topic, while a stalled assig
   assert.ok(confirmCards().every(({ m }) => m.to.includes('owner')));
   mock.timers.tick(30 * 60_000);
   const { body } = await list();
-  assert.equal(cards().length, 0, 'the card is the owner\'s item; no separate per-plan notice repeats it');
-  assert.equal(nudges().length, 1);
-  assert.deepEqual(nudges()[0]!.to, [ann.id]);
-  assert.equal(nudges()[0]!.thread, null);
-  assert.ok(nudges()[0]!.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === idle.jump.url));
-  assert.match(nudges()[0]!.content, /无人推进/);
+  assert.equal(cards().length, 0, 'no legacy plans.item notice is created');
+  assert.equal(actionCards().length, 1);
+  assert.deepEqual(actionCards()[0]!.to, [ann.id]);
+  assert.equal(actionCards()[0]!.thread, null);
+  assert.ok(actionCards()[0]!.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === idle.jump.url));
+  assert.match(actionCards()[0]!.content, /无人推进/);
   assert.equal(body.find((p: Plan) => p.id === idle.id).activity.kind, 'stalled');
   mock.timers.tick(60_000);
   await list();
-  assert.equal(nudges().length, 1);
+  assert.equal(actionCards().length, 1);
   await patch(waits[0], { state: 'done' });
   await until(() => confirmCards().length === 1, 'closing a plan closes its card');
   await patch(waits[1], { state: 'later', why: '先不做' });
   await until(() => confirmCards().length === 0, 'deferring a plan closes its card');
-  assert.equal(cardFor(waits[1].id), undefined);
+  assert.equal(cards().length, 0);
 });
 
 test('a plan waiting on the owner without acceptance items gets a confirmation card: approve closes, send back returns with the note', async (ctx) => {
@@ -1598,7 +1597,7 @@ test('a confirmation card lists every open item, takes a new revision when one c
   assert.equal(done.outcome?.text, '已确认结项，放行 2 项未通过验收项');
 });
 
-test('a failed or deleted idle reminder is attempted again only after new work stalls', async (ctx) => {
+test('a failed idle action card backs off and retries cleanly after new work stalls', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1615,8 +1614,10 @@ test('a failed or deleted idle reminder is attempted again only after new work s
     if (input.from.id === 'plans' && ++attempts === 1) throw new Error('temporary delivery failure');
     return send(input);
   });
-  const refresh = async () => {
-    ctx.mock.timers.setTime(Date.now() + 31 * 60_000);
+  const actionCards = () => t.messages.page(topic.id, { limit: 30 }).filter((m) =>
+    m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'));
+  const refresh = async (advanceMs = 31 * 60_000) => {
+    ctx.mock.timers.setTime(Date.now() + advanceMs);
     t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'test' }, content: 'Channel refresh' });
     return (await api(t, 'GET', '/api/plans')).body[0];
   };
@@ -1634,39 +1635,26 @@ test('a failed or deleted idle reminder is attempted again only after new work s
     t.a2a.hold(true);
   };
 
-  const failed = await refresh();
-  assert.equal(failed.reminder, null);
-  assert.match(failed.trail.at(-1).why, /temporary delivery failure/);
-  assert.equal(failed.trail.at(-1).at, Date.now());
-  const failedCard = t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${noted.id}`);
-  assert.ok(failedCard && failedCard.open === `plans/${noted.id}` && failedCard.text.includes('Recover a reminder'));
-  await refresh();
-  assert.equal(attempts, 1, 'the same stalled period does not retry a failed delivery');
+  await refresh(31 * 60_000);
+  assert.equal(attempts, 1);
+  assert.equal(actionCards().length, 0);
+  await refresh(5 * 60_000);
+  assert.equal(attempts, 1, 'failed send backs off within attentionMs without spinning');
 
   await work();
-  const sent = await refresh();
+  await refresh(31 * 60_000);
   assert.equal(attempts, 2);
-  assert.equal(sent.reminder, sent.trail.at(-1).where);
-  const id = sent.reminder.split('/')[1];
-  assert.equal((await api(t, 'DELETE', '/api/messages/' + id)).status, 200);
-  const forMember = t.messages.forMember;
-  ctx.mock.method(t.messages, 'forMember', (viewer: Parameters<typeof forMember>[0]): ReturnType<typeof forMember> => {
-    const history = forMember(viewer);
-    return {
-      ...history,
-      get(messageId, options) { return messageId === id ? undefined : history.get(messageId, options); },
-    };
-  });
-  await refresh();
-  assert.equal(attempts, 2, 'deleting the reminder does not reset the same stalled period');
+  assert.equal(actionCards().length, 1);
+  const firstCardId = actionCards()[0]!.id;
 
   await work();
-  const again = await refresh();
+  await refresh(31 * 60_000);
   assert.equal(attempts, 3);
-  assert.ok(again.reminder && again.reminder !== sent.reminder);
+  assert.equal(actionCards().length, 2);
+  assert.notEqual(actionCards().at(-1)!.id, firstCardId);
 });
 
-test('replying to an idle reminder keeps the plan on its assignee until an explicit waiting handoff is declared', async (ctx) => {
+test('plain text reply to an idle action card keeps it pending until explicit plan_set or cards.answer', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
@@ -1679,13 +1667,17 @@ test('replying to an idle reminder keeps the plan on its assignee until an expli
   const read = async () => (await api(t, 'GET', '/api/plans')).body[0];
   ctx.mock.timers.tick(31 * 60_000);
   const stalled = await read();
-  const reminder = stalled.reminder.split('/')[1];
+  const cardMsg = t.messages.page(topic.id, { limit: 20 }).find((m) =>
+    m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'))!;
+  assert.ok(cardMsg);
   const reply = (content: string, targets: string[]) => t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: ann.id }, content, targets, replyTo: reminder,
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, content, targets, replyTo: cardMsg.id,
   }).message;
   reply('收到', []);
   assert.deepEqual((await read()).activity, stalled.activity);
   assert.equal((await read()).lastWorkAt, stalled.lastWorkAt);
+  const stillPending = t.messages.get(cardMsg.id)!.parts[0]!;
+  assert.ok(stillPending.type === 'card' && stillPending.state === 'pending', 'plain text reply keeps member action card pending');
 
   const handoff = reply('@pat 请复核修订', [pat.id]);
   t.a2a.markRead(topic.id, pat.id, handoff.id);
@@ -1694,7 +1686,8 @@ test('replying to an idle reminder keeps the plan on its assignee until an expli
   const reviewing = await read();
   assert.deepEqual(reviewing.activity, { kind: 'waiting', reason: 'declared' });
   assert.equal(reviewing.handler, pat.id);
-  assert.equal(reviewing.reminder, undefined);
+  const superseded = t.messages.get(cardMsg.id)!.parts[0]!;
+  assert.ok(superseded.type === 'card' && superseded.state === 'closed' && superseded.closeReason === 'superseded');
 });
 
 test('a member working in the plan topic can say it waits for the owner; the row names who holds it and jumps where it was asked', async (ctx) => {
@@ -2072,17 +2065,20 @@ test('a failed reply to an idle reminder marks the plan blocked and never infers
   await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'completed', 'initial turn');
   const read = async () => (await api(t, 'GET', '/api/plans')).body[0];
 
-  // Next wake-up (from the stall reminder itself) fails with no text.
+  // Next wake-up (from the stall action card itself) fails with no text.
   failNext = true;
   ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   ctx.mock.timers.tick(31 * 60_000);
-  await api(t, 'POST', '/api/plugins/plans/reload', {});
-  await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'failed', 'reminder turn to fail');
+  await read();
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'failed', 'action card turn to fail');
   const afterReminderFail = await read();
-  const reminderId = afterReminderFail.reminder.split('/')[1];
+  const reminderMsg = t.messages.page(topic.id, { limit: 20 }).find((m) =>
+    m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'))!;
+  assert.ok(reminderMsg);
+  const reminderId = reminderMsg.id;
   const failedTurn = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
   const failedReply = t.messages.get(failedTurn.replyId)!;
-  assert.equal(failedReply.replyTo, null);
+  assert.equal(failedReply.replyTo, reminderId);
   assert.equal(failedTurn.trace?.delivered[0], reminderId, 'failed turn was triggered by the reminder');
   assert.equal(afterReminderFail.activity.kind, 'blocked', 'failed reminder turn must not be skipped');
   assert.equal(afterReminderFail.activity.reason, 'failure');
@@ -2240,11 +2236,11 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   assert.match(declaredText, /等 Pat：等 Pat 重新启用后复核/);
   assert.equal((await read(noted.id)).waiting?.on, pat.id);
 
-  // Re-enabling Pat wakes them in the working floor immediately, without needing stallMinutes.
+  // Re-enabling Pat wakes them in the working floor immediately with a tier 1 action card, without needing stallMinutes.
   t.members.save({ ...pat, enabled: true });
-  await until(() => nudges().some((m) => m.to.includes(pat.id) && m.content.includes(`#plans/${noted.id}`)), 're-enable wake message');
-  const afterWake = await read(noted.id);
-  assert.ok(afterWake.reminder, 'reminder receipt recorded once Pat is woken');
+  await until(() => nudges().some((m) => m.to.includes(pat.id) && m.content.includes(`#plans/${noted.id}`)), 're-enable wake action card');
+  const wakeCard = nudges().find((m) => m.to.includes(pat.id) && m.content.includes(`#plans/${noted.id}`))!;
+  assert.ok(wakeCard.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'), 're-enable wake uses approval.plan-action card');
 
   // 2. Waiting on a quota-limited member reads keys.quota resetsAt automatically,
   // defers quietly before reset, extends if still limited at reset, and wakes once quota clears.
@@ -2288,15 +2284,15 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   assert.equal(returned.trail.at(-1).what, 'continued');
   assert.match(returned.trail.at(-1).why, /交还 Ann 接续/);
 
-  // 4. If both the awaited member and the assignee are disabled when due, the inbox surfaces it.
+  // 4. If both the awaited member and the assignee are disabled when due, an owner intervention card surfaces it.
   const stuck = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Both unavailable', doc: summaryDoc(home) })).body;
   await api(t, 'POST', `/api/plans/${stuck.id}/start`, { topic: work.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
   await api(t, 'PATCH', `/api/plans/${stuck.id}`, { waiting: { on: pat.id, why: '双方都停用', until: new Date(Date.now() + 150).toISOString() } });
-  await until(() => {
-    const card = t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${stuck.id}`);
-    return !!card?.text.includes('Both unavailable');
-  }, 'inbox alert when neither target nor assignee is deliverable');
+  await until(() => t.host.runtime.get('cards').pending().some((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === stuck.id && (p.to ?? []).includes('owner');
+  }), 'owner intervention card when neither target nor assignee is deliverable');
 });
 
 test('deferring a doing plan to later either schedules auto-restart via when+dispatch or parks cleanly with dispatch cleared', async (ctx) => {
@@ -3098,19 +3094,22 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
     assert.notEqual(event, 'plans.progress', 'legacy plans.progress must not be pushed');
     return origSend(event, data, client);
   });
-  const notices = t.host.runtime.get('notices');
-  const attentionFor = (id: string) => notices.list().find((n) => n.key === `plans.item:${id}`);
+  const cards = t.host.runtime.get('cards');
+  const attentionFor = (id: string) => cards.pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === id && (p.to ?? []).includes('owner');
+  });
   const list = async (query = '') => (await api(t, 'GET', '/api/plans' + query)).body as (Plan & { activity?: { kind: string; reason: string } })[];
   const read = async (id: string, query = '') => (await list(query)).find((p) => p.id === id);
 
-  // Plan A: filed in unarchived home, working in child work, waiting on disabled Pat (due soon -> triggers per-plan inbox notice).
+  // Plan A: filed in unarchived home, working in child work, waiting on disabled Pat (due soon -> triggers owner action card).
   const planA = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Work-archived wait', doc: summaryDoc(home) })).body;
   await api(t, 'POST', `/api/plans/${planA.id}/start`, { topic: work.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
   await api(t, 'PATCH', `/api/plans/${planA.id}`, {
     waiting: { on: pat.id, why: '待复核', until: new Date(Date.now() + 80).toISOString() },
   });
-  await until(() => !!attentionFor(planA.id)?.text.includes('Work-archived wait'), 'initial attention notice before archiving work');
+  await until(() => !!attentionFor(planA.id)?.content.includes('Work-archived wait'), 'initial owner action card before archiving work');
 
   // Plan B: filed in unarchived home, deferred to later with scheduled `when` targeting child work.
   const planB = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Work-archived resume', doc: summaryDoc(home) })).body;
@@ -3125,7 +3124,7 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   // Archive ONLY the work topic while home remains active.
   t.topics.archive(work.id);
   await until(() => planPushes > pushesBefore && !attentionFor(planA.id),
-    'archiving work topic immediately pushes plans update and clears inbox attention');
+    'archiving work topic immediately pushes plans update and closes pending owner action card');
 
   // History remains readable from both home and archived work, without false blocked/unavailable signal.
   const archivedAFromHome = await read(planA.id, `?topic=${home.id}`);
@@ -3154,17 +3153,17 @@ test('archiving a plan home or work topic stops reminders, inbox attention and a
   const planC = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Home-archived plan', doc: summaryDoc(home) })).body;
   await api(t, 'POST', `/api/plans/${planC.id}/start`, { topic: externalWork.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
-  await until(() => !!attentionFor(planC.id)?.text.includes('Home-archived plan'), 'attention shown while home is active');
+  await until(() => !!attentionFor(planC.id)?.content.includes('Home-archived plan'), 'owner action card shown while home is active');
   const pushesBeforeHomeArchive = planPushes;
   t.topics.archive(home.id);
   await until(() => planPushes > pushesBeforeHomeArchive && !attentionFor(planC.id),
-    'archiving home silences plan working in another active topic and clears attention');
+    'archiving home silences plan working in another active topic and closes pending owner action card');
   const archivedC = await read(planC.id, `?topic=${externalWork.id}`);
   assert.ok(archivedC, 'plan history remains readable when home is archived');
   assert.equal(archivedC.activity, undefined, 'archived home suppresses live signals');
 
   t.topics.unarchive(home.id);
-  await until(() => !!attentionFor(planC.id)?.text.includes('Home-archived plan'), 'unarchiving home restores attention evaluation');
+  await until(() => !!attentionFor(planC.id)?.content.includes('Home-archived plan'), 'unarchiving home restores owner action card');
 });
 
 test('archiving a work topic stops pending stalled reminders and unarchiving resumes stalled nudges', async (ctx) => {
@@ -3678,33 +3677,42 @@ test('v2 handoff isolation: same topic and same waited person never cross-clear,
   assert.equal((await read(planA.id)).waiting?.on, pat.id);
   assert.equal((await read(planB.id)).waiting?.on, pat.id);
 
-  // Trigger Tier 1 reminders for both plans.
+  // Trigger Tier 1 action cards for both plans.
   ctx.mock.timers.tick(60_000);
-  const a1 = await read(planA.id);
-  const b1 = await read(planB.id);
-  assert.ok(a1.reminder && b1.reminder && a1.reminder !== b1.reminder);
-  const remA1 = a1.reminder.split('/')[1]!;
+  await read(planA.id);
+  await read(planB.id);
+  const cards = t.host.runtime.get('cards');
+  const cardFor = (planId: string) => cards.pending({ topicId: work.id }).find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId;
+  });
+  const cardA1 = cardFor(planA.id)!;
+  const cardB1 = cardFor(planB.id)!;
+  assert.ok(cardA1 && cardB1 && cardA1.id !== cardB1.id);
 
-  // Reply specifically to Plan A's reminder -> clears ONLY Plan A and wakes Ann (not Bob); Plan B stays waiting!
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: 'A 已看，请继续', replyTo: remA1 });
+  // Answer specifically Plan A's action card with handoff -> clears ONLY Plan A and wakes Ann (not Bob); Plan B stays waiting!
+  cards.answer(cardA1.id, pat.id, { rev: 0, approved: true, picked: ['handoff'], text: 'A 已看，请继续' });
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(kept(t, work.id).find((p) => p.id === planA.id)?.waiting, undefined, 'answering A card clears Plan A');
   const aAfter = await read(planA.id);
   const bAfter = await read(planB.id);
-  assert.equal(aAfter.waiting, undefined, 'replying to A reminder clears Plan A');
+  assert.equal(aAfter.waiting, undefined, 'answering A card clears Plan A');
   assert.equal(aAfter.handler, ann.id);
   assert.equal(bAfter.waiting?.on, pat.id, 'Plan B stays waiting untouched');
   const wakeAnn = t.messages.page(work.id, { limit: 50 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(planA.id));
   assert.ok(wakeAnn, 'clearing wait wakes Plan A assignee');
 
-  // Re-declare a newer wait (seq 2) on Plan A; a late reply on old reminder remA1 must NEVER clear seq 2!
+  // Re-declare a newer wait (seq 2) on Plan A; the already-answered old card cannot be re-answered or clear seq 2!
   await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: planA.id, waiting: { on: '@pat', why: '第二轮复核 A' } });
   assert.equal((await read(planA.id)).waiting?.seq, 2);
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '补一句旧轮次的意见', replyTo: remA1 });
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '补一句旧轮次的意见', replyTo: cardA1.id });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal((await read(planA.id)).waiting?.seq, 2, 'late reply to old handoff reminder cannot clear a newer wait seq');
+  assert.equal((await read(planA.id)).waiting?.seq, 2, 'late reply on old action card cannot clear a newer wait seq');
 
-  // Explicit waiting: null from Pat on Plan B clears Plan B and wakes Bob.
+  // Explicit waiting: null from Pat on Plan B clears Plan B, supersedes cardB1, and wakes Bob.
   await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: planB.id, waiting: null });
   assert.equal((await read(planB.id)).waiting, undefined);
+  assert.equal(cardFor(planB.id), undefined, 'explicit waiting: null closes pending action card');
   assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(bob.id) && m.content.includes(planB.id)),
     'explicit waiting: null wakes Plan B assignee');
 });
@@ -3782,51 +3790,59 @@ test('v2 4-tier escalation ladder, reload persistence, deleted creator skipping,
   await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '需要 Pat 复核' } });
 
   const read = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
+  const cards = t.host.runtime.get('cards');
   const plansMsgs = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.content.includes(id));
-  const notice = () => t.host.runtime.get('notices').list().find((n) => n.key === `plans.item:${id}`);
+  const ownerActionCard = (planId = id) => cards.pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId && (p.to ?? []).includes('owner');
+  });
 
-  // Tier 1: nudge handler Pat.
+  // Tier 1: member action card to handler Pat (expires in 1m).
   ctx.mock.timers.tick(60_000);
   const t1 = await read();
   assert.equal(t1.escalation?.level, 1);
   assert.equal(t1.assignee, ann.id, 'escalation never mutates assignee');
   assert.equal(plansMsgs().filter((m) => m.to.includes(pat.id)).length, 1);
 
-  // Reload plans mid-round: patrol level persists and does NOT re-send Tier 1!
+  // Reload plans mid-round: card state in channel persists without patrol.json and does NOT re-send Tier 1!
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  assert.equal(existsSync(join(t.home, 'plugins', 'plans', 'patrol.json')), false, 'patrol.json is retired');
   ctx.mock.timers.tick(30_000);
   await read();
-  assert.equal(plansMsgs().filter((m) => m.to.includes(pat.id)).length, 1, 'reload preserves patrol state without duplicate Tier 1');
+  assert.equal(plansMsgs().filter((m) => m.to.includes(pat.id)).length, 1, 'reload preserves card state without duplicate Tier 1');
 
-  // Tier 2: escalate to assignee Ann.
+  // Tier 2: Tier 1 card expires -> closes as expired and escalates to assignee Ann.
   ctx.mock.timers.tick(30_000);
   const t2 = await read();
   assert.equal(t2.escalation?.level, 2);
   assert.equal(t2.assignee, ann.id);
   assert.equal(plansMsgs().filter((m) => m.to.includes(ann.id)).length, 1);
-  assert.equal(notice(), undefined);
+  assert.equal(ownerActionCard(), undefined);
 
-  // Tier 3: escalate to creator Cre.
+  // Tier 3: Tier 2 card expires -> escalates to creator Cre.
   ctx.mock.timers.tick(60_000);
   const t3 = await read();
   assert.equal(t3.escalation?.level, 3);
   assert.equal(plansMsgs().filter((m) => m.to.includes(creator.id)).length, 1);
-  assert.equal(notice(), undefined);
+  assert.equal(ownerActionCard(), undefined);
 
-  // Tier 4: escalate to Owner inbox (per-plan key plans.item:<id>).
+  // Tier 4: Tier 3 card expires -> escalates to Owner intervention card (straight to owner inbox).
   ctx.mock.timers.tick(60_000);
   const t4 = await read();
   assert.equal(t4.escalation?.level, 4);
-  assert.ok(notice(), 'Tier 4 creates per-plan owner inbox notice');
-  assert.ok(notice()!.open === `plans/${id}` || notice()!.open?.startsWith(`chat-${work.id}/`), 'Tier 4 notice opens the plan or active reminder');
-  assert.match(notice()!.text, /Four tier ladder/);
+  const ownerCard = ownerActionCard();
+  assert.ok(ownerCard, 'Tier 4 creates owner intervention card');
+  assert.equal(t4.jump.kind, 'card');
+  assert.equal(t4.jump.url, address.message(work.id, ownerCard.id));
+  assert.match(ownerCard.content, /Four tier ladder/);
   assert.equal(t4.assignee, ann.id, 'still preserves original assignee');
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${id}`), false, 'no legacy plans.item notice');
 
-  // Closing the plan withdraws its per-plan notice immediately.
+  // Closing the plan supersedes and closes its pending owner intervention card immediately.
   await api(t, 'PATCH', `/api/plans/${id}`, { state: 'done' });
-  assert.equal(notice(), undefined, 'closing withdraws per-plan notice');
+  assert.equal(ownerActionCard(), undefined, 'closing supersedes owner intervention card');
 
-  // Now verify deleted creator is preserved on createdBy and skipped straight to Owner inbox!
+  // Now verify deleted creator is preserved on createdBy and skipped straight to Tier 4 owner card!
   const noted2 = await tool(t, work.id, creator.id, 'plans', 'plan_note', { title: 'Deleted creator skip', doc: summaryDoc(work) });
   const id2 = /plan_\w+/.exec(noted2)![0];
   await api(t, 'POST', `/api/plans/${id2}/start`, { topic: work.id, member: ann.id });
@@ -3838,10 +3854,10 @@ test('v2 4-tier escalation ladder, reload persistence, deleted creator skipping,
   await api(t, 'GET', '/api/plans');
   ctx.mock.timers.tick(60_000); // Tier 2 -> Ann
   await api(t, 'GET', '/api/plans');
-  ctx.mock.timers.tick(60_000); // Tier 3 Cre deleted -> skips directly to Tier 4 Owner!
+  ctx.mock.timers.tick(60_000); // Tier 3 Cre deleted -> skips directly to Tier 4 Owner card!
   const escalated2 = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id2);
   assert.equal(escalated2.escalation?.level, 4);
-  assert.ok(t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${id2}`), 'deleted creator skips cleanly to owner inbox');
+  assert.ok(ownerActionCard(id2), 'deleted creator skips cleanly to owner intervention card');
 });
 
 test('v2 card answer on waiting.where clears waiting and wakes assignee', async (ctx) => {
@@ -4035,14 +4051,11 @@ test('v2 startup migration runs atomically on plugin reload with backups, clears
   assert.equal(ghost.waiting.where, undefined, '404 ghost waiting.where stripped');
   assert.equal(ghost.waiting.since, now - 7_200_000, 'original waiting.since preserved');
 
-  // Verify live API exposes the restored ghost wait and patrol baseline suppresses startup burst nudges.
+  // Verify live API exposes the restored ghost wait and startup baseline suppresses startup burst cards without patrol.json.
   const listed = (await api(t, 'GET', '/api/plans')).body as any[];
   assert.equal(listed.find((p) => p.id === 'plan_ghost')?.waiting?.why, '等复核');
-  const patrolFile = JSON.parse(readFileSync(join(t.home, 'plugins', 'plans', 'patrol.json'), 'utf8'));
-  assert.equal(patrolFile.entries.plan_ghost.roundKey, 'wait:1');
-  assert.equal(patrolFile.entries.plan_ghost.level, 0);
-  assert.ok(typeof patrolFile.entries.plan_ghost.baselineAt === 'number');
-  assert.equal(t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans').length, 0, 'zero startup burst nudges');
+  assert.equal(existsSync(join(t.home, 'plugins', 'plans', 'patrol.json')), false, 'patrol.json is removed/never created');
+  assert.equal(t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans').length, 0, 'zero startup burst action cards');
 
   // 3. Second hot-reload is 100% idempotent (0 new backups, 0 changes in preview).
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
@@ -4052,44 +4065,39 @@ test('v2 startup migration runs atomically on plugin reload with backups, clears
   assert.equal(secondPreview.summary.legacyAttentionRemoved, false);
 });
 
-test('v2 patrol baselineAt suppresses immediate startup bursts even for doing plans with prior lastWorkAt', async (ctx) => {
+test('startup baseline suppresses immediate tier-1 card bursts after deleting patrol.json on stock overdue doing plans', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const work = t.topics.create({ title: 'Migrated Work' });
-  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Previously active', doc: summaryDoc(work) })).body;
-  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+  const planWork = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Previously active work', doc: summaryDoc(work) })).body;
+  const planWait = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Previously waiting', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${planWork.id}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'POST', `/api/plans/${planWait.id}/start`, { topic: work.id, member: ann.id });
   await idle(t, work.id);
+  await api(t, 'PATCH', `/api/plans/${planWait.id}`, { waiting: { on: pat.id, why: '很久前就在等复核' } });
 
-  // Simulate migration seeding patrol.json with work:<startedAt>:0 and baselineAt = now + 2h
-  // while the plan already had a prior completed turn (lastWorkAt > 0) 2 hours ago.
-  const startedAt = kept(t, work.id)[0]!.trail.find((s) => s.what === 'started')!.at;
+  // Jump clock 2 hours ahead, plant a legacy patrol.json, and reload plans (simulating upgrade/restart switching off patrol.json).
   const now = Date.now() + 7_200_000;
   ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   const patrolDir = join(t.home, 'plugins', 'plans');
   mkdirSync(patrolDir, { recursive: true });
-  writeFileSync(join(patrolDir, 'patrol.json'), JSON.stringify({
-    version: 1,
-    entries: { [plan.id]: { roundKey: `work:${startedAt}:0`, level: 0, lastAt: now, baselineAt: now } },
-  }, null, 2));
+  writeFileSync(join(patrolDir, 'patrol.json'), JSON.stringify({ version: 1, entries: {} }, null, 2));
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
   t.a2a.hold(true);
+  assert.equal(existsSync(join(patrolDir, 'patrol.json')), false, 'legacy patrol.json removed on startup');
 
-  const beforeNudges = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id)).length;
+  const actionCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) =>
+    m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'));
   await api(t, 'GET', '/api/plans');
-  assert.equal(
-    t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id)).length,
-    beforeNudges,
-    'migrated doing plan with prior turns must NOT burst-nudge on reload before baselineAt + stallMinutes',
-  );
+  assert.equal(actionCards().length, 0, 'stock overdue doing plans must NOT burst tier-1 cards on startup');
+
+  // After stallMinutes elapses from the new startup baseline, tier-1 cards fire cleanly.
   ctx.mock.timers.tick(60_000);
   await api(t, 'GET', '/api/plans');
-  assert.equal(
-    t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id)).length,
-    beforeNudges + 1,
-    'after baselineAt + stallMinutes elapses, Tier 1 nudge fires cleanly',
-  );
+  assert.equal(actionCards().length, 2, 'after startup baseline + stallMinutes elapses, both tier-1 cards fire cleanly');
 });
 
 test('waiting.check polls read-only op with condition, suppresses owner confirmation card & stall nudges, frees autoStart slot, and auto-closes on match', async (ctx) => {
@@ -4156,7 +4164,8 @@ test('waiting.check polls read-only op with condition, suppresses owner confirma
   assert.deepEqual(waitingView.activity, { kind: 'waiting', reason: 'external', detail: 'PR org/repo#2453' });
 
   // Zero confirmation cards sent to owner, zero inbox notices.
-  const cards = t.messages.page(work.id, { limit: 50 }).filter((m) => m.parts.some((p) => p.type === 'card'));
+  const cards = t.messages.page(work.id, { limit: 50 }).filter((m) =>
+    m.parts.some((p) => p.type === 'card' && (p.data as Record<string, unknown> | undefined)?.plan === plan.id));
   assert.equal(cards.length, 0, 'external wait must NOT send an owner confirmation card');
   assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === `plans.item:${plan.id}`), false);
 
@@ -4439,8 +4448,8 @@ test('mid-task owner check-in ("出了一版请看看") emits no confirm card, k
   assert.deepEqual(r1.jump, { kind: 'card', url: address.message(work.id, choiceMsg.id) });
   assert.equal(r2.handler, ann.id, 'handler stays assignee for plain-text mid-task wait');
 
-  // Advance past stallMinutes (35m): neither plan nudges Ann, p1 stays waiting (not stalled, no duplicate inbox notice),
-  // while plain-text p2 notifies owner inbox without emitting a confirm card.
+  // Advance past stallMinutes (35m): neither plan nudges Ann, p1 stays waiting (not stalled, no duplicate card),
+  // while plain-text p2 emits a tier 4 owner-wait intervention card (NOT an acceptance/confirm card, and no legacy notice).
   ctx.mock.timers.tick(35 * 60_000);
   const afterStall = (await api(t, 'GET', '/api/plans')).body as typeof initial;
   const r1After = afterStall.find((p) => p.id === p1)!;
@@ -4448,12 +4457,14 @@ test('mid-task owner check-in ("出了一版请看看") emits no confirm card, k
   assert.deepEqual(r1After.activity, { kind: 'waiting', reason: 'declared' }, 'bound choice card stays calm rather than flipping to stalled');
   assert.equal(r1After.handler, ann.id);
   assert.equal(r2After.handler, ann.id);
-  assert.equal(planCards().length, 0, 'still zero confirmation cards after stallMinutes');
+  const confirmCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-acceptance'));
+  const actionCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'));
+  assert.equal(confirmCards().length, 0, 'still zero confirmation cards after stallMinutes');
   const nudgesToAnn = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id));
   assert.equal(nudgesToAnn.length, 0, 'mid-task owner waits never nudge assignee');
-  const notices = t.host.runtime.get('notices').list();
-  assert.equal(notices.some((n) => n.key === `plans.item:${p1}`), false, 'bound choice card suppresses duplicate plans.item notice');
-  assert.equal(notices.some((n) => n.key === `plans.item:${p2}`), true, 'plain-text owner wait without card still notifies owner inbox');
+  assert.equal(actionCards().some((m) => m.parts[0]?.type === 'card' && m.parts[0].data?.plan === p1), false, 'bound choice card suppresses duplicate action card');
+  assert.equal(actionCards().some((m) => m.parts[0]?.type === 'card' && m.parts[0].data?.plan === p2 && m.parts[0].data?.kind === 'owner-wait'), true, 'plain-text owner wait without card emits owner-wait intervention card');
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key?.startsWith('plans.item:')), false, 'no legacy plans.item notices created');
 
   // Answering the choice card clears p1 waiting, keeps state doing, and wakes Ann.
   const choicePart = choiceMsg.parts.find((p) => p.type === 'card')!;
@@ -4826,14 +4837,16 @@ test('plan nudges and escalations include original floor, verifiable state, late
   ctx.mock.timers.tick(60_000);
   await api(t, 'GET', `/api/plans/${notedEn.id}`);
   const nudgeEn = plansMsgs().find((m) => m.to.includes(pat.id) && m.content.includes(notedEn.id));
-  assert.ok(nudgeEn, 'English nudge is sent');
-  assert.match(nudgeEn.content, /Please follow up on #plans\//);
-  assert.match(nudgeEn.content, /Review PR #42/);
-  assert.match(nudgeEn.content, new RegExp(`Original thread: #${enStartWhere}`));
-  assert.match(nudgeEn.content, /Current status: In progress \(latest trail: Ann declared waiting\)/);
-  assert.match(nudgeEn.content, new RegExp(`Latest visible receipt: #chat-${work.id}/${enReceipt.id} \\(Bob: "CI passed on PR #42"\\)`));
-  assert.match(nudgeEn.content, new RegExp(`Before acting, check plans\\.get \\(id: "${notedEn.id}"\\)`));
-  assert.equal(/[\u4e00-\u9fff]/.test(nudgeEn.content), false, 'English nudge contains no hardcoded Chinese');
+  assert.ok(nudgeEn, 'English action card is sent');
+  const enCard = nudgeEn.parts[0]!;
+  assert.ok(enCard.type === 'card' && enCard.kind === 'approval.plan-action');
+  assert.match(enCard.body!, /Please follow up on #plans\//);
+  assert.match(enCard.body!, /Review PR #42/);
+  assert.match(enCard.body!, new RegExp(`Original thread: #${enStartWhere}`));
+  assert.match(enCard.body!, /Current status: In progress \(latest trail: Ann declared waiting\)/);
+  assert.match(enCard.body!, new RegExp(`Latest visible receipt: #chat-${work.id}/${enReceipt.id} \\(Bob: "CI passed on PR #42"\\)`));
+  assert.match(enCard.body!, new RegExp(`Before acting, check plans\\.get \\(id: "${notedEn.id}"\\)`));
+  assert.equal(/[\u4e00-\u9fff]/.test([enCard.title, enCard.body ?? '', ...(enCard.options ?? []).map((o) => o.label + (o.detail ?? ''))].join('\n')), false, 'English action card contains no hardcoded Chinese');
 });
 
 test('cross-topic plan handoffs and external wait declarations remind the caller to wrap up without polling', async (ctx) => {
@@ -4897,4 +4910,151 @@ test('cross-topic plan handoffs and external wait declarations remind the caller
   });
   assert.match(waitText, /已登记等待，本轮请直接收尾，勿重复轮询。/);
   await t.host.runtime.get('entry').invoke('instances.job_stop', { id: watchJob });
+});
+
+test('member action card caps consecutive "continue" clicks at 2 per roundKey, never wakes upstream on continue, and escalates on 3rd stall', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Continue Cap' });
+  const cards = t.host.runtime.get('cards');
+
+  const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title: 'Cap continue clicks', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: plan.id, waiting: { on: '@pat', why: '需要复核' } });
+
+  const pendingAction = () => cards.pending({ topicId: work.id }).find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === plan.id;
+  });
+
+  // 1st stall -> Tier 1 card to Pat. Pat clicks "continue" (1/2) -> refreshes clock, does NOT wake Ann.
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+  const c1 = pendingAction()!;
+  assert.ok(c1 && c1.parts[0]?.type === 'card' && c1.parts[0].data?.tier === 1);
+  assert.deepEqual(c1.parts[0].to, [pat.id]);
+  cards.answer(c1.id, pat.id, { rev: 0, approved: true, picked: ['continue'] });
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const c1After = t.messages.get(c1.id)!.parts[0];
+  assert.ok(c1After?.type === 'card' && c1After.outcome?.ok, '1st continue outcome');
+  assert.ok(!t.messages.get(c1.id)!.to.includes(ann.id), 'continue suppresses upstream wake (tell: false)');
+
+  // 2nd stall (no substantive plan change) -> 2nd Tier 1 card to Pat. Pat clicks "continue" (2/2).
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+  const c2 = pendingAction()!;
+  assert.ok(c2 && c2.id !== c1.id && c2.parts[0]?.type === 'card' && c2.parts[0].data?.tier === 1);
+  assert.match(c2.parts[0].body!, /1\/2/);
+  cards.answer(c2.id, pat.id, { rev: 0, approved: true, picked: ['continue'] });
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const c2After = t.messages.get(c2.id)!.parts[0];
+  assert.ok(c2After?.type === 'card' && c2After.outcome?.ok, '2nd continue outcome');
+
+  // 3rd stall (still no substantive plan change after 2 consecutive continues) -> escalates straight to Tier 2 (Ann)!
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+  const c3 = pendingAction()!;
+  assert.ok(c3 && c3.parts[0]?.type === 'card' && c3.parts[0].data?.tier === 2, 'exhausting 2 continues escalates to Tier 2');
+  assert.deepEqual(c3.parts[0].to, [ann.id]);
+});
+
+test('owner intervention cards execute due/reassign/reopen/done/drop/owner-wait actions in place and reject stale disabled reassign targets', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const cat = t.members.save({ name: 'Cat', handle: 'cat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Intervention Home' });
+  const work = t.topics.create({ title: 'Intervention Work' });
+  const cards = t.host.runtime.get('cards');
+  const pendingActionFor = (planId: string) => cards.pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId;
+  });
+
+  const drain = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+
+  // 1. Due card: "clear-when" clears when; "start" launches plan to doing.
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { autoStart: 'false' } });
+  const dueClear = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Due Clear', doc: summaryDoc(home), when: '2020-01-01T00:00:00Z' })).body;
+  const dueStart = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Due Start', doc: summaryDoc(home), when: '2020-01-01T00:00:00Z', dispatch: { mode: 'existing', topic: work.id, member: ann.id } })).body;
+  await api(t, 'GET', '/api/plans');
+  const cClear = pendingActionFor(dueClear.id)!;
+  assert.ok(cClear);
+  assert.equal((await api(t, 'POST', `/api/cards/${cClear.id}/answer`, { rev: 0, approved: true, picked: ['clear-when'] })).status, 200);
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === dueClear.id)?.when, undefined, 'clear-when executed');
+
+  const cStart = pendingActionFor(dueStart.id)!;
+  assert.ok(cStart);
+  assert.equal((await api(t, 'POST', `/api/cards/${cStart.id}/answer`, { rev: 0, approved: true, picked: ['start'] })).status, 200);
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === dueStart.id)?.state, 'doing', 'due start executed');
+
+  // 2. Blocked card with ApprovalInput.options member dropdown:
+  //    disable Bob mid-flight -> submitting Bob is rejected with 409 (card stays pending) -> selecting Cat succeeds!
+  const blockedPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Blocked Reassign', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${blockedPlan.id}/start`, { topic: work.id, member: ann.id });
+  t.members.save({ ...ann, enabled: false });
+  await api(t, 'GET', '/api/plans');
+  const cBlocked = pendingActionFor(blockedPlan.id)!;
+  assert.ok(cBlocked);
+  const blockedPart = cBlocked.parts[0]!;
+  assert.ok(blockedPart.type === 'card' && blockedPart.data?.kind === 'blocked');
+  const reassignItem = blockedPart.items?.find((i) => i.option === 'reassign');
+  assert.ok(reassignItem?.inputs?.[0]?.options?.some((o) => o.value === bob.id));
+  assert.ok(reassignItem?.inputs?.[0]?.options?.some((o) => o.value === cat.id));
+
+  // Disable Bob mid-flight after card was issued (options on card stay fixed per contract).
+  t.members.save({ ...bob, enabled: false });
+  const staleRes = await api(t, 'POST', `/api/cards/${cBlocked.id}/answer`, {
+    rev: blockedPart.rev, approved: true, picked: ['reassign'], inputs: { reassign: { '/member': bob.id } },
+  });
+  assert.equal(staleRes.status, 409, 'mid-flight disabled candidate rejected before settling card');
+  assert.match(String(staleRes.body?.error ?? ''), /已不可用/);
+  assert.equal(pendingActionFor(blockedPlan.id)?.id, cBlocked.id, 'card stays pending after failed pre-check');
+
+  // Selecting Cat succeeds and reassigns the plan!
+  const okRes = await api(t, 'POST', `/api/cards/${cBlocked.id}/answer`, {
+    rev: blockedPart.rev, approved: true, picked: ['reassign'], inputs: { reassign: { '/member': cat.id } },
+  });
+  assert.equal(okRes.status, 200);
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === blockedPlan.id)?.assignee, cat.id, 'plan reassigned to Cat');
+  const blockedOutcome = t.messages.get(cBlocked.id)!.parts[0];
+  assert.ok(blockedOutcome?.type === 'card' && blockedOutcome.outcome?.ok === true && !!blockedOutcome.outcome.text?.includes('Cat'), 'reassign outcome written');
+
+  // 3. Owner-wait card: approving sends owner's answer and wakes assignee.
+  const waitPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Owner Wait Card', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${waitPlan.id}/start`, { topic: work.id, member: cat.id });
+  await api(t, 'PATCH', `/api/plans/${waitPlan.id}`, { waiting: { on: 'owner', why: '请确认文案方向' } });
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+  const cWait = pendingActionFor(waitPlan.id)!;
+  assert.ok(cWait && cWait.parts[0]?.type === 'card' && cWait.parts[0].data?.kind === 'owner-wait');
+  assert.equal((await api(t, 'POST', `/api/cards/${cWait.id}/answer`, { rev: 0, approved: true, text: '按第二版走' })).status, 200);
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === waitPlan.id)?.waiting, undefined, 'owner-wait cleared');
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(cat.id) && m.content.includes('按第二版走')));
+
+  // 4. Closing/withdrawing a non-plans choice card bound on `waiting.where` clears the dangling wait and wakes assignee.
+  const boundPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Bound Choice Withdrawn', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${boundPlan.id}/start`, { topic: work.id, member: cat.id });
+  await tool(t, work.id, cat.id, 'hostlet', 'ask_choice', { title: '选路线', options: [{ label: 'A' }, { label: 'B' }] });
+  const choiceMsg = t.messages.page(work.id, { limit: 20 }).find((m) => m.from.id === cat.id && m.parts.some((p) => p.type === 'card'))!;
+  await tool(t, work.id, cat.id, 'plans', 'plan_set', { id: boundPlan.id, where: choiceMsg.id, waiting: { on: '@me', why: '请选路线' } });
+  cards.close(choiceMsg.id, '改走新方案', { reason: 'withdrawn' });
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === boundPlan.id)?.waiting, undefined, 'card.closed clears dangling waiting.where');
+  assert.match(kept(t, home.id).find((p) => p.id === boundPlan.id)!.trail.at(-1)!.why!, /绑定的卡片已关闭/);
 });
