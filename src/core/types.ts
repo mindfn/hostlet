@@ -458,6 +458,19 @@ export interface QuotaWindow {
   resetsAt?: number;
   /** Present on a fallback reading. Unix milliseconds at the last successful upstream sample. */
   cachedAt?: number;
+  /** The model ids this window limits, as members configure and turns report them. Absent: every model of the account. */
+  models?: string[];
+}
+
+/**
+ * The windows that limit `model`. An unknown model, or one no pool lists, is limited by every window: a pool the
+ * adapter could not place it in is not evidence that it is free.
+ */
+export function quotaWindowsFor<T extends Pick<QuotaWindow, 'models'>>(windows: readonly T[], model: string | null | undefined): T[] {
+  const id = model?.trim();
+  if (!id) return [...windows];
+  const pooled = windows.filter((window) => window.models?.includes(id));
+  return pooled.length ? windows.filter((window) => !window.models || window.models.includes(id)) : [...windows];
 }
 
 /** A member's resolved credentials and adapter options. Without a key, the client uses its own login. */

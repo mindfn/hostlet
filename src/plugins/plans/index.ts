@@ -2,7 +2,7 @@ import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, runCommand, runCommandSync, visibleTo } from 'hostlet/sdk';
+import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, quotaWindowsFor, runCommand, runCommandSync, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ConsumerOutcome, ExternalPluginContext, Home, Lang, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
 import {
   ACTION_CARD,
@@ -2964,7 +2964,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const checked = autoCheck(id);
       return checked && 'turn' in checked ? checked.turn : undefined;
     };
-    /** Whether any quota window of the member is at the threshold, and when it resets. Pace forecasts are for people to read. */
+    /** Whether any quota window limiting the member's model is at the threshold, and when it resets. Pace forecasts are for people to read. */
     async function quotaStatus(memberId: string, percent: number): Promise<{ limited: boolean; retryAt?: number; unknown?: true }> {
       const member = members.get(memberId);
       if (!member || member.kind !== 'agent') return { limited: false };
@@ -2977,7 +2977,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const now = Date.now();
         let limited = false;
         let retryAt: number | undefined;
-        for (const window of windows) {
+        // Only the pool of the model the member runs on: another pool being full leaves this one free.
+        for (const window of quotaWindowsFor(windows, ctx.when('models')?.effectiveModel(member.id))) {
           if (window.usedPercent === undefined || window.usedPercent < percent) continue;
           limited = true;
           if (window.resetsAt && Number.isFinite(window.resetsAt) && window.resetsAt > now) retryAt = Math.max(retryAt ?? 0, window.resetsAt);

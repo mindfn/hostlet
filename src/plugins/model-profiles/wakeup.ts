@@ -1,5 +1,5 @@
-import { OWNER_ID } from 'hostlet/sdk';
-import type { Ctx, Member, PluginMember, Topic } from 'hostlet/sdk';
+import { OWNER_ID, quotaWindowsFor } from 'hostlet/sdk';
+import type { Ctx, Member, PluginMember, QuotaWindow, Topic } from 'hostlet/sdk';
 import { actionableEvidenceForModel, familiesOverlap, independentConfirmationCount } from './rules.ts';
 import {
   MAX_WAKEUP_EVIDENCE, QUOTA_HIGH_PERCENT, WAKEUP_COOLDOWN_MS, WINDOW_MS,
@@ -34,11 +34,12 @@ async function quotaStatusOf(ctx: Ctx, member: Member): Promise<QuotaStatus> {
   try {
     const entry = ctx.get('entry');
     const windows = await Promise.race([
-      entry.invoke('keys.quota', { name: member.adapter, member: member.id }) as Promise<{ usedPercent?: number }[]>,
+      entry.invoke('keys.quota', { name: member.adapter, member: member.id }) as Promise<QuotaWindow[]>,
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('quota timeout')), 5_000).unref()),
     ]);
     if (!Array.isArray(windows) || !windows.length) return 'unknown';
-    return windows.some((w) => (w.usedPercent ?? 0) >= QUOTA_HIGH_PERCENT) ? 'low' : 'ok';
+    const mine = quotaWindowsFor(windows, ctx.when('models')?.effectiveModel(member.id));
+    return mine.some((w) => (w.usedPercent ?? 0) >= QUOTA_HIGH_PERCENT) ? 'low' : 'ok';
   } catch {
     return 'unknown';
   }

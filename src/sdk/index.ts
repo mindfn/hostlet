@@ -15,7 +15,7 @@ export { OWNER_ID } from '../core/members.ts';
 export { referenceMark, withFiles } from '../core/messages.ts';
 export { stripMentionMarks } from '../core/mentions.ts';
 export { array, check, memberArgs, memberInput, object } from '../core/ops.ts';
-export { fillRequestSchema } from '../core/types.ts';
+export { fillRequestSchema, quotaWindowsFor } from '../core/types.ts';
 export type { ApprovalInput, FillRequest, InputValues } from '../core/types.ts';
 export { packageRoot } from '../core/package.ts';
 export { cleanExternalText, EXCERPT_MARK, shorten, withExcerpts } from '../core/parts.ts';

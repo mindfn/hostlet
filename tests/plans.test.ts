@@ -2221,7 +2221,7 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   ctx.after(() => t.close());
   t.a2a.hold(true);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo', enabled: false });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo', enabled: false, options: { model: 'pat-model' } });
   const excluded = t.members.save({ name: 'Out', handle: 'out', adapter: 'echo', enabled: false });
   const home = t.topics.create({ title: 'Goals' });
   const work = t.topics.create({ title: 'Review' });
@@ -2254,7 +2254,7 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   const invoke = entry.invoke.bind(entry);
   ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const resetAt = Date.now() + 60_000;
-  let quotaState: () => { usedPercent: number; resetsAt?: number }[] = () => [{ usedPercent: 100, resetsAt: resetAt }];
+  let quotaState: () => { usedPercent: number; resetsAt?: number; models?: string[] }[] = () => [{ usedPercent: 100, resetsAt: resetAt }];
   ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
     if (name !== 'keys.quota') return invoke(name, args, caller as never);
     return Promise.resolve(quotaState());
@@ -2268,8 +2268,9 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   assert.equal(beforeReset.activity?.kind, 'waiting', 'quietly waiting until reset');
   assert.equal(nudges().some((m) => m.content.includes(`#plans/${limited.id}`)), false, 'no early nudge before reset');
 
-  // Switch quota to healthy before the reset fires so the reset wake delivers to Pat.
-  quotaState = () => [{ usedPercent: 12 }];
+  // Switch Pat's pool to healthy before the reset fires so the reset wake delivers to Pat: another pool of the same
+  // account staying full does not limit Pat's model.
+  quotaState = () => [{ usedPercent: 12, models: ['pat-model'] }, { usedPercent: 100, resetsAt: resetAt + 86_400_000, models: ['other-model'] }];
   ctx.mock.timers.tick(60_000);
   await read(limited.id);
   assert.ok(nudges().some((m) => m.to.includes(pat.id) && m.content.includes(`#plans/${limited.id}`)), 'quota reset wake to Pat');

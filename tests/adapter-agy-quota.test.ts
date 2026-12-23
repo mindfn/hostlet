@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setInterval as poll } from 'node:timers/promises';
 import { createAgyQuota } from '../src/plugins/adapter-agy/quota.ts';
+import { quotaWindowsFor } from '../src/core/types.ts';
 import { openStorage } from '../src/core/storage.ts';
 import { testDirectory, testHost, until } from './helpers.ts';
 
@@ -28,6 +29,8 @@ interface Reply {
   usageExit?: number;
   stderr?: string;
   hang?: 'version' | 'on-term' | 'already-exited';
+  /** `agy models` output; absent makes that call fail. */
+  models?: string;
 }
 
 interface Call {
@@ -61,7 +64,7 @@ if (fixture === 'descendant') {
   writeFileSync(argv[0], String(process.pid));
   setInterval(() => {}, 60_000);
 } else {
-  const { trace, saved, version, versionExit, supportsSettings, output, usageExit, stderr, hang } = JSON.parse(readFileSync(fixture, 'utf8'));
+  const { trace, saved, version, versionExit, supportsSettings, output, usageExit, stderr, hang, models } = JSON.parse(readFileSync(fixture, 'utf8'));
   const args = [...argv];
   const index = args.indexOf('--settings');
   let settings;
@@ -72,6 +75,11 @@ if (fixture === 'descendant') {
   appendFileSync(trace, JSON.stringify({ pid: process.pid, cwd: process.cwd(), color: process.env.FORCE_COLOR, args, argv, settings }) + '\n');
   for await (const _ of process.stdin) assert.fail('quota subprocess stdin must be empty');
   const checkingVersion = args[0] === '--version';
+  if (args[0] === 'models') {
+    assert.deepEqual(args, ['models']);
+    process.stdout.write(models ?? '');
+    process.exit(models === undefined ? 1 : 0);
+  }
   if (args[0] === '--help') {
     assert.deepEqual(args, ['--help']);
     process.stdout.write(supportsSettings ? 'Usage of agy:\n  --settings   Settings for this session only, inline or as a file path' : 'Usage of agy:');
@@ -150,6 +158,33 @@ test('agy queries the configured CLI and maps all model-group windows and option
   assert.deepEqual(fake.calls().map(({ args, cwd, color }) => ({ args, cwd, color })), [['--version'], ['--help'], usageArgs].map((args) => ({
     args, cwd: realpathSync(tmpdir()), color: '0',
   })));
+});
+
+test('agy tags each model group with the ids it covers, and leaves the account whole without a catalog', async (t) => {
+  const groups = [
+    { name: 'Gemini Models', description: 'Models within this group: Gemini Neon, Orchestrator (Neon)', buckets: [{ window: 'weekly', remaining_fraction: 0.5 }] },
+    { name: 'Claude and GPT models', description: 'Models within this group: Claude Opus 5.5', buckets: [{ window: 'weekly', remaining_fraction: 0 }] },
+  ];
+  const catalog = 'Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)\n'
+    + 'gemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-4-carbon-high\tGemini Carbon (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n';
+  const make = fakeAgy(t);
+  const tagged = make('tagged', { output: usage(groups), models: catalog });
+  const windows = await makeQuota()(context(tagged.command));
+  assert.deepEqual(windows, [
+    { label: 'Gemini Models · 每周', usedPercent: 50, models: ['gemini-4-neon', 'gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-pro-orchestrator-neon'] },
+    { label: 'Claude and GPT models · 每周', usedPercent: 100, models: ['claude-opus-5-5', 'claude-opus-5-5-low'] },
+  ]);
+  assert.deepEqual(tagged.calls().map(({ args }) => args).slice(-2), [usageArgs, ['models']]);
+  // A Gemini member is limited by its own pool only; an unplaced or unknown model by every window.
+  assert.deepEqual(quotaWindowsFor(windows, 'gemini-4-neon').map((one) => one.usedPercent), [50]);
+  assert.deepEqual(quotaWindowsFor(windows, 'gemini-4-carbon').map((one) => one.usedPercent), [50, 100]);
+  assert.deepEqual(quotaWindowsFor(windows, null).map((one) => one.usedPercent), [50, 100]);
+
+  const bare = make('no-catalog', { output: usage(groups) });
+  assert.deepEqual(await makeQuota()(context(bare.command)), [
+    { label: 'Gemini Models · 每周', usedPercent: 50 },
+    { label: 'Claude and GPT models · 每周', usedPercent: 100 },
+  ]);
 });
 
 test('agy accepts the default command and an executable without ACP arguments', { skip: process.platform === 'win32' }, async (t) => {

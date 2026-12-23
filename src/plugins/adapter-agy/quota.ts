@@ -47,12 +47,13 @@ interface UsageBucket {
 interface UsageResponse {
   num_turns?: unknown;
   status?: unknown;
-  command?: { name?: unknown; data?: { groups?: { name?: unknown; buckets?: UsageBucket[] }[] } };
+  command?: { name?: unknown; data?: { groups?: { name?: unknown; description?: unknown; buckets?: UsageBucket[] }[] } };
 }
 
 const nonBlank = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
 
-function quotaWindows(stdout: string): QuotaWindow[] {
+/** Each group's windows and the model names its description lists ("Models within this group: A, B"). */
+function quotaGroups(stdout: string): { windows: QuotaWindow[]; names: string[] }[] {
   let response: UsageResponse | null;
   try {
     response = JSON.parse(stdout);
@@ -65,10 +66,13 @@ function quotaWindows(stdout: string): QuotaWindow[] {
   const groups = response.command.data?.groups;
   if (!Array.isArray(groups)) throw new Error(unavailable);
 
-  const windows: QuotaWindow[] = [];
+  const result: { windows: QuotaWindow[]; names: string[] }[] = [];
   for (const group of groups) {
     const groupName = nonBlank(group?.name);
     if (!groupName || !Array.isArray(group.buckets)) throw new Error(unavailable);
+    const listed = typeof group.description === 'string' ? /:\s*(.+)$/s.exec(group.description)?.[1] : undefined;
+    const windows: QuotaWindow[] = [];
+    result.push({ windows, names: listed ? listed.split(',').map((name) => name.trim()).filter(Boolean) : [] });
     for (const bucket of group.buckets) {
       const window = nonBlank(bucket?.window);
       let name = window ?? nonBlank(bucket?.name) ?? nonBlank(bucket?.id);
@@ -86,7 +90,30 @@ function quotaWindows(stdout: string): QuotaWindow[] {
       windows.push(quota);
     }
   }
-  return windows;
+  return result;
+}
+
+/**
+ * Tag each group's windows with the model ids it covers, from `agy models` ("<id>\t<name>" lines). A group lists base
+ * names ("Gemini Neon") while the catalog lists each effort ("gemini-4-neon-high\tGemini Neon (High)"); members and
+ * turns use the base id, so it is listed too. A group that matches nothing stays account-wide.
+ */
+function withModels(groups: { windows: QuotaWindow[]; names: string[] }[], catalog: string): QuotaWindow[] {
+  const entries = catalog.split('\n').map((line) => line.split('\t')).filter((parts) => parts.length === 2)
+    .map(([id, name]) => ({ id: id!.trim(), name: name!.trim() })).filter((one) => one.id && one.name);
+  return groups.flatMap(({ windows, names }) => {
+    const ids = new Set<string>();
+    for (const { id, name } of entries) {
+      if (names.includes(name)) ids.add(id);
+      const effort = / \(([^)]+)\)$/.exec(name);
+      if (!effort || !names.includes(name.slice(0, effort.index))) continue;
+      ids.add(id);
+      const suffix = '-' + effort[1]!.toLowerCase();
+      if (id.endsWith(suffix)) ids.add(id.slice(0, -suffix.length));
+    }
+    const models = [...ids].sort();
+    return models.length ? windows.map((window) => ({ ...window, models })) : windows;
+  });
 }
 
 async function readQuota([command, ...prefix]: AgyCommand, timeoutMs: number, temporary: (purpose: string) => TempDirectory, env?: NodeJS.ProcessEnv): Promise<QuotaWindow[]> {
@@ -122,7 +149,11 @@ async function readQuota([command, ...prefix]: AgyCommand, timeoutMs: number, te
     const usage = await run(args);
     if (usage.code === 2) return [];
     if (usage.code !== 0) throw new Error(unavailable);
-    return quotaWindows(usage.stdout);
+    const groups = quotaGroups(usage.stdout);
+    if (!groups.some((group) => group.names.length)) return groups.flatMap((group) => group.windows);
+    // Which models share a pool is the client's own fact; without its catalog every window limits the whole account.
+    const catalog = await runAgy(target, ['models'], timeoutMs, temp, env).catch(() => undefined);
+    return withModels(groups, catalog?.code === 0 ? catalog.stdout : '');
   } finally {
     try { temp.release(); } catch { quotaUnavailable(); }
   }
