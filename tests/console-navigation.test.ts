@@ -401,7 +401,7 @@ test('the page scripts are the files in console/app/pages, each loaded once by i
   assert.equal(new Set(pageScripts).size, pageScripts.length);
   assert.equal(existsSync(new URL('../console/app/pages.js', import.meta.url)), false);
   for (const file of pageScripts) {
-    const [about, strict] = read(file).split('\n');
+    const [about, strict] = read(file).split(/\r?\n/);
     assert.match(about, /^\/\* .+ \*\/$/, `${file} says what it holds`);
     assert.equal(strict, "'use strict';", `${file} runs in strict mode on its own`);
   }

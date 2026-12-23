@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HttpError } from 'hostlet/sdk';
+import { comparablePath, HttpError } from 'hostlet/sdk';
 import type { Home, SystemTopicRecord } from 'hostlet/sdk';
 
 export interface WatchGuardContext {
@@ -11,8 +11,6 @@ export interface WatchGuardContext {
   /** Topic-root records declared by the host and active plugins (from `storage.topicResources.systemRecords()`). */
   topicRecords?: readonly Pick<SystemTopicRecord, 'name' | 'owner'>[];
 }
-
-const IS_WIN = process.platform === 'win32';
 
 /** Host-exclusive database files that must never be polled by `watch` regardless of path construction. */
 const HOST_DB_FILES = new Set([
@@ -48,12 +46,7 @@ const WORKSPACE_SEGMENT = /(?:^|\/)(?:tmp|artifacts|attachments)\//i;
 const TOPIC_DIR_SUFFIX = /(?:^|\/)top_[a-z0-9]+\/$/i;
 const HAS_CD_COMMAND = /(?:^|[\s;&|(])cd(?:\s|$)/;
 
-const normalizeSlashes = (value: string) => value.replaceAll('\\', '/');
-const canonicalPrefix = (value: string) => {
-  const normalized = normalizeSlashes(resolve(value)).replace(/\/+$/, '');
-  const withSlash = normalized ? `${normalized}/` : '/';
-  return IS_WIN ? withSlash.toLowerCase() : withSlash;
-};
+const canonicalPrefix = (value: string) => `${comparablePath(resolve(value)).replace(/\/$/, '')}/`;
 
 function addRootPrefixes(target: Set<string>, dir?: string): void {
   if (!dir) return;
@@ -172,8 +165,7 @@ function expandWrittenPath(raw: string, ctx: WatchGuardContext): string | undefi
       break;
     }
   }
-  const normalized = IS_WIN ? normalizeSlashes(text) : normalizeSlashes(text.replace(/\\ /g, ' '));
-  return normalized.replace(/\/+/g, '/');
+  return comparablePath(text, { base: ctx.home.topicsDir });
 }
 
 interface TopicRecordRules {
@@ -211,18 +203,16 @@ function matchesRecordPattern(value: string, patterns: readonly string[]): boole
 
 function isTopicRootPrefix(prefix: string, topicRootPrefixes: readonly string[]): boolean {
   if (TOPIC_DIR_SUFFIX.test(prefix)) return true;
-  const cmp = IS_WIN ? prefix.toLowerCase() : prefix;
   for (const root of topicRootPrefixes) {
-    if (cmp.startsWith(root) && /^[^/]+\/$/.test(cmp.slice(root.length))) return true;
+    if (prefix.startsWith(root) && /^[^/]+\/$/.test(prefix.slice(root.length))) return true;
   }
   return false;
 }
 
 function stripRootPrefix(written: string, rootPrefixes: readonly string[]): string | undefined {
-  const cmp = IS_WIN ? written.toLowerCase() : written;
   let longest = 0;
   for (const root of rootPrefixes) {
-    if (cmp.startsWith(root) && root.length > longest) longest = root.length;
+    if (written.startsWith(root) && root.length > longest) longest = root.length;
   }
   return longest > 0 ? written.slice(longest) : undefined;
 }

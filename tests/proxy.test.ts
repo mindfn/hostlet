@@ -12,12 +12,12 @@ import { mention, testHost, until } from './helpers.ts';
 const SPELLINGS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((name) => [name, name.toLowerCase()]);
 /** Each test starts from no proxy at all, whatever the developer's shell has. */
 const setProxyEnv = (env: Record<string, string> = {}) => {
-  for (const name of SPELLINGS) {
-    if (env[name] === undefined) delete process.env[name];
-    else process.env[name] = env[name];
-  }
+  // Removed first, then set: on Windows both spellings are one variable, and removing the other would take it away.
+  for (const name of SPELLINGS) delete process.env[name];
+  Object.assign(process.env, env);
 };
 setProxyEnv();
+const readProxyEnv = () => SPELLINGS.map((name) => process.env[name]);
 
 async function fakeProxy(t: TestContext) {
   const tunnels: string[] = [];
@@ -77,6 +77,7 @@ test('system proxy settings apply to the host at once, fall back to the starting
   const proxy = await fakeProxy(t);
   setProxyEnv({ https_proxy: 'http://started.example:1' });
   t.after(() => setProxyEnv());
+  const started = readProxyEnv();
   const h = await testHost();
   t.after(() => h.close());
   assert.equal(process.env.HTTPS_PROXY, 'http://started.example:1', 'the starting value counts in either spelling');
@@ -95,10 +96,24 @@ test('system proxy settings apply to the host at once, fall back to the starting
   assert.equal(process.env.https_proxy, 'http://started.example:1', 'clearing a setting goes back to the starting value');
   await h.close();
   assert.equal(process.env.https_proxy, 'http://started.example:1');
-  assert.equal(process.env.HTTPS_PROXY, undefined, 'stopping restores the environment exactly');
+  assert.deepEqual(readProxyEnv(), started, 'stopping restores the environment exactly');
   assert.equal(process.env.http_proxy, undefined);
   await assert.rejects(fetch('http://outside.test/ready', { signal: AbortSignal.timeout(2_000) }));
   assert.equal(proxy.tunnels.length, 1, 'and puts the host\'s own requests back as they were');
+});
+
+test('a proxy the host was started with in upper case only stays while it runs and after it stops', async (t) => {
+  setProxyEnv({ HTTPS_PROXY: 'http://started.example:1' });
+  t.after(() => setProxyEnv());
+  const started = readProxyEnv();
+  const h = await testHost();
+  t.after(() => h.close());
+  assert.deepEqual([process.env.HTTPS_PROXY, process.env.https_proxy], ['http://started.example:1', 'http://started.example:1']);
+  h.config.set('settings', 'HTTPS_PROXY', 'http://set.example:2');
+  h.config.set('settings', 'HTTPS_PROXY', null);
+  assert.equal(process.env.HTTPS_PROXY, 'http://started.example:1');
+  await h.close();
+  assert.deepEqual(readProxyEnv(), started);
 });
 
 test('a credential proxy goes beneath the member env, and direct removes the host proxy', async (t) => {
