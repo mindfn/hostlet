@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
+import { commandShim, npmShim } from './fixtures/command-shim.ts';
 import { plainFetch, testHost, until } from './helpers.ts';
 
 function post(path: string, args = {}) {
@@ -169,5 +170,23 @@ test('command terminal resolves exited with exit code and ANSI-stripped tail out
     assert.doesNotMatch(exit.tail, /\x1b\[/);
   } finally {
     await t.close();
+  }
+});
+
+test('a command terminal finds a command by name as a shell does, a Windows launcher included', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet terminal command-'));
+  writeFileSync(join(dir, 'cli.mjs'), 'console.log(`GOT:${JSON.stringify(process.argv.slice(2))}`); process.exit(4);');
+  if (process.platform === 'win32') writeFileSync(join(dir, 'npm-cli.cmd'), npmShim('cli.mjs', 'node'));
+  else commandShim(dir, 'npm-cli', [join(dir, 'cli.mjs')]);
+  commandShim(dir, 'plain-cli', [join(dir, 'cli.mjs')]);
+  const host = await testHost();
+  t.after(async () => { await host.close(); rmSync(dir, { recursive: true, force: true }); });
+  const env = { PATH: `${dir}${delimiter}${process.env.PATH}` };
+  for (const [name, args] of [['npm-cli', ['a="b"', 'c d']], ['plain-cli', ['install', '@demo/cli@latest']]] as const) {
+    const command = host.host.runtime.get('terminal').command([name, ...args], dir, env);
+    await attach(`${host.host.url}${command.path}`);
+    const exit = await command.exited;
+    assert.equal(exit.code, 4, exit.tail);
+    assert.ok(exit.tail.includes(`GOT:${JSON.stringify(args)}`), exit.tail);
   }
 });

@@ -14,3 +14,13 @@ export function commandShim(dir: string, name: string, args: string[]): string {
   chmodSync(file, 0o755);
   return file;
 }
+
+/** The `.cmd` launcher npm writes for a global command whose file is `target`, a path relative to the launcher's folder. */
+export function npmShim(target: string, interpreter?: string, flags = ''): string {
+  const head = ['@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0'];
+  const launch = interpreter
+    ? ['', `IF EXIST "%dp0%\\${interpreter}.exe" (`, `  SET "_prog=%dp0%\\${interpreter}.exe"`, ') ELSE (', `  SET "_prog=${interpreter}"`,
+      '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '', `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" ${flags} "%dp0%\\${target}" %*`]
+    : [`"%dp0%\\${target}"   %*`];
+  return [...head, ...launch, ''].join('\r\n');
+}
