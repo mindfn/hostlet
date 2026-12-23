@@ -182,6 +182,8 @@ test('a command terminal finds a command by name as a shell does, a Windows laun
   const host = await testHost();
   t.after(async () => { await host.close(); rmSync(dir, { recursive: true, force: true }); });
   const env = { PATH: `${dir}${delimiter}${process.env.PATH}` };
+  const held = () => process.getActiveResourcesInfo().filter((name) => name === 'MessagePort').length;
+  const before = held();
   for (const [name, args] of [['npm-cli', ['a="b"', 'c d']], ['plain-cli', ['install', '@demo/cli@latest']]] as const) {
     const command = host.host.runtime.get('terminal').command([name, ...args], dir, env);
     await attach(`${host.host.url}${command.path}`);
@@ -189,4 +191,5 @@ test('a command terminal finds a command by name as a shell does, a Windows laun
     assert.equal(exit.code, 4, exit.tail);
     assert.ok(exit.tail.includes(`GOT:${JSON.stringify(args)}`), exit.tail);
   }
+  await until(() => held() <= before, 'finished terminals leave no worker thread behind');
 });
