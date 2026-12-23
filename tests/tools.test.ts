@@ -49,7 +49,7 @@ test('each group of tools is its own MCP server; a call is attributed to the mem
   const status = JSON.parse((await client.tool('hostlet', 'host_invoke', { name: 'host.status' })).text);
   assert.equal(status.you.name, 'Ann');
   assert.equal(status.topic.id, topic.id);
-  assert.deepEqual(Object.keys(status), ['you', 'yourAdapter', 'topic', 'paths', 'retention'], 'plugins and tools each have an operation of their own');
+  assert.deepEqual(Object.keys(status), ['you', 'yourAdapter', 'topic', 'work', 'paths', 'retention'], 'plugins and tools each have an operation of their own');
   assert.ok(!JSON.stringify(status).includes('secrets'), 'no secrets in the status');
   assert.deepEqual(Object.keys(await (await fetch(`${t.host.url}/api/host/status`)).json() as object), ['paths', 'retention']);
 

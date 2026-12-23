@@ -900,15 +900,15 @@ test('a delivery whose attempt failed is stalled, not unread, through a restart 
   assert.deepEqual((await state(second.host.url)).stalled, expected, 'rebuilt from the turn records after a restart');
   // Handed to the member again, as an answered card goes back to its asker: no longer stalled.
   second.messages.revise(asked.id, { content: '@ann try again', parts: [], tell: [ann.id] });
-  assert.deepEqual(second.a2a.stalled(topicId), []);
+  assert.equal(second.a2a.pending({ topicId }).some((one) => one.failed), false);
   await until(() => second.a2a.turns(topicId)[0]?.status === 'completed', 'the member to read it again');
   assert.deepEqual((await state(second.host.url)).stalled, []);
   // Settled another way (the owner skips the failed item): not stalled either.
   const skipped = second.a2a.send({ topicId, from: owner, content: '@ann once more\n!fail', targets: [ann.id] }).message;
   await until(() => second.a2a.turns(topicId)[0]?.status === 'failed', 'the next turn to fail');
-  assert.equal(second.a2a.stalled(topicId)[0]?.messageId, skipped.id);
+  assert.equal(second.a2a.pending({ topicId }).find((one) => one.failed)?.messageId, skipped.id);
   second.a2a.settleFailed(topicId, ann.id, second.a2a.turns(topicId)[0]!.id, [skipped.id]);
-  assert.deepEqual(second.a2a.stalled(topicId), []);
+  assert.equal(second.a2a.pending({ topicId }).some((one) => one.failed), false);
   await second.close();
 });
 
@@ -925,6 +925,7 @@ test('stalled deliveries are reported as each viewer may see them, and read now 
   });
   const seenBy = async (member: typeof bob) => (await t.host.runtime.get('entry').invoke('channel.state', { id: topicId },
     { member, topicId }) as { stalled: unknown[] }).stalled;
+  const ownerView = async () => await (await fetch(`${t.host.url}/api/topics/${topicId}/state`)).json() as { stalled: unknown[] };
 
   // A canceled attempt waits for a retry just as a failed one does.
   const slow = t.a2a.send({ topicId, from: owner, content: '@ann slow\n!slow 5000', targets: [ann.id] }).message;
@@ -932,7 +933,7 @@ test('stalled deliveries are reported as each viewer may see them, and read now 
   await t.a2a.stop(topicId, ann.id);
   await until(() => t.a2a.turns(topicId)[0]?.status === 'canceled', 'the turn to be canceled');
   const canceled = { messageId: slow.id, memberId: ann.id, state: 'canceled', replyId: t.a2a.turns(topicId)[0]!.replyId };
-  assert.deepEqual(t.a2a.stalled(topicId), [canceled]);
+  assert.deepEqual((await ownerView()).stalled, [canceled]);
 
   // A message the viewer may not see is not reported at all; a reply it may not see is left out of the item.
   const secret = t.a2a.send({ topicId, from: owner, content: '@ann private\n!fail', targets: [ann.id], visibility: [ann.id, 'owner'] }).message;
@@ -940,7 +941,6 @@ test('stalled deliveries are reported as each viewer may see them, and read now 
   const failedReply = t.a2a.turns(topicId)[0]!.replyId;
   const failed = { messageId: secret.id, memberId: ann.id, state: 'failed', replyId: failedReply };
   assert.deepEqual(await seenBy(bob), [canceled], 'Bob is not told about the private message');
-  const ownerView = async () => await (await fetch(`${t.host.url}/api/topics/${topicId}/state`)).json() as { stalled: unknown[] };
   assert.deepEqual((await ownerView()).stalled, [canceled, failed]);
   t.messages.remove(failedReply, 'owner');
   assert.deepEqual((await ownerView()).stalled, [canceled, { messageId: secret.id, memberId: ann.id, state: 'failed' }],
@@ -950,7 +950,7 @@ test('stalled deliveries are reported as each viewer may see them, and read now 
   await until(() => pushed.at(-1)?.length === 2, 'both stalled items to be pushed');
   t.a2a.hold(true);
   await t.a2a.readNow(topicId, ann.id);
-  assert.deepEqual(t.a2a.stalled(topicId), []);
+  assert.equal(t.a2a.pending({ topicId }).some((one) => one.failed), false);
   await until(() => pushed.at(-1)?.length === 0, 'the cleared list to be pushed');
   assert.equal(t.a2a.live(topicId).length, 0, 'no turn has started yet');
   off();

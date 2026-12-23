@@ -140,7 +140,6 @@ export const a2aPlugin: Plugin = {
       checkTargets: delivery.checkTargets,
       replyToDelivery: delivery.replyToDelivery,
       unread: delivery.unread,
-      stalled: delivery.stalled,
       unreadCount: delivery.unreadCount,
       unreadCounts: delivery.unreadCounts,
       queuedRetries: delivery.queuedRetries,
@@ -234,11 +233,11 @@ export const a2aPlugin: Plugin = {
       const history = messages.forMember(viewerId);
       return a2a.unread(topicId).filter(({ messageId }) => history.get(messageId));
     };
-    /* Stalled receipts point at the failed reply only when the viewer can see it. */
+    /* Receipts whose last attempt failed or was canceled, pointing at that reply only when the viewer can see it. */
     const visibleStalled = (topicId: string, viewerId: string) => {
       const history = messages.forMember(viewerId);
-      return a2a.stalled(topicId).flatMap(({ replyId, ...item }) => history.get(item.messageId)
-        ? [{ ...item, ...(history.get(replyId) ? { replyId } : {}) }] : []);
+      return a2a.pending({ topicId }).flatMap(({ messageId, memberId, failed }) => failed && history.get(messageId)
+        ? [{ messageId, memberId, state: failed.state, ...(history.get(failed.replyId) ? { replyId: failed.replyId } : {}) }] : []);
     };
     /* The parts of channel.state that move with each read and delivery are pushed per topic, as the owner sees them,
        in the shape that query returns: its unread messages, its queued retries, and each running turn's delivery

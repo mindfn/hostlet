@@ -20,11 +20,8 @@ export interface StalledInput {
   replyId: string;
 }
 
-/** An addressed message whose last delivery attempt failed or was canceled. It waits for a retry, not for delivery. */
-export interface Stalled extends StalledInput {
-  messageId: string;
-  memberId: string;
-}
+/** An addressed input its member has not settled. */
+export type Receipt = { topicId: string; messageId: string; memberId: string; failed?: StalledInput };
 
 /** What a running turn has been handed and has read so far: the part of a LiveTurn that moves as messages arrive. */
 export type LiveCursors = Pick<LiveTurn, 'messageId' | 'turnId' | 'delivered' | 'read' | 'unclaimed'>;
@@ -273,13 +270,11 @@ export interface A2A extends HandoffConsumer {
   recentContacts(topicId: string): Iterable<string>;
   /** Waiting for delivery, including deferred items, excluding live inputs and failed/canceled attempts awaiting retry. */
   unread(topicId: string): Unread[];
-  /** Addressed messages whose last attempt failed or was canceled; they are not in `unread`. */
-  stalled(topicId: string): Stalled[];
   /** Channel browsing counts since the viewer's cursor, independent of addressed receipts. */
   unreadCount(topicId: string, memberId: string): number;
   unreadCounts(memberId: string): Map<string, number>;
-  /** Running turns; with a viewer, only those whose reply the viewer can see (what every view of "at work" shows them). */
-  live(topicId: string, opts?: { viewer?: string }): LiveTurn[];
+  /** Running turns, of every topic when none is named; with a viewer, only those whose reply the viewer can see (what every view of "at work" shows them). */
+  live(topicId?: string, opts?: { viewer?: string }): LiveTurn[];
   /** Per-attempt facts, newest first, without prompt text or trace payloads. */
   turnSummaries(topicId: string): Iterable<{ memberId: string; turn: TurnSummary; usage: Usage | null }>;
   /** Aggregated per-member session counts, latest turn and latest usage for the active session. */
@@ -298,8 +293,11 @@ export interface A2A extends HandoffConsumer {
   lastModel(memberId: string): { model: string; turnId: string; at: number } | null;
   /** The actual model reported for one turn, if any. */
   turnModel(turnId: string): string | null;
-  /** All unsettled addressed receipts, including in-flight, failed, canceled and currently ineligible inputs. */
-  pending(filter: { topicId?: string; memberId?: string }): Pick<Unread, 'messageId' | 'memberId'>[];
+  /**
+   * All unsettled addressed receipts, including in-flight, failed, canceled and currently ineligible inputs. `failed`:
+   * the last attempt with it failed or was canceled, so it waits for a retry instead of the next delivery.
+   */
+  pending(filter: { topicId?: string; memberId?: string }): Receipt[];
   /**
    * While held, normal delivery pauses. New messages are stored unread until delivery resumes.
    */

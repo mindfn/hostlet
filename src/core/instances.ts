@@ -312,7 +312,22 @@ export interface Instances {
   resolveKey(id: string): Promise<ResolvedKey | undefined>;
   /** Fields a plugin adds to every member's form (a threshold of its own, say), kept with the member's other options. */
   registerOptions(fields: MemberOptionsProvider): Disposer;
+  /** Work a plugin keeps running for members outside their turns. Its owner is asked each time; nothing is copied. */
+  registerWork(read: MemberJobs): Disposer;
+  /** What the registered owners are running for this member now, in every topic. */
+  work(memberId: string): MemberJob[];
 }
+
+/** One piece of work that runs outside a turn. `about` is left out when not everyone in its topic may read it. */
+export interface MemberJob {
+  id: string;
+  topicId: string;
+  kind: string;
+  startedAt: number;
+  about?: string;
+  address: string;
+}
+export type MemberJobs = (memberId: string) => MemberJob[];
 
 /** A credential store. It owns the ids starting with `prefix`; the one store without a prefix owns every other id. */
 export interface KeyProvider {
@@ -791,6 +806,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       return owner?.value.resolve(id);
     };
     const optionProviders = new Set<{ fields: MemberOptionsProvider }>();
+    const workOwners = new Set<{ read: MemberJobs }>();
     /**
      * The credential a member names, for its client. Its proxy variables come apart as `proxyEnv`, which goes beneath the
      * member's own env (one credential serves several members); the rest of what a login sets stays above it.
@@ -1193,6 +1209,12 @@ export const instancesPlugin = (home: Home): Plugin => ({
         optionProviders.add(entry);
         return () => void optionProviders.delete(entry);
       },
+      registerWork(read) {
+        const entry = { read };
+        workOwners.add(entry);
+        return () => void workOwners.delete(entry);
+      },
+      work: (memberId) => [...workOwners].flatMap(({ read }) => read(memberId)),
       adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
       async send(topicId, memberId, input, current, prepare, onDispatch) {
         const k = key(topicId, memberId);
