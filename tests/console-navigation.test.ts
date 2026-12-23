@@ -8555,7 +8555,7 @@ test('both views draw delivery marks from one judgement: stalled attempts, items
     const failed = { id: 'failed', topicId: 'here', seq: 4, createdAt: 4, from: helper, to: [], replyTo: 'asked', thread: 'asked', content: '',
       parts: [], status: 'failed', terminal: { status: 'failed', reason: '断了' } };
     const ping = { id: 'ping', topicId: 'here', seq: 5, createdAt: 5, from: helper, to: ['owner'], replyTo: 'asked', thread: 'asked', content: '请看', parts: [] };
-    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
+    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, to: ['owner'], title: '请确认', options: [] };
     const card = { id: 'card', topicId: 'here', seq: 6, createdAt: 6, from: helper, to: ['owner'], content: '', parts: [choice] };
     HL.topic.messages = [asked, failed, ping, card];
     HL.topic.turns = {};
