@@ -480,7 +480,9 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
 
       const views = isRecord(frag.views) ? frag.views : {};
       const routes = new Set(Object.values(views).map((v) => (isRecord(v) ? v.route : undefined)).filter(Boolean));
-      const topicViews = Array.isArray(frag.topicViews) ? frag.topicViews.filter((v): v is JsonRecord => isRecord(v) && Array.isArray(v.places) && v.places.includes('panel')) : [];
+      const topicViews = Array.isArray(frag.topicViews)
+        ? frag.topicViews.filter((v): v is JsonRecord => isRecord(v) && (!Array.isArray(v.places) || !v.places.length || v.places.includes('panel')))
+        : [];
       for (const tv of topicViews) {
         if (typeof tv.id !== 'string' || !tv.id) continue;
         const page = [tv.page, tv.id].find((route) => routes.has(route));

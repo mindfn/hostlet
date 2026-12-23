@@ -93,7 +93,7 @@ function hlPluginIndexApply(plugins, index) {
   const nextPanelViews = new Set();
   Object.values(index).forEach(function (frag) {
     (frag.topicViews || []).forEach(function (view) {
-      if (view.places?.includes('panel')) nextPanelViews.add(view.id);
+      if (viewPlacesOf(view).includes('panel')) nextPanelViews.add(view.id);
     });
   });
   PLUG_INDEX.forEach(function (registration, pk) {
@@ -121,7 +121,7 @@ function hlPluginIndexApply(plugins, index) {
       return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || pluginIcon || 'file';
     };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
-    const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {
+    const entries = (frag.topicViews || []).filter(function (v) { return tools && viewPlacesOf(v).includes('panel'); }).map(function (v) {
       const page = [v.page, v.id].find(function (route) { return routes.has(route); });
       const open = page ? { page: page, node: v.id } : { node: v.id };
       return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: viewIcon(v), open: open } };
@@ -593,7 +593,7 @@ function hlPluginBind(pk, registration, module) {
     },
     open: function (page, args) { if (!controller.signal.aborted) go(page, args || {}); },
     openTopic: function (id, opts) { if (!controller.signal.aborted && typeof A.hlTopic === 'function') return A.hlTopic(Object.assign({ id: id }, opts)); },
-    openMainView: function (topicId, viewId) { if (!controller.signal.aborted && typeof hlMainOpen === 'function') return hlMainOpen(topicId, viewId); },
+    openMainView: function (topicId, viewId) { if (!controller.signal.aborted && typeof hlMainOpen === 'function') return hlMainOpen(topicId, viewId, { remember: false }); },
     effectiveMain: function (topicId) { return typeof hlEffectiveMain === 'function' ? hlEffectiveMain(topicId) : ''; },
     viewVisible: function (id, region, topicId) { return typeof hlView === 'function' && hlView(id, region, topicId); },
     openWorkbench: function (url, title, frame) { if (!controller.signal.aborted && typeof hlWorkbenchShow === 'function') return hlWorkbenchShow(url, title, frame); },
