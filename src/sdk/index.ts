@@ -61,7 +61,7 @@ export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';
 export type { Config, ProjectedConfigField, ProjectedConfigGroup } from '../core/config.ts';
 export type * from '../core/config-schema.ts';
-export type { Caller, Entry, Op, PolicyEntry, PolicySource, PreparedOp, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
+export type { ApprovalResult, Caller, Entry, Op, PolicyEntry, PolicySource, PreparedOp, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
 export type { AdapterImplementation, ApplyDimension, Instances, KeyProvider, MemberOptionsProvider, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';

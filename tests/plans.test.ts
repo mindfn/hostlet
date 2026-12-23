@@ -13,8 +13,9 @@ import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.t
 import { planProgress } from '../src/plugins/plans/progress.ts';
 import { directoryDigest, directoryDigestAsync, directoryDigestCached } from '../src/plugins/plans/acceptance.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
+import type { Plugin } from '../src/runtime/runtime.ts';
 import { Phase } from '../src/sdk/hooks.ts';
-import { captureRegistrations, pauseTurnInput, runSessionInit, runSessionMcp, runTurnInit, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
+import { captureRegistrations, pauseTurnInput, runSessionInit, runSessionMcp, runTurnInit, testDirectory, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
 import type { MemorySource } from '../src/sdk/contracts.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -3895,6 +3896,70 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
   await until(() => !kept(t, work.id).find((p) => p.id === plan.id)?.waiting, 'card answer clears waiting');
   assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(plan.id)),
     'answering the waited card wakes the assignee');
+});
+
+test('a wait bound to an approval ends when it has been carried out, also when a restart cut it off, and at once when rejected', async (ctx) => {
+  const gate = { done: Promise.withResolvers<void>() };
+  const slow: Plugin = {
+    name: 'demo-slow',
+    start(ctx) {
+      ctx.effect(ctx.get('entry').group('demo', 'demo'));
+      ctx.effect(ctx.get('entry').op({
+        name: 'demo.send', about: 'send', http: ['POST', '/api/demo/send'], agent: 'approve', tellWhen: ['failed', 'rejected'],
+        run: () => gate.done.promise,
+      }));
+    },
+  };
+  const home = testDirectory('hostlet-plans-approval-');
+  let t = await testHost(home, [slow]);
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Send' });
+  const bound = async (title: string) => {
+    const plan = (await api(t, 'POST', `/api/topics/${work.id}/plans`, { title, doc: summaryDoc(work) })).body;
+    await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+    await tool(t, work.id, ann.id, 'hostlet', 'host_invoke', { name: 'demo.send', why: '发出去' });
+    const card = t.host.runtime.get('cards').pending({ topicId: work.id }).at(-1)!;
+    const bind = () => tool(t, work.id, ann.id, 'plans', 'plan_set', { id: plan.id, where: card.id, waiting: { on: '@me', why: '等批准' } });
+    const answer = async (approved: boolean) => assert.equal((await api(t, 'POST', `/api/cards/${card.id}/answer`, { rev: 0, approved })).status, 200);
+    const waits = () => !!kept(t, work.id).find((one) => one.id === plan.id)!.waiting;
+    const woken = () => t.messages.page(work.id, { limit: 100 }).filter((one) => one.from.id === 'plans' && one.to.includes(ann.id) && one.content.includes(plan.id) && one.content.includes('的等待已由')).length;
+    return { card, bind, answer, waits, woken };
+  };
+
+  const first = await bound('Ends with the outcome');
+  await first.bind();
+  await first.answer(true);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual([first.waits(), first.woken()], [true, 0], 'approved and still being sent');
+  gate.done.resolve();
+  await until(() => !first.waits(), 'the wait to end');
+  assert.equal(first.woken(), 1);
+  assert.ok(!t.messages.get(first.card.id)!.to.includes(ann.id), 'the plan wakes its member although the card does not');
+
+  gate.done = Promise.withResolvers();
+  const late = await bound('Bound while it runs');
+  await late.answer(true);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await late.bind();
+  assert.equal(late.waits(), true);
+  gate.done.resolve();
+  await until(() => !late.waits(), 'a wait declared after the answer to end as well');
+
+  const turnedDown = await bound('Rejected');
+  await turnedDown.bind();
+  await turnedDown.answer(false);
+  await until(() => !turnedDown.waits(), 'the wait on a rejected card to end');
+
+  gate.done = Promise.withResolvers();
+  const cut = await bound('Cut off');
+  await cut.bind();
+  await cut.answer(true);
+  await t.close(true);
+  t = await testHost(home, [slow]);
+  await until(() => !cut.waits(), 'the wait to end on the unconfirmed outcome');
+  assert.equal(cut.woken(), 1);
 });
 
 test('a wait asked on a pending choice card is never bypassed by a closeout card, even once only owner items remain', async (ctx) => {

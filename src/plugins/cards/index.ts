@@ -584,10 +584,11 @@ export default function cardsPlugin(home?: Home): Plugin {
         const reason = opts?.reason;
         for (const recipient of new Set([...message.to, ...(card.to ?? [])])) a2a.markRead(message.topicId, recipient, message.id);
         const directAgent = message.from.kind === 'member' && isAgent(message.from.id);
-        const tellOwner = directAgent && (reason === 'expired' || reason === 'target_unavailable')
+        // Other plugins' cards are followed up by their own plugin, on `card.closed`.
+        const tellRequester = (directAgent || card.kind === 'approval') && (reason === 'expired' || reason === 'target_unavailable')
           && card.by && !(card.to ?? []).includes(card.by) && members.canReceive(card.by) && a2a.worksIn(message.topicId, card.by)
           ? [card.by] : [];
-        const now = put(message, { ...card, state: 'closed', ...(note ? { note } : {}), ...(reason ? { closeReason: reason } : {}) }, tellOwner);
+        const now = put(message, { ...card, state: 'closed', ...(note ? { note } : {}), ...(reason ? { closeReason: reason } : {}) }, tellRequester);
         ctx.runtime.emit('card.closed', {
           message: now, card: cardOf(now)!, ...(note ? { note } : {}), ...(reason ? { reason } : {}),
         });

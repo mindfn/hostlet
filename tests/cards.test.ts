@@ -786,7 +786,7 @@ test('ApprovalInput.options validates schema boundaries and enforces server-side
   await until(() => card(t.messages.get(valid.id)!).outcome?.text === '已选 m2', 'dropdown answer executed');
 });
 
-test('cards auto-close on expiresAt and target_unavailable (disable/remove from topic), waking direct agent but not plugin cards', async (ctx) => {
+test('cards auto-close on expiresAt and target_unavailable (disable/remove from topic), waking the requester of direct and approval cards but not of other plugin cards', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   t.a2a.hold(true);
@@ -806,7 +806,13 @@ test('cards auto-close on expiresAt and target_unavailable (disable/remove from 
     topicId: topic.id, from: plugin, to: [bob.id], allowAgentTarget: true,
     card: { kind: 'approval.plan-action', title: '插件推进卡', by: a.id, items: [{ id: 's1', title: '跟进' }], options: [{ id: 'continue', label: '继续' }], expiresAt: Date.now() + 80 },
   });
-  await until(() => card(t.messages.get(directExp.id)!).state === 'closed' && card(t.messages.get(pluginExp.id)!).state === 'closed', 'both cards to expire');
+  // A plain approval has nobody else to follow it up: its requester was told it would hear back.
+  const approvalExp = cards.send({
+    topicId: topic.id, from: plugin,
+    card: { kind: 'approval', title: '限时审批', by: a.id, items: [{ title: '做一件事' }], expiresAt: Date.now() + 80 },
+  });
+  await until(() => [directExp, pluginExp, approvalExp].every(({ id }) => card(t.messages.get(id)!).state === 'closed'), 'the cards to expire');
+  assert.ok(t.messages.get(approvalExp.id)!.to.includes(a.id), 'expired approval tells card.by');
   assert.equal(card(t.messages.get(directExp.id)!).closeReason, 'expired');
   assert.equal(card(t.messages.get(pluginExp.id)!).closeReason, 'expired');
   assert.ok(t.messages.get(directExp.id)!.to.includes(a.id), 'expired direct agent card tells card.by');

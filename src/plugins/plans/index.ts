@@ -1886,8 +1886,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     ctx.on('message.changed', ({ message }) => {
       const card = message.parts.find((part): part is AcceptancePart => part.type === 'card' && part.kind !== ACCEPTANCE_CARD && part.kind !== ACTION_CARD);
       if (!card || card.state !== 'answered' || !card.answer) return;
+      // An approved request goes on being carried out after the answer: the wait ends with its outcome, not before.
+      const carriedOut = card.kind === 'approval' && card.answer.approved;
+      if (carriedOut && !card.outcome) return;
       const text = card.answer.text?.trim();
-      clearWaitingForCard(address.message(message.topicId, message.id), card.answer.at, card.answer.by, text ? `卡片已作答：${text}` : '卡片已作答', card.answer.text, true);
+      clearWaitingForCard(address.message(message.topicId, message.id), carriedOut ? Date.now() : card.answer.at, card.answer.by, text ? `卡片已作答：${text}` : '卡片已作答', card.answer.text, true);
     });
     ctx.on('card.closed', ({ message, note, reason }) => {
       if (fromPlans(message)) return;
