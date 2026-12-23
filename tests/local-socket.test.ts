@@ -79,6 +79,25 @@ test('a host on a local socket opens no TCP port, answers only as `app`, and giv
   bridge.stdin!.end();
 });
 
+test('a request refused before its whole body arrived still gets its answer over the socket', { skip: process.platform === 'win32' }, async (suite) => {
+  const socket = socketIn(testDirectory('sock-'));
+  const previous = process.env.HOSTLET_LISTEN;
+  process.env.HOSTLET_LISTEN = socket;
+  suite.after(() => { if (previous === undefined) delete process.env.HOSTLET_LISTEN; else process.env.HOSTLET_LISTEN = previous; });
+  const t = await testHost();
+  suite.after(() => t.close().catch(() => {}));
+
+  // As the desktop shell forwards a page's post: a connection of its own, and the body in pieces.
+  const send = () => new Promise<number | string>((resolve) => {
+    const req = request({ socketPath: socket, agent: false, method: 'POST', path: '/api/topics', headers: { host: 'app', origin: 'http://127.0.0.1:1' } }, (res) => {
+      res.resume().on('end', () => resolve(res.statusCode ?? 0));
+    });
+    req.on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? error.message));
+    (async () => { for (let i = 0; i < 20; i++) { req.write('x'.repeat(200)); await new Promise((next) => setTimeout(next, 1)); } req.end(); })();
+  });
+  assert.deepEqual([...new Set(await Promise.all(Array.from({ length: 30 }, send)))], [403]);
+});
+
 test('the host never removes what is at its socket path and needs a private absolute place for it', { skip: process.platform === 'win32' }, async (suite) => {
   const dir = testDirectory('sock-');
   const socket = socketIn(dir);

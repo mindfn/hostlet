@@ -503,6 +503,9 @@ export function entryPlugin(home: Home): Plugin {
       // The local transport authenticates its own connections. A proxy on loopback is not a local page.
       const local = new Map<string, string>();
       server = createServer((raw, res) => {
+        // Over the socket, the caller closes the connection once it has the answer (each opens one per request). Closed from
+        // here, a request answered before its whole body was read (a refusal) would fail that write and lose the answer.
+        if (socket) res.shouldKeepAlive = true;
         const expected = local.get(raw.headers.host?.toLowerCase() ?? '');
         if (!expected) return refuse(res, '只收本机控制台地址');
         if (!carriesKey(raw.headers[LISTEN_KEY_HEADER])) return refuse(res, '经本机 socket 的请求要带启动时给的连接密钥');

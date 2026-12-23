@@ -199,7 +199,10 @@ async function forward(req) {
       const empty = req.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;
       resolve(new Response(empty ? null : Readable.toWeb(res), { status: res.statusCode, statusText: res.statusMessage, headers: answer }));
     });
-    out.once('error', (error) => resolve(new Response(`hostlet is not reachable: ${error.message}`, { status: 502 })));
+    out.once('error', (error) => {
+      if (SMOKE) forwarded.push({ method: req.method, path: url.pathname, origin: headers.origin ?? null, status: 502, error: error.message });
+      resolve(new Response(`hostlet is not reachable: ${error.message}`, { status: 502 }));
+    });
     if (body) body.pipe(out);
     else out.end();
   });
