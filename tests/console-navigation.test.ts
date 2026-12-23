@@ -17393,6 +17393,32 @@ test('plugin topicViews inherit plugin default named and image icons when omitte
   assert.equal(result.betaRefreshed, '/api/plugins/beta/icon?v=2');
 });
 
+test('a workbench entry opens the page its view names, or the one named like it, and no other', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'app/plugins.js');
+  const opens = JSON.parse(nav.run(`(() => {
+    const prevRender = render;
+    render = () => {};
+    try {
+      const frag = (id, page) => ({
+        revision: 1, topicViews: [{ id: id, title: id, places: ['panel'], page: page }],
+        views: { [id]: { blocks: [] }, [id + '.page']: { route: id.split('.')[0], space: 'workspace', page: true, blocks: [] } },
+      });
+      const index = { apart: frag('apart.share'), named: frag('named.share', 'named'), missing: frag('missing.share', 'nowhere'), alike: frag('alike') };
+      hlPluginIndexApply(Object.keys(index).map((name) => ({ name: name, state: 'started', provides: [] })), index);
+      return JSON.stringify(Object.fromEntries(Object.keys(index).map((name) => [name, PDL_PLUGIN_FRAGS[name].inserts[0].node.open])));
+    } finally {
+      render = prevRender;
+    }
+  })()`) as string);
+  assert.deepEqual(opens, {
+    apart: { node: 'apart.share' },   /* one view and one page: two different things until the plugin says otherwise */
+    named: { page: 'named', node: 'named.share' },
+    missing: { node: 'missing.share' },
+    alike: { page: 'alike', node: 'alike' },
+  });
+});
+
 test('inbox exposes category/item mute actions only for keyed notices and lists muted rules for restore', async () => {
   const nav = consoleNav(true);
   mountConsolePlugin(nav, 'inbox');

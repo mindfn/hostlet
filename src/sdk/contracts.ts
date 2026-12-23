@@ -99,6 +99,12 @@ export interface TopicView {
   defaultPanel?: string;
   /** Include this view in the default workbench tabs. */
   defaultPanelTab?: true;
+  /**
+   * The full page (a `route` of this fragment's `views`) with the same content: opened in place of the view when its
+   * entry is moved out of the workbench or no workbench is on screen. Not needed when the route is named like the
+   * view's `id`; with neither, the view has no page of its own.
+   */
+  page?: string;
   cap?: string;
   group?: string;
   /** Collapse the left navigation once when this view becomes the main stage. */

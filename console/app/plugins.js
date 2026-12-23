@@ -121,10 +121,8 @@ function hlPluginIndexApply(plugins, index) {
       return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || pluginIcon || 'file';
     };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
-    const workspaceRoutes = Object.values(frag.views || {}).filter(function (view) { return view.route && (view.space || 'workspace') === 'workspace'; }).map(function (view) { return view.route; });
-    const panelViews = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); });
-    const entries = panelViews.map(function (v) {
-      const page = routes.has(v.id) ? v.id : (panelViews.length === 1 && workspaceRoutes.length === 1 ? workspaceRoutes[0] : null);
+    const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {
+      const page = [v.page, v.id].find(function (route) { return routes.has(route); });
       const open = page ? { page: page, node: v.id } : { node: v.id };
       return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: viewIcon(v), open: open } };
     });
