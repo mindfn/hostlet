@@ -839,7 +839,7 @@ export function entryPlugin(home: Home): Plugin {
           const swr = decl.cache.staleWhileRevalidate ?? 0;
           if (!Number.isFinite(swr) || swr < 0) throw new Error(`cache staleWhileRevalidate must be nonnegative and finite: ${decl.name}`);
         }
-        if (decl.tellWhen && !(Array.isArray(decl.tellWhen) && decl.tellWhen.every((one) => approvalResults.includes(one)))) {
+        if (decl.tellWhen !== undefined && !(Array.isArray(decl.tellWhen) && decl.tellWhen.every((one) => approvalResults.includes(one)))) {
           throw new Error(`tellWhen is a list of ${approvalResults.join(', ')}: ${decl.name}`);
         }
         const declaredInput = decl.input ?? object();

@@ -3933,6 +3933,8 @@ test('a wait bound to an approval ends when it has been carried out, also when a
   await first.answer(true);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual([first.waits(), first.woken()], [true, 0], 'approved and still being sent');
+  await t.host.runtime.reload('host-api');
+  assert.deepEqual([first.waits(), first.woken()], [true, 0], 'also once the approval plugin is reloaded');
   gate.done.resolve();
   await until(() => !first.waits(), 'the wait to end');
   assert.equal(first.woken(), 1);

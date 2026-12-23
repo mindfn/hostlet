@@ -112,7 +112,7 @@ test('the requester is told beforehand, and a declaration that changes meanwhile
   t.declare(oneOff);
   assert.equal(await t.told(later, { approved: true }), true);
 
-  for (const wrong of [['success'], 'failed']) {
+  for (const wrong of [['success'], 'failed', '', null]) {
     assert.throws(() => t.entry.op(t.op('demo.wrong', { tellWhen: wrong as unknown as ApprovalResult[] })), /tellWhen is a list of succeeded, failed, rejected: demo\.wrong/);
   }
 });
@@ -125,7 +125,8 @@ test('reloading the approval plugin while an approved step runs leaves telling t
   t.cards.answer(id, 'owner', { rev: t.card(id).rev, approved: true });
   await new Promise((resolve) => setTimeout(resolve, 5));
   await t.host.runtime.reload('host-api');
-  assert.equal(t.cards.get(id)!.to.includes(t.ann.id), false, 'still running: nothing to tell yet');
+  assert.deepEqual([t.card(id).outcome, t.cards.get(id)!.to.includes(t.ann.id)], [undefined, false], 'still running: nothing to say yet');
+  assert.ok(!t.host.runtime.get('notices').list().some((one) => one.key === `host-api:unconfirmed:${id}`), 'nor to the owner');
   hold.resolve();
   await until(() => t.cards.get(id)!.to.includes(t.ann.id), 'the requester to be told');
   assert.deepEqual(t.card(id).outcome, { ok: true, text: '已执行' });

@@ -358,21 +358,23 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     tell(message, 'blocked', text);
   });
 
-  // Approved before this start and never written about: it may or may not have been done. Say so once. The requester is
-  // told only as the host starts: after a mere reload of this plugin the step still runs, and its outcome tells it.
-  for (const message of cards.awaitingOutcome({ from: sender })) {
-    const { answer, by, title } = cardOf(message);
-    if (answer!.at >= started) continue;
-    try {
-      cards.report(message.id, {
-        outcome: { ok: false, unconfirmed: true, text: '执行期间宿主重启了，请核对后决定是否重新提请' },
-        ...(!ctx.runtime.ready && by && a2a.worksIn(message.topicId, by) ? { tell: [by] } : {}),
-      });
-      notices.add({ from: sender, text: `「${title}」批准后宿主重启了，执行结果待确认`, open: address.message(message.topicId, message.id), key: `host-api:unconfirmed:${message.id}` });
-    } catch (error) {
-      log('host-api', `the outcome of ${message.id} could not be marked unconfirmed`, errorText(error));
+  // Approved before the host stopped and never written about: it may or may not have been done. Say so once, when every
+  // plugin that follows a card listens. A mere reload of this plugin leaves the step running, and it reports for itself.
+  if (!ctx.runtime.ready && !home.checkOnly) ctx.onReady(() => {
+    for (const message of cards.awaitingOutcome({ from: sender })) {
+      const { answer, by, title } = cardOf(message);
+      if (answer!.at >= started) continue;
+      try {
+        cards.report(message.id, {
+          outcome: { ok: false, unconfirmed: true, text: '执行期间宿主重启了，请核对后决定是否重新提请' },
+          ...(by && a2a.worksIn(message.topicId, by) ? { tell: [by] } : {}),
+        });
+        notices.add({ from: sender, text: `「${title}」批准后宿主重启了，执行结果待确认`, open: address.message(message.topicId, message.id), key: `host-api:unconfirmed:${message.id}` });
+      } catch (error) {
+        log('host-api', `the outcome of ${message.id} could not be marked unconfirmed`, errorText(error));
+      }
     }
-  }
+  });
   arm();
 
   return {
