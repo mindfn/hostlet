@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  createFileLock, interactiveShell, isNativeFileName, listBrowsers, openBrowser,
+  comparablePath, createFileLock, interactiveShell, isNativeFileName, isProcessAlive, listBrowsers, openBrowser,
   pickDirectory, pickFiles, quoteWindowsCommandArg, removePath, removePathSync, renamePath, renamePathSync,
-  replaceFile, revealCommand,
+  replaceFile, revealCommand, runCommand,
 } from '#platform';
+import { commandShim } from './fixtures/command-shim.ts';
 
 test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd metacharacters and rejects unsafe cmd characters', () => {
   assert.equal(quoteWindowsCommandArg('kimi'), 'kimi');
@@ -22,6 +23,35 @@ test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd meta
   for (const unsafe of ['say "hi"', '{"a":1} & calc', '%PATH%', 'line1\nline2', 'line1\rline2']) {
     assert.throws(() => quoteWindowsCommandArg(unsafe), /Windows \.cmd/);
   }
+});
+
+test('runCommand runs a command found on PATH, a Windows .cmd shim included, and rejects with what it printed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet run command-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'cli.mjs');
+  const pidFile = join(dir, 'pid');
+  writeFileSync(script, `
+    import { writeFileSync } from 'node:fs';
+    const [mode, ...rest] = process.argv.slice(2);
+    if (mode === 'hang') { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); }
+    else {
+      process.stdout.write('  ' + JSON.stringify({ rest, cwd: process.cwd(), mark: process.env.MARK }) + '\\n\\n  end');
+      process.stderr.write('note');
+      process.exitCode = Number(mode);
+    }
+  `);
+  commandShim(dir, 'fake-cli', [script]);
+  const cwd = realpathSync.native(dir);
+  const options = { cwd, env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, MARK: 'yes' }, timeout: 20_000 };
+  const printed = `  ${JSON.stringify({ rest: ['a b', ''], cwd, mark: 'yes' })}\n\n  end`;
+  assert.deepEqual(await runCommand('fake-cli', ['0', 'a b', ''], options), { stdout: printed, stderr: 'note' });
+  await assert.rejects(runCommand('fake-cli', ['3', 'a b', ''], options), { code: 3, killed: false, stdout: printed, stderr: 'note' });
+  await assert.rejects(runCommand('missing-cli', [], options), { killed: false, stdout: '' });
+
+  await assert.rejects(runCommand('fake-cli', ['hang'], { ...options, timeout: 3_000 }), { killed: true });
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  for (let left = 100; isProcessAlive(pid) && left; left--) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(isProcessAlive(pid), false, 'a timeout ends what the shim started too');
 });
 
 test('Windows atomic replace retries transient locks, re-verifies before retry, and serializes concurrent commits', async () => {
@@ -293,6 +323,24 @@ test('file managers receive the right arguments for files and directories on eac
 
   assert.deepEqual(revealCommand('linux', file, false), { command: 'xdg-open', args: [folder] });
   assert.deepEqual(revealCommand('linux', folder, true), { command: 'xdg-open', args: [folder] });
+});
+
+test('comparablePath gives every spelling of one path the same form on each OS', () => {
+  const windows = (path: string) => comparablePath(path, { base: 'Q:\\Data\\topics', platform: 'win32' });
+  for (const path of [
+    'Q:\\tmp\\Data\\plans.json', 'q:/TMP/data//plans.json', 'Q:\\\\tmp\\\\Data\\\\plans.json',
+    '\\tmp\\Data\\plans.json', '/tmp/data/plans.json', '/q/tmp/data/plans.json', '/Q/tmp/data/plans.json',
+  ]) assert.equal(windows(path), 'q:/tmp/data/plans.json', path);
+  assert.equal(windows('/r/tmp/data'), 'r:/tmp/data');
+  assert.equal(windows('/c'), 'q:/c', 'a switch or a folder with one letter is not a drive');
+  assert.equal(windows('..\\Top_A\\plans.json'), '../top_a/plans.json');
+  assert.equal(windows('.\\channel.jsonl'), './channel.jsonl');
+  for (const platform of ['darwin', 'linux'] as const) {
+    const posix = (path: string) => comparablePath(path, { base: '/data', platform });
+    assert.equal(posix('/My\\ Data//Plans.json'), '/My Data/Plans.json');
+    assert.equal(posix('/c/data'), '/c/data');
+    assert.equal(posix('../top_a/plans.json'), '../top_a/plans.json');
+  }
 });
 
 test('file names and interactive shells follow the local OS rules', () => {

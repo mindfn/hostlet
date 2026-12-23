@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import { CLAUDE_INIT_ARGS, probeClaudeModels } from '../src/plugins/adapter-claude/models.ts';
+import { commandShim } from './fixtures/command-shim.ts';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
 
 function fakeClaudeFixture(t: TestContext) {
@@ -18,7 +19,7 @@ function fakeClaudeFixture(t: TestContext) {
   writeFileSync(tracePath, '');
 
   writeFileSync(scriptPath, `
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const statePath = process.argv[2];
@@ -32,7 +33,12 @@ if (args.includes('--help')) {
 }
 
 if (args[0] === 'auth' && args[1] === 'status') {
-  process.stdout.write(JSON.stringify({ loggedIn: true }) + '\\n');
+  process.stdout.write(JSON.stringify({ loggedIn: !state.signedOut }) + '\\n');
+  process.exit(state.signedOut ? 1 : 0);
+}
+
+if (args[0] === 'auth' && args[1] === 'logout') {
+  writeFileSync(statePath, JSON.stringify({ ...state, signedOut: process.env.CLAUDE_CONFIG_DIR }));
   process.exit(0);
 }
 
@@ -112,18 +118,9 @@ if (isInitProbe) {
   const command = commandParts.map((part) => `"${part}"`).join(' ');
 
   const installOnPath = () => {
-    if (process.platform === 'win32') {
-      const cmd = `@echo off\r\n"${process.execPath}" "${scriptPath}" "${statePath}" "${tracePath}" %*\r\n`;
-      writeFileSync(join(dir, 'claude.cmd'), cmd);
-    } else {
-      const quoted = commandParts.map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
-      const bin = join(dir, 'claude');
-      writeFileSync(bin, `#!/bin/sh\nexec ${quoted} "$@"\n`);
-      chmodSync(bin, 0o755);
-    }
+    commandShim(dir, 'claude', [scriptPath, statePath, tracePath]);
     const prevPath = process.env.PATH;
-    const sep = process.platform === 'win32' ? ';' : ':';
-    process.env.PATH = `${dir}${prevPath ? `${sep}${prevPath}` : ''}`;
+    process.env.PATH = `${dir}${prevPath ? `${delimiter}${prevPath}` : ''}`;
     t.after(() => {
       if (prevPath === undefined) delete process.env.PATH;
       else process.env.PATH = prevPath;
@@ -133,7 +130,9 @@ if (isInitProbe) {
   const trace = () => readFileSync(tracePath, 'utf8').trim().split('\n').filter(Boolean)
     .map((line) => JSON.parse(line) as { args: string[]; configDir: string | null; oauthToken: string | null; apiKey: string | null });
 
-  return { dir, configure, command, installOnPath, trace };
+  const state = () => JSON.parse(readFileSync(statePath, 'utf8')) as { signedOut?: string };
+
+  return { dir, configure, command, installOnPath, trace, state };
 }
 
 test('probeClaudeModels reads models via stream-json initialize with account env and fails fast on errors or timeout', async (t) => {
@@ -224,6 +223,17 @@ test('adapter-claude options dynamically lists live models per account, falls ba
   ]);
   assert.deepEqual(acctFields.model!.suggestions!.find((one) => one.value === 'opus')?.allowedValues, { effort: ['', 'low', 'medium', 'high'] });
   assert.equal(fake.trace().at(-1)?.configDir, account.dir);
+
+  // Signing out runs the same CLI for the account's directory, and the status it then reports is believed.
+  const signOut = await fetch(`${host.host.url}/api/keys/${account.id}/logout`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.deepEqual([signOut.status, (await signOut.json() as { loggedIn?: boolean }).loggedIn], [200, false]);
+  assert.equal(fake.state().signedOut, account.dir);
+  const signedOut = await fetch(`${host.host.url}/api/adapters/claude/options?key=${account.id}&fresh=1`);
+  assert.equal(signedOut.status, 400);
+  assert.match(await signedOut.text(), /未登录或登录已失效/);
+  fake.configure({});
 
   // English localization renders English default label and error text cleanly.
   host.config.set('settings', 'host.lang', 'en');

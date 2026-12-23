@@ -347,6 +347,34 @@ export function startChild(command: string, args: readonly string[], opts: Child
   };
 }
 
+export interface CommandOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** Milliseconds until the command and what it started are ended. */
+  timeout: number;
+}
+
+/**
+ * Run a command to its end and return what it printed. It is started as `startChild` starts one, so a Windows `.cmd`
+ * shim runs too. A failed start, a non-zero exit or a timeout rejects, and the error carries `code`, `killed` and the
+ * output, as the one of Node's `execFile` does.
+ */
+export async function runCommand(command: string, args: readonly string[], { timeout, ...options }: CommandOptions): Promise<{ stdout: string; stderr: string }> {
+  let stdout = '';
+  let killed = false;
+  const child = startChild(command, args, { ...options, onLine() {} });
+  child.proc.stdout!.on('data', (chunk: string) => { stdout += chunk; });
+  child.proc.stdin!.end();
+  const timer = setTimeout(() => {
+    killed = true;
+    void child.stop(true);
+  }, timeout);
+  const { code, stderr } = await child.exited;
+  clearTimeout(timer);
+  if (code === 0 && !killed) return { stdout, stderr };
+  throw Object.assign(new Error(`${command} ${killed ? 'timed out' : `ended with ${code ?? 'no exit code'}`}`), { code, killed, stdout, stderr });
+}
+
 /** Whether `command` can be started from PATH. */
 export function onPath(command: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   const probe = process.platform === 'win32' ? 'where' : 'which';
