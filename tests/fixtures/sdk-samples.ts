@@ -32,7 +32,7 @@ export function installSdkSamples(home: string) {
   const entry = useSdk(readFileSync(join(source, 'index.ts'), 'utf8'))
     .replace("name: 'plans',", `name: '${plans.name}',`)
     .replaceAll("plugin: 'plans'", 'plugin: ctx.name')
-    .replace('  start(ctx) {', "  start(ctx) {\n    ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills/', import.meta.url)));");
+    .replace('  start(ctx) {', "  start(ctx) {\n    ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills/', import.meta.url))));");
   writeFileSync(plans.entry, (entry.includes("import { fileURLToPath } from 'node:url';") ? '' : "import { fileURLToPath } from 'node:url';\n") + entry);
   for (const file of ['dependencies.ts', 'progress.ts', 'acceptance.ts', 'blocked.ts', 'ledger.ts', 'patrol.ts', 'migrate.ts', 'external-check.ts']) {
     writeFileSync(join(plans.dir, file), useSdk(readFileSync(join(source, file), 'utf8')));

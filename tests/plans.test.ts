@@ -14,7 +14,8 @@ import { planProgress } from '../src/plugins/plans/progress.ts';
 import { directoryDigest, directoryDigestAsync, directoryDigestCached } from '../src/plugins/plans/acceptance.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
 import { Phase } from '../src/sdk/hooks.ts';
-import { pauseTurnInput, runSessionInit, runSessionMcp, runTurnInit, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
+import { captureRegistrations, pauseTurnInput, runSessionInit, runSessionMcp, runTurnInit, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
+import type { MemorySource } from '../src/sdk/contracts.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 
@@ -1207,8 +1208,8 @@ test('declared review reminders stay with the actual request and its audience, i
   const listFor = (member: typeof ann) => t.host.runtime.get('entry').invoke('plans.list', { topic: work.id, closed: true }, { member, topicId: work.id });
   assert.ok(JSON.stringify(await listFor(ann)).includes(result));
   assert.ok(!JSON.stringify(await listFor(third)).includes(result));
-  const [memory] = await t.host.runtime.serialBy('memory.sources', {}, 'plans');
-  assert.ok(memory && !JSON.stringify(await memory.value.docs(work.id)).includes(result));
+  const [memory] = (await captureRegistrations(t.host.runtime, 'memory.sources', 'register')).registered.get('plans') as MemorySource[];
+  assert.ok(memory && !JSON.stringify(await memory.docs(work.id)).includes(result));
   t.topics.remove(review.id);
   t.topics.purge(review.id);
   const afterPurge = (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === plan.id);
@@ -2673,8 +2674,8 @@ test('topic.context keeps open plans and collapses closed plans into a count lin
   assert.match(listed, new RegExp(`ClosedDoneHidden（${doneId}）`));
   assert.match(listed, new RegExp(`ClosedDroppedHidden（${droppedId}）`));
 
-  const [source] = await t.host.runtime.serialBy('memory.sources', {}, 'plans');
-  const closedDoc = (await source!.value.docs(topic.id)).find((doc: { id: string }) => doc.id === 'plans-closed');
+  const [source] = (await captureRegistrations(t.host.runtime, 'memory.sources', 'register')).registered.get('plans') as MemorySource[];
+  const closedDoc = (await source!.docs(topic.id)).find((doc: { id: string }) => doc.id === 'plans-closed');
   assert.ok(closedDoc, 'memory.sources still indexes closed plans');
   assert.deepEqual([...(closedDoc.rowIds ?? [])].sort(), [doneId, droppedId].sort());
 });

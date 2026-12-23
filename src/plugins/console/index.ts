@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { address, array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
-import type { ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import type { AddressLabelResolver, ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { registerBrowserOpening } from './browser.ts';
 import { registerConsoleBundles } from './bundle.ts';
 import { registerPathPickers } from './picker.ts';
@@ -51,8 +51,13 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
     });
     const topicOf = (href: string) => /^chat-([^/?]+)/.exec(href)?.[1] ?? /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href)?.[1];
     const topicShape = (id: string) => { const topic = topics.get(id); return JSON.stringify([topic?.title, topic?.deletedAt ?? null]); };
-    const labelsOf = async (addresses: Iterable<string>, memberId: string): Promise<Record<string, string>> =>
-      Object.assign(Object.create(null), ...await ctx.runtime.serial('address.labels', { addresses: new Set(addresses), memberId }));
+    const labelResolvers = new Set<{ resolve: AddressLabelResolver }>();
+    const labelsOf = async (addresses: Iterable<string>, memberId: string): Promise<Record<string, string>> => {
+      const input = { addresses: new Set(addresses), memberId };
+      const labels: Record<string, string> = Object.create(null);
+      for (const { resolve } of [...labelResolvers]) Object.assign(labels, await resolve(input));
+      return labels;
+    };
     let stale = new Set<string>();
     const relabel = (addresses: Iterable<string>) => {
       const first = !stale.size;
@@ -148,6 +153,13 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
         return () => {
           if (fragments.delete(plugin)) changed();
         };
+      },
+      registerLabels(resolve) {
+        // Whoever comes or goes may name what is already shown.
+        const entry = { resolve };
+        labelResolvers.add(entry);
+        relabel(shown.keys());
+        return () => { if (labelResolvers.delete(entry)) relabel(shown.keys()); };
       },
     };
     ctx.provide('console', console);

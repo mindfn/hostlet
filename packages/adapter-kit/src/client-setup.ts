@@ -620,8 +620,7 @@ export function createClientSetup(
       }, setup.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS);
       startupTimer.unref?.();
     };
-    if (ctx.runtime.ready) schedule();
-    else ctx.hook('host.ready', schedule);
+    ctx.onReady(schedule);
   }
 
   ctx.effect(async () => {

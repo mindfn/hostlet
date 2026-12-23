@@ -14,7 +14,8 @@ import { Phase, type MemoryHit, type TurnEndContext } from 'hostlet/sdk';
 import type { Events } from '../src/runtime/runtime.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { writeTurnTrace } from '../src/core/turn-traces.ts';
-import { consumeCards, mention, onPhase, pauseTurnInput, runSessionMcp, runTurnInit, testDirectory, testHost, until } from './helpers.ts';
+import { captureRegistrations, consumeCards, mention, onPhase, pauseTurnInput, runSessionMcp, runTurnInit, testDirectory, testHost, until } from './helpers.ts';
+import type { AddressLabelResolver } from '../src/sdk/contracts.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type WithRefs<T> = T & { replyToDeleted?: true; threadDeleted?: true };
@@ -695,22 +696,26 @@ test('a batch of reference labels follows message visibility and includes closed
   });
 
   const ownerName = t.host.runtime.get('members').get('owner')!.name;
-  assert.deepEqual(await labels(), {
-    [topicRef]: 'Original review',
-    [ref(original)]: 'Review the design and dispatch',
-    [ref(sourceOnly)]: 'Ann · Original review',
-    [ref(onlyForOwner)]: 'Only the owner sees this',
-    [planRef]: 'Approve <new> design',
-    [work.resource]: 'Design note',
-    'member/owner': ownerName,
-    [`member-${member.id}`]: 'Ann',
-  });
-  const memberLabels = await t.host.runtime.serial('address.labels', { addresses: new Set(addresses), memberId: member.id });
+  // Only consoles ask, as the owner: what a member may see is asked of the resolvers themselves.
+  const resolvers = await captureRegistrations(t.host.runtime, 'console', 'registerLabels');
+  const input = { addresses: new Set(addresses), memberId: member.id };
+  const memberLabels = await Promise.all([...resolvers.registered.values()].flat().map((resolve) => (resolve as AddressLabelResolver)(input)));
+  await resolvers.restore();
   assert.deepEqual(Object.assign({}, ...memberLabels), {
     [topicRef]: 'Original review',
     [ref(original)]: 'Review the design and dispatch',
     [ref(sourceOnly)]: 'Ann · Original review',
     [ref(onlyForAnn)]: 'Only Ann sees this',
+    [planRef]: 'Approve <new> design',
+    [work.resource]: 'Design note',
+    'member/owner': ownerName,
+    [`member-${member.id}`]: 'Ann',
+  });
+  assert.deepEqual(await labels(), {
+    [topicRef]: 'Original review',
+    [ref(original)]: 'Review the design and dispatch',
+    [ref(sourceOnly)]: 'Ann · Original review',
+    [ref(onlyForOwner)]: 'Only the owner sees this',
     [planRef]: 'Approve <new> design',
     [work.resource]: 'Design note',
     'member/owner': ownerName,

@@ -45,7 +45,7 @@ export interface MemoryPluginOptions {
   dir: string;
   /** Engine instance or factory receiving the shared corpus reader. */
   engine: MemoryEngine | ((corpus: MemoryCorpus) => MemoryEngine);
-  /** Optional bundled skills directory registered via `skills.dirs`. */
+  /** Optional bundled skills directory, registered with the `skills` service. */
   skillsDir?: string;
   /** Active MCP reads by member ID. Nonblank searches report the returned IDs, get reports the main record. */
   onRead?(action: 'search' | 'get', ids: string[], actor: string): void;
@@ -193,7 +193,7 @@ function blocksFallback(mode: MemorySearchMode | undefined, query: string): bool
 /**
  * Mount a standalone `memory` capability-group plugin on top of the shared SDK corpus:
  * registers `ctx.implement('memory', ...)`, `memory_search` / `memory_get` tools,
- * `memory.*` host operations, the concise `session.init` hint, optional `skills.dirs`,
+ * `memory.*` host operations, the concise `session.init` hint, an optional skills directory,
  * and serialized fingerprint reconciliation + incremental sync.
  */
 export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPluginHandle {
@@ -223,6 +223,10 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
   }
 
   const corpus = createMemoryCorpus(ctx, submit);
+  // Only the active memory implementation is started, so the registry moves with it when the owner switches.
+  ctx.provide('memory.sources', { register: (source) => corpus.registerSource('', source) }, ({ name }) => ({
+    register: (source) => corpus.registerSource(name, source),
+  }));
   const engine = typeof opts.engine === 'function' ? opts.engine(corpus) : opts.engine;
   const readStatus = (): MemoryStatus => ({
     plugin: ctx.name,
@@ -478,9 +482,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
 
   if (opts.skillsDir) {
     const dir = opts.skillsDir;
-    ctx.hook('skills.dirs', () => dir);
-    ctx.effect(() => { ctx.runtime.emit('skills.changed', { kind: 'sources' }); });
-    if (ctx.runtime.ready) ctx.runtime.emit('skills.changed', { kind: 'sources' });
+    ctx.when('skills', (skills) => skills.registerDir(dir));
   }
 
   function registerTool<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
@@ -534,8 +536,7 @@ export function mountMemoryPlugin(ctx: Ctx, opts: MemoryPluginOptions): MemoryPl
   }));
 
   const startIndex = () => inBackground(() => synchronize(false));
-  if (ctx.runtime.ready) startIndex();
-  else ctx.hook('host.ready', startIndex);
+  ctx.onReady(startIndex);
 
   return {
     corpus,

@@ -5,7 +5,7 @@ import { after } from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import type { Ctx, Events, LifecyclePhase, LifecyclePhases, Plugin, Runtime } from '../src/runtime/runtime.ts';
+import type { Ctx, Events, LifecyclePhase, LifecyclePhases, Plugin, Runtime, Services } from '../src/runtime/runtime.ts';
 import type { ModelFamilyResolver } from '../src/sdk/contracts.ts';
 import { EMPTY_PARTS, Phase } from '../src/sdk/hooks.ts';
 import { blockText } from '../src/sdk/topic-text.ts';
@@ -214,6 +214,38 @@ export function writePluginSettings(home: string, plugin: string, patch: Record<
 }
 
 // Integration fixtures may start child CLIs on shared runners. Tests with a time contract pass their own limit.
+/**
+ * Stand in for the provider of a registry service and keep, per plugin, what each one registers through `method`;
+ * the stand-in's other methods accept anything and undo nothing. Registrations follow plugins as they come and go.
+ * `restore` puts the real provider back, and plugins register with it again.
+ */
+export async function captureRegistrations(runtime: Runtime, service: keyof Services & string, method: string) {
+  const registered = new Map<string, unknown[]>();
+  const owner = runtime.list().find(({ provides }) => provides.includes(service))?.name;
+  if (owner) await runtime.disable(owner);
+  const view = (plugin: string) => new Proxy({}, {
+    get: (_, name) => name !== method ? (name === 'then' || typeof name === 'symbol' ? undefined : () => () => {}) : (value: unknown) => {
+      registered.set(plugin, [...registered.get(plugin) ?? [], value]);
+      return () => {
+        const rest = registered.get(plugin)?.filter((one) => one !== value) ?? [];
+        if (rest.length) registered.set(plugin, rest);
+        else registered.delete(plugin);
+      };
+    },
+  });
+  const probe = `${service}-probe`;
+  await runtime.load({ name: probe, start(ctx) {
+    ctx.provide(service, view('') as never, ({ name }) => view(name) as never);
+  } });
+  return {
+    registered,
+    async restore() {
+      await runtime.unload(probe);
+      if (owner) await runtime.enable(owner);
+    },
+  };
+}
+
 export async function until(check: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
   const start = Date.now();
   while (!check()) {

@@ -20,10 +20,6 @@ declare module '../runtime/runtime.ts' {
     /** The displayed name of these addresses changed; only the plugin that owns them says so. */
     'address.changed': { addresses: string[] };
   }
-  interface Hooks {
-    /** A short plain-text label for each requested address the reader can see. */
-    'address.labels': [{ addresses: ReadonlySet<string>; memberId: string }, Record<string, string>];
-  }
 }
 
 export function addressRules(lang: Lang = 'zh'): string {

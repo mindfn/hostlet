@@ -73,8 +73,8 @@ export function storagePlugin(home: Home, ext: ExternalPluginContext, options?: 
         const value = ext.config.get(TOPIC_WHITELIST);
         return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
       };
-      // Contribute the owner's custom topic-root whitelist through `topic.records` so `works` keeps them on scan, recheck and clean.
-      ctx.hook('topic.records', () => readWhitelist());
+      // Contribute the owner's custom topic-root whitelist through `works.registerTopicRecords` so `works` keeps them on scan, recheck and clean.
+      ctx.when('works', (works) => works.registerTopicRecords(() => readWhitelist()));
 
       const topicResources = () => ctx.when('storage.topicResources');
       const accountStorage = () => ctx.when('storage.accounts');

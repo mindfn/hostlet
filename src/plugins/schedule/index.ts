@@ -628,7 +628,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const cancelSettle = clearTimeout;
       const settle = (held.size || heldEvents.size) ? setTimeout(() => { held.clear(); heldEvents.clear(); look(); }, SETTLE) : undefined;
       settle?.unref();
-      ctx.hook('restart.busy', () => [...running.keys()].map((id) => {
+      ctx.when('restart', (restart) => restart.registerBusy(() => [...running.keys()].map((id) => {
         const runRow = runs.get(id)!;
         const { topicId, args, notify } = runRow;
         const label = operationLabel(runRow);
@@ -636,7 +636,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const thread = (typeof args?.fromThread === 'string' && args.fromThread) || notify?.fromThread || undefined;
         const target = thread ? address.message(topicId, thread) : address.topic(topicId);
         return `日程 · ${addressLink(target, topics.get(topicId)?.title ?? topicId)} · ${label}`;
-      }));
+      })));
 
       ctx.on('topic.purged', ({ topicIds }) => {
         const gone = new Set<string | undefined>(topicIds), removed = new Set<string>();

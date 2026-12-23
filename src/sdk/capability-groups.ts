@@ -64,6 +64,18 @@ export const CAPABILITY_GROUPS = {
       },
     },
   },
+  'key-provider': {
+    id: 'key-provider',
+    cardinality: 'multiple',
+    title: { default: '凭据库', translations: { zh: '凭据库', en: 'Credential Stores' } },
+    description: {
+      default: '按成员选的凭据编号解析 API 密钥或账号登录；每个实现只管自己命名空间里的编号，可多个并存。',
+      translations: {
+        zh: '按成员选的凭据编号解析 API 密钥或账号登录；每个实现只管自己命名空间里的编号，可多个并存。',
+        en: 'Resolves the API key or account login a member names; each implementation owns the ids in its own namespace, and several can run side by side.',
+      },
+    },
+  },
   viewer: {
     id: 'viewer',
     cardinality: 'multiple',

@@ -308,7 +308,20 @@ export interface Instances {
   adopt(topicId: string, memberId: string, sessionId: string): Promise<{ sessionId: string; replaced?: string; ms: number; /** How full its context is, when the client said so while loading it. */ context?: { used: number; size: number } }>;
   /** Throws unless the adapter's client can run with this key: what an adapter can take is what it declares, checked here and nowhere else. */
   accepts(adapterName: string, key: ResolvedKey): void;
+  /** The credential behind an id a member names, from the one credential store that owns the id; undefined when it is gone. */
+  resolveKey(id: string): Promise<ResolvedKey | undefined>;
+  /** Fields a plugin adds to every member's form (a threshold of its own, say), kept with the member's other options. */
+  registerOptions(fields: MemberOptionsProvider): Disposer;
 }
+
+/** A credential store. It owns the ids starting with `prefix`; the one store without a prefix owns every other id. */
+export interface KeyProvider {
+  readonly prefix?: string;
+  resolve(id: string): ResolvedKey | undefined | Promise<ResolvedKey | undefined>;
+}
+
+/** What a plugin adds to the form of a member on this adapter. */
+export type MemberOptionsProvider = (adapter: string) => ConfigField[] | Promise<ConfigField[]>;
 
 declare module '../runtime/runtime.ts' {
   interface Services {
@@ -317,6 +330,7 @@ declare module '../runtime/runtime.ts' {
   interface Capabilities {
     adapter: AdapterImplementation;
     'permission-prompt': PermissionPrompt;
+    'key-provider': KeyProvider;
   }
   interface Events {
     /** What a topic's sessions query shows changed: a saved session or a live instance there. Coalesced per tick. */
@@ -326,10 +340,6 @@ declare module '../runtime/runtime.ts' {
     'key.changed': { id: string };
     /** The active registration of this adapter changed. */
     'adapter.changed': { name: string };
-  }
-  interface Hooks {
-    /** The API key behind an id a member names. Whoever keeps the keys answers. */
-    'key.resolve': [{ id: string }, ResolvedKey];
   }
   interface PipelinePhases {
     /** Pure, read-only static prompt segments for a session; joined in order and hashed into the `prompt` fingerprint. */
@@ -764,8 +774,23 @@ export const instancesPlugin = (home: Home): Plugin => ({
       return { member, adapter };
     };
 
+    // Each credential id has one owner: the store whose prefix it starts with, else the one store without a prefix.
+    ctx.guardCapability('key-provider', ({ prefix }, plugin) => {
+      for (const { plugin: other, value } of ctx.runtime.implementations('key-provider')) {
+        const theirs = value.prefix;
+        if (!prefix && !theirs) throw new Error(`${plugin} 与 ${other} 都没有声明凭据编号前缀：同一个编号只能归一个凭据库`);
+        if (prefix && theirs && (prefix.startsWith(theirs) || theirs.startsWith(prefix))) {
+          throw new Error(`${plugin} 的凭据编号前缀「${prefix}」与 ${other} 的「${theirs}」重叠`);
+        }
+      }
+    });
     /** The key a member names, for its client; a member naming a key that is gone is not started without it. */
-    const resolveKey = async (id: string) => (await ctx.runtime.serial('key.resolve', { id }))[0];
+    const resolveKey = async (id: string) => {
+      const stores = ctx.runtime.implementations('key-provider');
+      const owner = stores.find(({ value }) => value.prefix && id.startsWith(value.prefix)) ?? stores.find(({ value }) => !value.prefix);
+      return owner?.value.resolve(id);
+    };
+    const optionProviders = new Set<{ fields: MemberOptionsProvider }>();
     /**
      * The credential a member names, for its client. Its proxy variables come apart as `proxyEnv`, which goes beneath the
      * member's own env (one credential serves several members); the rest of what a login sets stays above it.
@@ -1162,6 +1187,12 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.effect(() => clearInterval(timer));
 
     const instances: Instances = {
+      resolveKey,
+      registerOptions(fields) {
+        const entry = { fields };
+        optionProviders.add(entry);
+        return () => void optionProviders.delete(entry);
+      },
       adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
       async send(topicId, memberId, input, current, prepare, onDispatch) {
         const k = key(topicId, memberId);
@@ -1526,7 +1557,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         return [
           ...(adapter.command ? [{ key: 'command', label: '启动命令', kind: 'string' as const, default: adapter.command, description: '这个客户端是怎么启动的。通常不用改；装在别处或要包一层时写完整的命令行，比如 /opt/bin/kimi acp。' }] : []),
           ...options,
-          ...(await ctx.runtime.serial('member.options', { adapter: name })).flat(),
+          ...(await Promise.all([...optionProviders].map(({ fields }) => fields(name)))).flat(),
           { key: 'env', label: '环境变量', kind: 'map' as const, description: '成员专属环境变量模板；值可用 ${name} 引用系统可见配置或宿主环境变量。' },
         ].map(localized);
       },

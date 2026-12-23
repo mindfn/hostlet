@@ -378,7 +378,7 @@ test('restart: asking, holding, timing out and canceling each publish the new st
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
     start(ctx) {
-      ctx.hook('restart.busy', () => 'a long background job');
+      ctx.when('restart', (restart) => restart.registerBusy(() => 'a long background job'));
       ctx.on('restart.changed', (change) => changes.push(change));
     },
   }]);
@@ -417,7 +417,7 @@ test('restart: each running background job and scheduled operation counts and li
         input: { type: 'object', properties: { fromThread: { type: 'string' } }, additionalProperties: false },
         run() { invoked++; return work.promise; },
       }));
-      ctx.hook('restart.busy', () => 'A single plugin item');
+      ctx.when('restart', (restart) => restart.registerBusy(() => 'A single plugin item'));
     },
   }]);
   const { call, choose } = setup(t);
@@ -483,7 +483,7 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
-    start(ctx) { ctx.hook('restart.busy', () => 'a long background job'); },
+    start(ctx) { ctx.when('restart', (restart) => restart.registerBusy(() => 'a long background job')); },
   }]);
   const { call, choose } = setup(t);
   const { runtime, url } = t.host;
@@ -561,7 +561,7 @@ test('restart: loading the plugin again keeps every asker, the deadline and the 
   let work: string | undefined = 'a long background job';
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
-    start(ctx) { ctx.hook('restart.busy', () => work); },
+    start(ctx) { ctx.when('restart', (restart) => restart.registerBusy(() => work)); },
   }]);
   const { call, choose, asked, pending } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -704,7 +704,7 @@ test('restart: a host stopped some other way still wakes everyone who waited for
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
-    start(ctx) { ctx.hook('restart.busy', () => 'a long background job'); },
+    start(ctx) { ctx.when('restart', (restart) => restart.registerBusy(() => 'a long background job')); },
   }]);
   const { call, asked, pending } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -729,7 +729,7 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
-    start(ctx) { ctx.hook('restart.busy', () => 'a long background job'); },
+    start(ctx) { ctx.when('restart', (restart) => restart.registerBusy(() => 'a long background job')); },
   }]);
   const { call, choose } = setup(t);
   const notices = t.host.runtime.get('notices');
@@ -803,7 +803,7 @@ test('restart: snoozing from idle preserves the requests and leaves the automati
   let busy = true;
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
-    start(plugin) { plugin.hook('restart.busy', () => busy ? 'active work' : undefined); },
+    start(plugin) { plugin.when('restart', (restart) => restart.registerBusy(() => busy ? 'active work' : undefined)); },
   }]);
   const start = Date.now();
   const minute = 60_000;
@@ -870,10 +870,10 @@ test('restart: the unattended deadline waits for idle without a choice, and zero
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
     start(plugin) {
-      plugin.hook('restart.busy', () => {
+      plugin.when('restart', (restart) => restart.registerBusy(() => {
         inspected.resolve();
         return busy ? 'active work' : undefined;
-      });
+      }));
     },
   }]);
   const minute = 60_000;
@@ -980,7 +980,7 @@ test('restart: code that changed since it was tried is tried again before the ho
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
     start(ctx) {
-      ctx.hook('restart.busy', () => busy ? 'pending work' : undefined);
+      ctx.when('restart', (restart) => restart.registerBusy(() => busy ? 'pending work' : undefined));
       ctx.on('restart.changed', ({ checking, waiting }) => {
         checked ||= checking;
         if (waiting?.problem) restarted.reject(new Error(waiting.problem));
@@ -1005,7 +1005,7 @@ test('restart: not waiting is answered at once; code that changed is tried in th
   const t = await testHost(undefined, [{
     name: 'busy-during-restart',
     start(ctx) {
-      ctx.hook('restart.busy', () => 'pending work');
+      ctx.when('restart', (restart) => restart.registerBusy(() => 'pending work'));
       ctx.on('restart.changed', ({ waiting }) => {
         if (waiting?.problem) restarted.reject(new Error(waiting.problem));
       });
@@ -1261,7 +1261,7 @@ test('restart: not waiting, code that changes while it is tried is tried again; 
   const t = await testHost(undefined, [{
     name: 'busy-review',
     start(ctx) {
-      ctx.hook('restart.busy', () => 'pending work');
+      ctx.when('restart', (restart) => restart.registerBusy(() => 'pending work'));
       ctx.on('restart.changed', ({ waiting }) => { phase = waiting?.phase; });
     },
   }]);
@@ -1291,10 +1291,10 @@ test('restart: not waiting is answered while a busy hook has not answered', { ti
   const t = await testHost(undefined, [{
     name: 'slow-busy',
     start(ctx) {
-      ctx.hook('restart.busy', async () => {
+      ctx.when('restart', (restart) => restart.registerBusy(async () => {
         if (slow) { reads++; await gate.promise; }
         return 'pending work';
-      });
+      }));
     },
   }]);
   const { call, choose, asked } = setup(t);
@@ -1313,7 +1313,7 @@ test('restart: not waiting is answered while a busy hook has not answered', { ti
 
 test('restart: when not waiting starts a check, the inbox shows the check and no second not-waiting button', trialOptions, async () => {
   process.env.HOSTLET_SUPERVISED = '1';
-  const t = await testHost(undefined, [{ name: 'busy-review', start(ctx) { ctx.hook('restart.busy', () => 'pending work'); } }]);
+  const t = await testHost(undefined, [{ name: 'busy-review', start(ctx) { ctx.when('restart', (restart) => restart.registerBusy(() => 'pending work')); } }]);
   const { call, choose } = setup(t);
   assert.equal((await call('POST', { check: false })).status, 200);
   assert.equal((await choose('now')).status, 200);
@@ -1339,7 +1339,7 @@ async function gatedBusy() {
   const t = await testHost(undefined, [{
     name: 'gated-busy',
     start(ctx) {
-      ctx.hook('restart.busy', async () => {
+      ctx.when('restart', (restart) => restart.registerBusy(async () => {
         if (armed) {
           armed = false;
           arrived.resolve();
@@ -1347,7 +1347,7 @@ async function gatedBusy() {
           if (fail) throw new Error('busy read failed once');
         }
         return 'pending work';
-      });
+      }));
       ctx.on('restart.changed', ({ waiting }) => { phase = waiting?.phase; });
     },
   }]);

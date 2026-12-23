@@ -27,7 +27,7 @@ export const topicToolsPlugin: Plugin = {
     const topics = ctx.get('topics');
     const currentLang = (): Lang => (ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : 'zh');
     // How to organise something with topics, as a skill that comes with these tools.
-    ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+    ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
 
     // What the topic is reaches a member with the first turn of a session (whoever composes that turn reads the
     // topics service). Here: how topics are used, which is the same in every topic.

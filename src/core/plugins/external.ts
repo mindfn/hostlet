@@ -1654,10 +1654,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const coreStatus = async () => {
         const running = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : home.codeVersion;
         const disk = coreCommitNow();
-        const states = await ctx.runtime.serial('host.restart_pending', {});
-        const queued = states.some((state) => state.queued);
+        const { queued, coreChanged } = ctx.when('restart')?.pending() ?? { queued: false, coreChanged: false };
         const pending = queued ? '重启已排队（未生效）' : '重启未排队';
-        const stale = !queued && states.some((state) => state.coreChanged) ? '；磁盘核心改动尚未生效' : '';
+        const stale = !queued && coreChanged ? '；磁盘核心改动尚未生效' : '';
         return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}；${pending}${stale}。`;
       };
       ctx.effect(entry.op({

@@ -6,7 +6,7 @@ import {
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Ctx, RestartAsker as Asker,
-  RestartPhase as Phase, RestartStatus, TempDirectory,
+  RestartBusyCheck, RestartPhase as Phase, RestartStatus, TempDirectory,
 } from 'hostlet/sdk';
 import { restartAlternatives } from './scope.ts';
 
@@ -209,7 +209,15 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
     if (home.codeCommit) return home.codeCommitClean ? !alternatives() : false;
     return true;
   };
-  ctx.hook('host.restart_pending', () => ({ queued: !!queue, coreChanged: coreChanged() }));
+  const busyChecks = new Set<{ check: RestartBusyCheck }>();
+  ctx.provide('restart', {
+    registerBusy(check) {
+      const entry = { check };
+      busyChecks.add(entry);
+      return () => void busyChecks.delete(entry);
+    },
+    pending: () => ({ queued: !!queue, coreChanged: coreChanged() }),
+  });
   const coreStatus = (running: string | undefined, queued: boolean, previous?: string) => {
     const pending = queued ? '重启已排队（未生效）' : '重启未排队';
     const stale = !queued && coreChanged() ? '；磁盘核心改动尚未生效' : '';
@@ -233,7 +241,8 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const pair = (topicId: string, memberId: string) => `${nameOf(memberId)} 在「${titleOf(topicId)}」里`;
   const by = (asker: Asker) => (asker.topicId && asker.memberId ? pair(asker.topicId, asker.memberId) : '人');
   const busy = async (): Promise<Busy[]> => {
-    const jobs = await ctx.runtime.serial('restart.busy', {});
+    const jobs: (string | string[] | undefined)[] = [];
+    for (const { check } of [...busyChecks]) jobs.push(await check());
     return [
       ...topics.list().flatMap((topic) => a2a.live(topic.id).map((turn) => ({ text: `${pair(topic.id, turn.memberId)}的回合`, turn }))),
       ...jobs.flat().filter((what): what is string => !!what).map((text) => ({ text })),

@@ -7,7 +7,8 @@ import type { Adapter, ApplyMode, StartInput } from '../src/core/types.ts';
 import { SessionGoneError } from '../src/core/types.ts';
 import { Phase } from '../src/sdk/hooks.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
-import { mention, runSessionInit, runSessionMcp, testDirectory, testHost, until, topicContext } from './helpers.ts';
+import { captureRegistrations, mention, runSessionInit, runSessionMcp, testDirectory, testHost, until, topicContext } from './helpers.ts';
+import type { MemorySource } from '../src/sdk/contracts.ts';
 
 async function fixture(skillsDir?: string) {
   const starts: StartInput[] = [];
@@ -857,8 +858,8 @@ test('topic context lists every formal artifact and gives counts for the other t
   assert.match(about, /\n素材：1 份/);
   assert.match(about, /共享素材：1 份/);
   assert.doesNotMatch(about, /shared-doc\.md|Reference link|upload\.txt/);
-  const [source] = await t.host.runtime.serialBy('memory.sources', {}, 'works');
-  const docs = await source!.value.docs(child.id);
+  const [source] = (await captureRegistrations(t.host.runtime, 'memory.sources', 'register')).registered.get('works') as MemorySource[];
+  const docs = await source!.docs(child.id);
   assert.deepEqual(docs.map((doc) => [doc.title, doc.rowIds?.length]), [['产物', 8], ['共享产物', 1], ['素材', 1], ['共享素材', 1]]);
   // Slim default session.init stays compact (under 4 KB chars).
   const initLen = (await runSessionInit(t.host.runtime, { topicId: child.id, member: ann })).systemPrompt.join('\n\n').length;

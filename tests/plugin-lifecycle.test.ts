@@ -25,7 +25,7 @@ test('start and ready are independent, time out individually, and settle once th
       return hung();
     } },
     { name: 'bad-ready', start(ctx) {
-      ctx.hook('host.ready', () => {
+      ctx.onReady(() => {
         hooks.push('stalled');
         ctx.effect(() => { stopped.push('ready'); });
         return hung();
@@ -39,7 +39,7 @@ test('start and ready are independent, time out individually, and settle once th
       starts.push(ctx.runtime.list().find((p) => p.name === 'stalled')!.state);
       ctx.when('probeValue', () => { stopped.push('partial'); });
       ctx.on('plugins.settled', (snapshot) => snapshots.push(snapshot));
-      ctx.hook('host.ready', () => { hooks.push(stopped.join(',')); });
+      ctx.onReady(() => { hooks.push(stopped.join(',')); });
     } },
   ]);
   t.after(() => h.close());
@@ -187,7 +187,7 @@ test('ready failure promotes an actual standby before settling, without retrying
       writeFileSync(join(path, 'plugin.yaml'), 'pluginId: ' + id + '\nimplements: [memory]\n');
       writeFileSync(join(path, 'index.mjs'), `export default { name: '${id}', start(ctx) {
         ctx.implement('memory', {});
-        ctx.hook('host.ready', () => { ${ready}; });
+        ctx.onReady(() => { ${ready}; });
       }};`);
       return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
     }),
@@ -196,7 +196,7 @@ test('ready failure promotes an actual standby before settling, without retrying
   const settled: string[][] = [];
   let readyCount = 0;
   const h = await testHost(home, [{ name: 'observer', start(ctx) {
-    ctx.hook('host.ready', () => { readyCount++; });
+    ctx.onReady(() => { readyCount++; });
     ctx.on('plugins.settled', ({ failed }) => {
       settled.push([ctx.when('probeValue')?.toString() ?? 'absent', ...failed.map((p) => p.name)]);
     });
@@ -224,7 +224,7 @@ test('ready failure of a dual provider restores both groups before settling in e
       writeFileSync(join(path, 'plugin.yaml'), `pluginId: ${id}\nimplements: [${groups}]\n`);
       const prompt = dual ? `
         ctx.implement('permission-prompt', () => true);
-        ctx.hook('host.ready', () => { throw new Error('ready of A'); });` : '';
+        ctx.onReady(() => { throw new Error('ready of A'); });` : '';
       writeFileSync(join(path, 'index.mjs'), `export default { name: '${id}', start(ctx) {
         ctx.implement('memory', {});
         ${prompt}

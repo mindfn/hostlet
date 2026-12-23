@@ -35,7 +35,7 @@ test('topic capability declarations drive default-off discovery, inheritance and
       ctx.when('tools', (tools) => tools.register('travel', {
         name: 'travel_plan', description: 'Plan a trip', input: object(), run: () => 'ok',
       }));
-      ctx.hook('skills.dirs', () => skillDir);
+      ctx.when('skills', (skills) => skills.registerDir(skillDir));
       ctx.effect(ctx.get('entry').op({
         name: 'travel.plan', about: 'Plan a trip', http: ['GET', '/api/travel/plan'], agent: true, run: () => 'ok',
       }));
@@ -231,7 +231,7 @@ test('capability discovery uses an enabled provider of a duplicate Skill', async
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: same-capability-guide\ndescription: Shared fixture\n---\n\nShared guide.\n');
     await lab.host.runtime.load({
       name, topicSwitch: { default: on },
-      start(ctx) { ctx.hook('skills.dirs', () => root); },
+      start(ctx) { ctx.when('skills', (skills) => skills.registerDir(root)); },
     });
   }
   const caller = { topicId: topic.id, member };
@@ -270,7 +270,7 @@ test('topic capabilities come in the order the topic page shows their groups: sk
   await lab.host.runtime.load({
     name: 'order', title: '排序插件', about: 'order',
     topicSwitch: { default: true },
-    start(ctx) { ctx.hook('skills.dirs', () => skillDir); },
+    start(ctx) { ctx.when('skills', (skills) => skills.registerDir(skillDir)); },
   });
   const entry = lab.host.runtime.get('entry');
   await entry.invoke('mcp.save', { name: 'docs', target: 'https://example.test/mcp' }, {});

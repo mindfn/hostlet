@@ -1175,7 +1175,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }
     });
     reconcileGlobalDefault();
-    // Let every initial host.ready callback finish before counting the grace period for interrupted turns.
+    // Let every initial onReady callback finish before counting the grace period for interrupted turns.
     let catchUp: NodeJS.Timeout | undefined;
     const startCatchUp = () => {
       catchUp = setTimeout(() => {

@@ -202,11 +202,11 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
     });
   };
 
-  ctx.hook('cards.refresh', (message) => {
+  ctx.when('cards', (cards) => cards.onRefresh((message) => {
     if (!sameSender(message.from, spec.sender)) return;
     const topic = topics.get(message.topicId);
     if (topic) return refresh(topic).then(() => undefined);
-  });
+  }));
 
   ctx.on('card.answering', ({ message, accept }) => {
     if (!sameSender(message.from, spec.sender)) return;
@@ -251,8 +251,7 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
   };
   // On a cold start, wait for the plugins that supply upstream sources.
   ctx.when('cards', () => {
-    if (ctx.runtime.ready) return restore();
-    ctx.hook('host.ready', restore);
+    ctx.onReady(restore);
   });
 
   return { refresh, read: async (topic: Topic) => spec.read(topic), choose };

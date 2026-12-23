@@ -9,7 +9,8 @@ import { JobHistory } from '../src/plugins/background/history.ts';
 import { assertExternalWatchCommand } from '../src/plugins/background/watch-guard.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import { liveProcess } from './fixtures/live-process.ts';
-import { mention, pauseTurnInput, runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { captureRegistrations, mention, pauseTurnInput, runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import type { RestartBusyCheck } from '../src/sdk/contracts.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type JobRow = {
@@ -503,8 +504,12 @@ test('restart replaces a deleted job card once and leaves archived topics silent
   assert.deepEqual(openJobs(t), []);
 });
 
+const busyLines = async ({ registered }: { registered: Map<string, unknown[]> }) =>
+  (await Promise.all([...registered.values()].flat().map((check) => (check as RestartBusyCheck)()))).flat().filter(Boolean);
+
 test('a service skips checks and the restart wait list, and stops through the normal job operation', async () => {
   const t = await testHost();
+  const busyChecks = await captureRegistrations(t.host.runtime, 'restart', 'registerBusy');
   const topic = t.topics.create({ title: 'temporary service' });
   const { runtime } = t.host;
   const entry = runtime.get('entry');
@@ -536,7 +541,7 @@ test('a service skips checks and the restart wait list, and stops through the no
   const task = await start({ service: false, checkEvery: 1 });
   assert.equal(task.status, 200);
   const { id: taskId } = await task.json() as { id: string };
-  const busy = (await runtime.serial('restart.busy', {})).flat().filter(Boolean);
+  const busy = await busyLines(busyChecks);
   assert.equal(busy.length, 1);
   assert.ok(busy[0]?.includes(`?job=${taskId})`));
   assert.deepEqual((await checks(t, topic.id)).map(({ args }) => args?.jobId), [taskId]);
@@ -1021,6 +1026,7 @@ const timerOf = (job: unknown) => (job as { timer?: unknown } | undefined)?.time
 
 test('a watch probes on its own timer without waking anyone until the condition is met', async ({ mock }) => {
   const t = await testHost();
+  const busyChecks = await captureRegistrations(t.host.runtime, 'restart', 'registerBusy');
   const topic = t.topics.create({ title: 'external watch' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const entry = t.host.runtime.get('entry');
@@ -1054,7 +1060,7 @@ test('a watch probes on its own timer without waking anyone until the condition 
     assert.equal((await watchTasks(t, topic.id, id)).length, 0);
     assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id }]);
     assert.ok(timerOf(background.get(id)));
-    const busy = (await t.host.runtime.serial('restart.busy', {})).flat().filter(Boolean);
+    const busy = await busyLines(busyChecks);
     assert.deepEqual(busy, []);
 
     const before = t.messages.page(topic.id).length;

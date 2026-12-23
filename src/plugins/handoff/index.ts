@@ -42,7 +42,7 @@ export default function handoffPlugin(): Plugin {
     about: '封存成员在主题里的客户端会话（手动或上下文到阈值），并在下一段会话开场给出上一段会话的结束原因、回查方式和成员留的笔记。',
     group: '提示词',
     start(ctx) {
-      ctx.hook('topic.records', () => ({ name: 'handoff', about: '换会话时留给下段会话的交接笔记' }));
+      ctx.when('works', (works) => works.registerTopicRecords({ name: 'handoff', about: '换会话时留给下段会话的交接笔记' }));
       const instances = ctx.get('instances');
       const i18n = ctx.get('i18n');
       const members = ctx.get('members');
@@ -60,16 +60,16 @@ export default function handoffPlugin(): Plugin {
       /** Pairs that left notes this turn: the session is sealed when the turn ends. */
       const leaving = new Set<string>();
 
-      ctx.hook('member.options', ({ adapter }) => {
+      ctx.effect(instances.registerOptions((adapter) => {
         const { name, description } = thresholdText[i18n.lang()];
         return [{ key: 'handoffAt', label: name, description, kind: 'number' as const, unit: 'percent' as const, minimum: 0, maximum: 1, inherited: templateThreshold(adapter) }];
-      });
-      ctx.hook('member.contextMark', ({ member }) => {
+      }));
+      ctx.when('sessions', (sessions) => sessions.registerContextMark((member) => {
         const limit = thresholdOf(member);
         if (!(limit > 0)) return undefined;
         const pct = Number((limit * 100).toFixed(6));
         return { at: pct, note: thresholdText[i18n.lang()].note(pct) };
-      });
+      }));
 
       const fileOf = (topicId: string, memberId: string) => {
         const topic = topics.get(topicId);

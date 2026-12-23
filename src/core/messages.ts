@@ -1166,7 +1166,7 @@ export const messagesPlugin: Plugin = {
         return enrichOut([detailed], viewerId)[0]!;
       },
     }));
-    ctx.hook('address.labels', ({ addresses, memberId }) => {
+    ctx.when('console', (registry) => registry.registerLabels(({ addresses, memberId }) => {
       const history = messages.forMember(memberId);
       const labels: Record<string, string> = Object.create(null);
       for (const address of addresses) {
@@ -1180,7 +1180,7 @@ export const messagesPlugin: Plugin = {
         labels[address] = referenceExcerpt(messageGist(message)) || [sender, topic.title].filter(Boolean).join(' · ');
       }
       return labels;
-    });
+    }));
     ctx.effect(entry.op({
       name: 'messages.search', workload: 'local', about: '在指定范围（当前主题、当前主题及子主题或全部）的可见历史里查找，按作者或实际收件人筛选。',
       input: object({
@@ -1227,7 +1227,7 @@ export const messagesPlugin: Plugin = {
     }));
 
 
-    ctx.hook('topic.records', () => ({ name: ATTACHMENT_RECORDS, about: '聊天附件引用记录' }));
+    ctx.when('works', (works) => works.registerTopicRecords({ name: ATTACHMENT_RECORDS, about: '聊天附件引用记录' }));
     ctx.effect(entry.route('POST', '/api/topics/:id/attachments', ({ params, query, body }) => {
       if (!Buffer.isBuffer(body)) throw new HttpError(400, '附件要原样传（application/octet-stream）');
       return messages.saveAttachment(params.id!, query.get('name') ?? '', body);

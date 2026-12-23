@@ -1180,7 +1180,7 @@ test('topic.records accepts both plain string shorthands and structured declarat
     name: 'plain-record-plugin',
     title: '示例插件',
     start(ctx) {
-      ctx.hook('topic.records', () => ['plain-keep.dat', { name: 'explained-keep.dat', about: '插件自定义说明' }]);
+      ctx.when('works', (works) => works.registerTopicRecords(['plain-keep.dat', { name: 'explained-keep.dat', about: '插件自定义说明' }]));
     },
   });
   const wl = await (await fetch(`${t.host.url}/api/host/storage/whitelist`)).json() as {

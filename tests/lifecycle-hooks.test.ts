@@ -295,11 +295,11 @@ test('SessionContext runs resolveKey before session.prepare, skips prepare in en
       name: 'trace-session-adapter',
       start(pctx) {
         pctx.implement('adapter', { name: 'trace-sess', adapter: traceAdapter });
-        pctx.hook('key.resolve', ({ id }) => {
+        pctx.implement('key-provider', { prefix: 'trace:', resolve(id) {
           steps.push(`key.resolve:${id}`);
           if (keyShouldFail) throw new Error('credential unavailable');
           return { apiKey: 'sk-test-secret', endpoint: 'https://api.example.test', protocol: 'openai' as const };
-        });
+        } });
         pctx.use({
           phase: Phase.SESSION_PREPARE,
           handle() { prepareCount++; steps.push('session.prepare'); },
@@ -327,7 +327,7 @@ test('SessionContext runs resolveKey before session.prepare, skips prepare in en
   ctx.after(() => t.close());
 
   const topic = t.topics.create({ title: 'Session ordering' });
-  const member = t.members.save({ name: 'Tracer', handle: 'tracer', adapter: 'trace-sess', key: 'key_missing_test', options: { model: 'm1' } });
+  const member = t.members.save({ name: 'Tracer', handle: 'tracer', adapter: 'trace-sess', key: 'trace:missing', options: { model: 'm1' } });
 
   // 1. Credential resolution failure fails fast BEFORE session.prepare and adapter.open.
   t.say(topic.id, `${mention('tracer')} fail fast\n!say ok`);
@@ -342,7 +342,7 @@ test('SessionContext runs resolveKey before session.prepare, skips prepare in en
   t.say(topic.id, `${mention('tracer')} first ok\n!say ok 1`);
   await until(() => t.a2a.turns(topic.id).filter((x) => x.status === 'completed').length === 1, 'first completed turn');
   assert.deepEqual(steps, [
-    'key.resolve:key_missing_test',
+    'key.resolve:trace:missing',
     'adapter.open',
     'session.prepare',
     'session.init',
@@ -355,7 +355,7 @@ test('SessionContext runs resolveKey before session.prepare, skips prepare in en
   steps.length = 0;
   t.say(topic.id, `${mention('tracer')} second ok\n!say ok 2`);
   await until(() => t.a2a.turns(topic.id).filter((x) => x.status === 'completed').length === 2, 'second completed turn');
-  assert.deepEqual(steps, ['key.resolve:key_missing_test', 'session.init', 'session.mcp', 'session.input']);
+  assert.deepEqual(steps, ['key.resolve:trace:missing', 'session.init', 'session.mcp', 'session.input']);
   assert.equal(prepareCount, 1, 'ensure() change check never runs session.prepare');
 
   // 4. Verify 4D prompt fingerprint matches exact 60f1a72f formula over collapsed runs + sorted extras.

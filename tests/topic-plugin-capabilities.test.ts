@@ -136,7 +136,7 @@ test('topic plugin switches are inherited and apply to all registered contributi
   });
   await runtime.load({
     name: 'fixture-skill', title: 'Fixture skill title', topicSwitch: true,
-    start(ctx) { ctx.hook('skills.dirs', () => skillDir); },
+    start(ctx) { ctx.when('skills', (skills) => skills.registerDir(skillDir)); },
   });
   await runtime.load({
     name: 'fixture-view', topicSwitch: true,

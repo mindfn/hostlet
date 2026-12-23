@@ -2761,7 +2761,7 @@ export default function (_home, ext) {
     name: ${JSON.stringify(id)},
     start(ctx) {
 ${implementLines}
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
       ctx.effect(ctx.get('entry').op({
         name: ${JSON.stringify(opName)},
         about: 'Ping from ${id}',
@@ -2781,7 +2781,8 @@ ${implementLines}
 }
 
 test('plugin.yaml validates capability group implements declarations', () => {
-  assert.deepEqual(Object.keys(CAPABILITY_GROUPS).sort(), ['adapter', 'memory', 'model-family', 'permission-prompt', 'viewer']);
+  assert.deepEqual(Object.keys(CAPABILITY_GROUPS).sort(), ['adapter', 'key-provider', 'memory', 'model-family', 'permission-prompt', 'viewer']);
+  assert.equal(CAPABILITY_GROUPS['key-provider'].cardinality, 'multiple');
   assert.equal(CAPABILITY_GROUPS.memory.cardinality, 'unique');
   assert.equal(CAPABILITY_GROUPS['permission-prompt'].cardinality, 'unique');
   assert.equal(CAPABILITY_GROUPS.adapter.cardinality, 'multiple');

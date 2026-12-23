@@ -11,7 +11,8 @@ import {
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
-  ResourceRef, ScopedCollection, SystemTopicRecord, Topic, TopicCleanupEntry, TopicScanResult, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
+  ResourceRef, ScopedCollection, ServiceCaller, Services, SystemTopicRecord, Topic, TopicCleanupEntry, TopicRecordDecl, TopicRecords, TopicScanResult,
+  Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
 import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, localFilesAsync, sameVersion, snapshotFiles } from './files.ts';
@@ -268,7 +269,7 @@ export default function worksPlugin(home: Home): Plugin {
         }
       });
       ctx.effect(entry.group('works', '一个主题的产物、工作台观测和查看器操作'));
-      ctx.hook('address.labels', ({ addresses }) => {
+      ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
         const labels: Record<string, string> = Object.create(null);
         const books = new Map<string, Book>();
         for (const href of addresses) {
@@ -285,7 +286,7 @@ export default function worksPlugin(home: Home): Plugin {
           if (item?.title) labels[href] = item.title;
         }
         return labels;
-      });
+      }));
 
       const need = (id: string): Topic => {
         const topic = topics.get(id);
@@ -874,9 +875,15 @@ export default function worksPlugin(home: Home): Plugin {
       const mountedRoots = () => [...new Set(topics.list().filter((topic) => topic.archivedAt === null)
         .flatMap((topic) => topic.refs.filter(isDirRef).map(({ path }) => path)))]
         .filter((path) => existsSync(path)).map((path) => realpathSync.native(path));
+      // Who declared which names at topic roots: the host's modules count as `core`, a plugin by its own name.
+      const declaredRecords = new Set<{ owner: string; ownerTitle?: string; records: TopicRecords | (() => TopicRecords) }>();
+      const registerTopicRecords = (owner: Pick<ServiceCaller, 'name' | 'title' | 'core'> | undefined, records: TopicRecords | (() => TopicRecords)) => {
+        const entry = { owner: !owner || owner.core ? 'core' : owner.name, ...(owner && !owner.core ? { ownerTitle: owner.title } : {}), records };
+        declaredRecords.add(entry);
+        return () => void declaredRecords.delete(entry);
+      };
       /** What sits at a topic's root and belongs to someone: the host's records and what plugins declare. */
       const systemRecords = async (): Promise<SystemTopicRecord[]> => {
-        const corePlugins = new Set(ctx.runtime.list().filter((info) => info.core).map((info) => info.name));
         const seen = new Map<string, SystemTopicRecord>();
         const put = (entry: SystemTopicRecord) => {
           const name = entry.name.trim();
@@ -885,11 +892,9 @@ export default function worksPlugin(home: Home): Plugin {
           if (!existing || (!existing.about && entry.about)) seen.set(name, { ...entry, name });
         };
         for (const entry of coreRecordEntries) put(entry);
-        for (const { plugin, title, value } of await ctx.runtime.serialBy('topic.records', {})) {
-          const items = Array.isArray(value) ? value : [value];
-          const isCore = !plugin || corePlugins.has(plugin);
-          const owner = isCore ? 'core' : plugin;
-          const ownerTitle = isCore ? undefined : (title || plugin);
+        for (const { owner, ownerTitle, records } of declaredRecords) {
+          const value = typeof records === 'function' ? records() : records;
+          const items: readonly (string | TopicRecordDecl)[] = Array.isArray(value) ? value : [value];
           for (const item of items) {
             const name = typeof item === 'string' ? item : item.name;
             const about = typeof item === 'string' ? undefined : item.about?.trim() || undefined;
@@ -898,7 +903,7 @@ export default function worksPlugin(home: Home): Plugin {
         }
         return [...seen.values()];
       };
-      /** Everything cleanup never treats as undeclared `other`: host records and everything plugins declare via `topic.records`. */
+      /** Everything cleanup never treats as undeclared `other`: host records and everything declared via `registerTopicRecords`. */
       const records = async () => (await systemRecords()).map((entry) => entry.name);
       const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
         (!!ctx.when('background')?.running(topicId).length);
@@ -1043,8 +1048,9 @@ export default function worksPlugin(home: Home): Plugin {
       };
       const receivers = new Map<string, WorkReceiver>();
       const receiverKey = (surface: string, target: string) => JSON.stringify([surface, target]);
-      ctx.provide('works', {
+      const worksService: Services['works'] = {
         list, open, parseResource, resourceWithin,
+        registerTopicRecords: (records) => registerTopicRecords(undefined, records),
         links(prefix) {
           const hits: { topicId: string; url: string }[] = [];
           for (const [topicId, urls] of ensureLinkIndex()) {
@@ -1063,7 +1069,11 @@ export default function worksPlugin(home: Home): Plugin {
           receivers.set(key, receiver);
           return () => void receivers.delete(key);
         },
-      });
+      };
+      ctx.provide('works', worksService, (caller) => ({
+        ...worksService,
+        registerTopicRecords: (records) => registerTopicRecords(caller, records),
+      }));
       const dispatch = async (topic: Topic, input: WorkEvent, by: string): Promise<WorkOp> => {
         const op: WorkOp = { ...input, by, at: Date.now() };
         if (op.resource === undefined) {
@@ -1651,11 +1661,11 @@ export default function worksPlugin(home: Home): Plugin {
           return `好：${opLine(op, works)}`;
         },
       }));
-      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
-      ctx.hook('topic.records', () => [
+      ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
+      ctx.when('works', (works) => works.registerTopicRecords([
         { name: 'works.json', about: '主题产物、外链与文件保留配置' },
         { name: 'works.jsonl', about: '主题产物与文件操作记录' },
-      ]);
+      ]));
 
       // ── for the overview, topic context and memory ────────────────────────
       const groupsForAsync = async (topic: Topic) => {
@@ -1696,7 +1706,7 @@ export default function worksPlugin(home: Home): Plugin {
           when: '成员查看主题说明或进入主题首轮时，按需用 works.list 查明细',
         }),
       });
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         event: 'resource.changed' as const,
         topics(sourceId?: string) {
           const sources = sourceId ? [sourceId] : topics.list().filter((topic) => ownList(topic).length).map((topic) => topic.id);

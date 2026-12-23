@@ -4,7 +4,7 @@ import {
   address, errorText, HttpError, log, newId, object, OWNER_ID, Phase, sendUserFile, visibleInTurn, visibleTo,
 } from 'hostlet/sdk';
 import type {
-  Answered, Card, CardAnswer, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
+  Answered, Card, CardAnswer, CardRefresher, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
 } from 'hostlet/sdk';
 
 /** How a card is answered: what its kind says before the first dot. */
@@ -368,6 +368,7 @@ const cardsPlugin: Plugin = {
       return signed(put(message, { ...card, signs }), signature);
     };
 
+    const refreshers = new Set<{ refresh: CardRefresher }>();
     const cards: Cards = {
       send({ topicId, from, card, to = [OWNER_ID], replyTo, fromThread, inbox }) {
         if (!to.length || !to.every(isPerson)) throw new Error('卡是发给人的');
@@ -464,6 +465,11 @@ const cardsPlugin: Plugin = {
         if (message.status === 'processing') return message.parts.filter(pendingAsk).map((part) => ({ ...message, to: part.to!, parts: [part] }));
         return cardOf(message)?.state === 'pending' ? [message] : [];
       }),
+      onRefresh(refresh) {
+        const entry = { refresh };
+        refreshers.add(entry);
+        return () => void refreshers.delete(entry);
+      },
     };
     ctx.provide('cards', cards);
 
@@ -652,7 +658,7 @@ const cardsPlugin: Plugin = {
         }
         const message = answer.ask === undefined ? cards.get(id) : undefined;
         const card = cardOf(message);
-        if (message && (card?.to ?? message.to).includes(OWNER_ID) && card?.state === 'pending') await ctx.runtime.serial('cards.refresh', message);
+        if (message && (card?.to ?? message.to).includes(OWNER_ID) && card?.state === 'pending') for (const { refresh } of [...refreshers]) await refresh(message);
         return cards.answer(id, OWNER_ID, answer);
       },
       text: (message: Message) => {

@@ -12,7 +12,7 @@ import type { Message, Topic } from '../core/types.ts';
 import type { Ctx, Disposer } from '../runtime/runtime.ts';
 import { Phase } from './hooks.ts';
 import type {
-  MemoryDoc, MemoryKind, MemoryNote, MemoryRead, MemorySearchFilters, MemorySearchResult,
+  MemoryDoc, MemoryKind, MemoryNote, MemoryRead, MemorySearchFilters, MemorySearchResult, MemorySource,
 } from './contracts.ts';
 import {
   isMemoryArtifact as artifact, isMemoryArtifactDir as artifactDir, isMemoryDocumentFile as documentFile,
@@ -48,6 +48,8 @@ export interface MemoryCorpus {
   searchExact(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>>;
   counts(): Record<MemoryKind, number>;
   readonly pagesPending: boolean;
+  /** Pages a plugin contributes, bound to its change event while the registration lasts. */
+  registerSource(plugin: string, source: MemorySource): Disposer;
   close(): Promise<void>;
 }
 
@@ -238,7 +240,7 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
         });
       }
     }
-    for (const { plugin: owner, value: source } of await ctx.runtime.serialBy('memory.sources', {}, plugin)) {
+    for (const { plugin: owner, source } of [...sources].filter((entry) => !plugin || entry.plugin === plugin)) {
       for (const item of await source.docs(topic.id)) {
         const text = item.text.trim();
         if (!text) continue;
@@ -362,7 +364,7 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
 
   async function reconcile(engine: MemoryCorpusTarget, force = false): Promise<boolean> {
     reportedConflicts.clear();
-    await bindSources();
+    reconciling = true;
     const next = new Catalogue();
     const rebuilt = force || engine.needsRebuild();
     if (rebuilt) {
@@ -506,44 +508,47 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
       if (topic) await refresh(engine, topic, 'pages', plugin);
     }
   };
-  const listeners = new Map<string, Disposer[]>();
-  const scoped = new Set<string>();
-  async function bindSources(name?: string): Promise<Set<string>> {
-    const affected = new Set(Array.from(known.linked.get('plugin:' + name) ?? [], (page) => page.topicId));
-    if (name) {
+  // Pages come from registered sources. Once the first reconcile has begun, a source that comes or goes
+  // refreshes only its own plugin's pages; before that, the reconcile reads every source there is.
+  const sources = new Set<{ plugin: string; source: MemorySource; off?: Disposer }>();
+  let reconciling = false;
+  const changedSources = new Set<string>();
+  const sourcesChanged = (plugin: string) => {
+    if (!reconciling) return;
+    if (!changedSources.size) submit(async (engine) => {
+      const names = [...changedSources];
+      changedSources.clear();
       reportedConflicts.clear();
-      for (const release of listeners.get(name) ?? []) await release();
-      listeners.delete(name);
-      scoped.delete(name);
-    }
-    const bound = new Set(listeners.keys());
-    for (const { plugin, value: source } of await ctx.runtime.serialBy('memory.sources', {}, name)) {
-      if (source.topics) {
-        scoped.add(plugin);
-        if (name) for (const id of source.topics()) affected.add(id);
+      for (const name of names) {
+        // Where its pages were, and where they can be now: what it scopes, or every topic when it does not say.
+        const ids = new Set(Array.from(known.linked.get('plugin:' + name) ?? [], (page) => page.topicId));
+        for (const { plugin, source } of sources) {
+          if (plugin !== name) continue;
+          for (const id of source.topics ? source.topics() : topics.list().map((topic) => topic.id)) ids.add(id);
+        }
+        await refreshPages(engine, ids, name);
       }
-      if (!source.event || bound.has(plugin)) continue;
-      const subscriptions = listeners.get(plugin) ?? [];
-      subscriptions.push(ctx.on(source.event, (payload) => {
+    });
+    changedSources.add(plugin);
+  };
+  function registerSource(plugin: string, source: MemorySource): Disposer {
+    const { event } = source;
+    const entry = {
+      plugin, source,
+      ...(event ? { off: ctx.on(event, (payload) => {
         const change = payload as { topicIds: string[] } | { topicId: string };
         const ids = 'topicIds' in change ? change.topicIds : source.topics ? source.topics(change.topicId) : [change.topicId];
         submit((engine) => refreshPages(engine, ids, plugin));
-      }));
-      listeners.set(plugin, subscriptions);
-    }
-    return affected;
+      }) } : {}),
+    };
+    sources.add(entry);
+    sourcesChanged(plugin);
+    return async () => {
+      if (!sources.delete(entry)) return;
+      await entry.off?.();
+      sourcesChanged(plugin);
+    };
   }
-  ctx.on('plugin.changed', ({ name, kind }) => {
-    if (kind === 'configured') return;
-    const contributes = ctx.runtime.hasHook('memory.sources', name);
-    if (!contributes && !listeners.has(name) && !scoped.has(name) && !known.linked.has('plugin:' + name)) return;
-    submit(async (engine) => {
-      const affected = await bindSources(name);
-      // A provider with no scope can have gained content anywhere. Read only that provider.
-      const ids = !scoped.has(name) && ctx.runtime.hasHook('memory.sources', name) ? topics.list().map((topic) => topic.id) : affected;
-      await refreshPages(engine, ids, name);
-    });
-  });
   const sourceChanged = (id: string, topicId: string) => submit(async (engine) => {
     await syncMessage(engine, id, topicId);
     const affected = new Map<string, Set<string>>();
@@ -827,10 +832,10 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
   }
 
   return {
-    reconcile, flushPages, noteDoc, read, searchExact,
+    reconcile, flushPages, noteDoc, read, searchExact, registerSource,
     async close() {
-      for (const subscriptions of listeners.values()) for (const release of subscriptions) await release();
-      listeners.clear();
+      for (const { off } of sources) await off?.();
+      sources.clear();
     },
     direct(query: string, opts: MemorySearchFilters) {
       const pages = known.linked.get('item:' + query);

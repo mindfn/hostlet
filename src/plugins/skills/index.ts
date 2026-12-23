@@ -122,12 +122,11 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     group: '给成员的工具',
     async start(ctx) {
       const { sender } = ctx.get('members').register(ctx, { name: 'Skill', handle: 'skills', icon: 'layers', color: { primary: '#8e62a2' } });
-      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const instances = ctx.get('instances');
       // A topic's own skills, its source choices and each client's skill folder (`.claude/skills` → `.claude`) are records, not leftovers.
-      ctx.hook('topic.records', () => {
+      ctx.when('works', (works) => works.registerTopicRecords(() => {
         const clientDirs = new Map<string, string[]>();
         for (const { name, adapter } of instances.adapters()) {
           if (!adapter.skillsDir) continue;
@@ -148,8 +147,19 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             about: `${labels.join(' / ')} 客户端 Skill 目录`,
           })),
         ];
-      });
+      }));
       const changed = (change: SkillChange) => ctx.runtime.emit('skills.changed', change);
+      // Plugins' own skill folders, each kept with the plugin that registered it and dropped when it stops.
+      const pluginDirs = new Set<SkillDirectory>();
+      const registerDir = (dir: SkillDirectory) => {
+        pluginDirs.add(dir);
+        if (ctx.runtime.ready) changed({ kind: 'sources' });
+        return () => { if (pluginDirs.delete(dir) && ctx.runtime.ready) changed({ kind: 'sources' }); };
+      };
+      ctx.provide('skills', { registerDir: (dir) => registerDir({ dir }) }, ({ name, title }) => ({
+        registerDir: (dir) => registerDir({ dir, plugin: name, pluginTitle: title }),
+      }));
+      ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
       // Whoever says the Skills changed (this plugin, or a plugin that brings its own), what topics can do changed too.
       ctx.on('skills.changed', () => ctx.runtime.emit('topic.capsChanged', {}));
       const disabledSkills = () => (ext.config.get('disabled') as string[] | undefined) ?? [];
@@ -162,14 +172,11 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       mkdirSync(home.path('skills'), { recursive: true });
       // Where a topic's skills are: its own folder first, then each topic above it, then the data directory's, then what plugins bring.
-      const dirs = async (topicId?: string): Promise<SkillDirectory[]> => {
-        const provided = await ctx.runtime.serialBy('skills.dirs', {});
-        return [
-          ...(topicId ? topics.path(topicId).reverse().map((topic) => ({ dir: join(topic.dir, 'skills'), topicId: topic.id })) : []),
-          { dir: home.path('skills') },
-          ...provided.map(({ plugin, title, value }) => ({ dir: value, plugin, pluginTitle: title })),
-        ];
-      };
+      const dirs = async (topicId?: string): Promise<SkillDirectory[]> => [
+        ...(topicId ? topics.path(topicId).reverse().map((topic) => ({ dir: join(topic.dir, 'skills'), topicId: topic.id })) : []),
+        { dir: home.path('skills') },
+        ...pluginDirs,
+      ];
       /** A topic's own and those above it are on unless a topic says otherwise; the others follow the global switch. */
       const scanDirectories = (locations: SkillDirectory[]) => {
         const off = new Set(disabledSkills());

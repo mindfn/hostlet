@@ -357,7 +357,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
       }
     }
   });
-  ctx.hook('host.ready', schedule);
+  ctx.onReady(schedule);
   ctx.on('topic.purged', ({ topicIds }) => {
     const ids = JSON.stringify(topicIds);
     db.prepare('DELETE FROM a2a_blocked_handoffs WHERE source_topic IN (SELECT value FROM json_each(?)) OR destination IN (SELECT value FROM json_each(?))').run(ids, ids);

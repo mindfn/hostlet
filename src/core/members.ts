@@ -181,10 +181,6 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     members: Members;
   }
-  interface Hooks {
-    /** Options a plugin adds to a member's form, kept with the member's other options (a threshold of its own, say). */
-    'member.options': [{ adapter: string }, ConfigField[]];
-  }
   interface Events {
     'members.changed': { id: string; removed?: boolean; previousKey?: string };
   }
@@ -503,7 +499,7 @@ export function membersPlugin(home: Home): Plugin {
         ctx.runtime.emit('members.changed', { id, removed: true });
       },
     };
-    ctx.hook('address.labels', ({ addresses }) => {
+    ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
       const labels: Record<string, string> = Object.create(null);
       for (const href of addresses) {
         const match = /^member[-/]([^/?]+)$/.exec(href);
@@ -512,7 +508,7 @@ export function membersPlugin(home: Home): Plugin {
         if (member?.name) labels[href] = member.name;
       }
       return labels;
-    });
+    }));
     /* Options are the member's non-sensitive client settings and echo as stored; secrets go through key or env. */
     const projectSavedMember = (member: MemberProfile, includeEnv: boolean): MemberProfile & { envKeys?: string[] } => {
       const { env, ...rest } = member;

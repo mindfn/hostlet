@@ -58,7 +58,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
     group: '成员',
     icon: 'chart',
     start(ctx) {
-      ctx.hook('topic.records', () => ({ name: 'data', about: '模型与客户端画像数据目录' }));   // profiles live in their topic's data/
+      ctx.when('works', (works) => works.registerTopicRecords({ name: 'data', about: '模型与客户端画像数据目录' }));   // profiles live in their topic's data/
       const a2a = ctx.get('a2a');
       const entry = ctx.get('entry');
       const members = ctx.get('members');
@@ -442,9 +442,9 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         ctx.effect(() => clearInterval(timer));
       }
 
-      // Register skill and memory.sources.
-      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
-      ctx.hook('memory.sources', () => ({
+      // Register skill and memory source.
+      ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
+      ctx.when('memory.sources', (sources) => sources.register({
         event: 'profiles.changed' as const,
         topics: () => [pluginTopic.id],
         docs(topicId: string) {

@@ -293,10 +293,10 @@ test('adapter options cache per credential, deduplicate in-flight probes, skip e
   const probePlugin: sdk.Plugin = {
     name: 'fixture-options-cache',
     start(ctx) {
-      ctx.hook('key.resolve', ({ id }) => {
+      ctx.implement('key-provider', { prefix: 'acct_', resolve(id) {
         if (id === 'acct_a') return { adapter: 'cache-probe', env: { ACCOUNT: 'alpha' } };
         if (id === 'acct_b') return { adapter: 'cache-probe', env: { ACCOUNT: 'beta' } };
-      });
+      } });
       ctx.implement('adapter', { name: 'cache-probe', adapter: {
         title: 'Cache Probe',
         protocols: ['openai'],
@@ -394,9 +394,9 @@ test('concurrent cold reads for two different accounts share the same adapter ca
   const probePlugin: sdk.Plugin = {
     name: 'fixture-options-concurrent-cold',
     start(ctx) {
-      ctx.hook('key.resolve', ({ id }) => {
+      ctx.implement('key-provider', { prefix: 'cold_', resolve(id) {
         if (id === 'cold_a' || id === 'cold_b') return { adapter: 'cold-probe', env: { ACCOUNT: id } };
-      });
+      } });
       ctx.implement('adapter', { name: 'cold-probe', adapter: {
         title: 'Cold Probe',
         account: { env: (dir) => ({ ACCOUNT: dir }), methods: [{ id: 'login', name: 'Login', login: ['true'] }] },

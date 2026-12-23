@@ -672,8 +672,7 @@ export function createReviewSource(opts: { checkOnly?: boolean } = {}): SourceMo
       ctx.on('review.revoked', () => scheduleSync());
       // Follow the review service rather than a plugin name: resync when it appears or its provider restarts.
       if (!opts.checkOnly) ctx.when('review', () => ctx.when('models', () => {
-        if (ctx.runtime.ready) scheduleSync();
-        else ctx.hook('host.ready', () => { scheduleSync(); });
+        ctx.onReady(scheduleSync);
       }));
 
       return () => { active = false; };

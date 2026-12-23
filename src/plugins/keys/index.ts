@@ -243,7 +243,7 @@ export default function keysPlugin(home: Home): Plugin {
         }
         return { adapter: item.adapter, env };
       }
-      ctx.hook('key.resolve', ({ id }) => resolveCredential(id));
+      ctx.implement('key-provider', { resolve: resolveCredential });
       const quota = keysQuota(ctx, home, resolveCredential);
 
       // Storage: what each account directory holds and what of it its client says may go. Only directories under

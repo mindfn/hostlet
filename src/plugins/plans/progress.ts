@@ -1507,8 +1507,7 @@ export function watchPlanProgress(
   };
   ctx.on('host.stopping', stop);
   ctx.effect(stop);
-  if (ctx.runtime.ready) markAll();
-  else ctx.hook('host.ready', markAll);
+  ctx.onReady(markAll);
 
   return {
     flush(now = Date.now()) {

@@ -178,7 +178,7 @@ test('section sources own their signals, source messages and exact item addresse
   const provider: Plugin = {
     name: 'fixture-sections',
     start(ctx) {
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         event: 'fixture.sections.changed' as const,
         topics: () => [place],
         docs(topicId) {
@@ -241,8 +241,8 @@ test('enabling an unscoped section provider discovers its existing content witho
   writeFileSync(join(directory, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['unscoped'] }));
   let place = '', reads = 0;
   const t = await testHost(directory, [
-    { name: 'unscoped', start(ctx) { ctx.hook('memory.sources', () => ({ docs: (topicId) => topicId === place ? [{ id: 'plain', title: 'Plain', text: 'PlainVega' }] : [] })); } },
-    { name: 'unrelated-sections', start(ctx) { ctx.hook('memory.sources', () => ({ docs: () => { reads++; return []; } })); } },
+    { name: 'unscoped', start(ctx) { ctx.when('memory.sources', (sources) => sources.register({ docs: (topicId) => topicId === place ? [{ id: 'plain', title: 'Plain', text: 'PlainVega' }] : [] })); } },
+    { name: 'unrelated-sections', start(ctx) { ctx.when('memory.sources', (sources) => sources.register({ docs: () => { reads++; return []; } })); } },
   ]);
   test.after(() => t.close());
   place = t.topics.create({ title: 'Unscoped' }).id;
@@ -428,7 +428,7 @@ test('memory anchors use provider row anchors and skip unrelated pages and openi
   const provider: Plugin = {
     name: 'fixture-row-anchors',
     start(ctx) {
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         docs: (topicId) => topicId !== place ? [] : [
           {
             id: 'rows', title: 'Rows', text: 'row_mech open_mech 验收 row_mech',
@@ -891,7 +891,7 @@ test('switching back reconciles old cards, deletions, direct file writes and not
   const gatePlugin: Plugin = {
     name: 'test-memory-gate',
     start(ctx) {
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         async docs(topicId) {
           const gate = pause;
           if (gate?.topicId === topicId) {
@@ -1701,7 +1701,7 @@ test('ctx.on supports early unsubscribe with owner tracking and provider reload 
     start(ctx) {
       const off = ctx.on('plans.changed', () => { calls++; });
       off();
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         event: 'plans.changed' as const,
         docs(topicId) {
           reads++;
@@ -1770,7 +1770,7 @@ test('page ID conflicts are reported and isolated', async (test) => {
   await t.host.runtime.load({
     name: 'page-alpha',
     start(ctx) {
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         docs: () => [{ id: 'shared', title: 'Alpha Shared', text: 'alpha_owner_token', updatedAt: 1000 }],
       }));
     },
@@ -1778,7 +1778,7 @@ test('page ID conflicts are reported and isolated', async (test) => {
   await t.host.runtime.load({
     name: 'page-beta',
     start(ctx) {
-      ctx.hook('memory.sources', () => ({
+      ctx.when('memory.sources', (sources) => sources.register({
         docs: () => [
           { id: 'shared', title: 'Beta Conflict', text: 'beta_conflict_token', updatedAt: 2000 },
           { id: 'summary', title: 'Reserved Summary', text: 'beta_summary_clash', updatedAt: 2000 },
@@ -1990,7 +1990,7 @@ test('a rejected page cannot overwrite or impersonate the original provider on r
     await rt.load({
       name,
       start(ctx) {
-        ctx.hook('memory.sources', () => ({
+        ctx.when('memory.sources', (sources) => sources.register({
           event: 'plans.changed' as const,
           docs: () => [{ id: 'collision', title: 'Collision', text: name === 'first' ? 'cinnamonsource' : 'vanillashadow', updatedAt: 1 }],
         }));

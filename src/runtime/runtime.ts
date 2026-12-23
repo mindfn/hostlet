@@ -14,7 +14,7 @@ export type Measurement = <T>(attributes: SpanAttributes, run: () => T, tracepar
 export interface Services { spans: Span; measurements: Readonly<Partial<Record<string, Measurement>>> }
 /** Observed events: name → payload. Listeners cannot change the outcome. */
 export interface Events {
-  /** All initial host.ready callbacks have settled. */
+  /** Every initial `onReady` callback has settled. */
   'host.started': Record<string, never>;
   /** One boot snapshot, including packages which failed before start. */
   'plugins.settled': { failed: { name: string; error: string }[] };
@@ -29,12 +29,6 @@ export interface CapabilityEntry<K extends keyof Capabilities & string = keyof C
   readonly plugin: string;
   readonly value: Capabilities[K];
 }
-/** Serial hooks: name → [input, what one listener may return]. Used for horizontal extension points and `host.ready`. */
-export interface Hooks {
-  /** The initial plugins and their hooks have all been restored. */
-  'host.ready': [Record<string, never>, void];
-}
-
 /** Pipeline lifecycle phases: phase name → mutable Context type. Executed serially with `await`. */
 export interface PipelinePhases {}
 /** Event lifecycle phases: phase name → Context type. Dispatched synchronously in order; Promises are error-isolated and never awaited. */
@@ -99,6 +93,8 @@ export interface PluginInfo {
 /** Who asked for a service. `live` stays true while the plugin run that asked is still on (false once it stops or reloads). */
 export interface ServiceCaller {
   name: string;
+  /** What people call the plugin: its title, else its name. */
+  title: string;
   core: boolean;
   live: () => boolean;
 }
@@ -192,18 +188,17 @@ export class Ctx {
   on<K extends keyof Events & string>(event: K, fn: (payload: Events[K]) => unknown): Disposer;
   on(event: string, fn: (payload: unknown) => unknown): Disposer;
   on(event: string, fn: (payload: any) => unknown): Disposer {
-    const off = this.runtime._listen(event, fn as (payload: unknown) => unknown, this.entry);
-    const scope = binding.getStore();
-    const dispose: Disposer = () => {
-      off();
-      if (scope?.owner === this) scope.effects.delete(dispose);
-      else {
-        const at = this.entry.disposers.indexOf(dispose);
-        if (at >= 0) this.entry.disposers.splice(at, 1);
-      }
-    };
-    this.effect(dispose);
-    return dispose;
+    return this.track(this.runtime._listen(event, fn as (payload: unknown) => unknown, this.entry));
+  }
+
+  /**
+   * Run once the host has started and the initial plugins are restored. Until then each callback is bounded by the
+   * start timeout, and a plugin whose callback fails is switched off so a standby can take over its unique capability
+   * groups. Afterwards it runs once this plugin's start is done (at once, outside a start).
+   */
+  onReady(fn: () => unknown): Disposer {
+    if (!this.active) return () => {};
+    return this.track(this.runtime._onReady(fn, this.entry, this));
   }
 
   /** Declare a lifecycle phase owned by this core module or plugin. */
@@ -216,7 +211,11 @@ export class Ctx {
   /** Register a unified lifecycle hook. Automatically withdrawn on plugin unload, disable, or reload. */
   use<P extends LifecyclePhase>(hook: LifecycleHook<P>): Disposer {
     if (!this.active) throw new Error(`plugin no longer active: ${this.name}`);
-    const off = this.runtime._use(hook, this.entry);
+    return this.track(this.runtime._use(hook, this.entry));
+  }
+
+  /** Tracks a registration the plugin may also undo early: undone once, either way. */
+  private track(off: () => void): Disposer {
     const scope = binding.getStore();
     const dispose: Disposer = () => {
       off();
@@ -228,15 +227,6 @@ export class Ctx {
     };
     this.effect(dispose);
     return dispose;
-  }
-
-  hook<K extends keyof Hooks & string>(
-    name: K,
-    fn: (input: HookIn<K>) => HookOut<K> | undefined | Promise<HookOut<K> | undefined>,
-    options?: { order: number },
-  ): void {
-    // Metadata belongs to the registration, even when two plugins reuse the same function.
-    this.effect(this.runtime._listen(`hook:${name}`, (payload) => fn(payload as HookIn<K>), this.entry, options?.order));
   }
 
   /** Register an implementation for a declared capability group. Automatically withdrawn on unload or disable. */
@@ -267,9 +257,6 @@ export class Ctx {
   }
 }
 
-type HookIn<K extends keyof Hooks> = Hooks[K] extends [infer I, unknown] ? I : never;
-type HookOut<K extends keyof Hooks> = Hooks[K] extends [unknown, infer O] ? O : never;
-
 export class Runtime {
   startTimeoutMs = 30_000;
   private started = false;
@@ -280,8 +267,10 @@ export class Runtime {
   private readonly capabilityGuards = new Map<string, ((value: unknown, plugin: string) => void)[]>();
   private capabilityGroups: Readonly<Record<string, CapabilityGroup>> = CAPABILITY_GROUPS;
   private readonly listeners = new Map<string, ((payload: unknown) => unknown)[]>();
-  private readonly hookOwners = new WeakMap<(payload: unknown) => unknown, Entry>();
-  private readonly hookOrder = new WeakMap<(payload: unknown) => unknown, number>();
+  private readonly listenerOwners = new WeakMap<(payload: unknown) => unknown, Entry>();
+  /** `onReady` callbacks waiting for the next startup round, or, once the host has settled, for their plugin's start to finish. */
+  private readonly readyQueue: { fn: () => unknown; owner: Entry; ctx: Ctx }[] = [];
+  private settled = false;
   private readonly phases = new Map<string, PhaseInfo>();
   private readonly phaseHooks = new Map<string, { hook: LifecycleHook<any>; owner: Entry; seq: number }[]>();
   private phaseRegSeq = 0;
@@ -300,26 +289,23 @@ export class Runtime {
   async finishStart(recover?: (failed: ReadonlySet<string>) => Promise<ReadonlySet<string>>): Promise<void> {
     if (this.started) return;
     this.started = true;
-    let failed = await this.runReady();
-    // Only newly activated standbys need their own ready hooks. Never replay healthy plugins.
-    while (failed.size && recover) {
-      const activated = await recover(failed);
-      if (!activated.size) break;
-      failed = await this.runReady(activated);
+    // Each callback runs once. Standbys started for a failed provider queue their own, and the next round runs them.
+    for (;;) {
+      const failed = await this.runReady();
+      if (failed.size && recover) await recover(failed);
+      if (!this.readyQueue.length) break;
     }
+    this.settled = true;
     this.emit('host.started', {});
   }
 
-  private async runReady(only?: ReadonlySet<string>) {
+  private async runReady() {
     const failed = new Set<string>();
-    await Promise.all([...(this.listeners.get('hook:host.ready') ?? [])].map(async (fn) => {
-      const entry = this.hookOwners.get(fn);
-      if (!entry || (only && !only.has(entry.plugin.name))) return;
-      const ctx = entry.ctx;
-      if (!ctx) return;
+    await Promise.all(this.readyQueue.splice(0).map(async ({ fn, owner: entry, ctx }) => {
+      if (entry.ctx !== ctx) return;
       try {
         await this.bounded('host.ready', () =>
-          this.span('hook.dispatch', { hook: 'host.ready', plugin: ctx.name }, () => fn({})));
+          this.span('hook.dispatch', { hook: 'host.ready', plugin: ctx.name }, fn));
       } catch (error) {
         if (entry.plugin.core) this.onError(`host.ready in ${ctx.name}`, error);
         else if (entry.ctx === ctx) {
@@ -481,48 +467,12 @@ export class Runtime {
   emit<K extends keyof Events & string>(event: K, payload: Events[K]): void {
     for (const fn of [...(this.listeners.get(event) ?? [])]) {
       try {
-        const result = this.span('event.dispatch', { event, plugin: this.hookOwners.get(fn)?.plugin.name ?? 'host' }, () => fn(payload));
+        const result = this.span('event.dispatch', { event, plugin: this.listenerOwners.get(fn)?.plugin.name ?? 'host' }, () => fn(payload));
         if (result instanceof Promise) void result.catch((error) => this.onError(`listener of ${event}`, error));
       } catch (error) {
         this.onError(`listener of ${event}`, error);
       }
     }
-  }
-
-  /** Run a hook's listeners in order and collect what they returned. */
-  async serial<K extends keyof Hooks & string>(name: K, input: HookIn<K>): Promise<HookOut<K>[]> {
-    return (await this.serialBy(name, input)).map((x) => x.value);
-  }
-
-  /** Whether any listener, or one owned by the given plugin, currently contributes. */
-  hasHook(name: keyof Hooks & string, plugin?: string): boolean {
-    return (this.listeners.get('hook:' + name) ?? []).some((fn) => plugin === undefined || this.hookOwners.get(fn)?.plugin.name === plugin);
-  }
-
-  private hookListeners(name: string) {
-    return [...(this.listeners.get(`hook:${name}`) ?? [])];
-  }
-
-  /** The same, with the plugin each answer came from. A named read visits only that contributor. */
-  async serialBy<K extends keyof Hooks & string>(
-    name: K,
-    input: HookIn<K>,
-    plugin?: string,
-    opts?: { isolate?: boolean },
-  ): Promise<{ plugin: string; title: string; value: HookOut<K> }[]> {
-    const out: { plugin: string; title: string; value: HookOut<K> }[] = [];
-    for (const fn of this.hookListeners(name)) {
-      const owner = this.hookOwners.get(fn)?.plugin;
-      if (plugin !== undefined && owner?.name !== plugin) continue;
-      try {
-        const result = (await this.span('hook.dispatch', { hook: name, plugin: owner?.name ?? 'host' }, () => fn(input))) as HookOut<K> | undefined;
-        if (result !== undefined) out.push({ plugin: owner?.name ?? '', title: owner?.title ?? owner?.name ?? '', value: result });
-      } catch (error) {
-        if (!opts?.isolate) throw error;
-        this.onError(`hook ${name} in ${owner?.name ?? 'host'}`, error);
-      }
-    }
-    return out;
   }
 
   private sortedPhaseHooks(phase: string) {
@@ -658,7 +608,8 @@ export class Runtime {
     if (!found.view) return found.value as Services[K];
     const ctx = caller.ctx;
     const live = () => caller.ctx === ctx && (caller.state === 'starting' || caller.state === 'started');
-    return found.view({ name: caller.plugin.name, core: caller.plugin.core ?? false, live }) as Services[K];
+    const { name: plugin, title = plugin, core = false } = caller.plugin;
+    return found.view({ name: plugin, title, core, live }) as Services[K];
   }
 
   _provide(name: string, value: unknown, owner: Entry, view?: (caller: ServiceCaller) => unknown): Disposer {
@@ -690,18 +641,42 @@ export class Runtime {
     for (const watch of [...(this.watches.get(name) ?? [])]) watch.attach();
   }
 
-  _listen(key: string, fn: (payload: unknown) => unknown, owner?: Entry, order?: number): Disposer {
-    if (owner) this.hookOwners.set(fn, owner);
-    if (order !== undefined) this.hookOrder.set(fn, order);
+  _listen(key: string, fn: (payload: unknown) => unknown, owner?: Entry): Disposer {
+    if (owner) this.listenerOwners.set(fn, owner);
     const list = this.listeners.get(key) ?? [];
     list.push(fn);
     this.listeners.set(key, list);
     return () => {
       const at = list.indexOf(fn);
       if (at >= 0) list.splice(at, 1);
-      if (owner) this.hookOwners.delete(fn);
-      if (order !== undefined) this.hookOrder.delete(fn);
+      if (owner) this.listenerOwners.delete(fn);
     };
+  }
+
+  /**
+   * Before the host settles, the startup rounds run it. Afterwards a plugin still starting runs it once its own start
+   * is done and what it provides is published (as at boot, when the others have registered with it); otherwise now.
+   */
+  _onReady(fn: () => unknown, owner: Entry, ctx: Ctx): () => void {
+    const record = { fn, owner, ctx };
+    if (this.settled && !(owner.state === 'starting' && owner.ctx === ctx)) {
+      this.readyNow(record);
+      return () => {};
+    }
+    this.readyQueue.push(record);
+    return () => {
+      const at = this.readyQueue.indexOf(record);
+      if (at >= 0) this.readyQueue.splice(at, 1);
+    };
+  }
+
+  private readyNow({ fn, ctx }: { fn: () => unknown; ctx: Ctx }) {
+    try {
+      const result = fn();
+      if (result instanceof Promise) void result.catch((error) => this.onError(`ready in ${ctx.name}`, error));
+    } catch (error) {
+      this.onError(`ready in ${ctx.name}`, error);
+    }
   }
 
   private async bounded(phase: string, run: () => unknown): Promise<void> {
@@ -724,6 +699,12 @@ export class Runtime {
       if (entry.ctx !== ctx) return;
       entry.state = 'started';
       for (const name of [...entry.provides]) this.publish(name);
+      if (this.settled) {
+        for (const record of this.readyQueue.filter((one) => one.ctx === ctx)) {
+          this.readyQueue.splice(this.readyQueue.indexOf(record), 1);
+          this.readyNow(record);
+        }
+      }
     } catch (error) {
       await this.fail(entry, ctx, 'start', error);
     }

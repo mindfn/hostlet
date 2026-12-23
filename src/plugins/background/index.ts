@@ -86,7 +86,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
     group: '给成员的工具',
     icon: 'bolt',
     async start(ctx) {
-      ctx.hook('topic.records', () => ({ name: 'background.jsonl', about: '主题后台任务与托管服务记录' }));
+      ctx.when('works', (works) => works.registerTopicRecords({ name: 'background.jsonl', about: '主题后台任务与托管服务记录' }));
       // Every client may have background tools of its own; what they start belongs to that client, not to the topic.
       const backgroundSessionHint = (lang: Lang) => lang === 'en'
         ? '- Run long commands with job_start; the topic is told when they end. Background tasks of your client itself may be ended by a restart, and their results do not come back to the topic.'
@@ -862,14 +862,14 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         },
         text: () => '已停止。',
       }));
-      ctx.hook('restart.busy', () => [...jobs.values()].filter(({ service, watch }) => !service && !watch).map((job) => {
+      ctx.when('restart', (restart) => restart.registerBusy(() => [...jobs.values()].filter(({ service, watch }) => !service && !watch).map((job) => {
         const { id, topicId, memberId, command } = job;
         const targetMid = jobChatTarget(job);
         const base = targetMid ? address.message(topicId, targetMid) : address.topic(topicId);
         const topic = addressLink(`${base}?job=${encodeURIComponent(id)}`, topics.get(topicId)?.title ?? topicId);
         const member = (members.get(memberId)?.name ?? memberId).replace(/\s+/g, ' ');
         return `后台任务 · ${member} · ${topic} · \`${commandSummary(command)}\``;
-      }));
+      })));
       ctx.effect(() => {
         active = false;
         const affected = new Map<string, string[]>();
@@ -902,7 +902,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           await Promise.all([...openJobs.values()].filter(({ jobId }) => !jobs.has(jobId)).map(reconcile));
         };
         if (ctx.runtime.ready) await restore();
-        else ctx.hook('host.ready', restore);
+        else ctx.onReady(restore);
       }
     },
   };

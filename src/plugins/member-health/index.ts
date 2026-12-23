@@ -792,8 +792,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           }
         }
       };
-      if (ctx.runtime.ready) refresh();
-      else ctx.hook('host.ready', refresh);
+      ctx.onReady(refresh);
     },
   };
 }

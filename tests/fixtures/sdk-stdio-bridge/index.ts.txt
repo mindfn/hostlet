@@ -150,8 +150,8 @@ export default {
     ctx.when('console', (ui) => ui.register(ctx.name, fragment));
     for (const contribution of manifest.contributions) {
       if (contribution.type === 'skill') {
-        const skills = dirname(fileURLToPath(new URL(contribution.path, directory)));
-        ctx.hook('skills.dirs', () => skills);
+        const dir = dirname(fileURLToPath(new URL(contribution.path, directory)));
+        ctx.when('skills', (skills) => skills.registerDir(dir));
       } else {
         const { name, description, inputSchema, action } = contribution;
         ctx.when('tools', (tools) => tools.register(ctx.name, {

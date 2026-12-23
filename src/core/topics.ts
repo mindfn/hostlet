@@ -1088,7 +1088,7 @@ export function topicsPlugin(home: Home): Plugin {
           return topic;
         },
       });
-      ctx.hook('address.labels', ({ addresses }) => {
+      ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
         const labels: Record<string, string> = Object.create(null);
         for (const href of addresses) {
           const match = /^chat-([^/?]+)$/.exec(href);
@@ -1098,7 +1098,7 @@ export function topicsPlugin(home: Home): Plugin {
           labels[href] = topic.title;
         }
         return labels;
-      });
+      }));
       ctx.provide('topics', topics);
       topicOps(ctx);
     },

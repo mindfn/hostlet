@@ -973,7 +973,7 @@ test('startup recovery leaves an interrupted turn claimable through the last hos
   const slowRestore: Plugin = {
     name: 'test-slow-restore',
     start(ctx) {
-      ctx.hook('host.ready', async () => {
+      ctx.onReady(async () => {
         // Model an asynchronous restore lasting longer than the catch-up delay.
         await new Promise((resolve) => setTimeout(resolve, 2100));
         const turns = ctx.get('a2a').claimInterrupted([{ topicId, memberId: ann.id, turnId }], () => ({

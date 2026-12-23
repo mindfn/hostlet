@@ -319,7 +319,7 @@ test('an account without a stored method uses the client\'s only method, and sta
   const login = await fetch(`${h.host.url}/api/keys/account_two1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(login.status, 409);
   assert.match(await login.text(), /请选择登录方式/);
-  await assert.rejects(() => h.host.runtime.serial('key.resolve', { id: 'account_two1' }), /请选择登录方式/);
+  await assert.rejects(() => h.host.runtime.get('instances').resolveKey('account_two1'), /请选择登录方式/);
 });
 
 test('an account whose client cannot initialize its directory is not reported created', async (t) => {

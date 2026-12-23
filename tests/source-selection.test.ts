@@ -313,7 +313,7 @@ test('Skill ignores are scoped to the upstream directory version for both overri
   writeFileSync(readme, 'First appendix');
   const packaged: Plugin = {
     name: 'fixture-pack', title: '发行包',
-    start(ctx) { ctx.hook('skills.dirs', () => shipped); },
+    start(ctx) { ctx.when('skills', (skills) => skills.registerDir(shipped)); },
   };
   let t = await testHost(home, [packaged]);
   const canonical = t.topics.create({ title: 'Topic-owned override' });
@@ -451,7 +451,7 @@ test('waiting Skill source cards are restored at startup and stay in sync with s
   const upstream = join(shipped, name);
   const packaged: Plugin = {
     name: 'late-pack', title: '测试上游',
-    start(ctx) { ctx.hook('skills.dirs', () => shipped); },
+    start(ctx) { ctx.when('skills', (skills) => skills.registerDir(shipped)); },
   };
   writeSkill(upstream, name, 'Upstream first version');
   let t = await testHost(home, [packaged]);
@@ -925,6 +925,7 @@ function sourceChoiceFixture(read: (topic: Topic) => unknown) {
   let answering: ((arg: { message: Message; card: Card; answer: { picked: string[] } }) => Promise<{ ok: boolean; text?: string }>) | undefined;
   let answeringListener: ((arg: { message: Message; accept: (consume: typeof answering) => void }) => void) | undefined;
   const cards = {
+    onRefresh: () => () => undefined,
     pending: () => sent.filter((message) => question(message).state === 'pending'),
     send: ({ card }: { card: Record<string, unknown> }) => {
       const message = { id: `card-${sent.length + 1}`, topicId: topic.id, from: { kind: 'member', id: 'test' }, parts: [{ type: 'card', rev: 0, state: 'pending', ...card }] } as Message;
@@ -946,7 +947,7 @@ function sourceChoiceFixture(read: (topic: Topic) => unknown) {
     runtime: { ready: true, onError: () => undefined },
     get: () => ({ get: () => topic }),
     when: (name: string, use?: (value: typeof cards) => unknown) => name === 'cards' ? (use ? use(cards) : cards) : undefined,
-    hook: () => undefined,
+    onReady: (fn: () => unknown) => { void fn(); return () => undefined; },
     on: (event: string, listener: (arg: { message: Message; accept: (consume: typeof answering) => void }) => void) => {
       if (event === 'card.answering') answeringListener = listener;
     },

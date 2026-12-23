@@ -142,8 +142,13 @@ export interface ConsoleFragment {
   documentTools?: { module: string; actions: string[]; references?: string[] };
   replaces?: Record<string, { use: string; props: string[] }>;
 }
+/** A short plain-text label for each requested address the reader can see. */
+export type AddressLabelResolver = (input: { addresses: ReadonlySet<string>; memberId: string }) =>
+  Record<string, string> | undefined | Promise<Record<string, string> | undefined>;
 export interface ConsoleRegistry {
   register(plugin: string, fragment: ConsoleFragment): Disposer;
+  /** Name the addresses this module or plugin owns wherever a console shows them. */
+  registerLabels(resolve: AddressLabelResolver): Disposer;
 }
 
 /** Exit summary reported when a plugin-started CommandTerminal finishes. */
@@ -270,7 +275,12 @@ export interface Cards {
   get(id: string): Message | undefined;
   /** The cards that wait for their answer. */
   pending(filter?: { topicId?: string; from?: Sender }): Message[];
+  /** A sender may refresh a waiting card against current data before the owner's answer is recorded. */
+  onRefresh(refresh: CardRefresher): Disposer;
 }
+
+/** Sees every waiting card the owner is about to answer; it refreshes only the ones its sender sent. */
+export type CardRefresher = (message: Message) => void | Promise<void>;
 
 export type Consumer = (answered: Answered) => CardResult | void | Promise<CardResult | void>;
 /** The source plugin validates the private submission before the public answer is committed. */
@@ -317,10 +327,6 @@ declare module '../runtime/runtime.ts' {
     'card.closed': { message: Message; card: Card; note?: string };
     'approval.requested': ApprovalRequestedEvent;
     'approval.settled': ApprovalSettledEvent;
-  }
-  interface Hooks {
-    /** A sender may refresh a waiting card against current data before its answer is recorded. */
-    'cards.refresh': [Message, void];
   }
 }
 
@@ -483,28 +489,41 @@ export interface SystemTopicRecord {
   about?: string;
 }
 
+/** Where plugins bring their own skills. */
+export interface SkillsRegistry {
+  /** A plugin's own skills: the directory they are in (by convention `skills/` in the plugin's folder), one folder a skill. */
+  registerDir(dir: string): Disposer;
+}
+
+/** Names at a topic's root that a plugin writes and keeps (`works.json`, `.claude`): storage cleanup never treats them as `other`. */
+export type TopicRecords = string | TopicRecordDecl | readonly (string | TopicRecordDecl)[];
+
 declare module '../runtime/runtime.ts' {
+  interface Services {
+    skills: SkillsRegistry;
+  }
   interface Events {
     'skills.changed': SkillChange;
-  }
-  interface Hooks {
-    /** A plugin's own skills: the directory they are in (by convention `skills/` in the plugin's folder), one folder a skill. */
-    'skills.dirs': [Record<string, never>, string];
-    /** Names at a topic's root that a plugin writes and keeps (`works.json`, `.claude`): storage cleanup never treats them as `other`. */
-    'topic.records': [Record<string, never>, string | TopicRecordDecl | readonly (string | TopicRecordDecl)[]];
   }
 }
 
 // Host and restart progress.
+/** One line per piece of work a plugin would lose if the host stopped now. */
+export type RestartBusyCheck = () => string | string[] | undefined | Promise<string | string[] | undefined>;
+
+export interface RestartService {
+  /** Asked each time a restart waits for work to finish. */
+  registerBusy(check: RestartBusyCheck): Disposer;
+  /** Whether a restart is queued, and whether code on disk still needs one to take effect: the provider owns both. */
+  pending(): { queued: boolean; coreChanged: boolean };
+}
+
 declare module '../runtime/runtime.ts' {
+  interface Services {
+    restart: RestartService;
+  }
   interface Events {
     'restart.changed': RestartStatus;
-  }
-  interface Hooks {
-    /** The provider owns the queue and decides whether disk changes still require a host restart. */
-    'host.restart_pending': [Record<string, never>, { queued: boolean; coreChanged: boolean }];
-    /** One line per piece of work a plugin would lose if the host stopped now. */
-    'restart.busy': [Record<string, never>, string | string[] | undefined];
   }
 }
 
@@ -579,10 +598,12 @@ export interface ContextMark {
   note: string;
 }
 
+/** Optional threshold mark shown on a member's execution context gauge; the first one given is shown. */
+export type ContextMarkProvider = (member: Member) => ContextMark | undefined | Promise<ContextMark | undefined>;
+
 declare module '../runtime/runtime.ts' {
-  interface Hooks {
-    /** Optional threshold mark shown on a member's execution context gauge. */
-    'member.contextMark': [{ member: Member }, ContextMark | undefined];
+  interface Services {
+    sessions: { registerContextMark(mark: ContextMarkProvider): Disposer };
   }
 }
 
@@ -927,6 +948,8 @@ declare module '../runtime/runtime.ts' {
     };
     works: {
       list(topic: Topic): Work[];
+      /** Declare names this module or plugin keeps at topic roots; a function is read again each time cleanup looks. */
+      registerTopicRecords(records: TopicRecords | (() => TopicRecords)): Disposer;
       links(prefix: string): { topicId: string; url: string }[];
       link(topic: Topic, input: { title: string; url: string }, by: string): void;
       register(receiver: WorkReceiver): () => void;
@@ -1210,12 +1233,15 @@ export interface MemorySource {
   docs(topicId: string): MemorySourceDoc[] | Promise<MemorySourceDoc[]>;
 }
 
+/** Where plugins contribute pages to the active memory implementation; it moves with whichever one is active. */
+export interface MemorySourcesRegistry {
+  register(source: MemorySource): Disposer;
+}
+
 declare module '../runtime/runtime.ts' {
-  interface Hooks {
-    'memory.sources': [Record<string, never>, MemorySource];
-  }
   interface Services {
     notes: NotesService;
+    'memory.sources': MemorySourcesRegistry;
   }
   interface Events {
     'note.changed': { note: MemoryNote };

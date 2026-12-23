@@ -52,7 +52,7 @@ const annotations: Plugin = {
   about: '在产物和项目文件的选区上与成员共同补充，在主题中回看批注。',
   group: '主题页',
   start(ctx) {
-    ctx.hook('topic.records', () => ({ name: 'annotations.json', about: '产物与文件的批注记录' }));
+    ctx.when('works', (works) => works.registerTopicRecords({ name: 'annotations.json', about: '产物与文件的批注记录' }));
     const works = () => {
       const service = ctx.when('works');
       if (!service) throw new HttpError(409, '请先启用素材插件');

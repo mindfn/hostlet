@@ -7,7 +7,7 @@ import { relativeFile } from './resource.ts';
 
 /** The topic folders with a meaning of their own. Anything else at the topic root nobody declared is `other`. */
 const folders = ['artifacts', 'attachments', 'tmp'] as const;
-/** Topic-root entries the host itself writes; plugins add theirs through the `topic.records` hook. */
+/** Topic-root entries the host itself writes; plugins add theirs through `works.registerTopicRecords`. */
 export const coreRecordEntries: readonly SystemTopicRecord[] = [
   { name: 'topic.json', owner: 'core', about: '主题元信息与目录引用' },
   { name: 'channel.jsonl', owner: 'core', about: '主题频道消息记录' },

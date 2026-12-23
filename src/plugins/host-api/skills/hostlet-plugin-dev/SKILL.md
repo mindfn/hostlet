@@ -61,11 +61,11 @@ ctx.use({
 });
 ```
 
-所有生命周期阶段统一按 `(order ?? 0, pluginId, regSeq)` 排序；管线阶段（`mode: 'pipeline'`）按序 `await` 修改共享 Context（如 `sessionCtx.systemPrompt`、`turnCtx.input`），事件阶段（`mode: 'event'`）同步派发、不等待异步 Promise（`turn.ended` 提供冻结只读 `systemPromptParts`/`inputParts` 与同步 `followUp(text)`）。纯频道/业务事件继续用 `ctx.on`；横向扩展查询（如 `skills.dirs`）仍用对应扩展入口。
+所有生命周期阶段统一按 `(order ?? 0, pluginId, regSeq)` 排序；管线阶段（`mode: 'pipeline'`）按序 `await` 修改共享 Context（如 `sessionCtx.systemPrompt`、`turnCtx.input`），事件阶段（`mode: 'event'`）同步派发、不等待异步 Promise（`turn.ended` 提供冻结只读 `systemPromptParts`/`inputParts` 与同步 `followUp(text)`）。纯频道/业务事件继续用 `ctx.on`；横向扩展登记到归属服务（如 `ctx.when('skills', (s) => s.registerDir(dir))`、`ctx.when('works', (w) => w.registerTopicRecords(...))`），启动后才做的恢复用 `ctx.onReady(fn)`（宿主已启动时立即执行）。
 
 ## 随包交付使用 Skill
 
-给插件使用者的 Skill 放在包内 `skills/<name>/SKILL.md`，借 `ctx.hook('skills.dirs', () => join(ext.dir, 'skills'))` 提供目录。使用 Skill 从人的请求写起，说明先查什么、怎样推导参数、调用后如何读回结果。先读当前主题和它的引用仓库。例如处理 fork 的上游 PR，先核对当前工作树的 `origin` 与 `upstream`，从实际 PR 所在的远端确定仓库和编号，再按操作声明填参数。只在缺少会改变目标或权限范围的信息时追问。可参考宿主内置的 `signal-sources` Skill（通过 `skill_read` 查看）。
+给插件使用者的 Skill 放在包内 `skills/<name>/SKILL.md`，借 `ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')))` 提供目录。使用 Skill 从人的请求写起，说明先查什么、怎样推导参数、调用后如何读回结果。先读当前主题和它的引用仓库。例如处理 fork 的上游 PR，先核对当前工作树的 `origin` 与 `upstream`，从实际 PR 所在的远端确定仓库和编号，再按操作声明填参数。只在缺少会改变目标或权限范围的信息时追问。可参考宿主内置的 `signal-sources` Skill（通过 `skill_read` 查看）。
 
 ## 包目录与持久目录
 

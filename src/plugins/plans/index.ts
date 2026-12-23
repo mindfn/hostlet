@@ -207,7 +207,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
   about: '记录待做和当轮接下的改动，保留出处、承接主题与交付回执。各主题的规划可一起查看和安排。',
   group: '给成员的工具',
   start(ctx) {
-    ctx.hook('topic.records', () => ({ name: 'plans.json', about: '主题规划条目与验收状态' }));
+    ctx.when('works', (works) => works.registerTopicRecords({ name: 'plans.json', about: '主题规划条目与验收状态' }));
     const { sender } = ctx.get('members').register(ctx, { name: '规划', handle: 'plans', icon: 'bookmark', color: { primary: '#3b7caf' } });
     const topics = ctx.get('topics');
     const members = ctx.get('members');
@@ -764,7 +764,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         });
       },
     });
-    ctx.hook('address.labels', ({ addresses }) => {
+    ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
       const prefix = address.page('plans') + '/';
       const labels: Record<string, string> = {};
       let matched = false;
@@ -775,7 +775,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (found) labels[href] = found.plan.title;
       }
       return matched ? labels : undefined;
-    });
+    }));
     const find = (id: unknown) => {
       const found = ledger.get(String(id));
       if (!found) throw new HttpError(404, `没有这条规划：${String(id)}`);
@@ -1414,7 +1414,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       replace(home, plan, { ...plan, trail: [...plan.trail, { what: 'acceptanceAsked', by: sender.id, at: sent.createdAt, where }] });
     };
     let reading = Promise.resolve();
-    ctx.hook('cards.refresh', async (message) => {
+    ctx.when('cards', (service) => service.onRefresh(async (message) => {
       const card = acceptancePart(message);
       if (!fromPlans(message) || !card) return;
       await reading;
@@ -1425,7 +1425,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const located = cardPlan(card);
       if (located && acceptancePlace(located.plan) === address.message(message.topicId, message.id)) syncAcceptanceCard(located.topic, located.plan);
       else cards.close(message.id, '这张卡已经不再对应当前验收');
-    });
+    }));
     ctx.on('card.answering', ({ message, accept }) => {
       if (fromPlans(message) && acceptancePart(message)) accept(useAcceptanceAnswer);
     });
@@ -2401,7 +2401,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         when: '成员查看主题说明或进入主题首轮时；② 只在首轮（已了结规划明细按需用 plan_list(closed: true) 查）',
       }),
     });
-    ctx.hook('memory.sources', () => ({
+    ctx.when('memory.sources', (sources) => sources.register({
       event: 'plans.changed' as const,
       topics: () => ledger.allPlaces(),
       docs(topicId: string) {
@@ -2477,10 +2477,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         void startReady();
       }
     });
-    ctx.on('key.changed', () => {
+    // A credential changed, or a credential store came or went: a quota read since then is stale for the handoff.
+    const credentialsStale = () => {
       credentials++;
       autoQuotaWait.clear();
+    };
+    // Only a credential that appeared can make a waiting plan startable; a store that went (also at shutdown) cannot.
+    const credentialsChanged = () => {
+      credentialsStale();
       if (!hostHome.checkOnly) void startReady();
+    };
+    ctx.on('key.changed', credentialsChanged);
+    // At boot the stores register before anything is dispatched; only a store that comes or goes later changes a decision.
+    ctx.on('capability.changed', ({ group, kind }) => {
+      if (group !== 'key-provider' || !ctx.runtime.ready) return;
+      if (kind === 'added') credentialsChanged();
+      else credentialsStale();
     });
     ctx.on('topic.updated', ({ tree, trashChanged }) => {
       if (!tree?.archiveDelta && !trashChanged?.length) return;
@@ -2813,7 +2825,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             const key = members.get(turn.memberId)?.key;
             if (key) {
               try {
-                await ctx.runtime.serial('key.resolve', { id: key });
+                await ctx.get('instances').resolveKey(key);
               } catch {
                 holdAuto(id, { reason: 'credential', member: turn.memberId });
                 continue;
@@ -2906,8 +2918,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         });
         return reading;
       };
-      if (ctx.runtime.ready) refresh();
-      else ctx.hook('host.ready', () => refresh());
+      ctx.onReady(() => refresh());
       ctx.on('plugin.changed', (event) => refresh(event));
     }
     if (!hostHome.checkOnly && receipts().length) setTimeout(() => void startReady(), 0).unref();
@@ -3215,8 +3226,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       });
       ctx.on('host.stopping', stopExternalChecks);
       ctx.effect(stopExternalChecks);
-      if (ctx.runtime.ready) scheduleExternalChecks();
-      else ctx.hook('host.ready', () => scheduleExternalChecks());
+      ctx.onReady(scheduleExternalChecks);
     }
   },
 });

@@ -1,3 +1,4 @@
 pluginId: keys
+implements: [key-provider]
 foundation: true
 console: console/

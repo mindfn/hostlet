@@ -91,10 +91,10 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
   group: '主题页',
   icon: 'inbox',
   start(ctx) {
-    ctx.hook('topic.records', () => [
+    ctx.when('works', (works) => works.registerTopicRecords([
       { name: 'signals.json', about: '主题信号源订阅配置' },
       { name: 'signals', about: '信号精读稿与发布者原件' },
-    ]);
+    ]));
     const topics = ctx.get('topics'), members = ctx.get('members');
     const entry = ctx.get('entry'), a2a = ctx.get('a2a'), push = ctx.get('push');
     const notices = ctx.get('notices');
@@ -113,7 +113,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
     const ownerId = () => members.people()[0]!.id;
     const defaultMember = () => String(ext.config.get('defaultMember') ?? '');
     ctx.effect(entry.group('signals', '按主题分组的信号源与收到的讯息'));
-    ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+    ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
 
     const active = (topic?: Topic) => !!topic && topic.deletedAt === null && topic.archivedAt === null;
     const need = (id: string, writable = false): Topic => {

@@ -1,7 +1,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { HttpError, log, object, OWNER_ID, Phase, requireTopic } from 'hostlet/sdk';
-import type { ClientSession, Plugin } from 'hostlet/sdk';
+import type { ClientSession, ContextMarkProvider, Member, Plugin } from 'hostlet/sdk';
 import { topicParticipants } from './participants.ts';
 
 /**
@@ -27,13 +27,28 @@ export const sessionsPlugin: Plugin = {
     const topics = ctx.get('topics');
     const messages = ctx.get('messages');
     const entry = ctx.get('entry');
+    const contextMarks = new Set<{ mark: ContextMarkProvider }>();
+    ctx.provide('sessions', {
+      registerContextMark(mark) {
+        const registered = { mark };
+        contextMarks.add(registered);
+        return () => void contextMarks.delete(registered);
+      },
+    });
+    const contextMarkOf = async (member: Member) => {
+      for (const { mark } of [...contextMarks]) {
+        const found = await mark(member);
+        if (found) return found;
+      }
+      return undefined;
+    };
     /** A topic's participants as one member sees them: a failed turn whose reply that member cannot see shows no error. */
     const participantsAs = (topicId: string, viewerId: string) => {
       const history = messages.forMember(viewerId);
       return Promise.all(topicParticipants(ctx.runtime, topicId, viewerId).map(async (participant) => {
         const last = participant.lastTurn;
         const member = members.get(participant.memberId);
-        const contextMark = member ? (await ctx.runtime.serial('member.contextMark', { member })).find(Boolean) : undefined;
+        const contextMark = member ? await contextMarkOf(member) : undefined;
         return {
           ...participant,
           ...(last?.error && !history.get(last.replyId, { includeDeleted: true }) ? { lastTurn: { ...last, error: null } } : {}),

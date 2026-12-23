@@ -514,8 +514,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         } else if (candidates.size) background(check());
         if (saved.items.length || saved.candidates?.length || saved.outage) persistPending();
       };
-      if (ctx.runtime.ready) restore();
-      else ctx.hook('host.ready', restore);
+      ctx.onReady(restore);
     },
   };
 }

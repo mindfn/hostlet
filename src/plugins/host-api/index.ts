@@ -343,7 +343,7 @@ export default function hostApiPlugin(home: Home): Plugin {
     });
 
     // Skills that ship with the host interface (host-ops, hostlet-plugin-dev, host-self-sense) and go with it.
-    ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+    ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
   },
   };
 }

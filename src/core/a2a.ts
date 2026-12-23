@@ -151,7 +151,7 @@ export const a2aPlugin: Plugin = {
       markSeen: delivery.markSeen,
       defer: delivery.defer,
     };
-    ctx.hook('topic.records', () => ({ name: TRACE_DIR, about: '成员回合执行轨迹' }));
+    ctx.when('works', (works) => works.registerTopicRecords({ name: TRACE_DIR, about: '成员回合执行轨迹' }));
     ctx.phase(Phase.TURN_INIT, { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30, mode: 'pipeline' });
     ctx.phase(Phase.TURN_DISPATCHED, { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40, mode: 'event' });
     ctx.phase(Phase.TURN_ENDED, { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默完成的回合同样带回复消息和执行记录。', order: 50, mode: 'event' });
