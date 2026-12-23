@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Lang, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, requestTopic, resolveDeliveryPlace, sharedVisibility, topicAudience, watchPlanProgress, type EscalationAction, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, requestTopic, resolveDeliveryPlace, sharedVisibility, topicAudience, watchPlanProgress, type EscalationAction, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { PatrolStore } from './patrol.ts';
 import { migratePlansV2OnStart } from './migrate.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
@@ -55,8 +55,8 @@ interface Dispatch {
   parent?: string;
   member?: string;
 }
-/** Why an automatic start waits: the member's quota, its slots, an account issue, an unavailable member or a failed try. */
-type AutoHold = { reason: 'quota' | 'busy' | 'memberIssue' | 'unavailable' | 'retry' | 'credential'; member?: string; until?: number };
+/** Why an automatic start waits: the member's quota, its slots, an unavailable member, a failed try or unavailable credentials. */
+type AutoHold = { reason: 'quota' | 'busy' | 'unavailable' | 'retry' | 'credential'; member?: string; until?: number };
 type AutoTurn = { home: Topic; plan: Plan; memberId: string; rule: 'ready' | 'due'; quotaPercent: number };
 type StartOptions = { topic?: string; title?: string; member?: string; parent?: string };
 type DocumentSource = { resource: string; section?: string };
@@ -173,10 +173,10 @@ const planFields = {
   }, ['kind', 'reason']),
   autoHold: {
     ...object({
-      reason: { type: 'string', enum: ['quota', 'busy', 'memberIssue', 'unavailable', 'retry', 'credential'] },
+      reason: { type: 'string', enum: ['quota', 'busy', 'unavailable', 'retry', 'credential'] },
       member: stringValue, until: numberValue,
     }, ['reason']),
-    description: '自动开工条件已满足但暂缓：quota 额度受限、busy 成员在做条数已满、memberIssue 成员账号或服务商异常、unavailable 成员不可用、retry 上次交办失败后退避、credential 凭据暂不可用；until 是下次复查时间',
+    description: '自动开工条件已满足但暂缓：quota 额度受限、busy 成员在做条数已满、unavailable 成员不可用、retry 上次交办失败后退避、credential 凭据暂不可用；until 是下次复查时间',
   },
   summary: { type: 'boolean', description: '列表摘要视图标记：精简经过并省去详细正文，展开或编辑时按单条接口读取全文' },
 } satisfies Record<string, Schema>;
@@ -750,18 +750,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const { plan } = found;
         const assignment = plan.trail.findLast((step) => step.what === 'started' && step.where)?.where;
         return { ...plan.from, ...(assignment ? { assignment } : {}) };
-      },
-      affectedWork(turn, reply) {
-        const history = messages.forMember(OWNER_ID);
-        const getMessage = (id: string) => history.get(id, { includeDeleted: true });
-        return ledger.forTopic(turn.topicId).flatMap(({ topic: home, plan }) => {
-          if (home.archivedAt !== null || plan.at !== turn.topicId || assigneeOf(plan) !== turn.memberId) return [];
-          const { since, related, unanchored } = assignmentContext(plan, turn.memberId, getMessage);
-          if (turn.endedAt === null || turn.endedAt < since || (!related(reply.id) && !related(reply.thread) && !related(reply.replyTo)
-            && !(turn.trace?.read ?? reply.read).some(related) && !unanchored(turn.startedAt, turn.memberId))) return [];
-          const sourceMessageId = sourceId(plan.from);
-          return [{ id: plan.id, title: plan.title, ...(sourceMessageId ? { sourceMessageId } : {}) }];
-        });
       },
     });
     ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
@@ -2215,13 +2203,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (seededCheck) seedExternalCheck(seededCheck.id, seededCheck.seq, seededCheck.delayMs);
         replace(home, plan, next, target);
         if (wakeReturnedAssignee) wakeAssigneeOnReturn(next, step.by, why);
-        if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(next)
-          && a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
-          try {
-            quietly(() => a2a.send({ topicId: plan.at!, from: sender, targets: [previousAssignee], requireRecipient: true,
-              content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(assigneeOf(next) ?? OWNER_ID)}继续跟进。${where ? link('新的交办', where) : ''}` }));
-          } catch (error) {
-            ctx.runtime.onError('plans reassignment notice ' + plan.id, error);
+        if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(next)) {
+          // If the previous assignment message is still sitting on a failed attempt of the old assignee, settle only
+          // that assignment message so retries do not re-deliver a plan that has moved on.
+          const prevWhere = plan.trail.findLast((step) => step.what === 'started' && step.where)?.where;
+          const [prevTopic, prevMsgId] = prevWhere?.replace(/^chat-/, '').split('/') ?? [];
+          if (prevTopic === plan.at && prevMsgId) {
+            const failed = a2a.failedAttempt(plan.at, previousAssignee, prevMsgId);
+            if (failed) a2a.settleFailed(plan.at, previousAssignee, failed.id, [prevMsgId]);
+          }
+          if (a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
+            try {
+              quietly(() => a2a.send({ topicId: plan.at!, from: sender, targets: [previousAssignee], requireRecipient: true,
+                content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(assigneeOf(next) ?? OWNER_ID)}继续跟进。${where ? link('新的交办', where) : ''}` }));
+            } catch (error) {
+              ctx.runtime.onError('plans reassignment notice ' + plan.id, error);
+            }
           }
         }
         if (checkWaitQuota) syncWaitingReset(checkWaitQuota.id, checkWaitQuota.on, checkWaitQuota.since);
@@ -2525,7 +2522,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         autoFailed.delete(plan.id);   // its hour is up and the scheduler has looked at it
       }
       if (!member || member.kind !== 'agent' || !member.enabled) return { hold: { reason: 'unavailable', ...(memberId ? { member: memberId } : {}) } };
-      if ((ctx.when('memberHealth')?.status(member.id, OWNER_ID).state ?? 'ok') !== 'ok') return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
       const open = ledger.openEntries();
       const working = open.filter((item) => !planArchived(topics, item.topic, item.plan)
@@ -2593,11 +2589,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     }
     const deliveryFor = (plan: Plan, memberId: string) => {
       if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
-      const health = ctx.when('memberHealth');
-      if (!health || health.status(memberId, OWNER_ID).state === 'ok') {
-        const resolved = resolveDeliveryPlace(ctx.runtime, plan, memberId, isMemberWaiting(plan.waiting) && plan.waiting.on === memberId ? 'wait' : 'escalate');
-        return resolved.place ? resolved : undefined;
-      }
+      const resolved = resolveDeliveryPlace(ctx.runtime, plan, memberId, isMemberWaiting(plan.waiting) && plan.waiting.on === memberId ? 'wait' : 'escalate');
+      return resolved.place ? resolved : undefined;
     };
     const deliveryPlace = (plan: Plan, memberId: string) => deliveryFor(plan, memberId)?.place;
     const blockedWaits = blockedPlanWaits(ctx, everywhere);

@@ -24,7 +24,8 @@ export interface ConfigurationStep {
   id: string;
   label: string;
   render: 'button' | 'polling';
-  resultRender?: 'img' | 'text' | 'status' | 'terminal';
+  /** Built-in renderer ('img' | 'text' | 'status') or any custom result kind declared via ConsoleFragment.results. */
+  resultRender?: string;
   action: OperationRef;
   next?: string;
   rollback?: string;

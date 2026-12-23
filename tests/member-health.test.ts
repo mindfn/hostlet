@@ -194,7 +194,8 @@ test('member cards, the real plan board and batch handoff share the settled atte
   const secondCard = healthCard(t, ann, second.replyId)!;
   assert.equal(firstCard.open, `chat-${a.id}/${first.replyId}`);
   assert.equal(secondCard.open, `chat-${b.id}/${second.replyId}`);
-  assert.match(firstCard.text, /Plan topic.*Assigned work/s);
+  assert.match(firstCard.text, /Plan topic/);
+  assert.doesNotMatch(firstCard.text, /Assigned work/, 'member-health notices stay decoupled from plans');
   assert.match(secondCard.text, /Conversation topic/);
   assert.equal(annCards.some((card) => /Hidden from the owner/.test(card.text)), false);
   assert.match(healthCard(t, third)!.text, /Local fixture model unavailable/);
@@ -227,7 +228,8 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.equal(healthCard(t, ann, first.replyId)?.id, firstCard.id);
   assert.equal(healthCard(t, ann, second.replyId)?.id, secondCard.id);
   await api(t, 'POST', '/api/plugins/member-health/reload');
-  assert.match(healthCard(t, ann, first.replyId)!.text, /Assigned work/);
+  assert.match(healthCard(t, ann, first.replyId)!.text, /Plan topic/);
+  assert.doesNotMatch(healthCard(t, ann, first.replyId)!.text, /Assigned work/);
   const request = {
     attempts: [
       ...(actionBody(healthCard(t, ann, first.replyId)!, 1).attempts as unknown[]),
@@ -238,7 +240,11 @@ test('member cards, the real plan board and batch handoff share the settled atte
   const handed = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', workPath(ann) + '/handoff', request);
   assert.deepEqual(handed.handed, [first.replyId, second.replyId]);
   assert.deepEqual(handed.skipped, []);
-  assert.equal((await board()).assignee, pat.id);
+  // member-health does not mutate plans directly; it sends a handoff on the original floor instead.
+  assert.equal((await board()).assignee, ann.id);
+  const sentA = t.messages.page(a.id).find((message) => message.from.id === 'member-health' && message.to.includes(pat.id))!;
+  assert.ok(sentA, 'plan-originated failure is handed off via an ordinary floor message');
+  assert.match(sentA.content, /请核对原楼，接手剩余工作/);
   const sent = t.messages.page(b.id).find((message) => message.content.includes('请核对原楼，接手剩余工作') && message.to.includes(pat.id))!;
   assert.ok(sent);
   assert.doesNotMatch(sent.content, /未完成/);
@@ -562,7 +568,8 @@ test('handoff with pause hands ordinary work, pauses valid remaining plans, and 
   const planPause = t.messages.page(planTopic.id).find((message) => message.from.id === 'member-health' && message.content.includes('Ann 已暂停'))!;
   assert.ok(planPause);
   assert.deepEqual(planPause.to, [next.id]);
-  assert.match(planPause.content, new RegExp(`plans/${plan.id}`));
+  assert.match(planPause.content, /原楼的任务/);
+  assert.doesNotMatch(planPause.content, new RegExp(`plans/${plan.id}`), 'pause handoff does not embed plan metadata');
   assert.deepEqual(t.messages.page(inviteTopic.id).filter((message) => message.from.id === 'member-health'), []);
   assert.equal(t.a2a.turns(inviteTopic.id, { memberId: bob.id }).length, 1);
 });
@@ -602,7 +609,7 @@ test('handoff with pause leaves no pause message on handed work and routes the r
   assert.equal(pauseMessage.thread, null);
   assert.equal(pauseMessage.threadable, false);
   assert.ok(pauseMessage.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${remainingTopic.id}/${remainingFloor.id}`));
-  assert.match(pauseMessage.content, /plan_set/);
+  assert.doesNotMatch(pauseMessage.content, /plan_set/);
   // An explicit reply always follows the selected notice.
   const followUp = t.a2a.send({ topicId: remainingTopic.id, from: { kind: 'member', id: next.id }, content: '我来接手', replyTo: pauseMessage.id }).message;
   assert.equal(followUp.thread, pauseMessage.id);
@@ -747,7 +754,7 @@ test('pause fallback uses the replacement global default when the paused member 
   await until(() => t.a2a.turns(topic.id, { memberId: x.id })[0]?.status === 'completed', 'the replacement global default to take the turn');
 });
 
-test('a member health issue blocks the member\'s other idle plans, suppresses repeat nudges and holds auto-start', async (ctx) => {
+test('a member health issue stays isolated from unrelated idle plans and does not block auto-start', async (ctx) => {
   const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
   ctx.after(() => t.close());
   await noProbes(t);
@@ -761,11 +768,11 @@ test('a member health issue blocks the member\'s other idle plans, suppresses re
   const planB = await api<Plan>(t, 'POST', '/api/topics/' + topicB.id + '/plans', { title: 'Idle plan', message: sourceB.id });
   await api(t, 'POST', '/api/plans/' + planB.id + '/start', { topic: topicB.id, member: ann.id });
   await failure(t, topicB, ann);
-  // Also fail privately so visibility filtering on memberIssue can be verified.
+  // Also fail privately so visibility filtering on memberHealth.status can be verified.
   say(t, secret, ann, { visibility: [ann.id] });
   await failure(t, secret, ann);
 
-  // Create a third plan on a separate topic where Ann has never run a turn, then trigger an account failure in topicA.
+  // Create a third plan on a separate topic where Ann has never run a turn, then trigger a failure in topicA.
   const topicC = t.topics.create({ title: 'Third topic' });
   t.a2a.hold(true);
   const sourceC = t.messages.publish({ topicId: topicC.id, from: owner, content: 'Third task' });
@@ -777,41 +784,29 @@ test('a member health issue blocks the member\'s other idle plans, suppresses re
   await failure(t, topicA, ann);
   assert.equal(t.a2a.turns(topicC.id, { memberId: ann.id }).length, 0, 'topicC itself has no turns from Ann');
 
-  const queued = await api<Plan>(t, 'POST', '/api/topics/' + topicB.id + '/plans', {
-    title: 'Queued auto-start', message: sourceB.id, when: '2020-01-01T00:00',
-    dispatch: { mode: 'existing', topic: topicB.id, member: ann.id },
-  });
-  await new Promise((resolve) => setTimeout(resolve, 150));
-
   const health = t.host.runtime.get('memberHealth');
   assert.equal(health.status(ann.id, owner.id).state, 'failed');
   assert.equal(health.status(ann.id, excluded.id).failures[0]?.topicId, topicA.id);
 
   const board = await api<(Plan & { state: string; reminder?: string })[]>(t, 'GET', '/api/plans');
+  const entryB = board.find((entry) => entry.id === planB.id)!;
   const entryC = board.find((entry) => entry.id === planC.id)!;
-  assert.equal(entryC.activity?.kind, 'blocked');
-  assert.match(entryC.activity?.detail ?? '', /rate limit/);
+  // planB failed on its own turn so plans marks it blocked natively; planC has no failed turn and is NOT falsely blocked by topicA's failure.
+  assert.equal(entryB.activity?.kind, 'blocked');
+  assert.match(entryB.activity?.detail ?? '', /rate limit/);
+  assert.equal(entryC.activity, undefined, 'unrelated idle plan in another topic is not blocked by member-health');
   assert.equal(entryC.reminder, undefined);
-  assert.equal(board.find((entry) => entry.id === queued.id)!.state, 'later', 'auto-start waits while member has an account issue');
-  assert.equal(cards(t).some(({ key }) => key === 'plans.item:' + planB.id), false, 'member health owns the alert for planB');
-  assert.equal(cards(t).some(({ key }) => key === 'plans.item:' + planC.id), false, 'member health owns the alert for planC');
 });
 
-test('manually deleting or clearing a member-health notice hides the card without resurrecting while keeping memberIssue active', async (ctx) => {
+test('manually deleting or clearing a member-health notice hides the card without resurrecting while keeping memberHealth status active', async (ctx) => {
   let t = await testHost();
   ctx.after(() => t.close());
   await noProbes(t);
   const ann = save(t, 'Ann', 'codex', 'provider');
   const bob = save(t, 'Bob', 'codex', 'account');
   const topic = t.topics.create({ title: 'Dismissal check' });
-  const source = t.messages.publish({ topicId: topic.id, from: owner, content: 'Track this failure' });
-  const plan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Blocked work', message: source.id });
-  await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: topic.id, member: ann.id });
+  say(t, topic, ann);
   const first = await failure(t, topic, ann);
-  const duePlan = await api<Plan & { state: string }>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
-    title: 'Due auto-start', message: source.id, when: '2020-01-01T00:00',
-    dispatch: { mode: 'existing', topic: topic.id, member: ann.id },
-  });
   const card = healthCard(t, ann)!;
   assert.ok(card);
 
@@ -829,19 +824,13 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.deepEqual(dismissed, [[card.id]]);
   assert.equal(healthCard(t, ann), undefined);
 
-  // Dismissing the inbox notice must NOT clear the underlying health fact or let due plans auto-start on a failing member.
+  // Dismissing the inbox notice keeps the underlying health fact active.
   assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed');
   assert.ok(t.host.runtime.get('memberHealth').status(ann.id, owner.id).failures.find((one) => one.topicId === topic.id && one.replyId === first.replyId && one.turnId === first.id),
-    'dismissing the notice keeps the failure blocking');
-  await api(t, 'PATCH', '/api/plans/' + duePlan.id, { title: 'Due auto-start edited' });
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  const boardAfterEdit = await api<(Plan & { state: string })[]>(t, 'GET', '/api/plans');
-  assert.equal(boardAfterEdit.find((entry) => entry.id === duePlan.id)?.state, 'later', 'due plan stays held while member issue remains unresolved');
-  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'no new auto-started turn after dismissing notice');
+    'dismissing the notice keeps the failure recorded in memberHealth.status');
 
-  // Subsequent topic, plan, member updates, plugin reload, and full host restart must not resurrect the dismissed notice.
+  // Subsequent topic, member updates, plugin reload, and full host restart must not resurrect the dismissed notice.
   t.topics.update(topic.id, { title: 'Dismissal check renamed' });
-  await api(t, 'PATCH', '/api/plans/' + plan.id, { title: 'Blocked work renamed' });
   t.members.save({ id: ann.id, name: ann.name, handle: ann.handle, adapter: ann.adapter, options: ann.options });
   assert.equal(healthCard(t, ann), undefined);
 
@@ -854,9 +843,6 @@ test('manually deleting or clearing a member-health notice hides the card withou
   t = await testHost(home);
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed');
-  await api(t, 'PATCH', '/api/plans/' + duePlan.id, { title: 'Due auto-start after restart' });
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal((await api<(Plan & { state: string })[]>(t, 'GET', '/api/plans')).find((entry) => entry.id === duePlan.id)?.state, 'later');
 
   // The original failed reply stays in chat; a brand-new failure produces a fresh notice showing only the new failure.
   assert.equal(t.messages.get(first.replyId)?.terminal?.status, 'failed');
@@ -875,7 +861,7 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(healthCards(t, ann).length, 0, 'group delete hides all open failures for Ann');
   assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed', 'group delete preserves member health status');
 
-  // Clear-all (DELETE /api/notices) also permanently dismisses every active member-health notice while preserving memberIssue.
+  // Clear-all (DELETE /api/notices) also permanently dismisses every active member-health notice while preserving memberHealth status.
   say(t, topic, bob);
   await failure(t, topic, bob);
   assert.ok(healthCard(t, bob));
@@ -889,7 +875,7 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(healthCard(t, bob), undefined);
 });
 
-test('handoff includes verifiable done plan state and latest visible floor receipt without asserting unfinished or auto-clearing', async (ctx) => {
+test('handoff includes latest visible floor receipt without embedding plan metadata or auto-clearing', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   await noProbes(t);
@@ -900,19 +886,15 @@ test('handoff includes verifiable done plan state and latest visible floor recei
   const floor = say(t, topic, ann, { threadable: true });
   const failed = await failure(t, topic, ann);
 
-  // Another member takes over the same floor, registers a plan on it, and closes it with a receipt.
-  const plan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
-    title: 'Fix prompt wording', message: floor.id, state: 'doing', at: topic.id,
-  });
+  // Another member replies on the same floor with a receipt.
   const receipt = t.messages.publish({
     topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: floor.id,
     content: '已合入并热载验证通过，规划已结项。',
   });
-  await api(t, 'PATCH', '/api/plans/' + plan.id, { state: 'done', where: receipt.id });
 
-  // Old failure stays pending until the owner explicitly acts (never auto-cleared from stale state).
+  // Old failure stays pending until the owner explicitly acts.
   const card = healthCard(t, ann, failed.replyId);
-  assert.ok(card, 'member-health does not auto-clear an unlinked failure when another plan closes');
+  assert.ok(card);
 
   const res = await api<{ handed: string[]; skipped: unknown[] }>(t, 'POST', workPath(ann) + '/handoff', {
     attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: bob.id,
@@ -925,14 +907,12 @@ test('handoff includes verifiable done plan state and latest visible floor recei
   assert.doesNotMatch(sent.content, /未完成/);
   assert.match(sent.content, /执行前请先复查/);
   assert.match(sent.content, new RegExp(floor.id));
-  assert.match(sent.content, new RegExp(`plans/${plan.id}`));
-  assert.match(sent.content, /已做完/);
-  assert.match(sent.content, new RegExp(`回执：\\[#${receipt.seq}\\]\\(#chat-${topic.id}/${receipt.id}\\)`));
+  assert.doesNotMatch(sent.content, /关联规划/);
   assert.match(sent.content, new RegExp(`最近可见回执：Pat \\[#${receipt.seq}\\]\\(#chat-${topic.id}/${receipt.id}\\)`));
   assert.match(sent.content, /已合入并热载验证通过/);
 });
 
-test('handoff distinguishes follow-up tasks without reliable association from floors with newer receipts', async (ctx) => {
+test('handoff distinguishes follow-up tasks without newer receipts from floors with newer receipts', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   await noProbes(t);
@@ -942,20 +922,15 @@ test('handoff distinguishes follow-up tasks without reliable association from fl
   const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Follow-up floor states' });
 
-  // An older closed plan on the floor must not be falsely attached to a brand-new follow-up task.
+  // An older reply on the floor must not be attached to a brand-new follow-up task.
   const floor = t.messages.publish({ topicId: topic.id, from: owner, content: 'Long-running thread', threadable: true });
-  const oldPlan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
-    title: 'Old finished work', message: floor.id,
-  });
-  await api(t, 'POST', '/api/plans/' + oldPlan.id + '/start', { topic: topic.id, member: pat.id });
   const oldReceipt = t.messages.publish({
     topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: floor.id,
     content: 'Old work done',
   });
-  await api(t, 'PATCH', '/api/plans/' + oldPlan.id, { state: 'done', where: oldReceipt.id });
   await new Promise((resolve) => setTimeout(resolve, 15));
 
-  // New follow-up task with no newer receipt and no associated plan -> fallback wording with floor + task link.
+  // New follow-up task with no newer receipt -> fallback wording with floor + task link.
   const followUp1 = t.a2a.send({
     topicId: topic.id, from: owner, replyTo: floor.id, content: 'New follow-up task one', targets: [ann.id],
   }).message;
@@ -970,7 +945,6 @@ test('handoff distinguishes follow-up tasks without reliable association from fl
   assert.doesNotMatch(sent1.content, /未完成/);
   assert.match(sent1.content, new RegExp(floor.id));
   assert.match(sent1.content, new RegExp(followUp1.id));
-  assert.doesNotMatch(sent1.content, new RegExp(oldPlan.id));
   assert.doesNotMatch(sent1.content, new RegExp(oldReceipt.id));
 
   // Second follow-up task where a newer completed reply arrives in the floor before handoff.
@@ -994,23 +968,21 @@ test('handoff distinguishes follow-up tasks without reliable association from fl
   assert.match(sent2.content, /第二项跟进刚刚处理完毕/);
 });
 
-test('pause handoff preserves waiting reason and verifiable plan state without asserting unfinished', async (ctx) => {
+test('pause handoff includes latest visible floor receipt without coupling to plans', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   await noProbes(t);
   const ann = save(t, 'Ann', 'codex', 'account');
   const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'Pause waiting plan' });
+  const topic = t.topics.create({ title: 'Pause handoff receipt' });
   t.config.set('settings', 'a2a.defaultMember', bob.id);
   const floor = say(t, topic, ann, { threadable: true });
   await failure(t, topic, ann);
 
-  const plan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
-    title: 'Waiting review plan', message: floor.id, state: 'doing', at: topic.id,
-  });
-  await api(t, 'PATCH', '/api/plans/' + plan.id, {
-    waiting: { on: pat.id, why: '等待 Pat 跨系列复核提交' },
+  const receipt = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: pat.id }, replyTo: floor.id,
+    content: '等待 Pat 跨系列复核提交',
   });
 
   const card = healthCard(t, ann)!;
@@ -1019,13 +991,12 @@ test('pause handoff preserves waiting reason and verifiable plan state without a
   assert.ok(pauseMsg);
   assert.doesNotMatch(pauseMsg.content, /未完成/);
   assert.match(pauseMsg.content, /执行前请先复查/);
-  assert.match(pauseMsg.content, new RegExp(`plans/${plan.id}`));
-  assert.match(pauseMsg.content, /状态：在做/);
-  assert.match(pauseMsg.content, /等 Pat：等待 Pat 跨系列复核提交/);
-  assert.match(pauseMsg.content, /plan_set/);
+  assert.match(pauseMsg.content, new RegExp(`最近可见回执：Pat \\[#${receipt.seq}\\]\\(#chat-${topic.id}/${receipt.id}\\)`));
+  assert.match(pauseMsg.content, /等待 Pat 跨系列复核提交/);
+  assert.doesNotMatch(pauseMsg.content, /关联规划|plan_set/);
 });
 
-test('public handoff never leaks restricted receipts, restricted plans, or restricted-topic receipts', async (ctx) => {
+test('public handoff never leaks restricted receipts on the same floor', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   await noProbes(t);
@@ -1033,8 +1004,6 @@ test('public handoff never leaks restricted receipts, restricted plans, or restr
   const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
   const outsider = t.members.save({ name: 'Outsider', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Public handoff visibility' });
-  const privateTopic = t.topics.create({ title: 'Private topic' });
-  t.topics.update(privateTopic.id, { members: [ann.id] });
 
   const floor = say(t, topic, ann, { threadable: true });
   const failed = await failure(t, topic, ann);
@@ -1049,40 +1018,17 @@ test('public handoff never leaks restricted receipts, restricted plans, or restr
     visibility: [owner.id, pat.id], content: 'SECRET_PAT_ONLY_RECEIPT',
   });
 
-  // Publicly anchored plan closed with a receipt inside a restricted topic.
-  const privateReceipt = t.messages.publish({
-    topicId: privateTopic.id, from: owner, content: 'PRIVATE_TOPIC_RECEIPT',
-  });
-  const pubPlan = await api<Plan>(t, 'POST', '/api/topics/' + topic.id + '/plans', {
-    title: 'Public plan private receipt', message: floor.id, state: 'doing', at: topic.id,
-  });
-  await api(t, 'PATCH', '/api/plans/' + pubPlan.id, { state: 'done', where: privateReceipt.id });
-
-  // Restricted plan owned by a restricted topic (only Ann is a member) executing in this topic must not leak.
-  const secretPlan = await api<Plan>(t, 'POST', '/api/topics/' + privateTopic.id + '/plans', {
-    title: 'SECRET_RESTRICTED_PLAN_TITLE', message: privateReceipt.id,
-  });
-  await api(t, 'POST', '/api/plans/' + secretPlan.id + '/start', { topic: topic.id, member: ann.id });
-  // Also attach a private waiting notice to verify the plan itself never leaks into the public handoff.
-  await api(t, 'PATCH', '/api/plans/' + secretPlan.id, {
-    waiting: { on: owner.id, why: 'SECRET_RESTRICTED_WAIT_REASON' }, where: privateReceipt.id,
-  });
-
   await api(t, 'POST', workPath(ann) + '/handoff', {
     attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: pat.id,
   });
   const sent = t.messages.forMember(outsider.id).page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
   assert.ok(sent, 'public handoff is visible to everyone in the topic');
   assert.equal(sent.visibility, 'all');
-  assert.match(sent.content, new RegExp(`plans/${pubPlan.id}`));
-  assert.match(sent.content, /已做完/);
-  assert.doesNotMatch(sent.content, new RegExp(privateReceipt.id));
+  assert.match(sent.content, new RegExp(floor.id));
   assert.doesNotMatch(sent.content, new RegExp(annSecretReply.id));
   assert.doesNotMatch(sent.content, /SECRET_ANN_ONLY_RECEIPT/);
   assert.doesNotMatch(sent.content, new RegExp(patSecretReply.id));
   assert.doesNotMatch(sent.content, /SECRET_PAT_ONLY_RECEIPT/);
-  assert.doesNotMatch(sent.content, new RegExp(secretPlan.id));
-  assert.doesNotMatch(sent.content, /SECRET_RESTRICTED_PLAN_TITLE/);
 });
 
 test('handoff renders English copy when host.lang is en', async (ctx) => {

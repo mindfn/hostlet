@@ -128,8 +128,9 @@ export interface ConsoleFragment {
   /**
    * Operation results of a kind (a config field's `resultRender`) this plugin shows: the console opens a dialog with
    * `view` (and `layout`) and hands it the result as `ui.dialogState().result` ({ kind, data, title, onExit }).
+   * An optional `icon` names the button icon shown on actions targeting this result kind.
    */
-  results?: Record<string, { view: string; layout?: string }>;
+  results?: Record<string, { view: string; layout?: string; icon?: string }>;
   icons?: Record<string, unknown>;
   i18n?: Record<string, unknown>;
   rows?: Record<string, unknown>;
@@ -392,12 +393,6 @@ declare module '../runtime/runtime.ts' {
 }
 
 // Plan progress.
-export interface AffectedPlan {
-  id: string;
-  title: string;
-  sourceMessageId?: string;
-}
-
 export interface PlanSource {
   message?: string;
   doc?: { resource: string; section?: string };
@@ -408,7 +403,6 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     plans: {
       source(id: string): PlanSource | undefined;
-      affectedWork(turn: TurnRecord, reply: Message): AffectedPlan[];
     };
   }
   interface Events {
@@ -424,7 +418,6 @@ export interface MemberHealthAttempt {
 export interface MemberHealthReference extends MemberHealthAttempt {
   topicId: string;
   memberId: string;
-  planned?: true;
 }
 export interface MemberHealthIssue extends MemberHealthReference {
   reason: string | null;

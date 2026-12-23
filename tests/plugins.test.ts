@@ -1140,6 +1140,37 @@ test('bundled packages share configuration, persistence and reloading with insta
   // Manifest validation rejects invalid readonly declarations at the single boundary.
   const bad = testDirectory('bad-manifest-');
   writeFileSync(join(bad, 'index.mjs'), 'export default { name: "bad", start() {} };\n');
+  // Manifest validation accepts open custom resultRender strings (aligned with ConsoleFragment.results) and rejects empty strings.
+  writeFileSync(join(bad, 'plugin.yaml'), `pluginId: custom-render
+configuration:
+  - key: val
+    kind: string
+  - key: run
+    kind: operation
+    target: [val]
+    actions:
+      - id: launch
+        label: Launch
+        render: button
+        resultRender: custom-preview
+        action: { method: custom_render.launch }
+`);
+  assert.equal(readPluginPackage(bad).manifest?.configuration?.[1]?.actions?.[0]?.resultRender, 'custom-preview');
+  writeFileSync(join(bad, 'plugin.yaml'), `pluginId: bad-render
+configuration:
+  - key: val
+    kind: string
+  - key: run
+    kind: operation
+    target: [val]
+    actions:
+      - id: launch
+        label: Launch
+        render: button
+        resultRender: ""
+        action: { method: bad_render.launch }
+`);
+  assert.throws(() => readPluginPackage(bad), /resultRender/);
   for (const [yaml, pattern] of [
     ['pluginId: bad\nconfiguration:\n  - { key: a, kind: string, readonly: true }\n', /需要声明默认值/],
     ['pluginId: bad\nconfiguration:\n  - { key: s, kind: secret, readonly: true }\n', /不能设为只读/],

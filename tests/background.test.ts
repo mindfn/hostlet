@@ -1767,10 +1767,42 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
   }
   assert.deepEqual(await jobs(t, topicA.id, true), [], 'rejected watch commands leave no job records');
 
+  // Dynamically registered topic-root records (via works.registerTopicRecords) are blocked automatically,
+  // while owner-configured storage topicWhitelist entries remain allowed.
+  const disposeCustomRecord = t.host.runtime.get('works').registerTopicRecords([
+    { name: 'custom-plugin.state.json', about: '测试插件内部状态文件' },
+    { name: 'custom-state-dir', about: '测试插件内部目录' },
+  ]);
+  try {
+    for (const cmd of [
+      'cat custom-plugin.state.json',
+      `cat ${JSON.stringify(join(topicB.dir, 'custom-plugin.state.json'))}`,
+      'ls custom-state-dir/item.json',
+      `cat ${JSON.stringify(join(t.home, 'plugins', 'any-custom-plugin', 'state.json'))}`,
+      'cat ~/.hostlet/plugins/member-health/pending.json',
+      'cat ../../plugins/custom/runtime.jsonl',
+    ]) {
+      await assert.rejects(
+        () => Promise.resolve(entry.invoke('instances.job_start', {
+          watch: true, checkEvery: 1, command: cmd,
+        }, { topicId: topicA.id, member: ann })),
+        (error: unknown) => {
+          assert.equal((error as { status?: number }).status, 400, `expected 400 for: ${cmd}`);
+          assert.match(String((error as Error).message), /不允许轮询/, cmd);
+          return true;
+        },
+      );
+    }
+  } finally {
+    disposeCustomRecord();
+  }
+
   // Guard helper allows legitimate external/ops probes, topic tmp/artifacts scripts, cd + relative paths, and jq `..`.
+  const topicRecords = await t.host.runtime.get('storage.topicResources').systemRecords();
   const guardCtx = {
     home: { root: t.home, bootstrapRoot: t.home, topicsDir: join(t.home, 'topics') },
     entryUrl: t.host.url,
+    topicRecords,
   };
   const allowedCommands = [
     'python3 -B tmp/monitor-hidden-a.py job_9741e0f4195c',
@@ -1783,6 +1815,8 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
     'python3 -c \'import json; tok=json.load(open("/Users/lang/.hostlet/secrets/mcp.json")); print(tok)\' && curl -fsS https://cannbench.com/api/jobs/1',
     'grep -q "\\[console\\] MARK" ~/.hostlet/logs/host.log',
     'test -d ~/.hostlet/data/memory-atlas && cmp -s ~/.hostlet/plugins/memory-atlas/plugin.yaml tmp/plugin.yaml',
+    'cat ~/.hostlet/plugins/memory-atlas/package.json && cat ~/.hostlet/plugins/github/console/pdl.json',
+    'cat .git/HEAD',
     `curl -fsS http://127.0.0.1:${ownPort}/api/host/status`,
     `curl -fsS http://127.0.0.1:${ownPort}/api/plugins`,
     `curl -fsS http://127.0.0.1:${ownPort}/api/console/about`,
@@ -1800,11 +1834,17 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
   for (const command of allowedCommands) {
     assert.doesNotThrow(() => assertExternalWatchCommand(command, guardCtx), `should allow: ${command}`);
   }
+  // Storage user whitelist entries (`owner: 'storage'`) are user retention rules, not host internal state.
+  assert.doesNotThrow(() => assertExternalWatchCommand('cat user-keep.json', {
+    ...guardCtx,
+    topicRecords: [...topicRecords, { name: 'user-keep.json', owner: 'storage' }],
+  }));
 
   // Hosts mounted under `/tmp/...` (such as Linux CI) still block internal state files while allowing topic `tmp/` scripts.
   const tmpMountedCtx = {
     home: { root: '/tmp/hostlet-ci-home', bootstrapRoot: '/tmp/hostlet-ci-home', topicsDir: '/tmp/hostlet-ci-home/topics' },
     entryUrl: 'http://127.0.0.1:4199',
+    topicRecords,
   };
   assert.throws(() => assertExternalWatchCommand('cat /tmp/hostlet-ci-home/topics/top_abc/plans.json', tmpMountedCtx), /不允许轮询/);
   assert.throws(() => assertExternalWatchCommand('sqlite3 /tmp/hostlet-ci-home/hostlet.db "select 1"', tmpMountedCtx), /不允许轮询/);

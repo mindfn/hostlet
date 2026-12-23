@@ -1,6 +1,6 @@
 {
  "results": {
-  "terminal": { "view": "ws.terminal", "layout": "viewport" }
+  "terminal": { "view": "ws.terminal", "layout": "viewport", "icon": "terminal" }
  },
  "topicViews": [
   {

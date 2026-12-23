@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import {
   address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, Phase, readJson, startChild, visibleInTurn, writeDocuments,
 } from 'hostlet/sdk';
-import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Lang, Message, Part, Plugin } from 'hostlet/sdk';
+import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Lang, Message, Part, Plugin, SystemTopicRecord } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
 import { MAX_READY_SECONDS, serviceReadiness, watchReadiness, type ReadinessInput } from './readiness.ts';
 import { assertExternalWatchCommand } from './watch-guard.ts';
@@ -23,7 +23,14 @@ type Completion = Pick<Events['background.finished'], 'code' | 'signal' | 'stopp
 type JobMode = { service: true; watch?: undefined } | (CheckSettings & { watch?: true; service?: undefined });
 type JobMetadata = Pick<JobRecord, 'checkTaskId' | 'messageId' | 'startedBy' | 'originMessageId' | 'visibility' | 'readyTimeout' | 'readyAt'>;
 type LiveJob = Job & JobMode & JobMetadata & { timedOut?: true; cancelReadiness?: () => void; timer?: NodeJS.Timeout; deadline?: NodeJS.Timeout };
-type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & { service?: boolean; watch?: boolean; startedBy?: string; originMessageId?: string; visibility?: Message['visibility'] };
+type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & {
+  service?: boolean;
+  watch?: boolean;
+  startedBy?: string;
+  originMessageId?: string;
+  visibility?: Message['visibility'];
+  topicRecords?: readonly Pick<SystemTopicRecord, 'name' | 'owner'>[];
+};
 
 const RESTARTED = '宿主重启，命令中断';
 const MINUTE = 60_000;
@@ -547,7 +554,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       };
 
       const background = {
-        start({ topicId, memberId, command, note = '', thread, fromThread, replyTo: explicitReplyTo, startedMessageId, startedBy, originMessageId, visibility: explicitVisibility, checkEvery, timeout, service, watch, ...probeInput }: StartInput) {
+        start({ topicId, memberId, command, note = '', thread, fromThread, replyTo: explicitReplyTo, startedMessageId, startedBy, originMessageId, visibility: explicitVisibility, checkEvery, timeout, service, watch, topicRecords, ...probeInput }: StartInput) {
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
           if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
@@ -566,7 +573,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           const readiness = serviceReadiness(service, probeInput);
           if (watch && service) throw new HttpError(400, '外部等待不能与 service 同传');
           if (watch) {
-            assertExternalWatchCommand(command, { home, entryUrl: entry.url });
+            assertExternalWatchCommand(command, { home, entryUrl: entry.url, topicRecords });
           }
           let mode: JobMode;
           if (service) {
@@ -719,7 +726,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         }, ['topicId', 'command']),
         http: ['POST', '/api/jobs'], topic: 'topicId', agent: true,
         tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name, eager: true },
-        run({ topicId, memberId, replyTo, ...options }, { member }) {
+        async run({ topicId, memberId, replyTo, ...options }, { member }) {
           const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
           const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
           let targetReply: string | undefined;
@@ -731,9 +738,11 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             targetReply = answered.id;
             targetThread = answered.thread ?? ((answered.threadable ?? answered.from.kind === 'member') ? answered.id : undefined);
           }
+          const topicRecords = options.watch ? await ctx.when('storage.topicResources')?.systemRecords() : undefined;
           const liveOrigin = live?.replyTo ?? live?.read[0];
           const id = background.start({
             ...options, topicId, memberId: memberId ?? member?.id ?? OWNER_ID, startedBy: member?.id ?? OWNER_ID,
+            ...(topicRecords ? { topicRecords } : {}),
             ...(targetThread ? { thread: targetThread } : !explicitReply && live?.thread ? { fromThread: live.thread } : {}),
             ...(targetReply ? { replyTo: targetReply } : {}),
             ...(live?.messageId ? { startedMessageId: live.messageId } : {}),

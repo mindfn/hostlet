@@ -350,9 +350,19 @@ test('plugin configuration operations with terminal resultRender open the view t
   ]);
 
   // With the terminal plugin off nothing declares how a terminal result is shown: the result stays a plain one.
-  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport' });
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport', icon: 'terminal' });
   nav.run('S.plugins.terminal.on = false');
   assert.equal(nav.run("hlResultView('terminal')"), null);
+  // Any custom resultRender declared in ConsoleFragment.results supplies its own view and icon generically.
+  nav.run(`
+    S.plugins.custom = { installed: true, on: true };
+    PDL_PLUGIN_FRAGS.custom = { results: { 'custom-viewer': { view: 'ws.custom', layout: 'modal', icon: 'sparkles' } } };
+  `);
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('custom-viewer'))") as string), { view: 'ws.custom', layout: 'modal', icon: 'sparkles' });
+  assert.equal(
+    nav.run(`pcfOperation(CF_STATES.get('adapter-demo'), { key: 'customOp', kind: 'operation', available: true, target: [], actions: [{ id: 'open', label: 'Open', render: 'button', resultRender: 'custom-viewer', call: { path: '/c', ask: [] } }] }).icon`),
+    'sparkles',
+  );
 });
 
 test('the terminal widget talks on the io channel it is given; without one it only shows', () => {
@@ -413,11 +423,13 @@ test('a tool step takes its icon from the kind its client gave, never from its n
 test('the shell names no plugin: frame observations, terminal results, cap groups and the terminal widget are generic', () => {
   const src = (file: string) => readFileSync(new URL('../console/' + file, import.meta.url), 'utf8');
   assert.doesNotMatch(src('app/config-form.js'), /terminal|\/api\/terminals\//);
+  assert.doesNotMatch(src('pdl/library/plugin-form.js'), /=== 'terminal'/);
   assert.doesNotMatch(src('app/compose-quote.js'), /works\.observe/);
   assert.doesNotMatch(readPages(), /\/skill\/i|\/mcp\/i/);
   assert.doesNotMatch(src('pdl/library/code.js'), /'terminal:/);
   assert.doesNotMatch(src('app/api.js'), /hlResource\('(memory|notes|approvals\.ops)'/);
   const sdk = src('app/plugins.js');
+  assert.doesNotMatch(sdk, /hlResource\('(memory|notes)'/);
   assert.doesNotMatch(sdk, /visibleUnread|snapshot: function \(\) \{ return hlDraftSnapshot|hlRefreshDraftEntries/);
 });
 
@@ -22499,16 +22511,80 @@ test('only the definer of a resource may define it again; others use it as defin
   assert.equal(out.reload, 'ok', 'the plugin loaded again defines its own resource again');
 });
 
-test('memory and notes are console resources, so memory plugins taking turns in one page use them by name', () => {
+test('releasing a plugin resource drops ownership (and cleans up when unused), letting mutually exclusive plugins hand off memory and notes', async () => {
   const nav = resourceNav();
-  const out = nav.json(`(() => {
-    const first = hlResource('memory', undefined, 'fts-tree'), notes = hlResource('notes', undefined, 'fts-tree');
-    const next = hlResource('memory', undefined, 'memory-atlas');
-    let defining = 'ok';
-    try { hlResource('memory', { read: () => Promise.resolve([]) }, 'memory-atlas'); } catch (error) { defining = error.message; }
-    return { same: first === next, notes: notes === hlResource('notes', undefined, 'memory-atlas'), defining };
+  const out = await nav.run(`(async () => {
+    // 1. Neither memory nor notes is pre-defined by the console shell.
+    let shellMemoryErr = '';
+    try { hlResource('memory', undefined, 'fts-tree'); } catch (error) { shellMemoryErr = error.message; }
+
+    // 2. fts-tree defines memory & notes via hlPluginBind; while active, memory-atlas cannot redefine them.
+    const ftsReg = { revision: '1' };
+    hlPluginBind('fts-tree', ftsReg, { default: (ui) => {
+      const m = ui.resource('memory', { key: () => 'status', read: () => Promise.resolve([{ id: 'fts' }]) });
+      const n = ui.resource('notes', { read: () => Promise.resolve([{ id: 'n1' }]) });
+      m.hold(() => true);
+      m.on(() => {});
+      n.hold(() => true);
+      n.on(() => {});
+      return {};
+    } });
+    let conflict = '';
+    try { hlResource('memory', { read: () => Promise.resolve([]) }, 'memory-atlas'); } catch (error) { conflict = error.message; }
+
+    // 3. Unloading fts-tree releases ownership and disposes unused resources cleanly from HL_RESOURCES.
+    ftsReg.dispose();
+    const afterDisposeHasMemory = HL_RESOURCES.has('memory');
+    const afterDisposeHasNotes = HL_RESOURCES.has('notes');
+
+    // 4. memory-atlas takes over memory & notes cleanly without error.
+    let atlasLoad, atlasList;
+    const atlasReg = { revision: '1' };
+    hlPluginBind('memory-atlas', atlasReg, { default: (ui) => {
+      const m = ui.resource('memory', { key: () => 'status', read: () => Promise.resolve([{ id: 'atlas' }]) });
+      const n = ui.resource('notes', { read: () => Promise.resolve([{ id: 'n2' }]) });
+      atlasList = () => m.list();
+      atlasLoad = () => Promise.all([m.load(), n.load()]);
+      return {};
+    } });
+    await atlasLoad();
+    const atlasItems = atlasList();
+
+    // 5. If an external consumer holds a listener while the owner unloads, the entry stays alive until the new owner claims it,
+    //    and refreshes active states under the new owner's read function.
+    const seen = [];
+    const extOff = hlResource('memory', undefined, 'observer').on((items) => seen.push(items.map((x) => x.id)));
+    atlasReg.dispose();
+    const keptWhileObserved = HL_RESOURCES.has('memory') && HL_RESOURCES.get('memory').owner === null;
+    const fts2Reg = { revision: '2' };
+    hlPluginBind('fts-tree', fts2Reg, { default: (ui) => {
+      ui.resource('memory', { key: () => 'status', read: () => Promise.resolve([{ id: 'fts2' }]) });
+      return {};
+    } });
+    await new Promise((r) => setTimeout(r, 10));
+    const ownerAfterTakeover = HL_RESOURCES.get('memory')?.owner;
+    fts2Reg.dispose();
+    const stillKeptForObserver = HL_RESOURCES.has('memory') && HL_RESOURCES.get('memory').owner === null;
+    extOff();
+    const cleanedAfterLastObserver = !HL_RESOURCES.has('memory');
+
+    return JSON.stringify({
+      shellMemoryErr, conflict, afterDisposeHasMemory, afterDisposeHasNotes, atlasItems,
+      keptWhileObserved, ownerAfterTakeover, seen, stillKeptForObserver, cleanedAfterLastObserver,
+    });
   })()`);
-  assert.deepEqual(out, { same: true, notes: true, defining: 'resource memory is defined by the console' });
+  assert.deepEqual(JSON.parse(out as string), {
+    shellMemoryErr: 'unknown resource: memory',
+    conflict: 'resource memory is defined by plugin fts-tree',
+    afterDisposeHasMemory: false,
+    afterDisposeHasNotes: false,
+    atlasItems: [{ id: 'atlas' }],
+    keptWhileObserved: true,
+    ownerAfterTakeover: 'fts-tree',
+    seen: [['atlas'], ['fts2']],
+    stillKeptForObserver: true,
+    cleanedAfterLastObserver: true,
+  });
 });
 
 test('the page says what it looks at once connected, and a read that widens it waits until the host has heard', async () => {

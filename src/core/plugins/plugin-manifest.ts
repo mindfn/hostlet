@@ -47,7 +47,7 @@ const { visibility: _nestedVisibility, ...recordFieldProps } = fieldProps;
 const valueField = object({ ...recordFieldProps, kind: { type: 'string', enum: [...VALUE_KINDS] } }, ['key', 'kind']);
 const operationRef = object({ method: str }, ['method']);
 const configurationStep = object({
-  id: str, label: str, render: { enum: ['button', 'polling'] }, resultRender: { enum: ['img', 'text', 'status', 'terminal'] },
+  id: str, label: str, render: { enum: ['button', 'polling'] }, resultRender: str,
   action: operationRef, next: str, rollback: str, cancel: str, timeout: num,
 }, ['id', 'label', 'render', 'action']);
 const configField = object({
@@ -124,6 +124,9 @@ function validateOperation(field: ConfigField, fields: ConfigField[]): void {
     }
     if (step.render === 'polling' && (!Number.isInteger(step.timeout) || step.timeout! <= 0)) {
       throw new Error(`${key}.${step.id} 需要以秒为单位的正整数 timeout`);
+    }
+    if (step.resultRender !== undefined && !step.resultRender.trim()) {
+      throw new Error(`${key}.${step.id} 的 resultRender 不能为空`);
     }
   }
 }

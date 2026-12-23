@@ -3,11 +3,13 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError } from 'hostlet/sdk';
-import type { Home } from 'hostlet/sdk';
+import type { Home, SystemTopicRecord } from 'hostlet/sdk';
 
 export interface WatchGuardContext {
   home: Pick<Home, 'root' | 'bootstrapRoot' | 'topicsDir'>;
   entryUrl?: string;
+  /** Topic-root records declared by the host and active plugins (from `storage.topicResources.systemRecords()`). */
+  topicRecords?: readonly Pick<SystemTopicRecord, 'name' | 'owner'>[];
 }
 
 const IS_WIN = process.platform === 'win32';
@@ -19,23 +21,25 @@ const HOST_DB_FILES = new Set([
   'hostlet.db-shm',
 ]);
 
-/** Named topic internal state files (user workspaces under `tmp/` / `artifacts/` / `attachments/` stay allowed). */
-const TOPIC_STATE_FILES = new Set([
-  'plans.json',
-  'channel.jsonl',
-  'background.jsonl',
-  'topic.json',
-  'works.json',
-  'works.jsonl',
-  'annotations.json',
-  'notes.jsonl',
+/** Minimal core topic-root records used only when `storage.topicResources` is unavailable. */
+const CORE_FALLBACK_RECORDS: readonly Pick<SystemTopicRecord, 'name' | 'owner'>[] = [
+  { name: 'topic.json', owner: 'core' },
+  { name: 'channel.jsonl', owner: 'core' },
+];
+
+/** Package/UI metadata files inside `~/.hostlet/plugins/<id>/` that external probes may legitimately inspect. */
+const PLUGIN_PACKAGE_META_FILES = new Set([
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+  'pdl.json',
+  'theme.json',
+  'manifest.json',
+  'builtin.json',
 ]);
 
-/** Named topic internal subdirectories (only blocked with an explicit path separator and host/topic scope). */
-const TOPIC_STATE_DIRS = new Set(['traces', 'handoff']);
-
-/** Named host plugin state files for background/schedule polling. */
-const HOST_PLUGIN_STATE_SUFFIX = /(?:^|\/)plugins\/(?:background\/open\.json|schedule\/tasks\.json)$/i;
+/** Runtime state file extensions under `~/.hostlet/plugins/<id>/` that must not be polled by `watch`. */
+const PLUGIN_STATE_EXT = /\.(?:json|jsonl|db|db-wal|db-shm|sqlite|sqlite3)$/i;
 
 /** Only block polling internal cross-topic/plan/job endpoints on this host; allow ops/status/plugins/memory probes. */
 const INTERNAL_API_PATH = /^\/api\/(?:plans|jobs|topics)(?:\/|$)/i;
@@ -172,11 +176,45 @@ function expandWrittenPath(raw: string, ctx: WatchGuardContext): string | undefi
   return normalized.replace(/\/+/g, '/');
 }
 
-function isHostScopedPrefix(prefix: string, rootPrefixes: readonly string[]): boolean {
-  const cmp = IS_WIN ? prefix.toLowerCase() : prefix;
-  if (rootPrefixes.some((root) => cmp.startsWith(root))) return true;
-  if (/(?:^|\/)\.hostlet\//i.test(prefix)) return true;
+interface TopicRecordRules {
+  filePatterns: string[];
+  dirPatterns: string[];
+}
+
+function buildTopicRecordRules(records?: readonly Pick<SystemTopicRecord, 'name' | 'owner'>[]): TopicRecordRules {
+  const source = records ?? CORE_FALLBACK_RECORDS;
+  const files = new Set<string>();
+  const dirs = new Set<string>();
+  for (const record of source) {
+    // Skip owner-configured storage retention whitelist entries and Git repo metadata (not host internal state).
+    if (record.owner === 'storage') continue;
+    const name = record.name.trim().toLowerCase();
+    if (!name || name === '.git') continue;
+    // Names with an extension dot after index 0 (e.g. `state.json`, `.config.json`) are files; bare names/dot-dirs are directories.
+    if (name.indexOf('.', 1) > 0) files.add(name);
+    else dirs.add(name);
+  }
+  return { filePatterns: [...files], dirPatterns: [...dirs] };
+}
+
+function matchesRecordPattern(value: string, patterns: readonly string[]): boolean {
+  return patterns.some((pattern) => {
+    if (!pattern.includes('*')) return pattern === value;
+    const starts = pattern.startsWith('*');
+    const ends = pattern.endsWith('*');
+    const middle = pattern.slice(starts ? 1 : 0, ends ? pattern.length - 1 : pattern.length);
+    if (!middle || middle.includes('*')) return false;
+    if (starts && ends) return value.includes(middle);
+    return starts ? value.endsWith(middle) : value.startsWith(middle);
+  });
+}
+
+function isTopicRootPrefix(prefix: string, topicRootPrefixes: readonly string[]): boolean {
   if (TOPIC_DIR_SUFFIX.test(prefix)) return true;
+  const cmp = IS_WIN ? prefix.toLowerCase() : prefix;
+  for (const root of topicRootPrefixes) {
+    if (cmp.startsWith(root) && /^[^/]+\/$/.test(cmp.slice(root.length))) return true;
+  }
   return false;
 }
 
@@ -189,7 +227,30 @@ function stripRootPrefix(written: string, rootPrefixes: readonly string[]): stri
   return longest > 0 ? written.slice(longest) : undefined;
 }
 
-function matchInternalStatePath(written: string, hasCd: boolean, rootPrefixes: readonly string[]): string | undefined {
+function matchHostPluginState(trimmed: string, hasCd: boolean, homeRootPrefixes: readonly string[]): string | undefined {
+  let hostRelative = stripRootPrefix(trimmed, homeRootPrefixes);
+  if (!hostRelative) {
+    const dotHostlet = /(?:^|\/)\.hostlet\/(.+)$/i.exec(trimmed);
+    if (dotHostlet) hostRelative = dotHostlet[1];
+    else if (!hasCd) {
+      const upToHome = /^(?:\.\.\/){2}(plugins\/[^/]+\/.+)$/i.exec(trimmed);
+      if (upToHome) hostRelative = upToHome[1];
+    }
+  }
+  if (!hostRelative || !/^plugins\/[^/]+\/.+$/i.test(hostRelative)) return undefined;
+  const leaf = hostRelative.slice(hostRelative.lastIndexOf('/') + 1).toLowerCase();
+  if (!PLUGIN_STATE_EXT.test(leaf) || PLUGIN_PACKAGE_META_FILES.has(leaf)) return undefined;
+  return hostRelative;
+}
+
+function matchInternalStatePath(
+  written: string,
+  hasCd: boolean,
+  rootPrefixes: readonly string[],
+  homeRootPrefixes: readonly string[],
+  topicRootPrefixes: readonly string[],
+  rules: TopicRecordRules,
+): string | undefined {
   // Strip known host/topics root prefixes before checking workspace folders so hosts mounted under `/tmp/...` (e.g. Linux CI) still match.
   const underRoot = stripRootPrefix(written, rootPrefixes);
   const workspaceScope = underRoot ?? written;
@@ -202,27 +263,27 @@ function matchInternalStatePath(written: string, hasCd: boolean, rootPrefixes: r
 
   if (HOST_DB_FILES.has(leaf)) return leaf;
 
-  const pluginMatch = HOST_PLUGIN_STATE_SUFFIX.exec(trimmed);
-  if (pluginMatch) return pluginMatch[0].replace(/^\//, '');
+  const pluginState = matchHostPluginState(trimmed, hasCd, homeRootPrefixes);
+  if (pluginState) return pluginState;
 
-  if (TOPIC_STATE_FILES.has(leaf)) {
+  if (matchesRecordPattern(leaf, rules.filePatterns)) {
     if (prefix === '' || prefix === './') return hasCd ? undefined : leaf;
-    if (isHostScopedPrefix(prefix, rootPrefixes)) return leaf;
+    if (isTopicRootPrefix(prefix, topicRootPrefixes)) return leaf;
     return undefined;
   }
 
-  // Named topic internal directories (`traces/`, `handoff/`): require a slash so bare words never match.
+  // Declared topic internal directories (e.g. `traces/`): require a slash so bare words never match.
   if (written.includes('/')) {
     const segments = trimmed.split('/');
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!.toLowerCase();
-      if (!TOPIC_STATE_DIRS.has(seg)) continue;
+      if (!matchesRecordPattern(seg, rules.dirPatterns)) continue;
       const before = i === 0 ? '' : `${segments.slice(0, i).join('/')}/`;
       const beforeScope = stripRootPrefix(before, rootPrefixes) ?? before;
       if (WORKSPACE_SEGMENT.test(beforeScope)) continue;
       if (before === '' || before === './') {
         if (!hasCd) return segments.slice(i).join('/');
-      } else if (isHostScopedPrefix(before, rootPrefixes)) {
+      } else if (isTopicRootPrefix(before, topicRootPrefixes)) {
         return segments.slice(i).join('/');
       }
     }
@@ -231,16 +292,21 @@ function matchInternalStatePath(written: string, hasCd: boolean, rootPrefixes: r
 }
 
 /**
- * Reject `job_start(watch: true)` commands that poll named Hostlet internal state files or internal
- * plans/jobs/topics APIs on this host, judged strictly on written paths without guessing `cwd` across `cd`.
+ * Reject `job_start(watch: true)` commands that poll declared Hostlet internal state files, host plugin state under
+ * `~/.hostlet/plugins/`, or internal plans/jobs/topics APIs on this host, judged strictly on written paths without guessing `cwd` across `cd`.
  */
 export function assertExternalWatchCommand(command: string, ctx: WatchGuardContext): void {
-  const rootPrefixSet = new Set<string>();
-  addRootPrefixes(rootPrefixSet, ctx.home.root);
-  addRootPrefixes(rootPrefixSet, ctx.home.bootstrapRoot);
-  addRootPrefixes(rootPrefixSet, ctx.home.topicsDir);
-  addRootPrefixes(rootPrefixSet, `${homedir()}/.hostlet`);
-  const rootPrefixes = [...rootPrefixSet];
+  const homeRootPrefixSet = new Set<string>();
+  addRootPrefixes(homeRootPrefixSet, ctx.home.root);
+  addRootPrefixes(homeRootPrefixSet, ctx.home.bootstrapRoot);
+  addRootPrefixes(homeRootPrefixSet, `${homedir()}/.hostlet`);
+  const topicRootPrefixSet = new Set<string>();
+  addRootPrefixes(topicRootPrefixSet, ctx.home.topicsDir);
+  addRootPrefixes(topicRootPrefixSet, `${homedir()}/.hostlet/topics`);
+  const rootPrefixes = [...new Set([...homeRootPrefixSet, ...topicRootPrefixSet])];
+  const homeRootPrefixes = [...homeRootPrefixSet];
+  const topicRootPrefixes = [...topicRootPrefixSet];
+  const rules = buildTopicRecordRules(ctx.topicRecords);
   const hasCd = HAS_CD_COMMAND.test(command);
 
   for (const candidate of extractCandidates(command)) {
@@ -250,7 +316,7 @@ export function assertExternalWatchCommand(command: string, ctx: WatchGuardConte
     }
     const written = expandWrittenPath(candidate, ctx);
     if (!written) continue;
-    const hit = matchInternalStatePath(written, hasCd, rootPrefixes);
+    const hit = matchInternalStatePath(written, hasCd, rootPrefixes, homeRootPrefixes, topicRootPrefixes, rules);
     if (hit) {
       throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询宿主内部状态（${hit}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check，不要用 watch 轮询内部文件。`);
     }

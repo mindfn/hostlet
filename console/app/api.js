@@ -329,19 +329,26 @@ const HL_RESOURCE_GRACE_MS = 30000;
    page draws meanwhile (a listener that renders) is asked for as usual. */
 let HL_RESOURCE_TELLING = 0;
 function hlResourceAsked() { return !HL_RESOURCE_TELLING || (typeof RENDER_ACTIVE !== 'undefined' && RENDER_ACTIVE); }
-/* `owner` is the plugin that defines it ('' for the console itself). Only its owner may define it again (a plugin
-   loaded again brings its read function again); anyone else uses it as defined. */
+/* `owner` is the plugin that defines it ('' for the console itself). Only its owner may define it again while active;
+   once the owning plugin stops and releases it, another plugin may claim and define the same resource name. */
 function hlResource(name, spec, owner = '') {
   const known = HL_RESOURCES.get(name);
   if (known) {
-    if (spec && known.owner !== owner) throw new Error('resource ' + name + ' is defined by ' + (known.owner ? 'plugin ' + known.owner : 'the console'));
-    if (spec) known.define(spec);
+    if (spec) {
+      if (known.owner !== null && known.owner !== owner) {
+        throw new Error('resource ' + name + ' is defined by ' + (known.owner ? 'plugin ' + known.owner : 'the console'));
+      }
+      const switched = known.owner !== owner;
+      known.owner = owner;
+      known.define(spec, switched);
+    }
     return known;
   }
   if (!spec) throw new Error('unknown resource: ' + name);
   let def = spec;
   const keyOf = function (item) { return def.key ? def.key(item) : item.id; };
   const states = new Map(), listeners = new Set(), holders = new Set();
+  const resourceAbort = new AbortController();
   const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
   const notify = function (state, change) {
     HL_RESOURCE_TELLING++;
@@ -451,21 +458,38 @@ function hlResource(name, spec, owner = '') {
     if (state.inFlight) state.queued.push(change);
     if (!state.ready && def.read && state.reading) return;   /* the read on its way brings it */
     if (apply(state, change)) notify(state, change);
-  }, { counted: false });
+  }, { counted: false, signal: resourceAbort.signal });
   HL_EVENTS.listen('push.connected', function () {
     states.forEach(function (state, k) {
       if (!alive(k, state)) return;
       if (def.read && state.reading) read(state).catch(function () {});
       else if (def.readIds && state.byKey.size) reread(state).catch(function () {});
     });
-  });
+  }, { signal: resourceAbort.signal });
+  const disposeIfUnused = function () {
+    if (resource.owner !== null || listeners.size || holders.size) return;
+    if (HL_RESOURCES.get(name) !== resource) return;
+    HL_RESOURCES.delete(name);
+    resourceAbort.abort();
+    const hadStates = states.size > 0;
+    states.clear();
+    if (hadStates) hlSubscribeSoon();
+  };
   const resource = {
     name: name,
     owner: owner,
-    /* A plugin loaded again: reads still on their way were asked by the old one and are asked again. */
-    define: function (next) {
+    /* A plugin loaded again (or a replacement owner taking over): reads still on their way were asked by the old one
+       and are asked again; a new owner also refreshes already-loaded states. */
+    define: function (next, switched) {
       def = next;
-      states.forEach(function (state) { if (state.inFlight && def.read) read(state).catch(function () {}); });
+      states.forEach(function (state) {
+        if ((state.inFlight || (switched && (state.ready || state.reading))) && def.read) read(state).catch(function () {});
+      });
+    },
+    release: function (who) {
+      if (resource.owner !== who) return;
+      resource.owner = null;
+      disposeIfUnused();
     },
     /* What is held for the scope (empty until the first read returns; asking starts that read). */
     list: function (scope) { return (hlResourceAsked() ? touch(scope) : stateFor(scope, false))?.items || []; },
@@ -530,7 +554,10 @@ function hlResource(name, spec, owner = '') {
       states.forEach(function (state) {
         if (state.ready || state.items.length) try { fn(state.items, { op: 'replace', items: state.items, scope: state.scope }, state.scope); } catch (error) { console.error(error); }
       });
-      return function () { listeners.delete(fn); };
+      return function () {
+        listeners.delete(fn);
+        disposeIfUnused();
+      };
     },
     /* Whether the page still holds some of it (held, or in its grace period); adds the topics of the scopes held. */
     watching: function (topics) {
@@ -546,7 +573,10 @@ function hlResource(name, spec, owner = '') {
     /* `inUse(scope)` says whether something on the page still shows that scope. Returns release(). */
     hold: function (inUse) {
       holders.add(inUse);
-      return function () { holders.delete(inUse); };
+      return function () {
+        holders.delete(inUse);
+        disposeIfUnused();
+      };
     },
   };
   HL_RESOURCES.set(name, resource);

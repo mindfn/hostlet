@@ -618,7 +618,6 @@ export function planProgress(
   const viewerId = viewer ?? OWNER_ID;
   const a2a = runtime.get('a2a'), topics = runtime.get('topics'), members = runtime.get('members');
   const history = runtime.get('messages').forMember(viewerId);
-  const health = ctx.when('memberHealth');
   const background = ctx.when('background');
   const i18n = runtime.get('i18n');
   const patrol = opts?.patrol;
@@ -780,8 +779,6 @@ export function planProgress(
       curLevel: EscalationLevel,
       displaySince: number,
       waitWhy: string,
-      workedAt?: number,
-      skipMemberHealthOwner = false,
     ): Pick<Observation, 'escalate' | 'ownerNotice' | 'nextAt'> => {
       const elapsed = formatElapsed(Math.max(0, now - displaySince));
       const handlerName = handler
@@ -800,7 +797,7 @@ export function planProgress(
         }));
       };
       if (curLevel >= 4) {
-        return skipMemberHealthOwner ? {} : { ownerNotice: ownerNoticeSpec() };
+        return { ownerNotice: ownerNoticeSpec() };
       }
       if (handler === OWNER_ID || (isMemberWaiting(plan.waiting) && plan.waiting.on === OWNER_ID)) {
         return {
@@ -825,7 +822,6 @@ export function planProgress(
       for (const tier of ladder) {
         if (tier.level <= curLevel) continue;
         if (tier.level === 4) {
-          if (skipMemberHealthOwner) return {};
           return {
             escalate: { level: 4, target: OWNER_ID, role: 'owner', roundKey },
             ownerNotice: ownerNoticeSpec(),
@@ -834,11 +830,6 @@ export function planProgress(
         const member = members.get(tier.target);
         if (!member || !member.enabled || !members.acceptsDelivery(tier.target)) {
           skipped.push(`${nameOf(tier.target)} 不可用`);
-          continue;
-        }
-        const sinceFailure = health?.status(tier.target, viewerId).since;
-        if (sinceFailure !== undefined && (workedAt === undefined || sinceFailure > workedAt)) {
-          skipped.push(`${member.name} 账号/服务商异常`);
           continue;
         }
         const delivery = resolveDeliveryPlace(
@@ -882,7 +873,7 @@ export function planProgress(
           nextAt: now + attentionMs,
         };
       }
-      return skipMemberHealthOwner ? {} : { ownerNotice: ownerNoticeSpec() };
+      return { ownerNotice: ownerNoticeSpec() };
     };
 
     const readPatrol = (roundKey: string, fallbackLastAt: number, workPrefix?: string) => {
@@ -1027,7 +1018,6 @@ export function planProgress(
     const escalateIssue = (
       roundKey: string,
       issue: { failedAt: number; reason?: string | null },
-      workedAt?: number,
     ): Observation => {
       const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, issue.failedAt, workPrefix);
       const clockBase = curLevel === 0 ? Math.max(issue.failedAt, baselineAt ?? 0) : curLastAt;
@@ -1040,7 +1030,7 @@ export function planProgress(
       return {
         signals: stateSignals,
         roundKey,
-        ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员回合失败', workedAt),
+        ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员回合失败'),
       };
     };
 
@@ -1071,11 +1061,9 @@ export function planProgress(
       worked = found;
       if (turn.status === 'failed') {
         if (facts.retries.some((retry) => retry.turnId === turn.id)) return advancing('retry');
-        const issue = health?.status(found.memberId, viewerId).failures.find((one) => one.topicId === topic.id && one.replyId === turn.replyId && one.turnId === turn.id);
-        if (issue) return escalateIssue(`work:${since}:${endedAt}`, issue, endedAt);
         const queued = unreadAt > endedAt ? pending(unreadAt) : undefined;
         if (queued) return queued;
-        return blocked('failure', turn.error ?? undefined);
+        return escalateIssue(`work:${since}:${endedAt}`, { failedAt: endedAt, reason: turn.error });
       }
       silent = !!anchor && found.turn.status === 'completed' && !hasContent(found.reply) && found.reply.read.includes(anchor);
     }
@@ -1084,13 +1072,9 @@ export function planProgress(
     const last = Math.max(since, signals.lastWorkAt ?? 0, lastContinuedAt);
     const registrar = plan.trail.findLast(({ what }) => what === 'started')?.by;
     const unstarted = !worked || (worked.turn.startedAt < since && worked.memberId === registrar);
-    const memberIssue = assignee ? health?.status(assignee, viewerId).failures[0] : undefined;
-    const blockedByMember = memberIssue && (!worked || worked.turn.endedAt === null || worked.turn.endedAt < memberIssue.failedAt)
-      ? memberIssue : undefined;
-    const queued = !blockedByMember || unreadAt > blockedByMember.failedAt ? pending(unreadAt) : undefined;
+    const queued = pending(unreadAt);
     if (queued) return queued;
     const roundKey = `work:${since}:${Math.max(signals.lastWorkAt ?? 0, lastContinuedAt)}`;
-    if (blockedByMember) return escalateIssue(roundKey, blockedByMember, worked?.turn.endedAt ?? undefined);
 
     const { curLevel, curLastAt, baselineAt } = readPatrol(roundKey, last, workPrefix);
     const roundStart = Math.max(last, unreadAt);
@@ -1103,7 +1087,7 @@ export function planProgress(
       return {
         signals: { ...signals, activity: { kind: 'stalled', reason } },
         roundKey,
-        ...resolveEscalation(roundKey, curLevel, roundStart, why, worked?.turn.endedAt ?? undefined),
+        ...resolveEscalation(roundKey, curLevel, roundStart, why),
       };
     }
     if (curLevel > 0) signals.activity = { kind: 'stalled', reason: unstarted ? 'unstarted' : 'idle' };
@@ -1177,7 +1161,6 @@ export function watchPlanProgress(
   let pending = false, stopped = false, hasInitialized = false;
   const memberSigs = new Map<string, { status: string; name: string }>();
   let memberSigsSeeded = false;
-  const PROGRESS_PLUGINS = new Set(['member-health', 'background']);
   const memberSnapshot = (id: string): { status: string; name: string } => {
     const member = members.get(id);
     if (!member) return { status: 'gone', name: '' };
@@ -1432,7 +1415,7 @@ export function watchPlanProgress(
     else markAll();
   });
   ctx.on('plugin.changed', (event) => {
-    if (event?.name && !PROGRESS_PLUGINS.has(event.name)) return;
+    if (event?.name && event.name !== 'background') return;
     markAll();
   });
   ctx.on('members.changed', (event) => {
@@ -1459,17 +1442,6 @@ export function watchPlanProgress(
       if (markMemberPlans(id)) shouldSchedule = true;
     }
     if (shouldSchedule) schedule();
-  });
-  ctx.on('memberHealth.changed', (event) => {
-    if (!hasInitialized) {
-      markAll();
-      return;
-    }
-    if (!event?.memberId) {
-      markAll();
-      return;
-    }
-    if (markMemberPlans(event.memberId)) schedule();
   });
   ctx.on('channel.updated', ({ topicId }) => {
     if (!workTopics.has(topicId)) return;

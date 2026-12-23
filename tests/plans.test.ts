@@ -3612,10 +3612,20 @@ test('scoped progress invalidation, setImmediate deferral, lazy turnSummaries an
   await api(t, 'GET', '/api/plans?summary=true');
   assert.equal(turnSummaryCalls, 0, 'unrelated plugin/member/recovery events must not rescan all open plans');
 
-  // 2. memberHealth.changed for Ann only re-evaluates Ann's topic (workA), NOT Pat's topic (workB).
+  // 2. memberHealth.changed is completely decoupled from plans and triggers ZERO rescans.
   t.host.runtime.emit('memberHealth.changed', { memberId: ann.id });
+  await new Promise((resolve) => setImmediate(resolve));
   await api(t, 'GET', '/api/plans?summary=true');
-  assert.equal(turnSummaryCalls, 1, 'memberHealth.changed only evaluates plans assigned to or waiting on that member');
+  assert.equal(turnSummaryCalls, 0, 'plans is completely decoupled from memberHealth.changed');
+
+  // 2b. Re-enabling Ann via members.changed only re-evaluates Ann's topic (workA), NOT Pat's topic (workB).
+  t.members.save({ ...ann, enabled: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  await api(t, 'GET', '/api/plans?summary=true');
+  t.members.save({ ...ann, enabled: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  await api(t, 'GET', '/api/plans?summary=true');
+  assert.equal(turnSummaryCalls, 1, 'members.changed only evaluates plans assigned to or waiting on that member');
 
   // 3. message.appended in workA does NOT synchronously block the microtask queue; it defers to setImmediate.
   turnSummaryCalls = 0;

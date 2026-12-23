@@ -710,7 +710,9 @@ function pcfOperation(state, field) {
       pcfOperationRequest(state, op, null, field.statusCall);
     } else pcfOperationSchedule(state, op);
   }
-  return { p: state.detail.name, f: field.key, step: step, available: field.available,
+  const icon = step.resultRender === 'img' ? 'grid'
+    : (step.resultRender && typeof hlResultView === 'function' ? hlResultView(step.resultRender)?.icon || '' : '');
+  return { p: state.detail.name, f: field.key, step: step, icon: icon, available: field.available,
     busy: !!op.request, polling: op.polling, err: op.error, label: op.label, image: op.image, text: op.text,
     seconds: op.polling ? Math.max(0, Math.ceil((op.deadline - Date.now()) / 1000)) : 0 };
 }

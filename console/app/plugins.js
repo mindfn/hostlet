@@ -231,15 +231,6 @@ let HL_RESOURCE_PROVIDER = null;
 const HL_EXPORT_DESTINATIONS = new Map();
 let hlPluginLastTopicId = '';
 let HL_PLUGIN_MSG_EPOCH = 0;
-/* Resources of the host SDK's memory contract (src/sdk/memory-plugin.ts mountMemoryPlugin, and the notes plugin): the
-   memory engine's status (one row) and the notes, as GET /api/memory and GET /api/notes?scope=all return them. The
-   memory pages are a unique group (fts-tree, memory-atlas…): whichever is on pushes them and holds them by name, so
-   switching memory plugins in the same page changes who pushes, not the definition. */
-hlResource('memory', {
-  key: function () { return 'status'; },
-  read: function () { return hlFetch('GET', '/api/memory').then(function (status) { return [status]; }); },
-});
-hlResource('notes', { read: function () { return hlFetch('GET', '/api/notes?scope=all'); } });
 function hlResourceProvider() {
   return HL_RESOURCE_PROVIDER && plugOn(HL_RESOURCE_PROVIDER.plugin) ? HL_RESOURCE_PROVIDER.provider : null;
 }
@@ -255,7 +246,9 @@ function hlExportDestinations(topic) {
 function hlResultView(kind) {
   for (const pk of Object.keys(PDL_PLUGIN_FRAGS)) {
     const shows = plugOn(pk) && PDL_PLUGIN_FRAGS[pk].results?.[kind];
-    if (shows && typeof shows.view === 'string') return { view: shows.view, layout: shows.layout };
+    if (shows && typeof shows.view === 'string') {
+      return Object.assign({ view: shows.view, layout: shows.layout }, typeof shows.icon === 'string' && shows.icon ? { icon: shows.icon } : {});
+    }
   }
   return null;
 }
@@ -451,8 +444,9 @@ function hlPluginBind(pk, registration, module) {
     }
     if (scope && typeof scope === 'string') HL_PLUGIN_VER.touch(pk + ':' + scope);
   };
-  /* A resource shared by the whole page (see hlResource). What this plugin listens to or holds is let go when the
-     plugin stops. `hold(viewId)` keeps it while that view is shown; a function `hold(scope => …)` says so itself. */
+  /* A resource shared by the whole page (see hlResource). Ownership, listeners and holds are released when the
+     plugin stops, so a replacement plugin in the same capability group can define the same name. `hold(viewId)` keeps
+     it while that view is shown; a function `hold(scope => …)` says so itself. */
   const resource = function (name, spec) {
     const shared = hlResource(name, spec, pk);
     const track = function (off) {
@@ -460,6 +454,7 @@ function hlPluginBind(pk, registration, module) {
       controller.signal.addEventListener('abort', off, { once: true });
       return off;
     };
+    if (spec) track(function () { shared.release(pk); });
     const none = function () {};
     return Object.assign(Object.create(shared), {
       on: function (fn) { return controller.signal.aborted ? none : track(shared.on(fn)); },

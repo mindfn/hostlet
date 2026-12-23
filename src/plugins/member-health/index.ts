@@ -4,7 +4,7 @@ import {
 } from 'hostlet/sdk';
 import type {
   Home, Member, MemberHealthAttempt as Attempt, MemberHealthIssue as Issue,
-  MemberHealthReference as Reference, Message, NoticeAction, NoticeField, Plugin, Services, TurnRecord,
+  MemberHealthReference as Reference, Message, NoticeAction, NoticeField, Plugin, TurnRecord,
 } from 'hostlet/sdk';
 
 const id = 'member-health';
@@ -48,20 +48,7 @@ const packs = {
     handoffFallback: '请核对原楼，接手剩余工作。执行前请先复查当前状态。',
     pauseVerify: '{member} 已暂停，请核对原楼当前状态，如有剩余工作请接手（执行前请先复查最新进展）。',
     pauseFallback: '{member} 已暂停，请核对原楼，接手剩余工作。执行前请先复查当前状态。',
-    pausePlanHint: '如确认需接手且存在未结关联规划，接手后请用 `plan_set` 把承接成员改成自己。',
-    planItem: '关联规划：',
-    planLine: '关联规划：{plan}（{details}）',
-    planStateLabel: '状态：',
-    planStateLater: '记着',
-    planStateDoing: '在做',
-    planStateDone: '已做完',
-    planStateDropped: '不做了',
-    planAssignee: '由 {member} 跟进',
-    planWaitingOn: '等 {member}：{why}',
-    planWaitingCheck: '等外部条件（{label}）：{why}',
-    planReceipt: '回执：',
     receiptFallback: '查看回执',
-    planReason: '原因：{why}',
     receiptLine: '最近可见回执：{sender} {link}',
     receiptLineExcerpt: '最近可见回执：{sender} {link}（{excerpt}）',
     stale: '这次失败已处理或已有新的尝试。请刷新后再操作。',
@@ -95,20 +82,7 @@ const packs = {
     handoffFallback: 'Please check the original floor and take over any remaining work. Verify the current state before acting.',
     pauseVerify: '{member} was paused. Please check the current state of the original floor and take over any remaining work (verify the latest progress before acting).',
     pauseFallback: '{member} was paused. Please check the original floor and take over any remaining work. Verify the current state before acting.',
-    pausePlanHint: 'If you confirm there is an open associated plan to take over, update its assignee with `plan_set`.',
-    planItem: 'Associated plan: ',
-    planLine: 'Associated plan: {plan} ({details})',
-    planStateLabel: 'status: ',
-    planStateLater: 'later',
-    planStateDoing: 'in progress',
-    planStateDone: 'done',
-    planStateDropped: 'dropped',
-    planAssignee: 'assignee: {member}',
-    planWaitingOn: 'waiting on {member}: {why}',
-    planWaitingCheck: 'waiting on external check ({label}): {why}',
-    planReceipt: 'receipt: ',
     receiptFallback: 'view receipt',
-    planReason: 'reason: {why}',
     receiptLine: 'Latest visible receipt: {sender} {link}',
     receiptLineExcerpt: 'Latest visible receipt: {sender} {link} ({excerpt})',
     stale: 'This failure was handled or has a newer attempt. Refresh before continuing.',
@@ -118,27 +92,10 @@ const packs = {
 const msg = (key: keyof typeof packs.zh, params?: Record<string, string | number>) => ltext(id + '.' + key, params);
 const md = (s: string) => s.replace(/\s+/g, ' ').replace(/[\\[\]<>\x60*_|]/g, '\\$&');
 const link = (text: string, href: string) => '[' + md(text) + '](#' + href + ')';
-type RelatedPlan = ReturnType<Services['plans']['affectedWork']>[number];
 type PendingRef = Reference & { dismissed?: true };
 type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Member; issue: Issue };
-type Selection = { active: Active; plan?: RelatedPlan };
-type Snapshot = { active: Active; plans: RelatedPlan[]; sources: Message[]; visibility: Message['visibility'] };
-type PlanStep = { at: number; by: string; what: string; where?: string; why?: string; member?: string; waitingOn?: string };
-type PlanWait =
-  | { on: string; why: string; where?: string }
-  | { check: { op: string; label?: string }; why: string; where?: string };
-type ListedPlan = {
-  id: string;
-  title: string;
-  state: 'later' | 'doing' | 'done' | 'dropped';
-  topicId: string;
-  at?: string;
-  assignee?: string;
-  from: { message?: string; doc?: { resource: string; section?: string } };
-  waiting?: PlanWait;
-  trail: PlanStep[];
-};
-type HandoffContext = { floor?: Message; plans: ListedPlan[]; receipt?: Message };
+type Snapshot = { active: Active; sources: Message[]; visibility: Message['visibility'] };
+type HandoffContext = { floor?: Message; receipt?: Message };
 
 export default function memberHealthPlugin(home: Home): Plugin {
   return {
@@ -178,7 +135,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (attempt && !hasQueuedRetry(ref)) return attempt;
       };
       const refsOf = (memberId: string) => [...pending.values()].filter((ref) => ref.memberId === memberId);
-      const related = ({ turn, reply }: Active) => ctx.when('plans')?.affectedWork(turn, reply);
       // What the owner can act on is what the inbox shows: not dismissed (a mute that hid it dismisses it), and not hidden now.
       const visible = (ref: PendingRef) => !ref.dismissed && !notices.hides(noticePrefix + ref.replyId);
       const forAttempt = (memberId: string, attempt: Attempt) => {
@@ -193,30 +149,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (isPublic(messageVisibility)) return true;
         if (!Array.isArray(messageVisibility) || isPublic(targetVisibility)) return false;
         return Array.isArray(targetVisibility) && targetVisibility.every((memberId) => messageVisibility.includes(memberId));
-      };
-      const topicReadableToScope = (topicId: string, currentTopicId: string, targetVisibility: Message['visibility'], viewerId?: string): boolean => {
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt !== null) return false;
-        if (viewerId && !a2a.worksIn(topicId, viewerId)) return false;
-        if (topicId === currentTopicId || !Array.isArray(topic.members)) return true;
-        if (isPublic(targetVisibility)) {
-          const current = topics.get(currentTopicId);
-          return Array.isArray(current?.members) && current.members.every((memberId) => topic.members!.includes(memberId));
-        }
-        return Array.isArray(targetVisibility) && targetVisibility.every((memberId) => memberId === OWNER_ID || a2a.worksIn(topicId, memberId));
-      };
-      const parseChatAddress = (addr?: string): { topicId: string; messageId: string } | undefined => {
-        if (!addr?.startsWith('chat-')) return;
-        const slash = addr.indexOf('/');
-        if (slash <= 5 || slash >= addr.length - 1) return;
-        return { topicId: addr.slice(5, slash), messageId: addr.slice(slash + 1) };
-      };
-      const visibleMessageAt = (currentTopicId: string, addr: string | undefined, targetVisibility: Message['visibility'], viewerId?: string): Message | undefined => {
-        const parsed = parseChatAddress(addr);
-        if (!parsed || !topicReadableToScope(parsed.topicId, currentTopicId, targetVisibility, viewerId)) return;
-        const message = ownerHistory.get(parsed.messageId);
-        if (!message || message.topicId !== parsed.topicId) return;
-        return visibleToScope(message.visibility, targetVisibility, viewerId) ? message : undefined;
       };
       const visibleTopicMessage = (topicId: string, messageId: string | undefined, targetVisibility: Message['visibility'], viewerId?: string): Message | undefined => {
         if (!messageId) return;
@@ -258,46 +190,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
           before = firstSeq;
         }
       };
-      const loadTopicPlans = async (topicId: string, cache: Map<string, ListedPlan[]>, viewer?: Member): Promise<ListedPlan[]> => {
-        if (!ctx.when('plans')) return [];
-        const key = topicId + ':' + (viewer?.id ?? OWNER_ID);
-        const cached = cache.get(key);
-        if (cached) return cached;
-        const listed = await entry.invoke(
-          'plans.list', { topic: topicId, closed: true }, viewer ? { member: viewer, topicId } : undefined,
-        ) as ListedPlan[];
-        cache.set(key, listed);
-        return listed;
-      };
-      const verifiablePlans = (
-        active: Active, sources: Message[], floor: Message | undefined, knownPlanIds: ReadonlySet<string>,
-        topicPlans: readonly ListedPlan[], targetVisibility: Message['visibility'], viewerId?: string,
-      ): ListedPlan[] => {
-        const topicId = active.ref.topicId;
-        const directIds = new Set<string>([
-          ...sources.map((source) => source.id), active.reply.id, ...(active.reply.replyTo ? [active.reply.replyTo] : []),
-        ]);
-        const earliestSourceAt = sources.reduce((min, source) => Math.min(min, source.createdAt), active.reply.createdAt);
-        const matched: ListedPlan[] = [];
-        for (const plan of topicPlans) {
-          if (!topicReadableToScope(plan.topicId, topicId, targetVisibility, viewerId)) continue;
-          const anchors = [
-            visibleMessageAt(topicId, plan.from.message, targetVisibility, viewerId),
-            ...plan.trail.map((step) => visibleMessageAt(topicId, step.where, targetVisibility, viewerId)),
-            visibleMessageAt(topicId, plan.waiting?.where, targetVisibility, viewerId),
-          ].filter((message): message is Message => !!message && message.topicId === topicId);
-          const known = knownPlanIds.has(plan.id);
-          const direct = anchors.some((message) => directIds.has(message.id));
-          const named = sources.some((source) => source.content.includes('#plans/' + plan.id) || source.content.includes(plan.id));
-          const onFloor = !!floor && anchors.some((message) => (message.thread ?? message.id) === floor.id);
-          const relevantOnFloor = onFloor && (
-            plan.state === 'doing' || plan.state === 'later' || (plan.trail.at(-1)?.at ?? 0) >= earliestSourceAt
-          );
-          if (known || direct || named || relevantOnFloor) matched.push(plan);
-        }
-        matched.sort((left, right) => Number(knownPlanIds.has(right.id)) - Number(knownPlanIds.has(left.id)));
-        return matched;
-      };
       const formatExcerpt = (message: Message): string => {
         const raw = message.content.trim() || message.parts.find((part) => part.type === 'card')?.title?.trim() || '';
         if (!raw) return '';
@@ -306,39 +198,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
         return md(chars.length > 60 ? chars.slice(0, 60).join('') + '…' : oneLine);
       };
       const receiptLabel = (message: Message) => message.seq !== null ? '#' + message.seq : text('receiptFallback');
-      const planStateKey = { later: 'planStateLater', doing: 'planStateDoing', done: 'planStateDone', dropped: 'planStateDropped' } as const;
-      const formatPlanLine = (plan: ListedPlan, currentTopicId: string, targetVisibility: Message['visibility'], viewerId?: string): string => {
-        const details = [text('planStateLabel') + text(planStateKey[plan.state])];
-        if (plan.state === 'doing') {
-          if (plan.assignee) details.push(text('planAssignee', { member: md(members.get(plan.assignee)?.name ?? plan.assignee) }));
-          if (plan.waiting && (!plan.waiting.where || visibleMessageAt(currentTopicId, plan.waiting.where, targetVisibility, viewerId))) {
-            if ('on' in plan.waiting) {
-              details.push(text('planWaitingOn', {
-                member: md(members.get(plan.waiting.on)?.name ?? plan.waiting.on),
-                why: md(plan.waiting.why),
-              }));
-            } else {
-              details.push(text('planWaitingCheck', {
-                label: md(plan.waiting.check.label || plan.waiting.check.op),
-                why: md(plan.waiting.why),
-              }));
-            }
-          }
-        } else if (plan.state === 'done') {
-          const doneStep = plan.trail.findLast((step) => step.what === 'done');
-          const receipt = visibleMessageAt(currentTopicId, doneStep?.where, targetVisibility, viewerId);
-          if (receipt) details.push(text('planReceipt') + link(receiptLabel(receipt), address.message(receipt.topicId, receipt.id)));
-        } else if (plan.state === 'dropped') {
-          const droppedStep = plan.trail.findLast((step) => step.what === 'dropped');
-          const receipt = droppedStep?.where ? visibleMessageAt(currentTopicId, droppedStep.where, targetVisibility, viewerId) : undefined;
-          if (droppedStep?.why && (!droppedStep.where || receipt)) details.push(text('planReason', { why: md(droppedStep.why) }));
-          if (receipt) details.push(text('planReceipt') + link(receiptLabel(receipt), address.message(receipt.topicId, receipt.id)));
-        }
-        return '- ' + text('planLine', {
-          plan: link(plan.title, address.item('plans', plan.id)),
-          details: details.join(' · '),
-        });
-      };
       const formatReceiptLine = (receipt: Message): string => {
         const sender = receipt.from.kind === 'member' ? (members.get(receipt.from.id)?.name ?? receipt.from.id) : receipt.from.id;
         const excerpt = formatExcerpt(receipt);
@@ -357,16 +216,12 @@ export default function memberHealthPlugin(home: Home): Plugin {
         }
         return lines;
       };
-      const contextForAttempt = async (
-        active: Active, sources: Message[], knownPlanIds: ReadonlySet<string>,
-        targetVisibility: Message['visibility'], planCache: Map<string, ListedPlan[]>, viewer?: Member,
-      ): Promise<HandoffContext> => {
-        const viewerId = viewer?.id;
+      const contextForAttempt = (
+        active: Active, sources: Message[], targetVisibility: Message['visibility'], viewerId?: string,
+      ): HandoffContext => {
         const floor = floorOf(active, sources, targetVisibility, viewerId);
-        const topicPlans = await loadTopicPlans(active.ref.topicId, planCache, viewer);
-        const plans = verifiablePlans(active, sources, floor, knownPlanIds, topicPlans, targetVisibility, viewerId);
         const receipt = latestVisibleReceipt(active, sources, floor, targetVisibility, viewerId);
-        return { ...(floor ? { floor } : {}), plans, ...(receipt ? { receipt } : {}) };
+        return { ...(floor ? { floor } : {}), ...(receipt ? { receipt } : {}) };
       };
 
       const inputsOf = ({ turn, reply }: Active) => {
@@ -392,23 +247,10 @@ export default function memberHealthPlugin(home: Home): Plugin {
           return message?.topicId === active.ref.topicId && ownerHistory.get(id) && !invited(message) ? [message] : [];
         });
       }
-      function canTake({ active, plan }: Selection, to: string) {
+      function canTake(active: Active, to: string) {
         const member = members.get(to);
         if (to === active.ref.memberId || member?.kind !== 'agent' || !members.canReceive(to) || !a2a.worksIn(active.ref.topicId, to)) return false;
-        if (plan) return !plan.sourceMessageId || !!messages.forMember(to).get(plan.sourceMessageId);
         return sourceFor(active, to).length > 0;
-      }
-      function selectionsFor(refs: PendingRef[]): Selection[] {
-        const selections = new Map<string, Selection>();
-        for (const ref of refs) {
-          const active = actionable(ref);
-          if (!active) continue;
-          const plans = related(active);
-          if (plans?.length) {
-            for (const plan of plans) if (!selections.has(plan.id)) selections.set(plan.id, { active, plan });
-          } else if (!ref.planned) selections.set(ref.replyId, { active });
-        }
-        return [...selections.values()];
       }
       const snapshotsOf = (memberId: string, attempts?: Attempt[]): Snapshot[] => {
         const wanted = attempts ? new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId])) : undefined;
@@ -416,28 +258,18 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (wanted && wanted.get(ref.replyId) !== ref.turnId) return [];
           const active = actionable(ref);
           if (!active) return [];
-          const plans = related(active) ?? [];
           const sources = sourceFor(active, OWNER_ID);
-          if (!plans.length && !sources.length) return [];
-          const planSources = plans.flatMap((plan) => {
-            const source = plan.sourceMessageId ? ownerHistory.get(plan.sourceMessageId) : undefined;
-            return source ? [source] : [];
-          });
+          if (!sources.length) return [];
           const floor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
           const allVisible = (message: Message) => message.visibility === undefined || message.visibility === 'all';
-          const visibility = [active.reply, ...sources, ...planSources, ...(floor ? [floor] : [])].every(allVisible) ? 'all' as const : active.reply.visibility;
-          return [{ active, plans, sources, visibility }];
+          const visibility = [active.reply, ...sources, ...(floor ? [floor] : [])].every(allVisible) ? 'all' as const : active.reply.visibility;
+          return [{ active, sources, visibility }];
         });
       };
 
       /* Work handed to another member is settled for the one whose attempt failed, by exactly what was handed over and only
          while that failed attempt still owes it. Anyone who would retry the old attempt then finds nothing left to do. */
       const settleHanded = ({ topicId, memberId, turnId }: Reference, ids: readonly string[]) => a2a.settleFailed(topicId, memberId, turnId, ids);
-      const assignmentOf = (planId: string, topicId: string) => {
-        const at = ctx.when('plans')?.source(planId)?.assignment;
-        const [topic, id] = at?.replace(/^chat-/, '').split('/') ?? [];
-        return topic === topicId && id ? id : undefined;
-      };
 
       // Pausing stops the member everywhere, so it needs the owner to have seen every current attempt, and hands all of them over.
       function requireCurrentAttempts(memberId: string, attempts: Attempt[]) {
@@ -449,18 +281,13 @@ export default function memberHealthPlugin(home: Home): Plugin {
       }
 
       function publish(memberId: string, changed = false) {
-        const active: { one: Active; plans: RelatedPlan[] }[] = [];
+        const active: Active[] = [];
         for (const ref of refsOf(memberId)) {
           const one = resolve(ref);
-          const plans = one && related(one);
-          if (!one || (ref.planned && plans?.length === 0)) {
+          if (!one) {
             pending.delete(ref.replyId);
             changed = true;
             continue;
-          }
-          if (plans?.length && !ref.planned) {
-            ref.planned = true;
-            changed = true;
           }
           // A failure the owner's mute hid stays handled once the mute is lifted: it remains a health fact,
           // and only a later attempt notifies again.
@@ -469,21 +296,20 @@ export default function memberHealthPlugin(home: Home): Plugin {
             changed = true;
           }
           // The queue is in memory. Preserve the failed attempt so a restart can show it again if still current.
-          if (!hasQueuedRetry(ref)) active.push({ one, plans: plans ?? [] });
+          if (!hasQueuedRetry(ref)) active.push(one);
         }
         if (changed) save();
         const groupKey = noticePrefix + memberId;
-        const shown = active.filter(({ one: { ref } }) => visible(ref));
-        const allAttempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
+        const shown = active.filter(({ ref }) => visible(ref));
+        const allAttempts = shown.map(({ ref }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
         const base = api + '/' + encodeURIComponent(memberId);
         const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
           title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
           text: text('pauseText'), textI18n: msg('pauseText'),
         } });
         // Offer handoff only when someone can take at least one of the listed attempts.
-        const handoff = (member: Member, refs: PendingRef[], body: { attempts: Attempt[]; current?: Attempt[] }, labelKey: 'handoff' | 'handoffAll', textKey: 'handoffText' | 'handoffAllText'): NoticeAction[] => {
-          const selections = selectionsFor(refs);
-          const candidates = members.list().filter((candidate) => selections.some((selection) => canTake(selection, candidate.id)))
+        const handoff = (member: Member, items: readonly Active[], body: { attempts: Attempt[]; current?: Attempt[] }, labelKey: 'handoff' | 'handoffAll', textKey: 'handoffText' | 'handoffAllText'): NoticeAction[] => {
+          const candidates = members.list().filter((candidate) => items.some((item) => canTake(item, candidate.id)))
             .map(({ id: value, name: label }) => ({ value, label }));
           if (!candidates.length) return [];
           const fields: NoticeField[] = [
@@ -499,12 +325,13 @@ export default function memberHealthPlugin(home: Home): Plugin {
         // Pause covers every current attempt, so it and the group actions change on every notice when the group
         // changes; refreshing only actions keeps each notice's time and place.
         const groupActions: NoticeAction[] | undefined = shown.length > 1 ? [
-          pause(shown[0]!.one.member, all),
-          ...handoff(shown[0]!.one.member, shown.map(({ one: { ref } }) => ref), all, 'handoffAll', 'handoffAllText'),
+          pause(shown[0]!.member, all),
+          ...handoff(shown[0]!.member, shown, all, 'handoffAll', 'handoffAllText'),
           { ...label('restartAll'), method: 'POST', path: base + '/retry', body: all },
         ] : undefined;
         const desiredKeys = new Set<string>();
-        for (const { one: { ref, issue, turn, member }, plans } of shown) {
+        for (const item of shown) {
+          const { ref, issue, turn, member } = item;
           const key = noticePrefix + ref.replyId;
           desiredKeys.add(key);
           const open = address.message(ref.topicId, ref.replyId);
@@ -514,11 +341,10 @@ export default function memberHealthPlugin(home: Home): Plugin {
             msg('failed'),
             ...(issue.reason ? [md(issue.reason)] : []),
             ...(turn.modelMismatch && turn.model ? [msg('modelMismatch', { configured: md(turn.modelMismatch), actual: md(turn.model) })] : []),
-            ...plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
           ], ' · ');
           const actions: NoticeAction[] = [
             pause(member, all),
-            ...handoff(member, [ref], { ...itemBody, current: allAttempts }, 'handoff', 'handoffText'),
+            ...handoff(member, [item], { ...itemBody, current: allAttempts }, 'handoff', 'handoffText'),
             { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
           const rendered = i18n.render(i18nText);
@@ -539,7 +365,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         ctx.runtime.emit('memberHealth.changed', { memberId });
       }
 
-      async function pauseMember(memberId: string, attempts?: Attempt[]) {
+      function pauseMember(memberId: string, attempts?: Attempt[]) {
         const items = snapshotsOf(memberId, attempts);
         const member = members.get(memberId);
         if (!member?.adapter) throw stale();
@@ -555,32 +381,23 @@ export default function memberHealthPlugin(home: Home): Plugin {
           if (!group) groups.set(key, group = { topicId, ...(thread ? { thread } : {}), visibility: item.visibility, items: [] });
           group.items.push(item);
         }
-        const planCache = new Map<string, ListedPlan[]>();
         const feedback = [text('paused', { member: member.name })];
         for (const group of groups.values()) {
-          const contexts = await Promise.all(group.items.map((item) => contextForAttempt(
-            item.active, item.sources, new Set(item.plans.map((plan) => plan.id)), group.visibility, planCache,
-          )));
           const visibleFloor = group.thread ? visibleTopicMessage(group.topicId, group.thread, group.visibility) : undefined;
           const seenSources = new Map<string, Message>();
-          const seenPlans = new Map<string, ListedPlan>();
           const seenReceipts = new Map<string, Message>();
           let groupFloor = visibleFloor;
-          for (const [index, item] of group.items.entries()) {
-            const detail = contexts[index]!;
+          for (const item of group.items) {
+            const detail = contextForAttempt(item.active, item.sources, group.visibility);
             if (!groupFloor && detail.floor) groupFloor = detail.floor;
             for (const source of item.sources) if (!seenSources.has(source.id)) seenSources.set(source.id, source);
-            for (const plan of detail.plans) if (!seenPlans.has(plan.id)) seenPlans.set(plan.id, plan);
             if (detail.receipt && !seenReceipts.has(detail.receipt.id)) seenReceipts.set(detail.receipt.id, detail.receipt);
           }
-          const hasVerifiableContext = seenPlans.size > 0 || seenReceipts.size > 0;
-          const lines = [text(hasVerifiableContext ? 'pauseVerify' : 'pauseFallback', { member: member.name }), ''];
+          const lines = [text(seenReceipts.size > 0 ? 'pauseVerify' : 'pauseFallback', { member: member.name }), ''];
           lines.push(...formatFloorAndSourceLines(groupFloor, [...seenSources.values()]));
-          for (const plan of seenPlans.values()) lines.push(formatPlanLine(plan, group.topicId, group.visibility));
           for (const receipt of [...seenReceipts.values()].sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0))) {
             lines.push(formatReceiptLine(receipt));
           }
-          lines.push('', text('pausePlanHint'));
           const { message } = a2a.send({
             topicId: group.topicId, from: notifier.sender,
             ...(visibleFloor ? { fromThread: visibleFloor.id } : {}),
@@ -638,81 +455,60 @@ export default function memberHealthPlugin(home: Home): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'member_health.handoff', about: '把卡上的规划或原楼任务批量交给另一位可接手的成员。',
+        name: 'member_health.handoff', about: '把失败回合对应的原楼任务批量交给另一位可接手的成员。',
         input: handoffInput,
         http: ['POST', api + '/:memberId/handoff'],
-        async run({ memberId, attempts, current, to, pause }) {
+        run({ memberId, attempts, current, to, pause }) {
           const unique = [...new Map(attempts.map((one) => [one.replyId, one])).values()];
           if (pause) {
             requireCurrentAttempts(memberId, current ?? attempts);
             if (!unique.length || unique.some((attempt) => !forAttempt(memberId, attempt))) throw stale();
           }
           const skipped: { replyId: string; reason: string }[] = [];
-          const refs: Reference[] = [];
+          const actives: Active[] = [];
           for (const attempt of unique) {
             const active = forAttempt(memberId, attempt);
-            if (active) refs.push(active.ref);
+            if (active) actives.push(active);
             else skipped.push({ replyId: attempt.replyId, reason: text('stale') });
           }
           const handed: string[] = [];
-          const planCache = new Map<string, ListedPlan[]>();
-          const recipientMember = members.get(to);
-          for (const selection of selectionsFor(refs)) {
-            const { active, plan } = selection;
+          for (const active of actives) {
             const replyId = active.ref.replyId;
-            if (!canTake(selection, to)) {
+            if (!canTake(active, to)) {
               skipped.push({ replyId, reason: text('ineligible') });
               continue;
             }
-            const work = plan?.id ?? active.ref.turnId;
+            const work = active.ref.turnId;
             if (assigning.has(work)) {
               skipped.push({ replyId, reason: text('stale') });
               continue;
             }
             assigning.add(work);
             try {
-              // A retry accepted while this hand-over was being prepared took the work back; do not give it twice.
-              const stillOwed = () => !!forAttempt(memberId, { replyId, turnId: active.ref.turnId });
               // Only what this failure still owes is handed over: what another attempt took or someone settled stays with them.
-              const owedSources = () => {
-                const all = sourceFor(active, to), owed = owedBy(active, all.map(({ id }) => id));
-                return all.filter(({ id }) => owed.has(id));
-              };
-              if (plan) {
-                const assignment = assignmentOf(plan.id, active.ref.topicId);
-                const inputs = inputsOf(active), owed = owedBy(active, inputs);
-                // The plan goes with this failure while it owes some input, and the assignment itself when it was one.
-                if (!stillOwed() || (inputs.size && !owed.size) || (assignment && inputs.has(assignment) && !owed.has(assignment))) throw stale();
-                await entry.invoke('plans.set', { id: plan.id, member: to });
-                if (assignment) settleHanded(active.ref, [assignment]);
-              } else {
-                const sources = owedSources();
-                if (!sources.length) throw stale();
-                const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
-                const visibility: Message['visibility'] = sources.every((source) => isPublic(source.visibility))
-                  && isPublic(active.reply.visibility)
-                  && (!threadFloor || isPublic(threadFloor.visibility)) ? 'all' : [OWNER_ID, to];
-                const context = await contextForAttempt(active, sources, new Set(), visibility, planCache, recipientMember);
-                const hasVerifiableContext = context.plans.length > 0 || !!context.receipt;
-                const lines = [
-                  text(hasVerifiableContext ? 'handoffVerify' : 'handoffFallback'),
-                  '',
-                  ...formatFloorAndSourceLines(context.floor, sources),
-                  ...context.plans.map((one) => formatPlanLine(one, active.ref.topicId, visibility, to)),
-                  ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
-                ];
-                const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
-                // Looking up the context waited; if a retry or another attempt took any of it meanwhile, this selection is stale.
-                if (!stillOwed() || owedSources().map(({ id }) => id).join() !== sources.map(({ id }) => id).join()) throw stale();
-                a2a.send({
-                  topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
-                  ...(fromThread ? { fromThread } : {}),
-                  visibility,
-                  content: lines.join('\n'),
-                });
-                settleHanded(active.ref, sources.map(({ id }) => id));
-                pending.delete(replyId);
-              }
+              const all = sourceFor(active, to), owed = owedBy(active, all.map(({ id }) => id));
+              const sources = all.filter(({ id }) => owed.has(id));
+              if (!sources.length) throw stale();
+              const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
+              const visibility: Message['visibility'] = sources.every((source) => isPublic(source.visibility))
+                && isPublic(active.reply.visibility)
+                && (!threadFloor || isPublic(threadFloor.visibility)) ? 'all' : [OWNER_ID, to];
+              const context = contextForAttempt(active, sources, visibility, to);
+              const lines = [
+                text(context.receipt ? 'handoffVerify' : 'handoffFallback'),
+                '',
+                ...formatFloorAndSourceLines(context.floor, sources),
+                ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
+              ];
+              const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
+              a2a.send({
+                topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
+                ...(fromThread ? { fromThread } : {}),
+                visibility,
+                content: lines.join('\n'),
+              });
+              settleHanded(active.ref, sources.map(({ id }) => id));
+              pending.delete(replyId);
               handed.push(replyId);
             } catch (error) {
               skipped.push({ replyId, reason: errorText(error) });
@@ -723,7 +519,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
           publish(memberId, true);
           let feedback = text('handoffResult', { member: members.get(to)?.name ?? to, handed: handed.length, skipped: skipped.length });
           // Pause hands over only what the owner confirmed, never a failure they had already dismissed.
-          if (pause) feedback += ' ' + (await pauseMember(memberId, current ?? attempts)).feedback;
+          if (pause) feedback += ' ' + pauseMember(memberId, current ?? attempts).feedback;
           return { handed, skipped, feedback };
         },
       }));
@@ -779,7 +575,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
       ctx.on('members.changed', () => {
         for (const memberId of new Set([...pending.values()].map(({ memberId }) => memberId))) publish(memberId);
       });
-      ctx.on('plans.changed', ({ topicIds }) => checkTopics(topicIds));
       const refresh = () => {
         const ids = new Set(saved.map(({ memberId }) => memberId));
         for (const notice of notices.list()) {

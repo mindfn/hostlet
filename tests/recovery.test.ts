@@ -958,10 +958,9 @@ test('a plan handed over from a failed turn settles only its assignment; the res
   finish(calls[0]!, 'failed');
   await untilStatus(t, (value) => value.items.length === 1, 'the failure to wait in the outage');
 
-  const card = memberNotice(t, ann.id)!;
-  const handoff = (card.groupActions ?? card.actions)!.find((action) => action.path?.endsWith('/handoff'))!;
-  const result = await api<{ handed: string[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
-  assert.deepEqual(result.handed, [failed.messageId]);
+  // Reassigning the plan settles only its old assignment on Ann's failed turn; member-health is decoupled from plans
+  // and hands off the whole failed turn, whereas plans itself owns settling its reassigned assignment via a2a.settleFailed.
+  await api(t, 'PATCH', '/api/plans/' + planId, { member: bob.id });
   const waiting = () => t.a2a.pending({ topicId: home.id, memberId: ann.id }).map(({ messageId }) => messageId);
   // The plan's old assignment is settled for Ann; the other work of that turn is not. (Plans may tell her of the move.)
   assert.ok(!waiting().includes(assignment), 'the plan assignment is settled for Ann');
