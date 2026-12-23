@@ -136,11 +136,11 @@ test('a credential proxy goes beneath the member env, and direct removes the hos
   assert.equal(stored()?.proxy, saved, 'the masked address sent back keeps the saved one');
   await assert.rejects(entry.invoke('keys.proxy_set', { id, proxy: 'ftp://nowhere' }), /代理地址/);
 
-  await entry.invoke('members.adapter_quota', { name: 'proxy-fixture', key: id, fresh: true });
+  await entry.invoke('keys.quota', { name: 'proxy-fixture', key: id, fresh: true });
   assert.equal(quotas.at(-1)?.memberEnv?.HTTPS_PROXY, saved, 'a credential\'s quota read uses its proxy');
   assert.deepEqual(quotas.at(-1)?.key, { protocol: 'openai', apiKey: 'sk-fixture' });
   quotaFails = true;
-  await assert.rejects(entry.invoke('members.adapter_quota', { name: 'proxy-fixture', key: id, fresh: true }), (error: Error) => {
+  await assert.rejects(entry.invoke('keys.quota', { name: 'proxy-fixture', key: id, fresh: true }), (error: Error) => {
     assert.doesNotMatch(error.message, /secret/, 'a quota error does not show the proxy password');
     return true;
   });

@@ -1,5 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import type { Disposer, Plugin } from '../runtime/runtime.ts';
 import {
   EMPTY_PARTS, Phase, STAMP_OWNER, createPartsList, promptFingerprintRuns,
@@ -7,13 +6,12 @@ import {
 } from '../sdk/hooks.ts';
 import type { Lang } from './i18n.ts';
 import { HttpError } from './entry.ts';
-import { createReadCache } from './read-cache.ts';
 import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
-import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, Topic, TurnInput } from './types.ts';
+import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, SessionRefresh, StartInput, Topic, TurnInput } from './types.ts';
 import { layerEnv, proxyEnv, withoutProxy } from './spawn.ts';
 import { errorText, log } from './util.ts';
 
@@ -270,10 +268,6 @@ type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<Instanc
  */
 export interface Instances {
   adapters(): { name: string; adapter: Adapter }[];
-  /** The opaque identity and launch command of a member's unregistered client login. */
-  localQuotaAccount(memberId: string): { key: string; customCmd: string; configured: boolean } | undefined;
-  /** Read the member's latest successful account snapshot from the quota cache. */
-  cachedQuota(memberId: string): { windows: QuotaWindow[]; updatedAt?: number } | undefined;
   /** Hand a turn to the pair's instance, reporting the resolved adapter before the client can emit turn events. */
   send(topicId: string, memberId: string, input: TurnInput, current: () => boolean, prepare?: (refreshed?: SessionRefresh) => Promise<TurnInput | undefined>,
     onDispatch?: (adapter: string) => void): Promise<void>;
@@ -470,34 +464,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const stack = adapters.get(value.name) ?? [];
       stack.push(value);
       adapters.set(value.name, stack);
-    }
-    const quotaKeyFile = home.path('secrets', 'quota-account-ids.key');
-    let quotaKey: Buffer | undefined;
-    const configuredQuotaKey = (identity: unknown) => {
-      if (!quotaKey) {
-        const key = randomBytes(32);
-        try {
-          writeFileSync(quotaKeyFile, key, { flag: 'wx', mode: 0o600 });
-          quotaKey = key;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-          const saved = readFileSync(quotaKeyFile);
-          if (saved.length !== key.length) throw new Error('本机账号的编号密钥无效');
-          quotaKey = saved;
-        }
-      }
-      return 'local-env:' + createHmac('sha256', quotaKey).update(JSON.stringify(identity)).digest('base64url');
-    };
-    function quotaAccountEnv(member: Member, names: readonly string[]) {
-      if (!member.env) return [];
-      try {
-        const { env } = config.resolveMemberEnv(member.env);
-        const effective = names.map((name) => [name, env[name] ?? process.env[name]] as const);
-        return effective.some(([name, value]) => value !== process.env[name]) ? effective.sort() : [];
-      } catch {
-        // An unresolved login must not borrow the default account's quota.
-        return [['unresolved', member.id]];
-      }
     }
     const handles = new Map<string, Handle>();
     const externalMcpStarts = new Map<string, Map<string, string>>();
@@ -805,70 +771,17 @@ export const instancesPlugin = (home: Home): Plugin => ({
       return { member, adapter };
     };
 
-    interface QuotaTarget {
-      adapter: Adapter;
-      /** The credential reference selected directly or by the member. */
-      credential?: string;
-      options?: Record<string, unknown>;
-      memberEnv?: NodeJS.ProcessEnv;
-      redactions: string[];
-      memberSupplied: boolean;
-    }
-
-    /** Synchronously resolve the stable target of a quota read. Resolving the credential itself stays in the run. */
-    const quotaTarget = ({ name, member, key: credential }: { name: string; member?: string; key?: string }): QuotaTarget => {
-      const adapter = adapterOf(name);
-      if (!adapter?.quota) throw new HttpError(404, '这个适配器不提供额度');
-      if (member !== undefined && credential !== undefined) throw new HttpError(400, '请选择成员或凭据中的一个');
-      const found = member === undefined ? undefined : members.resolve(member);
-      if (member !== undefined) {
-        if (found?.kind !== 'agent') throw new HttpError(404, '没有这个成员');
-        if (found.adapter !== name) throw new HttpError(400, '这个成员使用的适配器与请求不一致');
-      }
-      let memberEnv: NodeJS.ProcessEnv | undefined;
-      let redactions: string[] = [];
-      if (found?.env) {
-        try {
-          const resolved = config.resolveMemberEnv(found.env);
-          memberEnv = resolved.env;
-          redactions = resolved.redactions;
-        } catch (error) {
-          throw new HttpError(400, errorText(error));
-        }
-      }
-      const selected = credential ?? found?.key;
-      return {
-        adapter,
-        ...(selected !== undefined ? { credential: selected } : {}),
-        ...(found ? { options: found.options } : {}),
-        ...(memberEnv ? { memberEnv } : {}),
-        redactions,
-        memberSupplied: member !== undefined,
-      };
-    };
-
-    const quotaCacheKey = (name: string, target: QuotaTarget): string => {
-      const options = target.options ?? {};
-      const probeOptions = target.adapter.quotaOptionsKey?.(options) ?? options;
-      // Member variables can select a login even when the adapter does not list them. Variables merely repeating
-      // the process environment do not fragment the identity.
-      const env = Object.fromEntries(Object.entries(target.memberEnv ?? {})
-        .filter(([name, value]) => value !== process.env[name]));
-      return JSON.stringify([name, target.credential ?? null, digest([probeOptions, env])]);
-    };
-
     /** The key a member names, for its client; a member naming a key that is gone is not started without it. */
     const resolveKey = async (id: string) => (await ctx.runtime.serial('key.resolve', { id }))[0];
     /**
      * The credential a member names, for its client. Its proxy variables come apart as `proxyEnv`, which goes beneath the
      * member's own env (one credential serves several members); the rest of what a login sets stays above it.
      */
-    const keyOf = async (adapter: string, id?: string, purpose: 'client' | 'quota' = 'client'): Promise<Pick<QuotaContext, 'key' | 'env'> & { proxyEnv?: NodeJS.ProcessEnv }> => {
+    const keyOf = async (adapter: string, id?: string): Promise<Pick<QuotaContext, 'key' | 'env'> & { proxyEnv?: NodeJS.ProcessEnv }> => {
       if (!id) return {};
       const key = await resolveKey(id);
       if (!key) throw new HttpError(404, '所选密钥或账号不在了，到成员的「编辑」里重新选择');
-      // Quota probes decide which API keys have a subscription. A native login always belongs to one client.
-      if ('adapter' in key || purpose === 'client') instances.accepts(adapter, key);
+      instances.accepts(adapter, key);
       const proxy = proxyEnv(key.env);
       if ('adapter' in key) return { env: withoutProxy(key.env), ...(proxy ? { proxyEnv: proxy } : {}) };
       const { env: _env, ...apiKey } = key;
@@ -1256,27 +1169,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.effect(() => clearInterval(timer));
 
     const instances: Instances = {
-      localQuotaAccount(memberId) {
-        const member = members.get(memberId);
-        if (member?.kind !== 'agent' || member.key) return;
-        const adapter = adapterOf(member.adapter);
-        const command = typeof member.options?.command === 'string' ? member.options.command.trim() : '';
-        const defaultCommand = (adapter?.command ?? '').trim();
-        const customCmd = command === defaultCommand ? '' : command;
-        if (adapter && !defaultCommand && !customCmd) return;
-        const env = quotaAccountEnv(member, adapter?.quotaAccountEnv ?? []);
-        const configured = env.length > 0;
-        const key = configured ? configuredQuotaKey([member.adapter, customCmd, env])
-          : customCmd ? `${member.adapter}:${customCmd}` : member.adapter;
-        return { key, customCmd, configured };
-      },
-      cachedQuota(memberId) {
-        const member = members.get(memberId);
-        if (member?.kind !== 'agent' || !adapterOf(member.adapter)?.quota) return;
-        const target = quotaTarget({ name: member.adapter, member: memberId });
-        const { value: windows, updatedAt } = quotaReads.peek<QuotaWindow[]>(quotaCacheKey(member.adapter, target));
-        if (windows?.length) return { windows, updatedAt };
-      },
       adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
       async send(topicId, memberId, input, current, prepare, onDispatch) {
         const k = key(topicId, memberId);
@@ -1646,106 +1538,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
         ].map(localized);
       },
     }));
-    const quotaFields = {
-      name: { type: 'string', description: '适配器的名字' },
-      member: { ...memberId, description: '成员编号或 @ 名，省略时查询客户端默认账号' },
-      key: { type: 'string', description: '从密钥页按指定凭据查询' },
-    } as const;
-    // A console can match aliases without receiving the cache key or a reusable digest of the login environment.
-    const quotaNotificationsKey = randomBytes(32);
-    const quotaId = (key: string) => createHmac('sha256', quotaNotificationsKey).update(key).digest('base64url');
-    const quotaReads = createReadCache({
-      ttlMs: 60_000, staleWhileRevalidate: 60_000,
-      backoff: { initialMs: 30_000, maxMs: 600_000 },
-      onSettled: () => notifyQuota(),
-    });
-    /* Each account's latest quota, read time, probe state and last error, pushed as a collection in the shape GET
-       /api/adapters/:name/quota/state returns: a probe starting or settling is pushed as its row, an invalidated
-       result as its removal (whoever shows it asks again). */
-    const quotaRow = (key: string) => {
-      const { value, ...status } = quotaReads.peek<QuotaWindow[]>(key);
-      return { id: quotaId(key), windows: value ?? [], ...status };
-    };
-    const pushedQuota = push.collection('adapters.quota', { list: () => quotaReads.keys().map(quotaRow), key: (row) => row.id });
-    function notifyQuota(_name?: string) { pushedQuota.sync(); }
-    // Member changes resolve to the new identity on the next read. Only an in-place edit of a credential or
-    // replacement of its provider can make a result for the same identity unsafe to share.
-    ctx.on('key.changed', ({ id }) => {
-      quotaReads.invalidate(key => JSON.parse(key)[1] === id);
-      notifyQuota();
-    });
-    ctx.on('adapter.changed', ({ name }) => {
-      quotaReads.invalidate(key => JSON.parse(key)[0] === name);
-      notifyQuota(name);
-    });
-    const quotaResolvers = () => new Set(ctx.runtime.list()
-      .filter(({ name }) => ctx.runtime.hasHook('key.resolve', name))
-      .map(({ name }) => name));
-    let previousResolvers = quotaResolvers();
-    ctx.hook('host.ready', () => { previousResolvers = quotaResolvers(); });
-    ctx.on('plugin.changed', ({ name }) => {
-      const currentResolvers = quotaResolvers();
-      const changed = previousResolvers.has(name) || currentResolvers.has(name)
-        || currentResolvers.size !== previousResolvers.size
-        || [...currentResolvers].some((resolver) => !previousResolvers.has(resolver));
-      previousResolvers = currentResolvers;
-      if (!changed) return;
-      quotaReads.invalidate(key => JSON.parse(key)[1] !== null);
-      notifyQuota();
-    });
-    ctx.effect(() => quotaReads.clear());
-
-    async function probeQuota(name: string, target: QuotaTarget): Promise<QuotaWindow[]> {
-      const { adapter } = target;
-      let quota: QuotaContext | undefined;
-      try {
-        if (target.memberSupplied) {
-          const { proxyEnv: credentialProxy, ...credential } = await keyOf(name, target.credential, 'quota');
-          const memberEnv = credentialProxy ? layerEnv(credentialProxy, target.memberEnv) : target.memberEnv;
-          quota = { ...credential, options: target.options, ...(memberEnv && { memberEnv }) };
-        } else if (target.credential) {
-          const { proxyEnv: credentialProxy, ...credential } = await keyOf(name, target.credential, 'quota');
-          quota = { ...credential, ...(credentialProxy && { memberEnv: credentialProxy }) };
-        }
-        return await (quota ? adapter.quota!(quota) : adapter.quota!());
-      } catch (error) {
-        const accountValues = (adapter.quotaAccountEnv ?? []).flatMap((name) => {
-          const value = quota?.env?.[name] ?? target.memberEnv?.[name];
-          return value ? [value] : [];
-        });
-        const proxies = proxySecrets(layerEnv(proxyEnv(process.env), quota?.memberEnv));
-        const message = redactText(errorText(error), [...target.redactions, ...accountValues, ...proxies]);
-        const apiKey = quota?.key?.apiKey;
-        throw new HttpError(error instanceof HttpError ? error.status : 400, apiKey ? message.replaceAll(apiKey, '[已隐藏]') : message);
-      }
-    }
-    ctx.effect(entry.op({
-      name: 'members.adapter_quota', workload: 'external', about: '查询客户端账号额度。需要探测时等待真实结果，失败退避期间返回最近错误。',
-      input: object({ ...quotaFields, fresh: { type: 'boolean', description: '跳过成功缓存，等待同一账号的探测结果。' } }, ['name']),
-      http: ['GET', '/api/adapters/:name/quota'], agent: true,
-      run(args) {
-        const target = quotaTarget(args);
-        const read = quotaReads.read(quotaCacheKey(args.name, target), args.fresh === true, () => probeQuota(args.name, target));
-        notifyQuota();   /* a probe may have started */
-        return read;
-      },
-    }));
-    ctx.effect(entry.op({
-      name: 'members.adapter_quota_state', workload: 'local', about: '立即读取最近的额度、读取时间、探测状态与最近错误。',
-      input: object({ ...quotaFields, fresh: { type: 'boolean', description: '请求后台刷新并立即返回状态。退避期间沿用最近错误。' } }, ['name']),
-      http: ['GET', '/api/adapters/:name/quota/state'], agent: true,
-      run(args) {
-        const target = quotaTarget(args);
-        const key = quotaCacheKey(args.name, target);
-        if (args.fresh) {
-          // The cache records the redacted failure and notifies consoles on settlement.
-          void quotaReads.read(key, true, () => probeQuota(args.name, target)).catch(() => {});
-          notifyQuota();
-        }
-        return quotaRow(key);
-      },
-    }));
-
     ctx.effect(entry.group('instances', '运行中的实例、外部会话、交接和后台任务'));
     ctx.effect(entry.op({ name: 'instances.list', about: '查看宿主的实例及其运行状态。', http: ['GET', '/api/instances'], agent: true, run: () => instances.list() }));
     ctx.effect(entry.op({

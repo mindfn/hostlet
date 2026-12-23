@@ -4,10 +4,11 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, layerEnv, newId, object, readJson, removePathSync, spawnEnv, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
+import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, Plugin, ResolvedKey } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
+import { keysQuota } from './quota.ts';
 
 /** A key as it is listed: its name, the protocol it speaks and where. The key itself is kept apart and never sent back. */
 /** A credential row's live status (GET /api/keys/:id/status, pushed as keys.status). */
@@ -212,7 +213,8 @@ export default function keysPlugin(home: Home): Plugin {
         try { return await work(); } finally { changing.delete(id); }
       }
 
-      ctx.hook('key.resolve', async ({ id }) => {
+      /** The credential an id names, as a client receives it; undefined when it is gone. */
+      async function resolveCredential(id: string): Promise<ResolvedKey | undefined> {
         await cleaning.get(id);
         const item = list().find((k) => k.id === id);
         if (!item) return;
@@ -240,7 +242,9 @@ export default function keysPlugin(home: Home): Plugin {
           throw new Error(`账号「${item.name}」未登录或登录已失效，请到密钥页重新登录`);
         }
         return { adapter: item.adapter, env };
-      });
+      }
+      ctx.hook('key.resolve', ({ id }) => resolveCredential(id));
+      const quota = keysQuota(ctx, home, resolveCredential);
 
       // Storage: what each account directory holds and what of it its client says may go. Only directories under
       // the accounts root are offered; an account a member is running on (or that is being changed) is left alone.
@@ -292,27 +296,6 @@ export default function keysPlugin(home: Home): Plugin {
         },
       });
       ctx.effect(entry.group('keys', 'API 密钥、客户端账号与当前额度'));
-      ctx.hook('member.quota', ({ memberIds }) => {
-        const summaries: Record<string, MemberQuotaSummary> = {};
-        const now = Date.now();
-        for (const id of memberIds) {
-          try {
-            const snapshot = instances.cachedQuota(id);
-            if (!snapshot) continue;
-            const windows = snapshot.windows.map((window) => ({
-              label: window.label,
-              usedPercent: window.resetsAt != null && window.resetsAt <= now ? null : window.usedPercent ?? null,
-              resetsAt: window.resetsAt ?? null,
-              observedAt: window.cachedAt ?? snapshot.updatedAt ?? null,
-            }));
-            const current = windows.flatMap(({ usedPercent }) => usedPercent === null ? [] : [usedPercent]);
-            summaries[id] = { status: current.some((value) => value >= 90) ? 'low' : current.length ? 'ok' : 'unknown', windows };
-          } catch {
-            // Invalid member environment or options leave only that member's summary unknown.
-          }
-        }
-        return summaries;
-      });
       const id = { type: 'string' as const, description: '密钥的编号' };
       function listRows() {
         const tiers = readTiers();
@@ -338,7 +321,7 @@ export default function keysPlugin(home: Home): Plugin {
           if (adapter.command?.trim()) groups.set(name, { key: name, adapter: name, customCmd: '', configured: false, members: [] });
         }
         const used = members.list().flatMap((member) => {
-          const account = order.has(member.adapter) ? instances.localQuotaAccount(member.id) : undefined;
+          const account = order.has(member.adapter) ? quota.localAccount(member.id) : undefined;
           return account ? [{ member, account }] : [];
         });
         for (const { member, account } of used) {

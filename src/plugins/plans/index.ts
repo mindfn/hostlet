@@ -2538,7 +2538,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!member || member.kind !== 'agent') return { limited: false };
       try {
         const windows = await Promise.race([
-          entry.invoke('members.adapter_quota', { name: member.adapter, member: member.id }) as Promise<QuotaWindow[]>,
+          entry.invoke('keys.quota', { name: member.adapter, member: member.id }) as Promise<QuotaWindow[]>,
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error('quota timeout')), 15_000).unref()),
         ]);
         if (!Array.isArray(windows)) return { limited: false };

@@ -1821,7 +1821,7 @@ test('an automatic start goes to the default member of the topic it goes to, and
   let release: (value: unknown) => void = () => {};
   let reads = 0;
   ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
-    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    if (name !== 'keys.quota') return invoke(name, args, caller as never);
     reads++;
     return reads === 1 ? new Promise((resolve) => { release = resolve; }) : Promise.resolve([{ label: '5h', usedPercent: 10 }]);
   });
@@ -2245,7 +2245,7 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   const afterWake = await read(noted.id);
   assert.ok(afterWake.reminder, 'reminder receipt recorded once Pat is woken');
 
-  // 2. Waiting on a quota-limited member reads members.adapter_quota resetsAt automatically,
+  // 2. Waiting on a quota-limited member reads keys.quota resetsAt automatically,
   // defers quietly before reset, extends if still limited at reset, and wakes once quota clears.
   const entry = t.host.runtime.get('entry');
   const invoke = entry.invoke.bind(entry);
@@ -2253,7 +2253,7 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   const resetAt = Date.now() + 60_000;
   let quotaState: () => { usedPercent: number; resetsAt?: number }[] = () => [{ usedPercent: 100, resetsAt: resetAt }];
   ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
-    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    if (name !== 'keys.quota') return invoke(name, args, caller as never);
     return Promise.resolve(quotaState());
   });
   const limited = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Wait quota', doc: summaryDoc(home) })).body;
@@ -2364,7 +2364,7 @@ test('auto-start schedules a wake at the adapter quota reset time and retries on
   const invoke = entry.invoke.bind(entry);
   let calls = 0;
   ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
-    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    if (name !== 'keys.quota') return invoke(name, args, caller as never);
     calls++;
     return Promise.resolve(calls === 1 ? [{ usedPercent: 100, resetsAt: Date.now() + 350 }] : [{ usedPercent: 5 }]);
   });
@@ -3211,7 +3211,7 @@ test('archiving home or dispatch target stops auto-start and clears quota retrie
   const invoke = entry.invoke.bind(entry);
   let quotaChecks = 0;
   ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
-    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    if (name !== 'keys.quota') return invoke(name, args, caller as never);
     quotaChecks++;
     if (quotaChecks === 1) return Promise.resolve([{ usedPercent: 100, resetsAt: Date.now() + 250 }]);
     return Promise.resolve([{ usedPercent: 5 }]);

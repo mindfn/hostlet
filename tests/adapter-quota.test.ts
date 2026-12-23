@@ -33,7 +33,7 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
     return res.json();
   };
   const events: { op: string; items?: { id: string }[]; ids?: string[] }[] = [];
-  h.watchPush('adapters.quota', data => events.push(data as typeof events[number]));
+  h.watchPush('keys.quota', data => events.push(data as typeof events[number]));
   const pushed = (id: string) => events.flatMap(e => e.items ?? []).filter(row => row.id === id).at(-1);
   const empty = await read();
   assert.deepEqual(empty, { id: empty.id, windows: [], refreshing: false });
@@ -46,7 +46,7 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
   assert.equal(calls, 1);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(pushed(active.id), active, 'a probe starting is pushed');
-  const waitForProbe = () => h.host.runtime.get('entry').invoke('members.adapter_quota', { name: 'snapshot-test', key, fresh: true });
+  const waitForProbe = () => h.host.runtime.get('entry').invoke('keys.quota', { name: 'snapshot-test', key, fresh: true });
   const result = waitForProbe();
   const windows = [{ label: 'Week', usedPercent: 0 }];
   gate.resolve(windows);
@@ -153,7 +153,7 @@ test('quota queries can select a member and an ACP client receives its resolved 
     }
     const entry = t.host.runtime.get('entry');
     const topic = t.topics.create({ title: 'Quota check' });
-    assert.deepEqual(await entry.invoke('members.adapter_quota', { name: 'fake-quota', member: '@ann' }, { member: ann, topicId: topic.id }), windows);
+    assert.deepEqual(await entry.invoke('keys.quota', { name: 'fake-quota', member: '@ann' }, { member: ann, topicId: topic.id }), windows);
 
     const adapters = await (await fetch(`${url}/api/adapters`)).json() as { name: string; icon?: string; capabilities: { quota: boolean } }[];
     assert.equal(adapters.find((adapter) => adapter.name === 'fake-quota')?.capabilities.quota, true);
@@ -217,7 +217,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const member = (name: string, command: string, key?: string, options: Record<string, unknown> = {}) =>
       t.members.save({ name, adapter: 'codex', options: { command, ...options }, key });
     const entry = t.host.runtime.get('entry');
-    const quota = (id: string) => entry.invoke('members.adapter_quota', { name: 'codex', member: id });
+    const quota = (id: string) => entry.invoke('keys.quota', { name: 'codex', member: id });
     const key = await saveKey(url, 'openai-responses');
     const keyed = member('API key', command('keyed'), key);
     assert.deepEqual(await quota(keyed.id), []);

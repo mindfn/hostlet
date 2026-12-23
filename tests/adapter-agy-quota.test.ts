@@ -374,8 +374,8 @@ test('the host advertises Gemini quota and returns windows or an empty array for
     const before = fake.calls().length;
     const expected = [{ label: 'Gemini Models · 5 小时', usedPercent: 0 }];
     assert.deepEqual(await Promise.all([
-      entry.invoke('members.adapter_quota', { name: 'agy', member: member.id, fresh: true }),
-      entry.invoke('members.adapter_quota', { name: 'agy', member: equivalent.id, fresh: true }),
+      entry.invoke('keys.quota', { name: 'agy', member: member.id, fresh: true }),
+      entry.invoke('keys.quota', { name: 'agy', member: equivalent.id, fresh: true }),
     ]), [expected, expected]);
     assert.equal(fake.calls().length, before + 2, 'equivalent effective commands join one entry-level refresh and ignore display-only options');
   } finally {

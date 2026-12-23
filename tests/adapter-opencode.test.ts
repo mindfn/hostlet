@@ -363,8 +363,8 @@ test('OpenCode quota probes accounts without touching unprimed DBs, coalesces ac
   const limitCalls = () => cli.calls().filter((line) => line === '--standalone api get /api/experimental/usage/limits').length;
   const before = limitCalls();
   const [byKey, byMember] = await Promise.all([
-    entry.invoke('members.adapter_quota', { name: 'opencode', key: account.id, fresh: true }),
-    entry.invoke('members.adapter_quota', { name: 'opencode', member: member.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'opencode', key: account.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'opencode', member: member.id, fresh: true }),
   ]);
   assert.equal(limitCalls(), before + 1, 'account and bound member with default command coalesce into one probe');
   assert.deepEqual(byKey, byMember);

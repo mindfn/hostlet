@@ -95,8 +95,8 @@ test('the host reads a Claude member quota through the adapter', { skip: process
   const entry = runtime.host.runtime.get('entry');
   const before = fake.runs().length;
   assert.deepEqual(await Promise.all([
-    entry.invoke('members.adapter_quota', { name: 'claude', member: member.id, fresh: true }),
-    entry.invoke('members.adapter_quota', { name: 'claude', member: equivalent.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'claude', member: member.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'claude', member: equivalent.id, fresh: true }),
   ]), [windows, windows]);
   assert.equal(fake.runs().length, before + 1, 'equivalent effective commands join one entry-level refresh and ignore display-only options');
 });

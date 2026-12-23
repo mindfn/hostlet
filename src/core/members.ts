@@ -11,23 +11,12 @@ import { ArgsError, HANDLED, HttpError, type Caller } from './entry.ts';
 import type { Home } from './home.ts';
 import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
-import type { ApprovalInput, Member, MemberQuotaSummary, Message, Sender } from './types.ts';
+import type { ApprovalInput, Member, Message, Sender } from './types.ts';
 import { newId, readJson, writeJson } from './util.ts';
 
 const { name, handle, avatarPath, color, enabled } = memberSchema.properties;
 const avatarPngInput = { type: ['string', 'null'], description: '方形 PNG 的 Base64，最长边 256 像素；null 清除，省略则保留' } as const;
 const avatarBodyLimit = 512 * 1024;
-type QuotaSummary = MemberQuotaSummary;
-const quotaWindowOutput = object({
-  label: { type: 'string' },
-  usedPercent: { type: ['number', 'null'] },
-  resetsAt: { type: ['number', 'null'] },
-  observedAt: { type: ['number', 'null'] },
-}, ['label', 'usedPercent', 'resetsAt', 'observedAt']);
-const quotaSummaryOutput = object({
-  status: { type: 'string', enum: ['ok', 'low', 'unknown'] },
-  windows: array(quotaWindowOutput),
-}, ['status', 'windows']);
 const memberOutput = object({
   ...memberSchema.properties,
   envKeys: { ...array({ type: 'string' }), description: '已配置的环境变量名（列表、推送及成员调用仅返回键名，不回显值）' },
@@ -36,9 +25,8 @@ const memberOutput = object({
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
   canReceive: { type: 'boolean' },
-  quota: { ...quotaSummaryOutput, description: '额度摘要，读已有采样快照，不现场拉适配器；只在 includeQuota 时返回' },
 }, [...memberSchema.required, 'canReceive']);
-type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'quota' | 'envKeys'>;
+type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'envKeys'>;
 
 /** The person the host belongs to: a name members see, and the @ name they address. */
 const ownerOutput = object({ name, handle, avatarPath }, ['name', 'handle']);
@@ -167,6 +155,11 @@ export interface Members {
   get(id: string): MemberProfile | undefined;
   /** Resolve a member reference entered by a person or agent. A known ID takes precedence. */
   resolve(reference: string): MemberProfile | undefined;
+  /**
+   * The member's own environment as its client receives it: `${}` templates resolved, with the values to keep out of
+   * logs and errors. Empty for a member without one; throws when a template has no value.
+   */
+  clientEnv(id: string): { env: Record<string, string>; redactions: string[] };
   /** Resolve an input reference or explain why it could not be resolved. */
   requireId(reference: string): string;
   /** Whether this identity declares delivery, even while stopped. */
@@ -191,8 +184,6 @@ declare module '../runtime/runtime.ts' {
   interface Hooks {
     /** Options a plugin adds to a member's form, kept with the member's other options (a threshold of its own, say). */
     'member.options': [{ adapter: string }, ConfigField[]];
-    /** Read-only quota snapshots for these members, contributed by whichever plugin owns the accounts. */
-    'member.quota': [{ memberIds: string[] }, Record<string, MemberQuotaSummary>];
   }
   interface Events {
     'members.changed': { id: string; removed?: boolean; previousKey?: string };
@@ -424,6 +415,10 @@ export function membersPlugin(home: Home): Plugin {
       },
       list,
       get,
+      clientEnv(id) {
+        const member = get(id);
+        return config.resolveMemberEnv((member?.kind === 'agent' ? member.env : undefined) ?? {});
+      },
       resolve,
       requireId(reference) {
         const member = resolve(reference);
@@ -529,24 +524,15 @@ export function membersPlugin(home: Home): Plugin {
           : (envKeys.length ? { envKeys } : {})),
       };
     };
-    type MemberRow = MemberProfile & { canReceive: boolean; envKeys?: string[]; quota?: QuotaSummary };
+    type MemberRow = MemberProfile & { canReceive: boolean; envKeys?: string[] };
     const projectMemberRow = (member: MemberProfile, includeEnv: boolean): MemberRow => ({
       ...projectSavedMember(member, includeEnv),
       canReceive: service.canReceive(member.id),
     });
     const memberRows = (): MemberRow[] => service.list().map((member) => projectMemberRow(member, false));
-    const attachQuota = async (rows: MemberRow[]): Promise<MemberRow[]> => {
-      const quota: Record<string, QuotaSummary> = {};
-      const contributions = await ctx.runtime.serial('member.quota', { memberIds: rows.map((member) => member.id) });
-      for (const contribution of contributions) Object.assign(quota, contribution);
-      return rows.map((member) => ({
-        ...member,
-        quota: quota[member.id] ?? { status: 'unknown', windows: [] },
-      }));
-    };
 
-    /* The member list is a pushed collection in the shape GET /api/members returns (without quota, which is its own
-       data, and with env reduced to envKeys): any change to a member sends only rows that differ. */
+    /* The member list is a pushed collection in the shape GET /api/members returns (with env reduced to envKeys): any
+       change to a member sends only rows that differ. */
     const pushed = ctx.get('push').collection<MemberRow>('members', { list: memberRows, key: (member) => member.id });
     ctx.on('members.changed', () => pushed.sync());
     ctx.provide('members', service);
@@ -559,37 +545,24 @@ export function membersPlugin(home: Home): Plugin {
       return member ? `${member.name}（@${member.handle}）` : id;
     };
     ctx.effect(entry.op({
-      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器、options 与启用状态（环境变量仅返 envKeys）。includeQuota 时一并返回现有额度快照。',
-      input: object({ includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' } }),
+      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器、options 与启用状态（环境变量仅返 envKeys）。额度用 keys.quota 按成员查。',
       output: array(memberOutput), sdk: true,
       http: ['GET', '/api/members'], agent: true,
-      async run({ includeQuota = false }: { includeQuota?: boolean }): Promise<MemberRow[]> {
-        const list = memberRows();
-        return includeQuota ? attachQuota(list) : list;
-      },
+      run: (): MemberRow[] => memberRows(),
       text: (list: MemberRow[]) => list.map((m) => {
         const opts = formatOptionsText(m.options);
-        const base = `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}${opts ? ' · ' + opts : ''}`;
-        if (m.quota === undefined) return base;
-        const windows = m.quota.windows.length
-          ? ' · ' + m.quota.windows.map((window) => `${window.label} ${window.usedPercent ?? '?'}%`).join('、')
-          : ' · 额度未知';
-        return `${base}${windows}`;
+        return `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}${opts ? ' · ' + opts : ''}`;
       }).join('\n'),
     }));
     ctx.effect(entry.op({
-      name: 'members.get', workload: 'local', about: '查看单个成员的详细配置（含 options；成员调用仅返 envKeys 不回显环境变量值，机主调用可读取未解析模板）。includeQuota 时一并返回现有额度快照。',
-      input: object({
-        id: { ...memberId, description: '成员编号或 @ 名' },
-        includeQuota: { type: 'boolean', description: '一并返回额度摘要，默认否' },
-      }, ['id']),
+      name: 'members.get', workload: 'local', about: '查看单个成员的详细配置（含 options；成员调用仅返 envKeys 不回显环境变量值，机主调用可读取未解析模板）。',
+      input: object({ id: { ...memberId, description: '成员编号或 @ 名' } }, ['id']),
       output: memberOutput, sdk: true,
       http: ['GET', '/api/members/:id'], agent: true,
-      async run({ id, includeQuota = false }: { id: string; includeQuota?: boolean }, caller: Caller): Promise<MemberRow> {
+      run({ id }: { id: string }, caller: Caller): MemberRow {
         const member = service.get(id);
         if (!member) throw new HttpError(404, '没有这个成员');
-        const row = projectMemberRow(member, !caller.member);
-        return includeQuota ? (await attachQuota([row]))[0]! : row;
+        return projectMemberRow(member, !caller.member);
       },
     }));
     ctx.effect(entry.op({

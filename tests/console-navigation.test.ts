@@ -9780,7 +9780,7 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   assert.doesNotMatch(modelText, /Replaced ordinary read/);
   assert.match(modelText, /Zero/);
 
-  const event = "PLUG_INDEX.get('keys').ui.events['adapters.quota']";
+  const event = "PLUG_INDEX.get('keys').ui.events['keys.quota']";
   nav.run(event + "({ op: 'upsert', items: [{ id: 'other-account', windows: [{ label: 'Other', usedPercent: 50 }], refreshing: false }] })");
   nav.run(event + "({ op: 'remove', ids: ['other-account'] })");
   assert.equal(nav.run('__quotaCalls.length'), 3, 'an unrelated account does not make the row reload');
@@ -23218,14 +23218,14 @@ test('keys quotaPushed skips identical snapshots and batches redraws once per pu
   nav.run('__draws = 0;');
 
   // 1. Identical push does not schedule a redraw.
-  nav.run(`PLUG_INDEX.get('keys').ui.events['adapters.quota']({ op: 'replace', items: [
+  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.quota']({ op: 'replace', items: [
     { id: 'acct0', windows: [{ label: '5h', usedPercent: 10 }], updatedAt: 1000, refreshing: false },
     { id: 'acct1', windows: [{ label: '5h', usedPercent: 20 }], updatedAt: 1000, refreshing: false },
   ] })`);
   assert.equal(nav.run('__draws'), 0, 'identical quota snapshot does not schedule a redraw');
 
   // 2. Changed snapshots across multiple targets batch into one hlDrawSoon call.
-  nav.run(`PLUG_INDEX.get('keys').ui.events['adapters.quota']({ op: 'replace', items: [
+  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.quota']({ op: 'replace', items: [
     { id: 'acct0', windows: [{ label: '5h', usedPercent: 15 }], updatedAt: 2000, refreshing: false },
     { id: 'acct1', windows: [{ label: '5h', usedPercent: 25 }], updatedAt: 2000, refreshing: false },
   ] })`);

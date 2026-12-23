@@ -34,7 +34,7 @@ async function quotaStatusOf(ctx: Ctx, member: Member): Promise<QuotaStatus> {
   try {
     const entry = ctx.get('entry');
     const windows = await Promise.race([
-      entry.invoke('members.adapter_quota', { name: member.adapter, member: member.id }) as Promise<{ usedPercent?: number }[]>,
+      entry.invoke('keys.quota', { name: member.adapter, member: member.id }) as Promise<{ usedPercent?: number }[]>,
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('quota timeout')), 5_000).unref()),
     ]);
     if (!Array.isArray(windows) || !windows.length) return 'unknown';

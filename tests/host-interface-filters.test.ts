@@ -127,51 +127,35 @@ test('topic_read can read another topic read-only and refuses a floor from a dif
   assert.match(ownFloor.text, /内容来自另一个主题/);
 });
 
-test('members.list(includeQuota) returns enabled and the cached quota snapshot without a global busy flag', async (t) => {
+test('members carry no quota: the keys plugin serves one shared snapshot per account, and takes it along when disabled', async (t) => {
   const host = await testHost(undefined, [quotaAdapterPlugin]);
   t.after(() => host.close());
 
-  // Two members on one local client login share one account; both must see its quota.
+  // Two members on one local client login share one account; both read its quota from the keys plugin.
   const a = host.members.save({ name: 'Quota A', handle: 'quota-a', adapter: 'quota-echo' });
-  host.members.save({ name: 'Quota B', handle: 'quota-b', adapter: 'quota-echo' });
-  host.members.save({ name: 'Off', handle: 'off', adapter: 'echo', enabled: false });
+  const b = host.members.save({ name: 'Quota B', handle: 'quota-b', adapter: 'quota-echo' });
 
-  await host.host.runtime.get('entry').invoke('members.adapter_quota', { name: 'quota-echo', member: a.id });
+  await host.host.runtime.get('entry').invoke('keys.quota', { name: 'quota-echo', member: a.id });
   const afterProbe = quotaCalls.count;
   assert.ok(afterProbe > 0, 'the direct query populated the snapshot');
 
-  const listed = await get(host, '/api/members?includeQuota=true');
-  assert.equal(listed.status, 200);
-  for (const handle of ['quota-a', 'quota-b']) {
-    const member = listed.body.find((one: { handle: string }) => one.handle === handle);
-    assert.equal(member.enabled, true, handle);
-    assert.equal('busy' in member, false, handle);
-    assert.equal(member.quota.status, 'low', handle);
-    assert.equal(member.quota.windows.find((window: { label: string }) => window.label === '5 小时').usedPercent, 95, handle);
-    assert.ok(member.quota.windows.every((window: { observedAt: number | null }) => typeof window.observedAt === 'number'), handle);
+  for (const member of [a, b]) {
+    const state = await get(host, `/api/adapters/quota-echo/quota/state?member=${member.id}`);
+    assert.equal(state.status, 200, member.handle);
+    assert.equal(state.body.windows.find((window: { label: string }) => window.label === '5 小时').usedPercent, 95, member.handle);
+    assert.equal(typeof state.body.updatedAt, 'number', member.handle);
   }
-  const off = listed.body.find((member: { handle: string }) => member.handle === 'off');
-  assert.equal(off.enabled, false);
-  assert.equal('busy' in off, false);
-  assert.equal(off.quota.status, 'unknown');
-  assert.equal(quotaCalls.count, afterProbe, 'reading the summary never pulls the adapters again');
-
-  const topic = host.topics.create({ title: 'Quota summary' });
-  const tool = await hostletTool(host, topic.id, a.id);
-  const said = await tool('host_invoke', { name: 'members.list', args: { includeQuota: true } });
-  assert.equal(said.isError, false, said.text);
-  assert.match(said.text, /@quota-a（Quota A）· quota-echo · 5 小时 95%/);
-  assert.doesNotMatch(said.text, / · [忙闲](?:$| ·)/);
+  assert.equal(quotaCalls.count, afterProbe, 'reading the snapshot never pulls the adapter again');
 
   const plain = await get(host, '/api/members');
   const plainA = plain.body.find((member: { handle: string }) => member.handle === 'quota-a');
-  assert.equal(plainA.quota, undefined);
+  assert.equal('quota' in plainA, false);
   assert.equal('busy' in plainA, false);
+  assert.equal((await get(host, '/api/members?includeQuota=true')).status, 400, 'members.list no longer takes a quota flag');
 
   const disabled = await fetch(`${host.host.url}/api/plugins/keys/switch`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
   });
   assert.equal(disabled.status, 200, await disabled.clone().text());
-  const fallback = await get(host, '/api/members?includeQuota=true');
-  assert.equal(fallback.body.find((member: { handle: string }) => member.handle === 'quota-a').quota.status, 'unknown', 'no quota provider falls back cleanly');
+  assert.equal((await get(host, `/api/adapters/quota-echo/quota/state?member=${a.id}`)).status, 404, 'quota goes with the keys plugin');
 });

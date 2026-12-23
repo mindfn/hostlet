@@ -332,15 +332,15 @@ test('the host lists the Kimi quota capability and uses the queried member optio
   const starts = () => fake.events().filter(({ event }) => event === 'start').length;
   let before = starts();
   assert.deepEqual(await Promise.all([
-    entry.invoke('members.adapter_quota', { name: 'kimi', member: oauth.id, fresh: true }),
-    entry.invoke('members.adapter_quota', { name: 'kimi', member: oauthAlias.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'kimi', member: oauth.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'kimi', member: oauthAlias.id, fresh: true }),
   ]), [oauthWindows, oauthWindows]);
   assert.equal(starts(), before + 1, 'canonical kimi and kimi acp commands join one entry-level refresh');
 
   before = starts();
   assert.deepEqual(await Promise.all([
-    entry.invoke('members.adapter_quota', { name: 'kimi', member: oauth.id, fresh: true }),
-    entry.invoke('members.adapter_quota', { name: 'kimi', member: local.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'kimi', member: oauth.id, fresh: true }),
+    entry.invoke('keys.quota', { name: 'kimi', member: local.id, fresh: true }),
   ]), [oauthWindows, []]);
   assert.equal(starts(), before + 2, 'different Kimi models still probe separately');
   fake.stopped(5);

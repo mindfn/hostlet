@@ -23,7 +23,10 @@ export {
   inTopicArtifacts, locatorField, parseResource, refResource, resourceField, resourceWithin, topicPathResource,
   topicResource, validateLocator, workResource,
 } from '../core/resource.ts';
-export { firstLine, firstLineSync, layerEnv, onPath, spawnEnv, startChild } from '../core/spawn.ts';
+export { firstLine, firstLineSync, layerEnv, onPath, proxyEnv, spawnEnv, startChild, withoutProxy } from '../core/spawn.ts';
+export { createReadCache } from '../core/read-cache.ts';
+export type { ReadCache } from '../core/read-cache.ts';
+export { redactText } from '../core/instances.ts';
 export { createTopicCapsContext, createTopicContext, requireTopic } from '../core/topics.ts';
 export { SessionGoneError, TOOL_KINDS, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
 export type { ToolKind } from '../core/types.ts';
@@ -77,7 +80,7 @@ export type { Store } from '../core/store.ts';
 export type { ContextBlock, Topics } from '../core/topics.ts';
 export type {
   Adapter, ApiKey, AskOption, Card, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginCommand, ClientLoginMethod, ClientLogoutCommand, ClientSession, ResolvedKey, Instance, InstanceContext,
-  InstanceEvent, McpServer, Member, MemberQuotaSummary, MemberQuotaWindow, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
+  InstanceEvent, McpServer, Member, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
   StartInput, Topic, TurnAttachment, TurnFailure, TurnInput, Usage,
 } from '../core/types.ts';
 export type { Action, Capabilities, CapabilityEntry, Ctx, Disposer, Events, Hooks, Plugin, Services, Span, SpanAttributes } from '../runtime/runtime.ts';

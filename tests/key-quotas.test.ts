@@ -131,7 +131,7 @@ test('adapter quota cache shares stable account identities and invalidates on me
   process.env.HOSTLET_TEST_QUOTA_BASE_PROFILE = '/base';
   t.after(() => { delete process.env.HOSTLET_TEST_QUOTA_BASE_PROFILE; });
   const entry = h.host.runtime.get('entry');
-  const quota = (args: Record<string, unknown>) => entry.invoke('members.adapter_quota', args);
+  const quota = (args: Record<string, unknown>) => entry.invoke('keys.quota', args);
   const httpQuota = async (member: string) => {
     const response = await fetch(`${h.host.url}/api/adapters/quota-fixture/quota?member=${encodeURIComponent(member)}`);
     assert.equal(response.status, 200);
@@ -222,13 +222,13 @@ test('adapter quota cache shares stable account identities and invalidates on me
   await quota({ name: 'quota-fixture', key: keyA });
   assert.equal(calls(), at, 'reloading unrelated plugins preserves the credential snapshot');
 
+  // The snapshots live with the keys plugin: reloading it starts every account cold, and disabling it takes the queries along.
   await entry.invoke('host.plugin_reload', { name: 'keys' });
   await quota({ name: 'quota-fixture', member: localBase.id });
-  assert.equal(calls(), at, 'reloading credential resolvers preserves native login snapshots');
+  assert.equal(calls(), at + 1, 'reloading the keys plugin retires native login snapshots too');
   await quota({ name: 'quota-fixture', key: keyA });
-  assert.equal(calls(), at + 1, 'reloading a credential resolver retires its snapshots');
+  assert.equal(calls(), at + 2, 'reloading the keys plugin retires credential snapshots');
 
   await entry.invoke('host.plugin_switch', { name: 'keys', action: 'disable' });
-  const afterDisable = await entry.invoke('members.adapter_quota_state', { name: 'quota-fixture', key: keyA });
-  assert.deepEqual((afterDisable as { windows: unknown[] }).windows, [], 'removing a resolver also retires credential snapshots');
+  await assert.rejects(entry.invoke('keys.quota_state', { name: 'quota-fixture', key: keyA }), 'quota queries go with the keys plugin');
 });

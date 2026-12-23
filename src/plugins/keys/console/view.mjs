@@ -879,7 +879,7 @@ actions.hlKeyRemove = function (d) {
       cancelAllCredentialStatuses(true);
     },
     events: {
-      'adapters.quota': quotaPushed,
+      'keys.quota': quotaPushed,
       'keys.status': statusPushed,
       /* A reconnect may have missed pushes: what is shown is asked for again. */
       'push.connected': function () {
