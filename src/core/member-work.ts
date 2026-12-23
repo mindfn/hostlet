@@ -31,7 +31,7 @@ const about = (message?: Message) => {
 /** One row per topic with work, those with a turn or a job first, then by the newest thing in it. `asking`: the topic whose running turn is the one asking. */
 export function memberWork(ctx: Ctx, memberId: string, asking: string): TopicWork[] {
   const a2a = ctx.get('a2a');
-  const messages = ctx.get('messages');
+  const history = ctx.get('messages').forMember(memberId);
   const topics = ctx.get('topics');
   const rows = new Map<string, { work: TopicWork; at: number }>();
   const rowOf = (topicId: string, at: number) => {
@@ -50,7 +50,7 @@ export function memberWork(ctx: Ctx, memberId: string, asking: string): TopicWor
     for (const id of turn.unclaimed) inHand.add(id);
     if (turn.topicId === asking) continue;
     const work = rowOf(turn.topicId, turn.startedAt);
-    const source = messages.stored(turn.replyTo ?? turn.delivered[0] ?? '');
+    const source = history.get(turn.replyTo ?? turn.delivered[0] ?? '');
     if (work) work.turn = { startedAt: turn.startedAt, ...about(source), address: address.message(turn.topicId, source?.id ?? turn.messageId) };
   }
   for (const { topicId, ...job } of ctx.get('instances').work(memberId)) {
@@ -58,7 +58,8 @@ export function memberWork(ctx: Ctx, memberId: string, asking: string): TopicWor
     if (work) (work.jobs ??= []).push(job);
   }
   for (const { topicId, messageId, failed } of a2a.pending({ memberId })) {
-    const message = inHand.has(messageId) ? undefined : messages.stored(messageId);
+    // A receipt outlives the member's place in the topic, but is delivered there only while it works there.
+    const message = inHand.has(messageId) || !a2a.worksIn(topicId, memberId) ? undefined : history.get(messageId);
     const work = message && rowOf(topicId, message.createdAt);
     if (!work) continue;
     const { count, failed: before } = work.waiting ?? { count: 0, failed: 0 };
