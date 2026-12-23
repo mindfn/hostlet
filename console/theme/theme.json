@@ -7893,6 +7893,17 @@
     "below": [
      {
       "type": "toolbar",
+      "when": "@needsYou",
+      "items": [
+       {
+        "type": "chip",
+        "icon": "at",
+        "label": "t:hl.chat.floorNeedsYou"
+       }
+      ]
+     },
+     {
+      "type": "toolbar",
       "when": "@floor",
       "items": [
        {

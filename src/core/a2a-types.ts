@@ -13,6 +13,19 @@ export interface Unread {
   deferred?: boolean;
 }
 
+/** How the last attempt to hand an addressed message to a member ended without it being read: retried in place, not redelivered. */
+export interface StalledInput {
+  state: 'failed' | 'canceled';
+  /** The reply of that attempt. */
+  replyId: string;
+}
+
+/** An addressed message whose last delivery attempt failed or was canceled. It waits for a retry, not for delivery. */
+export interface Stalled extends StalledInput {
+  messageId: string;
+  memberId: string;
+}
+
 /** What a running turn has been handed and has read so far: the part of a LiveTurn that moves as messages arrive. */
 export type LiveCursors = Pick<LiveTurn, 'messageId' | 'turnId' | 'delivered' | 'read' | 'unclaimed'>;
 
@@ -260,6 +273,8 @@ export interface A2A extends HandoffConsumer {
   recentContacts(topicId: string): Iterable<string>;
   /** Waiting for delivery, including deferred items, excluding live inputs and failed/canceled attempts awaiting retry. */
   unread(topicId: string): Unread[];
+  /** Addressed messages whose last attempt failed or was canceled; they are not in `unread`. */
+  stalled(topicId: string): Stalled[];
   /** Channel browsing counts since the viewer's cursor, independent of addressed receipts. */
   unreadCount(topicId: string, memberId: string): number;
   unreadCounts(memberId: string): Map<string, number>;

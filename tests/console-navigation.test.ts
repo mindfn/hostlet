@@ -8546,6 +8546,76 @@ test('receipt pushes update only affected avatars, with live and pending deliver
   assert.equal(run("HL.topic.messages.some(m => m.id === 'offPage')"), false);
 });
 
+test('both views draw delivery marks from one judgement: stalled attempts, items for the person and a card handed back', () => {
+  const run = consoleTrajectory(false, true);
+  listenForTurnEvents(run);
+  run(`
+    const helper = { kind: 'member', id: 'helper' };
+    const asked = { id: 'asked', topicId: 'here', seq: 3, createdAt: 3, from: { kind: 'member', id: 'owner' }, to: ['helper'], content: '问', parts: [] };
+    const failed = { id: 'failed', topicId: 'here', seq: 4, createdAt: 4, from: helper, to: [], replyTo: 'asked', thread: 'asked', content: '',
+      parts: [], status: 'failed', terminal: { status: 'failed', reason: '断了' } };
+    const ping = { id: 'ping', topicId: 'here', seq: 5, createdAt: 5, from: helper, to: ['owner'], replyTo: 'asked', thread: 'asked', content: '请看', parts: [] };
+    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
+    const card = { id: 'card', topicId: 'here', seq: 6, createdAt: 6, from: helper, to: ['owner'], content: '', parts: [choice] };
+    HL.topic.messages = [asked, failed, ping, card];
+    HL.topic.turns = {};
+    const views = fn => JSON.stringify(['floors', 'timeline'].map(view => {
+      HL.topic.chatView = view; hlStreamMarkDirty(); hlStreamSync(HL.topic);
+      return fn(chat().items);
+    }));
+    const item = (items, mid) => items.find(x => x.mid === mid);
+    const state = mid => views(items => (item(items, mid).delivery || []).map(d => d.state + (d.open ? '>' + d.open.args.mid : '')).join());
+    const needs = mid => views(items => !!item(items, mid).needsYou);
+    const push = (name, items) => emit(name, { op: 'replace', scope: 'here', items });
+  `);
+  // A failed attempt is not 已读: the host's stalled receipt says so, and points at the reply to retry.
+  run("push('channel.stalled', [{ messageId: 'asked', memberId: 'helper', state: 'failed', replyId: 'failed' }])");
+  assert.equal(run("state('asked')"), '["failed>failed","failed>failed"]');
+  run("push('channel.stalled', [{ messageId: 'asked', memberId: 'helper', state: 'canceled' }])");
+  assert.equal(run("state('asked')"), '["canceled","canceled"]');
+  run("HL.topic.live.now = { messageId: 'now', memberId: 'helper', startedAt: 7, parts: [], unclaimed: ['asked'] }");
+  assert.equal(run("state('asked')"), '["working>now","working>now"]');
+  run("delete HL.topic.live.now; push('channel.stalled', [])");
+  assert.equal(run("state('asked')"), '["read","read"]');
+
+  // What waits for the person carries the same row mark in both views; the floor head also sums it up.
+  assert.equal(run("needs('ping')"), '[false,false]');
+  run("push('channel.unread', [{ messageId: 'ping', memberId: 'owner', from: helper }])");
+  assert.equal(run("needs('ping')"), '[true,true]');
+  assert.equal(run("needs('asked')"), '[false,false]');
+  assert.equal(run("views(items => !!item(items, 'asked').floor?.alert)"), '[true,false]');
+  run("push('channel.unread', [])");
+  assert.equal(run("needs('ping')"), '[false,false]');
+
+  // A pending card waits for the person even when it was read. Answered, it goes back to its asker the same way.
+  assert.equal(run("needs('card')"), '[true,true]');
+  run(`
+    emit('message.changed', { message: { ...card, to: ['owner', 'helper'], parts: [{ ...choice, state: 'answered', rev: 1 }] } });
+    push('channel.unread', [{ messageId: 'card', memberId: 'helper', from: helper }]);
+  `);
+  assert.equal(run("needs('card')"), '[false,false]');
+  assert.equal(run("state('card')"), '["read,pending","read,pending"]');
+  run("push('channel.unread', []); HL.topic.live.back = { messageId: 'back', memberId: 'helper', startedAt: 8, parts: [], unclaimed: ['card'] }");
+  assert.equal(run("state('card')"), '["read,working>back","read,working>back"]');
+  run("delete HL.topic.live.back; emit('message.reads', { topicId: 'here', receipts: { card: { helper: { replyId: 'back', state: 'answered' } } } })");
+  assert.equal(run("state('card')"), '["read,answered>back","read,answered>back"]');
+});
+
+test('the composer pill and the floor head count the same replies, including earlier ones the page did not send', () => {
+  const run = consoleTrajectory();
+  run(`
+    const helper = { kind: 'member', id: 'helper' };
+    const head = { id: 'h', topicId: 'here', seq: 1, createdAt: 1, from: { kind: 'member', id: 'owner' }, to: [], content: '楼主', parts: [] };
+    const reply = (seq, fields = {}) => ({ id: 'r' + seq, topicId: 'here', seq, createdAt: seq, from: helper, to: [], thread: 'h', replyTo: 'h', content: 'r' + seq, parts: [], ...fields });
+    HL.topic.messages = [head, reply(30, { floorEarlier: 25 }), reply(31), reply(32)];
+    HL.topic.turns = {};
+    HL.topic.openFloors = new Set(['h']);
+    hlStreamMarkDirty(); hlStreamSync(HL.topic);
+  `);
+  assert.equal(run("hlComposerFloor(HL.topic, { thread: 'h' }).count"), 27);
+  assert.equal(run("chat().items.find(x => x.mid === 'h').floor?.label"), '27 条回复 · 收起');
+});
+
 test('settling a silent turn moves its trajectory and read receipt to the independent message', async () => {
   const run = consoleTrajectory();
   listenForTurnEvents(run);

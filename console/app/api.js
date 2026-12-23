@@ -300,6 +300,7 @@ function hlMsgRemoved(d) {
     delete t.queuedRetries?.[d.id];
     Object.values(t.live).forEach(hlMarkDeletedRefs);
     t.unread = hlVisibleUnread(t.unread);
+    t.stalled = hlVisibleUnread(t.stalled || []);
     let targetCleared = false;
     if (HU.quote === d.id) { HU.quote = ''; targetCleared = true; }
     if (HU.floor && (HU.floor.mid === d.id || HU.floor.thread === d.id)) { HU.floor = null; targetCleared = true; }
@@ -836,6 +837,13 @@ hlChannelPush('channel.unread', function (t, items) {
   if (typeof hlViewportReadSync === 'function') hlViewportReadSync();
   return true;
 });
+/* Addressed messages whose last attempt failed or was canceled: not waiting for delivery, waiting for a retry. */
+hlChannelPush('channel.stalled', function (t, items) {
+  const next = hlVisibleUnread(items);
+  if (JSON.stringify(next) === JSON.stringify(t.stalled || [])) return false;
+  t.stalled = next;
+  return true;
+});
 hlChannelPush('channel.retries', function (t, items) {
   const next = hlQueuedRetries(items, t.live);
   if (JSON.stringify(next) === JSON.stringify(t.queuedRetries || {})) return false;
@@ -1235,7 +1243,7 @@ function hlOpenTopic(id, signal) {
         HU.runSessionKey = '';
         HU.runSessionTopic = '';
         S.thread = id;
-        const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
+        const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleUnread(r[1].stalled || []), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
           openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
           foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
         if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
@@ -1303,6 +1311,7 @@ async function hlResyncTopic() {
     const nextUnread = hlVisibleUnread(state.unread);
     if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, nextUnread);
     t.unread = nextUnread;
+    t.stalled = hlVisibleUnread(state.stalled || []);
     if (typeof hlViewportReadSync === 'function') hlViewportReadSync();
     t.queuedRetries = hlQueuedRetries(state.queuedRetries, live);
     t.turns = Object.fromEntries(state.turns.map(function (turn) { return [hlTurnId(turn), turn]; }));

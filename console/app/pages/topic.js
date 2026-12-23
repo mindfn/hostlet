@@ -452,7 +452,8 @@ VM.hlSearch = function () {
 /* The floor the composer is on: its head says what it is about, and the pill says how many replies it has. */
 function hlComposerFloor(t, at) {
   const head = t.messages.find(function (m) { return m.id === at.thread; }) || t.draftTargets?.[at.thread];
-  const count = t.messages.filter(function (m) { return m.thread === at.thread && m.thread !== m.id; }).length +
+  const saved = t.messages.filter(function (m) { return m.thread === at.thread && m.thread !== m.id; });
+  const count = hlFloorReplyCount(t.messages.find(function (m) { return m.id === at.thread; }), saved).count +
     Object.values(t.live || {}).filter(function (turn) { return turn.thread === at.thread && turn.seq == null; }).length;
   return { thread: at.thread, mid: at.mid || at.thread, count: count, head: head ? hlLine(head.gist || head.content, 18) : tc('hl.chat.newsDeletedFloor') };
 }

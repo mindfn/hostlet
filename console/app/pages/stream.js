@@ -29,10 +29,7 @@ function hlFloorTailIndices(replies) {
   }
   return keep;
 }
-function hlFloorNeedsOwner(t, x) {
-  if (t.unread.some(function (u) { return u.messageId === x.m.id && u.memberId === HL.owner.id; })) return true;
-  return typeof hlPartNeedsOwner === 'function' && hlPartNeedsOwner(x.m);
-}
+function hlFloorNeedsOwner(t, x) { return hlDeliveryOf(t, x.m).needsOwner; }
 function hlFloorMustShow(t, x, liveTriggers) {
   return !!x.turn || hlFloorNeedsOwner(t, x) || !!(liveTriggers && liveTriggers.has(x.m.id));
 }
@@ -136,6 +133,25 @@ function hlEntryActivity(x, replies, t) {
   if (replies || (x.m.thread && x.m.thread !== x.m.id)) return { seq: 0, liveAt: 0, rank: 0 };
   return { seq: Infinity, liveAt: x.m.createdAt ?? 0, rank: 0 };
 }
+/* How many replies a floor has: those here, and the earlier ones the host counted on a page's first row (floorEarlier)
+   without sending them. A head pinned to the page is not one of them, and overlapping jumps are counted once. The
+   floor head and the composer pill both say this. Only the floors view's pages carry floorEarlier. */
+function hlFloorReplyCount(head, replies) {
+  let prior = 0, missing = 0;
+  const gaps = new Map();
+  for (const r of replies) {
+    if (r.seq == null) continue;
+    const pinned = head && head.seq < r.seq ? 1 : 0;
+    const gap = (r.floorEarlier || 0) - pinned - prior;
+    if (gap > 0) {
+      gaps.set(r.id, gap);
+      missing += gap;
+      prior += gap;
+    }
+    prior++;
+  }
+  return { count: replies.length + missing, gaps: gaps };
+}
 /* Structural stream plan without computing per-row Markdown/HTML (hlItem runs lazily only for dirty rows).
    Floors stay under their heads and sort by their latest saved message; timeline mode renders messages flat by seq. */
 function hlChatStreamPlan(t, all, live, archived, filtering) {
@@ -219,21 +235,8 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
     pushEntry(entry);
     if (!replies) continue;
     const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies);
-    // A page's first row tells how much earlier history is visible. Account for a pinned head and overlapping jumps.
-    let prior = 0, missing = 0;
-    const gaps = new Map();
-    for (const r of replies) {
-      if (r.m.seq == null) continue;
-      const pinned = !x.inFloor && x.m.seq < r.m.seq ? 1 : 0;
-      const gap = (r.m.floorEarlier || 0) - pinned - prior;
-      if (gap > 0) {
-        gaps.set(r.m.id, gap);
-        missing += gap;
-        prior += gap;
-      }
-      prior++;
-    }
-    const count = tc('hl.chat.replyCount', replies.length + missing);
+    const counted = hlFloorReplyCount(x.inFloor ? null : x.m, replies.map(function (r) { return r.m; }));
+    const gaps = counted.gaps, count = tc('hl.chat.replyCount', counted.count);
     const headOpen = open || hlFloorHasExtraReveal(t, mid, replies);
     if (x.inFloor) {
       entry.floorSummary = {
@@ -282,6 +285,8 @@ function hlStreamBuildEntry(plan, entry) {
     };
   }
   if (entry.floor) item.floor = entry.floor;
+  // The same mark in both views: a message that waits for the person says so on its own row.
+  if (!entry.x.turn && hlFloorNeedsOwner(plan.topic, entry.x)) item.needsYou = true;
   if (entry.head && item.actx) item.actx.canPromote = !plan.archived && plan.canCompose;
   if (plan.topic.selection && hlSelectableMessage(plan.topic, entry.x.m)) {
     item.picking = true;
@@ -360,9 +365,9 @@ function hlStreamSync(t) {
     HL_STREAM_FP_TOPIC = t.id;
   }
   const unreadByMid = new Map();
-  for (const u of (t.unread || [])) {
+  for (const u of (t.unread || []).concat(t.stalled || [])) {
     const prev = unreadByMid.get(u.messageId);
-    const tok = u.memberId + ':' + (u.deferred ? 1 : 0);
+    const tok = u.memberId + ':' + (u.state || (u.deferred ? 1 : 0)) + ':' + (u.replyId || '');
     unreadByMid.set(u.messageId, prev ? prev + ',' + tok : tok);
   }
   const liveByTurnId = new Map();

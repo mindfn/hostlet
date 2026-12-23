@@ -607,7 +607,7 @@ test('channel, instances and files declare the console routes and member access'
   };
   assert.deepEqual((await read('channel.messages')).map((message: { id: string }) => message.id), [local.id]);
   assert.deepEqual((await read('channel.messages', { id: other.id })).map((message: { id: string }) => message.id), [remote.id]);
-  assert.deepEqual(await read('channel.state', { id: other.id }), { live: [], unread: [], queuedRetries: [] });
+  assert.deepEqual(await read('channel.state', { id: other.id }), { live: [], unread: [], stalled: [], queuedRetries: [] });
   assert.deepEqual(await read('channel.participants'), []);
   assert.deepEqual(await read('channel.turns'), []);
   assert.deepEqual(await read('instances.list'), []);

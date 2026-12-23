@@ -32,12 +32,15 @@ const channelStateOutput = object({
     usage: usageSchema,
   }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'delivered', 'read', 'unclaimed'])),
   unread: array(object({ messageId: stringValue, memberId: stringValue, from: senderSchema, deferred: booleanValue }, ['messageId', 'memberId', 'from'])),
+  stalled: array(object({
+    messageId: stringValue, memberId: stringValue, state: { type: 'string', enum: ['failed', 'canceled'] }, replyId: stringValue,
+  }, ['messageId', 'memberId', 'state'])),
   queuedRetries: array(object({
     topicId: stringValue, memberId: stringValue, replyId: stringValue, turnId: stringValue,
     waitingOnTurnId: { type: ['string', 'null'] }, queuedAt: numberValue,
   }, ['topicId', 'memberId', 'replyId', 'turnId', 'waitingOnTurnId', 'queuedAt'])),
   messages: array(messageOutput), through: numberValue, turns: array({ type: 'object' }),
-}, ['live', 'unread', 'queuedRetries']);
+}, ['live', 'unread', 'stalled', 'queuedRetries']);
 
 export const a2aPlugin: Plugin = {
   name: 'a2a',
@@ -137,6 +140,7 @@ export const a2aPlugin: Plugin = {
       checkTargets: delivery.checkTargets,
       replyToDelivery: delivery.replyToDelivery,
       unread: delivery.unread,
+      stalled: delivery.stalled,
       unreadCount: delivery.unreadCount,
       unreadCounts: delivery.unreadCounts,
       queuedRetries: delivery.queuedRetries,
@@ -230,6 +234,12 @@ export const a2aPlugin: Plugin = {
       const history = messages.forMember(viewerId);
       return a2a.unread(topicId).filter(({ messageId }) => history.get(messageId));
     };
+    /* Stalled receipts point at the failed reply only when the viewer can see it. */
+    const visibleStalled = (topicId: string, viewerId: string) => {
+      const history = messages.forMember(viewerId);
+      return a2a.stalled(topicId).flatMap(({ replyId, ...item }) => history.get(item.messageId)
+        ? [{ ...item, ...(history.get(replyId) ? { replyId } : {}) }] : []);
+    };
     /* The parts of channel.state that move with each read and delivery are pushed per topic, as the owner sees them,
        in the shape that query returns: its unread messages, its queued retries, and each running turn's delivery
        cursors (the turn's content comes with turn.started / turn.stream / turn.ended). Changes within a tick go together. */
@@ -238,6 +248,7 @@ export const a2aPlugin: Plugin = {
     });
     const pushed = [
       push.scoped('channel.unread', { list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
+      push.scoped('channel.stalled', { list: (topicId) => visibleStalled(topicId, OWNER_ID) }),
       push.scoped('channel.retries', { list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
       push.scoped('channel.live', { list: (topicId) => a2a.live(topicId, { viewer: OWNER_ID }).map(cursorsOf) }),
     ];
@@ -267,7 +278,7 @@ export const a2aPlugin: Plugin = {
       touch(topicId);
     };
     ctx.effect(entry.op({
-      name: 'channel.state', workload: 'local', about: '查看一个主题正在运行的回合及其当前内容、排队重试的回复和等成员读的消息。',
+      name: 'channel.state', workload: 'local', about: '查看一个主题正在运行的回合及其当前内容、排队重试的回复、等成员读的消息，以及最近一次投递失败或取消、等重试的消息（stalled）。',
       input: object({
         id: topicId, from: { type: 'integer', minimum: 1, description: '重连时从这个序号起返回完整消息范围及近期回合' },
         view: { type: 'string', enum: ['timeline', 'floors'], description: '重连快照消息范围的视图模式，默认 timeline；floors 按楼内最新消息序号补齐整楼' },
@@ -281,6 +292,7 @@ export const a2aPlugin: Plugin = {
         return {
           live: withDeletedRefs(messages, a2a.live(topic.id, { viewer: memberId })),
           unread: visibleUnread(topic.id, memberId),
+          stalled: visibleStalled(topic.id, memberId),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
             messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode), memberId))

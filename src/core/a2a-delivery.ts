@@ -25,7 +25,7 @@ import type { TurnKernel } from './a2a-kernel.ts';
 import type {
   A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
   PreparedInput, PriorAttempt, QueuedRetry, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
-  TurnContextInput, TurnKernelHooks, TurnRecord, Unread,
+  StalledInput, TurnContextInput, TurnKernelHooks, TurnRecord, Unread,
 } from './a2a-types.ts';
 import { createTurnContext, floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
 
@@ -348,7 +348,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const waiting = (topicId: string, memberId: string) => pending({ topicId, memberId })
     .map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);
   // Rebuild only for pairs with outstanding receipts. This cache never decides whether an item was settled.
-  const stalled = new Map<string, Set<string>>();
+  const stalled = new Map<string, Map<string, StalledInput>>();
   const awaitingDelivery = (topicId: string, memberId: string) => {
     const failed = stalled.get(key(topicId, memberId));
     return waiting(topicId, memberId).filter(({ id }) => !failed?.has(id));
@@ -1040,9 +1040,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (outcome === 'completed' && live.dispatchedAt !== undefined && through !== undefined) setCursor(live.topicId, live.memberId, through);
       if (live.origin !== 'host' || live.followUpOf) return;
       const pair = key(live.topicId, live.memberId);
-      const failed = stalled.get(pair) ?? new Set<string>();
+      const failed = stalled.get(pair) ?? new Map<string, StalledInput>();
       for (const id of live.delivered) failed.delete(id);
-      if (outcome !== 'completed') for (const id of live.unclaimed) failed.add(id);
+      if (outcome !== 'completed') for (const id of live.unclaimed) failed.set(id, { state: outcome, replyId: live.messageId });
       if (failed.size) stalled.set(pair, failed);
       else stalled.delete(pair);
     },
@@ -1122,6 +1122,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (!tell.length) return;
       redeliver(message, tell);
       db.prepare('DELETE FROM a2a_sent WHERE message_id = ?').run(message.id);
+      channelUpdated(message.topicId);
       void wake(message.topicId);
     });
     ctx.on('message.deleted', ({ topicId, id }) => {
@@ -1189,7 +1190,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     ctx.effect(() => clearTimeout(catchUp));
   };
 
-  const methods: Pick<A2A, 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
+  const methods: Pick<A2A, 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'stalled' | 'unreadCount' | 'unreadCounts'
     | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'settleFailed' | 'markSeen' | 'defer'> = {
   checkNewTopicSend(input, defaultMember) {
     const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
@@ -1234,6 +1235,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       messageId: message.id, memberId: m.id, from: message.from, ...(postponed?.has(message.id) ? { deferred: true } : {}),
     }));
   }),
+  // The cache only filters what is owed; an item settled since (skipped, read, deleted) is no longer stalled.
+  stalled: (topicId) => {
+    const prefix = key(topicId, '');
+    return [...stalled].flatMap(([pair, inputs]) => {
+      if (!pair.startsWith(prefix)) return [];
+      const memberId = pair.slice(prefix.length);
+      const owed = new Set(pending({ topicId, memberId }).map(({ messageId }) => messageId));
+      return [...inputs].filter(([id]) => owed.has(id)).map(([messageId, input]) => ({ messageId, memberId, ...input }));
+    });
+  },
   unreadCount,
   unreadCounts,
   queuedRetries(topicId, viewerId) {
@@ -1281,7 +1292,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const outstanding = new Set(pending({ topicId, memberId }).map(({ messageId }) => messageId));
       const { postponed } = kernel.failedInputs(topicId, memberId, outstanding);
       readingNow.set(pair, postponed);
-      stalled.delete(pair);
+      // The console shows stalled receipts; say they are gone even when no turn starts now.
+      if (stalled.delete(pair)) channelUpdated(topicId);
     } finally {
       if (readingNow.get(pair) === null) readingNow.delete(pair);
     }

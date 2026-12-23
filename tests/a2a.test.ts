@@ -879,6 +879,39 @@ test('a failed turn ends in place as failed and does not stop later messages', a
   await t.close();
 });
 
+test('a delivery whose attempt failed is stalled, not unread, through a restart until it is handed again', async () => {
+  const first = await testHost();
+  const ann = first.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicId = first.topics.create({ title: 'stalled' }).id;
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const asked = first.a2a.send({ topicId, from: owner, content: '@ann try\n!fail', targets: [ann.id] }).message;
+  await until(() => first.a2a.turns(topicId)[0]?.status === 'failed', 'the turn to fail');
+  const replyId = first.a2a.turns(topicId)[0]!.replyId;
+  const state = async (url: string) => await (await fetch(`${url}/api/topics/${topicId}/state`)).json() as {
+    unread: { messageId: string }[]; stalled: { messageId: string; memberId: string; state: string; replyId?: string }[];
+  };
+  const expected = [{ messageId: asked.id, memberId: ann.id, state: 'failed', replyId }];
+  const before = await state(first.host.url);
+  assert.deepEqual(before.stalled, expected, 'the console is told the attempt failed, and which reply to retry');
+  assert.equal(before.unread.some((u) => u.messageId === asked.id), false, 'it waits for a retry, not for delivery');
+  await first.close(true);
+
+  const second = await testHost(first.home);
+  assert.deepEqual((await state(second.host.url)).stalled, expected, 'rebuilt from the turn records after a restart');
+  // Handed to the member again, as an answered card goes back to its asker: no longer stalled.
+  second.messages.revise(asked.id, { content: '@ann try again', parts: [], tell: [ann.id] });
+  assert.deepEqual(second.a2a.stalled(topicId), []);
+  await until(() => second.a2a.turns(topicId)[0]?.status === 'completed', 'the member to read it again');
+  assert.deepEqual((await state(second.host.url)).stalled, []);
+  // Settled another way (the owner skips the failed item): not stalled either.
+  const skipped = second.a2a.send({ topicId, from: owner, content: '@ann once more\n!fail', targets: [ann.id] }).message;
+  await until(() => second.a2a.turns(topicId)[0]?.status === 'failed', 'the next turn to fail');
+  assert.equal(second.a2a.stalled(topicId)[0]?.messageId, skipped.id);
+  second.a2a.settleFailed(topicId, ann.id, second.a2a.turns(topicId)[0]!.id, [skipped.id]);
+  assert.deepEqual(second.a2a.stalled(topicId), []);
+  await second.close();
+});
+
 test('read now and retry refuse members no longer on the topic list', async () => {
   const t = await testHost();
   const { a, b, topic, idle } = setup(t);

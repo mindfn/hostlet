@@ -15,7 +15,7 @@ import { appendTurnTrace, readTurnTrace, startTurnTrace, writeTurnTrace } from '
 import { TurnFailureError } from './types.ts';
 import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInput, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
-import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnRef, TurnSummary, TurnTrace } from './a2a-types.ts';
+import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, StalledInput, TextMessage, TurnKernelHooks, TurnRecord, TurnRef, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage, turnInputParts, turnSessionParts,
@@ -131,17 +131,17 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     endedAt: row.ended_at as number, usage: readUsage(row), client: row.client as string | null,
   });
   // The most recent attempt for each input wins, including after an in-place retry or a manual read-now.
-  const inputAttempts = db.prepare(`SELECT status, json_extract(trace, '$.delivered') AS inputs, json_extract(trace, '$.deferred') AS postponed
+  const inputAttempts = db.prepare(`SELECT status, reply_id, json_extract(trace, '$.delivered') AS inputs, json_extract(trace, '$.deferred') AS postponed
     FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' ORDER BY rowid DESC`);
   const failedInputs = (topicId: string, memberId: string, ids: Set<string>) => {
-    const failed = new Set<string>(), postponed = new Set<string>();
+    const failed = new Map<string, StalledInput>(), postponed = new Set<string>();
     if (!ids.size) return { failed, postponed };
     for (const row of inputAttempts.iterate(topicId, memberId) as Iterable<Row>) {
       const returned = new Set<string>(JSON.parse(row.postponed as string));
       for (const id of JSON.parse(row.inputs as string) as string[]) {
         if (!ids.delete(id)) continue;
         if (returned.has(id)) postponed.add(id);
-        else if (row.status === 'failed' || row.status === 'canceled') failed.add(id);
+        else if (row.status === 'failed' || row.status === 'canceled') failed.set(id, { state: row.status, replyId: row.reply_id as string });
       }
       if (!ids.size) break;
     }

@@ -548,7 +548,6 @@ function hlItem(x, working, archived, adjacent, savedById) {
      says so on the quote; the others are capsules on the author's row, each going to the message. */
   const readIds = (live ? live.read : m.read) || [];
   const byId = savedById ? function (id) { return savedById.get(id); } : function (id) { return HL.topic.messages.find(function (q) { return q.id === id; }); };
-  const waitingFor = live ? [] : HL.topic.unread.filter(function (u) { return u.messageId === m.id; });
   const said = segs.some(function (s) { return s.html || s.via || s.excerpt; });
   const terminal = !live && m.terminal, reason = terminal?.reason;
   const receipt = !live && hlReadReceipt(m);
@@ -613,14 +612,27 @@ function hlItem(x, working, archived, adjacent, savedById) {
     permissions: permissions,
     modelWarning: modelWarning,
     foot: foot.join(' · '), steps: turnId ? steps : '', usage: usage.join(' · '),
-    /* Saved receipts travel with their source. Only a running turn can still be working on one. */
-    delivery: !live && m.to && m.to.length ? m.to.map(function (id) {
-      const who = { kind: 'member', id: id }, waiting = waitingFor.find(function (u) { return u.memberId === id; });
-      if (waiting) return { who: who, state: waiting.deferred ? 'deferred' : 'pending' };
-      const active = working?.get(id), receipt = m.readBy?.[id];
-      if (!active && !receipt) return { who: who, state: 'read' };
-      return { who: who, state: active ? 'working' : receipt.state, live: active ? 'streaming' : '',
-        open: { act: 'msgJump', args: { mid: active || receipt.replyId } } };
-    }) : null
+    delivery: !live && m.to && m.to.length ? hlDeliveryOf(HL.topic, m, working).items : null
   };
+}
+/* What a saved message asks of each recipient now, and whether it waits for the person. Both views draw marks from
+   this one judgement. The order is that of the host's facts: not yet handed over, being handled, last attempt failed
+   or canceled, then the receipt of the reply that read it. Only a running turn can still be working on one. */
+function hlDeliveryOf(t, m, working) {
+  const unread = (t?.unread || []).filter(function (u) { return u.messageId === m.id; });
+  const stalled = (t?.stalled || []).filter(function (u) { return u.messageId === m.id; });
+  const items = (m.to || []).map(function (id) {
+    const who = { kind: 'member', id: id }, waiting = unread.find(function (u) { return u.memberId === id; });
+    if (waiting) return { who: who, state: waiting.deferred ? 'deferred' : 'pending' };
+    const active = working?.get(id);
+    if (active) return { who: who, state: 'working', live: 'streaming', open: { act: 'msgJump', args: { mid: active } } };
+    const stuck = stalled.find(function (u) { return u.memberId === id; });
+    if (stuck) return { who: who, state: stuck.state, live: '', ...(stuck.replyId ? { open: { act: 'msgJump', args: { mid: stuck.replyId } } } : {}) };
+    const receipt = m.readBy?.[id];
+    if (!receipt) return { who: who, state: 'read' };
+    return { who: who, state: receipt.state, live: '', open: { act: 'msgJump', args: { mid: receipt.replyId } } };
+  });
+  const needsOwner = unread.some(function (u) { return u.memberId === HL.owner.id; })
+    || (typeof hlPartNeedsOwner === 'function' && hlPartNeedsOwner(m));
+  return { items: items, needsOwner: needsOwner };
 }
