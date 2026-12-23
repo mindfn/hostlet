@@ -350,6 +350,8 @@ test('approved before a restart and never carried out: the card says the outcome
   assert.match(cards.get(sent.id)!.content, /执行：执行结果待确认/);
   assert.equal(again.host.runtime.get('notices').list().filter((one) => one.key === `host-api:unconfirmed:${sent.id}`).length, 1);
   assert.deepEqual(cards.awaitingOutcome(), [], 'written once: nothing is left to mark');
+  assert.ok(cards.get(sent.id)!.to.includes(t.ann.id), 'the requester is told as well');
+  await until(() => again.messages.page(t.topic.id).some((one) => one.from.id === t.ann.id && one.read.includes(sent.id)), 'the requester to read it');
 });
 
 test('approval policy integration: signMembers, loosen: sign, missing subjects downgrade, outside reach clamp, ownerOnly settings', async (test) => {

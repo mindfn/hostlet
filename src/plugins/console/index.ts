@@ -15,7 +15,7 @@ function indexOf(fragment: ConsoleFragment, pluginCap?: string) {
   const { js, css } = components ?? {};
   return {
     ...index,
-    ...(topicViews ? { topicViews: topicViews.map((view) => ({ ...view, pluginCap })) } : {}),
+    ...(topicViews ? { topicViews: topicViews.map((view) => ({ ...view, places: view.places?.length ? view.places : ['panel'], pluginCap })) } : {}),
     views: Object.fromEntries(Object.entries(views ?? {}).map(([id, { blocks, sources, html, src, ...shell }]) => [id, shell])),
     ...(fragment.replaces && (js || css) ? { components: { js, css } } : {}),
   };

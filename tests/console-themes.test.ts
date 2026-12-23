@@ -118,6 +118,35 @@ test('console theme persistence, inspect, copy-on-write edit, entryOps, activate
   assert.equal(packPrep.standing, undefined, 'console.theme_pack_install is owner-only (loosen: owner)');
 });
 
+test('a workbench entry links to the page its view names, or to the one named like it, and to no other', async () => {
+  const t = await testHost();
+  const board = { 'share.page': { route: 'board', space: 'workspace', page: true, blocks: [] } };
+  const view = (id: string, page?: string) => ({ id, title: id, places: ['panel' as const], ...(page && { page }) });
+  const cases: Record<string, { topicViews: ReturnType<typeof view>[]; views: Record<string, Record<string, unknown>>; open: object }> = {
+    /* One panel and one page of its own: two different things until the plugin says otherwise. */
+    apart: { topicViews: [view('apart.share')], views: board, open: { node: 'apart.share' } },
+    named: { topicViews: [view('named.share', 'board')], views: board, open: { page: 'board', node: 'named.share' } },
+    /* A page nobody declares is no link. */
+    missing: { topicViews: [view('missing.share', 'nowhere')], views: board, open: { node: 'missing.share' } },
+    alike: { topicViews: [view('board')], views: board, open: { page: 'board', node: 'board' } },
+  };
+  for (const [name, { topicViews, views }] of Object.entries(cases)) {
+    await t.host.runtime.load({
+      name,
+      start(ctx) {
+        ctx.when('console', (console) => console.register(ctx.name, {
+          topicViews, views: { ...views, ...Object.fromEntries(topicViews.map(({ id }) => [id, { blocks: [] }])) },
+        }));
+      },
+    });
+  }
+  const { body } = await api(t.host.url, '/api/console/themes/inspect?section=slots&id=panel.tools');
+  for (const [name, { topicViews, open }] of Object.entries(cases)) {
+    const entry = body.slot.kids.find((kid: { id: string }) => kid.id === `plugin:${name}/panel.${topicViews[0]!.id}`);
+    assert.deepEqual(entry.open, open, name);
+  }
+});
+
 test('console theme packs support zip upload, asset serving, export, activation, and uninstall fallback', async () => {
   const t = await testHost();
   const baseUrl = t.host.url;

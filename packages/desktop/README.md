@@ -16,6 +16,11 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
   which keeps logins and never shares the console's. No response header is changed.
 - Closing the window keeps the host running in the tray; Quit stops it.
+- **The terminal's environment.** Opened from Finder or the Dock, an app gets launchd's bare environment (PATH
+  `/usr/bin:/bin:/usr/sbin:/sbin`). On macOS and Linux the shell reads the environment of the user's login shell
+  (`$SHELL -i -l`, so `.zprofile` and `.zshrc` both count) and starts the host with it, so the host finds and starts the
+  members' clients with the PATH, proxy and keys a terminal has. `HOSTLET_*` variables stay the app's own. If the shell
+  gives nothing within 10 seconds, the host gets the app's own environment.
 - **Its own home** (`<userData>/home`: `~/Library/Application Support/Hostlet/home` for the app,
   `~/Library/Application Support/@hostlet/desktop/home` from source), unless
   `HOSTLET_HOME` is set. If a host in a terminal already uses the selected directory, quit it before starting the app.
@@ -34,6 +39,10 @@ npm install
 npm start          # its own home under the app's data directory unless HOSTLET_HOME is set
 npm run smoke      # hidden end-to-end check; exit code 0 when everything works
 ```
+
+On macOS and Linux the smoke check starts the app as Finder does, with only launchd's bare PATH and a stand-in `codex`
+that only a throwaway `.zshrc` puts on PATH, and requires the host to find it. `node scripts/smoke.mjs <executable>`
+checks a packaged app the same way (CI does, for `Hostlet.app`).
 
 From source the host runs on the `node` that ran `npm start` (Node 24; `HOSTLET_NODE` overrides it).
 

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { errorText, HANDLED, HttpError, interactiveShell, object, packageRoot, spawnEnv } from 'hostlet/sdk';
+import { errorText, HANDLED, HttpError, interactiveShell, object, packageRoot, resolveCommand, spawnEnv } from 'hostlet/sdk';
 import type { CommandExit, CommandOutput, Plugin } from 'hostlet/sdk';
 
 const REPLAY_LIMIT = 256 * 1024;
@@ -17,6 +17,8 @@ const require = createRequire(import.meta.url);
 type Viewer = { attachment: string; res: ServerResponse };
 interface Pty {
   kill(signal?: string): void;
+  /** Lets go of what node-pty holds for this PTY. On Windows it keeps a worker thread and pipes after the program ends. */
+  destroy(): void;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   onData(listener: (data: string) => void): void;
@@ -52,11 +54,13 @@ function close(session: Session): Promise<CommandExit> {
 }
 
 function start(command: [string, ...string[]], cwd: string, env?: NodeJS.ProcessEnv, onOutput?: CommandOutput): Session {
-  const [file, ...args] = command;
   const variables = spawnEnv(env);
   // Load the optional native binding only when someone opens a terminal.
   let pty: Pty;
-  try { pty = require('node-pty').spawn(file, args, { cwd, env: variables, name: 'xterm-256color', cols: 80, rows: 24 }); }
+  try {
+    const { file, args } = resolveCommand(command[0], command.slice(1), variables);
+    pty = require('node-pty').spawn(file, args, { cwd, env: variables, name: 'xterm-256color', cols: 80, rows: 24 });
+  }
   catch (error) {
     throw new HttpError(503, `工作台终端无法启动。请检查命令路径和 npm 可选依赖 node-pty 的安装。\n${errorText(error)}`);
   }
@@ -80,6 +84,7 @@ function start(command: [string, ...string[]], cwd: string, env?: NodeJS.Process
   });
   pty.onExit(({ exitCode, signal }) => {
     session.closing = true;
+    pty.destroy();
     session.viewer?.res.end(line({ type: 'exit', code: exitCode, signal }));
     done.resolve({ code: exitCode, ...(signal !== undefined ? { signal } : {}), tail: terminalTail(session.output) });
   });

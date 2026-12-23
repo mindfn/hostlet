@@ -19,7 +19,8 @@ function cardForm(mid, rev, item) {
     commitMode: 'external',
     fields: item.inputs.map((field, index) => ({
       key: String(index),
-      kind: field.format === 'key-value-lines' ? 'map' : field.secret ? 'secret' : 'string',
+      kind: field.options?.length ? 'select' : field.format === 'key-value-lines' ? 'map' : field.secret ? 'secret' : 'string',
+      ...(field.options?.length ? { options: field.options } : {}),
       label: field.label,
       description: field.description,
       required: field.required,
@@ -55,9 +56,11 @@ export default function (ui) {
     return ui.member(id)?.name || id;
   }
 
-  function cardTitle(c) {
+  function cardTitle(m, c) {
     const raw = c.i18n ? ui.tText(c.i18n.title, c.title) : c.title;
-    if (!c.by) return raw;
+    const to = c.to || [];
+    const byMember = c.by ? ui.member(c.by) : null;
+    if (!c.by || c.by === 'owner' || c.by === ownerId() || c.by === m.from?.id || to.includes(c.by) || (byMember && byMember.kind !== 'agent')) return raw;
     return ui.t('askedBy', nameOf(c.by), raw);
   }
 
@@ -89,13 +92,13 @@ export default function (ui) {
     const key = cardKey(m.id, c.ask);
     const approval = isApprovalKind(c.kind);
     const pending = c.state === 'pending';
-    const to = c.to || m.to || [];
+    const to = c.to || [];
     const owner = ownerId();
     const mine = pending && (!permission || m.status === 'processing') && to.includes(owner);
     const a = c.answer;
     const d = drafts[key] || { picked: [], text: '' };
     const picked = a ? a.picked || [] : d.picked;
-    const title = cardTitle(c);
+    const title = cardTitle(m, c);
     const body = c.i18n ? ui.tText(c.i18n.body, c.body) : c.body;
     const options = c.i18n?.options
       ? (c.options || []).map((o) => ({ ...o, label: ui.tText(c.i18n.options[o.id], o.label) }))
@@ -193,7 +196,7 @@ export default function (ui) {
           key: 'card-code:' + [key, it.id].map(encodeURIComponent).join(':').replaceAll('.', '%2E'),
         } : null,
       })),
-      results: items.length > 1 ? items.flatMap((it, i) => {
+      results: items.length > 1 && items.some((it) => it.result) ? items.flatMap((it, i) => {
         const r = it.result;
         return r || (hasOptions && c.outcome) ? [{
           key: m.id + ':res:' + it.id,
@@ -215,7 +218,7 @@ export default function (ui) {
       approval: mine && approval,
       approveDisabled: !!busy[key] || (hasOptions && !picked.length),
       waiting: pending && !mine && !quorumWaiting
-        ? ui.t('waiting', to.filter((id) => ui.member(id)?.kind !== 'agent').map((id) => nameOf(id)).join(list))
+        ? ui.t('waiting', to.map((id) => nameOf(id)).join(list))
         : '',
       status: a ? decision || 'closed' : c.state === 'closed' ? 'withdrawn' : '',
       said: a ? said : c.state === 'closed' ? ui.t('closedNoAnswer') + (c.note ? colon + c.note : '') : '',
@@ -304,9 +307,9 @@ export default function (ui) {
     }
     pendingCards = pendingCards.filter((x) => cardKey(x.id, cardOf(x)?.ask) !== key);
     const owner = ownerId();
-    const waitingForOwner = (c.to || m.to || []).includes(owner) && (c.ask !== undefined || (m.to || []).includes(owner));
+    const waitingForOwner = (c.to || []).includes(owner) && (c.ask !== undefined || (m.to || []).includes(owner));
     if (c.state === 'pending' && waitingForOwner) {
-      pendingCards.push({ ...m, to: c.to || m.to, parts: [c] });
+      pendingCards.push({ ...m, to: c.to || [], parts: [c] });
       pendingCards.sort((a, b) => a.createdAt - b.createdAt);
     } else {
       delete drafts[key];
@@ -485,7 +488,7 @@ export default function (ui) {
       };
     },
     needsOwner(message, part) {
-      return part.state === 'pending' && (part.to || message.to || []).includes(ownerId());
+      return part.state === 'pending' && (part.to || []).includes(ownerId()) && (part.ask !== undefined || (message.to || []).includes(ownerId()));
     },
     deleteWarning(_message, part) {
       return part.ask === undefined && part.state === 'pending' ? ui.t('delPendingCard') : '';

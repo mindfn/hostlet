@@ -160,13 +160,16 @@ const requestFields = {
   label: stringValue, description: stringValue, required: { type: 'boolean' },
 } as const;
 export const fillRequestSchema = object(requestFields, ['path']);
+const approvalInputOptionSchema = object({ value: stringValue, label: stringValue }, ['value', 'label']);
 const approvalInputSchema = object({
   ...requestFields, secret: { type: 'boolean' },
   format: { type: 'string', enum: ['key-value-lines'] },
+  options: array(approvalInputOptionSchema),
 }, ['path', 'label', 'required', 'secret']);
 export type FillRequest = FromSchema<typeof fillRequestSchema>;
 export type ApprovalInput = FromSchema<typeof approvalInputSchema>;
 export type InputValues = Record<string, Record<string, string>>;
+export type CardCloseReason = 'withdrawn' | 'expired' | 'target_unavailable' | 'superseded';
 
 /** One thing to approve, with optional facts and an exact payload to inspect. */
 const cardItemSchema = object({
@@ -221,6 +224,7 @@ const cardSchema = object({
   approve: stringValue, reject: stringValue, remember: stringValue, rev: { type: 'integer' },
   state: { type: 'string', enum: ['pending', 'answered', 'closed'] },
   answer: cardAnswerSchema, outcome: cardResultSchema, note: stringValue,
+  closeReason: { type: 'string', enum: ['withdrawn', 'expired', 'target_unavailable', 'superseded'] },
   quorum: quorumSchema, signs: array(signatureSchema), expiresAt: numberValue,
 }, ['kind', 'title', 'rev', 'state']);
 

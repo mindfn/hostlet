@@ -40,6 +40,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # Windows takes up to 25 minutes. A test that never ends would otherwise hold the runner, and a release, for hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,9 +106,8 @@ jobs:
           # silicon. The signature is ad-hoc (no identity, no secret), so pull request images are signed too.
           CSC_FOR_PULL_REQUEST: 'true'
       - name: Open the app hidden and check it end to end
-        run: |
-          data=$(mktemp -d)
-          HOSTLET_DESKTOP_SMOKE=1 HOSTLET_DESKTOP_DATA="$data" dist/mac-arm64/Hostlet.app/Contents/MacOS/Hostlet
+        # Started as Finder starts it (bare PATH): the host must find a client that only the login shell's profile adds.
+        run: HOSTLET_DESKTOP_DATA="$(mktemp -d)" node scripts/smoke.mjs dist/mac-arm64/Hostlet.app/Contents/MacOS/Hostlet
       - uses: actions/upload-artifact@v7
         with:
           name: hostlet-desktop-mac

@@ -1,7 +1,7 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -132,37 +132,64 @@ fi
 
 const WINDOWS_NATIVE = /\.(exe|com)$/i;
 const WINDOWS_SHIM = /\.(cmd|bat)$/i;
+const CMD_UNSAFE = /["%\r\n]/;
 
+/** Windows ignores the case of variable names. Of `PATH` and `Path` a child gets the one Node sorts first. */
 function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  const target = name.toLowerCase();
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toLowerCase() === target) return value;
-  }
+  const key = Object.keys(env).sort().find((key) => key.toUpperCase() === name.toUpperCase());
+  return key && env[key];
 }
 
-function resolveWindowsNative(command: string, env: NodeJS.ProcessEnv): string | undefined {
-  if (WINDOWS_NATIVE.test(command)) return command;
-  if (WINDOWS_SHIM.test(command)) return undefined;
-  const exts = (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD')
-    .split(';')
-    .map((ext) => ext.trim())
-    .filter(Boolean);
+/** The file Windows starts for `command`, looked up through PATH and PATHEXT as `cmd.exe` does. */
+function findWindowsCommand(command: string, env: NodeJS.ProcessEnv): string | undefined {
+  if ((WINDOWS_NATIVE.test(command) || WINDOWS_SHIM.test(command)) && /[\\/]/.test(command)) return command;
+  const exts = (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').map((ext) => ext.trim()).filter(Boolean);
+  const names = [...(exts.some((ext) => command.toLowerCase().endsWith(ext.toLowerCase())) ? [command] : []), ...exts.map((ext) => `${command}${ext}`)];
   const dirs = /[\\/]/.test(command)
     ? ['']
     : (envValue(env, 'PATH') ?? '').split(';').map((dir) => dir.trim().replace(/^"|"$/g, '')).filter(Boolean);
   for (const dir of dirs) {
-    const base = dir ? join(dir, command) : command;
-    for (const ext of exts) {
-      const candidate = `${base}${ext}`;
-      try {
-        if (!statSync(candidate).isFile()) continue;
-      } catch {
-        continue;
-      }
-      return WINDOWS_NATIVE.test(candidate) ? candidate : undefined;
+    for (const name of names) {
+      const candidate = dir ? join(dir, name) : name;
+      if (existsSync(candidate)) return candidate;
     }
   }
-  return undefined;
+}
+
+// The line of an npm or pnpm launcher that hands its arguments on: `"%_prog%"  "%dp0%\cli.js" %*`, `node  "%~dp0\cli.js" %*`,
+// or the program alone.
+const SHIM_LINE = /(?:(?:("%_prog%")|\b([\w.-]+))[ ]+([^"%\r\n]*)|^[ @]*)"%(?:~dp0|dp0%)\\([^"%\r\n]+)"[ ]+%\*[ ]*$/im;
+
+/** The program and leading arguments an npm or pnpm `.cmd` launcher starts, or undefined for any other script. */
+function shimTarget(shim: string, env: NodeJS.ProcessEnv): [string, ...string[]] | undefined {
+  let script: string;
+  try { script = readFileSync(shim, 'utf8'); } catch { return; }
+  const line = SHIM_LINE.exec(script);
+  // A launcher that sets variables for its program is left to cmd.exe. pnpm's NODE_PATH lists folders Node searches anyway.
+  if (!line || /^\s*@SET(?!\s+"?(?:NODE_PATH|PATHEXT)=)\s/im.test(script)) return;
+  const target = join(dirname(shim), ...line[4]!.split('\\'));
+  const interpreter = line[1] ? /SET "_prog=([\w.-]+)"/i.exec(script)?.[1] : line[2];
+  if (!interpreter) return !line[1] && WINDOWS_NATIVE.test(target) ? [target] : undefined;
+  const beside = join(dirname(shim), `${interpreter}.exe`);
+  const program = existsSync(beside) ? beside : findWindowsCommand(interpreter, env);
+  return program && WINDOWS_NATIVE.test(program) ? [program, ...line[3]!.split(' ').filter(Boolean), target] : undefined;
+}
+
+/**
+ * What to start for a command and its arguments. Windows starts only `.exe` and `.com` files itself, so a name is looked
+ * up first, and an npm or pnpm launcher is replaced by the program it runs: `cmd.exe` cannot pass on quotes, percent signs
+ * or line breaks. Any other script goes through `cmd.exe`, with `args` as one ready command line, the form `node-pty` takes too.
+ */
+export function resolveCommand(
+  command: string, args: readonly string[], env: NodeJS.ProcessEnv, platform = process.platform,
+): { file: string; args: string[] | string } {
+  if (platform !== 'win32') return { file: command, args: [...args] };
+  const found = findWindowsCommand(command, env) ?? (WINDOWS_NATIVE.test(command) ? command : undefined);
+  if (found && WINDOWS_NATIVE.test(found)) return { file: found, args: [...args] };
+  const [file, ...before] = found ? shimTarget(found, env) ?? [] : [];
+  if (file) return { file, args: [...before, ...args] };
+  if (!found && args.some((arg) => CMD_UNSAFE.test(arg))) throw new Error(`没有找到 ${command} 命令`);
+  return { file: envValue(env, 'ComSpec') || 'cmd.exe', args: `/d /s /c "${[found ?? command, ...args].map(quoteWindowsCommandArg).join(' ')}"` };
 }
 
 /**
@@ -171,7 +198,7 @@ function resolveWindowsNative(command: string, env: NodeJS.ProcessEnv): string |
  * escaping and expands `%VAR%` even inside double quotes.
  */
 export function quoteWindowsCommandArg(value: string): string {
-  if (/["%\r\n]/.test(value)) {
+  if (CMD_UNSAFE.test(value)) {
     throw new Error('Windows .cmd 启动参数不能包含双引号、百分号或换行；请改用原生 .exe 可执行文件');
   }
   if (value.length > 0 && !/[\s&|<>()^;,=]/.test(value)) return value;
@@ -192,17 +219,16 @@ export function startChild(command: string, args: readonly string[], opts: Child
   const windows = process.platform === 'win32';
   const { cwd, env } = opts;
   // The POSIX launcher reports exec failures through its real exit code and stderr.
-  // On Windows, explicit shell lines run verbatim via cmd.exe, native .exe/.com binaries take
-  // argv directly without a shell, and .cmd/.bat/PATH shims quote command and argv for cmd.exe.
+  // On Windows, explicit shell lines run verbatim via cmd.exe, and `resolveCommand` finds the program for the rest.
   let proc: ChildProcess;
   if (windows) {
     if (opts.shell) {
       proc = spawn(command, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: true });
     } else {
-      const native = resolveWindowsNative(command, env);
-      proc = native
-        ? spawn(native, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
-        : spawn([command, ...args].map(quoteWindowsCommandArg).join(' '), [], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: true });
+      const { file, args: resolved } = resolveCommand(command, args, env);
+      proc = typeof resolved === 'string'
+        ? spawn(file, [resolved], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsVerbatimArguments: true })
+        : spawn(file, resolved, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     }
   } else {
     const spawnId = randomUUID();
@@ -345,6 +371,34 @@ export function startChild(command: string, args: readonly string[], opts: Child
       await closed;
     },
   };
+}
+
+export interface CommandOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** Milliseconds until the command and what it started are ended. */
+  timeout: number;
+}
+
+/**
+ * Run a command to its end and return what it printed. It is started as `startChild` starts one, so a Windows `.cmd`
+ * shim runs too. A failed start, a non-zero exit or a timeout rejects, and the error carries `code`, `killed` and the
+ * output, as the one of Node's `execFile` does.
+ */
+export async function runCommand(command: string, args: readonly string[], { timeout, ...options }: CommandOptions): Promise<{ stdout: string; stderr: string }> {
+  let stdout = '';
+  let killed = false;
+  const child = startChild(command, args, { ...options, onLine() {} });
+  child.proc.stdout!.on('data', (chunk: string) => { stdout += chunk; });
+  child.proc.stdin!.end();
+  const timer = setTimeout(() => {
+    killed = true;
+    void child.stop(true);
+  }, timeout);
+  const { code, stderr } = await child.exited;
+  clearTimeout(timer);
+  if (code === 0 && !killed) return { stdout, stderr };
+  throw Object.assign(new Error(`${command} ${killed ? 'timed out' : `ended with ${code ?? 'no exit code'}`}`), { code, killed, stdout, stderr });
 }
 
 /** Whether `command` can be started from PATH. */

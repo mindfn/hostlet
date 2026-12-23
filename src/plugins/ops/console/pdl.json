@@ -4,6 +4,7 @@
    "id": "ops.topic",
    "title": "t:ops.workbench",
    "icon": "pulse",
+   "page": "ops",
    "places": [
     "panel"
    ],

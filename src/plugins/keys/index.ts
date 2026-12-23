@@ -1,9 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
-import { isDeepStrictEqual, promisify } from 'node:util';
+import { isDeepStrictEqual } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, layerEnv, newId, object, readJson, removePathSync, spawnEnv, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, errorText, HttpError, layerEnv, newId, object, readJson, removePathSync, runCommand, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { AccountStorageEntry, ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, Plugin, ResolvedKey } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -39,7 +38,6 @@ function shownProxy(proxy: string): string {
 }
 const shown = <T extends { proxy?: string }>(item: T): T => item.proxy ? { ...item, proxy: shownProxy(item.proxy) } : item;
 const PROXY_URL = /^(https?|socks4a?|socks5h?):\/\/\S+$/i;
-const runCommand = promisify(execFile);
 const PROTOCOLS: ApiKey['protocol'][] = ['openai', 'openai-responses', 'anthropic', 'gemini'];
 
 async function runLogout(logout: ClientLogoutCommand, directory: string, env: NodeJS.ProcessEnv) {
@@ -47,7 +45,7 @@ async function runLogout(logout: ClientLogoutCommand, directory: string, env: No
     const result = typeof logout === 'function' ? logout(env) : logout;
     if (!result) return; // already signed out when the command is built
     const [command, ...args] = result;
-    await runCommand(command, args, { cwd: directory, env: spawnEnv(env), timeout: 15_000 });
+    await runCommand(command, args, { cwd: directory, env, timeout: 15_000 });
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw new HttpError(400, '客户端注销失败，请检查客户端后重试');

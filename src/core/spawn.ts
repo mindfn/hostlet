@@ -100,6 +100,10 @@ export function startChild(command: string, args: readonly string[], { env, memb
   return platform.startChild(command, args, { ...opts, env: childEnv(env, member) });
 }
 
+export function runCommand(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number }): Promise<{ stdout: string; stderr: string }> {
+  return platform.runCommand(command, args, { ...opts, env: childEnv(env) });
+}
+
 export function onPath(command: string): Promise<boolean> {
   return platform.onPath(command, childEnv());
 }
