@@ -226,7 +226,7 @@ function hlOpenWorkbenchSource(topicId, source, unavailable, after) {
   if (hlEffectiveMain() === view) {
     if (S.panelWide) { S.panelWide = false; render(true); }
   } else if (hlPanelViewAllowed(view)) ENGINE_PARTS.openTab('panel', view);
-  else if (hlMainViewAllowed(view)) A.hlMainPick({ v: view });
+  else if (hlMainViewAllowed(view)) hlMainOpen(HL.topic?.id, view, { remember: false });
   else return unavailable(tc('hl.selection.noWorkbench'));
   if (land()) return;
   // A reopened file or plugin view may still be fetching the content for this tab.

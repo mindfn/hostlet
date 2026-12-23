@@ -185,8 +185,14 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
       start(ctx) {
         starts++;
         ctx.when('console', (console) => console.register(ctx.name, {
-          topicViews: [{ id: 'demo.list', title: 'Demo', places: ['main'] }],
-          views: { 'demo.list': { title: 'Demo', blocks: [{ type: 'text', text: `start ${starts}` }] } },
+          topicViews: [
+            { id: 'demo.list', title: 'Demo', places: ['main'] },
+            { id: 'demo.side', title: 'Side' },
+          ],
+          views: {
+            'demo.list': { title: 'Demo', blocks: [{ type: 'text', text: `start ${starts}` }] },
+            'demo.side': { title: 'Side', blocks: [{ type: 'text', text: 'side' }] },
+          },
           rows: { 'demo.row': { title: '@title' } },
           requests: { list: { path: 'list' } },
           components: { js: [], css: [], module },
@@ -197,9 +203,11 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
     await until(() => held.has(pk), 'the index push');
     const first = (await index())[pk];
     assert.deepEqual(JSON.parse(JSON.stringify(held.get(pk))), { plugin: pk, ...first }, 'the push is the query data');
-    assert.deepEqual(first.views, { 'demo.list': { title: 'Demo' } });
+    assert.deepEqual(first.views, { 'demo.list': { title: 'Demo' }, 'demo.side': { title: 'Side' } });
     assert.deepEqual(first.rows, { 'demo.row': { title: '@title' } });
     assert.equal(first.topicViews[0].id, 'demo.list');
+    assert.deepEqual(first.topicViews[0].places, ['main']);
+    assert.deepEqual(first.topicViews[1].places, ['panel']);
     assert.equal(first.requests, undefined);
     assert.equal(first.components, undefined);
     assert.deepEqual((await get('/' + pk)).components, { js: [], css: [], module });

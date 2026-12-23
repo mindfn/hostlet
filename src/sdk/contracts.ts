@@ -95,7 +95,8 @@ export interface TopicView {
   title: string;
   icon?: string;
   about?: string;
-  places: ('main' | 'panel')[];
+  /** Where this view can open. Defaults to `['panel']` (workbench) when omitted. */
+  places?: ('main' | 'panel')[];
   defaultPanel?: string;
   /** Include this view in the default workbench tabs. */
   defaultPanelTab?: true;

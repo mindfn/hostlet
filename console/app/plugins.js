@@ -93,7 +93,7 @@ function hlPluginIndexApply(plugins, index) {
   const nextPanelViews = new Set();
   Object.values(index).forEach(function (frag) {
     (frag.topicViews || []).forEach(function (view) {
-      if (view.places?.includes('panel')) nextPanelViews.add(view.id);
+      if (viewPlacesOf(view).includes('panel')) nextPanelViews.add(view.id);
     });
   });
   PLUG_INDEX.forEach(function (registration, pk) {
@@ -122,7 +122,7 @@ function hlPluginIndexApply(plugins, index) {
     };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
     const workspaceRoutes = Object.values(frag.views || {}).filter(function (view) { return view.route && (view.space || 'workspace') === 'workspace'; }).map(function (view) { return view.route; });
-    const panelViews = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); });
+    const panelViews = (frag.topicViews || []).filter(function (v) { return tools && viewPlacesOf(v).includes('panel'); });
     const entries = panelViews.map(function (v) {
       const page = routes.has(v.id) ? v.id : (panelViews.length === 1 && workspaceRoutes.length === 1 ? workspaceRoutes[0] : null);
       const open = page ? { page: page, node: v.id } : { node: v.id };
@@ -595,7 +595,7 @@ function hlPluginBind(pk, registration, module) {
     },
     open: function (page, args) { if (!controller.signal.aborted) go(page, args || {}); },
     openTopic: function (id, opts) { if (!controller.signal.aborted && typeof A.hlTopic === 'function') return A.hlTopic(Object.assign({ id: id }, opts)); },
-    openMainView: function (topicId, viewId) { if (!controller.signal.aborted && typeof hlMainOpen === 'function') return hlMainOpen(topicId, viewId); },
+    openMainView: function (topicId, viewId) { if (!controller.signal.aborted && typeof hlMainOpen === 'function') return hlMainOpen(topicId, viewId, { remember: false }); },
     effectiveMain: function (topicId) { return typeof hlEffectiveMain === 'function' ? hlEffectiveMain(topicId) : ''; },
     viewVisible: function (id, region, topicId) { return typeof hlView === 'function' && hlView(id, region, topicId); },
     openWorkbench: function (url, title, frame) { if (!controller.signal.aborted && typeof hlWorkbenchShow === 'function') return hlWorkbenchShow(url, title, frame); },

@@ -486,7 +486,9 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
         routes.add(v.route);
         if (!v.space || v.space === 'workspace') workspaceRoutes.push(v.route);
       }
-      const topicViews = Array.isArray(frag.topicViews) ? frag.topicViews.filter((v): v is JsonRecord => isRecord(v) && Array.isArray(v.places) && v.places.includes('panel')) : [];
+      const topicViews = Array.isArray(frag.topicViews)
+        ? frag.topicViews.filter((v): v is JsonRecord => isRecord(v) && (!Array.isArray(v.places) || !v.places.length || v.places.includes('panel')))
+        : [];
       for (const tv of topicViews) {
         if (typeof tv.id !== 'string' || !tv.id) continue;
         const page = routes.has(tv.id) ? tv.id : (topicViews.length === 1 && workspaceRoutes.length === 1 ? workspaceRoutes[0] : null);
