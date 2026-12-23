@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
+import { userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -82,8 +83,55 @@ function installedDataDir() {
   }
 }
 
-function startHost() {
-  const env = { ...process.env, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
+/** Variables a shell sets for itself, not for the programs it runs. */
+const SHELL_OWN = new Set(['SHLVL', 'PWD', 'OLDPWD', '_']);
+
+/**
+ * The environment a new terminal would give: the user's login shell's (macOS, Linux). Opened from Finder or the Dock, an
+ * app has launchd's environment, whose PATH is /usr/bin:/bin:/usr/sbin:/sbin, without what the shell profile adds
+ * (Homebrew, ~/.local/bin, npm globals, version managers): the host would find none of the members' clients, and start
+ * them without the proxy or keys set there. So the host, and everything it starts or looks for, runs with this
+ * environment, as when hostlet runs from a terminal. HOSTLET_* variables stay the app's own: the profile's are for the
+ * command line (a HOSTLET_HOME there would take the desktop off its own folder). Windows apps get the user's environment
+ * already. Resolves to {} when the shell cannot tell (not there, too slow, nothing parsable): the app's own then.
+ */
+function loginShellEnv() {
+  if (WINDOWS) return Promise.resolve({});
+  const shell = process.env.SHELL || userInfo().shell || '/bin/sh';
+  const mark = randomBytes(12).toString('hex');
+  // Node prints the environment between two marks (taken out of it first), so whatever the profile prints is skipped.
+  const print = 'const m = process.env.HOSTLET_SHELL_MARK; delete process.env.HOSTLET_SHELL_MARK; delete process.env.HOSTLET_SHELL_NODE;'
+    + ' process.stdout.write(m + JSON.stringify(process.env) + m)';
+  return new Promise((resolve) => {
+    let out = '';
+    let settled = false;
+    const done = (env, why) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (why) console.error(`[desktop] the login shell (${shell}) gave no environment (${why}); the host runs with the app's own`);
+      resolve(env);
+    };
+    // Interactive as well as login: zsh users mostly set PATH in .zshrc, which only an interactive shell reads. Its own
+    // session (detached), with no terminal and no input, so that a profile cannot wait on either.
+    const child = spawn(shell, ['-i', '-l', '-c', `"$HOSTLET_SHELL_NODE" -e '${print}'`], {
+      env: { ...process.env, HOSTLET_SHELL_NODE: NODE, HOSTLET_SHELL_MARK: mark }, stdio: ['ignore', 'pipe', 'ignore'], detached: true,
+    });
+    const timer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} done({}, 'no answer in 10 s'); }, 10_000);
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { out += chunk; });
+    child.once('error', (error) => done({}, error.message));
+    child.once('close', () => {
+      const parts = out.split(mark);
+      let found;
+      try { found = parts.length === 3 ? JSON.parse(parts[1]) : undefined; } catch {}
+      if (!found) return done({}, 'nothing parsable');
+      done(Object.fromEntries(Object.entries(found).filter(([name]) => !name.startsWith('HOSTLET_') && !SHELL_OWN.has(name))));
+    });
+  });
+}
+
+function startHost(shellEnv) {
+  const env = { ...process.env, ...shellEnv, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
   // The desktop keeps its own default home, or the one the Windows installer recorded. It is passed as --home, not
   // HOSTLET_HOME: the host treats an environment home as fixed, while a --home one can be moved in Settings -> Storage
   // (the host then records the new place in that folder's .env and migrates). An explicit HOSTLET_HOME still wins.
@@ -342,8 +390,11 @@ async function smoke() {
     const change = await fetch('/api/console/browser', { method: 'PUT', headers: json, body: JSON.stringify({ browser: 'builtin' }) }).then((r) => r.status);
     const open = await fetch('/api/console/browser/open', { method: 'POST', headers: json, body: JSON.stringify({ url: 'https://example.com/' }) }).then((r) => r.json());
     const events = await new Promise((resolve) => { const s = new EventSource('/api/events'); s.onopen = () => { s.close(); resolve('open'); }; s.onerror = () => { s.close(); resolve('error'); }; });
+    // Which members' clients the host finds (the version line it read, or false), as the console's member setup shows.
+    const adapters = await fetch('/api/adapters').then((r) => r.json());
+    const clients = Object.fromEntries(adapters.map((one) => [one.name, one.detected?.installed ? one.detected.version ?? true : false]));
     await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
-    return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events,
+    return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, clients,
     };
   })()`);
   // The page of another origin goes in a frame of the console. The console may still replace its page once (see
@@ -407,7 +458,10 @@ async function smoke() {
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
     && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
-    && Array.isArray(result.tcpListening) && result.tcpListening.length === 0;
+    && Array.isArray(result.tcpListening) && result.tcpListening.length === 0
+    // scripts/smoke.mjs starts the app the way Finder does (bare PATH) with a stand-in codex only its login shell's
+    // profile puts on PATH: the host has to find it there.
+    && (!process.env.HOSTLET_DESKTOP_SMOKE_CODEX || result.clients.codex === process.env.HOSTLET_DESKTOP_SMOKE_CODEX);
   process.exitCode = ok ? 0 : 1;
   app.quit();
 }
@@ -417,12 +471,13 @@ app.whenReady().then(async () => {
   // Windows and Linux: no File/Edit/View/Window bar over the console (editing keys still work in text fields).
   // macOS keeps its menu, which carries the standard shortcuts.
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
+  const shellEnv = loginShellEnv();
   try { socket = await prepareSocket(); }
   catch (error) { return fail(error.message); }
   protocol.handle('hostlet', forward);
   limitPermissions(session.defaultSession, CONSOLE_PERMISSIONS, true);
   limitPermissions(session.fromPartition('persist:browser'), SITE_PERMISSIONS, false);
-  startHost();
+  startHost(await shellEnv);
   try { await untilListening(); }
   catch (error) { return fail(error.message); }
   if (!SMOKE) makeTray();
