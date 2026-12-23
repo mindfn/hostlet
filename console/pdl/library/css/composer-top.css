@@ -120,7 +120,12 @@
 .split.wide .resize-handle[data-resize="panel"] { display: none; }
 body.edit-layout .resize-handle { display: none; }
 body.resizing { cursor: col-resize; user-select: none; }
-body.resizing iframe { pointer-events: none; }
+/* While a handle is held, a cover over the page keeps the drag's events out of iframes; the iframes themselves are left
+   alone. Chrome stops wheel-scrolling an iframe that was resized while it had pointer-events: none (a resize drag does
+   exactly that) until the page reloads. The top layer sits above any cover: iframes there step aside instead, and
+   nothing there changes size while a handle is held. */
+body.resizing::after { content: ""; position: fixed; inset: 0; z-index: var(--z-drag); cursor: col-resize; }
+body.resizing :popover-open iframe { pointer-events: none; }
 @media (max-width: 960px) { .resize-handle:not([data-resize="pane"]) { display: none; } }
 
 /* 行内展开：缩进一级，底色略深，和上一行连成一块 */
