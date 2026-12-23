@@ -340,3 +340,35 @@ export async function runTopicCaps(runtime: Runtime, input: { topicId: string; q
 export async function topicContext(runtime: Runtime, input: { topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }): Promise<string[]> {
   return (await runTopicContext(runtime, input)).blocks.map((block) => blockText(block));
 }
+
+/**
+ * Isolate npm child processes to a temporary `.npmrc` and cache directory, clearing any inherited `npm_config_*`
+ * environment overrides (case-insensitive, e.g. `npm_config_cache` / `NPM_CONFIG_CACHE` / `npm_config_registry`) that
+ * otherwise take precedence over `npmrc`. Restores the previous environment on teardown.
+ */
+export function useIsolatedNpmConfig(
+  t: { after(fn: () => void): void },
+  prefix: string,
+  rcLines: string,
+): { rc: string; cacheDir: string } {
+  const settings = testDirectory(prefix);
+  const rc = join(settings, 'npmrc');
+  const cacheDir = join(settings, 'cache');
+  const body = rcLines.endsWith('\n') ? rcLines : `${rcLines}\n`;
+  writeFileSync(rc, `${body}cache=${cacheDir}\nupdate-notifier=false\n`);
+  const saved = new Map<string, string>();
+  for (const key of Object.keys(process.env)) {
+    if (/^npm_config_/i.test(key) && process.env[key] !== undefined) {
+      saved.set(key, process.env[key]!);
+      delete process.env[key];
+    }
+  }
+  process.env.npm_config_userconfig = rc;
+  process.env.npm_config_cache = cacheDir;
+  t.after(() => {
+    delete process.env.npm_config_userconfig;
+    delete process.env.npm_config_cache;
+    for (const [key, value] of saved) process.env[key] = value;
+  });
+  return { rc, cacheDir };
+}

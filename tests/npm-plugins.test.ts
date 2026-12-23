@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { tarArchive, testDirectory, testHost } from './helpers.ts';
+import { tarArchive, testDirectory, testHost, useIsolatedNpmConfig } from './helpers.ts';
 
 const name = '@fixture/npm-fixture';
 const pluginId = 'npm-fixture';
@@ -81,12 +81,7 @@ test('npm plugins use the configured scope registry, verify archives and keep da
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  const settings = testDirectory('plugin-npm-rc-');
-  const rc = join(settings, 'npmrc');
-  writeFileSync(rc, `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/\ncache=${join(settings, 'cache')}\n`);
-  const oldConfig = process.env.npm_config_userconfig;
-  process.env.npm_config_userconfig = rc;
-  t.after(() => { if (oldConfig === undefined) delete process.env.npm_config_userconfig; else process.env.npm_config_userconfig = oldConfig; });
+  useIsolatedNpmConfig(t, 'plugin-npm-rc-', `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/`);
 
   let lab = await testHost();
   t.after(() => lab.close());
@@ -278,12 +273,7 @@ test('local-directory install -> npm overwrite -> local-directory overwrite pres
   registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-  const settings = testDirectory('plugin-switch-rc-');
-  const rc = join(settings, 'npmrc');
-  writeFileSync(rc, `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/\ncache=${join(settings, 'cache')}\n`);
-  const oldConfig = process.env.npm_config_userconfig;
-  process.env.npm_config_userconfig = rc;
-  t.after(() => { if (oldConfig === undefined) delete process.env.npm_config_userconfig; else process.env.npm_config_userconfig = oldConfig; });
+  useIsolatedNpmConfig(t, 'plugin-switch-rc-', `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/`);
 
   const writeLocalFixture = (dir: string, version: string) => {
     writeFileSync(join(dir, 'plugin.yaml'), `pluginId: ${pluginId}
@@ -377,12 +367,7 @@ for (const change of ['uninstall', 'replace'] as const) {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     t.after(() => { resume.resolve(); return new Promise<void>((resolve) => server.close(() => resolve())); });
-    const settings = testDirectory('plugin-npm-race-rc-');
-    const rc = join(settings, 'npmrc');
-    writeFileSync(rc, `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/\ncache=${join(settings, 'cache')}\n`);
-    const oldConfig = process.env.npm_config_userconfig;
-    process.env.npm_config_userconfig = rc;
-    t.after(() => { if (oldConfig === undefined) delete process.env.npm_config_userconfig; else process.env.npm_config_userconfig = oldConfig; });
+    useIsolatedNpmConfig(t, 'plugin-npm-race-rc-', `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/`);
 
     const lab = await testHost();
     t.after(() => lab.close());
@@ -414,3 +399,31 @@ for (const change of ['uninstall', 'replace'] as const) {
     else assert.deepEqual([(await after.json()).source.kind, (await (await api('/' + pluginId)).json()).version], ['local-directory', '2.0.0']);
   });
 }
+
+test('useIsolatedNpmConfig clears inherited npm_config_* env overrides (both cases) and restores them', () => {
+  const saved = new Map<string, string>();
+  for (const key of Object.keys(process.env)) {
+    if (/^npm_config_/i.test(key) && process.env[key] !== undefined) saved.set(key, process.env[key]!);
+  }
+  const cleanups: (() => void)[] = [];
+  process.env.npm_config_cache = '/tmp/shared-lower';
+  process.env.NPM_CONFIG_CACHE = '/tmp/shared-upper';
+  process.env.npm_config_registry = 'https://shared.invalid/';
+  try {
+    const { rc, cacheDir } = useIsolatedNpmConfig({ after: (fn) => cleanups.push(fn) }, 'plugin-npm-iso-', 'registry=http://127.0.0.1:1/');
+    assert.equal(process.env.npm_config_userconfig, rc);
+    assert.equal(process.env.npm_config_cache, cacheDir);
+    assert.equal(process.env.npm_config_registry, undefined);
+    const cacheKeys = Object.keys(process.env).filter((key) => /^npm_config_cache$/i.test(key));
+    assert.deepEqual(cacheKeys, ['npm_config_cache']);
+    for (const fn of cleanups.reverse()) fn();
+    assert.equal(process.env.npm_config_cache, '/tmp/shared-lower');
+    if (process.platform !== 'win32') assert.equal(process.env.NPM_CONFIG_CACHE, '/tmp/shared-upper');
+    assert.equal(process.env.npm_config_registry, 'https://shared.invalid/');
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (/^npm_config_/i.test(key)) delete process.env[key];
+    }
+    for (const [key, value] of saved) process.env[key] = value;
+  }
+});
