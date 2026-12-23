@@ -306,12 +306,16 @@ test('3-pane resizing adjusts only the adjacent pair and store trims beyond PANE
   assert.equal(keys[keys.length - 1], 'k59');
 });
 
-test('resize handle CSS highlights only active handle, blocks iframe pointer capture during drag, and keeps pane handles on narrow viewports', () => {
+test('resize handle CSS highlights only active handle, covers iframes during a drag without changing them, and keeps pane handles on narrow viewports', () => {
   const composerCss = readFileSync(new URL('../console/pdl/library/css/composer-top.css', import.meta.url), 'utf8');
   const blocksCss = readFileSync(new URL('../console/pdl/library/css/blocks.css', import.meta.url), 'utf8');
   assert.match(composerCss, /\.resize-handle\[data-resizing\]::after/);
   assert.doesNotMatch(composerCss, /body\.resizing\s+\.resize-handle::after/);
-  assert.match(composerCss, /body\.resizing\s+iframe\s*\{\s*pointer-events:\s*none;\s*\}/);
+  // A drag keeps its events with a cover over the page; an iframe resized while it has pointer-events: none stops
+  // wheel-scrolling in Chrome until the page reloads, so only top-layer iframes (above any cover, never resized by a handle) step aside.
+  assert.match(composerCss, /body\.resizing::after\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*z-index:\s*var\(--z-drag\);/);
+  assert.doesNotMatch(composerCss, /body\.resizing\s+iframe\s*\{/);
+  assert.match(composerCss, /body\.resizing\s+:popover-open\s+iframe\s*\{\s*pointer-events:\s*none;\s*\}/);
   assert.match(composerCss, /@media \(max-width: 960px\)\s*\{\s*\.resize-handle:not\(\[data-resize="pane"\]\)\s*\{\s*display:\s*none;\s*\}\s*\}/);
   assert.match(blocksCss, /\.vw-panes\s*\{[^}]*position:\s*relative;[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);/);
   assert.match(blocksCss, /\.vw-panes\s*>\s*\.resize-handle\[data-resize="pane"\]\s*\{[^}]*grid-row:\s*1\s*\/\s*2;[^}]*right:\s*calc\(var\(--g-gap\)\s*\/\s*-2\s*-\s*var\(--sp-s\)\s*\/\s*2\);/);
