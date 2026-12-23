@@ -201,7 +201,6 @@
     { id: 'github', tags: ['PR', 'Issues'], en: 'Track repositories, PRs, and issues directly inside dedicated Hostlet topics.', zh: '在主题内集中跟踪 GitHub 仓库、PR 与 Issue 动态。' },
     { id: 'voice', tags: ['ASR', 'TTS'], en: 'Dictation with custom term glossary calibration and read-aloud synthesis.', zh: '麦克风语音转文字（带术语校准）与朗读输出。' },
     { id: 'memory-atlas', tags: ['Memory', 'Graph'], en: 'Cognitive graph memory engine with cross-topic recall and provenance.', zh: '认知图谱记忆引擎，支持跨主题多跳检索与出处回跳。' },
-    { id: 'memory-embed', tags: ['Memory', 'Local'], en: 'Optional local vector semantic search engine with zero external API.', zh: '可选本地语义向量记忆检索，无需外部向量服务。' },
     { id: 'feishu', tags: ['IM Bridge'], en: 'Route Feishu direct chats into Hostlet topics and push updates back.', zh: '把飞书对话桥接到本地 Hostlet 主题并双向推送。' },
     { id: 'weixin', tags: ['IM Bridge'], en: 'Reply to WeChat chats or dispatch local agents remotely via WeChat.', zh: '通过微信远程指挥本机多 Agent 干活或同步回复。' },
     { id: 'adapter-devin', tags: ['Adapter', 'ACP'], en: 'External Devin ACP adapter with mid-turn append, session resume, and quota probing.', zh: '外置 Devin ACP 适配器，支持运行中追加、会话续接与额度探测。' },
