@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -464,11 +464,13 @@ test('a summary request is an ordinary message; only a writeback naming it from 
   await assert.rejects(write(old, first), /请求已失效/);
 
   // 4. A send whose saving fails leaves the request it would replace in place.
-  chmodSync(inbox.dir, 0o555);
+  // A directory where the save stages its file fails it on every platform; a read-only folder does not on Windows.
+  const staged = join(inbox.dir, 'signals.json.tmp');
+  mkdirSync(staged);
   try {
-    await assert.rejects(trigger(first.id));
+    await assert.rejects(trigger(first.id), (error: NodeJS.ErrnoException) => error.path === staged);
   } finally {
-    chmodSync(inbox.dir, 0o755);
+    rmdirSync(staged);
   }
   assert.equal(requested()!.messageId, fresh.messageId);
   assert.deepEqual([waiting(first.id), waiting(second.id)], [[], [fresh.messageId]]);
