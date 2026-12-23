@@ -13,6 +13,9 @@ function hlMainViewLabel(k, id = HL.topic?.id) {
 function hlPanelViewAllowed(k, id) { return !!hlView(k, 'panel', id); }
 /* The main window is made of tabs too: every workbench entry is one. What differs is which one is open here and what
    the topic declares as its default; the open one lasts for this visit, the default comes from the topic's PDL view. */
+function hlRawDeclaredMain(id = HL.topic?.id) {
+  return hlTopicViewSpec(id)?.main || HL_CONVERSATION.id;
+}
 function hlDeclaredMain(id = HL.topic?.id) {
   const declared = hlTopicViewSpec(id)?.main;
   return declared && hlMainViewAllowed(declared, id) ? declared : HL_CONVERSATION.id;
@@ -35,14 +38,56 @@ function hlMainState(id = HL.topic?.id) {
   if (!st.tabs.includes(st.open)) st.open = st.tabs[0];
   return st;
 }
-/* Back to the topic's default: entering or returning to a topic starts from what it declares, not from last visit. */
-function hlMainReset(id = HL.topic?.id) {
-  if (!id) return;
+function hlPersistentMain(k) {
+  const view = VIEW_ENTRIES.get(k);
+  return !!view && !view.temporary;
+}
+function hlMainCustom(tabs, active, declared) {
+  if (!Array.isArray(tabs) || !tabs.length) return false;
+  return tabs.length > 1 || tabs[0] !== declared || active !== declared;
+}
+function hlMainShown(id = HL.topic?.id) {
+  const st = id ? hlMainState(id) : null;
+  if (!st) return { main: null, mainTabs: null };
+  const tabs = st.tabs.filter(function (k) { return hlPersistentMain(k) && !st.transient?.has(k); });
+  const open = tabs.includes(st.open) ? st.open : tabs[0] || null;
+  return { main: open, mainTabs: tabs };
+}
+function hlMainHasLocalOverride(id = HL.topic?.id) {
+  if (!id) return false;
+  const declared = hlRawDeclaredMain(id);
+  const st = HU.mainTabs[id];
+  if (st && st.picked) {
+    const shown = hlMainShown(id);
+    if (hlMainCustom(shown.mainTabs, shown.main, declared)) return true;
+  }
+  const profile = hlPanelVisit?.topic?.id === id ? hlPanelVisit.profile : hlPanelProfiles().find(function (p) { return p.id === id; });
+  return !!profile && hlMainCustom(profile.mainTabs, profile.main, declared);
+}
+/* Restore saved browser main tabs when present, otherwise start from the topic's declared default. */
+function hlMainApplyProfile(id, profile) {
+  const declared = hlDeclaredMain(id);
+  const savedTabs = Array.isArray(profile?.mainTabs)
+    ? profile.mainTabs.filter(function (k, i, arr) { return typeof k === 'string' && k && arr.indexOf(k) === i; })
+    : [];
+  const allowed = savedTabs.filter(function (k) { return hlMainViewAllowed(k, id); });
+  const pending = savedTabs.filter(function (k) { return !hlMainViewAllowed(k, id); });
+  if (allowed.length) {
+    const open = allowed.includes(profile.main) ? profile.main : allowed[0];
+    HU.mainTabs[id] = { tabs: allowed, open: open, declared: declared, picked: true };
+  } else {
+    delete HU.mainTabs[id];
+    hlMainState(id);
+  }
+  return pending;
+}
+function hlMainReset(id = HL.topic?.id, profile = null) {
+  if (!id) return [];
   HU.mainTabs = {};
-  hlMainState(id);
+  return hlMainApplyProfile(id, profile);
 }
 /* What sits beside a main view: a side conversation only stays while the main view is not the conversation. */
-function hlMainPanel(id, prev, next) {
+function hlMainPanel(id, prev, next, replaced) {
   const cur = S.panel, conversation = HL_CONVERSATION.id;
   const visit = hlPanelVisit?.topic === HL.topic ? hlPanelVisit : null;
   if (DRAWER_MEDIA.matches) {
@@ -53,26 +98,34 @@ function hlMainPanel(id, prev, next) {
     S.ws.pop = null;
   } else if (next === conversation) {
     if (cur !== conversation) return;
-    const saved = visit?.profile;
-    const previous = visit?.beforeMain !== undefined ? visit.beforeMain : saved?.open && saved.active;
-    S.panel = previous && previous !== next && hlPanelViewAllowed(previous, id) ? previous : null;
-    if (!S.panel) S.panelWide = false;
+    if (replaced && hlPanelViewAllowed(prev, id)) {
+      S.panel = prev;
+    } else {
+      const saved = visit?.profile;
+      const previous = visit?.beforeMain !== undefined ? visit.beforeMain : saved?.open && saved.active;
+      S.panel = previous && previous !== next && hlPanelViewAllowed(previous, id) ? previous : null;
+      if (!S.panel) S.panelWide = false;
+    }
   } else {
     if (prev === conversation && visit) visit.beforeMain = cur;
     S.panel = cur === next && hlPanelViewAllowed(prev, id) ? prev : conversation;
   }
-  if (visit) visit.shown = hlPanelShown();
 }
-/* Open in the main window: an already open tab is shown, a new one is added. Never writes the topic default. */
-function hlMainOpen(id, next) {
+/* Open in the main window: an already open tab is shown, a new one is added. Saved per-topic in this browser, never writes topic.view. */
+function hlMainOpen(id, next, opts) {
   const view = id && hlView(next, 'main', id);
   if (!view) return;
   const st = hlMainState(id), prev = st.open;
+  if (opts?.remember !== false) st.transient?.delete(next);
   if (prev !== next) {
     const entering = !st.tabs.includes(next);
-    if (entering) st.tabs.push(next);
+    if (entering) {
+      st.tabs.push(next);
+      if (opts?.remember === false) (st.transient ||= new Set()).add(next);
+    }
     st.open = next; st.picked = true;
-    hlMainPanel(id, prev, next);
+    hlMainPanel(id, prev, next, false);
+    if (opts?.remember === false) hlPanelSyncShown();
     if (entering) view.enterMain?.();
   }
   const context = prev !== next && view.select ? hlVisibleDocument('main') : undefined;
@@ -119,7 +172,7 @@ function hlConversationPinned(id) {
 function hlShowConversation(id) {
   const st = hlMainState(id);
   if (st.open === HL_CONVERSATION.id) { st.picked = true; return; }
-  if (DRAWER_MEDIA.matches) hlMainOpen(id, HL_CONVERSATION.id);
+  if (DRAWER_MEDIA.matches) hlMainOpen(id, HL_CONVERSATION.id, { remember: false });
   else ENGINE_PARTS.openTab('panel', HL_CONVERSATION.id);
 }
 function hlRevealStream(topicId, mid, openReply) {
@@ -139,7 +192,8 @@ A.hlMainClose = function (d) {
   if (!st || st.tabs.length <= 1 || !st.tabs.includes(k)) return;
   const at = st.tabs.indexOf(k), was = st.open;
   st.tabs.splice(at, 1);
-  if (was === k) { st.open = st.tabs[Math.min(at, st.tabs.length - 1)]; hlMainPanel(id, was, st.open); }
+  st.transient?.delete(k);
+  if (was === k) { st.open = st.tabs[Math.min(at, st.tabs.length - 1)]; hlMainPanel(id, was, st.open, false); }
   render(true);
 };
 /* What the "+" opens: every entry that can sit in the main window, in the same style as the workbench launcher. */
@@ -152,8 +206,8 @@ VM.hlMainLauncher = function () {
 };
 A.hlMainOpen = function (d) { S.mainPop = false; hlMainOpen(HL.topic?.id, d && d.k); };
 A.hlMainMenu = function () { S.mainPop = !S.mainPop; render(true); };
-/* Putting a workbench tab in the main window: a new tab or the current one replaced. Both only change this visit;
-   the topic's view.json is never written (the same rule as the removed "save as default"). */
+/* Putting a workbench tab in the main window: a new tab or the current one replaced. Persisted per topic in this browser;
+   the topic's topic.view / view.json default is never overwritten. */
 A.hlMainPlace = function (d) {
   const id = HL.topic && HL.topic.id, k = d && d.k;
   if (!id || !hlMainViewAllowed(k, id)) return;
@@ -169,10 +223,11 @@ A.hlMainPlaceDo = function (d) {
   if (!view || d.topic && d.topic !== id) { render(true); return; }
   if (d.mode !== 'replace') { hlMainOpen(id, k); return; }
   const st = hlMainState(id), was = st.open, entering = !st.tabs.includes(k);
+  st.transient?.delete(k);
   if (!entering) st.tabs.splice(st.tabs.indexOf(k), 1);
   const at = Math.max(0, st.tabs.indexOf(was));
   st.tabs[at] = k; st.open = k; st.picked = true;
-  hlMainPanel(id, was, k);
+  hlMainPanel(id, was, k, true);
   if (entering) view.enterMain?.();
   const context = was !== k && view.select ? hlVisibleDocument('main') : undefined;
   render(true);
@@ -184,15 +239,25 @@ A.hlDismissViewNotice = function (d) {
 };
 A.hlViewReset = function () {
   const id = HL.topic && HL.topic.id; if (!id) return;
-  hlPatch(id, { view: null }).then(function () {
-    const topic = hlTopic(id);
-    if (topic) topic.view = null;
-    HU.mainTabs[id] = { tabs: [HL_CONVERSATION.id], open: HL_CONVERSATION.id, declared: HL_CONVERSATION.id, picked: true };
+  const topic = hlTopic(id);
+  const resetMain = function () {
+    hlPanelClearMainProfile(id);
     if (HL.topic?.id === id) {
+      hlPanelVisit = null;
       if (HL_DRAWN_STAGE?.topic === HL.topic) HL_DRAWN_STAGE.follow = true;
       hlPanelApplyTopic(id);
     }
     toast(tc('hl.chat.viewReset')); render(true);
+  };
+  if (hlMainHasLocalOverride(id)) {
+    resetMain();
+    return;
+  }
+  if (!topic || topic.archivedAt != null || !topic.view?.main) return;
+  hlPatch(id, { view: null }).then(function () {
+    const latest = hlTopic(id);
+    if (latest) latest.view = null;
+    resetMain();
   }, hlFail);
 };
 
@@ -378,6 +443,7 @@ VM.hlTopicHead = function () {
   const navHidden = hlNavHidden();
   if (!topic) return { navHidden: navHidden, showHeader: navHidden || DRAWER_MEDIA.matches };
   const tabs = hlMainState(t.id), archived = topic.archivedAt != null;
+  const hasLocalMain = hlMainHasLocalOverride(t.id), hasCustomView = !!topic.view?.main;
   return {
     navHidden: navHidden, showHeader: true, hasTopic: true, panelClosed: !S.panel,
     id: topic.id, title: topic.title, titleEditKey: 'topic-head:' + topic.id, archived: archived, canArchive: topic.archivedAt === null,
@@ -385,8 +451,10 @@ VM.hlTopicHead = function () {
     searchOpen: S.chatSearchOpen, hasChildren: hlNavChild(topic.id),
     main: tabs.open, showTitle: tabs.tabs.length === 1, showMainTabs: tabs.tabs.length > 1, mainPopOpen: !!S.mainPop,
     mainTabs: tabs.tabs.map(function (k) { return { k: k, label: hlMainViewLabel(k, t.id), on: k === tabs.open }; }),
-    hasCustomView: !!topic.view?.main,
-    resetViewLabel: hlTopicLocal(t.id)?.snapshot.exists ? tc('hl.head.followTopicView') : tc('hl.head.resetChatView'),
+    hasCustomView: hasCustomView,
+    canResetView: hasLocalMain || (!archived && hasCustomView),
+    resetViewLabel: hasLocalMain && hasCustomView ? tc('hl.head.resetTopicView')
+      : hlTopicLocal(t.id)?.snapshot.exists ? tc('hl.head.followTopicView') : tc('hl.head.resetChatView'),
     chatView: t.chatView || 'floors',
     canSelectMessages: !t.selection && !!hlStreamPlace(t.id) && !!t.messages?.some((m) => hlSelectableMessage(t, m)),
     timelineView: (t.chatView || 'floors') === 'timeline',

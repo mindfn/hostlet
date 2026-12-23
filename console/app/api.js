@@ -749,8 +749,9 @@ function hlLoadShared() {
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
   const main = hlEffectiveMain(id);
+  const mainViews = hlViewEntries('main', id).map(function (view) { return view.id; });
   const views = hlViewEntries('panel', id).map(function (view) { return view.id; });
-  return JSON.stringify([main, hlTopicViewSpec(id)?.panel, views]);
+  return JSON.stringify([main, hlTopicViewSpec(id)?.panel, mainViews, views]);
 }
 /* What the open topic shows beyond itself: its overview and its capabilities, each pushed per topic in the query's
    shape and held while that topic is the one open. */

@@ -349,32 +349,63 @@ function hlPersistentPanel(k) {
   const view = VIEW_ENTRIES.get(k);
   return !!view && !view.temporary && view.rememberPanel !== false;
 }
+function hlPanelSyncShown() {
+  if (hlPanelVisit?.topic === HL.topic) hlPanelVisit.shown = hlPanelShown();
+}
+function hlPanelClearMainProfile(id) {
+  const profiles = hlPanelProfiles();
+  let changed = false;
+  const next = profiles.map(function (p) {
+    if (p.id !== id || (p.main === undefined && p.mainTabs === undefined)) return p;
+    changed = true;
+    const copy = Object.assign({}, p);
+    delete copy.main;
+    delete copy.mainTabs;
+    return copy;
+  });
+  if (changed) store.set(HL_PANEL_PROFILES, next);
+}
 function hlPanelShown() {
   const ts = navTabs('panel'), cur = navTabCur('panel');
   const tabs = ts.list.filter(function (t) { return hlPersistentPanel(t.k); }).map(function (t) { return t.k; });
   const pair = ts.split;
   const split = pair && pair.left !== pair.right ? { left: pair.left, right: pair.right } : null;
-  return { tabs: tabs, active: cur, open: !!ts.open, width: S.ws.width, wide: !!S.panelWide, split: split };
+  const main = hlMainShown(HL.topic?.id);
+  return { tabs: tabs, active: cur, open: !!ts.open, width: S.ws.width, wide: !!S.panelWide, split: split,
+    main: main.main, mainTabs: main.mainTabs };
 }
-function hlPanelNormalizeSaved(saved, fallback) {
+function hlPanelNormalizeSaved(saved, fallback, id = saved.id) {
   const home = rtHome('panel');
-  const kept = function (k) { return k === home || saved.tabs.includes(k); };
+  const rawDeclared = hlRawDeclaredMain(id);
+  const rawMainTabs = Array.isArray(saved.mainTabs)
+    ? saved.mainTabs.filter(function (k, i, arr) { return typeof k === 'string' && k && arr.indexOf(k) === i; })
+    : [];
+  const mainActive = rawMainTabs.includes(saved.main) ? saved.main : rawMainTabs[0] || null;
+  const customMain = hlMainCustom(rawMainTabs, mainActive, rawDeclared);
+  const effectiveMain = customMain ? mainActive : hlDeclaredMain(id);
+  const kept = function (k) { return k !== effectiveMain && (k === home || saved.tabs.includes(k)); };
   const active = kept(saved.active) ? saved.active : fallback;
   const pair = saved.split;
   const split = pair && pair.left !== pair.right && kept(pair.left) && kept(pair.right) &&
     (active === pair.left || active === pair.right) ? { left: pair.left, right: pair.right } : null;
-  return { id: saved.id, tabs: saved.tabs.slice(), active: active, open: !!saved.open, width: saved.width, wide: !!saved.wide, split: split };
+  const out = { id: saved.id, tabs: saved.tabs.slice(), active: active, open: !!saved.open, width: saved.width, wide: !!saved.wide, split: split };
+  if (customMain) {
+    out.main = mainActive;
+    out.mainTabs = rawMainTabs;
+  }
+  return out;
 }
-function hlPanelSaveProfile(saved) {
+function hlPanelSaveProfile(saved, opts) {
   const profiles = hlPanelProfiles().filter(function (p) { return p.id !== saved.id; });
   profiles.push(saved);
   store.set(HL_PANEL_PROFILES, profiles.slice(-HL_PANEL_LIMIT));
   hlPanelVisit.profile = hlPanelVisit.saved = saved;
-  hlPanelVisit.pending = [];
+  if (opts?.panelChanged !== false) hlPanelVisit.pending = [];
+  if (opts?.mainChanged) hlPanelVisit.pendingMain = [];
 }
 function hlPanelRemember() {
   if (S.route !== 'chat' || !HL.topic || hlPanelVisit?.topic !== HL.topic || !hlPanelVisit.shown) return;
-  const visit = hlPanelVisit, prev = visit.shown, now = hlPanelShown();
+  const id = HL.topic.id, visit = hlPanelVisit, prev = visit.shown, now = hlPanelShown();
   if (JSON.stringify(now) === JSON.stringify(prev)) return;
   const tabsChanged = JSON.stringify(now.tabs) !== JSON.stringify(prev.tabs);
   const activeChanged = now.active !== prev.active;
@@ -382,8 +413,14 @@ function hlPanelRemember() {
   const widthChanged = now.width !== prev.width;
   const wideChanged = now.wide !== prev.wide;
   const splitChanged = JSON.stringify(now.split) !== JSON.stringify(prev.split);
+  const mainTabsChanged = JSON.stringify(now.mainTabs) !== JSON.stringify(prev.mainTabs);
+  const mainChanged = mainTabsChanged || now.main !== prev.main;
+  const panelChanged = tabsChanged || activeChanged || openChanged || splitChanged;
   if (visit.carry && (activeChanged || openChanged || splitChanged)) visit.carry = null;
-  const next = Object.assign({}, visit.saved, { tabs: visit.saved.tabs.slice() });
+  const next = Object.assign({}, visit.saved, {
+    tabs: visit.saved.tabs.slice(),
+    ...(Array.isArray(visit.saved.mainTabs) ? { mainTabs: visit.saved.mainTabs.slice() } : {}),
+  });
   const home = rtHome('panel');
   if (tabsChanged) {
     const removed = prev.tabs.filter(function (k) { return !now.tabs.includes(k); });
@@ -398,11 +435,15 @@ function hlPanelRemember() {
   if (widthChanged) next.width = now.width;
   if (wideChanged) next.wide = now.wide;
   if (splitChanged) next.split = now.split;
-  const fallback = hlPanelFallback(hlEffectiveMain());
-  const normalized = hlPanelNormalizeSaved(next, fallback);
+  if (mainChanged) {
+    next.mainTabs = Array.isArray(now.mainTabs) ? now.mainTabs.slice() : [];
+    next.main = now.main;
+  }
+  const fallback = hlPanelFallback(hlEffectiveMain(id), id);
+  const normalized = hlPanelNormalizeSaved(next, fallback, id);
   visit.shown = now;
-  const base = visit.profile ? hlPanelNormalizeSaved(visit.profile, fallback) : visit.saved;
-  if (JSON.stringify(normalized) !== JSON.stringify(base)) hlPanelSaveProfile(normalized);
+  const base = visit.profile ? hlPanelNormalizeSaved(visit.profile, fallback, id) : hlPanelNormalizeSaved(visit.saved, fallback, id);
+  if (JSON.stringify(normalized) !== JSON.stringify(base)) hlPanelSaveProfile(normalized, { panelChanged: panelChanged, mainChanged: mainChanged });
 }
 onRender(hlPanelRemember);
 window.addEventListener('pagehide', hlPanelRemember);
@@ -412,14 +453,19 @@ function hlPanelApplyTopic(id) {
   if (fresh) {
     const prevTs = navTabs('panel'), prevCur = navTabCur('panel');
     const carry = hlPanelVisit?.topic && prevTs.open && hlPanelIsPinned(prevCur) ? prevCur : null;
-    hlMainReset(id);
     const profile = hlPanelProfiles().find(function (p) { return p.id === id; }) || null;
-    hlPanelVisit = { topic: HL.topic, profile: profile, saved: null, shown: null, pending: [], carry: carry };
+    const pendingMain = hlMainReset(id, profile);
+    hlPanelVisit = { topic: HL.topic, profile: profile, saved: null, shown: null, pending: [], pendingMain: pendingMain, carry: carry };
     const mounted = carry && carry !== hlEffectiveMain(id) && hlPersistentPanel(carry) && hlPanelViewAllowed(carry, id) ? carry : null;
     rtReset('panel', mounted);
     S.ws.pop = null; S.wsQ = '';
     S.ws.width = Number.isFinite(profile?.width) && profile.width > 0 ? profile.width : null;
     S.panelWide = profile?.wide === true;
+  } else if (hlPanelVisit.profile?.mainTabs?.length && !(DRAWER_MEDIA.matches && hlConversationPinned(id))) {
+    const mainLost = hlPanelVisit.shown?.mainTabs?.some(function (k) { return !hlMainViewAllowed(k, id); });
+    if (mainLost || hlPanelVisit.pendingMain?.some(function (k) { return hlMainViewAllowed(k, id); })) {
+      hlPanelVisit.pendingMain = hlMainApplyProfile(id, hlPanelVisit.profile);
+    }
   }
   const visit = hlPanelVisit, profile = visit.profile, spec = hlTopicViewSpec(id), main = hlEffectiveMain(id);
   const available = function (k) { return typeof k === 'string' && k !== main && hlPanelViewAllowed(k, id); };
@@ -456,7 +502,8 @@ function hlPanelApplyTopic(id) {
       return available(k) && (k === rtHome('panel') || tabs.includes(k) || pinned.includes(k));
     }) && (active === pair.left || active === pair.right) ? { left: pair.left, right: pair.right } : null;
     visit.saved = { id: profile.id, tabs: profile.tabs.slice(), active: profile.active, open: profile.open,
-      width: profile.width, wide: !!profile.wide, split: profile.split ? { left: profile.split.left, right: profile.split.right } : null };
+      width: profile.width, wide: !!profile.wide, split: profile.split ? { left: profile.split.left, right: profile.split.right } : null,
+      ...(Array.isArray(profile.mainTabs) && profile.mainTabs.length ? { main: profile.main, mainTabs: profile.mainTabs.slice() } : {}) };
   } else {
     const supported = !spec?.main || hlMainViewAllowed(spec.main, id);
     const ownDefaults = [];
@@ -484,15 +531,18 @@ function hlPanelReconcile() {
   if (S.route !== 'chat' || !HL.topic) return;
   const id = HL.topic.id, main = hlEffectiveMain(id);
   const visit = hlPanelVisit?.topic === HL.topic ? hlPanelVisit : null;
-  if (S.panel && (S.panel === main || !hlPanelViewAllowed(S.panel, id))) {
+  const mainLost = visit?.shown?.mainTabs?.some(function (k) { return !hlMainViewAllowed(k, id); });
+  if (mainLost || (S.panel && (S.panel === main || !hlPanelViewAllowed(S.panel, id)))) {
     if (visit) hlPanelApplyTopic(id);
     else S.panel = hlPanelFallback(main, id);
   } else if (visit?.pending.some(function (k) {
     return k !== main && hlPersistentPanel(k) && hlPanelViewAllowed(k, id);
+  }) || visit?.pendingMain?.some(function (k) {
+    return hlMainViewAllowed(k, id);
   })) {
     // A choice made while the plugin was loading takes precedence over the old selection.
     hlPanelRemember();
-    if (visit.pending.length) hlPanelApplyTopic(id);
+    if (visit.pending.length || visit.pendingMain.length) hlPanelApplyTopic(id);
   }
 }
 beforeRender(hlPanelReconcile);

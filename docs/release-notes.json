@@ -1,6 +1,34 @@
 {
   "releases": [
     {
+      "tag": "v0.1.0-alpha.8",
+      "date": "2026-12-23",
+      "title": {
+        "en": "Windows desktop installer, access from your phone & a push-driven console",
+        "zh": "Windows 桌面安装包、手机远程接入、控制台改用推送更新"
+      },
+      "summary": {
+        "en": "Ships the first Windows x64 desktop installer next to the macOS DMGs, adds phone access through an official plugin, reworks plans and storage, and has the console receive changes from the host instead of rereading them. After upgrading, update your external plugins too.",
+        "zh": "首发 Windows x64 桌面安装包，与 macOS DMG 一同提供；新增手机远程接入（官方插件）；规划与存储重做；控制台改由宿主推送变更，不再反复重读。升级后请把外部插件也一并更新。"
+      },
+      "highlights": {
+        "en": [
+          "Desktop apps: the first Windows x64 installer (`Hostlet-0.1.0-alpha.8-x64.exe`, not code-signed) asks where to keep your data, and upgrading or uninstalling it removes only the program's own files. On macOS, the app opened from Finder now finds the agent CLIs your terminal finds",
+          "Update external plugins after upgrading: `ctx.hook` and `ctx.point` are gone, so official plugins at `0.1.0-alpha.2` do not start on it. Settings → Extensions checks installed npm plugins for updates and shows install and upgrade progress",
+          "Access from your phone: the new `remote-access` plugin pairs a phone by QR code and one-time code over a Cloudflare tunnel, your local network or your own server, and Hostlet can sit on the Home Screen as an app. A paired device has full owner permissions",
+          "Plans and storage: plans have acceptance items and a card for each thing that waits on you; storage scans and cleans up in the background with progress, moves the data folder from Settings, and keeps one host per data folder",
+          "Console and clients: changes arrive as pushed data instead of full rereads, two files open side by side, and the iPhone Home Screen app recovers and lays out better. Agent CLIs can be installed, upgraded and signed in from Settings, with one set of proxy settings. On Windows, CLIs installed with npm now start and upgrade"
+        ],
+        "zh": [
+          "桌面版：首个 Windows x64 安装包（`Hostlet-0.1.0-alpha.8-x64.exe`，未做代码签名）安装时可选数据目录，升级和卸载只删除程序自己的文件；macOS 版从 Finder 打开时，也能找到终端里能用的各家 Agent CLI",
+          "升级后请更新外部插件：`ctx.hook` 与 `ctx.point` 已移除，`0.1.0-alpha.2` 的官方插件在本版上无法启动。「设置 → 扩展能力」会检查已装 npm 插件的更新，并显示安装和升级进度",
+          "手机远程接入：新的 `remote-access` 插件支持 Cloudflare 隧道、局域网和自有服务器三种通道，扫码并输入一次性配对码即可接入，还能把 Hostlet 添加到主屏当应用用。已配对设备拥有完整机主权限",
+          "规划与存储：规划支持验收项，需要你处理的事各有一张卡片；存储扫描与清理在后台进行并显示进度，可在设置里迁移数据目录，同一数据目录只允许运行一个宿主",
+          "控制台与客户端：变更由宿主推送，不再整份重读；两个文件可以并排打开；iPhone 主屏应用的恢复与布局更稳。各家 Agent CLI 可以在设置里安装、升级和登录，代理设置统一为一套。Windows 上用 npm 安装的 CLI 现在能正常对话和升级"
+        ]
+      }
+    },
+    {
       "tag": "v0.1.0-alpha.7",
       "date": "2026-12-09",
       "title": {

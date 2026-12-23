@@ -978,6 +978,7 @@
      "filterMemberTip": "只看 {0}：点击切换或查看全部",
      "participantsTip": "参与成员：点击按成员筛选消息",
      "followTopicView": "跟随主题视图文件",
+     "resetTopicView": "恢复主题默认视图",
      "resetChatView": "恢复默认对话视图",
      "viewTimeline": "按时间顺序查看",
      "viewFloors": "按楼聚合查看",
@@ -987,7 +988,7 @@
      "openInMain": "在主窗口打开",
      "putMain": "放到主窗口",
      "placeTitle": "放到主窗口",
-     "placeHelp": "新增一个页签，或替换当前页签。只影响这次打开，不改主题的视图。",
+     "placeHelp": "新增一个页签，或替换当前页签。仅保存在本浏览器，不改主题的默认视图。",
      "placeAdd": "新增页签",
      "placeReplace": "替换当前页签",
      "tabs": "主窗口页签"
@@ -2485,6 +2486,7 @@
      "filterMemberTip": "Only showing {0}: click to switch or show all",
      "participantsTip": "Participants: click to filter messages by member",
      "followTopicView": "Follow topic view file",
+     "resetTopicView": "Restore topic default view",
      "resetChatView": "Restore default chat view",
      "viewTimeline": "View in time order",
      "viewFloors": "Group by thread",
@@ -2494,7 +2496,7 @@
      "openInMain": "Open in the main window",
      "putMain": "Put in the main window",
      "placeTitle": "Put in the main window",
-     "placeHelp": "Add a tab, or replace the current one. This only affects this visit; the topic view is not changed.",
+     "placeHelp": "Add a tab, or replace the current one. Saved only in this browser; the topic default view is not changed.",
      "placeAdd": "Add a tab",
      "placeReplace": "Replace the current tab",
      "tabs": "Main window tabs"
@@ -7034,10 +7036,7 @@
          {
           "label": "$.resetViewLabel",
           "act": "hlViewReset",
-          "when": [
-           "!$.archived",
-           "$.hasCustomView"
-          ]
+          "when": "$.canResetView"
          },
          {
           "label": "$.pinLabel",

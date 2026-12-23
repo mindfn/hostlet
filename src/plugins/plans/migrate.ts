@@ -1,15 +1,19 @@
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { existsSync, copyFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { OWNER_ID } from 'hostlet/sdk';
 import type { Ctx, Topic } from 'hostlet/sdk';
 import type { Plan, Step } from './index.ts';
 import { bookFile, type PlanLedger } from './ledger.ts';
-import type { PatrolStore } from './patrol.ts';
-import { LEGACY_NOTICE_KEY, parseIsoTime, topicArchived } from './progress.ts';
+import { parseIsoTime, topicArchived } from './progress.ts';
+
+const LEGACY_NOTICE_KEY = 'plans.attention';
+const LEGACY_NOTICE_PREFIX = 'plans.item:';
 
 type LegacyPlan = Plan & {
   suspended?: boolean;
   resumeAt?: string;
+  reminder?: string | null;
+  reminderSeq?: number;
   waiting?: NonNullable<Plan['waiting']> & { after?: number; requestAfter?: number };
 };
 
@@ -22,29 +26,23 @@ export interface MigrationReport {
   assigneesBackfilled: number;
   waitingNormalized: number;
   waitingRestoredFrom404: number;
-  patrolBaselinesSeeded: number;
   legacyAttentionRemoved: boolean;
+  legacyPatrolRemoved: boolean;
   backupDir?: string;
 }
 
 /**
- * Idempotent in-plugin startup migration from plans v1 to v2 (plan_mxqci6z057675b1f).
- *
- * Runs synchronously right after PlanLedger hydrates and before watchPlanProgress/autoStart:
- * - Zero race window with live PlanLedger or in-memory notices service.
- * - Backs up every pre-migration plans.json before writing via ledger.writeBooks().
- * - Removes legacy aggregate `plans.attention` via the live notices service.
- * - Seeds patrol.json `baselineAt` for migrated active `doing` plans so reload never bursts nudges.
- * - Never auto-closes (`done` / `dropped`) any plan.
+ * Idempotent in-plugin startup cleanup for legacy plans book fields (`suspended`, `resumeAt`,
+ * `reminder`, `reminderSeq`), legacy inbox notices (`plans.attention` / `plans.item:*`), and `patrol.json`.
  */
 export function migratePlansV2OnStart(deps: {
   ctx: Ctx;
   ledger: PlanLedger;
-  patrol: PatrolStore;
   backupDir: string;
+  patrolFile?: string;
   now?: number;
 }): MigrationReport {
-  const { ctx, ledger, patrol, backupDir } = deps;
+  const { ctx, ledger, backupDir, patrolFile } = deps;
   const topics = ctx.get('topics');
   const members = ctx.get('members');
   const messages = ctx.get('messages');
@@ -59,13 +57,19 @@ export function migratePlansV2OnStart(deps: {
     assigneesBackfilled: 0,
     waitingNormalized: 0,
     waitingRestoredFrom404: 0,
-    patrolBaselinesSeeded: 0,
     legacyAttentionRemoved: false,
+    legacyPatrolRemoved: false,
   };
 
-  if (notices.list().some((n) => n.key === LEGACY_NOTICE_KEY)) {
-    notices.removeKey(LEGACY_NOTICE_KEY);
-    report.legacyAttentionRemoved = true;
+  for (const notice of notices.list()) {
+    if (notice.key === LEGACY_NOTICE_KEY || notice.key?.startsWith(LEGACY_NOTICE_PREFIX)) {
+      notices.removeKey(notice.key);
+      report.legacyAttentionRemoved = true;
+    }
+  }
+  if (patrolFile && existsSync(patrolFile)) {
+    rmSync(patrolFile, { force: true });
+    report.legacyPatrolRemoved = true;
   }
 
   const isActiveTopic = (id?: string) => {
@@ -84,7 +88,6 @@ export function migratePlansV2OnStart(deps: {
   };
 
   const dirtyBooks: [Topic, Plan[]][] = [];
-  const seedPatrol: { id: string; roundKey: string }[] = [];
 
   for (const topicId of ledger.bookIds()) {
     const home = topics.get(topicId);
@@ -93,7 +96,6 @@ export function migratePlansV2OnStart(deps: {
     if (!items.length) continue;
 
     let bookDirty = false;
-    const homeArchived = topicArchived(home);
     const nextItems: Plan[] = items.map((original) => {
       const plan: LegacyPlan = structuredClone(original);
       let changed = false;
@@ -125,8 +127,6 @@ export function migratePlansV2OnStart(deps: {
           plan.state = 'later';
           delete plan.at;
           delete plan.waiting;
-          delete plan.reminder;
-          delete plan.reminderSeq;
 
           if (resumeMs !== undefined && rawResumeAt) {
             plan.when = rawResumeAt;
@@ -187,8 +187,7 @@ export function migratePlansV2OnStart(deps: {
           || w.after !== undefined
           || w.requestAfter !== undefined
           || w.where !== validWhere
-          || plan.waitSeq !== seq
-          || (plan.reminder !== undefined && plan.reminderSeq !== seq);
+          || plan.waitSeq !== seq;
         if (hadLegacy) {
           plan.waitSeq = seq;
           plan.waiting = {
@@ -200,20 +199,17 @@ export function migratePlansV2OnStart(deps: {
             ...(w.until !== undefined ? { until: w.until } : {}),
             ...(validWhere ? { where: validWhere } : {}),
           };
-          if (plan.reminder !== undefined) plan.reminderSeq = seq;
           report.waitingNormalized++;
           if (stripped404) report.waitingRestoredFrom404++;
           changed = true;
         }
       }
 
-      // 4. Seed patrol baseline for migrated active `doing` plans so hot-reload starts cleanly at Tier 1.
-      const workArchived = plan.at ? topicArchived(topics.get(plan.at)) : false;
-      if (changed && plan.state === 'doing' && !homeArchived && !workArchived && !patrol.get(plan.id)) {
-        const roundKey = plan.waiting
-          ? `wait:${plan.waiting.seq ?? 1}`
-          : `work:${startedStep?.at ?? trail[0]?.at ?? now}:0`;
-        seedPatrol.push({ id: plan.id, roundKey });
+      // 4. Strip legacy reminder/reminderSeq fields replaced by approval.plan-action cards.
+      if (plan.reminder !== undefined || plan.reminderSeq !== undefined) {
+        delete plan.reminder;
+        delete plan.reminderSeq;
+        changed = true;
       }
 
       if (changed) {
@@ -239,11 +235,6 @@ export function migratePlansV2OnStart(deps: {
     }
     report.backupDir = dir;
     ledger.writeBooks(dirtyBooks);
-  }
-
-  for (const { id, roundKey } of seedPatrol) {
-    patrol.set(id, { roundKey, level: 0, lastAt: now, baselineAt: now });
-    report.patrolBaselinesSeeded++;
   }
 
   return report;

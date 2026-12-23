@@ -88,17 +88,11 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     const second = new Set(b ?? []);
     return first.size === second.size && [...first].every((id) => second.has(id));
   };
-  const expiring = new Set<string>();
   const expiredAt = (message: Message) => cardOf(message).expiresAt;
-  const closeExpired = (message: Message, now = Date.now()): boolean => {
+  const closeExpiredIfDue = (message: Message, now = Date.now()): boolean => {
     const at = expiredAt(message);
     if (at === undefined || at > now) return false;
-    expiring.add(message.id);
-    try {
-      cards.close(message.id, '会签卡已过期');
-    } finally {
-      expiring.delete(message.id);
-    }
+    cards.close(message.id, '会签卡已过期', { reason: 'expired' });
     return true;
   };
 
@@ -175,11 +169,11 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     if (until && until > now) throw new HttpError(409, `同一件事刚被拒绝过，冷却到 ${clock(until)} 之后才能再提请`);
     for (const message of ours()) {
       if (signData(message)!.key !== key) continue;
-      if (closeExpired(message, now)) continue;
+      if (closeExpiredIfDue(message, now)) continue;
       const step = stepsOf(cardOf(message))?.[0];
       const gone = step ? declared(step.op)?.stale?.(step.args) : undefined;
       if (gone) {
-        cards.close(message.id, `${gone}，这张卡已失效`);
+        cards.close(message.id, `${gone}，这张卡已失效`, { reason: 'superseded' });
         continue;
       }
       return { existing: message.id };
@@ -209,14 +203,14 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
 
   /** Invite the signers of a card whose time has come; when it is not yet, when it will be. */
   const open = (message: Message): number | undefined => {
-    if (closeExpired(message)) return;
+    if (closeExpiredIfDue(message)) return;
     const card = cardOf(message);
     const step = stepsOf(card)?.[0];
     const data = signData(message)!;
     const op = step ? declared(step.op) : undefined;
     const gone = op ? op.stale?.(step!.args) : '这个操作已经不在了';
     if (gone) {
-      cards.close(message.id, `${gone}，这张卡已失效`);
+      cards.close(message.id, `${gone}，这张卡已失效`, { reason: 'superseded' });
       return;
     }
     const live = liveScope(message);
@@ -251,9 +245,6 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     for (const message of ours()) {
       const data = signData(message)!;
       try {
-        if (closeExpired(message, now)) {
-          continue;
-        }
         const opensAt = opensAtOf(message);
         if (opensAt !== undefined && opensAt <= now) {
           const later = open(message);
@@ -271,8 +262,6 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     clearTimeout(timer);
     let next = Infinity;
     for (const message of ours()) {
-      const expiresAt = expiredAt(message);
-      if (expiresAt !== undefined) next = Math.min(next, expiresAt);
       const opensAt = opensAtOf(message);
       if (opensAt !== undefined) next = Math.min(next, opensAt);
     }
@@ -350,12 +339,11 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     }
     arm();
   });
-  ctx.on('card.closed', ({ message, note }) => {
+  ctx.on('card.closed', ({ message, note, reason }) => {
     if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
     const meta = approvalMeta(message);
     if (meta) {
-      const at = expiredAt(message);
-      const expired = expiring.has(message.id) || (at !== undefined && at <= Date.now());
+      const expired = reason === 'expired';
       ctx.runtime.emit('approval.settled', {
         ...meta, resolution: expired ? 'expired' : 'withdrawn', ...(note ? { note } : {}),
       });
@@ -370,23 +358,23 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     tell(message, 'blocked', text);
   });
 
-  // Approved before this start and never written about: it may or may not have been done. Say so once.
-  for (const message of cards.awaitingOutcome({ from: sender })) {
-    if (cardOf(message).answer!.at >= started) continue;
-    try {
-      cards.report(message.id, { outcome: { ok: false, unconfirmed: true, text: '执行期间宿主重启了，请核对后决定是否重新提请' } });
-      notices.add({ from: sender, text: `「${cardOf(message).title}」批准后宿主重启了，执行结果待确认`, open: address.message(message.topicId, message.id), key: `host-api:unconfirmed:${message.id}` });
-    } catch (error) {
-      log('host-api', `the outcome of ${message.id} could not be marked unconfirmed`, errorText(error));
+  // Approved before the host stopped and never written about: it may or may not have been done. Say so once, when every
+  // plugin that follows a card listens. A mere reload of this plugin leaves the step running, and it reports for itself.
+  if (!ctx.runtime.ready && !home.checkOnly) ctx.onReady(() => {
+    for (const message of cards.awaitingOutcome({ from: sender })) {
+      const { answer, by, title } = cardOf(message);
+      if (answer!.at >= started) continue;
+      try {
+        cards.report(message.id, {
+          outcome: { ok: false, unconfirmed: true, text: '执行期间宿主重启了，请核对后决定是否重新提请' },
+          ...(by && a2a.worksIn(message.topicId, by) ? { tell: [by] } : {}),
+        });
+        notices.add({ from: sender, text: `「${title}」批准后宿主重启了，执行结果待确认`, open: address.message(message.topicId, message.id), key: `host-api:unconfirmed:${message.id}` });
+      } catch (error) {
+        log('host-api', `the outcome of ${message.id} could not be marked unconfirmed`, errorText(error));
+      }
     }
-  }
-  for (const message of ours()) {
-    try {
-      closeExpired(message, started);
-    } catch (error) {
-      log('host-api', `the expired signing card ${message.id} could not be closed`, error);
-    }
-  }
+  });
   arm();
 
   return {

@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  createFileLock, interactiveShell, isNativeFileName, listBrowsers, openBrowser,
+  comparablePath, createFileLock, interactiveShell, isNativeFileName, isProcessAlive, listBrowsers, openBrowser,
   pickDirectory, pickFiles, quoteWindowsCommandArg, removePath, removePathSync, renamePath, renamePathSync,
-  replaceFile, revealCommand,
+  replaceFile, resolveCommand, revealCommand, runCommand,
 } from '#platform';
+import { commandShim, npmShim } from './fixtures/command-shim.ts';
 
 test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd metacharacters and rejects unsafe cmd characters', () => {
   assert.equal(quoteWindowsCommandArg('kimi'), 'kimi');
@@ -22,6 +23,87 @@ test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd meta
   for (const unsafe of ['say "hi"', '{"a":1} & calc', '%PATH%', 'line1\nline2', 'line1\rline2']) {
     assert.throws(() => quoteWindowsCommandArg(unsafe), /Windows \.cmd/);
   }
+});
+
+test('runCommand runs a command found on PATH, a Windows .cmd shim included, and rejects with what it printed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet run command-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'cli.mjs');
+  const pidFile = join(dir, 'pid');
+  writeFileSync(script, `
+    import { writeFileSync } from 'node:fs';
+    const [mode, ...rest] = process.argv.slice(2);
+    if (mode === 'hang') { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); }
+    else {
+      process.stdout.write('  ' + JSON.stringify({ rest, cwd: process.cwd(), mark: process.env.MARK }) + '\\n\\n  end');
+      process.stderr.write('note');
+      process.exitCode = Number(mode);
+    }
+  `);
+  commandShim(dir, 'fake-cli', [script]);
+  const cwd = realpathSync.native(dir);
+  const options = { cwd, env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, MARK: 'yes' }, timeout: 20_000 };
+  const printed = `  ${JSON.stringify({ rest: ['a b', ''], cwd, mark: 'yes' })}\n\n  end`;
+  assert.deepEqual(await runCommand('fake-cli', ['0', 'a b', ''], options), { stdout: printed, stderr: 'note' });
+  await assert.rejects(runCommand('fake-cli', ['3', 'a b', ''], options), { code: 3, killed: false, stdout: printed, stderr: 'note' });
+  await assert.rejects(runCommand('missing-cli', [], options), { killed: false, stdout: '' });
+  if (process.platform === 'win32') writeFileSync(join(dir, 'npm-cli.cmd'), npmShim('cli.mjs', 'node'));
+  else commandShim(dir, 'npm-cli', [script]);
+  const exact = ['store="file"', '%PATH%', '{"a":1} & calc', 'line1\nline2'];
+  assert.deepEqual(JSON.parse((await runCommand('npm-cli', ['0', ...exact], options)).stdout.split('\n')[0]!).rest, exact);
+
+  await assert.rejects(runCommand('fake-cli', ['hang'], { ...options, timeout: 3_000 }), { killed: true });
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  for (let left = 100; isProcessAlive(pid) && left; left--) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(isProcessAlive(pid), false, 'a timeout ends what the shim started too');
+});
+
+test('resolveCommand starts what a Windows launcher runs, so an argument arrives as written', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet resolve command-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const npm = join(dir, 'npm global'), bin = join(dir, 'nodejs');
+  mkdirSync(npm); mkdirSync(bin);
+  const put = (path: string, text = '') => { writeFileSync(path, text); return path; };
+  const node = put(join(bin, 'node.exe')), tool = put(join(bin, 'tool.exe'));
+  put(join(bin, 'tool'), '#!/bin/sh');
+  const env = { Path: 'C:\\not used', PATH: `${npm};"${bin}"`, PATHEXT: '.exe;.cmd', ComSpec: 'C:\\Windows\\cmd.exe' };
+  const args = ['-c', 'store="file"', '%PATH%', 'line1\nline2', ''];
+  const resolve = (command: string) => resolveCommand(command, args, env, 'win32');
+
+  assert.deepEqual(resolveCommand('tool', args, env, 'linux'), { file: 'tool', args });
+  assert.deepEqual(resolve('tool'), { file: tool, args }, 'the extensionless shell script beside it is not what Windows starts');
+  assert.deepEqual(resolve('tool.exe'), { file: tool, args });
+  assert.deepEqual(resolve('C:\\elsewhere\\tool.exe'), { file: 'C:\\elsewhere\\tool.exe', args });
+
+  const script = join(npm, 'node_modules', '@demo', 'cli', 'bin', 'cli.js');
+  put(join(npm, 'demo.cmd'), npmShim('node_modules\\@demo\\cli\\bin\\cli.js', 'node'));
+  put(join(npm, 'demo'), '#!/bin/sh');
+  assert.deepEqual(resolve('demo'), { file: node, args: [script, ...args] });
+  assert.deepEqual(resolve(join(npm, 'demo.cmd')), { file: node, args: [script, ...args] });
+  put(join(npm, 'flags.cmd'), npmShim('node_modules\\@demo\\cli\\bin\\cli.js', 'node', '--no-warnings --trace-exit'));
+  assert.deepEqual(resolve('flags'), { file: node, args: ['--no-warnings', '--trace-exit', script, ...args] });
+  put(join(npm, 'native.cmd'), npmShim('node_modules\\native\\native.exe'));
+  assert.deepEqual(resolve('native'), { file: join(npm, 'node_modules', 'native', 'native.exe'), args });
+  // pnpm, and npm before version 7.
+  put(join(npm, 'older.cmd'), [
+    '@SETLOCAL', '@IF NOT DEFINED NODE_PATH (', '  @SET "NODE_PATH=C:\\x\\node_modules"', ')', '@IF EXIST "%~dp0\\node.exe" (',
+    '  "%~dp0\\node.exe"  "%~dp0\\5\\cli.js" %*', ') ELSE (', '  @SET PATHEXT=%PATHEXT:;.JS;=;%', '  node  "%~dp0\\5\\cli.js" %*', ')', '',
+  ].join('\r\n'));
+  assert.deepEqual(resolve('older'), { file: node, args: [join(npm, '5', 'cli.js'), ...args] });
+  const beside = put(join(npm, 'node.exe'));
+  assert.equal(resolve('demo').file, beside, 'a Node beside the launcher comes first');
+  rmSync(beside);
+
+  // Anything else still runs through cmd.exe, which refuses what it cannot pass on.
+  put(join(npm, 'env.cmd'), `@SET MODE=x\r\n${npmShim('cli.js', 'node')}`);
+  put(join(npm, 'own.cmd'), '@echo off\r\n"%NODE_EXE%" "%CLI_JS%" %*\r\n');
+  put(join(npm, 'lost.cmd'), npmShim('cli.js', 'absent-runtime'));
+  for (const name of ['env', 'own', 'lost']) {
+    assert.deepEqual(resolveCommand(name, ['a b', 'c'], env, 'win32'), { file: env.ComSpec, args: `/d /s /c ""${join(npm, name)}.cmd" "a b" c"` });
+    assert.throws(() => resolve(name), /Windows \.cmd/);
+  }
+  assert.deepEqual(resolveCommand('missing', ['c'], env, 'win32'), { file: env.ComSpec, args: '/d /s /c "missing c"' }, 'cmd.exe says it is missing');
+  assert.throws(() => resolve('missing'), /没有找到 missing 命令/);
 });
 
 test('Windows atomic replace retries transient locks, re-verifies before retry, and serializes concurrent commits', async () => {
@@ -293,6 +375,24 @@ test('file managers receive the right arguments for files and directories on eac
 
   assert.deepEqual(revealCommand('linux', file, false), { command: 'xdg-open', args: [folder] });
   assert.deepEqual(revealCommand('linux', folder, true), { command: 'xdg-open', args: [folder] });
+});
+
+test('comparablePath gives every spelling of one path the same form on each OS', () => {
+  const windows = (path: string) => comparablePath(path, { base: 'Q:\\Data\\topics', platform: 'win32' });
+  for (const path of [
+    'Q:\\tmp\\Data\\plans.json', 'q:/TMP/data//plans.json', 'Q:\\\\tmp\\\\Data\\\\plans.json',
+    '\\tmp\\Data\\plans.json', '/tmp/data/plans.json', '/q/tmp/data/plans.json', '/Q/tmp/data/plans.json',
+  ]) assert.equal(windows(path), 'q:/tmp/data/plans.json', path);
+  assert.equal(windows('/r/tmp/data'), 'r:/tmp/data');
+  assert.equal(windows('/c'), 'q:/c', 'a switch or a folder with one letter is not a drive');
+  assert.equal(windows('..\\Top_A\\plans.json'), '../top_a/plans.json');
+  assert.equal(windows('.\\channel.jsonl'), './channel.jsonl');
+  for (const platform of ['darwin', 'linux'] as const) {
+    const posix = (path: string) => comparablePath(path, { base: '/data', platform });
+    assert.equal(posix('/My\\ Data//Plans.json'), '/My Data/Plans.json');
+    assert.equal(posix('/c/data'), '/c/data');
+    assert.equal(posix('../top_a/plans.json'), '../top_a/plans.json');
+  }
 });
 
 test('file names and interactive shells follow the local OS rules', () => {

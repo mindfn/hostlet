@@ -479,17 +479,13 @@ export function registerConsoleThemes(ctx: Ctx, opts: ConsoleThemeOptions): void
       }
 
       const views = isRecord(frag.views) ? frag.views : {};
-      const routes = new Set<string>();
-      const workspaceRoutes: string[] = [];
-      for (const v of Object.values(views)) {
-        if (!isRecord(v) || typeof v.route !== 'string' || !v.route) continue;
-        routes.add(v.route);
-        if (!v.space || v.space === 'workspace') workspaceRoutes.push(v.route);
-      }
-      const topicViews = Array.isArray(frag.topicViews) ? frag.topicViews.filter((v): v is JsonRecord => isRecord(v) && Array.isArray(v.places) && v.places.includes('panel')) : [];
+      const routes = new Set(Object.values(views).map((v) => (isRecord(v) ? v.route : undefined)).filter(Boolean));
+      const topicViews = Array.isArray(frag.topicViews)
+        ? frag.topicViews.filter((v): v is JsonRecord => isRecord(v) && (!Array.isArray(v.places) || !v.places.length || v.places.includes('panel')))
+        : [];
       for (const tv of topicViews) {
         if (typeof tv.id !== 'string' || !tv.id) continue;
-        const page = routes.has(tv.id) ? tv.id : (topicViews.length === 1 && workspaceRoutes.length === 1 ? workspaceRoutes[0] : null);
+        const page = [tv.page, tv.id].find((route) => routes.has(route));
         const open = page ? { page, node: tv.id } : { node: tv.id };
         const ref = `plugin:${pk}/panel.${tv.id}`;
         byRef.set(ref, {

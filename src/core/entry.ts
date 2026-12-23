@@ -94,6 +94,10 @@ interface RouteLimits {
   maxBody?: number;
 }
 
+/** How a request that was answered ended: carried out, approved but not carried out in full, or turned down. */
+const approvalResults = ['succeeded', 'failed', 'rejected'] as const;
+export type ApprovalResult = (typeof approvalResults)[number];
+
 /** What a person needs to know to decide whether to approve an operation. Supply only what applies. */
 export interface ApprovalSummary {
   title?: string;
@@ -156,6 +160,12 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
   grantKey?: RegExp;
   /** Optional approval wording from the validated arguments, what was originally asked, and who asked. */
   approval?(args: OpInput<I>, asked: any, caller: Caller): ApprovalSummary;
+  /**
+   * The results of its approval that wake the member that asked; without it, all of them. The result is on the card
+   * either way. Name fewer when nothing is left to do after one: `['failed', 'rejected']` for a message that is sent.
+   * What the owner wrote on the card, a card nobody answered in time and a run a restart cut off always wake the member.
+   */
+  tellWhen?: readonly ApprovalResult[];
   /**
    * The argument that is the topic this is done to. A person names it. A member's is the topic it is in: the
    * argument is not shown to it, and naming one is refused — unless `reach` lets it point further.
@@ -503,6 +513,9 @@ export function entryPlugin(home: Home): Plugin {
       // The local transport authenticates its own connections. A proxy on loopback is not a local page.
       const local = new Map<string, string>();
       server = createServer((raw, res) => {
+        // Over the socket, the caller closes the connection once it has the answer (each opens one per request). Closed from
+        // here, a request answered before its whole body was read (a refusal) would fail that write and lose the answer.
+        if (socket) res.shouldKeepAlive = true;
         const expected = local.get(raw.headers.host?.toLowerCase() ?? '');
         if (!expected) return refuse(res, '只收本机控制台地址');
         if (!carriesKey(raw.headers[LISTEN_KEY_HEADER])) return refuse(res, '经本机 socket 的请求要带启动时给的连接密钥');
@@ -825,6 +838,9 @@ export function entryPlugin(home: Home): Plugin {
           if (!Number.isFinite(decl.cache.ttlMs) || decl.cache.ttlMs <= 0) throw new Error(`cache ttlMs must be positive and finite: ${decl.name}`);
           const swr = decl.cache.staleWhileRevalidate ?? 0;
           if (!Number.isFinite(swr) || swr < 0) throw new Error(`cache staleWhileRevalidate must be nonnegative and finite: ${decl.name}`);
+        }
+        if (decl.tellWhen !== undefined && !(Array.isArray(decl.tellWhen) && decl.tellWhen.every((one) => approvalResults.includes(one)))) {
+          throw new Error(`tellWhen is a list of ${approvalResults.join(', ')}: ${decl.name}`);
         }
         const declaredInput = decl.input ?? object();
         const input = decl.cache ? {

@@ -171,7 +171,7 @@ Install with one click from the official catalog ([`hostlet.dev/plugins.json`](h
 - `@hostlet-plugins/github` — Track GitHub PRs, Issues, and repositories directly in topics
 - `@hostlet-plugins/travel` — Structured itinerary planning with real maps, weather, 5-lane schedule board, and mobile map export
 - `@hostlet-plugins/voice` — Local/cloud dictation with custom glossary calibration and read-aloud TTS
-- `@hostlet-plugins/memory-atlas` & `@hostlet-plugins/memory-embed` — Optional cognitive graph and local semantic vector memory engines
+- `@hostlet-plugins/memory-atlas` — Optional cognitive graph memory with local semantic search
 - `@hostlet-plugins/feishu` & `@hostlet-plugins/weixin` — Bridge Hostlet topics to Feishu / WeChat chats
 - `@hostlet-plugins/adapter-devin` & `@hostlet-plugins/adapter-echo` — Optional Devin ACP client adapter and zero-model Echo test adapter
 - `@hostlet-plugins/computer-use` — Optional macOS-only desktop inspection and owner-approved input automation

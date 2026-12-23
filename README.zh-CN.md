@@ -171,7 +171,7 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 - `@hostlet-plugins/github` — 在主题中直接跟踪 GitHub 仓库、PR 与 Issue
 - `@hostlet-plugins/travel` — 接入真实地图与天气的结构化行程规划、5 泳道日程与手机地图导出
 - `@hostlet-plugins/voice` — 本地 / 云端语音转写（带自定义术语校准）与朗读输出
-- `@hostlet-plugins/memory-atlas` 与 `@hostlet-plugins/memory-embed` — 可选认知图谱与本地语义向量记忆引擎
+- `@hostlet-plugins/memory-atlas` — 可选认知图谱记忆，含本地语义检索
 - `@hostlet-plugins/feishu` 与 `@hostlet-plugins/weixin` — 把飞书 / 微信会话桥接到本地 Hostlet 主题
 - `@hostlet-plugins/adapter-devin` 与 `@hostlet-plugins/adapter-echo` — 可选 Devin ACP 适配器与零模型 Echo 测试适配器
 - `@hostlet-plugins/computer-use` — 可选的 macOS 桌面查看与机主逐批批准的键鼠操作插件

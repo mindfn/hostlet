@@ -206,8 +206,11 @@ const POPUPS = {};
 const POP_HOLD = {};
 /* A view and its tabs use the same identity and placement. The theme chooses where to show them. */
 const VIEW_ENTRIES = new Map(), WS_GROUPS = [];
+function viewPlacesOf(spec) {
+  return Array.isArray(spec?.places) && spec.places.length ? spec.places : ['panel'];
+}
 function registerView(spec) {
-  const view = { places: ['panel'], ...spec };
+  const view = { ...spec, places: viewPlacesOf(spec) };
   VIEW_ENTRIES.set(view.id, view);
   return view;
 }

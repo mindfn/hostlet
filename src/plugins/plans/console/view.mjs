@@ -491,7 +491,7 @@ export default function (ui) {
     if (p.state === 'doing' && p.jump?.kind === 'acceptance' && p.jump.url) {
       return { direct: true, icon: 'tasks', label: t('goAcceptance'), addr: p.jump.url };
     }
-    if (p.state === 'doing' && p.jump?.kind === 'card' && p.jump.url) {
+    if ((p.state === 'doing' || p.state === 'later') && p.jump?.kind === 'card' && p.jump.url) {
       return { direct: true, icon: 'jump', label: t('goCard'), addr: p.jump.url };
     }
     const workTopicId = p.state === 'later' ? '' : (p.at && ui.topicById(p.at) ? p.at : '');

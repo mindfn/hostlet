@@ -1,19 +1,15 @@
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { promisify } from 'node:util';
 import {
   createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
   homebrewUpgrade, npmLatestVersion, npmUpgrade, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, HttpError, onPath, spawnEnv, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, runCommand, startChild } from 'hostlet/sdk';
 import type {
   Adapter, Child, ConfigField, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
   StartInput, ToolKind, Usage,
 } from 'hostlet/sdk';
 import { claudeQuota } from './quota.ts';
 import { CLAUDE_MODELS_UNAVAILABLE, claudeModelSuggestions, probeClaudeModels } from './models.ts';
-
-const runClaude = promisify(execFile);
 
 /** Clears inherited Claude auth variables for spawned child processes without touching host or system config. */
 const CLAUDE_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
@@ -517,9 +513,7 @@ export const claudeAdapter: Adapter = {
         async checkLogin(dir, env) {
           let stdout = '';
           try {
-            ({ stdout } = await runClaude('claude', ['auth', 'status', '--json'], {
-              cwd: dir, env: spawnEnv(env), timeout: 10_000,
-            }));
+            ({ stdout } = await runCommand('claude', ['auth', 'status', '--json'], { cwd: dir, env, timeout: 10_000 }));
           } catch (error: any) {
             if (typeof error?.stdout === 'string' && error.stdout.trim()) stdout = error.stdout;
             else throw error;

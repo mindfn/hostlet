@@ -1,13 +1,13 @@
 import { fileURLToPath } from 'node:url';
 import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput, object, OperationReceiptError, operationErrorCause, operationErrorText, OWNER_ID } from 'hostlet/sdk';
 import type {
-  Answered, Caller, Card, CardAnswer, CardItem, CardResult, Entry, FromSchema, Home, InputValues, Message, Plugin, PreparedOp, Schema, Tool,
+  Answered, ApprovalResult, Caller, Card, CardAnswer, CardItem, CardResult, ConsumerOutcome, Entry, FromSchema, Home, InputValues, Message, Op, Plugin, PreparedOp, Schema, Tool,
 } from 'hostlet/sdk';
 import { signing } from './signing.ts';
 
 type Declared = ReturnType<Entry['ops']>['ops'][number];
-/** `grant`: the key the approver was shown, checked again before the step runs. */
-type Step = { op: string; args: unknown; targets?: string[]; subjects?: string[]; grant?: string | null };
+/** `grant`: the key the approver was shown, checked again before the step runs. `tellWhen`: what the requester was promised. */
+type Step = { op: string; args: unknown; targets?: string[]; subjects?: string[]; grant?: string | null } & Pick<Op, 'tellWhen'>;
 const string = { type: 'string' } as const;
 const argsObject = { type: 'object', description: '操作的参数，形式与单独调用相同' } as const;
 const fill = array(fillRequestSchema);
@@ -50,8 +50,23 @@ function approvalStep({ op, args, targets, subjects, grant, binding }: PreparedO
   return {
     op: op.name, args, ...(targets ? { targets } : {}), ...(subjects ? { subjects } : {}),
     ...(op.grant || op.bind ? { grant: binding ?? grant?.key ?? null } : {}),
+    ...(op.tellWhen ? { tellWhen: op.tellWhen } : {}),
   };
 }
+
+/** Every step on the card, whichever option it belongs to. */
+const allSteps = (card: Card): Step[] =>
+  [...(card.data?.steps as Step[] | undefined ?? []), ...Object.values(card.data?.options as Record<string, Step[]> | undefined ?? {}).flat()];
+
+/** One step that wants the result told is enough. An option without steps ran nothing, which nobody declared. */
+const tells = (steps: readonly Pick<Op, 'tellWhen'>[], result: ApprovalResult) =>
+  !steps.length || steps.some(({ tellWhen }) => !tellWhen || tellWhen.includes(result));
+
+const resultNames: Record<ApprovalResult, string> = { succeeded: '批准并执行成功', failed: '批准但执行失败', rejected: '不批准' };
+const results = Object.keys(resultNames) as ApprovalResult[];
+/** Which results will not come back, said before the member decides what to do next. Empty when all of them do. */
+const untold = (quiet: string[], when = '') => quiet.length
+  ? `${when}${quiet.join('、')}时不会叫醒你，结果留在原卡上（机主在卡上写了话时除外）。其他情况会把审批卡结果交回给你。` : '';
 
 /**
  * The host's own operations, for members: what the console does over HTTP is declared once (`entry.op`), and a
@@ -87,7 +102,18 @@ export default function hostApiPlugin(home: Home): Plugin {
       return why;
     };
     const withdrawHint = '要发新卡取代自己之前还没答的卡时，先用 host_invoke 调 cards.withdraw 撤回旧卡。';
-    const receipt = (id: string) => `已提请审批（消息 ${id}）。批准后宿主会自动执行。无论批准还是不批准，都会把审批卡结果交回给你。可以接着做别的。${withdrawHint}`;
+    const receipt = ({ id, parts }: Message) => {
+      const card = parts[0] as Card;
+      const byOption = card.data!.options as Record<string, Step[]> | undefined;
+      const quiet = results.flatMap((result) => {
+        if (!byOption || result === 'rejected') return tells(allSteps(card), result) ? [] : [resultNames[result]];
+        const silent = card.options!.filter((option) => !tells(byOption[option.id]!, result));
+        return silent.length ? [`${silent.map((option) => `「${option.label}」`).join('')}${resultNames[result]}`] : [];
+      });
+      const back = untold(quiet) || '无论批准还是不批准，都会把审批卡结果交回给你。';
+      const follow = quiet.length && ctx.when('plans') ? '执行后还有后续工作的，用 plan_set 声明 waiting，where 填这条消息，执行完会叫醒负责人。' : '';
+      return `已提请审批（消息 ${id}）。批准后宿主会自动执行。${back}${follow}可以接着做别的。${withdrawHint}`;
+    };
     ctx.when('cards', (cards) => {
       const signer = signing(ctx, home, sender);
       /** One approval card for one prepared step (`data` is kept on it as well); an equal card waiting to be signed instead. */
@@ -134,7 +160,7 @@ export default function hostApiPlugin(home: Home): Plugin {
         if ('existing' in sent) {
           return `同一件事已经有一张待签卡（消息 ${sent.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
         }
-        return receipt(sent.id);
+        return receipt(sent);
       }));
       /** The owner hears what was answered on their words and by whom; what ran is on the card. */
       const consentNotice = (message: Message, answer: CardAnswer, relayer: string) => {
@@ -157,8 +183,11 @@ export default function hostApiPlugin(home: Home): Plugin {
       });
       const submission = (item: CardItem, inputs?: InputValues) =>
         item.inputs?.length ? { fill: item.inputs, values: inputs?.[item.id] ?? {} } : undefined;
+      /** Hands the card back to the requester unless its steps declare that this result need not be, and the owner wrote nothing. */
+      const ended = (steps: Step[], answer: CardAnswer, result: ApprovalResult): ConsumerOutcome | undefined =>
+        answer.text || tells(steps, result) ? undefined : { tell: false };
       const completeApproval = async ({ message, card, answer }: Answered, inputs?: InputValues) => {
-        if (!answer.approved) return;
+        if (!answer.approved) return ended(allSteps(card), answer, 'rejected');
         const { steps, items } = selection(card, answer);
         if (!steps.length) return { ok: true, text: '未执行任何操作' };
         const member = members.get(card.by!);
@@ -195,20 +224,20 @@ export default function hostApiPlugin(home: Home): Plugin {
           }
           const written = cards.report(message.id, { results: { [id]: result }, outcome });
           if (outcome) signer.settled(written, outcome.ok ? outcome.text ?? '已执行' : `失败：${outcome.text}`);
-          if (!result.ok) break;
+          if (!result.ok) return ended(steps, answer, 'failed');
           const how = answer.via === 'quorum'
             ? `经 ${(answer.signs ?? []).filter((one) => one.approved).map((one) => members.get(one.by)?.name ?? one.by).join('、')} 会签`
             : '经批准';
           journal?.recordEvent('approval', `${member.name} 提请的 ${op} ${how}执行了（审批卡 ${message.id}）`);
         }
+        return ended(steps, answer, 'succeeded');
       };
       ctx.on('card.answering', ({ message, answer, accept, acceptInputs, refuse }) => {
         if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
         // The owner's words relayed by a member answer like a click, except where named signers require an explicit card decision.
         if (answer.via === 'consent') {
           const card = message.parts[0] as Card;
-          const steps = answer.approved ? selection(card, answer).steps : [
-            ...(card.data?.steps as Step[] | undefined ?? []), ...Object.values(card.data?.options as Record<string, Step[]> | undefined ?? {}).flat()];
+          const steps = answer.approved ? selection(card, answer).steps : allSteps(card);
           for (const step of steps) {
             const op = entry.ops().ops.find((one) => one.name === step.op);
             if (op?.signers) { refuse?.(`${op.name} 指定了签名人，不能凭原话作答，请机主在卡上处理`); return; }
@@ -267,6 +296,7 @@ export default function hostApiPlugin(home: Home): Plugin {
         `${op.name} — ${op.about}`,
         op.agent === 'approve' ? '要批准。调 host_invoke 时带上 why，写一句给人看的理由。' : '',
         sign ? `机主可随时决定；机主一段时间没处理时，宿主会邀请 ${sign.members} 位其他模型系列的成员会签。` : '',
+        untold(results.filter((result) => !tells([op], result)).map((result) => resultNames[result]), '经审批执行时，'),
         `参数（JSON Schema）：${JSON.stringify(memberInput(op.input, op))}`,
         ...secretFields(op.input).map((field) => `可用 fill 请机主补填密钥：${field}`),
         `控制台调的是：${op.http.join(' ')}`, alsoTool(op),
@@ -322,7 +352,7 @@ export default function hostApiPlugin(home: Home): Plugin {
             card: { kind: 'approval', title, by: caller.member.id, body, options: offered, items, data: { options: stepsByOption } },
             ...(replyTo !== undefined ? { replyTo } : {}),
           });
-          return receipt(message.id);
+          return receipt(message);
         }
         if (!name) throw new ArgsError('缺少 name');
         try {

@@ -401,7 +401,7 @@ test('the page scripts are the files in console/app/pages, each loaded once by i
   assert.equal(new Set(pageScripts).size, pageScripts.length);
   assert.equal(existsSync(new URL('../console/app/pages.js', import.meta.url)), false);
   for (const file of pageScripts) {
-    const [about, strict] = read(file).split('\n');
+    const [about, strict] = read(file).split(/\r?\n/);
     assert.match(about, /^\/\* .+ \*\/$/, `${file} says what it holds`);
     assert.equal(strict, "'use strict';", `${file} runs in strict mode on its own`);
   }
@@ -1850,7 +1850,7 @@ test('answered choice cards fold their options and open the original controls wi
   assert.equal(run('PDL_SCHEMA.choices.ro'), 1);
   run(`
     HL.owner.name = 'Lang';
-    const request = { type: 'card', kind: 'choice', title: '选一项', state: 'pending', rev: 0,
+    const request = { type: 'card', kind: 'choice', title: '选一项', to: ['owner'], state: 'pending', rev: 0,
       options: [{ id: 'a', label: '甲', detail: '甲的说明' }, { id: 'b', label: '乙' }, { id: 'c', label: '丙' }] };
     const choice = { id: 'msg_choice', topicId: 'top_c', to: ['owner'], parts: [request] };
     HL.topic = { id: 'top_c', messages: [choice], live: {} };
@@ -1883,7 +1883,7 @@ test('answered choice cards fold their options and open the original controls wi
   const { expanded: textOnly } = openCardResult(run, "show([], false, '自己答')");
   assertReadonlyChoices(textOnly, 'radio', [false, false, false]);
   assert.match(textOnly, /Lang 已答[\s\S]*自己答<\/textarea>/);
-  assertReadonlyChoices(run("drawCard({ ...choice, id: 'msg_other', to: ['other'] })"), 'radio', [false, false, false]);
+  assertReadonlyChoices(run("drawCard({ ...choice, id: 'msg_other', to: ['other'], parts: [{ ...request, to: ['other'] }] })"), 'radio', [false, false, false]);
 });
 
 test('answered approvals with alternatives fold the options and open them with the approved choice and note', () => {
@@ -2001,11 +2001,11 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
       { id: 'mem_clay', name: 'Clay', handle: 'clay', kind: 'agent', tint: 4 }
     ];
     const base = {
-      type: 'card', kind: 'approval', title: '复核候选提交', by: 'mem_clay', state: 'pending', rev: 0,
+      type: 'card', kind: 'approval', title: '复核候选提交', by: 'mem_clay', to: ['owner'], state: 'pending', rev: 0,
       approve: '批准并执行', reject: '不批准',
       items: [{ id: '1', fields: [{ label: '理由', value: '优化会签卡' }] }]
     };
-    const show = (extra, to = ['owner']) => drawCard({ id: 'msg_q', to, parts: [{ ...base, ...extra }] });
+    const show = (extra, to = ['owner']) => drawCard({ id: 'msg_q', to, parts: [{ ...base, to, ...extra }] });
   `);
 
   const single = run("show({ quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } })") as string;
@@ -2075,7 +2075,7 @@ test('permission cards share approval facts, payload disclosure and decision sty
   const pending = run(`
     HL.owner.name = 'Lang';
     const call = {
-      type: 'card', kind: 'choice.ask', ask: 'req', title: '执行命令', state: 'pending', rev: 0, other: false,
+      type: 'card', kind: 'choice.ask', ask: 'req', title: '执行命令', to: ['owner'], state: 'pending', rev: 0, other: false,
       items: [{ id: 'req', fields: [{ label: '工作目录', value: '/refs/a' }],
         code: { label: '命令', text: 'echo ' + 'long '.repeat(150) + 'end' } }],
       options: [{ id: 'yes', label: '允许一次' }, { id: 'no', label: '拒绝' }],
@@ -8411,7 +8411,7 @@ test('composer news uses only the current topic while it has inbox items, includ
     append('other-recipient', { to: ['other'], content: '@me 只是正文' });
     append('old-floor', { to: ['owner'] });
     append('visible-at-tail', { thread: tail.id, to: ['owner'] });
-    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
+    const choice = { type: 'card', kind: 'choice.test', to: ['owner'], state: 'pending', rev: 0, title: '请确认', options: [] };
     const pending = append('choice-card', { to: ['owner'], parts: [choice] });
     const current = ['old-floor', 'visible-at-tail', 'choice-card'].map(id => receipt(id));
     const others = ['a', 'b', 'c', 'd', 'e'].map(id => receipt(id, 'elsewhere'));
@@ -8432,7 +8432,7 @@ test('composer news uses only the current topic while it has inbox items, includ
 test('dismissing a composer hint leaves the card waiting in the inbox through revisions', () => {
   const run = inboxNewsEvents();
   run(`
-    const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
+    const choice = { type: 'card', kind: 'choice.test', to: ['owner'], state: 'pending', rev: 0, title: '请确认', options: [] };
     append('someone-elses-card', { to: ['owner'], parts: [{ ...choice, to: ['guest'] }] });
     const pending = append('choice-card', { from: { kind: 'member', id: 'fixture' }, to: ['owner'], parts: [choice] });
     inboxChanged([receipt('elsewhere-message', 'elsewhere')]);
@@ -11699,6 +11699,216 @@ test('workbench profiles restore tab order, selection, split, width and visibili
     tabs: ['overview', 'preview'], active: 'preview', open: true, width: null, wide: false, split: null,
   });
   assert.equal(reloaded("hlPanelProfiles().find(p => p.id === 'alpha').open"), true);
+});
+
+test('main-window tab placement and swaps persist per topic in topic-workbenches across switch, reload, lazy plugins, and reset', async () => {
+  const prefs = new Map<string, string>();
+  const setup = () => {
+    const run = workbenchBrowser(prefs);
+    run(`
+      globalThis.patched = [];
+      hlPatch = async (id, patch) => { globalThis.patched.push([id, patch]); return hlTopic(id); };
+      toast = () => {};
+      registerView({ id: 'desk', view: 'ws.desk', title: '好友管理', icon: 'globe', group: 'code', places: ['main', 'panel'], entry: true });
+      registerView({ id: 'main_only', view: 'ws.mainOnly', title: '仅主栏', icon: 'globe', group: 'code', places: ['main'], entry: true });
+      function fullLayout() {
+        return {
+          main: hlEffectiveMain(),
+          mainTabs: hlMainState().tabs.slice(),
+          panel: Object.assign({}, layout(), { tabs: [rtHome('panel')].concat(rtShownTabs('panel').map(t => t.k)) }),
+          head: { canResetView: VM.hlTopicHead().canResetView, resetViewLabel: VM.hlTopicHead().resetViewLabel },
+        };
+      }
+    `);
+    return run;
+  };
+
+  const run = setup();
+  // 1. Untouched topic with topic.view takes no profile slot and exposes server-view reset.
+  run("visit('friends', { main: 'desk', panel: 'chat' });");
+  assert.equal(run('hlPanelProfiles().length'), 0);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(fullLayout())')), {
+    main: 'desk',
+    mainTabs: ['desk'],
+    panel: { tabs: ['overview', 'chat'], active: 'chat', open: true, width: null, wide: false, split: null },
+    head: { canResetView: true, resetViewLabel: '恢复默认对话视图' },
+  });
+
+  // 2. Replacing main with chat swaps desk into the right workbench and persists in topic-workbenches without mutating topic.view.
+  run("A.hlMainPlaceDo({ topic: 'friends', k: 'chat', mode: 'replace' });");
+  assert.equal(run("hlTopic('friends').view.main"), 'desk');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(fullLayout())')), {
+    main: 'chat',
+    mainTabs: ['chat'],
+    panel: { tabs: ['overview', 'desk'], active: 'desk', open: true, width: null, wide: false, split: null },
+    head: { canResetView: true, resetViewLabel: '恢复主题默认视图' },
+  });
+  assert.deepEqual(Array.from(prefs.keys()), ['pdl:topic-workbenches']);
+
+  // 3. Switching topics and reloading the browser both preserve the swapped main + workbench layout.
+  run("visit('plain', null); visit('friends');");
+  assert.deepEqual(JSON.parse(run('JSON.stringify([hlEffectiveMain(), hlMainState().tabs, S.panel])')), ['chat', ['chat'], 'desk']);
+  const reloaded1 = setup();
+  reloaded1("visit('friends', { main: 'desk', panel: 'chat' });");
+  assert.deepEqual(JSON.parse(reloaded1('JSON.stringify(fullLayout())')), {
+    main: 'chat',
+    mainTabs: ['chat'],
+    panel: { tabs: ['overview', 'desk'], active: 'desk', open: true, width: null, wide: false, split: null },
+    head: { canResetView: true, resetViewLabel: '恢复主题默认视图' },
+  });
+
+  // 4. First hlViewReset clears only main/mainTabs (preserving workbench tabs, active tab, and width) and returns to topic.view;
+  //    second hlViewReset clears server topic.view while still keeping workbench preferences.
+  reloaded1("S.panel = 'run'; RESIZERS.panel.commit(432);");
+  reloaded1("A.hlViewReset();");
+  assert.deepEqual(JSON.parse(reloaded1('JSON.stringify(globalThis.patched)')), []);
+  assert.equal(reloaded1("hlPanelProfiles().find(p => p.id === 'friends')?.main"), undefined);
+  assert.equal(reloaded1("hlPanelProfiles().find(p => p.id === 'friends')?.mainTabs"), undefined);
+  assert.deepEqual(JSON.parse(reloaded1('JSON.stringify(fullLayout())')), {
+    main: 'desk',
+    mainTabs: ['desk'],
+    panel: { tabs: ['overview', 'chat', 'run'], active: 'run', open: true, width: 432, wide: false, split: null },
+    head: { canResetView: true, resetViewLabel: '恢复默认对话视图' },
+  });
+  await reloaded1("A.hlViewReset();");
+  assert.deepEqual(JSON.parse(reloaded1('JSON.stringify(globalThis.patched)')), [['friends', { view: null }]]);
+  assert.deepEqual(JSON.parse(reloaded1('JSON.stringify(fullLayout())')), {
+    main: 'chat',
+    mainTabs: ['chat'],
+    panel: { tabs: ['overview', 'desk', 'run'], active: 'run', open: true, width: 432, wide: false, split: null },
+    head: { canResetView: false, resetViewLabel: '恢复默认对话视图' },
+  });
+
+  // 5. Main-only declared view replaced by chat persists across reload even when the old main cannot move to the workbench.
+  reloaded1("visit('mainonly', { main: 'main_only', panel: 'chat' }); A.hlMainPlaceDo({ topic: 'mainonly', k: 'chat', mode: 'replace' });");
+  const reloaded2 = setup();
+  reloaded2("visit('mainonly', { main: 'main_only', panel: 'chat' });");
+  assert.deepEqual(JSON.parse(reloaded2('JSON.stringify([hlEffectiveMain(), hlMainState().tabs, S.panel])')), ['chat', ['chat'], null]);
+
+  // 6. Adding main tabs, switching tabs, closing back to default, programmatic transient switch, and resetting on an archived topic.
+  reloaded2("visit('multi', null); A.hlMainPlaceDo({ topic: 'multi', k: 'files', mode: 'add' });");
+  const reloaded3 = setup();
+  reloaded3("visit('multi', null);");
+  assert.deepEqual(JSON.parse(reloaded3('JSON.stringify([hlEffectiveMain(), hlMainState().tabs, S.panel])')), ['files', ['chat', 'files'], 'chat']);
+  // Programmatic non-remembered switch does not overwrite the saved profile even after clicking back to an original tab.
+  reloaded3("hlMainOpen('multi', 'run', { remember: false });");
+  assert.equal(reloaded3('hlEffectiveMain()'), 'run');
+  reloaded3("A.hlMainTab({ k: 'files' });");
+  const reloaded4 = setup();
+  reloaded4("visit('multi', null);");
+  assert.deepEqual(JSON.parse(reloaded4('JSON.stringify([hlEffectiveMain(), hlMainState().tabs])')), ['files', ['chat', 'files']]);
+  reloaded4("A.hlMainTab({ k: 'chat' });");
+  const reloaded5 = setup();
+  reloaded5("visit('multi', null);");
+  assert.deepEqual(JSON.parse(reloaded5('JSON.stringify([hlEffectiveMain(), hlMainState().tabs])')), ['chat', ['chat', 'files']]);
+  reloaded5("A.hlMainClose({ k: 'files' });");
+  assert.equal(reloaded5("VM.hlTopicHead().canResetView"), false);
+  assert.equal(reloaded5("hlPanelProfiles().find(p => p.id === 'multi')?.mainTabs"), undefined);
+  // Archived topic still allows resetting a local main-tab override without patching the server.
+  reloaded5("A.hlMainPlaceDo({ topic: 'multi', k: 'run', mode: 'replace' }); hlTopic('multi').archivedAt = 123;");
+  assert.equal(reloaded5("VM.hlTopicHead().canResetView"), true);
+  reloaded5("A.hlViewReset();");
+  assert.deepEqual(JSON.parse(reloaded5('JSON.stringify(globalThis.patched)')), []);
+  assert.equal(reloaded5('hlEffectiveMain()'), 'chat');
+  assert.equal(reloaded5("VM.hlTopicHead().canResetView"), false);
+
+  // 7. A saved plugin main view that arrives late (or toggles unavailable and back) restores without losing its slot.
+  const reloaded6 = setup();
+  reloaded6(`
+    let ready = true;
+    registerView({ id: 'lazy.main', view: 'ws.lazy', title: '延迟主栏', icon: 'file', places: ['main', 'panel'], available: () => ready });
+    visit('lazy', null);
+    A.hlMainPlaceDo({ topic: 'lazy', k: 'lazy.main', mode: 'add' });
+    ready = false; hlPanelReconcile(); render();
+  `);
+  assert.deepEqual(JSON.parse(reloaded6('JSON.stringify([hlEffectiveMain(), hlMainState().tabs])')), ['chat', ['chat']]);
+  assert.deepEqual(JSON.parse(reloaded6("JSON.stringify(hlPanelProfiles().find(p => p.id === 'lazy').mainTabs)")), ['chat', 'lazy.main']);
+  reloaded6("ready = true; hlPanelReconcile(); render();");
+  assert.deepEqual(JSON.parse(reloaded6('JSON.stringify([hlEffectiveMain(), hlMainState().tabs])')), ['lazy.main', ['chat', 'lazy.main']]);
+  // Fresh reload before the plugin registers falls back safely and restores once registered.
+  const reloaded7 = setup();
+  reloaded7("visit('lazy', null);");
+  assert.equal(reloaded7('hlEffectiveMain()'), 'chat');
+  reloaded7(`
+    registerView({ id: 'lazy.main', view: 'ws.lazy', title: '延迟主栏', icon: 'file', places: ['main', 'panel'] });
+    hlPanelReconcile();
+  `);
+  assert.deepEqual(JSON.parse(reloaded7('JSON.stringify([hlEffectiveMain(), hlMainState().tabs])')), ['lazy.main', ['chat', 'lazy.main']]);
+
+  // 8. Adjusting the workbench (collapse, resize, switch tab) while a topic's declared main plugin is unavailable
+  //    preserves the saved main override when the plugin returns; untouched topics stay unoverridden.
+  const prefsDisabled = new Map<string, string>();
+  const bootWithPlans = (plansOn: boolean) => {
+    const r = workbenchBrowser(prefsDisabled);
+    r(`
+      if (${plansOn}) registerView({ id: 'plans.view', view: 'ws.plans', title: '规划', icon: 'bookmark', group: 'code', places: ['main', 'panel'], entry: true });
+    `);
+    return r;
+  };
+  const b1 = bootWithPlans(true);
+  b1("visit('t_collapse', { main: 'plans.view', panel: 'chat' }); A.hlMainPlaceDo({ topic: 't_collapse', k: 'chat', mode: 'replace' });");
+  b1("visit('t_resize', { main: 'plans.view', panel: 'chat' }); A.hlMainPlaceDo({ topic: 't_resize', k: 'chat', mode: 'replace' });");
+  b1("visit('t_switch', { main: 'plans.view', panel: 'chat' }); A.hlMainPlaceDo({ topic: 't_switch', k: 'chat', mode: 'replace' });");
+  b1("visit('t_untouched', { main: 'plans.view', panel: 'chat' });");
+
+  // Disable plans.view, reload, and perform each workbench edit.
+  const bOff = bootWithPlans(false);
+  bOff("visit('t_collapse', { main: 'plans.view', panel: 'chat' }); A.hlPanel();");
+  bOff("visit('t_resize', { main: 'plans.view', panel: 'chat' }); RESIZERS.panel.commit(444);");
+  bOff("visit('t_switch', { main: 'plans.view', panel: 'chat' }); S.panel = 'run'; render();");
+  bOff("visit('t_untouched', { main: 'plans.view', panel: 'chat' });");
+  assert.equal(bOff("VM.hlTopicHead().resetViewLabel"), '恢复默认对话视图', 'untouched topic with unavailable declared main has no fake local override');
+  bOff("A.hlPanel();");
+
+  // Re-enable plans.view and reload: all three edited topics stay on chat, while the untouched topic returns to plans.view.
+  const bBack = bootWithPlans(true);
+  bBack("visit('t_collapse', { main: 'plans.view', panel: 'chat' });");
+  assert.deepEqual(JSON.parse(bBack('JSON.stringify([hlEffectiveMain(), S.panel])')), ['chat', null]);
+  bBack("visit('t_resize', { main: 'plans.view', panel: 'chat' });");
+  assert.deepEqual(JSON.parse(bBack('JSON.stringify([hlEffectiveMain(), S.ws.width])')), ['chat', 444]);
+  bBack("visit('t_switch', { main: 'plans.view', panel: 'chat' });");
+  assert.deepEqual(JSON.parse(bBack('JSON.stringify([hlEffectiveMain(), S.panel])')), ['chat', 'run']);
+  bBack("visit('t_untouched', { main: 'plans.view', panel: 'chat' });");
+  assert.deepEqual(JSON.parse(bBack('JSON.stringify([hlEffectiveMain(), S.panel])')), ['plans.view', null]);
+});
+
+test('plugin topicViews default to the workbench when places is omitted and never take over main unless topic.view overrides it', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/tabs.js');
+  nav.run('hlFetch = async () => []; render = () => {};');
+  const { run } = nav;
+  run(`
+    PDL_SLOTS['panel.tools'] = { ...pdl.slots['panel.tools'], kids: [] };
+    WS_GROUPS.push(['code', '项目'], ['other', '其他']);
+    const plain = { id: 'top_plain', title: 'Plain', view: null };
+    const overridden = { id: 'top_over', title: 'Overridden', view: { main: 'plug.both', panel: 'chat' } };
+    fixtureTopics([plain, overridden]);
+    HL.topic = { id: plain.id, text: '' }; S.thread = plain.id;
+    hlPanelApplyTopic(plain.id);
+    hlPluginIndexApply(
+      [{ name: 'plug', state: 'started' }],
+      {
+        plug: {
+          revision: 'v1',
+          views: { 'plug.widget': {}, 'plug.both': {} },
+          topicViews: [
+            { id: 'plug.widget', title: 'Widget' },
+            { id: 'plug.both', title: 'Both', places: ['main', 'panel'] },
+          ],
+        },
+      },
+    );
+  `);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(VIEW_ENTRIES.get('plug.widget').places)")), ['panel']);
+  assert.equal(run("hlPanelViewAllowed('plug.widget')"), true);
+  assert.equal(run("hlMainViewAllowed('plug.widget')"), false);
+  assert.equal(run("pdlKids(rtCfg('panel').tools).includes('plugin:plug/panel.plug.widget')"), true);
+  assert.equal(run("rtMenuItems('panel').includes('plug.widget')"), true);
+  assert.equal(run("rtMenuItems('panel').includes('plug.both')"), true);
+  assert.equal(run("hlEffectiveMain('top_plain')"), 'chat', 'registering plugin views never grabs main on a plain topic');
+  run("HL.topic = { id: 'top_over', text: '' }; S.thread = 'top_over'; hlPanelApplyTopic('top_over');");
+  assert.equal(run("hlEffectiveMain('top_over')"), 'plug.both', 'explicit topic.view overrides main');
+  assert.equal(run('S.panel'), 'chat');
 });
 
 test('pinned workbench tabs persist across topics, stay active while carried open, and unpin on toggle or close', () => {
@@ -17523,6 +17733,32 @@ test('plugin topicViews inherit plugin default named and image icons when omitte
   assert.equal(result.betaRefreshed, '/api/plugins/beta/icon?v=2');
 });
 
+test('a workbench entry opens the page its view names, or the one named like it, and no other', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'app/plugins.js');
+  const opens = JSON.parse(nav.run(`(() => {
+    const prevRender = render;
+    render = () => {};
+    try {
+      const frag = (id, page) => ({
+        revision: 1, topicViews: [{ id: id, title: id, places: ['panel'], page: page }],
+        views: { [id]: { blocks: [] }, [id + '.page']: { route: id.split('.')[0], space: 'workspace', page: true, blocks: [] } },
+      });
+      const index = { apart: frag('apart.share'), named: frag('named.share', 'named'), missing: frag('missing.share', 'nowhere'), alike: frag('alike') };
+      hlPluginIndexApply(Object.keys(index).map((name) => ({ name: name, state: 'started', provides: [] })), index);
+      return JSON.stringify(Object.fromEntries(Object.keys(index).map((name) => [name, PDL_PLUGIN_FRAGS[name].inserts[0].node.open])));
+    } finally {
+      render = prevRender;
+    }
+  })()`) as string);
+  assert.deepEqual(opens, {
+    apart: { node: 'apart.share' },   /* one view and one page: two different things until the plugin says otherwise */
+    named: { page: 'named', node: 'named.share' },
+    missing: { node: 'missing.share' },
+    alike: { page: 'alike', node: 'alike' },
+  });
+});
+
 test('inbox exposes category/item mute actions only for keyed notices and lists muted rules for restore', async () => {
   const nav = consoleNav(true);
   mountConsolePlugin(nav, 'inbox');
@@ -18787,7 +19023,7 @@ test('disabling cards plugin leaves console shell error-free with readable histo
     const choiceMsg = {
       id: 'msg_c1', topicId: 'top_1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'helper' }, to: ['owner'],
       content: '［选项卡 · 单选 · 等答复］选哪一个\\n1. 甲',
-      parts: [{ type: 'card', kind: 'choice', title: '选哪一个', state: 'pending', rev: 0, options: [{ id: 'a', label: '甲' }] }],
+      parts: [{ type: 'card', kind: 'choice', title: '选哪一个', to: ['owner'], state: 'pending', rev: 0, options: [{ id: 'a', label: '甲' }] }],
     };
     const permMsg = {
       id: 'msg_p1', topicId: 'top_1', seq: 2, createdAt: 2, from: { kind: 'member', id: 'helper' }, to: ['owner'],
@@ -18870,7 +19106,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     const card = {
       id: 'msg_hot', topicId: 'first', seq: 1, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
       replyTo: null, thread: null, attachments: [], content: 'Hot', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 1,
-      parts: [{ type: 'card', kind: 'approval', title: '热重载审批', rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
+      parts: [{ type: 'card', kind: 'approval', title: '热重载审批', to: ['owner'], rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
     };
     reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
     reply('/api/console/pdl', [Object.assign({ plugin: 'cards', revision: 'test' }, cardsFrag)]);
@@ -18896,7 +19132,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     const race = {
       id: 'msg_race', topicId: 'first', seq: 2, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
       replyTo: null, thread: null, attachments: [], content: 'Race', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 2,
-      parts: [{ type: 'card', kind: 'choice', title: '晚到快照', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }] }],
+      parts: [{ type: 'card', kind: 'choice', title: '晚到快照', to: ['owner'], rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }] }],
     };
     const answered = { ...race, parts: [{ ...race.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', at: 3, picked: ['a'] } }] };
     HL.topic = { id: 'first', messages: [race], live: {}, unread: [], turns: {} };
@@ -18918,7 +19154,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     const posted = [];
     const freeMsg = {
       id: 'msg_free', topicId: 'first', seq: 3, from: { kind: 'member', id: 'helper' }, to: ['owner'],
-      createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
+      createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', to: ['owner'], rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
     };
     HL.topic.messages.push(freeMsg);
     emit('cards', { op: 'replace', items: [freeMsg] });

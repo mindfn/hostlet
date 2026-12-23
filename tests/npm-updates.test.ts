@@ -18,7 +18,7 @@ import {
   type NpmUpdateCache,
   type NpmUpdateTarget,
 } from '../src/core/plugins/npm-updates.ts';
-import { tarArchive, testDirectory, testHost } from './helpers.ts';
+import { tarArchive, testDirectory, testHost, useIsolatedNpmConfig } from './helpers.ts';
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -88,20 +88,7 @@ test('npmRelease enforces short timeoutMs and AbortSignal cancellation', async (
     return new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  const settings = testDirectory('plugin-npm-timeout-rc-');
-  const rc = join(settings, 'npmrc');
-  const cacheDir = join(settings, 'cache');
-  writeFileSync(rc, `registry=${registry}/\n@timeout:registry=${registry}/\ncache=${cacheDir}\n`);
-  const oldUserConfig = process.env.npm_config_userconfig;
-  const oldCache = process.env.npm_config_cache;
-  process.env.npm_config_userconfig = rc;
-  process.env.npm_config_cache = cacheDir;
-  t.after(() => {
-    if (oldUserConfig === undefined) delete process.env.npm_config_userconfig;
-    else process.env.npm_config_userconfig = oldUserConfig;
-    if (oldCache === undefined) delete process.env.npm_config_cache;
-    else process.env.npm_config_cache = oldCache;
-  });
+  useIsolatedNpmConfig(t, 'plugin-npm-timeout-rc-', `registry=${registry}/\n@timeout:registry=${registry}/`);
 
   // Pre-aborted signal never spawns npm or touches the registry.
   const preAborted = new AbortController();
@@ -289,20 +276,7 @@ test('startup async npm update check posts grouped notices, respects 24h cooldow
     return new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  const settings = testDirectory('plugin-updates-rc-');
-  const rc = join(settings, 'npmrc');
-  const cacheDir = join(settings, 'cache');
-  writeFileSync(rc, `registry=${registry}/default/\n@updates:registry=${registry}/scoped/\ncache=${cacheDir}\n`);
-  const oldUserConfig = process.env.npm_config_userconfig;
-  const oldCache = process.env.npm_config_cache;
-  process.env.npm_config_userconfig = rc;
-  process.env.npm_config_cache = cacheDir;
-  t.after(() => {
-    if (oldUserConfig === undefined) delete process.env.npm_config_userconfig;
-    else process.env.npm_config_userconfig = oldUserConfig;
-    if (oldCache === undefined) delete process.env.npm_config_cache;
-    else process.env.npm_config_cache = oldCache;
-  });
+  const { rc, cacheDir } = useIsolatedNpmConfig(t, 'plugin-updates-rc-', `registry=${registry}/default/\n@updates:registry=${registry}/scoped/`);
 
   let lab = await testHost();
   t.after(() => lab.close());
@@ -501,20 +475,7 @@ test('overlapping slower startup probe cannot overwrite newer manual check or su
     return new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  const settings = testDirectory('plugin-overlap-rc-');
-  const rc = join(settings, 'npmrc');
-  const cacheDir = join(settings, 'cache');
-  writeFileSync(rc, `registry=${registry}/default/\n@overlap:registry=${registry}/scoped/\ncache=${cacheDir}\n`);
-  const oldUserConfig = process.env.npm_config_userconfig;
-  const oldCache = process.env.npm_config_cache;
-  process.env.npm_config_userconfig = rc;
-  process.env.npm_config_cache = cacheDir;
-  t.after(() => {
-    if (oldUserConfig === undefined) delete process.env.npm_config_userconfig;
-    else process.env.npm_config_userconfig = oldUserConfig;
-    if (oldCache === undefined) delete process.env.npm_config_cache;
-    else process.env.npm_config_cache = oldCache;
-  });
+  useIsolatedNpmConfig(t, 'plugin-overlap-rc-', `registry=${registry}/default/\n@overlap:registry=${registry}/scoped/`);
 
   let lab = await testHost();
   t.after(() => lab.close());
@@ -585,20 +546,7 @@ test('read-only notices.json errors are isolated on passive check, manual check,
   registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-  const settings = testDirectory('plugin-ro-rc-');
-  const rc = join(settings, 'npmrc');
-  const cacheDir = join(settings, 'cache');
-  writeFileSync(rc, `registry=${registry}/default/\n@readonly:registry=${registry}/scoped/\ncache=${cacheDir}\n`);
-  const oldUserConfig = process.env.npm_config_userconfig;
-  const oldCache = process.env.npm_config_cache;
-  process.env.npm_config_userconfig = rc;
-  process.env.npm_config_cache = cacheDir;
-  t.after(() => {
-    if (oldUserConfig === undefined) delete process.env.npm_config_userconfig;
-    else process.env.npm_config_userconfig = oldUserConfig;
-    if (oldCache === undefined) delete process.env.npm_config_cache;
-    else process.env.npm_config_cache = oldCache;
-  });
+  useIsolatedNpmConfig(t, 'plugin-ro-rc-', `registry=${registry}/default/\n@readonly:registry=${registry}/scoped/`);
 
   let lab = await testHost();
   const noticesFile = join(lab.home, 'plugins', 'notices', 'notices.json');
