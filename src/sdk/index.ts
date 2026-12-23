@@ -23,7 +23,7 @@ export {
   inTopicArtifacts, locatorField, parseResource, refResource, resourceField, resourceWithin, topicPathResource,
   topicResource, validateLocator, workResource,
 } from '../core/resource.ts';
-export { firstLine, firstLineSync, layerEnv, onPath, proxyEnv, spawnEnv, startChild, withoutProxy } from '../core/spawn.ts';
+export { firstLine, firstLineSync, layerEnv, onPath, proxyEnv, proxySecrets, spawnEnv, startChild, withoutProxy } from '../core/spawn.ts';
 export { createReadCache } from '../core/read-cache.ts';
 export type { ReadCache } from '../core/read-cache.ts';
 export { redactText } from '../core/instances.ts';

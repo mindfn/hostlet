@@ -7,7 +7,7 @@ A.hlMemberAdd = function (d) {
 };
 /* Create a member from template + form changes, stripping read-only host fields. */
 function hlMemberSave(m, more) {
-  const { kind, canReceive, envKeys, quota, ...profile } = m;
+  const { kind, canReceive, envKeys, ...profile } = m;
   return hlFetch('POST', '/api/members', Object.assign(profile, more));
 }
 function hlOptionEqual(a, b) {

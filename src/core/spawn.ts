@@ -49,6 +49,15 @@ export function proxyEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv 
   return found.length ? Object.fromEntries(found.map((name) => [name, env![name]])) : undefined;
 }
 
+/** A proxy address with a password, and the password itself, are kept out of error text. */
+export function proxySecrets(env: NodeJS.ProcessEnv): string[] {
+  return Object.values(proxyEnv(env) ?? {}).flatMap((value) => {
+    if (!value || !URL.canParse(value)) return [];
+    const { password } = new URL(value);
+    return password ? [value, password, decodeURIComponent(password)] : [];
+  });
+}
+
 /** An environment without its proxy variables. */
 export function withoutProxy(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !proxyName(name)));

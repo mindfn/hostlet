@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createReadCache, errorText, HttpError, layerEnv, object, proxyEnv, redactText, withoutProxy } from 'hostlet/sdk';
+import { createReadCache, errorText, HttpError, layerEnv, object, proxyEnv, proxySecrets, redactText, withoutProxy } from 'hostlet/sdk';
 import type { Adapter, Ctx, Home, Member, QuotaContext, QuotaWindow, ResolvedKey } from 'hostlet/sdk';
 
 /**
@@ -20,13 +20,6 @@ function canonical(value: unknown): unknown {
   return value;
 }
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
-
-/** A proxy address with a password, and the password itself, are kept out of error text. */
-const proxySecrets = (env: NodeJS.ProcessEnv) => Object.values(proxyEnv(env) ?? {}).flatMap((value) => {
-  if (!value || !URL.canParse(value)) return [];
-  const { password } = new URL(value);
-  return password ? [value, password, decodeURIComponent(password)] : [];
-});
 
 interface QuotaTarget {
   adapter: Adapter;

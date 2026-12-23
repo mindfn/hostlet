@@ -12,7 +12,7 @@ import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, SessionRefresh, StartInput, Topic, TurnInput } from './types.ts';
-import { layerEnv, proxyEnv, withoutProxy } from './spawn.ts';
+import { layerEnv, proxyEnv, proxySecrets, withoutProxy } from './spawn.ts';
 import { errorText, log } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -107,13 +107,6 @@ function canonical(value: unknown): unknown {
 }
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
-
-/** A proxy address with a password, and the password itself, are kept out of error text. */
-const proxySecrets = (env: NodeJS.ProcessEnv) => Object.values(proxyEnv(env) ?? {}).flatMap((value) => {
-  if (!value || !URL.canParse(value)) return [];
-  const { password } = new URL(value);
-  return password ? [value, password, decodeURIComponent(password)] : [];
-});
 
 const ACCOUNT_LEGACY_KEYS = ['login', 'logout', 'credentialFile', 'checkLogin', 'loginBrowser', 'token'] as const;
 
