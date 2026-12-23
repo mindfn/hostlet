@@ -949,6 +949,7 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
   // Pause after the first unit is removed so we can assert single-flight 409, live progress and cancellation.
   const resources = t.host.runtime.get('storage.topicResources');
   const originalClean = resources.clean.bind(resources);
+  let firstRemoved: string | undefined;
   resources.clean = async (topicId, entries, options) => {
     const out = [];
     for (const entry of entries) {
@@ -956,6 +957,7 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
       const done = await originalClean(topicId, [entry], { signal: options?.signal, onProgress: options?.onProgress });
       out.push(...done);
       if (!gateHit) {
+        firstRemoved = done[0]?.resource;
         gateHit = true;
         await new Promise<void>((resolve) => { gateRelease = resolve; });
       }
@@ -1021,8 +1023,17 @@ test('background storage cleanup streams progress via SSE, rejects concurrent jo
     assert.equal(finalJob.status, 'cancelled');
     assert.deepEqual(finalJob.done, { units: 1, files: 1, bytes: 10 });
     assert.deepEqual(finalJob.remaining, { units: 2, files: 2, bytes: 20 });
-    assert.equal(existsSync(fileA1), false, 'completed unit was removed');
-    assert.equal(existsSync(fileA2), true, 'remaining unit in same topic stays untouched after cancel');
+    // Candidate enumeration order within a topic is unspecified (readdir + concurrent lstat); assert whichever unit
+    // of topicA finished first is gone while its sibling in topicA and topicB's file remain untouched.
+    const topicAFiles = new Map<string, string>([
+      [topicPathResource(topicA.id, 'attachments/a1.png'), fileA1],
+      [topicPathResource(topicA.id, 'attachments/a2.png'), fileA2],
+    ]);
+    assert.ok(firstRemoved && topicAFiles.has(firstRemoved), 'first completed unit belongs to topic A');
+    const removedFile = topicAFiles.get(firstRemoved)!;
+    const untouchedInA = removedFile === fileA1 ? fileA2 : fileA1;
+    assert.equal(existsSync(removedFile), false, 'completed unit was removed');
+    assert.equal(existsSync(untouchedInA), true, 'remaining unit in same topic stays untouched after cancel');
     assert.equal(existsSync(fileB1), true, 'later topic stays untouched after cancel');
     assert.ok(events.some((e) => e.status === 'running') && events.some((e) => e.status === 'cancelling') && events.at(-1)?.status === 'cancelled');
 
