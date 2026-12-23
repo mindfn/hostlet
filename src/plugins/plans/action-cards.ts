@@ -19,53 +19,40 @@ export interface PlanActionData {
 }
 
 export interface PlanActionRoundState {
-  /** Active pending action card in this roundKey, if any. */
   pending?: { message: Message; card: ActionCardPart; data: PlanActionData };
-  /** Highest tier already ended in this roundKey (expired, target_unavailable, or agent escalated/rejected). */
   closedTier: EscalationLevel;
-  /** Highest tier that received a "continue" answer in this roundKey. */
   lastContinueTier: EscalationLevel;
-  /** Timestamp of the most recent card activity in this roundKey. */
   lastAt: number;
-  /** Number of consecutive "continue" answers recorded in this roundKey. */
   continueCount: number;
-  /** Timestamp of the latest "continue" answer in this roundKey. */
   lastContinuedAt?: number;
-  /** True once tier 4 (owner intervention card) has been answered in this roundKey. */
   ownerSettled: boolean;
-  /** True while an answered action card is still awaiting its consumer (`useActionAnswer`) to write `outcome`. */
   settling?: boolean;
 }
+
+const ACTION_KINDS = new Set<string>(['nudge', 'escalate', 'owner-escalate', 'owner-wait', 'blocked', 'due']);
+const ACTION_ROLES = new Set<string>(['handler', 'assignee', 'creator', 'owner']);
+const EMPTY_IDS: ReadonlySet<string> = new Set();
 
 export const actionCardPart = (message?: Message): ActionCardPart | undefined =>
   message?.parts.find((part): part is ActionCardPart => part.type === 'card' && part.kind === ACTION_CARD);
 
 export function actionCardData(card?: { kind?: string; data?: Record<string, unknown> }): PlanActionData | undefined {
-  if (!card || card.kind !== ACTION_CARD) return undefined;
-  const data = card.data;
-  if (!data || typeof data.plan !== 'string' || typeof data.roundKey !== 'string') return undefined;
-  const tier = data.tier;
+  if (!card || card.kind !== ACTION_CARD || !card.data) return undefined;
+  const { plan, roundKey, tier, kind, role, continued } = card.data;
+  if (typeof plan !== 'string' || typeof roundKey !== 'string') return undefined;
   if (tier !== 1 && tier !== 2 && tier !== 3 && tier !== 4) return undefined;
-  const kind = data.kind;
-  if (kind !== 'nudge' && kind !== 'escalate' && kind !== 'owner-escalate'
-    && kind !== 'owner-wait' && kind !== 'blocked' && kind !== 'due') return undefined;
-  const role = data.role === 'handler' || data.role === 'assignee' || data.role === 'creator' || data.role === 'owner'
-    ? data.role : undefined;
-  const continued = typeof data.continued === 'number' && Number.isFinite(data.continued) ? data.continued : undefined;
+  if (typeof kind !== 'string' || !ACTION_KINDS.has(kind)) return undefined;
   return {
-    plan: data.plan,
-    roundKey: data.roundKey,
+    plan,
+    roundKey,
     tier,
-    kind,
-    ...(role ? { role } : {}),
-    ...(continued !== undefined ? { continued } : {}),
+    kind: kind as PlanActionKind,
+    ...(typeof role === 'string' && ACTION_ROLES.has(role) ? { role: role as PlanActionRole } : {}),
+    ...(typeof continued === 'number' && Number.isFinite(continued) ? { continued } : {}),
   };
 }
 
-/**
- * In-memory projection of all `approval.plan-action` cards sent by `plans`.
- * Cards stored in channel history are the sole persistent source of truth (no patrol.json).
- */
+/** In-memory projection of all `approval.plan-action` cards sent by `plans` (channel history is the sole truth). */
 export class PlanActionIndex {
   private readonly sender: Sender;
   private readonly byPlan = new Map<string, Map<string, Message>>();
@@ -73,41 +60,21 @@ export class PlanActionIndex {
 
   constructor(ctx: Ctx, sender: Sender) {
     this.sender = sender;
-    const messages = ctx.get('messages');
-    for (const message of messages.withPart({ type: 'card' })) {
-      this.ingest(message);
-    }
+    for (const message of ctx.get('messages').withPart({ type: 'card' })) this.ingest(message);
     ctx.on('message.appended', ({ message }) => this.ingest(message));
     ctx.on('message.changed', ({ message }) => this.ingest(message));
     ctx.on('message.deleted', ({ id }) => this.remove(id));
   }
 
-  private isOurs(message: Message): boolean {
-    return message.from.kind === this.sender.kind && message.from.id === this.sender.id;
-  }
-
   private ingest(message: Message): void {
-    if (message.deletedAt !== undefined) {
-      this.remove(message.id);
-      return;
-    }
-    if (!this.isOurs(message)) return;
-    const card = actionCardPart(message);
-    const data = actionCardData(card);
-    if (!card || !data) {
-      this.remove(message.id);
-      return;
-    }
-    const prevPlan = this.planByMsg.get(message.id);
-    if (prevPlan && prevPlan !== data.plan) {
-      this.remove(message.id);
-    }
+    if (message.deletedAt !== undefined) return this.remove(message.id);
+    if (message.from.kind !== this.sender.kind || message.from.id !== this.sender.id) return;
+    const data = actionCardData(actionCardPart(message));
+    if (!data) return this.remove(message.id);
+    if (this.planByMsg.get(message.id) && this.planByMsg.get(message.id) !== data.plan) this.remove(message.id);
     this.planByMsg.set(message.id, data.plan);
     let bucket = this.byPlan.get(data.plan);
-    if (!bucket) {
-      bucket = new Map();
-      this.byPlan.set(data.plan, bucket);
-    }
+    if (!bucket) this.byPlan.set(data.plan, bucket = new Map());
     bucket.set(message.id, message);
   }
 
@@ -116,105 +83,64 @@ export class PlanActionIndex {
     if (!planId) return;
     this.planByMsg.delete(messageId);
     const bucket = this.byPlan.get(planId);
-    if (!bucket) return;
-    bucket.delete(messageId);
-    if (!bucket.size) this.byPlan.delete(planId);
+    bucket?.delete(messageId);
+    if (bucket && !bucket.size) this.byPlan.delete(planId);
   }
 
-  /** Return all `approval.plan-action` message IDs ever issued for this plan (for latestWork & unread filtering). */
   cardIdsFor(planId: string): ReadonlySet<string> {
     const bucket = this.byPlan.get(planId);
     return bucket ? new Set(bucket.keys()) : EMPTY_IDS;
   }
 
-  /** Return all currently pending `approval.plan-action` messages across plans (or for one plan). */
   pendingFor(planId?: string): Message[] {
-    if (planId !== undefined) {
-      const bucket = this.byPlan.get(planId);
-      if (!bucket) return [];
-      return [...bucket.values()].filter((m) => actionCardPart(m)?.state === 'pending');
-    }
+    const buckets = planId !== undefined ? [this.byPlan.get(planId)].filter(Boolean) as Map<string, Message>[] : [...this.byPlan.values()];
     const out: Message[] = [];
-    for (const bucket of this.byPlan.values()) {
-      for (const m of bucket.values()) {
-        if (actionCardPart(m)?.state === 'pending') out.push(m);
-      }
+    for (const bucket of buckets) {
+      for (const m of bucket.values()) if (actionCardPart(m)?.state === 'pending') out.push(m);
     }
     return out;
   }
 
-  /** Return the pending action card for this plan addressed to `viewerId`, if any. */
   pendingForViewer(planId: string, viewerId: string): Message | undefined {
-    const bucket = this.byPlan.get(planId);
-    if (!bucket) return undefined;
     let latest: Message | undefined;
-    for (const m of bucket.values()) {
+    for (const m of this.byPlan.get(planId)?.values() ?? []) {
       const card = actionCardPart(m);
-      if (card?.state === 'pending' && (card.to ?? []).includes(viewerId)) {
-        if (!latest || m.createdAt >= latest.createdAt) latest = m;
-      }
+      if (card?.state === 'pending' && (card.to ?? []).includes(viewerId) && (!latest || m.createdAt >= latest.createdAt)) latest = m;
     }
     return latest;
   }
 
-  /** Derive the exact escalation state of `(planId, roundKey)` purely from stored action cards. */
   roundState(planId: string, roundKey: string): PlanActionRoundState {
-    const state: PlanActionRoundState = {
-      closedTier: 0,
-      lastContinueTier: 0,
-      lastAt: 0,
-      continueCount: 0,
-      ownerSettled: false,
-    };
-    const bucket = this.byPlan.get(planId);
-    if (!bucket) return state;
-    const cards = [...bucket.values()]
-      .map((message) => {
-        const card = actionCardPart(message);
-        const data = actionCardData(card);
-        return card && data && data.roundKey === roundKey ? { message, card, data } : undefined;
+    const state: PlanActionRoundState = { closedTier: 0, lastContinueTier: 0, lastAt: 0, continueCount: 0, ownerSettled: false };
+    const cards = [...(this.byPlan.get(planId)?.values() ?? [])]
+      .flatMap((message) => {
+        const card = actionCardPart(message), data = actionCardData(card);
+        return card && data && data.roundKey === roundKey ? [{ message, card, data }] : [];
       })
-      .filter((entry): entry is NonNullable<typeof entry> => !!entry)
       .sort((a, b) => a.message.createdAt - b.message.createdAt);
 
     for (const { message, card, data } of cards) {
       const activityAt = card.answer?.at ?? message.createdAt;
       if (activityAt > state.lastAt) state.lastAt = activityAt;
-
-      if (card.state === 'pending') {
-        state.pending = { message, card, data };
-        continue;
-      }
+      if (card.state === 'pending') { state.pending = { message, card, data }; continue; }
       if (card.state === 'closed') {
-        // Only expiry or target unavailability advances the escalation tier; superseded/withdrawn do not.
-        if (card.closeReason === 'expired' || card.closeReason === 'target_unavailable') {
-          if (data.tier > state.closedTier) state.closedTier = data.tier;
+        if ((card.closeReason === 'expired' || card.closeReason === 'target_unavailable') && data.tier > state.closedTier) {
+          state.closedTier = data.tier;
         }
         continue;
       }
       if (card.state === 'answered' && card.answer) {
-        if (!card.outcome) {
-          state.settling = true;
-          continue;
-        }
-        if (data.tier === 4) {
-          state.ownerSettled = true;
-          state.closedTier = 4;
-          continue;
-        }
-        const picked = card.answer.picked?.[0];
-        if (card.answer.approved && picked === 'continue') {
+        if (!card.outcome) { state.settling = true; continue; }
+        if (data.tier === 4) { state.ownerSettled = true; state.closedTier = 4; continue; }
+        if (card.answer.approved && card.answer.picked?.[0] === 'continue') {
           state.continueCount += 1;
           if (data.tier > state.lastContinueTier) state.lastContinueTier = data.tier;
           state.lastContinuedAt = Math.max(state.lastContinuedAt ?? 0, card.answer.at);
-        } else {
-          // Member explicitly rejected or picked "handoff" to escalate upstream.
-          if (data.tier > state.closedTier) state.closedTier = data.tier;
+        } else if (data.tier > state.closedTier) {
+          state.closedTier = data.tier;
         }
       }
     }
     return state;
   }
 }
-
-const EMPTY_IDS: ReadonlySet<string> = new Set();

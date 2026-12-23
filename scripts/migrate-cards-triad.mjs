@@ -273,9 +273,10 @@ function scanPlansCleanup(homeDir) {
       const file = join(topicsDir, entry.name, 'plans.json');
       if (!existsSync(file)) continue;
       const raw = JSON.parse(readFileSync(file, 'utf8'));
-      if (!Array.isArray(raw)) continue;
+      const list = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' && Array.isArray(raw.items) ? raw.items : null);
+      if (!list) continue;
       let changed = false;
-      const next = raw.map((plan) => {
+      const nextList = list.map((plan) => {
         if (!plan || typeof plan !== 'object') return plan;
         if (!('reminder' in plan) && !('reminderSeq' in plan)) return plan;
         const { reminder: _r, reminderSeq: _s, ...rest } = plan;
@@ -284,7 +285,8 @@ function scanPlansCleanup(homeDir) {
         return rest;
       });
       if (changed) {
-        planBookChanges.push({ topicId: entry.name, file, nextContent: JSON.stringify(next, null, 2) + '\n' });
+        const nextDoc = Array.isArray(raw) ? nextList : { ...raw, items: nextList };
+        planBookChanges.push({ topicId: entry.name, file, nextContent: JSON.stringify(nextDoc, null, 2) + '\n' });
       }
     }
   }

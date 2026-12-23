@@ -5033,6 +5033,49 @@ test('owner intervention cards execute due/reassign/reopen/done/drop/owner-wait 
   assert.equal(kept(t, home.id).find((p) => p.id === blockedPlan.id)?.assignee, cat.id, 'plan reassigned to Cat');
   const blockedOutcome = t.messages.get(cBlocked.id)!.parts[0];
   assert.ok(blockedOutcome?.type === 'card' && blockedOutcome.outcome?.ok === true && !!blockedOutcome.outcome.text?.includes('Cat'), 'reassign outcome written');
+  assert.ok(
+    t.messages.page(home.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.content.includes(blockedPlan.id) && m.content.includes('交给主题')),
+    'reassign via card routes through plans.set and leaves tell audit line in home topic',
+  );
+
+  // 2b. Reopen on intervention card with future `when` preserves/restores `dispatch` (plans.set parity) and leaves tell in home.
+  const futureWhen = new Date(Date.now() + 86_400_000).toISOString();
+  const reopenPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Reopen Future When', doc: summaryDoc(home), when: futureWhen })).body;
+  await api(t, 'POST', `/api/plans/${reopenPlan.id}/start`, { topic: work.id, member: cat.id });
+  t.members.save({ ...cat, enabled: false });
+  await api(t, 'GET', '/api/plans');
+  const cReopen = pendingActionFor(reopenPlan.id)!;
+  assert.ok(cReopen);
+  assert.equal((await api(t, 'POST', `/api/cards/${cReopen.id}/answer`, { rev: 0, approved: true, picked: ['reopen'], text: '明早续办' })).status, 200);
+  await drain();
+  const reopened = kept(t, home.id).find((p) => p.id === reopenPlan.id)!;
+  assert.equal(reopened.state, 'later');
+  assert.equal(reopened.when, futureWhen, 'future when preserved on reopen');
+  assert.deepEqual(reopened.dispatch, { mode: 'existing', topic: work.id }, 'future when restores existing topic dispatch via plans.set');
+  assert.ok(
+    t.messages.page(home.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.content.includes(reopenPlan.id) && m.content.includes('改回了记着')),
+    'reopen via card leaves tell audit line in home topic',
+  );
+
+  // 2c. Done & drop on intervention cards route through plans.set and leave tell audit lines in home topic.
+  t.members.save({ ...cat, enabled: true });
+  const donePlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Card Done Parity', doc: summaryDoc(home) })).body;
+  const dropPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Card Drop Parity', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${donePlan.id}/start`, { topic: work.id, member: cat.id });
+  await api(t, 'POST', `/api/plans/${dropPlan.id}/start`, { topic: work.id, member: cat.id });
+  t.members.save({ ...cat, enabled: false });
+  await api(t, 'GET', '/api/plans');
+  const cDone = pendingActionFor(donePlan.id)!;
+  const cDrop = pendingActionFor(dropPlan.id)!;
+  assert.ok(cDone && cDrop);
+  assert.equal((await api(t, 'POST', `/api/cards/${cDone.id}/answer`, { rev: 0, approved: true, picked: ['done'], text: '手工核验通过' })).status, 200);
+  assert.equal((await api(t, 'POST', `/api/cards/${cDrop.id}/answer`, { rev: 0, approved: true, picked: ['drop'], text: '需求已取消' })).status, 200);
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === donePlan.id)?.state, 'done');
+  assert.equal(kept(t, home.id).find((p) => p.id === dropPlan.id)?.state, 'dropped');
+  assert.ok(t.messages.page(home.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.content.includes(donePlan.id) && m.content.includes('标成了做完')), 'done leaves tell in home');
+  assert.ok(t.messages.page(home.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.content.includes(dropPlan.id) && m.content.includes('标成了不做了')), 'drop leaves tell in home');
+  t.members.save({ ...cat, enabled: true });
 
   // 3. Owner-wait card: approving sends owner's answer and wakes assignee.
   const waitPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Owner Wait Card', doc: summaryDoc(home) })).body;
@@ -5057,4 +5100,41 @@ test('owner intervention cards execute due/reassign/reopen/done/drop/owner-wait 
   await drain();
   assert.equal(kept(t, home.id).find((p) => p.id === boundPlan.id)?.waiting, undefined, 'card.closed clears dangling waiting.where');
   assert.match(kept(t, home.id).find((p) => p.id === boundPlan.id)!.trail.at(-1)!.why!, /绑定的卡片已关闭/);
+
+  // 5. Tier 4 intervention cards render symmetrically in English via i18n keys (zero hardcoded Chinese).
+  assert.equal((await api(t, 'PUT', '/api/config', { scope: 'settings', updates: { 'host.lang': 'en' } })).status, 200);
+  const enDue = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'English Due', doc: summaryDoc(home), when: '2020-01-01T00:00:00Z' })).body;
+  const enWait = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'English Owner Wait', doc: summaryDoc(home) })).body;
+  const enBlocked = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'English Blocked', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${enWait.id}/start`, { topic: work.id, member: cat.id });
+  await api(t, 'PATCH', `/api/plans/${enWait.id}`, { waiting: { on: 'owner', why: 'Need sign-off' } });
+  await api(t, 'POST', `/api/plans/${enBlocked.id}/start`, { topic: work.id, member: cat.id });
+  t.members.save({ ...bob, enabled: true });
+  t.members.save({ ...cat, enabled: false });
+  ctx.mock.timers.tick(60_000);
+  await api(t, 'GET', '/api/plans');
+
+  const cardStrings = (msg: ReturnType<typeof pendingActionFor>) => {
+    const p = msg?.parts[0];
+    assert.ok(p && p.type === 'card');
+    return [
+      p.title, p.body ?? '', p.approve ?? '', p.reject ?? '',
+      ...(p.options ?? []).flatMap((o) => [o.label, o.detail ?? '']),
+      ...(p.items ?? []).flatMap((it) => [
+        it.title,
+        ...(it.fields ?? []).map((f) => f.label),
+        ...(it.inputs ?? []).flatMap((inp) => [inp.label, inp.description ?? '']),
+      ]),
+    ].join('\n');
+  };
+  for (const [label, id] of [['due', enDue.id], ['owner-wait', enWait.id], ['blocked', enBlocked.id]] as const) {
+    const c = pendingActionFor(id)!;
+    assert.ok(c, `English tier 4 ${label} card emitted`);
+    assert.equal(/[\u4e00-\u9fff]/.test(cardStrings(c)), false, `English tier 4 ${label} card has no hardcoded Chinese`);
+  }
+  const cEnDue = pendingActionFor(enDue.id)!;
+  assert.equal((await api(t, 'POST', `/api/cards/${cEnDue.id}/answer`, { rev: 0, approved: true, picked: ['clear-when'] })).status, 200);
+  await drain();
+  const enDueOut = t.messages.get(cEnDue.id)!.parts[0];
+  assert.ok(enDueOut?.type === 'card' && enDueOut.outcome?.ok && !/[\u4e00-\u9fff]/.test(enDueOut.outcome.text ?? ''), 'English outcome has no hardcoded Chinese');
 });

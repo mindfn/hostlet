@@ -27,6 +27,7 @@ import {
   planArchived,
   planOwnerOf,
   planProgress,
+  plansAttentionPacks,
   requestTopic,
   resolveDeliveryPlace,
   sharedVisibility,
@@ -245,6 +246,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return service;
     };
     const i18n = ctx.get('i18n');
+    ctx.effect(i18n.register('plansAttention', plansAttentionPacks));
+    const tr = (key: string, args?: Record<string, unknown>) => i18n.render(ltext(`plansAttention.${key}`, args));
     const attentionMs = Number(ext.config.get('stallMinutes')) * 60_000;
     ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:plans' && key === 'stallMinutes') ext.reload(); });
     /** Where an acceptance check is made: this host, the code it started with, and this plugin's version. */
@@ -749,7 +752,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (cards) {
           for (const msg of actionIndex.pendingFor(next.id)) {
             try {
-              cards.close(msg.id, '规划状态已更新，当前无需在这张卡上处理', { reason: 'superseded' });
+              cards.close(msg.id, tr('outcome.superseded'), { reason: 'superseded' });
             } catch (error) {
               ctx.runtime.onError('plans close action card ' + msg.id, error);
             }
@@ -1447,481 +1450,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const where = address.message(work, sent.id);
       replace(home, plan, { ...plan, trail: [...plan.trail, { what: 'acceptanceAsked', by: sender.id, at: sent.createdAt, where }] });
     };
-    const reassignCandidatesFor = (home: Topic, plan: Plan) => {
-      const work = plan.at ? topics.get(plan.at) : undefined;
-      const workTopicId = work && work.deletedAt === null && work.archivedAt === null ? work.id : home.id;
-      return {
-        workTopicId,
-        candidates: members.list()
-          .filter((m) => m.kind === 'agent' && m.enabled && members.canReceive(m.id) && a2a.worksIn(workTopicId, m.id))
-          .map((m) => ({ value: m.id, label: `${m.name} (@${m.handle})` })),
-      };
-    };
-    const buildPlanActionCard = (home: Topic, plan: Plan, spec: PlanActionSpec, now: number): { card: NewCard; allowAgentTarget?: true } => {
-      const assignee = assigneeOf(plan);
-      const en = i18n.lang() === 'en';
-      if (spec.tier < 4) {
-        const isWaitTarget = spec.tier === 1 && isMemberWaiting(plan.waiting) && plan.waiting.on === spec.target;
-        const continueNote = spec.continueCount
-          ? (en
-            ? `\n\nContinued ${spec.continueCount}/${MAX_CONTINUE_EXTENSIONS} times in this round; next timeout without progress will escalate.`
-            : `\n\n本轮已确认继续推进 ${spec.continueCount}/${MAX_CONTINUE_EXTENSIONS} 次；本次超时仍无实质进展将自动升级。`)
-          : '';
-        const contextLines = actionContextLines(
-          ctx.runtime, plan, spec.target, spec.place, spec.why,
-          spec.includeRequestLink, spec.redactWaitWhy, actionIndex.cardIdsFor(plan.id),
-        );
-        const headline = spec.kind === 'nudge'
-          ? (en
-            ? `Please follow up on #${planAddress(plan)}:\n${spec.why}`
-            : `请跟进规划 ${planLink(plan)}：\n${spec.why}`)
-          : (en
-            ? `Plan #${planAddress(plan)} is stuck with ${spec.handlerName ?? 'current handler'} (${spec.elapsed ?? ''}${spec.skipNote ?? ''}): ${spec.why}.`
-            : `规划 ${planLink(plan)} 当前卡在 ${spec.handlerName ?? '当前处理人'}（已过 ${spec.elapsed ?? ''}${spec.skipNote ?? ''}）：${spec.why}。`);
-        const guide = en
-          ? (isWaitTarget
-            ? 'Updating plan status via plan_set closes this card automatically; otherwise answer this card with cards.answer ("Continue" or "Return to assignee").'
-            : 'Updating plan status via plan_set closes this card automatically; otherwise answer this card with cards.answer ("Continue" or "Escalate upstream").')
-          : (isWaitTarget
-            ? '如已通过 plan_set 结束等待或更新状态，本卡会自动关闭；否则请调用 cards.answer 作答本卡（选择「继续推进」或「交回负责人」）。'
-            : '如已通过 plan_set 更新规划状态，本卡会自动关闭；若仍在原楼继续处理，请调用 cards.answer 作答本卡（选择「继续推进」或「提请上游介入」）。');
-        return {
-          allowAgentTarget: true,
-          card: {
-            kind: ACTION_CARD,
-            title: en
-              ? (spec.kind === 'nudge' ? `Follow up · ${plan.title}` : `Intervene · ${plan.title}`)
-              : (spec.kind === 'nudge' ? `请跟进 · ${plan.title}` : `请介入推进 · ${plan.title}`),
-            by: spec.by,
-            body: [headline + continueNote, contextLines.join('\n'), guide].filter(Boolean).join('\n\n'),
-            items: [{
-              id: 'plan',
-              title: plan.title,
-              fields: [
-                { label: en ? 'Plan' : '规划', value: plan.id },
-                ...(assignee ? [{ label: en ? 'Assignee' : '负责人', value: nameOf(assignee) }] : []),
-                ...(spec.handlerName ? [{ label: en ? 'Handler' : '当前处理', value: spec.handlerName }] : []),
-                ...(spec.elapsed ? [{ label: en ? 'Stalled' : '已停滞', value: spec.elapsed }] : []),
-              ],
-            }],
-            options: [
-              {
-                id: 'continue',
-                label: en ? 'Continue' : '继续推进',
-                detail: en ? 'Picked up and continuing work in this round' : '已接手处理，本轮继续跟进（不唤醒上游）',
-              },
-              {
-                id: 'handoff',
-                label: en
-                  ? (isWaitTarget ? 'Return to assignee' : 'Escalate upstream')
-                  : (isWaitTarget ? '交回负责人' : '提请上游介入'),
-                detail: en
-                  ? (isWaitTarget ? 'Clear the wait and return to the assignee' : 'Escalate immediately to the next tier or plan owner')
-                  : (isWaitTarget
-                    ? '结束对你的等待并交回负责人继续推进（可在 text 补充说明）'
-                    : '当前无法推进，立即升级给下一级负责人或规划主人（可在 text 补充原因）'),
-              },
-            ],
-            approve: en ? 'Confirm' : '确认选择',
-            reject: en
-              ? (isWaitTarget ? 'Cannot handle, return to assignee' : 'Cannot handle, escalate upstream')
-              : (isWaitTarget ? '无法处理，交回负责人' : '无法处理，提请上游介入'),
-            expiresAt: now + attentionMs,
-            data: {
-              plan: plan.id,
-              roundKey: spec.roundKey,
-              tier: spec.tier,
-              kind: spec.kind,
-              role: spec.role,
-              ...(spec.continueCount ? { continued: spec.continueCount } : {}),
-            },
-          },
-        };
-      }
-      if (spec.kind === 'due') {
-        return {
-          card: {
-            kind: ACTION_CARD,
-            title: `规划到期 · ${plan.title}`,
-            by: spec.by,
-            body: [
-              `${planLink(plan)} 已到达约定时间（${plan.when ?? spec.why}），可安排开工或调整时间。`,
-              plan.description ? `说明：${plan.description}` : '',
-            ].filter(Boolean).join('\n\n'),
-            items: [{
-              id: 'due',
-              title: plan.title,
-              fields: [
-                { label: '规划', value: plan.id },
-                { label: '约定时间', value: plan.when ?? spec.why },
-              ],
-            }],
-            options: [
-              { id: 'start', label: '立即开工', detail: '按执行安排或在归属主题下开子主题开工交办' },
-              { id: 'clear-when', label: '清空时间，转为先不做', detail: '清除定时，继续留在规划列表' },
-            ],
-            approve: '执行所选操作',
-            reject: '暂不处理，忽略本次到期',
-            data: { plan: plan.id, roundKey: spec.roundKey, tier: 4, kind: 'due', role: 'owner' },
-          },
-        };
-      }
-      if (spec.kind === 'owner-wait') {
-        const waitLink = spec.includeRequestLink && plan.waiting?.where && availableMessage(plan.waiting.where, spec.target)
-          ? link('打开原交办', plan.waiting.where) : '';
-        return {
-          card: {
-            kind: ACTION_CARD,
-            title: `等你处理 · ${plan.title}`,
-            by: spec.by,
-            body: [
-              `${planLink(plan)} 已等你处理 ${spec.elapsed ?? ''}：${spec.why}`,
-              waitLink,
-              '批准将把下方输入文字直接转交并唤醒负责人继续推进；拒绝则暂缓并退回规划（later）。',
-            ].filter(Boolean).join('\n\n'),
-            items: [{
-              id: 'wait',
-              title: spec.why,
-              fields: [
-                { label: '规划', value: plan.id },
-                ...(assignee ? [{ label: '负责人', value: nameOf(assignee) }] : []),
-                ...(spec.elapsed ? [{ label: '已等待', value: spec.elapsed }] : []),
-              ],
-            }],
-            approve: '答复并交回负责人',
-            reject: '暂缓，退回规划（later）',
-            data: { plan: plan.id, roundKey: spec.roundKey, tier: 4, kind: 'owner-wait', role: 'owner' },
-          },
-        };
-      }
-      const { candidates } = reassignCandidatesFor(home, plan);
-      const options = [
-        ...(candidates.length ? [{ id: 'reassign', label: '换成员接手', detail: '选择当前主题可用的新成员接手并重新交办' }] : []),
-        { id: 'reopen', label: '退回规划（later）', detail: '暂缓执行，退回规划列表' },
-        { id: 'done', label: '标为做完', detail: '直接将此规划标为已完成（可在下方填写结项说明）' },
-        { id: 'drop', label: '放弃（dropped）', detail: '不再继续，标为放弃（可在下方填写原因）' },
-      ];
-      const items = [
-        {
-          id: 'plan',
-          title: plan.title,
-          fields: [
-            { label: '规划', value: plan.id },
-            ...(assignee ? [{ label: '原负责人', value: nameOf(assignee) }] : []),
-            ...(spec.handlerName ? [{ label: '当前卡点', value: spec.handlerName }] : []),
-            ...(spec.elapsed ? [{ label: '已持续', value: spec.elapsed }] : []),
-          ],
-        },
-        ...(candidates.length ? [{
-          id: 'reassign',
-          option: 'reassign',
-          title: '选择接手成员',
-          inputs: [{
-            path: '/member',
-            label: '接手成员',
-            description: '从当前主题可用成员中选择新负责人',
-            required: true,
-            secret: false,
-            options: candidates,
-          }],
-        }] : []),
-      ];
-      return {
-        card: {
-          kind: ACTION_CARD,
-          title: `${spec.kind === 'blocked' ? '规划受阻' : '规划停滞'} · ${plan.title}`,
-          by: spec.by,
-          body: [
-            spec.kind === 'blocked'
-              ? `${planLink(plan)} 当前受阻（${spec.why}），请介入改派、退回规划或结项。`
-              : `${planLink(plan)} 已停滞 ${spec.elapsed ?? ''}（当前卡在 ${spec.handlerName ?? '未指定成员'}：${spec.why}），请介入改派、退回规划或结项。`,
-            !candidates.length ? '当前主题暂无可改派的可用成员，可先退回规划或调整主题成员后再改派。' : '',
-          ].filter(Boolean).join('\n\n'),
-          options,
-          items,
-          approve: '执行所选操作',
-          reject: '暂不介入，忽略本轮',
-          data: { plan: plan.id, roundKey: spec.roundKey, tier: 4, kind: spec.kind, role: 'owner' },
-        },
-      };
-    };
-    const validateReassignTarget = (home: Topic, plan: Plan, memberId?: string): { targetTopic: Topic; memberId: string } => {
-      const work = plan.at ? topics.get(plan.at) : undefined;
-      const targetTopic = work && work.deletedAt === null && work.archivedAt === null ? work : home;
-      if (targetTopic.archivedAt !== null || targetTopic.deletedAt !== null) {
-        throw new HttpError(409, '目标主题已归档或不可用，无法改派');
-      }
-      const chosen = memberId?.trim();
-      const member = chosen ? members.get(chosen) : undefined;
-      if (!chosen || !member || member.kind !== 'agent' || !member.enabled || !members.canReceive(chosen) || !a2a.worksIn(targetTopic.id, chosen)) {
-        throw new HttpError(409, '所选成员当前已不可用或不在该主题中，请刷新或选择其他成员');
-      }
-      return { targetTopic, memberId: chosen };
-    };
-    const useActionAnswer = ({ message, answer }: Answered, reassignMemberId?: string): ConsumerOutcome => {
-      const card = actionCardPart(message);
-      const data = actionCardData(card);
-      if (!card || !data) return { outcome: { ok: false, text: '卡片数据无效' }, tell: false };
-      const located = ledger.get(data.plan);
-      const where = address.message(message.topicId, message.id);
-      if (!located) return { outcome: { ok: false, text: '规划已不存在' }, tell: false };
-      const { topic: home, plan } = located;
-
-      // Tier 1-3: member action card (strictly G1 / non-privileged options).
-      if (data.tier < 4) {
-        if (plan.state !== 'doing') {
-          return { outcome: { ok: false, text: '规划已不在进行中，无需处理' }, tell: false };
-        }
-        const picked = answer.picked?.[0];
-        if (answer.approved && picked === 'continue') {
-          const rs = actionIndex.roundState(plan.id, data.roundKey);
-          const count = Math.max(1, rs.continueCount);
-          return {
-            outcome: { ok: true, text: `已确认继续推进（本轮第 ${count}/${MAX_CONTINUE_EXTENSIONS} 次确认）` },
-            tell: false,
-          };
-        }
-        // Member picked "handoff" or rejected: clear wait if they are `waiting.on`, else escalate via card state.
-        if (isMemberWaiting(plan.waiting) && plan.waiting.on === answer.by) {
-          const already = plan.trail.some((s) => s.where === where && s.at === answer.at && s.by === answer.by && s.what === 'continued');
-          if (!already) {
-            const next: Plan = {
-              ...plan,
-              trail: [...plan.trail, {
-                at: answer.at, by: answer.by, what: 'continued', where,
-                why: answer.text?.trim() ? `交回负责人：${answer.text.trim()}` : '已交回负责人',
-              }],
-            };
-            delete next.waiting;
-            replace(home, plan, next);
-            wakeAssigneeOnReturn(next, answer.by, answer.text);
-          }
-          return { outcome: { ok: true, text: '已结束等待并交回负责人' }, tell: false };
-        }
-        return { outcome: { ok: true, text: '已提请上游介入处理' }, tell: false };
-      }
-
-      // Tier 4: owner intervention card.
-      const owner = planOwnerOf(plan);
-      if (answer.by !== owner) {
-        return { outcome: { ok: false, text: '仅规划归属人可操作此介入卡' }, tell: false };
-      }
-      const picked = answer.picked?.[0];
-      const text = answer.text?.trim();
-
-      if (data.kind === 'due') {
-        if (!answer.approved) {
-          return { outcome: { ok: true, text: '已忽略本次到期提醒' }, tell: false };
-        }
-        if (plan.state !== 'later') {
-          return { outcome: { ok: false, text: '规划状态已变化，无需再处理' }, tell: false };
-        }
-        if (picked === 'start') {
-          const next: Plan = { ...plan, trail: [...plan.trail] };
-          const { target, where: startWhere, woke } = launch(home, next, {}, {});
-          replace(home, plan, next);
-          if (target.id !== home.id) {
-            tell(home, {}, `${nameOf(answer.by)} 开始做规划${planLink(plan)}：在主题 ${link(target.title, startWhere ?? address.topic(target.id))}。`, startWhere);
-          }
-          return { outcome: { ok: true, text: `已开工交办至「${target.title}」${woke.length ? `（${woke.join('、')}）` : ''}` }, tell: false };
-        }
-        if (picked === 'clear-when') {
-          const next: Plan = { ...plan, trail: [...plan.trail] };
-          delete next.when;
-          replace(home, plan, next);
-          return { outcome: { ok: true, text: '已清空到期时间，规划保留为先不做' }, tell: false };
-        }
-        return { outcome: { ok: false, text: '请选择要执行的操作' }, tell: false };
-      }
-
-      if (data.kind === 'owner-wait') {
-        if (plan.state !== 'doing') {
-          return { outcome: { ok: false, text: '规划状态已变化，无需再处理' }, tell: false };
-        }
-        if (answer.approved) {
-          const already = plan.trail.some((s) => s.where === where && s.at === answer.at && s.by === answer.by && s.what === 'continued');
-          if (!already) {
-            const next: Plan = {
-              ...plan,
-              trail: [...plan.trail, {
-                at: answer.at, by: answer.by, what: 'continued', where,
-                why: text ? `机主答复并交回：${text}` : '机主已处理并交回负责人',
-              }],
-            };
-            delete next.waiting;
-            replace(home, plan, next);
-            wakeAssigneeOnReturn(next, answer.by, text);
-          }
-          return { outcome: { ok: true, text: '已答复并交回负责人继续推进' }, tell: false };
-        }
-        const already = plan.trail.some((s) => s.where === where && s.at === answer.at && s.by === answer.by && s.what === 'reopened');
-        if (!already) {
-          const next: Plan = {
-            ...plan,
-            state: 'later',
-            trail: [...plan.trail, { at: answer.at, by: answer.by, what: 'reopened', where, why: text || '机主暂缓，退回规划' }],
-          };
-          delete next.waiting;
-          delete next.at;
-          delete next.dispatch;
-          const scheduledAt = parseIsoTime(next.when);
-          if (scheduledAt !== undefined && scheduledAt <= answer.at) delete next.when;
-          replace(home, plan, next);
-        }
-        return { outcome: { ok: true, text: '已暂缓，退回规划（later）' }, tell: false };
-      }
-
-      // Blocked / owner-escalate intervention card.
-      if (!answer.approved) {
-        return { outcome: { ok: true, text: '已暂不介入，忽略本轮提醒' }, tell: false };
-      }
-      if (plan.state !== 'doing') {
-        return { outcome: { ok: false, text: '规划已不在进行中，无需介入' }, tell: false };
-      }
-      if (picked === 'reassign') {
-        let checked: { targetTopic: Topic; memberId: string };
-        try {
-          checked = validateReassignTarget(home, plan, reassignMemberId);
-        } catch (error) {
-          return { outcome: { ok: false, text: errorText(error) }, tell: false };
-        }
-        const previousAssignee = assigneeOf(plan);
-        const next: Plan = { ...plan, trail: [...plan.trail] };
-        const assignment = launch(home, next, {}, { topic: checked.targetTopic.id, member: checked.memberId });
-        replace(home, plan, next);
-        if (previousAssignee && plan.at && previousAssignee !== checked.memberId) {
-          const prevWhere = plan.trail.findLast((s) => s.what === 'started' && s.where)?.where;
-          const [prevTopic, prevMsgId] = prevWhere?.replace(/^chat-/, '').split('/') ?? [];
-          if (prevTopic === plan.at && prevMsgId) {
-            const failed = a2a.failedAttempt(plan.at, previousAssignee, prevMsgId);
-            if (failed) a2a.settleFailed(plan.at, previousAssignee, failed.id, [prevMsgId]);
-          }
-          if (a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
-            try {
-              quietly(() => a2a.send({
-                topicId: plan.at!, from: sender, targets: [previousAssignee], requireRecipient: true,
-                content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(checked.memberId)}继续跟进。${assignment.where ? link('新的交办', assignment.where) : ''}`,
-              }));
-            } catch (error) {
-              ctx.runtime.onError('plans reassignment notice ' + plan.id, error);
-            }
-          }
-        }
-        return { outcome: { ok: true, text: `已改派给 ${nameOf(checked.memberId)} 继续跟进` }, tell: false };
-      }
-      if (picked === 'reopen') {
-        const next: Plan = {
-          ...plan,
-          state: 'later',
-          trail: [...plan.trail, { at: answer.at, by: answer.by, what: 'reopened', where, why: text || '机主退回规划' }],
-        };
-        delete next.waiting;
-        delete next.at;
-        delete next.dispatch;
-        const scheduledAt = parseIsoTime(next.when);
-        if (scheduledAt !== undefined && scheduledAt <= answer.at) delete next.when;
-        replace(home, plan, next);
-        return { outcome: { ok: true, text: '已退回规划（later）' }, tell: false };
-      }
-      if (picked === 'done') {
-        if (hasConsoleTarget(plan.acceptance)) syncConsoleVersion(true);
-        const openAcc = unmet(plan.acceptance, running);
-        const note = openAcc.length ? `机主直接确认结项（放行 ${openAcc.length} 项未通过验收项）` : '机主直接标为做完';
-        const doneWhy = text ? `${text}；${note}` : note;
-        const next: Plan = {
-          ...plan,
-          state: 'done',
-          trail: [...plan.trail, { at: answer.at, by: answer.by, what: 'done', where, why: doneWhy }],
-        };
-        delete next.waiting;
-        replace(home, plan, next);
-        return { outcome: { ok: true, text: '已标为做完' }, tell: false };
-      }
-      if (picked === 'drop') {
-        const dropWhy = text || '机主放弃该规划';
-        const next: Plan = {
-          ...plan,
-          state: 'dropped',
-          trail: [...plan.trail, { at: answer.at, by: answer.by, what: 'dropped', where, why: dropWhy }],
-        };
-        delete next.waiting;
-        replace(home, plan, next);
-        return { outcome: { ok: true, text: '已放弃（dropped）' }, tell: false };
-      }
-      return { outcome: { ok: false, text: '请选择要执行的操作' }, tell: false };
-    };
-    const sendPlanActionCard = (home: Topic, plan: Plan, spec: PlanActionSpec, now: number): Message | undefined => {
-      const cards = ctx.when('cards');
-      if (!cards || !spec.place.topicId) return undefined;
-      const built = buildPlanActionCard(home, plan, spec, now);
-      return quietly(() => cards.send({
-        topicId: spec.place.topicId,
-        from: sender,
-        to: [spec.target],
-        card: built.card,
-        ...(spec.place.fromThread ? { fromThread: spec.place.fromThread } : {}),
-        ...(spec.place.visibility !== undefined ? { visibility: spec.place.visibility } : {}),
-        ...(built.allowAgentTarget ? { allowAgentTarget: true } : {}),
-      }));
-    };
-    let reading = Promise.resolve();
-    ctx.when('cards', (service) => service.onRefresh(async (message) => {
-      if (!fromPlans(message)) return;
-      const acc = acceptancePart(message);
-      if (acc) {
-        await reading;
-        syncConsoleVersion();
-        const cards = ctx.when('cards');
-        if (!cards) return;
-        if (acceptancePart(cards.get(message.id))?.state !== 'pending') return;
-        const located = cardPlan(acc);
-        if (located && acceptancePlace(located.plan) === address.message(message.topicId, message.id)) syncAcceptanceCard(located.topic, located.plan);
-        else cards.close(message.id, '这张卡已经不再对应当前验收', { reason: 'superseded' });
-        return;
-      }
-      const act = actionCardPart(message);
-      const data = actionCardData(act);
-      if (!act || !data) return;
-      const cards = ctx.when('cards');
-      if (!cards || actionCardPart(cards.get(message.id))?.state !== 'pending') return;
-      const located = ledger.get(data.plan);
-      if (!located || planArchived(topics, located.topic, located.plan)
-        || (data.kind === 'due' ? located.plan.state !== 'later' : located.plan.state !== 'doing')) {
-        cards.close(message.id, '这张卡已经不再对应当前规划状态', { reason: 'superseded' });
-        return;
-      }
-      if (data.tier === 4 && (data.kind === 'blocked' || data.kind === 'owner-escalate')) {
-        const read = planProgress(ctx, [located.plan], attentionMs, Date.now(), OWNER_ID, {
-          doneIds: ledger.doneIds(), actionIndex, isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, planOwnerOf(p)),
-        });
-        let spec: PlanActionSpec | undefined;
-        try { spec = read(located.plan, located.topic.id).actionCard; } finally { read.close(); }
-        if (!spec || spec.roundKey !== data.roundKey || spec.tier !== 4) {
-          cards.close(message.id, '规划状态已更新，当前无需在这张卡上处理', { reason: 'superseded' });
-          return;
-        }
-      }
-    }));
-    ctx.on('card.answering', ({ message, answer, accept, acceptInputs }) => {
-      if (!fromPlans(message)) return;
-      if (acceptancePart(message)) {
-        accept(useAcceptanceAnswer);
-        return;
-      }
-      const act = actionCardPart(message);
-      const data = actionCardData(act);
-      if (!act || !data) return;
-      if (answer.approved && answer.picked?.[0] === 'reassign' && acceptInputs) {
-        acceptInputs(ctx, (inputs) => {
-          const located = ledger.get(data.plan);
-          if (!located || located.plan.state !== 'doing') throw new HttpError(409, '规划状态已变化，无法改派');
-          const { memberId } = validateReassignTarget(located.topic, located.plan, inputs['reassign']?.['/member']);
-          return (answered) => useActionAnswer(answered, memberId);
-        });
-        return;
-      }
-      accept((answered) => useActionAnswer(answered));
-    });
     const cardBooks = new Set<string>();
     let cardsQueued = false, cardsStopped = false, versionsRead = false;
     const queueAcceptanceCards = (ids: Iterable<string>) => {
@@ -2345,71 +1873,37 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const seedExternalCheck = (planId: string, seq: number, delayMs: number) => {
       externalCheckSchedule.set(planId, { seq, nextAt: Date.now() + delayMs, failures: 0, inFlight: false });
     };
-    // When a non-plans card referenced by `plan.waiting.where` is answered, clear that handoff's wait and wake the assignee.
+    const clearWaitingForCard = (where: string, at: number, by: string, why: string, wakeText?: string, checkSince = false) => {
+      for (const { topic: home, plan } of ledger.openEntries()) {
+        if (plan.state !== 'doing' || !plan.waiting || plan.waiting.where !== where) continue;
+        if ((checkSince && at < plan.waiting.since) || planArchived(topics, home, plan)) continue;
+        const next: Plan = { ...plan, trail: [...plan.trail, { what: 'continued', at, by, where, why }] };
+        delete next.waiting;
+        replace(home, plan, next);
+        wakeAssigneeOnReturn(next, by, wakeText);
+      }
+    };
     ctx.on('message.changed', ({ message }) => {
       const card = message.parts.find((part): part is AcceptancePart => part.type === 'card' && part.kind !== ACCEPTANCE_CARD && part.kind !== ACTION_CARD);
       if (!card || card.state !== 'answered' || !card.answer) return;
-      const where = address.message(message.topicId, message.id);
-      for (const { topic: home, plan } of ledger.openEntries()) {
-        if (plan.state !== 'doing' || !plan.waiting) continue;
-        if (plan.waiting.where !== where) continue;
-        if (card.answer.at < plan.waiting.since) continue;
-        if (planArchived(topics, home, plan)) continue;
-        const next: Plan = {
-          ...plan,
-          trail: [...plan.trail, {
-            what: 'continued', at: card.answer.at, by: card.answer.by, where,
-            why: card.answer.text?.trim() ? `卡片已作答：${card.answer.text.trim()}` : '卡片已作答',
-          }],
-        };
-        delete next.waiting;
-        replace(home, plan, next);
-        wakeAssigneeOnReturn(next, card.answer.by, card.answer.text);
-      }
+      const text = card.answer.text?.trim();
+      clearWaitingForCard(address.message(message.topicId, message.id), card.answer.at, card.answer.by, text ? `卡片已作答：${text}` : '卡片已作答', card.answer.text, true);
     });
-    // When a non-plans card referenced by `plan.waiting.where` is closed (withdrawn/expired/target_unavailable), clear dangling wait.
     ctx.on('card.closed', ({ message, note, reason }) => {
       if (fromPlans(message)) return;
-      const where = address.message(message.topicId, message.id);
-      for (const { topic: home, plan } of ledger.openEntries()) {
-        if (plan.state !== 'doing' || !plan.waiting) continue;
-        if (plan.waiting.where !== where) continue;
-        if (planArchived(topics, home, plan)) continue;
-        const detail = note?.trim() || (reason ? `原因：${reason}` : '');
-        const why = detail ? `绑定的卡片已关闭（${detail}），交回负责人继续推进` : '绑定的卡片已关闭，交回负责人继续推进';
-        const next: Plan = {
-          ...plan,
-          trail: [...plan.trail, { what: 'continued', at: Date.now(), by: sender.id, where, why }],
-        };
-        delete next.waiting;
-        replace(home, plan, next);
-        wakeAssigneeOnReturn(next, sender.id, why);
-      }
+      const detail = note?.trim() || (reason ? `原因：${reason}` : '');
+      const why = detail ? `绑定的卡片已关闭（${detail}），交回负责人继续推进` : '绑定的卡片已关闭，交回负责人继续推进';
+      clearWaitingForCard(address.message(message.topicId, message.id), Date.now(), sender.id, why, why);
     });
-    op({
-      name: 'plans.set',
-      about: '改规划状态或元信息：waiting 声明等谁（on）或等外部条件（check：周期调用免审批只读操作并用条件求值，满足自动结项或唤醒，null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派负责成员，done 用原编号标完（where 指向验收回执），暂缓退回 later 并写原因（可填 when 定时开工，dispatch: null 清空自动安排），dropped 写原因放弃。',
-      input: object({
-        id: { type: 'string', description: '规划的编号（plan_…）' },
-        ...detailFields,
-        dispatch: { ...dispatchField, type: ['object', 'null'], description: '预设的执行安排；null 清除' },
-        waiting: waitingInput, acceptance: acceptanceInput, check: checkInput,
-        statement: { type: 'string', description: '临时验收声明的主题资源地址（tmp/ 下），空字符串清除' },
-        message: { type: 'string', description: '订正出处为现有消息编号' },
-        doc: { ...docField, type: ['object', 'null'], description: '订正文档出处；null 清除' },
-        state: { type: 'string', enum: Object.keys(LABEL) },
-        at: { type: 'string', description: '显式指定承接主题；改为 doing 时可省略并采用执行安排' },
-        member: { type: 'string', member: true, description: '给已在做的规划更换负责成员，按原编号重新交办' },
-        why: { type: 'string', description: '原因（标不做了时必填）' },
-        where: { type: 'string', description: '在哪定的（消息编号）；声明等待时仅在显式传入时绑定消息' },
-        title: { type: 'string' },
-        pinned: { type: 'boolean' },
-        topic: { type: 'string', description: '挪到这个主题里记着' },
-      }, ['id']),
-      output: planOutput, sdk: true,
-      http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
-      async run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null; waiting?: { on?: string; accept?: boolean; check?: ExternalCheckInput; why: string; until?: string } | null;
-        acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
+    type PlanSetArgs = Details & {
+      id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string;
+      title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch | null;
+      waiting?: { on?: string; accept?: boolean; check?: ExternalCheckInput; why: string; until?: string } | null;
+      acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null;
+      check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv };
+      statement?: string;
+    };
+    async function runPlanSet(args: PlanSetArgs, caller: Caller): Promise<View> {
         // Pre-validate and run initial probe for external condition waits before mutating state.
         let probedExternal: { spec: ExternalCheckSpec; why: string; until?: number } | undefined;
         if (args.waiting && args.waiting.check !== undefined) {
@@ -2718,7 +2212,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             const failed = a2a.failedAttempt(plan.at, previousAssignee, prevMsgId);
             if (failed) a2a.settleFailed(plan.at, previousAssignee, failed.id, [prevMsgId]);
           }
-          if (a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
+          const prevWork = topics.get(plan.at);
+          if (prevWork && prevWork.deletedAt === null && prevWork.archivedAt === null
+            && a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
             try {
               quietly(() => a2a.send({ topicId: plan.at!, from: sender, targets: [previousAssignee], requireRecipient: true,
                 content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(assigneeOf(next) ?? OWNER_ID)}继续跟进。${where ? link('新的交办', where) : ''}` }));
@@ -2738,7 +2234,30 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const result = view(target, next, undefined, who(caller));
         if (handedOffAcrossTopics) crossTopicHandoffs.add(result);
         return result;
-      },
+    }
+    op({
+      name: 'plans.set',
+      about: '改规划状态或元信息：waiting 声明等谁（on）或等外部条件（check：周期调用免审批只读操作并用条件求值，满足自动结项或唤醒，null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派负责成员，done 用原编号标完（where 指向验收回执），暂缓退回 later 并写原因（可填 when 定时开工，dispatch: null 清空自动安排），dropped 写原因放弃。',
+      input: object({
+        id: { type: 'string', description: '规划的编号（plan_…）' },
+        ...detailFields,
+        dispatch: { ...dispatchField, type: ['object', 'null'], description: '预设的执行安排；null 清除' },
+        waiting: waitingInput, acceptance: acceptanceInput, check: checkInput,
+        statement: { type: 'string', description: '临时验收声明的主题资源地址（tmp/ 下），空字符串清除' },
+        message: { type: 'string', description: '订正出处为现有消息编号' },
+        doc: { ...docField, type: ['object', 'null'], description: '订正文档出处；null 清除' },
+        state: { type: 'string', enum: Object.keys(LABEL) },
+        at: { type: 'string', description: '显式指定承接主题；改为 doing 时可省略并采用执行安排' },
+        member: { type: 'string', member: true, description: '给已在做的规划更换负责成员，按原编号重新交办' },
+        why: { type: 'string', description: '原因（标不做了时必填）' },
+        where: { type: 'string', description: '在哪定的（消息编号）；声明等待时仅在显式传入时绑定消息' },
+        title: { type: 'string' },
+        pinned: { type: 'boolean' },
+        topic: { type: 'string', description: '挪到这个主题里记着' },
+      }, ['id']),
+      output: planOutput, sdk: true,
+      http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
+      run: runPlanSet,
       text: (plan: View, args: { waiting?: { check?: unknown } | null }) => {
         const waitText = !plan.waiting ? ''
           : isExternalWaiting(plan.waiting)
@@ -2750,6 +2269,18 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${pathText(plan.topicId)}」里。${waitText}${handoffHint}`;
       },
     });
+    function runPlanStart(args: { id: string } & StartOptions, caller: Caller) {
+      let found = find(args.id);
+      if (hasConsoleTarget(found.plan.acceptance) && syncConsoleVersion()) found = find(args.id);
+      const { topic: home, plan } = found;
+      if (plan.state === 'doing') throw new Error(`已经在做了：在主题「${pathText(plan.at!)}」（${plan.at}）`);
+      if (plan.state !== 'later') throw new Error(`这条已经${LABEL[plan.state]}。要重新做，先用 plans.set 把 state 改回 later`);
+      const next = { ...plan, trail: [...plan.trail] };
+      const { target, created, where, woke } = launch(home, next, caller, args);
+      replace(home, plan, next);
+      if (target.id !== home.id) tell(home, caller, `${nameOf(who(caller))} 开始做规划${planLink(plan)}：在主题 ${link(target.title, where ?? address.topic(target.id))}。`, where);
+      return { ...view(home, next, undefined, who(caller)), woke, created };
+    }
     op({
       name: 'plans.start',
       about: '开始做一条记着的规划。默认按已存安排交办，没有安排则在归属主题下开子主题。可显式指定已有主题或新主题标题；只传 member 则在已选去向换接收成员。交办消息带任务、出处和收尾要求。',
@@ -2762,18 +2293,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }, ['id']),
       output: object({ ...planFields, woke: array(stringValue), created: { type: 'boolean' } }, [...requiredPlan, 'at', 'woke']), sdk: true,
       http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans', eager: true },
-      run(args: { id: string } & StartOptions, caller) {
-        let found = find(args.id);
-        if (hasConsoleTarget(found.plan.acceptance) && syncConsoleVersion()) found = find(args.id);
-        const { topic: home, plan } = found;
-        if (plan.state === 'doing') throw new Error(`已经在做了：在主题「${pathText(plan.at!)}」（${plan.at}）`);
-        if (plan.state !== 'later') throw new Error(`这条已经${LABEL[plan.state]}。要重新做，先用 plans.set 把 state 改回 later`);
-        const next = { ...plan, trail: [...plan.trail] };
-        const { target, created, where, woke } = launch(home, next, caller, args);
-        replace(home, plan, next);
-        if (target.id !== home.id) tell(home, caller, `${nameOf(who(caller))} 开始做规划${planLink(plan)}：在主题 ${link(target.title, where ?? address.topic(target.id))}。`, where);
-        return { ...view(home, next, undefined, who(caller)), woke, created };
-      },
+      run: runPlanStart,
       text: (plan: View & { woke: string[]; created?: boolean }, _args, caller) => {
         const handoffHint = caller.member && plan.at && plan.at !== caller.topicId && plan.woke.length > 0 ? CROSS_TOPIC_HANDOFF_HINT : '';
         if (plan.created) {
@@ -2783,6 +2303,275 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         return `开始了：「${plan.title}」（${plan.id}）在主题${placeText(plan)}里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。${handoffHint}`;
       },
+    });
+    const reassignCandidatesFor = (home: Topic, plan: Plan) => {
+      const work = plan.at ? topics.get(plan.at) : undefined;
+      const workActive = !!work && work.deletedAt === null && work.archivedAt === null;
+      const workTopicId = workActive ? work.id : home.id;
+      const currentAssignee = workActive ? assigneeOf(plan) : undefined;
+      return {
+        workTopicId,
+        candidates: members.list()
+          .filter((m) => m.kind === 'agent' && m.enabled && members.canReceive(m.id) && a2a.worksIn(workTopicId, m.id) && m.id !== currentAssignee)
+          .map((m) => ({ value: m.id, label: `${m.name} (@${m.handle})` })),
+      };
+    };
+    const validateReassignTarget = (home: Topic, plan: Plan, memberId?: string): { targetTopic: Topic; memberId: string } => {
+      const work = plan.at ? topics.get(plan.at) : undefined;
+      const workActive = !!work && work.deletedAt === null && work.archivedAt === null;
+      const targetTopic = workActive ? work : home;
+      if (targetTopic.archivedAt !== null || targetTopic.deletedAt !== null) throw new HttpError(409, tr('outcome.topicClosed'));
+      const chosen = memberId?.trim();
+      const member = chosen ? members.get(chosen) : undefined;
+      if (!chosen || !member || member.kind !== 'agent' || !member.enabled || !members.canReceive(chosen)
+        || !a2a.worksIn(targetTopic.id, chosen) || (workActive && chosen === assigneeOf(plan))) {
+        throw new HttpError(409, tr('outcome.memberStale'));
+      }
+      return { targetTopic, memberId: chosen };
+    };
+    const buildPlanActionCard = (home: Topic, plan: Plan, spec: PlanActionSpec, now: number): { card: NewCard; allowAgentTarget?: true } => {
+      const assignee = assigneeOf(plan), addr = planAddress(plan), plink = planLink(plan);
+      const tc = (key: string, args?: Record<string, unknown>) => tr(`card.${key}`, args);
+      const field = (labelKey: string, value?: string) => (value ? [{ label: tc(labelKey), value }] : []);
+      const opt = (id: string, labelKey: string, detailKey: string) => ({ id, label: tc(labelKey), detail: tc(detailKey) });
+      const data = {
+        plan: plan.id, roundKey: spec.roundKey, tier: spec.tier, kind: spec.kind, role: spec.role,
+        ...(spec.continueCount ? { continued: spec.continueCount } : {}),
+      };
+      if (spec.tier < 4) {
+        const isWaitTarget = spec.tier === 1 && isMemberWaiting(plan.waiting) && plan.waiting.on === spec.target;
+        const contextLines = actionContextLines(
+          ctx.runtime, plan, spec.target, spec.place, spec.why,
+          spec.includeRequestLink, spec.redactWaitWhy, actionIndex.cardIdsFor(plan.id),
+        );
+        const headline = spec.kind === 'nudge'
+          ? tc('headNudge', { link: plink, address: addr, why: spec.why })
+          : tc('headEscalate', {
+            link: plink, address: addr, handler: spec.handlerName ?? tr('unassigned'),
+            elapsed: spec.elapsed ?? '', skipNote: spec.skipNote ?? '', why: spec.why,
+          });
+        const continueNote = spec.continueCount ? tc('continueNote', { count: spec.continueCount, max: MAX_CONTINUE_EXTENSIONS }) : '';
+        return {
+          allowAgentTarget: true,
+          card: {
+            kind: ACTION_CARD,
+            title: tc(spec.kind === 'nudge' ? 'titleNudge' : 'titleEscalate', { title: plan.title }),
+            by: spec.by,
+            body: [headline + continueNote, contextLines.join('\n'), tc(isWaitTarget ? 'guideWait' : 'guideWork')].filter(Boolean).join('\n\n'),
+            items: [{
+              id: 'plan', title: plan.title,
+              fields: [
+                ...field('fieldPlan', plan.id), ...field('fieldAssignee', assignee ? nameOf(assignee) : undefined),
+                ...field('fieldHandler', spec.handlerName), ...field('fieldStalled', spec.elapsed),
+              ],
+            }],
+            options: [
+              opt('continue', 'optContinue', 'optContinueDetail'),
+              opt('handoff', isWaitTarget ? 'optReturn' : 'optEscalate', isWaitTarget ? 'optReturnDetail' : 'optEscalateDetail'),
+            ],
+            approve: tc('approveConfirm'),
+            reject: tc(isWaitTarget ? 'rejectReturn' : 'rejectEscalate'),
+            expiresAt: now + attentionMs,
+            data,
+          },
+        };
+      }
+      if (spec.kind === 'due') {
+        const when = plan.when ?? spec.why;
+        return {
+          card: {
+            kind: ACTION_CARD, title: tc('titleDue', { title: plan.title }), by: spec.by,
+            body: [tc('bodyDue', { link: plink, address: addr, when }), plan.description ? tc('bodyDueDesc', { desc: plan.description }) : ''].filter(Boolean).join('\n\n'),
+            items: [{ id: 'due', title: plan.title, fields: [...field('fieldPlan', plan.id), ...field('fieldWhen', when)] }],
+            options: [opt('start', 'optStart', 'optStartDetail'), opt('clear-when', 'optClearWhen', 'optClearWhenDetail')],
+            approve: tc('approveRun'), reject: tc('rejectDue'), data,
+          },
+        };
+      }
+      if (spec.kind === 'owner-wait') {
+        const waitLink = spec.includeRequestLink && plan.waiting?.where && availableMessage(plan.waiting.where, spec.target)
+          ? link(tc('openRequest'), plan.waiting.where) : '';
+        return {
+          card: {
+            kind: ACTION_CARD, title: tc('titleOwnerWait', { title: plan.title }), by: spec.by,
+            body: [tc('bodyOwnerWait', { link: plink, address: addr, elapsed: spec.elapsed ?? '', why: spec.why }), waitLink, tc('bodyOwnerWaitHint')].filter(Boolean).join('\n\n'),
+            items: [{
+              id: 'wait', title: spec.why,
+              fields: [...field('fieldPlan', plan.id), ...field('fieldAssignee', assignee ? nameOf(assignee) : undefined), ...field('fieldWaited', spec.elapsed)],
+            }],
+            approve: tc('approveOwnerReply'), reject: tc('rejectOwnerWait'), data,
+          },
+        };
+      }
+      const { candidates } = reassignCandidatesFor(home, plan);
+      return {
+        card: {
+          kind: ACTION_CARD,
+          title: tc(spec.kind === 'blocked' ? 'titleBlocked' : 'titleStalled', { title: plan.title }),
+          by: spec.by,
+          body: [
+            spec.kind === 'blocked'
+              ? tc('bodyBlocked', { link: plink, address: addr, why: spec.why })
+              : tc('bodyStalled', { link: plink, address: addr, elapsed: spec.elapsed ?? '', handler: spec.handlerName ?? tr('unassigned'), why: spec.why }),
+            !candidates.length ? tc('noCandidates') : '',
+          ].filter(Boolean).join('\n\n'),
+          options: [
+            ...(candidates.length ? [opt('reassign', 'optReassign', 'optReassignDetail')] : []),
+            opt('reopen', 'optReopen', 'optReopenDetail'),
+            opt('done', 'optDone', 'optDoneDetail'),
+            opt('drop', 'optDrop', 'optDropDetail'),
+          ],
+          items: [
+            {
+              id: 'plan', title: plan.title,
+              fields: [
+                ...field('fieldPlan', plan.id), ...field('fieldPrevAssignee', assignee ? nameOf(assignee) : undefined),
+                ...field('fieldBlocker', spec.handlerName), ...field('fieldDuration', spec.elapsed),
+              ],
+            },
+            ...(candidates.length ? [{
+              id: 'reassign', option: 'reassign', title: tc('reassignTitle'),
+              inputs: [{ path: '/member', label: tc('reassignLabel'), description: tc('reassignDesc'), required: true, secret: false, options: candidates }],
+            }] : []),
+          ],
+          approve: tc('approveRun'), reject: tc('rejectIgnore'), data,
+        },
+      };
+    };
+    const useActionAnswer = async ({ message, answer }: Answered, reassignMemberId?: string): Promise<ConsumerOutcome> => {
+      const card = actionCardPart(message), data = actionCardData(card);
+      const out = (ok: boolean, key: string, args?: Record<string, unknown>): ConsumerOutcome => ({ outcome: { ok, text: tr(`outcome.${key}`, args) }, tell: false });
+      if (!card || !data) return out(false, 'invalid');
+      const located = ledger.get(data.plan);
+      if (!located) return out(false, 'missing');
+      const { topic: home, plan } = located;
+      const where = address.message(message.topicId, message.id);
+      const picked = answer.picked?.[0], text = answer.text?.trim();
+      const actorCaller = (): Caller => {
+        if (answer.by === OWNER_ID) return {};
+        const member = members.get(answer.by);
+        return member ? { member, topicId: message.topicId } : {};
+      };
+
+      if (data.tier < 4) {
+        if (plan.state !== 'doing') return out(false, 'notDoing');
+        if (answer.approved && picked === 'continue') {
+          return out(true, 'continued', { count: Math.max(1, actionIndex.roundState(plan.id, data.roundKey).continueCount), max: MAX_CONTINUE_EXTENSIONS });
+        }
+        if (isMemberWaiting(plan.waiting) && plan.waiting.on === answer.by) {
+          try {
+            await runPlanSet({ id: plan.id, waiting: null, where: message.id, why: text ? tr('outcome.handoffWhy', { text }) : tr('outcome.handoffDefault') }, actorCaller());
+          } catch (error) {
+            return { outcome: { ok: false, text: errorText(error) }, tell: false };
+          }
+          return out(true, 'returned');
+        }
+        return out(true, plan.trail.some((s) => s.where === where && s.by === answer.by && s.what === 'continued') ? 'returned' : 'escalated');
+      }
+
+      if (answer.by !== planOwnerOf(plan)) return out(false, 'ownerOnly');
+      const caller = actorCaller();
+      try {
+        if (data.kind === 'due') {
+          if (!answer.approved) return out(true, 'dueIgnored');
+          if (plan.state !== 'later') return out(false, 'changed');
+          if (picked === 'start') {
+            const started = runPlanStart({ id: plan.id }, caller);
+            const topicTitle = topics.get(started.at!)?.title ?? started.at!;
+            return started.woke.length
+              ? out(true, 'startedWoke', { topic: topicTitle, woke: started.woke.join(tr('listSep')) })
+              : out(true, 'started', { topic: topicTitle });
+          }
+          if (picked === 'clear-when') { await runPlanSet({ id: plan.id, when: '' }, caller); return out(true, 'whenCleared'); }
+          return out(false, 'pickOne');
+        }
+        if (data.kind === 'owner-wait') {
+          if (plan.state !== 'doing') return out(false, 'changed');
+          if (answer.approved) {
+            if (plan.waiting) {
+              await runPlanSet({ id: plan.id, waiting: null, where: message.id, why: text ? tr('outcome.ownerReplyWhy', { text }) : tr('outcome.ownerReplyDefault') }, caller);
+            }
+            return out(true, 'ownerReplied');
+          }
+          await runPlanSet({ id: plan.id, state: 'later', where: message.id, why: text || tr('outcome.ownerDeferredWhy') }, caller);
+          return out(true, 'deferred');
+        }
+        if (!answer.approved) return out(true, 'ignored');
+        if (plan.state !== 'doing') return out(false, 'notDoing');
+        if (picked === 'reassign') {
+          const { targetTopic, memberId } = validateReassignTarget(home, plan, reassignMemberId);
+          await runPlanSet({
+            id: plan.id, member: memberId, ...(targetTopic.id !== plan.at ? { at: targetTopic.id } : {}),
+            where: message.id, ...(text ? { why: text } : {}),
+          }, caller);
+          return out(true, 'reassigned', { name: nameOf(memberId) });
+        }
+        if (picked === 'reopen') { await runPlanSet({ id: plan.id, state: 'later', where: message.id, why: text || tr('outcome.reopenDefault') }, caller); return out(true, 'reopened'); }
+        if (picked === 'done') { await runPlanSet({ id: plan.id, state: 'done', where: message.id, ...(text ? { why: text } : {}) }, caller); return out(true, 'done'); }
+        if (picked === 'drop') { await runPlanSet({ id: plan.id, state: 'dropped', where: message.id, why: text || tr('outcome.dropDefault') }, caller); return out(true, 'dropped'); }
+        return out(false, 'pickOne');
+      } catch (error) {
+        return { outcome: { ok: false, text: errorText(error) }, tell: false };
+      }
+    };
+    const sendPlanActionCard = (home: Topic, plan: Plan, spec: PlanActionSpec, now: number): Message | undefined => {
+      const cards = ctx.when('cards');
+      if (!cards || !spec.place.topicId) return undefined;
+      const built = buildPlanActionCard(home, plan, spec, now);
+      return quietly(() => cards.send({
+        topicId: spec.place.topicId, from: sender, to: [spec.target], card: built.card,
+        ...(spec.place.fromThread ? { fromThread: spec.place.fromThread } : {}),
+        ...(spec.place.visibility !== undefined ? { visibility: spec.place.visibility } : {}),
+        ...(built.allowAgentTarget ? { allowAgentTarget: true } : {}),
+      }));
+    };
+    let reading = Promise.resolve();
+    ctx.when('cards', (service) => service.onRefresh(async (message) => {
+      if (!fromPlans(message)) return;
+      const acc = acceptancePart(message);
+      if (acc) {
+        await reading;
+        syncConsoleVersion();
+        const cards = ctx.when('cards');
+        if (!cards || acceptancePart(cards.get(message.id))?.state !== 'pending') return;
+        const located = cardPlan(acc);
+        if (located && acceptancePlace(located.plan) === address.message(message.topicId, message.id)) syncAcceptanceCard(located.topic, located.plan);
+        else cards.close(message.id, '这张卡已经不再对应当前验收', { reason: 'superseded' });
+        return;
+      }
+      const data = actionCardData(actionCardPart(message));
+      const cards = ctx.when('cards');
+      if (!data || !cards || actionCardPart(cards.get(message.id))?.state !== 'pending') return;
+      const located = ledger.get(data.plan);
+      if (!located || planArchived(topics, located.topic, located.plan)
+        || (data.kind === 'due' ? located.plan.state !== 'later' : located.plan.state !== 'doing')) {
+        cards.close(message.id, tr('outcome.staleState'), { reason: 'superseded' });
+        return;
+      }
+      if (data.tier === 4 && (data.kind === 'blocked' || data.kind === 'owner-escalate')) {
+        const read = planProgress(ctx, [located.plan], attentionMs, Date.now(), OWNER_ID, {
+          doneIds: ledger.doneIds(), actionIndex, isOwnerAcceptance, hasPendingWaitCard: (p) => hasPendingWaitCard(p, planOwnerOf(p)),
+        });
+        let spec: PlanActionSpec | undefined;
+        try { spec = read(located.plan, located.topic.id).actionCard; } finally { read.close(); }
+        if (!spec || spec.roundKey !== data.roundKey || spec.tier !== 4) cards.close(message.id, tr('outcome.superseded'), { reason: 'superseded' });
+      }
+    }));
+    ctx.on('card.answering', ({ message, answer, accept, acceptInputs }) => {
+      if (!fromPlans(message)) return;
+      if (acceptancePart(message)) return accept(useAcceptanceAnswer);
+      const data = actionCardData(actionCardPart(message));
+      if (!data) return;
+      if (answer.approved && answer.picked?.[0] === 'reassign' && acceptInputs) {
+        acceptInputs(ctx, (inputs) => {
+          const located = ledger.get(data.plan);
+          if (!located || located.plan.state !== 'doing') throw new HttpError(409, tr('outcome.cannotReassign'));
+          const { memberId } = validateReassignTarget(located.topic, located.plan, inputs['reassign']?.['/member']);
+          return (answered) => useActionAnswer(answered, memberId);
+        });
+        return;
+      }
+      accept((answered) => useActionAnswer(answered));
     });
 
     const plansSessionHint = (lang: Lang) => (lang === 'en' ? [
@@ -3223,28 +3012,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 claimBlockedWait(home, plan, evidence, delivery);
                 return;
               }
-              const assignee = assigneeOf(plan);
-              const createdBy = plan.trail[0]?.by;
-              const safeWhy = delivery.redactWaitWhy ? i18n.render(ltext('plansAttention.privateWaitWhy')) : plan.waiting.why;
-              const by = (assignee && assignee !== on ? assignee : undefined)
-                ?? (createdBy && createdBy !== on ? createdBy : undefined)
-                ?? planOwnerOf(plan);
+              const assignee = assigneeOf(plan), createdBy = plan.trail[0]?.by;
+              const by = (assignee && assignee !== on ? assignee : undefined) ?? (createdBy && createdBy !== on ? createdBy : undefined) ?? planOwnerOf(plan);
               sendPlanActionCard(home, plan, {
-                tier: 1,
-                kind: 'nudge',
-                target: on,
-                by,
-                role: 'handler',
-                roundKey,
-                title: plan.title,
-                why: safeWhy,
-                elapsed: formatElapsed(Math.max(0, Date.now() - since)),
-                handlerName: nameOf(on),
-                isWaitNudge: true,
-                continueCount: rs.continueCount,
-                place: delivery.place,
-                includeRequestLink: delivery.includeRequestLink,
-                redactWaitWhy: delivery.redactWaitWhy,
+                tier: 1, kind: 'nudge', target: on, by, role: 'handler', roundKey, title: plan.title,
+                why: delivery.redactWaitWhy ? tr('privateWaitWhy') : plan.waiting.why,
+                elapsed: formatElapsed(Math.max(0, Date.now() - since), i18n.lang()), handlerName: nameOf(on),
+                isWaitNudge: true, continueCount: rs.continueCount, place: delivery.place,
+                includeRequestLink: delivery.includeRequestLink, redactWaitWhy: delivery.redactWaitWhy,
               }, Date.now());
               return;
             }
@@ -3288,23 +3063,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             ctx.runtime.onError('plans waiting return ' + plan.id, error);
           }
         }
-        const planOwner = planOwnerOf(plan);
-        const work = plan.at ? topics.get(plan.at) : undefined;
+        const planOwner = planOwnerOf(plan), work = plan.at ? topics.get(plan.at) : undefined;
         const topicId = work && work.deletedAt === null && work.archivedAt === null ? work.id : home.id;
         sendPlanActionCard(home, plan, {
-          tier: 4,
-          kind: 'owner-escalate',
-          target: planOwner,
-          by: planOwner,
-          role: 'owner',
-          roundKey,
-          title: plan.title,
-          why: `等 ${nameOf(on)} 已到期，但对方与原跟进人均不可投递（${plan.waiting.why}）`,
-          elapsed: formatElapsed(Math.max(0, Date.now() - since)),
-          handlerName: nameOf(on),
-          place: { topicId },
-          includeRequestLink: false,
-          redactWaitWhy: false,
+          tier: 4, kind: 'owner-escalate', target: planOwner, by: planOwner, role: 'owner', roundKey, title: plan.title,
+          why: tr('waitDueUndeliverable', { name: nameOf(on), why: plan.waiting.why }),
+          elapsed: formatElapsed(Math.max(0, Date.now() - since), i18n.lang()), handlerName: nameOf(on),
+          place: { topicId }, includeRequestLink: false, redactWaitWhy: false,
         }, Date.now());
       } finally {
         handlingWait.delete(planId);
@@ -3519,14 +3284,20 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         // Recover any answered action cards whose outcome was interrupted by a reload/restart.
         const cards = ctx.when('cards');
         if (!cards) return;
-        for (const message of messages.withPart({ type: 'card', state: 'answered' })) {
-          if (!fromPlans(message)) continue;
-          const card = actionCardPart(message);
-          if (!card?.answer || card.outcome || card.answer.filled) continue;
-          const result = useActionAnswer({ message, card, answer: card.answer });
-          const outcome = result && 'ok' in result ? result : result?.outcome;
-          if (outcome) cards.report(message.id, { outcome });
-        }
+        void (async () => {
+          for (const message of messages.withPart({ type: 'card', state: 'answered' })) {
+            if (!fromPlans(message)) continue;
+            const card = actionCardPart(message);
+            if (!card?.answer || card.outcome || card.answer.filled) continue;
+            try {
+              const result = await useActionAnswer({ message, card, answer: card.answer });
+              const outcome = result && 'ok' in result ? result : result?.outcome;
+              if (outcome) cards.report(message.id, { outcome });
+            } catch (error) {
+              ctx.runtime.onError('plans recover action card ' + message.id, error);
+            }
+          }
+        })();
       });
     }
     const hasSeparateCard = (plan: Plan): boolean => {
@@ -3551,7 +3322,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const desired = desiredByPlan.get(data.plan)?.spec;
         if (!desired || desired.roundKey !== data.roundKey || desired.tier !== data.tier || desired.kind !== data.kind) {
           try {
-            cards.close(msg.id, '规划状态已更新，当前无需在这张卡上处理', { reason: 'superseded' });
+            cards.close(msg.id, tr('outcome.superseded'), { reason: 'superseded' });
           } catch (error) {
             ctx.runtime.onError('plans close action card ' + msg.id, error);
           }

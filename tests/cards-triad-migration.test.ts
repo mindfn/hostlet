@@ -102,9 +102,11 @@ test('migrate-cards-triad backs up, backfills missing by/to deterministically, c
   ]), 'utf8');
 
   const plansFile = join(home, 'topics', topic.id, 'plans.json');
-  writeFileSync(plansFile, JSON.stringify([
-    { id: 'plan_legacy', title: '旧规划', from: {}, state: 'doing', at: topic.id, assignee: ann.id, reminder: 'chat-x/msg_1', reminderSeq: 1, trail: [{ at: 100, by: ann.id, what: 'noted' }] },
-  ]), 'utf8');
+  writeFileSync(plansFile, JSON.stringify({
+    items: [
+      { id: 'plan_legacy', title: '旧规划', from: {}, state: 'doing', at: topic.id, assignee: ann.id, reminder: 'chat-x/msg_1', reminderSeq: 1, trail: [{ at: 100, by: ann.id, what: 'noted' }] },
+    ],
+  }), 'utf8');
 
   // 1. Dry-run makes zero changes and creates no backup.
   const preview = await migrateCardsTriad({ homeDir: home, dryRun: true });
@@ -146,7 +148,7 @@ test('migrate-cards-triad backs up, backfills missing by/to deterministically, c
   // Verify notices and plans.json cleanup.
   const keptNotices = JSON.parse(readFileSync(noticesFile, 'utf8'));
   assert.deepEqual(keptNotices.map((n: { key: string }) => n.key), ['other.keep']);
-  const migratedPlans = JSON.parse(readFileSync(plansFile, 'utf8'));
+  const migratedPlans = JSON.parse(readFileSync(plansFile, 'utf8')).items;
   assert.equal('reminder' in migratedPlans[0], false);
   assert.equal('reminderSeq' in migratedPlans[0], false);
 
@@ -159,4 +161,88 @@ test('migrate-cards-triad backs up, backfills missing by/to deterministically, c
   // 4. Booting a real host on the migrated home reads the pending card cleanly in owner inbox.
   t = await testHost(home);
   assert.deepEqual(t.host.runtime.get('cards').pending().map((m) => m.id), [directCard.id]);
+});
+
+test('host startup automatically and idempotently backfills missing card.by/card.to and cleans legacy plans artifacts without manual script', async (ctx) => {
+  let t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const home = t.home;
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Auto Startup Backfill' });
+  const cards = t.host.runtime.get('cards');
+
+  const directCard = cards.send({
+    topicId: topic.id,
+    from: { kind: 'member', id: ann.id },
+    card: { kind: 'choice', title: '升级前未答卡片', options: [{ label: '选项甲' }] },
+  });
+  await t.close(true);
+
+  // Strip `by` and `to` from channel.jsonl & hostlet.db (with tell-appended Bob in message.to) + plant patrol.json & plans.item:* notice.
+  const channelFile = join(home, 'topics', topic.id, 'channel.jsonl');
+  const lines = readFileSync(channelFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const legacyLines = lines.map((row) => {
+    if (row.id !== directCard.id) return row;
+    const { by: _by, to: _to, ...rest } = row.parts[0];
+    return { ...row, to: ['owner', bob.id], parts: [rest] };
+  });
+  writeFileSync(channelFile, legacyLines.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+  const db = new DatabaseSync(join(home, 'hostlet.db'));
+  try {
+    registerMessageSearchText(db);
+    const directRow = legacyLines.findLast((r) => r.id === directCard.id)!;
+    db.prepare('UPDATE messages SET to_members = ?, parts = ? WHERE id = ?')
+      .run(JSON.stringify(directRow.to), JSON.stringify(directRow.parts), directCard.id);
+  } finally {
+    db.close();
+  }
+  const patrolFile = join(home, 'plugins', 'plans', 'patrol.json');
+  mkdirSync(join(home, 'plugins', 'plans'), { recursive: true });
+  writeFileSync(patrolFile, JSON.stringify({ version: 1, entries: {} }), 'utf8');
+  const noticesFile = join(home, 'plugins', 'notices', 'notices.json');
+  mkdirSync(join(home, 'plugins', 'notices'), { recursive: true });
+  writeFileSync(noticesFile, JSON.stringify([
+    { id: 'n1', key: 'plans.item:plan_old', text: '旧提醒', createdAt: 100 },
+    { id: 'n2', key: 'keep.me', text: '保留', createdAt: 100 },
+  ]), 'utf8');
+  const plansFile = join(home, 'topics', topic.id, 'plans.json');
+  writeFileSync(plansFile, JSON.stringify({
+    items: [
+      { id: 'plan_auto_legacy', title: '自动清理旧字段', from: {}, state: 'doing', at: topic.id, assignee: ann.id, reminder: 'chat-x/msg_1', reminderSeq: 2, trail: [{ at: 100, by: ann.id, what: 'noted' }] },
+    ],
+  }), 'utf8');
+
+  // Boot host WITHOUT running scripts/migrate-cards-triad.mjs!
+  t = await testHost(home);
+  const loaded = t.messages.get(directCard.id)!;
+  const part = loaded.parts[0]!;
+  assert.ok(part.type === 'card');
+  assert.equal(part.by, ann.id, 'startup backfill populates missing direct-agent card.by');
+  assert.deepEqual(part.to, ['owner'], 'startup backfill populates card.to strictly via isPerson (excluding Bob)');
+  assert.equal(existsSync(patrolFile), false, 'plans startup removes legacy patrol.json');
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'plans.item:plan_old'), false, 'plans startup removes legacy plans.item:* notice');
+  const cleanedPlan = JSON.parse(readFileSync(plansFile, 'utf8')).items[0];
+  assert.equal('reminder' in cleanedPlan, false, 'plans startup strips legacy reminder');
+  assert.equal('reminderSeq' in cleanedPlan, false, 'plans startup strips legacy reminderSeq');
+
+  // Owner inbox shows the legacy card and answering it via HTTP succeeds immediately (200 OK).
+  const pendingRes = await fetch(`${t.host.url}/api/cards`);
+  const pendingList = await pendingRes.json() as { id: string }[];
+  assert.deepEqual(pendingList.map((m) => m.id), [directCard.id]);
+
+  // Second restart before answering is strictly idempotent (zero extra channel lines appended).
+  const lineCountAfterFirstBoot = readFileSync(channelFile, 'utf8').trim().split('\n').length;
+  await t.close(true);
+  t = await testHost(home);
+  const lineCountAfterSecondBoot = readFileSync(channelFile, 'utf8').trim().split('\n').length;
+  assert.equal(lineCountAfterSecondBoot, lineCountAfterFirstBoot, 'second startup does not rewrite already-backfilled card');
+
+  const answerRes = await fetch(`${t.host.url}/api/cards/${directCard.id}/answer`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: t.host.url },
+    body: JSON.stringify({ rev: 0, picked: ['1'] }),
+  });
+  assert.equal(answerRes.status, 200, 'upgraded host answers backfilled legacy pending card cleanly');
 });
