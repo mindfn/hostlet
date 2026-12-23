@@ -17,6 +17,8 @@ const require = createRequire(import.meta.url);
 type Viewer = { attachment: string; res: ServerResponse };
 interface Pty {
   kill(signal?: string): void;
+  /** Lets go of what node-pty holds for this PTY. On Windows it keeps a worker thread and pipes after the program ends. */
+  destroy(): void;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   onData(listener: (data: string) => void): void;
@@ -82,6 +84,7 @@ function start(command: [string, ...string[]], cwd: string, env?: NodeJS.Process
   });
   pty.onExit(({ exitCode, signal }) => {
     session.closing = true;
+    pty.destroy();
     session.viewer?.res.end(line({ type: 'exit', code: exitCode, signal }));
     done.resolve({ code: exitCode, ...(signal !== undefined ? { signal } : {}), tail: terminalTail(session.output) });
   });
