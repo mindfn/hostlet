@@ -162,7 +162,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明全部 5 个能力组及其基数：`adapte
 3. **注册可撤销。** 插件注册的每样东西都绑在这个插件上，卸载时全部撤掉。包括：服务、事件监听、成员工具、接口路由、配置声明、适配器、定时任务、PDL 片段。
 4. **带类型的事件。** 三种分发方式：只观察、按序且可返回内容、可包装改写。
 
-运行时只有四类登记原语，不再有按名字串行收集返回值的 `ctx.hook` / `runtime.serial`：服务（`ctx.provide` / `ctx.get` / `ctx.when`）、能力组（`ctx.implement`）、生命周期 Hook（`ctx.phase` / `ctx.use`）和事件（`ctx.on`），外加启动原语 `ctx.onReady(fn)`。横向扩展点归各自的消费方服务：插件自带的 Skill 目录用 `ctx.when('skills', (s) => s.registerDir(dir))`，主题根记录用 `works.registerTopicRecords`，站内链接名称用 `console.registerLabels`，记忆栏目用 `memory.sources.register`（由当前启用的记忆实现提供，切换实现自动重绑），待答卡刷新用 `cards.onRefresh`，重启前的在跑工作用 `restart.registerBusy`、排队状态读 `restart.pending()`，上下文刻度用 `sessions.registerContextMark`，成员表单附加字段用核心 `instances.registerOptions`。注册方法经 `ctx.provide` 的 `view(caller)` 自动带上调用方插件名与标题，返回撤销函数，由 `ctx.when` 绑定在双方存续期内。凭据解析是多实现能力组 `key-provider`：实现带可选编号前缀 `prefix`，`instances.resolveKey(id)` 按前缀把编号交给唯一的归属实现，没有前缀的那一个（内置 `keys`）管其余编号；前缀重叠或出现第二个无前缀实现在登记时拒绝。`ctx.onReady(fn)` 在宿主启动收尾时并发执行且各自限时，插件回调失败按启动失败处理并由唯一能力组替补接手；宿主已启动后再登记的，若登记方正在热启动则等它启动完、服务发布后执行，否则立即执行。Clay (@claude)
+运行时只有四类登记原语，不再有按名字串行收集返回值的 `ctx.hook` / `runtime.serial`：服务（`ctx.provide` / `ctx.get` / `ctx.when`）、能力组（`ctx.implement`）、生命周期 Hook（`ctx.phase` / `ctx.use`）和事件（`ctx.on`），外加启动原语 `ctx.onReady(fn)`。横向扩展点归各自的消费方服务：插件自带的 Skill 目录用 `ctx.when('skills', (s) => s.registerDir(dir))`，主题根记录用 `works.registerTopicRecords`，站内链接名称用 `console.registerLabels`，记忆栏目用 `memory.sources.register`（由当前启用的记忆实现提供，切换实现自动重绑），待答卡刷新用 `cards.onRefresh`，重启前的在跑工作用 `restart.registerBusy`、排队状态读 `restart.pending()`，上下文刻度用 `sessions.registerContextMark`，成员表单附加字段用核心 `instances.registerOptions`，成员在回合外的在跑工作（`background` 的后台任务）用核心 `instances.registerWork`。注册方法经 `ctx.provide` 的 `view(caller)` 自动带上调用方插件名与标题，返回撤销函数，由 `ctx.when` 绑定在双方存续期内。凭据解析是多实现能力组 `key-provider`：实现带可选编号前缀 `prefix`，`instances.resolveKey(id)` 按前缀把编号交给唯一的归属实现，没有前缀的那一个（内置 `keys`）管其余编号；前缀重叠或出现第二个无前缀实现在登记时拒绝。`ctx.onReady(fn)` 在宿主启动收尾时并发执行且各自限时，插件回调失败按启动失败处理并由唯一能力组替补接手；宿主已启动后再登记的，若登记方正在热启动则等它启动完、服务发布后执行，否则立即执行。Clay (@claude)
 
 内置插件从 `hostlet/sdk` 引用宿主类型和工具，通过包名使用共享库。插件间通过服务、能力组、生命周期 Hook、操作和事件协作。控制台视图也可以调用其他插件公开的 HTTP 操作，并订阅其 SSE 事件。
 
@@ -778,6 +778,7 @@ manager.stop(scope, { force })
 成员可以知道自己在什么平台上、平台现在什么样、发生过什么，并在运行期调整自己的能力。
 
 - **查现状**：装了哪些插件、挂给我的有哪些工具、我的适配器有哪些能力、我的 session、当前主题的成员和状态。能力发现统一用 `topics.caps({ query })` 按名称、用途或静态 `labels` 查询，返回继承/覆写、插件阻断、`installed` 与现有启用/安装操作；目录中的未安装包也归为这一项查询，不进入 `memory_search`。新会话首轮仅在有已装未启用项时附一行 360 字内的短名索引，显示文字与查询先统一折叠空白，检索再按 Unicode NFKC 与大小写折叠匹配；超出折为「另有 N 项」并附在 NFKC 规范化后名称上截取的可命中前缀查找示例，完整启用示例能同时放入时才保留，否则由查询结果提供启用操作。调用未启用能力时，错误直接给出对应 `topics.cap_set` 或安装入口。默认不灌 Skill 正文、完整说明或工具 Schema。Umbra (@kimi)
+- **查自己在别处的事**：同一成员在各主题的会话互不知情，`host.status` 的 `work` 按主题列出它的在途事项。`turn` 是别的主题里在跑的回合，`jobs` 是它启动的或通知它的在跑后台任务，`waiting` 是还没处理的交办条数和最新一条，其中 `failed` 条上次处理失败或被停，重试后才会再投递。有回合或任务在跑的主题排在前面，已归档和已删除的主题不列。各项在读取时向 `a2a` 和经 `instances.registerWork` 登记的插件现取，不另存。结果会留在提问回合的轨迹里，所以仅部分成员可见的内容只给时间和地址，不带摘录。逐条明细查 `channel.state`，规划查 `plans.list`。Clay (@claude)
 - **查控制台**：现在有哪些页面、入口、动作，各来自哪个插件。这些就是已登记的 PDL 片段，宿主本来就有。
 - **查配置**：有哪些配置项、各自的说明和当前值。密钥除外。
 - **查日志**：日志是数据目录下的普通文件；宿主告诉它路径（操作 `host.status` 的 `paths`），它用自己的 shell 去 grep。控制台里人看到的失败也记在宿主日志里（`[console]`）。没有读日志的工具或接口。

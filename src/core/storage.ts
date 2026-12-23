@@ -9,6 +9,7 @@ import { cleanupPreview, fileVersion, measureEntry } from './disk-usage.ts';
 import { validateMigrationTarget, type Home, type PathValidationError } from './home.ts';
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
+import { memberWork, memberWorkOutput } from './member-work.ts';
 import { object, type Schema } from './ops.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
@@ -336,6 +337,7 @@ const hostStatusOutput = object({
     type: ['object', 'null'],
   },
   topic: topicOutput,
+  work: memberWorkOutput,
 }, ['paths', 'retention']);
 
 export function homePlugin(home: Home): Plugin {
@@ -396,7 +398,7 @@ export function homePlugin(home: Home): Plugin {
         settings: home.path('settings.json'), members: home.path('members.json'), prompts: home.path('prompts'),
       });
       ctx.effect(entry.op({
-        name: 'host.status', about: '宿主代码根目录和运行模式、数据、主题、暂存、缓存、日志和配置文件的路径（paths），以及当前的轮转和保留期限（retention）。成员调的还有它自己的配置、会话、实例、适配器能力和所在主题。',
+        name: 'host.status', about: '宿主代码根目录和运行模式、数据、主题、暂存、缓存、日志和配置文件的路径（paths），以及当前的轮转和保留期限（retention）。成员调的还有它自己的配置、会话、实例、适配器能力、所在主题，以及它在各主题的在途事项（work）：别的主题里在跑的回合、所有在跑的后台任务，和还没处理的交办条数与最新一条（failed 是上次处理失败、要重试才会再投递的）。',
         output: hostStatusOutput, sdk: true,
         http: ['GET', '/api/host/status'], agent: true,
         run(_args, { topicId, member }) {
@@ -409,6 +411,7 @@ export function homePlugin(home: Home): Plugin {
             you: { name: member.name, handle: `@${member.handle}`, adapter: member.adapter, options: member.options, session: instances.session(topicId, member.id) ?? null, instance: instance ?? null },
             yourAdapter: adapter ? { title: adapter.title, changesApply: adapter.applies, canAppendToRunningTurn: instance?.canAppend ?? null } : null,
             topic: topics.get(topicId),
+            work: memberWork(ctx, member.id, topicId),
             paths, retention,
           };
         },

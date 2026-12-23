@@ -24,7 +24,7 @@ import { errorText, log, newId } from './util.ts';
 import type { TurnKernel } from './a2a-kernel.ts';
 import type {
   A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
-  PreparedInput, PriorAttempt, QueuedRetry, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
+  PreparedInput, PriorAttempt, QueuedRetry, Receipt, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
   TurnContextInput, TurnKernelHooks, TurnRecord, Unread,
 } from './a2a-types.ts';
 import { createTurnContext, floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
@@ -342,8 +342,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const pending: A2A['pending'] = ({ topicId, memberId }) => {
     const columns = ['read_at IS NULL', topicId !== undefined && 'topic_id = ?', memberId !== undefined && 'member_id = ?'].filter(Boolean);
     const args = [topicId, memberId].filter((id): id is string => id !== undefined);
-    return db.prepare(`SELECT message_id AS messageId, member_id AS memberId FROM a2a_addressed
-      WHERE ${columns.join(' AND ')} ORDER BY seq`).all(...args) as Pick<Unread, 'messageId' | 'memberId'>[];
+    const rows = db.prepare(`SELECT topic_id AS topicId, message_id AS messageId, member_id AS memberId FROM a2a_addressed
+      WHERE ${columns.join(' AND ')} ORDER BY seq`).all(...args) as Omit<Receipt, 'failed'>[];
+    return rows.map((row) => (stalled.get(key(row.topicId, row.memberId))?.has(row.messageId) ? { ...row, failed: true } : row));
   };
   const waiting = (topicId: string, memberId: string) => pending({ topicId, memberId })
     .map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);

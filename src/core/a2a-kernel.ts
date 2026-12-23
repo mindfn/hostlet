@@ -1080,7 +1080,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const kernel = {
     ...a2aQueries,
-    live: (topicId: string) => [...running.values()].filter((t) => t.topicId === topicId).map(liveView),
+    live: (topicId?: string) => [...running.values()].filter((t) => topicId === undefined || t.topicId === topicId).map(liveView),
     liveSlot: (topicId: string, memberId: string) => running.get(key(topicId, memberId)),
     liveView,
     isBusy,

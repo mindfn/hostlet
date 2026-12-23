@@ -342,7 +342,8 @@ function routing(raw: string): Routing {
   return Array.isArray(value) ? { to: value } : value;
 }
 
-function referenceExcerpt(content: string): string {
+/** The first line of what a message says, as the short name of a link to it. Empty when that line names nothing. */
+export function referenceExcerpt(content: string): string {
   const [first = ''] = stripMentionMarks(content).trimStart().split(/\r?\n/, 1);
   if (/^(?:```|~~~|---\s*$)/.test(first)) return '';
   const text = searchLine(first.replace(/^(?:(?:#{1,6}|[-+*]|\d+[.)])\s+|>\s*)+/, '')

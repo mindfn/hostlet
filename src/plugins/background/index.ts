@@ -228,8 +228,38 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           : visibleMessage(topicId, thread) ? thread
             : visibleMessage(topicId, fromThread) ? fromThread
               : undefined;
+      const jobTarget = (job: JobMetadata & JobStart) =>
+        job.messageId ? (visibleMessage(job.topicId, job.messageId) ? job.messageId : undefined) : jobChatTarget(job);
+      const runningFor = (memberId: string) => [...jobs.values()].filter((job) => !job.stopped && (job.memberId === memberId || job.startedBy === memberId));
+      /** What a turn with this visibility may be told the job runs; undefined when it may not hear of it. */
+      const labelIn = (job: LiveJob, memberId: string, visibility?: Message['visibility']) => {
+        if (job.visibility !== undefined && !visibleInTurn(job.visibility, memberId, visibility)) return;
+        const originIds = [job.originMessageId, job.startedMessageId, job.replyTo, job.thread, job.fromThread].filter((id): id is string => !!id);
+        let resolvedOrigin = false;
+        for (const id of new Set([...originIds, ...(job.messageId ? [job.messageId] : [])])) {
+          const stored = messages.stored(id, { includeDeleted: true });
+          if (!stored) continue;
+          if (originIds.includes(id)) resolvedOrigin = true;
+          if (!visibleInTurn(stored.visibility, memberId, visibility)) return;
+        }
+        // If the originating turn/message vanished before visibility was persisted, omit the command text.
+        const primaryOrigin = job.originMessageId ?? job.startedMessageId;
+        const primaryKnown = !primaryOrigin || messages.stored(primaryOrigin, { includeDeleted: true }) !== undefined;
+        const originKnown = job.visibility !== undefined || (primaryKnown && (originIds.length === 0 || resolvedOrigin));
+        const command = job.command.replace(/\s+/g, ' ');
+        return originKnown ? ([...command].length > 80 ? `${[...command].slice(0, 80).join('')}…` : command) : '后台任务';
+      };
+      ctx.effect(ctx.get('instances').registerWork((memberId) => runningFor(memberId).map((job) => {
+        const label = labelIn(job, memberId);
+        const target = jobTarget(job);
+        return {
+          id: job.id, topicId: job.topicId, kind: job.service ? 'service' : job.watch ? 'watch' : 'command', startedAt: job.startedAt,
+          ...(label === undefined ? {} : { about: label }),
+          address: target ? address.message(job.topicId, target) : address.topic(job.topicId),
+        };
+      })));
       const runningView = ({ child, output: _output, stopped: _stopped, cancelReadiness: _cancel, timer: _timer, deadline: _deadline, ...record }: LiveJob) => {
-        const target = record.messageId ? visibleMessage(record.topicId, record.messageId) && record.messageId : jobChatTarget(record);
+        const target = jobTarget(record);
         return {
           ...record, status: isStarting(record) ? 'starting' : 'running', runningFor: `${Math.round((Date.now() - record.startedAt) / 1000)}s`,
           ...(child?.pid !== undefined ? { pid: child.pid } : {}),
@@ -243,26 +273,11 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         handle(topicCtx) {
           const { topicId, member, opening, visibility } = topicCtx;
           if (!opening || !member) return;
-          const lines = [...jobs.values()].filter((job) => job.topicId === topicId && !job.stopped && (job.memberId === member.id || job.startedBy === member.id))
+          const lines = runningFor(member.id).filter((job) => job.topicId === topicId)
             .flatMap((job) => {
-              if (job.visibility !== undefined && !visibleInTurn(job.visibility, member.id, visibility)) return [];
-              const originIds = [job.originMessageId, job.startedMessageId, job.replyTo, job.thread, job.fromThread].filter((id): id is string => !!id);
-              const target = job.messageId ? (visibleMessage(topicId, job.messageId) ? job.messageId : undefined) : jobChatTarget(job);
-              let resolvedOrigin = false;
-              for (const id of new Set([...originIds, ...(job.messageId ? [job.messageId] : [])])) {
-                const stored = messages.stored(id, { includeDeleted: true });
-                if (!stored) continue;
-                if (originIds.includes(id)) resolvedOrigin = true;
-                if (!visibleInTurn(stored.visibility, member.id, visibility)) return [];
-              }
-              // If the originating turn/message vanished before visibility was persisted, omit the command text.
-              const primaryOrigin = job.originMessageId ?? job.startedMessageId;
-              const primaryKnown = !primaryOrigin || messages.stored(primaryOrigin, { includeDeleted: true }) !== undefined;
-              const originKnown = job.visibility !== undefined || (primaryKnown && (originIds.length === 0 || resolvedOrigin));
-              const command = job.command.replace(/\s+/g, ' ');
-              const label = originKnown
-                ? ([...command].length > 80 ? `${[...command].slice(0, 80).join('')}…` : command)
-                : '后台任务';
+              const label = labelIn(job, member.id, visibility);
+              if (label === undefined) return [];
+              const target = jobTarget(job);
               const minutes = Math.max(1, Math.round((Date.now() - job.startedAt) / 60_000));
               return [`- ${label}（${job.id}，已跑 ${minutes} 分钟${job.memberId !== member.id ? `，通知 ${members.get(job.memberId)?.name ?? job.memberId}` : ''}）${target ? ` #${address.message(topicId, target)}` : ''}`];
             });
