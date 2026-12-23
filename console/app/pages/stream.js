@@ -245,8 +245,9 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
           text: tc(headOpen ? 'hl.chat.floorCollapse' : 'hl.chat.floorExpand', count) } : null
       };
     } else {
-      const alert = replies.some(function (reply) { return hlFloorNeedsOwner(t, reply); });
-      if (long || alert) entry.floor = { label: tc(headOpen ? 'hl.chat.floorCollapse' : 'hl.chat.floorExpand', count), open: headOpen, toggle: long && !filtering, alert: alert };
+      // Each reply for the person carries its own mark; only a floor long enough to fold also points to the first one from its head.
+      const alert = long && replies.some(function (reply) { return hlFloorNeedsOwner(t, reply); });
+      if (long) entry.floor = { label: tc(headOpen ? 'hl.chat.floorCollapse' : 'hl.chat.floorExpand', count), open: headOpen, toggle: !filtering, alert: alert };
     }
     for (const replyEntry of hlFloorPlanEntries(t, mid, replies, filtering, open)) {
       const gap = gaps.get(replyEntry.mid);

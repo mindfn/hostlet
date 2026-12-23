@@ -664,7 +664,7 @@ manager.stop(scope, { force })
 
 `channel.state.queuedRetries` 返回调用者可见的排队项。其 `waitingOnTurnId` 指向该成员当前可见的在跑回合。当前没有可见的在跑回合时，此字段为 `null`。
 
-`channel.state.stalled` 列出最近一次投递以失败或取消结束、仍未结清的定向消息，每项为 `{ messageId, memberId, state, replyId? }`。这些消息等重试，不等投递，所以不进 `unread`。A2A 在回合结清时记下终态和那一轮的回复编号，宿主启动时从 `a2a_turns` 重建；重投、重试、立即读或交回（如卡片作答）后清除。只返回调用者可见的消息，那一轮的回复不可见时省略 `replyId`。机主视角的同一份列表随 `channel.stalled` 按主题推送。Clay (@claude)
+`channel.state.stalled` 列出最近一次投递以失败或取消结束、仍未结清的定向消息，每项为 `{ messageId, memberId, state, replyId? }`。这些消息等重试，不等投递，所以不进 `unread`。A2A 在回合结清时记下终态和那一轮的回复编号，宿主启动时从 `a2a_turns` 重建；重投、重试、立即读或交回（如卡片作答）后清除。只返回调用者可见的消息，那一轮的回复不可见或已删除时省略 `replyId`。机主视角的同一份列表随 `channel.stalled` 按主题推送。Clay (@claude)
 
 启动时，宿主把停机时仍在运行的回合记为 `interrupted`，在原回复显示失败原因。恢复沿用回复已保存的段落、步骤和原输入编号。异常退出可能丢失尚未达到保存边界的输出。客户端加载后，符合条件的回合经同一重试路径恢复。计划重启插件为被强制打断的回合提供重启回执，作为这次恢复的提示。人可以手动重试已取消的回合。
 

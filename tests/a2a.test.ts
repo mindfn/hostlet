@@ -912,6 +912,51 @@ test('a delivery whose attempt failed is stalled, not unread, through a restart 
   await second.close();
 });
 
+test('stalled deliveries are reported as each viewer may see them, and read now clears them before any turn starts', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topicId = t.topics.create({ title: 'stalled views' }).id;
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const pushed: unknown[][] = [];
+  const off = t.watchPush('channel.stalled', (data) => {
+    const { scope, items } = data as { scope: string; items: unknown[] };
+    if (scope === topicId) pushed.push(items);
+  });
+  const seenBy = async (member: typeof bob) => (await t.host.runtime.get('entry').invoke('channel.state', { id: topicId },
+    { member, topicId }) as { stalled: unknown[] }).stalled;
+
+  // A canceled attempt waits for a retry just as a failed one does.
+  const slow = t.a2a.send({ topicId, from: owner, content: '@ann slow\n!slow 5000', targets: [ann.id] }).message;
+  await until(() => t.a2a.live(topicId).length === 1, 'the turn to start');
+  await t.a2a.stop(topicId, ann.id);
+  await until(() => t.a2a.turns(topicId)[0]?.status === 'canceled', 'the turn to be canceled');
+  const canceled = { messageId: slow.id, memberId: ann.id, state: 'canceled', replyId: t.a2a.turns(topicId)[0]!.replyId };
+  assert.deepEqual(t.a2a.stalled(topicId), [canceled]);
+
+  // A message the viewer may not see is not reported at all; a reply it may not see is left out of the item.
+  const secret = t.a2a.send({ topicId, from: owner, content: '@ann private\n!fail', targets: [ann.id], visibility: [ann.id, 'owner'] }).message;
+  await until(() => t.a2a.turns(topicId)[0]?.status === 'failed', 'the private turn to fail');
+  const failedReply = t.a2a.turns(topicId)[0]!.replyId;
+  const failed = { messageId: secret.id, memberId: ann.id, state: 'failed', replyId: failedReply };
+  assert.deepEqual(await seenBy(bob), [canceled], 'Bob is not told about the private message');
+  const ownerView = async () => await (await fetch(`${t.host.url}/api/topics/${topicId}/state`)).json() as { stalled: unknown[] };
+  assert.deepEqual((await ownerView()).stalled, [canceled, failed]);
+  t.messages.remove(failedReply, 'owner');
+  assert.deepEqual((await ownerView()).stalled, [canceled, { messageId: secret.id, memberId: ann.id, state: 'failed' }],
+    'with its reply deleted, the item stays but has nowhere to open');
+
+  // Read now settles the stalled items into the next turn; the console hears it even while no turn can start.
+  await until(() => pushed.at(-1)?.length === 2, 'both stalled items to be pushed');
+  t.a2a.hold(true);
+  await t.a2a.readNow(topicId, ann.id);
+  assert.deepEqual(t.a2a.stalled(topicId), []);
+  await until(() => pushed.at(-1)?.length === 0, 'the cleared list to be pushed');
+  assert.equal(t.a2a.live(topicId).length, 0, 'no turn has started yet');
+  off();
+  await t.close();
+});
+
 test('read now and retry refuse members no longer on the topic list', async () => {
   const t = await testHost();
   const { a, b, topic, idle } = setup(t);

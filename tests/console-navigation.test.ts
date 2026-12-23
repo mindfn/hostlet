@@ -8578,13 +8578,17 @@ test('both views draw delivery marks from one judgement: stalled attempts, items
   run("delete HL.topic.live.now; push('channel.stalled', [])");
   assert.equal(run("state('asked')"), '["read","read"]');
 
-  // What waits for the person carries the same row mark in both views; the floor head also sums it up.
+  // What waits for the person carries the same row mark in both views. A short floor shows every reply, so its head
+  // says nothing more; a floor long enough to fold also points to it from the head.
   assert.equal(run("needs('ping')"), '[false,false]');
   run("push('channel.unread', [{ messageId: 'ping', memberId: 'owner', from: helper }])");
   assert.equal(run("needs('ping')"), '[true,true]');
   assert.equal(run("needs('asked')"), '[false,false]');
-  assert.equal(run("views(items => !!item(items, 'asked').floor?.alert)"), '[true,false]');
-  run("push('channel.unread', [])");
+  assert.equal(run("views(items => !!item(items, 'asked').floor?.alert)"), '[false,false]');
+  run(`HL.topic.openFloors = new Set();
+    HLP.config = { groups: [{ scope: 'settings', fields: [{ key: 'chat.floorFoldAt', value: 1 }, { key: 'chat.floorTail', value: 0 }] }] }`);
+  assert.equal(run("views(items => [!!item(items, 'asked').floor?.alert, !!item(items, 'ping')?.needsYou].join())"), '["true,true","false,true"]');
+  run("HLP.config = { groups: [] }; push('channel.unread', [])");
   assert.equal(run("needs('ping')"), '[false,false]');
 
   // A pending card waits for the person even when it was read. Answered, it goes back to its asker the same way.
@@ -8599,6 +8603,61 @@ test('both views draw delivery marks from one judgement: stalled attempts, items
   assert.equal(run("state('card')"), '["read,working>back","read,working>back"]');
   run("delete HL.topic.live.back; emit('message.reads', { topicId: 'here', receipts: { card: { helper: { replyId: 'back', state: 'answered' } } } })");
   assert.equal(run("state('card')"), '["read,answered>back","read,answered>back"]');
+});
+
+test('an earlier page brings its delivery marks along in both views, and a deleted failed reply leaves no dead link', async () => {
+  const run = consoleTrajectory();
+  listenForTurnEvents(run);
+  run(`
+    const helper = { kind: 'member', id: 'helper' };
+    const msg = (id, seq, fields) => ({ id, topicId: 'here', seq, createdAt: seq, from: { kind: 'member', id: 'owner' }, to: [], content: id, parts: [], ...fields });
+    const page = [
+      msg('oldAsk', 1, { to: ['helper'] }),
+      msg('oldFail', 2, { from: helper, replyTo: 'oldAsk', thread: 'oldAsk', status: 'failed', terminal: { status: 'failed', reason: '断了' } }),
+      msg('oldPing', 3, { from: helper, to: ['owner'] }),
+    ];
+    HL.topic.messages = [msg('recent', 60)];
+    HL.topic.turns = {};
+    HL.topic.more = true;
+    HL.topic.before = 60;
+    // The host's delivery facts cover the whole topic, the earlier page included.
+    HL.topic.unread = [{ messageId: 'oldPing', memberId: 'owner', from: helper }];
+    HL.topic.stalled = [{ messageId: 'oldAsk', memberId: 'helper', state: 'failed', replyId: 'oldFail' }];
+    hlFetch = async (_method, path) => path.includes('/messages?') ? page : [];
+    const views = fn => JSON.stringify(['floors', 'timeline'].map(view => {
+      HL.topic.chatView = view; hlStreamMarkDirty(); hlStreamSync(HL.topic);
+      return fn(chat().items);
+    }));
+    const item = (items, mid) => items.find(x => x.mid === mid);
+    const state = mid => views(items => (item(items, mid).delivery || []).map(d => d.state + (d.open ? '>' + d.open.args.mid : '')).join());
+  `);
+  assert.equal(run("views(items => !!item(items, 'oldAsk'))"), '[false,false]');
+  await run('hlEarlier()');
+  assert.equal(run("state('oldAsk')"), '["failed>oldFail","failed>oldFail"]');
+  assert.equal(run("views(items => !!item(items, 'oldPing').needsYou)"), '[true,true]');
+  // Deleting the failed reply keeps the item stalled but drops the jump, including from a late snapshot or push.
+  run("emit('message.deleted', { id: 'oldFail', topicId: 'here' })");
+  assert.equal(run("state('oldAsk')"), '["failed","failed"]');
+  run("emit('channel.stalled', { op: 'replace', scope: 'here', items: [{ messageId: 'oldAsk', memberId: 'helper', state: 'failed', replyId: 'oldFail' }] })");
+  assert.equal(run("state('oldAsk')"), '["failed","failed"]');
+  assert.equal(run("JSON.stringify(HL.topic.stalled)"), JSON.stringify([{ messageId: 'oldAsk', memberId: 'helper', state: 'failed' }]));
+});
+
+test('a message head draws its own mark and its floor controls in one row, the floor pointing at the replies', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`const below = model => pvBlocks(pdl.nodes['chat.node/peer'].below, model, model);`);
+  const rows = (model: object) => {
+    const html = nav.run(`below(${JSON.stringify(model)})`) as string;
+    return { bars: html.match(/class="toolbar"/g)?.length ?? 0, html };
+  };
+  const both = rows({ mid: 'h', needsYou: true, floor: { label: '3 条回复 · 展开', open: false, toggle: true, alert: true } });
+  assert.equal(both.bars, 1, 'the head mark and the floor alert share a row');
+  assert.match(both.html, /需要你处理[\s\S]*3 条回复 · 展开[\s\S]*楼内有找你的/);
+  assert.equal(rows({ mid: 'h', floor: { label: '3 条回复 · 展开', open: false, toggle: true, alert: false } }).bars, 1);
+  assert.doesNotMatch(rows({ mid: 'h', floor: { label: '3 条回复 · 展开', open: false, toggle: true, alert: false } }).html, /需要你处理/);
+  assert.equal(rows({ mid: 'h' }).html, '', 'nothing to say draws no row');
 });
 
 test('the composer pill and the floor head count the same replies, including earlier ones the page did not send', () => {
@@ -12174,7 +12233,8 @@ test('a floor folds from three replies by default, keeps two, and always shows w
   assert.ok(items.includes('r5'), 'the newest reply is not folded away');
   nav.run("A.hlReply({ mid: 'r2' }); HL.topic.text = '继续写'; A.hlReply({ mid: 'r5' })");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify([HU.floor.thread, HU.floor.mid, HL.topic.text])')), ['m1', 'r5', '继续写'], 'replying to another message in the same floor updates replyTo while keeping the channel draft');
-  // A single-reply floor whose only reply is waiting for the owner or streaming cannot hide anything, so it offers no no-op fold button.
+  // A single-reply floor whose only reply is waiting for the owner or streaming cannot hide anything, so it offers no no-op fold button;
+  // the reply says it waits for the owner on its own row, and the head does not repeat it.
   nav.run(`
     HLP.config = { groups: [{ scope: 'settings', fields: [
       { key: 'chat.floorFoldAt', value: 1 },
@@ -12189,8 +12249,8 @@ test('a floor folds from three replies by default, keeps two, and always shows w
     hlStreamMarkDirty();
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['m1', 'r1']);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
-    { label: '1 条回复 · 收起', open: true, toggle: false, alert: true });
+  assert.equal(nav.run('VM.hlStream().items[0].floor'), undefined);
+  assert.equal(nav.run('VM.hlStream().items[1].needsYou'), true);
 });
 
 test('a long floor loads one older slice at a time without changing the main list cursor', async () => {

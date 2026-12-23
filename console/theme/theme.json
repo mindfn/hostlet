@@ -1261,6 +1261,7 @@
      "floorExpand": "{0} · 展开",
      "floorCollapse": "{0} · 收起",
      "floorNeedsYou": "需要你处理",
+     "floorRepliesNeedYou": "楼内有找你的",
      "floorOmit": "省略 {0} 条",
      "deletedFloor": "这条消息已删除",
      "viewSaved": "已保存为主题默认视图",
@@ -2767,6 +2768,7 @@
      "floorExpand": "{0} · Expand",
      "floorCollapse": "{0} · Collapse",
      "floorNeedsYou": "Needs you",
+     "floorRepliesNeedYou": "Replies need you",
      "floorOmit": "{0} omitted",
      "deletedFloor": "This message was deleted",
      "viewSaved": "Saved as topic default view",
@@ -7893,19 +7895,13 @@
     "below": [
      {
       "type": "toolbar",
-      "when": "@needsYou",
       "items": [
        {
         "type": "chip",
         "icon": "at",
-        "label": "t:hl.chat.floorNeedsYou"
-       }
-      ]
-     },
-     {
-      "type": "toolbar",
-      "when": "@floor",
-      "items": [
+        "label": "t:hl.chat.floorNeedsYou",
+        "when": "@needsYou"
+       },
        {
         "type": "button",
         "variant": "meta",
@@ -7921,7 +7917,7 @@
         "type": "button",
         "variant": "meta",
         "icon": "at",
-        "label": "t:hl.chat.floorNeedsYou",
+        "label": "t:hl.chat.floorRepliesNeedYou",
         "act": "hlFloorOpen",
         "when": "@floor.alert",
         "args": {
