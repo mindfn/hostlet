@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { removePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { Phase } from '../sdk/hooks.ts';
@@ -81,6 +81,10 @@ export interface DescribedTopicRef {
 const refPath = (path: string) => isAbsolute(path.trim()) ? resolve(path.trim()) : path.trim();
 export const refKey = (ref: TopicRefInput) => isDirRef(ref) ? `dir:${refPath(ref.path)}` : `topic:${ref.topicId.trim()}`;
 const directoryAvailable = (path: string) => existsSync(path) && statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+const withinDir = (base: string, target: string) => {
+  const rel = relative(base, target);
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
+};
 
 function checkDirectory(path: string): void {
   if (!isAbsolute(path)) throw new Error('要写目录的完整路径');
@@ -408,8 +412,15 @@ export function topicsPlugin(home: Home): Plugin {
       );`);
       const root = home.topicsDir;
       const realRoot = realpathSync(root);
+      const nativeRoot = realpathSync.native(root);
       const logFile = join(root, 'tree-log.jsonl');
       const dirOf = (id: string) => join(root, id);
+      const isOwnTopicDir = (id: string, path: string) => {
+        const own = dirOf(id);
+        if (withinDir(own, path)) return true;
+        const realOwn = existsSync(own) ? realpathSync.native(own) : join(nativeRoot, id);
+        return withinDir(realOwn, realpathSync.native(path));
+      };
       const summaryFile = (id: string) => join(dirOf(id), 'summary.md');
       const writeSummary = (id: string, text: string) => writeFileSync(summaryFile(id), `${text.trim()}\n`);
       const all = new Map<string, Topic>();
@@ -606,6 +617,7 @@ export function topicsPlugin(home: Home): Plugin {
           if (isDirRef(ref)) {
             const path = refPath(ref.path);
             checkDirectory(path);
+            if (isOwnTopicDir(id, path)) throw new Error('不能引用本主题自己的目录，主题目录和 tmp 已默认包含在当前主题内');
             const old = ref.refId ? edits.get(ref.refId) : keptDirs.get(key);
             // A directory keeps its number in this topic when it is removed and added again, so earlier res:ref links still open.
             const derived = `ref_${createHash('sha256').update(`${id}\0${path}`).digest('hex').slice(0, 16)}`;

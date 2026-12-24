@@ -46,7 +46,7 @@ test('works pushes the overview, roots and folder listings a console read, only 
   assert.equal(last('works', other.id), undefined);
 
   // A directory reference added: the roots of that topic come pushed.
-  const project = join(dir, 'artifacts', 'drafts', 'project');
+  const project = join(t.home, 'project');
   mkdirSync(project);
   writeFileSync(join(project, 'a.txt'), 'a');
   t.topics.update(here.id, { refs: [{ path: project }] });

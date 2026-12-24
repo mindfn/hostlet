@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { topicText } from 'hostlet/sdk';
@@ -510,12 +510,64 @@ test('directories and topic targets use the same validation for create, replace,
   }
   assert.match((await request('PATCH', at, { topicRefs: [source.id] }))[1] as string, /不能引用主题自身/);
   assert.match((await request('POST', `${at}/refs`, { topicId: source.id }))[1] as string, /不能引用主题自身/);
+  const ownSub = join(source.dir, 'tmp', 'wt-self');
+  mkdirSync(ownSub, { recursive: true });
+  const linkToOwn = join(t.home, 'link-to-own-tmp');
+  symlinkSync(ownSub, linkToOwn, process.platform === 'win32' ? 'junction' : 'dir');
+  const external = join(t.home, 'external-repo');
+  mkdirSync(external, { recursive: true });
+  const added = await request('POST', `${at}/refs`, { path: external });
+  assert.equal(added[0], 200);
+  const refId = (t.topics.get(source.id)!.refs[0] as { refId: string }).refId;
+  for (const ownPath of [source.dir, join(source.dir, 'tmp'), ownSub, linkToOwn]) {
+    for (const [method, url, body] of [
+      ['PATCH', at, { refs: [ownPath] }],
+      ['POST', `${at}/refs`, { path: ownPath }],
+      ['PATCH', `${at}/refs/${refId}`, { path: ownPath }],
+    ] as const) {
+      const rejected = await request(method, url, body);
+      assert.equal(rejected[0], 400);
+      assert.match(rejected[1] as string, /不能引用本主题自己的目录/);
+    }
+  }
+  const siblingPrefix = join(t.home, 'topics', `${source.id}_sibling`);
+  mkdirSync(siblingPrefix, { recursive: true });
+  assert.equal((await request('POST', `${at}/refs`, { path: siblingPrefix }))[0], 200);
+  assert.equal((await request('POST', `${at}/refs/remove`, { path: siblingPrefix }))[0], 200);
+  assert.equal((await request('POST', `${at}/refs/remove`, { path: external }))[0], 200);
   for (const suffix of ['/refs', '/refs/remove']) {
     assert.equal((await request('POST', at + suffix, {}))[0], 400);
     assert.equal((await request('POST', at + suffix, { path: t.home, topicId: gone.id }))[0], 400);
   }
   assert.deepEqual(source.refs, []);
   await t.close();
+});
+
+test('legacy self-directory refs already on disk can still be removed without blocking', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: '存量清理' });
+  const ownWorktree = join(topic.dir, 'tmp', 'wt-legacy');
+  const external = join(t.home, 'ext-project');
+  mkdirSync(ownWorktree, { recursive: true });
+  mkdirSync(external, { recursive: true });
+  const topicFile = join(topic.dir, 'topic.json');
+  const raw = JSON.parse(readFileSync(topicFile, 'utf8')) as { refs: unknown[] };
+  raw.refs = [
+    { refId: 'ref_legacy_self', path: ownWorktree },
+    { refId: 'ref_legacy_ext', path: external },
+  ];
+  writeFileSync(topicFile, `${JSON.stringify(raw, null, 2)}\n`);
+  await t.close(true);
+
+  const restarted = await testHost(t.home);
+  const res = await fetch(`${restarted.host.url}/api/topics/${topic.id}/refs/remove`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: ownWorktree }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(restarted.topics.get(topic.id)!.refs, [{ refId: 'ref_legacy_ext', path: external }]);
+  await restarted.close();
 });
 
 test('an existing member instance receives linked summary changes on its next turn', async () => {
