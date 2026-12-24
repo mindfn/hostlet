@@ -356,10 +356,10 @@ function makeTray() {
   tray = new Tray(icon);
   tray.setToolTip('Hostlet');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: zh ? '打开 Hostlet' : 'Open Hostlet', click: openConsole },
-    { label: zh ? '重启 Hostlet' : 'Restart Hostlet', click: requestRestart },
+    { label: zh ? '打开' : 'Open', click: openConsole },
+    { label: zh ? '重启' : 'Restart', click: requestRestart },
     { type: 'separator' },
-    { label: zh ? '退出 Hostlet' : 'Quit Hostlet', click: () => app.quit() },
+    { label: zh ? '退出' : 'Quit', click: () => app.quit() },
   ]));
   tray.on('click', openConsole);
 }
