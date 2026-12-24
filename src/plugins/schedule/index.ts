@@ -210,7 +210,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ...task,
           running: busy(task.id),
           rule: describe(task.when),
-          ...(task.notify ? { notifySummary: describeCondition(task.notify.when) } : {}),
+          ...(task.notify?.when ? { notifySummary: describeCondition(task.notify.when) } : {}),
           ...(last ? { last: runView(last) } : {}),
         };
       };
@@ -533,15 +533,16 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             result = single;
           }
           if (task.notify) {
-            const matched = evaluateCondition(result, task.notify.when);
+            const matched = !task.notify.when || evaluateCondition(result, task.notify.when);
             finished.notified = matched;
             if (matched) {
-              if (!task.topicId) throw new PermanentTaskError('配置条件通知的定时任务缺少归属主题');
+              if (!task.topicId) throw new PermanentTaskError('配置通知的定时任务缺少归属主题');
               topicFor(task.topicId);
               if (task.notify.targets?.length) checkTargetsPermanent(task.topicId, task.notify.targets);
               const label = operationLabel(task);
+              const outcome = task.notify.when ? '命中通知条件' : '已执行';
               const body = task.notify.content
-                || (task.about?.trim() ? `定时任务命中通知条件：${task.about.trim()}` : `定时任务 ${label} 命中通知条件`);
+                || (task.about?.trim() ? `定时任务${outcome}：${task.about.trim()}` : `定时任务 ${label} ${outcome}`);
               const excerpt = task.notify.includeResult !== false ? formatResultExcerpt(result) : '';
               const parts = excerpt ? [{ type: 'excerpt' as const, title: label, text: excerpt }] : undefined;
               const fromThread = task.notify.fromThread;
@@ -866,7 +867,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ): TaskNotify | undefined => {
         const parsed = readTaskNotify(raw);
         if (!parsed) return undefined;
-        if (!topicId) throw new ArgsError('配置条件通知（notify）的定时任务必须归属一个主题（不能为全局任务）');
+        if (!topicId) throw new ArgsError('配置通知（notify）的定时任务必须归属一个主题（不能为全局任务）');
         if (ops.includes('schedule.remind')) throw new ArgsError('schedule.remind 本身就会发送主题消息，不需要再配置 notify');
         topicFor(topicId);
         if (parsed.targets?.length) {
@@ -886,7 +887,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const notifySummary = (raw: TaskNotifyInput | TaskNotify) => {
         const parsed = readTaskNotify(raw as TaskNotifyInput);
         if (!parsed) return '';
-        const cond = describeCondition(parsed.when);
         let targets = '';
         if (parsed.targets?.length) {
           try {
@@ -897,7 +897,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
         const content = parsed.content ? parsed.content.replace(/\s+/g, ' ').trim() : '';
         const preview = content.length > 60 ? `${content.slice(0, 60)}…` : content;
-        return `命中条件「${cond}」时通知${targets ? `（给 ${targets}）` : ''}${preview ? `：「${preview}」` : ''}；未命中静默`;
+        const detail = `通知${targets ? `（给 ${targets}）` : ''}${preview ? `：「${preview}」` : ''}`;
+        return parsed.when ? `命中条件「${describeCondition(parsed.when)}」时${detail}；未命中静默` : `执行成功后${detail}`;
       };
       const validateMemberBinding = (
         opName: string,
@@ -960,7 +961,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'schedule.create', about: '新建定时任务，指定何时调用单个宿主操作（op）或多步顺序组合（steps），可选配置按返回值触发的条件通知（notify）。',
+        name: 'schedule.create', about: '新建定时任务，指定何时调用单个宿主操作（op）或多步顺序组合（steps），可选配置执行成功后的通知（notify，可按返回值设条件）。',
         input: {
           ...object(taskFields, ['when']),
           anyOf: [{ required: ['op'] }, { required: ['steps'] }],

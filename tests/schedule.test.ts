@@ -1576,7 +1576,8 @@ test('notify condition parsing, safe path evaluation, and formatting handle leaf
     targets: ['@ann'],
     fromThread: 'msg_head',
   });
-  assert.equal(describeCondition(simple.when), 'json.unreadCount > 0');
+  assert.equal(describeCondition(simple.when!), 'json.unreadCount > 0');
+  assert.deepEqual(readTaskNotify({ content: ' 跑完了 ' }), { content: '跑完了' }, 'without a condition every successful run notifies');
 
   const compound = readTaskNotify({
     when: { any: [{ path: 'json.items[0].count', gt: 0 }, { not: { path: 'ok', equals: true } }] },
@@ -1587,7 +1588,7 @@ test('notify condition parsing, safe path evaluation, and formatting handle leaf
     when: { any: [{ path: 'json.items[0].count', gt: 0 }, { not: { path: 'ok', equals: true } }] },
     includeResult: false,
   });
-  assert.equal(describeCondition(compound.when), 'json.items[0].count > 0 或 非 (ok === true)');
+  assert.equal(describeCondition(compound.when!), 'json.items[0].count > 0 或 非 (ok === true)');
 
   for (const bad of [
     { when: {} },
@@ -1878,6 +1879,155 @@ test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, app
   const updateSchema = spec.body.paths['/api/schedule/tasks/{id}'].patch.requestBody.content['application/json'].schema;
   assert.ok(createSchema.properties.notify?.properties?.when);
   assert.ok(updateSchema.properties.notify?.properties?.when);
+});
+
+test('a notify without a condition sends its content after every successful run', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '巡检主题', defaultMember: ann.id });
+  t.a2a.hold(true);
+  const run = async (fields: object) => {
+    const task = await create(t, { topicId: topic.id, op: 'topics.list', args: {}, ...fields }) as Task & { notifySummary?: string };
+    assert.equal(task.notifySummary, undefined);
+    const ran = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+    assert.equal(ran.body.notified, true, JSON.stringify(ran.body));
+    const sent = t.messages.page(topic.id).at(-1)!;
+    assert.equal(ran.body.open, address.message(topic.id, sent.id));
+    return sent;
+  };
+  const sent = await run({ about: '列主题', notify: { content: '列完了', targets: ['owner'] } });
+  assert.equal(sent.content, '列完了');
+  assert.deepEqual(sent.to, ['owner']);
+  assert.ok(sent.parts.some((part) => part.type === 'excerpt'));
+  assert.equal((await run({ about: '列主题', notify: {} })).content, '定时任务已执行：列主题');
+});
+
+/* The task form as the console draws it: the dialog's fields, the values typed into them, and what confirming sends. */
+function taskForm() {
+  const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
+  let onChange: (event: { target: { id: string } }) => void = () => {};
+  const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
+    document: { addEventListener(_type: string, fn: typeof onChange) { onChange = fn; } }, URLSearchParams,
+  });
+  type Field = { id?: string; label?: string; value?: unknown; [key: string]: unknown };
+  let dialog: { title: string; panes?: { cur: string }; fields: Field[]; on(): unknown };
+  const sent: [string, string, Record<string, unknown>][] = [];
+  const members = [
+    { id: 'mem_ann', canReceive: true }, { id: 'mem_bob', canReceive: true }, { id: 'plugin_x', canReceive: false },
+  ];
+  const topics = [{ id: 'top_1', archivedAt: null }, { id: 'top_2', archivedAt: null }];
+  const field = (id: string) => dialog.fields.find((one) => one.id === id);
+  const { actions } = install({
+    t: (key: string) => key, key: (action: string) => action, fail: assert.fail, render() {},
+    store: { get: (_key: string, value: string) => value, set() {} },
+    resource: scopedResources(), signal: new AbortController().signal,
+    hasTopicCatalog: () => true, topicCatalog: () => topics, topicPath: (id: string) => [{ title: id }], topic: () => topics[0],
+    owner: () => ({ id: 'owner' }), members: () => members,
+    topicWorksHere: (topic: string, member: { id: string }) => topic !== 'top_2' || member.id === 'mem_bob',
+    line: (text: string) => text, val: (id: string) => String(field(id)?.value ?? '').trim(),
+    dialog: (spec: typeof dialog) => { dialog = spec; }, dialogState: () => dialog, syncDialog() {}, focusField() {},
+    /* Saving never finishes here, so the form stays open for the next step. */
+    request(method: string, path: string, body: Record<string, unknown>) { sent.push([method, path, body]); return new Promise(() => {}); },
+    save: (promise: Promise<unknown>) => promise,
+  });
+  return {
+    actions, field, ids: () => Array.from(dialog.fields).filter((one) => one.pane !== 'event').map((one) => one.id ?? one.label),
+    pool: () => Array.from(field('hl-sch-targets')!.pool as string[]),
+    fill(id: string, value: string) { field(id)!.value = value; },
+    choose(id: string, value: string) { field(id)!.value = value; onChange({ target: { id } }); },
+    open(task?: object) { if (task) actions.hlSchedEdit({ task }); else { actions.hlSchedNew(); dialog.panes!.cur = 'task'; } },
+    submit() { dialog.on(); return JSON.parse(JSON.stringify(sent.at(-1))) as [string, string, Record<string, unknown>]; },
+    refuses(message: string) { assert.throws(() => dialog.on(), { message }); },
+  };
+}
+
+test('the task form asks for a name, content and recipients, and keeps operations and the condition behind a plus', () => {
+  const form = taskForm();
+  form.open();
+  assert.deepEqual(form.ids(), ['hl-sch-about', 'hl-sch-content', 'fldOps', 'fldCond', 'hl-sch-targets', 'hl-sch-ref', 'hl-sch-topic', 'hl-sch-kind', 'hl-sch-at']);
+  assert.deepEqual(form.pool(), ['owner', 'mem_ann', 'mem_bob'], 'the owner is a recipient like any member');
+
+  // Content alone is a message to the topic; the weekdays are one field.
+  form.refuses('errName');
+  form.fill('hl-sch-about', '晨会');
+  form.refuses('errContent');
+  form.fill('hl-sch-content', '开会了');
+  form.actions.hlSchedTarget({ id: 'owner' });
+  form.actions.hlSchedTarget({ id: 'mem_ann' });
+  form.choose('hl-sch-kind', 'weekly');
+  form.refuses('errWeekdays');
+  for (const v of ['5', '1', '0']) form.actions.hlSchedWeekday({ v });
+  form.actions.hlSchedWeekday({ v: '0' });
+  assert.equal(form.ids().filter((id) => id === 'fldWeekdays').length, 1);
+  assert.deepEqual(form.submit(), ['POST', '/api/schedule/tasks', {
+    when: { kind: 'daily', time: '09:00', days: [1, 5] }, about: '晨会', ref: '', topicId: 'top_1',
+    op: 'schedule.remind', args: { id: 'top_1', content: '开会了', targets: ['owner', 'mem_ann'] },
+  }]);
+
+  // Recipients follow the topic, and a message needs one.
+  form.choose('hl-sch-topic', 'top_2');
+  assert.deepEqual(form.pool(), ['owner', 'mem_bob']);
+  assert.deepEqual(form.submit()[2].args, { id: 'top_2', content: '开会了', targets: ['owner'] });
+  form.choose('hl-sch-topic', '');
+  form.refuses('errSendTopic');
+
+  // One operation, then a condition on its result; a second operation makes it steps.
+  form.choose('hl-sch-topic', 'top_1');
+  form.actions.hlSchedEntryAdd({ kind: 'ops' });
+  form.refuses('errOp');
+  form.fill('hl-sch-ops-0', '{"op":');
+  form.refuses('errOps');
+  form.fill('hl-sch-ops-0', '{"op":"topics.list"}');
+  form.actions.hlSchedEntryOpen({ kind: 'ops', i: '0' });
+  assert.equal(form.field('hl-sch-ops-0'), undefined, 'a closed entry keeps its text behind the chip');
+  const targets = ['owner', 'mem_ann'];
+  assert.deepEqual(form.submit()[2].notify, { content: '开会了', targets });
+  form.actions.hlSchedEntryAdd({ kind: 'cond' });
+  form.fill('hl-sch-cond-0', '{"path":"length","gt":0}');
+  let body = form.submit()[2];
+  assert.deepEqual([body.op, body.args, body.notify], ['topics.list', {}, { when: { path: 'length', gt: 0 }, content: '开会了', targets }]);
+  form.actions.hlSchedEntryAdd({ kind: 'ops' });
+  form.fill('hl-sch-ops-1', '{"as":"who","op":"members.list","args":{}}');
+  body = form.submit()[2];
+  assert.deepEqual(body.steps, [{ op: 'topics.list', as: 'step1' }, { as: 'who', op: 'members.list', args: {} }]);
+  assert.equal(body.op, undefined);
+  form.actions.hlSchedEntryRemove({ kind: 'ops', i: '0' });
+  form.actions.hlSchedEntryRemove({ kind: 'ops', i: '0' });
+  form.refuses('condWaits');
+});
+
+test('editing a task sends back what it held, whatever shape it has', () => {
+  const when = { kind: 'once', at: at('2099-01-01T09:00:00') }, base = { id: 'task_1', topicId: 'top_1', when, about: '旧任务', ref: '' };
+  const same = (task: object, expected: object) => {
+    const form = taskForm();
+    form.open({ ...base, ...task });
+    assert.deepEqual(form.submit(), ['PATCH', '/api/schedule/tasks/task_1', { about: '旧任务', ref: '', topicId: 'top_1', ...expected }]);
+  };
+  const remind = { op: 'schedule.remind', args: { id: 'top_1', content: '到点了', targets: ['mem_ann'], fromThread: 'msg_1' } };
+  same(remind, remind);
+  const checked = { op: 'mcp.call', args: { a: 1 }, notify: { when: { path: 'n', gt: 0 }, content: '有新的', targets: ['mem_bob'], fromThread: 'msg_1', includeResult: false } };
+  same(checked, checked);
+  const steps = { steps: [{ as: 'a', op: 'topics.list', args: {} }] };
+  same(steps, steps);
+  const quiet = { op: 'signals.refresh', args: {} };
+  same(quiet, quiet);
+  // A reminder to somewhere else than its own topic is not plain content: it stays an operation.
+  const elsewhere = { op: 'schedule.remind', args: { id: 'top_2', content: 'x' } };
+  same(elsewhere, elsewhere);
+  // A plugin's task only changes when it runs.
+  const form = taskForm();
+  form.open({ ...base, ...quiet, key: 'plugin:signals:refresh' });
+  assert.deepEqual(form.ids(), ['hl-sch-kind', 'hl-sch-at']);
+  // Moved to another topic, a message no longer links back to where it was set up; its operation gone, neither does a notify stay.
+  const moved = taskForm();
+  moved.open({ ...base, ...checked });
+  moved.choose('hl-sch-topic', 'top_2');
+  moved.actions.hlSchedEntryRemove({ kind: 'cond', i: '0' });
+  assert.deepEqual(moved.submit()[2].notify, { content: '有新的', targets: ['mem_bob'], includeResult: false });
+  moved.actions.hlSchedEntryRemove({ kind: 'ops', i: '0' });
+  const last = moved.submit()[2];
+  assert.deepEqual([last.op, last.args, last.notify], ['schedule.remind', { id: 'top_2', content: '有新的', targets: ['mem_bob'] }, null]);
 });
 
 test('schedule console view displays conditional notify summaries and silent/matched run status', async () => {

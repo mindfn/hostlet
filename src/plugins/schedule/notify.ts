@@ -22,7 +22,8 @@ export interface StepOutcome {
 }
 
 export interface TaskNotify {
-  when: Condition;
+  /** Omitted: notify after every successful run. */
+  when?: Condition;
   content?: string;
   targets?: string[];
   fromThread?: string;
@@ -62,15 +63,14 @@ export const taskStepsSchema = {
 
 export const taskNotifySchema = {
   type: ['object', 'null'] as const,
-  description: '可选条件通知：op 或 steps 执行成功后按 when 判断返回值；未命中时静默不发消息，命中时向任务归属主题发送通知。',
+  description: '可选通知：op 或 steps 执行成功后向任务归属主题发送消息；带 when 时先按返回值判断，未命中静默不发。',
   properties: {
-    when: conditionSchema,
-    content: { type: 'string' as const, description: '命中条件时发往归属主题的消息正文（选填，省略时自动生成摘要）' },
-    targets: { type: 'array' as const, items: { type: 'string' as const }, description: '命中条件时的收件人（成员 @ 名或编号，仅限任务归属主题内成员）' },
-    fromThread: { type: 'string' as const, description: '命中条件时在主线通知上挂来源楼胶囊（楼主消息编号）' },
+    when: { ...conditionSchema, description: `通知条件（选填，省略时执行成功就通知）。${conditionSchema.description}` },
+    content: { type: 'string' as const, description: '发往归属主题的消息正文（选填，省略时自动生成摘要）' },
+    targets: { type: 'array' as const, items: { type: 'string' as const }, description: '收件人（成员 @ 名或编号，仅限任务归属主题内成员）' },
+    fromThread: { type: 'string' as const, description: '在主线通知上挂来源楼胶囊（楼主消息编号）' },
     includeResult: { type: 'boolean' as const, description: '是否附带裁剪后的返回值摘录（默认 true）' },
   },
-  required: ['when'] as const,
   additionalProperties: false,
 } satisfies Schema;
 
@@ -108,7 +108,7 @@ export function readTaskSteps(raw: readonly TaskStepInput[] | undefined): TaskSt
 export function readTaskNotify(raw: TaskNotifyInput | null | undefined): TaskNotify | undefined {
   if (raw == null) return undefined;
   if (!isRecord(raw)) throw new ArgsError('notify 需要是对象或 null');
-  const when = readCondition(raw.when, 'notify.when');
+  const when = raw.when === undefined ? undefined : readCondition(raw.when, 'notify.when');
   const content = typeof raw.content === 'string' && raw.content.trim() ? raw.content.trim() : undefined;
   const fromThread = typeof raw.fromThread === 'string' && raw.fromThread.trim() ? raw.fromThread.trim() : undefined;
   let targets: string[] | undefined;
@@ -122,7 +122,7 @@ export function readTaskNotify(raw: TaskNotifyInput | null | undefined): TaskNot
   }
   const includeResult = raw.includeResult === false ? false : undefined;
   return {
-    when,
+    ...(when ? { when } : {}),
     ...(content ? { content } : {}),
     ...(targets ? { targets } : {}),
     ...(fromThread ? { fromThread } : {}),
