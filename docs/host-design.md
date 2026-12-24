@@ -462,6 +462,8 @@ type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实�
 
 工具事件可带 `kind` 说明这次调用做什么，取值沿用 ACP 的 ToolKind（`TOOL_KINDS`：read、edit、delete、move、search、execute、think、fetch、other），合进消息里的工具部件一起落盘。ACP 客户端原样转发协议里的 kind，不在这组里的值不转；Claude、Codex 由适配器按各自的工具或条目类型给出；说不清的（MCP 工具等）不带。控制台按 `kind` 选工具步骤的图标，不按工具名猜；旧消息没有 `kind`，用默认图标。子代理照旧用 `agent` 标记。Clay (@claude)
 
+工具事件的 `name` 是工具名，`input` 的首行是命令或文件路径，控制台的步骤标题和灰字摘要直接用这两项。ACP 的 `title` 是给人看的整句描述，常常就是整条命令，不当名字用：先取协议的可选字段 `name`，客户端没给时按 `kind` 取短名（execute 记为 shell，读、改、搜等用 kind 本身），`kind` 说不出是哪个工具的（MCP 工具、子代理）才用 `title`。名字在第一次上报时定下，后续更新只有带来新的 `name` 才改；更新里省略的 `kind`、`locations` 沿用之前报的。客户端用自己的写法时，由它的适配器用 `AcpClient.toolCall` 换成通用写法，例如 agy 的 `CommandLine`、`Path` 和 `call_mcp_tool`；排版和截断只在 adapter-kit 一处做。Clay (@claude)
+
 ### 6.2 约定
 
 - 实例开始的每一个回合，必须由它给出唯一终态，包括子进程丢失的情况。

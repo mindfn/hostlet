@@ -378,6 +378,84 @@ test('stopping an agy instance rejects an in-flight supersede append without han
 
 const at = (minutes: number) => new Date(Date.UTC(2026, 10, 23, 10, minutes)).toISOString();
 
+test('a tool step is named after the tool, and its input starts with the command or the file', async () => {
+  scene(() => ({}));
+  const t = await testHost(undefined, [fake()]);
+  const file = '/work/src/index.ts', long = `grep -rn "answered" ${'/work/src/plugins/ '.repeat(12)}| head -n 60`;
+  const steps = async (member: { handle: string }, calls: { update: object; later?: object }[]) => {
+    const topic = t.topics.create({ title: `Tools of ${member.handle}` });
+    const updates = calls.flatMap(({ update, later }, i) => [
+      { sessionUpdate: 'tool_call', toolCallId: `t${i}`, status: 'pending', ...update },
+      { sessionUpdate: 'tool_call_update', toolCallId: `t${i}`, status: 'completed', ...later },
+    ]);
+    t.say(topic.id, `${mention(member.handle)}\n!acp-updates ${JSON.stringify(updates)}`);
+    await until(() => !!t.a2a.turns(topic.id)[0]?.endedAt, 'the tools to be reported');
+    return t.a2a.turns(topic.id)[0]!.trace!.parts.flatMap((part) => part.type === 'tool' ? [[part.name, part.input, part.agent]] : []);
+  };
+  try {
+    const plain = t.members.save({ name: 'Plain', handle: 'plain', adapter: 'fake' });
+    assert.deepEqual(await steps(plain, [
+      // ACP's `name` is the tool; a later title describes the call and does not rename it.
+      { update: { name: 'bash', title: 'bash', kind: 'execute', rawInput: {} }, later: { title: long, kind: 'execute', rawInput: { command: long } } },
+      { update: { name: 'run_command', title: 'task build', kind: 'execute', rawInput: { command: 'task build' } } },
+      { update: { name: 'subagent', title: 'Map the callers', kind: 'think', rawInput: { prompt: 'Find them' } } },
+      // Without one, the kind says it.
+      { update: { title: `Running: ${long}`, kind: 'execute', rawInput: { command: long } } },
+      { update: { title: 'task build', kind: 'execute', rawInput: { command: 'task build' } } },
+      { update: { title: `Reading ${file}`, kind: 'read', locations: [{ path: file }], rawInput: { path: file } } },
+      { update: { title: `Editing ${file}`, kind: 'edit', locations: [{ path: file }], rawInput: { path: file, old_string: 'a', new_string: 'b' } } },
+      { update: { title: 'Wrote note.txt', kind: 'edit', rawInput: { content: 'a', file_path: file } } },
+      { update: { title: 'Edit', kind: 'edit', locations: [{ path: '' }], rawInput: { filePath: file } } },
+      { update: { title: 'Patched index.ts', kind: 'edit', locations: [{ path: file }], rawInput: '*** Begin Patch' } },
+      // An update leaves out what did not change.
+      { update: { title: 'edit', kind: 'edit', locations: [{ path: file }] }, later: { rawInput: { path: file, new_string: 'b' } } },
+      { update: { title: "Search for 'alpha'", kind: 'search', locations: [{ path: '.' }], rawInput: { query: 'alpha', path: '.' } } },
+      // A kind that does not say which tool it is leaves the title: MCP tools and sub-agents.
+      { update: { title: 'mcp__hostlet__topic_read', kind: 'other', rawInput: { limit: 2 } } },
+      { update: { title: 'Calling echo_text from demo', rawInput: { text: 'yo' } } },
+      { update: { title: 'Agent: map the callers', kind: 'think', rawInput: { prompt: 'Find them' } } },
+    ]), [
+      ['bash', long, undefined],
+      ['run_command', 'task build', undefined],
+      ['subagent', '{"prompt":"Find them"}', true],
+      ['shell', long, undefined],
+      ['shell', 'task build', undefined],
+      ['read', file, undefined],
+      ['edit', `${file}\n{"old_string":"a","new_string":"b"}`, undefined],
+      ['edit', `${file}\n{"content":"a"}`, undefined],
+      ['edit', file, undefined],
+      ['edit', `${file}\n*** Begin Patch`, undefined],
+      ['edit', `${file}\n{"new_string":"b"}`, undefined],
+      ['search', '{"query":"alpha","path":"."}', undefined],
+      ['mcp__hostlet__topic_read', '{"limit":2}', undefined],
+      ['Calling echo_text from demo', '{"text":"yo"}', undefined],
+      ['Agent: map the callers', '{"prompt":"Find them"}', true],
+    ]);
+
+    const agy = t.members.save({ name: 'Gemini', handle: 'gemini', adapter: 'agy', options: { command: fakeAgyCommand() } });
+    const mcp = { name: 'call_mcp_tool', title: 'MCP Tool echo_text', kind: 'execute', rawInput: { Arguments: { text: 'yo' }, ServerName: 'demo', ToolName: 'echo_text' } };
+    assert.deepEqual(await steps(agy, [
+      { update: { name: 'run_command', title: long, kind: 'execute', rawInput: { CommandLine: long, WaitMsBeforeAsync: 5000, toolSummary: 'Look' } } },
+      { update: { name: 'read_file', title: 'File src/index.ts', kind: 'read', locations: [{ path: file }], rawInput: { EndLine: 9, Path: file } } },
+      { update: { name: 'write_file', title: 'File a.ts', kind: 'edit', rawInput: { Content: 'a', Path: file } } },
+      { update: mcp, later: mcp },
+      { update: mcp, later: { name: 'call_mcp_tool', title: 'MCP Tool echo_text' } },
+      { update: { ...mcp, rawInput: { ...mcp.rawInput, Arguments: { text: 'y'.repeat(9000) } } } },
+      { update: { name: 'mcp_hostlet_topic_read', title: 'Run mcp_hostlet_topic_read', kind: 'other', rawInput: { limit: 2 } } },
+    ]), [
+      ['run_command', long, undefined],
+      ['read_file', `${file}\n{"EndLine":9}`, undefined],
+      ['write_file', `${file}\n{"Content":"a"}`, undefined],
+      ['mcp_demo_echo_text', '{"text":"yo"}', undefined],
+      ['mcp_demo_echo_text', '{"text":"yo"}', undefined],
+      ['mcp_demo_echo_text', `{"text":"${'y'.repeat(9000)}`.slice(0, 2000), undefined],
+      ['mcp_hostlet_topic_read', '{"limit":2}', undefined],
+    ]);
+  } finally {
+    await t.close();
+  }
+});
+
 test('ACP permission requests expose tool facts to a person and auto-allow replies over the protocol', async () => {
   scene(() => ({}));
   const t = await testHost(undefined, [acpHooksAdapterPlugin(), fake()]);

@@ -77,6 +77,15 @@ const agySystemPromptMeta: NonNullable<AcpClient['systemPromptMeta']> = (can, ap
   return antigravity?.systemPrompt?.append === true ? { antigravity: { systemPrompt: { append } } } : undefined;
 };
 
+/** agy names a command `CommandLine` and a file `Path`, and reaches some MCP tools through one tool of its own, `call_mcp_tool` (verified on 1.5.16). */
+const agyToolCall: NonNullable<AcpClient['toolCall']> = ({ rawInput }) => {
+  const { CommandLine, Path, ...rest } = (rawInput ?? {}) as Record<string, unknown>;
+  if (typeof CommandLine === 'string') return { rawInput: { command: CommandLine } };
+  if (typeof Path === 'string') return { rawInput: { path: Path, ...rest } };
+  // The same spelling as the MCP tools agy calls directly.
+  if (typeof rest.ServerName === 'string' && typeof rest.ToolName === 'string') return { name: `mcp_${rest.ServerName}_${rest.ToolName}`, rawInput: rest.Arguments ?? {} };
+};
+
 /** A prompt sent during an agy turn takes over its remaining output and final result (verified on 1.5.16 and 1.5.20). */
 export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugin => {
   const client: AcpClient = {
@@ -110,6 +119,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
     sessionFailure: agySessionFailure,
     quota: createAgyQuota(home.storage.temporary),
     systemPromptMeta: agySystemPromptMeta,
+    toolCall: agyToolCall,
   };
   const adapter = {
     ...acpAdapter(sdk, client),
