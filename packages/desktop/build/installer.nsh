@@ -8,6 +8,22 @@
 ; Any other data folder must be empty (or not exist yet), since a later move carries along everything in it, and is kept
 ; apart from the program folder (fixed, per user) so the two stay easy to tell apart.
 
+; Before it installs or uninstalls, electron-builder looks for processes running from the program folder, through PowerShell.
+; The first start of the 32-bit PowerShell on a machine takes 6 seconds or more, and this installer is 32-bit. So a first
+; install, where nothing can be running yet, does not look, and the others use the system's own PowerShell (Sysnative).
+; electron-builder includes the next two only for its own version of this macro.
+!include getProcessInfo.nsh
+Var pid
+!macro customCheckAppRunning
+  ${If} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    ${If} ${RunningX64}
+      StrCpy $PowerShellPath "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    ${EndIf}
+    !insertmacro IS_POWERSHELL_AVAILABLE
+    !insertmacro _CHECK_APP_RUNNING
+  ${EndIf}
+!macroend
+
 ; The uninstaller (which an upgrade also runs) removes only the program's own files: the list the build wrote next to
 ; them (resources\program-files.txt, UTF-16LE, one path per line relative to the program folder, then "dir:" lines
 ; deepest first), then folders left empty. Anything else in the program folder stays, so data moved there in Settings

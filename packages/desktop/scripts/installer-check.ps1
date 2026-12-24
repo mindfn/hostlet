@@ -52,7 +52,9 @@ $copies = Join-Path $env:LOCALAPPDATA 'hostlet-desktop-updater'
 Check 'no copy of the installer is kept' (-not (Test-Path $copies))
 New-Item -ItemType Directory $copies | Out-Null
 Set-Content (Join-Path $copies 'installer.exe') 'an earlier installer'
+$running = Start-Process (Join-Path $prog 'resources\node\node.exe') -ArgumentList '-e', 'setInterval(()=>{},1000)' -PassThru -WindowStyle Hidden
 Check 'upgrade' ((Install @('/S')) -eq 0)
+Check 'upgrade stops what runs from the program folder' ($running.WaitForExit(1000))
 Check 'upgrade removes the copy an earlier build kept' (-not (Test-Path $copies))
 Check 'upgrade keeps topics and library in the program folder' (Kept)
 Check 'upgrade leaves the program in place' (Test-Path (Join-Path $prog 'Hostlet.exe'))
