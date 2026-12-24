@@ -246,6 +246,16 @@ export default function (ui) {
     }, ...list.flatMap((entry, i) => entry.open
       ? [{ id: entryId(kind, i), entry, aria: tr(spec.label), value: entry.text, area: true, mono: true, rows: 4 }] : [])];
   }
+  /* The text to send. An operation can do without one: until there is something to send it is a plus like the entries. */
+  function textField(draft, value) {
+    const ops = draft.ops.length > 0;
+    if (value) draft.textOpen = true;   /* once it held something the field stays, so emptying it is kept */
+    const head = { label: tr(ops ? 'fldNotice' : 'fldContent'), help: tr(ops ? 'helpNotice' : 'helpContent') };
+    if (ops && !draft.textOpen && !draft.cond.length && !draft.targets.length) {
+      return { ...head, control: { type: 'button', icon: 'plus', iconOnly: true, label: tr('addNotice'), act: ui.key('hlSchedTextOpen') } };
+    }
+    return { ...head, id: 'hl-sch-content', value, req: !ops, area: true, rows: 3 };
+  }
   function buildTaskSpec({ cur, draft, carry = {}, topics, pane }) {
     const w = cur?.when;
     const held = function (id, fallback) { return carry[id] !== undefined ? carry[id] : fallback; };
@@ -253,9 +263,13 @@ export default function (ui) {
     const topic = held('hl-sch-topic', cur ? cur.topicId || '' : ui.topic()?.id || '');
     /* The owner can always be reached; members when the topic admits them. */
     const pool = [ui.owner(), ...ui.members().filter((m) => m.canReceive && ui.topicWorksHere(topic, m))].map((m) => m.id);
+    /* A name the task was given says what its operation does, so it stands with the operation. New tasks are not asked for one. */
+    const about = cur?.about ? [{ id: 'hl-sch-about', label: tr(draft.ops.length ? 'fldOpAbout' : 'fldTitle'), help: tr('helpAbout'), value: held('hl-sch-about', cur.about) }] : [];
     const bindings = cur?.key ? [] : [
-      { id: 'hl-sch-content', label: tr('fldContent'), help: tr('helpContent'), value: held('hl-sch-content', (isMessage(cur) ? cur.args.content : cur?.notify?.content) || ''), req: !draft.ops.length, area: true, rows: 3 },
+      textField(draft, held('hl-sch-content', (isMessage(cur) ? cur.args.content : cur?.notify?.content) || '')),
+      ...(draft.ops.length ? [] : about),
       ...entryFields('ops', draft),
+      ...(draft.ops.length ? about : []),
       ...entryFields('cond', draft),
       { id: 'hl-sch-targets', label: tr('fldTargets'), help: tr('helpTargets'), pool, picked: draft.targets,
         control: { type: 'select', variant: 'member', multi: true, id: '@id', label: '@label', from: '@pool', value: '@picked', act: ui.key('hlSchedTarget') } },
@@ -291,7 +305,7 @@ export default function (ui) {
       const sends = !ops.length || !!(content || targets.length || when);
       if (sends && !topicId) return stop(tr('errSendTopic'));
       const message = Object.assign(content ? { content } : {}, targets.length ? { targets } : {});
-      const body = { ref: ui.val('hl-sch-ref'), topicId };
+      const body = { ref: ui.val('hl-sch-ref'), topicId, ...(about.length ? { about: ui.val('hl-sch-about') } : {}) };
       /* Where a message links back to belongs to the topic it was set up in. */
       const kept = (from) => from?.fromThread && cur.topicId === topicId ? { fromThread: from.fromThread } : {};
       if (!ops.length) Object.assign(body, { op: 'schedule.remind', args: { id: topicId, ...message, ...(isMessage(cur) ? kept(cur.args) : {}) } });
@@ -411,7 +425,7 @@ export default function (ui) {
   function hlSchedForm({ task: cur }) {
     if (!cur) return hlSchedCreateDialog('task');
     const draft = taskDraft(cur);
-    return openForm({ title: tr('dlgEditTitle'), text: cur.key || cur.about ? taskTitle(cur) : '' }, function (carry) { return buildTaskSpec({ cur, draft, carry, topics: activeTopics() }); }, draft);
+    return openForm({ title: tr('dlgEditTitle'), text: cur.key ? taskTitle(cur) : '' }, function (carry) { return buildTaskSpec({ cur, draft, carry, topics: activeTopics() }); }, draft);
   }
   function hlSchedEventForm({ event: cur }) {
     if (!cur) return hlSchedCreateDialog('event');
@@ -429,6 +443,7 @@ export default function (ui) {
     day.active = !day.active;
     redrawForm();
   };
+  actions.hlSchedTextOpen = function () { draftOf().textOpen = true; redrawForm(); ui.focusField('hl-sch-content'); };
   actions.hlSchedEntryOpen = function ({ kind, i }) {
     const entry = draftOf()[kind][i];
     entry.open = !entry.open;

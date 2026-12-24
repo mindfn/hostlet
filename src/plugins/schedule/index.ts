@@ -111,8 +111,8 @@ function ownTitle({ about, op, args, notify }: Pick<Operation, 'about' | 'op' | 
   const name = about?.replace(/\s+/g, ' ').trim();
   if (name) return name;
   const content = op === 'schedule.remind' ? args?.content : notify?.content;
-  const line = typeof content === 'string' ? content.trim().split('\n')[0]!.replace(/\s+/g, ' ').trim() : '';
-  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX)}…` : line || undefined;
+  const line = typeof content === 'string' ? [...content.trim().split('\n')[0]!.replace(/\s+/g, ' ').trim()] : [];
+  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX).join('')}…` : line.join('') || undefined;
 }
 
 function callLabel({ op, steps }: Pick<Operation, 'op' | 'steps'>): string {

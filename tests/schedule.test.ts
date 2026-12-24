@@ -162,11 +162,11 @@ test('a task is called by its own name, else the first line of what it sends, el
   const t = await testHost();
   suite.after(() => t.close());
   const topic = t.topics.create({ title: 'Titles' });
-  const long = '长'.repeat(61);
+  const long = '🔔'.repeat(61);
   const titles = [
     [{ ...message(topic.id, '开会了\n带上电脑'), about: '晨会' }, '晨会'],
     [message(topic.id, '\n  开会了  吧\n带上电脑'), '开会了 吧'],
-    [message(topic.id, long), '长'.repeat(60) + '…'],
+    [message(topic.id, long), '🔔'.repeat(60) + '…'],
     [{ topicId: topic.id, op: 'topics.list', args: {}, notify: { content: '列完了\n看一眼' } }, '列完了'],
     [{ topicId: topic.id, op: 'topics.list', args: {} }, undefined],
   ] as const;
@@ -2012,7 +2012,7 @@ test('the task form asks for one text and its recipients, and keeps operations a
   // One operation, then a condition on its result; a second operation makes it steps.
   form.choose('hl-sch-topic', 'top_1');
   form.actions.hlSchedEntryAdd({ kind: 'ops' });
-  assert.equal(form.field('hl-sch-content')!.req, false, 'an operation can go without a text');
+  assert.deepEqual([form.field('hl-sch-content')!.label, form.field('hl-sch-content')!.req], ['fldNotice', false], 'an operation can go without a text');
   form.refuses('errOp');
   form.fill('hl-sch-ops-0', '{"op":');
   form.refuses('errOps');
@@ -2037,13 +2037,19 @@ test('the task form asks for one text and its recipients, and keeps operations a
 
 test('editing a task sends back what it held, whatever shape it has', () => {
   const when = { kind: 'once', at: at('2099-01-01T09:00:00') }, base = { id: 'task_1', topicId: 'top_1', when, about: '旧任务', title: '旧任务', ref: '' };
+  const remind = { op: 'schedule.remind', args: { id: 'top_1', content: '到点了', targets: ['mem_ann'], fromThread: 'msg_1' } };
   const same = (task: object, expected: object) => {
     const form = taskForm();
     form.open({ ...base, ...task });
-    assert.equal(form.title(), '旧任务', 'its name is shown and left as it is');
-    assert.deepEqual(form.submit(), ['PATCH', '/api/schedule/tasks/task_1', { ref: '', topicId: 'top_1', ...expected }]);
+    assert.equal(form.title(), '', 'nothing floats above the fields');
+    const ops = task !== remind, silent = ops && !('notify' in task);
+    assert.deepEqual(form.ids().slice(0, 3), ops ? [silent ? 'fldNotice' : 'hl-sch-content', 'fldOps', 'hl-sch-about'] : ['hl-sch-content', 'hl-sch-about', 'fldOps'],
+      'the order stays, its name stands with what it names, and a text that is not sent is a plus');
+    assert.equal(form.field('hl-sch-about')!.label, ops ? 'fldOpAbout' : 'fldTitle');
+    assert.deepEqual(form.submit(), ['PATCH', '/api/schedule/tasks/task_1', { about: '旧任务', ref: '', topicId: 'top_1', ...expected }]);
+    form.fill('hl-sch-about', '');
+    assert.equal(form.submit()[2].about, '', 'cleared, the title falls back to the text or the operation');
   };
-  const remind = { op: 'schedule.remind', args: { id: 'top_1', content: '到点了', targets: ['mem_ann'], fromThread: 'msg_1' } };
   same(remind, remind);
   const checked = { op: 'mcp.call', args: { a: 1 }, notify: { when: { path: 'n', gt: 0 }, content: '有新的', targets: ['mem_bob'], fromThread: 'msg_1', includeResult: false } };
   same(checked, checked);
@@ -2057,7 +2063,24 @@ test('editing a task sends back what it held, whatever shape it has', () => {
   // A plugin's task only changes when it runs.
   const form = taskForm();
   form.open({ ...base, ...quiet, key: 'plugin:signals:refresh' });
-  assert.deepEqual(form.ids(), ['hl-sch-kind', 'hl-sch-at']);
+  assert.deepEqual([form.title(), form.ids()], ['旧任务', ['hl-sch-kind', 'hl-sch-at']]);
+  // A text can be added to a silent operation; one that is emptied stays empty.
+  const silent = taskForm();
+  silent.open({ ...base, ...quiet });
+  silent.actions.hlSchedTextOpen();
+  silent.fill('hl-sch-content', '刷新好了');
+  assert.deepEqual(silent.submit()[2].notify, { content: '刷新好了' });
+  const emptied = taskForm();
+  emptied.open({ ...base, ...checked });
+  emptied.fill('hl-sch-content', '');
+  emptied.actions.hlSchedEntryRemove({ kind: 'cond', i: '0' });
+  emptied.actions.hlSchedTarget({ id: 'mem_bob' });
+  assert.equal(emptied.submit()[2].notify, null);
+  // A task without a name of its own is not asked for one.
+  const unnamed = taskForm();
+  unnamed.open({ ...base, ...quiet, about: undefined, title: undefined });
+  assert.equal(unnamed.field('hl-sch-about'), undefined);
+  assert.equal('about' in unnamed.submit()[2], false);
   // Moved to another topic, a message no longer links back to where it was set up; its operation gone, neither does a notify stay.
   const moved = taskForm();
   moved.open({ ...base, ...checked });
