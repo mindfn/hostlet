@@ -409,6 +409,8 @@ test('useIsolatedNpmConfig clears inherited npm_config_* env overrides (both cas
   process.env.npm_config_cache = '/tmp/shared-lower';
   process.env.NPM_CONFIG_CACHE = '/tmp/shared-upper';
   process.env.npm_config_registry = 'https://shared.invalid/';
+  const expectedLower = process.env.npm_config_cache;
+  const expectedUpper = process.env.NPM_CONFIG_CACHE;
   try {
     const { rc, cacheDir } = useIsolatedNpmConfig({ after: (fn) => cleanups.push(fn) }, 'plugin-npm-iso-', 'registry=http://127.0.0.1:1/');
     assert.equal(process.env.npm_config_userconfig, rc);
@@ -417,8 +419,8 @@ test('useIsolatedNpmConfig clears inherited npm_config_* env overrides (both cas
     const cacheKeys = Object.keys(process.env).filter((key) => /^npm_config_cache$/i.test(key));
     assert.deepEqual(cacheKeys, ['npm_config_cache']);
     for (const fn of cleanups.reverse()) fn();
-    assert.equal(process.env.npm_config_cache, '/tmp/shared-lower');
-    if (process.platform !== 'win32') assert.equal(process.env.NPM_CONFIG_CACHE, '/tmp/shared-upper');
+    assert.equal(process.env.npm_config_cache, expectedLower);
+    assert.equal(process.env.NPM_CONFIG_CACHE, expectedUpper);
     assert.equal(process.env.npm_config_registry, 'https://shared.invalid/');
   } finally {
     for (const key of Object.keys(process.env)) {
