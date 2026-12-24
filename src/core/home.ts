@@ -15,6 +15,15 @@ import { errorText, log } from './util.ts';
 
 const PENDING_FILE = 'pending-migration.json';
 const HOME_LOCK = '.hostlet.lock';
+const MIGRATION_MANIFEST = '.hostlet-migration.json';
+const IGNORED_EXTERNAL_ENTRIES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+const RESERVED_HOME_ENTRIES = new Set([
+  'data', 'backups', 'uploads', 'cache', 'tmp', 'cards',
+  'settings.json', 'members.json', 'plugins.json', 'plugin-members.json',
+  'owner-avatar.json', 'notes.jsonl', 'member-icons', 'plugins', 'prompts',
+  'secrets', 'skills', 'logs', 'topics', 'hostlet.db', 'hostlet.db-wal',
+  'hostlet.db-shm', 'data.db', 'data.db-wal', 'data.db-shm',
+]);
 export const DEFAULT_MIGRATION_TIMEOUT_MS = 60_000;
 
 export interface PendingMigration {
@@ -30,6 +39,7 @@ export interface MigrationOutcome {
   ok: boolean;
   timedOut?: boolean;
   error?: string;
+  conflicts?: string[];
 }
 
 export interface HomeLocations {
@@ -76,7 +86,117 @@ export interface Home {
   setLocation(target: 'home' | 'topics', nextPath: string): HomeLocations & { restartRequired: boolean };
 }
 
-export type PathValidationError = 'pathAbsolute' | 'pathNotDir' | 'pathOverlap' | 'pathNotEmpty';
+export type PathValidationError = 'pathAbsolute' | 'pathNotDir' | 'pathOverlap' | 'pathConflict';
+
+interface MigrationManifest {
+  version: 1;
+  foreign: string[];
+}
+
+interface MigrationCheckConflict {
+  ok: false;
+  code: 'pathConflict';
+  conflicts: string[];
+}
+
+type MigrationTargetCheck =
+  | { ok: true; resolved: string; same: boolean }
+  | { ok: false; code: Exclude<PathValidationError, 'pathConflict'> }
+  | MigrationCheckConflict;
+
+function isMigrationBookkeeping(name: string, kind: 'home' | 'topics'): boolean {
+  return name === MIGRATION_MANIFEST || name === HOME_LOCK || name === PENDING_FILE || (kind === 'home' && name === '.env')
+    || isIgnoredExternalEntry(name);
+}
+
+function isIgnoredExternalEntry(name: string): boolean {
+  const folded = name.toLowerCase();
+  return [...IGNORED_EXTERNAL_ENTRIES].some(entry => entry.toLowerCase() === folded);
+}
+
+function nestedEntryName(root: string, nestedPath: string | undefined): string | undefined {
+  if (!nestedPath) return undefined;
+  const rootPhysical = physicalPath(root);
+  const nestedPhysical = physicalPath(nestedPath);
+  if (!isSubpath(rootPhysical, nestedPhysical)) return undefined;
+  const first = relative(rootPhysical, nestedPhysical).split(sep)[0];
+  return first || undefined;
+}
+
+function readMigrationManifest(root: string): MigrationManifest | undefined {
+  const file = join(root, MIGRATION_MANIFEST);
+  if (!existsSync(file)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<MigrationManifest>;
+    if (parsed?.version !== 1 || !Array.isArray(parsed.foreign)
+      || parsed.foreign.some(name => typeof name !== 'string' || !name || name.includes('/') || name.includes('\\') || name.includes('\0'))) return undefined;
+    return { version: 1, foreign: [...new Set(parsed.foreign)] };
+  } catch {
+    return undefined;
+  }
+}
+
+function migrationEntries(root: string, kind: 'home' | 'topics'): string[] {
+  if (!existsSync(root)) return [];
+  const foreign = new Set(readMigrationManifest(root)?.foreign ?? []);
+  return readdirSync(root).filter(name => !isMigrationBookkeeping(name, kind) && !foreign.has(name));
+}
+
+function targetForeignEntries(root: string, kind: 'home' | 'topics', nestedPath?: string): string[] {
+  if (!existsSync(root)) return [];
+  const entries = readdirSync(root).filter(name => !isMigrationBookkeeping(name, kind));
+  const nestedName = nestedEntryName(root, nestedPath);
+  return entries.filter(name => name !== nestedName);
+}
+
+function migrationConflicts(
+  from: string,
+  to: string,
+  kind: 'home' | 'topics',
+  allowExistingEnv = false,
+  nestedPath?: string,
+): string[] {
+  if (!existsSync(to)) return [];
+  const destination = readdirSync(to);
+  const sourceEntries = migrationEntries(from, kind);
+  if (kind === 'home' && !allowExistingEnv && destination.includes('.env')) sourceEntries.push('.env');
+  const conflicts: string[] = [];
+  for (const sourceName of sourceEntries) {
+    const exact = destination.find(name => name === sourceName);
+    const folded = process.platform === 'darwin' || process.platform === 'win32'
+      ? destination.find(name => name.toLowerCase() === sourceName.toLowerCase()) : undefined;
+    const match = exact ?? folded;
+    if (match) conflicts.push(match);
+  }
+  if (kind === 'home') {
+    const nestedName = nestedEntryName(to, nestedPath);
+    for (const name of RESERVED_HOME_ENTRIES) {
+      const match = destination.find(entry => entry === name
+        || ((process.platform === 'darwin' || process.platform === 'win32') && entry.toLowerCase() === name.toLowerCase()));
+      if (match && match !== nestedName && !conflicts.includes(match)) conflicts.push(match);
+    }
+  }
+  return conflicts;
+}
+
+function destinationNameConflict(to: string, name: string, kind: 'home' | 'topics'): string | undefined {
+  const names = readdirSync(to);
+  const exact = names.find(entry => entry === name);
+  if (exact) return exact;
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const folded = names.find(entry => entry.toLowerCase() === name.toLowerCase());
+    if (folded) return folded;
+  }
+  return undefined;
+}
+
+function writeMigrationManifest(target: string, kind: 'home' | 'topics', nestedPath?: string): boolean {
+  const file = join(target, MIGRATION_MANIFEST);
+  const foreign = targetForeignEntries(target, kind, nestedPath);
+  const existed = existsSync(file);
+  writeFileSync(file, `${JSON.stringify({ version: 1, foreign }, null, 2)}\n`, 'utf8');
+  return !existed;
+}
 
 function isSubpath(parent: string, child: string): boolean {
   const rel = relative(parent, child);
@@ -90,7 +210,13 @@ function physicalPath(path: string): string {
 }
 
 /** Validate a directory move destination. Same path as `from` is allowed (cancels any pending move). */
-export function validateMigrationTarget(from: string, to: string, kind: 'home' | 'topics'): { ok: true; resolved: string; same: boolean } | { ok: false; code: PathValidationError } {
+export function validateMigrationTarget(
+  from: string,
+  to: string,
+  kind: 'home' | 'topics',
+  allowExistingEnv = false,
+  nestedPath?: string,
+): MigrationTargetCheck {
   const trimmed = to.trim();
   if (!trimmed || !isAbsolute(trimmed)) return { ok: false, code: 'pathAbsolute' };
   const resolved = resolve(trimmed);
@@ -102,7 +228,8 @@ export function validateMigrationTarget(from: string, to: string, kind: 'home' |
     || isSubpath(source, destination) || isSubpath(destination, source)) return { ok: false, code: 'pathOverlap' };
   const info = lstatSync(resolved, { throwIfNoEntry: false });
   if (info && !info.isDirectory()) return { ok: false, code: 'pathNotDir' };
-  if (info && readdirSync(resolved).some(name => kind !== 'home' || name !== HOME_LOCK)) return { ok: false, code: 'pathNotEmpty' };
+  const conflicts = migrationConflicts(resolvedFrom, resolved, kind, allowExistingEnv, nestedPath);
+  if (conflicts.length) return { ok: false, code: 'pathConflict', conflicts };
   return { ok: true, resolved, same: false };
 }
 
@@ -222,41 +349,52 @@ async function copyTreeAbortable(
   to: string,
   signal: AbortSignal,
   skipTopLevel: ReadonlySet<string>,
+  created: Set<string>,
   delayMs?: number,
   topLevel = true,
 ): Promise<void> {
   if (signal.aborted) throw new MigrationTimeoutError();
-  mkdirSync(to, { recursive: true });
   for (const entry of readdirSync(from, { withFileTypes: true })) {
     if (signal.aborted) throw new MigrationTimeoutError();
     if (topLevel && skipTopLevel.has(entry.name)) continue;
     const src = join(from, entry.name);
     const dst = join(to, entry.name);
+    if (lstatSync(dst, { throwIfNoEntry: false })) throw new Error(`MIGRATION_CONFLICT:${entry.name}`);
     const info = lstatSync(src);
     if (info.isSymbolicLink()) {
       symlinkSync(readlinkSync(src), dst);
+      created.add(dst);
     } else if (info.isDirectory()) {
-      await copyTreeAbortable(src, dst, signal, skipTopLevel, delayMs, false);
+      mkdirSync(dst);
+      created.add(dst);
+      await copyTreeAbortable(src, dst, signal, skipTopLevel, created, delayMs, false);
     } else if (info.isFile()) {
+      created.add(dst);
       await copyFileAbortable(src, dst, info.mode, signal, delayMs);
     }
   }
 }
 
-async function cleanupTarget(to: string, existedBefore: boolean, keep?: string): Promise<void> {
-  try {
-    if (!existsSync(to)) return;
-    if (!existedBefore) {
-      await removePath(to, { recursive: true, force: true });
-      return;
-    }
-    for (const entry of readdirSync(to)) {
-      if (entry === keep) continue;
-      await removePath(join(to, entry), { recursive: true, force: true });
-    }
-  } catch (error) {
-    log('storage', `清理未完成迁移目标目录失败：${to}`, errorText(error));
+async function cleanupCreated(paths: Iterable<string>): Promise<void> {
+  const ordered = [...paths].sort((a, b) => b.length - a.length);
+  for (const path of ordered) {
+    try { await removePath(path, { recursive: true, force: true }); }
+    catch (error) { log('storage', `清理未完成迁移路径失败：${path}`, errorText(error)); }
   }
+}
+
+function cleanupEmptyTarget(path: string, existedBefore: boolean): void {
+  if (existedBefore) return;
+  try { rmdirSync(path); } catch { /* a non-empty or already removed target is left intact */ }
+}
+
+function captureFile(path: string): { path: string; existed: boolean; data?: Buffer } {
+  return existsSync(path) ? { path, existed: true, data: readFileSync(path) } : { path, existed: false };
+}
+
+function restoreFile(backup: { path: string; existed: boolean; data?: Buffer }): void {
+  if (backup.existed) writeFileSync(backup.path, backup.data!);
+  else if (existsSync(backup.path)) unlinkSync(backup.path);
 }
 
 function parseTimeout(raw: string | undefined, fallback: number): number {
@@ -274,45 +412,101 @@ function copyNonHomeEnvEntries(fromEnvFile: string, toEnvFile: string): void {
 
 async function migrateTopics(from: string, to: string, activeRoot: string, opts: Required<Pick<MigrationOptions, 'timeoutMs'>> & MigrationOptions): Promise<MigrationOutcome> {
   const check = validateMigrationTarget(from, to, 'topics');
-  if (!check.ok) return { target: 'topics', from, to, ok: false, error: check.code };
+  if (!check.ok) return { target: 'topics', from, to, ok: false, error: check.code, conflicts: 'conflicts' in check ? check.conflicts : undefined };
   if (check.same) return { target: 'topics', from, to: check.resolved, ok: true };
   if (!existsSync(from)) return { target: 'topics', from, to: check.resolved, ok: false, error: 'sourceMissing' };
 
   const target = check.resolved;
-  const existedBefore = existsSync(target);
   const commitEnv = () => {
     const defaultTopics = join(activeRoot, 'topics');
     updateEnvFile(join(activeRoot, '.env'), 'HOSTLET_TOPICS_DIR', target === defaultTopics ? null : target);
   };
 
-  if (!opts.forceCopy) {
+  const targetExisted = existsSync(target);
+  const created = new Set<string>();
+  const moved: string[] = [];
+  const selectedNames = migrationEntries(from, 'topics');
+  const manifestBackup = captureFile(join(target, MIGRATION_MANIFEST));
+  const envBackup = captureFile(join(activeRoot, '.env'));
+  const prepareTarget = () => {
+    if (!targetExisted) {
+      mkdirSync(target, { recursive: true });
+    }
+    if (writeMigrationManifest(target, 'topics')) created.add(join(target, MIGRATION_MANIFEST));
+  };
+  const rollbackRenames = async () => {
+    let complete = true;
+    for (const name of moved.reverse()) {
+      try { await renamePath(join(target, name), join(from, name)); }
+      catch (error) { complete = false; log('storage', `撤回主题迁移条目失败：${name}`, errorText(error)); }
+    }
+    return complete;
+  };
+  const finish = () => {
     try {
-      mkdirSync(dirname(target), { recursive: true });
-      if (existedBefore) rmdirSync(target);
-      await renamePath(from, target);
+      const remaining = readdirSync(from);
+      if (remaining.every(name => isMigrationBookkeeping(name, 'topics') || isIgnoredExternalEntry(name))) {
+        for (const name of remaining) if (isIgnoredExternalEntry(name)) unlinkSync(join(from, name));
+      }
+      const sourceManifest = join(from, MIGRATION_MANIFEST);
+      if (existsSync(sourceManifest)) unlinkSync(sourceManifest);
+      if (readdirSync(from).length === 0) rmdirSync(from);
+    } catch (error) { log('storage', `清理旧主题目录收尾失败：${from}`, errorText(error)); }
+  };
+
+  const tryRename = async (): Promise<'copied' | MigrationOutcome> => {
+    if (opts.forceCopy) return 'copied';
+    try {
+      prepareTarget();
+      for (const name of migrationEntries(from, 'topics')) {
+        const conflict = destinationNameConflict(target, name, 'topics');
+        if (conflict) throw new Error(`MIGRATION_CONFLICT:${conflict}`);
+        await renamePath(join(from, name), join(target, name));
+        moved.push(name);
+      }
       commitEnv();
+      finish();
       return { target: 'topics', from, to: target, ok: true };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') {
-        if (existedBefore && !existsSync(target)) {
-          try { mkdirSync(target, { recursive: true }); } catch { /* ignore */ }
-        }
-        return { target: 'topics', from, to: target, ok: false, error: errorText(error) };
+      const rollbackComplete = await rollbackRenames();
+      restoreFile(envBackup);
+      if ((error as NodeJS.ErrnoException).code === 'EXDEV') {
+        await cleanupCreated(created);
+        restoreFile(manifestBackup);
+        cleanupEmptyTarget(target, targetExisted);
+        created.clear();
+        return 'copied';
       }
-      if (existedBefore && !existsSync(target)) mkdirSync(target, { recursive: true });
+      await cleanupCreated(created);
+      restoreFile(manifestBackup);
+      cleanupEmptyTarget(target, targetExisted);
+      return { target: 'topics', from, to: target, ok: false, error: rollbackComplete ? errorText(error) : 'rollbackIncomplete' };
     }
-  }
+  };
+
+  const renamed = await tryRename();
+  if (renamed !== 'copied') return renamed;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new MigrationTimeoutError()), opts.timeoutMs);
   timer.unref?.();
   try {
-    await copyTreeAbortable(from, target, controller.signal, new Set(), opts.copyDelayMs);
+    prepareTarget();
+    const selected = new Set(selectedNames);
+    const skip = new Set(readdirSync(from).filter(name => !selected.has(name)));
+    await copyTreeAbortable(from, target, controller.signal, skip, created, opts.copyDelayMs);
     commitEnv();
-    try { await removePath(from, { recursive: true, force: true }); } catch (error) { log('storage', `移除旧主题目录失败：${from}`, errorText(error)); }
+    for (const name of selected) {
+      try { await removePath(join(from, name), { recursive: true, force: true }); }
+      catch (error) { log('storage', `清理旧主题目录失败：${name}`, errorText(error)); }
+    }
+    finish();
     return { target: 'topics', from, to: target, ok: true };
   } catch (error) {
-    await cleanupTarget(target, existedBefore);
+    restoreFile(envBackup);
+    await cleanupCreated(created);
+    restoreFile(manifestBackup);
+    cleanupEmptyTarget(target, targetExisted);
     const timedOut = error instanceof MigrationTimeoutError || controller.signal.aborted;
     return { target: 'topics', from, to: target, ok: false, timedOut, error: timedOut ? 'timeout' : errorText(error) };
   } finally {
@@ -320,21 +514,40 @@ async function migrateTopics(from: string, to: string, activeRoot: string, opts:
   }
 }
 
-async function migrateHome(from: string, to: string, bootstrapRoot: string, opts: Required<Pick<MigrationOptions, 'timeoutMs'>> & MigrationOptions): Promise<MigrationOutcome> {
-  const check = validateMigrationTarget(from, to, 'home');
-  if (!check.ok) return { target: 'home', from, to, ok: false, error: check.code };
+async function migrateHome(
+  from: string,
+  to: string,
+  bootstrapRoot: string,
+  opts: Required<Pick<MigrationOptions, 'timeoutMs'>> & MigrationOptions,
+  topicsFrom?: string,
+  topicsTo?: string,
+  activeTopics?: string,
+): Promise<MigrationOutcome> {
+  const check = validateMigrationTarget(from, to, 'home', resolve(to) === resolve(bootstrapRoot), activeTopics);
+  if (!check.ok) return { target: 'home', from, to, ok: false, error: check.code, conflicts: 'conflicts' in check ? check.conflicts : undefined };
   if (check.same) return { target: 'home', from, to: check.resolved, ok: true };
   if (!existsSync(from)) return { target: 'home', from, to: check.resolved, ok: false, error: 'sourceMissing' };
 
   const target = check.resolved;
   // The two lock files belong to the directories. Neither moving data nor rollback may replace either inode.
-  const skip = new Set(['.env', PENDING_FILE, HOME_LOCK]);
   const keepBootstrap = physicalPath(from) === physicalPath(bootstrapRoot);
+  const targetExisted = existsSync(target);
+  const created = new Set<string>();
+  const moved: string[] = [];
+  const selectedNames = migrationEntries(from, 'home');
+  const manifestBackup = captureFile(join(target, MIGRATION_MANIFEST));
+  const fromEnv = join(from, '.env');
+  const toEnv = join(target, '.env');
+  const bootstrapEnv = join(bootstrapRoot, '.env');
+  const backups = [captureFile(toEnv), captureFile(bootstrapEnv), ...(!keepBootstrap ? [captureFile(fromEnv)] : [])]
+    .filter((backup, index, list) => list.findIndex(other => other.path === backup.path) === index);
 
   const commitEnv = () => {
-    const fromEnv = join(from, '.env');
-    const toEnv = join(target, '.env');
     if (existsSync(fromEnv)) copyNonHomeEnvEntries(fromEnv, toEnv);
+    if (topicsFrom && topicsTo && isSubpath(physicalPath(from), physicalPath(topicsFrom))) {
+      const defaultTopics = resolve(join(target, 'topics'));
+      updateEnvFile(toEnv, 'HOSTLET_TOPICS_DIR', resolve(topicsTo) === defaultTopics ? null : topicsTo);
+    }
     mkdirSync(bootstrapRoot, { recursive: true });
     updateEnvFile(join(bootstrapRoot, '.env'), 'HOSTLET_HOME', target === bootstrapRoot ? null : target);
     if (!keepBootstrap) {
@@ -342,44 +555,90 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
     }
   };
 
-  if (!opts.forceCopy) {
-    const moved: string[] = [];
+  const targetSetup = () => {
+    if (!targetExisted) {
+      mkdirSync(target, { recursive: true });
+    }
+    if (writeMigrationManifest(target, 'home', activeTopics)) created.add(join(target, MIGRATION_MANIFEST));
+  };
+  const rollbackRenames = async () => {
+    let complete = true;
+    for (const name of moved.reverse()) {
+      try { await renamePath(join(target, name), join(from, name)); }
+      catch (error) { complete = false; log('storage', `撤回数据迁移条目失败：${name}`, errorText(error)); }
+    }
+    return complete;
+  };
+  const restoreBackups = () => { for (const backup of backups) restoreFile(backup); };
+  const finish = () => {
+    const sourceManifest = join(from, MIGRATION_MANIFEST);
+    if (existsSync(sourceManifest)) {
+      try { unlinkSync(sourceManifest); }
+      catch (error) { log('storage', `清理旧数据清单失败：${sourceManifest}`, errorText(error)); }
+    }
+    if (!keepBootstrap) {
+      try { removePathSync(fromEnv, { force: true }); } catch (error) { log('storage', `清理旧配置失败：${fromEnv}`, errorText(error)); }
+    }
+  };
+
+  const tryRename = async (): Promise<'copied' | MigrationOutcome> => {
+    if (opts.forceCopy) return 'copied';
     let crossDevice = false;
     try {
-      for (const entry of readdirSync(from, { withFileTypes: true })) {
-        if (skip.has(entry.name)) continue;
-        await renamePath(join(from, entry.name), join(target, entry.name));
-        moved.push(entry.name);
+      targetSetup();
+      for (const name of selectedNames) {
+        const conflict = destinationNameConflict(target, name, 'home');
+        if (conflict) throw new Error(`MIGRATION_CONFLICT:${conflict}`);
+        await renamePath(join(from, name), join(target, name));
+        moved.push(name);
       }
       commitEnv();
+      finish();
       return { target: 'home', from, to: target, ok: true };
     } catch (error) {
-      for (const name of moved.reverse()) {
-        try { await renamePath(join(target, name), join(from, name)); } catch { /* best-effort rollback */ }
-      }
+      const rollbackComplete = await rollbackRenames();
+      restoreBackups();
       if ((error as NodeJS.ErrnoException).code === 'EXDEV') {
         crossDevice = true;
       } else {
-        await cleanupTarget(target, true, HOME_LOCK);
-        return { target: 'home', from, to: target, ok: false, error: errorText(error) };
+        await cleanupCreated(created);
+        restoreFile(manifestBackup);
+        cleanupEmptyTarget(target, targetExisted);
+        return { target: 'home', from, to: target, ok: false, error: rollbackComplete ? errorText(error) : 'rollbackIncomplete' };
       }
     }
-    if (!crossDevice) return { target: 'home', from, to: target, ok: false, error: 'unknown' };
-  }
+    if (crossDevice) {
+      await cleanupCreated(created);
+      restoreFile(manifestBackup);
+      cleanupEmptyTarget(target, targetExisted);
+      created.clear();
+      return 'copied';
+    }
+    return { target: 'home', from, to: target, ok: false, error: 'unknown' };
+  };
+
+  const renamed = await tryRename();
+  if (renamed !== 'copied') return renamed;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new MigrationTimeoutError()), opts.timeoutMs);
   timer.unref?.();
   try {
-    await copyTreeAbortable(from, target, controller.signal, skip, opts.copyDelayMs);
+    targetSetup();
+    const skip = new Set(readdirSync(from).filter(name => !selectedNames.includes(name)));
+    await copyTreeAbortable(from, target, controller.signal, skip, created, opts.copyDelayMs);
     commitEnv();
-    for (const entry of readdirSync(from, { withFileTypes: true })) {
-      if (skip.has(entry.name)) continue;
-      try { await removePath(join(from, entry.name), { recursive: true, force: true }); } catch (error) { log('storage', `清理旧数据项失败：${entry.name}`, errorText(error)); }
+    for (const name of selectedNames) {
+      try { await removePath(join(from, name), { recursive: true, force: true }); }
+      catch (error) { log('storage', `清理旧数据项失败：${name}`, errorText(error)); }
     }
+    finish();
     return { target: 'home', from, to: target, ok: true };
   } catch (error) {
-    await cleanupTarget(target, true, HOME_LOCK);
+    restoreBackups();
+    await cleanupCreated(created);
+    restoreFile(manifestBackup);
+    cleanupEmptyTarget(target, targetExisted);
     const timedOut = error instanceof MigrationTimeoutError || controller.signal.aborted;
     return { target: 'home', from, to: target, ok: false, timedOut, error: timedOut ? 'timeout' : errorText(error) };
   } finally {
@@ -413,14 +672,14 @@ function lockHome(path: string) {
 type HomeLock = ReturnType<typeof lockHome>;
 
 /** Contention keeps the request pending. Other invalid destinations follow the normal migration failure path. */
-function reserveDestination(from: string, to: string): HomeLock | MigrationOutcome {
+function reserveDestination(from: string, to: string, allowExistingEnv = false, nestedPath?: string): HomeLock | MigrationOutcome {
   const move = { target: 'home' as const, from, to };
   try {
-    const check = validateMigrationTarget(from, to, 'home');
+    const check = validateMigrationTarget(from, to, 'home', allowExistingEnv, nestedPath);
     if (check.ok) return check.same ? { ...move, ok: true } : lockHome(to);
     // An in-use home usually already contains data. Check for a live owner before rejecting it as nonempty.
     if (existsSync(join(to, HOME_LOCK))) lockHome(to).release();
-    return { ...move, ok: false, error: check.code };
+    return { ...move, ok: false, error: check.code, conflicts: 'conflicts' in check ? check.conflicts : undefined };
   } catch (error) {
     if (error instanceof HomeInUse) throw error;
     return { ...move, ok: false, error: errorText(error) };
@@ -440,27 +699,53 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
     const outcomes: MigrationOutcome[] = [];
     if (pending) {
       const to = initial.homeLocked ? undefined : pending.home;
-      const move = to ? reserveDestination(initial.root, to) : undefined;
+      const sourceRootPhysical = physicalPath(initial.root);
+      const sourceTopicsPhysical = physicalPath(initial.topicsDir);
+      const sourceTopicsInsideHome = isSubpath(sourceRootPhysical, sourceTopicsPhysical);
+      const mappedTopics = to && sourceTopicsInsideHome
+        ? resolve(join(to, relative(sourceRootPhysical, sourceTopicsPhysical)))
+        : undefined;
+      const move = to
+        ? reserveDestination(initial.root, to, resolve(to) === resolve(initial.bootstrapRoot), initial.topicsDir)
+        : undefined;
       if (move && 'release' in move) destination = move;
+      const topicsCoveredByHome = Boolean(
+        pending.topics && !initial.topicsLocked && mappedTopics
+          && resolve(pending.topics) === mappedTopics,
+      );
 
       // Consume once so a crash mid-migration never loops on subsequent boots.
       writePending(initial.root, null);
       const timeoutMs = options.timeoutMs ?? parseTimeout(process.env.HOSTLET_MIGRATION_TIMEOUT_MS, DEFAULT_MIGRATION_TIMEOUT_MS);
       const runOpts = { ...options, timeoutMs };
-      if (pending.topics && !initial.topicsLocked) {
-        // A separately configured topics tree must never carry a locked home along with it.
-        const tree = physicalPath(initial.topicsDir);
-        const containsHome = (root: string) => tree === root || isSubpath(tree, root);
-        const outcome: MigrationOutcome = containsHome(source.root) || (destination && containsHome(destination.root))
+      let topicsMigrationFailed = false;
+      if (pending.topics && !initial.topicsLocked && !topicsCoveredByHome) {
+        const topicTree = physicalPath(initial.topicsDir);
+        const topicContainsHome = topicTree === source.root || isSubpath(topicTree, source.root);
+        const outcome: MigrationOutcome = topicContainsHome
           ? { target: 'topics', from: initial.topicsDir, to: pending.topics, ok: false, error: 'pathOverlap' }
           : await migrateTopics(initial.topicsDir, pending.topics, initial.root, runOpts);
         outcomes.push(outcome);
-        if (!outcome.ok) log('storage', `主题目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+        if (!outcome.ok) {
+          topicsMigrationFailed = true;
+          log('storage', `主题目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+        }
       }
       if (to && move) {
-        const outcome = 'ok' in move ? move : await migrateHome(initial.root, to, initial.bootstrapRoot, runOpts);
+        const outcome = 'ok' in move
+          ? move
+          : await migrateHome(initial.root, to, initial.bootstrapRoot, runOpts,
+            sourceTopicsInsideHome ? initial.topicsDir : undefined,
+            topicsCoveredByHome || !pending.topics || topicsMigrationFailed ? mappedTopics : undefined,
+            resolveRoots(argv).topicsDir);
         outcomes.push(outcome);
         if (!outcome.ok) log('storage', `数据目录迁移未完成（${outcome.from} -> ${outcome.to}）`, outcome.error ?? 'unknown');
+        if (topicsCoveredByHome) {
+          const topicOutcome: MigrationOutcome = outcome.ok
+            ? { target: 'topics', from: initial.topicsDir, to: pending.topics!, ok: true }
+            : { target: 'topics', from: initial.topicsDir, to: pending.topics!, ok: false, error: 'topicsMigrationFailed' };
+          outcomes.push(topicOutcome);
+        }
       }
     }
 
