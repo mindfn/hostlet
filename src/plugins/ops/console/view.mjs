@@ -653,7 +653,7 @@ function collectionBus() {
 }
 
 function restartView(ui) {
-  let status = null, seen = false, lastHasDetail = false, lastHolding = false, lastDetailSig = '', requesting = false;
+  let status = null, seen = false, lastHasDetail = false, lastHolding = false, lastDetailSig = '', lastOwnerAsk, requesting = false;
   const waiting = () => status?.waiting || null;
   const detail = () => waiting()?.detail || null;
   const textOf = (value, fallback) => value?.i18n && ui.tText ? ui.tText(value.i18n, fallback) : fallback;
@@ -668,6 +668,11 @@ function restartView(ui) {
     const nextHolding = Boolean(nextWaiting?.holding);
     const nextDetailSig = nextDetail ? JSON.stringify(nextDetail) : '';
     if (closeOnEmpty && !nextHasDetail) ui.closePop('restart.waiting');
+    // Asked for by a person (settings, the desktop's tray): show the choices and the progress at once. One that was
+    // already waiting when this page came is reached from the composer.
+    const ownerAsk = Math.max(0, ...(nextWaiting?.askers || []).filter((one) => !one.memberId).map((one) => one.askedAt));
+    if (nextHasDetail && ownerAsk > (lastOwnerAsk ?? ownerAsk)) ui.popOpen('restart.waiting');
+    lastOwnerAsk = Math.max(lastOwnerAsk ?? 0, ownerAsk);
     const scopes = [];
     if (nextHasDetail !== lastHasDetail) scopes.push('composer');
     if (nextHolding !== lastHolding) scopes.push('delivery');

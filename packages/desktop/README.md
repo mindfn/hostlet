@@ -45,6 +45,7 @@ npm run smoke      # hidden end-to-end check; exit code 0 when everything works
 On macOS and Linux the smoke check starts the app as Finder does, with only launchd's bare PATH and a stand-in `codex`
 that only a throwaway `.zshrc` puts on PATH, and requires the host to find it. `node scripts/smoke.mjs <executable>`
 checks a packaged app the same way (CI does, for `Hostlet.app`).
+It ends with the tray menu's Restart: the console has to open its restart dialog, and the host to come back.
 
 From source the host runs on the `node` that ran `npm start` (Node 24; `HOSTLET_NODE` overrides it).
 
