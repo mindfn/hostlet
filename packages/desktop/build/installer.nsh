@@ -1,10 +1,11 @@
 ; Hostlet's own installer steps (electron-builder includes this file into its NSIS installer).
-; The first install asks for the data folder (default %APPDATA%\Hostlet\home) and records it in
-; HKCU\Software\Hostlet\DataDir, which the app reads at start; a silent first install takes /DATADIR=<path>.
+; The first install asks for the data folder (default %USERPROFILE%\.hostlet, the one hostlet uses from a terminal) and
+; records it in HKCU\Software\Hostlet\DataDir, which the app reads at start; a silent first install takes
+; /DATADIR=<path>.
 ; Reinstalls and upgrades keep the recorded folder and do not ask: from then on it moves only through
 ; Settings -> Storage, which migrates the data and leaves a pointer behind.
 ;
-; A new data folder must be empty (or not exist yet), since a later move carries along everything in it, and is kept
+; Any other data folder must be empty (or not exist yet), since a later move carries along everything in it, and is kept
 ; apart from the program folder (fixed, per user) so the two stay easy to tell apart.
 
 ; The uninstaller (which an upgrade also runs) removes only the program's own files: the list the build wrote next to
@@ -117,8 +118,8 @@ Function hostletCheckDataDir
     StrCpy $hostletProblem "The program folder ($R7) cannot be inside the data folder."
     Return
   ${EndIf}
-  ; The app's own default folder is Hostlet's already (earlier builds used it without recording it).
-  ${If} $R8 == "$APPDATA\Hostlet\home"
+  ; The default folder is Hostlet's already, with what it holds when hostlet has run from a terminal.
+  ${If} $R8 == "$PROFILE\.hostlet"
     Return
   ${EndIf}
   ; Empty, or not there yet. An existing library is kept by a reinstall (the recorded folder) or moved in Settings;
@@ -232,7 +233,7 @@ FunctionEnd
     ${EndIf}
   ${Else}
     StrCpy $hostletRecorded 0
-    StrCpy $hostletDataDir "$APPDATA\Hostlet\home"
+    StrCpy $hostletDataDir "$PROFILE\.hostlet"
     ${IfNot} ${Errors}
       StrCpy $hostletDataDir $R1
     ${EndIf}
@@ -266,7 +267,7 @@ FunctionEnd
 !macro customPageAfterChangeDir
   !define MUI_PAGE_HEADER_TEXT "Data folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Where Hostlet keeps your topics, members and settings."
-  !define MUI_DIRECTORYPAGE_TEXT_TOP "Hostlet keeps its data in this folder. It can grow large; choose another drive if this one is short of space. Use an empty folder. You can move it later in Settings -> Storage."
+  !define MUI_DIRECTORYPAGE_TEXT_TOP "Hostlet keeps its data in this folder. It can grow large; choose an empty folder on another drive if this one is short of space. The default is the folder hostlet uses from a terminal. You can move it later in Settings -> Storage."
   !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "Data folder"
   !define MUI_DIRECTORYPAGE_VARIABLE $hostletDataDir
   !define MUI_DIRECTORYPAGE_VERIFYONLEAVE
