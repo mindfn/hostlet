@@ -162,7 +162,7 @@ Object.assign(PDL_SCHEMA, {
   stream: { from: 1, id: 1 },   /* id：这条消息流的名字（同名的流里，新出现的消息走统一的“到达”动效；对话主流就是 chat.stream 视图） */
   switch: { act: 1, args: 1, disabled: 1, label: 1, tip: 1, value: 1, when: 1 },   /* label 是名字（提示和读屏），开关旁边不写字 */
   tabs: { act: 1, after: 1, args: 1, close: 1, from: 1, label: 1, parts: 1, selected: 1, tip: 1 },
-  text: { actions: 1, count: 1, faint: 1, for: 1, from: 1, help: 1, label: 1, mono: 1, num: 1, parts: 1, sep: 1, text: 1, tip: 1, tone: ['$', 'info', 'ok', 'warn', 'danger'], variant: R('text'), when: 1 },
+  text: { actions: 1, count: 1, faint: 1, for: 1, from: 1, help: 1, label: 1, mono: 1, num: 1, parts: 1, sep: 1, tail: 1, text: 1, tip: 1, tone: ['$', 'info', 'ok', 'warn', 'danger'], variant: R('text'), when: 1 },
   tiles: { act: 1, from: 1 },
   tags: { add: 1, empty: 1, from: 1, pick: 1, remove: 1, when: 1, id: 1, k: 1, kind: 1, label: 1, lock: 1, placeholder: 1, values: 1 },   /* values：一列字（别名、参数）的编辑器（id / k / kind / lock，增删走 chipAdd / chipDel） */   /* 标签编辑器（唯一一个）：一排标签（色调点 · 名字 · 对话数；pick 时可勾选，remove 时带 ×）+ 新建标签的输入 */
   toolbar: { args: 1, dropAct: 1, form: 1, hidden: 1, id: 1, items: 1, left: 1, note: 1, parts: 1, right: 1, tone: ['$', 'warn'], variant: R('toolbar'), when: 1 },
@@ -584,13 +584,7 @@ function pvControl(c, sc, root) {
     }
     case 'check': return c.variant === 'row' ? checkMark(!!P(c.value), c.act, data, pvText(c.label, sc, root)) : checkBox(!!P(c.value), (c.tint ? tintDot(P(c.tint)) : '') + pvText(c.label, sc, root), c.act, data);
     case 'tints': return colorCtl({ kind: 'slot', value: +P(c.value), act: c.act, label: pvText(c.label, sc, root), data: data });   /* 取色的槽位变体：6 个成员色调里单选 */
-    case 'text': {   /* 一段文字：默认是正文墨色；meta 是次要信息；value 是一项设置的值；for 时是某个控件的名字（label 元素）。什么都不加时就是片段本身（不包一层） */
-      const t = c.parts ? (typeof c.parts === 'string' ? pvLit(P(c.parts), sc, root) : pvJoin(c.parts, sc, root, '')) : pvText(c.text, sc, root), tone = P(c.tone), tip = P(c.tip);
-      if (!t && !c.id) return '';
-      const cls = (c.variant === 'meta' ? 'vw-meta' : c.variant === 'value' ? 'sys-v' + (P(c.mono) ? ' mono' : '') + (P(c.faint) ? ' faint' : '') + (P(c.num) ? ' num' : '') : '') + (tone ? ' vw-t-' + tone : ''), tag = c.for ? 'label' : 'span';
-      if (!cls.trim() && !c.for && !c.id && !tip) return t;
-      return '<' + tag + (cls.trim() ? ' class="' + cls.trim() + '"' : '') + (c.for ? ' for="' + h(P(c.for)) + '"' : '') + (c.id ? ' id="' + c.id + '"' : '') + (tip ? ' data-tip="' + h(tip) + '"' : '') + '>' + t + '</' + tag + '>';
-    }
+    case 'text': return pvTextControl(c, sc, root);
     case 'copy': return copyValue({ value: P(c.value), v: P(c.v), label: pvText(c.label, sc, root), fieldLabel: P(c.fieldLabel), tip: c.tip ? pvText(c.tip, sc, root) : '', mono: !!c.mono, tail: !!c.tail, field: !!P(c.field) });
     case 'status': return status(P(c.tone), P(c.text));
     case 'more': { const key = c.items ? menuLive(pvMenu(c.items, sc, root)) : P(c.menu); return c.variant === 'row' ? rowMore(key, P(c.k), c.label) : moreBtn(key, data + (c.k != null ? ' data-k="' + h(String(P(c.k))) + '"' : ''), c.label, c.size); }   /* k：菜单作用的对象（菜单项的动作从 S.menuTarget 读），两种样子都带 */
@@ -628,6 +622,7 @@ function pvControl(c, sc, root) {
     case 'color': return colorCtl({ id: P(c.id), value: P(c.value), label: pvText(c.label, sc, root), input: c.input, slots: c.slots, preview: P(c.preview) });   /* 取色（组件库 colorCtl）：色块 + 调色盘；preview：名字用这个颜色的预览 */
     case 'reply': return replyRef(P(c.ref));   /* 回复引用（组件库的 replyRef） */
     case 'grow': return '<span class="grow"></span>';
+    case 'box': return PDL_BLOCKS.box(c, sc, root);   /* 行内分组等容器也可以用在控件列表里 */
     case 'tags': return PDL_BLOCKS.tags(c, sc, root);   /* 标签编辑器也可以是表单字段的控件 */
     case 'notice': return PDL_BLOCKS.notice(c, sc, root);   /* 提示在组合控件里仍由同一个提示组件画。 */
     case 'tabs': return PDL_BLOCKS.tabs(c, sc, root);   /* 标签页条也可以直接放进标题工具条里，占同一行 */
@@ -635,6 +630,14 @@ function pvControl(c, sc, root) {
   }
   console.error(tc('engine.control.missingControl', c.type));
   return '';
+}
+function pvTextControl(c, sc, root) {   /* 一段文字：默认是正文墨色；meta 是次要信息；value 是一项设置的值；for 时是某个控件的名字（label 元素）；tail 单行省略并保留末尾（长路径等）。什么都不加时就是片段本身（不包一层） */
+  const P = function (x) { return pv(x, sc, root); };
+  const t = c.parts ? (typeof c.parts === 'string' ? pvLit(P(c.parts), sc, root) : pvJoin(c.parts, sc, root, '')) : pvText(c.text, sc, root), tone = P(c.tone), tip = P(c.tip), tail = !!P(c.tail);
+  if (!t && !c.id) return '';
+  const cls = (c.variant === 'meta' ? 'vw-meta' : c.variant === 'value' ? 'sys-v' + (P(c.mono) ? ' mono' : '') + (P(c.faint) ? ' faint' : '') + (P(c.num) ? ' num' : '') : '') + (tone ? ' vw-t-' + tone : '') + (tail ? ' pdl-ellipsis' : ''), tag = c.for ? 'label' : 'span';
+  if (!cls.trim() && !c.for && !c.id && !tip) return t;
+  return '<' + tag + (cls.trim() ? ' class="' + cls.trim() + '"' : '') + (tail ? ' data-tail' : '') + (c.for ? ' for="' + h(P(c.for)) + '"' : '') + (c.id ? ' id="' + c.id + '"' : '') + (tip ? ' data-tip="' + h(tip) + '"' : '') + '>' + (tail ? '<bdi dir="ltr">' + t + '</bdi>' : t) + '</' + tag + '>';
 }
 function pvControls(cs, sc, root) {
   if (typeof cs === 'string') cs = pv(cs, sc, root);
@@ -1339,6 +1342,7 @@ Object.assign(PDL_BLOCKS, {
      from + parts：按数据重复片段（一行里，sep 连接）；from 单独：视图模型给的文字或片段 */
   text: function (b, sc, root) {
     const v = b.variant || '', tone = pv(b.tone, sc, root), help = helpTip(pv(b.help || b.hint, sc, root));
+    if (v === 'value') return pvTextControl(b, sc, root);
     if (v === 'list') { const xs = pvList(b.from, sc, root); return xs.length ? '<ul class="card-ul">' + xs.map(function (x) { return '<li>' + h(x) + '</li>'; }).join('') + '</ul>' : ''; }
     if (b.from && b.parts) {
       const xs = pvList(b.from, sc, root); if (!xs.length) return '';

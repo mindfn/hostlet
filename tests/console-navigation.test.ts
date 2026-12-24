@@ -24012,3 +24012,65 @@ test('relative time uses lightweight data-tick updates with zero 60s full-page s
   assert.equal(nav.run('__textEn'), '2m');
   assert.equal(nav.run('__textWhileHidden'), '2m', 'hidden tab pauses tickSync DOM updates');
 });
+
+test('storage directory settings keep long paths on one tail-ellipsized line beside their action button', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  assert.equal(nav.run('PDL_SCHEMA.text.tail'), 1, 'PDL_SCHEMA.text declares tail');
+
+  // 1. Direct text control honors tail: true with .pdl-ellipsis, data-tail, and <bdi dir="ltr">, while leaving non-tail untouched.
+  const directTail = nav.run(`pvControl({ type: 'text', variant: 'value', mono: true, tail: true, text: '@path', tip: '@path' }, { path: 'C:\\\\Users\\\\Demo\\\\Hostlet\\\\topics' }, {})`) as string;
+  assert.match(directTail, /^<span class="sys-v mono pdl-ellipsis" data-tail data-tip="C:\\Users\\Demo\\Hostlet\\topics"><bdi dir="ltr">C:\\Users\\Demo\\Hostlet\\topics<\/bdi><\/span>$/);
+  const directPlain = nav.run(`pvControl({ type: 'text', variant: 'value', mono: true, text: '@path' }, { path: '/tmp/a' }, {})`) as string;
+  assert.equal(directPlain, '<span class="sys-v mono">/tmp/a</span>');
+
+  // 2. page.system storageRows renders each path+button inside one .pdl-inline and pairs pending status+cancel separately when pending.
+  nav.run(`
+    PDL_VIEWS['page.system'] = pdl.views['page.system'];
+    HLP.storage = {
+      paths: {
+        home: '/Users/share/Library/Application Support/Hostlet/home',
+        topics: '/Users/share/Library/Application Support/Hostlet/home/topics',
+      },
+      retention: { orphanTempHours: 24, logRotateBytes: 10485760 },
+    };
+    HLP.hostPaths = {
+      home: '/Users/share/Library/Application Support/Hostlet/home',
+      topics: '/Users/share/Library/Application Support/Hostlet/home/topics',
+      configured: {
+        topics: '/Users/share/Library/Application Support/Hostlet/home/topics-next',
+      },
+    };
+    const block = PDL_VIEWS['page.system'].blocks.find((b) => b.id === 'hl-storage-paths-section').blocks[0];
+    const vm = VM.hlSystem();
+    globalThis.__storageHtml = pvBlocks([block], vm, vm);
+  `);
+  const html = nav.run('__storageHtml') as string;
+  const rows = html.split(/<div [^>]*class="row setting"[^>]*>/).slice(1);
+  assert.equal(rows.length, 2, 'renders both home and topics storage rows');
+
+  // Row 1 (home, not pending): single .pdl-inline containing tail-ellipsized path + reveal button, no pending group.
+  const homeInlines = rows[0].match(/<div class="pdl-inline">[\s\S]*?<\/div>/g) ?? [];
+  assert.equal(homeInlines.length, 1, 'non-pending row renders only the path+button inline pair');
+  assert.match(homeInlines[0], /<span class="sys-v mono pdl-ellipsis" data-tail data-tip="\/Users\/share\/Library\/Application Support\/Hostlet\/home"><bdi dir="ltr">\/Users\/share\/Library\/Application Support\/Hostlet\/home<\/bdi><\/span>/);
+  assert.match(homeInlines[0], /data-act="hlDirectoryPick"/);
+  assert.doesNotMatch(rows[0], /data-act="hlDirectoryCancel"/);
+
+  // Row 2 (topics, pending): two .pdl-inline groups — [status + cancel] and [tail path + pick].
+  const topicsInlines = rows[1].match(/<div class="pdl-inline">[\s\S]*?<\/div>/g) ?? [];
+  assert.equal(topicsInlines.length, 2, 'pending row separates status+cancel from path+pick into two intact inline pairs');
+  assert.match(topicsInlines[0], /class="status"[^>]*data-tone="warn"/);
+  assert.match(topicsInlines[0], /data-act="hlDirectoryCancel"/);
+  assert.match(topicsInlines[1], /<span class="sys-v mono pdl-ellipsis" data-tail data-tip="\/Users\/share\/Library\/Application Support\/Hostlet\/home\/topics-next"><bdi dir="ltr">\/Users\/share\/Library\/Application Support\/Hostlet\/home\/topics-next<\/bdi><\/span>/);
+  assert.match(topicsInlines[1], /data-act="hlDirectoryPick"/);
+
+  // 3. CSS rules keep tail ellipsis, non-wrapping inline pairs/trails, and narrow-screen label/alignment intact.
+  const partsCss = read('pdl/library/css/parts.css');
+  const pageCss = read('pdl/library/css/page.css');
+  assert.match(partsCss, /\.pdl-ellipsis\[data-tail\]\s*\{\s*direction:\s*rtl;\s*text-align:\s*left;\s*\}/);
+  assert.match(partsCss, /\.pdl-inline:has\(>\s*:is\(\.pdl-ellipsis,\s*\.status\)\)\s*\{\s*flex-wrap:\s*nowrap;\s*\}/);
+  assert.match(partsCss, /\.pdl-inline:has\(>\s*:is\(\.pdl-ellipsis,\s*\.status\)\)\s*>\s*:not\(\.pdl-ellipsis,\s*\.status\)\s*\{\s*flex-shrink:\s*0;\s*\}/);
+  assert.match(pageCss, /\.row\.setting\s+\.row-trail:has\(>\s*\.pdl-ellipsis\)\s*\{\s*flex-wrap:\s*nowrap;\s*\}/);
+  assert.match(pageCss, /\.row\.setting\s+\.row-trail:has\(>\s*\.pdl-ellipsis\)\s*>\s*:not\(\.pdl-ellipsis\)\s*\{\s*flex-shrink:\s*0;\s*\}/);
+  assert.match(partsCss, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.row\.setting\s+\.row-main\s*\{\s*min-width:\s*min\(100%,\s*calc\(33\s*\*\s*var\(--unit\)\)\);\s*\}[\s\S]*?\.row\.setting\s+\.row-trail\s*\{[^}]*margin-inline-start:\s*auto;/);
+});

@@ -4896,45 +4896,56 @@
          "help": "@help",
          "ctls": [
           {
-           "type": "status",
+           "type": "box",
+           "variant": "inline",
            "when": "@pending",
-           "tone": "warn",
-           "text": "@pending"
+           "blocks": [
+            {
+             "type": "status",
+             "tone": "warn",
+             "text": "@pending"
+            },
+            {
+             "type": "button",
+             "iconOnly": true,
+             "size": "xs",
+             "icon": "close",
+             "label": "@cancelLabel",
+             "tip": "@cancelLabel",
+             "act": "hlDirectoryCancel",
+             "args": {
+              "target": "@target"
+             }
+            }
+           ]
           },
           {
-           "type": "button",
-           "when": "@pending",
-           "iconOnly": true,
-           "size": "xs",
-           "icon": "close",
-           "label": "@cancelLabel",
-           "tip": "@cancelLabel",
-           "act": "hlDirectoryCancel",
-           "args": {
-            "target": "@target"
-           }
-          },
-          {
-           "type": "text",
+           "type": "box",
+           "variant": "inline",
            "when": "@dir",
-           "variant": "value",
-           "mono": true,
-           "text": "@path",
-           "tip": "@path"
-          },
-          {
-           "type": "button",
-           "when": "@dir",
-           "iconOnly": true,
-           "icon": "reveal",
-           "label": "@pickLabel",
-           "tip": "@pickTip",
-           "disabled": "@disabled",
-           "busy": "@busy",
-           "act": "hlDirectoryPick",
-           "args": {
-            "target": "@target"
-           }
+           "blocks": [
+            {
+             "type": "text",
+             "variant": "value",
+             "mono": true,
+             "tail": true,
+             "text": "@path",
+             "tip": "@path"
+            },
+            {
+             "type": "button",
+             "iconOnly": true,
+             "icon": "reveal",
+             "label": "@pickLabel",
+             "tip": "@pickTip",
+             "disabled": "@disabled",
+             "busy": "@busy",
+             "act": "hlDirectoryPick",
+             "args": {
+              "target": "@target"
+             }
+            }
+           ]
           }
          ]
         }

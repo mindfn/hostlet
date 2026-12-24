@@ -88,9 +88,12 @@
 
 /* cafe 区域的样式：只用 core.css 里的语义变量；字号 12–16，字重 400 / 500 */
 /* ── 通用小件 ── */
-.pdl-inline { display: flex; align-items: center; gap: var(--sp-s); flex-wrap: wrap; min-width: 0; }
+.pdl-inline { display: flex; align-items: center; gap: var(--sp-s); flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.pdl-inline:has(> :is(.pdl-ellipsis, .status)) { flex-wrap: nowrap; }
+.pdl-inline:has(> :is(.pdl-ellipsis, .status)) > :not(.pdl-ellipsis, .status) { flex-shrink: 0; }
 .pdl-inline .input { flex: 1; min-width: calc(35 * var(--unit)); }
 .pdl-ellipsis { overflow: clip; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.pdl-ellipsis[data-tail] { direction: rtl; text-align: left; }
 .pdl-meta-tag { display: inline-flex; align-items: center; gap: var(--sp-xs); white-space: nowrap; }
 .pop-opt .pdl-meta-tag { display: inline; margin-inline-start: var(--sp-xs); }
 .pdl-check { display: inline-flex; align-items: center; gap: var(--sp-s); border: 0; background: none; padding: var(--sp-xs) 0; cursor: pointer; color: var(--fg-strong); text-align: left; min-width: 0; font-size: var(--fs-l); }
@@ -310,7 +313,8 @@ form.search { margin: 0; }
 }
 /* from settings.css */ @media (max-width: 640px) {
   .row.setting { flex-wrap: wrap; }
-  .row.setting .row-trail { flex-wrap: wrap; flex-shrink: 1; min-width: 0; max-width: 100%; }
+  .row.setting .row-main { min-width: min(100%, calc(33 * var(--unit))); }
+  .row.setting .row-trail { flex-wrap: wrap; flex-shrink: 1; min-width: 0; max-width: 100%; margin-inline-start: auto; }
   .row.setting .row-trail .mono { overflow-wrap: anywhere; }
 }
 /* from capabilities.css */ @media (max-width: 640px) {
