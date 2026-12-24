@@ -884,8 +884,9 @@
      "pickDirLocked": "由环境变量 {0} 指定，无法在界面修改",
      "dirSavedRestart": "{0}已设为下次重启时搬移并生效",
      "dirMoveCancelled": "已取消{0}的待迁移设置",
-     "cancelDirMove": "取消{0}待迁移",
-     "restartPending": "重启时迁移",
+     "dirMovesCancelled": "已取消目录的待迁移设置",
+     "dirMigrationNotice": "重启后搬到新目录",
+     "undoDirMove": "撤销",
      "customOption": "自定义…",
      "rangeHelp": "范围：{0}–{1}",
      "unitForever": "永久保留",
@@ -2392,8 +2393,9 @@
      "pickDirLocked": "Controlled by environment variable {0}",
      "dirSavedRestart": "{0} scheduled to migrate on next restart",
      "dirMoveCancelled": "Cancelled scheduled migration for {0}",
-     "cancelDirMove": "Cancel scheduled migration for {0}",
-     "restartPending": "Migrates on restart",
+     "dirMovesCancelled": "Cancelled scheduled directory migrations",
+     "dirMigrationNotice": "Moves to the new location on restart",
+     "undoDirMove": "Undo",
      "customOption": "Custom…",
      "rangeHelp": "Range: {0}–{1}",
      "unitForever": "Forever",
@@ -4896,59 +4898,46 @@
          "help": "@help",
          "ctls": [
           {
-           "type": "box",
-           "variant": "inline",
-           "when": "@pending",
-           "blocks": [
-            {
-             "type": "status",
-             "tone": "warn",
-             "text": "@pending"
-            },
-            {
-             "type": "button",
-             "iconOnly": true,
-             "size": "xs",
-             "icon": "close",
-             "label": "@cancelLabel",
-             "tip": "@cancelLabel",
-             "act": "hlDirectoryCancel",
-             "args": {
-              "target": "@target"
-             }
-            }
-           ]
+           "type": "text",
+           "when": "@dir",
+           "variant": "value",
+           "mono": true,
+           "tail": true,
+           "text": "@path",
+           "tip": "@path"
           },
           {
-           "type": "box",
-           "variant": "inline",
+           "type": "button",
            "when": "@dir",
-           "blocks": [
-            {
-             "type": "text",
-             "variant": "value",
-             "mono": true,
-             "tail": true,
-             "text": "@path",
-             "tip": "@path"
-            },
-            {
-             "type": "button",
-             "iconOnly": true,
-             "icon": "reveal",
-             "label": "@pickLabel",
-             "tip": "@pickTip",
-             "disabled": "@disabled",
-             "busy": "@busy",
-             "act": "hlDirectoryPick",
-             "args": {
-              "target": "@target"
-             }
-            }
-           ]
+           "iconOnly": true,
+           "icon": "reveal",
+           "label": "@pickLabel",
+           "tip": "@pickTip",
+           "disabled": "@disabled",
+           "busy": "@busy",
+           "act": "hlDirectoryPick",
+           "args": {
+            "target": "@target"
+           }
           }
          ]
         }
+       },
+       {
+        "type": "notice",
+        "key": "hl-storage-migration",
+        "when": "$.storageMigration",
+        "tone": "warn",
+        "text": "$.storageMigration.text",
+        "action": [
+         {
+          "type": "button",
+          "label": "t:hl.system.undoDirMove",
+          "disabled": "$.storageMigration.busy",
+          "busy": "$.storageMigration.undoBusy",
+          "act": "hlDirectoryCancel"
+         }
+        ]
        },
        {
         "type": "view",
