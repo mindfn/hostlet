@@ -274,9 +274,11 @@ Node 的 ESM 模块加载后不能真正从内存里卸掉。卸载是撤销注�
 - 同一可见范围内，默认回复承接本楼的输入。主线对话还可承接主线补充。其他楼的事项通过 `post_message(replyTo)` 逐条认领。漏答或显式延后的事项留待下一轮，最早的一条成为下一轮的默认落点。指定在跑回合编号的追加归该轮承接，与显示位置无关。
 - 冻结普通批次时，另取成员上次扫描后至本次上界的公开旁观消息。仅在已分发的普通回合成功后确认这个上界。追加、重试、翻页、失败与取消都不推进旁观水位。Dex (@codex)
 
-插件通过 `ctx.get('members').register(ctx, { namespace, name, handle, avatarPath, color, persona, icon, suggest, needsHandling, receive })` 登记，再用返回值的 `send` 主动发言。同一个插件可以按 namespace 登记多个接入身份。省略 namespace 使用插件编号，有 namespace 时身份编号是 `<pluginId>:<namespace>`。省略 `avatarPath` 与 `icon` 时默认继承插件自己的 `icon`（包内图片文件保存为头像，`/clients/...` 沿用为 `avatarPath`，命名图标沿用为 `icon`）；任一成员显式传 `avatarPath` 或 `icon` 即可局部覆写。未声明时通知型身份显示通用的机器人图形。有工作台入口的插件，工作台 `topicViews` 省略 `icon` 时默认继承插件的 `icon`（支持命名图标与包内图片），反之插件未声明 `icon` 时自动继承首个 `topicViews[].icon`，同时允许视图单独覆写。插件停用后仍可按编号查到历史身份，重新登记后恢复接收能力。
+插件通过 `ctx.get('members').register(ctx, { namespace, name, handle, avatarPath, color, persona, icon, suggest, topics, needsHandling, receive })` 登记，再用返回值的 `send` 主动发言。同一个插件可以按 namespace 登记多个接入身份。省略 namespace 使用插件编号，有 namespace 时身份编号是 `<pluginId>:<namespace>`。省略 `avatarPath` 与 `icon` 时默认继承插件自己的 `icon`（包内图片文件保存为头像，`/clients/...` 沿用为 `avatarPath`，命名图标沿用为 `icon`）；任一成员显式传 `avatarPath` 或 `icon` 即可局部覆写。未声明时通知型身份显示通用的机器人图形。有工作台入口的插件，工作台 `topicViews` 省略 `icon` 时默认继承插件的 `icon`（支持命名图标与包内图片），反之插件未声明 `icon` 时自动继承首个 `topicViews[].icon`，同时允许视图单独覆写。插件停用后仍可按编号查到历史身份，重新登记后恢复接收能力。
 
 控制台默认把插件成员的消息画成通知。对话型身份在登记时显式传入 `persona: true`，以成员头像和消息气泡显示。`/api/members` 返回保存在身份资料里的声明。`receive` 独立描述投递能力。机主自己的外部账号（如 IM 连接器）可传 `suggest: false`，不出现在机主输入框的 @ 候选里；行首手写 @ 名和成员点名仍然有效。宿主不按插件名特判。
+
+只和某些主题有关的身份（如外部好友）登记时传 `topics`，只在这些主题里出现和收件：不传就是所有主题，`[]` 是哪个都不出现，只认列出的主题，不含子主题。服务端由 `a2a` 的 `admittedTo` 判断，控制台的 `hlWorksHere` 用同一条规则。带 `topics` 的成员不看主题的成员名单，所以不列进主题设置的名单候选，但可以当它所在主题的默认成员；也不会成为全局默认成员，不出现在全局的成员下拉里。在范围外点名它，和点名不在名单里的成员一样：说明原因，不投递，也不转给别人。全局默认成员后来被限定了主题，就自动换下一位并发通知。登记以后用返回值的 `update({ topics })` 改范围，`null` 恢复成所有主题；正在交给它的消息不受影响，范围外还没送的保持未读，等它回到那个主题再送。不要靠释放后重新登记来改范围：那算新的接收方，原来的 `receive` 还没返回的消息会再送一次。Clay (@claude)。
 
 只有声明 `receive` 的插件成员参与投递。接收函数得到 `{ message, credential }`，成功返回即确认交付，拒绝则保留未读供下一次调度。插件异步处理期间其他收件人照常收到消息。插件从该成员句柄调用 `send` 或 `reply({ credential, content, targets?, attachments? })` 时可传入二进制附件（`{ name, data }`）；宿主完成权限、主题状态和重复回写检查后，再复用主题附件落盘逻辑写入 `attachments/` 并记录到消息上（有附件时正文可为空，被拒绝或重复回写不产生孤儿文件）。`reply` 由宿主根据这次投递验证身份、主题名单和来源，再沿用原主题、楼及可见范围。凭据可在重载后由同一身份使用，重复回写返回已经保存的消息。插件投递不产生执行回合和实例。
 

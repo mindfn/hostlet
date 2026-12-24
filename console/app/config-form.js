@@ -164,7 +164,7 @@ function cfValues(detail) {
   return out;
 }
 function cfMembers() {
-  return (HL.members || []).filter(function (m) { return m.enabled !== false && m.canReceive !== false; }).map(function (m) { return m.id; });
+  return hlRecipients().filter(function (m) { return m.enabled !== false; }).map(function (m) { return m.id; });
 }
 function cfNormalize(input) {
   if (!input) return input;

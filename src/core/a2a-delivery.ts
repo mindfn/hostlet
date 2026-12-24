@@ -116,9 +116,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return changed;
   };
 
+  /**
+   * Who may be handed what is said in a topic (the console offers by the same rule, `hlWorksHere`). A plugin member
+   * registered for some topics is in those alone, whatever a topic's own list says. That list names who works there,
+   * and a topic that names nobody has everyone.
+   */
   const admittedTo = (topic?: RecipientTopic) => {
     const only = topic?.members;
-    return (id: string) => !only?.length || only.includes(id) || isPerson(id);
+    return (id: string) => {
+      const registeredFor = members.get(id)?.topics;
+      if (registeredFor) return !!topic?.id && registeredFor.includes(topic.id);
+      return !only?.length || only.includes(id) || isPerson(id);
+    };
   };
   const worksIn = (topicId: string) => admittedTo(topics.get(topicId));
   const canWake = (topicId: string) => {
@@ -131,17 +140,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const id = config.get<string>('settings', 'a2a.defaultMember');
     if (!id) return '';
     const previous = members.get(id);
-    if (usable(id) || (previous && !previous.adapter && members.acceptsDelivery(id))) return id;
+    if (!previous?.topics && (usable(id) || (previous && !previous.adapter && members.acceptsDelivery(id)))) return id;
 
     const order = members.list();
     const start = order.findIndex((member) => member.id === id) + 1;
-    const next = [...order.slice(start), ...order.slice(0, start)].find((member) => usable(member.id));
+    const next = [...order.slice(start), ...order.slice(0, start)].find((member) => usable(member.id) && !member.topics);
     const nextId = next?.id ?? '';
     config.set('settings', 'a2a.defaultMember', nextId);
-    const reason = previous ? `原全局默认成员「${previous.name}」已停用。` : '原全局默认成员已移除。';
+    const limited = !!previous?.enabled && !!previous.topics;
+    const reason = limited ? `原全局默认成员「${previous.name}」现在只在部分主题里。` : previous ? `原全局默认成员「${previous.name}」已停用。` : '原全局默认成员已移除。';
     const change = next ? `已切换为「${next.name}」。` : '当前没有启用的成员，已清空全局默认。';
     const i18n = ljoin([
-      previous ? ltext('host.notice.defaultMember.disabled', { name: previous.name }) : ltext('host.notice.defaultMember.removed'),
+      previous ? ltext(limited ? 'host.notice.defaultMember.limited' : 'host.notice.defaultMember.disabled', { name: previous.name }) : ltext('host.notice.defaultMember.removed'),
       next ? ltext('host.notice.defaultMember.changedTo', { name: next.name }) : ltext('host.notice.defaultMember.cleared'),
     ], ltext('host.sep.sentence'));
     notices.add({ from: { kind: 'system', id: 'a2a' }, text: reason + change, i18n, open: 'members', key: 'a2a:default-member' });
