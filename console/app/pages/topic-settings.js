@@ -98,8 +98,10 @@ VM.hlTopicSet = function () {
   const tabs = caps.tabs.length ? [{ v: 'basic', label: tc('hl.head.settingsBasic') }].concat(caps.tabs) : [];
   const parents = [['', tc('hl.chat.parentRoot')]].concat(hlTopicCatalog().filter(function (x) { return x.archivedAt == null && x.id !== t.id && hlTopicPath(x.id).every(function (a) { return a.id !== t.id; }); }).map(function (x) { return [x.id, hlTopicPath(x.id).map(function (a) { return a.title; }).join(' › ')]; }));
   const pool = hlRecipients().map(function (m) { return m.id; });
+  // A plugin member registered for this topic is in it whatever the list says: nothing to choose there, but it can be the default.
+  const registered = hlRecipients(t.id).filter(function (m) { return m.topics; }).map(function (m) { return m.id; });
   return { title: s.title ?? t.title, parents: parents, parentId: s.parentId ?? (t.parentId || ''), tags: s.tags ?? t.tags.join(' '), pool: pool, members: s.members,
-    defaults: s.members.length ? pool.filter(function (id) { return s.members.indexOf(id) >= 0; }) : pool, defaultMember: s.defaultMember,
+    defaults: (s.members.length ? pool.filter(function (id) { return s.members.indexOf(id) >= 0; }) : pool).concat(registered), defaultMember: s.defaultMember,
     tabs: tabs, hasTabs: tabs.length > 0, tab: basic ? 'basic' : caps.tab, basic: basic, capGroups: basic ? [] : caps.capGroups,
     capResetDisabled: basic || !caps.resetIds.length,
     capResetTip: caps.resetIds.length ? tc('hl.chat.capResetTip', caps.resetIds.length) : tc('hl.chat.capResetEmpty') };
@@ -122,8 +124,9 @@ A.hlTopicSet = function (d) {
   dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
     const s = hlTsKeep(), title = s.title.trim(), who = s.defaultMember;
     if (!title) { s.tab = 'basic'; render(true); return false; }
+    const only = hlMember(who)?.topics, fits = only ? only.includes(id) : !s.members.length || s.members.indexOf(who) >= 0;
     return hlPatch(id, { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members,
-      defaultMember: !s.members.length || s.members.indexOf(who) >= 0 ? who : '' });
+      defaultMember: fits ? who : '' });
   } });
   if (!cachedCaps) hlTopicSetCapsRead(id);
 };

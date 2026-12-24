@@ -19,8 +19,15 @@ function hlPeople(tid) {
   const here = clients.filter(function (m) { return seen[m.id]; });
   return here.length ? here : clients.filter(hlWorksHere(tid)).filter(function (m) { return m.enabled; });
 }
-/* A topic can say who works in it: then only they are offered there. A topic that names nobody offers everyone. */
-function hlWorksHere(tid) { const only = (hlTopic(tid) || {}).members; return function (m) { return !only || !only.length || only.indexOf(m.id) >= 0; }; }
+/* Who is offered in a topic, by the rule the host delivers by (`admittedTo`). A plugin member registered for some topics
+   is in those alone. A topic can say who else works in it; one that names nobody offers everyone. */
+function hlWorksHere(tid) {
+  const only = hlTopic(tid)?.members;
+  return function (m) {
+    if (m.topics) return !!tid && m.topics.includes(tid);
+    return !only?.length || only.includes(m.id);
+  };
+}
 function hlRecipients(tid) {
   return HL.members.filter(hlWorksHere(tid)).filter(function (m) { return m.canReceive; });
 }

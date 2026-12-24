@@ -690,17 +690,14 @@ function restartView(ui) {
     applyStatus(current, false);
   }).catch(ui.fail);
 
-  const members = () => ui.vm('hlPluginMembers') || [];
   const ownerId = () => ui.owner()?.id;
-  const worksHere = (meta) => function (id) { return !meta?.members?.length || meta.members.includes(id); };
   const deliveryPending = () => {
     const t = ui.topic(), meta = t && ui.topicById(t.id), state = waiting();
     if (!t || !meta || meta.archivedAt != null || !state?.holding || t.liveCount) return false;
-    const admitted = worksHere(meta), pool = members();
     return (t.unread || []).some(function (item) {
       if (item.from?.kind !== 'member' || item.from.id !== ownerId()) return false;
-      const recipient = pool.find(function (m) { return m.id === item.memberId; });
-      return recipient?.canReceive === true && admitted(recipient.id);
+      const recipient = ui.member(item.memberId);
+      return recipient?.canReceive === true && ui.topicWorksHere(t.id, recipient);
     });
   };
   const confirmText = (text) => ({

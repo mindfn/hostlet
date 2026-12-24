@@ -441,3 +441,123 @@ test('attachment writes enforce topic directory boundaries and clean up on write
   assert.equal(failedPublish.status, 500);
   assert.deepEqual(readdirSync(join(publishFailTopic.dir, 'attachments')), [], 'attachments are rolled back on publish failure');
 });
+
+/** A plugin that registers one member, Bo, when told to. */
+function guestbook() {
+  const got: string[] = [];
+  let ctx!: Ctx;
+  const register = (topics?: string[], receive = (text: string): void | Promise<void> => { got.push(text); }) => ctx.get('members').register(ctx, {
+    namespace: 'bo', name: 'Bo', handle: 'bo', receive: ({ message }) => receive(message.content), ...(topics && { topics }),
+  });
+  return { got, register, context: () => ctx, plugin: { name: 'guests', start(started: Ctx) { ctx = started; } } };
+}
+const byOwner = { kind: 'member', id: 'owner' } as const;
+
+test('a plugin member registered for some topics is written to in those alone', async (suite) => {
+  const { got, register, context, plugin } = guestbook();
+  const host = await testHost(undefined, [plugin]);
+  suite.after(() => host.close());
+  const shown = host.topics.create({ title: 'Shown' });
+  const below = host.topics.create({ title: 'Below', parentId: shown.id });
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const kept = host.topics.create({ title: 'Only Ann' });
+  host.topics.update(kept.id, { members: [ann.id] });
+
+  const named = [shown.id, shown.id];
+  const guest = register(named);
+  named.push(below.id);
+  assert.deepEqual(host.members.get(guest.id)!.topics, [shown.id], 'kept as it was given, each topic once');
+  const listed = await api(host, '/api/members');
+  assert.deepEqual((listed.body as { id: string; topics?: string[] }[]).filter((one) => one.topics).map(({ id, topics }) => [id, topics]), [[guest.id, [shown.id]]]);
+  const works = () => [shown.id, below.id, kept.id].map((topicId) => host.a2a.worksIn(topicId, guest.id));
+  assert.deepEqual(works(), [true, false, false], 'a topic below one of them is another topic');
+  assert.throws(() => host.a2a.checkTargets(below.id, [guest.id]), /不在这个主题的成员里/);
+  assert.throws(() => host.a2a.checkNewTopicSend({ from: byOwner, content: 'hello', targets: [guest.id], requireRecipient: true }), /没有可见且能接收此消息的成员/);
+
+  // Named in a line elsewhere, it is told apart from plain text: nobody else is handed the message instead.
+  const outside = host.a2a.send({ topicId: below.id, from: byOwner, content: `${mention('bo')} hello` });
+  assert.deepEqual(outside.targets, []);
+  assert.match(outside.message.note!, /Bo/);
+  host.a2a.send({ topicId: shown.id, from: byOwner, content: `${mention('bo')} inside` });
+  await until(() => got.length === 1, 'the guest to be told');
+  assert.deepEqual(got, ['@bo inside']);
+
+  // What a topic says of who works in it is about this host's own members, not about who was let in from elsewhere.
+  guest.update({ topics: [kept.id] });
+  assert.deepEqual(works(), [false, false, true]);
+  const stored = () => (JSON.parse(readFileSync(host.host.home.path('plugin-members.json'), 'utf8')) as { id: string; identity: { topics?: string[] } }[])
+    .find(({ id }) => id === guest.id)!.identity.topics;
+  assert.deepEqual(stored(), [kept.id]);
+  const changed: string[] = [];
+  context().on('members.changed', ({ id }) => { changed.push(id); });
+  guest.update({ topics: [kept.id] });
+  assert.deepEqual(changed, [], 'the same topics are no change');
+
+  guest.update({ topics: [] });
+  assert.deepEqual(works(), [false, false, false]);
+  assert.throws(() => host.members.requireId('@nobody'), (error: Error) => !error.message.includes('@bo'));
+  guest.update({ topics: null });
+  assert.equal(stored(), undefined);
+  assert.deepEqual(works(), [true, true, false], 'without topics of its own it goes by the list of each');
+  assert.throws(() => host.members.requireId('@nobody'), (error: Error) => error.message.includes('@bo'));
+
+  await host.host.runtime.reload('guests');
+  assert.throws(() => guest.update({ topics: [] }), /已经失效/);
+});
+
+test('a plugin member given other topics gets each message once, also one it is still taking in', async (suite) => {
+  const { got, register, plugin } = guestbook();
+  const host = await testHost(undefined, [plugin]);
+  suite.after(() => host.close());
+  const first = host.topics.create({ title: 'First' }), second = host.topics.create({ title: 'Second' });
+  const taking: (() => void)[] = [];
+  const guest = register([first.id], (text) => { got.push(text); return new Promise((resolve) => taking.push(resolve)); });
+  const say = (topicId: string, text: string) => host.a2a.send({ topicId, from: byOwner, content: `${mention('bo')} ${text}` });
+  const unread = () => [first, second].map(({ id }) => host.a2a.unreadCount(id, guest.id));
+
+  say(first.id, 'one');
+  await until(() => got.length === 1, 'the first message to be handed over');
+  guest.update({ topics: [first.id, second.id] });
+  say(second.id, 'two');
+  await until(() => got.length === 2, 'the message in the topic it was given');
+  guest.update({ topics: [second.id] });
+  taking.forEach((done) => done());
+  await until(() => unread().every((count) => count === 0), 'both to be marked as delivered');
+  assert.deepEqual(got, ['@bo one', '@bo two']);
+
+  // One sent to it just before it lost the topic waits there, and arrives when it has the topic again.
+  say(second.id, 'three');
+  guest.update({ topics: [first.id] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual([got.length, unread()], [2, [0, 1]]);
+  guest.update({ topics: [second.id] });
+  await until(() => got.length === 3, 'the message kept for it');
+  assert.equal(got[2], '@bo three');
+});
+
+test('a plugin member registered for some topics is never the default of all', async (suite) => {
+  const { register, plugin } = guestbook();
+  const host = await testHost(undefined, [plugin]);
+  suite.after(() => host.close());
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const only = host.topics.create({ title: 'With Bo' });
+  const guest = register([only.id]);
+  host.topics.update(only.id, { defaultMember: guest.id });
+  const byDefault = () => host.config.get('settings', 'a2a.defaultMember');
+  host.config.set('settings', 'a2a.defaultMember', ann.id);
+  host.members.save({ id: ann.id, enabled: false });
+  assert.equal(byDefault(), '', 'not even when nobody else is left');
+  const sent = host.a2a.send({ topicId: only.id, from: byOwner, content: 'to whoever is here' });
+  assert.deepEqual(sent.targets, [guest.id], 'in a topic it was registered for it can be the default');
+
+  // One that was the default of all while it was in every topic makes way once it is not.
+  host.members.save({ id: ann.id, enabled: true });
+  guest.update({ topics: null });
+  host.config.set('settings', 'a2a.defaultMember', guest.id);
+  guest.update({ topics: null });
+  assert.equal(byDefault(), guest.id);
+  guest.update({ topics: [only.id] });
+  assert.equal(byDefault(), ann.id);
+  const notice = host.host.runtime.get('notices').list().find((one) => one.key === 'a2a:default-member');
+  assert.match(notice?.text ?? '', /「Bo」现在只在部分主题里。已切换为「Ann」/);
+});

@@ -6406,6 +6406,51 @@ test('plugin identities keep their authorship and delivery roles outside member 
   assert.equal(nav.run("hlMentionItems('west').length"), 0);
 });
 
+test('a plugin member registered for some topics is offered in those alone and in no global list, and stays the default there', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'app/config-form.js');
+  nav.run(`
+    hlEnsure = () => {};
+    const agent = (id) => ({ id, name: id, handle: id, kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true });
+    const plugin = (id, extra) => ({ id, name: id, handle: id, kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, ...extra });
+    HL.members = [agent('ann'), agent('ben'), plugin('open'), plugin('guest', { topics: ['here'] }), plugin('hidden', { topics: [] })];
+    fixtureTopics([{ id: 'here', title: 'Here', tags: [], members: ['ann'], defaultMember: 'guest' }, { id: 'other', title: 'Other', tags: [] }]);
+    HL.topic = { id: 'here', messages: [], live: {} };
+    HL_TOPIC_CATALOG = new Set(['here', 'other']);
+    hlTopicSetCapsRead = () => {};
+  `);
+  const offered = (id?: string) => nav.run(`hlRecipients(${JSON.stringify(id)}).map(m => m.id).join(',')`);
+  assert.equal(offered('here'), 'ann,guest', 'whatever the topic\'s own list says');
+  assert.equal(offered('other'), 'ann,ben,open');
+  assert.equal(offered(), 'ann,ben,open');
+  assert.equal(nav.run("cfMembers().join(',')"), 'ann,ben,open');
+  assert.equal(nav.run("hlMentionItems('').map(m => m.id).join(',')"), 'ann,guest');
+
+  // The settings of the topic do not list it among those who work there, and saving them does not take the default from it.
+  nav.run(`
+    globalThis.__patched = [];
+    hlPatch = (id, body) => { __patched.push(body); return Promise.resolve(); };
+    A.hlTopicSet({ id: 'here' });
+  `);
+  assert.equal(nav.run("VM.hlTopicSet().pool.join(',')"), 'ann,ben,open');
+  assert.equal(nav.run("VM.hlTopicSet().defaults.join(',')"), 'ann,guest');
+  nav.run("HU.topicSet.title = 'Renamed'; S.dialog.on()");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__patched[0])')), { title: 'Renamed', parentId: 'root', tags: [], members: ['ann'], defaultMember: 'guest' });
+  nav.run("A.hlTopicSet({ id: 'other' })");
+  assert.equal(nav.run("VM.hlTopicSet().defaults.join(',')"), 'ann,ben,open', 'another topic does not offer it at all');
+
+  // A default that has since been registered for other topics, or for none, is not written back, whoever works here.
+  for (const topics of [['other'], []]) for (const members of [['ann'], []]) {
+    nav.run(`
+      HL.members.find((m) => m.id === 'guest').topics = ${JSON.stringify(topics)};
+      hlTopic('here').members = ${JSON.stringify(members)};
+      __patched.length = 0;
+      A.hlTopicSet({ id: 'here' }); S.dialog.on();
+    `);
+    assert.equal(nav.run('__patched[0].defaultMember'), '', JSON.stringify({ topics, members }));
+  }
+});
+
 test('member settings group by client and configured model while mentions show the model in candidate order', () => {
   const nav = consoleNav(true);
   nav.run(`
@@ -9251,6 +9296,8 @@ test('the restart console fragment reads its status once and waits on restart ev
       shown: () => false,
       render: () => render(true),
       vm: vmRead,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
@@ -9286,6 +9333,9 @@ test('the restart console fragment reads its status once and waits on restart ev
   assert.equal(run("!!VM['plugin:ops/composer']()"), true);
   run("hlTopic('first').members = ['someone-else']");
   assert.equal(run('shows()'), false, 'a recipient outside the topic list cannot take the message');
+  run("hlTopic('first').members = []; HL.members[0].topics = ['elsewhere']");
+  assert.equal(run('shows()'), false, 'nor can one registered for other topics');
+  run('delete HL.members[0].topics');
   run("hlTopic('first').members = []; HL.members[0].enabled = HL.members[0].canReceive = false");
   assert.equal(run('shows()'), false, 'a disabled recipient cannot take the message');
   run(`
@@ -9334,6 +9384,8 @@ async function restartRacePanel() {
       shown: () => false,
       render: () => render(true),
       vm: vmRead,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
@@ -9404,6 +9456,8 @@ test('the restart waiting dialog follows the waiting detail and its actions call
       shown: () => false,
       render: () => render(true),
       vm: vmRead,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: hlPluginTopicSnapshot,
       topicById: hlTopic,
@@ -11296,6 +11350,8 @@ test('usage search scopes only from its topic condition and ignores a response f
       key: key => key, t: key => key, lang: () => 'en', signal: new AbortController().signal,
       render: () => render(true),
       vm: vmRead,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       identity: hlIdentity,
       topicById: hlTopic,
       search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
@@ -24142,6 +24198,8 @@ test('storage directory settings keep rows clean with tail ellipsis, follow-home
       shown: () => false,
       render(scope) { __opsRenders.push(scope); },
       vm: vmRead,
+      member: hlMember,
+      topicWorksHere: (id, member) => hlWorksHere(id)(member),
       owner: () => HL.owner,
       topic: () => null,
       topicById: () => null,

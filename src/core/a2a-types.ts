@@ -216,7 +216,7 @@ export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
 };
 export type SendOptions = { recordChange?: (message: Message) => void };
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
-export type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'>;
+export type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'> & Partial<Pick<Topic, 'id'>>;
 export type MessageReceiver = NonNullable<PluginMemberRegistration['receive']>;
 export type DeliveryGrant = { credential: string; topicId: string; messageId: string; memberId: string; replyId: string };
 

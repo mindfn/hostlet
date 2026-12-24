@@ -67,6 +67,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         defaultMember: {
           removed: '原全局默认成员已移除。',
           disabled: '原全局默认成员「{name}」已停用。',
+          limited: '原全局默认成员「{name}」现在只在部分主题里。',
           changedTo: '已切换为「{name}」。',
           cleared: '当前没有启用的成员，已清空全局默认。',
         },
@@ -213,6 +214,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         defaultMember: {
           removed: 'The previous global default member was removed.',
           disabled: 'The previous global default member "{name}" was disabled.',
+          limited: 'The previous global default member "{name}" is now in some topics only.',
           changedTo: 'Switched to "{name}".',
           cleared: 'No enabled members remain; cleared the global default.',
         },

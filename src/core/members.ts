@@ -24,6 +24,7 @@ const memberOutput = object({
   icon: { type: 'string', description: '插件成员声明的头像图形，控制台图标库里的图形名' },
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
+  topics: { ...array({ type: 'string' }), description: '插件成员只在这些主题里收件，不含子主题；没有这一项就是所有主题' },
   canReceive: { type: 'boolean' },
 }, [...memberSchema.required, 'canReceive']);
 type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'envKeys'>;
@@ -44,8 +45,8 @@ type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'a
 type MemberEdit = MemberFields & ({ id: string; name?: string; adapter?: string } | { id?: string; name: string; adapter: string });
 type StoredMember = Member & { avatarPng?: string };
 type Profile = { member: MemberProfile; picture?: ReturnType<typeof profilePicture> };
-type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling'>;
-type IdentityOverride = Partial<Omit<Identity, 'persona' | 'icon' | 'suggest' | 'needsHandling'>> & PictureEdit;
+type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'topics'>;
+type IdentityOverride = Partial<Omit<Identity, 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'topics'>> & PictureEdit;
 type StoredPluginMember = { id: string; identity: Identity; receives: boolean; override?: IdentityOverride };
 type PluginProfile = { stored: StoredPluginMember; profile: Profile };
 
@@ -85,6 +86,8 @@ export interface PluginMember {
   readonly sender: { readonly kind: 'member'; readonly id: string };
   send(input: PluginMemberSend): { message: Message; targets: string[] };
   reply(input: PluginMemberReply): Message;
+  /** Change the topics it was registered for: these alone (none of them for an empty list), or every topic for `null`. What is being handed to it goes on. */
+  update(patch: { topics: readonly string[] | null }): void;
 }
 
 const iconSuffix = /\.(?:png|svg|jpe?g|gif|webp|avif|ico)$/;
@@ -259,7 +262,7 @@ export function membersPlugin(home: Home): Plugin {
       ...(picture && { avatarPath: '/api/owner/avatar/' + picture.file }),
     });
     const people = (): Member[] => [{ id: OWNER_ID, kind: 'person', ...owner(), adapter: '', options: {}, enabled: true }];
-    const get = (id: string) => plugins.get(id)?.profile.member ?? find(id)?.member ?? people().find((m) => m.id === id);
+    const get = (id: string): MemberProfile | undefined => plugins.get(id)?.profile.member ?? find(id)?.member ?? people().find((m) => m.id === id);
     const resolve = (reference: string): MemberProfile | undefined => {
       const value = reference.trim();
       const exact = get(value);
@@ -387,6 +390,7 @@ export function membersPlugin(home: Home): Plugin {
       if (!member.key) delete member.key;
       return { kind: 'agent' as const, existing, profile: withPicture(member, nextPicture) };
     };
+    const onlyIn = (topics: readonly string[] | null | undefined) => topics ? { topics: [...new Set(topics)] } : {};
     const service: Members = {
       owner,
       ownerPicture: (file) => picture?.file === file ? picture.bytes : undefined,
@@ -420,7 +424,7 @@ export function membersPlugin(home: Home): Plugin {
         const member = resolve(reference);
         if (member) return member.id;
         if (memberIdSyntax.test(reference.trim())) throw new ArgsError(`成员已经不在了：${reference}`);
-        const handles = [...list(), ...people()].filter((one) => service.acceptsDelivery(one.id)).map((one) => `@${one.handle}`);
+        const handles = [...list(), ...people()].filter((one) => service.acceptsDelivery(one.id) && get(one.id)?.topics?.length !== 0).map((one) => `@${one.handle}`);
         throw new ArgsError(`没有 ${reference} 这个 @ 名。可以用 ${handles.join('、')}`);
       },
       acceptsDelivery: (id) => plugins.get(id)?.stored.receives ?? get(id) !== undefined,
@@ -429,7 +433,7 @@ export function membersPlugin(home: Home): Plugin {
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
       ownerAliases: () => [...registered].filter(([, one]) => one.ownerAlias).map(([id]) => id),
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
-      register(plugin, { namespace, receive, needsHandling, ownerAlias, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest }) {
+      register(plugin, { namespace, receive, needsHandling, ownerAlias, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics }) {
         const owner = ctx.runtime.ownerOf(plugin);
         if (namespace !== undefined && !/^[\p{L}\p{N}._-]+$/u.test(namespace)) throw new Error('插件成员 namespace 需要使用字母、数字、点、下划线或连字符');
         const id = namespace === undefined ? owner.name : owner.name + ':' + namespace;
@@ -447,7 +451,7 @@ export function membersPlugin(home: Home): Plugin {
         const identity: Identity = {
           name: name.trim(), handle, ...(color !== undefined && { color }), ...(avatarPath && { avatarPath }),
           ...(persona === true && { persona }), ...(resolvedIcon && { icon: resolvedIcon }), ...(suggest === false && { suggest }),
-          ...(needsHandling === true && { needsHandling }),
+          ...(needsHandling === true && { needsHandling }), ...onlyIn(topics),
         };
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
         const sender = Object.freeze({ kind: 'member' as const, id });
@@ -469,6 +473,13 @@ export function membersPlugin(home: Home): Plugin {
           },
           reply({ credential, content, targets, attachments }) {
             return plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
+          },
+          update({ topics }) {
+            if (registered.get(id) !== active) throw new Error(`成员 ${id} 的这次登记已经失效`);
+            const { stored } = plugins.get(id)!, { topics: before, ...rest } = stored.identity, next = onlyIn(topics);
+            if (isDeepStrictEqual(before, next.topics)) return;
+            writePlugin({ ...stored, identity: { ...rest, ...next } });
+            ctx.runtime.emit('members.changed', { id });
           },
         });
       },
