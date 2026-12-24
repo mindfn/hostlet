@@ -283,6 +283,10 @@ FunctionEnd
 !macroend
 
 !macro customInstall
+  ; Builds up to v0.1.0-alpha.9 left a copy of the installer here, for updates Hostlet does not have.
+  Delete "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}"
+  ${GetParent} "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}" $R0
+  RMDir $R0
   WriteRegStr HKCU "Software\Hostlet" "DataDir" $hostletDataDir
   ; Kept after an uninstall, like DataDir: installing again in the same place is allowed even with data left there.
   StrCpy $R0 $INSTDIR

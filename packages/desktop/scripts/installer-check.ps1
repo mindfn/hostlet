@@ -47,7 +47,13 @@ Check 'program file list written' (Test-Path (Join-Path $prog 'resources\program
 Check 'program folder recorded' ((Get-ItemProperty 'HKCU:\Software\Hostlet').ProgramDir -eq $prog)
 
 Keep
+# What builds up to v0.1.0-alpha.9 left behind.
+$copies = Join-Path $env:LOCALAPPDATA 'hostlet-desktop-updater'
+Check 'no copy of the installer is kept' (-not (Test-Path $copies))
+New-Item -ItemType Directory $copies | Out-Null
+Set-Content (Join-Path $copies 'installer.exe') 'an earlier installer'
 Check 'upgrade' ((Install @('/S')) -eq 0)
+Check 'upgrade removes the copy an earlier build kept' (-not (Test-Path $copies))
 Check 'upgrade keeps topics and library in the program folder' (Kept)
 Check 'upgrade leaves the program in place' (Test-Path (Join-Path $prog 'Hostlet.exe'))
 
@@ -70,9 +76,15 @@ Check 'uninstall keeps topics and library' (Kept)
 $left = Get-ChildItem $prog -Recurse -File | Where-Object { $_.FullName -ne $topic -and $_.FullName -ne $library }
 Check "uninstall leaves no program files ($(($left | ForEach-Object Name) -join ', '))" (-not $left)
 
+# A folder of the program that is still there cannot be moved into place whole: the installer copies into it.
+$own = Join-Path $prog 'resources\mine\notes.txt'
+New-Item -ItemType Directory (Split-Path $own) | Out-Null
+Set-Content $own 'kept note'
 Check 'reinstall over the kept data' ((Install @('/S')) -eq 0)
 Check 'reinstall keeps topics and library' (Kept)
-Check 'reinstall puts the program back' (Test-Path (Join-Path $prog 'Hostlet.exe'))
+Check 'reinstall keeps a file in resources' ((Get-Content $own) -eq 'kept note')
+$missing = Get-Content (Join-Path $prog 'resources\program-files.txt') -Encoding Unicode | Where-Object { $_ -and -not $_.StartsWith('dir:') -and -not (Test-Path -LiteralPath (Join-Path $prog $_)) }
+Check "reinstall puts the program back ($(@($missing).Count) missing)" (-not $missing)
 
 $other = Join-Path $work 'other'
 New-Item -ItemType Directory $other | Out-Null

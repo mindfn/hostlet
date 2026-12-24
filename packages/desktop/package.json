@@ -44,6 +44,7 @@
       "gatekeeperAssess": false
     },
     "dmg": {
+      "format": "UDRO",
       "writeUpdateInfo": false
     },
     "publish": null,
@@ -63,6 +64,7 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": false,
       "deleteAppDataOnUninstall": false,
+      "differentialPackage": false,
       "include": "build/installer.nsh"
     }
   }
