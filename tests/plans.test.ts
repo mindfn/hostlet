@@ -5325,6 +5325,7 @@ test('busy live turns also pause escalation after a failed turn and during an ac
   releasedA = true;
   releaseA();
   await until(() => t.a2a.live(work.id).length === 0, 'other floor turn ends');
+  await until(() => !!pend(pFail.id), 'escalation resumes once the busy turn ends');
   const failNudge = pend(pFail.id);
   assert.ok(failNudge, 'escalation resumes with Tier 1 once busy turn ends');
   assert.equal(failNudge.parts[0]?.type === 'card' ? failNudge.parts[0].data?.tier : undefined, 1);
@@ -5357,6 +5358,7 @@ test('busy live turns also pause escalation after a failed turn and during an ac
   releasedB = true;
   releaseB();
   await until(() => t.a2a.live(workB.id).length === 0, 'continued turn ends');
+  await until(() => !!pend(pCont.id), 'escalation resumes once the continued turn ends');
   const c2 = pend(pCont.id);
   assert.ok(c2 && c2.parts[0]?.type === 'card' && c2.parts[0].data?.tier === 1, 'after continued turn ends, emits next Tier 1 (respecting 2-continue cap)');
 });
