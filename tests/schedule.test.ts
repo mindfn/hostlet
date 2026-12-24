@@ -16,7 +16,7 @@ import type { Plugin } from '../src/runtime/runtime.ts';
 import { mention, pauseTurnInput, runSessionMcp, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
-type RunView = Run & { outcome: string; late: boolean };
+type RunView = Run & { title?: string; outcome: string; late: boolean };
 
 async function api(t: Host, method: string, path: string, body?: unknown) {
   const response = await fetch(t.host.url + path, { method, headers: body === undefined ? undefined : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -152,8 +152,28 @@ test('wake_later uses a built-in message operation and reaches the requesting me
   assert.deepEqual([run.by, run.op, run.args!.targets, run.outcome], [member.id, 'schedule.remind', [member.id], 'completed']);
   assert.equal(run.args!.from, undefined);
   assert.match(run.open!, new RegExp('^chat-' + topic.id + '/msg_'));
-  assert.match(t.history(topic.id)[0]!, /^reminder: 到你约定的时间了。.*check again/);
+  assert.equal(t.history(topic.id)[0], 'reminder: check again', 'the note comes back as it was written');
+  assert.deepEqual([run.about, run.title], [undefined, 'check again']);
   await t.close();
+});
+
+test('a task is called by its own name, else the first line of what it sends, else what it runs', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const topic = t.topics.create({ title: 'Titles' });
+  const long = '长'.repeat(61);
+  const titles = [
+    [{ ...message(topic.id, '开会了\n带上电脑'), about: '晨会' }, '晨会'],
+    [message(topic.id, '\n  开会了  吧\n带上电脑'), '开会了 吧'],
+    [message(topic.id, long), '长'.repeat(60) + '…'],
+    [{ topicId: topic.id, op: 'topics.list', args: {}, notify: { content: '列完了\n看一眼' } }, '列完了'],
+    [{ topicId: topic.id, op: 'topics.list', args: {} }, undefined],
+  ] as const;
+  for (const [fields, title] of titles) {
+    const task = await create(t, fields as never) as Task & { title?: string };
+    assert.equal(task.title, title);
+    assert.equal('title' in readTasks(t.home).find((one) => one.id === task.id)!, false, 'the title is worked out, not stored');
+  }
 });
 
 test('wake_later lands on main line with source floor link by default, breaks chain inheritance, and supports explicit replyTo', async (test) => {
@@ -1911,7 +1931,7 @@ function taskForm() {
     document: { addEventListener(_type: string, fn: typeof onChange) { onChange = fn; } }, URLSearchParams,
   });
   type Field = { id?: string; label?: string; value?: unknown; [key: string]: unknown };
-  let dialog: { title: string; panes?: { cur: string }; fields: Field[]; on(): unknown };
+  let dialog: { title: string; text?: string; panes?: { cur: string }; fields: Field[]; on(): unknown };
   const sent: [string, string, Record<string, unknown>][] = [];
   const members = [
     { id: 'mem_ann', canReceive: true }, { id: 'mem_bob', canReceive: true }, { id: 'plugin_x', canReceive: false },
@@ -1933,6 +1953,7 @@ function taskForm() {
   });
   return {
     actions, field, ids: () => Array.from(dialog.fields).filter((one) => one.pane !== 'event').map((one) => one.id ?? one.label),
+    title: () => dialog.text,
     pool: () => Array.from(field('hl-sch-targets')!.pool as string[]),
     fill(id: string, value: string) { field(id)!.value = value; },
     choose(id: string, value: string) { field(id)!.value = value; onChange({ target: { id } }); },
@@ -1942,15 +1963,14 @@ function taskForm() {
   };
 }
 
-test('the task form asks for a name, content and recipients, and keeps operations and the condition behind a plus', () => {
+test('the task form asks for one text and its recipients, and keeps operations and the condition behind a plus', () => {
   const form = taskForm();
   form.open();
-  assert.deepEqual(form.ids(), ['hl-sch-about', 'hl-sch-content', 'fldOps', 'fldCond', 'hl-sch-targets', 'hl-sch-ref', 'hl-sch-topic', 'hl-sch-kind', 'hl-sch-at']);
+  assert.deepEqual(form.ids(), ['hl-sch-content', 'fldOps', 'fldCond', 'hl-sch-targets', 'hl-sch-ref', 'hl-sch-topic', 'hl-sch-kind', 'hl-sch-at']);
   assert.deepEqual(form.pool(), ['owner', 'mem_ann', 'mem_bob'], 'the owner is a recipient like any member');
 
   // Content alone is a message to the topic; the weekdays are one field.
-  form.refuses('errName');
-  form.fill('hl-sch-about', '晨会');
+  assert.equal(form.field('hl-sch-content')!.req, true);
   form.refuses('errContent');
   form.fill('hl-sch-content', '开会了');
   form.actions.hlSchedTarget({ id: 'owner' });
@@ -1961,7 +1981,7 @@ test('the task form asks for a name, content and recipients, and keeps operation
   form.actions.hlSchedWeekday({ v: '0' });
   assert.equal(form.ids().filter((id) => id === 'fldWeekdays').length, 1);
   assert.deepEqual(form.submit(), ['POST', '/api/schedule/tasks', {
-    when: { kind: 'daily', time: '09:00', days: [1, 5] }, about: '晨会', ref: '', topicId: 'top_1',
+    when: { kind: 'daily', time: '09:00', days: [1, 5] }, ref: '', topicId: 'top_1',
     op: 'schedule.remind', args: { id: 'top_1', content: '开会了', targets: ['owner', 'mem_ann'] },
   }]);
 
@@ -1975,6 +1995,7 @@ test('the task form asks for a name, content and recipients, and keeps operation
   // One operation, then a condition on its result; a second operation makes it steps.
   form.choose('hl-sch-topic', 'top_1');
   form.actions.hlSchedEntryAdd({ kind: 'ops' });
+  assert.equal(form.field('hl-sch-content')!.req, false, 'an operation can go without a text');
   form.refuses('errOp');
   form.fill('hl-sch-ops-0', '{"op":');
   form.refuses('errOps');
@@ -1998,11 +2019,12 @@ test('the task form asks for a name, content and recipients, and keeps operation
 });
 
 test('editing a task sends back what it held, whatever shape it has', () => {
-  const when = { kind: 'once', at: at('2099-01-01T09:00:00') }, base = { id: 'task_1', topicId: 'top_1', when, about: '旧任务', ref: '' };
+  const when = { kind: 'once', at: at('2099-01-01T09:00:00') }, base = { id: 'task_1', topicId: 'top_1', when, about: '旧任务', title: '旧任务', ref: '' };
   const same = (task: object, expected: object) => {
     const form = taskForm();
     form.open({ ...base, ...task });
-    assert.deepEqual(form.submit(), ['PATCH', '/api/schedule/tasks/task_1', { about: '旧任务', ref: '', topicId: 'top_1', ...expected }]);
+    assert.equal(form.title(), '旧任务', 'its name is shown and left as it is');
+    assert.deepEqual(form.submit(), ['PATCH', '/api/schedule/tasks/task_1', { ref: '', topicId: 'top_1', ...expected }]);
   };
   const remind = { op: 'schedule.remind', args: { id: 'top_1', content: '到点了', targets: ['mem_ann'], fromThread: 'msg_1' } };
   same(remind, remind);
@@ -2054,7 +2076,7 @@ test('schedule console view displays conditional notify summaries and silent/mat
           when: { kind: 'every', minutes: 30 }, rule: '每隔 30 分钟',
           notify: { when: { path: 'json.unreadCount', gt: 0 } }, notifySummary: 'json.unreadCount > 0',
         }, {
-          id: 'task_steps', about: '多步巡检', steps: [{ as: 'ch', op: 'channel.state', args: {} }, { as: 'jb', op: 'instances.jobs', args: {} }],
+          id: 'task_steps', title: '多步巡检', steps: [{ as: 'ch', op: 'channel.state', args: {} }, { as: 'jb', op: 'instances.jobs', args: {} }],
           topicId: 'top_1', enabled: true, next: now + 120_000, when: { kind: 'every', minutes: 15 }, rule: '每隔 15 分钟',
           notify: { when: { path: 'jb.length', equals: 0 } }, notifySummary: 'jb.length === 0',
         }];
@@ -2082,6 +2104,7 @@ test('schedule console view displays conditional notify summaries and silent/mat
   await new Promise((resolve) => setTimeout(resolve, 10));
   const vm = schedule.models.hlSchedule();
   assert.match(vm.tasks[0].sub, /notifyWhen:json\.unreadCount > 0/);
+  assert.deepEqual([vm.tasks[0].title, vm.tasks[1].title], ['mcp.call', '多步巡检'], 'without a title the row is called by its operation');
   assert.match(vm.tasks[1].sub, /stepsLabel:2,ch, jb/);
   assert.match(vm.items[0].sub, /notifySilent/);
   assert.ok(vm.items[0].kv.some((row: { k: string; v: string }) => row.k === 'kvNotify' && row.v === 'notifySilent'));

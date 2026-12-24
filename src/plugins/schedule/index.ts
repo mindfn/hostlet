@@ -105,10 +105,22 @@ function hasOperationBinding(row: Operation): boolean {
     || (Array.isArray(row.steps) && row.steps.length > 0);
 }
 
-function operationLabel(row: Pick<Operation, 'about' | 'op' | 'steps'>): string {
-  return row.about?.replace(/\s+/g, ' ').trim()
-    || row.op
-    || (row.steps?.length ? row.steps.map((s) => s.op).join(' → ') : '');
+const TITLE_MAX = 60;
+/** What a task is called: the name it was given, else the first line of what it sends. */
+function ownTitle({ about, op, args, notify }: Pick<Operation, 'about' | 'op' | 'args' | 'notify'>): string | undefined {
+  const name = about?.replace(/\s+/g, ' ').trim();
+  if (name) return name;
+  const content = op === 'schedule.remind' ? args?.content : notify?.content;
+  const line = typeof content === 'string' ? content.trim().split('\n')[0]!.replace(/\s+/g, ' ').trim() : '';
+  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX)}…` : line || undefined;
+}
+
+function callLabel({ op, steps }: Pick<Operation, 'op' | 'steps'>): string {
+  return op || (steps ?? []).map((step) => step.op).join(' → ');
+}
+
+function taskTitle(row: Pick<Operation, 'about' | 'op' | 'args' | 'steps' | 'notify'>): string {
+  return ownTitle(row) ?? callLabel(row);
 }
 
 async function withStepTimeout<T>(promise: Promise<T>, remainingMs: number, stepLabel: string, signal: AbortSignal): Promise<T> {
@@ -202,12 +214,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const interrupted = (run: Run) => !run.ok && run.error === undefined && !running.has(run.id);
       const runView = (run: Run) => {
         const error = interrupted(run) ? RESTARTED : run.error;
-        return { ...run, ref: liveRef(run), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
+        return { ...run, title: ownTitle(run), ref: liveRef(run), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
       };
       const taskView = (task: Task) => {
         const last = [...runs.values()].findLast((run) => run.taskId === task.id && !running.has(run.id));
         return {
           ...task,
+          title: ownTitle(task),
           running: busy(task.id),
           rule: describe(task.when),
           ...(task.notify?.when ? { notifySummary: describeCondition(task.notify.when) } : {}),
@@ -539,7 +552,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               if (!task.topicId) throw new PermanentTaskError('配置通知的定时任务缺少归属主题');
               topicFor(task.topicId);
               if (task.notify.targets?.length) checkTargetsPermanent(task.topicId, task.notify.targets);
-              const label = operationLabel(task);
+              const label = task.about?.trim() || callLabel(task);
               const outcome = task.notify.when ? '命中通知条件' : '已执行';
               const body = task.notify.content
                 || (task.about?.trim() ? `定时任务${outcome}：${task.about.trim()}` : `定时任务 ${label} ${outcome}`);
@@ -576,7 +589,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             next.enabled = false;
             disabled = true;
           }
-          const summary = operationLabel(task);
+          const summary = taskTitle(task);
           const detail = recurring && !permanent
             ? (disable ? `连续失败 ${count} 次：${finished.error}` : `连续失败 ${count}/${MAX_CONSECUTIVE_FAILURES} 次：${finished.error}`)
             : finished.error;
@@ -632,7 +645,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.when('restart', (restart) => restart.registerBusy(() => [...running.keys()].map((id) => {
         const runRow = runs.get(id)!;
         const { topicId, args, notify } = runRow;
-        const label = operationLabel(runRow);
+        const label = taskTitle(runRow);
         if (topicId === undefined) return `${addressLink(address.page('schedule'), '日程')} · ${label}`;
         const thread = (typeof args?.fromThread === 'string' && args.fromThread) || notify?.fromThread || undefined;
         const target = thread ? address.message(topicId, thread) : address.topic(topicId);
@@ -733,12 +746,12 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const task = add({
             when: { kind: 'once', at: now + Math.max(0, Number(minutes)) * 60_000 }, op: 'schedule.remind',
             args: {
-              id: topicId, content: '到你约定的时间了。' + (note ? '当时的备注：' + note : ''),
+              id: topicId, content: String(note).trim() || '到你约定的时间了。',
               targets: [member.id], ...(fromThread ? { fromThread } : {}),
             },
             ...(targetReply ? { replyTo: targetReply } : {}),
             ...(targetThread ? { replyThread: targetThread } : {}),
-            about: String(note).trim().split('\n')[0]?.slice(0, 60) || '定时提醒', ref: address.topic(topicId), topicId, by: member.id,
+            ref: address.topic(topicId), topicId, by: member.id,
           }, now);
           return '已约定在 ' + new Date(task.next).toLocaleString() + ' 叫你，编号 ' + task.id + '。';
         },
@@ -781,7 +794,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         op: { type: 'string', description: '宿主声明的操作名（发定时提醒用 schedule.remind；与 steps 二选一）' },
         args: { type: 'object', description: '调用操作的参数，缺省为空对象（仅与 op 搭配）。调用 schedule.remind 时需带 id（主题编号）和 content（提醒内容），可选 targets（成员 @ 名或编号）和 fromThread（来源楼编号）' },
         steps: taskStepsSchema,
-        about: { type: 'string', description: '任务说明' },
+        about: { type: 'string', description: '任务名，用作列表标题；省略时取发送内容的首行，没有内容时用操作名' },
         ref: { type: 'string', description: '平台地址或网页链接' },
         topicId: { type: ['string', 'null'], description: '归属主题，null 表示全局' },
         notify: taskNotifySchema,
@@ -1003,11 +1016,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             const notifyPart = notify ? `；${notifySummary(notify as TaskNotifyInput)}` : '';
             impact = callPart + notifyPart;
           }
-          const targetLabel = about?.trim()
-            || (binding.kind === 'steps' ? binding.steps.map((s) => s.op).join(' → ') : binding.op);
           return {
             title: '新建定时任务',
-            target: `${ruleText} · ${targetLabel}${topicLabel(topicId)}`,
+            target: `${ruleText} · ${taskTitle({ ...binding, about, notify: readTaskNotify(notify as TaskNotifyInput | null | undefined) })}${topicLabel(topicId)}`,
             impact,
           };
         },
@@ -1126,7 +1137,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
         approval({ id, when: newRule, enabled: on, op, args, steps, about, topicId: destination, notify }) {
           const previous = tasks.find((one) => one.id === id && visible(one));
-          const label = about?.trim() || (previous ? operationLabel(previous) : '') || op || id;
+          const label = about?.trim() || (previous ? taskTitle(previous) : '') || op || id;
           const nextTopicId = destination === undefined ? previous?.topicId : destination ?? undefined;
           const nextOp = op ?? previous?.op;
           const changes: string[] = [];
@@ -1258,7 +1269,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           }
           return {
             title: '立即执行定时任务',
-            target: `${task ? operationLabel(task) : id}（${id}）${topicLabel(task?.topicId)}${actor}`,
+            target: `${task ? taskTitle(task) : id}（${id}）${topicLabel(task?.topicId)}${actor}`,
             impact,
           };
         },
@@ -1313,7 +1324,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const record = runs.get(id);
           return {
             title: '删除日程执行记录',
-            target: `${record ? operationLabel(record) : id}（${id}）${topicLabel(record?.topicId)}`,
+            target: `${record ? taskTitle(record) : id}（${id}）${topicLabel(record?.topicId)}`,
           };
         },
         run({ id }) {
