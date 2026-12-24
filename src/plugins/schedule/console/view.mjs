@@ -263,8 +263,10 @@ export default function (ui) {
     const topic = held('hl-sch-topic', cur ? cur.topicId || '' : ui.topic()?.id || '');
     /* The owner can always be reached; members when the topic admits them. */
     const pool = [ui.owner(), ...ui.members().filter((m) => m.canReceive && ui.topicWorksHere(topic, m))].map((m) => m.id);
-    /* A name the task was given says what its operation does, so it stands with the operation. New tasks are not asked for one. */
-    const about = cur?.about ? [{ id: 'hl-sch-about', label: tr(draft.ops.length ? 'fldOpAbout' : 'fldTitle'), help: tr('helpAbout'), value: held('hl-sch-about', cur.about) }] : [];
+    /* An operation has its own optional note right below it on create and edit alike; a plain reminder only shows a title field if it already had one. */
+    const about = draft.ops.length || cur?.about
+      ? [{ id: 'hl-sch-about', label: tr(draft.ops.length ? 'fldOpAbout' : 'fldTitle'), help: tr('helpAbout'), value: held('hl-sch-about', cur?.about || '') }]
+      : [];
     const bindings = cur?.key ? [] : [
       textField(draft, held('hl-sch-content', (isMessage(cur) ? cur.args.content : cur?.notify?.content) || '')),
       ...(draft.ops.length ? [] : about),
@@ -305,7 +307,8 @@ export default function (ui) {
       const sends = !ops.length || !!(content || targets.length || when);
       if (sends && !topicId) return stop(tr('errSendTopic'));
       const message = Object.assign(content ? { content } : {}, targets.length ? { targets } : {});
-      const body = { ref: ui.val('hl-sch-ref'), topicId, ...(about.length ? { about: ui.val('hl-sch-about') } : {}) };
+      const aboutVal = about.length ? ui.val('hl-sch-about') : undefined;
+      const body = { ref: ui.val('hl-sch-ref'), topicId, ...(cur?.about || aboutVal ? { about: aboutVal } : {}) };
       /* Where a message links back to belongs to the topic it was set up in. */
       const kept = (from) => from?.fromThread && cur.topicId === topicId ? { fromThread: from.fromThread } : {};
       if (!ops.length) Object.assign(body, { op: 'schedule.remind', args: { id: topicId, ...message, ...(isMessage(cur) ? kept(cur.args) : {}) } });

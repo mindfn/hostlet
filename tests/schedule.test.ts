@@ -2013,18 +2013,23 @@ test('the task form asks for one text and its recipients, and keeps operations a
   form.choose('hl-sch-topic', 'top_1');
   form.actions.hlSchedEntryAdd({ kind: 'ops' });
   assert.deepEqual([form.field('hl-sch-content')!.label, form.field('hl-sch-content')!.req], ['fldNotice', false], 'an operation can go without a text');
+  assert.deepEqual([form.field('hl-sch-about')!.label, form.field('hl-sch-about')!.value], ['fldOpAbout', ''], 'adding an operation offers an optional note right under it');
   form.refuses('errOp');
   form.fill('hl-sch-ops-0', '{"op":');
   form.refuses('errOps');
   form.fill('hl-sch-ops-0', '{"op":"topics.list"}');
   form.actions.hlSchedEntryOpen({ kind: 'ops', i: '0' });
   assert.equal(form.field('hl-sch-ops-0'), undefined, 'a closed entry keeps its text behind the chip');
+  assert.deepEqual(form.ids().slice(0, 3), ['hl-sch-content', 'fldOps', 'hl-sch-about']);
   const targets = ['owner', 'mem_ann'];
-  assert.deepEqual(form.submit()[2].notify, { content: '开会了', targets });
+  let body = form.submit()[2];
+  assert.equal('about' in body, false, 'an empty operation note is omitted on create');
+  assert.deepEqual(body.notify, { content: '开会了', targets });
+  form.fill('hl-sch-about', '列主题');
   form.actions.hlSchedEntryAdd({ kind: 'cond' });
   form.fill('hl-sch-cond-0', '{"path":"length","gt":0}');
-  let body = form.submit()[2];
-  assert.deepEqual([body.op, body.args, body.notify], ['topics.list', {}, { when: { path: 'length', gt: 0 }, content: '开会了', targets }]);
+  body = form.submit()[2];
+  assert.deepEqual([body.op, body.args, body.about, body.notify], ['topics.list', {}, '列主题', { when: { path: 'length', gt: 0 }, content: '开会了', targets }]);
   form.actions.hlSchedEntryAdd({ kind: 'ops' });
   form.fill('hl-sch-ops-1', '{"as":"who","op":"members.list","args":{}}');
   body = form.submit()[2];
@@ -2032,6 +2037,7 @@ test('the task form asks for one text and its recipients, and keeps operations a
   assert.equal(body.op, undefined);
   form.actions.hlSchedEntryRemove({ kind: 'ops', i: '0' });
   form.actions.hlSchedEntryRemove({ kind: 'ops', i: '0' });
+  assert.equal(form.field('hl-sch-about'), undefined, 'removing all operations hides the operation note again');
   form.refuses('condWaits');
 });
 
@@ -2076,11 +2082,17 @@ test('editing a task sends back what it held, whatever shape it has', () => {
   emptied.actions.hlSchedEntryRemove({ kind: 'cond', i: '0' });
   emptied.actions.hlSchedTarget({ id: 'mem_bob' });
   assert.equal(emptied.submit()[2].notify, null);
-  // A task without a name of its own is not asked for one.
-  const unnamed = taskForm();
-  unnamed.open({ ...base, ...quiet, about: undefined, title: undefined });
-  assert.equal(unnamed.field('hl-sch-about'), undefined);
-  assert.equal('about' in unnamed.submit()[2], false);
+  // An unnamed operation task still offers the optional operation note (omitted when left blank); an unnamed reminder does not.
+  const unnamedOp = taskForm();
+  unnamedOp.open({ ...base, ...quiet, about: undefined, title: undefined });
+  assert.deepEqual([unnamedOp.field('hl-sch-about')!.label, unnamedOp.field('hl-sch-about')!.value], ['fldOpAbout', '']);
+  assert.equal('about' in unnamedOp.submit()[2], false);
+  unnamedOp.fill('hl-sch-about', '刷新信号');
+  assert.equal(unnamedOp.submit()[2].about, '刷新信号');
+  const unnamedRemind = taskForm();
+  unnamedRemind.open({ ...base, ...remind, about: undefined, title: undefined });
+  assert.equal(unnamedRemind.field('hl-sch-about'), undefined);
+  assert.equal('about' in unnamedRemind.submit()[2], false);
   // Moved to another topic, a message no longer links back to where it was set up; its operation gone, neither does a notify stay.
   const moved = taskForm();
   moved.open({ ...base, ...checked });
