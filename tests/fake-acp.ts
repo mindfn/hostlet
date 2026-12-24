@@ -372,6 +372,10 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
         return { stopReason: 'end_turn' };
       }
     }
+    if (command?.startsWith('!acp-updates ')) {
+      for (const update of JSON.parse(command.slice('!acp-updates '.length)) as object[]) send({ method: 'session/update', params: { sessionId, update } });
+      return { stopReason: 'end_turn' };
+    }
     if (command?.startsWith('!acp-model-text ')) {
       for (const chunk of JSON.parse(command.slice('!acp-model-text '.length)) as string[]) {
         update(sessionId, 'agent_message_chunk', chunk);
