@@ -222,7 +222,9 @@ async function forward(req) {
     });
     out.once('error', (error) => {
       if (SMOKE) forwarded.push({ method: req.method, path: url.pathname, origin: headers.origin ?? null, status: 502, error: error.message });
-      resolve(new Response(`hostlet is not reachable: ${error.message}`, { status: 502 }));
+      // A network error, as a browser sees a host that is not there. The console's event stream tries again after one,
+      // and would stay closed for good after an HTTP error, such as when it reconnects while the host restarts.
+      resolve(Response.error());
     });
     if (body) body.pipe(out);
     else out.end();
@@ -338,16 +340,40 @@ function limitPermissions(target, allowed, fromHost) {
   target.setDevicePermissionHandler(() => false);
 }
 
-/** Ask the host to restart, as the console's own restart does: it queues, reminds the owner and waits for running work. */
-function requestRestart() {
-  const body = '{}';
-  const req = request({
-    socketPath: socket, agent: false, method: 'POST', path: '/api/host/restart',
-    headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-  }, (res) => res.resume());
-  req.once('error', (error) => console.error(`[desktop] restart request failed: ${error.message}`));
-  req.end(body);
+/** Post to the host as its owner. Resolves to the status and body, or to no status when the host went away meanwhile. */
+function post(path, args) {
+  const body = JSON.stringify(args);
+  return new Promise((resolve) => {
+    const req = request({
+      socketPath: socket, agent: false, method: 'POST', path,
+      headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+    }, async (res) => {
+      let text = '';
+      try { for await (const chunk of res.setEncoding('utf8')) text += chunk; } catch { /* the host left while answering */ }
+      resolve({ status: res.statusCode, text });
+    });
+    req.once('error', (error) => resolve({ text: error.message }));
+    req.end(body);
+  });
+}
+
+/**
+ * Restart the host now. A request alone waits for the owner to pick a time (two hours at most, even with nothing
+ * running), and choosing Restart is that pick. Turns that are running are asked to wrap up first, as with the console's
+ * own "now". The host tries its code before it accepts a request; what went wrong then is shown.
+ */
+async function requestRestart() {
   openConsole();
+  const asked = await post('/api/host/restart', {});
+  if (asked.status >= 400) {
+    let why = asked.text;
+    try { why = JSON.parse(why).error ?? why; } catch {}
+    console.error(`[desktop] the host did not restart: ${why}`);
+    if (!SMOKE) dialog.showErrorBox('Hostlet', String(why));
+    return;
+  }
+  // Refused when the restart is already on its way, which is as good.
+  await post('/api/host/restart/choose', { choice: 'now' });
 }
 
 function makeTray() {
@@ -386,11 +412,11 @@ app.on('second-instance', openConsole);
 app.on('activate', openConsole);
 app.on('window-all-closed', () => { /* stays in the tray */ });
 
-/** Wait until check() is true; past timeoutMs, fail with what did not happen. */
-async function until(check, timeoutMs, what) {
+/** Wait until check() is true, looking every `every` ms; past timeoutMs, fail with what did not happen. */
+async function until(check, timeoutMs, what, every = 500) {
   for (const end = Date.now() + timeoutMs; !(await check());) {
     if (Date.now() > end) throw new Error(what);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, every));
   }
 }
 
@@ -476,11 +502,23 @@ async function smoke() {
     req.end();
   });
   other.close();
+  // Restart from the tray menu: the host goes and comes back by itself, and an event stream the console opens while it is
+  // away connects once it is back.
+  const restarting = requestRestart();
+  await until(async () => !(await answers(socket)), 120_000, 'the host did not go for a restart', 20);
+  const reconnected = mainWindow.webContents.executeJavaScript(`new Promise((resolve) => {
+    const s = new EventSource('/api/events'); s.onopen = () => { s.close(); resolve('open'); };
+    s.onerror = () => { if (s.readyState === EventSource.CLOSED) resolve('closed'); };
+  })`);
+  await until(() => answers(socket), 120_000, 'the host did not come back from a restart');
+  await restarting;
+  result.eventsAfterRestart = await reconnected;
   console.log(`[desktop] smoke ${JSON.stringify(result)}`);
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
     && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
+    && result.eventsAfterRestart === 'open'
     && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
     && Array.isArray(result.tcpListening) && result.tcpListening.length === 0
     // scripts/smoke.mjs starts the app the way Finder does (bare PATH) with a stand-in codex only its login shell's
