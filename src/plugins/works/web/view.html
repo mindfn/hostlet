@@ -845,6 +845,81 @@ async function showPdf(content) {
   eventBus.on('textlayerrendered', () => documentTools?.update());
 }
 
+let disposePptx;
+/* Cull off-canvas boxes beyond the slide's left/right edges while keeping body text that pptx-wasm lays out past the bottom. */
+function pptxSlideText(deck, index) {
+  const { width, height } = deck.slideSize;
+  return deck.textLayer(index, { width, height: height * 3, dpr: 1, fit: 'contain' }).map((run) => run.text).join('\n');
+}
+
+async function showPptx(content, openPresentation) {
+  disposePptx?.();
+  disposePptx = undefined;
+  const open = openPresentation ?? (await import('/works/lib/pptx-wasm/index.js')).Presentation.open;
+  const response = await fetch(content);
+  if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
+  const deck = await open(await response.arrayBuffer());
+  const canvas = document.createElement('canvas'); stage.append(canvas);
+  const notes = document.createElement('pre'); notes.style.marginTop = '8px'; stage.append(notes);
+  const size = deck.slideSize;
+  let page = 1, renderedPage = 0, renderedWidth = 0, dirty = false, drawing = Promise.resolve(), disposed = false;
+  canvas.style.width = '100%';
+  if (size.width > 0 && size.height > 0) canvas.style.aspectRatio = size.width + ' / ' + size.height;
+  const report = (error) => { $('notice').textContent = '打不开：' + (error?.message || error); };
+  const draw = async () => {
+    if (disposed || !canvas.isConnected) { dispose(); return; }
+    const width = Math.min(1600, Math.round(stage.clientWidth * devicePixelRatio)), at = page;
+    if (!width || at < 1 || at > deck.slideCount || (!dirty && width === renderedWidth && at === renderedPage)) return;
+    dirty = false;
+    if (width !== renderedWidth) {
+      canvas.width = width;
+      canvas.height = Math.round(width * size.height / size.width);
+    }
+    await deck.render(at - 1, canvas, { fit: 'contain' });
+    if (disposed || !canvas.isConnected) { dispose(); return; }
+    renderedPage = at;
+    renderedWidth = width;
+    const text = pptxSlideText(deck, at - 1);
+    if (notes.textContent !== text) {
+      notes.textContent = text;
+      documentTools?.update();
+    }
+    $('notice').textContent = '画面下面是这一页的文字，可以选中';
+  };
+  const show = (n) => {
+    page = n;
+    drawing = drawing.then(draw, draw);
+    return drawing;
+  };
+  const unsubAssets = deck.onAssetsReady(() => {
+    dirty = true;
+    void show(page).catch(report);
+  });
+  const resize = new ResizeObserver(() => { void show(page).catch(report); });
+  const onPageHide = (event) => {
+    if (event.persisted) return;
+    dispose();
+  };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    if (disposePptx === dispose) disposePptx = undefined;
+    unsubAssets();
+    resize.disconnect();
+    window.removeEventListener('pagehide', onPageHide);
+    deck.destroy();
+  };
+  disposePptx = dispose;
+  window.addEventListener('pagehide', onPageHide);
+  try {
+    await pager(deck.slideCount, show);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  if (!disposed) resize.observe(stage);
+}
+
 let mediaReady, sourceReady = false;
 /* A side-by-side page can link this viewer to the other side: playback, scroll position and page.
    Commands that arrive before the document is shown wait for it, so the first link always counts. */
@@ -982,33 +1057,7 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
     await script('/works/lib/jszip/jszip.min.js'); await script('/works/lib/docx-preview/docx-preview.min.js');
     await window.docx.renderAsync(await (await fetch(content)).arrayBuffer(), stage);
   } else if (renderer === 'pptx') {
-    const { Presentation } = await import('/works/lib/pptx-wasm/index.js');
-    const deck = await Presentation.open(await (await fetch(content)).arrayBuffer());
-    const canvas = document.createElement('canvas'); stage.append(canvas);
-    const notes = document.createElement('pre'); notes.style.marginTop = '8px'; stage.append(notes);
-    const size = deck.slideSize;
-    let page = 1, renderedPage = 0, renderedWidth = 0, drawing = Promise.resolve();
-    canvas.style.width = '100%';
-    const draw = async () => {
-      const width = Math.min(1600, Math.round(stage.clientWidth * devicePixelRatio)), at = page;
-      if (!width || (width === renderedWidth && at === renderedPage)) return;
-      canvas.width = width;
-      canvas.height = Math.round(width * size.height / size.width);
-      await deck.render(at - 1, canvas, { fit: 'contain' });
-      renderedPage = at;
-      renderedWidth = width;
-      notes.textContent = deck.text(at - 1);
-      $('notice').textContent = '画面下面是这一页的文字，可以选中';
-    };
-    const show = (n) => {
-      page = n;
-      drawing = drawing.then(draw, draw);
-      return drawing;
-    };
-    await pager(deck.slideCount, show);
-    const resize = new ResizeObserver(() => { void show(page).catch((error) => { $('notice').textContent = '打不开：' + error.message; }); });
-    resize.observe(stage);
-    window.addEventListener('pagehide', () => resize.disconnect(), { once: true });
+    await showPptx(content);
   } else if (renderer === 'binary') {
     const download = element(stage, 'a', '下载原件');
     download.href = content;
