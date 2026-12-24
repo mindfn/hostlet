@@ -45,7 +45,20 @@ for (const arch of ARCHES) {
   writeFileSync(join(installed, 'package.json'), '{ "private": true }\n');
   run('npm', ['install', tarball, '--omit=dev', `--os=${platform}`, `--cpu=${arch}`, '--no-audit', '--no-fund', '--no-package-lock',
     '--registry=https://registry.npmjs.org'], installed);
+  dropUnused(join(installed, 'node_modules'), `${platform}-${arch}`);
   unpacked = join(installed, 'node_modules', 'hostlet');
+}
+
+/** Leaves out what hostlet never loads: pdf.js's canvas for Node (the console draws PDFs in the page), node-pty's builds
+ * for other systems, xterm's sources, and debug symbols and source maps. Every file here is one more to unpack at install. */
+function dropUnused(modules, system) {
+  const drop = (path) => rmSync(path, { recursive: true, force: true });
+  drop(join(modules, '@napi-rs'));
+  drop(join(modules, '@xterm', 'xterm', 'src'));
+  const prebuilds = join(modules, 'node-pty', 'prebuilds');
+  if (!existsSync(join(prebuilds, system))) throw new Error(`node-pty has no build for ${system}`);
+  for (const name of readdirSync(prebuilds)) if (name !== system) drop(join(prebuilds, name));
+  for (const name of readdirSync(modules, { recursive: true })) if (/\.(map|pdb)$/.test(name)) drop(join(modules, name));
 }
 const { version } = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8'));
 

@@ -22,6 +22,11 @@
     "appId": "dev.hostlet.desktop",
     "productName": "Hostlet",
     "artifactName": "Hostlet-${version}-${arch}.${ext}",
+    "electronLanguages": [
+      "en",
+      "zh-CN",
+      "zh-TW"
+    ],
     "files": [
       "main.mjs",
       "listening.mjs",
