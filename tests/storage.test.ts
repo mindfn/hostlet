@@ -1405,6 +1405,9 @@ test('measureTree aborts promptly in the worker pool when AbortSignal triggers',
 });
 
 test('progressive storage.scan streams only to subscribed clients, allows mid-scan cleanup, caches within TTL, invalidates on mutations, and cancels cleanly', async () => {
+  const realNow = Date.now;
+  let clockSkewMs = 0;
+  const scanStaleMs = 10 * 60_000;
   const home = openHome(['--home', testDirectory('hostlet-progressive-scan-')]);
   const runtime = new Runtime();
   const core = [
@@ -1413,7 +1416,7 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
     homePlugin(home),
   ];
   for (const plugin of core) await runtime.load(plugin);
-  await runtime.load(storagePlugin(home, storageTestExt(runtime), { scanStaleMs: 90, scanThrottleMs: 10 }));
+  await runtime.load(storagePlugin(home, storageTestExt(runtime), { scanStaleMs, scanThrottleMs: 10 }));
   const { default: worksPlugin } = await import('../src/plugins/works/index.ts');
   await runtime.load(worksPlugin(home));
   await runtime.finishStart();
@@ -1491,6 +1494,7 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
   const url = runtime.get('entry').url;
   const watched = await connectSse(url);
   const unwatched = await connectSse(url);
+  Date.now = () => realNow() + clockSkewMs;
   try {
     await fetch(`${url}/api/events/subscription`, json('PUT', { client: watched.id, topics: [], events: ['storage.scan'] }));
     await fetch(`${url}/api/events/subscription`, json('PUT', { client: unwatched.id, topics: [], events: [] }));
@@ -1508,9 +1512,11 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
 
     // Watched client receives areasDone + Topic A progressively while Topic B is still blocked; unwatched gets 0 frames.
     await until(() => {
-      const seen = watched.named('storage.scan') as { op: string; items?: StorageScanItem[] }[];
-      return seen.some((change) => (change.items ?? []).some((item) => item.kind === 'topic' && item.topic.id === topicA.id));
-    }, 'Topic A pushed mid-scan');
+      const items = (watched.named('storage.scan') as { op: string; items?: StorageScanItem[] }[])
+        .flatMap((change) => change.items ?? []);
+      return items.some((item) => item.kind === 'topic' && item.topic.id === topicA.id)
+        && items.some((item) => item.kind === 'summary' && item.scan.areasDone);
+    }, 'areasDone and Topic A pushed mid-scan');
     assert.equal(unwatched.named('storage.scan').length, 0, 'unsubscribed client receives zero storage.scan pushes');
 
     const midItems = await (await fetch(`${url}/api/host/storage/scan`)).json() as StorageScanItem[];
@@ -1532,8 +1538,8 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
     assert.equal(existsSync(fileA), false, 'mid-scan cleanup deleted Topic A file');
 
     const waitScan = async (check: (items: StorageScanItem[]) => boolean, label: string) => {
-      const deadline = Date.now() + 10_000;
-      while (Date.now() < deadline) {
+      const deadline = realNow() + 10_000;
+      while (realNow() < deadline) {
         const items = await (await fetch(`${url}/api/host/storage/scan`)).json() as StorageScanItem[];
         if (check(items)) return items;
         await new Promise((resolve) => setTimeout(resolve, 15));
@@ -1561,6 +1567,7 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
     assert.equal(scanCalls, 2);
 
     // Calling POST /api/host/storage/scan again within scanStaleMs reuses cached snapshot without rescanning.
+    clockSkewMs += 60_000;
     const cachedRes = await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
     assert.equal(cachedRes.status, 200);
     const cachedItems = await cachedRes.json() as StorageScanItem[];
@@ -1572,9 +1579,12 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
     await until(() => scanCalls === 3, 'explicit refresh triggered rescan');
     await waitScan((items) => items.find((item) => item.kind === 'summary')?.scan.status === 'done', 'refresh scan completes');
 
-    // Waiting past scanStaleMs triggers automatic background rescan on next open.
-    await new Promise((resolve) => setTimeout(resolve, 110));
-    await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    // Advancing past scanStaleMs triggers automatic background rescan on next open without wall-clock sleeps.
+    clockSkewMs += scanStaleMs + 1_000;
+    const expiredRes = await fetch(`${url}/api/host/storage/scan`, json('POST', {}));
+    assert.equal(expiredRes.status, 200);
+    const expiredItems = await expiredRes.json() as StorageScanItem[];
+    assert.equal(expiredItems.find((item) => item.kind === 'summary')?.scan.status, 'scanning');
     await until(() => scanCalls === 4, 'stale snapshot (>TTL) triggered automatic rescan');
     await waitScan((items) => items.find((item) => item.kind === 'summary')?.scan.status === 'done', 'auto-rescan completes');
 
@@ -1604,6 +1614,7 @@ test('progressive storage.scan streams only to subscribed clients, allows mid-sc
     assert.ok(full.topics.some((row) => row.id === topicB.id && row.items.some((i) => i.path === 'tmp/beta.bin')));
     assert.equal(unwatched.named('storage.scan').length, 0, 'unsubscribed client still received zero storage.scan pushes');
   } finally {
+    Date.now = realNow;
     gateRelease?.();
     await watched.close();
     await unwatched.close();
