@@ -4,27 +4,45 @@ VM.hlHostAbout = function () {
   const info = HLP.hostAbout;
   return { version: info ? [info.version, info.commit].filter(Boolean).join(' · ') : tc(info === null ? 'hl.about.unavailable' : 'common.loading') };
 };
+function hlJoinChildPath(base, name) {
+  if (!base) return '';
+  const sep = base.indexOf('\\') >= 0 && base.indexOf('/') < 0 ? '\\' : '/';
+  return base.replace(/[\\/]+$/, '') + sep + name;
+}
+function hlSamePath(a, b) {
+  if (!a || !b) return false;
+  return a.replace(/[\\/]+$/, '') === b.replace(/[\\/]+$/, '');
+}
 /* 系统配置: the settings that take effect at once, and the ones that need a restart. */
 VM.hlSystem = function () {
   const storage = HLP.storage;
-  const dirRow = function (target, label, help, envName) {
+  const locations = HLP.hostPaths;
+  const configured = (locations && locations.configured) || {};
+  const activeHome = storage ? ((locations && locations.home) || storage.paths.home) : '';
+  const activeTopics = storage ? ((locations && locations.topics) || storage.paths.topics) : '';
+  const configuredHome = configured.home || activeHome;
+  const configuredTopics = configured.topics || activeTopics;
+  const homePending = !!(configuredHome && activeHome && !hlSamePath(configuredHome, activeHome));
+  const topicsPending = !!(configuredTopics && activeTopics && !hlSamePath(configuredTopics, activeTopics));
+  const topicsFollowsHome = homePending && !topicsPending && !configured.topicsLocked && hlSamePath(activeTopics, hlJoinChildPath(activeHome, 'topics'));
+  const displayTopics = topicsFollowsHome ? hlJoinChildPath(configuredHome, 'topics') : configuredTopics;
+  const dirRow = function (target, label, help, envName, path) {
     if (!storage) return null;
-    const locations = HLP.hostPaths;
-    const activePath = (locations && locations[target]) || storage.paths[target];
-    const configured = (locations && locations.configured) || {};
-    const path = configured[target] || activePath;
     const locked = target === 'home' ? configured.homeLocked : configured.topicsLocked;
-    const pending = path && activePath && path !== activePath ? tc('hl.system.restartPending') : '';
-    const cancelLabel = tc('hl.system.cancelDirMove', label);
-    const disabled = !!locked || HLP.dirPickBusy === target;
+    const disabled = !!locked || !!HLP.dirPickBusy;
     const pickLabel = tc('hl.system.pickDir', label);
     const pickTip = locked ? tc('hl.system.pickDirLocked', envName) : pickLabel;
-    return { dir: true, target: target, label: label, help: help, path: path, pending: pending, cancelLabel: cancelLabel, pickLabel: pickLabel, pickTip: pickTip, disabled: disabled, busy: HLP.dirPickBusy === target };
+    return { dir: true, target: target, label: label, help: help, path: path, pickLabel: pickLabel, pickTip: pickTip, disabled: disabled, busy: HLP.dirPickBusy === target };
   };
   const directoryRows = storage ? [
-    dirRow('home', tc('hl.system.home'), tc('hl.system.homeHelp'), 'HOSTLET_HOME'),
-    dirRow('topics', tc('hl.system.topicsDir'), tc('hl.system.topicsHelp'), 'HOSTLET_TOPICS_DIR')
+    dirRow('home', tc('hl.system.home'), tc('hl.system.homeHelp'), 'HOSTLET_HOME', configuredHome),
+    dirRow('topics', tc('hl.system.topicsDir'), tc('hl.system.topicsHelp'), 'HOSTLET_TOPICS_DIR', displayTopics)
   ].filter(Boolean) : [];
+  const storageMigration = storage && (homePending || topicsPending) ? {
+    text: tc('hl.system.dirMigrationNotice'),
+    busy: !!HLP.dirPickBusy,
+    undoBusy: HLP.dirPickBusy === 'cancel'
+  } : null;
   const pluginGroup = function (group) {
     const id = group.scope.replace(/^plugin:/, ''), plugin = (HLP.plugins || []).find(function (one) { return one.name === id; }) || {};
     return Object.assign({}, group, { id: id, title: group.title || plugin.title || id, description: group.description || plugin.description || '',
@@ -45,6 +63,7 @@ VM.hlSystem = function () {
     langOptions: [['zh', tc('hl.system.langZh')], ['en', tc('hl.system.langEn')]],
     hostedConfigGroups: pluginGroups.map(pluginGroup),
     storageRows: directoryRows,
+    storageMigration: storageMigration,
     storageBehavior: storage ? tc('hl.system.storageBehavior', storage.retention.orphanTempHours, storage.retention.logRotateBytes / 1048576) : '',
     env: HLP.config ? Object.keys(HLP.config.env).map(function (k) { return { key: k, title: k, value: HLP.config.env[k] }; }) : []
   };
@@ -64,7 +83,10 @@ A.hlDirectoryPick = function (d) {
   const save = function (picked) {
     if (!picked || picked === current) return;
     return hlFetch('PUT', '/api/host/paths', { target: target, path: picked }).then(function (updated) {
-      toast(tc(updated && updated.restartRequired ? 'hl.system.dirSavedRestart' : 'hl.system.dirMoveCancelled', label));
+      const targetPending = updated && updated.configured && updated[target]
+        ? !hlSamePath(updated.configured[target], updated[target])
+        : !!(updated && updated.restartRequired);
+      toast(tc(targetPending ? 'hl.system.dirSavedRestart' : 'hl.system.dirMoveCancelled', label));
       return hlReload('system');
     });
   };
@@ -74,23 +96,33 @@ A.hlDirectoryPick = function (d) {
   render(true);
   return hlFetch('POST', '/api/console/directory/pick', { title: title, initial: current }).then(function (res) {
     return save(res && res.path);
-  }, hlFail).finally(function () {
+  }).catch(hlFail).finally(function () {
     HLP.dirPickBusy = '';
     render(true);
   });
 };
 A.hlDirectoryCancel = function (d) {
-  const target = d && d.target;
-  if (!target || !HLP.storage || HLP.dirPickBusy) return;
-  const label = target === 'topics' ? tc('hl.system.topicsDir') : tc('hl.system.home');
-  const active = (HLP.hostPaths && HLP.hostPaths[target]) || HLP.storage.paths[target];
-  if (!active) return;
-  HLP.dirPickBusy = target;
+  if (!HLP.storage || HLP.dirPickBusy) return;
+  const locations = HLP.hostPaths;
+  const configured = (locations && locations.configured) || {};
+  const targets = d && d.target ? [d.target] : ['home', 'topics'].filter(function (target) {
+    const active = (locations && locations[target]) || HLP.storage.paths[target];
+    const next = configured[target] || active;
+    return !!(next && active && !hlSamePath(next, active));
+  });
+  if (!targets.length) return;
+  HLP.dirPickBusy = 'cancel';
   render(true);
-  return hlFetch('PUT', '/api/host/paths', { target: target, path: active }).then(function () {
-    toast(tc('hl.system.dirMoveCancelled', label));
+  return targets.reduce(function (chain, target) {
+    const active = (locations && locations[target]) || HLP.storage.paths[target];
+    if (!active) return chain;
+    return chain.then(function () { return hlFetch('PUT', '/api/host/paths', { target: target, path: active }); });
+  }, Promise.resolve()).then(function () {
+    toast(targets.length === 1
+      ? tc('hl.system.dirMoveCancelled', targets[0] === 'topics' ? tc('hl.system.topicsDir') : tc('hl.system.home'))
+      : tc('hl.system.dirMovesCancelled'));
     return hlReload('system');
-  }, hlFail).finally(function () {
+  }).catch(hlFail).finally(function () {
     HLP.dirPickBusy = '';
     render(true);
   });

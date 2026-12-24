@@ -24013,9 +24013,9 @@ test('relative time uses lightweight data-tick updates with zero 60s full-page s
   assert.equal(nav.run('__textWhileHidden'), '2m', 'hidden tab pauses tickSync DOM updates');
 });
 
-test('storage directory settings keep long paths on one tail-ellipsized line beside their action button', () => {
+test('storage directory settings keep rows clean with tail ellipsis, follow-home preview, shared notice, and error handling', async () => {
   const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
   assert.equal(nav.run('PDL_SCHEMA.text.tail'), 1, 'PDL_SCHEMA.text declares tail');
 
   // 1. Direct text control honors tail: true with .pdl-ellipsis, data-tail, and <bdi dir="ltr">, while leaving non-tail untouched.
@@ -24024,7 +24024,7 @@ test('storage directory settings keep long paths on one tail-ellipsized line bes
   const directPlain = nav.run(`pvControl({ type: 'text', variant: 'value', mono: true, text: '@path' }, { path: '/tmp/a' }, {})`) as string;
   assert.equal(directPlain, '<span class="sys-v mono">/tmp/a</span>');
 
-  // 2. page.system storageRows renders each path+button inside one .pdl-inline and pairs pending status+cancel separately when pending.
+  // 2. page.system storage section keeps both rows clean (name + tail path + pick button), previews topics following home, and shows a single shared migration notice.
   nav.run(`
     PDL_VIEWS['page.system'] = pdl.views['page.system'];
     HLP.storage = {
@@ -24034,37 +24034,223 @@ test('storage directory settings keep long paths on one tail-ellipsized line bes
       },
       retention: { orphanTempHours: 24, logRotateBytes: 10485760 },
     };
+    globalThis.__renderStorage = () => {
+      const vm = VM.hlSystem();
+      const blocks = PDL_VIEWS['page.system'].blocks.find((b) => b.id === 'hl-storage-paths-section').blocks.slice(0, 2);
+      return pvBlocks(blocks, vm, vm);
+    };
+  `);
+
+  // 2a. No pending migration: two clean rows, no notice.
+  nav.run(`
+    HLP.hostPaths = {
+      home: '/Users/share/Library/Application Support/Hostlet/home',
+      topics: '/Users/share/Library/Application Support/Hostlet/home/topics',
+      configured: {},
+    };
+  `);
+  const idleHtml = nav.run('__renderStorage()') as string;
+  const idleRows = idleHtml.split(/<div [^>]*class="row setting"[^>]*>/).slice(1);
+  assert.equal(idleRows.length, 2, 'renders both home and topics storage rows');
+  assert.doesNotMatch(idleHtml, /class="notice"/, 'no migration notice when idle');
+  assert.doesNotMatch(idleHtml, /class="status"/, 'no inline pending status in rows');
+  assert.doesNotMatch(idleHtml, /data-act="hlDirectoryCancel"/, 'no inline close/cancel icon in rows');
+  assert.match(idleRows[0], /<span class="sys-v mono pdl-ellipsis" data-tail data-tip="\/Users\/share\/Library\/Application Support\/Hostlet\/home"><bdi dir="ltr">\/Users\/share\/Library\/Application Support\/Hostlet\/home<\/bdi><\/span>/);
+  assert.match(idleRows[0], /data-act="hlDirectoryPick"/);
+
+  // 2b. Only home changed (default topics under home): topics row previews <newHome>/topics; shared notice stays generic (Undo only without ops) and gains Restart when ops plugin is mounted.
+  nav.run(`
     HLP.hostPaths = {
       home: '/Users/share/Library/Application Support/Hostlet/home',
       topics: '/Users/share/Library/Application Support/Hostlet/home/topics',
       configured: {
-        topics: '/Users/share/Library/Application Support/Hostlet/home/topics-next',
+        home: '/Users/share/workspace/hostlet-data',
+        topics: '/Users/share/Library/Application Support/Hostlet/home/topics',
       },
     };
-    const block = PDL_VIEWS['page.system'].blocks.find((b) => b.id === 'hl-storage-paths-section').blocks[0];
-    const vm = VM.hlSystem();
-    globalThis.__storageHtml = pvBlocks([block], vm, vm);
   `);
-  const html = nav.run('__storageHtml') as string;
-  const rows = html.split(/<div [^>]*class="row setting"[^>]*>/).slice(1);
-  assert.equal(rows.length, 2, 'renders both home and topics storage rows');
+  const pendingShellHtml = nav.run('__renderStorage()') as string;
+  const [pendingGroupHtml, pendingShellNotice = ''] = pendingShellHtml.split('<div class="notice"');
+  const pendingRows = pendingGroupHtml.split(/<div [^>]*class="row setting"[^>]*>/).slice(1);
+  assert.equal(pendingRows.length, 2);
+  assert.doesNotMatch(pendingRows[0], /class="status"|hlDirectoryCancel/, 'home row stays clean during pending migration');
+  assert.doesNotMatch(pendingRows[1], /class="status"|hlDirectoryCancel/, 'topics row stays clean during pending migration');
+  assert.match(pendingRows[0], /<bdi dir="ltr">\/Users\/share\/workspace\/hostlet-data<\/bdi>/);
+  assert.match(pendingRows[1], /<bdi dir="ltr">\/Users\/share\/workspace\/hostlet-data\/topics<\/bdi>/, 'topics row previews post-migration path under new home');
+  assert.match('<div class="notice"' + pendingShellNotice, /<div class="notice" data-tone="warn">[\s\S]*重启后搬到新目录[\s\S]*data-act="hlDirectoryCancel"[\s\S]*撤销/);
+  assert.doesNotMatch('<div class="notice"' + pendingShellNotice, /plugin:ops\/request/, 'without ops plugin, no broken restart button is rendered');
 
-  // Row 1 (home, not pending): single .pdl-inline containing tail-ellipsized path + reveal button, no pending group.
-  const homeInlines = rows[0].match(/<div class="pdl-inline">[\s\S]*?<\/div>/g) ?? [];
-  assert.equal(homeInlines.length, 1, 'non-pending row renders only the path+button inline pair');
-  assert.match(homeInlines[0], /<span class="sys-v mono pdl-ellipsis" data-tail data-tip="\/Users\/share\/Library\/Application Support\/Hostlet\/home"><bdi dir="ltr">\/Users\/share\/Library\/Application Support\/Hostlet\/home<\/bdi><\/span>/);
-  assert.match(homeInlines[0], /data-act="hlDirectoryPick"/);
-  assert.doesNotMatch(rows[0], /data-act="hlDirectoryCancel"/);
+  // With ops plugin PDL registered + restartView mounted, the storage migration notice inserts the primary Restart button cleanly.
+  const opsPdlJson = readPlugin('ops/console/pdl.json');
+  assert.equal(nav.run(`pdlPluginRejects(${opsPdlJson}, 'ops').length`), 0, 'ops PDL passes plugin boundary validation');
+  nav.run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst __mountOpsRestart = restartView;');
+  nav.run(`
+    globalThis.__opsCalls = [];
+    globalThis.__opsToasts = [];
+    globalThis.__opsRenders = [];
+    globalThis.__opsNext = () => Promise.resolve({ now: false, waitingFor: [], with: [] });
+    S.plugins = Object.assign({}, S.plugins, { ops: { installed: true, on: true } });
+    PDL_PLUGIN_LOADED.ops = Promise.resolve();
+    pdlRegister(${opsPdlJson}, 'ops');
+    const __opsRestart = __mountOpsRestart({
+      key(name) { return 'plugin:ops/' + name; },
+      request(method, path, body) {
+        __opsCalls.push([method, path, body]);
+        if (method === 'GET' && path === '/api/host/restart') return Promise.resolve({ supervised: true, checking: false, waiting: null });
+        return __opsNext(method, path, body);
+      },
+      io() { return () => {}; },
+      signal: new AbortController().signal,
+      t(k) { return tc('ops.' + k); },
+      tText: tcText,
+      dialog() {},
+      fail(err) { __opsToasts.push(String(err?.message || err)); },
+      shown: () => false,
+      render(scope) { __opsRenders.push(scope); },
+      vm: vmRead,
+      owner: () => HL.owner,
+      topic: () => null,
+      topicById: () => null,
+      toast(msg) { __opsToasts.push(String(msg)); },
+      closePop() {},
+    });
+    for (const [id, model] of Object.entries(__opsRestart.models)) VM['plugin:ops/' + id] = model;
+    for (const [id, act] of Object.entries(__opsRestart.actions)) A['plugin:ops/' + id] = act;
+  `);
+  const pendingWithOpsHtml = nav.run('__renderStorage()') as string;
+  const pendingWithOpsNotice = '<div class="notice"' + (pendingWithOpsHtml.split('<div class="notice"')[1] || '');
+  assert.match(pendingWithOpsNotice, /<div class="notice" data-tone="warn">[\s\S]*重启后搬到新目录[\s\S]*data-act="hlDirectoryCancel"[\s\S]*撤销[\s\S]*data-primary[^>]*data-act="plugin:ops\/request"[^>]*>重启<\/button>/);
 
-  // Row 2 (topics, pending): two .pdl-inline groups — [status + cancel] and [tail path + pick].
-  const topicsInlines = rows[1].match(/<div class="pdl-inline">[\s\S]*?<\/div>/g) ?? [];
-  assert.equal(topicsInlines.length, 2, 'pending row separates status+cancel from path+pick into two intact inline pairs');
-  assert.match(topicsInlines[0], /class="status"[^>]*data-tone="warn"/);
-  assert.match(topicsInlines[0], /data-act="hlDirectoryCancel"/);
-  assert.match(topicsInlines[1], /<span class="sys-v mono pdl-ellipsis" data-tail data-tip="\/Users\/share\/Library\/Application Support\/Hostlet\/home\/topics-next"><bdi dir="ltr">\/Users\/share\/Library\/Application Support\/Hostlet\/home\/topics-next<\/bdi><\/span>/);
-  assert.match(topicsInlines[1], /data-act="hlDirectoryPick"/);
+  // During Undo busy state, Restart is disabled without spinning while Undo spins.
+  const undoBusyNotice = nav.run(`(() => {
+    HLP.dirPickBusy = 'cancel';
+    try { return '<div class="notice"' + (__renderStorage().split('<div class="notice"')[1] || ''); }
+    finally { HLP.dirPickBusy = ''; }
+  })()`) as string;
+  assert.match(undoBusyNotice, /data-act="hlDirectoryCancel"[^>]*aria-busy="true"|aria-busy="true"[^>]*data-act="hlDirectoryCancel"/);
+  assert.match(undoBusyNotice, /disabled[^>]*data-act="plugin:ops\/request"|data-act="plugin:ops\/request"[^>]*disabled/);
+  assert.doesNotMatch(undoBusyNotice, /data-act="plugin:ops\/request"[^>]*aria-busy="true"|aria-busy="true"[^>]*data-act="plugin:ops\/request"/);
 
-  // 3. CSS rules keep tail ellipsis, non-wrapping inline pairs/trails, and narrow-screen label/alignment intact.
+  // 2c. Follow-home preview also works on Windows paths, but does NOT override locked or custom topics dirs.
+  const followCases = JSON.parse(nav.run(`(() => {
+    HLP.hostPaths = {
+      home: 'C:\\\\Users\\\\demo\\\\.hostlet',
+      topics: 'C:\\\\Users\\\\demo\\\\.hostlet\\\\topics',
+      configured: { home: 'D:\\\\hostlet-data', topics: 'C:\\\\Users\\\\demo\\\\.hostlet\\\\topics' },
+    };
+    const winFollow = VM.hlSystem().storageRows[1].path;
+    HLP.hostPaths = {
+      home: '/Users/demo/.hostlet',
+      topics: '/Users/demo/.hostlet/topics',
+      configured: { home: '/Users/demo/new-home', topics: '/Users/demo/.hostlet/topics', topicsLocked: 'env' },
+    };
+    const lockedTopics = VM.hlSystem().storageRows[1].path;
+    HLP.hostPaths = {
+      home: '/Users/demo/.hostlet',
+      topics: '/Volumes/SSD/my-topics',
+      configured: { home: '/Users/demo/new-home', topics: '/Volumes/SSD/my-topics' },
+    };
+    const customTopics = VM.hlSystem().storageRows[1].path;
+    return JSON.stringify({ winFollow, lockedTopics, customTopics });
+  })()`) as string) as { winFollow: string; lockedTopics: string; customTopics: string };
+  assert.deepEqual(followCases, {
+    winFollow: 'D:\\hostlet-data\\topics',
+    lockedTopics: '/Users/demo/.hostlet/topics',
+    customTopics: '/Volumes/SSD/my-topics',
+  });
+
+  // 3. Action tests: hlDirectoryPick catches PUT rejection (no unhandled rejection) while keeping remote dialog save rejecting,
+  //    hlDirectoryCancel reverts all pending targets, and ops restart action calls ONLY POST /api/host/restart (never restart/choose).
+  const actionResult = JSON.parse(await nav.run(`(async () => {
+    const calls = [], toasts = [], reloads = [];
+    globalThis.toast = (msg) => toasts.push(String(msg));
+    globalThis.render = () => {};
+    globalThis.hlReload = (what) => { reloads.push(what); return Promise.resolve(); };
+    globalThis.webLocalConsole = () => true;
+    HLP.hostPaths = {
+      home: '/Users/demo/.hostlet',
+      topics: '/Users/demo/.hostlet/topics',
+      configured: { home: '/Users/demo/new-home', topics: '/Users/demo/.hostlet/topics' },
+    };
+
+    // 3a. Local hlDirectoryPick: directory pick succeeds, PUT /api/host/paths rejects with non-empty dir error -> caught by hlFail, busy cleared, no unhandled rejection.
+    globalThis.hlFetch = (method, path, body) => {
+      calls.push([method, path, body]);
+      if (path === '/api/console/directory/pick') return Promise.resolve({ path: '/Users/demo/occupied' });
+      if (path === '/api/host/paths') return Promise.reject(Object.assign(new Error('目标目录不为空'), { status: 400 }));
+      return Promise.resolve({});
+    };
+    await A.hlDirectoryPick({ target: 'home' });
+    const pickErrToast = toasts.at(-1);
+    const busyAfterPickErr = HLP.dirPickBusy;
+
+    // 3b. Remote hlDirectoryPick: save callback still rejects so dialogSubmit can display inline error in the dialog.
+    let remoteSave = null;
+    globalThis.webLocalConsole = () => false;
+    globalThis.hlDirPick = (_title, save) => { remoteSave = save; };
+    A.hlDirectoryPick({ target: 'home' });
+    let remoteErr = '';
+    try { await remoteSave('/Users/demo/occupied'); } catch (e) { remoteErr = e.message; }
+    globalThis.webLocalConsole = () => true;
+
+    // 3c. Shared hlDirectoryCancel with both home and topics pending sends PUT for both and clears busy.
+    calls.length = 0; toasts.length = 0; reloads.length = 0;
+    HLP.hostPaths = {
+      home: '/Users/demo/.hostlet',
+      topics: '/Users/demo/.hostlet/topics',
+      configured: { home: '/Users/demo/new-home', topics: '/Volumes/SSD/new-topics' },
+    };
+    globalThis.hlFetch = (method, path, body) => { calls.push([method, path, body]); return Promise.resolve({}); };
+    await A.hlDirectoryCancel();
+    const cancelBothCalls = calls.slice();
+    const cancelBothToast = toasts.at(-1);
+    const cancelBothReloads = reloads.slice();
+
+    // 3d. ops plugin restart action: calls ONLY POST /api/host/restart, prevents concurrent re-entry, and clears busy afterwards.
+    __opsCalls.length = 0; __opsToasts.length = 0; __opsRenders.length = 0;
+    let resolveRestart;
+    __opsNext = () => new Promise((r) => { resolveRestart = r; });
+    const firstReq = A['plugin:ops/request']();
+    const busyMid = VM['plugin:ops/request']({ busy: false });
+    A['plugin:ops/request'](); // concurrent click ignored while in flight
+    resolveRestart({ now: false, waitingFor: [], with: [] });
+    await firstReq;
+    const busyAfter = VM['plugin:ops/request']({ busy: false });
+    const restartOkCalls = __opsCalls.slice();
+    const restartOkRenders = __opsRenders.slice();
+
+    // 3e. ops plugin restart action surfaces errors via ui.fail and still clears busy.
+    __opsCalls.length = 0; __opsToasts.length = 0;
+    __opsNext = () => Promise.reject(new Error('需要由监管进程启动后才能重启'));
+    await A['plugin:ops/request']();
+    const restartErrToast = __opsToasts.at(-1);
+    const busyAfterErr = VM['plugin:ops/request']({ busy: false });
+
+    return JSON.stringify({
+      pickErrToast, busyAfterPickErr, remoteErr,
+      cancelBothCalls, cancelBothToast, cancelBothReloads,
+      restartOkCalls, busyMid, busyAfter, restartOkRenders,
+      restartErrToast, busyAfterErr, busyFinal: HLP.dirPickBusy,
+    });
+  })()`) as string);
+  assert.equal(actionResult.pickErrToast, '目标目录不为空');
+  assert.equal(actionResult.busyAfterPickErr, '');
+  assert.equal(actionResult.remoteErr, '目标目录不为空');
+  assert.deepEqual(actionResult.cancelBothCalls, [
+    ['PUT', '/api/host/paths', { target: 'home', path: '/Users/demo/.hostlet' }],
+    ['PUT', '/api/host/paths', { target: 'topics', path: '/Users/demo/.hostlet/topics' }],
+  ]);
+  assert.equal(actionResult.cancelBothToast, '已取消目录的待迁移设置');
+  assert.deepEqual(actionResult.cancelBothReloads, ['system']);
+  assert.deepEqual(actionResult.restartOkCalls, [['POST', '/api/host/restart', {}]]);
+  assert.deepEqual(actionResult.busyMid, { ready: true, restartBusy: true, restartDisabled: true });
+  assert.deepEqual(actionResult.busyAfter, { ready: true, restartBusy: false, restartDisabled: false });
+  assert.deepEqual(actionResult.restartOkRenders, ['request', 'request']);
+  assert.equal(actionResult.restartErrToast, '需要由监管进程启动后才能重启');
+  assert.deepEqual(actionResult.busyAfterErr, { ready: true, restartBusy: false, restartDisabled: false });
+  assert.equal(actionResult.busyFinal, '');
+
+  // 4. CSS rules keep tail ellipsis, non-wrapping inline pairs/trails, and narrow-screen label/alignment intact.
   const partsCss = read('pdl/library/css/parts.css');
   const pageCss = read('pdl/library/css/page.css');
   assert.match(partsCss, /\.pdl-ellipsis\[data-tail\]\s*\{\s*direction:\s*rtl;\s*text-align:\s*left;\s*\}/);

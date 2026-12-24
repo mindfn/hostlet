@@ -367,6 +367,22 @@
     }
    ]
   },
+  "restart.action": {
+   "vm": "plugin:ops/request",
+   "inputVm": true,
+   "bare": true,
+   "blocks": [
+    {
+     "type": "button",
+     "when": "$.ready",
+     "primary": true,
+     "label": "t:ops.restart",
+     "disabled": "$.restartDisabled",
+     "busy": "$.restartBusy",
+     "act": "plugin:ops/request"
+    }
+   ]
+  },
   "restart.composer": {
    "vm": "plugin:ops/composer",
    "bare": true,
@@ -565,6 +581,7 @@
    "inputTip": "{0} · 输入 {1} token",
    "usageTitle": "Token 用量",
    "open": "待重启",
+   "restart": "重启",
    "waitList": "重启安排",
    "delivery": "消息已保存。宿主正在为重启收尾，恢复后会自动投递。",
    "noticeUpdated": "这条通知有更新，请重新选择操作。"
@@ -688,6 +705,7 @@
    "inputTip": "{0} · {1} input tokens",
    "usageTitle": "Token usage",
    "open": "Restart queued",
+   "restart": "Restart",
    "waitList": "Restart options",
    "delivery": "Message saved. The host is finishing a restart and will deliver it automatically once back.",
    "noticeUpdated": "This notice has changed. Choose an action again."
@@ -756,6 +774,18 @@
       "id": "ops.usage"
      }
     ]
+   }
+  },
+  {
+   "id": "storage-restart",
+   "anchor": "hl-storage-migration",
+   "at": "inside",
+   "part": "action",
+   "priority": 100,
+   "node": {
+    "type": "view",
+    "id": "restart.action",
+    "data": "$.storageMigration"
    }
   },
   {

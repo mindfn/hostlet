@@ -653,7 +653,7 @@ function collectionBus() {
 }
 
 function restartView(ui) {
-  let status = null, seen = false, lastHasDetail = false, lastHolding = false, lastDetailSig = '';
+  let status = null, seen = false, lastHasDetail = false, lastHolding = false, lastDetailSig = '', requesting = false;
   const waiting = () => status?.waiting || null;
   const detail = () => waiting()?.detail || null;
   const textOf = (value, fallback) => value?.i18n && ui.tText ? ui.tText(value.i18n, fallback) : fallback;
@@ -706,6 +706,9 @@ function restartView(ui) {
 
   return {
     models: {
+      request(input) {
+        return { ready: true, restartBusy: requesting, restartDisabled: requesting || !!input?.busy };
+      },
       composer() {
         return detail() ? { waiting: true } : null;
       },
@@ -724,6 +727,15 @@ function restartView(ui) {
       },
     },
     actions: {
+      request() {
+        if (requesting) return;
+        requesting = true;
+        ui.render('request');
+        return ui.request('POST', '/api/host/restart', {}).catch(ui.fail).finally(function () {
+          requesting = false;
+          ui.render('request');
+        });
+      },
       act(d) {
         const getAction = function () { return detail()?.actions?.find(function (action) { return keyOf(action) === d.key; }); };
         const action = getAction();
