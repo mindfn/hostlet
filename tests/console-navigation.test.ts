@@ -9452,6 +9452,40 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting', 'restart.waiting']), 'clearing the restart closes the waiting dialog');
 });
 
+test('the restart dialog opens by itself for each new request of the owner, not for a member\'s or one that was already waiting', async () => {
+  const { run } = runPanel();
+  run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst mountRestart = restartView;');
+  const opened = JSON.parse(await run(`(async () => {
+    const owner = askedAt => ({ note: '', askedAt, by: '人' });
+    const member = askedAt => ({ topicId: 'first', memberId: 'a', note: '', askedAt, by: 'a' });
+    const waiting = (askers, detail = { text: 'waiting', actions: [] }) => ({ waiting: { askers, holding: false, detail } });
+    const mount = async first => {
+      let open = false, count = 0;
+      const view = mountRestart({
+        request: () => Promise.resolve(first), t: k => k, tText: (i, fb) => fb, fail: error => { throw error; }, render: () => {},
+        popIsOpen: () => open, popOpen: id => { if (id !== 'restart.waiting') throw new Error(id); open = true; count++; }, closePop: () => { open = false; },
+      });
+      await Promise.resolve();
+      return { count: () => count, push: status => { view.events.restart({ op: 'replace', items: [status] }); return count; } };
+    };
+    const idle = await mount({ waiting: null });
+    const steps = [
+      idle.push(waiting([member(10)])),
+      idle.push(waiting([member(10), owner(20)])),
+      idle.push(waiting([member(10), owner(20)], { text: 'still waiting', actions: [] })),
+      idle.push(waiting([member(10), owner(20)], null)),
+      idle.push(waiting([member(10), owner(30)])),
+      idle.push({ waiting: null }),
+      idle.push(waiting([owner(40)])),
+    ];
+    const late = await mount(waiting([owner(20)]));
+    const joined = [late.count(), late.push(waiting([owner(20)])), late.push(waiting([owner(30)]))];
+    return JSON.stringify({ steps, joined });
+  })()`));
+  assert.deepEqual(opened.steps, [0, 1, 1, 1, 2, 2, 3]);
+  assert.deepEqual(opened.joined, [0, 0, 1], 'a page that comes while a restart waits is not interrupted by it');
+});
+
 test('the restart waiting dialog closes when a link in its text is followed and stays open for its own actions', () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js',

@@ -340,40 +340,29 @@ function limitPermissions(target, allowed, fromHost) {
   target.setDevicePermissionHandler(() => false);
 }
 
-/** Post to the host as its owner. Resolves to the status and body, or to no status when the host went away meanwhile. */
-function post(path, args) {
-  const body = JSON.stringify(args);
-  return new Promise((resolve) => {
-    const req = request({
-      socketPath: socket, agent: false, method: 'POST', path,
-      headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-    }, async (res) => {
-      let text = '';
-      try { for await (const chunk of res.setEncoding('utf8')) text += chunk; } catch { /* the host left while answering */ }
-      resolve({ status: res.statusCode, text });
-    });
-    req.once('error', (error) => resolve({ text: error.message }));
-    req.end(body);
-  });
-}
-
 /**
- * Restart the host now. A request alone waits for the owner to pick a time (two hours at most, even with nothing
- * running), and choosing Restart is that pick. Turns that are running are asked to wrap up first, as with the console's
- * own "now". The host tries its code before it accepts a request; what went wrong then is shown.
+ * Ask the host to restart. The console opens its restart dialog for a request of the owner's: when to go, and what is
+ * still running. The host tries its code before it accepts one; what went wrong then is shown here.
  */
-async function requestRestart() {
+function requestRestart() {
   openConsole();
-  const asked = await post('/api/host/restart', {});
-  if (asked.status >= 400) {
-    let why = asked.text;
-    try { why = JSON.parse(why).error ?? why; } catch {}
-    console.error(`[desktop] the host did not restart: ${why}`);
-    if (!SMOKE) dialog.showErrorBox('Hostlet', String(why));
-    return;
-  }
-  // Refused when the restart is already on its way, which is as good.
-  await post('/api/host/restart/choose', { choice: 'now' });
+  const refused = (why) => {
+    console.error(`[desktop] the host did not take the restart: ${why}`);
+    if (!SMOKE) dialog.showErrorBox('Hostlet', why);
+  };
+  const body = '{}';
+  const req = request({
+    socketPath: socket, agent: false, method: 'POST', path: '/api/host/restart',
+    headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+  }, async (res) => {
+    let text = '';
+    try { for await (const chunk of res.setEncoding('utf8')) text += chunk; } catch (error) { text ||= error.message; }
+    if (res.statusCode < 400) return;
+    try { text = JSON.parse(text).error ?? text; } catch {}
+    refused(String(text));
+  });
+  req.once('error', (error) => refused(error.message));
+  req.end(body);
 }
 
 function makeTray() {
@@ -502,16 +491,17 @@ async function smoke() {
     req.end();
   });
   other.close();
-  // Restart from the tray menu: the host goes and comes back by itself, and an event stream the console opens while it is
-  // away connects once it is back.
-  const restarting = requestRestart();
+  // Restart from the tray menu: the console opens its restart dialog. After "now" there, the host goes and comes back by
+  // itself, and an event stream the console opens while it is away connects once it is back.
+  requestRestart();
+  await until(() => mainWindow.webContents.executeJavaScript(`!!document.querySelector('[data-pop="restart.waiting"]')`), 60_000, 'the console did not open its restart dialog');
+  await mainWindow.webContents.executeJavaScript(`fetch('/api/host/restart/choose', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"choice":"now"}' }).then(() => {}, () => {})`);
   await until(async () => !(await answers(socket)), 120_000, 'the host did not go for a restart', 20);
   const reconnected = mainWindow.webContents.executeJavaScript(`new Promise((resolve) => {
     const s = new EventSource('/api/events'); s.onopen = () => { s.close(); resolve('open'); };
     s.onerror = () => { if (s.readyState === EventSource.CLOSED) resolve('closed'); };
   })`);
   await until(() => answers(socket), 120_000, 'the host did not come back from a restart');
-  await restarting;
   result.eventsAfterRestart = await reconnected;
   console.log(`[desktop] smoke ${JSON.stringify(result)}`);
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
