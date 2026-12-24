@@ -250,9 +250,9 @@ export default function (ui) {
   function textField(draft, value) {
     const ops = draft.ops.length > 0;
     if (value) draft.textOpen = true;   /* once it held something the field stays, so emptying it is kept */
-    const head = { label: tr(ops ? 'fldNotice' : 'fldContent'), help: tr(ops ? 'helpNotice' : 'helpContent') };
+    const head = { label: tr('fldContent'), help: tr(ops ? 'helpContentOp' : 'helpContent') };
     if (ops && !draft.textOpen && !draft.cond.length && !draft.targets.length) {
-      return { ...head, control: { type: 'button', icon: 'plus', iconOnly: true, label: tr('addNotice'), act: ui.key('hlSchedTextOpen') } };
+      return { ...head, control: { type: 'button', icon: 'plus', iconOnly: true, label: tr('addContent'), act: ui.key('hlSchedTextOpen') } };
     }
     return { ...head, id: 'hl-sch-content', value, req: !ops, area: true, rows: 3 };
   }

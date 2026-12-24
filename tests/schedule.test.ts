@@ -2012,7 +2012,7 @@ test('the task form asks for one text and its recipients, and keeps operations a
   // One operation, then a condition on its result; a second operation makes it steps.
   form.choose('hl-sch-topic', 'top_1');
   form.actions.hlSchedEntryAdd({ kind: 'ops' });
-  assert.deepEqual([form.field('hl-sch-content')!.label, form.field('hl-sch-content')!.req], ['fldNotice', false], 'an operation can go without a text');
+  assert.deepEqual([form.field('hl-sch-content')!.label, form.field('hl-sch-content')!.req], ['fldContent', false], 'an operation keeps the Task label and makes it optional');
   assert.deepEqual([form.field('hl-sch-about')!.label, form.field('hl-sch-about')!.value], ['fldOpAbout', ''], 'adding an operation offers an optional note right under it');
   form.refuses('errOp');
   form.fill('hl-sch-ops-0', '{"op":');
@@ -2049,7 +2049,7 @@ test('editing a task sends back what it held, whatever shape it has', () => {
     form.open({ ...base, ...task });
     assert.equal(form.title(), '', 'nothing floats above the fields');
     const ops = task !== remind, silent = ops && !('notify' in task);
-    assert.deepEqual(form.ids().slice(0, 3), ops ? [silent ? 'fldNotice' : 'hl-sch-content', 'fldOps', 'hl-sch-about'] : ['hl-sch-content', 'hl-sch-about', 'fldOps'],
+    assert.deepEqual(form.ids().slice(0, 3), ops ? [silent ? 'fldContent' : 'hl-sch-content', 'fldOps', 'hl-sch-about'] : ['hl-sch-content', 'hl-sch-about', 'fldOps'],
       'the order stays, its name stands with what it names, and a text that is not sent is a plus');
     assert.equal(form.field('hl-sch-about')!.label, ops ? 'fldOpAbout' : 'fldTitle');
     assert.deepEqual(form.submit(), ['PATCH', '/api/schedule/tasks/task_1', { about: '旧任务', ref: '', topicId: 'top_1', ...expected }]);
