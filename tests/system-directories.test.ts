@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, win32 } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { openHome, prepareHome, readEnv, updateEnvFile } from '../src/core/home.ts';
+import { openHome, prepareHome, readEnv, updateEnvFile, validateMigrationTarget } from '../src/core/home.ts';
 import { startHost } from '../src/main.ts';
 import { plainFetch, testDirectory, testHost } from './helpers.ts';
 
@@ -163,7 +163,269 @@ test('cross-device copy path succeeds and timeout aborts cleanly without blockin
   }
 });
 
-test('host.paths_set validates empty/non-overlapping targets, supports cancel, and handles non-empty target on boot', async () => {
+test('non-empty migrations move hostlet entries, preserve foreign entries, and relocate nested topics', async () => {
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const caseSource = testDirectory('hostlet-case-src-');
+    const caseTarget = testDirectory('hostlet-case-dst-');
+    openHome(['--home', caseSource]);
+    writeFileSync(join(caseSource, 'settings.json'), '{}', 'utf8');
+    writeFileSync(join(caseTarget, 'Settings.json'), 'user file', 'utf8');
+    const caseCheck = validateMigrationTarget(caseSource, caseTarget, 'home');
+    assert.deepEqual(caseCheck, { ok: false, code: 'pathConflict', conflicts: ['Settings.json'] });
+  }
+  const envConflictSource = testDirectory('hostlet-env-conflict-src-');
+  const envConflictTarget = testDirectory('hostlet-env-conflict-dst-');
+  openHome(['--home', envConflictSource]);
+  writeFileSync(join(envConflictTarget, '.env'), 'USER_SECRET=keep\n', 'utf8');
+  assert.deepEqual(validateMigrationTarget(envConflictSource, envConflictTarget, 'home'), {
+    ok: false, code: 'pathConflict', conflicts: ['.env'],
+  });
+  const reservedFilesSource = testDirectory('hostlet-reserved-files-src-');
+  const reservedFilesTarget = testDirectory('hostlet-reserved-files-dst-');
+  openHome(['--home', reservedFilesSource]);
+  writeFileSync(join(reservedFilesTarget, 'settings.json'), '{}', 'utf8');
+  mkdirSync(join(reservedFilesTarget, 'prompts'), { recursive: true });
+  const reservedFilesCheck = validateMigrationTarget(reservedFilesSource, reservedFilesTarget, 'home');
+  assert.deepEqual(reservedFilesCheck, {
+    ok: false, code: 'pathConflict', conflicts: ['settings.json', 'prompts'],
+  });
+  const blockedSource = testDirectory('hostlet-blocked-src-');
+  const blockedTopics = testDirectory('hostlet-blocked-topics-');
+  const blockedHome = testDirectory('hostlet-blocked-home-');
+  const blocked = openHome(['--home', blockedSource]);
+  writeFileSync(blocked.topicsPath('same-topic'), 'source', 'utf8');
+  blocked.setLocation('topics', blockedTopics);
+  writeFileSync(join(blockedTopics, 'same-topic'), 'destination', 'utf8');
+  blocked.setLocation('home', blockedHome);
+  const blockedBoot = await prepareHome(['--home', blockedSource]);
+  try {
+    assert.equal(blockedBoot.home.root, resolve(blockedHome));
+    assert.equal(blockedBoot.home.migrations[0]?.error, 'pathConflict');
+    assert.equal(blockedBoot.home.migrations[1]?.ok, true);
+    assert.equal(readFileSync(join(blockedHome, 'topics', 'same-topic'), 'utf8'), 'source');
+    assert.equal(readFileSync(join(blockedTopics, 'same-topic'), 'utf8'), 'destination');
+  } finally {
+    blockedBoot.release();
+  }
+  const source = testDirectory('hostlet-nonempty-home-src-');
+  const target = testDirectory('hostlet-nonempty-home-dst-');
+  writeFileSync(join(target, '.DS_Store'), 'keep', 'utf8');
+  writeFileSync(join(target, 'thumbs.db'), 'keep thumbnail index', 'utf8');
+  writeFileSync(join(target, 'desktop.ini'), 'keep desktop metadata', 'utf8');
+  writeFileSync(join(target, 'foreign.txt'), 'leave here', 'utf8');
+  const home = openHome(['--home', source]);
+  writeFileSync(home.path('.DS_Store'), 'source system file', 'utf8');
+  writeFileSync(home.path('Thumbs.db'), 'source thumbnail index', 'utf8');
+  writeFileSync(home.path('Desktop.ini'), 'source desktop metadata', 'utf8');
+  writeFileSync(home.path('owned.txt'), 'hostlet', 'utf8');
+  writeFileSync(home.path('.hostlet-migration.json'), '{"version":1,"foreign":[]}\n', 'utf8');
+  home.setLocation('home', target);
+  const moved = await prepareHome(['--home', source]);
+  try {
+    assert.equal(moved.home.root, resolve(target));
+    assert.equal(readFileSync(join(target, '.DS_Store'), 'utf8'), 'keep');
+    assert.equal(readFileSync(join(target, 'thumbs.db'), 'utf8'), 'keep thumbnail index');
+    assert.equal(readFileSync(join(target, 'desktop.ini'), 'utf8'), 'keep desktop metadata');
+    assert.equal(readFileSync(join(target, 'foreign.txt'), 'utf8'), 'leave here');
+    assert.equal(readFileSync(join(source, '.DS_Store'), 'utf8'), 'source system file');
+    assert.equal(readFileSync(join(source, 'Thumbs.db'), 'utf8'), 'source thumbnail index');
+    assert.equal(readFileSync(join(source, 'Desktop.ini'), 'utf8'), 'source desktop metadata');
+    assert.ok(!existsSync(join(source, '.hostlet-migration.json')));
+    assert.equal(readFileSync(join(target, 'owned.txt'), 'utf8'), 'hostlet');
+    assert.match(readFileSync(join(target, '.hostlet-migration.json'), 'utf8'), /foreign\.txt/);
+    assert.doesNotMatch(readFileSync(join(target, '.hostlet-migration.json'), 'utf8'), /"owned"/);
+  } finally {
+    moved.release();
+  }
+
+  // The foreign snapshot is carried forward. New Hostlet data remains movable.
+  const second = testDirectory('hostlet-nonempty-home-next-');
+  const current = openHome(['--home', target]);
+  mkdirSync(join(target, 'topics', 'new-topic'), { recursive: true });
+  writeFileSync(join(target, 'topics', 'new-topic', 'topic.json'), '{}', 'utf8');
+  writeFileSync(join(target, 'hostlet.db-wal'), 'recent write', 'utf8');
+  writeFileSync(join(target, 'user-added.txt'), 'keep external', 'utf8');
+  current.setLocation('home', second);
+  const movedAgain = await prepareHome(['--home', target], { forceCopy: true });
+  try {
+    assert.equal(readFileSync(join(second, 'owned.txt'), 'utf8'), 'hostlet');
+    assert.equal(readFileSync(join(second, 'topics', 'new-topic', 'topic.json'), 'utf8'), '{}');
+    assert.equal(readFileSync(join(second, 'hostlet.db-wal'), 'utf8'), 'recent write');
+    assert.equal(readFileSync(join(second, 'user-added.txt'), 'utf8'), 'keep external');
+    assert.ok(!existsSync(join(second, 'foreign.txt')));
+    assert.ok(!existsSync(join(second, '.DS_Store')));
+  } finally {
+    movedAgain.release();
+  }
+
+  const reservedSource = testDirectory('hostlet-reserved-src-');
+  const reservedTarget = testDirectory('hostlet-reserved-dst-');
+  openHome(['--home', reservedSource]);
+  writeFileSync(join(reservedTarget, 'Data'), 'external data directory marker', 'utf8');
+  assert.deepEqual(validateMigrationTarget(reservedSource, reservedTarget, 'home'), {
+    ok: false, code: 'pathConflict', conflicts: ['Data'],
+  });
+
+  // Moving topics first and then the home keeps the external topics path.
+  const splitSource = testDirectory('hostlet-split-src-');
+  const splitTopics = testDirectory('hostlet-split-topics-');
+  const splitHome = testDirectory('hostlet-split-home-');
+  const split = openHome(['--home', splitSource]);
+  writeFileSync(split.topicsPath('marker'), 'split', 'utf8');
+  split.setLocation('topics', splitTopics);
+  const topicsMoved = await prepareHome(['--home', splitSource]);
+  topicsMoved.release();
+  const splitAfterTopics = openHome(['--home', splitSource]);
+  splitAfterTopics.setLocation('home', splitHome);
+  const splitMoved = await prepareHome(['--home', splitSource]);
+  try {
+    assert.equal(splitMoved.home.topicsDir, resolve(splitTopics));
+    assert.equal(readFileSync(join(splitTopics, 'marker'), 'utf8'), 'split');
+  } finally {
+    splitMoved.release();
+  }
+
+  // First move topics into the future home, then move the home itself. The topic root stays attached to the host.
+  const nestedSource = testDirectory('hostlet-nested-seq-src-');
+  const nestedHome = testDirectory('hostlet-nested-seq-home-');
+  const nested = openHome(['--home', nestedSource]);
+  writeFileSync(nested.topicsPath('marker'), 'nested', 'utf8');
+  nested.setLocation('topics', join(nestedHome, 'topics'));
+  const nestedTopics = await prepareHome(['--home', nestedSource]);
+  nestedTopics.release();
+  const nestedAfterTopics = openHome(['--home', nestedSource]);
+  nestedAfterTopics.setLocation('home', nestedHome);
+  const nestedMoved = await prepareHome(['--home', nestedSource]);
+  try {
+    assert.equal(nestedMoved.home.topicsDir, resolve(nestedHome, 'topics'));
+    assert.equal(readFileSync(join(nestedHome, 'topics', 'marker'), 'utf8'), 'nested');
+  } finally {
+    nestedMoved.release();
+  }
+  const nestedNext = testDirectory('hostlet-nested-seq-next-');
+  const nestedCurrent = openHome(['--home', nestedHome]);
+  nestedCurrent.setLocation('home', nestedNext);
+  const nestedMovedAgain = await prepareHome(['--home', nestedHome]);
+  try {
+    assert.equal(nestedMovedAgain.home.topicsDir, resolve(nestedNext, 'topics'));
+    assert.equal(readFileSync(join(nestedNext, 'topics', 'marker'), 'utf8'), 'nested');
+  } finally {
+    nestedMovedAgain.release();
+  }
+
+  // An old absolute HOSTLET_TOPICS_DIR under the home is rewritten to the new home.
+  const envSource = testDirectory('hostlet-env-home-src-');
+  const envTarget = testDirectory('hostlet-env-home-dst-');
+  const envHome = openHome(['--home', envSource]);
+  writeFileSync(envHome.topicsPath('marker'), 'env', 'utf8');
+  updateEnvFile(join(envSource, '.env'), 'HOSTLET_TOPICS_DIR', envHome.topicsDir);
+  envHome.setLocation('home', envTarget);
+  const envMoved = await prepareHome(['--home', envSource], { forceCopy: true });
+  try {
+    assert.equal(envMoved.home.topicsDir, resolve(envTarget, 'topics'));
+    assert.equal(readFileSync(join(envTarget, 'topics', 'marker'), 'utf8'), 'env');
+  } finally {
+    envMoved.release();
+  }
+
+  // Timeout rolls back only newly copied content and leaves a preexisting target file.
+  const rollbackSource = testDirectory('hostlet-rollback-src-');
+  const rollbackTarget = testDirectory('hostlet-rollback-dst-');
+  writeFileSync(join(rollbackTarget, 'keep.txt'), 'keep', 'utf8');
+  const rollbackHome = openHome(['--home', rollbackSource]);
+  writeFileSync(rollbackHome.path('rollback-a'), 'a', 'utf8');
+  writeFileSync(rollbackHome.path('rollback-b'), 'b', 'utf8');
+  rollbackHome.setLocation('home', rollbackTarget);
+  const stayed = await prepareHome(['--home', rollbackSource], { forceCopy: true, copyDelayMs: 50, timeoutMs: 1 });
+  try {
+    assert.equal(stayed.home.root, resolve(rollbackSource));
+    assert.equal(readFileSync(join(rollbackTarget, 'keep.txt'), 'utf8'), 'keep');
+    assert.ok(!existsSync(join(rollbackTarget, 'rollback-a')));
+    assert.equal(readFileSync(join(rollbackSource, 'rollback-a'), 'utf8'), 'a');
+  } finally {
+    stayed.release();
+  }
+});
+
+test('home migration recognizes legacy nested topic roots by the active path', async () => {
+  for (const name of ['topics', 'my-topics']) {
+    const source = testDirectory(`hostlet-legacy-${name}-src-`);
+    const target = testDirectory(`hostlet-legacy-${name}-dst-`);
+    const next = testDirectory(`hostlet-legacy-${name}-next-`);
+    openHome(['--home', source]);
+    updateEnvFile(join(source, '.env'), 'HOSTLET_TOPICS_DIR', join(target, name));
+    const current = openHome(['--home', source]);
+    mkdirSync(join(target, name, 'legacy-topic'), { recursive: true });
+    writeFileSync(join(target, name, 'legacy-topic', 'topic.json'), 'legacy', 'utf8');
+    // Simulate a pre-manifest version that already moved topics out of the source.
+    const oldTopics = join(source, 'topics');
+    if (existsSync(oldTopics)) rmdirSync(oldTopics);
+    current.setLocation('home', target);
+    const moved = await prepareHome(['--home', source]);
+    moved.release();
+    const again = openHome(['--home', target]);
+    again.setLocation('home', next);
+    const movedAgain = await prepareHome(['--home', target]);
+    try {
+      assert.equal(movedAgain.home.topicsDir, resolve(next, name));
+      assert.equal(readFileSync(join(next, name, 'legacy-topic', 'topic.json'), 'utf8'), 'legacy');
+    } finally {
+      movedAgain.release();
+    }
+  }
+});
+
+test('host.paths_set passes the active topics path when moving home into it', async () => {
+  const source = testDirectory('hostlet-http-nested-source-');
+  const target = testDirectory('hostlet-http-nested-target-');
+  const third = testDirectory('hostlet-http-nested-third-');
+  writeFileSync(join(target, 'user.txt'), 'keep', 'utf8');
+  const first = await testHost(source);
+  const origin = first.host.url;
+  try {
+    first.topics.create({ title: 'HTTP nested topic' });
+    const put = (body: unknown) => plainFetch(origin + '/api/host/paths', {
+      method: 'PUT', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.equal((await put({ target: 'topics', path: join(target, 'topics') })).status, 200);
+  } finally {
+    await first.host.stop();
+  }
+
+  const second = await startHost(['--home', source]);
+  try {
+    assert.equal(second.home.topicsDir, resolve(target, 'topics'));
+    const origin2 = second.url;
+    const put = (body: unknown) => plainFetch(origin2 + '/api/host/paths', {
+      method: 'PUT', headers: { origin: origin2, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.equal((await put({ target: 'home', path: target })).status, 200);
+  } finally {
+    await second.stop();
+  }
+
+  const thirdHost = await startHost(['--home', source]);
+  try {
+    assert.equal(thirdHost.home.root, resolve(target));
+    assert.equal((await plainFetch(thirdHost.url + '/api/host/paths', {
+      method: 'PUT', headers: { origin: thirdHost.url, 'content-type': 'application/json' },
+      body: JSON.stringify({ target: 'home', path: third }),
+    })).status, 200);
+  } finally {
+    await thirdHost.stop();
+  }
+
+  const final = await startHost(['--home', source]);
+  try {
+    assert.equal(final.home.root, resolve(third));
+    assert.equal(final.runtime.get('topics').all().some(topic => topic.title === 'HTTP nested topic'), true);
+    assert.equal(readFileSync(join(target, 'user.txt'), 'utf8'), 'keep');
+  } finally {
+    await final.stop();
+  }
+});
+
+test('host.paths_set validates conflicts, supports non-empty targets, cancel, and boot merge', async () => {
   const homeDir = testDirectory('hostlet-val-home-');
   const t = await testHost(homeDir);
   const nextTopics = testDirectory('hostlet-val-dst-');
@@ -188,10 +450,18 @@ test('host.paths_set validates empty/non-overlapping targets, supports cancel, a
     writeFileSync(notDir, 'hello', 'utf8');
     assert.equal((await put({ target: 'topics', path: notDir })).status, 400);
 
-    // Non-empty directory rejected at save time.
+    // A non-empty directory is allowed when no source entry has the same name.
     const occupied = testDirectory('hostlet-occupied-');
     writeFileSync(join(occupied, 'existing.txt'), 'occupied', 'utf8');
-    assert.equal((await put({ target: 'topics', path: occupied })).status, 400);
+    assert.equal((await put({ target: 'topics', path: occupied })).status, 200);
+
+    // A same-name source entry is rejected and names the conflicting item.
+    const conflictTarget = testDirectory('hostlet-conflict-');
+    writeFileSync(join(t.host.home.topicsDir, 'same.txt'), 'source', 'utf8');
+    writeFileSync(join(conflictTarget, 'same.txt'), 'destination', 'utf8');
+    const conflict = await put({ target: 'topics', path: conflictTarget });
+    assert.equal(conflict.status, 400);
+    assert.match(await conflict.text(), /same\.txt/);
 
     // Schedule valid empty target, then cancel by passing active path.
     assert.equal((await put({ target: 'topics', path: nextTopics })).status, 200);
@@ -204,7 +474,7 @@ test('host.paths_set validates empty/non-overlapping targets, supports cancel, a
     assert.equal(cancelBody.restartRequired, false);
     assert.equal(cancelBody.configured.topics, t.host.home.topicsDir);
 
-    // Re-schedule, then pollute target before restart -> startup must not fail and must emit notice.
+    // Re-schedule, then pollute target before restart -> startup merges without clobbering.
     assert.equal((await put({ target: 'topics', path: nextTopics })).status, 200);
     writeFileSync(join(nextTopics, 'surprise.txt'), 'do not clobber', 'utf8');
   } finally {
@@ -217,11 +487,11 @@ test('host.paths_set validates empty/non-overlapping targets, supports cancel, a
   if (prevPort === undefined) delete process.env.HOSTLET_PORT;
   else process.env.HOSTLET_PORT = prevPort;
   try {
-    assert.equal(booted.home.topicsDir, resolve(homeDir, 'topics'));
+    assert.equal(booted.home.topicsDir, resolve(nextTopics));
     assert.equal(readFileSync(join(nextTopics, 'surprise.txt'), 'utf8'), 'do not clobber');
     const notice = booted.runtime.get('notices').list().find((n) => n.key === 'storage:migration:topics');
     assert.ok(notice);
-    assert.match(notice.text, /目标目录不为空/);
+    assert.match(notice.text, /迁移到/);
   } finally {
     await booted.stop();
   }

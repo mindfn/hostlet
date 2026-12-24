@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { isProcessAlive, isProcessTreeAlive, openNoFollow, readAndTouchFile, removePath, removePathSync, renamePath, renamePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
@@ -356,7 +356,7 @@ export function homePlugin(home: Home): Plugin {
         pathAbsolute: '目录路径必须是完整的绝对路径',
         pathNotDir: '所选路径不是目录',
         pathOverlap: '目标目录不能与原目录重叠',
-        pathNotEmpty: '目标目录不为空，请选择空目录或新建目录',
+        pathConflict: '目标目录存在同名条目',
       };
       for (const outcome of home.migrations) {
         const label = outcome.target === 'topics' ? '主题目录' : '数据目录';
@@ -381,8 +381,19 @@ export function homePlugin(home: Home): Plugin {
         } else {
           const code = outcome.error as PathValidationError | undefined;
           const isKnownCode = code !== undefined && code in validationMessages;
-          const reasonText = isKnownCode ? validationMessages[code] : (outcome.error ?? '未知错误');
-          const reasonArg = isKnownCode ? ltext(`host.err.${code}`) : reasonText;
+          const names = outcome.conflicts?.join('、') ?? '';
+          const reasonText = outcome.error === 'rollbackIncomplete'
+            ? '回滚未完全完成，目标中保留了已搬入条目'
+            : outcome.error === 'topicsMigrationFailed'
+            ? '主题目录迁移未完成，数据目录未搬移'
+            : code === 'pathConflict' && names
+            ? `${validationMessages[code]}：${names}`
+            : isKnownCode ? validationMessages[code] : (outcome.error ?? '未知错误');
+          const reasonArg = outcome.error === 'rollbackIncomplete' || outcome.error === 'topicsMigrationFailed'
+            ? ltext(`host.notice.storage.${outcome.error}`)
+            : code === 'pathConflict'
+            ? ltext('host.err.pathConflict', { names })
+            : isKnownCode ? ltext(`host.err.${code}`) : reasonText;
           notices.add({
             key,
             from: { kind: 'system', id: 'storage' },
@@ -443,9 +454,14 @@ export function homePlugin(home: Home): Plugin {
             throw new HttpError(400, '当前主题目录由环境变量 HOSTLET_TOPICS_DIR 指定，无法在界面修改', undefined, ltext('host.err.pathEnvLocked', { name: 'HOSTLET_TOPICS_DIR' }));
           }
           const active = target === 'home' ? home.root : home.topicsDir;
-          const check = validateMigrationTarget(active, path, target);
+          const check = validateMigrationTarget(active, path, target, target === 'home' && resolve(home.bootstrapRoot) === resolve(path), home.topicsDir);
           if (!check.ok) {
-            throw new HttpError(400, validationMessages[check.code], undefined, ltext(`host.err.${check.code}`));
+            const names = 'conflicts' in check ? check.conflicts.join('、') : '';
+            const message = names ? `${validationMessages[check.code]}：${names}` : validationMessages[check.code];
+            const i18n = check.code === 'pathConflict'
+              ? ltext('host.err.pathConflict', { names })
+              : ltext(`host.err.${check.code}`);
+            throw new HttpError(400, message, undefined, i18n);
           }
           const updated = home.setLocation(target, check.resolved);
           ctx.runtime.emit('config.changed', { scope: 'env', key: target === 'home' ? 'HOSTLET_HOME' : 'HOSTLET_TOPICS_DIR' });
