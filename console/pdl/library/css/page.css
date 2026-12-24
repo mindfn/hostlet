@@ -64,6 +64,8 @@ body, [data-grid] > *, .chat > .stream, .chat > .composer-wrap, .vw-view[data-vi
 .row-trail { display: flex; align-items: center; gap: var(--sp-m); flex-shrink: 0; }
 .row.setting .row-main { min-width: calc(20 * var(--unit)); }
 .row.setting .row-trail { flex-shrink: 1; min-width: 0; overflow-wrap: anywhere; max-width: var(--trail-max); flex-wrap: wrap; justify-content: flex-end; row-gap: var(--sp-xs); }   /* 设置行的尾部（控件）：可以换行、最多占这么宽（区域 token），不是各页自己补 */
+.row.setting .row-trail:has(> .pdl-ellipsis) { flex-wrap: nowrap; }
+.row.setting .row-trail:has(> .pdl-ellipsis) > :not(.pdl-ellipsis) { flex-shrink: 0; }
 .row.off .row-title, .row.off .row-sub { color: var(--fg-faint); }
 /* 分组内的分隔线：在底色里面、两端缩进，只帮眼睛横向对齐一行 */
 /* 分隔线：全站只有一种画法——后一项顶边的 ::before 发丝线（不占位）。位置只由变量给：--hl-in 两端缩进、--hl-c 颜色档（--line，声明处用 --line-strong）。
