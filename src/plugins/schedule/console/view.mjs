@@ -202,75 +202,120 @@ export default function (ui) {
   function tagPane(fields, pane) {
     return pane ? fields.map(function (f) { return Object.assign({ pane: pane }, f); }) : fields;
   }
-  function buildTaskSpec({ cur, carry = {}, topics, pane }) {
+  /* A task that only sends its content to its own topic: shown as plain content and recipients, not as an operation. */
+  const MESSAGE_ARGS = ['id', 'content', 'targets', 'fromThread'];
+  const isMessage = (task) => task?.op === 'schedule.remind' && !!task.topicId && task.args?.id === task.topicId
+    && Object.keys(task.args).every((name) => MESSAGE_ARGS.includes(name));
+  const jsonText = (value) => JSON.stringify(value, null, 2);
+  /* What the task form holds beside its plain inputs: the recipients, the weekdays, and the operations and the condition,
+     each a piece of JSON shown as a chip that opens its editor. */
+  function taskDraft(cur) {
+    const ops = !cur || isMessage(cur) ? [] : cur.steps?.length ? cur.steps : [{ op: cur.op, args: cur.args ?? {} }];
+    return {
+      targets: [...((isMessage(cur) ? cur.args.targets : cur?.notify?.targets) || [])],
+      days: [1, 2, 3, 4, 5, 6, 0].map((n) => ({ v: n, label: tr('weekdayName', wd(n)), active: !!cur?.when.days?.includes(n) })),
+      ops: ops.map((value) => ({ text: jsonText(value) })),
+      cond: cur?.notify?.when ? [{ text: jsonText(cur.notify.when) }] : [],
+    };
+  }
+  const ENTRY = {
+    ops: { max: 5, label: 'fldOps', help: 'helpOps', add: 'addOp', blank: { op: '', args: {} } },
+    cond: { max: 1, label: 'fldCond', help: 'helpCond', add: 'addCond', blank: { path: '', truthy: true } },
+  };
+  const entryId = (kind, i) => 'hl-sch-' + kind + '-' + i;
+  function entryLabel(kind, text) {
+    let value;
+    try { value = JSON.parse(text); } catch { return ui.line(text, 60) || tr('entryBlank'); }
+    if (kind === 'ops') return [value?.as, value?.op || tr('entryBlank')].filter(Boolean).join(' · ');
+    return JSON.stringify(value);
+  }
+  /* The entries of one kind as chips with a plus to add one, then the editors of those that are open. */
+  function entryFields(kind, draft) {
+    const spec = ENTRY[kind], list = draft[kind], waits = kind === 'cond' && !draft.ops.length;
+    return [{
+      label: tr(spec.label), help: tr(spec.help), waits, full: list.length >= spec.max,
+      entries: list.map((entry, i) => ({ i, kind, label: entry.open ? tr('entryOpen') : entryLabel(kind, entry.text) })),
+      control: { type: 'box', variant: 'inline', blocks: [
+        { type: 'each', from: '@entries', blocks: [
+          { type: 'chip', label: '@label', ellip: true, tip: tr('entryEdit'), act: ui.key('hlSchedEntryOpen'), args: { kind: '@kind', i: '@i' },
+            x: { act: ui.key('hlSchedEntryRemove'), args: { kind: '@kind', i: '@i' }, label: tr('entryRemove') } },
+        ] },
+        { type: 'button', when: '!@full', icon: 'plus', iconOnly: true, label: tr(spec.add), disabled: '@waits', tip: waits ? tr('condWaits') : undefined,
+          act: ui.key('hlSchedEntryAdd'), args: { kind } },
+      ] },
+    }, ...list.flatMap((entry, i) => entry.open
+      ? [{ id: entryId(kind, i), entry, aria: tr(spec.label), value: entry.text, area: true, mono: true, rows: 4 }] : [])];
+  }
+  function buildTaskSpec({ cur, draft, carry = {}, topics, pane }) {
     const w = cur?.when;
     const held = function (id, fallback) { return carry[id] !== undefined ? carry[id] : fallback; };
     const kind = held('hl-sch-kind', !w ? 'once' : w.kind === 'daily' ? (w.days ? 'weekly' : 'daily') : w.kind);
-    const execMode = held('hl-sch-exec', cur?.steps?.length ? 'steps' : 'single');
-    const opFields = execMode === 'steps'
-      ? [{ id: 'hl-sch-steps', label: tr('fldSteps'), value: held('hl-sch-steps', JSON.stringify(cur?.steps ?? [], null, 2)), area: true, mono: true, rows: 5, req: true, help: tr('helpSteps') }]
-      : [
-        { id: 'hl-sch-op', label: tr('fldOp'), value: held('hl-sch-op', cur?.op || ''), req: true },
-        { id: 'hl-sch-args', label: tr('fldArgs'), value: held('hl-sch-args', JSON.stringify(cur?.args ?? {}, null, 2)), area: true, mono: true, rows: 4 },
-      ];
+    const topic = held('hl-sch-topic', cur ? cur.topicId || '' : ui.topic()?.id || '');
+    /* The owner can always be reached; members when the topic admits them. */
+    const pool = [ui.owner(), ...ui.members().filter((m) => m.canReceive && ui.topicWorksHere(topic, m))].map((m) => m.id);
     const bindings = cur?.key ? [] : [
-      { id: 'hl-sch-exec', label: tr('fldExecMode'), options: [['single', tr('execSingle')], ['steps', tr('execSteps')]], value: execMode },
-      ...opFields,
-      { id: 'hl-sch-notify', label: tr('fldNotify'), value: held('hl-sch-notify', cur?.notify ? JSON.stringify(cur.notify, null, 2) : ''), area: true, mono: true, rows: 3, help: tr('helpNotify') },
-      { id: 'hl-sch-about', label: tr('fldAbout'), value: held('hl-sch-about', cur?.about || '') },
+      { id: 'hl-sch-about', label: tr('fldName'), value: held('hl-sch-about', cur?.about || ''), req: !cur || !!cur.about },
+      { id: 'hl-sch-content', label: tr('fldContent'), value: held('hl-sch-content', (isMessage(cur) ? cur.args.content : cur?.notify?.content) || ''), area: true, rows: 3 },
+      ...entryFields('ops', draft),
+      ...entryFields('cond', draft),
+      { id: 'hl-sch-targets', label: tr('fldTargets'), help: tr('helpTargets'), pool, picked: draft.targets,
+        control: { type: 'select', variant: 'member', multi: true, id: '@id', label: '@label', from: '@pool', value: '@picked', none: tr('targetsNone'), act: ui.key('hlSchedTarget') } },
       { id: 'hl-sch-ref', label: tr('fldRef'), value: held('hl-sch-ref', cur?.ref || '') },
-      { id: 'hl-sch-topic', label: tr('fldTopic'), value: held('hl-sch-topic', cur ? cur.topicId || '' : ui.topic()?.id || ''), options: [['', tr('global')], ...topics] },
+      { id: 'hl-sch-topic', label: tr('fldTopic'), value: topic, options: [['', tr('global')], ...topics] },
     ];
     /* A new one-off: on the day chosen on the calendar when that is still to come, else an hour from now. */
     const at = w && w.kind === 'once' ? hlSchedLocal(w.at) : HLS.day && HLS.day > hlSchedYmd(new Date()) ? HLS.day + 'T09:00' : hlSchedLocal(Date.now() + 3600000);
     const hours = w && w.kind === 'every' && w.minutes % 60 === 0;
     const when = kind === 'once' ? [{ id: 'hl-sch-at', label: tr('fldTime'), type: 'datetime-local', value: held('hl-sch-at', at), req: true }]
       : kind === 'every' ? [{ id: 'hl-sch-n', label: tr('fldEvery'), type: 'number', min: 1, value: held('hl-sch-n', w && w.kind === 'every' ? String(hours ? w.minutes / 60 : w.minutes) : '60'), req: true }, { id: 'hl-sch-unit', label: tr('fldUnit'), options: [['1', tr('unitMin')], ['60', tr('unitHour')]], value: held('hl-sch-unit', hours ? '60' : '1'), help: tr(cur ? 'helpEveryEdit' : 'helpEveryNew') }]
-        : (kind === 'weekly' ? [1, 2, 3, 4, 5, 6, 0].map(function (n) { return { id: 'hl-sch-d' + n, check: tr('checkWeekday', wd(n)), checked: held('hl-sch-d' + n, !!(w && w.days && w.days.indexOf(n) >= 0)) }; }) : [])
+        : (kind === 'weekly' ? [{ label: tr('fldWeekdays'), req: true, days: draft.days, control: { type: 'seg', options: '@days', label: '@label', act: ui.key('hlSchedWeekday') } }] : [])
           .concat([{ id: 'hl-sch-time', label: tr('fldAtTime'), type: 'time', value: held('hl-sch-time', w && w.kind === 'daily' ? w.time : '09:00'), req: true, help: tr('helpTz') }]);
+    const fields = tagPane([...bindings, { id: 'hl-sch-kind', label: tr('fldWhen'), options: schedKinds(), value: kind }, ...when], pane);
+    const stop = function (why) { throw new Error(why); };
+    const readEntries = function (name, error) {
+      fields.forEach(function (f) { if (f.entry) f.entry.text = f.value; });
+      return draft[name].map(function (entry) {
+        let value;
+        try { value = JSON.parse(entry.text); } catch { return stop(tr(error)); }
+        return value && typeof value === 'object' && !Array.isArray(value) ? value : stop(tr(error));
+      });
+    };
+    /* At its time a task runs its operations, checks the condition on what they returned, then sends the content to the
+       recipients. Without operations sending the content is the operation itself (schedule.remind). */
+    const readBinding = function () {
+      const about = ui.val('hl-sch-about'), content = ui.val('hl-sch-content'), topicId = ui.val('hl-sch-topic') || null;
+      const targets = draft.targets.filter((id) => pool.includes(id));
+      const ops = readEntries('ops', 'errOps'), [when] = readEntries('cond', 'errCond');
+      if (!about && (!cur || cur.about)) return stop(tr('errName'));
+      if (ops.some((one) => typeof one.op !== 'string' || !one.op.trim())) return stop(tr('errOp'));
+      if (when && !ops.length) return stop(tr('condWaits'));
+      if (!ops.length && !content) return stop(tr('errContent'));
+      const sends = !ops.length || !!(content || targets.length || when);
+      if (sends && !topicId) return stop(tr('errSendTopic'));
+      const message = Object.assign(content ? { content } : {}, targets.length ? { targets } : {});
+      const body = { about, ref: ui.val('hl-sch-ref'), topicId };
+      /* Where a message links back to belongs to the topic it was set up in. */
+      const kept = (from) => from?.fromThread && cur.topicId === topicId ? { fromThread: from.fromThread } : {};
+      if (!ops.length) Object.assign(body, { op: 'schedule.remind', args: { id: topicId, ...message, ...(isMessage(cur) ? kept(cur.args) : {}) } });
+      else if (ops.length === 1 && !ops[0].as) Object.assign(body, { op: ops[0].op, args: ops[0].args ?? {} });
+      else body.steps = ops.map((one, i) => ({ ...one, as: one.as || 'step' + (i + 1) }));
+      if (ops.length && sends) body.notify = { ...(when ? { when } : {}), ...message, ...kept(cur?.notify), ...(cur?.notify?.includeResult === false ? { includeResult: false } : {}) };
+      else if (cur?.notify) body.notify = null;
+      return body;
+    };
     return {
-      when: when,
-      fields: tagPane([...bindings, { id: 'hl-sch-kind', label: tr('fldWhen'), options: schedKinds(), value: kind }, ...when], pane),
-      submit: function () {
-        const stop = function (why) { throw new Error(why); };
+      fields,
+      on: function () {
         let rule, same = false;   /* a rule that was not touched is not sent: the task keeps the time it is due next */
         if (kind === 'once') { const v = ui.val('hl-sch-at'), t = Date.parse(v); if (!t) return false; rule = { kind: 'once', at: t }; same = !!w && w.kind === 'once' && hlSchedLocal(w.at) === v; }
         else if (kind === 'every') { const n = Number(ui.val('hl-sch-n')) * Number(ui.val('hl-sch-unit')); if (!(n >= 1)) return stop(tr('errInterval')); rule = { kind: 'every', minutes: n }; same = !!w && w.kind === 'every' && w.minutes === n; }
         else {
-          const days = [0, 1, 2, 3, 4, 5, 6].filter(function (n) { const el = document.getElementById('hl-sch-d' + n); return el && el.checked; });
+          const days = draft.days.filter((d) => d.active).map((d) => d.v).sort();
           if (kind === 'weekly' && !days.length) return stop(tr('errWeekdays'));
           rule = Object.assign({ kind: 'daily', time: ui.val('hl-sch-time') }, kind === 'weekly' && days.length < 7 ? { days: days } : {});
           same = !!w && w.kind === 'daily' && w.time === rule.time && JSON.stringify(w.days || null) === JSON.stringify(rule.days || null);
         }
-        const body = same ? {} : { when: rule };
-        if (!cur?.key) {
-          if (execMode === 'steps') {
-            let steps;
-            try { steps = JSON.parse(ui.val('hl-sch-steps') || '[]'); }
-            catch { return stop(tr('errSteps')); }
-            if (!Array.isArray(steps) || !steps.length) return stop(tr('errSteps'));
-            body.steps = steps;
-          } else {
-            const op = ui.val('hl-sch-op');
-            if (!op) return stop(tr('errOp'));
-            let args;
-            try { args = JSON.parse(ui.val('hl-sch-args') || '{}'); }
-            catch { return stop(tr('errArgs')); }
-            if (!args || typeof args !== 'object' || Array.isArray(args)) return stop(tr('errArgs'));
-            Object.assign(body, { op, args });
-          }
-          const notifyRaw = ui.val('hl-sch-notify').trim();
-          if (notifyRaw) {
-            let notify;
-            try { notify = JSON.parse(notifyRaw); }
-            catch { return stop(tr('errNotify')); }
-            if (!notify || typeof notify !== 'object' || Array.isArray(notify)) return stop(tr('errNotify'));
-            body.notify = notify;
-          } else if (cur?.notify) {
-            body.notify = null;
-          }
-          Object.assign(body, { about: ui.val('hl-sch-about'), ref: ui.val('hl-sch-ref'), topicId: ui.val('hl-sch-topic') || null });
-        }
+        const body = Object.assign(same ? {} : { when: rule }, cur?.key ? {} : readBinding());
         return ui.save((cur ? ui.request('PATCH', '/api/schedule/tasks/' + cur.id, body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; }));
       },
     };
@@ -304,7 +349,7 @@ export default function (ui) {
         { id: 'hl-evt-ref', label: tr('fldRef'), value: held('hl-evt-ref', cur?.ref || '') },
         { id: 'hl-evt-note', label: tr('fldEvtNote'), value: held('hl-evt-note', cur?.note || ''), area: true, rows: 3 },
       ], pane),
-      submit: function () {
+      on: function () {
         const stop = function (why) { throw new Error(why); };
         const title = ui.val('hl-evt-title').trim();
         if (!title) return stop(tr('errEvtTitle'));
@@ -340,79 +385,73 @@ export default function (ui) {
       },
     };
   }
-  function syncWeekdayChecks(when) {
-    setTimeout(function () {
-      when.forEach(function (f) { const el = f.check && document.getElementById(f.id); if (el) el.checked = !!f.checked; });
-    }, 0);
+  /* The open form: `build(carry)` gives its fields and what confirming does, from the values typed so far. */
+  function openForm(head, build, draft) {
+    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => openForm(head, build, draft), ui.fail);
+    HLS.dialog = { build, draft };
+    ui.dialog({ ok: tr('save'), danger: false, wide: true, ...head, ...build({}) });
   }
-  function hlSchedCreateDialog({ pane = 'event', carry = {} } = {}) {
-    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => hlSchedCreateDialog({ pane, carry }), ui.fail);
-    const topics = activeTopics();
-    const evSpec = buildEventSpec({ carry, topics, pane: 'event' });
-    const taskSpec = buildTaskSpec({ carry, topics, pane: 'task' });
-    const panes = { cur: pane, items: [{ v: 'event', label: tr('paneEvent') }, { v: 'task', label: tr('paneTask') }] };
-    HLS.dialog = { kind: 'create' };
-    ui.dialog({
-      title: tr('dlgNewTitle'), ok: tr('create'), danger: false, wide: true,
-      panes: panes,
-      fields: [...evSpec.fields, ...taskSpec.fields],
-      on: function () { return panes.cur === 'task' ? taskSpec.submit() : evSpec.submit(); },
-    });
-    if (pane === 'task') syncWeekdayChecks(taskSpec.when);
-  }
-  function hlSchedForm({ task: cur, carry = {} }) {
-    if (!cur) return hlSchedCreateDialog({ pane: 'task', carry });
-    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => hlSchedForm({ task: cur, carry }), ui.fail);
-    const spec = buildTaskSpec({ cur, carry, topics: activeTopics() });
-    HLS.dialog = { kind: 'task', task: cur };
-    ui.dialog({
-      title: tr('dlgEditTitle'), ok: tr('save'), danger: false, wide: true,
-      text: cur?.key ? taskTitle(cur) : '',
-      fields: spec.fields,
-      on: spec.submit,
-    });
-    syncWeekdayChecks(spec.when);
-  }
-  function hlSchedEventForm({ event: cur, carry = {} }) {
-    if (!cur) return hlSchedCreateDialog({ pane: 'event', carry });
-    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => hlSchedEventForm({ event: cur, carry }), ui.fail);
-    const spec = buildEventSpec({ cur, carry, topics: activeTopics() });
-    HLS.dialog = { kind: 'event', event: cur };
-    ui.dialog({
-      title: tr('dlgEvtEditTitle'), ok: tr('save'), danger: false, wide: true,
-      fields: spec.fields,
-      on: spec.submit,
-    });
-  }
-  function collectDialogCarry() {
+  function redrawForm() {
+    const open = ui.dialogState();
+    if (!open || !HLS.dialog) return;
+    ui.syncDialog();
     const carry = {};
-    (ui.dialogState()?.fields || []).forEach(function (f) {
-      if (!f.id) return;
-      const el = document.getElementById(f.id);
-      if (el) carry[f.id] = el.type === 'checkbox' ? el.checked : el.value;
-      else if (f.check) carry[f.id] = !!f.checked;
-      else if (f.value !== undefined) carry[f.id] = f.value;
+    open.fields.forEach(function (f) {
+      if (f.entry) f.entry.text = f.value;
+      else if (f.id && !f.control) carry[f.id] = f.value;
     });
-    return carry;
+    Object.assign(open, HLS.dialog.build(carry));
+    ui.render();
   }
-  actions.hlSchedNew = function () { hlSchedCreateDialog({}); };
+  function hlSchedCreateDialog(pane) {
+    const draft = taskDraft(), panes = { cur: pane, items: [{ v: 'event', label: tr('paneEvent') }, { v: 'task', label: tr('paneTask') }] };
+    return openForm({ title: tr('dlgNewTitle'), ok: tr('create'), panes }, function (carry) {
+      const topics = activeTopics(), event = buildEventSpec({ carry, topics, pane: 'event' }), task = buildTaskSpec({ draft, carry, topics, pane: 'task' });
+      return { fields: [...event.fields, ...task.fields], on: function () { return (panes.cur === 'task' ? task : event).on(); } };
+    }, draft);
+  }
+  function hlSchedForm({ task: cur }) {
+    if (!cur) return hlSchedCreateDialog('task');
+    const draft = taskDraft(cur);
+    return openForm({ title: tr('dlgEditTitle'), text: cur.key ? taskTitle(cur) : '' }, function (carry) { return buildTaskSpec({ cur, draft, carry, topics: activeTopics() }); }, draft);
+  }
+  function hlSchedEventForm({ event: cur }) {
+    if (!cur) return hlSchedCreateDialog('event');
+    return openForm({ title: tr('dlgEvtEditTitle') }, function (carry) { return buildEventSpec({ cur, carry, topics: activeTopics() }); });
+  }
+  /* The form's own controls work on the draft of the form that is open; the fields draw from it. */
+  const draftOf = function () { return HLS.dialog?.draft; };
+  actions.hlSchedTarget = function ({ id }) {
+    const targets = draftOf().targets, at = targets.indexOf(id);
+    if (at < 0) targets.push(id); else targets.splice(at, 1);
+    redrawForm();
+  };
+  actions.hlSchedWeekday = function ({ v }) {
+    const day = draftOf().days.find((d) => d.v === Number(v));
+    day.active = !day.active;
+    redrawForm();
+  };
+  actions.hlSchedEntryOpen = function ({ kind, i }) {
+    const entry = draftOf()[kind][i];
+    entry.open = !entry.open;
+    redrawForm();
+    if (entry.open) ui.focusField(entryId(kind, i));
+  };
+  actions.hlSchedEntryAdd = function ({ kind }) {
+    const list = draftOf()[kind];
+    actions.hlSchedEntryOpen({ kind, i: list.push({ text: jsonText(ENTRY[kind].blank) }) - 1 });
+  };
+  actions.hlSchedEntryRemove = function ({ kind, i }) { draftOf()[kind].splice(Number(i), 1); redrawForm(); };
+  actions.hlSchedNew = function () { hlSchedCreateDialog('event'); };
   actions.hlSchedEdit = hlSchedForm;
-  actions.hlSchedEventNew = function () { hlSchedCreateDialog({ pane: 'event' }); };
+  actions.hlSchedEventNew = function () { hlSchedCreateDialog('event'); };
   actions.hlSchedEventEdit = hlSchedEventForm;
   actions.hlSchedEventRemove = function (d) {
     const ev = (HLS.shown?.events || []).find(function (x) { return x.id === d.id; }); if (!ev) return;
     ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/events/' + ev.id)); } });
   };
-  document.addEventListener('change', function (e) {
-    const id = e.target?.id;
-    const dlg = ui.dialogState();
-    if (!dlg || !HLS.dialog) return;
-    if (id !== 'hl-sch-kind' && id !== 'hl-sch-exec' && id !== 'hl-evt-mode' && id !== 'hl-evt-remind') return;
-    const carry = collectDialogCarry();
-    if (HLS.dialog.kind === 'create') hlSchedCreateDialog({ pane: dlg.panes?.cur || 'event', carry });
-    else if (HLS.dialog.kind === 'task') hlSchedForm({ task: HLS.dialog.task, carry });
-    else if (HLS.dialog.kind === 'event') hlSchedEventForm({ event: HLS.dialog.event, carry });
-  }, { signal: ui.signal });
+  const REDRAWS = ['hl-sch-kind', 'hl-sch-topic', 'hl-evt-mode', 'hl-evt-remind'];
+  document.addEventListener('change', function (e) { if (REDRAWS.includes(e.target?.id)) redrawForm(); }, { signal: ui.signal });
 
 
   /* The run pane beside a topic lists that topic's enabled tasks, from the task list pushed for that topic. */
