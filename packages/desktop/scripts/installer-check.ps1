@@ -9,6 +9,9 @@ $ErrorActionPreference = 'Stop'
 $prog = Join-Path $env:LOCALAPPDATA 'Programs\Hostlet'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('hostlet-installer-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $work | Out-Null
+# As a double click starts it. PowerShell 7 hands its own module path down, with which the installer's check for running
+# processes (Windows PowerShell) fails and falls back to looking for Hostlet.exe by name.
+$env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
 $failed = 0
 function Check($what, $ok) { if ($ok) { "ok   $what" } else { "FAIL $what"; $script:failed++ } }
 function Install([string[]]$a) {
@@ -52,6 +55,7 @@ $copies = Join-Path $env:LOCALAPPDATA 'hostlet-desktop-updater'
 Check 'no copy of the installer is kept' (-not (Test-Path $copies))
 New-Item -ItemType Directory $copies | Out-Null
 Set-Content (Join-Path $copies 'installer.exe') 'an earlier installer'
+# Just one process: electron-builder's own check misses it (scripts/dist.mjs).
 $running = Start-Process (Join-Path $prog 'resources\node\node.exe') -ArgumentList '-e', 'setInterval(()=>{},1000)' -PassThru -WindowStyle Hidden
 Check 'upgrade' ((Install @('/S')) -eq 0)
 Check 'upgrade stops what runs from the program folder' ($running.WaitForExit(1000))

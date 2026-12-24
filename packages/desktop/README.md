@@ -80,9 +80,9 @@ The app carries `hostlet` installed as `npm i -g hostlet` lays it out (`Resource
 symbols), and Electron keeps only its English and Chinese locales.
 
 `dist` goes past electron-builder's options in two places. The disk images are converted to LZMA. On Windows it changes
-two spots of the NSIS template in `node_modules`: the unpacked program is moved into the program folder instead of
-copied, and no copy of the installer is left in `%LOCALAPPDATA%\hostlet-desktop-updater`. It stops when an
-electron-builder update has changed those spots.
+the NSIS template in `node_modules`: the unpacked program is moved into the program folder instead of copied, no copy of
+the installer is left in `%LOCALAPPDATA%\hostlet-desktop-updater`, and a single process still running from the program
+folder is noticed. It stops when an electron-builder update has changed those spots.
 CI builds the installers from the same tarball it tests and opens the Apple silicon and the Windows app hidden to check
 them end to end; a version tag attaches them to the GitHub Release.
 

@@ -12,17 +12,19 @@ const windows = process.argv.includes('--win');
 const target = windows ? ['--win', 'nsis', '--x64'] : ['--mac', 'dmg', '--arm64', '--x64'];
 // electron-builder's own JavaScript entry on this Node: no shell, so every argument keeps its boundaries.
 const builder = join(here, 'node_modules', 'electron-builder', 'cli.js');
-if (windows) writeOnce();
+if (windows) fixInstaller();
 execFileSync(process.execPath, [builder, ...target, `-c.extraMetadata.version=${version}`], { cwd: here, stdio: 'inherit' });
 if (!windows) recompress();
 
-/** electron-builder's installer writes the program twice and keeps a copy of itself; it has no option for either, so its
- * NSIS template is changed here, and the build stops when the template is no longer the one this was written for.
+/** electron-builder has no option for these, so its NSIS template is changed here, and the build stops when the template is
+ * no longer the one this was written for.
  * - It unpacks to a temporary folder, then copies everything to the program folder. Moving takes no time on the same disk.
  *   What cannot be moved (a folder that is still there with the user's files in it, another disk) is copied as before.
  * - It leaves the whole installer in %LOCALAPPDATA%\hostlet-desktop-updater for differential updates, which Hostlet does
- *   not have, and the uninstaller does not remove it. */
-function writeOnce() {
+ *   not have, and the uninstaller does not remove it.
+ * - It counts the processes running from the program folder in a way that gives nothing for exactly one in Windows
+ *   PowerShell. One left running then keeps its old file through an upgrade, without a word. */
+function fixInstaller() {
   const include = join(here, 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'include');
   change(join(include, 'extractAppPackage.nsh'), `  # Retry counter
   StrCpy $R1 0
@@ -44,6 +46,7 @@ function writeOnce() {
   # Retry counter
   StrCpy $R1 0
 `);
+  change(join(include, 'allowOnlyOneInstallerInstance.nsh'), '-C "if ((Get-CimInstance', '-C "if (@(Get-CimInstance');
   change(join(include, 'installer.nsh'), `      !insertmacro copyFile "$EXEPATH" "$LOCALAPPDATA\\\${APP_INSTALLER_STORE_FILE}"
 `, '      # (no copy of the installer is kept)\n');
 }
