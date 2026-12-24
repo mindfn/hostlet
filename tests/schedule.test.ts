@@ -25,7 +25,7 @@ async function api(t: Host, method: string, path: string, body?: unknown) {
 const taskURL = '/api/schedule/tasks';
 const at = (text: string) => new Date(text).getTime();
 const ymd = (day: Date) => [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
-const dayURL = () => '/api/schedule/day?date=' + ymd(new Date());
+const dayURL = (date: Date | number = Date.now()) => '/api/schedule/day?date=' + ymd(new Date(date));
 const scheduleDir = (home: string) => join(home, 'plugins', 'schedule');
 const tasksFile = (home: string) => join(scheduleDir(home), 'tasks.json');
 const readTasks = (home: string): Task[] => JSON.parse(readFileSync(tasksFile(home), 'utf8'));
@@ -148,7 +148,8 @@ test('wake_later uses a built-in message operation and reaches the requesting me
   const topic = t.topics.create({ title: 'Reminder' });
   const id = await wake(t, topic.id, member.id, 0);
   await until(() => runRows(t.home).some(({ taskId, ok }) => taskId === id && ok), 'the reminder to dispatch');
-  const run = (await api(t, 'GET', dayURL())).body.ran.find((row: Run) => row.taskId === id) as RunView;
+  const dispatched = runRows(t.home).find(({ taskId, ok }) => taskId === id && ok)!;
+  const run = (await api(t, 'GET', dayURL(dispatched.at))).body.ran.find((row: Run) => row.taskId === id) as RunView;
   assert.deepEqual([run.by, run.op, run.args!.targets, run.outcome], [member.id, 'schedule.remind', [member.id], 'completed']);
   assert.equal(run.args!.from, undefined);
   assert.match(run.open!, new RegExp('^chat-' + topic.id + '/msg_'));
@@ -277,24 +278,27 @@ test('an asynchronous operation records its start and completion, keeps its next
     },
   };
   const t = await testHost(undefined, [fixture]);
+  await t.host.runtime.disable('signals');
   const task = await create(t, { op: 'async_fixture.run' }, { kind: 'every', minutes: 20, from: Date.now() });
   const path = taskURL + '/' + task.id;
   assert.equal((await api(t, 'PATCH', path, { enabled: false })).status, 200);
   const running = api(t, 'POST', path + '/run');
-  await until(() => runRows(t.home).some(({ taskId }) => taskId === task.id), 'start record');
-  const startedId = runRows(t.home).find(({ taskId }) => taskId === task.id)!.id;
+  const taskRuns = () => runRows(t.home).filter(({ taskId }) => taskId === task.id);
+  await until(() => taskRuns().length > 0, 'start record');
+  const started = taskRuns()[0]!;
+  const startedId = started.id;
   // Running state appears on the task row above; the day's run history lists only finished records.
   const activeTask = (await api(t, 'GET', taskURL)).body.find((one: Task & { running?: boolean }) => one.id === task.id);
   assert.equal(activeTask.running, true);
-  assert.deepEqual((await api(t, 'GET', dayURL())).body.ran, []);
+  assert.deepEqual((await api(t, 'GET', dayURL(started.at))).body.ran, []);
   assert.equal((await api(t, 'DELETE', '/api/schedule/runs/' + startedId)).status, 409);
   assert.equal((await api(t, 'POST', path + '/run')).status, 409);
   finish({ open: 'schedule' });
   const result = await running;
   assert.deepEqual([result.status, result.body.id, result.body.outcome, result.body.open], [200, startedId, 'completed', 'schedule']);
-  const [finished] = (await api(t, 'GET', dayURL())).body.ran as RunView[];
+  const [finished] = (await api(t, 'GET', dayURL(started.at))).body.ran as RunView[];
   assert.deepEqual([finished!.id, finished!.manual, finished!.outcome, finished!.open], [startedId, true, 'completed', 'schedule']);
-  assert.deepEqual(runRows(t.home).map(({ id, ok }) => [id, ok]), [[startedId, undefined], [startedId, true]]);
+  assert.deepEqual(taskRuns().map(({ id, ok }) => [id, ok]), [[startedId, undefined], [startedId, true]]);
   const taskAfter = readTasks(t.home).find(({ id }) => id === task.id)!;
   assert.deepEqual([taskAfter.enabled, taskAfter.next], [false, task.next]);
   const taskViewAfter = (await api(t, 'GET', taskURL)).body.find((one: Task & { running?: boolean; last?: RunView }) => one.id === task.id);
@@ -319,6 +323,7 @@ test('scheduled background commands record dispatch and keep their process resul
 
 test('automatic failure disables the task and notifies the owner, while manual failure is recorded quietly', async ({ mock }) => {
   const t = await testHost();
+  await t.host.runtime.disable('signals');
   const now = Date.now();
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   const topic = t.topics.create({ title: 'Removed recipient' });
@@ -381,7 +386,7 @@ test('archiving a subtree cancels its pending work immediately and preserves cal
   assert.equal(events.find((event) => event.id === pending.id)!.remind, undefined);
   assert.deepEqual(events.find((event) => event.id === delivered.id)!.remind, sent.remind);
   assert.ok(events.find((event) => event.id === globalEvent.id)!.remind);
-  assert.ok((await api(t, 'GET', dayURL() + '&topic=' + parent.id)).body.ran.some((row: Run) => row.id === run.body.id));
+  assert.ok((await api(t, 'GET', dayURL(run.body.at) + '&topic=' + parent.id)).body.ran.some((row: Run) => row.id === run.body.id));
   assert.equal((await api(t, 'POST', taskURL, { ...message(child.id, 'archived'), when: nextHour() })).status, 400);
   t.topics.unarchive(parent.id);
   suite.mock.timers.tick(120_000);
@@ -431,6 +436,7 @@ test('schedule clears a topic archived while the plugin was stopped before catch
   suite.after(() => t.close());
   const topic = t.topics.create({ title: 'Archived offline' });
   const runtime = t.host.runtime;
+  await runtime.disable('signals');
   const now = Date.now();
   suite.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   const task = await create(t, message(topic.id, 'overdue wake'), { kind: 'once', at: now + 1_000 });
@@ -450,6 +456,7 @@ test('schedule clears a topic archived while the plugin was stopped before catch
 
 test('disabling schedule stops a pending run before the next operation or any late writes', async (suite) => {
   const t = await testHost();
+  await t.host.runtime.disable('signals');
   const started = Promise.withResolvers<void>();
   const pending = Promise.withResolvers<void>();
   let followups = 0;
@@ -511,6 +518,8 @@ test('failure after archive or bulk cancellation finishes the existing run witho
   const t = await testHost();
   suite.after(() => t.close());
   const runtime = t.host.runtime;
+  // Advancing across 09:00 must not run the unrelated daily feed sync in this fixture.
+  await runtime.disable('signals');
   const entry = runtime.get('entry');
   const unregister = entry.op({
     name: 'schedule.test_wait', about: '等待测试释放', input: object({}), http: ['POST', '/api/schedule/test-wait'],
@@ -529,7 +538,7 @@ test('failure after archive or bulk cancellation finishes the existing run witho
   t.topics.archive(archived.id);
   assert.deepEqual(await entry.invoke('schedule.clear_pending', { topicId: active.id }), { tasks: 1, reminders: 0 });
   pending.reject(new Error('late failure'));
-  const day = (await api(t, 'GET', dayURL())).body;
+  const day = (await api(t, 'GET', dayURL(before[0]!.at))).body;
   for (const run of before) {
     assert.ok(day.ran.some((row: Run) => row.id === run.id && row.error === 'late failure'));
     assert.equal(runtime.get('notices').list().some((notice) => notice.key === 'schedule:' + run.taskId), false);
@@ -549,10 +558,11 @@ test('restart reports unfinished operations and makes up the most recent overdue
   writeFileSync(runsFile(t.home), JSON.stringify(interrupted) + '\n');
 
   const reopened = await testHost(t.home);
-  const { body } = await api(reopened, 'GET', dayURL());
-  assert.deepEqual([body.ran[0].outcome, body.ran[0].error], ['failed', '宿主重启，操作中断']);
-  await until(() => runRows(t.home).some(({ ok }) => ok), 'one overdue invocation', 6000);
-  const sent = runRows(t.home).filter(({ ok }) => ok);
+  const { body } = await api(reopened, 'GET', dayURL(now));
+  const interruptedRun = body.ran.find((row: Run) => row.id === interrupted.id);
+  assert.deepEqual([interruptedRun?.outcome, interruptedRun?.error], ['failed', '宿主重启，操作中断']);
+  await until(() => runRows(t.home).some(({ taskId, ok }) => taskId === task.id && ok), 'one overdue invocation', 6000);
+  const sent = runRows(t.home).filter(({ taskId, ok }) => taskId === task.id && ok);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.missed, 4);
   assert.equal(reopened.history(topic.id).length, 1);
@@ -722,10 +732,14 @@ test('the selected day shows finished runs while the task list shows the next ex
 test('finished schedule runs can be deleted, follow updated plugin task refs, and expire via schedule.runKeepDays', async () => {
   const t = await testHost();
   const signalTask = (await api(t, 'GET', taskURL)).body.find((task: Task) => task.key === 'plugin:signals:refresh') as Task;
+  // Keep signals registered for liveRef inheritance while preventing a 09:00 auto-run during reopen.
+  assert.equal((await api(t, 'PATCH', taskURL + '/' + signalTask.id, { enabled: false })).status, 200);
   const now = Date.now();
   const dayMs = 24 * 60 * 60_000;
+  const todayStart = new Date(new Date(now).getFullYear(), new Date(now).getMonth(), new Date(now).getDate()).getTime();
+  const staleAt = Math.max(todayStart, now - 60_000);
   // Seed one stale-ref historical run from today, one 40-day-old run, and one run with its own open link
-  const staleToday: Run = { id: 'run_stale_today', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', by: 'plugin:signals', due: now - 60_000, at: now - 60_000, ok: true };
+  const staleToday: Run = { id: 'run_stale_today', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', by: 'plugin:signals', due: staleAt, at: staleAt, ok: true };
   const expiredOld: Run = { id: 'run_expired_old', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', by: 'plugin:signals', due: now - 40 * dayMs, at: now - 40 * dayMs, ok: true };
   const recentManual: Run = { id: 'run_recent_del', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', open: 'chat-custom/msg_1', by: 'plugin:signals', due: now - 10 * dayMs, at: now - 10 * dayMs, ok: true };
   await t.close(true);
@@ -736,7 +750,7 @@ test('finished schedule runs can be deleted, follow updated plugin task refs, an
   assert.deepEqual(runRows(reopened.home).map((r) => r.id).sort(), ['run_recent_del', 'run_stale_today']);
 
   // Historical plugin run without its own open link inherits the plugin's live task ref (signals topic, not stale plugins/signals)
-  const todayRan = (await api(reopened, 'GET', dayURL())).body.ran as RunView[];
+  const todayRan = (await api(reopened, 'GET', dayURL(staleAt))).body.ran as RunView[];
   const inherited = todayRan.find((r) => r.id === 'run_stale_today')!;
   assert.equal(inherited.ref, signalTask.ref);
   assert.notEqual(inherited.ref, 'plugins/signals');
@@ -753,7 +767,7 @@ test('finished schedule runs can be deleted, follow updated plugin task refs, an
 
   // Deleting a finished run removes it from memory and disk; deleting missing returns 404
   assert.equal((await api(reopened, 'DELETE', '/api/schedule/runs/run_stale_today')).status, 200);
-  assert.deepEqual((await api(reopened, 'GET', dayURL())).body.ran, []);
+  assert.deepEqual((await api(reopened, 'GET', dayURL(staleAt))).body.ran, []);
   assert.deepEqual(runRows(reopened.home), []);
   assert.equal((await api(reopened, 'DELETE', '/api/schedule/runs/run_stale_today')).status, 404);
   await reopened.close();
@@ -919,6 +933,7 @@ test('schedule approval cards bind task meaning and resolved recipients via bind
   assert.equal(readTasks(t.home).find((one) => one.id === task.id)!.enabled, true);
 
   // 4. Normal advancement of task.next by the scheduler does NOT invalidate a pending schedule.run or schedule.update card.
+  await t.host.runtime.disable('signals');
   const now = Date.now();
   suite.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   const recurring = await create(t, { ...message(topic.id, '周期提醒'), about: '周期任务' }, { kind: 'every', minutes: 1, from: now });
@@ -1207,6 +1222,7 @@ test('calendar event span parsing, day coverage, and relative reminder calculati
 
 test('calendar events support multi-day spans, keyed plugin upsert, day/days queries, optional reminders, and topic purge', async ({ mock }) => {
   const t = await testHost();
+  await t.host.runtime.disable('signals');
   const now = Date.now();
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   const topic = t.topics.create({ title: '元旦四岳行程' });
@@ -1416,6 +1432,7 @@ test('member calendar event permissions allow same-topic direct writes while pro
 
 test('keyed upsert and edit paths reschedule relative reminders uniformly, re-arm after firing, and deduplicate same-time syncs', async ({ mock }) => {
   const t = await testHost();
+  await t.host.runtime.disable('signals');
   const base = at('2027-03-10T08:00');
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: base });
   const topic = t.topics.create({ title: '改期提醒验证' });
@@ -2241,7 +2258,7 @@ test('multi-step schedule tasks compose multiple ops sequentially, evaluate cros
   assert.match(failed.body.error, /步骤 2（jobs · steps_fixture\.jobs）失败：jobs rpc down/);
   assert.equal(step3Calls, beforeStep3, 'step 3 must not execute after step 2 fails');
   assert.equal(t.messages.page(topic.id).length, 1);
-  const failedRun = runRows(t.home).at(-1)!;
+  const failedRun = runRows(t.home).findLast((r) => r.taskId === task.id)!;
   assert.deepEqual(failedRun.stepsResult?.map((s) => [s.as, s.ok]), [['channel', true], ['jobs', false]]);
 
   // 4. PATCH mode switching and invalid top-level args on multi-step task.
@@ -2348,6 +2365,7 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
   };
   const t = await testHost(undefined, [flakyFixture]);
   try {
+    await t.host.runtime.disable('signals');
     const now = Date.now();
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
     const topic = t.topics.create({ title: '瞬时网络抖动巡检' });
@@ -2478,6 +2496,7 @@ test('permanent configuration or permission errors disable immediately while tem
   };
   const t = await testHost(undefined, [permFixture]);
   try {
+    await t.host.runtime.disable('signals');
     const now = Date.now();
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
     const topic = t.topics.create({ title: '永久错误与重载窗口巡检' });
@@ -2632,6 +2651,7 @@ test('agent-created topic tasks stay quiet on transient retries 1..4 and notify 
   };
   const t = await testHost(undefined, [fixture]);
   try {
+    await t.host.runtime.disable('signals');
     const now = Date.now();
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
     t.a2a.hold(true);
@@ -2774,6 +2794,7 @@ test('agent-created topic task failures fall back to owner notices when creator 
   };
   const t = await testHost(undefined, [fixture]);
   try {
+    await t.host.runtime.disable('signals');
     const now = Date.now();
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
     t.a2a.hold(true);
@@ -2880,7 +2901,8 @@ test('consecutive auto-run failures persist across schedule hot-reload and host 
     },
   });
 
-  const startAt = Date.now();
+  const today = new Date();
+  const startAt = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 5, 0).getTime();
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: startAt });
   let t: Host | undefined;
   const drain = async () => {
@@ -3042,17 +3064,18 @@ test('the console views of the schedule are pushed per query in the shape each q
       if (change.op === 'replace') pushed.set(name + ' ' + change.scope, change.items);
     });
   }
-  const today = ymd(new Date());
+  const dueAt = Date.now() + 60_000;
+  const dueDay = ymd(new Date(dueAt));
   const queries: [string, string, string][] = [
     ['schedule.tasks', '', taskURL],
     ['schedule.tasks', 'topic=' + topic.id, taskURL + '?topic=' + topic.id],
-    ['schedule.day', 'date=' + today, '/api/schedule/day?date=' + today],
-    ['schedule.days', 'from=' + today + '&to=' + today, '/api/schedule/days?from=' + today + '&to=' + today],
+    ['schedule.day', 'date=' + dueDay, '/api/schedule/day?date=' + dueDay],
+    ['schedule.days', 'from=' + dueDay + '&to=' + dueDay, '/api/schedule/days?from=' + dueDay + '&to=' + dueDay],
   ];
   for (const [, , path] of queries) assert.equal((await api(h, 'GET', path)).status, 200);
   assert.equal(pushed.size, 0, 'what a console has read is not pushed back to it');
 
-  await create(h, { ...message(topic.id, 'later'), about: 'Pushed' }, { kind: 'once', at: Date.now() + 60_000 });
+  await create(h, { ...message(topic.id, 'later'), about: 'Pushed' }, { kind: 'once', at: dueAt });
   await new Promise((resolve) => setTimeout(resolve, 20));
   for (const [name, scope, path] of queries) {
     const answer = (await api(h, 'GET', path)).body;
