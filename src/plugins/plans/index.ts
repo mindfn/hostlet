@@ -2444,7 +2444,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             ...(redeliverTarget ? [{
               id: 'redeliver',
               label: tc('optRedeliver', { name: nameOf(redeliverTarget.memberId) }),
-              detail: tc('optRedeliverDetail'),
+              detail: tc(plan.waiting ? 'optRedeliverDetailClearWait' : 'optRedeliverDetail'),
             }] : []),
             ...(candidates.length ? [opt('reassign', 'optReassign', 'optReassignDetail')] : []),
             opt('reopen', 'optReopen', 'optReopenDetail'),

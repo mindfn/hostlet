@@ -142,6 +142,7 @@ export const plansAttentionPacks = {
       optStart: '立即开工', optStartDetail: '按执行安排或在归属主题下开子主题开工交办',
       optClearWhen: '清空时间，转为先不做', optClearWhenDetail: '清除定时，继续留在规划列表',
       optRedeliver: '重新投递给原负责人（{name}）', optRedeliverDetail: '原负责人当前可用，重新发送交办并唤醒继续跟进（可在下方填写补充说明）',
+      optRedeliverDetailClearWait: '原负责人当前可用，将结束当前等待、重新发送交办并唤醒继续跟进（可在下方填写补充说明）',
       optReassign: '换成员接手', optReassignDetail: '选择当前主题可用的新成员接手并重新交办',
       optReopen: '退回规划（later）', optReopenDetail: '暂缓执行，退回规划列表',
       optDone: '标为做完', optDoneDetail: '直接将此规划标为已完成（可在下方填写结项说明）',
@@ -227,6 +228,7 @@ export const plansAttentionPacks = {
       optStart: 'Start now', optStartDetail: 'Launch via dispatch or a new subtopic under home',
       optClearWhen: 'Clear schedule', optClearWhenDetail: 'Remove due time and keep in planned',
       optRedeliver: 'Redeliver to {name}', optRedeliverDetail: 'Current assignee is available; resend the handoff and wake them to continue (optional note below)',
+      optRedeliverDetailClearWait: 'Current assignee is available; clears the current wait, resends the handoff, and wakes them to continue (optional note below)',
       optReassign: 'Reassign member', optReassignDetail: 'Pick an available member in this topic and re-handoff',
       optReopen: 'Return to planned (later)', optReopenDetail: 'Defer work and move back to planned',
       optDone: 'Mark done', optDoneDetail: 'Mark this plan completed (optional note below)',
@@ -715,9 +717,9 @@ export function planProgress(
     const readsPlan = (turn: ReturnType<typeof a2a.live>[number], inScope = related) =>
       !(turn.delivered.length > 0 && turn.delivered.every(isActionCard))
       && (inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.delivered.some((id) => !isActionCard(id) && inScope(id)));
-    const hasOtherLiveTurn = (topicIds: Iterable<string>, memberId: string) => {
+    const hasLiveTurn = (topicIds: Iterable<string>, memberId: string) => {
       for (const tid of topicIds) {
-        if (factsFor(tid).live.some((t) => t.memberId === memberId && !(t.delivered.length > 0 && t.delivered.every(isActionCard)))) {
+        if (factsFor(tid).live.some((t) => t.memberId === memberId)) {
           return true;
         }
       }
@@ -880,7 +882,7 @@ export function planProgress(
       if (waiting.until !== undefined && waiting.until > now) {
         return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until, roundKey };
       }
-      if (waiting.on !== owner && hasOtherLiveTurn(new Set([askedTopic, topic.id]), waiting.on)) {
+      if (waiting.on !== owner && hasLiveTurn(new Set([askedTopic, topic.id]), waiting.on)) {
         return { signals: { ...signals, activity: { kind: 'waiting', reason: 'busy' } }, roundKey };
       }
       if (waiting.until !== undefined && waiting.on !== owner && rs.closedTier === 0 && rs.continueCount === 0) {
@@ -940,6 +942,9 @@ export function planProgress(
       if (liveOrJob) return liveOrJob;
       const queued = unreadAt > endedAt ? pendingUnread(unreadAt) : undefined;
       if (queued) return queued;
+      if (!rs.ownerSettled && !rs.settling && assignee && hasLiveTurn([topic.id], assignee)) {
+        return { signals: { ...signals, activity: failAct }, roundKey };
+      }
       return stepEscalation({
         roundKey, rs, displaySince: endedAt, why: failWhy, ownerKind: 'blocked',
         emitActivity: failAct, waitActivity: () => failAct,
@@ -970,7 +975,7 @@ export function planProgress(
     if (liveOrJob) return liveOrJob;
     const queued = pendingUnread(unreadAt);
     if (queued) return queued;
-    if (!rs.ownerSettled && !rs.settling && assignee && hasOtherLiveTurn([topic.id], assignee)) {
+    if (!rs.ownerSettled && !rs.settling && assignee && hasLiveTurn([topic.id], assignee)) {
       signals.lastWorkAt = last;
       return { signals: { ...signals, activity: { kind: 'waiting', reason: 'busy' } }, roundKey };
     }

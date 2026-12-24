@@ -5287,6 +5287,80 @@ test('assignee busy on another floor in the work topic reports waiting/busy and 
   assert.equal(pendingActionFor(pMentioned.id), undefined, 'no action card emitted when finishing turn mentioned the plan');
 });
 
+test('busy live turns also pause escalation after a failed turn and during an active turn woken by a continued nudge', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Busy Edge Home' });
+  const work = t.topics.create({ title: 'Busy Edge Work' });
+  const cards = t.host.runtime.get('cards');
+  const pend = (planId: string) => cards.pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId;
+  });
+  const getPlan = async (planId: string) => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === planId);
+  const drain = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r)); };
+
+  // Case A: Latest turn on the plan FAILED, then assignee is running a live turn on another floor in `work`.
+  const pFail = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Failed Then Busy', doc: summaryDoc(home), description: 'Try once\n!fail',
+  })).body;
+  await api(t, 'POST', `/api/plans/${pFail.id}/start`, { topic: work.id, member: ann.id });
+  await until(() => t.a2a.turns(work.id, 1)[0]?.status === 'failed', 'initial turn fails');
+
+  const releaseA = pauseTurnInput(t);
+  let releasedA = false;
+  ctx.after(() => { if (!releasedA) releaseA(); });
+  t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: 'Other floor work\n!say done' });
+  await until(() => t.a2a.live(work.id).length === 1, 'other floor turn live');
+
+  const base = Date.now();
+  ctx.mock.timers.enable({ apis: ['Date'], now: base + 3 * 60_000 });
+  const failViewBusy = await getPlan(pFail.id);
+  assert.equal(failViewBusy.activity?.kind, 'blocked', 'failure status remains visible while busy');
+  assert.equal(failViewBusy.activity?.reason, 'failure');
+  assert.equal(pend(pFail.id), undefined, 'no tier 1 or tier 4 escalation emitted while assignee is live in topic');
+
+  releasedA = true;
+  releaseA();
+  await until(() => t.a2a.live(work.id).length === 0, 'other floor turn ends');
+  const failNudge = pend(pFail.id);
+  assert.ok(failNudge, 'escalation resumes with Tier 1 once busy turn ends');
+  assert.equal(failNudge.parts[0]?.type === 'card' ? failNudge.parts[0].data?.tier : undefined, 1);
+
+  // Case B: Member woken by Tier 1 nudge answers "continue" and keeps working in THAT SAME live turn past stallMinutes.
+  const workB = t.topics.create({ title: 'Busy Continue Work' });
+  const pCont = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Continued In Same Turn', doc: summaryDoc(home), description: 'Start\n!say 收到',
+  })).body;
+  await api(t, 'POST', `/api/plans/${pCont.id}/start`, { topic: workB.id, member: ann.id });
+  await until(() => t.a2a.turns(workB.id, 1)[0]?.status === 'completed', 'initial turn completes');
+
+  const releaseB = pauseTurnInput(t);
+  let releasedB = false;
+  ctx.after(() => { if (!releasedB) releaseB(); });
+  ctx.mock.timers.setTime(base + 6 * 60_000);
+  await getPlan(pCont.id);
+  await until(() => t.a2a.live(workB.id).length === 1, 'turn woken by Tier 1 card is live');
+  const c1 = pend(pCont.id)!;
+  assert.ok(c1 && c1.parts[0]?.type === 'card' && c1.parts[0].data?.tier === 1);
+
+  cards.answer(c1.id, ann.id, { rev: c1.parts[0].rev, approved: true, picked: ['continue'] });
+  await drain();
+  ctx.mock.timers.setTime(base + 9 * 60_000);
+  const contViewBusy = await getPlan(pCont.id);
+  assert.deepEqual(contViewBusy.activity, { kind: 'waiting', reason: 'busy' }, 'active turn woken by nudge pauses further escalation after continue');
+  assert.equal(pend(pCont.id), undefined, 'no second tier 1 or tier 4 emitted while the continued turn is still running');
+
+  // Once that continued turn finishes without touching the plan, escalation resumes with Tier 1 (NOT Tier 4).
+  releasedB = true;
+  releaseB();
+  await until(() => t.a2a.live(workB.id).length === 0, 'continued turn ends');
+  const c2 = pend(pCont.id);
+  assert.ok(c2 && c2.parts[0]?.type === 'card' && c2.parts[0].data?.tier === 1, 'after continued turn ends, emits next Tier 1 (respecting 2-continue cap)');
+});
+
 test('tier 4 owner intervention card offers redeliver to available assignee as first option and omits it when unavailable', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
@@ -5394,7 +5468,30 @@ test('tier 4 owner intervention card offers redeliver to available assignee as f
   const enOut = t.messages.get(enT4Msg.id)!.parts[0];
   assert.ok(enOut?.type === 'card' && enOut.outcome?.ok === true && !/[\u4e00-\u9fff]/.test(enOut.outcome.text ?? ''));
 
-  // 4. Disabled assignee -> blocked card omits redeliver option and starts with reassign.
+  // 4. Waiting on another member -> Tier 4 redeliver option explicitly notes it clears the current wait, and executing it clears waiting.
+  assert.equal((await api(t, 'PUT', '/api/config', { scope: 'settings', updates: { 'host.lang': 'zh' } })).status, 200);
+  const waitPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Redeliver Clear Wait', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${waitPlan.id}/start`, { topic: work.id, member: ann.id });
+  await api(t, 'PATCH', `/api/plans/${waitPlan.id}`, { waiting: { on: bob.id, why: '请复核' } });
+  ctx.mock.timers.tick(61_000);
+  await api(t, 'GET', '/api/plans');
+  const waitT1 = pendingActionFor(waitPlan.id)!;
+  cards.close(waitT1.id, 'expired', { reason: 'expired' });
+  await drain();
+  await api(t, 'GET', '/api/plans');
+  const waitT2 = pendingActionFor(waitPlan.id)!;
+  cards.close(waitT2.id, 'expired', { reason: 'expired' });
+  await drain();
+  await api(t, 'GET', '/api/plans');
+  const waitT4Msg = pendingActionFor(waitPlan.id)!;
+  const waitT4 = waitT4Msg.parts[0]!;
+  assert.ok(waitT4.type === 'card' && waitT4.data?.tier === 4 && waitT4.options?.[0]?.id === 'redeliver');
+  assert.match(waitT4.options[0].detail ?? '', /结束当前等待/, 'redeliver detail notes clearing current wait when waiting is active');
+  assert.equal((await api(t, 'POST', `/api/cards/${waitT4Msg.id}/answer`, { rev: waitT4.rev, approved: true, picked: ['redeliver'] })).status, 200);
+  await drain();
+  assert.equal(kept(t, home.id).find((p) => p.id === waitPlan.id)?.waiting, undefined, 'redeliver clears active waiting');
+
+  // 5. Disabled assignee -> blocked card omits redeliver option and starts with reassign.
   const disabledPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Disabled Assignee', doc: summaryDoc(home) })).body;
   await api(t, 'POST', `/api/plans/${disabledPlan.id}/start`, { topic: work.id, member: ann.id });
   t.members.save({ ...ann, enabled: false });
