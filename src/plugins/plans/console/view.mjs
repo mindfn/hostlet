@@ -467,7 +467,7 @@ export default function (ui) {
   const progressSteps = new Set(['noted', 'started', 'done', 'dropped', 'reopened']);
   const activityLabels = { advancing: 'advancing', waiting: 'waiting', stalled: 'stalled', blocked: 'blocked' };
   const activityDetails = { turn: 'workTurn', unread: 'workUnread', background: 'workJob', retry: 'workRetry',
-    silent: 'workSilent', unstarted: 'workUnstarted', failure: 'workFailed', unavailable: 'workUnavailable' };
+    busy: 'workBusy', silent: 'workSilent', unstarted: 'workUnstarted', failure: 'workFailed', unavailable: 'workUnavailable' };
   function hlPlanAttention(p, workDetail, workSummary) {
     const facts = [];
     if (p.due) facts.push(t('attentionScheduledAt', hlPlanTime(Date.parse(p.when))));
@@ -555,7 +555,7 @@ export default function (ui) {
         ? (handlerName ? t('handlerWaitingOwner', handlerName, waitingWhy) : t('waitingOwner', waitingWhy))
         : p.waiting ? t('handlerWaiting', waitingWho, waitingWhy) : '';
     const escalated = p.escalation && p.escalation.level >= 2 ? t('escalatedBadge') : '';
-    const detail = [declared || p.activity?.detail || (reason && t(reason)), escalated].filter(Boolean).join(' · ');
+    const detail = [declared || p.activity?.detail || (reason && t(reason)), declared && p.activity?.reason === 'busy' ? t('workBusy') : '', escalated].filter(Boolean).join(' · ');
     const activity = p.activity && t(
       p.activity.reason === 'external'
         ? (p.activity.kind === 'stalled' ? 'stalled' : 'waitingExternal')

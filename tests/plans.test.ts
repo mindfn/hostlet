@@ -874,7 +874,7 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
   ctx.after(release);
   t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: 'Another discussion' });
   await until(() => t.a2a.live(work.id).length === 1, 'an unrelated live turn');
-  assert.equal((await get()).activity.kind, 'stalled');
+  assert.deepEqual((await get()).activity, { kind: 'waiting', reason: 'busy' });
   const job = runtime.get('background').start({ topicId: work.id, memberId: ann.id, thread: handoff,
     command: 'node -e "setTimeout(() => {}, 1800)"' });
   assert.deepEqual((await get()).activity, { kind: 'advancing', reason: 'background' });
@@ -5204,4 +5204,203 @@ test('owner intervention cards execute due/reassign/reopen/done/drop/owner-wait 
   await drain();
   const enDueOut = t.messages.get(cEnDue.id)!.parts[0];
   assert.ok(enDueOut?.type === 'card' && enDueOut.outcome?.ok && !/[\u4e00-\u9fff]/.test(enDueOut.outcome.text ?? ''), 'English outcome has no hardcoded Chinese');
+});
+
+test('assignee busy on another floor in the work topic reports waiting/busy and pauses escalation until turn ends', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Busy Home' });
+  const work = t.topics.create({ title: 'Busy Work' });
+  const cards = t.host.runtime.get('cards');
+  const pendingActionFor = (planId: string) => cards.pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId;
+  });
+  const getPlan = async (planId: string) => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === planId);
+
+  // Start direct-work plan and let Ann's initial turn complete.
+  const p1 = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Busy Direct Plan', doc: summaryDoc(home), description: 'Initial work\n!say 收到',
+  })).body;
+  await api(t, 'POST', `/api/plans/${p1.id}/start`, { topic: work.id, member: ann.id });
+  await until(() => t.a2a.turns(work.id, 1)[0]?.status === 'completed', 'initial turn completes');
+
+  // Also create a waiting plan where Ann is waiting on Pat in the same topic.
+  const pWait = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Busy Wait Plan', doc: summaryDoc(home), description: 'Wait work\n!say 收到',
+  })).body;
+  await api(t, 'POST', `/api/plans/${pWait.id}/start`, { topic: work.id, member: ann.id });
+  await until(() => t.a2a.turns(work.id, 5).filter((x) => x.status === 'completed').length >= 2, 'second initial turn completes');
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: pWait.id, waiting: { on: '@pat', why: '请复核' } });
+
+  // Also create a second direct-work plan where the other-floor turn's reply WILL mention `#plans/<id>`.
+  const pMentioned = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Busy Mentioned Plan', doc: summaryDoc(home), description: 'Mention work\n!say 收到',
+  })).body;
+  await api(t, 'POST', `/api/plans/${pMentioned.id}/start`, { topic: work.id, member: ann.id });
+  await until(() => t.a2a.turns(work.id, 10).filter((x) => x.status === 'completed').length >= 3, 'third initial turn completes');
+
+  // Pause both Ann and Pat in unrelated threads inside `work`.
+  const release = pauseTurnInput(t);
+  let released = false;
+  ctx.after(() => { if (!released) release(); });
+  t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `Unrelated review thread\n!say 审完了，顺便同步 #plans/${pMentioned.id} 进展` });
+  t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [pat.id], content: 'Another thread for Pat\n!say 忙完了' });
+  await until(() => t.a2a.live(work.id).length === 2, 'both members have active turns on other floors');
+
+  // Advance clock past 2 * attentionMs while both live turns are running.
+  const fakeNow = Date.now() + 3 * 60_000;
+  ctx.mock.timers.enable({ apis: ['Date'], now: fakeNow });
+
+  const view1 = await getPlan(p1.id);
+  const viewMentioned = await getPlan(pMentioned.id);
+  const viewWait = await getPlan(pWait.id);
+  assert.deepEqual(view1.activity, { kind: 'waiting', reason: 'busy' }, 'unrelated sibling plan shows waiting/busy (not advancing, not stalled)');
+  assert.deepEqual(viewMentioned.activity, { kind: 'advancing', reason: 'turn' }, 'mentioned plan actively advances while sibling shows waiting/busy');
+  assert.deepEqual(viewWait.activity, { kind: 'waiting', reason: 'busy' }, 'unrelated live turn marks member-wait plan waiting/busy');
+  assert.equal(pendingActionFor(p1.id), undefined, 'no tier 1 or tier 4 action card emitted while assignee is busy in topic');
+  assert.equal(pendingActionFor(pMentioned.id), undefined, 'no action card emitted on mentioned plan while busy');
+  assert.equal(pendingActionFor(pWait.id), undefined, 'no wait escalation emitted while waiting.on member is busy in topic');
+  const textList = await tool(t, work.id, pat.id, 'plans', 'plan_list', { topic: work.id });
+  assert.match(textList, /正忙于本主题其他回合/);
+  assert.doesNotMatch(textList, /无人推进/);
+
+  // Once the unrelated live turns finish:
+  // - p1 (not mentioned) emits Tier 1 nudge to assignee (NOT jumping straight to owner Tier 4);
+  // - pMentioned (mentioned in the reply) resets its progress clock and emits ZERO cards!
+  released = true;
+  release();
+  await until(() => t.a2a.live(work.id).length === 0, 'both unrelated turns finish');
+
+  const viewAfter = await getPlan(p1.id);
+  assert.equal(viewAfter.activity.kind, 'stalled');
+  const nudge1 = pendingActionFor(p1.id);
+  assert.ok(nudge1, 'Tier 1 nudge fires after busy turn ends');
+  const part1 = nudge1.parts[0]!;
+  assert.ok(part1.type === 'card' && part1.data?.tier === 1 && (part1.to ?? []).includes(ann.id), 'emits Tier 1 to assignee rather than Tier 4 to owner');
+
+  const viewMentionedAfter = await getPlan(pMentioned.id);
+  assert.equal(viewMentionedAfter.activity, undefined, 'mentioning the plan in the finishing turn resets stall clock');
+  assert.equal(pendingActionFor(pMentioned.id), undefined, 'no action card emitted when finishing turn mentioned the plan');
+});
+
+test('tier 4 owner intervention card offers redeliver to available assignee as first option and omits it when unavailable', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Redeliver Home' });
+  const work = t.topics.create({ title: 'Redeliver Work' });
+  const cards = t.host.runtime.get('cards');
+  const pendingActionFor = (planId: string) => cards.pending().find((m) => {
+    const p = m.parts[0];
+    return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId;
+  });
+  const drain = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+
+  // 1. Stall a plan assigned to available Ann -> Tier 1 -> expire -> Tier 4 owner-escalate card.
+  const plan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Redeliver Me', doc: summaryDoc(home) })).body;
+  const started = (await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id })).body;
+  const firstHandoffId = started.jump.url.split('/')[1];
+
+  // Trigger Tier 1 to Ann, then expire Tier 1 so Tier 4 owner card is emitted while Ann is still available.
+  ctx.mock.timers.tick(61_000);
+  await api(t, 'GET', '/api/plans');
+  const tier1 = pendingActionFor(plan.id)!;
+  assert.ok(tier1 && tier1.parts[0]?.type === 'card' && tier1.parts[0].data?.tier === 1);
+  cards.close(tier1.id, 'expired', { reason: 'expired' });
+  await drain();
+  await api(t, 'GET', '/api/plans');
+
+  const tier4 = pendingActionFor(plan.id)!;
+  assert.ok(tier4, 'Tier 4 owner intervention card emitted');
+  const part = tier4.parts[0]!;
+  assert.ok(part.type === 'card' && part.data?.tier === 4 && part.data?.kind === 'owner-escalate');
+  assert.equal(part.options?.[0]?.id, 'redeliver', 'redeliver is the first option when assignee is available');
+  assert.match(part.options?.[0]?.label ?? '', /Ann/);
+  assert.equal(part.options?.[1]?.id, 'reassign', 'reassign remains the second option');
+  const reassignItem = part.items?.find((i) => i.option === 'reassign');
+  assert.deepEqual(reassignItem?.inputs?.[0]?.options?.map((o) => o.value), [bob.id], 'reassign dropdown still excludes current assignee');
+
+  // Execute redeliver with an owner note.
+  const msgCountBefore = t.messages.page(work.id, { limit: 100 }).length;
+  const ans = await api(t, 'POST', `/api/cards/${tier4.id}/answer`, {
+    rev: part.rev, approved: true, picked: ['redeliver'], text: '请先跑通单测再回执',
+  });
+  assert.equal(ans.status, 200);
+  await drain();
+
+  const updated = kept(t, home.id).find((p) => p.id === plan.id)!;
+  assert.equal(updated.assignee, ann.id, 'assignee remains Ann');
+  const latestStart = updated.trail.findLast((s) => s.what === 'started')!;
+  const newHandoffId = latestStart.where?.split('/')[1];
+  assert.ok(newHandoffId && newHandoffId !== firstHandoffId, 'redeliver sends a fresh handoff message');
+  assert.equal(latestStart.why, '请先跑通单测再回执');
+  const handoffMsg = t.messages.get(newHandoffId)!;
+  assert.deepEqual(handoffMsg.to, [ann.id]);
+  assert.match(handoffMsg.content, /补充说明：请先跑通单测再回执/);
+  assert.equal(
+    t.messages.page(work.id, { limit: 100 }).slice(msgCountBefore).some((m) => m.content.includes('已转派')),
+    false,
+    'redeliver does not emit a self-reassignment handoff notice',
+  );
+  const outcomePart = t.messages.get(tier4.id)!.parts[0];
+  assert.ok(outcomePart?.type === 'card' && outcomePart.outcome?.ok === true && /Ann/.test(outcomePart.outcome.text ?? ''));
+  assert.ok(
+    t.messages.page(home.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.content.includes(plan.id) && m.content.includes('重新投递给 Ann')),
+    'redeliver leaves tell audit line in home topic',
+  );
+
+  // 2. Single-agent topic (only Ann): redeliver is shown, reassign is omitted, and noCandidates warning is NOT shown.
+  const soloTopic = t.topics.create({ title: 'Solo Topic' });
+  t.topics.update(soloTopic.id, { members: [ann.id] });
+  const soloPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Solo Redeliver', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${soloPlan.id}/start`, { topic: soloTopic.id, member: ann.id });
+  ctx.mock.timers.tick(61_000);
+  await api(t, 'GET', '/api/plans');
+  const soloT1 = pendingActionFor(soloPlan.id)!;
+  cards.close(soloT1.id, 'expired', { reason: 'expired' });
+  await drain();
+  await api(t, 'GET', '/api/plans');
+  const soloT4 = pendingActionFor(soloPlan.id)!.parts[0]!;
+  assert.ok(soloT4.type === 'card');
+  assert.equal(soloT4.options?.[0]?.id, 'redeliver');
+  assert.equal(soloT4.options?.some((o) => o.id === 'reassign'), false);
+  assert.doesNotMatch(soloT4.body ?? '', /暂无可改派/);
+
+  // 3. English mode: redeliver option and outcome have zero hardcoded Chinese.
+  assert.equal((await api(t, 'PUT', '/api/config', { scope: 'settings', updates: { 'host.lang': 'en' } })).status, 200);
+  const enPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'English Redeliver', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${enPlan.id}/start`, { topic: work.id, member: ann.id });
+  ctx.mock.timers.tick(61_000);
+  await api(t, 'GET', '/api/plans');
+  const enT1 = pendingActionFor(enPlan.id)!;
+  cards.close(enT1.id, 'expired', { reason: 'expired' });
+  await drain();
+  await api(t, 'GET', '/api/plans');
+  const enT4Msg = pendingActionFor(enPlan.id)!;
+  const enT4 = enT4Msg.parts[0]!;
+  assert.ok(enT4.type === 'card' && enT4.options?.[0]?.id === 'redeliver');
+  assert.equal(/[\u4e00-\u9fff]/.test([enT4.body ?? '', ...(enT4.options ?? []).flatMap((o) => [o.label, o.detail ?? ''])].join('\n')), false);
+  assert.equal((await api(t, 'POST', `/api/cards/${enT4Msg.id}/answer`, { rev: enT4.rev, approved: true, picked: ['redeliver'] })).status, 200);
+  await drain();
+  const enOut = t.messages.get(enT4Msg.id)!.parts[0];
+  assert.ok(enOut?.type === 'card' && enOut.outcome?.ok === true && !/[\u4e00-\u9fff]/.test(enOut.outcome.text ?? ''));
+
+  // 4. Disabled assignee -> blocked card omits redeliver option and starts with reassign.
+  const disabledPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Disabled Assignee', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${disabledPlan.id}/start`, { topic: work.id, member: ann.id });
+  t.members.save({ ...ann, enabled: false });
+  await api(t, 'GET', '/api/plans');
+  const disT4 = pendingActionFor(disabledPlan.id)!.parts[0]!;
+  assert.ok(disT4.type === 'card' && disT4.data?.kind === 'blocked');
+  assert.equal(disT4.options?.some((o) => o.id === 'redeliver'), false, 'unavailable assignee has no redeliver option');
+  assert.equal(disT4.options?.[0]?.id, 'reassign');
 });
