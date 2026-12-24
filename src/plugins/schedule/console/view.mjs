@@ -59,7 +59,7 @@ export default function (ui) {
   }
   const wd = (n) => tr('wd' + n);
   const taskOpLabel = (task) => task.op || (task.steps?.length ? tr('stepsLabel', task.steps.length, task.steps.map((s) => s.as).join(', ')) : '');
-  const taskTitle = (task) => task.about || taskOpLabel(task);
+  const taskTitle = (task) => task.title || taskOpLabel(task);
   const taskTopic = (task) => task.topicId ? ui.topicRef(task.topicId)?.title || tr('deletedTopic') : '';
   const goes = (item) => {
     const go = item.open || item.ref || (item.topicId && ui.topicRef(item.topicId) ? 'chat-' + item.topicId : '');
@@ -109,7 +109,7 @@ export default function (ui) {
         ? r.stepsResult.map((s) => `${s.as}(${s.op}): ${s.ok ? tr('stepOk') : (s.error || tr('outfailed'))}`).join(' → ')
         : '';
       const kv = [
-        r.about ? { k: tr('kvAbout'), v: r.about } : null,
+        r.title ? { k: tr('kvAbout'), v: r.title } : null,
         { k: tr('kvOp'), v: opLabel },
         stepsSummary ? { k: tr('kvSteps'), v: stepsSummary } : null,
         topicName ? { k: tr('kvTopic'), v: topicName } : null,
@@ -123,7 +123,7 @@ export default function (ui) {
       ].filter(Boolean);
       return { id: r.id, at: r.at, key: r.id, title: ui.formatHm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
         state: tr('out' + r.outcome),
-        sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.about && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
+        sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.title && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
         kv: kv, argsText: formatArgs(r.steps?.length ? r.steps : r.args), ...goInfo };
     }).sort(function (x, y) { return x.at - y.at; });
     const dayHead = tr('dayTitle', d.getMonth() + 1, d.getDate(), wd(d.getDay())) + (day === today ? tr('todayTag') : '');
@@ -138,7 +138,7 @@ export default function (ui) {
         title: taskTitle(t), on: t.enabled, task: t,
         running: running, bad: !!error, error: error,
         state: state,
-        sub: [error, t.about && taskOpLabel(t), t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
+        sub: [error, t.title && taskOpLabel(t), t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
         ...goes(t) };
     });
     return {
@@ -254,12 +254,11 @@ export default function (ui) {
     /* The owner can always be reached; members when the topic admits them. */
     const pool = [ui.owner(), ...ui.members().filter((m) => m.canReceive && ui.topicWorksHere(topic, m))].map((m) => m.id);
     const bindings = cur?.key ? [] : [
-      { id: 'hl-sch-about', label: tr('fldName'), value: held('hl-sch-about', cur?.about || ''), req: !cur || !!cur.about },
-      { id: 'hl-sch-content', label: tr('fldContent'), value: held('hl-sch-content', (isMessage(cur) ? cur.args.content : cur?.notify?.content) || ''), area: true, rows: 3 },
+      { id: 'hl-sch-content', label: tr('fldContent'), help: tr('helpContent'), value: held('hl-sch-content', (isMessage(cur) ? cur.args.content : cur?.notify?.content) || ''), req: !draft.ops.length, area: true, rows: 3 },
       ...entryFields('ops', draft),
       ...entryFields('cond', draft),
       { id: 'hl-sch-targets', label: tr('fldTargets'), help: tr('helpTargets'), pool, picked: draft.targets,
-        control: { type: 'select', variant: 'member', multi: true, id: '@id', label: '@label', from: '@pool', value: '@picked', none: tr('targetsNone'), act: ui.key('hlSchedTarget') } },
+        control: { type: 'select', variant: 'member', multi: true, id: '@id', label: '@label', from: '@pool', value: '@picked', act: ui.key('hlSchedTarget') } },
       { id: 'hl-sch-ref', label: tr('fldRef'), value: held('hl-sch-ref', cur?.ref || '') },
       { id: 'hl-sch-topic', label: tr('fldTopic'), value: topic, options: [['', tr('global')], ...topics] },
     ];
@@ -283,17 +282,16 @@ export default function (ui) {
     /* At its time a task runs its operations, checks the condition on what they returned, then sends the content to the
        recipients. Without operations sending the content is the operation itself (schedule.remind). */
     const readBinding = function () {
-      const about = ui.val('hl-sch-about'), content = ui.val('hl-sch-content'), topicId = ui.val('hl-sch-topic') || null;
+      const content = ui.val('hl-sch-content'), topicId = ui.val('hl-sch-topic') || null;
       const targets = draft.targets.filter((id) => pool.includes(id));
       const ops = readEntries('ops', 'errOps'), [when] = readEntries('cond', 'errCond');
-      if (!about && (!cur || cur.about)) return stop(tr('errName'));
       if (ops.some((one) => typeof one.op !== 'string' || !one.op.trim())) return stop(tr('errOp'));
       if (when && !ops.length) return stop(tr('condWaits'));
       if (!ops.length && !content) return stop(tr('errContent'));
       const sends = !ops.length || !!(content || targets.length || when);
       if (sends && !topicId) return stop(tr('errSendTopic'));
       const message = Object.assign(content ? { content } : {}, targets.length ? { targets } : {});
-      const body = { about, ref: ui.val('hl-sch-ref'), topicId };
+      const body = { ref: ui.val('hl-sch-ref'), topicId };
       /* Where a message links back to belongs to the topic it was set up in. */
       const kept = (from) => from?.fromThread && cur.topicId === topicId ? { fromThread: from.fromThread } : {};
       if (!ops.length) Object.assign(body, { op: 'schedule.remind', args: { id: topicId, ...message, ...(isMessage(cur) ? kept(cur.args) : {}) } });
@@ -413,7 +411,7 @@ export default function (ui) {
   function hlSchedForm({ task: cur }) {
     if (!cur) return hlSchedCreateDialog('task');
     const draft = taskDraft(cur);
-    return openForm({ title: tr('dlgEditTitle'), text: cur.key ? taskTitle(cur) : '' }, function (carry) { return buildTaskSpec({ cur, draft, carry, topics: activeTopics() }); }, draft);
+    return openForm({ title: tr('dlgEditTitle'), text: cur.key || cur.about ? taskTitle(cur) : '' }, function (carry) { return buildTaskSpec({ cur, draft, carry, topics: activeTopics() }); }, draft);
   }
   function hlSchedEventForm({ event: cur }) {
     if (!cur) return hlSchedCreateDialog('event');
@@ -482,7 +480,7 @@ export default function (ui) {
     const curId = ui.topic()?.id || '';
     const tasks = (runTopicId && runTopicId === curId ? runTasks : []).map(function (task) {
       return { id: task.id, title: taskTitle(task),
-        sub: [task.about && taskOpLabel(task), task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next))].filter(Boolean).join(' · '),
+        sub: [task.title && taskOpLabel(task), task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next))].filter(Boolean).join(' · '),
         ...goes(task) };
     });
     return { tasks: tasks, hasTasks: !!tasks.length };
