@@ -1385,6 +1385,7 @@ test('members are told how things are addressed, and are given the numbers an ad
   assert.match(basePlatform, /res:ref\/<引用编号>\/<路径>/);
   assert.match(basePlatform, /res:work\/<主题编号>\/<产物编号>/);
   assert.match(basePlatform, /裸写自动显示可点标题.*\[说明\]\(地址\).*无需包反引号.*勿与文字混写进反引号或代码块/);
+  assert.match(basePlatform, /members\.prompt_set.*rules.*persona/);
   assert.doesNotMatch(basePlatform, /#trash|变更生效|回合中追加：|Skill 发现/);
   assert.doesNotMatch(basePlatform, /#plans|#schedule/);
   assert.doesNotMatch(addressRules('zh'), /#plans|#schedule|#trash/);
@@ -1392,11 +1393,17 @@ test('members are told how things are addressed, and are given the numbers an ad
   const hooks = await (await fetch(`${t.host.url}/api/hooks`)).json() as { name: string; by: { plugin: string; content?: string }[] }[];
   const promptPreview = hooks.find((group) => group.name === 'session.init')?.by.find((entry) => entry.plugin === 'prompt')?.content ?? '';
   assert.ok(promptPreview.includes(addressRules('zh')), 'Hook Injection preview stays aligned with addressRules(zh)');
+  assert.match(promptPreview, /members\.prompt_set.*rules.*persona/, 'Hook Injection preview exposes standing rules/persona persistence guidance');
   await t.host.runtime.disable('plans');
   assert.equal(await platform(), basePlatform);
   await t.host.runtime.disable('schedule');
   assert.equal(await platform(), basePlatform);
   const client = await mcp(t, topic.id, ann.id);
+  const apisText = (await client.tool('hostlet', 'host_apis')).text;
+  assert.match(apisText, /prompt — .*members\.persona.*members\.prompt_set/);
+  const selfSenseSkill = (await client.tool('hostlet', 'skill_read', { name: 'host-self-sense' })).text;
+  assert.match(selfSenseSkill, /members\.persona/);
+  assert.match(selfSenseSkill, /members\.prompt_set/);
   assert.ok((await client.tool('hostlet', 'topic_read')).text.includes(`（${said.id}）`), 'reading the channel gives each message\'s id, to point at it');
   assert.ok((await client.tool('hostlet', 'topic_about')).text.includes(topic.id));
   await t.close();

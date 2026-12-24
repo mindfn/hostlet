@@ -149,9 +149,13 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     const enHooks = await (await fetch(`${base}/api/hooks`)).json() as { name: string; by: { plugin: string; content?: string }[] }[];
     const enPromptPreview = enHooks.find((group) => group.name === 'session.init')?.by.find((entry) => entry.plugin === 'prompt')?.content ?? '';
     assert.ok(enPromptPreview.includes(addressRules('en')));
+    assert.match(String(promptEn), /members\.prompt_set.*rules.*persona/);
+    assert.doesNotMatch(String(promptEn).split('\n').find((line) => line.includes('members.prompt_set')) ?? '', /[一-龥]/);
+    assert.match(enPromptPreview, /members\.prompt_set.*rules.*persona/);
     for (const [pieces, wording] of [[zhParts, /当前状态的快照/], [enParts, /snapshot/i]] as const) {
       const platform = pieces.find(p => p.plugin === 'prompt')!.value;
       assert.match(platform, /topics\.caps.*host\.plugin_catalog.*host-self-sense.*hostlet-plugin-dev.*host-ops/);
+      assert.match(platform, /members\.prompt_set.*rules.*persona/);
       const contract = pieces.find(p => p.plugin === 'topic-tools')!.value;
       assert.equal(contract.split('\n').length, 2);
       assert.match(contract, wording);
