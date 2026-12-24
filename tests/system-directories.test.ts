@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, resolve, win32 } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -262,8 +263,10 @@ test('non-empty migrations move hostlet entries, preserve foreign entries, and r
   const reservedTarget = testDirectory('hostlet-reserved-dst-');
   openHome(['--home', reservedSource]);
   writeFileSync(join(reservedTarget, 'Data'), 'external data directory marker', 'utf8');
+  writeFileSync(join(reservedTarget, 'cards'), 'external cards marker', 'utf8');
+  // Where names fold, `Data` is the host's `data`; on Linux it is another entry and only the exact name conflicts.
   assert.deepEqual(validateMigrationTarget(reservedSource, reservedTarget, 'home'), {
-    ok: false, code: 'pathConflict', conflicts: ['Data'],
+    ok: false, code: 'pathConflict', conflicts: process.platform === 'linux' ? ['cards'] : ['Data', 'cards'],
   });
 
   // Moving topics first and then the home keeps the external topics path.
@@ -375,6 +378,104 @@ test('home migration recognizes legacy nested topic roots by the active path', a
   }
 });
 
+/** One start of a home: pending moves run, then its lock is given back. */
+async function movedHome(root: string, options?: Parameters<typeof prepareHome>[1]) {
+  const { home, release } = await prepareHome(['--home', root], options);
+  release();
+  return home;
+}
+const topicFile = (home: ReturnType<typeof openHome>, id: string) => home.topicsPath(id, 'topic.json');
+function seedTopic(home: ReturnType<typeof openHome>, id: string) {
+  mkdirSync(home.topicsPath(id), { recursive: true });
+  writeFileSync(topicFile(home, id), id, 'utf8');
+}
+/** Replace one `node:fs` function, for its importers too, while `run` is on its way. */
+async function withFs<K extends 'renameSync' | 'unlinkSync' | 'writeFileSync', T>(name: K, wrap: (real: (typeof fs)[K]) => (typeof fs)[K], run: () => Promise<T>): Promise<T> {
+  const real = fs[name];
+  fs[name] = wrap(real);
+  syncBuiltinESMExports();
+  try { return await run(); }
+  finally { fs[name] = real; syncBuiltinESMExports(); }
+}
+
+test('home and topics scheduled together arrive together, and topics stay with the home on the next move', async () => {
+  for (const [name, outside] of [['topics', true], ['my-topics', false]] as const) {
+    const source = testDirectory('hostlet-both-src-'), target = testDirectory('hostlet-both-dst-'), next = testDirectory('hostlet-both-next-');
+    let home = openHome(['--home', source]);
+    seedTopic(home, 'top_a');
+    if (outside) {
+      home.setLocation('topics', testDirectory('hostlet-both-outside-'));
+      home = await movedHome(source);
+    }
+    home.setLocation('topics', join(target, name));
+    home.setLocation('home', target);
+    home = await movedHome(source);
+    assert.deepEqual(home.migrations.map((one) => [one.target, one.ok]), [['topics', true], ['home', true]]);
+    assert.equal(home.topicsDir, resolve(target, name));
+    home.setLocation('home', next);
+    home = await movedHome(source);
+    assert.equal(home.topicsDir, resolve(next, name));
+    assert.equal(readFileSync(topicFile(home, 'top_a'), 'utf8'), 'top_a');
+  }
+});
+
+test('a folder the home left is taken over afresh: what the user put there meanwhile stays', async () => {
+  const first = testDirectory('hostlet-return-a-'), second = testDirectory('hostlet-return-b-'), third = testDirectory('hostlet-return-c-');
+  let home = openHome(['--home', first]);
+  seedTopic(home, 'top_a');
+  writeFileSync(join(second, 'before.txt'), 'user', 'utf8');
+  for (const to of [second, first]) {
+    home.setLocation('home', to);
+    home = await movedHome(first);
+    assert.equal(home.root, resolve(to));
+  }
+  writeFileSync(join(second, 'meanwhile.txt'), 'user', 'utf8');
+  for (const to of [second, third]) {
+    home.setLocation('home', to);
+    home = await movedHome(first);
+    assert.equal(home.root, resolve(to));
+  }
+  assert.ok(existsSync(topicFile(home, 'top_a')));
+  for (const name of ['before.txt', 'meanwhile.txt']) {
+    assert.equal(readFileSync(join(second, name), 'utf8'), 'user');
+    assert.ok(!existsSync(join(third, name)));
+  }
+});
+
+test('a copied home is kept when tidying up the old one fails', async () => {
+  const first = testDirectory('hostlet-tidy-a-'), second = testDirectory('hostlet-tidy-b-'), third = testDirectory('hostlet-tidy-c-');
+  let home = openHome(['--home', first]);
+  seedTopic(home, 'top_a');
+  writeFileSync(join(second, 'user.txt'), 'user', 'utf8');   // the old home keeps a record of the user's files to tidy up
+  home.setLocation('home', second);
+  home = await movedHome(first);
+  home.setLocation('home', third);
+  const record = join(second, '.hostlet-migration.json');
+  const busy = (path: unknown) => { if (String(path) === record) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); };
+  home = await withFs('unlinkSync', (real) => (path) => { busy(path); real(path); }, () =>
+    withFs('writeFileSync', (real) => (path, data, options) => { busy(path); real(path, data, options); }, () =>
+      movedHome(first, { forceCopy: true })));
+  assert.equal(home.root, resolve(third));
+  assert.equal(readFileSync(topicFile(home, 'top_a'), 'utf8'), 'top_a');
+});
+
+test('topics are never deleted when a move stops halfway and cannot be undone', async () => {
+  const source = testDirectory('hostlet-stuck-src-'), target = join(testDirectory('hostlet-stuck-dst-'), 'topics');
+  const home = openHome(['--home', source]);
+  const ids = Array.from({ length: 6 }, (_, i) => `top_${i}`);
+  for (const id of ids) seedTopic(home, id);
+  home.setLocation('topics', target);
+  let calls = 0;
+  const stayed = await withFs('renameSync', (real) => (from, to) => {
+    if (++calls > 3) throw Object.assign(new Error('refused'), { code: 'EIO' });
+    real(from, to);
+  }, () => movedHome(source));
+  assert.equal(stayed.migrations[0]?.error, 'rollbackIncomplete');
+  for (const id of ids) {
+    assert.ok([home.topicsDir, target].some((dir) => existsSync(join(dir, id, 'topic.json'))), `${id} is still in one of the two folders`);
+  }
+});
+
 test('host.paths_set passes the active topics path when moving home into it', async () => {
   const source = testDirectory('hostlet-http-nested-source-');
   const target = testDirectory('hostlet-http-nested-target-');
@@ -418,7 +519,8 @@ test('host.paths_set passes the active topics path when moving home into it', as
   const final = await startHost(['--home', source]);
   try {
     assert.equal(final.home.root, resolve(third));
-    assert.equal(final.runtime.get('topics').all().some(topic => topic.title === 'HTTP nested topic'), true);
+    const topic = final.runtime.get('topics').all().find((one) => one.title === 'HTTP nested topic');
+    assert.ok(topic && existsSync(join(topic.dir, 'topic.json')), 'the topic is listed and its folder came along');
     assert.equal(readFileSync(join(target, 'user.txt'), 'utf8'), 'keep');
   } finally {
     await final.stop();
