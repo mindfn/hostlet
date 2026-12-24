@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
   compareSemver, githubLatestRelease, homebrewLatestVersion, inspectInstallSource, isUpdateAvailable,
@@ -13,6 +13,8 @@ import { claudeClientSetup } from '../src/plugins/adapter-claude/index.ts';
 import { codexClientSetup } from '../src/plugins/adapter-codex/index.ts';
 import { kimiClientSetup } from '../src/plugins/adapter-kimi/index.ts';
 import { opencodeClientSetup } from '../src/plugins/adapter-opencode/index.ts';
+import { resolveCommand } from '../src/sdk/index.ts';
+import { npmShim } from './fixtures/command-shim.ts';
 import { plainFetch, testHost, until } from './helpers.ts';
 
 function post(url: string, body = {}) {
@@ -45,19 +47,35 @@ test('semver comparison, prerelease gating, and install-source detection handle 
   mkdirSync(join(dir, 'Cellar', 'opencode', '2.5.1', 'bin'), { recursive: true });
   mkdirSync(join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true });
   mkdirSync(binDir, { recursive: true });
-  writeFileSync(caskBin, '');
-  writeFileSync(cellarBin, '');
-  writeFileSync(npmBin, '');
+  for (const file of [caskBin, cellarBin, npmBin]) writeFileSync(file, '', { mode: 0o755 });
   symlinkSync(caskBin, join(binDir, 'claude'));
   symlinkSync(cellarBin, join(binDir, 'opencode'));
   symlinkSync(npmBin, join(binDir, 'dsh'));
 
-  assert.equal(inspectInstallSource('claude', () => join(binDir, 'claude'))?.kind, 'homebrew-cask');
-  assert.equal(inspectInstallSource('claude', () => join(binDir, 'claude'))?.packageName, 'claude-code@latest');
-  assert.equal(inspectInstallSource('opencode', () => join(binDir, 'opencode'))?.kind, 'homebrew-formula');
-  assert.equal(inspectInstallSource('opencode', () => join(binDir, 'opencode'))?.packageName, 'opencode');
-  assert.equal(inspectInstallSource('dsh', () => join(binDir, 'dsh'))?.kind, 'npm');
-  assert.equal(inspectInstallSource('dsh', () => join(binDir, 'dsh'))?.packageName, '@deepseek-ai/dsh');
+  const posix = (command: string) => inspectInstallSource(command, resolveCommand, { PATH: binDir }, 'darwin');
+  assert.deepEqual([posix('claude')?.kind, posix('claude')?.packageName], ['homebrew-cask', 'claude-code@latest']);
+  assert.deepEqual([posix('opencode')?.kind, posix('opencode')?.packageName], ['homebrew-formula', 'opencode']);
+  assert.deepEqual([posix('dsh')?.kind, posix('dsh')?.packageName], ['npm', '@deepseek-ai/dsh']);
+  assert.equal(posix('absent'), undefined);
+
+  // On Windows a global npm command is a `.cmd` launcher in the prefix, not a link into the package.
+  const prefix = join(dir, 'npm');
+  const put = (path: string, text = '') => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
+  for (const file of ['opencode-ai/bin/opencode', '@anthropic-ai/claude-code/bin/claude.exe', '.pnpm/kimi@1/node_modules/kimi/cli.js']) {
+    put(join(prefix, 'node_modules', ...file.split('/')));
+  }
+  for (const file of ['node.exe', 'agy.exe']) put(join(prefix, file));
+  put(join(prefix, 'opencode.cmd'), npmShim('node_modules\\opencode-ai\\bin\\opencode', 'node'));
+  put(join(prefix, 'claude.cmd'), npmShim('node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'));
+  put(join(prefix, 'kimi.cmd'), npmShim('node_modules\\.pnpm\\kimi@1\\node_modules\\kimi\\cli.js', 'node'));
+  put(join(prefix, 'own.cmd'), '@echo off\r\necho hi\r\n');
+  const windows = (command: string) => inspectInstallSource(command, resolveCommand, { PATH: prefix, PATHEXT: '.exe;.cmd' }, 'win32');
+  assert.deepEqual([windows('opencode')?.kind, windows('opencode')?.packageName], ['npm', 'opencode-ai']);
+  assert.deepEqual([windows('claude')?.kind, windows('claude')?.packageName], ['npm', '@anthropic-ai/claude-code']);
+  assert.equal(windows('kimi')?.kind, 'other', 'npm would install a second copy beside the one pnpm manages');
+  assert.equal(windows('agy')?.kind, 'other');
+  assert.equal(windows('own'), undefined);
+  assert.equal(windows('absent'), undefined);
 
   // Verify built-in adapter install/upgrade declarations respect install source and OS.
   assert.deepEqual(

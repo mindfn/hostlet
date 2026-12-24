@@ -1,5 +1,5 @@
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type {
   CommandTerminal, ConfigurationOperationResult, Ctx, ExternalPluginContext, Home,
@@ -56,7 +56,7 @@ export interface ClientSetup {
   startupDelayMs?: number;
 }
 
-export type ClientSetupHost = Pick<typeof import('hostlet/sdk'), 'errorText' | 'HttpError'>;
+export type ClientSetupHost = Pick<typeof import('hostlet/sdk'), 'errorText' | 'HttpError' | 'resolveCommand'>;
 
 interface Detection {
   installed: boolean;
@@ -144,35 +144,24 @@ export function shellCommand(platform: NodeJS.Platform, script: string): [string
     : ['bash', '-lc', script];
 }
 
-function resolveExecutableOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const trimmed = command.trim();
-  if (!trimmed) return undefined;
-  const exts = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-    : [''];
-  const check = (candidate: string): string | undefined => {
-    for (const ext of exts) {
-      const full = ext && !candidate.toLowerCase().endsWith(ext.toLowerCase()) ? `${candidate}${ext}` : candidate;
-      try {
-        accessSync(full, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
-        return full;
-      } catch { /* try next */ }
-    }
-    return undefined;
-  };
-  if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) return check(trimmed);
-  for (const dir of (env.PATH ?? '').split(delimiter).filter(Boolean)) {
-    const found = check(join(dir, trimmed));
-    if (found) return found;
+/** The file that runs as `command`. A `.cmd` launcher from npm on Windows stands for the program it starts. */
+function commandFile(
+  command: string, resolveCommand: ClientSetupHost['resolveCommand'], env: NodeJS.ProcessEnv, platform: NodeJS.Platform,
+): string | undefined {
+  if (platform === 'win32') {
+    const { file, args } = resolveCommand(command, [], env, platform);
+    return typeof args === 'string' ? undefined : args.at(-1) ?? file;
   }
-  return undefined;
+  const candidates = command.includes('/') ? [command] : (env.PATH ?? '').split(delimiter).filter(Boolean).map((dir) => join(dir, command));
+  return candidates.find((candidate) => {
+    try { accessSync(candidate, constants.X_OK); return true; } catch { return false; }
+  });
 }
 
 export function inspectInstallSource(
-  command: string,
-  resolvePath: (cmd: string) => string | undefined = resolveExecutableOnPath,
+  command: string, resolveCommand: ClientSetupHost['resolveCommand'], env: NodeJS.ProcessEnv = process.env, platform = process.platform,
 ): ClientInstallSource | undefined {
-  const binaryPath = resolvePath(command);
+  const binaryPath = commandFile(command, resolveCommand, env, platform);
   if (!binaryPath) return undefined;
   let realPath = binaryPath;
   try { realPath = realpathSync(binaryPath); } catch { /* keep unresolved path */ }
@@ -182,7 +171,8 @@ export function inspectInstallSource(
   const cellar = /\/Cellar\/([^/]+)\//i.exec(normalized);
   if (cellar?.[1]) return { kind: 'homebrew-formula', binaryPath, realPath, packageName: cellar[1] };
   const npm = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\//i.exec(normalized);
-  if (npm?.[1]) return { kind: 'npm', binaryPath, realPath, packageName: npm[1] };
+  // `npm install -g` would put a second copy beside one pnpm manages.
+  if (npm?.[1] && !normalized.includes('/.pnpm/')) return { kind: 'npm', binaryPath, realPath, packageName: npm[1] };
   return { kind: 'other', binaryPath, realPath };
 }
 
@@ -352,7 +342,7 @@ export function createClientSetup(
   };
   const clearUpdateNotice = () => { notices()?.removeKey(updateNoticeKey); };
 
-  const resolveSource = () => commandName ? inspectInstallSource(commandName) : undefined;
+  const resolveSource = () => commandName ? inspectInstallSource(commandName, host.resolveCommand) : undefined;
   const upgradePlan = async (detected: Detection) => setup.upgrade
     ? await setup.upgrade({ platform: process.platform, source: resolveSource(), currentVersion: detected.version })
     : undefined;

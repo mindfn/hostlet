@@ -3,7 +3,7 @@ import {
   createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
   homebrewUpgrade, npmLatestVersion, npmUpgrade, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, HttpError, onPath, runCommand, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, resolveCommand, runCommand, startChild } from 'hostlet/sdk';
 import type {
   Adapter, Child, ConfigField, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, InstanceEvent, McpServer, Plugin,
   StartInput, ToolKind, Usage,
@@ -612,7 +612,7 @@ export default function createClaudeAdapterPlugin(home?: Home, ext?: ExternalPlu
       claudeAdapterPlugin.start(ctx);
       if (!home || !ext) return;
       clientSetupOps(ctx, createClientSetup(ctx, {
-        host: { errorText, HttpError },
+        host: { errorText, HttpError, resolveCommand },
         home,
         ext,
         id: 'claude',

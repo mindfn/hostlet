@@ -6,7 +6,7 @@ import {
   keyedModel, keyedOptions, modelWindowFill, homebrewUpgrade, npmUpgrade, windowTokens, RpcFailure, startRpc, stopRpc,
   type ClientSetup, type ClientSetupController, type RpcPeer,
 } from '@hostlet/adapter-kit';
-import { errorText, firstLine, HttpError, onPath, Phase, SessionGoneError, startChild } from 'hostlet/sdk';
+import { errorText, firstLine, HttpError, onPath, Phase, resolveCommand, SessionGoneError, startChild } from 'hostlet/sdk';
 import type {
   Adapter, ApiKey, AskOption, ClientSession, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
   ConfigField, Plugin, QuotaContext, QuotaWindow, ToolKind, TurnInput, Usage,
@@ -799,7 +799,7 @@ export default function createCodexAdapterPlugin(home?: Home, ext?: ExternalPlug
       codexAdapterPlugin.start(ctx);
       if (!home || !ext) return;
       clientSetupOps(ctx, createClientSetup(ctx, {
-        host: { errorText, HttpError },
+        host: { errorText, HttpError, resolveCommand },
         home,
         ext,
         id: 'codex',
