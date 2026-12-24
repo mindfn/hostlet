@@ -263,8 +263,10 @@ test('non-empty migrations move hostlet entries, preserve foreign entries, and r
   const reservedTarget = testDirectory('hostlet-reserved-dst-');
   openHome(['--home', reservedSource]);
   writeFileSync(join(reservedTarget, 'Data'), 'external data directory marker', 'utf8');
+  writeFileSync(join(reservedTarget, 'cards'), 'external cards marker', 'utf8');
+  // Where names fold, `Data` is the host's `data`; on Linux it is another entry and only the exact name conflicts.
   assert.deepEqual(validateMigrationTarget(reservedSource, reservedTarget, 'home'), {
-    ok: false, code: 'pathConflict', conflicts: ['Data'],
+    ok: false, code: 'pathConflict', conflicts: process.platform === 'linux' ? ['cards'] : ['Data', 'cards'],
   });
 
   // Moving topics first and then the home keeps the external topics path.
