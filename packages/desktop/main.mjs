@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
-import { userInfo } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -83,6 +83,16 @@ function installedDataDir() {
   }
 }
 
+/**
+ * The data folder when HOSTLET_HOME does not name one: what the Windows installer recorded, else ~/.hostlet, the one
+ * hostlet uses from a terminal. The shell's own folder stays in use where it already exists (the default up to
+ * v0.1.0-alpha.8; it also points to data moved in Settings), and for a run from source or a smoke run.
+ */
+function dataDir() {
+  const own = join(app.getPath('userData'), 'home');
+  return installedDataDir() ?? (!app.isPackaged || SMOKE || existsSync(own) ? own : join(homedir(), '.hostlet'));
+}
+
 /** Variables a shell sets for itself, not for the programs it runs. */
 const SHELL_OWN = new Set(['SHLVL', 'PWD', 'OLDPWD', '_']);
 
@@ -92,8 +102,8 @@ const SHELL_OWN = new Set(['SHLVL', 'PWD', 'OLDPWD', '_']);
  * (Homebrew, ~/.local/bin, npm globals, version managers): the host would find none of the members' clients, and start
  * them without the proxy or keys set there. So the host, and everything it starts or looks for, runs with this
  * environment, as when hostlet runs from a terminal. HOSTLET_* variables stay the app's own: the profile's are for the
- * command line (a HOSTLET_HOME there would take the desktop off its own folder). Windows apps get the user's environment
- * already. Resolves to {} when the shell cannot tell (not there, too slow, nothing parsable): the app's own then.
+ * command line (a HOSTLET_HOME there would take the desktop off the folder it already uses). Windows apps get the user's
+ * environment already. Resolves to {} when the shell cannot tell (not there, too slow, nothing parsable): the app's own then.
  */
 function loginShellEnv() {
   if (WINDOWS) return Promise.resolve({});
@@ -132,25 +142,35 @@ function loginShellEnv() {
 
 function startHost(shellEnv) {
   const env = { ...process.env, ...shellEnv, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
-  // The desktop keeps its own default home, or the one the Windows installer recorded. It is passed as --home, not
-  // HOSTLET_HOME: the host treats an environment home as fixed, while a --home one can be moved in Settings -> Storage
-  // (the host then records the new place in that folder's .env and migrates). An explicit HOSTLET_HOME still wins.
-  const home = env.HOSTLET_HOME ? [] : ['--home', installedDataDir() ?? join(app.getPath('userData'), 'home')];
+  // The folder is passed as --home, not HOSTLET_HOME: the host treats an environment home as fixed, while a --home one
+  // can be moved in Settings -> Storage (the host then records the new place in that folder's .env and migrates). An
+  // explicit HOSTLET_HOME still wins.
+  const home = env.HOSTLET_HOME ? [] : ['--home', dataDir()];
   delete env.HOSTLET_HOST;
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
   // bin/hostlet.js keeps the host running and starts it again when it asks to be (`host.restart`).
   // windowsHide: node.exe is a console program; started from this GUI app, Windows would give it a visible console
   // window. Hidden, the host and the members' clients it starts share that hidden console.
-  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js'), ...home], { env, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js'), ...home], { env, stdio: ['ignore', 'inherit', 'pipe'], windowsHide: true });
+  // The end of what it prints as errors, shown when it stops by itself: there it says why it could not start, such as
+  // another hostlet (in a terminal, say) using the data folder.
+  let said = '';
+  host.stderr.setEncoding('utf8').on('data', (chunk) => {
+    process.stderr.write(chunk);
+    said = (said + chunk).slice(-1000);
+  });
+  const heard = new Promise((resolve) => host.stderr.once('close', resolve));
   // A process that never started emits no exit: forget it, so that quitting does not wait for one.
   host.once('error', (error) => {
     if (!host?.pid) host = undefined;
     fail(`Could not start hostlet with ${NODE}: ${error.message}`);
   });
-  host.once('exit', (code, signal) => {
+  host.once('exit', async (code, signal) => {
     host = undefined;
-    if (!quitting) fail(`hostlet stopped (${signal ?? `exit code ${code}`}).`);
+    // Something the host started may still hold its stderr open.
+    await Promise.race([heard, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    if (!quitting) fail(`hostlet stopped (${signal ?? `exit code ${code}`}).\n\n${said}`.trim());
   });
 }
 
@@ -164,12 +184,13 @@ function fail(text) {
   app.quit();
 }
 
-/** Ready when the socket answers. The first start of a home can take a while (database, plugins). */
+/** True once the socket answers, false when the host stopped first (its exit is reported where it is started). The first
+ * start of a home can take a while (database, plugins). */
 async function untilListening(timeoutMs = 120_000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
-    if (!host) throw new Error('hostlet stopped while starting');
-    if (await answers(socket)) return;
+    if (!host) return false;
+    if (await answers(socket)) return true;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   throw new Error('hostlet did not start in time');
@@ -481,7 +502,7 @@ app.whenReady().then(async () => {
   limitPermissions(session.defaultSession, CONSOLE_PERMISSIONS, true);
   limitPermissions(session.fromPartition('persist:browser'), SITE_PERMISSIONS, false);
   startHost(await shellEnv);
-  try { await untilListening(); }
+  try { if (!await untilListening()) return; }
   catch (error) { return fail(error.message); }
   if (!SMOKE) makeTray();
   openConsole();

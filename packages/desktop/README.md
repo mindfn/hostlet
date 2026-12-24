@@ -21,13 +21,15 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   (`$SHELL -i -l`, so `.zprofile` and `.zshrc` both count) and starts the host with it, so the host finds and starts the
   members' clients with the PATH, proxy and keys a terminal has. `HOSTLET_*` variables stay the app's own. If the shell
   gives nothing within 10 seconds, the host gets the app's own environment.
-- **Its own home** (`<userData>/home`: `~/Library/Application Support/Hostlet/home` for the app,
-  `~/Library/Application Support/@hostlet/desktop/home` from source), unless
-  `HOSTLET_HOME` is set. If a host in a terminal already uses the selected directory, quit it before starting the app.
-  On Windows the first install asks for the data folder (default `%APPDATA%\Hostlet\home`; a silent first install
-  takes `/DATADIR=<path>`), which must be empty and apart from the program folder (fixed, per user), and records it in
-  `HKCU\Software\Hostlet\DataDir`. Reinstalls and upgrades keep it without asking. The shell passes the folder as
-  `--home`, so Settings → Storage can move it later; an environment `HOSTLET_HOME` stays fixed.
+- **The same home as the command line** (`~/.hostlet`), unless `HOSTLET_HOME` is set. One host uses a home at a time: if
+  one in a terminal has it, the app says so and closes; quit that one first. An app that already keeps its data in
+  `<userData>/home` (the default up to v0.1.0-alpha.8, `~/Library/Application Support/Hostlet/home` on macOS) stays
+  there, and Settings → Storage can move it. A run from source keeps to
+  `~/Library/Application Support/@hostlet/desktop/home`.
+  On Windows the first install asks for the data folder (default `%USERPROFILE%\.hostlet`; a silent first install takes
+  `/DATADIR=<path>`) and records it in `HKCU\Software\Hostlet\DataDir`. Any folder but the default must be empty and
+  apart from the program folder (fixed, per user). Reinstalls and upgrades keep the recorded one without asking. The
+  shell passes the folder as `--home`, so Settings → Storage can move it later; an environment `HOSTLET_HOME` stays fixed.
 - **Permissions** are refused unless listed: the console's own pages may notify, use the clipboard and go full screen;
   sites in the built-in browser may only go full screen and write to the clipboard.
 

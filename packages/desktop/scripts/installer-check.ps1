@@ -1,6 +1,7 @@
 # Checks the Windows installer around data a user keeps in the program folder (Settings can move the data folder or
 # the topics folder there): upgrade and uninstall remove only the program's own files, a reinstall in the same place
-# is allowed, an unrelated folder with files in it is refused, and a refused install (a conflicting /DATADIR, or an
+# is allowed, an unrelated folder with files in it is refused, the default data folder is the one hostlet uses from a
+# terminal and is taken with what it holds, and a refused install (a conflicting /DATADIR, or an
 # install whose uninstaller predates the file list) changes nothing. Runs as the current user on a throwaway machine.
 #   pwsh scripts/installer-check.ps1 dist\Hostlet-<version>-x64.exe
 param([Parameter(Mandatory)][string]$Installer)
@@ -29,6 +30,17 @@ $topic = Join-Path $prog 'topics\top_kept\topic.json'
 $library = Join-Path $prog 'data\hostlet.db'
 function Keep { New-Item -ItemType Directory -Force (Split-Path $topic), (Split-Path $library) | Out-Null; Set-Content $topic 'kept topic'; Set-Content $library 'kept library' }
 function Kept { (Test-Path $topic) -and (Test-Path $library) -and (Get-Content $topic) -eq 'kept topic' -and (Get-Content $library) -eq 'kept library' }
+
+$shared = Join-Path $env:USERPROFILE '.hostlet'
+$note = Join-Path $shared 'from-a-terminal.txt'
+New-Item -ItemType Directory -Force $shared | Out-Null
+Set-Content $note 'kept'
+Check 'an install that names no data folder' ((Install @('/S')) -eq 0)
+Check 'records the one hostlet uses from a terminal' ((Get-ItemProperty 'HKCU:\Software\Hostlet').DataDir -eq $shared)
+Uninstall
+Check 'and leaves what it holds' ((Get-Content $note) -eq 'kept')
+Remove-Item $note
+Remove-Item 'HKCU:\Software\Hostlet' -Recurse
 
 Check 'first install' ((Install @('/S', "/DATADIR=$work\data")) -eq 0)
 Check 'program file list written' (Test-Path (Join-Path $prog 'resources\program-files.txt'))
