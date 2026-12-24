@@ -11,7 +11,7 @@ description: 需要只读自感知自身身份与宿主运行状态、查看主�
 
 - **自身身份与宿主路径**：调 `host.status` 读取当前成员 `you`、`yourAdapter`、当前主题 `topic`、宿主目录 `paths` 与保留策略 `retention`，用来确认自己是谁、使用什么适配器、处于哪个主题（注意 `host.status` **不返回宿主发行版本**）。
 - **自己在别的主题正在做什么**：看 `host.status` 的 `work`。它按主题列出你在跑的回合（`turn`）、在跑的后台任务（`jobs`）和还没处理的交办（`waiting`，`failed` 条要重试才会再投递）。发现主干或共享状态和预期不符、准备合入或重启之前先看一眼，避免和自己在别处的会话重复动作。它只列在途的，已经做完的查 `host.events` 或对应主题的消息。
-- **在跑实例与提示词体量分布**：调 `instances.list` 看自己和其他成员在哪些主题运行；调 `prompt.metrics` 查看最近真实投递回合的 `session.init` 与 `turn.init` **体量统计及各插件字符数占比**（不返回完整提示词正文）；要查各生命周期阶段注册了哪些插件及静态规则预览调 `host.hooks`，查成员可用工具列表调 `host.tools`。
+- **在跑实例与提示词体量分布**：调 `instances.list` 看自己和其他成员在哪些主题运行；调 `prompt.metrics` 查看最近真实投递回合的 `session.init` 与 `turn.init` **体量统计及各插件字符数占比**（不返回完整提示词正文）；要查各生命周期阶段注册了哪些插件及静态规则预览（含全员共同规则 `rules.md`）调 `host.hooks`，查单个成员的人设正文及文件路径调 `members.persona`，查成员可用工具列表调 `host.tools`。
 - **成员、额度与画像**：调 `members.list` 看成员、适配器与 `options` 摘要，调 `members.get` 按编号或 `@handle` 查单个成员的结构化配置（含 `options` 与已配置环境变量名 `envKeys`，不回显环境变量值），`keys.quota({ name: adapter, member })` 查额度余量与重置时间，`profiles.get` 查模型与客户端实测画像。
 - **异常与近期事件**：调 `recovery.status` 查近期网络或回合异常恢复状态，`host.events` 查近期配置修改、成员增减与启停记录。
 
@@ -40,4 +40,4 @@ description: 需要只读自感知自身身份与宿主运行状态、查看主�
 发现配置与启用能力分开处理：**探查阶段始终保持只读**，不要在排查过程中顺手改开关。
 
 - **主题级能力开关（`topics.cap_set`，直接生效且影响继承）**：`topics.cap_set` 会直接修改当前主题并影响子主题继承（**不弹审批卡**）；只有在用户明确要求开启或关闭某项能力后，才单独调用它。
-- **全局变更与安装（走审批卡）**：插件安装/更新/卸载/全局启停（`host.plugin_install` / `host.plugin_update` / `host.plugin_uninstall` / `host.plugin_switch`）、外部 MCP 增改删与主题来源保存（`mcp.save` / `mcp.remove` / `mcp.topic_save`）、Skill 安装/全局开关（`skills.install` / `skills.switch`）与全局配置（`host.config_set`）均须带 `why` 提请机主审批。
+- **全局变更与安装（走审批卡）**：插件安装/更新/卸载/全局启停（`host.plugin_install` / `host.plugin_update` / `host.plugin_uninstall` / `host.plugin_switch`）、外部 MCP 增改删与主题来源保存（`mcp.save` / `mcp.remove` / `mcp.topic_save`）、Skill 安装/全局开关（`skills.install` / `skills.switch`）、共同规则与成员人设替换（`members.prompt_set`，`edit: "rules"` 改全员共同规则 / `edit: "persona"` 改单成员人设）与全局配置（`host.config_set`）均须带 `why` 提请机主审批。
