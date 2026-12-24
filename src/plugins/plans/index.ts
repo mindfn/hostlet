@@ -1572,7 +1572,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     });
 
-    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }, recipient?: string) {
+    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }, recipient?: string, note?: string) {
       const sources: string[] = [];
       if (plan.from.message) {
         const url = plan.from.message;
@@ -1612,6 +1612,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           `开始做一条规划：「${plan.title}」（${plan.id}）`,
           `- 它记在主题「${pathText(home.id)}」（${home.id}）里。`,
           ...(followup ? [followup] : []),
+          ...(note?.trim() ? [`- 补充说明：${note.trim()}`] : []),
           ...(plan.description ? [`- 任务：${plan.description}`] : []),
           ...(plan.trigger ? [`- 触发条件：${plan.trigger}`] : []),
           ...(plan.dependencies ? [`- 依赖：${plan.dependencies}`] : []),
@@ -1657,7 +1658,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return { where, woke: (sent?.targets ?? []).map(nameOf) };
     }
 
-    function launch(home: Topic, plan: Plan, caller: Caller, options: StartOptions, from?: Sender, stamp?: Pick<Step, 'by' | 'why'>) {
+    function launch(home: Topic, plan: Plan, caller: Caller, options: StartOptions, from?: Sender, stamp?: Pick<Step, 'by' | 'why'>, note?: string) {
       // Already handed off, not yet recorded: record that handoff instead of sending another.
       const sent = pendingStart(plan);
       const recorded = sent && topics.get(sent.at);
@@ -1679,12 +1680,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (existing) {
         const target = need(existing);
         checkAssignee(memberId, target);
-        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from, memberId), stamp) };
+        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from, memberId, note), stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
       const lead = memberId || caller.member?.id || parent.defaultMember;
-      const delivery = handoff(home, plan, caller, memberId, from, memberId);
+      const delivery = handoff(home, plan, caller, memberId, from, memberId, note);
       a2a.checkNewTopicSend(delivery, lead);
       const target = topics.create({
         title: options.title?.trim() || plan.title,
@@ -1825,6 +1826,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}`)
               : '',
             status?.kind === 'stalled' && ['idle', 'unstarted'].includes(status.reason) ? '无人推进' : '',
+            status?.reason === 'busy' ? '正忙于本主题其他回合' : '',
             status?.reason === 'unstarted' ? '登记在做后没有新的工作' : '',
             sourceText(plan) && `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${sourceText(plan)}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
           ].filter(Boolean).join(' · ');
@@ -1906,7 +1908,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv };
       statement?: string;
     };
-    async function runPlanSet(args: PlanSetArgs, caller: Caller): Promise<View> {
+    async function runPlanSet(args: PlanSetArgs, caller: Caller, opts?: { redeliver?: boolean }): Promise<View> {
         // Pre-validate and run initial probe for external condition waits before mutating state.
         let probedExternal: { spec: ExternalCheckSpec; why: string; until?: number } | undefined;
         if (args.waiting && args.waiting.check !== undefined) {
@@ -2056,8 +2058,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         let seededCheck: { id: string; seq: number; delayMs: number } | undefined;
         let wakeReturnedAssignee = false;
         const previousAssignee = assigneeOf(plan);
+        const redelivering = !!opts?.redeliver;
         const reassigned = (args.at && (args.at !== plan.at || next.dispatch?.member !== plan.dispatch?.member))
-          || (args.member && args.member !== previousAssignee);
+          || (args.member && args.member !== previousAssignee)
+          || redelivering;
         if (args.waiting !== undefined) {
           const assignee = assigneeOf(plan);
           // The owner, the assignee, the current handler, or a member working in the plan's topic may update waiting.
@@ -2153,13 +2157,19 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         let closeWhy = why;
         let handedOffAcrossTopics = false;
         if (state === 'doing' && (state !== plan.state || reassigned)) {
-          const destination = args.at ?? (args.member ? plan.at : undefined);
+          const destination = args.at ?? (args.member || redelivering ? plan.at : undefined);
           if (!destination && !next.dispatch) throw new Error('在做的规划要选择承接主题或执行安排');
-          const assignment = launch(target, next, caller, { topic: destination, member: args.member ?? next.dispatch?.member });
+          const member = args.member ?? (redelivering ? previousAssignee : next.dispatch?.member);
+          const stamp = reassigned && why ? { by: step.by, why } : undefined;
+          const assignment = launch(target, next, caller, { topic: destination, member }, undefined, stamp, reassigned ? why : undefined);
           const work = assignment.target;
           where = assignment.where;
           handedOffAcrossTopics = !!caller.member && work.id !== caller.topicId && assignment.woke.length > 0;
-          said.push(`交给主题 ${link(work.title, where ?? address.topic(work.id))}`);
+          if (redelivering && previousAssignee && assigneeOf(next) === previousAssignee && work.id === plan.at) {
+            said.push(`重新投递给 ${nameOf(previousAssignee)}（${link(work.title, where ?? address.topic(work.id))}）`);
+          } else {
+            said.push(`交给主题 ${link(work.title, where ?? address.topic(work.id))}`);
+          }
         } else if (state !== plan.state && state !== 'doing') {
           where = decision;
           next.state = state;
@@ -2206,16 +2216,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (seededCheck) seedExternalCheck(seededCheck.id, seededCheck.seq, seededCheck.delayMs);
         replace(home, plan, next, target);
         if (wakeReturnedAssignee) wakeAssigneeOnReturn(next, step.by, why);
-        if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(next)) {
+        if (reassigned && previousAssignee && plan.at) {
           // If the previous assignment message is still sitting on a failed attempt of the old assignee, settle only
-          // that assignment message so retries do not re-deliver a plan that has moved on.
+          // that assignment message so retries do not re-deliver a plan that has moved on or been redelivered.
           const prevWhere = plan.trail.findLast((step) => step.what === 'started' && step.where)?.where;
           const [prevTopic, prevMsgId] = prevWhere?.replace(/^chat-/, '').split('/') ?? [];
           if (prevTopic === plan.at && prevMsgId) {
             const failed = a2a.failedAttempt(plan.at, previousAssignee, prevMsgId);
             if (failed) a2a.settleFailed(plan.at, previousAssignee, failed.id, [prevMsgId]);
           }
-          const prevWork = topics.get(plan.at);
+          const prevWork = previousAssignee !== assigneeOf(next) ? topics.get(plan.at) : undefined;
           if (prevWork && prevWork.deletedAt === null && prevWork.archivedAt === null
             && a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
             try {
@@ -2260,7 +2270,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }, ['id']),
       output: planOutput, sdk: true,
       http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
-      run: runPlanSet,
+      run: (args, caller) => runPlanSet(args, caller),
       text: (plan: View, args: { waiting?: { check?: unknown } | null }) => {
         const waitText = !plan.waiting ? ''
           : isExternalWaiting(plan.waiting)
@@ -2307,11 +2317,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         return `开始了：「${plan.title}」（${plan.id}）在主题${placeText(plan)}里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。${handoffHint}`;
       },
     });
+    const redeliverTargetFor = (home: Topic, plan: Plan): { targetTopic: Topic; memberId: string } | undefined => {
+      const work = plan.at ? topics.get(plan.at) : undefined;
+      const workActive = !!work && work.deletedAt === null && work.archivedAt === null;
+      const targetTopic = workActive ? work : home;
+      if (targetTopic.archivedAt !== null || targetTopic.deletedAt !== null) return undefined;
+      const assignee = assigneeOf(plan);
+      const member = assignee ? members.get(assignee) : undefined;
+      if (!assignee || !member || member.kind !== 'agent' || !member.enabled || !members.canReceive(assignee)
+        || !a2a.worksIn(targetTopic.id, assignee)) return undefined;
+      return { targetTopic, memberId: assignee };
+    };
     const reassignCandidatesFor = (home: Topic, plan: Plan) => {
       const work = plan.at ? topics.get(plan.at) : undefined;
       const workActive = !!work && work.deletedAt === null && work.archivedAt === null;
       const workTopicId = workActive ? work.id : home.id;
-      const currentAssignee = workActive ? assigneeOf(plan) : undefined;
+      const currentAssignee = assigneeOf(plan);
       return {
         workTopicId,
         candidates: members.list()
@@ -2327,7 +2348,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const chosen = memberId?.trim();
       const member = chosen ? members.get(chosen) : undefined;
       if (!chosen || !member || member.kind !== 'agent' || !member.enabled || !members.canReceive(chosen)
-        || !a2a.worksIn(targetTopic.id, chosen) || (workActive && chosen === assigneeOf(plan))) {
+        || !a2a.worksIn(targetTopic.id, chosen) || chosen === assigneeOf(plan)) {
         throw new HttpError(409, tr('outcome.memberStale'));
       }
       return { targetTopic, memberId: chosen };
@@ -2406,6 +2427,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           },
         };
       }
+      const redeliverTarget = redeliverTargetFor(home, plan);
       const { candidates } = reassignCandidatesFor(home, plan);
       return {
         card: {
@@ -2416,9 +2438,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             spec.kind === 'blocked'
               ? tc('bodyBlocked', { link: plink, address: addr, why: spec.why })
               : tc('bodyStalled', { link: plink, address: addr, elapsed: spec.elapsed ?? '', handler: spec.handlerName ?? tr('unassigned'), why: spec.why }),
-            !candidates.length ? tc('noCandidates') : '',
+            !redeliverTarget && !candidates.length ? tc('noCandidates') : '',
           ].filter(Boolean).join('\n\n'),
           options: [
+            ...(redeliverTarget ? [{
+              id: 'redeliver',
+              label: tc('optRedeliver', { name: nameOf(redeliverTarget.memberId) }),
+              detail: tc(plan.waiting ? 'optRedeliverDetailClearWait' : 'optRedeliverDetail'),
+            }] : []),
             ...(candidates.length ? [opt('reassign', 'optReassign', 'optReassignDetail')] : []),
             opt('reopen', 'optReopen', 'optReopenDetail'),
             opt('done', 'optDone', 'optDoneDetail'),
@@ -2501,6 +2528,15 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         if (!answer.approved) return out(true, 'ignored');
         if (plan.state !== 'doing') return out(false, 'notDoing');
+        if (picked === 'redeliver') {
+          const target = redeliverTargetFor(home, plan);
+          if (!target) throw new HttpError(409, tr('outcome.memberStale'));
+          await runPlanSet({
+            id: plan.id, member: target.memberId, ...(target.targetTopic.id !== plan.at ? { at: target.targetTopic.id } : {}),
+            where: message.id, ...(text ? { why: text } : {}),
+          }, caller, { redeliver: true });
+          return out(true, 'redelivered', { name: nameOf(target.memberId) });
+        }
         if (picked === 'reassign') {
           const { targetTopic, memberId } = validateReassignTarget(home, plan, reassignMemberId);
           await runPlanSet({

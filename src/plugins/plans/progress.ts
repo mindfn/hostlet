@@ -9,7 +9,7 @@ import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
 
 export const activityKinds = ['advancing', 'waiting', 'stalled', 'blocked'] as const;
-export const activityReasons = ['turn', 'unread', 'background', 'retry', 'silent', 'idle', 'unstarted', 'declared', 'external', 'failure', 'unavailable'] as const;
+export const activityReasons = ['turn', 'unread', 'background', 'retry', 'busy', 'silent', 'idle', 'unstarted', 'declared', 'external', 'failure', 'unavailable'] as const;
 export type LaterBucket = 'ready' | 'conditions' | 'parked';
 
 /** Single choke point for plan ownership (returns OWNER_ID until multi-user identities land). */
@@ -131,8 +131,8 @@ export const plansAttentionPacks = {
       bodyOwnerWait: '{link} 已等你处理 {elapsed}：{why}',
       bodyOwnerWaitHint: '批准将把下方输入文字直接转交并唤醒负责人继续推进；拒绝则暂缓并退回规划（later）。',
       openRequest: '打开原交办',
-      bodyBlocked: '{link} 当前受阻（{why}），请介入改派、退回规划或结项。',
-      bodyStalled: '{link} 已停滞 {elapsed}（当前卡在 {handler}：{why}），请介入改派、退回规划或结项。',
+      bodyBlocked: '{link} 当前受阻（{why}），请介入重新投递、改派、退回规划或结项。',
+      bodyStalled: '{link} 已停滞 {elapsed}（当前卡在 {handler}：{why}），请介入重新投递、改派、退回规划或结项。',
       noCandidates: '当前主题暂无可改派的可用成员，可先退回规划或调整主题成员后再改派。',
       fieldPlan: '规划', fieldAssignee: '负责人', fieldPrevAssignee: '原负责人', fieldHandler: '当前处理',
       fieldBlocker: '当前卡点', fieldStalled: '已停滞', fieldWaited: '已等待', fieldDuration: '已持续', fieldWhen: '约定时间',
@@ -141,6 +141,8 @@ export const plansAttentionPacks = {
       optEscalate: '提请上游介入', optEscalateDetail: '当前无法推进，立即升级给下一级负责人或规划主人（可在 text 补充原因）',
       optStart: '立即开工', optStartDetail: '按执行安排或在归属主题下开子主题开工交办',
       optClearWhen: '清空时间，转为先不做', optClearWhenDetail: '清除定时，继续留在规划列表',
+      optRedeliver: '重新投递给原负责人（{name}）', optRedeliverDetail: '原负责人当前可用，重新发送交办并唤醒继续跟进（可在下方填写补充说明）',
+      optRedeliverDetailClearWait: '原负责人当前可用，将结束当前等待、重新发送交办并唤醒继续跟进（可在下方填写补充说明）',
       optReassign: '换成员接手', optReassignDetail: '选择当前主题可用的新成员接手并重新交办',
       optReopen: '退回规划（later）', optReopenDetail: '暂缓执行，退回规划列表',
       optDone: '标为做完', optDoneDetail: '直接将此规划标为已完成（可在下方填写结项说明）',
@@ -162,6 +164,7 @@ export const plansAttentionPacks = {
       ownerReplyWhy: '机主答复并交回：{text}', ownerReplyDefault: '机主已处理并交回负责人',
       ownerReplied: '已答复并交回负责人继续推进', ownerDeferredWhy: '机主暂缓，退回规划',
       deferred: '已暂缓，退回规划（later）', ignored: '已暂不介入，忽略本轮提醒',
+      redelivered: '已重新投递给 {name} 继续跟进',
       reassigned: '已改派给 {name} 继续跟进', reopenDefault: '机主退回规划', reopened: '已退回规划（later）',
       done: '已标为做完', dropDefault: '机主放弃该规划', dropped: '已放弃（dropped）',
       topicClosed: '目标主题已归档或不可用，无法改派',
@@ -214,8 +217,8 @@ export const plansAttentionPacks = {
       bodyOwnerWait: 'Plan #{address} has been waiting on you for {elapsed}: {why}',
       bodyOwnerWaitHint: 'Approve to forward your text and wake the assignee; reject to defer and return the plan to planned (later).',
       openRequest: 'Open original handoff',
-      bodyBlocked: 'Plan #{address} is blocked ({why}). Reassign, return to planned, or close it.',
-      bodyStalled: 'Plan #{address} has stalled for {elapsed} (stuck with {handler}: {why}). Reassign, return to planned, or close it.',
+      bodyBlocked: 'Plan #{address} is blocked ({why}). Redeliver, reassign, return to planned, or close it.',
+      bodyStalled: 'Plan #{address} has stalled for {elapsed} (stuck with {handler}: {why}). Redeliver, reassign, return to planned, or close it.',
       noCandidates: 'No available member to reassign in this topic. Return to planned or adjust topic members first.',
       fieldPlan: 'Plan', fieldAssignee: 'Assignee', fieldPrevAssignee: 'Previous assignee', fieldHandler: 'Handler',
       fieldBlocker: 'Blocker', fieldStalled: 'Stalled', fieldWaited: 'Waited', fieldDuration: 'Duration', fieldWhen: 'Scheduled',
@@ -224,6 +227,8 @@ export const plansAttentionPacks = {
       optEscalate: 'Escalate upstream', optEscalateDetail: 'Escalate immediately to the next tier or plan owner',
       optStart: 'Start now', optStartDetail: 'Launch via dispatch or a new subtopic under home',
       optClearWhen: 'Clear schedule', optClearWhenDetail: 'Remove due time and keep in planned',
+      optRedeliver: 'Redeliver to {name}', optRedeliverDetail: 'Current assignee is available; resend the handoff and wake them to continue (optional note below)',
+      optRedeliverDetailClearWait: 'Current assignee is available; clears the current wait, resends the handoff, and wakes them to continue (optional note below)',
       optReassign: 'Reassign member', optReassignDetail: 'Pick an available member in this topic and re-handoff',
       optReopen: 'Return to planned (later)', optReopenDetail: 'Defer work and move back to planned',
       optDone: 'Mark done', optDoneDetail: 'Mark this plan completed (optional note below)',
@@ -246,6 +251,7 @@ export const plansAttentionPacks = {
       ownerReplyWhy: 'Owner replied: {text}', ownerReplyDefault: 'Owner handled and returned to assignee',
       ownerReplied: 'Replied and returned to assignee', ownerDeferredWhy: 'Deferred by owner',
       deferred: 'Deferred and returned to planned', ignored: 'Ignored for this round',
+      redelivered: 'Redelivered to {name} to continue',
       reassigned: 'Reassigned to {name}', reopenDefault: 'Returned to planned by owner', reopened: 'Returned to planned',
       done: 'Marked done', dropDefault: 'Dropped by owner', dropped: 'Dropped',
       topicClosed: 'Target topic is archived or unavailable',
@@ -711,6 +717,14 @@ export function planProgress(
     const readsPlan = (turn: ReturnType<typeof a2a.live>[number], inScope = related) =>
       !(turn.delivered.length > 0 && turn.delivered.every(isActionCard))
       && (inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.delivered.some((id) => !isActionCard(id) && inScope(id)));
+    const hasLiveTurn = (topicIds: Iterable<string>, memberId: string) => {
+      for (const tid of topicIds) {
+        if (factsFor(tid).live.some((t) => t.memberId === memberId)) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     const resolveTierCard = (
       roundKey: string, rs: PlanActionRoundState, displaySince: number, waitWhy: string,
@@ -865,11 +879,14 @@ export function planProgress(
       if (waiting.on === owner && !ownerAcceptance && hasPendingWaitCard(plan) && waiting.until === undefined) {
         return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, roundKey };
       }
-      if (waiting.until !== undefined) {
-        if (waiting.until > now) return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until, roundKey };
-        if (waiting.on !== owner && rs.closedTier === 0 && rs.continueCount === 0) {
-          return { signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } }, waitDue: true, roundKey };
-        }
+      if (waiting.until !== undefined && waiting.until > now) {
+        return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until, roundKey };
+      }
+      if (waiting.on !== owner && hasLiveTurn(new Set([askedTopic, topic.id]), waiting.on)) {
+        return { signals: { ...signals, activity: { kind: 'waiting', reason: 'busy' } }, roundKey };
+      }
+      if (waiting.until !== undefined && waiting.on !== owner && rs.closedTier === 0 && rs.continueCount === 0) {
+        return { signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } }, waitDue: true, roundKey };
       }
       return stepEscalation({
         roundKey, rs, displaySince: waiting.since, skipInitialWait: waiting.until !== undefined && waiting.on === owner,
@@ -925,6 +942,9 @@ export function planProgress(
       if (liveOrJob) return liveOrJob;
       const queued = unreadAt > endedAt ? pendingUnread(unreadAt) : undefined;
       if (queued) return queued;
+      if (!rs.ownerSettled && !rs.settling && assignee && hasLiveTurn([topic.id], assignee)) {
+        return { signals: { ...signals, activity: failAct }, roundKey };
+      }
       return stepEscalation({
         roundKey, rs, displaySince: endedAt, why: failWhy, ownerKind: 'blocked',
         emitActivity: failAct, waitActivity: () => failAct,
@@ -955,6 +975,10 @@ export function planProgress(
     if (liveOrJob) return liveOrJob;
     const queued = pendingUnread(unreadAt);
     if (queued) return queued;
+    if (!rs.ownerSettled && !rs.settling && assignee && hasLiveTurn([topic.id], assignee)) {
+      signals.lastWorkAt = last;
+      return { signals: { ...signals, activity: { kind: 'waiting', reason: 'busy' } }, roundKey };
+    }
 
     signals.lastWorkAt = last;
     return stepEscalation({
