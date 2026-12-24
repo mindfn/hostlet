@@ -1973,3 +1973,132 @@ test('instances.job_stop supports cross-topic owner approval standalone and in m
   assert.equal(afterCard3.outcome?.ok, false);
   assert.match(afterCard3.outcome?.text ?? '', /没有这个任务/);
 });
+
+test('instances.job_check removes orphan check tasks for that jobId only and leaves live or unrelated tasks intact', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'orphan check cleanup' });
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+
+  const { id: liveId } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: longCommand, checkEvery: 30,
+  }) as { id: string };
+  await until(() => openJobs(t).some((j) => j.jobId === liveId && j.checkTaskId), 'live job check registered');
+  const liveCheckId = openJobs(t).find((j) => j.jobId === liveId)!.checkTaskId!;
+
+  const { id: doneId } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: 'exit 0', checkEvery: 30,
+  }) as { id: string };
+  await until(() => !background.get(doneId) && openJobs(t).every((j) => j.jobId !== doneId), 'completed job settled');
+
+  const orphan1 = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 4 },
+    op: 'instances.job_check', args: { jobId: doneId }, topicId: topic.id, about: 'completed orphan',
+  }) as { id: string };
+  const orphan2 = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 4 },
+    op: 'instances.job_check', args: { jobId: 'job_missing_other' }, topicId: topic.id, about: 'other orphan',
+  }) as { id: string };
+  const reminder = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 60 },
+    op: 'schedule.remind', args: { id: topic.id, content: 'unrelated reminder' }, topicId: topic.id, about: 'keep me',
+  }) as { id: string };
+
+  // Running the orphan task itself through schedule.run cleans it up cleanly and returns completed.
+  const ran = await entry.invoke('schedule.run', { id: orphan1.id }) as { outcome?: string };
+  assert.equal(ran.outcome, 'completed');
+  const afterFirst = (await checks(t, topic.id)).map((task) => task.id);
+  assert.equal(afterFirst.includes(orphan1.id), false, 'orphan1 should be removed by job_check');
+  assert.equal(afterFirst.includes(orphan2.id), true, 'job_check(doneId) should only remove checks matching doneId');
+  assert.equal(afterFirst.includes(liveCheckId), true, 'live job check must stay');
+  assert.equal(afterFirst.includes(reminder.id), true, 'unrelated schedule task must stay');
+
+  // Direct instances.job_check removes orphan2 as well.
+  await entry.invoke('instances.job_check', { jobId: 'job_missing_other' });
+  const afterSecond = (await checks(t, topic.id)).map((task) => task.id);
+  assert.deepEqual(new Set(afterSecond), new Set([liveCheckId, reminder.id]));
+
+  await entry.invoke('instances.job_stop', { id: liveId });
+  await until(() => openJobs(t).length === 0, 'live job stopped');
+});
+
+test('startup reconciliation sweeps orphan job_check tasks including crash-window and disabled checks', async (test) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'startup orphan sweep' });
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+
+  const { id: completedId } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: 'exit 0', checkEvery: 30,
+  }) as { id: string };
+  await until(() => !background.get(completedId) && openJobs(t).every((j) => j.jobId !== completedId), 'completed job settled');
+
+  const { id: crashWindowId } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: longCommand, checkEvery: 30,
+  }) as { id: string };
+  await until(() => openJobs(t).some((j) => j.jobId === crashWindowId && j.checkTaskId), 'crashWindow check registered');
+
+  const orphanEnabled = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 4 },
+    op: 'instances.job_check', args: { jobId: completedId }, topicId: topic.id, about: 'stale enabled check',
+  }) as { id: string };
+  const orphanDisabled = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 10 },
+    op: 'instances.job_check', args: { jobId: 'job_disabled_orphan' }, topicId: topic.id, about: 'stale disabled check',
+  }) as { id: string };
+  await entry.invoke('schedule.update', { id: orphanDisabled.id, enabled: false });
+  const reminder = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 60 },
+    op: 'schedule.remind', args: { id: topic.id, content: 'keep across restart' }, topicId: topic.id,
+  }) as { id: string };
+
+  // Simulate crash between schedule.create and writing checkTaskId back to open.json.
+  const openFile = join(t.home, 'plugins', 'background', 'open.json');
+  writeFileSync(openFile, JSON.stringify([{ jobId: crashWindowId, topicId: topic.id }]));
+  await t.close(true);
+
+  const next = await testHost(t.home);
+  test.after(() => next.close());
+  assert.deepEqual(openJobs(next), []);
+  const remaining = await checks(next, topic.id);
+  assert.deepEqual(remaining.map((task) => task.id), [reminder.id]);
+  assert.equal(remaining.some((task) => task.id === orphanEnabled.id || task.id === orphanDisabled.id), false);
+});
+
+test('re-enabling schedule reconciles pending open checks and sweeps orphan job_check tasks', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'schedule re-enable sweep' });
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+
+  const { id: stoppedWhileDisabled } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: longCommand, checkEvery: 30,
+  }) as { id: string };
+  await until(() => openJobs(t).some((j) => j.jobId === stoppedWhileDisabled && j.checkTaskId), 'check registered');
+  const orphan = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 30 },
+    op: 'instances.job_check', args: { jobId: 'job_preexisting_orphan' }, topicId: topic.id, about: 'orphan before disable',
+  }) as { id: string };
+  const reminder = await entry.invoke('schedule.create', {
+    when: { kind: 'every', minutes: 60 },
+    op: 'schedule.remind', args: { id: topic.id, content: 'stay after re-enable' }, topicId: topic.id,
+  }) as { id: string };
+
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
+  await entry.invoke('instances.job_stop', { id: stoppedWhileDisabled });
+  await until(() => !background.get(stoppedWhileDisabled), 'stopped job exited while schedule disabled');
+  assert.equal(openJobs(t).some((j) => j.jobId === stoppedWhileDisabled), true, 'open entry waits for schedule recovery');
+
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'enable' });
+  const tasksFile = join(t.home, 'plugins', 'schedule', 'tasks.json');
+  await until(() => {
+    if (openJobs(t).length !== 0) return false;
+    const saved = JSON.parse(readFileSync(tasksFile, 'utf8')) as Task[];
+    return saved.filter((task) => task.topicId === topic.id).length === 1;
+  }, 'pending and orphan checks swept on schedule enable');
+  const remaining = await checks(t, topic.id);
+  assert.deepEqual(remaining.map((task) => task.id), [reminder.id]);
+  assert.equal(remaining.some((task) => task.id === orphan.id), false);
+});

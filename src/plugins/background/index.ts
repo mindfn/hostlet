@@ -202,7 +202,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         } while (active && sweepAgain);
       };
       const saveOpen = () => writeDocuments(home, [{ path: openFile, value: [...openJobs.values()] }]);
-      const hasSchedule = () => entry.ops().ops.some(({ name }) => name === 'schedule.create');
+      const hasOp = (name: string) => entry.ops().ops.some((op) => op.name === name);
       const visibleMessage = (topicId: string, messageId?: string) => {
         if (!messageId) return false;
         if (a2a.live(topicId).some((turn) => turn.messageId === messageId)) return true;
@@ -371,10 +371,38 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       };
       const clearCheck = async (open: OpenJob) => {
         if (open.checkTaskId) {
-          if (!hasSchedule()) return;
+          if (!hasOp('schedule.remove')) return;
           await removeCheck(open.checkTaskId);
         }
         forget(open);
+      };
+      type ScheduledTask = { id: string; op?: string; args?: Record<string, unknown> };
+      const isOrphanCheck = (task: ScheduledTask, onlyJobId?: string) => {
+        if (task.op !== 'instances.job_check') return false;
+        const jobId = task.args?.jobId;
+        if (typeof jobId !== 'string') return false;
+        if (onlyJobId !== undefined && jobId !== onlyJobId) return false;
+        return !jobs.has(jobId) && !openJobs.has(jobId);
+      };
+      const sweepOrphanChecks = async (onlyJobId?: string) => {
+        if (!active || !hasOp('schedule.tasks') || !hasOp('schedule.remove')) return;
+        let listed: unknown;
+        try {
+          listed = await entry.invoke('schedule.tasks', {});
+        } catch (error) {
+          log('background', 'could not list scheduled job checks', error);
+          return;
+        }
+        if (!Array.isArray(listed)) return;
+        for (const task of listed as ScheduledTask[]) {
+          if (!active) break;
+          if (!isOrphanCheck(task, onlyJobId)) continue;
+          try {
+            await removeCheck(task.id);
+          } catch (error) {
+            log('background', `could not remove orphan job check ${task.id}`, error);
+          }
+        }
       };
 
       const finish = async (open: OpenJob, dir: string, record: JobRecord, result: Completion, output = '') => {
@@ -429,7 +457,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       };
 
       const registerCheck = (job: LiveJob, record: JobRecord, open: OpenJob, history: JobHistory) => {
-        if (job.service || !hasSchedule()) return undefined;
+        if (job.service || !hasOp('schedule.create')) return undefined;
         return entry.invoke('schedule.create', {
           when: { kind: 'every', minutes: checkMinutes(job), from: job.startedAt },
           op: 'instances.job_check', args: { jobId: job.id }, topicId: job.topicId, about: commandSummary(job.command),
@@ -779,6 +807,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           if (!job) {
             const open = openJobs.get(jobId);
             if (open) await reconcile(open);
+            if (!jobs.has(jobId) && !openJobs.has(jobId)) await sweepOrphanChecks(jobId);
             return;
           }
           if (!job.watch) checkJob(job);
@@ -918,9 +947,15 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         ctx.on('config.changed', ({ scope, key }) => {
           if (scope === 'plugin:background' && (key === 'historyKeepDays' || key === 'historyMaxJobs')) void sweep();
         });
+        let restored = false;
         const restore = async () => {
           await Promise.all([...openJobs.values()].filter(({ jobId }) => !jobs.has(jobId)).map(reconcile));
+          await sweepOrphanChecks();
+          restored = true;
         };
+        ctx.when('schedule', () => {
+          if (restored) void restore().catch((error) => log('background', 'could not reconcile job checks after schedule start', error));
+        });
         if (ctx.runtime.ready) await restore();
         else ctx.onReady(restore);
       }
