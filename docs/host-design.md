@@ -520,7 +520,7 @@ ACP 适配器允许客户端在投递前开始收集该轮的执行证据，从�
 
 Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步是本轮新增的 17 类错误步时，适配器确认失败，从实例独占日志的本轮新增记录中取出执行器错误原文，不附加失败类别或重试时间。共用日志只能用于定位会话。取不到本轮原文时显示「Gemini 本轮执行失败」。会话末步不可读时沿用 ACP 结果。
 
-带 MCP 工具启动 Gemini 时，若实例独占日志在 OAuth 成功后记录了 `listExperiments` 请求失败或明确的 5xx 响应，适配器在投递第一条提示前重开一次进程。新会话重做 `session/new`，续接会话用原 ID 重做 `session/load`。再次失败时，原回复保留第二次请求的报错原文。Vela (@astra)。
+启动 Gemini 时，若实例独占日志在 OAuth 成功后记录了模型目录拉取（`fetchAvailableModels` / `loadCodeAssist`）或带 MCP 工具时的 `listExperiments` 请求失败、超时或明确的 5xx 响应（且随后未向客户端通告可用模型列表），适配器在投递第一条提示前按带间隔的有限次数重开进程。新会话重做 `session/new`，续接会话用原 ID 重做 `session/load`。全部重试仍失败时，保留原会话且不投递首轮，原回复保留最后一次请求的报错原文。Vela (@astra)、Wasat (@wasat)。
 
 ### 6.4 变更如何生效
 

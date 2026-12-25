@@ -9,8 +9,14 @@ const executorReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (
 const oauthReady = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server_oauth\.go:\d+\] OAuth: authenticated successfully\b/m;
 const experimentsReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (Failed to poll ListExperiments: (.+))$/gm;
 const experimentsRequest = /^Post "https?:\/\/[^"\r\n]+\/v1internal:listExperiments(?:\?[^"\r\n]*)?": /;
-const experimentsServerStatus = /^(?:[A-Z_]+ \(code 5\d\d\)|HTTP 5\d\d)(?:[: ]|$)/;
-const unrecoverableModelState = /^failed to construct executor: (?:plan model not specified\b|unknown model key\b)/;
+const modelsAdvertised = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ session_handlers\.go:\d+\] Advertising available models to client: [^\r\n]*\bcount=[1-9]\d*\b/m;
+const modelsPollReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (Failed to poll FetchAvailableModels: (.+))$/gm;
+const modelConfigReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server\.go:\d+\] (failed to get model config: (.+))$/gm;
+const modelsRequest = /^Post "https?:\/\/[^"\r\n]+\/v1internal:(?:fetchAvailableModels|loadCodeAssist)(?:\?[^"\r\n]*)?": /;
+const loadCodeAssistPrefix = /^failed to get load code assist response: /;
+const transientServerStatus = /^(?:[A-Z_]+ \(code 5\d\d\)|HTTP 5\d\d)(?:[: ]|$)/;
+const transientTimeout = /^context deadline exceeded(?:[: ]|$)/;
+const modelStateExecutorFailure = /^failed to construct executor: (?:plan model not specified\b|unknown model key\b)/;
 const inlineMediaBudgetExceeded = /^(?:agent executor error:\s+(?:[^"'`{},\r\n]+:\s+)*)?mediaresolve:\s*request inline media budget exceeded(?:[:\s]|$)/i;
 const dataDirectory = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ launcher\.go:\d+\] ACP app data directory: (.+) \(cliDir=.*\)$/;
 const sessionUuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -75,17 +81,49 @@ function readLogTail(path: string, offset: number): string {
   }
 }
 
-/** Only the instance's own post-login discovery request can justify restarting before the first prompt. */
-export function agyExperimentsFailure(privateLog: string): string | undefined {
+function postOAuthLog(privateLog: string): string | undefined {
   const log = readLogTail(privateLog, 0);
   const auth = oauthReady.exec(log);
   if (!auth) return;
-  const afterAuth = log.slice(auth.index + auth[0].length);
+  return log.slice(auth.index + auth[0].length);
+}
+
+function isTransientPollDetail(detail: string, request: RegExp): boolean {
+  return request.test(detail) || transientServerStatus.test(detail) || transientTimeout.test(detail);
+}
+
+/** Only the instance's own post-login discovery request can justify restarting before the first prompt. */
+export function agyExperimentsFailure(privateLog: string): string | undefined {
+  const afterAuth = postOAuthLog(privateLog);
+  if (!afterAuth) return;
   const report = [...afterAuth.matchAll(experimentsReport)].at(-1);
   if (!report) return;
-  // Match the request or its explicit 5xx status, never the diagnostic text that follows.
-  const request = report[2]!;
-  if (experimentsRequest.test(request) || experimentsServerStatus.test(request)) return report[1];
+  // Match the request, explicit 5xx status, or context deadline, never the diagnostic text that follows.
+  if (isTransientPollDetail(report[2]!, experimentsRequest)) return report[1];
+}
+
+/**
+ * When `fetchAvailableModels` or `loadCodeAssist` fails transiently during startup, `agy` still succeeds
+ * `session/new` / `session/load` with an empty model catalog, causing the first prompt to fail immediately
+ * with `unknown model key` / `plan model not specified`. Detect that before dispatch unless models were
+ * subsequently advertised to the client.
+ */
+export function agyModelsFailure(privateLog: string): string | undefined {
+  const afterAuth = postOAuthLog(privateLog);
+  if (!afterAuth || modelsAdvertised.test(afterAuth)) return;
+  for (const pattern of [modelsPollReport, modelConfigReport]) {
+    const report = [...afterAuth.matchAll(pattern)].at(-1);
+    if (!report) continue;
+    const cause = report[2]!.replace(loadCodeAssistPrefix, '');
+    if (isTransientPollDetail(cause, modelsRequest)) return report[1];
+  }
+}
+
+/** Combined startup readiness check before the first prompt: always verify models, plus experiments when MCP is present. */
+export function agyStartupFailure(privateLog: string, options: { checkExperiments?: boolean } = {}): string | undefined {
+  const models = agyModelsFailure(privateLog);
+  if (models) return models;
+  if (options.checkExperiments !== false) return agyExperimentsFailure(privateLog);
 }
 
 function findSessionDatabase(log: string, sessionId: string): string | undefined {
@@ -126,15 +164,18 @@ function loggedFailure(path: string, offset: number | undefined): string | undef
 
 /**
  * Executor failures caused by missing or stale in-process model state (`plan model not specified` or
- * `unknown model key ...`) cannot self-heal on the same live `agy acp` process even after upstream recovers.
- * Recycling only the instance process preserves the saved session ID so the next retry resumes via `session/load`.
+ * `unknown model key ...`). On agy 1.6.1, once upstream recovers, the same live process can self-heal
+ * immediately after a `fetchAvailableModels` failure or after ~10s following a `loadCodeAssist` failure;
+ * recycling the instance process as a fallback still avoids waiting on that negative cache and ensures
+ * the next retry re-runs startup readiness checks and `session/set_config_option` while preserving the
+ * saved session ID.
  */
 export function needsAgyInstanceRestart(report: string | undefined): boolean {
-  return typeof report === 'string' && unrecoverableModelState.test(report);
+  return typeof report === 'string' && modelStateExecutorFailure.test(report);
 }
 
 /**
- * Stop only the live `agy` process after an unrecoverable in-process model-state executor failure.
+ * Stop only the live `agy` process after a model-state executor failure fallback.
  * Never clears or seals the topic session so subsequent retries resume the exact same session ID.
  */
 export function withAgyExecutorRecovery(

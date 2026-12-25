@@ -6,8 +6,11 @@ import { fileURLToPath } from 'node:url';
 import type { Adapter, Instance, InstanceContext, InstanceEvent, Member } from 'hostlet/sdk';
 import { OWNER_ID, TurnFailureError } from 'hostlet/sdk';
 import {
-  AGY_INLINE_MEDIA_BUDGET_ERROR, agyExperimentsFailure, agySessionFailure, isAgyInlineMediaBudgetError,
-  needsAgyInstanceRestart, withAgyExecutorRecovery,
+  AGY_STARTUP_RETRY_DELAYS_MS, openAgyWithMcpRecovery,
+} from '../src/plugins/adapter-agy/mcp-recovery.ts';
+import {
+  AGY_INLINE_MEDIA_BUDGET_ERROR, agyExperimentsFailure, agyModelsFailure, agySessionFailure,
+  agyStartupFailure, isAgyInlineMediaBudgetError, needsAgyInstanceRestart, withAgyExecutorRecovery,
 } from '../src/plugins/adapter-agy/terminal.ts';
 import { sessionStore } from './fixtures/acp-sessions.ts';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
@@ -33,12 +36,21 @@ function agyStartups(storeFile: string) {
 const unavailable = 'Failed to poll ListExperiments: UNAVAILABLE (code 503): service unavailable';
 const requestFailure = (host: string, detail: string) =>
   `Failed to poll ListExperiments: Post "https://${host}/v1internal:listExperiments": ${detail}`;
+const modelsRequestFailure = (host: string, detail: string) =>
+  `Failed to poll FetchAvailableModels: Post "https://${host}/v1internal:fetchAvailableModels": ${detail}`;
+const loadCodeAssistFailure = (host: string, detail: string) =>
+  `Failed to poll FetchAvailableModels: failed to get load code assist response: Post "https://${host}/v1internal:loadCodeAssist": ${detail}`;
 
-test('agy reads the last post-login discovery request error without interpreting its cause', () => {
+test('agy reads post-login discovery and model-catalog errors without interpreting non-transient causes', () => {
   const log = join(testDirectory('hostlet-agy-experiments-log-'), 'agy.log');
   const oauth = 'I1126 04:50:05.051528     384 server_oauth.go:226] OAuth: authenticated successfully as fixture\n';
   const line = (message: string) => `E1126 04:50:05.051529     384 errorreport.go:282] ${message}\n`;
+  const serverLine = (message: string) => `E1126 04:50:05.051530     384 server.go:947] ${message}\n`;
+  const advertised = (count: number) =>
+    `I1126 04:50:05.051531     384 session_handlers.go:403] Advertising available models to client: current=gemini-4-neon-high, count=${count}\n`;
   const request = requestFailure('code.example', 'request failed');
+  const modelsReq = modelsRequestFailure('code.example', 'EOF');
+  const lcaReq = loadCodeAssistFailure('code.example', 'net/http: TLS handshake timeout');
   for (const text of [
     line(request), line(unavailable) + oauth,
     oauth + line('Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.'),
@@ -50,15 +62,132 @@ test('agy reads the last post-login discovery request error without interpreting
     writeFileSync(log, text);
     assert.equal(agyExperimentsFailure(log), undefined, text);
   }
-  for (const message of [unavailable, 'Failed to poll ListExperiments: HTTP 502: bad gateway']) {
+  for (const message of [
+    unavailable,
+    'Failed to poll ListExperiments: HTTP 502: bad gateway',
+    'Failed to poll ListExperiments: context deadline exceeded',
+  ]) {
     writeFileSync(log, oauth + line(message));
     assert.equal(agyExperimentsFailure(log), message);
   }
   writeFileSync(log, oauth + line(unavailable) + line(request));
   assert.equal(agyExperimentsFailure(log), request);
+
+  // Model-catalog failures (fetchAvailableModels & loadCodeAssist)
+  for (const text of [
+    line(modelsReq), line(modelsReq) + oauth,
+    oauth + line('Failed to poll FetchAvailableModels: error getting token source: You are not logged into Antigravity.'),
+    oauth + line('Failed to poll FetchAvailableModels: PERMISSION_DENIED (code 403): denied'),
+    oauth + line('Failed to poll FetchAvailableModels: RESOURCE_EXHAUSTED (code 429): limited'),
+    oauth + line(modelsReq.replace('fetchAvailableModels', 'listExperiments')),
+    oauth + line(modelsReq) + advertised(23),
+    oauth + serverLine('failed to get model config: PERMISSION_DENIED (code 403): denied'),
+  ]) {
+    writeFileSync(log, text);
+    assert.equal(agyModelsFailure(log), undefined, text);
+  }
+  for (const message of [
+    modelsReq,
+    lcaReq,
+    'Failed to poll FetchAvailableModels: UNAVAILABLE (code 503): service unavailable',
+    'Failed to poll FetchAvailableModels: failed to get load code assist response: context deadline exceeded',
+  ]) {
+    writeFileSync(log, oauth + line(message));
+    assert.equal(agyModelsFailure(log), message);
+  }
+  // count=0 does not suppress a model-catalog failure.
+  writeFileSync(log, oauth + line(modelsReq) + advertised(0));
+  assert.equal(agyModelsFailure(log), modelsReq);
+  // Falls back to server.go model-config error when errorreport poll line is absent.
+  const serverModelErr = 'failed to get model config: failed to get load code assist response: Post "https://code.example/v1internal:loadCodeAssist": EOF';
+  writeFileSync(log, oauth + serverLine(serverModelErr));
+  assert.equal(agyModelsFailure(log), serverModelErr);
+
+  // Combined startup check: models always checked, experiments gated by checkExperiments.
+  writeFileSync(log, oauth + line(request));
+  assert.equal(agyStartupFailure(log, { checkExperiments: true }), request);
+  assert.equal(agyStartupFailure(log, { checkExperiments: false }), undefined);
+  writeFileSync(log, oauth + line(modelsReq));
+  assert.equal(agyStartupFailure(log, { checkExperiments: false }), modelsReq);
 });
 
-test('agy reloads the same session once and reports the second EOF before dispatch', async () => {
+test('openAgyWithMcpRecovery retries with spaced backoff, reports final error, and aborts backoff on stop', async () => {
+  const logs: string[] = [];
+  const ctx = fakeContext([], logs);
+  const startInput = { cwd: '.', opening: true, mcpServers: [], options: {} };
+
+  // Recovers on 3rd attempt (even with empty mcpServers) and delegates send/append to the healthy attempt.
+  let attempts = 0;
+  let stops = 0;
+  const sent: string[] = [];
+  const recovering = openAgyWithMcpRecovery(ctx, () => {
+    const num = ++attempts;
+    return {
+      instance: {
+        pid: 1000 + num,
+        async start() { return `ses-${num}`; },
+        send(input) { sent.push(`${num}:${input.turnId}`); },
+        async append() {},
+        async interrupt() {},
+        answer() {},
+        async stop() { stops++; },
+      },
+      startupFailure: () => num < 3 ? `attempt-${num}-eof` : undefined,
+    };
+  }, [5, 5, 5]);
+  const sid = await recovering.start(startInput);
+  assert.equal(sid, 'ses-3');
+  assert.equal(attempts, 3);
+  assert.equal(stops, 2);
+  assert.equal(recovering.pid, 1003);
+  recovering.send({ turnId: 't1', text: 'hi', attachments: [] });
+  assert.deepEqual(sent, ['3:t1']);
+
+  // Exhausting all retries throws the final attempt's exact upstream error.
+  let failAttempts = 0;
+  const exhausted = openAgyWithMcpRecovery(ctx, () => {
+    const num = ++failAttempts;
+    return {
+      instance: {
+        pid: 2000 + num,
+        async start() { return `ses-${num}`; },
+        send() {},
+        async interrupt() {},
+        answer() {},
+        async stop() {},
+      },
+      startupFailure: () => `attempt-${num}-eof`,
+    };
+  }, [5, 5, 5]);
+  await assert.rejects(exhausted.start(startInput), /attempt-4-eof/);
+  assert.equal(failAttempts, 4);
+
+  // Calling stop() during backoff cancels the timer immediately without opening another process.
+  let abortAttempts = 0;
+  const aborting = openAgyWithMcpRecovery(ctx, () => {
+    const num = ++abortAttempts;
+    return {
+      instance: {
+        pid: 3000 + num,
+        async start() { return `ses-${num}`; },
+        send() {},
+        async interrupt() {},
+        answer() {},
+        async stop() {},
+      },
+      startupFailure: () => 'transient-eof',
+    };
+  }, [60_000]);
+  const t0 = Date.now();
+  const starting = aborting.start(startInput);
+  await until(() => logs.some((line) => line.includes('transient-eof')), 'backoff wait to begin');
+  await aborting.stop({ force: true });
+  await starting;
+  assert.ok(Date.now() - t0 < 2000, 'stop() must abort backoff wait immediately');
+  assert.equal(abortAttempts, 1);
+});
+
+test('agy retries startup failures across bounded attempts and preserves the same session on exhaustion', async () => {
   const storeFile = join(testDirectory('hostlet-agy-resume-store-'), 'sessions.db');
   const store = sessionStore(storeFile);
   const faultFile = `${storeFile}.experiments-unavailable`;
@@ -82,29 +211,37 @@ test('agy reloads the same session once and reports the second EOF before dispat
     assert.ok(sessionId);
     await stop();
 
-    writeFileSync(faultFile, JSON.stringify([unavailable]));
+    // Two transient startup failures (FetchAvailableModels + ListExperiments) recover automatically on the 3rd attempt.
+    writeFileSync(faultFile, JSON.stringify([modelsRequestFailure('first.example', 'EOF'), unavailable]));
     say('restored-turn');
-    await until(() => turns().length === 2 && turns()[0]?.status === 'completed', 'automatic resume recovery');
+    await until(() => turns().length === 2 && turns()[0]?.status === 'completed', 'automatic resume recovery', 15_000);
     const attempts = loads();
-    assert.deepEqual(attempts.map((attempt) => attempt.sessionId), [sessionId, sessionId]);
-    assert.notEqual(attempts[0]!.pid, attempts[1]!.pid);
+    assert.deepEqual(attempts.map((attempt) => attempt.sessionId), [sessionId, sessionId, sessionId]);
+    assert.equal(new Set(attempts.map((attempt) => attempt.pid)).size, 3);
     assert.equal(turns()[0]!.sessionId, sessionId);
     assert.equal(store.read()[sessionId]!.heard.length, 2);
     assert.match(store.read()[sessionId]!.heard[0]!, /original-history/);
     assert.match(store.read()[sessionId]!.heard[1]!, /restored-turn/);
     await stop();
 
-    const second = requestFailure('second.example', 'EOF');
-    writeFileSync(faultFile, JSON.stringify([requestFailure('first.example', 'EOF'), second]));
+    // Exhausting all startup attempts reports the final verbatim error without dispatching or sealing.
+    const totalAttempts = AGY_STARTUP_RETRY_DELAYS_MS.length + 1;
+    const finalError = loadCodeAssistFailure('final.example', 'EOF');
+    writeFileSync(faultFile, JSON.stringify([
+      requestFailure('first.example', 'EOF'),
+      modelsRequestFailure('second.example', 'EOF'),
+      requestFailure('third.example', 'EOF'),
+      finalError,
+    ]));
     say('retry-this-turn');
-    await until(() => turns().length === 3 && turns()[0]?.status === 'failed', 'bounded startup retries');
+    await until(() => turns().length === 3 && turns()[0]?.status === 'failed', 'bounded startup retries', 20_000);
     const [failed] = turns();
-    assert.equal(failed!.error, second);
+    assert.equal(failed!.error, finalError);
     assert.equal(failed!.failure, undefined);
     assert.equal(failed!.dispatchedAt, null);
     assert.equal(host.instances.session(topic.id, member.id), sessionId);
     assert.equal(store.read()[sessionId]!.heard.length, 2);
-    assert.deepEqual(loads().map((attempt) => attempt.sessionId), Array(4).fill(sessionId));
+    assert.deepEqual(loads().map((attempt) => attempt.sessionId), Array(3 + totalAttempts).fill(sessionId));
 
     host.a2a.retry(topic.id, failed!.replyId, failed!.id);
     await until(() => turns()[0]?.status === 'completed', 'retry after local service recovery');
@@ -118,11 +255,11 @@ test('agy reloads the same session once and reports the second EOF before dispat
   }
 });
 
-test('agy retries MCP discovery once for a new session and reports the second i/o timeout', async () => {
+test('agy retries startup failures for a new session and reports the final i/o timeout after exhaustion', async () => {
   const storeFile = join(testDirectory('hostlet-agy-opening-store-'), 'sessions.db');
   const store = sessionStore(storeFile);
   const faultFile = `${storeFile}.experiments-unavailable`;
-  writeFileSync(faultFile, JSON.stringify([unavailable]));
+  writeFileSync(faultFile, JSON.stringify([modelsRequestFailure('first.example', 'EOF')]));
   process.env.FAKE_ACP_STORE = storeFile;
   const host = await testHost();
   try {
@@ -134,7 +271,7 @@ test('agy retries MCP discovery once for a new session and reports the second i/
     const say = (text: string) => host.say(topic.id, `${mention(member.handle)} ${text}`);
 
     say('first-prompt');
-    await until(() => turns()[0]?.status === 'completed', 'first prompt on a fresh process');
+    await until(() => turns()[0]?.status === 'completed', 'first prompt on a fresh process', 15_000);
     const attempts = agyStartups(storeFile);
     assert.deepEqual(attempts.map((attempt) => attempt.method), ['session/new', 'session/new']);
     const [discarded, opened] = attempts;
@@ -146,17 +283,21 @@ test('agy retries MCP discovery once for a new session and reports the second i/
     assert.equal(store.read()[opened!.sessionId]!.heard.length, 1);
 
     await host.instances.seal(topic.id, member.id);
-    const second = requestFailure('second.example', 'i/o timeout');
-    writeFileSync(faultFile, JSON.stringify([requestFailure('first.example', 'i/o timeout'), second]));
+    const totalAttempts = AGY_STARTUP_RETRY_DELAYS_MS.length + 1;
+    const finalError = requestFailure('final.example', 'i/o timeout');
+    writeFileSync(faultFile, JSON.stringify([
+      ...Array(totalAttempts - 1).fill(requestFailure('earlier.example', 'i/o timeout')),
+      finalError,
+    ]));
     say('first-prompt-after-handoff');
-    await until(() => turns().length === 2 && turns()[0]?.status === 'failed', 'two failed starts after sealing');
+    await until(() => turns().length === 2 && turns()[0]?.status === 'failed', 'exhausted starts after sealing', 20_000);
     const [failed] = turns();
-    assert.equal(failed!.error, second);
+    assert.equal(failed!.error, finalError);
     assert.equal(failed!.failure, undefined);
     assert.equal(failed!.dispatchedAt, null);
     assert.equal(host.instances.session(topic.id, member.id), undefined);
     const failedStarts = agyStartups(storeFile).slice(2);
-    assert.deepEqual(failedStarts.map((attempt) => attempt.method), ['session/new', 'session/new']);
+    assert.deepEqual(failedStarts.map((attempt) => attempt.method), Array(totalAttempts).fill('session/new'));
     for (const attempt of failedStarts) assert.deepEqual(store.read()[attempt.sessionId]!.heard, []);
 
     host.a2a.retry(topic.id, failed!.replyId, failed!.id);

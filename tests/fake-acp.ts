@@ -140,7 +140,10 @@ function recordAgyStartup(method: 'session/new' | 'session/load', sessionId: str
   const failure = failures.shift();
   if (failure) {
     writeFileSync(faultFile, JSON.stringify(failures));
-    appendFileSync(logFile, `E1126 04:50:05.051529     384 errorreport.go:282] ${failure}\n`);
+    const entry = /^[IEW]\d{4} /.test(failure)
+      ? `${failure}\n`
+      : `E1126 04:50:05.051529     384 errorreport.go:282] ${failure}\n`;
+    appendFileSync(logFile, entry);
   }
 }
 
