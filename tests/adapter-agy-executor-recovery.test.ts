@@ -230,6 +230,26 @@ test('openAgyWithMcpRecovery dispatches after one cached MCP reopen whether the 
     recovering.send({ turnId: retryStillPending ? 'still-pending' : 'ready', text: 'prompt', attachments: [] });
     assert.deepEqual(sent, [`2:${retryStillPending ? 'still-pending' : 'ready'}`]);
   }
+
+  const modelState = { reopened: false };
+  const modelCtx = fakeContext([], []);
+  let modelAttempts = 0;
+  const modelFailure = openAgyWithMcpRecovery(modelCtx, () => {
+    const attempt = ++modelAttempts;
+    return {
+      instance: {
+        pid: 5_000 + attempt,
+        async start() { return `model-session-${attempt}`; },
+        send() {},
+        async interrupt() {},
+        answer() {},
+        async stop() {},
+      },
+      startupFailure: () => takeAgyMcpStartupRetry(modelState, `model-${attempt}`, undefined),
+    };
+  }, [1, 1, 1]);
+  await assert.rejects(modelFailure.start({ cwd: '.', opening: true, mcpServers: [], options: {} }), /model-4/);
+  assert.equal(modelAttempts, 4);
 });
 
 test('agy retries startup failures across bounded attempts and preserves the same session on exhaustion', async () => {

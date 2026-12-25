@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
   acpAdapter, acpClientPlugin, createClientSetup, homebrewUpgrade, isUpdateAvailable, parseSemver, shellCommand,
@@ -21,26 +21,6 @@ const AGY_CLEAN_AUTH_ENV = {
 };
 
 const AGY_RELEASES_URL = 'https://antigravity.google/api/releases.json';
-const AGY_MCP_LOG_TAIL_CHARS = 4_000;
-
-function readAgyMcpLogTail(path: string | undefined): string | undefined {
-  if (!path) return;
-  try {
-    const lines = readFileSync(path, 'utf8')
-      .split(/\r?\n/)
-      .filter((line) => /mcp|initialize|tools\/list/i.test(line))
-      .slice(-24)
-      .join(' | ')
-      .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-      .replace(/(?:authorization|api[_-]?key|access[_-]?token|id[_-]?token|cookie)[=:]\s*\S+/gi, '[redacted]')
-      .replace(/([?&](?:token|key|api_key|access_token|id_token)=)[^&\s]+/gi, '$1[redacted]');
-    if (!lines) return;
-    return lines.slice(-AGY_MCP_LOG_TAIL_CHARS);
-  } catch {
-    return;
-  }
-}
-
 /** What `agy update` installs: the CLI entry of Antigravity's release feed. */
 async function agyLatestRelease({ currentVersion, signal }: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined> {
   const current = parseSemver(currentVersion);
@@ -179,9 +159,6 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
               cachedMcpReadyFailure = cachedPending.length
                 ? `agy MCP 握手未在首条提示前完成：${cachedPending.join(', ')}`
                 : undefined;
-              if (!cachedPending.length) return;
-              const tail = readAgyMcpLogTail(privateLog);
-              return `acpLogTail=${tail ?? '(unavailable)'}`;
             },
           }).open(ctx),
           startupFailure: (input) => {
