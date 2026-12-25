@@ -21,6 +21,7 @@ const AGY_CLEAN_AUTH_ENV = {
 };
 
 const AGY_RELEASES_URL = 'https://antigravity.google/api/releases.json';
+
 /** What `agy update` installs: the CLI entry of Antigravity's release feed. */
 async function agyLatestRelease({ currentVersion, signal }: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined> {
   const current = parseSemver(currentVersion);
