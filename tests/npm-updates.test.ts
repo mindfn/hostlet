@@ -131,7 +131,7 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
   // Seed a stale notice for a plugin that no longer exists.
   notices.add({
     key: pluginUpdateNoticeKey('ghost'),
-    group: PLUGIN_UPDATE_NOTICE_GROUP,
+    group: { key: PLUGIN_UPDATE_NOTICE_GROUP, title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
     from: { kind: 'system', id: 'plugins' },
     text: '插件「Ghost」有新版本：0.1.0 → 0.2.0',
     open: 'plugins/ghost',
@@ -178,7 +178,11 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
   assert.equal(notices.list().find((n) => n.key === pluginUpdateNoticeKey('delta')), undefined, 'failed probe stays silent');
   const alphaNotice = notices.list().find((n) => n.key === pluginUpdateNoticeKey('alpha'));
   assert.ok(alphaNotice);
-  assert.equal(alphaNotice.group, PLUGIN_UPDATE_NOTICE_GROUP);
+  assert.deepEqual(alphaNotice.group, {
+    key: PLUGIN_UPDATE_NOTICE_GROUP,
+    title: '插件更新',
+    titleI18n: { key: 'host.notice.groups.pluginUpdate' },
+  });
   assert.equal(alphaNotice.open, 'plugins/alpha');
   assert.equal(alphaNotice.text, '插件「Alpha Plugin」有新版本：1.0.0 → 1.2.0');
 
@@ -290,7 +294,7 @@ test('startup async npm update check posts grouped notices, respects 24h cooldow
   assert.equal((await api('/api/plugins/install', json('POST', { source: { kind: 'local-directory', path: localDir } }))).status, 200);
   assert.equal((await settled(lab.host.url, await api('/api/plugins/install', json('POST', { source: { kind: 'npm', package: pkgA } })))).status, 200);
   assert.equal((await settled(lab.host.url, await api('/api/plugins/install', json('POST', { source: { kind: 'npm', package: pkgB } })))).status, 200);
-  assert.equal((await readNotices()).filter((n) => n.group === PLUGIN_UPDATE_NOTICE_GROUP).length, 0);
+  assert.equal((await readNotices()).filter((n) => n.group?.key === PLUGIN_UPDATE_NOTICE_GROUP).length, 0);
 
   // Stop host, publish newer versions for both A and B, and verify --check mode skips update checks completely.
   await lab.close(true);
@@ -309,12 +313,17 @@ test('startup async npm update check posts grouped notices, respects 24h cooldow
   // Normal restart triggers passive async update check and publishes grouped notices.
   lab = await testHost(lab.home);
   const updateNotices = await waitFor(async () => {
-    const found = (await readNotices()).filter((n) => n.group === PLUGIN_UPDATE_NOTICE_GROUP);
+    const found = (await readNotices()).filter((n) => n.group?.key === PLUGIN_UPDATE_NOTICE_GROUP);
     return found.length === 2 ? found : undefined;
   });
   const noticeA = updateNotices.find((n) => n.key === pluginUpdateNoticeKey(idA))!;
   const noticeB = updateNotices.find((n) => n.key === pluginUpdateNoticeKey(idB))!;
   assert.equal(noticeA.open, `plugins/${idA}`);
+  assert.deepEqual(noticeA.group, {
+    key: PLUGIN_UPDATE_NOTICE_GROUP,
+    title: '插件更新',
+    titleI18n: { key: 'host.notice.groups.pluginUpdate' },
+  });
   assert.equal(noticeA.text, '插件「Plugin A」有新版本：1.0.0 → 1.1.0');
   assert.deepEqual(noticeA.i18n, {
     key: 'host.notice.plugins.updateAvailable',
@@ -381,7 +390,7 @@ test('startup async npm update check posts grouped notices, respects 24h cooldow
   existingNotices.push({
     id: 'ntc_stale_test',
     key: pluginUpdateNoticeKey(idA),
-    group: PLUGIN_UPDATE_NOTICE_GROUP,
+    group: { key: PLUGIN_UPDATE_NOTICE_GROUP, title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
     from: { kind: 'system', id: 'plugins' },
     text: '插件「Plugin A」有新版本：1.2.0 → 1.9.0',
     open: `plugins/${idA}`,

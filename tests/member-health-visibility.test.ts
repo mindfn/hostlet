@@ -38,7 +38,7 @@ const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
 const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
-  t.host.runtime.get('notices').list().find((item) => item.group === 'member-health:' + memberId);
+  t.host.runtime.get('notices').list().find((item) => item.group?.key === 'member-health:' + memberId);
 const retryAction = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/retry'))!;
 const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'completed') => {
   emit({ type: 'text', turn: input.turnId, delta: 'partial reply' });
@@ -109,9 +109,9 @@ test('a failure muted by reply key stays outside a batch handoff after an in-pla
   finish(calls[1], 'failed');
   const a = await reply(t, calls, topics[0].id, ann, 'failed');
   const b = await reply(t, calls, topics[1].id, ann, 'failed');
-  const visible = (await api<Notice[]>(t, 'GET', '/api/notices')).filter(n => n.group === item.group);
+  const visible = (await api<Notice[]>(t, 'GET', '/api/notices')).filter(n => n.group?.key === item.group?.key);
   assert.deepEqual(visible.map(n => n.key).sort(), [failKey(a.messageId), failKey(b.messageId)].sort());
-  const handoff = visible.at(-1)!.groupActions!.find(action => action.path!.endsWith('/handoff'))!;
+  const handoff = visible.at(-1)!.group!.actions!.find(action => action.path!.endsWith('/handoff'))!;
   const result = await api<{ feedback: string }>(t,'POST',handoff.path!,{...handoff.body,to:bob.id,pause:false});
   const handed = topics.map(topic => t.messages.page(topic.id).filter(m=>m.from.id==='member-health').map(m=>m.to.map(id=>t.members.get(id)?.name)));
   console.log(JSON.stringify({muted:muted.key,visible:visible.map(n=>n.key),batch:(handoff.body!.attempts as { replyId: string }[]).map(a=>a.replyId),feedback:result.feedback,handed}));

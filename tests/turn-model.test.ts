@@ -202,7 +202,7 @@ test('historical reply projection keeps two attributable Codex mismatches withou
     const codex = member(t, 'Codex', 'codex', command('codex'), 'fixture-model-a');
     const cards = async () => {
       const items = await (await fetch(t.host.url + '/api/notices')).json() as Notice[];
-      return items.filter(({ group }) => group === 'member-health:' + codex.id);
+      return items.filter(({ group }) => group?.key === 'member-health:' + codex.id);
     };
     const first = await say(t, topic, codex, 'body');
     const second = await say(t, topic, codex, 'body');

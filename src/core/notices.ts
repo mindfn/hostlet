@@ -30,6 +30,17 @@ export type NoticeAction = NoticeActionLabel & ({
   confirm?: { title: string; titleI18n?: LText; text: string; textI18n?: LText; ok?: string; okI18n?: LText; fields?: NoticeField[] };
 });
 
+export interface NoticeGroup {
+  key: string;
+  title: string;
+  titleI18n?: LText;
+  /**
+   * Actions for the whole group, shown on the folded group row when 2+ notices share `group.key`. The inbox reads
+   * them from the newest notice that carries them. A lone notice shows only `actions`.
+   */
+  actions?: NoticeAction[];
+}
+
 /**
  * Something the host or a plugin tells the owner, outside any topic: a plugin was updated, an install ended, a
  * client has a new version. A notice can be cleared by hand. The console can also clear an informational notice
@@ -49,13 +60,8 @@ export interface Notice {
   open?: string;
   actions?: NoticeAction[];
   key?: string;
-  /** Optional grouping key so the inbox automatically folds notices sharing the same group together. */
-  group?: string;
-  /**
-   * Actions for the whole group, shown on the folded group row when 2+ notices share `group`. The inbox reads them
-   * from the newest notice that carries them. A lone notice shows only `actions`.
-   */
-  groupActions?: NoticeAction[];
+  /** Optional structured grouping metadata so the inbox automatically folds notices sharing `group.key`. */
+  group?: NoticeGroup;
   at: number;
 }
 
@@ -157,7 +163,8 @@ export function noticesPlugin(home: Home): Plugin {
           // Only a notice's own actions make it a task; the inbox clears one without them after it is opened.
           const actionable = (notice: Pick<Notice, 'actions'>) => !!notice.actions?.length;
           const refresh = previous && actionable(previous) && actionable(input) && previous.text === input.text
-            && previous.open === input.open && JSON.stringify(previous.i18n) === JSON.stringify(input.i18n);
+            && previous.open === input.open && JSON.stringify(previous.i18n) === JSON.stringify(input.i18n)
+            && previous.group?.key === input.group?.key;
           if (refresh) {
             const notice: Notice = { ...input, id: previous.id, at: previous.at };
             write(all.map((n) => n === previous ? notice : n));
@@ -178,7 +185,7 @@ export function noticesPlugin(home: Home): Plugin {
           if (all.some((n) => n.key === key)) write(all.filter((n) => n.key !== key));
         },
         clear(group?: string) {
-          const removed = group === undefined ? all : all.filter((notice) => notice.group === group);
+          const removed = group === undefined ? all : all.filter((notice) => notice.group?.key === group);
           if (!removed.length) return;
           write(group === undefined ? [] : all.filter((notice) => !removed.includes(notice)));
           ctx.runtime.emit('notice.dismissed', { notices: removed });
@@ -194,13 +201,16 @@ export function noticesPlugin(home: Home): Plugin {
           const ruleKey = resolvedScope === 'category' ? category! : notice.key;
           let rule = muted.find((item) => item.key === ruleKey);
           if (!rule) {
+            const useGroupLabel = resolvedScope === 'category' && !!notice.group?.title && ruleKey === `${notice.group.key}:`;
+            const labelSource = useGroupLabel ? notice.group!.title : notice.text;
+            const i18nSource = useGroupLabel ? notice.group!.titleI18n : notice.i18n;
             rule = {
               id: newId('nmt'),
               key: ruleKey,
               scope: resolvedScope,
               from: notice.from,
-              label: muteLabel(notice.text),
-              ...(notice.i18n ? { i18n: notice.i18n } : {}),
+              label: muteLabel(labelSource),
+              ...(i18nSource ? { i18n: i18nSource } : {}),
               at: Date.now(),
             };
             writeMuted([rule, ...muted]);

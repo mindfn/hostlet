@@ -38,7 +38,7 @@ const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
 const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
-  t.host.runtime.get('notices').list().find((item) => item.group === 'member-health:' + memberId);
+  t.host.runtime.get('notices').list().find((item) => item.group?.key === 'member-health:' + memberId);
 const retryAction = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/retry'))!;
 const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'completed') => {
   emit({ type: 'text', turn: input.turnId, delta: 'partial reply' });
@@ -106,7 +106,7 @@ for (const mode of ['retry', 'pause', 'handoff-pause', 'old-handoff', 'old-retry
     const failures = [];
     for (const topic of topics) failures.push(await reply(t,calls,topic.id,ann,'failed'));
     const item = notice(t,failKey(failures[2].messageId))!;
-    const actionSet = item.groupActions!;
+    const actionSet = item.group!.actions!;
     const stale = mode.startsWith('old-');
     if (stale) {
       await api(t,'DELETE','/api/notices/'+item.id);
@@ -116,9 +116,9 @@ for (const mode of ['retry', 'pause', 'handoff-pause', 'old-handoff', 'old-retry
       await until(() => calls.length === 4, 'retry C');
       finish(calls[3],'failed');
     }
-    const visible = (await api<Notice[]>(t,'GET','/api/notices')).filter(n=>n.group===item.group);
+    const visible = (await api<Notice[]>(t,'GET','/api/notices')).filter(n=>n.group?.key===item.group?.key);
     assert.equal(visible.length,2);
-    const actions = (stale ? actionSet : mode==='handoff-pause' ? visible[0]!.actions : visible[0]!.groupActions)!;
+    const actions = (stale ? actionSet : mode==='handoff-pause' ? visible[0]!.actions : visible[0]!.group!.actions)!;
     const action=actions.find(a=>a.path!.endsWith('/'+(mode.includes('handoff')?'handoff':mode.endsWith('retry')?'retry':'pause')));
     const body: Record<string, unknown> & { attempts: unknown[]; current?: unknown[] }={...action!.body as { attempts: unknown[] },...(mode.includes('handoff')?{to:bob.id,pause:mode==='handoff-pause'}:{})};
     const response=await fetch(t.host.url+action!.path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});

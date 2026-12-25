@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
+  address, errorText, firstLineSync, HttpError, ljoin, log, ltext, object, Phase as HookPhase, readJson, removePathSync, startChild, topicLink, writeJson,
 } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Ctx, RestartAsker as Asker,
@@ -183,7 +183,18 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   ctx.on('plugins.settled', ({ failed }) => {
     if (home.checkOnly) return;
     for (const { name, error } of failed) {
-      notices.add({ key: `plugin.failed:${name}`, from, text: `插件 ${name} 启动失败：${error}` });
+      notices.add({
+        key: `plugin.failed:${name}`,
+        group: {
+          key: 'plugin.failed',
+          title: '插件启动失败',
+          titleI18n: ltext('host.notice.groups.pluginFailed'),
+        },
+        from,
+        open: address.item('plugins', name),
+        text: `插件 ${name} 启动失败：${error}`,
+        i18n: ltext('host.notice.plugins.startFailed', { name, error }),
+      });
     }
   });
   let queue: Queue | undefined;

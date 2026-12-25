@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
 import ts from 'typescript';
+import { CORE_I18N_PACKS } from '../src/core/i18n.ts';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
 
@@ -17914,11 +17915,11 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
       return Promise.resolve({ feedback: 'ok' });
     };
     globalThis.__notices = [
-      { id: 'ntc_a1', key: 'member-health:r1', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 A：额度不足', open: 'chat-topA/r1', actions: [{ label: '重试 A', method: 'POST', path: '/api/retry/a' }], group: 'member-health:ann', at: 1770000001000 },
-      { id: 'ntc_b1', key: 'member-health:r2', muteCategory: 'member-health:', from: { kind: 'member', id: 'bob' }, text: '主题 B：超时', open: 'chat-topB/r2', actions: [{ label: '重试 B', method: 'POST', path: '/api/retry/b' }], group: 'member-health:bob', at: 1770000002000 },
-      { id: 'ntc_a2', key: 'member-health:r3', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 C：额度不足', open: 'chat-topC/r3', actions: [{ label: '重试 C', method: 'POST', path: '/api/retry/c' }], groupActions: [{ label: '全部重试', method: 'POST', path: '/api/retry/all', body: { attempts: ['r1', 'r3'] } }], group: 'member-health:ann', at: 1770000003000 },
-      { id: 'ntc_m1', key: 'github:pr:r#1', muteCategory: 'github:pr:', from: { kind: 'member', id: 'ann' }, text: 'PR #1 评论', open: 'chat-topG/m1', group: 'repo:r', at: 1770000004000 },
-      { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: 'repo:r', at: 1770000004000 }, // same millisecond: the later one is newer
+      { id: 'ntc_a1', key: 'member-health:r1', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 A：额度不足', open: 'chat-topA/r1', actions: [{ label: '重试 A', method: 'POST', path: '/api/retry/a' }], group: { key: 'member-health:ann', title: 'Ann · 回复失败', titleI18n: { key: 'member-health.groupTitle', args: { member: 'Ann' } } }, at: 1770000001000 },
+      { id: 'ntc_b1', key: 'member-health:r2', muteCategory: 'member-health:', from: { kind: 'member', id: 'bob' }, text: '主题 B：超时', open: 'chat-topB/r2', actions: [{ label: '重试 B', method: 'POST', path: '/api/retry/b' }], group: { key: 'member-health:bob', title: 'Bob · 回复失败' }, at: 1770000002000 },
+      { id: 'ntc_a2', key: 'member-health:r3', muteCategory: 'member-health:', from: { kind: 'member', id: 'ann' }, text: '主题 C：额度不足', open: 'chat-topC/r3', actions: [{ label: '重试 C', method: 'POST', path: '/api/retry/c' }], group: { key: 'member-health:ann', title: 'Ann · 回复失败', titleI18n: { key: 'member-health.groupTitle', args: { member: 'Ann' } }, actions: [{ label: '全部重试', method: 'POST', path: '/api/retry/all', body: { attempts: ['r1', 'r3'] } }] }, at: 1770000003000 },
+      { id: 'ntc_m1', key: 'github:pr:r#1', muteCategory: 'github:pr:', from: { kind: 'member', id: 'ann' }, text: 'PR #1 评论', open: 'chat-topG/m1', group: { key: 'repo:r', title: '仓库动态' }, at: 1770000004000 },
+      { id: 'ntc_m2', key: 'github:issue:r#2', muteCategory: 'github:issue:', from: { kind: 'member', id: 'bob' }, text: 'Issue #2 打开', open: 'chat-topG/m2', group: { key: 'repo:r', title: '仓库动态' }, at: 1770000004000 }, // same millisecond: the later one is newer
     ];
   `);
   noticesReread(nav);
@@ -17937,12 +17938,12 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
   assert.equal(bobRow.goNotice, '');
   assert.deepEqual(bobRow.actions.map((a: { label: string }) => a.label), ['重试 B']);
 
-  // Same-sender 2-item group folds with member avatar, derived title, shared muteCategory, and child rows newest-first.
+  // Same-sender 2-item group folds with member avatar, structured group title, shared muteCategory, and child rows newest-first.
   const annRow = items[1];
   assert.equal(annRow.isGroup, true);
   assert.equal(annRow.key, 'ng:member-health:ann');
   assert.equal(annRow.who, 'ann');
-  assert.equal(annRow.title, 'Ann · 主题 C：额度不足');
+  assert.equal(annRow.title, 'Ann · 回复失败');
   assert.match(annRow.sub, /2 条通知/);
   assert.equal(annRow.clearId, '');
   assert.equal(annRow.clearGroup, 'member-health:ann');
@@ -17963,11 +17964,11 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
     ['ntc_a1', '主题 A：额度不足'],
   ]);
 
-  // Mixed-sender group derives title from latest text, omits shared muteCategory, and preserves sender on children.
+  // Mixed-sender group uses structured group title, omits shared muteCategory, and preserves sender on children.
   const mixedRow = items[2];
   assert.equal(mixedRow.isGroup, true);
   assert.equal(mixedRow.who, '');
-  assert.equal(mixedRow.title, 'Issue 2 打开');
+  assert.equal(mixedRow.title, '仓库动态');
   assert.equal(mixedRow.canMute, false);
   assert.deepEqual(mixedRow.items.map((c: { id: string; title: string; goNotice: string }) => [c.id, c.title, c.goNotice]), [
     ['ntc_m2', 'Bob · Issue 2 打开', 'ntc_m2'],
@@ -18000,6 +18001,85 @@ test('inbox folds notices sharing Notice.group into expandable groups with group
   const annSingle = afterDrop.groups.find((g: { key: string }) => g.key === 'notices').items.find((x: { id?: string }) => x.id === 'ntc_a2');
   assert.equal(annSingle.isGroup, undefined);
   assert.deepEqual(annSingle.actions.map((a: { label: string }) => a.label), ['重试 C'], 'a lone notice shows only its own actions');
+});
+
+test('inbox folds system client/plugin update and plugin failure notices under localized group titles without repeating 系统 prefix', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const hostPack = ${JSON.stringify(CORE_I18N_PACKS.host)};
+    Object.keys(hostPack).forEach((l) => defineI18n(l, { host: hostPack[l] }));
+  `);
+  mountConsolePlugin(nav, 'inbox');
+  nav.run(`
+    globalThis.__notices = [
+      {
+        id: 'ntc_cu_kimi', key: 'client-update:kimi', muteCategory: 'client-update:',
+        from: { kind: 'system', id: 'adapter-kimi' },
+        text: 'Kimi 有新版本：2.10.2 → 2.11.0',
+        i18n: { key: 'host.notice.clients.updateAvailable', args: { name: 'Kimi', current: '2.10.2', latest: '2.11.0' } },
+        group: { key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' } },
+        open: 'plugins/adapter-kimi', at: 1770000010000,
+      },
+      {
+        id: 'ntc_cu_claude', key: 'client-update:claude', muteCategory: 'client-update:',
+        from: { kind: 'system', id: 'adapter-claude' },
+        text: 'Claude Code 有新版本：2.1.357 → 2.1.358',
+        i18n: { key: 'host.notice.clients.updateAvailable', args: { name: 'Claude Code', current: '2.1.357', latest: '2.1.358' } },
+        group: { key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' } },
+        open: 'plugins/adapter-claude', at: 1770000011000,
+      },
+      {
+        id: 'ntc_pu_a', key: 'plugin-update:a', muteCategory: 'plugin-update:',
+        from: { kind: 'system', id: 'plugins' },
+        text: '插件「A」有新版本：1.0.0 → 1.1.0',
+        i18n: { key: 'host.notice.plugins.updateAvailable', args: { name: 'A', installed: '1.0.0', latest: '1.1.0' } },
+        group: { key: 'plugin-update', title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
+        open: 'plugins/a', at: 1770000012000,
+      },
+      {
+        id: 'ntc_pu_b', key: 'plugin-update:b', muteCategory: 'plugin-update:',
+        from: { kind: 'system', id: 'plugins' },
+        text: '插件「B」有新版本：2.0.0 → 2.1.0',
+        i18n: { key: 'host.notice.plugins.updateAvailable', args: { name: 'B', installed: '2.0.0', latest: '2.1.0' } },
+        group: { key: 'plugin-update', title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
+        open: 'plugins/b', at: 1770000013000,
+      },
+    ];
+    hlFetch = function (method, path) {
+      if (path === '/api/events/subscription') return Promise.resolve({ subscribed: true });
+      if (path === '/api/notices') return Promise.resolve(globalThis.__notices);
+      if (path === '/api/notices/muted') return Promise.resolve([]);
+      return Promise.resolve({ feedback: 'ok' });
+    };
+  `);
+  noticesReread(nav);
+  await flushConsolePromises();
+
+  const zhVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const zhItems = zhVm.groups.find((g: { key: string }) => g.key === 'notices').items;
+  assert.deepEqual(zhItems.map((item: { groupKey: string; title: string }) => [item.groupKey, item.title]), [
+    ['client-update', '客户端更新'],
+    ['plugin-update', '插件更新'],
+  ]);
+  // All system senders share one display sender, so child rows do not repeat "系统 · ".
+  assert.deepEqual(zhItems[0].items.map((c: { title: string }) => c.title), [
+    'Claude Code 有新版本：2.1.357 → 2.1.358',
+    'Kimi 有新版本：2.10.2 → 2.11.0',
+  ]);
+  assert.equal(zhItems[0].canMuteCategory, true);
+
+  // Switching language updates both group titles and child texts live.
+  nav.run("hlApplyLang('en')");
+  const enVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
+  const enItems = enVm.groups.find((g: { key: string }) => g.key === 'notices').items;
+  assert.deepEqual(enItems.map((item: { groupKey: string; title: string }) => [item.groupKey, item.title]), [
+    ['client-update', 'Client updates'],
+    ['plugin-update', 'Plugin updates'],
+  ]);
+  assert.deepEqual(enItems[0].items.map((c: { title: string }) => c.title), [
+    'Claude Code has a new version: 2.1.357 → 2.1.358',
+    'Kimi has a new version: 2.10.2 → 2.11.0',
+  ]);
 });
 
 test('PDL control containers support plugin view inserts, keyed capsule stacks, message body anchors, and explicit plugin ui contract', async () => {

@@ -4,7 +4,7 @@ import {
 } from 'hostlet/sdk';
 import type {
   Home, Member, MemberHealthAttempt as Attempt, MemberHealthIssue as Issue,
-  MemberHealthReference as Reference, Message, NoticeAction, NoticeField, Plugin, TurnRecord,
+  MemberHealthReference as Reference, Message, NoticeAction, NoticeField, NoticeGroup, Plugin, TurnRecord,
 } from 'hostlet/sdk';
 
 const id = 'member-health';
@@ -22,6 +22,7 @@ const handoffInput = object({ memberId: memberRef, attempts: array(attemptInput)
 const packs = {
   zh: {
     failed: '回复失败',
+    groupTitle: '{member} · 回复失败',
     modelMismatch: '配置模型：{configured} · 实际模型：{actual}',
     pause: '暂停这个成员',
     pauseTitle: '暂停 {member}？',
@@ -56,6 +57,7 @@ const packs = {
   },
   en: {
     failed: 'Reply failed',
+    groupTitle: '{member} · Reply failures',
     modelMismatch: 'Configured model: {configured} · Actual model: {actual}',
     pause: 'Pause member',
     pauseTitle: 'Pause {member}?',
@@ -347,18 +349,23 @@ export default function memberHealthPlugin(home: Home): Plugin {
             ...handoff(member, [item], { ...itemBody, current: allAttempts }, 'handoff', 'handoffText'),
             { ...label('restart'), method: 'POST', path: base + '/retry', body: itemBody },
           ];
+          const group: NoticeGroup = {
+            key: groupKey,
+            title: text('groupTitle', { member: member.name }),
+            titleI18n: msg('groupTitle', { member: member.name }),
+            ...(groupActions ? { actions: groupActions } : {}),
+          };
           const rendered = i18n.render(i18nText);
           const existing = notices.list().find((notice) => notice.key === key);
-          if (!existing || existing.text !== rendered || existing.open !== open || existing.group !== groupKey
-            || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions)
-            || JSON.stringify(existing.groupActions) !== JSON.stringify(groupActions)) {
-            notices.add({ key, group: groupKey, open, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions,
-              ...(groupActions ? { groupActions } : {}) });
+          if (!existing || existing.text !== rendered || existing.open !== open
+            || JSON.stringify(existing.group) !== JSON.stringify(group)
+            || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions)) {
+            notices.add({ key, group, open, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
           }
         }
         for (const notice of notices.list()) {
           if (!notice.key?.startsWith(noticePrefix)) continue;
-          if (notice.group === groupKey && !desiredKeys.has(notice.key)) {
+          if (notice.group?.key === groupKey && !desiredKeys.has(notice.key)) {
             notices.removeKey(notice.key);
           }
         }

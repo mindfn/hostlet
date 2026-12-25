@@ -15,7 +15,7 @@ const owner = { kind: 'member', id: 'owner' } as const;
 type Host = Awaited<ReturnType<typeof testHost>>;
 type Plan = { id: string; assignee: string; activity?: { kind: string; detail?: string } };
 const cards = (host: Host) => host.host.runtime.get('notices').list();
-const healthCards = (host: Host, user: Member) => cards(host).filter((card) => card.group === 'member-health:' + user.id);
+const healthCards = (host: Host, user: Member) => cards(host).filter((card) => card.group?.key === 'member-health:' + user.id);
 const healthCard = (host: Host, user: Member, replyId?: string) =>
   replyId ? cards(host).find((card) => card.key === 'member-health:' + replyId) : healthCards(host, user)[0];
 const workPath = (user: Member) => '/api/member-health/' + user.id;
@@ -137,7 +137,9 @@ for (const protocol of ['codex', 'claude', 'acp'] as const) {
       const card = healthCard(t, member, turn.replyId);
       assert.equal(!!card, turn.status === 'failed', protocol + '/' + scenario);
       if (card) {
-        assert.equal(card.group, 'member-health:' + member.id);
+        assert.equal(card.group?.key, 'member-health:' + member.id);
+        assert.equal(card.group?.title, `${member.name} · 回复失败`);
+        assert.deepEqual(card.group?.titleI18n, { key: 'member-health.groupTitle', args: { member: member.name } });
         assert.equal(card.open, 'chat-' + topic.id + '/' + turn.replyId);
         if (turn.error) assert.ok(card.text.includes(turn.error.split('\n')[0]!), protocol + '/' + scenario + ' keeps the original wording');
         assert.deepEqual(card.actions!.at(-1)!.body, { attempts: [{ replyId: turn.replyId, turnId: turn.id }] });
@@ -183,11 +185,12 @@ test('member cards, the real plan board and batch handoff share the settled atte
   const annCards = healthCards(t, ann);
   assert.equal(annCards.length, 2, 'each visible failure emits its own notice sharing the member group');
   assert.deepEqual(annCards.map((card) => card.key), ['member-health:' + first.replyId, 'member-health:' + second.replyId]);
-  assert.deepEqual(annCards.map((card) => card.group), ['member-health:' + ann.id, 'member-health:' + ann.id]);
+  assert.deepEqual(annCards.map((card) => card.group?.key), ['member-health:' + ann.id, 'member-health:' + ann.id]);
   const bothAttempts = { attempts: [first, second].map((turn) => ({ replyId: turn.replyId, turnId: turn.id })) };
   for (const card of annCards) {
-    assert.deepEqual(card.groupActions!.map(({ label }) => label), ['暂停这个成员', '全部换成员接手', '全部再试一次']);
-    assert.deepEqual(card.groupActions!.map(({ body }) => body), [bothAttempts, bothAttempts, bothAttempts]);
+    assert.equal(card.group?.title, 'Ann · 回复失败');
+    assert.deepEqual(card.group!.actions!.map(({ label }) => label), ['暂停这个成员', '全部换成员接手', '全部再试一次']);
+    assert.deepEqual(card.group!.actions!.map(({ body }) => body), [bothAttempts, bothAttempts, bothAttempts]);
     assert.deepEqual(card.actions![0]!.body, bothAttempts, 'pausing from one notice still covers every current attempt');
   }
   const firstCard = healthCard(t, ann, first.replyId)!;
@@ -696,8 +699,8 @@ test('pause handoffs split visibility so restricted sources stay restricted', as
   await failed(privateInput);
   assert.equal(t.messages.forMember(pat.id).get(privateInput.id), undefined);
 
-  const pause = healthCards(t, ann).find((card) => card.groupActions)!;
-  const pauseBody = pause.groupActions![0]!.body as { attempts: { replyId: string; turnId: string }[] };
+  const pause = healthCards(t, ann).find((card) => card.group?.actions)!;
+  const pauseBody = pause.group!.actions![0]!.body as { attempts: { replyId: string; turnId: string }[] };
   assert.equal(pauseBody.attempts.length, 2, 'the group pause covers every attempt in the group');
   const result = await api<{ feedback: string }>(t, 'POST', workPath(ann) + '/pause', pauseBody);
   assert.match(result.feedback, /交给 Pat/);
