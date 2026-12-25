@@ -1253,6 +1253,8 @@ test('deleting twice appends one tombstone and preserves the last sequence throu
     DROP TRIGGER message_search_ai;
     DROP TRIGGER message_search_au;
     DROP TRIGGER message_search_ad;
+    DROP INDEX IF EXISTS messages_topic_seq;
+    DROP INDEX IF EXISTS messages_topic_root_seq;
     DROP INDEX IF EXISTS messages_topic_repliers;
     DROP INDEX message_search_order;
     DROP INDEX message_search_topic_order;
@@ -2174,4 +2176,143 @@ test('a claimed turn that fails keeps the client narration', async (t) => {
   const [turn] = host.a2a.turns(topic.id);
   assert.equal(turn!.status, 'failed');
   assert.equal(host.messages.get(turn!.replyId)?.content, NARRATION);
+});
+
+test('countsAfter uses the covering topic-seq index and preserves visibility, deletion and empty-reply filtering', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = host.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const first = host.topics.create({ title: 'One' });
+  const second = host.topics.create({ title: 'Two' });
+  const empty = host.topics.create({ title: 'Empty' });
+
+  const m1 = host.messages.publish({ topicId: first.id, from: owner, content: 'owner self' });
+  const m2 = host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: 'public before cursor' });
+  host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: 'public after cursor' });
+  host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: 'explicit all', visibility: 'all' });
+  host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: 'ann only', visibility: [ann.id] });
+  host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: 'owner scoped', visibility: ['owner', ann.id] });
+  const gone = host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: 'deleted later' });
+  host.messages.remove(gone.id, 'owner');
+  host.messages.publish({ topicId: first.id, from: { kind: 'member', id: ann.id }, content: '' }); // silent empty message
+  host.messages.openReply({ topicId: first.id, memberId: ann.id, turnId: 'turn_open_1' }); // unpositioned processing reply
+  host.messages.publish({ topicId: first.id, from: owner, content: 'owner after cursor' });
+  host.messages.publish({ topicId: second.id, from: { kind: 'member', id: bob.id }, content: 'bob in second' });
+  host.messages.publish({ topicId: second.id, from: { kind: 'member', id: bob.id }, content: 'bob hidden', visibility: [bob.id] });
+
+  const positions = new Map([[first.id, m2.seq!]]);
+  assert.deepEqual(
+    host.messages.countsAfter(positions, 'owner'),
+    new Map([[first.id, 3], [second.id, 1]]),
+  );
+  assert.deepEqual(
+    host.messages.countsAfter(positions, 'owner', new Set([first.id, empty.id])),
+    new Map([[first.id, 3]]),
+  );
+  assert.deepEqual(
+    host.messages.countsAfter(new Map([[first.id, m1.seq!]]), bob.id),
+    new Map([[first.id, 4]]),
+  );
+  assert.equal(host.messages.countAfter(first.id, m2.seq!, 'owner'), 3);
+  assert.equal(host.messages.countAfter(second.id, 0, bob.id), 0);
+
+  const db = host.host.runtime.get('store').db;
+  const visKey = `CASE WHEN substr(to_members, 1, 1) = '{' THEN to_members ELSE '' END`;
+  const plan = db.prepare(`EXPLAIN QUERY PLAN
+    SELECT COUNT(*) AS count FROM messages INDEXED BY messages_topic_seq
+    WHERE topic_id = $topic AND seq > $seq AND deleted_at IS NULL
+      AND NOT (from_kind = 'member' AND from_id = $reader)
+      AND (content != '' OR parts != '[]' OR attachments != '[]') = 1
+      AND ((${visKey}) = '' OR message_visible((${visKey}), $reader))`).all({ $topic: first.id, $seq: m2.seq!, $reader: 'owner' });
+  assert.match(JSON.stringify(plan), /COVERING INDEX messages_topic_seq/);
+});
+
+test('floor queries stay on messages_topic_root_seq and receipts join by primary key without ANALYZE', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = host.topics.create({ title: 'Plans' });
+  const head = host.messages.publish({ topicId: topic.id, from: owner, content: 'floor head' });
+  const reply = host.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: head.id, content: 'floor reply', read: [head.id],
+  });
+  const hiddenReply = host.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: head.id, content: 'shadow reply',
+    visibility: [ann.id], read: [head.id],
+  });
+
+  const db = host.host.runtime.get('store').db;
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'").all(), []);
+  const visKey = `CASE WHEN substr(to_members, 1, 1) = '{' THEN to_members ELSE '' END`;
+  const visPred = `((${visKey}) = '' OR message_visible((${visKey}), ?))`;
+
+  const olderPlan = JSON.stringify(db.prepare(`EXPLAIN QUERY PLAN
+    SELECT * FROM messages INDEXED BY messages_topic_root_seq
+    WHERE topic_id = ? AND deleted_at IS NULL AND ${visPred} AND root = ? AND seq IS NOT NULL AND seq < ?
+    ORDER BY seq DESC LIMIT ?`).all(topic.id, 'owner', head.id, Number.MAX_SAFE_INTEGER, 20));
+  assert.match(olderPlan, /INDEX messages_topic_root_seq \(topic_id=\? AND root=\?/);
+
+  const floorsPlan = JSON.stringify(db.prepare(`EXPLAIN QUERY PLAN
+    SELECT root AS floor_id, MAX(seq) AS last_seq, COUNT(*) AS count
+    FROM messages INDEXED BY messages_topic_root_seq
+    WHERE topic_id = ? AND deleted_at IS NULL AND ${visPred} AND seq IS NOT NULL
+    GROUP BY root HAVING MAX(seq) < ? ORDER BY last_seq DESC LIMIT ?`).all(topic.id, 'owner', Number.MAX_SAFE_INTEGER, 50));
+  assert.match(floorsPlan, /COVERING INDEX messages_topic_root_seq \(topic_id=\?\)/);
+
+  const receiptsPlan = JSON.stringify(db.prepare(`EXPLAIN QUERY PLAN
+    SELECT s.id AS source_id, r.member_id, r.reply_id, m.id AS visible_reply_id, m.status, m.turn_id,
+      (m.content != '' OR m.parts != '[]' OR m.attachments != '[]') AS has_content
+    FROM json_each(?) AS wanted
+    JOIN messages s ON s.id = wanted.value AND s.topic_id = ? AND s.deleted_at IS NULL
+      AND (substr(s.to_members, 1, 1) != '{' OR message_visible(s.to_members, ?))
+    LEFT JOIN message_reads r ON r.topic_id = s.topic_id AND r.source_id = s.id
+    LEFT JOIN messages m ON m.id = r.reply_id AND m.deleted_at IS NULL
+      AND (substr(m.to_members, 1, 1) != '{' OR message_visible(m.to_members, ?))
+    ORDER BY s.id, r.member_id, r.reply_seq DESC`).all(JSON.stringify([head.id]), topic.id, 'owner', 'owner'));
+  assert.match(receiptsPlan, /sqlite_autoindex_messages_1 \(id=\?\)/);
+  assert.doesNotMatch(receiptsPlan, /messages_topic_root_seq/);
+
+  assert.deepEqual(host.messages.forMember('owner').receipts(topic.id, [head.id]),
+    new Map([[head.id, { [ann.id]: { replyId: reply.id, state: 'answered' } }]]));
+  assert.deepEqual(host.messages.forMember(ann.id).receipts(topic.id, [head.id]),
+    new Map([[head.id, { [ann.id]: { replyId: hiddenReply.id, state: 'answered' } }]]));
+  assert.deepEqual(host.messages.forMember('owner').page(topic.id, { view: 'floors' }).map((m) => m.id), [head.id, reply.id]);
+});
+
+test('legacy topic_seq and topic_root_seq indexes upgrade in place on startup without rebuilding from channel files', async (t) => {
+  const host = await testHost();
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = host.topics.create({ title: 'Upgrade' });
+  const head = host.messages.publish({ topicId: topic.id, from: owner, content: 'root' });
+  const reply = host.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: head.id, content: 'reply', read: [head.id],
+  });
+  await host.close(true);
+
+  const db = new DatabaseSync(join(host.home, 'hostlet.db'));
+  db.exec(`
+    DROP INDEX messages_topic_seq;
+    DROP INDEX messages_topic_root_seq;
+    CREATE INDEX messages_topic_seq ON messages (topic_id, seq);
+    CREATE INDEX messages_topic_root_seq ON messages (topic_id, root, seq);
+  `);
+  db.close();
+
+  const logFile = join(host.home, 'logs', 'host.log');
+  const logBefore = readFileSync(logFile, 'utf8');
+  const upgraded = await testHost(host.home);
+  t.after(() => upgraded.close());
+  const addedLog = readFileSync(logFile, 'utf8').slice(logBefore.length);
+  assert.doesNotMatch(addedLog, /index rebuilt from the channel files/);
+
+  const indexes = Object.fromEntries((upgraded.host.runtime.get('store').db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IN ('messages_topic_seq', 'messages_topic_root_seq')")
+    .all() as { name: string; sql: string }[]).map((row) => [row.name, row.sql]));
+  assert.match(indexes.messages_topic_seq!, /deleted_at, from_kind, from_id/);
+  assert.match(indexes.messages_topic_root_seq!, /topic_id, root, seq, deleted_at/);
+  assert.deepEqual(upgraded.messages.countsAfter(new Map([[topic.id, head.seq!]]), 'owner'), new Map([[topic.id, 1]]));
+  assert.deepEqual(upgraded.messages.forMember('owner').page(topic.id, { view: 'floors' }).map((m) => m.id), [head.id, reply.id]);
+  assert.deepEqual(upgraded.messages.forMember('owner').receipts(topic.id, [head.id]),
+    new Map([[head.id, { [ann.id]: { replyId: reply.id, state: 'answered' } }]]));
 });
