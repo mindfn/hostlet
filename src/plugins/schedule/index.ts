@@ -206,25 +206,36 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
         return removed;
       };
-      const liveRef = (run: Run) => {
+      const liveRef = (run: Run, taskRefs?: ReadonlyMap<string, string>) => {
         if (run.open) return run.ref;
+        if (taskRefs) return taskRefs.get(run.taskId) ?? run.ref;
         const task = tasks.find((one) => one.id === run.taskId && visible(one));
         return task?.key !== undefined && task.ref !== undefined ? task.ref : run.ref;
       };
-      const interrupted = (run: Run) => !run.ok && run.error === undefined && !running.has(run.id);
-      const runView = (run: Run) => {
-        const error = interrupted(run) ? RESTARTED : run.error;
-        return { ...run, title: ownTitle(run), ref: liveRef(run), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
+      const visibleTaskRefs = () => {
+        const refs = new Map<string, string>();
+        for (const task of tasks) if (visible(task) && task.key !== undefined && task.ref !== undefined) refs.set(task.id, task.ref);
+        return refs;
       };
-      const taskView = (task: Task) => {
-        const last = [...runs.values()].findLast((run) => run.taskId === task.id && !running.has(run.id));
+      const interrupted = (run: Run) => !run.ok && run.error === undefined && !running.has(run.id);
+      const runView = (run: Run, taskRefs?: ReadonlyMap<string, string>) => {
+        const error = interrupted(run) ? RESTARTED : run.error;
+        return { ...run, title: ownTitle(run), ref: liveRef(run, taskRefs), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
+      };
+      const lastFinishedRun = (taskId: string) => {
+        let last: Run | undefined;
+        for (const run of runs.values()) if (run.taskId === taskId && !running.has(run.id)) last = run;
+        return last;
+      };
+      const taskView = (task: Task, lastByTask?: ReadonlyMap<string, Run>, taskRefs?: ReadonlyMap<string, string>) => {
+        const last = lastByTask ? lastByTask.get(task.id) : lastFinishedRun(task.id);
         return {
           ...task,
           title: ownTitle(task),
           running: busy(task.id),
           rule: describe(task.when),
           ...(task.notify?.when ? { notifySummary: describeCondition(task.notify.when) } : {}),
-          ...(last ? { last: runView(last) } : {}),
+          ...(last ? { last: runView(last, taskRefs) } : {}),
         };
       };
       const eventView = (event: CalendarEvent) => ({
@@ -759,8 +770,16 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
 
       function listTasks(args: Search, caller: Pick<Caller, 'member' | 'topicId'>) {
         const keep = wanted(args, caller);
-        return tasks.filter((task) => visible(task) && keep(task) && (!caller.member || task.enabled))
-          .sort((a, b) => a.next - b.next).map(taskView);
+        const matched = tasks.filter((task) => visible(task) && keep(task) && (!caller.member || task.enabled))
+          .sort((a, b) => a.next - b.next);
+        if (!matched.length) return [];
+        const wantedIds = new Set(matched.map((task) => task.id));
+        const lastByTask = new Map<string, Run>();
+        for (const run of runs.values()) {
+          if (wantedIds.has(run.taskId) && !running.has(run.id)) lastByTask.set(run.taskId, run);
+        }
+        const taskRefs = visibleTaskRefs();
+        return matched.map((task) => taskView(task, lastByTask, taskRefs));
       }
       type Search = { topic?: string; scope?: 'topic' | 'lineage' | 'all'; q?: string };
       const scopeArgs = (scope: string) => Object.fromEntries(new URLSearchParams(scope)) as Record<string, string>;
@@ -1685,12 +1704,25 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         text: () => '已删除。',
       }));
 
-      const due = (start: number, end: number, keep: (task: Task) => boolean) =>
-        tasks.filter((task) => visible(task) && task.enabled && keep(task)).flatMap((task) =>
-          between(task.when, Math.max(start, task.next), end).map((at) => ({ ...operation(task), at, taskId: task.id, rule: describe(task.when) })))
-          .sort((a, b) => a.at - b.at);
-      const ranIn = (start: number, end: number, keep: (run: Run) => boolean) =>
-        [...runs.values()].filter((run) => !running.has(run.id) && run.at >= start && run.at < end && keep(run));
+      const due = (start: number, end: number, keep: (task: Task) => boolean) => {
+        const out: (Operation & { at: number; taskId: string; rule: string })[] = [];
+        for (const task of tasks) {
+          if (!visible(task) || !task.enabled || task.next >= end || !keep(task)) continue;
+          const times = between(task.when, Math.max(start, task.next), end);
+          if (!times.length) continue;
+          const op = operation(task);
+          const rule = describe(task.when);
+          for (const at of times) out.push({ ...op, at, taskId: task.id, rule });
+        }
+        return out.sort((a, b) => a.at - b.at);
+      };
+      const ranIn = (start: number, end: number, keep: (run: Run) => boolean) => {
+        const out: Run[] = [];
+        for (const run of runs.values()) {
+          if (!running.has(run.id) && run.at >= start && run.at < end && keep(run)) out.push(run);
+        }
+        return out;
+      };
       const eventsIn = (ymd: string, start: number, end: number, keep: (event: CalendarEvent) => boolean) =>
         events.filter((event) => keep(event) && eventCoversDay(event, ymd, start, end))
           .sort((a, b) => Number(b.allDay) - Number(a.allDay) || eventSortKey(a) - eventSortKey(b));
@@ -1709,10 +1741,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const keep = wanted({ topic, scope, q }, caller);
           const keepEvent = wantedEvent({ topic, scope, q }, caller);
           const todo = due(start, end, keep);
+          const taskRefs = visibleTaskRefs();
           return {
             date: ymd,
             events: eventsIn(ymd, start, end, keepEvent).map(eventView),
-            ran: ranIn(start, end, keep).map(runView),
+            ran: ranIn(start, end, keep).map((run) => runView(run, taskRefs)),
             due: todo.slice(0, MOST_DUE),
             more: Math.max(0, todo.length - MOST_DUE),
           };
@@ -1734,15 +1767,23 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (last < first || after(first, 62) < last) throw new HttpError(400, '一次最多看 62 天');
           const keep = wanted({ topic, scope, q }, caller);
           const keepEvent = wantedEvent({ topic, scope, q }, caller);
+          const activeTasks = tasks.filter((task) => visible(task) && task.enabled && keep(task));
           const out = [];
           for (let day = first; day <= last; day = after(day)) {
             const ymd = name(day);
             const [start, end] = [day.getTime(), after(day).getTime()];
             const dayEvents = eventsIn(ymd, start, end, keepEvent);
             const span = combineDaySpan(dayEvents.map((event) => eventSpanPosition(event, ymd)));
+            let taskCount = 0;
+            for (const task of activeTasks) {
+              const begin = Math.max(start, task.next);
+              if (begin >= end) continue;
+              const at = nextAfter(task.when, begin - 1);
+              if (at !== null && at < end) taskCount++;
+            }
             out.push({
               date: ymd,
-              tasks: new Set(due(start, end, keep).map((d) => d.taskId)).size,
+              tasks: taskCount,
               ...(dayEvents.length ? { events: dayEvents.length, ...(span ? { span } : {}) } : {}),
             });
           }
