@@ -151,25 +151,30 @@ function modelAtTime(timeline: ReadonlyMap<string, { at: number; model: string }
   return null;
 }
 
-async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observation[]> {
-  if (!ctx.when('plans')) return [];
-  const entry = ctx.get('entry');
+/** One plan by its id, or nothing when there is none. */
+export async function readPlan(entry: Entry, id: string): Promise<PlanViewLike | undefined> {
+  try {
+    return await entry.invoke('plans.get', { id }) as PlanViewLike;
+  } catch (error) {
+    if ((error as { status?: number }).status === 404) return undefined;
+    throw error;
+  }
+}
+
+/** Every plan kept in or done in these topics, closed ones too. */
+async function plansIn(ctx: Ctx, topicIds: Iterable<string>): Promise<PlanViewLike[]> {
+  const entry = ctx.get('entry'), found = new Map<string, PlanViewLike>();
+  for (const topic of topicIds) {
+    for (const plan of await entry.invoke('plans.list', { topic, closed: true }) as PlanViewLike[]) found.set(plan.id, plan);
+  }
+  return [...found.values()];
+}
+const allTopics = (ctx: Ctx) => ctx.get('topics').list().map((topic) => topic.id);
+
+/** What the plans say of who did what, before the models are known (see nameModels). */
+function planObservations(ctx: Ctx, list: readonly PlanViewLike[], since: number): Observation[] {
   const topics = ctx.get('topics');
   const members = ctx.get('members');
-  const list = await entry.invoke('plans.list', { closed: true }) as PlanViewLike[];
-  if (!Array.isArray(list) || !list.length) return [];
-
-  let minAt = Number.MAX_SAFE_INTEGER;
-  let maxAt = 0;
-  for (const plan of list) {
-    for (const step of plan.trail ?? []) {
-      if (step.at < minAt) minAt = step.at;
-      if (step.at > maxAt) maxAt = step.at;
-    }
-  }
-  if (maxAt === 0) return [];
-
-  const timeline = await buildModelTimeline(ctx, Math.max(0, Math.min(minAt, since) - RECENT_MODEL_MS), maxAt + 1);
   const out: Observation[] = [];
 
   for (const plan of list) {
@@ -194,7 +199,7 @@ async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observa
         source: 'plan',
         at: endedAt,
         member: wait.on,
-        model: modelAtTime(timeline, wait.on, endedAt),
+        model: null,
         client: member?.adapter ?? null,
         role,
         kind,
@@ -220,7 +225,7 @@ async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observa
               source: 'plan',
               at: step.at,
               member: currentAssignee,
-              model: modelAtTime(timeline, currentAssignee, step.at),
+              model: null,
               client: prev?.adapter ?? null,
               role: '承接',
               kind: 'reassigned',
@@ -250,7 +255,7 @@ async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observa
               source: 'plan',
               at: step.at,
               member: currentAssignee,
-              model: modelAtTime(timeline, currentAssignee, step.at),
+              model: null,
               client: prev?.adapter ?? null,
               role: '承接',
               kind: step.what,
@@ -267,6 +272,15 @@ async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observa
   }
 
   return out;
+}
+
+/** Fills in the model each member was using at the time, from the turns up to then. */
+async function nameModels(ctx: Ctx, observations: Observation[]): Promise<Observation[]> {
+  if (!observations.length) return observations;
+  let from = Infinity, until = 0;
+  for (const { at } of observations) { from = Math.min(from, at); until = Math.max(until, at); }
+  const timeline = await buildModelTimeline(ctx, from - RECENT_MODEL_MS, until + 1);
+  return observations.map((obs) => ({ ...obs, model: modelAtTime(timeline, obs.member, obs.at) }));
 }
 
 export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean } = {}): SourceModule[] {
@@ -337,26 +351,30 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
     kind: 'fact',
     available: (ctx) => !!ctx.when('plans'),
     start(ctx, record) {
-      let active = true;
-      let queued = false;
-      let running = false;
-      let rerun = false;
+      let active = true, running = false, queued = false;
+      /* The topics whose plans changed since they were last read, all of them to begin with. */
+      const due = new Set<string>();
+      let everything = true;
+      /* What was recorded, less the model: the turns are read only for what is new. */
+      const told = new Map<string, string>();
+      const ready = () => active && !!ctx.when('plans') && ctx.runtime.has('a2a');
 
       const sync = async () => {
-        if (!active || !ctx.when('plans') || !ctx.runtime.has('a2a')) return;
-        if (running) {
-          rerun = true;
-          return;
-        }
+        if (running) return;
         running = true;
         try {
-          do {
-            rerun = false;
-            if (!active || !ctx.when('plans') || !ctx.runtime.has('a2a')) break;
-            const obs = await extractPlanObservations(ctx, 0);
-            if (active && obs.length) record(obs);
-          } while (rerun && active);
+          while (ready() && (everything || due.size)) {
+            const topicIds = everything ? allTopics(ctx) : [...due];
+            everything = false;
+            due.clear();
+            const fresh = planObservations(ctx, await plansIn(ctx, topicIds), 0).filter((obs) => told.get(obs.id) !== JSON.stringify(obs));
+            const named = await nameModels(ctx, fresh);
+            if (!active || !named.length) continue;
+            record(named);
+            for (const obs of fresh) told.set(obs.id, JSON.stringify(obs));
+          }
         } catch (error) {
+          everything = true;   // what was being read is not known to have been recorded: the next change reads it all
           if (active) ctx.runtime.onError('model-profiles plan sync', error);
         } finally {
           running = false;
@@ -364,7 +382,7 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
       };
 
       const scheduleSync = () => {
-        if (!active || queued || !ctx.when('plans') || !ctx.runtime.has('a2a')) return;
+        if (queued || !ready()) return;
         queued = true;
         queueMicrotask(() => {
           queued = false;
@@ -374,12 +392,16 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
 
       ctx.on('host.stopping', () => { active = false; });
       ctx.when('plans', () => {
-        ctx.on('plans.changed', scheduleSync);
+        ctx.on('plans.changed', ({ topicIds }) => {
+          for (const id of topicIds) due.add(id);
+          scheduleSync();
+        });
+        everything = true;
         if (ctx.runtime.ready) scheduleSync();
       });
       return () => { active = false; };
     },
-    rebuild: (ctx, since) => extractPlanObservations(ctx, since),
+    rebuild: async (ctx, since) => ctx.when('plans') ? nameModels(ctx, planObservations(ctx, await plansIn(ctx, allTopics(ctx)), since)) : [],
   };
 
   const memberSource: SourceModule = {
@@ -440,8 +462,7 @@ export async function resolveHostLink(
   if (planMatch) {
     const planId = decodeURIComponent(planMatch[1]!);
     if (deps.ctx.when('plans')) {
-      const plans = await deps.entry.invoke('plans.list', { closed: true }) as PlanViewLike[];
-      const found = plans.find((p) => p.id === planId);
+      const found = await readPlan(deps.entry, planId);
       if (!found) throw new ArgsError(`link 指向的规划不存在：${planId}`);
       return { canonical: `#${address.item('plans', planId)}`, planId, topicId: found.at ?? found.topicId };
     }

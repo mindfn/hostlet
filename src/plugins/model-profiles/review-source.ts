@@ -3,7 +3,7 @@ import type {
   A2A, Ctx, Members, Messages, PlanSource, ReviewRecord, ReviewService, Services, Signature,
 } from 'hostlet/sdk';
 import { familiesOverlap } from './rules.ts';
-import { domainOfTopic, type PlanViewLike } from './sources.ts';
+import { domainOfTopic, readPlan, type PlanViewLike } from './sources.ts';
 import type { Observation, SourceModule } from './types.ts';
 
 type Models = Services['models'];
@@ -290,9 +290,9 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
 
   const plansById = new Map<string, PlanViewLike>();
   if (ctx.when('plans')) {
-    const allPlans = await entry.invoke('plans.list', { closed: true }) as PlanViewLike[];
-    if (Array.isArray(allPlans)) {
-      for (const plan of allPlans) plansById.set(plan.id, plan);
+    for (const id of new Set(records.map((row) => row.plan))) {
+      const plan = await readPlan(entry, id);
+      if (plan) plansById.set(id, plan);
     }
   }
 

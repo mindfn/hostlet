@@ -6,7 +6,7 @@ import {
   independentConfirmationCount, isQualifyingCrossFamilyObservation,
   validateFamilyTagUpdate, validateProfileWrite,
 } from './rules.ts';
-import { createSources, domainOfTopic, resolveHostLink } from './sources.ts';
+import { createSources, domainOfTopic, readPlan, resolveHostLink } from './sources.ts';
 import {
   ProfilesStore, renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfileMeta, renderProfilePending, renderProfileSummary,
 } from './storage.ts';
@@ -649,8 +649,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           if (args.plan !== undefined && args.plan.trim()) {
             const planId = args.plan.trim();
             if (!ctx.when('plans')) throw new ArgsError('规划插件未启用，无法核对 plan');
-            const allPlans = await entry.invoke('plans.list', { closed: true }) as { id: string; topicId: string; at?: string }[];
-            const foundPlan = allPlans.find((p) => p.id === planId);
+            const foundPlan = await readPlan(entry, planId);
             if (!foundPlan) throw new ArgsError(`没有这条规划：${planId}`);
             const matchesPlanTopic = !resolved.topicId
               || resolved.topicId === foundPlan.topicId
