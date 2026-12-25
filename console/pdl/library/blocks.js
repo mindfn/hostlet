@@ -368,7 +368,7 @@ function pvRepeatRows(b, sc, root, items, draw, options = {}) {
   }
   if (!REPEAT_DECLARATIONS.has(b)) REPEAT_DECLARATIONS.set(b, ++repeatDeclarationCount);
   const id = pdlUnitScope(b.type, [REPEAT_DECLARATIONS.get(b), outer, options.part]);
-  const version = vmJson([options.layout, PV.ro, PV.inert, sc === root ? null : sc]);
+  const version = pdlJson([options.layout, PV.ro, PV.inert, sc === root ? null : sc]);
   return pdlUnits({ id: id, items: items, keyOf: keyOf, root: root, draw: paint,
     indexed: options.indexed, version: function () { return version; } });
 }
@@ -871,7 +871,7 @@ function pvListBody(b, sc, root, nextTail) {
           const hk = 'g:' + gk;
           if (gk == null || entryByKey.has(hk)) { allKeyed = false; break; }
           flatKeys.push(hk);
-          entryByKey.set(hk, { isHead: true, g: g, version: vmJson(g) });
+          entryByKey.set(hk, { isHead: true, g: g, version: pdlJson(g) });
         }
         const source = pdlKeyedListInfo(g.items);
         if (source) {
@@ -1319,7 +1319,7 @@ Object.assign(PDL_BLOCKS, {
       const val = r.who ? who(r.who, 'line') + (v ? ' <span class="faint">' + value + '</span>' : '') : act ? btn(v, { link: true, sm: true, act: act, data: argAttrs(!b.item && Array.isArray(b.from) ? pvArgsObj(r.args, sc === root ? view : sc, view) : r.args), html: rich ? value : undefined }) : r.warn ? '<span class="vw-t-warn">' + value + '</span>' : value;
       const plain = String(val ?? '');
       return { meta: /<(img|svg|button|input)/.test(plain) || plain.replace(/<[^>]*>/g, '').trim() ? [k, val] : null };
-    }, { cacheOnly: true, version: sc === root || !Array.isArray(b.from) ? undefined : function () { return vmJson(sc); } });
+    }, { cacheOnly: true, version: sc === root || !Array.isArray(b.from) ? undefined : function () { return pdlJson(sc); } });
     const rows = units.metas.filter(Boolean);
     return rows.length ? kvGrid(rows, { units: units.units?.id }) : '';
   },
@@ -1329,7 +1329,7 @@ Object.assign(PDL_BLOCKS, {
       const units = pvRepeat(b, pvList(b.items, sc, root), root, function (i, r) {
         const scope = sc === root ? r : sc, tone = pv(i.tone, scope, r);
         return '<span class="vw-counter' + (tone ? ' vw-t-' + tone : '') + '"><b class="num">' + pvText(i.value, scope, r) + '</b>' + h(i.label) + '</span>';
-      }, { version: sc === root ? undefined : function () { return vmJson(sc); } });
+      }, { version: sc === root ? undefined : function () { return pdlJson(sc); } });
       return '<div class="vw-counters">' + units.html + '<span class="grow"></span>' + pvControls(b.actions, sc, root) + '</div>';
     }
     const units = pvRepeat(b, b.item ? pvList(b.from, sc, root) : pvItems(b.from, sc, root), root, function (x, r) {

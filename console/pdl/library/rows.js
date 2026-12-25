@@ -230,10 +230,12 @@ function lrText(html, tone) { return '<div class="lr-text' + (tone ? ' ' + tone 
 /* 树：逐级加载的层级列表（文件树）。规则同样只在这里：每层缩进 16px，箭头在前导前面，行高用小行，悬停操作和数据列沿用列表行。
    .lr 行单元与 .lr-kids 子树容器分离：父节点更新仅补丁其 .lr，绝不重走其 .lr-kids 子树。 */
 S.treeLoaded = {};   /* 读过的目录（数据，不是开合状态） */
+const TREE_BRANCH_READY = new Set();   /* 分支驱动且数据就绪的树不读写全局 S.treeLoaded，避免跨树失效 */
 function ltree(key, kids, o) {
   o = o || {};
-  const loaded = S.treeLoaded[key] = S.treeLoaded[key] || {};
-  const branchSig = o.branch ? vmJson(o.root) : null;
+  if (o.branch) { if (o.ready) TREE_BRANCH_READY.add(key); else TREE_BRANCH_READY.delete(key); }
+  const loaded = o.branch ? null : (S.treeLoaded[key] = S.treeLoaded[key] || {});
+  const branchSig = o.branch ? pdlJson(o.root) : null;
   function busyRow(depth) {
     return lrow({ layout: 'tree', depth: depth, twisty: 'leaf', title: PDL_COMPONENTS.loadingStatus(tc('common.loading')) });
   }
@@ -271,7 +273,7 @@ function ltree(key, kids, o) {
       if (!meta.dir) { out.push(rowHtml); continue; }
       const p = meta.path;
       const isOpen = o.branch ? meta.open : treeFoldIsOpen(key, p);
-      if (o.ready) loaded[p] = true;
+      if (!o.branch && o.ready) loaded[p] = true;
       let branch;
       if (o.branch) branch = branchHtml(p, depth + 1);
       else {
@@ -298,13 +300,13 @@ function onTreeFold(key, fn) {
   };
 }
 function foldTree(d, el) {
-  const loaded = S.treeLoaded[d.l] = S.treeLoaded[d.l] || {};
+  const ready = TREE_BRANCH_READY.has(d.l) || !!(S.treeLoaded[d.l] && S.treeLoaded[d.l][d.p]);
   const isOpen = !treeFoldIsOpen(d.l, d.p);
   treeFoldSet(d.l, d.p, isOpen);
   const open = foldTreeEnsure(d.l);
   TREE_FOLD_HOOKS.forEach(function (x) { if (x[0] === d.l) x[1](open, d.p, isOpen); });
   const node = el && el.closest('.lr-node');
-  if (node && (loaded[d.p] || !isOpen)) {
+  if (node && (ready || !isOpen)) {
     const arrow = el.matches('.tw') ? el : el.querySelector(':scope > .tw');
     if (arrow?.dataset.collapsedTip) {
       const tip = isOpen ? '' : arrow.dataset.collapsedTip;
@@ -316,7 +318,7 @@ function foldTree(d, el) {
     return;
   }
   render(true);
-  if (isOpen && !loaded[d.p]) ioSend('tree:open', { l: d.l, p: d.p });   /* 第一次展开：读下一级（接口返回 tree:loaded 后画出来） */
+  if (isOpen && !ready) ioSend('tree:open', { l: d.l, p: d.p });   /* 第一次展开：读下一级（接口返回 tree:loaded 后画出来） */
 }
 ioOn('tree:loaded', function (e) { (S.treeLoaded[e.l] = S.treeLoaded[e.l] || {})[e.p] = true; render(true); });
 

@@ -393,20 +393,99 @@ function hlStreamReadItem(topicId, mid) {
   HL_STREAM_ROW.get(mid);
   const t = HL.topic;
   if (!t || t.id !== topicId) return null;
-  const fresh = typeof VM_REDO !== 'undefined' && VM_REDO;
+  const fresh = typeof UNITS_VERIFYING !== 'undefined' && UNITS_VERIFYING;
   const plan = hlStreamPlanCurrent(t, fresh);
   const entry = plan.byMid.get(mid);
   return entry ? hlStreamBuildEntry(plan, entry) : null;
 }
+let HL_STREAM_STRUCT_SIG = null, HL_HEAD_SIG = null, HL_CHAT_VIEW_SIG = null, HL_UNREAD_SIG = null, HL_COMPOSER_SIG = null, HL_COMPOSER_TEXT_SIG = null;
+const HL_LIVE_TURNS = new Map(), HL_LIVE_MEMBERS = new Set();
+function hlLiveRunnerSig(t) {
+  const live = t && t.live;
+  if (!live) return '';
+  const keys = Object.keys(live);
+  if (!keys.length) return '';
+  keys.sort(function (a, b) { return (live[a].startedAt - live[b].startedAt) || (a < b ? -1 : a > b ? 1 : 0); });
+  return keys.map(function (k) {
+    const turn = live[k], parts = turn.parts || [];
+    let tool = '';
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (parts[i].type === 'tool' && parts[i].status === 'running') { tool = 'T:' + parts[i].name; break; }
+    }
+    const last = parts[parts.length - 1];
+    const kind = tool || (last && last.type === 'thinking' ? 'H' : 'R');
+    return k + '|' + turn.memberId + '|' + kind;
+  }).join(';');
+}
+function hlChatMetaSync(t) {
+  const id = t ? t.id : '';
+  const view = t ? (t.chatView || 'floors') : '';
+  const msgLen = t?.messages?.length || 0;
+  const hasSelectable = !!(t?.messages?.some(function (m) { return typeof hlSelectableMessage === 'function' ? hlSelectableMessage(t, m) : m.seq != null && m.status !== 'processing' && !t.live?.[m.id]; }));
+  const hasChildren = id && typeof hlNavChild === 'function' && hlNavChild(id) ? 1 : 0;
+  const headSig = id + '\0' + view + '\0' + (t?.selection ? 1 : 0) + '\0' + (hasSelectable ? 1 : 0) + '\0' + hasChildren;
+  if (headSig !== HL_HEAD_SIG) { HL_HEAD_SIG = headSig; HL_CHAT.touch('head'); }
+  const viewSig = id + '\0' + view;
+  if (viewSig !== HL_CHAT_VIEW_SIG) { HL_CHAT_VIEW_SIG = viewSig; HL_CHAT.touch('chatView'); }
+  const unread = t?.unread;
+  const unreadSig = id + '\0' + (unread?.length ? unread.map(function (u) { return u.messageId + ':' + u.memberId + ':' + (u.deferred ? 1 : 0); }).join(',') : '');
+  if (unreadSig !== HL_UNREAD_SIG) { HL_UNREAD_SIG = unreadSig; HL_CHAT.touch('unread'); }
+  const nextTurns = new Map(), nextMembers = new Set();
+  if (t?.live) {
+    for (const [mid, turn] of Object.entries(t.live)) {
+      nextTurns.set(mid, turn.memberId);
+      if (turn.memberId) nextMembers.add(turn.memberId);
+    }
+  }
+  let liveChanged = nextTurns.size !== HL_LIVE_TURNS.size;
+  for (const [mid, mId] of nextTurns) {
+    if (HL_LIVE_TURNS.get(mid) !== mId) { HL_LIVE.touch('t:' + mid); liveChanged = true; }
+  }
+  for (const [mid] of HL_LIVE_TURNS) {
+    if (!nextTurns.has(mid)) { HL_LIVE.touch('t:' + mid); liveChanged = true; }
+  }
+  for (const mId of nextMembers) {
+    if (!HL_LIVE_MEMBERS.has(mId)) HL_LIVE.touch('m:' + mId);
+  }
+  for (const mId of HL_LIVE_MEMBERS) {
+    if (!nextMembers.has(mId)) HL_LIVE.touch('m:' + mId);
+  }
+  if (liveChanged) {
+    HL_LIVE_TURNS.clear(); nextTurns.forEach(function (v, k) { HL_LIVE_TURNS.set(k, v); });
+    HL_LIVE_MEMBERS.clear(); nextMembers.forEach(function (v) { HL_LIVE_MEMBERS.add(v); });
+    HL_CHAT.touch('live');
+  }
+  const qid = HU.quote || '';
+  const qMsg = t && qid ? (t.messages.find(function (m) { return m.id === qid; }) || t.draftTargets?.[qid]) : null;
+  const quoteSig = qid ? (qMsg ? hlObjId(qMsg) + ':' + (qMsg.gist || qMsg.content || '') + ':' + (qMsg.from?.kind || '') + ':' + (qMsg.from?.id || '') : '0') : '';
+  const floor = t && HU.floor?.thread && typeof hlComposerFloor === 'function' ? hlComposerFloor(t, HU.floor) : null;
+  const floorSig = floor ? floor.thread + '|' + floor.count + '|' + floor.head : '';
+  const attachSig = t?.attach?.length ? t.attach.map(function (a) { return (a.path || '') + ':' + (a.name || '') + ':' + (a.size || 0); }).join('\x1f') : '';
+  const runnerSig = hlLiveRunnerSig(t);
+  const compSig = id + '\0' + (t?.draft?.sending ? 1 : 0) + '\0' + (typeof hlTopicSending === 'function' && hlTopicSending(id) ? 1 : 0)
+    + '\0' + attachSig + '\0' + quoteSig + '\0' + floorSig
+    + '\0' + (String(t?.text || '').trim() ? 1 : 0) + '\0' + (msgLen > 0 ? 1 : 0) + '\0' + runnerSig;
+  if (compSig !== HL_COMPOSER_SIG) { HL_COMPOSER_SIG = compSig; HL_CHAT.touch('composer'); }
+  const textSig = id + '\0' + (t?.text || '');
+  if (textSig !== HL_COMPOSER_TEXT_SIG) { HL_COMPOSER_TEXT_SIG = textSig; HL_CHAT.touch('composerText'); }
+  const plan = HL_STREAM_USE_PLAN;
+  const selCount = t?.selection ? (typeof hlSelectedMessages === 'function' ? hlSelectedMessages(t).length : t.selection.ids.size) : -1;
+  const structSig = id + '\0' + (plan ? plan.keys.join('\0') : '') + '\0' + msgLen + '\0' + (t?.more ? 1 : 0) + '\0' + (t?.earlierLoading ? 1 : 0)
+    + '\0' + selCount + '\0' + view;
+  if (structSig !== HL_STREAM_STRUCT_SIG) { HL_STREAM_STRUCT_SIG = structSig; HL_CHAT.touch('stream'); }
+}
 beforeRender(function () {
-  if (HL_STREAM_FAST && !HL_STREAM_DIRTY && HL.topic && HL_STREAM_PLAN && HL_STREAM_PLAN.topic === HL.topic) {
+  const t = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
+  if (HL_STREAM_FAST && !HL_STREAM_DIRTY && t && HL_STREAM_PLAN && HL_STREAM_PLAN.topic === t) {
     HL_STREAM_FAST = false;
     HL_STREAM_USE_PLAN = HL_STREAM_PLAN;
+    hlChatMetaSync(t);
     return;
   }
   HL_STREAM_FAST = false;
   HL_STREAM_DIRTY = false;
-  hlStreamSync(HL.topic);
+  hlStreamSync(t);
+  hlChatMetaSync(t);
 });
 onRender(function () { HL_STREAM_USE_PLAN = null; });
 function hlFloorReplies(t, mid) {

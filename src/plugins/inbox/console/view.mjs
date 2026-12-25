@@ -92,9 +92,13 @@ export default function (ui) {
     return out;
   }
 
-  ui.registerInboxSource({ id: 'mentions', title: () => ui.t('groupMentions'), order: 20, attention: true, items: mentionItems, project: mentionRow });
+  const mentionsSource = ui.registerInboxSource({ id: 'mentions', title: () => ui.t('groupMentions'), order: 20, attention: true, items: mentionItems, project: mentionRow });
   ui.registerInboxSource({ id: 'drafts', title: () => ui.t('groupDrafts'), order: 30, items: draftItems, project: draftRow });
   ui.registerInboxSource({ id: 'notices', title: () => ui.t('groupNotices'), order: 40, items: noticeItems, project: noticeRow });
+  const offInboxSource = ui.onInboxSourceChange(function (id) {
+    if (id === 'mentions' || id === 'drafts' || id === 'notices') return;
+    schedule({ attention: false });
+  });
 
   function syncRows(sections) {
     const seen = new Set();
@@ -139,7 +143,7 @@ export default function (ui) {
       }
     }
     if (scopes.length) ui.drawSoon(scopes);
-    else if (attention) ui.drawSoon('drawer');
+    else if (attention) ui.drawSoon([]);
   }
 
   function setMentions(list) {
@@ -147,6 +151,7 @@ export default function (ui) {
     const next = (list || []).filter((item) => !ui.isMessageDeleted(item.messageId));
     const changed = JSON.stringify(next) !== JSON.stringify(mentions);
     mentions = next;
+    if (changed) mentionsSource.touch({ attention: true });
     if (changed || lastBadge === null) schedule({ attention: changed });
   }
   /* Notices, mute rules and drafts are resources the shell always holds: read once, then each push carries the
@@ -399,6 +404,7 @@ export default function (ui) {
         if (mentions.length) {
           mentions = [];
           mentionHydrated = false;
+          mentionsSource.touch({ attention: true });
           schedule({ attention: true });
         }
       },
@@ -408,12 +414,14 @@ export default function (ui) {
         const next = mentions.filter(item => item.messageId !== d.id);
         if (next.length !== mentions.length) {
           mentions = next;
+          mentionsSource.touch({ attention: true });
           schedule({ attention: true });
         }
       },
     },
     dispose() {
       offOpened();
+      offInboxSource();
       lastBadge = null;
       mentions = [];
       notices = [];

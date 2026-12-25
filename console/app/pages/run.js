@@ -140,6 +140,8 @@ function hlRunMember(topic, p, messages, archived) {
 VM.hlRun = function () {
   const t = HL.topic;
   if (!t) return { members: [], participantsMessage: tc('hl.run.openTopicFirst') };
+  HL_RUN_VER.get('participants');
+  HL_RUN_VER.get('turns');
   const rawMembers = t.participants || [];
   const memberKeys = rawMembers.map(function (p) { return 'm:' + p.memberId; });
   const members = pdlKeyedList(memberKeys, function (key) {
@@ -149,6 +151,7 @@ VM.hlRun = function () {
   });
   const participantsMessage = t.participants === undefined ? tc('hl.run.loadingParticipants') : t.participants === null ? tc('hl.run.failedParticipants') : members.length ? '' : tc('hl.run.noParticipants');
   const sessionKey = HU.runSessionTopic === t.id && HU.runSessionKey && HU.runSessionKey.indexOf('sess:') === 0 ? HU.runSessionKey : '';
+  if (sessionKey) HL_RUN_VER.get('trace');
   const parts = sessionKey ? hlSessParts(sessionKey) : null;
   const session = parts ? hlSessInfo(parts.memberId, parts.sessionKey) : null;
   const sess = session ? hlSessModel(sessionKey) : null;

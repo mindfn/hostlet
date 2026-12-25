@@ -100,8 +100,7 @@ export default function (ui) {
     st.liveByMessage = nextLive;
     syncLiveMessages(topicId, prevLive, nextLive);
     syncJobRows(st.jobs);
-    ui.render('composer');
-    if (history) ui.render('run');
+    ui.render(history || ui.shown('run') ? ['composer', 'run'] : 'composer');
   }
 
   function applyChange(st, topicId, change, history) {
@@ -192,7 +191,7 @@ export default function (ui) {
       targetActive: history ? (target ? targetActive : (carryTarget ? previous.targetActive : null)) : null,
       queued: [],
     };
-    if (more) ui.render('run');
+    if (more || history) ui.render('run');
     const path = '/api/jobs?topic=' + encodeURIComponent(topicId) + (history ? '&history=true&limit=' + (PAGE_SIZE + 1) : '');
     const isCurrent = () => !ui.signal.aborted && currentTopicId() === topicId && ui.shown('run') === history && navGen === myNavGen && (!history || runGen === myRunGen);
     const wantTarget = () => !!(reading.target && (!reading.targetActive || reading.targetActive()));
@@ -390,8 +389,7 @@ export default function (ui) {
           }
         }
         if (touched) {
-          ui.render('composer');
-          if (ui.shown('run')) ui.render('run');
+          ui.render(ui.shown('run') ? ['composer', 'run'] : 'composer');
         }
       },
       'push.connected'() {

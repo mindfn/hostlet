@@ -1,7 +1,24 @@
 /* The settings pages that read what they show; members and clients. */
 'use strict';
 /* ── other pages: each reads what it shows when it opens, and again after one of its actions ── */
-const HLP = { adapters: null, instances: [], config: null, plugins: [] };
+const HLP_VER = pdlKeyed('hlp');
+const HLP = hlReactiveObj({}, HLP_VER, {
+  adapters: { init: null },
+  instances: { init: [] },
+  config: { init: null },
+  plugins: { init: [] },
+  hostPaths: { init: null },
+  hooks: { init: [] },
+  approvalOps: { init: null },
+  hostAbout: { init: null },
+  storage: { init: null },
+  pluginCatalog: { init: null },
+  pluginCatalogPending: { init: false },
+  pluginCatalogRequest: { init: null },
+  pluginJobs: { init: [] },
+  dirPickBusy: { init: '' },
+  move: { init: null },
+});
 STATE_ROOTS.hl = function () { return HU; };
 /* The clients the host supports (with the latest probe of each), the host's directories, the injection points and
    the npm install jobs: each pushed in its query's shape and read when a page first needs it. */
@@ -101,6 +118,7 @@ onRender(hlSyncPageReads);
 BADGES.hlPanelChat = function () {
   if (!HL.topic || hlStreamVisible(HL.topic.id)) return 0;
   const tid = HL.topic.id;
+  if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.get(tid);
   const n = hlAttentionItems().filter(function (item) { return item.topicId === tid; }).length;
   return n || (hlNavUnread(tid));
 };
@@ -116,6 +134,17 @@ function hlCompareMemberSettings(a, b) {
     || HL_MEMBER_ORDER.compare(a.name, b.name)
     || HL_MEMBER_ORDER.compare(a.handle, b.handle);
 }
+function hlFormatIdle(ts) {
+  ts = fmtTs(ts);
+  if (!isFinite(ts)) return '';
+  const s = Math.max(0, Math.round((ioNow() - ts) / 1000));
+  return tc('hl.members.idle', s < 90 ? tc('hl.members.sec', s) : s < 5400 ? tc('hl.members.min', Math.round(s / 60)) : tc('hl.members.hour', Math.round(s / 3600)));
+}
+if (typeof FORMATS !== 'undefined') FORMATS.hlIdle = hlFormatIdle;
+if (typeof TICK_TEXT !== 'undefined' && typeof TICK_SLOW !== 'undefined') {
+  TICK_TEXT.hlIdle = function (node) { return hlFormatIdle(Number(node.dataset.ts)); };
+  TICK_SLOW.add('hlIdle');
+}
 VM.hlMembers = function () {
   const id = S.route === 'member' && navArg('p');
   const identity = id && hlIdentity(id), member = hlHasMemberSettings(identity) ? identity : null;
@@ -125,7 +154,6 @@ VM.hlMembers = function () {
   const members = id ? (member && !ownerDetail ? [member] : []) : HL.members.filter(hlHasMemberSettings).sort(hlCompareMemberSettings);
   const me = id ? (ownerDetail ? member : null) : HL.owner;
   const adapters = HLP.adapters || [], on = hlRecipients(), def = hlDefaultMember();
-  const ago = function (ms) { const s = Math.round((Date.now() - ms) / 1000); return s < 90 ? tc('hl.members.sec', s) : s < 5400 ? tc('hl.members.min', Math.round(s / 60)) : tc('hl.members.hour', Math.round(s / 3600)); };
   return {
     title: id ? member?.name || tc('hl.members.detailTitle') : tc('hl.pdl.s103'),
     help: id ? '' : tc('hl.pdl.s171'),
@@ -138,7 +166,7 @@ VM.hlMembers = function () {
       const instances = HLP.instances.filter(function (i) { return i.memberId === m.id; }).map(function (i) {
         const topic = hlTopicRef(i.topicId), title = topic ? topic.title : tc('hl.members.deletedTopic');
         return { key: i.topicId + ':' + i.memberId, topicId: i.topicId, memberId: i.memberId, title: title,
-          busy: i.busy, state: i.busy ? tc('hl.members.busy') : tc('hl.members.idle', ago(i.lastUsedAt)),
+          busy: i.busy, lastUsedAt: i.lastUsedAt, state: i.busy ? tc('hl.members.busy') : hlFormatIdle(i.lastUsedAt),
           go: topic ? 'chat-' + i.topicId : '', goLabel: tc('hl.members.openTopic', title),
           stopLabel: tc('hl.members.stopInstance', m.name, title) };
       });

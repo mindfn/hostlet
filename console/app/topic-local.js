@@ -29,6 +29,7 @@ const HL_TOPIC_UI_ACTS = new Set(['fold', 'listMore', 'listQ']);
 const localObject = function (x) { return x !== null && typeof x === 'object' && !Array.isArray(x); };
 
 function hlTopicLocal(id = HL.topic?.id) {
+  if (id && typeof HL_TOPIC_LOCAL_VER !== 'undefined') HL_TOPIC_LOCAL_VER.get(id);
   return id && HL.topic?.id === id ? HL.topic.localView : null;
 }
 function hlTopicLocalTitle(id) { return hlTopicLocal(id)?.snapshot.spec?.title || tc('hl.topicLocal.title'); }
@@ -183,6 +184,7 @@ function hlTopicLocalBuild(record, topic, compiled = record.compiled) {
 function hlTopicLocalError(record, topic, error) {
   record.view = null;
   record.error = error;
+  if (typeof HL_TOPIC_LOCAL_VER !== 'undefined') HL_TOPIC_LOCAL_VER.touch(topic.id);
   const key = record.snapshot.revision + ':' + error;
   if (record.reported !== key) {
     record.reported = key;
@@ -192,6 +194,7 @@ function hlTopicLocalError(record, topic, error) {
 function hlTopicLocalPrepare(topic, snapshot) {
   const previous = topic.localView;
   const record = topic.localView = { snapshot: snapshot, reported: previous?.reported, verified: previous?.verified };
+  if (typeof HL_TOPIC_LOCAL_VER !== 'undefined') HL_TOPIC_LOCAL_VER.touch(topic.id);
   if (snapshot.error) {
     hlTopicLocalError(record, topic, snapshot.error.file + ' · ' + snapshot.error.message);
     return;
@@ -228,6 +231,7 @@ function hlTopicLocalComponents(topic) {
     record.view = hlTopicLocalBuild(record, topic);
     record.error = '';
     record.verified = record.snapshot.viewRevision;
+    if (typeof HL_TOPIC_LOCAL_VER !== 'undefined') HL_TOPIC_LOCAL_VER.touch(topic.id);
   } catch (error) { hlTopicLocalError(record, topic, error.message); }
   return true;
 }
@@ -252,7 +256,7 @@ A.topicSet = function (d) {
   let state = HL_TOPIC_STATE.get(topic.id);
   if (!state) HL_TOPIC_STATE.set(topic.id, state = Object.create(null));
   state[d.k] = d.v;
-  try { record.view = hlTopicLocalBuild(record, topic); }
+  try { record.view = hlTopicLocalBuild(record, topic); if (typeof HL_TOPIC_LOCAL_VER !== 'undefined') HL_TOPIC_LOCAL_VER.touch(topic.id); }
   catch (error) { hlTopicLocalError(record, topic, error.message); hlPanelApplyTopic(topic.id); }
   render(true);
 };

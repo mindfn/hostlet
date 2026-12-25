@@ -36,7 +36,10 @@ export default function (ui) {
   const quotaStore = ui.keyed('quota'), wanted = new Map(), pending = new Map(), observed = new Map();
   let running = 0, observer = null;
   function quotaFingerprint(rep) { return JSON.stringify([rep.adapter, rep.key, rep.options, rep.env, rep.loggedIn]); }
-  function adapterOf(rep) { return (adapterRows || []).find(function (a) { return a.name === rep?.adapter; }); }
+  function adapterOf(rep) {
+    const rows = adapterList.ready() ? adapterList.list() : (adapterRows || []);
+    return rows.find(function (a) { return a.name === rep?.adapter; });
+  }
   function accountMethodsOf(a) { return (a && a.methods) || []; }
   function quotaAllowed(rep) { return !!rep && (!('loggedIn' in rep) || !!rep.loggedIn) && (rep.quotaCapable ?? !!adapterOf(rep)?.capabilities?.quota); }
 
@@ -82,7 +85,7 @@ export default function (ui) {
     statusJobs.set(id, job);
     statusQueue.push(job);
     statusStore.set(id, { pending: true });
-    ui.drawSoon();
+    ui.drawSoon([]);
     pumpCredentialStatuses();
     return job.promise;
   }
@@ -114,7 +117,7 @@ export default function (ui) {
     } finally {
       if (statusJobs.get(id) === job) statusJobs.delete(id);
       statusRunning--;
-      ui.drawSoon();
+      ui.drawSoon([]);
       pumpCredentialStatuses();
     }
   }
@@ -148,7 +151,7 @@ export default function (ui) {
     }
     if (!changed) return;
     syncQuotaTargets();
-    ui.drawSoon();
+    ui.drawSoon([]);
   }
   function credentialStatus(id) { return statusStore.get(id); }
   function credentialStatusPeek(id) { return statusStore.peek(id); }
@@ -169,7 +172,7 @@ export default function (ui) {
     if (!id) return;
     if (message) actionErrors.set(id, message);
     else actionErrors.delete(id);
-    ui.render();
+    ui.render(['page', 'quotas']);
   }
   async function rowAction(id, work) {
     setRowError(id, '');
@@ -224,7 +227,7 @@ export default function (ui) {
     job.promise = new Promise(function (resolve) { job.resolve = resolve; });
     pending.set(rep.id, job);
     setQuotaEntry(rep, fingerprint, { pending: true });
-    ui.drawSoon();
+    ui.drawSoon([]);
     pumpQuota();
     return job.promise;
   }
@@ -264,7 +267,7 @@ export default function (ui) {
         if (job.changed && target) enqueueQuota(target.rep, { warm: job.warm && target.warm });
       }
       running--;
-      ui.drawSoon();
+      ui.drawSoon([]);
       pumpQuota();
     }
   }
@@ -301,7 +304,7 @@ export default function (ui) {
         rereadQuota(target.rep);   /* what is shown is no longer held by the host */
       }
     });
-    if (dirty) ui.drawSoon();
+    if (dirty) ui.drawSoon([]);
   }
   function clearQuota(id) { quotaStore.delete(id); wanted.delete(id); cancelJob(pending.get(id)); }
   function clearPending(id) {
@@ -391,7 +394,11 @@ export default function (ui) {
     if (hours > 0) return rem ? t('durHoursMins', hours, rem) : t('durHours', hours);
     return t('durMins', mins);
   }
-  const quotaText = ui.reads('quotaText', { remaining: hlResetIn });
+  const quotaResetTick = ui.key('quotaReset');
+  ui.registerTick('quotaReset', function (node) {
+    const ts = Number(node.dataset.ts);
+    return Number.isFinite(ts) ? hlResetIn(ts) : '';
+  }, { slow: true });
   function hlRunQuotaGroups(windows, updatedAt, errorNote) {
     if (!windows || !windows.length) return [];
     const groups = [], byName = new Map();
@@ -399,10 +406,11 @@ export default function (ui) {
       const raw = String(w.label || '').trim(), parts = raw.split(' · ');
       const group = parts.length > 1 ? parts[0] : '', name = parts.length > 1 ? parts.slice(1).join(' · ') : raw;
       const pct = w.usedPercent != null ? Math.min(100, Math.max(0, Math.round(w.usedPercent))) : null;
-      const resetIn = quotaText.remaining(w.resetsAt);
+      const resetIn = hlResetIn(w.resetsAt);
+      const resetTick = w.resetsAt != null ? { kind: quotaResetTick, ts: w.resetsAt } : null;
       const observedAt = w.cachedAt ?? updatedAt;
       const tip = [raw, pct != null ? t('usedPercent', pct) : '', w.resetsAt != null ? t('windowResetsAt', ui.formatTime(w.resetsAt)) : '', observedAt != null ? t('quotaCachedAt', ui.formatTime(observedAt)) : '', errorNote].filter(Boolean).join(' · ');
-      const item = { label: raw, group: group, name: name, usedPercent: pct, resetsAt: w.resetsAt, resetIn: resetIn, tip: tip, gauge: { num: pct, tip: tip, aria: tip } };
+      const item = { label: raw, group: group, name: name, usedPercent: pct, resetsAt: w.resetsAt, resetIn: resetIn, resetTick: resetTick, tip: tip, gauge: { num: pct, tip: tip, aria: tip } };
       let entry = byName.get(group);
       if (!entry) { entry = { title: group, items: [] }; byName.set(group, entry); groups.push(entry); }
       entry.items.push(item);
@@ -437,19 +445,19 @@ export default function (ui) {
     }
     localAccounts = rows;
     if (!ui.signal.aborted && showingAccounts()) syncQuotaTargets();
-    ui.render();
+    ui.render(['page', 'quotas']);
   });
   keyList.on(function (rows) {
     keys = rows;
     if (!keyList.ready()) return;
     startCredentialStatuses();
     if (showingAccounts()) syncQuotaTargets();
-    ui.render();
+    ui.render(['page', 'quotas']);
   });
   tierList.on(function (rows) {
     if (!tierList.ready()) return;
     tiers = Object.fromEntries(rows.map(function (row) { return [row.key, row.tier]; }));
-    ui.render();
+    ui.render(['page', 'quotas']);
   });
   function readKeys() {
     void tierList.load().catch(function () {});
@@ -460,7 +468,7 @@ export default function (ui) {
   async function readQuotaAccounts() {
     keysLoading = true;
     keysError = '';
-    ui.render();
+    ui.render(['page', 'quotas']);
     try {
       await readKeys();
       /* Opening again: the list is still held, the statuses (dropped while nothing showed them) are asked for. */
@@ -473,7 +481,7 @@ export default function (ui) {
     } finally {
       if (!ui.signal.aborted) {
         keysLoading = false;
-        ui.render();
+        ui.render(['page', 'quotas']);
       }
     }
   }
@@ -605,7 +613,7 @@ actions.hlKeyQuotaRefresh = function (d) {
   const rep = hlKeyQuotaTarget(d?.key);
   if (!rep) return;
   const req = refreshQuota(rep);
-  ui.render();
+  ui.render([]);
   return req;
 };
 async function hlAccountTerminal(account) {
@@ -663,7 +671,7 @@ function hlAccountAddSync(adapterName, methodId) {
   form.accountAdd.nameDefault = next.defaultName;
   form.fields = next.fields;
   form.ok = next.method && next.method.token ? ui.tc('hl.common.save') : t('login');
-  ui.render();
+  ui.render([]);
   // The engine keeps an untouched text input's value across a field refresh; when the name is still the default,
   // write the new default straight into the input so the browser shows the client/method that will be saved.
   if (autoName) {

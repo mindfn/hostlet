@@ -191,7 +191,7 @@ function unitRootProxy(root, rootReads, seenRoot) {
     get: function (t, k) {
       if (typeof k === 'string' && !seenRoot[k]) {
         seenRoot[k] = 1;
-        rootReads.push([k, vmJson(t[k])]);
+        rootReads.push([k, pdlJson(t[k])]);
       }
       return t[k];
     }
@@ -231,7 +231,7 @@ function drawUnitIsolated(container, rowKey, rawItem, isKeyedList, root, parentU
     index: index,
     parentUnit: parentUnit,
     item: item,
-    itemJson: vmJson(item),
+    itemJson: pdlJson(item),
     reads: rowReads,
     own: rowOwn,
     rootReads: rootReads,
@@ -289,7 +289,7 @@ function pdlUnits(spec) {
   };
   const rootNow = Object.create(null);
   const rootSame = function (r) {
-    if (!(r[0] in rootNow)) rootNow[r[0]] = vmJson(root && typeof root === 'object' ? root[r[0]] : undefined);
+    if (!(r[0] in rootNow)) rootNow[r[0]] = pdlJson(root && typeof root === 'object' ? root[r[0]] : undefined);
     return rootNow[r[0]] === r[1];
   };
   const metas = [];
@@ -308,7 +308,7 @@ function pdlUnits(spec) {
     }
     const u = wasUnits ? wasUnits.get(key) : null;
     const rawItem = source ? null : items[i];
-    const sameItem = source ? true : (u && u.itemJson != null && u.itemJson === vmJson(rawItem));
+    const sameItem = source ? true : (u && u.itemJson != null && u.itemJson === pdlJson(rawItem));
     if (u && !u.dirty && RENDER_CHANGED && u.gen === RENDER_GEN && (u.singleRoot || container.cacheOnly) && u.reusable && sameItem && u.version === spec.version?.(key) &&
         (!spec.indexed || u.index === i) && !readsHit(u.reads, RENDER_CHANGED) && u.rootReads.every(rootSame)) {
       /* 未变行：mine = false，绝不冒泡到外层容器 READ_OWN */
@@ -405,8 +405,13 @@ function unitsPlanRows(changed, hitViewSet, hitPopSet) {
     const els = Array.prototype.filter.call(document.querySelectorAll('[data-uk="' + CSS.escape(u.unitKey) + '"]'), function (e) { return !e.closest('.layer-covered'); });
     if (els.length === 0) {
       u.dirty = true;
-      container.up.forEach(function (key) { if (CT_PIECE[key]) CT_PIECE[key].sig = null; });
-      if (unitOwnerVisible(container)) upgrade(container);
+      if (unitOwnerVisible(container)) {
+        container.up.forEach(function (key) { if (CT_PIECE[key]) CT_PIECE[key].sig = null; });
+        upgrade(container);
+      } else {
+        if (container.ownerView && CT_PIECE[container.ownerView]) CT_PIECE[container.ownerView].sig = null;
+        container.up.forEach(function (key) { if (CT_PIECE[key] && key !== container.ownerView) CT_PIECE[key].stale = true; });
+      }
       continue;
     }
     if (els.length !== 1 || !u.singleRoot || !u.reusable) {
@@ -446,15 +451,16 @@ function unitsPlanRows(changed, hitViewSet, hitPopSet) {
   };
 }
 
-/* Tier 1 提交：仅就地补丁命中行，合并 reads 并置所属 ctLeaf 及 up 链 sig = null */
+/* Tier 1 提交：仅就地补丁命中行，合并 reads 并标所属 ctLeaf 及 up 链缓存 HTML 过期（活 DOM 已最新） */
 function renderRows(patches) {
   for (let i = 0; i < patches.length; i++) {
     const p = patches[i], container = p.container, u = p.unit, nextUnit = p.nextUnit, el = p.el;
+    if (!el || el.isConnected === false) continue;
     p.nested.forEach(function (entry, id) { saveUnitContainer(id, entry); });
     const html = nextUnit.html;
     nextUnit.html = keptExpand(html);
     container.units.set(u.key, nextUnit);
-    container.up.forEach(function (key) { if (CT_PIECE[key]) CT_PIECE[key].sig = null; });
+    piecesStale(container.up, nextUnit.reads);
     if (tickless(nextUnit.html) === tickless(u.html)) continue;
     const tpl = document.createElement('template');
     tpl.innerHTML = html;
@@ -463,6 +469,7 @@ function renderRows(patches) {
     const ver = node && typeof node.outerHTML === 'string' ? unitNodeVer(node) : null;
     const patched = !!(node && patchEl(el, node));
     if (!patched) el.replaceWith(tpl.content);
+    if (typeof segInvalidate === 'function') segInvalidate(patched ? el : parentEl);
     if (ver && typeof NODE_HTML !== 'undefined') NODE_HTML.set(patched ? el : node, ver);
     if (container.onRowPatch) container.onRowPatch(parentEl, container, nextUnit, u.meta);
     if (container.ownerPop) SHELL.ov = null;
@@ -508,11 +515,12 @@ function firstDiffField(a, b) {
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return '(value)';
   const keys = new Set(Object.keys(a).concat(Object.keys(b)));
   for (const k of keys) {
-    if (vmJson(a[k]) !== vmJson(b[k])) return k;
+    if (pdlJson(a[k]) !== pdlJson(b[k])) return k;
   }
   return '(json)';
 }
 
+let UNITS_VERIFYING = false;
 /* 校验模式：测试与 e2e 开启；每轮渲染后对已挂载的 pdlKeyedList 行重跑 readItem 并比对缓存，不一致立即上报 */
 function pdlUnitsVerifyRun() {
   if (!UNITS_VERIFY && !(typeof window !== 'undefined' && window.__pdlVerifyRows)) return;
@@ -520,16 +528,16 @@ function pdlUnitsVerifyRun() {
     return el.closest('.layer-covered') ? null : el.dataset.uk ?? el.dataset.unitsContainer;
   }));
   const savedScopes = READ_SCOPES.splice(0, READ_SCOPES.length);
-  const savedOwn = READ_OWN, savedRedo = VM_REDO;
+  const savedOwn = READ_OWN, savedVerifying = UNITS_VERIFYING;
   READ_OWN = null;
-  VM_REDO = true;
+  UNITS_VERIFYING = true;
   try {
     ROW_UNITS.forEach(function (container) {
       if (!container.readItem) return;
       withRenderContext(container.ctx, function () { container.units.forEach(function (u) {
         if (!mounted.has(container.cacheOnly ? container.id : u.unitKey)) return;
         const fresh = container.readItem(u.key);
-        const freshJson = vmJson(fresh);
+        const freshJson = pdlJson(fresh);
         if (freshJson !== u.itemJson) {
           const cached = u.itemJson === undefined ? undefined : JSON.parse(u.itemJson);
           const field = firstDiffField(cached, fresh);
@@ -547,6 +555,6 @@ function pdlUnitsVerifyRun() {
   } finally {
     READ_SCOPES.push.apply(READ_SCOPES, savedScopes);
     READ_OWN = savedOwn;
-    VM_REDO = savedRedo;
+    UNITS_VERIFYING = savedVerifying;
   }
 }

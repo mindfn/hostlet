@@ -28,7 +28,7 @@ const PDL_COMPONENTS = {};
 function pdlComponent(name) { return PV.component ? PV.component(name) : PDL_COMPONENTS[name]; }
 const PDL_REPLACES = {};   /* 插件替换的块：块类型 → [{ pk, use }]（登记在 pdl.js 的 pdlReplacesSet） */
 function pdlReplaced(t) { const r = (PDL_REPLACES[t] || []).find(function (x) { return plugOn(x.pk); }); return r ? PDL_COMPONENTS[r.use] : null; }   /* 画块时：启用中的插件替换了它就用插件的 */       /* 组件库里有名字的复合组件：块 component / 片段 use 只能引用这里的 */
-const VM = pdlReads('vm');       /* 绑定层：视图模型 */
+const VM = {};       /* 绑定层：视图模型 */
 const REGION_TABS = {};          /* 标签式区域的绑定（状态的读写由区域的拥有方提供，见 pdl.js 的 rt*） */
 function rtBind(r, b) { REGION_TABS[r] = b; }
 const PDL_NODES = {};
@@ -181,7 +181,7 @@ function pvBlocks(blocks, sc, root) {
 }
 /* 投影：任何有 key 的容器都可以有打开的东西——叠里压着的（cover）盖住它原来的内容（带通用返回），并排打开的（beside）接在后面 */
 function pvProjected(key, html) {
-  const s = NAV.st[key], top = s && s.length > 1 ? s[s.length - 1] : null, on = NAV.on[key] || [];
+  const s = navStGet(key), top = s && s.length > 1 ? s[s.length - 1] : null, on = NAV.on[key] || [];
   if (!top && !on.length) return html;
   return (top ? PV_DRAW.opened(top, key, true) : html) + on.map(function (f) { return PV_DRAW.opened({ f: f, a: {} }, key, false); }).join('');
 }
@@ -302,6 +302,9 @@ function pdlQuery(f) {
 /* 窄屏布局状态变了：分栏换模式，重画 */
 const DRAWER_MEDIA = matchMedia('(max-width: 960px)');   /* 外壳两侧收成抽屉，和 responsive.css 同步 */
 /* 窗口是不是窄屏（narrow）、外壳是不是收成了抽屉（drawer）：界面状态（读过它的块在它变了时重画） */
-const VIEWPORT = pdlTrack({ narrow: matchMedia('(max-width: 900px)').matches, drawer: DRAWER_MEDIA.matches }, 'VIEWPORT');
+const VIEWPORT = pdlTrack({
+  narrow: matchMedia('(max-width: 900px)').matches,
+  drawer: DRAWER_MEDIA.matches,
+}, 'VIEWPORT');
 matchMedia('(max-width: 900px)').addEventListener('change', function (e) { VIEWPORT.narrow = e.matches; render(true); });
 DRAWER_MEDIA.addEventListener('change', function (e) { VIEWPORT.drawer = e.matches; render(true); });

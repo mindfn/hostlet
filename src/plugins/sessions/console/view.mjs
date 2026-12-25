@@ -77,7 +77,7 @@ export default function (ui) {
     if (!items[0] || !sameTopic(topicId)) return;
     state.data = items[0];
     syncSelection(state.data);
-    ui.render();
+    ui.render(['hlSessionsRun', 'hlSessionsAdopt']);
   });
   /* Shown for a topic: what is held for it (asked for once if it is not held yet). */
   function load(topicId) {
@@ -96,7 +96,7 @@ export default function (ui) {
       if (!data || !sameTopic(topicId) || data === state.data) return;
       state.data = data;
       syncSelection(data);
-      ui.render();
+      ui.render(['hlSessionsRun', 'hlSessionsAdopt']);
     }, function (err) {
       if (sameTopic(topicId)) ui.fail(err);
     });
@@ -129,22 +129,22 @@ export default function (ui) {
     state.cwdTouched = true;
     if (!dir) {
       state.error = t('needCwd');
-      ui.render();
+      ui.render('hlSessionsAdopt');
       return;
     }
     const scope = captureScope('find', { memberId: member.id });
     state.error = '';
     state.op = scope;
-    ui.render();
+    ui.render('hlSessionsAdopt');
     return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/find', { memberId: member.id, cwd: dir })
       .then(function () {
         finishOp(scope);   /* what was found comes back pushed */
-        if (sameSelection(scope)) ui.render();
+        if (sameSelection(scope)) ui.render('hlSessionsAdopt');
       }, function (err) {
         finishOp(scope);
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
-        ui.render();
+        ui.render('hlSessionsAdopt');
       });
   }
 
@@ -154,13 +154,13 @@ export default function (ui) {
     const sid = String(sessionId || '').trim();
     if (!sid) {
       state.error = t('needId');
-      ui.render();
+      ui.render('hlSessionsAdopt');
       return;
     }
     const scope = captureScope(fromInput ? 'adoptInput' : 'adoptRow', { memberId, sessionId: sid });
     state.error = '';
     state.op = scope;
-    ui.render();
+    ui.render('hlSessionsAdopt');
     return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/adopt', { memberId, sessionId: sid })
       .then(function () {
         finishOp(scope);
@@ -169,12 +169,12 @@ export default function (ui) {
           state.error = '';
           ui.closePop(POPUP, true);
         }
-        if (sameTopic(scope.topicId)) ui.render();
+        if (sameTopic(scope.topicId)) ui.render(['hlSessionsRun', 'hlSessionsAdopt']);
       }, function (err) {
         finishOp(scope);
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
-        ui.render();
+        ui.render('hlSessionsAdopt');
       });
   }
 
@@ -257,7 +257,7 @@ export default function (ui) {
       const foundCwd = data.found && data.found.memberId === next ? data.found.cwd : '';
       state.cwd = foundCwd || data.dirs?.[0] || '';
     }
-    ui.render();
+    ui.render('hlSessionsAdopt');
   };
 
   inputs.hlSessCwdInput = function (e) {
@@ -281,7 +281,7 @@ export default function (ui) {
     state.cwd = dir;
     state.cwdTouched = true;
     state.error = '';
-    ui.render();
+    ui.render('hlSessionsAdopt');
   };
 
   actions.hlSessPickDir = function () {
@@ -322,11 +322,11 @@ export default function (ui) {
     state.error = '';
     return ui.request('DELETE', '/api/topics/' + encodeURIComponent(id) + '/sessions/found')
       .then(function () {
-        if (sameSelection(scope)) ui.render();
+        if (sameSelection(scope)) ui.render('hlSessionsAdopt');
       }, function (err) {
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
-        ui.render();
+        ui.render('hlSessionsAdopt');
       });
   };
 

@@ -11,14 +11,14 @@ export default function (ui) {
     if (ui.signal.aborted) return;
     library = loaded;
     library.useStyles(ui.signal);
-    ui.render();
+    ui.render('workbench');
   }).catch(ui.fail);
 
   window.addEventListener('annotation-seen', () => {
-    if (current) ui.render();
+    if (current) ui.render('workbench');
   }, { signal: ui.signal });
   window.addEventListener('storage', (event) => {
-    if (current && event.key?.startsWith('pdl:annotation-seen:')) ui.render();
+    if (current && event.key?.startsWith('pdl:annotation-seen:')) ui.render('workbench');
   }, { signal: ui.signal });
 
   function update() {
@@ -42,12 +42,12 @@ export default function (ui) {
           for (const type of ['artifact', 'member']) {
             for (const value of state.values[type]) knownValues[type].set(value.id, value);
           }
-          ui.render();
+          ui.render('workbench');
         },
         error(error) {
           state.cards = undefined;
           state.error = error.message;
-          ui.render();
+          ui.render('workbench');
         },
       });
       current = state;
@@ -74,7 +74,7 @@ export default function (ui) {
       if (!artifact || opening !== request || ui.topic()?.id !== topicId || !ui.shown('annotations') || selected() !== before) return;
       knownValues.artifact.set(artifact.id, artifact);
       search.conds = search.conds.filter((cond) => cond.type !== 'artifact').concat({ type: 'artifact', id: artifact.id });
-      ui.render();
+      ui.render('workbench');
     } catch (error) { ui.fail(error); }
   }
 

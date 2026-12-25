@@ -51,19 +51,19 @@ export default function (ui) {
     t.state = 'disconnected';
     t.message = error?.message;
     if (t.screen) t.screen.status = 'disconnected';
-    ui.drawSoon();
+    ui.drawSoon('hlTerminal');
   }
   function hlTerminalFrame(t, frame) {
     if (frame.type === 'ready') {
       t.screen = { channel: 'terminal', label: dialogTerminal()?.title || ui.tc('wsTerminal.mine'), id: frame.attachment, mine: true, status: 'connected', output: frame.output, focus: t.focus };
       t.state = 'connected';
-      ui.render();   /* Register the screen before consuming any output frames in this chunk. */
+      ui.render('hlTerminal');   /* Register the screen before consuming any output frames in this chunk. */
     } else if (frame.type === 'output') {
       ui.emit('terminal:output', { id: t.screen.id, data: frame.data });
     } else if (frame.type === 'exit') {
       t.message = t.state === 'closing' ? ui.tc('wsTerminal.ended') : frame.signal ? ui.tc('wsTerminal.signal', frame.signal) : ui.tc('wsTerminal.exitCode', frame.code);
       t.state = t.screen.status = 'ended';
-      ui.drawSoon();
+      ui.drawSoon('hlTerminal');
       const command = dialogTerminal();
       if (command?.data.path === t.path) command.onExit?.(frame)?.catch(ui.fail);
     }
@@ -74,7 +74,7 @@ export default function (ui) {
     if (t !== hlTerminal) return;
     if (response.status === 204) {
       t.state = 'empty';
-      ui.drawSoon();
+      ui.drawSoon('hlTerminal');
       return;
     }
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -96,7 +96,7 @@ export default function (ui) {
     hlTerminalRelease();
     const t = hlTerminal = { path: path,
       focus: focus, state: open ? 'opening' : 'checking', controller: new AbortController(), pending: Promise.resolve() };
-    ui.drawSoon();
+    ui.drawSoon('hlTerminal');
     hlTerminalRead(t, open).catch(function (error) { hlTerminalLost(t, error); });
   }
   function update() {
@@ -121,7 +121,7 @@ export default function (ui) {
     const t = hlTerminal;
     if (t?.state !== 'connected' || hlTerminalShown() !== t.path) return;
     t.state = t.screen.status = 'closing';
-    ui.drawSoon();
+    ui.drawSoon('hlTerminal');
     hlTerminalRequest(t, 'close', { attachment: t.screen.id }).catch(function (error) { hlTerminalLost(t, error); });
   };
   function hlTerminalSend(id, op, commands) {

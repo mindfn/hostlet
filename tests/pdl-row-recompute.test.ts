@@ -660,31 +660,33 @@ test('engine/units.js stays free of stream and message-specific identifiers', ()
   assert.equal(/\b(stream|mid|ticks)\b/i.test(source), false, 'engine/units.js must not reference stream, mid, or ticks');
 });
 
-test('a view retires its old model and source reads when its rendered text stays the same', () => {
+test('a view retires its old keyed and source reads when its rendered text stays the same', () => {
   const { run, value } = consoleRows();
   run(`
     RENDER_AFTER.length = 0;
     const keys = pdlTrack({ current: 'old', unused: { toJSON() { throw new Error('unread state'); } } }, 'visit');
     const sources = pdlReadSet();
-    const models = pdlReads('visits', { read(key) { sources.add(key); return 'same'; } });
+    const visitVer = pdlKeyed('visits');
+    function readVisit(key) { visitVer.get(key); sources.add(key); return 'same'; }
     function paint() {
       ctBegin();
-      ctLeaf('view:owner', '', () => '<div>' + models.read(keys.current) + '</div>');
+      ctLeaf('view:owner', '', () => '<div>' + readVisit(keys.current) + '</div>');
       ctEnd();
       renderAfter(true);
     }
     paint();
-    const previous = Array.from(VM_SEEN.keys());
+    const hadOld = STATE_READS.has('~k:"visits"|"old"');
     keys.current = 'new';
     paint();
     const result = {
-      released: previous.every(key => !VM_SEEN.has(key)),
-      models: VM_SEEN.size,
+      hadOld,
+      released: !STATE_READS.has('~k:"visits"|"old"'),
+      hasNew: STATE_READS.has('~k:"visits"|"new"'),
       sources: Array.from(sources),
       state: Array.from(stateSnap(STATE_READS).keys()),
     };
   `);
-  assert.deepEqual(value('result'), { released: true, models: 1, sources: ['new'], state: ['visit.current'] });
+  assert.deepEqual(value('result'), { hadOld: true, released: true, hasNew: true, sources: ['new'], state: ['visit.current'] });
 });
 
 test('partial redraw preserves container projection markers, drops inner view attributes, and falls back on container-root overlap', () => {
@@ -1078,4 +1080,210 @@ test('keptStub returns empty localRoot pieces unchanged on cache reuse, equal re
   assert.equal(run('localAfterRestore'), true);
   assert.deepEqual(value('errAfterRestore'), {});
   assert.equal(run('navEl.getAttribute("data-label")'), 'v2');
+});
+
+test('ancestor stale skips redraw when live DOM is kept, materializes fresh HTML on remount, and never masks A->B->A flips', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const items = pdlKeyed('staleRows');
+    items.set('a', { id: 'a', label: 'A1' });
+    items.set('b', { id: 'b', label: 'B1' });
+    keyedChanged();
+
+    let navDraws = 0;
+    let shellTag = 'v1';
+    const drawNav = () => ctLeaf('leaf:nav', '', () => {
+      navDraws++;
+      readNote('~s.shellTag');
+      const body = ctLeaf('view:nav.list@:', '', () => {
+        const u = pdlUnits({
+          id: 'nav-list',
+          items: pdlKeyedList(['a', 'b'], (id) => items.get(id)),
+          draw: (row) => '<div class="row">' + h(row.label) + '</div>',
+        });
+        return '<div class="vw-view" data-view="nav.list">' + u.html + '</div>';
+      }, true);
+      return { key: 'nav', html: '<aside class="nav" data-tag="' + shellTag + '">' + body + '</aside>' };
+    });
+
+    // 1. Initial draw + mount units
+    RENDER_CHANGED = null;
+    ctBegin();
+    drawNav();
+    ctEnd();
+    mountUnits({ units: ROW_UNITS.get('nav-list') });
+    const initialDraws = navDraws;
+
+    // 2. Tier-1 row patch marks ancestors stale without clearing sig
+    items.set('a', { id: 'a', label: 'A2' });
+    const patched = updateRows();
+    const sigAfterPatch = CT_PIECE['leaf:nav'].sig;
+    const staleAfterPatch = CT_PIECE['leaf:nav'].stale;
+
+    // 3. Subsequent projection with unrelated changes keeps leaf:nav without redrawing
+    RENDER_CHANGED = ['~s.unrelated'];
+    ctBegin();
+    const keptPiece = drawNav();
+    ctEnd();
+    const drawsAfterKeep = navDraws;
+
+    // 4. Materializing the stale stub (e.g. remount into new DOM via keptExpand) redraws fresh HTML containing A2
+    const materialized = keptExpand(keptPiece.html);
+    const staleAfterMaterialize = CT_PIECE['leaf:nav'].stale;
+
+    // 5. A->B->A: Tier-1 patches A2->A3 (marking view stale), then view redraws with A2 again -> must NOT falsely return keptStub
+    items.set('a', { id: 'a', label: 'A3' });
+    updateRows();
+    items.set('a', { id: 'a', label: 'A2' });
+    RENDER_CHANGED = ['~s.shellTag'].concat(keyedChanged());
+    ctBegin();
+    const flipped = drawNav();
+    ctEnd();
+
+    RENDER_CHANGED = null;
+    globalThis.__staleRes = {
+      initialDraws, patched, sigAfterPatch, staleAfterPatch, drawsAfterKeep,
+      keptStubReturned: keptPiece.html.includes('data-kept="leaf:nav"'),
+      materializedHasA2: materialized.includes('>A2<'),
+      staleAfterMaterialize,
+      flippedReturnedFresh: !flipped.html.includes('data-kept="leaf:nav"') && flipped.html.includes('>A2<'),
+      verify: pdlUnitsVerifyLog(),
+    };
+  `);
+  assert.deepEqual(value('__staleRes'), {
+    initialDraws: 1,
+    patched: 'a',
+    sigAfterPatch: '',
+    staleAfterPatch: true,
+    drawsAfterKeep: 1,
+    keptStubReturned: true,
+    materializedHasA2: true,
+    staleAfterMaterialize: false,
+    flippedReturnedFresh: true,
+    verify: [],
+  });
+});
+
+test('piecesStale propagates late reads from Tier-1 row patches and Tier-2 renderLocal child views into ancestor reads', () => {
+  const { run, value } = consoleRows();
+  run(`
+    // 1. Tier-1 row patch starts reading a new keyed value -> ancestor reads includes it,
+    //    so a subsequent full pass when only that new key changes redraws the enclosing container.
+    const rows = pdlKeyed('lateRows'), late = pdlKeyed('late');
+    rows.set('a', { id: 'a', more: false });
+    late.set('a', 'L1');
+    keyedChanged();
+
+    const drawNav = () => ctLeaf('leaf:nav', '', () => {
+      const body = ctLeaf('view:nav.late@:', '', () => {
+        const u = pdlUnits({
+          id: 'late-list',
+          items: pdlKeyedList(['a'], (id) => rows.get(id)),
+          draw: (row) => {
+            const extra = row.more ? late.get(row.id) : '';
+            const shape = extra === 'L2' ? 'tall' : 'flat';
+            return { html: '<div class="row" data-shape="' + shape + '">' + h(extra) + '</div>', meta: { shape } };
+          },
+        });
+        return '<div class="vw-view" data-view="nav.late">' + u.html + '</div>';
+      }, true);
+      return { key: 'nav', html: '<aside class="nav">' + body + '</aside>' };
+    });
+
+    RENDER_CHANGED = null;
+    ctBegin(); drawNav(); ctEnd();
+    mountUnits({ units: ROW_UNITS.get('late-list') });
+    rows.set('a', { id: 'a', more: true });          // patched in place: the row now reads late|a as well
+    const patched = updateRows();
+    const rowWatchedInReads = Array.from(CT_PIECE['leaf:nav'].reads).some((r) => r.includes('"late"'));
+    late.set('a', 'L2');                             // only that changes, and the row changes shape: its view must be redrawn
+    RENDER_CHANGED = keyedChanged();
+    unitsPlanRows(RENDER_CHANGED, new Set(), new Set());
+    ctBegin(); const full = drawNav(); ctEnd();
+    RENDER_CHANGED = null;
+
+    // 2. Tier-2 renderLocal child view starts reading a new keyed value -> ancestor reads includes it,
+    //    so a subsequent full pass when only that new key changes redraws the enclosing container cleanly.
+    const gate = pdlKeyed('viewGate'), extra = pdlKeyed('viewExtra');
+    gate.set('on', false);
+    extra.set('v', 'E1');
+    keyedChanged();
+    const pvNodes = new Map();
+    const makeEl = (attrs, tagName = 'DIV') => {
+      const map = { ...attrs };
+      return {
+        nodeType: 1, tagName, parentElement: null, isConnected: true, style: { cursor: '' }, _attrs: map,
+        get attributes() { return Object.entries(map).map(([name, value]) => ({ name, value })); },
+        hasAttribute(name) { return Object.prototype.hasOwnProperty.call(map, name); },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : null; },
+        setAttribute(name, value) { map[name] = String(value); },
+        removeAttribute(name) { delete map[name]; },
+        closest() { return null; },
+        querySelectorAll() { return []; },
+      };
+    };
+    const origCreate = document.createElement, origQsa = document.querySelectorAll;
+    document.createElement = () => {
+      const tpl = { content: { childElementCount: 0, firstElementChild: null } };
+      Object.defineProperty(tpl, 'innerHTML', {
+        set(html) {
+          const m = /^\\s*<([a-zA-Z][\\w-]*)([^>]*)>/.exec(html || '');
+          const attrs = {};
+          if (m) m[2].replace(/([\\w:-]+)="([^"]*)"/g, (_, k, v) => { attrs[k] = v; return ''; });
+          tpl.content.firstElementChild = m ? makeEl(attrs, m[1].toUpperCase()) : null;
+          tpl.content.childElementCount = m ? 1 : 0;
+        },
+      });
+      return tpl;
+    };
+    document.body = { classList: { toggle() {} } };
+    document.querySelectorAll = (sel) => {
+      const m = /^\\[data-pv="(.*)"\\]$/.exec(sel);
+      if (m && pvNodes.has(m[1])) return [pvNodes.get(m[1])];
+      return origQsa.call(document, sel);
+    };
+    patchEl = (cur, next) => { syncAttrs(cur, next); return true; };
+    popFieldsTake = () => ({}); popFieldsPut = () => {};
+    reuseNodes = () => new Map(); reuseApply = () => {};
+    scrimSync = () => {}; applyTheme = () => {}; treeFlush = () => {};
+    SHELL_OWN = new Set();
+
+    const childKey = 'view:nav.lateChild@:';
+    const drawWithChild = () => ctLeaf('leaf:lateBox', '', () => ({
+      key: 'lateBox',
+      html: '<aside class="nav">' + ctLeaf(childKey, '', () => {
+        const text = gate.get('on') ? extra.get('v') : 'off';
+        return '<div class="vw-view" data-view="nav.lateChild" data-v="' + text + '">' + text + '</div>';
+      }, true) + '</aside>',
+    }));
+    ctBegin(); drawWithChild(); ctEnd();
+    pvNodes.set(childKey, makeEl({ class: 'vw-view', 'data-view': 'nav.lateChild', 'data-pv': childKey, 'data-v': 'off' }));
+
+    gate.set('on', true);
+    const localOk = renderLocal(true, keyedChanged());
+    const childWatchedInReads = Array.from(CT_PIECE['leaf:lateBox'].reads).some((r) => r.includes('"viewExtra"'));
+
+    extra.set('v', 'E2');
+    RENDER_CHANGED = keyedChanged();
+    ctBegin(); const fullChild = drawWithChild(); ctEnd();
+    RENDER_CHANGED = null;
+
+    document.createElement = origCreate;
+    document.querySelectorAll = origQsa;
+
+    globalThis.__late = {
+      patched, rowWatchedInReads, rowFresh: full.html.includes('>L2<'),
+      localOk, childWatchedInReads, childFresh: fullChild.html.includes('>E2<'),
+      verify: pdlUnitsVerifyLog(),
+    };
+  `);
+  assert.deepEqual(value('__late'), {
+    patched: 'a',
+    rowWatchedInReads: true,
+    rowFresh: true,
+    localOk: true,
+    childWatchedInReads: true,
+    childFresh: true,
+    verify: [],
+  });
 });

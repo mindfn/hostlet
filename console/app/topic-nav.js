@@ -3,7 +3,9 @@
 const HL_ARCHIVE_NODE = '__archived__';
 const HL_NAV_ROW = pdlKeyed('hlNavRow');
 const HL_NAV_BRANCH = pdlKeyed('hlNavBranch');
-const HL_TOPIC_LABEL = pdlReads('hlTopicLabel', { title: function (id) { return hlTopicRef(id)?.title; } });
+const HL_NAV_VER = pdlKeyed('hlNav');
+const HL_TOPIC_CATALOG_VER = pdlKeyed('hlTopicCatalog');
+const HL_TOPIC_LABEL = { title: function (id) { return hlTopicRef(id)?.title; } };
 let HL_NAV_EXTRAS = new Map();
 let HL_NAV_CUR_ID = '';
 function hlNavTouch(id) { if (id) HL_NAV_ROW.touch(id); }
@@ -15,16 +17,23 @@ function hlNavTouchPath(id) {
   if (path.at(-1)?.archivedAt != null) HL_NAV_ROW.touch(HL_ARCHIVE_NODE);
 }
 function hlNavSyncSelected() {
-  const sel = S.route === 'chat' && HL.topic ? HL.topic.id : '';
+  const rawTopic = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
+  const sel = S.route === 'chat' && rawTopic ? rawTopic.id : '';
   if (sel !== HL_NAV_CUR_ID) {
     hlNavTouch(HL_NAV_CUR_ID);
     hlNavTouch(sel);
     HL_NAV_CUR_ID = sel;
   }
+  const hasNavTopic = !!(sel && HL.topics.has(sel));
+  if (typeof HL_CHAT !== 'undefined') HL_CHAT.set('hasNavTopic', hasNavTopic);
   const extras = hlNavSelectedExtras();
   for (const [parent, id] of HL_NAV_EXTRAS) if (extras.get(parent) !== id) HL_NAV_BRANCH.touch(parent);
   for (const [parent, id] of extras) if (HL_NAV_EXTRAS.get(parent) !== id) HL_NAV_BRANCH.touch(parent);
   HL_NAV_EXTRAS = extras;
+  const rootPage = HL_NAV.pages.get('');
+  const showTree = !!(HL_NAV.archiveCount || rootPage?.next || rootPage?.failed ||
+    rootPage?.ids.some(function (id) { return HL.topics.has(id); }) || extras.has(''));
+  HL_NAV_VER.set('showTree', showTree);
 }
 beforeRender(hlNavSyncSelected);
 const HL_NAV_DEPTH = [];
@@ -82,6 +91,7 @@ function hlNavFailed(page, failed) {
 }
 function hlNavArchiveChanged(previous) {
   if (previous === HL_NAV.archiveCount) return;
+  HL_NAV_VER.touch('meta');
   hlNavTouch(HL_ARCHIVE_NODE);
   if (Boolean(previous) !== Boolean(HL_NAV.archiveCount)) HL_NAV_BRANCH.touch('');
 }
@@ -111,10 +121,11 @@ function hlNavRead(pages, more = false, view = 'tree') {
       page.stale = false;
     }
     if (data.total !== undefined) {
-      const prevArch = HL_NAV.archiveCount;
+      const prevArch = HL_NAV.archiveCount, prevTotal = HL_NAV.total;
       HL_NAV.total = data.total;
       HL_NAV.archiveCount = data.archiveCount;
       HL_NAV.countsVersion = data.treeVersion;
+      if (prevTotal !== HL_NAV.total) HL_NAV_VER.touch('meta');
       hlNavArchiveChanged(prevArch);
     }
   }, function (error) {
@@ -178,14 +189,18 @@ let HL_TOPIC_CATALOG = null, HL_TOPIC_CATALOG_READ = null;
 function hlTopicCatalogRead() {
   if (HL_TOPIC_CATALOG) return Promise.resolve(hlTopicCatalog());
   if (HL_TOPIC_CATALOG_READ) return HL_TOPIC_CATALOG_READ;
+  HL_TOPIC_CATALOG_VER.touch('loading');
   return HL_TOPIC_CATALOG_READ = hlFetch('GET', '/api/topics').then(function (rows) {
     HL_TOPIC_CATALOG = new Set(rows.map(function (topic) { return topic.id; }));
     for (const topic of rows) if (!hlTopic(topic.id)) hlRememberTopic(topic);
+    HL_TOPIC_CATALOG_VER.touch('list');
     return hlTopicCatalog();
-  }).finally(function () { HL_TOPIC_CATALOG_READ = null; });
+  }).finally(function () { HL_TOPIC_CATALOG_READ = null; HL_TOPIC_CATALOG_VER.touch('loading'); });
 }
 function hlTopicCatalog() {
+  HL_TOPIC_CATALOG_VER.get('list');
   if (!HL_TOPIC_CATALOG) {
+    HL_TOPIC_CATALOG_VER.get('loading');
     if (!HL_TOPIC_CATALOG_READ && HL.ready) hlTopicCatalogRead().then(hlDrawSoon, hlFail);
     return [];
   }
@@ -233,6 +248,7 @@ function hlNavTopicActivity(topicId, at) {
   }
   if (HL_NAV.search?.ids.includes(topicId)) {
     HL_NAV.search.ids = HL_NAV.search.ids.slice().sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), 'search'), hlNavOrder(hlTopic(b), 'search')); });
+    HL_NAV_VER.touch('search');
   }
   return true;
 }
@@ -241,6 +257,7 @@ function hlNavTopicPatched(topic) {
   HL_TOPIC_MISSING.delete(topic.id);
   if (HL_TOPIC_CATALOG) {
     if (topic.deletedAt === null) HL_TOPIC_CATALOG.add(topic.id); else HL_TOPIC_CATALOG.delete(topic.id);
+    HL_TOPIC_CATALOG_VER.touch('list');
   }
 }
 /* How the tree moved with a topic's change (pushed after its row): counts, which parents have children, and the
@@ -250,9 +267,10 @@ function hlNavTreePatched(tree) {
   if (tree.version <= state.treeVersion) return;
   state.treeVersion = tree.version;
   if (tree.version > (state.countsVersion ?? -1)) {
-    const prevArch = state.archiveCount;
+    const prevArch = state.archiveCount, prevTotal = state.total;
     state.total += tree.totalDelta;
     state.archiveCount += tree.archiveDelta;
+    if (prevTotal !== state.total) HL_NAV_VER.touch('meta');
     hlNavArchiveChanged(prevArch);
   }
   const id = tree.topicId, topic = hlTopic(id);
@@ -297,11 +315,13 @@ function hlNavListen(es) {
       HL_NAV.treeVersion = -1;
       HL_NAV.countsVersion = -1;
       HL_TOPIC_CATALOG = null;
+      HL_TOPIC_CATALOG_VER.touch('list');
     }
     HL_NAV.epoch = ready.epoch;
     const loading = HL_NAV.pendingState = { ready: ready, updates: [] };
     if (reconnecting) {
       HL_TOPIC_CATALOG = null;
+      HL_TOPIC_CATALOG_VER.touch('list');
       for (const page of HL_NAV.pages.values()) page.stale = true;
       HL_NAV_BRANCH.touchAll();
       HL_TOPIC_MISSING.clear();
@@ -347,7 +367,8 @@ function hlNavListen(es) {
 }
 
 function hlNavSelectedExtras() {
-  const path = hlTopicPath(HL.topic?.id), selected = path.at(-1);
+  const rawTopic = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
+  const path = hlTopicPath(rawTopic?.id, function (id) { return HL.topics.get(id); }), selected = path.at(-1);
   const result = new Map();
   if (!selected) return result;
   for (const topic of selected.archivedAt != null ? [selected] : path) {
@@ -356,9 +377,10 @@ function hlNavSelectedExtras() {
   }
   return result;
 }
-function hlNavRows(parent, extras = hlNavSelectedExtras()) {
-  const page = HL_NAV.pages.get(parent), rows = (page?.ids || []).map(hlTopic).filter(Boolean);
-  const extra = hlTopic(extras.get(parent));
+function hlNavRows(parent, extras = HL_NAV_EXTRAS) {
+  const lookup = function (id) { return HL.topics.get(id); };
+  const page = HL_NAV.pages.get(parent), rows = (page?.ids || []).map(lookup).filter(Boolean);
+  const extra = lookup(extras.get(parent));
   const archived = parent === HL_ARCHIVE_NODE;
   if (extra) {
     const view = archived ? 'archive' : 'tree';
@@ -416,11 +438,12 @@ function hlNavSearch(more) {
   clearTimeout(HL_NAV_SEARCH_TIMER);
   const previous = HL_NAV.search;
   previous?.controller.abort();
-  if (!hlTopicFiltering()) { HL_NAV.search = null; return; }
+  if (!hlTopicFiltering()) { HL_NAV.search = null; HL_NAV_VER.touch('search'); return; }
   const key = hlNavSearchKey();
   if (more && (previous?.key !== key || !previous.next)) return;
   const search = HL_NAV.search = { key: key, ids: more ? previous.ids : [], next: more ? previous.next : null,
     loading: true, controller: new AbortController() };
+  HL_NAV_VER.touch('search');
   const read = function () {
     hlNavQuery({ view: 'search', q: key, ...(search.next ? { cursor: search.next } : {}) }, search.controller.signal)
       .then(function (data) {
@@ -430,11 +453,13 @@ function hlNavSearch(more) {
         hlNavRemember([...data.ancestors, ...page.items]);
         search.ids = [...new Set(search.ids.concat(page.items.map(function (node) { return node.topic.id; })))];
         search.next = page.next;
+        HL_NAV_VER.touch('search');
       }, function (error) {
-        if (!search.controller.signal.aborted) { search.failed = true; hlFail(error); }
+        if (!search.controller.signal.aborted) { search.failed = true; HL_NAV_VER.touch('search'); hlFail(error); }
       }).finally(function () {
         if (HL_NAV.search !== search) return;
         search.loading = false;
+        HL_NAV_VER.touch('search');
         hlDrawSoon();
       });
   };

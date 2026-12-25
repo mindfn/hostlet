@@ -72,9 +72,11 @@ function pcfDirty(name) {
   const state = CF_STATES.get(name);
   return !!state && Object.keys(pcfUpdates(state)).length > 0;
 }
-function pcfReset(name) { CF_STATES.delete(name); }
+function pcfReset(name) { if (CF_STATES.delete(name)) cfTouch(); }
 function pcfResetPrefix(prefix) {
-  CF_STATES.forEach(function (_state, key) { if (key.startsWith(prefix)) CF_STATES.delete(key); });
+  let dropped = false;
+  CF_STATES.forEach(function (_state, key) { if (key.startsWith(prefix)) { CF_STATES.delete(key); dropped = true; } });
+  if (dropped) cfTouch();
 }
 formDraft('cf', {
   dirty: function () {

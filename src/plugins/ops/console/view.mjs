@@ -41,7 +41,7 @@ return function (ui) {
   const periods = ['today', 'last7', 'last30', 'custom'];
   const fields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'cacheHitRate'];
   const chartLimit = 7;
-  const dashboard = () => ui.vm('plugin:ops/dashboard');
+  const dashboard = () => (ui.shown('ops') || ui.shown('ops.topic')) ? ui.vm('plugin:ops/dashboard') : null;
   const searchKey = context => context?.topicId ? topicSearch : globalSearch;
   const state = key => ui.search.value(key, { defaultScope: false });
   let groupBy = 'client', period = 'last7', range = { period }, draft = { from: '', to: '' };
@@ -310,7 +310,7 @@ return function (ui, collection) {
   }
   const unsubscribe = collection?.subscribe(applyCapture) ?? (() => {});
   applyCapture();
-  const shown = () => ui.vm('plugin:ops/dashboard')?.tab === 'performance';
+  const shown = () => (ui.shown('ops') || ui.shown('ops.topic')) && ui.vm('plugin:ops/dashboard')?.tab === 'performance';
   async function read() {
     const revision = ++request;
     data = presentation = undefined; failure = ''; selected = '';
@@ -562,7 +562,7 @@ return function (ui, collection) {
   const unsubscribe = collection?.subscribe(applyCapture) ?? (() => {});
   applyCapture();
   const t = ui.t;
-  const shown = () => ui.vm('plugin:ops/dashboard')?.tab === 'performance';
+  const shown = () => (ui.shown('ops') || ui.shown('ops.topic')) && ui.vm('plugin:ops/dashboard')?.tab === 'performance';
   let active = false, kind = 'request', list, selected = '', rows = [], revision = 0, missingSample = false;
   const current = n => n === revision && !ui.signal.aborted;
   async function show(pick, n) {
@@ -585,6 +585,7 @@ return function (ui, collection) {
     void run(n).catch(error => {
       if (!current(n)) return;
       list ??= [];
+      ui.render('page');
       ui.fail(error);
     });
   }

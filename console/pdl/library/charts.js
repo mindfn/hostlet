@@ -280,7 +280,9 @@ PDL_COMPONENTS.hlQuotas = function (q) {
         return '<div class="hl-quota-group">' +
           (g.title ? '<div class="hl-quota-gtitle">' + h(g.title) + '</div>' : '') +
           '<div class="hl-quota-items">' + g.items.map(function (it) {
-            const detail = it.resetIn ? '<span class="hl-quota-reset num">' + h(q.resetLabel + ': ' + it.resetIn) + '</span>' :
+            const tick = it.resetTick && it.resetTick.kind && it.resetTick.ts != null;
+            const detail = tick ? '<span class="hl-quota-reset num">' + h(q.resetLabel + ': ') + '<span data-tick="' + h(it.resetTick.kind) + '" data-ts="' + h(String(it.resetTick.ts)) + '">' + h(it.resetIn || '') + '</span></span>' :
+              it.resetIn ? '<span class="hl-quota-reset num">' + h(q.resetLabel + ': ' + it.resetIn) + '</span>' :
               (it.name ? '<span class="hl-quota-reset">' + h(it.name) + '</span>' : '');
             return '<div class="hl-quota-item" data-tip="' + h(it.tip) + '">' +
               ringHtml(it.gauge) + detail + '</div>';

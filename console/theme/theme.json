@@ -4535,7 +4535,14 @@
               "v": [
                {
                 "text": "@state",
-                "variant": "meta"
+                "variant": "meta",
+                "when": "@busy"
+               },
+               {
+                "of": "@lastUsedAt",
+                "fmt": "hlIdle",
+                "variant": "meta",
+                "when": "!@busy"
                },
                {
                 "dot": "run",

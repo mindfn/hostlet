@@ -24,10 +24,12 @@ const HL_TOPIC_LOCAL = registerView({
 }).id;
 
 function hlView(id, place, topicId = HL.topic?.id) {
+  if (id && typeof VIEW_ENTRIES_VER !== 'undefined') VIEW_ENTRIES_VER.get(id);
   const view = VIEW_ENTRIES.get(id);
   return view?.places.includes(place) && (!view.available || view.available(topicId)) ? view : null;
 }
 function hlViewEntries(place, topicId = HL.topic?.id) {
+  if (typeof VIEW_ENTRIES_VER !== 'undefined') VIEW_ENTRIES_VER.struct();
   return Array.from(VIEW_ENTRIES.values()).filter(function (view) {
     return view.entry && hlView(view.id, place, topicId);
   });

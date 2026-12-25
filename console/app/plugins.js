@@ -9,9 +9,10 @@ const PLUGIN_PUBLIC = {
   data: Object.keys(PLUG_HOST)
 };
 ENGINE_PARTS.pluginPublic = PLUGIN_PUBLIC;
-S.plug = Object.create(null);
+S.plug = pdlTrack(Object.create(null), 'S.plug');
 
 const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), PLUG_PENDING = new Map();
+const PLUG_READ_VER = pdlKeyed('plugRead'), PLUG_PEND_VER = pdlKeyed('plugPend');
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
 let plugBootIndex, plugIndexStarted = false, plugReads = new Set(), plugProjected = new Set();
 const PLUG_EVENTS = new Map();
@@ -73,6 +74,7 @@ function hlPluginRemove(pk, keepPanelIds) {
     if (read.plugin === pk) {
       read.controller?.abort();
       PLUG_CACHE.delete(key);
+      PLUG_READ_VER.touch(key);
     }
   });
 }
@@ -216,14 +218,14 @@ function hlPluginSelect(id, context) {
     if (PLUG_INDEX.get(view.plugin) === registration && HL.topic === topic && hlViewShown(id)) registration.ui?.select?.(id, context);
   });
 }
-/* Per-plugin reactive version store, message-level invalidation, topic queries, and topic tree indicators. */
-const HL_PLUGIN_VER = pdlKeyed('plugin');
+/* Per-plugin reactive version stores, message-level invalidation, topic queries, and topic tree indicators. */
 const HL_MSG_PLUGIN_VER = new Map();
 const HL_PLUGIN_TOPIC_WATCHERS = new Set();
 const HL_TOPIC_QUERIES = new Map();
 const HL_TOPIC_QUERY_RESERVED = new Set(['source', 'turn', 'preview', 'tab']);
 const HL_TOPIC_INDICATORS = new Map();
 const HL_INBOX_SOURCES = new Set();
+const HL_INBOX_LISTENERS = new Set();
 const HL_MESSAGE_PARTS = new Map();
 let HL_RESOURCE_PROVIDER = null;
 const HL_EXPORT_DESTINATIONS = new Map();
@@ -258,7 +260,16 @@ function hlInboxProjection(attentionOnly) {
   const covered = new Set(groups.filter(g => g.source.attention).flatMap(g => g.items.filter(x => !x.readMessageId).map(x => x.messageId)));
   return groups.map(g => g.source.attention ? { ...g, items: g.items.filter(x => !x.readMessageId || !covered.has(x.readMessageId)) } : g);
 }
+function hlInboxNotify(sourceId, opts) {
+  const o = opts || {};
+  if (o.attention && typeof HL_ATTENTION_VER !== 'undefined') HL_ATTENTION_VER.touchAll();
+  HL_INBOX_LISTENERS.forEach(function (entry) {
+    if (entry.signal.aborted) return;
+    try { entry.fn(sourceId, o); } catch (e) { console.error(e); }
+  });
+}
 function hlAttentionItems() {
+  if (typeof HL_ATTENTION_VER !== 'undefined') HL_ATTENTION_VER.get('any');
   return hlInboxProjection(true).flatMap(g => g.items);
 }
 function hlInboxSections() {
@@ -404,6 +415,23 @@ function hlTouchMsgPlugin(topicId, mid) {
 function hlPluginTopicSnapshot() {
   const t = HL.topic;
   if (!t) return null;
+  if (typeof READ_SCOPES !== 'undefined' && READ_SCOPES.length) {
+    const id = t.id;
+    return {
+      get id() { return id; },
+      get title() { return hlTopic(id)?.title || ''; },
+      get archived() { return hlTopic(id)?.archivedAt != null; },
+      get archivedAt() { return hlTopic(id)?.archivedAt ?? null; },
+      get dir() { return hlTopic(id)?.dir || ''; },
+      get path() { return hlTopic(id)?.path || ''; },
+      get refs() { const info = hlTopic(id); return info?.refs ? info.refs.slice() : []; },
+      get tags() { const info = hlTopic(id); return info?.tags ? info.tags.slice() : []; },
+      get parentId() { return hlTopic(id)?.parentId ?? null; },
+      get chatView() { HL_CHAT.get('chatView'); return t.chatView || ''; },
+      get liveCount() { HL_CHAT.get('live'); return Object.keys(t.live || {}).length; },
+      get unread() { HL_CHAT.get('unread'); return Array.isArray(t.unread) ? t.unread.slice() : []; },
+    };
+  }
   const info = hlTopic(t.id);
   return {
     id: t.id,
@@ -435,12 +463,39 @@ function hlPluginBind(pk, registration, module) {
     const hit = pack && (i18nLeaf(pack[i18nLang()] || {}, k) ?? i18nLeaf(pack.zh || {}, k));
     return tc.apply(null, [hit != null ? ns + '.' + k : k].concat(rest));
   };
-  const touchScope = function (scope) {
-    if (Array.isArray(scope)) {
-      for (const s of scope) if (s && typeof s === 'string') HL_PLUGIN_VER.touch(pk + ':' + s);
+  const pluginVer = pdlKeyed('plugin:' + pk);
+  const condVer = pdlKeyed('pluginCond:' + pk);
+  const condFns = new Map(), condSnap = new Map();
+  const syncConditions = function (only) {
+    if (only) {
+      if (condFns.has(only)) {
+        let next = false;
+        try { next = !!condFns.get(only)(); } catch (_) {}
+        condSnap.set(only, next);
+        condVer.touch(only);
+      }
       return;
     }
-    if (scope && typeof scope === 'string') HL_PLUGIN_VER.touch(pk + ':' + scope);
+    condFns.forEach(function (fn, id) {
+      let next = false;
+      try { next = !!fn(); } catch (_) {}
+      if (!condSnap.has(id) || condSnap.get(id) !== next) {
+        condSnap.set(id, next);
+        condVer.touch(id);
+      }
+    });
+  };
+  const touchScope = function (scope) {
+    if (scope === undefined) {
+      pluginVer.touchAll();
+      syncConditions();
+      return;
+    }
+    if (Array.isArray(scope)) {
+      for (const s of scope) if (s && typeof s === 'string') { pluginVer.touch(s); syncConditions(s); }
+      return;
+    }
+    if (scope && typeof scope === 'string') { pluginVer.touch(scope); syncConditions(scope); }
   };
   /* A resource shared by the whole page (see hlResource). Ownership, listeners and holds are released when the
      plugin stops, so a replacement plugin in the same capability group can define the same name. `hold(viewId)` keeps
@@ -551,7 +606,6 @@ function hlPluginBind(pk, registration, module) {
       clear: function (searchKey) { if (typeof labelSearchClear === 'function') labelSearchClear(searchKey); },
       pick: function (args) { if (typeof A.labelSearchPick === 'function') A.labelSearchPick(args); },
     },
-    reads: function (name, spec) { return pdlReads('plugin:' + pk + ':' + String(name || 'reads'), spec); },
     rowOpen: function (listId, rowKey) { return typeof rowOpen === 'function' && rowOpen(listId, rowKey); },
     openRow: function (listId, rowKey) { if (typeof FOLD_ROW === 'string') S.folds[FOLD_ROW + listId] = rowKey; },
     vm: function (name) { return typeof vmRead === 'function' ? vmRead.apply(null, arguments) : undefined; },
@@ -564,7 +618,10 @@ function hlPluginBind(pk, registration, module) {
     isBooting: function () { return typeof START_BOOT !== 'undefined' && !!START_BOOT; },
     topic: hlPluginTopicSnapshot,
     topicById: function (id) { return id ? (hlTopic(id) || null) : null; },
-    topics: function () { return HL.topics instanceof Map ? Array.from(HL.topics.values()) : Array.isArray(HL.topics) ? HL.topics.slice() : []; },
+    topics: function () {
+      if (typeof HL_TOPIC_VER !== 'undefined') HL_TOPIC_VER.struct();
+      return HL.topics instanceof Map ? Array.from(HL.topics.keys(), function (id) { return hlTopic(id); }).filter(Boolean) : Array.isArray(HL.topics) ? HL.topics.slice() : [];
+    },
     topicPath: function (id) { return typeof hlTopicPath === 'function' ? hlTopicPath(id) : []; },
     topicRef: function (id) { return typeof hlTopicRef === 'function' ? hlTopicRef(id) : null; },
     topicTitle: function (id) { return typeof HL_TOPIC_LABEL !== 'undefined' && HL_TOPIC_LABEL?.title ? HL_TOPIC_LABEL.title(id) : undefined; },
@@ -579,6 +636,16 @@ function hlPluginBind(pk, registration, module) {
     memberLabel: function (id) { return typeof memberLabel === 'function' ? memberLabel(id) : String(id ?? ''); },
     owner: function () { return HL.owner || null; },
     route: function () {
+      if (typeof READ_SCOPES !== 'undefined' && READ_SCOPES.length) {
+        return {
+          get route() { return S.route; },
+          get tab() { return S.panel || null; },
+          get topicId() { return plugTopicId() || null; },
+          get param() { return S.param ?? null; },
+          get navSeq() { return typeof NAV !== 'undefined' ? NAV.seq : 0; },
+          get panelWide() { return !!S.panelWide; },
+        };
+      }
       return {
         route: S.route, tab: S.panel || null, topicId: plugTopicId() || null,
         param: S.param ?? null, navSeq: typeof NAV !== 'undefined' ? NAV.seq : 0, panelWide: !!S.panelWide,
@@ -650,9 +717,25 @@ function hlPluginBind(pk, registration, module) {
     took: function (ms) { return typeof hlTook === 'function' ? hlTook(ms) : String(ms ?? ''); },
     topicStatus: function (topicId) {
       if (!topicId || typeof HL_NAV === 'undefined' || !HL_NAV?.state || typeof hlNavPath !== 'function') return {};
+      if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.get(topicId);
       return Object.assign({}, HL_NAV.state.own(hlNavPath(topicId)));
     },
-    isMessageDeleted: function (mid) { return !!(mid && typeof HL_DELETED !== 'undefined' && HL_DELETED.has(mid)); },
+    isMessageDeleted: function (mid) {
+      if (mid && typeof HL_DELETED_VER !== 'undefined') HL_DELETED_VER.get(mid);
+      return !!(mid && typeof HL_DELETED !== 'undefined' && HL_DELETED.has(mid));
+    },
+    registerTick: function (kind, fn, opts) {
+      if (controller.signal.aborted || typeof kind !== 'string' || !kind || typeof fn !== 'function') return function () {};
+      const name = key(kind);
+      if (typeof TICK_TEXT !== 'undefined') TICK_TEXT[name] = fn;
+      if (opts?.slow && typeof TICK_SLOW !== 'undefined') TICK_SLOW.add(name);
+      const release = function () {
+        if (typeof TICK_TEXT !== 'undefined' && TICK_TEXT[name] === fn) delete TICK_TEXT[name];
+        if (typeof TICK_SLOW !== 'undefined') TICK_SLOW.delete(name);
+      };
+      unbind.push(release);
+      return release;
+    },
     openExecution: function () {
       if (controller.signal.aborted) return;
       if (typeof HU !== 'undefined' && HU.runSessionKey) { HU.runSessionKey = ''; HU.runSessionTopic = ''; }
@@ -783,17 +866,31 @@ function hlPluginBind(pk, registration, module) {
       ENGINE_PARTS.memberCredentials = read;
       unbind.push(() => { delete ENGINE_PARTS.memberCredentials; });
     },
+    onInboxSourceChange: function (fn) {
+      if (typeof fn !== 'function' || controller.signal.aborted) return function () {};
+      const entry = { fn: fn, signal: controller.signal };
+      HL_INBOX_LISTENERS.add(entry);
+      const release = function () { HL_INBOX_LISTENERS.delete(entry); };
+      unbind.push(release);
+      return release;
+    },
     registerInboxSource: function (source) {
-      if (controller.signal.aborted) return function () {};
+      if (controller.signal.aborted) return Object.assign(function () {}, { touch: function () {} });
       if (!source?.id || !Number.isFinite(source.order) || typeof source.title !== 'function' || typeof source.items !== 'function' || typeof source.project !== 'function') {
         throw new Error('Inbox source must provide id, order, title(), items() and project()');
       }
       const entry = { plugin: pk, source: source };
       HL_INBOX_SOURCES.add(entry);
+      hlInboxNotify(source.id, { attention: !!source.attention });
       if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
       const release = function () {
         if (!HL_INBOX_SOURCES.delete(entry)) return;
+        hlInboxNotify(source.id, { attention: !!source.attention });
         if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      };
+      release.touch = function (opts) {
+        if (controller.signal.aborted || !HL_INBOX_SOURCES.has(entry)) return;
+        hlInboxNotify(source.id, Object.assign({ attention: !!source.attention }, opts || {}));
       };
       unbind.push(release);
       return release;
@@ -904,12 +1001,23 @@ function hlPluginBind(pk, registration, module) {
   Object.entries(ui.models || {}).forEach(function ([id, fn]) {
     const name = key(id);
     VM[name] = function () {
-      HL_PLUGIN_VER.get(pk + ':' + id);
+      pluginVer.get(id);
       return fn.apply(this, arguments);
     };
     unbind.push(function () { delete VM[name]; });
   });
-  [[WHEN, ui.conditions], [A, ui.actions], [INPUTS, ui.inputs], [CHANGES, ui.changes]].forEach(function ([target, bindings]) {
+  Object.entries(ui.conditions || {}).forEach(function ([id, fn]) {
+    const name = key(id);
+    condFns.set(id, fn);
+    WHEN[name] = function () {
+      condVer.get(id);
+      const val = !!fn.apply(this, arguments);
+      condSnap.set(id, val);
+      return val;
+    };
+    unbind.push(function () { condFns.delete(id); condSnap.delete(id); delete WHEN[name]; });
+  });
+  [[A, ui.actions], [INPUTS, ui.inputs], [CHANGES, ui.changes]].forEach(function ([target, bindings]) {
     Object.entries(bindings || {}).forEach(function ([id, fn]) {
       const name = key(id);
       target[name] = fn;
@@ -1056,19 +1164,28 @@ function plugScope(query) {
   return params.toString();
 }
 function plugSet(read, value) {
+  const hadValue = read.value !== undefined;
+  const prevSig = hadValue ? pdlJson(read.wrapped !== undefined ? read.wrapped : read.value) : null;
   read.value = plugMerge(read.value, value);
   read.wrapped = plugWrapValue(read, read.value);
+  const nextSig = pdlJson(read.wrapped !== undefined ? read.wrapped : read.value);
+  if (!hadValue || prevSig !== nextSig) PLUG_READ_VER.touch(read.key);
 }
 function plugRead(read) {
   read.controller?.abort();
   const controller = read.controller = new AbortController();
   read.sent = JSON.stringify(read.query);
   read.dirty = false;
+  const wasError = !!read.error;
   read.error = false;
+  if (wasError) PLUG_READ_VER.touch(read.key);
   return plugCall(read.plugin, read.request, read.query, undefined, controller.signal).then(function (value) {
     if (!controller.signal.aborted) plugSet(read, value);
   }, function () {
-    if (!controller.signal.aborted) read.error = true;
+    if (!controller.signal.aborted) {
+      read.error = true;
+      PLUG_READ_VER.touch(read.key);
+    }
   }).then(function () { if (!controller.signal.aborted) { read.controller = null; render(true); } });
 }
 /* The view as pushed for the query this read shows; a read still on its way is older and dropped. */
@@ -1076,7 +1193,9 @@ function plugPushed(read, change) {
   if (change?.op !== 'replace' || change.scope !== plugScope(read.query) || read.sent !== JSON.stringify(read.query)) return false;
   read.controller?.abort();
   read.controller = null;
+  const wasError = !!read.error;
   read.error = false;
+  if (wasError) PLUG_READ_VER.touch(read.key);
   plugSet(read, change.items?.[0]);
   return true;
 }
@@ -1142,32 +1261,64 @@ onRender(function () {
 VM.hlPluginTopic = function () { return hlTopic(plugTopicId()) || null; };
 VM.hlPluginTopics = hlTopicCatalog;
 VM.hlPluginMembers = function () { return hlIdentities().map(function (m) { return { ...hlWho(m), canReceive: m.canReceive === true }; }); };
-VM.hlPluginComposer = function () { return { text: HL.topic?.text || HU.newText }; };
+VM.hlPluginComposer = function () { HL_CHAT.get('composerText'); return { text: HL.topic?.text || HU.newText }; };
 VM.hlPluginSubtopics = function () {
   const id = plugTopicId(), children = HL.about?.id === id ? HL.about.about?.children || [] : [];
   return Object.fromEntries(children.map(function (child) {
+    if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.get(child.id);
     const t = hlTopicRef(child.id), path = hlNavPath(child.id), own = HL_NAV.state.own(path);
     return [child.id, { id: child.id, title: child.title, alive: true, busy: !!own.running?.length,
       asks: own.cards || 0, mentions: own.mentions || 0, lastActiveAt: t?.lastActiveAt }];
   }));
 };
 VM.plugin = function (pk, sources, input) {
-  const topicId = plugTopicId(), state = plugState(pk, topicId);
-  const spec = hlTopicViewSpec(topicId);
-  if (topicId && spec?.args && VIEW_ENTRIES.get(spec.main)?.plugin === pk) input = Object.assign({}, spec.args, input);
-  const out = { input: input, state: state, load: '', pending: PLUG_PENDING.has(JSON.stringify([pk, topicId])) };
-  Object.entries(sources).forEach(function ([source, name]) {
+  const entries = Object.entries(sources);
+  const hasReq = entries.some(function (pair) { return !pair[1].startsWith('host:') && !pair[1].startsWith('vm:'); });
+  const hasMainView = Array.from(VIEW_ENTRIES.values()).some(function (v) { return v.plugin === pk && v.places?.includes('main'); });
+  let resolvedTopic = false, topicId = '', resolvedState = false, state;
+  const getTopicId = function () {
+    if (!resolvedTopic) { resolvedTopic = true; topicId = plugTopicId(); }
+    return topicId;
+  };
+  const getState = function () {
+    if (!resolvedState) { resolvedState = true; state = plugState(pk, getTopicId()); }
+    return state;
+  };
+  if (hasMainView) {
+    const tid = getTopicId(), spec = hlTopicViewSpec(tid);
+    if (tid && spec?.args && VIEW_ENTRIES.get(spec.main)?.plugin === pk) input = Object.assign({}, spec.args, input);
+  }
+  const out = { input: input, load: '' };
+  if (hasReq) {
+    const tid = getTopicId(), pendKey = JSON.stringify([pk, tid]);
+    out.state = getState();
+    PLUG_PEND_VER.get(pendKey);
+    out.pending = PLUG_PENDING.has(pendKey);
+  } else {
+    Object.defineProperty(out, 'state', { enumerable: true, get: getState });
+    Object.defineProperty(out, 'pending', {
+      enumerable: true,
+      get: function () {
+        const pendKey = JSON.stringify([pk, getTopicId()]);
+        PLUG_PEND_VER.get(pendKey);
+        return PLUG_PENDING.has(pendKey);
+      },
+    });
+  }
+  entries.forEach(function ([source, name]) {
     if (name.startsWith('host:')) { out[source] = plugHost(name.slice(5), input); return; }
     if (name.startsWith('vm:')) { out[source] = vmRead('plugin:' + pk + '/' + name.slice(3), input); return; }
+    const tid = getTopicId(), st = getState();
     const request = PDL_PLUGIN_REQ[pk]?.[name];
     if (!request || (request.method && request.method !== 'GET')) { out.load = 'error'; return; }
     const args = Object.values(request.query || {}).filter(function (v) { return typeof v === 'string' && v[0] === '@'; });
-    const key = JSON.stringify([pk, topicId, name, args.map(function (v) { return plugValue(v, state, input); })]);
+    const key = JSON.stringify([pk, tid, name, args.map(function (v) { return plugValue(v, st, input); })]);
     /* Plugin reads only invalidate on the events they declare; an omitted list never refetches on chat activity. */
-    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: plugReadEvents(request) });
+    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: tid, request: request, events: plugReadEvents(request) });
     const read = PLUG_CACHE.get(key);
-    read.query = plugParams(request.query, state, input);
+    read.query = plugParams(request.query, st, input);
     plugReads.add(key);
+    PLUG_READ_VER.get(key);
     out[source] = read.wrapped !== undefined ? read.wrapped : read.value;
     if (read.error) out.load = 'error';
     else if (read.value === undefined && !out.load) out.load = 'loading';
@@ -1182,6 +1333,7 @@ async function plugWrite(pk, name, input) {
   const key = JSON.stringify([pk, topicId]);
   if (PLUG_PENDING.has(key)) return;
   PLUG_PENDING.set(key, true);
+  PLUG_PEND_VER.touch(key);
   render(true);
   try {
     const method = request.method || 'GET', hasBody = method !== 'GET' && method !== 'DELETE';
@@ -1197,6 +1349,7 @@ async function plugWrite(pk, name, input) {
     }
   } finally {
     PLUG_PENDING.delete(key);
+    PLUG_PEND_VER.touch(key);
     render(true);
   }
 }

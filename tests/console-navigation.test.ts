@@ -2906,7 +2906,7 @@ test('plugin source refresh invalidates only the record with a changed value', a
   const result = JSON.parse(nav.run(`
     const next = model(), dirty = keyedChanged();
     JSON.stringify({
-      sameStructure: vmJson(initial) === vmJson(next),
+      sameStructure: pdlJson(initial) === pdlJson(next),
       sameFirstItem: a === next.tasks[0],
       updated: next.tasks[1].title,
       affected: [...units.values()].filter(row => readsHit(row.own, dirty)).map(row => row.key),
@@ -2946,6 +2946,7 @@ test('opening the narrow drawer loads remembered branches regardless of desktop 
     const nav = topicNav(prefs, ['pdl/library/shell.js']);
     nav.run(`
       DRAWER_MEDIA.matches = true;
+      VIEWPORT.drawer = true;
       addTopic('root');
       HL_NAV.children.set('root', true);
       const requests = [];
@@ -2969,7 +2970,7 @@ test('opening the narrow drawer loads remembered branches regardless of desktop 
     nav.run("A.hlTopicFoldAll({ v: 'expand', id: 'root' }); A.hlNavCollapse()");
     assert.equal(nav.run('S.navOpen'), false);
     assert.equal(prefs.get('pdl:navCollapsed'), collapsed);
-    assert.equal(nav.run('DRAWER_MEDIA.matches = false; hlDrawerLayoutChanged(); hlNavHidden()'), collapsed === 'true');
+    assert.equal(nav.run('DRAWER_MEDIA.matches = false; VIEWPORT.drawer = false; hlDrawerLayoutChanged(); hlNavHidden()'), collapsed === 'true');
   }
 });
 
@@ -3318,7 +3319,7 @@ test('rendered tree arrows use the same collapsed hint for running and unread de
     const lastTopic = addTopic('top_leaf', { title: '末端', parentId: 'top_mid', unreadCount: 3 });
     addTopic('top_arch', { title: '旧主题', archivedAt: 1, unreadCount: 4 });
     HL.members = [{ id: 'ownerAgent', name: '本主题成员' }, { id: 'helper', name: '子主题成员' }];
-    pdlReads('who', { member: id => hlWho(hlMember(id)) });
+    Object.assign(WHO_DATA, { member: id => hlWho(hlMember(id)) });
     seedStatus('top_root', { running: ['ownerAgent'] });
     seedStatus('top_leaf', { running: ['helper'], cards: 1, mentions: 1 });
     HL.owner.handle = 'actual-owner';
@@ -7921,7 +7922,7 @@ test('the finder rejects old responses, pages results and keeps them during fixe
     Object.assign(PDL_POPUPS, pdl.popups);
     const first = historyMessage(1, { content: 'Original context' });
     const second = historyMessage(2, { content: 'Another context' });
-    pdlReads('who', { member: id => hlWho(hlIdentity(id)) });
+    Object.assign(WHO_DATA, { member: id => hlWho(hlIdentity(id)) });
     HL.topic = channel('top_here', [first]);
     HL.topic.participants = [];
     const reads = [];
@@ -11431,6 +11432,7 @@ test('usage search scopes only from its topic condition and ignores a response f
     VM['plugin:ops/dashboard'] = () => ({ topicId, key: topicId || 'global', tab: 'usage' });
     const usage = (${factory})({
       key: key => key, t: key => key, lang: () => 'en', signal: new AbortController().signal,
+      shown: () => true,
       render: () => render(true),
       vm: vmRead,
       member: hlMember,
@@ -11766,7 +11768,7 @@ function workbenchBrowser(prefs = new Map<string, string>()) {
 test('selecting a files main view on a narrow screen preserves the desktop sidebar preference', () => {
   const prefs = new Map([['pdl:navCollapsed', 'false']]);
   const run = workbenchBrowser(prefs);
-  run("DRAWER_MEDIA.matches = true; visit('mobile'); A.hlMainPick({ v: 'files' })");
+  run("DRAWER_MEDIA.matches = true; VIEWPORT.drawer = true; visit('mobile'); A.hlMainPick({ v: 'files' })");
   assert.equal(run('hlEffectiveMain()'), 'files');
   assert.equal(run('HU.navCollapsed'), false);
   assert.equal(prefs.get('pdl:navCollapsed'), 'false');
@@ -11775,7 +11777,7 @@ test('selecting a files main view on a narrow screen preserves the desktop sideb
 test('the narrow workbench starts closed, reopens the selected tab and keeps desktop visibility independent', () => {
   const run = workbenchBrowser();
   run(`
-    function resizeDrawer(narrow) { DRAWER_MEDIA.matches = narrow; hlDrawerLayoutChanged(); }
+    function resizeDrawer(narrow) { DRAWER_MEDIA.matches = narrow; VIEWPORT.drawer = narrow; hlDrawerLayoutChanged(); }
     visit('alpha'); S.panel = 'run'; render();
     visit('beta'); A.hlPanel();
     resizeDrawer(true); visit('new');
@@ -11800,6 +11802,7 @@ test('a narrow message link reveals the conversation even with a pinned tab or a
   const run = workbenchBrowser();
   run(`
     DRAWER_MEDIA.matches = true;
+    VIEWPORT.drawer = true;
     visit('alpha'); S.panel = 'run'; render(); TAB_OPS.pin({ k: 'run' }, 'panel');
     visit('beta');
     let jumped;
@@ -16644,6 +16647,8 @@ test('recovery console view applies recovery pushes in place without refetching 
     HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', kind: 'member', enabled: true }];
     fixtureTopicAdd({ id: 'top_r', title: 'Recover Topic', archivedAt: null, deletedAt: null });
     globalThis.__recTab = 'performance';
+    PAGES.ops = () => '';
+    NAV.st[ctPages()] = [navLayer('ops')];
     VM['plugin:ops/dashboard'] = () => ({ tab: globalThis.__recTab });
     globalThis.__recReads = 0;
     globalThis.__recPayload = { outage: false, lastProbeAt: 1000, nextProbeAt: null, items: [] };
@@ -20221,6 +20226,93 @@ test('the board reads closed plans a page at a time, lazy-loads detail on expand
   assert.deepEqual([readState().shownIds, readState().lists], [['plan_05'], [true, false]]);
 });
 
+test('closed plans pagination marks hlPlans dirty on fetch failure so the Load More button recovers for retry', async () => {
+  const nav = consoleNav(true);
+  nav.run(planReads);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', enabled: true, canReceive: true, adapter: 'echo' }];
+    fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 1 }]);
+    const plans = Array.from({ length: 35 }, (_, i) => ({
+      id: 'plan_' + String(i + 1).padStart(2, '0'),
+      title: '结项 #' + (i + 1),
+      state: 'done',
+      topicId: 'top_a',
+      from: {},
+      jump: { kind: 'home', url: 'chat-top_a' },
+      prerequisites: [],
+      trail: [{ at: 1, by: 'mem_ann', what: 'noted' }, { at: 5000 - i, by: 'mem_ann', what: 'done' }],
+    }));
+    globalThis.__failNextPage = true;
+    globalThis.__fetches = [];
+    globalThis.__errors = 0;
+    globalThis.__pendingNext = null;
+    hlFetch = (method, path) => {
+      __fetches.push(method + ' ' + path);
+      if (path.includes('before=')) {
+        return new Promise((resolve, reject) => {
+          __pendingNext = () => __failNextPage
+            ? reject(new Error('history 500'))
+            : resolve(planRead(path, plans));
+        });
+      }
+      return planRead(path, plans);
+    };
+    render = () => {};
+    hlFail = () => { __errors++; };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  nav.run("go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  nav.run("A['plugin:plans/hlPlansState']({ v: 'closed' });");
+
+  // Capture hlPlans reactive reads right after starting page 2 (busy: true), then fail the request.
+  nav.run(`
+    A['plugin:plans/hlPlansMore']();
+    keyedChanged();
+    const s = new Set();
+    READ_SCOPES.push(s);
+    globalThis.__busyMore = VM['plugin:plans/hlPlans']().more;
+    READ_SCOPES.pop();
+    globalThis.__plansReads = Array.from(s);
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__busyMore)')), { is: false, busy: true, remaining: 15 });
+  assert.equal(nav.run('typeof __pendingNext'), 'function');
+
+  // Rejecting page 2 must invalidate the hlPlans reactive scope so the button returns without a forced redraw.
+  nav.run('__pendingNext();');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const afterFail = JSON.parse(nav.run(`JSON.stringify({
+    errors: __errors,
+    failHit: readsHit(new Set(__plansReads), keyedChanged()),
+    more: VM['plugin:plans/hlPlans']().more,
+    rows: VM['plugin:plans/hlPlans']().history.length,
+  })`));
+  assert.equal(afterFail.errors, 1);
+  assert.equal(afterFail.failHit, true, 'hlClosedRead failure must touch hlPlans reactive scope');
+  assert.deepEqual(afterFail.more, { is: true, busy: false, remaining: 15 }, 'Load More button recovers from busy state');
+  assert.equal(afterFail.rows, 20);
+
+  // Clicking Load More again retries and loads the remaining 15 closed plans.
+  nav.run("__failNextPage = false; A['plugin:plans/hlPlansMore'](); __pendingNext();");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const afterRetry = JSON.parse(nav.run(`JSON.stringify({
+    more: VM['plugin:plans/hlPlans']().more,
+    rows: VM['plugin:plans/hlPlans']().history.length,
+    fetches: __fetches.filter((f) => f.includes('before=')),
+  })`));
+  assert.deepEqual(afterRetry.fetches, [
+    'GET /api/plans/history?limit=20&before=plan_20',
+    'GET /api/plans/history?limit=20&before=plan_20',
+  ]);
+  assert.deepEqual(afterRetry.more, { is: false, busy: false, remaining: 0 });
+  assert.equal(afterRetry.rows, 35);
+});
+
 test('closed plans follow what happens to them elsewhere: one reopened from any page, and one opened by its address', async () => {
   const nav = consoleNav(true);
   nav.run(planReads);
@@ -21677,6 +21769,7 @@ test('renderAfter commits STATE_SNAP once before hooks so plugin update dialogs 
     };
 
     const reg = { revision: 1 }, name = 'reentrantProbe';
+    const probeKey = pdlKeyed('reentrantProbe');
     hlPluginBind(name, reg, {
       default: ui => ({
         update() {
@@ -21696,7 +21789,7 @@ test('renderAfter commits STATE_SNAP once before hooks so plugin update dialogs 
             if (chainSent < 20) {
               chainSent++;
               if (chainSent === 17) {
-                HL_PLUGIN_VER.touch(name + ':next');
+                probeKey.touch('next');
                 render();
               } else {
                 ui.render('next');
@@ -23972,9 +24065,6 @@ test('inbox scopes redraws so unchanged closed-drawer notices/drafts/muted pushe
     fixtureTopics([{ id: 'top_a', title: '主题 A', archivedAt: null }]);
     HL.drafts = [];
     globalThis.__draws = 0;
-    globalThis.__touched = [];
-    const origTouch = HL_PLUGIN_VER.touch.bind(HL_PLUGIN_VER);
-    HL_PLUGIN_VER.touch = (k) => { __touched.push(k); return origTouch(k); };
     globalThis.hlDrawSoon = () => { __draws++; };
     globalThis.render = () => {};
     globalThis.hlFetch = (method, path) => {
@@ -23990,47 +24080,48 @@ test('inbox scopes redraws so unchanged closed-drawer notices/drafts/muted pushe
     // Prime rendered badge count (1 notice + 1 draft = 2) and clear counters.
     globalThis.__initialBadge = VM['plugin:inbox/badge']();
     __draws = 0;
-    __touched.length = 0;
+    keyedChanged();
   `);
   assert.equal(nav.run('__initialBadge'), 2);
+  const inboxDirty = () => JSON.parse(nav.run(`JSON.stringify(keyedChanged().filter(k => k.startsWith('~k:"plugin:inbox"') || k.startsWith('~k:"hlAttention"')))`) as string) as string[];
 
   // 1. Same-key notice text update while drawer is closed and count stays 2 -> 0 draws, 0 plugin touches.
   pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 2', at: 2 }] });
   assert.equal(nav.run('__draws'), 0, 'no-op notice text update with closed drawer does not schedule a redraw');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), [], 'does not touch plugin:inbox or plugin:inbox:badge');
+  assert.deepEqual(inboxDirty(), [], 'does not touch plugin:inbox models');
 
   // 2. Draft text update while drawer is closed and count stays 2 -> 0 draws, 0 plugin touches.
   pluginPush(nav, 'drafts', { op: 'upsert', items: [{ topicId: 'top_a', revision: 2, text: 'draft 2', updatedAt: 2 }] });
   assert.equal(nav.run('__draws'), 0, 'draft autosave with unchanged badge count and closed drawer does not schedule a redraw');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
+  assert.deepEqual(inboxDirty(), []);
 
   // 3. Muted list update while drawer is closed -> 0 draws, 0 plugin touches.
   pluginPush(nav, 'notices.muted', { op: 'replace', items: [{ id: 'm1', from: { kind: 'member', id: 'ops' }, key: 'k', label: 'l', scope: 'item', at: 3 }] });
   assert.equal(nav.run('__draws'), 0, 'muted list push while drawer is closed does not schedule a redraw');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
+  assert.deepEqual(inboxDirty(), []);
 
-  // 4. Adding a second notice changes badge count 2 -> 3: touches only inbox:badge (not unscoped inbox).
+  // 4. Adding a second notice changes badge count 2 -> 3: touches only plugin:inbox|badge (not drawer or all).
   pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n2', key: 'other', from: { kind: 'member', id: 'ops' }, text: 'new notice', at: 4 }] });
   assert.equal(nav.run('__draws'), 1);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:badge']);
+  assert.deepEqual(inboxDirty(), ['~k:"plugin:inbox"|"badge"']);
   assert.equal(nav.run("VM['plugin:inbox/badge']()"), 3);
 
-  // 5. While drawer is open, notice text update with unchanged count touches only inbox:drawer (never nav shell badge).
-  nav.run(`S.popOn['inbox.drawer'] = true; __draws = 0; __touched.length = 0;`);
+  // 5. While drawer is open, notice text update with unchanged count touches only plugin:inbox|drawer (never badge).
+  nav.run(`S.popOn['inbox.drawer'] = true; __draws = 0; keyedChanged();`);
   pluginPush(nav, 'notices', { op: 'upsert', items: [{ id: 'n1', key: 'restart.waiting', from: { kind: 'member', id: 'ops' }, text: 'waiting 3', at: 5 }] });
   assert.equal(nav.run('__draws'), 1);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:drawer']);
+  assert.deepEqual(inboxDirty(), ['~k:"plugin:inbox"|"drawer"']);
 
-  // 6. Mentions swapped with unchanged count while drawer is closed still schedules composer news refresh via drawer scope (not badge/unscoped).
+  // 6. Mentions swapped with unchanged count while drawer is closed touches only attention|mentions (wakes composer news, not badge/drawer).
   nav.run(`
     delete S.popOn['inbox.drawer'];
     PLUG_INDEX.get('inbox').ui.events.inbox({ op: 'replace', items: [{ messageId: 'm1', topicId: 'top_a', from: { kind: 'member', id: 'ops' }, excerpt: 'one', content: 'one', mentioned: true, createdAt: 1 }] });
     VM['plugin:inbox/badge']();
-    __draws = 0; __touched.length = 0;
+    __draws = 0; keyedChanged();
     PLUG_INDEX.get('inbox').ui.events.inbox({ op: 'replace', items: [{ messageId: 'm2', topicId: 'top_a', from: { kind: 'member', id: 'ops' }, excerpt: 'two', content: 'two', mentioned: true, createdAt: 2 }] });
   `);
   assert.equal(nav.run('__draws'), 1, 'swapped mention still wakes composer news');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['inbox:drawer'], 'does not touch inbox:badge or unscoped inbox');
+  assert.deepEqual(inboxDirty(), ['~k:"hlAttention"|all'], 'touches only hlAttention without waking badge or drawer');
 });
 
 test('RESIZERS.nav resolves CSS length tokens without mutating document.body on repeated renders', () => {
@@ -24303,14 +24394,12 @@ test('keys statusPushed ignores untouched or identical rows and visibilitychange
   assert.equal(nav.run('__renders'), 0, 'keys visibilitychange on chat triggers zero renders');
 });
 
-test('unscoped plugin ui.render/drawSoon never touches plugin-wide HL_PLUGIN_VER and redraws only changed models', () => {
+test('plugin ui.render/drawSoon isolates per-plugin reactive scopes without global VM_SEEN polling', () => {
   const nav = consoleNav(true);
   nav.run(`
-    globalThis.__touched = [];
-    const origTouch = HL_PLUGIN_VER.touch.bind(HL_PLUGIN_VER);
-    HL_PLUGIN_VER.touch = (k) => { __touched.push(k); return origTouch(k); };
     globalThis.__a = 1;
     globalThis.__b = 10;
+    globalThis.__condOn = false;
     const reg = { revision: 1, routes: [] };
     hlPluginBind('dual', reg, {
       default: (ui) => ({
@@ -24318,50 +24407,68 @@ test('unscoped plugin ui.render/drawSoon never touches plugin-wide HL_PLUGIN_VER
           alpha: () => ({ v: __a }),
           beta: () => ({ v: __b }),
         },
+        conditions: {
+          flag: () => __condOn,
+        },
         actions: {
           bumpA() { __a++; ui.render(); },
           touchB() { ui.render('beta'); },
-          soonA() { __a++; ui.drawSoon(); },
+          soonNone() { ui.drawSoon([]); },
+          flipCond() { __condOn = !__condOn; ui.render(); },
         },
       }),
     });
     PLUG_INDEX.set('dual', reg);
 
-    // Prime VM_SEEN and record what each model's ctLeaf reads.
-    const alphaReads = new Set(), betaReads = new Set();
-    READ_SCOPES.push(alphaReads);
-    VM['plugin:dual/alpha']();
-    READ_SCOPES.pop();
-    READ_SCOPES.push(betaReads);
-    VM['plugin:dual/beta']();
-    READ_SCOPES.pop();
-    globalThis.__alphaReads = Array.from(alphaReads);
-    globalThis.__betaReads = Array.from(betaReads);
+    const otherReg = { revision: 1, routes: [] };
+    hlPluginBind('other', otherReg, {
+      default: () => ({ models: { view: () => ({ now: Date.now() }) } }),
+    });
+    PLUG_INDEX.set('other', otherReg);
+
+    const readOf = (fn) => { const s = new Set(); READ_SCOPES.push(s); fn(); READ_SCOPES.pop(); return Array.from(s); };
+    globalThis.__alphaReads = readOf(() => VM['plugin:dual/alpha']());
+    globalThis.__betaReads = readOf(() => VM['plugin:dual/beta']());
+    globalThis.__condReads = readOf(() => WHEN['plugin:dual/flag']());
+    globalThis.__otherReads = readOf(() => VM['plugin:other/view']());
     globalThis.render = () => {};
     globalThis.hlDrawSoon = () => {};
   `);
 
-  // Models subscribe only to their own per-model HL_PLUGIN_VER key, never the plugin-wide key.
+  assert.equal(nav.run("typeof VM_SEEN"), 'undefined', 'VM_SEEN is completely removed');
+  assert.equal(nav.run("typeof vmChanged"), 'undefined', 'vmChanged is completely removed');
+  assert.equal(nav.run("typeof pdlReads"), 'undefined', 'pdlReads is completely removed');
+
   const alphaReads = JSON.parse(nav.run('JSON.stringify(__alphaReads)') as string) as string[];
   const betaReads = JSON.parse(nav.run('JSON.stringify(__betaReads)') as string) as string[];
-  assert.equal(alphaReads.includes('~k:"plugin"|"dual"'), false, 'alpha does not subscribe to plugin-wide key');
-  assert.equal(alphaReads.includes('~k:"plugin"|"dual:alpha"'), true, 'alpha keeps per-model scope key');
-  assert.equal(betaReads.includes('~k:"plugin"|"dual"'), false, 'beta does not subscribe to plugin-wide key');
+  const condReads = JSON.parse(nav.run('JSON.stringify(__condReads)') as string) as string[];
+  const otherReads = JSON.parse(nav.run('JSON.stringify(__otherReads)') as string) as string[];
+  assert.equal(alphaReads.includes('~k:"plugin:dual"|"alpha"'), true, 'alpha subscribes to own model key');
+  assert.equal(alphaReads.includes('~k:"plugin:dual"|all'), true, 'alpha subscribes to own plugin all key');
+  assert.equal(betaReads.includes('~k:"plugin:dual"|"beta"'), true, 'beta subscribes to own model key');
+  assert.equal(condReads.includes('~k:"pluginCond:dual"|"flag"'), true, 'condition subscribes to separate cond key');
+  assert.equal(otherReads.includes('~k:"plugin:dual"|all'), false, 'other plugin is completely isolated');
 
-  // Unscoped ui.render() / ui.drawSoon() produces zero HL_PLUGIN_VER touches, and vmChanged flags only alpha.
-  nav.run("__touched.length = 0; keyedChanged(); A['plugin:dual/bumpA']();");
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), []);
-  const changedAfterA = JSON.parse(nav.run('JSON.stringify(keyedChanged().concat(vmChanged()))') as string) as string[];
-  assert.equal(changedAfterA.includes('~vm:vm:plugin:dual/alpha'), true, 'vmChanged detects alpha change');
-  assert.equal(changedAfterA.includes('~vm:vm:plugin:dual/beta'), false, 'unchanged beta is untouched');
+  // 1. Unscoped ui.render() marks only dual's own models (all), NEVER touches other plugins or unchanged conditions!
+  nav.run("keyedChanged(); A['plugin:dual/bumpA']();");
+  const dirtyAfterUnscoped = JSON.parse(nav.run('JSON.stringify(keyedChanged())') as string) as string[];
+  assert.deepEqual(dirtyAfterUnscoped, ['~k:"plugin:dual"|all'], 'unscoped ui.render() touches only dual models, never unchanged conditions or other plugins');
 
-  // Explicit scoped ui.render('beta') still touches only dual:beta.
-  nav.run("__touched.length = 0; A['plugin:dual/touchB']();");
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__touched)') as string), ['dual:beta']);
-  const kd = JSON.parse(nav.run('JSON.stringify(keyedChanged())') as string) as string[];
-  assert.deepEqual(kd, ['~k:"plugin"|"dual:beta"']);
+  // 2. Unscoped ui.render() DOES touch condition when its boolean result actually flips!
+  nav.run("keyedChanged(); A['plugin:dual/flipCond']();");
+  const dirtyAfterCondFlip = JSON.parse(nav.run('JSON.stringify(keyedChanged())') as string) as string[];
+  assert.equal(dirtyAfterCondFlip.includes('~k:"pluginCond:dual"|"flag"'), true, 'changed condition is touched');
+  assert.equal(dirtyAfterCondFlip.includes('~k:"plugin:other"|all'), false, 'other plugin still untouched');
 
-  // Works temp views go through ui.vm so VM_SEEN tracks them without whole-plugin HL_PLUGIN_VER touches.
+  // 3. Explicit scoped ui.render('beta') touches only dual|beta.
+  nav.run("keyedChanged(); A['plugin:dual/touchB']();");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(keyedChanged())') as string), ['~k:"plugin:dual"|"beta"']);
+
+  // 4. Empty array ui.drawSoon([]) touches zero model keys.
+  nav.run("keyedChanged(); A['plugin:dual/soonNone']();");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(keyedChanged())') as string), []);
+
+  // 5. Works temp preview tab subscribes to works preview keyed signal (not global VM_SEEN).
   mountConsolePlugin(nav, 'works');
   nav.run(`
     HL.topic = { id: 'top_w', title: 'W', dir: '/tmp/w', archivedAt: null };
@@ -24375,7 +24482,7 @@ test('unscoped plugin ui.render/drawSoon never touches plugin-wide HL_PLUGIN_VER
     globalThis.__tempReads = Array.from(tempReads);
   `);
   const tempReads = JSON.parse(nav.run('JSON.stringify(__tempReads)') as string) as string[];
-  assert.equal(tempReads.some((r) => r.startsWith('~vm:vm:plugin:works/hlPreview')), true, 'temp preview tab is tracked in VM_SEEN');
+  assert.equal(tempReads.some((r) => r.startsWith('~k:"plugin:works:preview"|')), true, 'temp preview tab subscribes to keyed preview signal');
 });
 
 test('page-entry reads run via onRender(hlSyncPageReads) instead of setTimeout inside pure view models', async () => {
@@ -24734,4 +24841,553 @@ test('storage directory settings keep rows clean with tail ellipsis, follow-home
   assert.match(pageCss, /\.row\.setting\s+\.row-trail:has\(>\s*\.pdl-ellipsis\)\s*\{\s*flex-wrap:\s*nowrap;\s*\}/);
   assert.match(pageCss, /\.row\.setting\s+\.row-trail:has\(>\s*\.pdl-ellipsis\)\s*>\s*:not\(\.pdl-ellipsis\)\s*\{\s*flex-shrink:\s*0;\s*\}/);
   assert.match(partsCss, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.row\.setting\s+\.row-main\s*\{\s*min-width:\s*min\(100%,\s*calc\(33\s*\*\s*var\(--unit\)\)\);\s*\}[\s\S]*?\.row\.setting\s+\.row-trail\s*\{[^}]*margin-inline-start:\s*auto;/);
+});
+
+test('explicit reactivity invariants: Date.now() probe plugin has 0 calls on unrelated frames and avoids over-invalidation', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/tabs.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'a1', name: 'A1', handle: 'a1', enabled: true, kind: 'agent', canReceive: true }];
+    const t1 = { id: 'top_1', title: '主题 1', parentId: null, createdAt: 1, lastActiveAt: 10, archivedAt: null, deletedAt: null, tags: [], refs: [], caps: {} };
+    const t2 = { id: 'top_2', title: '主题 2', parentId: null, createdAt: 2, lastActiveAt: 20, archivedAt: null, deletedAt: null, tags: [], refs: [], caps: {} };
+    fixtureTopics([t1, t2]);
+    HL.topic = { id: 'top_1', text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    S.route = 'chat';
+    hlMainReset('top_1');
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+
+    // 1. Date.now() probe plugin + isolated S.plug reader plugin
+    globalThis.__probeCalls = 0;
+    const probeReg = { revision: 1, routes: [] };
+    hlPluginBind('probe', probeReg, {
+      default: () => ({
+        models: {
+          clock: () => ({ now: Date.now(), n: ++__probeCalls }),
+          otherPlug: () => ({ val: S.plug.other?.x ?? 0 }),
+        },
+      }),
+    });
+    PLUG_INDEX.set('probe', probeReg);
+
+    // Mount probe views in CT_PIECE and commit STATE_SNAP
+    const drawProbe = () => {
+      ctBegin();
+      ctLeaf('view:probe.clock@:', '', () => '<div class="vw-view">' + JSON.stringify(VM['plugin:probe/clock']()) + '</div>', true);
+      ctLeaf('view:probe.other@:', '', () => '<div class="vw-view">' + JSON.stringify(VM['plugin:probe/otherPlug']()) + '</div>', true);
+      ctLeaf('view:nav.head@:', '', () => '<div class="vw-view">' + JSON.stringify(VM.hlNav()) + '</div>', true);
+      ctLeaf('view:topic.head@:', '', () => '<div class="vw-view">' + JSON.stringify(VM.hlTopicHead()) + '</div>', true);
+      ctLeaf('view:topic.composer@:', '', () => '<div class="vw-view">' + JSON.stringify(VM.hlComposer()) + '</div>', true);
+      ctEnd();
+    };
+    RENDER_BEFORE.forEach((fn) => fn(true));
+    keyedChanged();
+    RENDER_CHANGED = null;
+    drawProbe();
+    SHELL_OWN = new Set();
+    OV_READS = new Set();
+    renderAfter(true);
+    __probeCalls = 0;
+    const stepChanged = () => {
+      RENDER_BEFORE.forEach((fn) => fn(true));
+      const kd = keyedChanged();
+      const ch = stateChanged(STATE_SNAP, stateSnap(STATE_READS)).concat(kd);
+      const hit = (k) => readsHit(CT_PIECE[k].own, ch);
+      STATE_SNAP = stateSnap(STATE_READS);
+      return {
+        ch,
+        probeClock: hit('view:probe.clock@:'),
+        probeOther: hit('view:probe.other@:'),
+        nav: hit('view:nav.head@:'),
+        topicHead: hit('view:topic.head@:'),
+        composer: hit('view:topic.composer@:'),
+      };
+    };
+
+    // Frame A: composer typing (only HL.topic.text / draft changes)
+    HL.topic.text = 'hello';
+    globalThis.__fTyping = stepChanged();
+
+    // Frame B: turn.stream text-only delta with an active runner (no tool/thinking change)
+    HL.topic.live = { turn_1: { memberId: 'a1', parts: [{ type: 'thinking', text: 'hm' }] } };
+    globalThis.__fLiveStart = stepChanged();
+    HL.topic.live.turn_1.parts[0].text = 'hmm thinking';
+    globalThis.__fStreamDelta = stepChanged();
+    HL.topic.live.turn_1.parts.push({ type: 'text', text: 'hi' });
+    globalThis.__fStreamReply = stepChanged();
+    HL.topic.live.turn_1.parts[1].text = 'hi there';
+    globalThis.__fStreamTextDelta = stepChanged();
+    HL.topic.live.turn_1.parts.push({ type: 'tool', name: 'read_file', status: 'running' });
+    globalThis.__fStreamTool = stepChanged();
+    HL.topic.live = {};
+    globalThis.__fLiveEnd = stepChanged();
+
+    // Frame C: lastActiveAt-only topic update -> NEVER invalidates nav / topicHead / probe
+    hlRememberTopic({ ...t1, lastActiveAt: 9999 });
+    globalThis.__fLastActive = stepChanged();
+
+    // Frame D: topic switch -> probe stays 0 hits, nav stays 0 hits (only HL_NAV_ROW touched!)
+    HL.topic = { id: 'top_2', text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    globalThis.__fTopicSwitch = stepChanged();
+
+    // Frame E: workbench tab switch while panel is open -> probe, nav, topicHead, composer stay 0 hits
+    navTabs('panel').open = true;
+    rtShow('panel', 'overview');
+    stepChanged();
+    rtShow('panel', 'files');
+    globalThis.__fTabSwitch = stepChanged();
+
+    // Frame F: S.plug.travel write -> NEVER invalidates S.plug.other reader!
+    S.plug.travel = { tab: 'map' };
+    globalThis.__fOtherPlug = stepChanged();
+    S.plug.other = { x: 42 };
+    globalThis.__fOwnPlug = stepChanged();
+  `);
+
+  const readStep = (name: string) => JSON.parse(nav.run('JSON.stringify(' + name + ')') as string);
+  assert.equal(nav.run('__probeCalls'), 0, 'Date.now() probe VM never re-executed on any unrelated frame');
+
+  const fTyping = readStep('__fTyping');
+  assert.equal(fTyping.probeClock, false);
+  assert.equal(fTyping.nav, false);
+
+  const fLiveStart = readStep('__fLiveStart');
+  assert.equal(fLiveStart.composer, true, 'live runner start updates composer');
+  assert.equal(fLiveStart.probeClock, false);
+
+  const fStreamDelta = readStep('__fStreamDelta');
+  assert.equal(fStreamDelta.composer, false, 'thinking-only turn.stream delta does NOT re-run composer');
+  assert.equal(fStreamDelta.nav, false);
+  assert.equal(fStreamDelta.probeClock, false);
+
+  const fStreamReply = readStep('__fStreamReply');
+  assert.equal(fStreamReply.composer, true, 'thinking -> replying transition updates composer');
+
+  const fStreamTextDelta = readStep('__fStreamTextDelta');
+  assert.equal(fStreamTextDelta.composer, false, 'text-only turn.stream delta does NOT re-run composer');
+  assert.equal(fStreamTextDelta.probeClock, false);
+
+  const fStreamTool = readStep('__fStreamTool');
+  assert.equal(fStreamTool.composer, true, 'runner tool change updates composer');
+  assert.equal(fStreamTool.probeClock, false);
+
+  const fLastActive = readStep('__fLastActive');
+  assert.equal(fLastActive.nav, false, 'lastActiveAt-only update does NOT invalidate VM.hlNav');
+  assert.equal(fLastActive.topicHead, false, 'lastActiveAt-only update does NOT invalidate VM.hlTopicHead');
+  assert.equal(fLastActive.ch.includes('~k:"hlNavRow"|"top_1"'), true, 'lastActiveAt still touches HL_NAV_ROW');
+
+  const fTopicSwitch = readStep('__fTopicSwitch');
+  assert.equal(fTopicSwitch.probeClock, false, 'topic switch does NOT wake unrelated plugin');
+  assert.equal(fTopicSwitch.nav, false, 'topic switch between existing topics does NOT invalidate VM.hlNav');
+  assert.equal(fTopicSwitch.topicHead, true, 'topic switch updates topicHead');
+
+  const fTabSwitch = readStep('__fTabSwitch');
+  assert.equal(fTabSwitch.probeClock, false);
+  assert.equal(fTabSwitch.nav, false);
+  assert.equal(fTabSwitch.topicHead, false);
+  assert.equal(fTabSwitch.composer, false);
+
+  const fOtherPlug = readStep('__fOtherPlug');
+  assert.equal(fOtherPlug.probeOther, false, 'S.plug.travel write does NOT invalidate S.plug.other');
+  const fOwnPlug = readStep('__fOwnPlug');
+  assert.equal(fOwnPlug.probeOther, true, 'S.plug.other write invalidates its reader');
+});
+
+test('external plugin patterns (memory-atlas unscoped ui.render, github direct HL.topic), plugSet keyed array, works fileModel, visibilitychange, ticks, and ops delivery work without VM_SEEN', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'a1', name: 'A1', handle: 'a1', enabled: true, kind: 'agent', canReceive: true }];
+    fixtureTopics([
+      { id: 'top_1', title: '主题 1', archivedAt: null, deletedAt: null },
+      { id: 'top_2', title: '主题 2', archivedAt: null, deletedAt: null },
+    ]);
+    HL.topic = { id: 'top_1', text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    S.route = 'chat';
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.hlFetch = async (method, path) => {
+      if (path.includes('/file?')) return { path: 'artifacts/doc.md', kind: 'text', renderer: 'markdown', text: '# Loaded', modifiedAt: 1 };
+      if (path.endsWith('/roots')) return [{ root: '0', name: '目录', dir: '' }];
+      if (path === '/api/host/restart') return { waiting: { holding: true, detail: null } };
+      return [];
+    };
+
+    // 1. External memory-atlas alpha.12 pattern: closure state + unscoped ui.render()
+    let atlasQuery = '', atlasPage = 1;
+    const atlasReg = { revision: 1, routes: [] };
+    hlPluginBind('memory-atlas', atlasReg, {
+      default: (ui) => ({
+        models: { view: () => ({ q: atlasQuery, page: atlasPage }) },
+        actions: {
+          search({ q }) { atlasQuery = q; atlasPage = 1; ui.render(); },
+          nextPage() { atlasPage++; ui.render(); },
+        },
+      }),
+    });
+    PLUG_INDEX.set('memory-atlas', atlasReg);
+
+    // 2. External github alpha.14 pattern: reads HL.topic?.id directly without ui.topic()
+    const ghReg = { revision: 1, routes: [] };
+    hlPluginBind('github', ghReg, {
+      default: () => ({
+        models: { workbench: () => ({ topicId: HL.topic?.id || '' }) },
+      }),
+    });
+    PLUG_INDEX.set('github', ghReg);
+
+    globalThis.__readsOf = (fn) => { const s = new Set(); READ_SCOPES.push(s); const v = fn(); READ_SCOPES.pop(); return { v, reads: Array.from(s) }; };
+    globalThis.__atlasInit = __readsOf(() => VM['plugin:memory-atlas/view']());
+    globalThis.__ghInit = __readsOf(() => VM['plugin:github/workbench']());
+
+    keyedChanged();
+    A['plugin:memory-atlas/search']({ q: 'react' });
+    globalThis.__atlasSearchDirty = keyedChanged();
+    A['plugin:memory-atlas/nextPage']();
+    globalThis.__atlasPageDirty = keyedChanged();
+    globalThis.__atlasAfter = VM['plugin:memory-atlas/view']();
+
+    // Switching HL.topic notifies github workbench directly via HL.topic getter/setter
+    keyedChanged();
+    HL.topic = { id: 'top_2', text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    globalThis.__ghSwitchDirty = keyedChanged();
+    globalThis.__ghAfter = VM['plugin:github/workbench']();
+
+    // 3. plugSet with plugKeyedArray: row content update does NOT touch PLUG_READ_VER, list change DOES
+    const readEntry = {
+      key: 'sig|inbox', plugin: 'signals', request: 'inbox', query: {},
+      keyed: [{ path: 'items', id: 'id' }],
+    };
+    plugSet(readEntry, { items: [{ id: 'i1', title: 'v1' }], count: 1 });
+    keyedChanged();
+    plugSet(readEntry, { items: [{ id: 'i1', title: 'v2' }], count: 1 });
+    globalThis.__plugRowOnlyDirty = keyedChanged();
+    plugSet(readEntry, { items: [{ id: 'i1', title: 'v2' }, { id: 'i2', title: 'new' }], count: 2 });
+    globalThis.__plugListChangeDirty = keyedChanged();
+
+    // 4. HL.about.caps mutation + visibilitychange (BADGES.hlPanelChat)
+    HL.about = { id: 'top_2', caps: [] };
+    const visReads = __readsOf(() => hlStreamVisible('top_2'));
+    globalThis.__visReads = visReads.reads;
+    keyedChanged();
+    HL_VER.touch('visible');
+    globalThis.__visDirty = keyedChanged();
+
+    // 5. members hlIdle tick formatter
+    const idleNode = { dataset: { ts: String(Date.now() - 5 * 60000) } };
+    globalThis.__idleTick = TICK_TEXT.hlIdle(idleNode);
+  `);
+
+  // 6. works fileModel subscribes to fileVer so signals calling ui.fileModel refreshes on load
+  mountConsolePlugin(nav, 'works');
+  mountConsolePlugin(nav, 'keys');
+  mountConsolePlugin(nav, 'ops');
+  await flushConsolePromises();
+  nav.run(`
+    globalThis.__fileModelRead = __readsOf(() => hlResourceProvider()?.fileModel('0:artifacts/doc.md', 'top_2'));
+    keyedChanged();
+  `);
+  await flushConsolePromises();
+  nav.run(`
+    globalThis.__fileLoadDirty = keyedChanged();
+    globalThis.__quotaResetTick = TICK_TEXT['plugin:keys/quotaReset']({ dataset: { ts: String(Date.now() + 90 * 60000) } });
+
+    // 7. ops delivery() subscribes lazily to ui.topic().liveCount & unread (NOT composer)
+    HL.topic.unread = [{ memberId: 'a1', from: { kind: 'member', id: 'owner' } }];
+    globalThis.__opsDelivery = __readsOf(() => VM['plugin:ops/delivery']());
+  `);
+
+  const atlasInit = JSON.parse(nav.run('JSON.stringify(__atlasInit)') as string);
+  const atlasSearchDirty = JSON.parse(nav.run('JSON.stringify(__atlasSearchDirty)') as string) as string[];
+  const atlasPageDirty = JSON.parse(nav.run('JSON.stringify(__atlasPageDirty)') as string) as string[];
+  assert.equal(atlasSearchDirty.some((k) => atlasInit.reads.includes(k)), true, 'memory-atlas search invalidates own view');
+  assert.equal(atlasPageDirty.some((k) => atlasInit.reads.includes(k)), true, 'memory-atlas pagination invalidates own view');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__atlasAfter)') as string), { q: 'react', page: 2 });
+
+  const ghInit = JSON.parse(nav.run('JSON.stringify(__ghInit)') as string);
+  const ghSwitchDirty = JSON.parse(nav.run('JSON.stringify(__ghSwitchDirty)') as string) as string[];
+  assert.equal(ghSwitchDirty.some((k) => ghInit.reads.includes(k)), true, 'github direct HL.topic read invalidates on topic switch');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__ghAfter)') as string), { topicId: 'top_2' });
+
+  const plugRowOnly = JSON.parse(nav.run('JSON.stringify(__plugRowOnlyDirty)') as string) as string[];
+  const plugListChange = JSON.parse(nav.run('JSON.stringify(__plugListChangeDirty)') as string) as string[];
+  assert.equal(plugRowOnly.some((k) => k.startsWith('~k:"plugRead"|')), false, 'plugSet row-only update does NOT touch PLUG_READ_VER');
+  assert.equal(plugRowOnly.some((k) => k.includes('"i1"')), true, 'plugSet row-only update touches keyed row i1');
+  assert.equal(plugListChange.some((k) => k.startsWith('~k:"plugRead"|')), true, 'plugSet list/scalar change DOES touch PLUG_READ_VER');
+
+  const visReads = JSON.parse(nav.run('JSON.stringify(__visReads)') as string) as string[];
+  const visDirty = JSON.parse(nav.run('JSON.stringify(__visDirty)') as string) as string[];
+  assert.equal(visReads.includes('~k:"hl"|"visible"'), true, 'hlStreamVisible subscribes to HL_VER(visible)');
+  assert.equal(visDirty.includes('~k:"hl"|"visible"'), true);
+  assert.equal(typeof nav.run('__idleTick'), 'string');
+  assert.ok((nav.run('__idleTick') as string).length > 0, 'members hlIdle tick produces text');
+
+  const fileModelRead = JSON.parse(nav.run('JSON.stringify(__fileModelRead)') as string);
+  const fileLoadDirty = JSON.parse(nav.run('JSON.stringify(__fileLoadDirty)') as string) as string[];
+  assert.equal(fileLoadDirty.some((k) => fileModelRead.reads.includes(k)), true, 'works fileModel subscribes to fileVer so external callers like signals refresh on load');
+  assert.ok((nav.run('__quotaResetTick') as string).length > 0, 'keys quotaReset tick produces text');
+
+  const opsDelivery = JSON.parse(nav.run('JSON.stringify(__opsDelivery)') as string);
+  assert.deepEqual(opsDelivery.v, { show: true });
+  assert.equal(opsDelivery.reads.includes('~k:"hlChat"|"live"'), true, 'ops delivery subscribes to liveCount');
+  assert.equal(opsDelivery.reads.includes('~k:"hlChat"|"unread"'), true, 'ops delivery subscribes to unread');
+  assert.equal(opsDelivery.reads.includes('~k:"hlChat"|"composer"'), false, 'ops delivery does NOT subscribe to composer');
+});
+
+test('regression: drawer resize, move dialog, mention picker @all, session trace pushes, composer quote/floor/attach sigs, search deletion, and ops/dashboard 0-exec on chat', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/tabs.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'a1', name: 'A1', handle: 'a1', enabled: true, kind: 'agent', adapter: 'codex', canReceive: true },
+      { id: 'a2', name: 'A2', handle: 'a2', enabled: true, kind: 'agent', adapter: 'codex', canReceive: true },
+    ];
+    fixtureTopics([{ id: 'top_1', title: '主题 1', parentId: null, createdAt: 1, lastActiveAt: 10, archivedAt: null, deletedAt: null, tags: [], refs: [], caps: {} }]);
+    S.route = 'chat';
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.hlFetch = async (method, path) => {
+      if (path === '/api/host/restart') return { waiting: null };
+      if (path === '/api/recovery') return { outage: false, items: [] };
+      return [];
+    };
+    const readsOf = (fn) => { const s = new Set(); READ_SCOPES.push(s); const v = fn(); READ_SCOPES.pop(); return { v, reads: Array.from(s) }; };
+    const step = () => {
+      RENDER_BEFORE.forEach((fn) => fn(true));
+      const kd = keyedChanged();
+      const ch = stateChanged(STATE_SNAP, stateSnap(STATE_READS)).concat(kd);
+      STATE_SNAP = stateSnap(STATE_READS);
+      return ch;
+    };
+
+    // 1. New-topic page wide <-> narrow: VM.hlTopicHead & hlNavCanHide read VIEWPORT.drawer
+    HL.topic = null;
+    HU.navCollapsed = false;
+    VIEWPORT.drawer = false;
+    STATE_READS = new Set(['~VIEWPORT.drawer']);
+    STATE_SNAP = stateSnap(STATE_READS);
+    const headWide = readsOf(() => VM.hlTopicHead());
+    const navHideWide = readsOf(() => hlNavCanHide());
+    VIEWPORT.drawer = true;
+    const chDrawerNarrow = step();
+    const headNarrow = VM.hlTopicHead();
+    VIEWPORT.drawer = false;
+    const chDrawerWide = step();
+    globalThis.__r1 = {
+      headReadsDrawer: headWide.reads.includes('~VIEWPORT.drawer'),
+      navHideReadsDrawer: navHideWide.reads.includes('~VIEWPORT.drawer'),
+      wideShowHeader: headWide.v.showHeader,
+      narrowShowHeader: headNarrow.showHeader,
+      narrowHit: readsHit(new Set(headWide.reads), chDrawerNarrow),
+      wideHit: readsHit(new Set(headWide.reads), chDrawerWide),
+    };
+
+    // 2. VM.hlMove: earlierLoading, load earlier, new floor, deleted floor, and floor head text edit
+    const m1 = { id: 'msg_1', topicId: 'top_1', seq: 1, from: { kind: 'member', id: 'owner' }, to: [], content: 'floor 1', gist: 'floor 1', createdAt: 100 };
+    const m2 = { id: 'msg_2', topicId: 'top_1', seq: 2, from: { kind: 'member', id: 'owner' }, to: [], content: 'floor 2', gist: 'floor 2', createdAt: 200 };
+    HL.topic = {
+      id: 'top_1', text: '', messages: [m1, m2], live: {}, turns: {}, unread: [], attach: [],
+      more: true, earlierLoading: false, openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(),
+    };
+    hlMainReset('top_1');
+    HLP.move = { topic: 'top_1', ids: ['msg_2'] };
+    step();
+    const moveInit = readsOf(() => VM.hlMove());
+    HL.topic.earlierLoading = true;
+    const chMoveLoading = step();
+    HL.topic.earlierLoading = false;
+    HL.topic.more = false;
+    HL.topic.messages.unshift({ id: 'msg_0', topicId: 'top_1', seq: 0, from: { kind: 'member', id: 'owner' }, to: [], content: 'floor 0', gist: 'floor 0', createdAt: 50 });
+    hlStreamMarkDirty();
+    const chMoveLoaded = step();
+    const moveAfterLoad = readsOf(() => VM.hlMove());
+    hlUpdateMessage(HL.topic, { ...m1, content: 'floor 1 edited', gist: 'floor 1 edited' });
+    hlStreamMarkDirty();
+    const chMoveHeadEdit = step();
+    hlMsgRemoved({ id: 'msg_0', topicId: 'top_1' });
+    const chMoveDel = step();
+    globalThis.__r2 = {
+      initRows: moveInit.v.rows.length,
+      loadingHit: readsHit(new Set(moveInit.reads), chMoveLoading),
+      loadedHit: readsHit(new Set(moveInit.reads), chMoveLoaded),
+      afterRows: moveAfterLoad.v.rows.length,
+      headEditHit: readsHit(new Set(moveAfterLoad.reads), chMoveHeadEdit),
+      delHit: readsHit(new Set(moveAfterLoad.reads), chMoveDel),
+    };
+
+    // 3. VM.hlPop (@ picker): participants arriving makes @all appear
+    HU.pop = { kind: 'mention', trigger: '@', input: 'hl-compose', q: '', start: 0, parent: '', i: 0 };
+    step();
+    const popBefore = readsOf(() => VM.hlPop());
+    hlParticipantsApply(HL.topic, [
+      { memberId: 'a1', state: 'idle', sessionId: 's1', sessions: [{ sessionId: 's1', firstAt: 1, turnCount: 1 }] },
+      { memberId: 'a2', state: 'idle', sessionId: 's2', sessions: [{ sessionId: 's2', firstAt: 1, turnCount: 1 }] },
+    ]);
+    const chPopPart = step();
+    const popAfter = VM.hlPop();
+    HU.pop = null;
+    globalThis.__r3 = {
+      beforeHasAll: popBefore.v.items.some((x) => x.id === '@all'),
+      afterHasAll: popAfter.items.some((x) => x.id === '@all'),
+      partHit: readsHit(new Set(popBefore.reads), chPopPart),
+    };
+
+    // 4. Execution session trajectory (VM.hlRun): message.changed, message.appended, hlMsgRemoved, hlTraceRead start/fail
+    hlPushHandlers(HL_EVENTS);
+    const sessKey = hlSessKey('a1', 'session:s1');
+    HU.runSessionTopic = 'top_1';
+    HU.runSessionKey = sessKey;
+    HL.topic.traceReads = new Map([[sessKey, { oldest: 'turn_z', more: true, reading: null, done: Promise.resolve() }]]);
+    const liveTurn = { topicId: 'top_1', messageId: 'msg_z', turnId: 'turn_z', id: 'turn_z', memberId: 'a1', startedAt: 300, parts: [{ type: 'text', text: 'live words' }], seq: null, sessionId: 's1' };
+    HL.topic.live = { msg_z: liveTurn };
+    step();
+    const runInit = readsOf(() => VM.hlRun());
+    HL_EVENTS.dispatch('message.changed', { data: JSON.stringify({ message: { id: 'msg_z', topicId: 'top_1', turnId: 'turn_z', seq: null, status: 'processing', from: { kind: 'member', id: 'a1' }, content: '', createdAt: 300, parts: [{ type: 'text', text: 'live words' }, { type: 'text', text: 'second words' }] } }) });
+    globalThis.__chTraceChanged = step();
+    HL_EVENTS.dispatch('message.appended', { data: JSON.stringify({ message: { id: 'msg_z', topicId: 'top_1', turnId: 'turn_z', seq: 3, status: 'done', from: { kind: 'member', id: 'a1' }, to: [], attachments: [], content: 'final words', gist: 'final words', createdAt: 300, parts: [{ type: 'text', text: 'final words' }] } }) });
+    globalThis.__chTraceAppended = step();
+    hlMsgRemoved({ id: 'msg_z', topicId: 'top_1' });
+    globalThis.__chTraceDeleted = step();
+    const origFetch = hlFetch;
+    globalThis.__origFetch = origFetch;
+    globalThis.__step = step;
+    globalThis.__readsOf = readsOf;
+    globalThis.__runInitReads = runInit.reads;
+    globalThis.hlFetch = () => new Promise((_, rej) => { globalThis.__rejectTrace = rej; });
+    globalThis.__pendingTrace = hlTraceRead(HL.topic, sessKey, true);
+    globalThis.__chTraceBusyStart = step();
+    globalThis.__rejectTrace(new Error('boom'));
+    globalThis.__pendingTrace.catch(() => {});
+  `);
+  await flushConsolePromises();
+  nav.run(`
+    globalThis.hlFetch = globalThis.__origFetch;
+    const chTraceBusyFail = globalThis.__step();
+    globalThis.__r4 = {
+      changedHit: readsHit(new Set(globalThis.__runInitReads), globalThis.__chTraceChanged),
+      appendedHit: readsHit(new Set(globalThis.__runInitReads), globalThis.__chTraceAppended),
+      deletedHit: readsHit(new Set(globalThis.__runInitReads), globalThis.__chTraceDeleted),
+      busyStartHit: readsHit(new Set(globalThis.__runInitReads), globalThis.__chTraceBusyStart),
+      busyFailHit: readsHit(new Set(globalThis.__runInitReads), chTraceBusyFail),
+    };
+
+    // 5 & 6. VM.hlComposer: quoted message text edit, floor head text edit, same-length attachment swap
+    HU.quote = 'msg_1';
+    HU.floor = null;
+    globalThis.__step();
+    const compQuoteInit = globalThis.__readsOf(() => VM.hlComposer());
+    hlUpdateMessage(HL.topic, { ...HL.topic.messages.find((x) => x.id === 'msg_1'), content: 'QUOTED EDITED', gist: 'QUOTED EDITED' });
+    const chCompQuote = globalThis.__step();
+    const compQuoteAfter = VM.hlComposer();
+
+    HU.quote = '';
+    HU.floor = { thread: 'msg_1', mid: 'msg_1' };
+    globalThis.__step();
+    const compFloorInit = globalThis.__readsOf(() => VM.hlComposer());
+    hlUpdateMessage(HL.topic, { ...HL.topic.messages.find((x) => x.id === 'msg_1'), content: 'FLOOR EDITED', gist: 'FLOOR EDITED' });
+    const chCompFloor = globalThis.__step();
+    const compFloorAfter = VM.hlComposer();
+
+    HU.floor = null;
+    HL.topic.attach = [{ path: '/tmp/a.txt', name: 'a.txt', size: 10 }];
+    globalThis.__step();
+    const compAttachInit = globalThis.__readsOf(() => VM.hlComposer());
+    HL.topic.attach = [{ path: '/tmp/b.txt', name: 'b.txt', size: 20 }];
+    const chCompAttach = globalThis.__step();
+    const compAttachAfter = VM.hlComposer();
+    globalThis.__r56 = {
+      quoteHit: readsHit(new Set(compQuoteInit.reads), chCompQuote),
+      quoteLabel: compQuoteAfter.quoteLabel,
+      floorHit: readsHit(new Set(compFloorInit.reads), chCompFloor),
+      floorLabel: compFloorAfter.floorLabel,
+      attachHit: readsHit(new Set(compAttachInit.reads), chCompAttach),
+      attachName: compAttachAfter.attach?.items?.[0]?.name,
+      attachSize: compAttachAfter.attach?.items?.[0]?.size,
+    };
+
+    // Bonus: VM.hlTopicHead hasChildren + canSelectMessages, VIEW_ENTRIES reactivity, hlChatFindModel deletion
+    const headTopicInit = globalThis.__readsOf(() => VM.hlTopicHead());
+    HL_NAV.children.set('top_1', true);
+    const chHeadChild = globalThis.__step();
+    const headTopicAfter = VM.hlTopicHead();
+    const tempBefore = globalThis.__readsOf(() => hlViewEntries('panel', 'top_1'));
+    registerView({ id: 'frame:tmp', view: 'ws.frame', title: 'tmp', places: ['panel'], temporary: true });
+    const chTempView = globalThis.__step();
+    registerView({ id: 'plug.entry', view: 'ws.plug', title: 'plug', places: ['panel'], entry: true });
+    const chEntryView = globalThis.__step();
+    VIEW_ENTRIES.delete('frame:tmp');
+    VIEW_ENTRIES.delete('plug.entry');
+    globalThis.__rBonus = {
+      childHit: readsHit(new Set(headTopicInit.reads), chHeadChild),
+      hasChildrenAfter: headTopicAfter.hasChildren,
+      tempViewStructHit: readsHit(new Set(tempBefore.reads), chTempView),
+      entryViewStructHit: readsHit(new Set(tempBefore.reads), chEntryView),
+    };
+  `);
+
+  // 7. ops + recovery update() must NOT call VM['plugin:ops/dashboard'] on chat frames
+  mountConsolePlugin(nav, 'ops');
+  mountConsolePlugin(nav, 'recovery');
+  await flushConsolePromises();
+  nav.run(`
+    globalThis.__dashCalls = 0;
+    const origDash = VM['plugin:ops/dashboard'];
+    VM['plugin:ops/dashboard'] = function () { __dashCalls++; return origDash.apply(this, arguments); };
+    NAV.st[ctPages()] = [navLayer('chat')];
+    navTabs('panel').open = true;
+    rtShow('panel', 'overview');
+    for (let i = 0; i < 10; i++) RENDER_AFTER.forEach((fn) => fn(true));
+    globalThis.__dashOnChat = __dashCalls;
+    NAV.st[ctPages()] = [navLayer('ops')];
+    RENDER_AFTER.forEach((fn) => fn(true));
+    globalThis.__dashOnOps = __dashCalls;
+  `);
+
+  const r1 = JSON.parse(nav.run('JSON.stringify(__r1)') as string);
+  assert.equal(r1.headReadsDrawer, true);
+  assert.equal(r1.navHideReadsDrawer, true);
+  assert.equal(r1.wideShowHeader, false);
+  assert.equal(r1.narrowShowHeader, true);
+  assert.equal(r1.narrowHit, true);
+  assert.equal(r1.wideHit, true);
+
+  const r2 = JSON.parse(nav.run('JSON.stringify(__r2)') as string);
+  assert.equal(r2.initRows, 1);
+  assert.equal(r2.loadingHit, true);
+  assert.equal(r2.loadedHit, true);
+  assert.equal(r2.afterRows, 2);
+  assert.equal(r2.headEditHit, true);
+  assert.equal(r2.delHit, true);
+
+  const r3 = JSON.parse(nav.run('JSON.stringify(__r3)') as string);
+  assert.equal(r3.beforeHasAll, false);
+  assert.equal(r3.afterHasAll, true);
+  assert.equal(r3.partHit, true);
+
+  const r4 = JSON.parse(nav.run('JSON.stringify(__r4)') as string);
+  assert.equal(r4.changedHit, true);
+  assert.equal(r4.appendedHit, true);
+  assert.equal(r4.deletedHit, true);
+  assert.equal(r4.busyStartHit, true);
+  assert.equal(r4.busyFailHit, true);
+
+  const r56 = JSON.parse(nav.run('JSON.stringify(__r56)') as string);
+  assert.equal(r56.quoteHit, true);
+  assert.match(r56.quoteLabel, /QUOTED EDITED/);
+  assert.equal(r56.floorHit, true);
+  assert.match(r56.floorLabel, /FLOOR EDITED/);
+  assert.equal(r56.attachHit, true);
+  assert.equal(r56.attachName, 'b.txt');
+  assert.equal(r56.attachSize, '20 B');
+
+  const rBonus = JSON.parse(nav.run('JSON.stringify(__rBonus)') as string);
+  assert.equal(rBonus.childHit, true);
+  assert.equal(rBonus.hasChildrenAfter, true);
+  assert.equal(rBonus.tempViewStructHit, false);
+  assert.equal(rBonus.entryViewStructHit, true);
+
+  assert.equal(nav.run('__dashOnChat'), 0, 'ops/dashboard must run 0 times on chat frames');
+  assert.ok((nav.run('__dashOnOps') as number) > 0, 'ops/dashboard still runs when ops page is shown');
 });

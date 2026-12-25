@@ -67,7 +67,7 @@ export default function (ui) {
       if (signal.aborted || request !== latest) return;
       if (!result.error) ready = true;
       Object.assign(read, result);
-      ui.render();
+      ui.render('workbench');
     }
     ui.documents.listen('annotations', (change) => {
       if (inFlight) queued.push(change);
@@ -76,7 +76,7 @@ export default function (ui) {
       if (next) {
         read.cards = next;
         read.error = undefined;
-        ui.render();
+        ui.render('workbench');
       }
     }, signal);
     ui.documents.listen('open', reload, signal);
@@ -193,7 +193,7 @@ export default function (ui) {
       const { source, topicId } = context ?? {};
       if (source?.surface === view && source.locator?.range?.detail) {
         pick(topicId, source.target);
-        ui.render();
+        ui.render('workbench');
       }
     },
     update: updateNotes,
@@ -244,17 +244,17 @@ export default function (ui) {
     actions: {
       selectItem({ id }) {
         pick(ui.topic().id, id);
-        ui.render();
+        ui.render('workbench');
       },
       closeItem() {
         pick(ui.topic().id, undefined);
-        ui.render();
+        ui.render('workbench');
       },
       async readItem({ item, topicId, refresh = false }) {
         const here = ui.topic().id, state = stateFor(here);
         const request = { item };
         state.reading = request;
-        ui.render();
+        ui.render('workbench');
         try {
           const { doc, topicId: owner } = await ui.request('POST', endpoint('read'), { id: topicId, item, mode: refresh ? 'refresh' : 'expand' });
           if (ui.topic()?.id !== here || state.selected !== item || state.tab !== 'items' || state.reading !== request) return;
@@ -272,7 +272,7 @@ export default function (ui) {
         } catch (error) { ui.fail(error); }
         finally {
           if (state.reading === request) delete state.reading;
-          ui.render();
+          ui.render('workbench');
         }
       },
       async openOriginal({ item, topicId }) {

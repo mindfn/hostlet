@@ -12,6 +12,25 @@
 const NAV_RAW = { st: {}, fwd: {}, tabs: {}, pop: [], focus: null, seq: 0, kept: {}, spLast: {}, on: {} };
 const NAV = pdlTrack(NAV_RAW, 'NAV');   /* on[容器]：和它的孩子并排打开的节点（beside） */   /* 导航也是界面状态：读过它的块在它变了时重画 */   /* kept[容器]：被切走的兄弟（从外面切换掉的栈，留着）；spLast[空间]：离开这个空间时它的页面（回来时回到这里） */
 const NAV_FOCUS = pdlKeyed('navFocus');
+const NAV_ST = pdlKeyed('navSt');
+const NAV_ST_SNAP = new Map();
+const NAV_TAB_OPEN = pdlKeyed('navTabOpen');
+const NAV_TAB_OPEN_KEYS = new Set();
+function navStJson(s) { return s ? JSON.stringify(s) : ''; }
+function navStGet(c) { NAV_ST.get(c); return NAV_RAW.st[c]; }
+function navTabOpen(r) { NAV_TAB_OPEN.get(r); return !!NAV_RAW.tabs[r]?.open; }
+function navStSync() {
+  const keys = new Set(Object.keys(NAV_RAW.st).concat(Array.from(NAV_ST_SNAP.keys())));
+  keys.forEach(function (c) {
+    const next = navStJson(NAV_RAW.st[c]);
+    if (NAV_ST_SNAP.get(c) !== next) {
+      if (next) NAV_ST_SNAP.set(c, next); else NAV_ST_SNAP.delete(c);
+      NAV_ST.touch(c);
+    }
+  });
+  Object.keys(NAV_RAW.tabs).forEach(function (r) { NAV_TAB_OPEN_KEYS.add(r); NAV_TAB_OPEN.set(r, !!NAV_RAW.tabs[r]?.open); });
+  NAV_TAB_OPEN_KEYS.forEach(function (r) { if (!Object.hasOwn(NAV_RAW.tabs, r)) NAV_TAB_OPEN.set(r, false); });
+}
 const NAV_CAP = 5;
 let DATA_VER = 0;
 const LAYER_DOM = {};    /* 层 id → 它在 DOM 里的元素（缓存，不进状态） */
@@ -33,7 +52,7 @@ function ctCoverable(k) { const n = ctNode(k); return !!(n && n.kids && n.kids.l
 function ctLevels() { const all = ctNodes(); return Object.keys(all).filter(function (k) { return ctCoverable(k) || all[k].n.pages; }); }
 
 /* ───────── 栈 ───────── */
-function navId() { NAV.seq += 1; return 'L' + NAV.seq; }
+function navId() { NAV_RAW.seq += 1; return 'L' + NAV_RAW.seq; }
 function navLayer(f, a) { return { id: navId(), f: f, a: a || {} }; }
 function navDefaultFrame(c) {
   if (ctCoverable(c)) return '@';
@@ -44,7 +63,11 @@ function navDefaultFrame(c) {
   return '@';
 }
 function navBase(c) { return navLayer(navDefaultFrame(c)); }
-function navStack(c) { if (!NAV.st[c] || !NAV.st[c].length) NAV.st[c] = [navBase(c)]; return NAV.st[c]; }
+function navStack(c) {
+  let s = navStGet(c);
+  if (!s || !s.length) { s = NAV_RAW.st[c] = [navBase(c)]; NAV_ST_SNAP.set(c, navStJson(s)); }
+  return s;
+}
 function navTop(c) { const s = navStack(c); return s[s.length - 1]; }
 function navTopRaw(c) {
   if (!c) return null;
@@ -88,6 +111,7 @@ function navParamOf(l) { return l && l.a && l.a.p != null ? l.a.p : null; }
 function navRouteRaw() { return navRouteOf(navRouteLayer(navTopRaw)); }
 function navSpaceRaw() { const c = ctSpaceC(); const top = c && navTopRaw(c); return top ? top.f : null; }
 function navFocusSync() {
+  navStSync();
   const l = navTopRaw(navFocusC(navTopRaw));
   NAV_FOCUS.set('route', navRouteOf(l));
   NAV_FOCUS.set('param', navParamOf(l));
@@ -321,7 +345,7 @@ function navFrameAt(f) { return Object.keys(NAV.st).find(function (c) { const s 
 /* ───────── 标签式容器：一组打开的项，一次显示一项；每项一栈（自己的返回 / 前进）；会话状态只存一份 ─────────
    NAV.tabs[r] = { list: [{ k, pin, preview }], open, closed, split }（组件可以在上面记自己的界面状态，比如全部标签开没开）；当前项是容器 r 自己那一栈的栈顶（从别的项里点过来 = 压栈，有返回）。 */
 function navTabs(r) { if (!NAV.tabs[r]) NAV.tabs[r] = { list: [], open: false }; return NAV.tabs[r]; }
-function navTabCur(r) { const s = NAV.st[r]; return s && s.length ? s[s.length - 1].f : null; }
+function navTabCur(r) { const s = navStGet(r); return s && s.length ? s[s.length - 1].f : null; }
 
 /* ───────── 快照 / 恢复（检查和代理用）：整个运行时状态就是一个 JSON ───────── */
 function navSnapshot() { return JSON.parse(JSON.stringify(Object.assign({ st: NAV.st, fwd: NAV.fwd, tabs: NAV.tabs, kept: NAV.kept, spLast: NAV.spLast, pop: NAV.pop, focus: navFocusC(), seq: NAV.seq }, ENGINE_PARTS.navState()))); }
