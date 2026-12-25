@@ -57,6 +57,10 @@
   .image-size[aria-pressed="true"] { max-width: none; cursor: zoom-out; }
   #stage .image-size[aria-pressed="true"] img { max-width: none; }
   #stage pre { white-space: pre-wrap; word-break: break-word; margin: 0; font: 13px/1.5 var(--font-mono); }
+  .slide-text { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+  .slide-text summary { width: fit-content; padding: 3px 8px; border-radius: 6px; font-size: 12px; color: var(--fg-muted); cursor: pointer; user-select: none; }
+  .slide-text summary:hover { background: var(--accent-soft); color: var(--fg); }
+  .slide-text[open] pre { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-raised); }
   .markdown { max-width: 72ch; margin-inline: auto; padding: 4px clamp(0px, 2vw, 12px) 12px; overflow-wrap: anywhere; line-height: 1.7; }
   .markdown :is(h1, h2, h3, h4, h5, h6) { line-height: 1.3; margin: 1.2em 0 .5em; }
   .markdown > :first-child { margin-top: 0; }
@@ -860,12 +864,29 @@ async function showPptx(content, openPresentation) {
   if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
   const deck = await open(await response.arrayBuffer());
   const canvas = document.createElement('canvas'); stage.append(canvas);
-  const notes = document.createElement('pre'); notes.style.marginTop = '8px'; stage.append(notes);
+  const details = document.createElement('details');
+  details.className = 'slide-text';
+  details.hidden = true;
+  const summary = document.createElement('summary');
+  summary.textContent = '本页文字（可选中）';
+  const notes = document.createElement('pre');
+  details.append(summary, notes);
+  stage.append(details);
+  anchorRoot = notes;
   const size = deck.slideSize;
   let page = 1, renderedPage = 0, renderedWidth = 0, dirty = false, drawing = Promise.resolve(), disposed = false;
   canvas.style.width = '100%';
   if (size.width > 0 && size.height > 0) canvas.style.aspectRatio = size.width + ' / ' + size.height;
   const report = (error) => { $('notice').textContent = '打不开：' + (error?.message || error); };
+  const onToggle = () => {
+    if (!details.open) {
+      const selection = typeof getSelection === 'function' ? getSelection() : null;
+      if (selection?.rangeCount && notes.contains(selection.anchorNode)) selection.removeAllRanges();
+    }
+    documentTools?.update();
+    if (typeof positionQuote === 'function') positionQuote();
+  };
+  details.addEventListener('toggle', onToggle);
   const draw = async () => {
     if (disposed || !canvas.isConnected) { dispose(); return; }
     const width = Math.min(1600, Math.round(stage.clientWidth * devicePixelRatio)), at = page;
@@ -882,9 +903,9 @@ async function showPptx(content, openPresentation) {
     const text = pptxSlideText(deck, at - 1);
     if (notes.textContent !== text) {
       notes.textContent = text;
+      details.hidden = !text.trim();
       documentTools?.update();
     }
-    $('notice').textContent = '画面下面是这一页的文字，可以选中';
   };
   const show = (n) => {
     page = n;
@@ -904,6 +925,8 @@ async function showPptx(content, openPresentation) {
     if (disposed) return;
     disposed = true;
     if (disposePptx === dispose) disposePptx = undefined;
+    if (anchorRoot === notes) anchorRoot = stage;
+    details.removeEventListener('toggle', onToggle);
     unsubAssets();
     resize.disconnect();
     window.removeEventListener('pagehide', onPageHide);
@@ -993,6 +1016,7 @@ if (!standalone) {
 }
 async function renderViewer({ content, open: { renderer }, ...view }) {
   mdArticleState = null;
+  anchorRoot = stage;
   $('title').textContent = view.title;
   if (renderer === 'commit') element(stage, 'pre', (await (await fetch(content)).json()).text);
   else if (renderer === 'note') element(stage, 'pre', view.text);
@@ -1161,6 +1185,16 @@ function locationLabel(locator) {
     typeof locator?.text === 'string' && locator.text && '「' + locator.text + '」',
   ].filter(Boolean).join(' · ');
 }
+function rangeContainer(node) {
+  return node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement ?? null;
+}
+function revealRange(range) {
+  let opened = false;
+  for (let el = rangeContainer(range?.startContainer)?.closest?.('details'); el; el = el.parentElement?.closest?.('details')) {
+    if (!el.open) { el.open = true; opened = true; }
+  }
+  return opened;
+}
 async function restoreLocator(locator, status = $('reference-status'), { scroll: move = true } = {}) {
   fileEditor?.read();
   const page = Number.isInteger(locator.page) && locator.page > 0 ? locator.page : undefined;
@@ -1172,11 +1206,12 @@ async function restoreLocator(locator, status = $('reference-status'), { scroll:
   const pageFound = page === undefined || matchesPage(locator);
   if (hasText && pageFound && waitForPdfLayer) await waitForPdfLayer(page ?? shownPage);
   const range = pageFound && rangeFor(pdfLayer ? pdfLayer(page ?? shownPage) : anchorRoot, locator);
+  if (range && revealRange(range)) documentTools?.update();
   activeLocator = range ? locator : null;
   highlight('work-location', range ? [range] : []);
   if (range && move) {
     const rect = range.getBoundingClientRect();
-    const scroll = range.startContainer.parentElement.closest('.pdf-scroll') ?? stage;
+    const scroll = rangeContainer(range.startContainer)?.closest('.pdf-scroll') ?? stage;
     const box = scroll.getBoundingClientRect();
     scroll.scrollBy({ top: rect.top - box.top - scroll.clientHeight / 3, left: rect.left < box.left || rect.right > box.right ? rect.left - box.left : 0 });
   }
@@ -1196,7 +1231,8 @@ let resting, lastLogged = '', commandRange;
 function selectedText() {
   if (!sourceReady || !capabilities.annotatable || fileEditor?.active) return null;
   const selection = getSelection();
-  if (!selection?.rangeCount || selection.isCollapsed || !stage.contains(selection.anchorNode) || !stage.contains(selection.focusNode)) return null;
+  const root = pdfLayer ? stage : anchorRoot;
+  if (!selection?.rangeCount || selection.isCollapsed || !root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return null;
   const range = selection.getRangeAt(0);
   if (commandRange && range.compareBoundaryPoints(Range.START_TO_START, commandRange) === 0 &&
       range.compareBoundaryPoints(Range.END_TO_END, commandRange) === 0) return null;
@@ -1212,7 +1248,7 @@ function positionQuote() {
   annotateButton.hidden = !sourceReady || documentReadOnly || !documentTools?.has('annotate');
   const rect = selectedText()?.range.getBoundingClientRect();
   const stageBox = stage.getBoundingClientRect();
-  actions.hidden = (annotateButton.hidden && quoteButton.hidden) || !rect || rect.bottom < stageBox.top || rect.top >= stageBox.bottom;
+  actions.hidden = (annotateButton.hidden && quoteButton.hidden) || !rect || (!rect.width && !rect.height) || rect.bottom < stageBox.top || rect.top >= stageBox.bottom;
   if (actions.hidden) return;
   actions.style.left = Math.max(4, Math.min(rect.left, innerWidth - actions.offsetWidth - 4)) + 'px';
   const below = rect.bottom + 5;
@@ -1286,6 +1322,7 @@ if (sourceReady) {
       if (locator.time !== undefined && media) await seek(locator.time);
       if (locator.text) {
         if (waitForPdfLayer) await waitForPdfLayer(shownPage);
+        if (revealRange(rangeFor(pdfLayer ? pdfLayer(shownPage) : anchorRoot, locator))) documentTools?.update();
         find(locator.text);
       }
     }
