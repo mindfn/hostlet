@@ -58,5 +58,6 @@ const start = () => {
     start();
   });
 };
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => host.kill(signal));
+// Windows has no signal to pass on: kill() would end the host at once, and its console hands Ctrl+C to the host as well.
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { if (process.platform !== 'win32') host.kill(signal); });
 start();

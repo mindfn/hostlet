@@ -84,18 +84,17 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     await host.stop();
     process.exit(host.problems.length ? 1 : 0);
   }
-  log('host', `hostlet is running at ${host.url} (data in ${host.home.root})`);
-  let stopping = false;
-  host.runtime._listen('host.restart', () => {
-    if (stopping) return;
-    stopping = true;
-    void host.stop().then(() => process.exit(AGAIN));
-  });
+  // One Ctrl+C arrives here several times: from the terminal, and again from bin/hostlet.js and from npm, which pass on
+  // the one they got. What follows within a second is the same request; a later one is the owner not wanting to wait.
+  let asked: number | undefined;
+  host.runtime._listen('host.restart', () => void host.stop().then(() => process.exit(asked === undefined ? AGAIN : 0)));
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
-      if (stopping) process.exit(1);
-      stopping = true;
-      void host.stop().then(() => process.exit(0));
+      if (asked === undefined) {
+        void host.stop().then(() => process.exit(0));
+        asked = performance.now();
+      } else if (performance.now() - asked > 1000) process.exit(1);
     });
   }
+  log('host', `hostlet is running at ${host.url} (data in ${host.home.root})`);
 }

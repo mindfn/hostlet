@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { openHome } from '../src/core/home.ts';
 import { startHost } from '../src/main.ts';
@@ -11,6 +13,7 @@ import { sampleStore } from '../src/plugins/ops/samples.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
 const main = fileURLToPath(new URL('../src/main.ts', import.meta.url));
+const launcher = fileURLToPath(new URL('../bin/hostlet.js', import.meta.url));
 
 function directMain(args: string[], home: string) {
   return spawnSync(process.execPath, ['--conditions=source', main, ...args], {
@@ -157,4 +160,43 @@ test('built-in ops observations store waits for a short SQLite write lock instea
   } finally {
     store.close();
   }
+});
+
+test('one Ctrl+C lets the host finish stopping however often it is passed on; a later one ends it at once', { skip: process.platform === 'win32' }, async () => {
+  const press = async (again: boolean) => {
+    const home = testDirectory('startup-ctrl-c-');
+    const dir = join(home, 'plugins', 'slow-stop');
+    const stopped = join(home, 'stopped');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: slow-stop\nversion: 1.0.0\nname: Slow stop\ndescription: Takes a while to stop.\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'slow-stop', version: '1.0.0', type: 'module', main: 'index.js' }));
+    writeFileSync(join(dir, 'index.js'), `import { writeFileSync } from 'node:fs';
+      export default { name: 'slow-stop', start(ctx) {
+        ctx.effect(() => new Promise((done) => setTimeout(done, 3000)).then(() => writeFileSync(${JSON.stringify(stopped)}, '')));
+      } };`);
+    writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed: [
+      { id: 'slow-stop', version: '1.0.0', source: { kind: 'local-directory', path: dir }, installedAt: 1, updatedAt: 1 }] }));
+    // Its own process group stands for the terminal's foreground: Ctrl+C signals all of it.
+    const child = spawn(process.execPath, [launcher, '--home', home], {
+      detached: true, stdio: ['ignore', 'pipe', 'inherit'],
+      env: { ...process.env, HOSTLET_HOST: '127.0.0.1', HOSTLET_PORT: '0', HOSTLET_LISTEN: '', HOSTLET_TOPICS_DIR: '', HOSTLET_LOG: '' },
+    });
+    const ended = once(child, 'exit');
+    try {
+      let output = '';
+      for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) if (/is running at/.test(output += chunk)) break;
+      child.stdout.resume();
+      process.kill(-child.pid!, 'SIGINT');
+      await sleep(100);
+      child.kill('SIGINT'); // npm start and npx pass on the one they got
+      if (again) { await sleep(1200); process.kill(-child.pid!, 'SIGINT'); }
+      const [code] = await ended;
+      return { code, finished: existsSync(stopped) };
+    } finally {
+      try { process.kill(-child.pid!, 'SIGKILL'); } catch {}
+    }
+  };
+  const [single, twice] = await Promise.all([press(false), press(true)]);
+  assert.deepEqual(single, { code: 0, finished: true });
+  assert.deepEqual(twice, { code: 1, finished: false });
 });
