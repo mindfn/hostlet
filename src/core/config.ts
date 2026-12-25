@@ -558,10 +558,13 @@ export function configPlugin(home: Home): Plugin {
       }));
 
       const hasScope = (scope: string) => groups.has(scope);
-      // A declared settings file edited by hand is announced; reads always come from the file itself.
+      // A declared settings file edited by hand is announced; reads always come from the file itself. What was announced
+      // is the content to compare the next edit with, so an edit back to what the host last wrote is announced too.
       watcher = watch(home.root, (_event, name) => {
-        if (name !== 'settings.json' || !hasScope('settings')) return;
-        if (!existsSync(settingsFile) || readFileSync(settingsFile, 'utf8') === lastWrite.get(settingsFile)) return;
+        if (name !== 'settings.json' || !hasScope('settings') || !existsSync(settingsFile)) return;
+        const text = readFileSync(settingsFile, 'utf8');
+        if (text === lastWrite.get(settingsFile)) return;
+        lastWrite.set(settingsFile, text);
         log('config', `${name} changed on disk`);
         ctx.runtime.emit('config.changed', { scope: 'settings' });
       });

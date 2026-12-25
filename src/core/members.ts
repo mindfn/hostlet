@@ -257,10 +257,14 @@ export function membersPlugin(home: Home): Plugin {
     ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{ key: 'owner.name', kind: 'string', default: '用户', managedBy: 'members.owner_set', label: { default: '你的名字', translations: { zh: '你的名字', en: 'Your name' } }, description: { default: '你的名字。成员在主题里看到的就是它。在「成员」页里改。', translations: { zh: '你的名字。成员在主题里看到的就是它。在「成员」页里改。', en: 'Your display name shown to members in topics. Edit on the Members page.' } } }] }));
     ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{ key: 'owner.handle', kind: 'string', default: 'me', managedBy: 'members.owner_set', label: { default: '你的 @ 名', translations: { zh: '你的 @ 名', en: 'Your handle' } }, description: { default: '你的 @ 名。成员在回复里行首写 @它 就是找你，你会在收件箱里看到。在「成员」页里改。', translations: { zh: '你的 @ 名。成员在回复里行首写 @它 就是找你，你会在收件箱里看到。在「成员」页里改。', en: 'Your @ handle. Members start a line with @handle to reach you in the inbox. Edit on the Members page.' } } }] }));
     const clean = (handle: string) => handle.trim().replace(/^@/, '').replace(/\s+/g, '-').toLowerCase();
-    const owner = (): Owner => ({
+    /* Every audience check asks for the owner, and a config read parses the settings file: kept until a setting or the
+       picture changes, and read again when next asked for (not on the event, when a hand edit may be half written). */
+    let ownerNow: Owner | undefined;
+    ctx.on('config.changed', ({ scope }) => { if (scope === 'settings') ownerNow = undefined; });
+    const owner = (): Owner => ownerNow ??= {
       name: config.get<string>('settings', 'owner.name'), handle: config.get<string>('settings', 'owner.handle'),
       ...(picture && { avatarPath: '/api/owner/avatar/' + picture.file }),
-    });
+    };
     const people = (): Member[] => [{ id: OWNER_ID, kind: 'person', ...owner(), adapter: '', options: {}, enabled: true }];
     const get = (id: string): MemberProfile | undefined => plugins.get(id)?.profile.member ?? find(id)?.member ?? people().find((m) => m.id === id);
     const resolve = (reference: string): MemberProfile | undefined => {
@@ -408,6 +412,7 @@ export function membersPlugin(home: Home): Plugin {
           if (input.avatarPng === null) removePathSync(ownerAvatarFile, { force: true });
           else writeJson(ownerAvatarFile, input.avatarPng);
           picture = next;
+          ownerNow = undefined;
         }
         if (name !== current.name) config.set('settings', 'owner.name', name);
         if (handle !== current.handle) config.set('settings', 'owner.handle', handle);

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { testHost } from './helpers.ts';
+import { testHost, until } from './helpers.ts';
 
 const black = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
 const white = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==';
@@ -26,6 +28,28 @@ test('owner photos can be replaced and cleared, and old profile edits keep the s
   assert.deepEqual(await (await fetch(t.host.url + '/api/owner')).json(), second);
   assert.deepEqual(await (await save({ ...identity, avatarPng: null })).json(), identity);
   assert.equal((await fetch(t.host.url + second.avatarPath)).status, 404);
+  await t.close();
+});
+
+test('the owner is read from memory and follows every change to the settings, made here or by hand', async () => {
+  const t = await testHost();
+  const file = join(t.home, 'settings.json');
+  const named = (name: string) => JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'owner.name': name });
+  t.members.setOwner({ name: 'Ada', handle: 'ada' });
+  const names = () => [t.members.owner().name, t.members.get('owner')?.name, t.members.people()[0]!.name];
+  assert.deepEqual(names(), ['Ada', 'Ada', 'Ada'], 'a new name is there at once');
+  const written = readFileSync(file, 'utf8');
+
+  writeFileSync(file, named('Bea'));
+  assert.deepEqual(names(), ['Ada', 'Ada', 'Ada'], 'asking for the owner does not read the settings file');
+  await until(() => t.members.owner().name === 'Bea', 'the edit by hand to be noticed');
+  assert.deepEqual(names(), ['Bea', 'Bea', 'Bea']);
+
+  writeFileSync(file, written);
+  await until(() => t.members.owner().name === 'Ada', 'an edit back to what the host last wrote to be noticed');
+  t.config.set('settings', 'owner.name', 'Cleo');
+  assert.deepEqual(names(), ['Cleo', 'Cleo', 'Cleo']);
+  assert.equal(t.members.owner().handle, 'ada');
   await t.close();
 });
 
