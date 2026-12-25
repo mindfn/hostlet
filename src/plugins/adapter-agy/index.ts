@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
   acpAdapter, acpClientPlugin, createClientSetup, homebrewUpgrade, isUpdateAvailable, parseSemver, shellCommand,
@@ -9,7 +9,7 @@ import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
-import { openAgyWithMcpRecovery } from './mcp-recovery.ts';
+import { openAgyWithMcpRecovery, takeAgyMcpStartupRetry } from './mcp-recovery.ts';
 import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
 import { agySessionFailure, agyStartupFailure, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
@@ -21,6 +21,25 @@ const AGY_CLEAN_AUTH_ENV = {
 };
 
 const AGY_RELEASES_URL = 'https://antigravity.google/api/releases.json';
+const AGY_MCP_LOG_TAIL_CHARS = 4_000;
+
+function readAgyMcpLogTail(path: string | undefined): string | undefined {
+  if (!path) return;
+  try {
+    const lines = readFileSync(path, 'utf8')
+      .split(/\r?\n/)
+      .filter((line) => /mcp|initialize|tools\/list/i.test(line))
+      .slice(-24)
+      .join(' | ')
+      .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+      .replace(/(?:authorization|api[_-]?key|access[_-]?token|id[_-]?token|cookie)[=:]\s*\S+/gi, '[redacted]')
+      .replace(/([?&](?:token|key|api_key|access_token|id_token)=)[^&\s]+/gi, '$1[redacted]');
+    if (!lines) return;
+    return lines.slice(-AGY_MCP_LOG_TAIL_CHARS);
+  } catch {
+    return;
+  }
+}
 
 /** What `agy update` installs: the CLI entry of Antigravity's release feed. */
 async function agyLatestRelease({ currentVersion, signal }: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined> {
@@ -124,6 +143,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
   const adapter = {
     ...acpAdapter(sdk, client),
     open(ctx: sdk.InstanceContext) {
+      const mcpRetry = { reopened: false };
       return openAgyWithMcpRecovery(ctx, () => {
         let privateLog: string | undefined;
         let cachedMcpReadyFailure: string | undefined;
@@ -155,23 +175,20 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
         });
         return {
           instance: withAgyMcpLoading(attempt, home.storage.temporary, {
-            onReadyTimeout: ({ pending, cachedPending }) => {
+            onReadyTimeout: ({ cachedPending }) => {
               cachedMcpReadyFailure = cachedPending.length
                 ? `agy MCP 握手未在首条提示前完成：${cachedPending.join(', ')}`
                 : undefined;
-              if (cachedPending.length) {
-                ctx.log(
-                  `agy MCP startup retry candidate: topic=${ctx.topicId}; pending=${pending.join(', ')}; `
-                  + `cached=${cachedPending.join(', ')}; acpLog=${privateLog ?? '(unavailable)'}`,
-                );
-              }
+              if (!cachedPending.length) return;
+              const tail = readAgyMcpLogTail(privateLog);
+              return `acpLogTail=${tail ?? '(unavailable)'}`;
             },
           }).open(ctx),
           startupFailure: (input) => {
             const mcp = cachedMcpReadyFailure;
             cachedMcpReadyFailure = undefined;
             const terminal = privateLog && agyStartupFailure(privateLog, { checkExperiments: input.mcpServers.length > 0 });
-            return terminal ?? mcp;
+            return takeAgyMcpStartupRetry(mcpRetry, terminal, mcp);
           },
         };
       });

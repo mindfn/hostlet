@@ -9,6 +9,18 @@ interface AgyAttempt {
   startupFailure(input: StartInput): string | undefined;
 }
 
+/** Let a cached MCP startup failure reopen once, while terminal model failures keep their normal retry policy. */
+export function takeAgyMcpStartupRetry(
+  state: { reopened: boolean },
+  terminalFailure: string | undefined,
+  mcpFailure: string | undefined,
+): string | undefined {
+  if (terminalFailure) return terminalFailure;
+  if (!mcpFailure || state.reopened) return;
+  state.reopened = true;
+  return mcpFailure;
+}
+
 export function openAgyWithMcpRecovery(
   ctx: InstanceContext,
   open: () => AgyAttempt,

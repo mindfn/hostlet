@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { Adapter, Instance, InstanceContext, InstanceEvent, Member } from 'hostlet/sdk';
 import { OWNER_ID, TurnFailureError } from 'hostlet/sdk';
 import {
-  AGY_STARTUP_RETRY_DELAYS_MS, openAgyWithMcpRecovery,
+  AGY_STARTUP_RETRY_DELAYS_MS, openAgyWithMcpRecovery, takeAgyMcpStartupRetry,
 } from '../src/plugins/adapter-agy/mcp-recovery.ts';
 import {
   AGY_INLINE_MEDIA_BUDGET_ERROR, agyExperimentsFailure, agyModelsFailure, agySessionFailure,
@@ -185,6 +185,21 @@ test('openAgyWithMcpRecovery retries with spaced backoff, reports final error, a
   await starting;
   assert.ok(Date.now() - t0 < 2000, 'stop() must abort backoff wait immediately');
   assert.equal(abortAttempts, 1);
+});
+
+test('takeAgyMcpStartupRetry reopens cached MCP once, lets a second hang through, and preserves model failures', () => {
+  const cached = { reopened: false };
+  assert.equal(takeAgyMcpStartupRetry(cached, undefined, 'cached MCP pending'), 'cached MCP pending');
+  assert.equal(cached.reopened, true);
+  assert.equal(takeAgyMcpStartupRetry(cached, undefined, 'cached MCP pending'), undefined);
+
+  const cold = { reopened: false };
+  assert.equal(takeAgyMcpStartupRetry(cold, undefined, undefined), undefined);
+  assert.equal(cold.reopened, false);
+
+  const model = { reopened: false };
+  assert.equal(takeAgyMcpStartupRetry(model, 'model catalog unavailable', 'cached MCP pending'), 'model catalog unavailable');
+  assert.equal(model.reopened, false);
 });
 
 test('agy retries startup failures across bounded attempts and preserves the same session on exhaustion', async () => {
