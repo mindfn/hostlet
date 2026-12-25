@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -253,7 +253,7 @@ test('a settled attempt retains the executing client when the member seals and r
   await reopened.close();
 });
 
-test('usage batches cooperate, hold one snapshot and omit diagnostics while fresh usage rereads current bills', async (test) => {
+test('usage batches hold one snapshot and omit diagnostics while fresh usage rereads current bills', async (test) => {
   const t = await testHost();
   test.after(() => t.close());
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -281,10 +281,7 @@ test('usage batches cooperate, hold one snapshot and omit diagnostics while fres
 
   db.prepare(`UPDATE a2a_turns SET usage = '{"inputTokens":2}' WHERE ended_at = ?`).run(at);
   insert.run('bill-514', topic.id, member.id, 'reply-514', at - 1, at, 'session-514', trace, JSON.stringify({ inputTokens: 1, model: 'fallback-model' }));
-  let progressed = false;
-  setImmediate(() => { progressed = true; });
   const second = await batches.next();
-  assert.equal(progressed, true);
   assert.equal(second.done, false);
   const rows = [...firstBatch, ...second.value!];
   while (true) {
@@ -306,4 +303,93 @@ test('usage batches cooperate, hold one snapshot and omit diagnostics while fres
   const diagnostic = settled.find((row) => row.id === 'bill-1');
   assert.equal(diagnostic?.failure, 'session');
   assert.equal(diagnostic?.modelMismatch, 'configured-model');
+});
+
+test('usage batches give way to other work by the time they and their reader hold, not after every batch', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'Slices' });
+  const { db, tx } = t.host.runtime.get('store');
+  const at = Date.now();
+  const insert = db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at)
+    VALUES (?, ?, 'ann', 'completed', 'host', ?, ?, ?)`);
+  tx(() => { for (let index = 0; index < 128 * 5; index++) insert.run('bill-' + index, topic.id, 'reply-' + index, at - 1, at); });
+
+  // Reading a batch takes 3 ms by this clock, and every pass of the event loop spends 15 ms on something else.
+  let clock = 0, passes = 0, busy = true;
+  const pass = () => { if (busy) { passes++; clock += 15; setImmediate(pass); } };
+  test.mock.method(performance, 'now', () => clock);
+  test.after(() => { busy = false; });
+  const seen: number[] = [];
+  setImmediate(pass);
+  for await (const batch of t.a2a.usageBatches(at, at + 1)) {
+    assert.equal(batch.length, 128);
+    seen.push(passes);
+    clock += 3;
+  }
+  busy = false;
+  const [, , third, fourth, fifth] = seen;
+  assert.deepEqual(seen.slice(0, 3), [seen[0], seen[0], seen[0]], 'three batches fit in one slice');
+  assert.ok(fourth! > third!, 'then other work gets its turn');
+  assert.equal(fifth, fourth, 'and what that work took is not counted against the next slice');
+});
+
+test('the usage panel reads again when its question changes, not when another topic asks the same one', async (test) => {
+  const source = readFileSync(new URL('../src/plugins/ops/console/view.mjs', import.meta.url), 'utf8');
+  const usageView = new Function(source.split('export default function')[0] + '\nreturn usageView;')();
+  const reads: string[] = [], answers: { resolve(data: unknown): void; reject(error: Error): void }[] = [];
+  const filters: Record<string, { conds: { type: string; id: string }[]; q: string }> = {};
+  const stop = new AbortController();
+  test.after(() => stop.abort());
+  let shown: { topicId: string; tab: string; key: string } | null = null;
+  const view = usageView({
+    key: (name: string) => name, vm: () => shown, signal: stop.signal, render() {}, lang: () => 'en', t: (name: string) => name,
+    identity: () => undefined, topicById: () => undefined,
+    search: { value: (key: string) => filters[key] ??= { conds: [], q: '' }, clear: (key: string) => { filters[key] = { conds: [], q: '' }; }, pick() {} },
+    request: (_method: string, path: string) => {
+      reads.push(new URL(path, 'http://host').search);
+      return new Promise((resolve, reject) => answers.push({ resolve, reject }));
+    },
+  });
+  const show = (topicId: string | null, tab = 'usage') => { shown = topicId === null ? null : { topicId, tab, key: topicId }; view.update(); };
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  const summary = () => { const { loading, error, empty } = view.models.summary(); return { loading, error, empty }; };
+  const report = { groups: [], choices: {}, range: { from: '2026-12-01', to: '2026-12-07', timeZone: 'UTC' } };
+  const ready = { loading: false, error: '', empty: true };
+
+  show('one');
+  show('two');
+  assert.equal(reads.length, 1, 'the read under way answers the next topic too');
+  assert.equal(summary().loading, true);
+  answers[0]!.resolve(report);
+  await settled();
+  assert.deepEqual(summary(), ready);
+  show('three');
+  assert.equal(reads.length, 1);
+  assert.deepEqual(summary(), ready, 'the report stays on screen');
+
+  filters.topicFilters!.conds.push({ type: 'topic', id: 'topic' });
+  view.actions.filters();
+  show('four');
+  assert.deepEqual(reads.slice(1).map((search) => new URLSearchParams(search).get('scopeTopicId')), ['three', 'four'], 'a report on the topic follows it');
+  answers[1]!.resolve(report);
+  await settled();
+  assert.equal(summary().loading, true, 'the previous topic does not answer for this one');
+  answers[2]!.reject(new Error('offline'));
+  await settled();
+  assert.equal(summary().error, 'offline');
+
+  filters.topicFilters!.conds.length = 0;
+  view.actions.filters();
+  answers[3]!.reject(new Error('offline'));
+  await settled();
+  show('five');
+  assert.equal(reads.length, 5, 'a failed read is tried again');
+  answers[4]!.resolve(report);
+  await settled();
+  view.actions.reload();
+  assert.equal(reads.length, 6);
+  show(null);
+  show('five');
+  assert.equal(reads.length, 7, 'opening the panel always reads');
 });

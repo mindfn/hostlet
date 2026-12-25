@@ -1276,6 +1276,7 @@ test('annotation subscriptions follow source and topic lifecycle by their origin
   const late = await entry.invoke('works.observe', {
     ...anchor, id: topic.id, event: 'annotate', payload: { body: 'Observed before the rename' },
   }) as WorkOp;
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(parent.id, `${mention('reviewer')} rename while working\n!ask`);
   await until(() => t.a2a.live(parent.id)[0]?.dispatchedAt !== undefined, 'the first artifact snapshot');
   renameSync(join(parent.dir, 'artifacts', 'before.md'), join(parent.dir, 'artifacts', 'after.md'));
@@ -1450,6 +1451,7 @@ test('CLI file changes use turn boundaries, keep explicit writes and leave overl
   mkdirSync(path('.hidden'));
   writeFileSync(external, 'Outside the topic files directory');
   symlinkSync(external, path('elsewhere.txt'));
+  t.config.set('settings', 'a2a.autoAllow', false);
   const open = async (handle: string, id: string) => {
     t.say(topic.id, `${mention(handle)} edit files\n!ask`);
     /* The opening file snapshot is part of the first turn's input assembly: once the turn is actually
@@ -1526,6 +1528,7 @@ test('resource.changed reports registration, writes, removal, cleanup and a rena
   const report = await entry.invoke('host.storage', {}) as { topics: { id: string; categories: { file: { revision: string } } }[] };
   const revision = report.topics.find((row) => row.id === topic.id)!.categories.file.revision;
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(topic.id, `${mention('ann')} edit files\n!ask`);
   await until(() => t.a2a.live(topic.id)[0]?.dispatchedAt !== undefined, 'the host to take the opening file snapshot');
   const cleanJob = await entry.invoke('host.storage_clean', { topics: [{ topicId: topic.id, category: 'file', revision }] }) as { id: string };

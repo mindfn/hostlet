@@ -125,15 +125,16 @@ export interface PlanViewLike {
   trail: PlanStepLike[];
 }
 
-function buildModelTimeline(ctx: Ctx, from: number, until: number): Map<string, { at: number; model: string }[]> {
+async function buildModelTimeline(ctx: Ctx, from: number, until: number): Promise<Map<string, { at: number; model: string }[]>> {
   const a2a = ctx.get('a2a');
   const byMember = new Map<string, { at: number; model: string }[]>();
-  for (const turn of a2a.settledUsage(Math.max(0, from), until)) {
-    const model = turn.model ?? null;
-    if (!model) continue;
-    let list = byMember.get(turn.memberId);
-    if (!list) { list = []; byMember.set(turn.memberId, list); }
-    list.push({ at: turn.endedAt, model });
+  for await (const batch of a2a.usageBatches(Math.max(0, from), until)) {
+    for (const { memberId, model, endedAt } of batch) {
+      if (!model) continue;
+      let list = byMember.get(memberId);
+      if (!list) { list = []; byMember.set(memberId, list); }
+      list.push({ at: endedAt, model });
+    }
   }
   for (const list of byMember.values()) list.sort((a, b) => a.at - b.at);
   return byMember;
@@ -168,7 +169,7 @@ async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observa
   }
   if (maxAt === 0) return [];
 
-  const timeline = buildModelTimeline(ctx, Math.max(0, Math.min(minAt, since) - RECENT_MODEL_MS), maxAt + 1);
+  const timeline = await buildModelTimeline(ctx, Math.max(0, Math.min(minAt, since) - RECENT_MODEL_MS), maxAt + 1);
   const out: Observation[] = [];
 
   for (const plan of list) {

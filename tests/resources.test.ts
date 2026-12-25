@@ -462,6 +462,7 @@ test('archived claims keep their original addresses while a replacement reposito
     assert.deepEqual(t.topics.refsOf(topicId).map((item) => item.path), [working]);
   }
   assert.equal((await content(outside.id, id)).status, 404);
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(source.id, `${mention('ann')} change the current repository\n!ask`);
   await until(() => t.a2a.live(source.id).some((turn) => turn.dispatchedAt !== undefined), 'opening the turn in the replacement repository');
   writeFileSync(join(working, 'report.txt'), 'new content\n');
@@ -513,6 +514,7 @@ test('reordering and moving a reference keep its file, preview and commit claim 
   assert.equal(parseResource(unreferenced.resource)?.kind, 'work');
 
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(topic.id, `${mention('ann')} commit a change\n!ask`);
   await until(() => t.a2a.live(topic.id).some((turn) => turn.dispatchedAt !== undefined), 'opening repository snapshot');
   writeFileSync(join(project, 'report.html'), '<p>Revised</p>');

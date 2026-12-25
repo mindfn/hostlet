@@ -204,6 +204,7 @@ test('an explicit pin and write during a pending capture are never overwritten b
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, 'seed.txt'), 'seed');
 
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(topic.id, `${mention('ann')} edit files\n!ask`);
   await until(() => t.a2a.live(topic.id).some((turn) => turn.memberId === ann.id && turn.dispatchedAt !== undefined), 'the opening baseline');
   writeFileSync(join(folder, 'cli.txt'), 'written by the CLI');
@@ -403,6 +404,7 @@ test('async git checkpoints and commit claims work across loose, packed-refs, de
   const entry = t.host.runtime.get('entry');
 
   // Start turns in both topics concurrently; both should checkpoint cleanly without blocking or failing on unborn repo.
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(topicA.id, `${mention('ann')} commit across repos\n!ask`);
   t.say(topicB.id, `${mention('bob')} share main repo\n!ask`);
   await until(() =>
