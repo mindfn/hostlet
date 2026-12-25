@@ -27,7 +27,9 @@ const EXIT_DRAIN_MAX_MS = 1500;
 
 // Scan only on shutdown, in the watchdog. A process can leave the group but still carry the
 // spawn ID. Ancestry also finds descendants launched with a clean environment. Match their start
-// times before reusing PID hints after the TERM grace period.
+// times before reusing PID hints after the TERM grace period. On macOS, exclude apps started via
+// `open` / LaunchServices (identified by a distinct XPC_SERVICE_NAME or __CFBundleIdentifier) and
+// their descendant subtrees even when they inherited HOSTLET_SPAWN_ID.
 const POSIX_SWEEP = String.raw`
   export PATH=/usr/bin:/bin LC_ALL=C
   seen=
@@ -42,8 +44,27 @@ const POSIX_SWEEP = String.raw`
   }
   sweep() {
     targets=$(
-      { snapshot; printf '%s\n' "$seen"; } | awk -v root="$$" '
-        BEGIN { marker = ENVIRON["HOSTLET_SPAWN_ID"] }
+      { snapshot; printf '%s\n' "$seen"; } | HOSTLET_SELF_XPC="$XPC_SERVICE_NAME" awk -v root="$$" '
+        BEGIN {
+          marker = ENVIRON["HOSTLET_SPAWN_ID"];
+          self_xpc = ENVIRON["HOSTLET_SELF_XPC"];
+          self_bundle = ENVIRON["__CFBundleIdentifier"];
+        }
+        function value(name,  rest, found) {
+          rest = $0;
+          while (match(rest, "[[:blank:]]" name "=[^[:blank:]]*")) {
+            found = substr(rest, RSTART + length(name) + 2, RLENGTH - length(name) - 2);
+            rest = substr(rest, RSTART + RLENGTH);
+          }
+          return found;
+        }
+        # macOS open passes our environment on, but gives the app its own launchd job name and bundle ID.
+        # The bundle ID also reaches what the app starts through a system shell, which resets the job name to 0.
+        function opened(  job, bundle) {
+          job = value("XPC_SERVICE_NAME");
+          bundle = value("__CFBundleIdentifier");
+          return (job != "" && job != "0" && job != self_xpc) || (bundle != "" && bundle != self_bundle);
+        }
         /^\/proc\/[0-9]+\/environ:/ {
           split($0, path, "/");
           owner[path[3]] = substr($0, index($0, "=") + 1);
@@ -59,16 +80,33 @@ const POSIX_SWEEP = String.raw`
             env = substr($0, RSTART, RLENGTH);
             sub(/^[[:blank:]]HOSTLET_SPAWN_ID=/, "", env);
             sub(/[[:blank:]]$/, "", env);
-            if (length(env) == 36) owner[pid] = env;
+            if (length(env) == 36) {
+              if (env == marker && group[pid] != root && opened()) {
+                external[pid] = 1;
+                ext_queue[++ext_tail] = pid;
+              } else {
+                owner[pid] = env;
+              }
+            }
           }
         }
         function add(pid) {
-          if (!(pid in tree)) {
+          if (!(pid in external) && !(pid in tree)) {
             tree[pid] = 1;
             queue[++tail] = pid;
           }
         }
         END {
+          for (i = 1; i <= ext_tail; i++) {
+            count = split(children[ext_queue[i]], descendants, " ");
+            for (j = 1; j <= count; j++) {
+              pid = descendants[j];
+              if (group[pid] != root && !(pid in external)) {
+                external[pid] = 1;
+                ext_queue[++ext_tail] = pid;
+              }
+            }
+          }
           # Leave nested managed groups to their own watchdog when their host loses fd 3.
           for (pid in group) {
             if (group[pid] != root && owner[pid] != "" && owner[pid] != marker) nested[group[pid]] = 1;
