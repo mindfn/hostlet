@@ -14,6 +14,7 @@ type T = Awaited<ReturnType<typeof testHost>>;
 /* Turn boundaries scan a topic's artifacts asynchronously: the opening baseline belongs to no turn,
    the closing capture writes the journal once and invalidates the artifacts root once. */
 async function cliTurn(t: T, topicId: string, memberId: string, handle: string, act: () => void | Promise<void>) {
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.say(topicId, `${mention(handle)} edit files\n!ask`);
   await until(() => t.a2a.live(topicId).some((turn) => turn.memberId === memberId && turn.dispatchedAt !== undefined),
     `${handle}'s turn to be dispatched with its opening baseline`);
