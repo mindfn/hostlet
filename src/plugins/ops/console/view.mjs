@@ -91,10 +91,12 @@ return function (ui) {
       }
       const next = context?.tab === 'usage' ? context : null;
       if (next?.key === active?.key) return;
+      const opened = !active;
       active = next;
-      result = undefined;
-      if (active) read(true);
-      else request++;
+      if (!active) { request++; return; }
+      if (opened) result = undefined;
+      /* Another topic asking for the same report keeps the one on screen, or the read already under way. */
+      read(opened || Boolean(error));
     },
     changes: {
       group(event) {

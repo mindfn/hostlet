@@ -12,6 +12,7 @@ import { createMessageSearch, searchLine, type SearchMessages } from './message-
 import { array, object } from './ops.ts';
 import { dialogueParts, normalizeSteps, stepSummary } from './parts.ts';
 import type { StepSummary } from './parts.ts';
+import { ensureIndex } from './store.ts';
 import { requireTopic } from './topics.ts';
 import { messageSchema } from './types.ts';
 import type { Message, MessageStatus, Part, Sender } from './types.ts';
@@ -543,14 +544,8 @@ export const messagesPlugin: Plugin = {
       || READ_INDEXES.some((name) => !readIndexesHave.includes(name))
       || PART_TRIGGERS.some((name) => !triggersHave.includes(name))
       || READ_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
-    const normalizeSql = (sql: string) => sql.replace(/\s+/g, ' ').trim();
-    const ensureIndex = (name: string, ddl: string) => {
-      const current = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(name) as { sql: string | null } | undefined;
-      if (current?.sql && normalizeSql(current.sql) === normalizeSql(ddl)) return;
-      store.tx(() => db.exec(`DROP INDEX IF EXISTS ${name}; ${ddl}`));
-    };
-    ensureIndex('messages_topic_seq', TOPIC_SEQ_INDEX_SQL);
-    ensureIndex('messages_topic_root_seq', TOPIC_ROOT_SEQ_INDEX_SQL);
+    ensureIndex(store, TOPIC_SEQ_INDEX_SQL);
+    ensureIndex(store, TOPIC_ROOT_SEQ_INDEX_SQL);
     db.exec(`CREATE INDEX IF NOT EXISTS messages_topic_repliers
       ON messages (topic_id, (${HAS_CONTENT}), from_id, seq)
       WHERE from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL`);

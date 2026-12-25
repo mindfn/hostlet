@@ -10,6 +10,7 @@ import type { StopScope } from './instances.ts';
 import { OWNER_ID } from './members.ts';
 import { messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
 import { addStepSummary, dialogueParts, foldEvent, isStepPart, stepSummary, textOf } from './parts.ts';
+import { ensureIndex } from './store.ts';
 import { turnClientsSchema } from './turn-clients.ts';
 import { appendTurnTrace, readTurnTrace, startTurnTrace, writeTurnTrace } from './turn-traces.ts';
 import { TurnFailureError } from './types.ts';
@@ -20,6 +21,9 @@ import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage, turnInputParts, turnSessionParts,
 } from './a2a-types.ts';
+
+/** How long reading usage may hold the event loop before giving way. */
+const BATCH_SLICE_MS = 8;
 
 function paragraphEnd(text: string, from: number): number {
   let end = text.lastIndexOf('\n');
@@ -65,15 +69,18 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       reply_id TEXT NOT NULL, usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
       started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
     );
-    CREATE INDEX IF NOT EXISTS a2a_turns_topic ON a2a_turns (topic_id, started_at);
-    CREATE INDEX IF NOT EXISTS a2a_turns_ended ON a2a_turns (ended_at) WHERE ended_at IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS a2a_turns_bills ON a2a_turns (ended_at, id, topic_id, member_id, session_id, model, usage) WHERE ended_at IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_session ON a2a_turns (topic_id, member_id, session_id, started_at, ended_at);
-    CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_latest ON a2a_turns (topic_id, member_id, started_at);
-    CREATE INDEX IF NOT EXISTS a2a_turns_topic_member_usage ON a2a_turns (topic_id, member_id, session_id, started_at) WHERE usage IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS a2a_turns_topic_replies ON a2a_turns (topic_id, reply_id, id);
+    DROP INDEX IF EXISTS a2a_turns_ended;
     ${turnClientsSchema}
   `);
+  for (const ddl of [
+    'CREATE INDEX a2a_turns_topic ON a2a_turns (topic_id, started_at)',
+    'CREATE INDEX a2a_turns_bills ON a2a_turns (ended_at, id, topic_id, member_id, session_id, model, usage) WHERE ended_at IS NOT NULL',
+    'CREATE INDEX a2a_turns_topic_member_session ON a2a_turns (topic_id, member_id, session_id, started_at, ended_at)',
+    'CREATE INDEX a2a_turns_topic_member_latest ON a2a_turns (topic_id, member_id, started_at)',
+    'CREATE INDEX a2a_turns_topic_member_usage ON a2a_turns (topic_id, member_id, session_id, started_at) WHERE usage IS NOT NULL',
+    'CREATE INDEX a2a_turns_topic_replies ON a2a_turns (topic_id, reply_id, started_at, id)',
+    'CREATE INDEX a2a_turns_member_latest ON a2a_turns (member_id, started_at)',
+  ]) ensureIndex(store, ddl);
   const key = pairKey;
   const saveTurnModel = db.prepare('UPDATE a2a_turns SET model = ? WHERE id = ?');
   const saveTurnClient = db.prepare('INSERT INTO a2a_turn_clients (turn_id, client) VALUES (?, ?)');
@@ -130,20 +137,30 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     sessionId: row.session_id as string | null, model: (row.model as string | null) ?? null,
     endedAt: row.ended_at as number, usage: readUsage(row), client: row.client as string | null,
   });
-  // The most recent attempt for each input wins, including after an in-place retry or a manual read-now.
-  const inputAttempts = db.prepare(`SELECT status, reply_id, json_extract(trace, '$.delivered') AS inputs, json_extract(trace, '$.deferred') AS postponed
-    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' ORDER BY rowid DESC`);
-  const failedInputs = (topicId: string, memberId: string, ids: Set<string>) => {
+  const memberAttempts = db.prepare(`SELECT id, status, reply_id, error, started_at, ended_at, session_id,
+    json_extract(trace, '$.delivered') AS inputs, json_extract(trace, '$.deferred') AS postponed
+    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' ORDER BY started_at DESC, rowid DESC`);
+  /** For each input, the last attempt this member was handed it in, and whether that attempt put it off. A member's
+   * attempts in a topic never overlap, so one that ended before the oldest input was published ends the search. */
+  const lastAttempts = (topicId: string, memberId: string, ids: Iterable<string>) => {
+    const found = new Map<string, { row: Row; postponed: boolean }>(), wanted = new Set(ids);
+    if (!wanted.size) return found;
+    const list = (raw: unknown) => JSON.parse((raw as string | null) ?? '[]') as string[];
+    const oldest = Math.min(...[...wanted].map((id) => messages.stored(id, { includeDeleted: true })?.createdAt ?? -Infinity));
+    for (const row of memberAttempts.iterate(topicId, memberId) as Iterable<Row>) {
+      if (row.ended_at !== null && (row.ended_at as number) < oldest) break;
+      const postponed = list(row.postponed);
+      for (const id of list(row.inputs)) if (wanted.delete(id)) found.set(id, { row, postponed: postponed.includes(id) });
+      if (!wanted.size) break;
+    }
+    return found;
+  };
+  const failedInputs = (topicId: string, memberId: string, ids: ReadonlySet<string>) => {
     const failed = new Map<string, StalledInput>(), postponed = new Set<string>();
-    if (!ids.size) return { failed, postponed };
-    for (const row of inputAttempts.iterate(topicId, memberId) as Iterable<Row>) {
-      const returned = new Set<string>(JSON.parse(row.postponed as string));
-      for (const id of JSON.parse(row.inputs as string) as string[]) {
-        if (!ids.delete(id)) continue;
-        if (returned.has(id)) postponed.add(id);
-        else if (row.status === 'failed' || row.status === 'canceled') failed.set(id, { state: row.status, replyId: row.reply_id as string });
-      }
-      if (!ids.size) break;
+    for (const [id, last] of lastAttempts(topicId, memberId, ids)) {
+      const { status, reply_id: replyId } = last.row;
+      if (last.postponed) postponed.add(id);
+      else if (status === 'failed' || status === 'canceled') failed.set(id, { state: status, replyId: replyId as string });
     }
     return { failed, postponed };
   };
@@ -185,7 +202,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const aliasedTurnColumns = 't.id, t.topic_id, t.member_id, t.status, t.origin, t.reply_id, t.usage, t.error, t.depth, t.started_at, t.ended_at, t.dispatched_at, t.session_id, t.model, t.trace';
   const saveTrace = db.prepare('UPDATE a2a_turns SET trace = ? WHERE id = ?');
   const turnById = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ?`);
-  const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
+  const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE topic_id = ? AND reply_id = ? ORDER BY started_at, id');
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
   const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
@@ -210,13 +227,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const selectTurnInputs = db.prepare(`SELECT id, json_extract(trace, '$.read') AS read, json_extract(trace, '$.delivered') AS delivered
     FROM a2a_turns WHERE id IN (SELECT value FROM json_each(?))`);
   const selectTurnTiming = db.prepare('SELECT session_id, started_at, ended_at FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND id = ?');
-  // The last failed attempt a member was handed an input in, then whether a later attempt took it again.
-  const lastFailedWith = db.prepare(`SELECT rowid AS n, id, status, reply_id, error, started_at, ended_at, session_id, json_extract(trace, '$.deferred') AS postponed
-    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' AND status IN ('failed', 'canceled', 'interrupted')
-      AND EXISTS (SELECT 1 FROM json_each(trace, '$.delivered') WHERE value = ?)
-    ORDER BY rowid DESC LIMIT 1`);
-  const laterWith = db.prepare(`SELECT 1 FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' AND rowid > ?
-      AND EXISTS (SELECT 1 FROM json_each(trace, '$.delivered') WHERE value = ?) LIMIT 1`);
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
       json_extract(t.trace, '$.modelMismatch') AS model_mismatch
@@ -252,7 +262,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return -1;
   };
   const withReplyDetail: A2A['withReplyDetail'] = (message) => {
-    const rows = replyTurns.all(message.id) as Row[];
+    const rows = replyTurns.all(message.topicId, message.id) as Row[];
     const persisted = messages.turnsOf(message.id);
     const rowByTurn = new Map<string, { active?: RunningTurn; priorParts?: number }>();
     for (const row of rows) {
@@ -1017,9 +1027,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       return found;
     },
     failedAttempt(topicId: string, memberId: string, messageId: string): TurnSummary | undefined {
-      const row = lastFailedWith.get(topicId, memberId, messageId) as Row | undefined;
-      if (!row || (JSON.parse((row.postponed as string | null) ?? '[]') as string[]).includes(messageId)) return;
-      return laterWith.get(topicId, memberId, row.n, messageId) ? undefined : readTurnSummary(row);
+      const last = lastAttempts(topicId, memberId, [messageId]).get(messageId);
+      if (!last || last.postponed || !['failed', 'canceled', 'interrupted'].includes(last.row.status as string)) return;
+      return readTurnSummary(last.row);
     },
     *settledUsage(from: number, until: number) {
       for (const row of settledBills.iterate(from, until) as Iterable<Row>) {
@@ -1040,14 +1050,16 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       try {
         reader.exec('PRAGMA busy_timeout = 5000;');
         const rows = reader.prepare(`SELECT ${billColumns} ${billRange}`);
-        let batch: ReturnType<typeof readBill>[] = [];
+        let batch: ReturnType<typeof readBill>[] = [], resumed = performance.now();
         for (const row of rows.iterate(from, until) as Iterable<Row>) {
           batch.push(readBill(row));
-          if (batch.length === 128) {
-            yield batch;
-            batch = [];
-            await yieldToLoop();
-          }
+          if (batch.length < 128) continue;
+          yield batch;
+          batch = [];
+          // Every pass of the loop waits for all other work, so give way by time held (the reader's included), not by rows.
+          if (performance.now() - resumed < BATCH_SLICE_MS) continue;
+          await yieldToLoop();
+          resumed = performance.now();
         }
         if (batch.length) yield batch;
       } finally { reader.close(); }
