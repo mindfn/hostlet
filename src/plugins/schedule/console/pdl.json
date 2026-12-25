@@ -25,14 +25,14 @@
     },
     {
      "type": "view",
-     "id": "hl.schedule"
+     "id": "hl.schedule",
+     "data": "@"
     }
    ],
    "route": "schedule",
    "space": "workspace"
   },
   "hl.schedule": {
-   "vm": "plugin:schedule/hlSchedule",
    "blocks": [
     {
      "type": "toolbar",
@@ -255,6 +255,9 @@
        "id": "hl-sched-day",
        "from": "$.items",
        "when": "$.hasItems",
+       "pagination": {
+        "resetOn": "$.dayKey"
+       },
        "row": {
         "layout": "two",
         "key": "@key",
@@ -358,7 +361,8 @@
    "blocks": [
     {
      "type": "view",
-     "id": "hl.schedule"
+     "id": "hl.schedule",
+     "data": "@"
     }
    ]
   },

@@ -2,9 +2,57 @@ export default function (ui) {
   const models = {}, actions = {}, inputs = {}, changes = {};
   const tr = ui.t;
   /* 日程: manage calendar events, timed tasks and see the selected day's finished runs. */
-  const HLS = { mode: ui.store.get('schedMode', 'month'), anchor: Date.now(), day: '', days: {}, marks: [], highlights: [], shown: null, tasks: [], seen: '' };
   function hlSchedYmd(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
   function hlSchedDate(ymd) { const p = ymd.split('-'); return new Date(+p[0], +p[1] - 1, +p[2], 12); }
+  const HLS = {
+    mode: ui.store.get('schedMode', 'month'),
+    anchor: hlSchedDate(hlSchedYmd(new Date())).getTime(),
+    day: '',
+    days: {},
+    daysRaw: null,
+    marks: [],
+    highlights: [],
+    shown: null,
+    tasks: [],
+    tasksRaw: null,
+    runIds: [],
+    taskRowKeys: [],
+    onlyTaskRowKeys: [],
+    seen: '',
+  };
+  const RUN_ROW = ui.keyed('schedRun');
+  const TASK_ROW = ui.keyed('schedTask');
+  const SCHED_DAY = ui.keyed('schedDay');
+  const runSigs = new Map(), taskRowSigs = new Map();
+  function syncDay() {
+    const today = hlSchedYmd(new Date());
+    const day = HLS.day || today;
+    if (SCHED_DAY.peek('today') !== today) SCHED_DAY.set('today', today);
+    if (SCHED_DAY.peek('day') !== day) SCHED_DAY.set('day', day);
+  }
+  syncDay();
+  ui.beforeRender?.(syncDay);
+  function syncKeyedRows(store, sigs, entries) {
+    const seen = new Set();
+    let changed = false;
+    for (const [key, value] of entries) {
+      seen.add(key);
+      const sig = JSON.stringify(value);
+      if (sigs.get(key) !== sig) {
+        sigs.set(key, sig);
+        store.set(key, value);
+        changed = true;
+      }
+    }
+    for (const key of Array.from(sigs.keys())) {
+      if (!seen.has(key)) {
+        sigs.delete(key);
+        store.delete(key);
+        changed = true;
+      }
+    }
+    return changed;
+  }
   /* The days the calendar shows: the week, or the six weeks around the month, from a Monday on. */
   function hlSchedSpan() {
     const a = new Date(HLS.anchor), first = new Date(a.getFullYear(), a.getMonth(), HLS.mode === 'week' ? a.getDate() : 1, 12);
@@ -28,16 +76,49 @@ export default function (ui) {
   dayList.hold(pageHolds('day'));
   taskList.hold(function (scope) { return (ui.shown('schedule') && HLS_SCOPES.tasks === scope) || (ui.shown('run') && scope === upcomingScope()); });
   /* What the page shows, from what is held for the queries it shows now. */
-  function hlSchedApply() {
+  function hlSchedApply(forceRender) {
     if (HLS_SCOPES.tasks === null) return;   /* the page has not been shown yet */
-    HLS.tasks = taskList.list(HLS_SCOPES.tasks); HLS.days = {}; HLS.marks = []; HLS.highlights = []; HLS.shown = dayList.list(HLS_SCOPES.day)[0] || null;
-    daysList.list(HLS_SCOPES.days).forEach(function (d) {
-      HLS.days[d.date] = d;
-      const at = hlSchedDate(d.date).getTime();
-      for (let i = d.tasks; i > 0; i--) HLS.marks.push({ at: at });
-      if (d.events > 0) HLS.highlights.push({ at: at, count: d.events, span: d.span || 'single' });
-    });
-    ui.render();
+    syncDay();
+    const nextTasks = taskList.list(HLS_SCOPES.tasks);
+    const nextDays = daysList.list(HLS_SCOPES.days);
+    const nextShown = dayList.list(HLS_SCOPES.day)[0] || null;
+    const tasksChanged = nextTasks !== HLS.tasksRaw && !(nextTasks.length === 0 && HLS.tasksRaw?.length === 0);
+    const daysChanged = nextDays !== HLS.daysRaw && !(nextDays.length === 0 && HLS.daysRaw?.length === 0);
+    const shownChanged = nextShown !== HLS.shown;
+    let changed = false;
+    if (tasksChanged) {
+      HLS.tasksRaw = nextTasks;
+      HLS.tasks = nextTasks;
+      changed = true;
+    }
+    if (daysChanged) {
+      HLS.daysRaw = nextDays;
+      HLS.days = {}; HLS.marks = []; HLS.highlights = [];
+      nextDays.forEach(function (d) {
+        HLS.days[d.date] = d;
+        const at = hlSchedDate(d.date).getTime();
+        for (let i = d.tasks; i > 0; i--) HLS.marks.push({ at: at });
+        if (d.events > 0) HLS.highlights.push({ at: at, count: d.events, span: d.span || 'single' });
+      });
+      changed = true;
+    }
+    if (shownChanged) {
+      HLS.shown = nextShown;
+      const sortedRuns = (nextShown?.ran || []).slice().sort(function (x, y) { return x.at - y.at; });
+      HLS.runIds = sortedRuns.map(function (r) { return r.id; });
+      syncKeyedRows(RUN_ROW, runSigs, sortedRuns.map(function (r) { return [r.id, r]; }));
+      changed = true;
+    }
+    if (tasksChanged || shownChanged) {
+      const dayEvents = nextShown?.events || [];
+      const eventEntries = dayEvents.map(function (ev) { return ['evt:' + ev.id, { kind: 'event', data: ev }]; });
+      const taskEntries = HLS.tasks.map(function (t) { return ['task:' + t.id, { kind: 'task', data: t }]; });
+      HLS.onlyTaskRowKeys = taskEntries.map(function (e) { return e[0]; });
+      HLS.taskRowKeys = [...eventEntries.map(function (e) { return e[0]; }), ...HLS.onlyTaskRowKeys];
+      syncKeyedRows(TASK_ROW, taskRowSigs, [...eventEntries, ...taskEntries]);
+      changed = true;
+    }
+    if ((changed || forceRender) && ui.shown('schedule')) ui.render();
   }
   [taskList, daysList, dayList].forEach(function (list) {
     list.on(function (_items, _change, scope) {
@@ -47,24 +128,95 @@ export default function (ui) {
     });
   });
   /* The page now shows other queries (another month, day or search): hold those, showing them once read. */
-  function hlSchedRead() {
+  function hlSchedRead(forceRender) {
     const span = hlSchedSpan(), day = HLS.day || (HLS.day = hlSchedYmd(new Date()));
     const only = hlSchedParams();
     HLS_SCOPES.tasks = hlSchedScopeOf(only);
     HLS_SCOPES.days = hlSchedScopeOf(Object.assign({ from: hlSchedYmd(span[0]), to: hlSchedYmd(span[1]) }, only));
     HLS_SCOPES.day = hlSchedScopeOf(Object.assign({ date: day }, only));
     const want = [taskList.load(HLS_SCOPES.tasks), daysList.load(HLS_SCOPES.days), dayList.load(HLS_SCOPES.day)];
-    hlSchedApply();
-    return Promise.all(want).then(hlSchedApply);
+    hlSchedApply(forceRender);
+    return Promise.all(want).then(function () { hlSchedApply(); });
   }
   const wd = (n) => tr('wd' + n);
   const taskOpLabel = (task) => task.op || (task.steps?.length ? tr('stepsLabel', task.steps.length, task.steps.map((s) => s.as).join(', ')) : '');
   const taskTitle = (task) => task.title || taskOpLabel(task);
-  const taskTopic = (task) => task.topicId ? ui.topicRef(task.topicId)?.title || tr('deletedTopic') : '';
-  const goes = (item) => {
-    const go = item.open || item.ref || (item.topicId && ui.topicRef(item.topicId) ? 'chat-' + item.topicId : '');
-    return { go, canGo: !!go, goLabel: go && tr('goAddress', go) };
+  const topicTitleOf = (id) => (ui.topicTitle ? ui.topicTitle(id) : ui.topicRef(id)?.title);
+  const topicMeta = (item) => {
+    const rawTitle = item.topicId ? topicTitleOf(item.topicId) : undefined;
+    const topicName = item.topicId ? (rawTitle || tr('deletedTopic')) : '';
+    const go = item.open || item.ref || (item.topicId && rawTitle !== undefined ? 'chat-' + item.topicId : '');
+    return { topicName, go, canGo: !!go, goLabel: go && tr('goAddress', go) };
   };
+  const formatArgs = (args) => args && typeof args === 'object' && (Array.isArray(args) ? args.length : Object.keys(args).length) ? JSON.stringify(args, null, 2) : '';
+  function readRunRow(id) {
+    const r = RUN_ROW.get(id);
+    if (!r) return null;
+    const today = SCHED_DAY.get('today') || hlSchedYmd(new Date());
+    const day = SCHED_DAY.get('day') || today;
+    const { topicName, go, canGo, goLabel } = topicMeta(r);
+    const opLabel = taskOpLabel(r);
+    const dueStr = r.late ? (hlSchedYmd(new Date(r.due)) === day ? '' : hlSchedYmd(new Date(r.due)) + ' ') + ui.formatHm(r.due) : '';
+    const stepsSummary = r.stepsResult?.length
+      ? r.stepsResult.map((s) => `${s.as}(${s.op}): ${s.ok ? tr('stepOk') : (s.error || tr('outfailed'))}`).join(' → ')
+      : '';
+    const kv = [
+      r.title ? { k: tr('kvAbout'), v: r.title } : null,
+      { k: tr('kvOp'), v: opLabel },
+      stepsSummary ? { k: tr('kvSteps'), v: stepsSummary } : null,
+      topicName ? { k: tr('kvTopic'), v: topicName } : null,
+      { k: tr('kvTime'), v: hlSchedWhen(r.at, today) },
+      r.late ? { k: tr('kvDue'), v: hlSchedWhen(r.due, today) } : null,
+      { k: tr('kvTrigger'), v: tr(r.manual ? 'triggerManual' : 'triggerAuto') },
+      { k: tr('kvStatus'), v: tr('out' + r.outcome) },
+      r.notified !== undefined ? { k: tr('kvNotify'), v: tr(r.notified ? 'notifySent' : 'notifySilent') } : null,
+      r.error ? { k: tr('kvError'), v: r.error } : null,
+      go ? { k: tr('kvGo'), v: go } : null,
+    ].filter(Boolean);
+    return {
+      id: r.id, at: r.at, key: r.id, title: ui.formatHm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
+      state: tr('out' + r.outcome),
+      sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.title && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
+      kv: kv, argsText: formatArgs(r.steps?.length ? r.steps : r.args), go, canGo, goLabel,
+    };
+  }
+  function readTaskRow(rowKey) {
+    const entry = TASK_ROW.get(rowKey);
+    if (!entry) return null;
+    const today = SCHED_DAY.get('today') || hlSchedYmd(new Date());
+    if (entry.kind === 'event') {
+      const ev = entry.data;
+      const { topicName, go, canGo, goLabel } = topicMeta(ev);
+      const state = !ev.remind ? tr('evtNoRemind')
+        : ev.remindState === 'failed' ? tr('evtRemindFailed')
+        : ev.remindState === 'sent' ? tr('evtRemindSent')
+        : tr('evtRemindAt', hlSchedWhen(ev.remind.at, today));
+      return {
+        id: ev.id, rowKey: 'evt:' + ev.id, isEvent: true, isTask: false,
+        title: ev.title, event: ev, on: false, running: false,
+        bad: ev.remindState === 'failed', error: ev.remind?.error || '',
+        state: state,
+        sub: [tr('evtTag'), ev.spanText, ev.note, topicName, ev.source].filter(Boolean).join(' · '),
+        go, canGo, goLabel,
+      };
+    }
+    const t = entry.data;
+    const { topicName, go, canGo, goLabel } = topicMeta(t);
+    const running = !!t.running;
+    const error = !running && !t.enabled && t.last?.error;
+    const state = running ? tr('outrunning')
+      : t.enabled ? tr('waitingNext', hlSchedWhen(t.next, today))
+      : t.last ? tr('disabledLast', hlSchedWhen(t.last.at, today), tr('out' + t.last.outcome))
+      : tr('disabled');
+    return {
+      id: t.id, rowKey: 'task:' + t.id, isEvent: false, isTask: true,
+      title: taskTitle(t), on: t.enabled, task: t,
+      running: running, bad: !!error, error: error,
+      state: state,
+      sub: [error, t.title && taskOpLabel(t), t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, topicName].filter(Boolean).join(' · '),
+      go, canGo, goLabel,
+    };
+  }
   actions.hlSchedOpen = function ({ address }) {
     return /^https?:/i.test(address) ? ui.openUrl(address) : ui.go(address);
   };
@@ -81,88 +233,37 @@ export default function (ui) {
     return topic ? { topic: topic, scope: scope, q: q } : { q: q };
   }
   models.hlSchedule = function () {
-    const today = hlSchedYmd(new Date()), day = HLS.day || today, d = hlSchedDate(day), a = new Date(HLS.anchor), span = hlSchedSpan();
+    const today = hlSchedYmd(new Date()), todayMs = hlSchedDate(today).getTime();
+    const day = HLS.day || today, d = hlSchedDate(day), a = new Date(HLS.anchor), span = hlSchedSpan();
     const ls = ui.search.value('schedule', { defaultScope: false });
-    const runs = HLS.shown?.date === day ? HLS.shown.ran : [], narrowed = !!(hlSchedScope() !== 'all' || (ls.q || '').trim());
-    const dayEvents = HLS.shown?.date === day ? (HLS.shown.events || []) : [];
-    const formatArgs = (args) => args && typeof args === 'object' && (Array.isArray(args) ? args.length : Object.keys(args).length) ? JSON.stringify(args, null, 2) : '';
-    const events = dayEvents.map(function (ev) {
-      const state = !ev.remind ? tr('evtNoRemind')
-        : ev.remindState === 'failed' ? tr('evtRemindFailed')
-        : ev.remindState === 'sent' ? tr('evtRemindSent')
-        : tr('evtRemindAt', hlSchedWhen(ev.remind.at));
-      return {
-        id: ev.id, rowKey: 'evt:' + ev.id, isEvent: true, isTask: false,
-        title: ev.title, event: ev, on: false, running: false,
-        bad: ev.remindState === 'failed', error: ev.remind?.error || '',
-        state: state,
-        sub: [tr('evtTag'), ev.spanText, ev.note, taskTopic(ev), ev.source].filter(Boolean).join(' · '),
-        ...goes(ev),
-      };
-    });
-    const items = runs.map(function (r) {
-      const dueStr = (hlSchedYmd(new Date(r.due)) === day ? '' : hlSchedYmd(new Date(r.due)) + ' ') + ui.formatHm(r.due);
-      const goInfo = goes(r);
-      const topicName = taskTopic(r);
-      const opLabel = taskOpLabel(r);
-      const stepsSummary = r.stepsResult?.length
-        ? r.stepsResult.map((s) => `${s.as}(${s.op}): ${s.ok ? tr('stepOk') : (s.error || tr('outfailed'))}`).join(' → ')
-        : '';
-      const kv = [
-        r.title ? { k: tr('kvAbout'), v: r.title } : null,
-        { k: tr('kvOp'), v: opLabel },
-        stepsSummary ? { k: tr('kvSteps'), v: stepsSummary } : null,
-        topicName ? { k: tr('kvTopic'), v: topicName } : null,
-        { k: tr('kvTime'), v: hlSchedWhen(r.at) },
-        r.late ? { k: tr('kvDue'), v: hlSchedWhen(r.due) } : null,
-        { k: tr('kvTrigger'), v: tr(r.manual ? 'triggerManual' : 'triggerAuto') },
-        { k: tr('kvStatus'), v: tr('out' + r.outcome) },
-        r.notified !== undefined ? { k: tr('kvNotify'), v: tr(r.notified ? 'notifySent' : 'notifySilent') } : null,
-        r.error ? { k: tr('kvError'), v: r.error } : null,
-        goInfo.go ? { k: tr('kvGo'), v: goInfo.go } : null,
-      ].filter(Boolean);
-      return { id: r.id, at: r.at, key: r.id, title: ui.formatHm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
-        state: tr('out' + r.outcome),
-        sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.title && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
-        kv: kv, argsText: formatArgs(r.steps?.length ? r.steps : r.args), ...goInfo };
-    }).sort(function (x, y) { return x.at - y.at; });
+    const narrowed = !!(hlSchedScope() !== 'all' || (ls.q || '').trim());
+    const shownMatches = HLS.shown?.date === day;
+    const runIds = shownMatches ? HLS.runIds : [];
+    const taskKeys = shownMatches ? HLS.taskRowKeys : HLS.onlyTaskRowKeys;
     const dayHead = tr('dayTitle', d.getMonth() + 1, d.getDate(), wd(d.getDay())) + (day === today ? tr('todayTag') : '');
-    const taskRows = HLS.tasks.map(function (t) {
-      const running = !!t.running;
-      const error = !running && !t.enabled && t.last?.error;
-      const state = running ? tr('outrunning')
-        : t.enabled ? tr('waitingNext', hlSchedWhen(t.next))
-        : t.last ? tr('disabledLast', hlSchedWhen(t.last.at), tr('out' + t.last.outcome))
-        : tr('disabled');
-      return { id: t.id, rowKey: 'task:' + t.id, isEvent: false, isTask: true,
-        title: taskTitle(t), on: t.enabled, task: t,
-        running: running, bad: !!error, error: error,
-        state: state,
-        sub: [error, t.title && taskOpLabel(t), t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
-        ...goes(t) };
-    });
     return {
       title: HLS.mode === 'week' ? tr('weekSpan', span[0].getMonth() + 1, span[0].getDate(), span[1].getMonth() + 1, span[1].getDate()) : tr('monthTitle', a.getFullYear(), a.getMonth() + 1),
       mode: HLS.mode, modes: [{ v: 'week', label: tr('modeWeek') }, { v: 'month', label: tr('modeMonth') }],
       search: { key: 'schedule', inputId: 'hl-sched-q', placeholder: tr('s04'), types: [], defaultScope: false },
-      calendar: { anchor: HLS.anchor, value: d.getTime(), today: Date.now(), mode: HLS.mode, marks: HLS.marks, highlights: HLS.highlights, act: ui.key('hlSchedDay'), args: {} },
+      calendar: { anchor: HLS.anchor, value: d.getTime(), today: todayMs, mode: HLS.mode, marks: HLS.marks, highlights: HLS.highlights, act: ui.key('hlSchedDay'), args: {} },
+      dayKey: day + '\0' + (HLS_SCOPES.day || ''),
       dayTitle: dayHead + tr('dayRunsSuffix'),
-      items: items, hasItems: items.length > 0,
-      none: !items.length, noneText: tr(narrowed ? 'noneFiltered' : 'noneFinished'),
-      tasks: [...events, ...taskRows],
-      tasksEmpty: narrowed ? tr('tasksEmptyFiltered') : tr('tasksEmptyAll')
+      items: ui.keyedList(runIds, readRunRow), hasItems: runIds.length > 0,
+      none: !runIds.length, noneText: tr(narrowed ? 'noneFiltered' : 'noneFinished'),
+      tasks: ui.keyedList(taskKeys, readTaskRow),
+      tasksEmpty: narrowed ? tr('tasksEmptyFiltered') : tr('tasksEmptyAll'),
     };
   };
-  function hlSchedWhen(at) { const d = new Date(at), today = hlSchedYmd(new Date()) === hlSchedYmd(d); return today ? tr('whenToday', ui.formatHm(at)) : tr('whenDate', d.getMonth() + 1, d.getDate(), ui.formatHm(at)); }
-  changes.hlSchedMode = function (e) { const v = e.target.value; HLS.mode = v; ui.store.set('schedMode', v); if (HLS.day) HLS.anchor = hlSchedDate(HLS.day).getTime(); hlSchedRead().catch(ui.fail); ui.render(); };
+  function hlSchedWhen(at, todayYmd) { const d = new Date(at), today = (todayYmd || hlSchedYmd(new Date())) === hlSchedYmd(d); return today ? tr('whenToday', ui.formatHm(at)) : tr('whenDate', d.getMonth() + 1, d.getDate(), ui.formatHm(at)); }
+  changes.hlSchedMode = function (e) { const v = e.target.value; HLS.mode = v; ui.store.set('schedMode', v); if (HLS.day) HLS.anchor = hlSchedDate(HLS.day).getTime(); hlSchedRead(true).catch(ui.fail); };
   /* A day is chosen: its list is read. A day of the month before or after, chosen on the month's page, turns the page to it. */
-  actions.hlSchedDay = function (d) { const at = new Date(+d.v); HLS.day = hlSchedYmd(at); if (at.getMonth() !== new Date(HLS.anchor).getMonth() || HLS.mode === 'week') HLS.anchor = at.getTime(); hlSchedRead().catch(ui.fail); ui.render(); };
+  actions.hlSchedDay = function (d) { const at = new Date(+d.v); HLS.day = hlSchedYmd(at); if (at.getMonth() !== new Date(HLS.anchor).getMonth() || HLS.mode === 'week') HLS.anchor = at.getTime(); hlSchedRead(true).catch(ui.fail); };
   /* The page before or after (a month or a week), or back to today. */
   actions.hlSchedMove = function (d) {
     const a = new Date(HLS.anchor), by = +d.v;
-    if (!by) { HLS.anchor = Date.now(); HLS.day = hlSchedYmd(new Date()); }
+    if (!by) { const today = hlSchedYmd(new Date()); HLS.anchor = hlSchedDate(today).getTime(); HLS.day = today; }
     else HLS.anchor = (HLS.mode === 'week' ? new Date(a.getFullYear(), a.getMonth(), a.getDate() + 7 * by, 12) : new Date(a.getFullYear(), a.getMonth() + by, 1, 12)).getTime();
-    hlSchedRead().catch(ui.fail); ui.render();
+    hlSchedRead(true).catch(ui.fail);
   };
   actions.hlSchedToggle = function ({ id }, control) {
     // The shared switch sets its checked state before invoking the action.
@@ -476,7 +577,7 @@ export default function (ui) {
   function showUpcoming() {
     const topicId = runTopicId;
     runTasks = topicId ? taskList.list(upcomingScope()).filter(function (task) { return task.topicId === topicId && task.enabled; }) : [];
-    ui.render();
+    if (ui.shown('run')) ui.render('hlScheduleRun');
   }
   function updateUpcoming() {
     const topicId = ui.shown('run') ? (ui.topic()?.id || '') : '';
@@ -488,18 +589,19 @@ export default function (ui) {
   function update() {
     updateUpcoming();
     /* Start reads after the page or pane is visible. A model may also be sampled while it is being replaced. */
-    const curRoute = ui.route();
-    const seen = ui.shown('schedule') ? curRoute.route + ':' + curRoute.navSeq + ':' + JSON.stringify(hlSchedParams()) : '';
+    const seen = ui.shown('schedule') ? JSON.stringify(hlSchedParams()) : '';
     if (seen === HLS.seen) return;
     HLS.seen = seen;
     if (seen) hlSchedRead().catch(ui.fail);
   }
   models.hlScheduleRun = function () {
     const curId = ui.topic()?.id || '';
+    const today = SCHED_DAY.get('today') || hlSchedYmd(new Date());
     const tasks = (runTopicId && runTopicId === curId ? runTasks : []).map(function (task) {
+      const { go, canGo, goLabel } = topicMeta(task);
       return { id: task.id, title: taskTitle(task),
-        sub: [task.title && taskOpLabel(task), task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next))].filter(Boolean).join(' · '),
-        ...goes(task) };
+        sub: [task.title && taskOpLabel(task), task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next, today))].filter(Boolean).join(' · '),
+        go, canGo, goLabel };
     });
     return { tasks: tasks, hasTasks: !!tasks.length };
   };

@@ -682,6 +682,41 @@ function scopedResources() {
   };
 }
 
+/** Lightweight keyed store & lazy keyed list matching console/pdl/engine/core.js for isolated view.mjs tests. */
+function scheduleKeyedUi(hooks?: { beforeRender?: (() => void)[]; onSet?: (name: string, key: string) => void }) {
+  return {
+    beforeRender(fn: () => void) { hooks?.beforeRender?.push(fn); },
+    keyed(name: string) {
+      const data = new Map<string, unknown>();
+      return {
+        get: (k: string) => data.get(String(k)),
+        peek: (k: string) => data.get(String(k)),
+        has: (k: string) => data.has(String(k)),
+        set: (k: string, v: unknown) => {
+          const sk = String(k);
+          if (data.has(sk) && Object.is(data.get(sk), v)) return false;
+          data.set(sk, v);
+          hooks?.onSet?.(name, sk);
+          return true;
+        },
+        delete: (k: string) => data.delete(String(k)),
+      };
+    },
+    keyedList<T>(keys: string[], readItem: (key: string) => T) {
+      const ks = keys.map(String);
+      return new Proxy(ks.slice(), {
+        get(t, prop, recv) {
+          if (typeof prop === 'string' && prop.length > 0) {
+            const n = Number(prop);
+            if (Number.isInteger(n) && n >= 0 && n < ks.length && String(n) === prop) return readItem(ks[n]!);
+          }
+          return Reflect.get(t, prop, recv);
+        },
+      }) as unknown as T[];
+    },
+  };
+}
+
 test('the selected day shows finished runs while the task list shows the next execution', async () => {
   const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
   const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
@@ -690,10 +725,12 @@ test('the selected day shows finished runs while the task list shows the next ex
   const now = Date.now(), date = ymd(new Date(now));
   const operation = { op: 'channel.send', at: now, due: now };
   const schedule = install({
+    ...scheduleKeyedUi(),
     t: (key: string) => key,
     key: (action: string) => action,
     fail: assert.fail,
     render() {},
+    shown: () => true,
     store: { get: (_key: string, value: string) => value, set() {} },
     search: { value: () => ({}), clear() {}, pick() {} },
     formatHm: () => '09:00',
@@ -1956,7 +1993,8 @@ function taskForm() {
   const topics = [{ id: 'top_1', archivedAt: null }, { id: 'top_2', archivedAt: null }];
   const field = (id: string) => dialog.fields.find((one) => one.id === id);
   const { actions } = install({
-    t: (key: string) => key, key: (action: string) => action, fail: assert.fail, render() {},
+    ...scheduleKeyedUi(),
+    t: (key: string) => key, key: (action: string) => action, fail: assert.fail, render() {}, shown: () => true,
     store: { get: (_key: string, value: string) => value, set() {} },
     resource: scopedResources(), signal: new AbortController().signal,
     hasTopicCatalog: () => true, topicCatalog: () => topics, topicPath: (id: string) => [{ title: id }], topic: () => topics[0],
@@ -2111,6 +2149,7 @@ test('schedule console view displays conditional notify summaries and silent/mat
   });
   const now = Date.now(), date = ymd(new Date(now));
   const schedule = install({
+    ...scheduleKeyedUi(),
     t: (key: string, ...args: unknown[]) => args.length ? `${key}:${args.join(',')}` : key,
     key: (action: string) => action,
     fail: assert.fail,
@@ -3116,4 +3155,179 @@ test('the console views of the schedule are pushed per query in the shape each q
     const answer = (await api(h, 'GET', path)).body;
     assert.deepEqual(JSON.parse(JSON.stringify(pushed.get(name + ' ' + scope))), name === 'schedule.day' ? [answer] : answer, name + ' ' + scope + ' is pushed as ' + path + ' returns');
   }
+});
+
+test('schedule pdl avoids duplicate hlSchedule VM execution and resets day run pagination on day change', () => {
+  const fragment = JSON.parse(readFileSync(new URL('../src/plugins/schedule/console/pdl.json', import.meta.url), 'utf8'));
+  assert.equal(fragment.views['page.schedule'].vm, 'plugin:schedule/hlSchedule');
+  assert.equal(fragment.views['ws.schedule'].vm, 'plugin:schedule/hlSchedule');
+  assert.equal(fragment.views['hl.schedule'].vm, undefined);
+  assert.deepEqual(fragment.views['page.schedule'].blocks[1], { type: 'view', id: 'hl.schedule', data: '@' });
+  assert.deepEqual(fragment.views['ws.schedule'].blocks[0], { type: 'view', id: 'hl.schedule', data: '@' });
+  const daySection = fragment.views['hl.schedule'].blocks.filter((b: { type: string }) => b.type === 'section')[1];
+  const dayList = daySection.blocks.find((b: { id?: string }) => b.id === 'hl-sched-day');
+  assert.deepEqual(dayList.pagination, { resetOn: '$.dayKey' });
+});
+
+test('schedule console view stabilizes calendar.today per day, lazily reads keyed rows, and skips redundant topic-switch reads', async () => {
+  const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
+  let fakeNow = new Date(2026, 11, 24, 17, 50, 0, 100).getTime();
+  class FakeDate extends Date {
+    constructor(...args: unknown[]) {
+      if (args.length === 0) super(fakeNow);
+      else super(...(args as [number]));
+    }
+    static override now() { return fakeNow; }
+  }
+  const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
+    document: { addEventListener() {} }, URLSearchParams, Date: FakeDate,
+  });
+  const date = ymd(new Date(fakeNow));
+  const beforeRenderHooks: (() => void)[] = [];
+  const keyedWrites: [string, string][] = [];
+  let navSeq = 1, topicId = 'top_a', scopeFilter = 'all';
+  let requestCount = 0, renderCount = 0, formatHmCalls = 0;
+  let dayPayload = {
+    date,
+    events: [{ id: 'evt_1', title: '评审会', allDay: true, startDate: date, endDate: date, spanText: date, remindState: 'none' }],
+    ran: Array.from({ length: 600 }, (_, i) => ({
+      id: `run_${i}`, taskId: 'task_1', op: 'mcp.call', args: { index: i, nested: { ok: true } },
+      topicId: 'top_a', at: fakeNow - (600 - i) * 1_000, due: fakeNow - (600 - i) * 1_000, outcome: 'completed', late: false,
+    })),
+    due: [],
+  };
+  const resourceListeners = new Map<string, Set<(items: unknown[], change: unknown, scope: string) => void>>();
+  const resourceHeld = new Map<string, Map<string, unknown[]>>();
+  const schedule = install({
+    ...scheduleKeyedUi({ beforeRender: beforeRenderHooks, onSet: (name, key) => keyedWrites.push([name, key]) }),
+    t: (key: string, ...args: unknown[]) => args.length ? `${key}:${args.join(',')}` : key,
+    key: (action: string) => action,
+    fail: assert.fail,
+    render() { renderCount++; },
+    shown: (id: string) => id === 'schedule',
+    store: { get: (_key: string, value: string) => value, set() {} },
+    search: { value: () => ({ q: '', conds: scopeFilter === 'all' ? [] : [{ type: 'scope', id: scopeFilter }] }), clear() {}, pick() {} },
+    formatHm: () => { formatHmCalls++; return '17:50'; },
+    topicRef: () => ({ title: '测试主题' }),
+    topicTitle: () => '测试主题',
+    route: () => ({ route: 'chat', tab: 'schedule', topicId, param: null, navSeq, panelWide: false }),
+    signal: new AbortController().signal,
+    resource(name: string, spec: { read: (scope: string) => Promise<unknown[]> }) {
+      const held = new Map<string, unknown[]>(), listeners = new Set<(items: unknown[], change: unknown, scope: string) => void>();
+      resourceHeld.set(name, held);
+      resourceListeners.set(name, listeners);
+      return {
+        load: async (scope: string) => {
+          if (held.has(scope)) return;
+          const items = await spec.read(scope);
+          held.set(scope, items);
+          listeners.forEach((fn) => fn(items, { op: 'replace', items }, scope));
+        },
+        list: (scope: string) => held.get(scope) ?? [],
+        on: (fn: (items: unknown[], change: unknown, scope: string) => void) => { listeners.add(fn); return () => listeners.delete(fn); },
+        hold: () => () => {},
+      };
+    },
+    async request(_method: string, path: string) {
+      requestCount++;
+      if (path.startsWith('/api/schedule/tasks?')) {
+        return [{ id: 'task_1', op: 'mcp.call', args: {}, topicId: 'top_a', enabled: true, next: fakeNow + 60_000, when: { kind: 'every', minutes: 5 }, rule: '每隔 5 分钟' }];
+      }
+      if (path.startsWith('/api/schedule/day?')) return dayPayload;
+      return [{ date, tasks: 1, events: 1, span: 'single' }];
+    },
+  });
+
+  schedule.update();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(requestCount, 3, 'initial mount loads tasks, days, and day once');
+
+  // 1. calendar.today stays identical across millisecond ticks within the same calendar day, and advances after midnight.
+  const first = schedule.models.hlSchedule();
+  fakeNow += 5_432;
+  beforeRenderHooks.forEach((fn) => fn());
+  const second = schedule.models.hlSchedule();
+  assert.equal(second.calendar.today, first.calendar.today);
+  assert.equal(formatHmCalls, 0, 'building hlSchedule does not eagerly format or materialize any of the 600 runs');
+
+  // Accessing a single row materializes only that row.
+  assert.equal(second.items.length, 600);
+  const firstRow = second.items[0]!;
+  assert.equal(firstRow.id, 'run_0');
+  assert.match(firstRow.argsText, /"index": 0/);
+  assert.equal(formatHmCalls, 2, 'reading 1 run formats only its title and kvTime (not all 600 runs)');
+
+  // 2. Switching topics with scope=all does not trigger redundant reads or renders.
+  const readsBeforeSwitch = requestCount, rendersBeforeSwitch = renderCount;
+  navSeq++;
+  topicId = 'top_b';
+  schedule.update();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(requestCount, readsBeforeSwitch);
+  assert.equal(renderCount, rendersBeforeSwitch);
+
+  // Switching topics with scope=topic DOES re-read for the new topic.
+  scopeFilter = 'topic';
+  schedule.update();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(requestCount, readsBeforeSwitch + 3);
+
+  // 3. Pushing one new run only writes that new run key into RUN_ROW (preserving the 600 cached rows).
+  scopeFilter = 'all';
+  schedule.update();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  keyedWrites.length = 0;
+  const nextPayload = {
+    ...dayPayload,
+    ran: [
+      ...dayPayload.ran,
+      { id: 'run_600', taskId: 'task_1', op: 'mcp.call', args: { index: 600 }, topicId: 'top_a', at: fakeNow, due: fakeNow, outcome: 'completed', late: false },
+    ],
+  };
+  const dayScope = `date=${date}`;
+  resourceHeld.get('schedule.day')!.set(dayScope, [nextPayload]);
+  resourceListeners.get('schedule.day')!.forEach((fn) => fn([nextPayload], { op: 'replace', items: [nextPayload] }, dayScope));
+  assert.deepEqual(
+    keyedWrites.filter(([store]) => store === 'schedRun'),
+    [['schedRun', 'run_600']],
+    'unchanged historical runs are not re-dirtied when one new run arrives',
+  );
+
+  // 4. Crossing midnight updates calendar.today and SCHED_DAY.today via beforeRender.
+  keyedWrites.length = 0;
+  fakeNow = new Date(2026, 11, 25, 0, 1, 0, 0).getTime();
+  beforeRenderHooks.forEach((fn) => fn());
+  const nextDayVm = schedule.models.hlSchedule();
+  assert.notEqual(nextDayVm.calendar.today, first.calendar.today);
+  assert.deepEqual(
+    keyedWrites.filter(([store]) => store === 'schedDay'),
+    [['schedDay', 'today']],
+  );
+});
+
+test('schedule.days counts distinct enabled tasks per day accurately for high-frequency every/daily/weekly/once rules', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const topic = h.topics.create({ title: '日历计数校验' });
+  const now = Date.now();
+  const baseDay = new Date(now);
+  baseDay.setHours(0, 0, 0, 0);
+  const tomorrow = new Date(baseDay.getFullYear(), baseDay.getMonth(), baseDay.getDate() + 1, 12, 0, 0);
+  const dayAfter = new Date(baseDay.getFullYear(), baseDay.getMonth(), baseDay.getDate() + 2, 12, 0, 0);
+  const yesterday = new Date(baseDay.getFullYear(), baseDay.getMonth(), baseDay.getDate() - 1, 12, 0, 0);
+
+  // Create 4 enabled tasks (every 5 min, daily, weekly on tomorrow's weekday only, once on dayAfter) + 1 disabled task.
+  await create(h, { ...message(topic.id, 'every5'), about: 'every5' }, { kind: 'every', minutes: 5, from: now });
+  await create(h, { ...message(topic.id, 'daily'), about: 'daily' }, { kind: 'daily', time: '09:00' });
+  await create(h, { ...message(topic.id, 'weekly'), about: 'weekly' }, { kind: 'daily', time: '10:00', days: [tomorrow.getDay()] });
+  await create(h, { ...message(topic.id, 'once'), about: 'once' }, { kind: 'once', at: dayAfter.getTime() });
+  const disabled = await create(h, { ...message(topic.id, 'off'), about: 'off' }, { kind: 'daily', time: '11:00' });
+  assert.equal((await api(h, 'PATCH', `${taskURL}/${disabled.id}`, { enabled: false })).status, 200);
+
+  const res = await api(h, 'GET', `/api/schedule/days?from=${ymd(yesterday)}&to=${ymd(dayAfter)}&topic=${topic.id}`);
+  assert.equal(res.status, 200);
+  const byDate = Object.fromEntries((res.body as { date: string; tasks: number }[]).map((d) => [d.date, d.tasks]));
+  assert.equal(byDate[ymd(yesterday)], 0, 'past days have 0 remaining tasks');
+  assert.equal(byDate[ymd(tomorrow)], 3, 'tomorrow has every5 + daily + weekly');
+  assert.equal(byDate[ymd(dayAfter)], 3, 'dayAfter has every5 + daily + once (not weekly)');
 });
