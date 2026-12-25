@@ -124,18 +124,22 @@ test('client detection shares in-flight probes and lets topic drafts be read', {
   }
 });
 
-test('cold detection skips unprobed rows in pushes, caches within TTL, and refreshes stale rows in the background', async (t) => {
+test('cold detection holds pushes until all initial probes settle, caches within TTL, and refreshes stale rows in the background', async (t) => {
   let now = 1_800_000_000_000;
   t.mock.method(Date, 'now', () => now);
   const h = await testHost();
   t.after(() => h.close());
   const echo = h.instances.adapters().find(({ name }) => name === 'echo')!.adapter;
 
+  let fastCalls = 0;
   let slowCalls = 0;
   let slowGate = Promise.withResolvers<{ installed: boolean; version?: string }>();
   t.after(h.registerAdapter('fast-one', {
     ...echo,
-    detect: async () => ({ installed: true, version: 'f1' }),
+    detect: async () => {
+      fastCalls++;
+      return { installed: true, version: 'f1' };
+    },
   }));
   t.after(h.registerAdapter('slow-one', {
     ...echo,
@@ -150,16 +154,17 @@ test('cold detection skips unprobed rows in pushes, caches within TTL, and refre
   t.after(h.watchPush('adapters', (change) => pushes.push(change as CollectionChange<Row>)));
 
   const coldReq = fetch(`${h.host.url}/api/adapters`).then((r) => r.json() as Promise<Row[]>);
-  await until(() => pushes.some((c) => c.op !== 'remove' && c.items.some((i) => i.name === 'fast-one')), 'fast adapter push before slow settles');
-  for (const change of pushes) {
-    if (change.op === 'remove') continue;
-    assert.equal(change.items.some((i) => i.name === 'slow-one'), false, 'unprobed adapter must never be pushed with fake installed: false');
-  }
+  await until(() => fastCalls === 1 && slowCalls === 1, 'both fast and slow cold probes started');
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(pushes.length, 0, 'must not push an incomplete adapter list while any cold probe is still running');
 
   slowGate.resolve({ installed: true, version: 's1' });
   const coldRows = await coldReq;
   assert.deepEqual(coldRows.find((r) => r.name === 'slow-one')?.detected, { installed: true, version: 's1' });
-  await until(() => pushes.some((c) => c.op !== 'remove' && c.items.some((i) => i.name === 'slow-one' && i.detected.version === 's1')), 'slow adapter pushed once settled');
+  await until(() => pushes.some((c) => c.op !== 'remove' && c.items.some((i) => i.name === 'slow-one' && i.detected.version === 's1')), 'complete ordered list pushed once all cold probes settle');
+  const firstPush = pushes[0];
+  assert.equal(firstPush.op, 'replace');
+  assert.deepEqual(firstPush.items.map((r) => r.name), coldRows.map((r) => r.name), 'initial push preserves exact adapter registration order');
   assert.equal(slowCalls, 1);
 
   // Within 5m TTL: immediate cache hit, zero probes.
@@ -342,6 +347,35 @@ test('plugin reload and disabling an overriding plugin preserve snapshots withou
   pushes.length = 0;
   await entry.invoke('host.plugin_switch', { name: 'adapter-stack-base', action: 'disable' });
   await until(() => pushes.some((c) => c.op === 'remove' && c.ids.includes('stacked')), 'removing last adapter pushes remove');
+
+  // Re-enabling a plugin whose cold probe fails exposes the failed row, and disabling it again cleans up the failure record.
+  const failDir = join(h.home, 'adapter-cold-fail');
+  mkdirSync(failDir, { recursive: true });
+  writeFileSync(join(failDir, 'plugin.yaml'), 'pluginId: adapter-cold-fail\nversion: 0.1.0\nname: Cold Fail\nimplements: [adapter]\nruntime:\n  entrypoint: index.ts\n');
+  writeFileSync(join(failDir, 'index.ts'), `
+    export default function () {
+      return {
+        name: 'adapter-cold-fail',
+        title: 'Cold Fail',
+        start(ctx) {
+          ctx.implement('adapter', {
+            name: 'cold-fail',
+            adapter: {
+              title: 'Cold Fail',
+              detect: async () => { throw new Error('cold-fail-boom'); },
+              open() { throw new Error('unused'); },
+            },
+          });
+        },
+      };
+    }
+  `);
+  pushes.length = 0;
+  await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: failDir } });
+  await until(() => pushes.some((c) => c.op !== 'remove' && c.items.some((i) => i.name === 'cold-fail' && !i.detected.installed)), 'cold failing plugin pushes error row');
+  pushes.length = 0;
+  await entry.invoke('host.plugin_switch', { name: 'adapter-cold-fail', action: 'disable' });
+  await until(() => pushes.some((c) => c.op === 'remove' && c.ids.includes('cold-fail')), 'disabling cold-failing plugin removes its row cleanly');
 });
 
 test('detect errors preserve the previous snapshot and never cache cold failures', async (t) => {

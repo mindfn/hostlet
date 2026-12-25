@@ -256,12 +256,12 @@ export interface AdapterImplementation {
  */
 type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<InstanceEvent, { type: 'ask' }>, answer: (optionId: string) => void) => boolean;
 
+export type AdapterDetection = { installed: boolean; version?: string; note?: string; [key: string]: unknown };
+
 /**
  * (topic, member) → at most one instance. Instances are created, continued, stopped and reclaimed here and
  * nowhere else. The session id of each pair is kept so a later instance can continue it.
  */
-export type AdapterDetection = { installed: boolean; version?: string; note?: string; [key: string]: unknown };
-
 export interface Instances {
   adapters(): { name: string; adapter: Adapter }[];
   /** Check whether this adapter's client is installed, sharing cached probes unless `fresh` is set. */
@@ -1470,21 +1470,40 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const DETECTION_TTL_MS = 300_000;
     const DETECTION_TIMEOUT_MS = 10_000;
     const pendingAdapterChanges = new Set<string>();
+    const failedProbes = new Map<string, AdapterDetection>();
+    const probeSeq = new Map<string, number>();
+    let nextProbeSeq = 0;
     const detectionCache = createReadCache({
       ttlMs: DETECTION_TTL_MS,
       staleWhileRevalidate: Infinity,
-      onSettled: () => pushedAdapters.sync(),
+      onSettled: () => syncAdapters(),
     });
-    const runDetect = async (adapter: Adapter): Promise<AdapterDetection> => {
+    const knownDetection = (name: string) => detectionCache.peek<AdapterDetection>(name).value ?? failedProbes.get(name);
+    const syncAdapters = () => {
+      // Wait for all cold-probing adapters to settle before emitting the first replace, so the console never receives
+      // an incomplete list that scrambles row order or drops cold-failing adapters.
+      if (instances.adapters().some(({ name, adapter }) => adapter.detect && !knownDetection(name) && detectionCache.peek(name).refreshing)) return;
+      pushedAdapters.sync();
+    };
+    const runDetect = async (name: string, adapter: Adapter): Promise<AdapterDetection> => {
+      const seq = ++nextProbeSeq;
+      probeSeq.set(name, seq);
       let timer: NodeJS.Timeout | undefined;
       try {
-        return await Promise.race([
+        const result = await Promise.race([
           Promise.resolve().then(() => adapter.detect!() as Promise<AdapterDetection>),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => reject(new Error('检测超时')), DETECTION_TIMEOUT_MS);
             timer.unref?.();
           }),
         ]);
+        if (probeSeq.get(name) === seq) failedProbes.delete(name);
+        return result;
+      } catch (error) {
+        if (probeSeq.get(name) === seq && !detectionCache.peek<AdapterDetection>(name).value) {
+          failedProbes.set(name, { installed: false, note: String(error) });
+        }
+        throw error;
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -1492,16 +1511,18 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const detectAdapter = async (name: string, adapter: Adapter, fresh = false): Promise<AdapterDetection> => {
       if (!adapter.detect) {
         pendingAdapterChanges.delete(name);
+        failedProbes.delete(name);
+        probeSeq.delete(name);
         return { installed: true };
       }
       const dirty = pendingAdapterChanges.delete(name);
       const read = fresh || dirty
-        ? detectionCache.refresh<AdapterDetection>(name, () => runDetect(adapter))
-        : detectionCache.read<AdapterDetection>(name, false, () => runDetect(adapter));
+        ? detectionCache.refresh<AdapterDetection>(name, () => runDetect(name, adapter))
+        : detectionCache.read<AdapterDetection>(name, false, () => runDetect(name, adapter));
       try {
         return await read;
       } catch (error) {
-        return detectionCache.peek<AdapterDetection>(name).value ?? { installed: false, note: String(error) };
+        return knownDetection(name) ?? { installed: false, note: String(error) };
       }
     };
     const usableAccountMethod = (method: ClientLoginMethod) => {
@@ -1542,7 +1563,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
     };
     const pushedAdapters = push.collection('adapters', {
       list: () => instances.adapters().flatMap(({ name, adapter }) => {
-        const found = adapter.detect ? detectionCache.peek<AdapterDetection>(name).value : { installed: true };
+        const found = adapter.detect ? knownDetection(name) : { installed: true };
         return found ? [adapterRow(name, adapter, found)] : [];
       }),
       key: (row) => row.name,
@@ -1558,15 +1579,23 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const adapter = adapterOf(name);
         if (!adapter) {
           detectionCache.invalidate((key) => key === name);
+          failedProbes.delete(name);
+          probeSeq.delete(name);
           continue;
         }
         if (adapter.detect) void detectAdapter(name, adapter, true);
-        else detectionCache.invalidate((key) => key === name);
+        else {
+          detectionCache.invalidate((key) => key === name);
+          failedProbes.delete(name);
+          probeSeq.delete(name);
+        }
       }
-      pushedAdapters.sync();
+      syncAdapters();
     });
     ctx.effect(() => {
       pendingAdapterChanges.clear();
+      failedProbes.clear();
+      probeSeq.clear();
       detectionCache.clear();
     });
     ctx.effect(entry.op({

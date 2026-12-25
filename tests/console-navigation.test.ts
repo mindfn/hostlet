@@ -14846,6 +14846,7 @@ test('keys page switches add-account dialog between terminal login and subscript
       account_tok_on: { loggedIn: true, quota: false, canLogin: false, token: tokenInfo },
       account_tok_off: { loggedIn: false, quota: false, canLogin: false, token: tokenInfo },
     };
+    globalThis.__adapterPaths = [];
     globalThis.hlFetch = (method, path, body) => {
       if (method === 'POST') __posts.push({ path, body });
       if (path === '/api/keys') return Promise.resolve(storedKeys.slice());
@@ -14853,11 +14854,14 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve([]);
-      if (path === '/api/adapters') return Promise.resolve([
-        { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
-        { name: 'claude', title: 'Claude Code', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] } },
-        { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
-      ]);
+      if (path === '/api/adapters' || path === '/api/adapters?fresh=true') {
+        __adapterPaths.push(path);
+        return Promise.resolve([
+          { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+          { name: 'claude', title: 'Claude Code', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] } },
+          { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+        ]);
+      }
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new1', dir: '/tmp/account_new1' });
       if (path === '/api/keys/accounts') {
         const created = { id: body.id, name: body.name, adapter: body.adapter, adapterTitle: 'Claude Code', method: body.method, methodName: tokenInfo.label, dir: body.dir, icon: '/clients/claude.svg', color: '#C96A4B' };
@@ -14884,6 +14888,7 @@ test('keys page switches add-account dialog between terminal login and subscript
   assert.equal(vm.accounts[1].clearToken, false);
 
   await nav.run("A['plugin:keys/hlAccountAdd']()");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__adapterPaths)') as string), ['/api/adapters?fresh=true']);
   // Default first client is Codex (one method) -> no method field, button is 登录, name follows the choice
   assert.equal(nav.run('!!dlgFieldById("hl-account-method")'), false);
   assert.equal(nav.run('S.dialog.ok'), '登录');
@@ -14948,7 +14953,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
     ];
     globalThis.hlFetch = (method, path) => {
       __requests.push(method + ' ' + path);
-      if (path === '/api/adapters') return Promise.resolve([
+      if (path === '/api/adapters' || path === '/api/adapters?fresh=true') return Promise.resolve([
         { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
         { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
       ]);
@@ -15006,6 +15011,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.doesNotMatch(clearedTier.accounts[0].sub, /Pro/);
 
   await nav.run("A['plugin:keys/hlAccountAdd']()");
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__requests)') as string).includes('GET /api/adapters?fresh=true'), true);
   assert.equal(nav.run('S.dialog.accountAdd.clients.length'), 1);
   assert.equal(nav.run('S.dialog.accountAdd.clients[0].name'), 'codex');
   nav.run('S.dialog = null');
@@ -22921,6 +22927,51 @@ test('a resource is one cache per name: read once, shared, and kept in step by p
   assert.equal(nav.run('reads'), 1);
   assert.deepEqual(nav.json('heard'), ['replace:a1', 'upsert:a2,b1', 'remove:a2']);
   assert.deepEqual(nav.json('one.list()'), [{ id: 'a', v: 2 }]);
+});
+
+test('cold first read preserves adapter order and includes a failed probe in the console resource', async (t) => {
+  const { testHost } = await import('./helpers.ts');
+  const h = await testHost();
+  t.after(() => h.close());
+  const echo = h.instances.adapters().find(({ name }) => name === 'echo')!.adapter;
+  const slowGate = Promise.withResolvers<{ installed: boolean; version: string }>();
+  const quickGate = Promise.withResolvers<{ installed: boolean; version: string }>();
+  const brokenGate = Promise.withResolvers<{ installed: boolean }>();
+  t.after(h.registerAdapter('slow', { ...echo, title: 'Slow', detect: () => slowGate.promise }));
+  t.after(h.registerAdapter('quick', { ...echo, title: 'Quick', detect: () => quickGate.promise }));
+  t.after(h.registerAdapter('broken', { ...echo, title: 'Broken', detect: () => brokenGate.promise }));
+  const nav = resourceNav();
+  const pushes: string[] = [];
+  t.after(h.watchPush('adapters', (change: any) => {
+    pushes.push(change.op + ':' + (change.items?.map((i: any) => i.name) ?? change.ids).join(','));
+    (nav.run('push') as any)('adapters', change);
+  }));
+  let http: any[] = [];
+  (nav.run('globalThis') as any).realRead = async () => {
+    http = await (await fetch(h.host.url + '/api/adapters')).json();
+    return http;
+  };
+  const loading = nav.run(`(async () => {
+    globalThis.r = hlResource('adapters');
+    r.define({ key: (a) => a.name, resident: true, read: () => realRead() });
+    await r.load();
+  })()`);
+  // Settle quick, then fail broken, and only last settle slow — no partial push may land before slow finishes.
+  await new Promise((r) => setTimeout(r, 20));
+  quickGate.resolve({ installed: true, version: 'q' });
+  await new Promise((r) => setTimeout(r, 20));
+  brokenGate.reject(new Error('boom'));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(pushes, [], 'no incomplete push while slow cold probe is still running');
+  slowGate.resolve({ installed: true, version: 's' });
+  await loading;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(nav.json('r.list().map((i) => i.name)'), http.map((r) => r.name));
+  const brokenRow = nav.json("r.list().find((i) => i.name === 'broken')");
+  assert.equal(brokenRow?.detected?.installed, false);
+  assert.match(brokenRow?.detected?.note ?? '', /boom/);
+  assert.equal(pushes.length, 1);
+  assert.match(pushes[0], /^replace:/);
 });
 
 test('a push that lands while a read is on its way is replayed on the snapshot it returns', async () => {

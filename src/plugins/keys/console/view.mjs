@@ -677,7 +677,11 @@ actions.hlAccountAdd = async function () {
   const previous = ui.dialogState(), route = ui.route().route;
   const [draft, adapters] = await Promise.all([
     ui.request('POST', '/api/keys/accounts/draft', {}),
-    loadAdapters(),
+    adapterList.refresh().then(function () {
+      adapterRows = adapterList.list();
+      adaptersFailed = false;
+      return adapterRows;
+    }),
   ]).catch(function (error) { ui.fail(error); return []; });
   if (!draft || !adapters || ui.dialogState() !== previous || ui.route().route !== route) return;
   const clients = adapters
