@@ -46,7 +46,7 @@ const WORKSPACE_SEGMENT = /(?:^|\/)(?:tmp|artifacts|attachments)\//i;
 const TOPIC_DIR_SUFFIX = /(?:^|\/)top_[a-z0-9]+\/$/i;
 const HAS_CD_COMMAND = /(?:^|[\s;&|(])cd(?:\s|$)/;
 
-const canonicalPrefix = (value: string) => `${comparablePath(resolve(value)).replace(/\/$/, '')}/`;
+const canonicalPrefix = (value: string) => `${comparablePath(resolve(value))}/`;
 
 function addRootPrefixes(target: Set<string>, dir?: string): void {
   if (!dir) return;
@@ -245,15 +245,14 @@ function matchInternalStatePath(
   const underRoot = stripRootPrefix(written, rootPrefixes);
   const workspaceScope = underRoot ?? written;
   if (WORKSPACE_SEGMENT.test(workspaceScope)) return undefined;
-  const trimmed = written.replace(/\/+$/, '');
-  if (!trimmed) return undefined;
-  const slash = trimmed.lastIndexOf('/');
-  const prefix = slash >= 0 ? trimmed.slice(0, slash + 1) : '';
-  const leaf = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toLowerCase();
+  if (!written) return undefined;
+  const slash = written.lastIndexOf('/');
+  const prefix = slash >= 0 ? written.slice(0, slash + 1) : '';
+  const leaf = (slash >= 0 ? written.slice(slash + 1) : written).toLowerCase();
 
   if (HOST_DB_FILES.has(leaf)) return leaf;
 
-  const pluginState = matchHostPluginState(trimmed, hasCd, homeRootPrefixes);
+  const pluginState = matchHostPluginState(written, hasCd, homeRootPrefixes);
   if (pluginState) return pluginState;
 
   if (matchesRecordPattern(leaf, rules.filePatterns)) {
@@ -264,7 +263,7 @@ function matchInternalStatePath(
 
   // Declared topic internal directories (e.g. `traces/`): require a slash so bare words never match.
   if (written.includes('/')) {
-    const segments = trimmed.split('/');
+    const segments = written.split('/');
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!.toLowerCase();
       if (!matchesRecordPattern(seg, rules.dirPatterns)) continue;
