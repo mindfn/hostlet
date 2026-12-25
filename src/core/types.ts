@@ -468,8 +468,8 @@ export interface Adapter {
   /** Shown when choosing an adapter for a member. */
   title: string;
   /** Defaults copied when a person adds a member of this client. */
-  memberTemplate?: Pick<Member, 'name' | 'color' | 'avatarPath'> & { options?: Member['options'] };
-  /** The client product's own mark, a console asset path (`/clients/claude.svg`). Absent: places that show the client use its initial. */
+  memberTemplate?: Pick<Member, 'name' | 'color'> & { options?: Member['options'] };
+  /** The client product's own mark, a console asset path (`/clients/claude.svg`). A member without a picture of its own is shown with it. Absent: the initial is shown. */
   icon?: string;
   detect?(): Promise<{ installed: boolean; version?: string; note?: string }>;
   /** What can be chosen for a member. Answers may be remembered for a while; `fresh` asks the client again, which also shows whether it can be used at all. */
