@@ -62,7 +62,7 @@ export interface AcpClient {
    * A tool call this client reports in words of its own, in the common ones: the tool's name when it is not in ACP's
    * `name`, and arguments that call a shell command `command` and a file `path`.
    */
-  toolCall?(call: { rawInput?: unknown; _meta?: AcpMeta }): { name?: string; rawInput?: unknown } | undefined;
+  toolCall?(call: { title?: string; status?: string; rawInput?: unknown; _meta?: AcpMeta }): { name?: string; rawInput?: unknown } | undefined;
   /** A count from usage metadata when the corresponding standard field is absent. */
   tokenFromMeta?(meta: AcpMeta, field: TokenField): unknown;
   /** An optional, read-only account quota lookup supplied by this client. */
@@ -102,6 +102,8 @@ const CLIENT_INFO = { name: 'hostlet', version: '0.1.0' };
 const BUSY_RETRY_MS = [2000, 5000, 15_000, 30_000];
 /* What a tool is called when the client does not name it, by the kind of the call. The other kinds do not say what the tool is. */
 const KIND_NAMES: Partial<Record<ToolKind, string>> = { execute: 'shell', read: 'read', edit: 'edit', delete: 'delete', move: 'move', search: 'search', fetch: 'fetch' };
+/* ACP has no kind for handing work to a sub-agent; clients name that tool Task, Agent or run_subagent. */
+const AGENT_TOOL = /^(task|agent|(run_)?sub-?agent)\b/i;
 const FILE_KINDS: readonly unknown[] = ['read', 'edit', 'delete', 'move'] satisfies ToolKind[];
 const tokenCounts = ['inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens', 'totalTokens'] as const;
 
@@ -213,7 +215,7 @@ type ActiveTurn = {
   checkFailure?: ReturnType<WatchFailure>;
   prompts?: SupersedePrompts;
   /** What each tool call has said of itself: an update carries only what changed. */
-  toolCalls?: Map<string, { name?: string; kind?: ToolKind; locations?: { path?: unknown }[] }>;
+  toolCalls?: Map<string, { stated?: string; name?: string; kind?: ToolKind; locations?: { path?: unknown }[]; title?: string; args?: string; input?: string }>;
 };
 
 /** ACP chunks have no final/progress phase. Keep only the current tool step undecided. */
@@ -376,18 +378,26 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     const rest = Object.entries(raw).filter(([, value]) => value !== path);
     return rest.length ? `${path}\n${JSON.stringify(Object.fromEntries(rest)).slice(0, 2000)}` : path;
   };
-  /* ACP's `title` describes one call to a person and is often the whole command. The tool itself is in `name`, which is optional. */
-  const toolCallOf = (current: ActiveTurn, update: any): { name?: string; input?: string; kind?: ToolKind } => {
-    const calls = current.toolCalls ??= new Map(), known = calls.get(update.toolCallId);
+  /*
+   * ACP's `title` describes one call to a person and is often the whole command, so it never names the step. The tool itself is
+   * in `name`, which is optional. Without one, the title may be all that says what was done: it leads the input when the kind does not
+   * say which tool it is, and stands in for arguments that were not reported.
+   */
+  const toolCallOf = (current: ActiveTurn, update: any): { name: string; input?: string; kind?: ToolKind; agent?: true } => {
+    const calls: NonNullable<ActiveTurn['toolCalls']> = current.toolCalls ??= new Map(), known = calls.get(update.toolCallId);
     const own = client.toolCall?.(update), raw: any = own?.rawInput ?? update.rawInput;
     const kind = toolKind(update.kind) ?? known?.kind, locations = update.locations ?? known?.locations;
     // A name said again changes nothing, so it does not replace the one read from the arguments of an earlier report.
-    const name = own?.name ?? (update.name === known?.name ? undefined : update.name);
-    calls.set(update.toolCallId, { name: update.name ?? known?.name, kind, locations });
+    const name = own?.name || (update.name === known?.stated ? undefined : update.name) || known?.name;
     const path = FILE_KINDS.includes(kind)
       ? [locations?.[0]?.path, raw?.file_path, raw?.filePath, raw?.path].find((path): path is string => typeof path === 'string' && !!path) : undefined;
-    const input = inputOf(raw, path);
-    return { ...(name ? { name } : {}), ...(input ? { input } : {}), ...(kind ? { kind } : {}) };
+    const title = update.title || known?.title, args = inputOf(raw, path) || known?.args;
+    const short = name || (kind && KIND_NAMES[kind]);
+    const input = name || (short && args) || title === args ? args : [title?.slice(0, 2000), args].filter(Boolean).join('\n') || undefined;
+    calls.set(update.toolCallId, { stated: update.name || known?.stated, name, kind, locations, title, args, input });
+    // A later title may be about how the call went, so only the first one can tell a sub-agent. An empty input takes back a title told earlier.
+    const agent = AGENT_TOOL.test(short || (!known && title) || '');
+    return { name: short || 'tool', ...(input === known?.input ? {} : { input: input ?? '' }), ...(kind ? { kind } : {}), ...(agent ? { agent } : {}) };
   };
 
   const onNotification = (method: string, params: any) => {
@@ -423,11 +433,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
         return;
       case 'tool_call': {
         turn.reply?.flush(ctx, id, false);
-        const call = toolCallOf(turn, update);
-        const name = call.name ?? ((call.kind && KIND_NAMES[call.kind]) || update.title || 'tool');
-        // ACP has no kind for handing work to a sub-agent; clients name that tool Task or Agent.
-        const agent = /^(task|agent|sub-?agent)\b/i.test(name);
-        ctx.emit({ type: 'tool', turn: id, id: update.toolCallId, phase: 'start', ...call, name, ...(agent ? { agent: true } : {}) });
+        ctx.emit({ type: 'tool', turn: id, id: update.toolCallId, phase: 'start', ...toolCallOf(turn, update) });
         return;
       }
       case 'tool_call_update': {

@@ -410,10 +410,21 @@ test('a tool step is named after the tool, and its input starts with the command
       // An update leaves out what did not change.
       { update: { title: 'edit', kind: 'edit', locations: [{ path: file }] }, later: { rawInput: { path: file, new_string: 'b' } } },
       { update: { title: "Search for 'alpha'", kind: 'search', locations: [{ path: '.' }], rawInput: { query: 'alpha', path: '.' } } },
-      // A kind that does not say which tool it is leaves the title: MCP tools and sub-agents.
+      // When the kind does not say which tool it is either, the title leads the input: MCP tools and sub-agents.
       { update: { title: 'mcp__hostlet__topic_read', kind: 'other', rawInput: { limit: 2 } } },
-      { update: { title: 'Calling echo_text from demo', rawInput: { text: 'yo' } } },
+      { update: { title: 'Calling echo_text from demo', rawInput: { text: 'yo' } }, later: { title: 'Called echo_text from demo' } },
       { update: { title: 'Agent: map the callers', kind: 'think', rawInput: { prompt: 'Find them' } } },
+      { update: { title: 'Updating todo list' }, later: { rawInput: { todos: [] } } },
+      { update: { title: 'uptime', rawInput: { command: 'uptime' } } },
+      { update: { title: 'Look', rawInput: { pattern: 'a' } }, later: { title: "Search for 'a'", kind: 'search' } },
+      { update: {} },
+      // A name, kind or argument that comes later takes the place of the title that stood in for it.
+      { update: { title: 'Read checkpoint' }, later: { kind: 'read' } },
+      { update: { title: 'Read checkpoint', kind: 'read' } },
+      { update: { title: 'Look it up' }, later: { name: 'run_subagent' } },
+      { update: { title: 'Look it up' }, later: { title: 'Task completed' } },
+      { update: { name: 'bash', title: 'ls', kind: 'execute', rawInput: { command: 'ls' } }, later: { name: '', rawInput: '' } },
+      { update: { name: '', title: 'ls', kind: 'execute', rawInput: { command: 'ls' } } },
     ]), [
       ['bash', long, undefined],
       ['run_command', 'task build', undefined],
@@ -427,9 +438,19 @@ test('a tool step is named after the tool, and its input starts with the command
       ['edit', `${file}\n*** Begin Patch`, undefined],
       ['edit', `${file}\n{"new_string":"b"}`, undefined],
       ['search', '{"query":"alpha","path":"."}', undefined],
-      ['mcp__hostlet__topic_read', '{"limit":2}', undefined],
-      ['Calling echo_text from demo', '{"text":"yo"}', undefined],
-      ['Agent: map the callers', '{"prompt":"Find them"}', true],
+      ['tool', 'mcp__hostlet__topic_read\n{"limit":2}', undefined],
+      ['tool', 'Called echo_text from demo\n{"text":"yo"}', undefined],
+      ['tool', 'Agent: map the callers\n{"prompt":"Find them"}', true],
+      ['tool', 'Updating todo list\n{"todos":[]}', undefined],
+      ['tool', 'uptime', undefined],
+      ['search', '{"pattern":"a"}', undefined],
+      ['tool', undefined, undefined],
+      ['read', 'Read checkpoint', undefined],
+      ['read', 'Read checkpoint', undefined],
+      ['run_subagent', '', true],
+      ['tool', 'Task completed', undefined],
+      ['bash', 'ls', undefined],
+      ['shell', 'ls', undefined],
     ]);
 
     const agy = t.members.save({ name: 'Gemini', handle: 'gemini', adapter: 'agy', options: { command: fakeAgyCommand() } });
@@ -450,6 +471,24 @@ test('a tool step is named after the tool, and its input starts with the command
       ['mcp_demo_echo_text', '{"text":"yo"}', undefined],
       ['mcp_demo_echo_text', `{"text":"${'y'.repeat(9000)}`.slice(0, 2000), undefined],
       ['mcp_hostlet_topic_read', '{"limit":2}', undefined],
+    ]);
+
+    // Kimi's first report of a call is titled with the tool's name, and later ones with a sentence.
+    const kimi = t.members.save({ name: 'Umbra', handle: 'umbra', adapter: 'kimi', options: { command: fakeAgyCommand() } });
+    assert.deepEqual(await steps(kimi, [
+      { update: { title: 'TodoList', kind: 'other' }, later: { title: 'Updating todo list', kind: 'other', rawInput: { todos: [] } } },
+      { update: { title: 'Grep', kind: 'read' }, later: { title: "Searching for 'a' in /work", kind: 'read', locations: [{ path: '/work' }], rawInput: { pattern: 'a' } } },
+      { update: { title: 'Agent', kind: 'other' }, later: { title: 'Launching coder agent: Look', kind: 'other', rawInput: { prompt: 'Look' } } },
+      { update: { title: 'Invoke skill demo', kind: 'other', status: 'in_progress', rawInput: { skill: 'demo' } } },
+      { update: { title: 'tool', kind: 'other' }, later: { title: 'Running: ls', kind: 'execute', rawInput: { command: 'ls' } } },
+      { update: { title: 'tool', kind: 'other' }, later: { title: 'Invoke skill demo', kind: 'other', rawInput: { skill: 'demo' } } },
+    ]), [
+      ['TodoList', '{"todos":[]}', undefined],
+      ['Grep', '/work\n{"pattern":"a"}', undefined],
+      ['Agent', '{"prompt":"Look"}', true],
+      ['tool', 'Invoke skill demo\n{"skill":"demo"}', undefined],
+      ['shell', 'ls', undefined],
+      ['tool', 'Invoke skill demo\n{"skill":"demo"}', undefined],
     ]);
   } finally {
     await t.close();
@@ -672,7 +711,7 @@ for (const partial of [false, true]) {
       assert.equal(reply.content, `${prefix}⚠ ${warning}`);
       assert.deepEqual(reply.terminal, { status: 'failed', reason });
       assert.deepEqual(failed!.trace?.parts.find((part) => part.type === 'tool'), {
-        type: 'tool', id: 'read-checkpoint', name: 'Read checkpoint', status: 'done', kind: 'read', output: 'checkpoint read',
+        type: 'tool', id: 'read-checkpoint', name: 'read', input: 'Read checkpoint', status: 'done', kind: 'read', output: 'checkpoint read',
       }, 'the kind an update brings is kept; ones outside ACP ToolKind are not');
       assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 0 });
 
