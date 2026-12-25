@@ -147,7 +147,7 @@ const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
 const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
-  t.host.runtime.get('notices').list().find((item) => item.group === 'member-health:' + memberId);
+  t.host.runtime.get('notices').list().find((item) => item.group?.key === 'member-health:' + memberId);
 const retryAction = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/retry'))!;
 const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'completed') => {
   emit({ type: 'text', turn: input.turnId, delta: 'partial reply' });
@@ -246,7 +246,7 @@ test('plans see a failure waiting for the network as a failure, and its retry as
   const failCard = notice(t, failKey(secondReplyId));
   assert.ok(failCard, 'the failure notifies the inbox through member health');
   assert.equal(failCard.open, 'chat-' + home.id + '/' + secondReplyId);
-  assert.equal(failCard.group, 'member-health:' + ann.id);
+  assert.equal(failCard.group?.key, 'member-health:' + ann.id);
   assert.equal(calls.length, 3, 'a failure with the network up is not retried automatically');
 });
 
@@ -477,7 +477,7 @@ test('every failure gets one member-health notice that clears on retry, queue, d
   const emptyCard = notice(t, failKey(emptyTurn.messageId));
   assert.ok(emptyCard);
   assert.deepEqual(emptyCard.from, { kind: 'member', id: ann.id });
-  assert.equal(emptyCard.group, 'member-health:' + ann.id);
+  assert.equal(emptyCard.group?.key, 'member-health:' + ann.id);
   assert.equal(emptyCard.open, 'chat-' + topic.id + '/' + emptyTurn.messageId);
   assert.match(emptyCard.text, /client stopped/);
   const retry = retryAction(emptyCard);
@@ -834,8 +834,8 @@ test('work handed over or paused from member health while the network is down is
   const handed = await reply(t, calls, a.id, ann, 'failed');
   const skipped = await reply(t, calls, b.id, ann, 'failed');
   await untilStatus(t, (value) => value.items.length === 2, 'both failures to wait in the outage');
-  const newest = t.host.runtime.get('notices').list().find((card) => card.group === 'member-health:' + ann.id && card.groupActions)!;
-  const handoff = newest.groupActions!.find((action) => action.path?.endsWith('/handoff'))!;
+  const newest = t.host.runtime.get('notices').list().find((card) => card.group?.key === 'member-health:' + ann.id && card.group?.actions)!;
+  const handoff = newest.group!.actions!.find((action) => action.path?.endsWith('/handoff'))!;
   const result = await api<{ handed: string[]; skipped: { replyId: string }[] }>(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id });
   assert.deepEqual(result.handed, [handed.messageId]);
   assert.deepEqual(result.skipped.map(({ replyId }) => replyId), [skipped.messageId]);
@@ -856,14 +856,14 @@ test('a new failure in a member group leaves the older notices and their times a
   const { t, calls } = await fixture({ probe: async () => true });
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });
-  const group = () => t.host.runtime.get('notices').list().filter((card) => card.group === 'member-health:' + ann.id);
+  const group = () => t.host.runtime.get('notices').list().filter((card) => card.group?.key === 'member-health:' + ann.id);
   for (const title of ['A', 'B']) await reply(t, calls, t.topics.create({ title }).id, ann, 'failed');
   const before = group().map(({ id, at }) => [id, at]);
   const third = await reply(t, calls, t.topics.create({ title: 'C' }).id, ann, 'failed');
   assert.deepEqual(group().map(({ id, at }) => [id, at]).slice(0, 2), before);
   const newest = [...group()].sort((x, y) => y.at - x.at)[0]!;
   assert.equal(newest.key, failKey(third.messageId));
-  assert.equal((newest.groupActions!.at(-1)!.body!.attempts as unknown[]).length, 3);
+  assert.equal((newest.group!.actions!.at(-1)!.body!.attempts as unknown[]).length, 3);
 });
 
 for (const via of ['pause', 'handoff-and-pause'] as const) {

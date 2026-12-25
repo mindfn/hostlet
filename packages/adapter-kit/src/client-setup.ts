@@ -334,9 +334,14 @@ export function createClientSetup(
   const publishUpdateNotice = (info: ClientUpdateInfo) => {
     notices()?.add({
       key: updateNoticeKey,
-      group: 'client-update',
+      group: {
+        key: 'client-update',
+        title: '客户端更新',
+        titleI18n: { key: 'host.notice.groups.clientUpdate' },
+      },
       from: { kind: 'system', id: pluginId },
       text: `${title} 有新版本：${info.current} → ${info.latest}`,
+      i18n: { key: 'host.notice.clients.updateAvailable', args: { name: title, current: info.current, latest: info.latest } },
       open: `plugins/${pluginId}`,
     });
   };
@@ -537,6 +542,11 @@ export function createClientSetup(
               : { ok: true, text: `${verb}完成：${detail}` };
           notices()?.add({
             key: resultNoticeKey,
+            group: {
+              key: 'client-setup',
+              title: '客户端安装与升级',
+              titleI18n: { key: 'host.notice.groups.clientSetup' },
+            },
             from: { kind: 'system', id: pluginId },
             text: stillBehind
               ? `${title} 已执行${verb}，但当前检测到版本仍为 ${afterVer}（最新 ${cached.latest}）。`
@@ -551,6 +561,11 @@ export function createClientSetup(
           lastOutcome = { ok: false, text: `上次${verb}失败（${reason}）` };
           notices()?.add({
             key: resultNoticeKey,
+            group: {
+              key: 'client-setup',
+              title: '客户端安装与升级',
+              titleI18n: { key: 'host.notice.groups.clientSetup' },
+            },
             from: { kind: 'system', id: pluginId },
             text: `${title} ${verb}未完成（${reason}）${tail}`,
             open: `plugins/${pluginId}`,

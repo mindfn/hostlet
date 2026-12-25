@@ -58,7 +58,7 @@ test('the offline migration moves old recovery failure notices into member-healt
   t = await testHost(home);
   const card = t.host.runtime.get('notices').list().find(({ key }) => key === 'member-health:' + failed.replyId);
   assert.ok(card, 'the moved failure shows as a member-health notice');
-  assert.equal(card.group, 'member-health:' + ann.id);
+  assert.equal(card.group?.key, 'member-health:' + ann.id);
   for (const kept of ['msg_odd', 'msg_gone', 'msg_x']) {
     assert.ok(t.host.runtime.get('notices').list().some(({ key }) => key === 'recovery.fail:' + kept), kept + ' stays after restart');
   }

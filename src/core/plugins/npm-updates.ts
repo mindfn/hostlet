@@ -6,6 +6,11 @@ import { isNpmVersion, newerNpmVersion, npmRelease, type NpmRelease } from './np
 
 export const PLUGIN_UPDATE_NOTICE_GROUP = 'plugin-update';
 export const PLUGIN_UPDATE_NOTICE_PREFIX = 'plugin-update:';
+const PLUGIN_UPDATE_GROUP = {
+  key: PLUGIN_UPDATE_NOTICE_GROUP,
+  title: '插件更新',
+  titleI18n: ltext('host.notice.groups.pluginUpdate'),
+};
 export const PASSIVE_UPDATE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const PASSIVE_UPDATE_TIMEOUT_MS = 10_000;
 export const PASSIVE_UPDATE_CONCURRENCY = 2;
@@ -87,13 +92,14 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
     });
     const open = `plugins/${encodeURIComponent(target.id)}`;
     const existing = notices.list().find((item) => item.key === key);
-    if (existing && existing.text === text && existing.open === open && JSON.stringify(existing.i18n) === JSON.stringify(i18n)) {
+    if (existing && existing.text === text && existing.open === open && JSON.stringify(existing.i18n) === JSON.stringify(i18n)
+      && JSON.stringify(existing.group) === JSON.stringify(PLUGIN_UPDATE_GROUP)) {
       return true;
     }
     try {
       notices.add({
         key,
-        group: PLUGIN_UPDATE_NOTICE_GROUP,
+        group: PLUGIN_UPDATE_GROUP,
         from: { kind: 'system', id: 'plugins' },
         text,
         i18n,

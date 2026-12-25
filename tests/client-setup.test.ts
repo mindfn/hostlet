@@ -363,7 +363,15 @@ configuration:
     const notices = t.host.runtime.get('notices');
     await until(() => notices.list().some((n) => n.key === 'client-update:demo'), 'client-update notice');
     const updateNotice = notices.list().find((n) => n.key === 'client-update:demo')!;
-    assert.equal(updateNotice.group, 'client-update');
+    assert.deepEqual(updateNotice.group, {
+      key: 'client-update',
+      title: '客户端更新',
+      titleI18n: { key: 'host.notice.groups.clientUpdate' },
+    });
+    assert.deepEqual(updateNotice.i18n, {
+      key: 'host.notice.clients.updateAvailable',
+      args: { name: 'DemoCLI', current: '1.0.0', latest: '1.1.0' },
+    });
     assert.equal(updateNotice.open, 'plugins/adapter-demo');
     assert.match(updateNotice.text, /1\.0\.0 → 1\.1\.0/);
 

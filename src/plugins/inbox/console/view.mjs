@@ -39,7 +39,8 @@ export default function (ui) {
   }
   function noticeItem(n) {
     const text = n.i18n ? ui.tText(n.i18n, n.text) : n.text;
-    return { ...n, key: 'n:' + n.id, canMute: !!n.key, resolvedText: text, sig: [ui.lang(), whoOf(n.from)] };
+    const groupTitle = n.group ? (n.group.titleI18n ? ui.tText(n.group.titleI18n, n.group.title) : n.group.title) : '';
+    return { ...n, key: 'n:' + n.id, canMute: !!n.key, resolvedText: text, resolvedGroupTitle: groupTitle, sig: [ui.lang(), whoOf(n.from), groupTitle] };
   }
   function mapNoticeActions(actions, noticeId, groupAction) {
     if (!actions?.length) return [];
@@ -55,7 +56,7 @@ export default function (ui) {
   function noticeItems() {
     const grouped = new Map();
     for (let i = 0; i < notices.length; i++) {
-      const gk = notices[i].group;
+      const gk = notices[i].group?.key;
       if (!gk) continue;
       let bucket = grouped.get(gk);
       if (!bucket) grouped.set(gk, bucket = { items: [], lastIndex: i });
@@ -65,7 +66,7 @@ export default function (ui) {
     const out = [];
     for (let i = 0; i < notices.length; i++) {
       const n = notices[i];
-      const gk = n.group;
+      const gk = n.group?.key;
       if (!gk) {
         out.push(noticeItem(n));
         continue;
@@ -85,7 +86,7 @@ export default function (ui) {
         isGroup: true,
         groupKey: gk,
         items: children,
-        sig: [ui.lang(), children.map(function (c) { return whoOf(c.from); })],
+        sig: [ui.lang(), children[0].resolvedGroupTitle, children.map(function (c) { return whoOf(c.from); })],
       });
     }
     return out;
@@ -189,11 +190,12 @@ export default function (ui) {
   function noticeRow(n) {
     if (n.isGroup) {
       const children = n.items, latest = children[0];
-      const sameSender = children.every(function (c) { return c.from?.kind === latest.from?.kind && c.from?.id === latest.from?.id; });
+      const senderKey = function (from) { return from?.kind === 'system' ? 'system' : (from?.kind || '') + ':' + (from?.id || ''); };
+      const sameSender = children.every(function (c) { return senderKey(c.from) === senderKey(latest.from); });
       const m = sameSender ? memberOf(latest.from) : null;
-      const title = (sameSender ? whoOf(latest.from) + ' · ' : '') + plain(latest.resolvedText, 48);
-      const actionOwner = children.find(function (c) { return c.groupActions?.length; });
-      const groupActions = actionOwner ? mapNoticeActions(actionOwner.groupActions, actionOwner.id, true) : [];
+      const title = latest.resolvedGroupTitle;
+      const actionOwner = children.find(function (c) { return c.group?.actions?.length; });
+      const groupActions = actionOwner ? mapNoticeActions(actionOwner.group.actions, actionOwner.id, true) : [];
       const sharedMuteCategory = latest.muteCategory && children.every(function (c) { return c.muteCategory === latest.muteCategory; }) ? latest.muteCategory : '';
       const childRows = children.map(function (c) {
         const cActions = mapNoticeActions(c.actions, c.id);
@@ -338,7 +340,7 @@ export default function (ui) {
       noticeAct(d) {
         const getAction = function () {
           const notice = notices.find(function (n) { return n.id === d.id; });
-          return (d.group === true || d.group === 'true' ? notice?.groupActions : notice?.actions)?.[d.i];
+          return (d.group === true || d.group === 'true' ? notice?.group?.actions : notice?.actions)?.[d.i];
         };
         const action = getAction();
         if (!action) return;

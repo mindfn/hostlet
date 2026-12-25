@@ -63,6 +63,13 @@ test('start and ready are independent, time out individually, and settle once th
   for (const { name, error } of snapshots[0]!.failed) {
     const notice = notices.find((n) => n.key === 'plugin.failed:' + name)!;
     assert.equal(notice.from.id, 'ops');
+    assert.equal(notice.open, 'plugins/' + name);
+    assert.deepEqual(notice.group, {
+      key: 'plugin.failed',
+      title: '插件启动失败',
+      titleI18n: { key: 'host.notice.groups.pluginFailed' },
+    });
+    assert.deepEqual(notice.i18n, { key: 'host.notice.plugins.startFailed', args: { name, error } });
     assert.ok(notice.text.includes(error));
   }
 });

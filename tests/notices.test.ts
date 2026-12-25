@@ -140,9 +140,9 @@ test('notice remove, clear, mute, and unmute write failures leave uncommitted st
     dismissed.push((event as { notices: readonly Notice[] }).notices.map((one) => one.id));
   });
 
-  const n1 = notices.add({ key: 'sample:one', group: 'grp:a', from: sysSender, text: 'One' });
-  const n2 = notices.add({ key: 'sample:two', group: 'grp:a', from: sysSender, text: 'Two' });
-  const n3 = notices.add({ key: 'other:three', group: 'grp:b', from: sysSender, text: 'Three' });
+  const n1 = notices.add({ key: 'sample:one', group: { key: 'grp:a', title: 'Group A' }, from: sysSender, text: 'One' });
+  const n2 = notices.add({ key: 'sample:two', group: { key: 'grp:a', title: 'Group A' }, from: sysSender, text: 'Two' });
+  const n3 = notices.add({ key: 'other:three', group: { key: 'grp:b', title: 'Group B' }, from: sysSender, text: 'Three' });
   noticePushes.length = 0;
 
   // remove() write failure: notice remains, no push, no notice.dismissed; retry succeeds.

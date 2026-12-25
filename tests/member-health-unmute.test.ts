@@ -38,7 +38,7 @@ const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
 const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
-  t.host.runtime.get('notices').list().find((item) => item.group === 'member-health:' + memberId);
+  t.host.runtime.get('notices').list().find((item) => item.group?.key === 'member-health:' + memberId);
 const retryAction = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/retry'))!;
 const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'completed') => {
   emit({ type: 'text', turn: input.turnId, delta: 'partial reply' });
@@ -105,7 +105,7 @@ for (const mode of ['pause','handoff-pause','new-failure','category'] as const) 
     const failed = await reply(t,calls,c.id,ann,'failed');
     const item = notice(t,failKey(failed.messageId))!;
     const muted = await api<{id:string}>(t,'POST','/api/notices/'+item.id+'/mute',{scope:mode==='category'?'category':'item'});
-    const cards = async () => (await api<Notice[]>(t,'GET','/api/notices')).filter(n=>n.group===item.group);
+    const cards = async () => (await api<Notice[]>(t,'GET','/api/notices')).filter(n=>n.group?.key===item.group?.key);
     const topicsOf = (rows: Notice[]) => rows.map(n=>[a,b,c,d].find(topic=>n.open?.includes(topic.id))?.title);
     if (mode==='category') {
       await reply(t,calls,b.id,ann,'failed');
@@ -130,7 +130,7 @@ for (const mode of ['pause','handoff-pause','new-failure','category'] as const) 
       return;
     }
     const send = async (list: Notice[]) => {
-      const action = mode==='pause' ? list[0]!.groupActions!.find(a=>a.path?.endsWith('/pause'))! :
+      const action = mode==='pause' ? list[0]!.group!.actions!.find(a=>a.path?.endsWith('/pause'))! :
         list[0]!.actions!.find(a=>a.path?.endsWith('/handoff'))!;
       const body = {...action.body,...(mode==='pause'?{}:{pause:true,to:bob.id})};
       const res = await fetch(t.host.url+action.path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});

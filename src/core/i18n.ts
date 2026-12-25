@@ -115,8 +115,18 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
           sourceDetails: '本地 {localPath}\n\nHostlet 上游（{upstreamLabel}） {upstreamFile}\n\n上游版本 {version}',
           nativeDetails: '本地 {localPath}\n\nHostlet 上游（{upstreamLabel}） {upstreamFile}\n\n上游版本 {version}\n\n要改用上游，先移走客户端目录里的这份本地副本。',
         },
+        clients: {
+          updateAvailable: '{name} 有新版本：{current} → {latest}',
+        },
         plugins: {
           updateAvailable: '插件「{name}」有新版本：{installed} → {latest}',
+          startFailed: '插件 {name} 启动失败：{error}',
+        },
+        groups: {
+          clientUpdate: '客户端更新',
+          clientSetup: '客户端安装与升级',
+          pluginUpdate: '插件更新',
+          pluginFailed: '插件启动失败',
         },
         restart: {
           pending: '待重启 · 请选择重启时间',
@@ -262,8 +272,18 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
           sourceDetails: 'Local {localPath}\n\nHostlet upstream ({upstreamLabel}) {upstreamFile}\n\nUpstream version {version}',
           nativeDetails: 'Local {localPath}\n\nHostlet upstream ({upstreamLabel}) {upstreamFile}\n\nUpstream version {version}\n\nTo use upstream, first move this local copy out of the client directory.',
         },
+        clients: {
+          updateAvailable: '{name} has a new version: {current} → {latest}',
+        },
         plugins: {
           updateAvailable: 'Plugin "{name}" has a new version: {installed} → {latest}',
+          startFailed: 'Plugin {name} failed to start: {error}',
+        },
+        groups: {
+          clientUpdate: 'Client updates',
+          clientSetup: 'Client install & upgrade',
+          pluginUpdate: 'Plugin updates',
+          pluginFailed: 'Plugins failed to start',
         },
         restart: {
           pending: 'Restart pending · choose when to restart',
