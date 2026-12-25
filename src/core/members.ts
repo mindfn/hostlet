@@ -114,8 +114,9 @@ function withPicture(member: MemberProfile, picture: Profile['picture']): Profil
   return { member, picture };
 }
 
-function sendPicture(res: ServerResponse, bytes: Buffer | undefined) {
-  if (!bytes) throw new HttpError(404, '没有这张头像');
+function sendPicture(res: ServerResponse, picture: ReturnType<Members['picture']>, file: string) {
+  if (picture?.file !== file) throw new HttpError(404, '没有这张头像');
+  const { bytes } = picture;
   res.writeHead(200, { 'content-type': 'image/png', 'content-length': bytes.length, 'x-content-type-options': 'nosniff', 'cache-control': 'private, no-cache' }).end(bytes);
   return HANDLED;
 }
@@ -148,7 +149,8 @@ function formatOptionsText(options: Record<string, unknown>): string {
 export interface Members {
   owner(): Owner;
   setOwner(owner: OwnerEdit): Owner;
-  ownerPicture(file: string): Buffer | undefined;
+  /** The picture uploaded for somebody. There is none for who is shown with the mark of a client or a plugin, whatever `avatarPath` names. */
+  picture(id: string): { file: string; bytes: Buffer } | undefined;
   /** Agents and plugin-provided identities. */
   list(): MemberProfile[];
   /** The people. Today that is the owner alone. */
@@ -387,7 +389,10 @@ export function membersPlugin(home: Home): Plugin {
     const onlyIn = (topics: readonly string[] | null | undefined) => topics ? { topics: [...new Set(topics)] } : {};
     const service: Members = {
       owner,
-      ownerPicture: (file) => picture?.file === file ? picture.bytes : undefined,
+      picture(id) {
+        const found = id === OWNER_ID ? picture : (plugins.get(id)?.profile ?? find(id))?.picture;
+        return found ? { file: found.file, bytes: found.bytes } : undefined;
+      },
       people,
       setOwner(input) {
         const current = owner();
@@ -657,11 +662,7 @@ export function membersPlugin(home: Home): Plugin {
         return projectSavedMember(saved, !caller.member);
       },
     }));
-    ctx.effect(entry.route('GET', '/api/members/:id/avatar/:file', ({ params, res }) => {
-      const id = params.id!;
-      const picture = (plugins.get(id)?.profile ?? find(id))?.picture;
-      return sendPicture(res, picture && picture.file === params.file ? picture.bytes : undefined);
-    }));
+    ctx.effect(entry.route('GET', '/api/members/:id/avatar/:file', ({ params, res }) => sendPicture(res, service.picture(params.id!), params.file!)));
     ctx.effect(entry.files('/member-icons/', iconsDir, { userContent: true }));
     ctx.effect(entry.op({
       name: 'members.remove', about: '移除一个成员并停止它正在跑的回合。',
@@ -689,7 +690,7 @@ export function membersPlugin(home: Home): Plugin {
       maxBody: avatarBodyLimit,
       run: (args) => service.setOwner(args),
     }));
-    ctx.effect(entry.route('GET', '/api/owner/avatar/:file', ({ params, res }) => sendPicture(res, service.ownerPicture(params.file!))));
+    ctx.effect(entry.route('GET', '/api/owner/avatar/:file', ({ params, res }) => sendPicture(res, service.picture(OWNER_ID), params.file!)));
     },
   };
 }
