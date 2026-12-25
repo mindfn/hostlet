@@ -841,7 +841,7 @@ function pcfOperationClick(d) {
       if (pcfOperationActive(state, op)) hlFail(error);
     });
   }
-  const topics = needsTopics ? hlTopicCatalog().filter(function (topic) { return topic.archivedAt == null; }) : [];
+  const topics = needsTopics ? hlTopicCatalog().filter(hlHostsWork) : [];
   const fields = call.ask.map(function (ask) {
     const id = pcfId(d.p, d.f) + '-arg-' + ask.key, req = ask.required !== false;
     const choices = ask.options ?? (ask.topic ? topics.map(function (topic) {

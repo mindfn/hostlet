@@ -13,6 +13,7 @@
  "topicViews": [
   {
    "id": "annotations",
+   "requireOp": "annotations.list",
    "view": "ws.annotations",
    "title": "t:annotations.title",
    "icon": "stickyNote",

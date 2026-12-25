@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import type { Adapter, StartInput } from '../src/core/types.ts';
 import type { TurnEndContext } from '../src/core/a2a-types.ts';
@@ -374,6 +374,51 @@ test('SessionContext runs resolveKey before session.prepare, skips prepare in en
   // Secrets never appear in /api/hooks.
   const hooksJson = await (await fetch(`${t.host.url}/api/hooks`)).text();
   assert.equal(hooksJson.includes('sk-test-secret'), false, 'credentials must never appear in /api/hooks');
+});
+
+test('a plugin adds directories to a session beside those of its topic, and a change of them reaches the client', async (ctx) => {
+  let added: string[] = [];
+  const starts: StartInput[] = [];
+  const t = await testHost(undefined, [{
+    name: 'adds-dirs',
+    start(pctx) {
+      pctx.implement('adapter', { name: 'dirs-probe', adapter: {
+        ...echoAdapter,
+        applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+        open(ch) {
+          const inner = echoAdapter.open(ch);
+          return { ...inner, start(input) { starts.push(input); return inner.start(input); } };
+        },
+      } });
+      pctx.use({ phase: Phase.SESSION_INPUT, handle(s) { s.addDirs(added); }, get: () => ({ title: 'more directories' }) });
+    },
+  }]);
+  ctx.after(() => t.close());
+  const [own, more, last] = ['own', 'more', 'last'].map((name) => {
+    const path = join(t.home, '..', `${basename(t.home)}-${name}`);
+    mkdirSync(path);
+    return path;
+  }) as [string, string, string];
+  const topic = t.topics.create({ title: 'Directories', refs: [{ path: own }] });
+  t.members.save({ name: 'Probe', handle: 'probe', adapter: 'dirs-probe' });
+  let turns = 0;
+  const work = async () => {
+    turns++;
+    t.say(topic.id, `${mention('probe')} go\n!say ok`);
+    await until(() => t.a2a.turns(topic.id).filter(({ status }) => status === 'completed').length === turns, `turn ${turns}`);
+    return [starts.length, starts.at(-1)!.dirs];
+  };
+  assert.deepEqual(await work(), [1, [own]]);
+  added = ['', '.', 'relative/path'];
+  assert.deepEqual(await work(), [1, [own]], 'nothing that counts was added, so the client goes on as it is');
+  added = [more, own, last, more];
+  assert.deepEqual(await work(), [2, [own, more, last]]);
+  assert.deepEqual(await work(), [2, [own, more, last]]);
+  added = [last];
+  assert.deepEqual(await work(), [3, [own, last]]);
+  added = [];
+  assert.deepEqual(await work(), [4, [own]]);
+  assert.deepEqual(t.topics.refsOf(topic.id).map(({ path }) => path), [own], 'the topic itself refers to nothing more');
 });
 
 test('TurnContext, turn.ended followUp window, async isolation, frozen snapshots, and lightweight SSE contract', async (ctx) => {

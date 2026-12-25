@@ -18,7 +18,7 @@ function hlContextGauge(usage, mark) {
 /* A turn opens at its reply. A turn that ended before replies were always stored opens at what it read. */
 function hlTurnAddress(topic, turn, mid) {
   const at = turn && turn.anchor !== undefined ? turn.anchor : mid;
-  return at ? 'chat-' + topic.id + '/' + at : '';
+  return at ? webAddress(topic.id, at) : '';
 }
 function hlRunTurn(topic, turn, message) {
   const mid = turn.replyId || turn.messageId, status = turn.status || 'running';
@@ -160,7 +160,7 @@ VM.hlRun = function () {
 };
 A.hlSeal = function (d) {
   const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
-  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function () {
+  return hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/seal', { memberId: m.id }).then(function () {
     toast(tc('hl.chat.sealed', m.name));
     render(true);
   }, hlFail);

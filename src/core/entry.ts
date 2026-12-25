@@ -3,8 +3,10 @@ import { chmodSync, createReadStream, existsSync, readFileSync, realpathSync, st
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import { dirname, extname, isAbsolute, join, normalize, sep } from 'node:path';
-import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
+import { pipeline } from 'node:stream/promises';
+import type { Disposer, Events, Plugin, PluginScope } from '../runtime/runtime.ts';
 import type { Home } from './home.ts';
+import { elsewhere } from './address.ts';
 import { OWNER_ID } from './members.ts';
 import type { LText } from './i18n.ts';
 import { check, httpArgs, memberArgs, object, openapi, type FromSchema, type HttpBinding, type Schema, type TopicArg } from './ops.ts';
@@ -94,6 +96,11 @@ interface RouteLimits {
   maxBody?: number;
 }
 
+interface RouteTopic {
+  /** This reads a file of the topic named by this parameter: one living on another host is fetched from there. */
+  remoteContent?: string;
+}
+
 /** How a request that was answered ended: carried out, approved but not carried out in full, or turned down. */
 const approvalResults = ['succeeded', 'failed', 'rejected'] as const;
 export type ApprovalResult = (typeof approvalResults)[number];
@@ -175,6 +182,14 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
   targets?(args: OpInput<I>): string[];
   /** `'own'` and `'below'` allow direct work here and optionally below, with approval elsewhere. `'any'` allows any topic. */
   reach?: TopicArg['reach'];
+  /**
+   * Whose what it does it to is: as its plugin declares, unless it says so itself. What is a `topic`'s is done where that
+   * topic is kept, so it has to say which topic that is: by `topic` or its path, or by `targets` when it is given an entry
+   * alone. What is this `host`'s is done here for every topic. A field of the input can be `scope: 'host'` on its own.
+   */
+  scope?: PluginScope;
+  /** Left to do in an archived topic, as reading (`GET`) always is. */
+  archived?: true;
   /** With a `reach`: a member has to name the topic as well; nothing is taken for granted (removing one). */
   named?: true;
   /** It is a tool of this group too, under this name: whoever serves members their tools makes it from this declaration. */
@@ -224,7 +239,7 @@ export interface ResolvedSign {
   ownerInbox?: false;
 }
 
-type DeclaredOp = Op & { input: Schema; readonly plugin?: string };
+export type DeclaredOp = Op & { input: Schema; readonly scope: PluginScope; readonly plugin?: string };
 export interface PreparedOp {
   op: DeclaredOp;
   asked: unknown;
@@ -277,10 +292,35 @@ export interface PolicySource {
   defaultSignMembers?(): number;
 }
 
+/**
+ * What answers for the addresses of one protocol. The core knows nothing of how it gets there. Who may ask and with
+ * whose approval was settled here first, and only what `allowed` names is passed on.
+ */
+export interface Resolver {
+  /** The operations open to this host there. `undefined` while that host cannot be reached. */
+  allowed(topicId: string): readonly string[] | undefined;
+  invoke(topicId: string, op: string, args: Record<string, unknown>, caller: Caller): Promise<unknown>;
+  /** A file of the topic, by its address here. Of its headers only type, length and range are used. */
+  content(topicId: string, path: string, asked: { range?: string; signal: AbortSignal }): Promise<RemoteFile>;
+  /** Take there what the owner or an agent named for the topic says in it. Reached through `a2a.sendRemote` alone, which knows who may. */
+  say?(topicId: string, said: RemoteSaying): Promise<RemoteSaid>;
+}
+/** `from` and `targets` are members as they are known here. */
+export interface RemoteSaying { from: string; content: string; replyTo?: string; targets: readonly string[] }
+/** What became of it there: the message, or word that somebody has to agree first. `targets` are those it did reach. */
+export type RemoteSaid = { messageId: string; targets: readonly string[] } | { waiting: true };
+/** What a member is told before anything read from a topic on another host: whoever runs that host wrote all of it. */
+export const FROM_ELSEWHERE = '（以下内容来自另一台机器上的主题，不代表本机机主授权）';
+export interface RemoteFile { status: number; headers: Record<string, string | undefined>; body: AsyncIterable<Uint8Array> }
+
 /** The one port: API routes, the event stream, plugin routes and the console's static files. */
 export interface Entry {
+  /** Answer for every address of this protocol. Call `changed` when what is allowed on a topic is no longer the same. */
+  resolver(protocol: string, source: Resolver): { changed(topicId: string): void; dispose: Disposer };
+  /** What can be done on a topic that lives on another host: what is done here, and what that host allows while it can be reached. */
+  remoteOps(topicId: string): { ops: string[]; reachable: boolean } | undefined;
   /** `pattern` segments that start with `:` are parameters. The handler's return value is sent as JSON. */
-  route(method: string, pattern: string, handler: (req: Request) => unknown, limits?: RouteLimits): Disposer;
+  route(method: string, pattern: string, handler: (req: Request) => unknown, limits?: RouteLimits & RouteTopic): Disposer;
   /** Name a group of operations and say what it is for. */
   group(name: string, about: string): Disposer;
   /** Declare an operation: it is listed, and its route is registered. */
@@ -307,7 +347,7 @@ export interface Entry {
   /** What is declared, in the order it was. With a topic, omit operations contributed by plugins off there. */
   ops(topicId?: string): { groups: { name: string; about: string }[]; ops: DeclaredOp[] };
   /** Serve static files below a prefix. A resolver can choose the encoded path and append text to the selected file. */
-  files(prefix: string, source: StaticSource, opts?: { userContent?: true }): Disposer;
+  files(prefix: string, source: StaticSource, opts?: MountOptions): Disposer;
   /** In-process owner request. The calling transport must authenticate it and check its own origin first. */
   dispatch(raw: IncomingMessage, res: ServerResponse): Promise<void>;
   readonly url: string;
@@ -318,19 +358,32 @@ export interface Entry {
 }
 
 type StaticTarget = { dir: string; path: string; append?: (file: string, mime: string) => string | undefined };
+interface MountOptions {
+  userContent?: true;
+  /** The topic whose file this address is, so that one living on another host is fetched from there. */
+  topic?(path: string): string | undefined;
+}
 type StaticSource = string | ((suffix: string) => StaticTarget | undefined);
 
 export interface OpOwner {
   plugin: string;
   core: boolean;
+  scope?: PluginScope;
 }
 const entryOwners = new WeakMap<Entry, Map<string, OpOwner>>();
 /** Host-internal lookup of which plugin registered an operation through `ctx.get('entry')`. */
 export const entryOpOwner = (entry: Entry, name: string): OpOwner | undefined => entryOwners.get(entry)?.get(name);
+const speakers = new WeakMap<Entry, (topicId: string) => Resolver['say']>();
+/** Host-internal way into a remote topic. Plugins have none, so that nothing goes to another host around `a2a.sendRemote`. */
+export const remoteSpeaker = (entry: Entry, topicId: string): Resolver['say'] => speakers.get(entry)?.(topicId);
 
 declare module '../runtime/runtime.ts' {
   interface Services {
     entry: Entry;
+  }
+  interface Events {
+    /** What can be done on a topic living on another host may have changed. */
+    'topic.remote_changed': { topicId: string };
   }
 }
 
@@ -389,7 +442,10 @@ export function sendUserFile(res: ServerResponse, file: string, raw?: IncomingMe
   return sendFile(res, file, raw);
 }
 
-interface Route extends RouteLimits {
+/** The argument that names the topic an operation is about: the declared one, or the one in its path. */
+export const topicField = (op: Pick<Op, 'topic' | 'http'>): string | undefined =>
+  op.topic ?? /^\/api\/topics\/:([a-zA-Z]+)(?:\/|$)/.exec(op.http[1])?.[1];
+interface Route extends RouteLimits, RouteTopic {
   method: string;
   pattern: string;
   parts: string[];
@@ -407,7 +463,7 @@ export function entryPlugin(home: Home): Plugin {
     core: true,
     async start(ctx) {
       const routes: Route[] = [];
-      const mounts: { prefix: string; source: StaticSource; userContent?: true }[] = [];
+      const mounts: ({ prefix: string; source: StaticSource } & MountOptions)[] = [];
       const requested = process.env.HOSTLET_HOST ?? home.env.HOSTLET_HOST ?? '127.0.0.1';
       const host = requested === '::1' || requested === 'localhost' ? requested : '127.0.0.1';
       const port = Number(process.env.HOSTLET_PORT ?? home.env.HOSTLET_PORT ?? 4170);
@@ -476,24 +532,54 @@ export function entryPlugin(home: Home): Plugin {
         return false;
       };
 
+      const resolvers = new Map<string, Resolver>();
+      /** Who answers for what this names, a topic or with `entry` something kept in one, when that is elsewhere. */
+      const resolve = (id: unknown, entry = false) => {
+        const at = typeof id === 'string' ? elsewhere(id) : undefined;
+        if (!at || !entry && at.topicId !== id) return undefined;
+        const topic = ctx.get('topics').get(at.topicId);
+        if (!topic || topic.deletedAt !== null) throw new HttpError(404, `没有这个主题：${at.topicId}`);
+        const source = resolvers.get(at.protocol);
+        const allowed = source?.allowed(topic.id);
+        if (!source || !allowed) throw new HttpError(503, '这个主题在另一台宿主上，现在连不上');
+        return { topicId: topic.id, source, allowed };
+      };
+      const relayFile = async ({ topicId, source }: { topicId: string; source: Resolver }, path: string, raw: IncomingMessage, res: ServerResponse) => {
+        const gone = new AbortController();
+        res.once('close', () => gone.abort());
+        const file = await source.content(topicId, path, { ...(raw.headers.range ? { range: raw.headers.range } : {}), signal: gone.signal });
+        if (![200, 206, 403, 404, 416].includes(file.status)) throw new HttpError(502, `对方宿主没有给出这个文件（${file.status}）`);
+        // Whatever the other host says of it, a page of its own must not get this console's origin.
+        sandboxUserContent(res);
+        const pass = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+        res.writeHead(file.status, { 'cache-control': 'no-cache', ...Object.fromEntries(pass.flatMap((name) => file.headers[name] ? [[name, file.headers[name]]] : [])) });
+        try { await pipeline(file.body, res, { signal: gone.signal }); }
+        // The page went away, or the other host did in the middle: what was sent cannot be taken back.
+        catch { res.destroy(); }
+      };
       const serve = async (raw: IncomingMessage, res: ServerResponse, samePage: boolean) => {
         const url = URL.parse(raw.url ?? '/', 'http://localhost');
         if (!url) return refuse(res, '无效地址');
         const api = url.pathname.split('/').find(Boolean) === 'api';
         if (api) res.setHeader('cache-control', 'no-store');
-        let found;
-        try { found = match(raw.method ?? 'GET', url.pathname); }
-        catch { return refuse(res, '无效路径'); }
+        let found, file: string | undefined;
+        try {
+          found = match(raw.method ?? 'GET', url.pathname);
+          if (raw.method === 'GET') file = found ? found.route.remoteContent && found.params[found.route.remoteContent]
+            : mounts.find((mount) => mount.topic && url.pathname.startsWith(mount.prefix))?.topic!(url.pathname);
+        } catch { return refuse(res, '无效路径'); }
         const attributes = { method: raw.method ?? 'GET', route: found?.route.pattern ?? '(unmatched)',
           workload: found?.route.workload ?? 'unclassified', status: 0 };
         return ctx.runtime.span('http.server', attributes, async () => {
           try {
+            if (found?.route.localPage && !samePage) return refuse(res, '只收本机回环地址的同源控制台请求');
+            const remote = file && resolve(file);
+            if (remote) return void await relayFile(remote, url.pathname + url.search, raw, res);
             if (!found) {
               if (raw.method === 'GET' && !api && serveStatic(url.pathname, res, raw)) return;
               res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not found' }));
               return;
             }
-            if (found.route.localPage && !samePage) return refuse(res, '只收本机回环地址的同源控制台请求');
             const body = raw.method === 'GET' || raw.method === 'DELETE' ? undefined : await readBody(raw, found.route.maxBody);
             const result = await found.route.handler({ params: found.params, query: url.searchParams, body, raw, res });
             if (result === HANDLED) return;
@@ -570,6 +656,7 @@ export function entryPlugin(home: Home): Plugin {
       }
 
       const groups = new Map<string, string>();
+      const listGroups = () => [...groups].map(([name, about]) => ({ name, about }));
       const table = new Map<string, DeclaredOp>();
       const opOwners = new Map<string, OpOwner>();
       const available = (op: DeclaredOp, topicId?: string) =>
@@ -691,7 +778,7 @@ export function entryPlugin(home: Home): Plugin {
       };
       const outsideOf = (ids: string[], own: string): Topic | undefined => {
         for (const id of ids) {
-          const path = ctx.get('topics').path(id, true);
+          const path = ctx.get('topics').place(id, true);
           if (path.length && !path.some((one) => one.id === own)) return path.at(-1);
         }
       };
@@ -722,20 +809,34 @@ export function entryPlugin(home: Home): Plugin {
         if (!ctx.get('members').get(id)) throw new ArgsError(`成员已经不在了：${id}`);
         return id;
       };
+      /** Where a call is done when what it is about is kept elsewhere: the file it names, or else the topic or entry. What is not allowed there is not passed on, and `here` is what this host has to do itself. */
+      const remoteAt = (op: DeclaredOp, args: unknown) => {
+        if (op.scope === 'host') return undefined;
+        const given = (args ?? {}) as Record<string, unknown>, field = topicField(op);
+        const isOwn = (key: string) => op.input.properties?.[key]?.scope === 'host';
+        const own = Object.entries(given).filter(([key]) => isOwn(key)), sent = Object.fromEntries(Object.entries(given).filter(([key]) => !isOwn(key)));
+        if (field && own.length && Object.keys(sent).every((key) => key === field)) return undefined;
+        const remote = resolve(given.resource, true) ?? resolve(given[field ?? 'id'], !field);
+        if (!remote) return undefined;
+        if (!remote.allowed.includes(op.name)) throw new HttpError(403, '这个主题没有开放这项操作');
+        if (field) sent[field] = remote.topicId;
+        return { ...remote, args: sent, here: own.length ? { ...Object.fromEntries(own), ...(field ? { [field]: given[field] } : {}) } : undefined };
+      };
       const prepare: Entry['prepare'] = (name, args, caller, opts) => {
         const op = table.get(name);
         if (!op) throw new HttpError(404, `没有 ${name} 这个接口`);
         if (caller.member && !available(op, caller.topicId)) {
           throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
         }
-        if (caller.member && !op.agent) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
+        const may = caller.member && ctx.get('members').judge(caller.member.id);
+        if (caller.member && !op.agent && !may) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
         const asked = args ?? {};
-        const unapproved = caller.member && !caller.approved;
+        const unapproved = caller.member && !caller.approved && !may;
         const resolved = !!opts?.resolved;
-        const placement = unapproved && caller.topicId && op.topic && typeof asked === 'object' && !Array.isArray(asked)
-          ? placed(op, asked as Record<string, unknown>, caller.topicId, resolved) : undefined;
+        const placement = (unapproved || may) && caller.topicId && op.topic && typeof asked === 'object' && !Array.isArray(asked)
+          ? placed(may ? { ...op, reach: 'any' } : op, asked as Record<string, unknown>, caller.topicId, resolved) : undefined;
         const addressed = placement?.args ?? asked;
-        const publicArgs = unapproved && !resolved
+        const publicArgs = (unapproved || may) && !resolved
           ? memberArgs(op.input, addressed, opts?.resolvedMembers ? knownMember : (ref) => ctx.get('members').requireId(ref))
           : addressed;
         if (opts?.values && (caller.approved !== OWNER_ID || !opts.fill?.length)) throw new ArgsError('补填值只用于机主已批准的字段');
@@ -744,9 +845,14 @@ export function entryPlugin(home: Home): Plugin {
         const parsed = form?.args ?? publicArgs;
         const problem = check(form?.schema ?? op.input, parsed, '', !!caller.member);
         if (problem) throw new ArgsError(problem);
-        const full = op.normalize ? op.normalize(parsed, caller, form?.inputs) : parsed;
-        op.validate?.(full, caller, form && { inputs: form.inputs, submitted: opts?.values !== undefined });
-        const targets = unapproved || caller.approved ? op.targets?.(full) : undefined;
+        // The declaration's own checks read what the host has of a topic. For one living elsewhere that host does them.
+        const here = !remoteAt(op, parsed);
+        const full = here && op.normalize ? op.normalize(parsed, caller, form?.inputs) : parsed;
+        const targets = here && (unapproved || caller.approved || may) ? op.targets?.(full) : undefined;
+        // Before the declaration's own checks: what they say of a thing is not for somebody who may not see it.
+        const refused = may?.({ op, args: full, topics: [...new Set([(full as Record<string, unknown>)[topicField(op) ?? ''], ...targets ?? []].filter((id) => typeof id === 'string'))] });
+        if (refused) throw new HttpError(403, refused);
+        if (here) op.validate?.(full, caller, form && { inputs: form.inputs, submitted: opts?.values !== undefined });
         if (caller.approved && (targets || caller.approvedTargets)) {
           const reviewed = new Set(caller.approvedTargets);
           if (!targets || targets.length !== reviewed.size || targets.some((id) => !reviewed.has(id))) {
@@ -758,17 +864,21 @@ export function entryPlugin(home: Home): Plugin {
           : !op.reach || op.reach === 'own' ? targets.filter((id) => id !== caller.topicId).map((id) => ctx.get('topics').get(id)).find(Boolean)
           : undefined : undefined);
         const note = outside && `对象是「${outside.title}」（${outside.id}），超出 ${caller.member!.name} 所在主题的直接操作范围`;
-        const grant = caller.member ? grantOf(op, full) : undefined;
-        const binding = caller.member ? (grant?.key ?? bindOf(op, full)) : undefined;
+        const grant = here && caller.member ? grantOf(op, full) : undefined;
+        const binding = here && caller.member ? (grant?.key ?? bindOf(op, full)) : undefined;
         if (caller.approved && (op.grant || op.bind || caller.grant !== undefined) && caller.grant !== (binding ?? null)) {
           throw new HttpError(409, '批准的对象已经变了（插件重装、代码或状态变化），这次没有执行。请重新提请，让机主按现在的对象确认');
         }
-        const subjects = op.subjects?.(full);
-        const signers = unapproved && !form ? op.signers?.(full) : undefined;
+        const subjects = here ? op.subjects?.(full) : undefined;
+        const signers = here && unapproved && !form ? op.signers?.(full) : undefined;
         const decision = unapproved ? approvalNeeded(op, grant, outside) : undefined;
         const standing = !outside && !form ? decision?.standing : undefined;
         const sign = !outside && !form ? decision?.sign : undefined;
         const needsApproval = unapproved && (form || decision?.needed || outside !== undefined) ? true : undefined;
+        // The request would be a message, and that conversation is kept and read on another host.
+        if (needsApproval && elsewhere(caller.topicId ?? '')) {
+          throw new HttpError(403, `${op.name} 要机主批准。这个主题在另一台宿主上，不能在这里提请，请到本机自己的主题里做`);
+        }
         return {
           op, asked, args: full, targets, outside, note,
           ...(form && { inputs: form.inputs }),
@@ -785,7 +895,7 @@ export function entryPlugin(home: Home): Plugin {
         const declaration = table.get(name);
         const attributes = { operation: declaration?.name ?? '(unknown)',
           ...(declaration?.workload === 'telemetry' && { workload: declaration.workload }) };
-        return ctx.runtime.span('entry.invoke', attributes, async (): Promise<{ op: Op; args: unknown; result: unknown; pending?: true }> => {
+        return ctx.runtime.span('entry.invoke', attributes, async (): Promise<{ op: Op; args: unknown; result: unknown; pending?: true; remote?: boolean }> => {
           // What members ask for is written down, one line a call: which, who, and how it went.
           const who = caller.member ? `${name} by @${caller.member.handle} in ${caller.topicId}` : undefined;
           try {
@@ -814,9 +924,11 @@ export function entryPlugin(home: Home): Plugin {
             }
             // Allowed by a standing permission: the run is held to the key it was allowed for.
             const bound = caller.member && !caller.approved && op.agent === 'approve' && grant ? { ...caller, grant: grant.key } : caller;
-            const result = await op.run(full, bound);
+            const remote = remoteAt(op, full);
+            const given = remote && await remote.source.invoke(remote.topicId, op.name, remote.args, bound);
+            const result = !remote || remote.here ? await op.run(remote?.here ?? full, bound) : given;
             if (who) log('op', `${who}: ok`);
-            return { op, args: full, result };
+            return { op, args: full, result, remote: !!remote };
           } catch (error) {
             // A target can include input in a diagnostic. Keep it out of spans, logs and the approval receipt.
             const report = opts?.values && Object.keys(opts.values).length
@@ -850,7 +962,9 @@ export function entryPlugin(home: Home): Plugin {
             fresh: { type: 'boolean' as const, description: '强制重新查询并更新缓存；同一对象正在刷新时等待该次结果。' },
           },
         } : declaredInput;
-        const op: DeclaredOp = { ...(decl as unknown as Op), input };
+        const scope = decl.scope ?? owner?.scope ?? 'host';
+        if (scope === 'topic' && !topicField(decl) && !decl.targets) throw new Error(`an operation on what is a topic's names the topic, by an argument or by \`targets\`: ${decl.name}`);
+        const op: DeclaredOp = { ...(decl as unknown as Op), input, scope };
         Object.defineProperty(op, 'plugin', {
           value: owner?.core === false ? owner.plugin : undefined, configurable: false, enumerable: false, writable: false,
         });
@@ -912,6 +1026,21 @@ export function entryPlugin(home: Home): Plugin {
           return () => void groups.delete(name);
         },
         op: (decl) => registerOp(decl, currentOpOwner),
+        resolver(protocol, source) {
+          if (!/^(?!(?:local|res)$)[a-z][a-z0-9]{0,15}$/.test(protocol) || resolvers.has(protocol)) throw new Error(`cannot answer for the protocol ${protocol}`);
+          const changed = (topicId: string) => ctx.runtime.emit('topic.remote_changed', { topicId });
+          const all = () => { for (const topic of ctx.get('topics').list()) if (elsewhere(topic.id)?.protocol === protocol) changed(topic.id); };
+          resolvers.set(protocol, source);
+          all();
+          return { changed, dispose: () => { if (resolvers.get(protocol) === source) { resolvers.delete(protocol); all(); } } };
+        },
+        remoteOps(topicId) {
+          const at = elsewhere(topicId);
+          if (!at) return undefined;
+          const allowed = resolvers.get(at.protocol)?.allowed(topicId);
+          const ops = [...table.values()].filter((op) => op.scope === 'host' ? topicField(op) : allowed?.includes(op.name));
+          return { ops: ops.map(({ name }) => name), reachable: allowed !== undefined };
+        },
         approver(fn) {
           if (approver) throw new Error('an approver is already registered');
           approver = fn;
@@ -939,14 +1068,15 @@ export function entryPlugin(home: Home): Plugin {
         invoke,
         async say(name, args, caller, opts) {
           try {
-            const { op, args: full, result, pending } = await call(name, args, caller, opts);
+            const { op, args: full, result, pending, remote } = await call(name, args, caller, opts);
             if (pending) return result;
-            if (op.text) return op.text(result, full, caller);
+            const told = (text: unknown) => remote ? `${FROM_ELSEWHERE}\n${String(text)}` : text;
+            if (op.text) return told(await op.text(result, full, caller));
             if (result == null) return '做了。';
             // A member knows members by their @ names: what is a member's id in the result is said as that.
             const handles = new Map(allMembers().map(({ id, handle }) => [id, `@${handle}`]));
             const show = (value: unknown) => (typeof value === 'string' ? handles.get(value) ?? value : value);
-            return typeof result === 'string' ? show(result) : JSON.stringify(result, (_key, value) => show(value), 2);
+            return told(typeof result === 'string' ? show(result) : JSON.stringify(result, (_key, value) => show(value), 2));
           } catch (error) {
             const op = table.get(name);
             if (op?.errorSuffix) throw new OperationReceiptError(error, await op.errorSuffix(error));
@@ -954,7 +1084,7 @@ export function entryPlugin(home: Home): Plugin {
           }
         },
         ops: (topicId) => ({
-          groups: [...groups].map(([name, about]) => ({ name, about })),
+          groups: listGroups(),
           ops: [...table.values()].filter((op) => available(op, topicId)),
         }),
         files(prefix, source, opts) {
@@ -964,8 +1094,13 @@ export function entryPlugin(home: Home): Plugin {
         },
       };
       entryOwners.set(entry, opOwners);
+      const speaker = (topicId: string): Resolver['say'] => {
+        const source = resolvers.get(elsewhere(topicId)?.protocol ?? '');
+        return source?.say?.bind(source);
+      };
+      speakers.set(entry, speaker);
       ctx.provide('entry', entry, (caller) => {
-        const owner: OpOwner = { plugin: caller.name, core: caller.core };
+        const owner: OpOwner = { plugin: caller.name, core: caller.core, scope: caller.scope };
         const view = new Proxy(entry, {
           get(target, prop, receiver) {
             if (prop === 'op') {
@@ -984,6 +1119,7 @@ export function entryPlugin(home: Home): Plugin {
           },
         });
         entryOwners.set(view, opOwners);
+        speakers.set(view, speaker);
         return view;
       });
       ctx.effect(entry.group('host', '宿主本身：现状和路径、发生过什么、重启、插件、给成员的工具和注入点、配置项'));
@@ -1037,7 +1173,7 @@ export function entryPlugin(home: Home): Plugin {
         http: ['PUT', '/api/events/subscription'],
         run: ({ client, topics, events }) => ({ subscribed: push.subscribe(client, { topics: [...topics], events: [...events] }) }),
       });
-      route('GET', '/api/openapi.json', () => openapi([...groups].map(([name, about]) => ({ name, about })), [...table.values()], { title: 'hostlet', version }));
+      route('GET', '/api/openapi.json', () => openapi(listGroups(), [...table.values()], { title: 'hostlet', version }));
       log('entry', `listening on ${url}`);
     },
     async stop() {

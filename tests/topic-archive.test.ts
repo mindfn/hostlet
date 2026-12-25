@@ -96,6 +96,11 @@ test('archiving cancels live turns, stops idle instances and jobs, and refuses n
   assert.throws(() => background.start({ topicId: child.id, memberId: ann.id, command }), { status: 409 });
   await assert.rejects(t.instances.send(child.id, ann.id, { turnId: 'closed', text: 'should not run' }, () => true), { status: 409 });
   assert.equal((await fetch(`${t.host.url}/api/topics/${child.id}/messages`)).status, 200);
+  /* What is left to do in it is said by each operation itself, those of plugins too. */
+  const { ops } = await (await fetch(`${t.host.url}/api/topics/${child.id}/ops`)).json() as { ops: string[] };
+  const left = ['channel.messages', 'topics.unarchive', 'topics.remove', 'channel.read', 'files.reveal', 'works.observe'];
+  assert.deepEqual(left.filter((name) => !ops.includes(name)), []);
+  assert.deepEqual(['channel.send', 'topics.archive', 'topics.update', 'works.act', 'files.mkdir'].filter((name) => ops.includes(name)), []);
   t.a2a.hold(false);
   assert.deepEqual(t.a2a.live(child.id), []);
   const reports = t.messages.page(child.id).filter((message) => message.from.id === 'background');

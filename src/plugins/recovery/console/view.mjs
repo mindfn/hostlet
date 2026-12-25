@@ -50,7 +50,7 @@ export default function (ui) {
           items: waiting.map(item => ({
             id: item.replyId, topic: ui.topicById(item.topicId)?.title ?? item.topicId,
             sub: [ui.member(item.memberId)?.name ?? item.memberId, time(item.failedAt), item.reason].filter(Boolean).join(' · '),
-            address: 'chat-' + item.topicId + '/' + item.replyId,
+            address: ui.topicAddress(item.topicId, item.replyId),
           })),
         };
       },

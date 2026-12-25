@@ -293,8 +293,8 @@ export default function (ui) {
               live: job.status === 'starting' ? 'spawning' : 'streaming',
               tip: ui.t(deleted ? 'jobInExecution' : 'jumpJob', label),
               address: deleted
-                ? 'chat-' + topicId + '?job=' + encodeURIComponent(job.id)
-                : 'chat-' + topicId + '/' + job.messageId,
+                ? ui.topicAddress(topicId) + '?job=' + encodeURIComponent(job.id)
+                : ui.topicAddress(topicId, job.messageId),
             };
           });
         return { items };

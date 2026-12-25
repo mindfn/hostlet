@@ -343,7 +343,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
     !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,
     waitingFor, hlObjId(m.readBy), active ? Array.from(active).join() : '', hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
-    !!t.selection, t.selection?.ids.has(m.id)
+    !!t.selection, t.selection?.ids.has(m.id), hlObjId(hlTopicOps(hlTopic(t.id)))
   ].join('\u0001');
 }
 function hlStreamBuildPlan(t) {
@@ -455,7 +455,7 @@ A.hlFloorEarlier = async function (d) {
   if (pending.has(d.anchor)) return;
   pending.add(d.anchor);
   try {
-    const page = await hlFetch('GET', '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(d.anchor) +
+    const page = await hlFetch('GET', '/api/topics/' + encodeURIComponent(t.id) + '/messages?thread=' + encodeURIComponent(d.anchor) +
       '&before=' + d.before + '&limit=20&summary=true');
     if (HL.topic !== t || (t.chatView || 'floors') !== 'floors') return;
     hlMergeMessageRange(t, page, t.before ?? 1);
@@ -507,7 +507,7 @@ A.hlRetry = function (d) {
   const retrying = t.retrying ??= new Set();
   if (retrying.has(d.mid)) return;
   retrying.add(d.mid);
-  return hlFetch('POST', '/api/topics/' + t.id + '/turns/' + d.mid + '/retry', { turnId: d.turnId })
+  return hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/turns/' + d.mid + '/retry', { turnId: d.turnId })
     .then(function ({ queued }) {
       if (!queued || HL.topic !== t || t.live[d.mid]) return;
       const m = t.messages.find(function (message) { return message.id === d.mid; });

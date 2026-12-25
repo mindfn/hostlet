@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import JSZip from 'jszip';
 import { refResource, topicPathResource, topicResource } from '../src/core/resource.ts';
 import type { ResourceChange, ResourceRef } from '../src/core/resource.ts';
+import type { Member } from '../src/core/types.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
 function documentApi(url: string, topicId: string) {
@@ -204,4 +205,81 @@ test('archived, shared, internal and unsupported resources stay read-only', asyn
   assert.equal(readFileSync(join(source.dir, 'artifacts', 'shared.md'), 'utf8'), '# Shared original');
   assert.equal(readFileSync(join(t.home, 'internal.md'), 'utf8'), '# Host datum');
   await t.close();
+});
+
+test('an agent writes an artifact by the version it read, so nobody\'s change is lost', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const topic = t.topics.create({ title: 'Report' }), folder = join(topic.dir, 'artifacts');
+  const [ann, bob] = ['Ann', 'Bob'].map((name) => t.members.save({ name, handle: name.toLowerCase(), adapter: 'echo' })) as [Member, Member];
+  type Written = { resource: ResourceRef; revision: string };
+  const write = (content: string, revision?: string, path = 'plan/draft.md') =>
+    entry.invoke('works.write', { path, content, ...(revision === undefined ? {} : { revision }) }, { member: ann, topicId: topic.id }) as Promise<Written>;
+  const text = () => readFileSync(join(folder, 'plan', 'draft.md'), 'utf8');
+
+  await assert.rejects(write('late', 'a-version', 'gone/none.md'), { status: 409 });
+  assert.equal(existsSync(join(folder, 'gone')), false, 'nothing is made for a write that is refused');
+  // Two that both believe it is new: one of them makes it.
+  const both = await Promise.allSettled([write('# One', ''), write('# Two', '')]);
+  assert.deepEqual(both.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
+  const { resource, revision } = (both.find((one) => one.status === 'fulfilled') as PromiseFulfilledResult<Written>).value;
+
+  const read = await entry.invoke('files.edit', { resource }, { member: bob, topicId: topic.id }) as { text: string; revision: string };
+  assert.deepEqual([read.text, read.revision], [text(), revision]);
+  const next = await write('# Three', revision);
+  assert.notEqual(next.revision, revision);
+  await assert.rejects(write('# Lost', revision), (error: Error & { status: number }) => error.status === 409 && /files\.edit/.test(error.message));
+  assert.equal(text(), '# Three');
+  const raced = await Promise.allSettled([write('# Four', next.revision), write('# Five', next.revision)]);
+  assert.equal(raced.filter(({ status }) => status === 'fulfilled').length, 1);
+  assert.equal(text(), raced[0]!.status === 'fulfilled' ? '# Four' : '# Five');
+
+  // Without a version it goes on as before, and the page's own editor sees that.
+  await write('# Six');
+  const stale = await documentApi(t.host.url, topic.id).save({ resource, revision: next.revision, text: '# From the page' });
+  assert.equal(stale.status, 409);
+  assert.equal(text(), '# Six');
+  assert.match(await entry.say('works.write', { path: 'plan/draft.md', content: '# Seven' }, { member: ann, topicId: topic.id }) as string, /plan\/draft\.md.*版本 [0-9a-f]{64}/);
+  assert.deepEqual(readdirSync(join(folder, 'plan')), ['draft.md'], 'no staged file stays behind');
+});
+
+test('an agent reads the text of its own topic\'s files alone', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const mine = t.topics.create({ title: 'Mine' }), other = t.topics.create({ title: 'Private' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  for (const topic of [mine, other]) writeFileSync(join(topic.dir, 'artifacts', 'a.md'), topic.title);
+  const as = (op: string, args: object) => entry.say(op, args, { member: ann, topicId: mine.id });
+  const own = topicResource(mine.id, 'a.md'), theirs = topicResource(other.id, 'a.md');
+  for (const op of ['files.edit', 'files.read']) {
+    assert.match(String(await as(op, { resource: own })), /Mine/, op);
+    await assert.rejects(as(op, { id: other.id, resource: theirs }), op);
+    await assert.rejects(as(op, { resource: theirs }), op);
+  }
+  assert.match(String(await as('files.roots', {})), new RegExp(`"dir": ?${JSON.stringify(mine.dir)}`));
+  assert.match(String(await as('files.list', { dir: 'artifacts' })), /a\.md/);
+  for (const [op, args] of [['files.roots', {}], ['files.list', { dir: 'artifacts' }]] as const) await assert.rejects(as(op, { id: other.id, ...args }), op);
+  const { revision } = await entry.invoke('files.edit', { id: other.id, resource: theirs }) as { revision: string };
+  for (const args of [{ id: other.id, resource: theirs }, { resource: theirs }]) await assert.rejects(as('files.save', { ...args, revision, text: 'taken' }));
+  assert.equal(readFileSync(join(other.dir, 'artifacts', 'a.md'), 'utf8'), 'Private');
+});
+
+test('what somebody from outside changed is listed under their name, marked as from outside', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const topic = t.topics.create({ title: 'Shared' });
+  await t.host.runtime.load({ name: 'chat', start(plugin) {
+    plugin.get('members').register(plugin, { namespace: 'bo', name: 'Bo', handle: 'bo', persona: true, receive() {} });
+  } });
+  const bo = t.members.get('chat:bo') as Member;
+  writeFileSync(join(topic.dir, 'artifacts', 'a.md'), 'one');
+  const resource = topicResource(topic.id, 'a.md'), caller = { member: bo, topicId: topic.id };
+  const { revision } = await entry.invoke('files.edit', { resource }, caller) as { revision: string };
+  await entry.invoke('files.save', { resource, revision, text: 'two' }, caller);
+  assert.equal(readFileSync(join(topic.dir, 'artifacts', 'a.md'), 'utf8'), 'two');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  assert.match(String(await entry.say('works.list', { scope: 'own' }, { member: ann, topicId: topic.id })), /最近修改者 Bo（外部）/);
 });

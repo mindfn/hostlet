@@ -36,6 +36,11 @@ const PDL_SLOTS = {};
    一个行操作：title（可以用 {key} 引用这一行的数据）、icon、open.action、args（属性名: ctx 里的键）、
    need（这一行有这个数据才出现，'!x' 表示没有才出现）、guard（[规则名, 参数]：为什么现在不能用）、when */
 const PDL_GUARDS = {};
+/* 守卫给的原因；入口声明了 why 时按它写成字（行上下文 + guard = 守卫给的原因） */
+function pdlGuardWhy(e, c, root) {
+  const g = e.guard && PDL_GUARDS[e.guard[0]] ? PDL_GUARDS[e.guard[0]](c, e.guard[1]) : '';
+  return e.guard && !g ? '' : pv(e.why, g ? Object.assign({}, c, { guard: g }) : c, root) || g;
+}
 
 
 /* 页面里的块：系统配置的小节顺序和出现条件 */
@@ -600,8 +605,7 @@ function pdlEntryActionReady(e) {
 function pdlActs(slot, c) {
   return pdlKids(slot).map(function (id) {
     const e = pdlEntry(id); if (!e || !pdlWhen(e.when, c) || !pdlNeed(e.need, c) || !pdlEntryActionReady(e)) return null;
-    /* 守卫给原因（数据）；入口声明了 why 时按它写成字（行上下文 + guard = 守卫给的原因） */
-    const g = e.guard && PDL_GUARDS[e.guard[0]] ? PDL_GUARDS[e.guard[0]](c, e.guard[1]) : '', why = g && e.why ? pv(e.why, Object.assign({}, c, { guard: g }), c) : g || '';
+    const why = e.guard ? pdlGuardWhy(e, c, c) : '';
     const data = Object.keys(e.args || {}).map(function (a) { return ' data-' + a + '="' + h(c[e.args[a]] == null ? '' : c[e.args[a]]) + '"'; }).join('') + (e.plugin ? ' data-entry="' + id + '"' : '');
     return { label: pdlFill(pdlText(e.title), c), icon: e.icon, act: e.open.action, data: argAttrs(e.open.args) + data, why: why };
   }).filter(Boolean);

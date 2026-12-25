@@ -86,7 +86,7 @@ export const externalCheckOutputSchema: Schema = object({
   label: { type: 'string' },
   urlPath: { type: 'string' },
   url: { type: 'string' },
-  by: { type: 'string' },
+  by: { type: 'string', member: true },
 }, ['op', 'when', 'by']);
 
 export class PermanentCheckError extends HttpError {
@@ -240,7 +240,7 @@ export async function runExternalCheckOp(
     if (!author?.enabled) {
       throw new PermanentCheckError('创建外部条件检查的成员已移除或停用', 403);
     }
-    if (author.kind === 'agent') {
+    if (author.kind !== 'person') {
       if (!a2a.worksIn(topicId, author.id)) {
         throw new PermanentCheckError('创建外部条件检查的成员不在这个主题的成员里', 403);
       }

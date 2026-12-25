@@ -3,6 +3,7 @@
   "topicViews": [
     {
       "id": "files",
+      "requireOp": "files.list",
       "view": "ws.files",
       "title": "t:hl.pdl.s232",
       "about": "t:hl.pdl.s214",
@@ -169,7 +170,6 @@
                       {
                         "icon": "more",
                         "label": "t:common.moreActions",
-                        "when": "@hasActions",
                         "args": {
                           "k": "@path"
                         },
@@ -179,7 +179,8 @@
                             "act": "plugin:works/hlFileTreeAction",
                             "args": {
                               "op": "copy"
-                            }
+                            },
+                            "when": "@canLocate"
                           },
                           {
                             "label": "@revealLabel",
@@ -187,7 +188,7 @@
                             "args": {
                               "op": "reveal"
                             },
-                            "when": "@revealLabel"
+                            "when": "@canReveal"
                           },
                           {
                             "label": "t:hl.files.compareOpen",
@@ -365,6 +366,7 @@
                 },
                 {
                   "label": "$.revealLabel",
+                  "when": "$.canReveal",
                   "act": "plugin:works/hlFileReveal",
                   "args": {
                     "p": "$.key"

@@ -13,6 +13,7 @@ export default function (ui) {
     marks: [],
     highlights: [],
     shown: null,
+    shownRaw: null,
     tasks: [],
     tasksRaw: null,
     runIds: [],
@@ -70,74 +71,88 @@ export default function (ui) {
   const taskList = ui.resource('schedule.tasks', { scoped: true, read: scopedRead('/api/schedule/tasks') });
   const daysList = ui.resource('schedule.days', { scoped: true, key: function (d) { return d.date; }, read: scopedRead('/api/schedule/days') });
   const dayList = ui.resource('schedule.day', { scoped: true, key: function (d) { return d.date; }, read: function (scope) { return ui.request('GET', '/api/schedule/day?' + scope).then(function (day) { return [day]; }); } });
-  const HLS_SCOPES = { tasks: null, days: null, day: null };
-  const pageHolds = function (which) { return function (scope) { return ui.shown('schedule') && HLS_SCOPES[which] === scope; }; };
+  /* Of each, the query of this host first, and one for every topic on another host that is shown beside it. */
+  const HLS_SCOPES = { tasks: [], days: [], day: [] };
+  const pageHolds = function (which) { return function (scope) { return ui.shown('schedule') && HLS_SCOPES[which].includes(scope); }; };
   daysList.hold(pageHolds('days'));
   dayList.hold(pageHolds('day'));
-  taskList.hold(function (scope) { return (ui.shown('schedule') && HLS_SCOPES.tasks === scope) || (ui.shown('run') && scope === upcomingScope()); });
+  taskList.hold(function (scope) { return pageHolds('tasks')(scope) || (ui.shown('run') && scope === upcomingScope()); });
+  /* What is held for them, one list of each; it stays the same object until something in it changes. */
+  function hlSchedHeld(list, which) { return HLS_SCOPES[which].map(function (scope) { return list.list(scope); }); }
+  function hlSchedSame(now, before) {
+    return now.length === before?.length && now.every(function (one, i) { return one === before[i] || (!one.length && !before[i].length); });
+  }
   /* What the page shows, from what is held for the queries it shows now. */
   function hlSchedApply(forceRender) {
-    if (HLS_SCOPES.tasks === null) return;   /* the page has not been shown yet */
+    if (!HLS_SCOPES.tasks.length) return;   /* the page has not been shown yet */
     syncDay();
-    const nextTasks = taskList.list(HLS_SCOPES.tasks);
-    const nextDays = daysList.list(HLS_SCOPES.days);
-    const nextShown = dayList.list(HLS_SCOPES.day)[0] || null;
-    const tasksChanged = nextTasks !== HLS.tasksRaw && !(nextTasks.length === 0 && HLS.tasksRaw?.length === 0);
-    const daysChanged = nextDays !== HLS.daysRaw && !(nextDays.length === 0 && HLS.daysRaw?.length === 0);
-    const shownChanged = nextShown !== HLS.shown;
-    let changed = false;
+    const nextTasks = hlSchedHeld(taskList, 'tasks'), nextDays = hlSchedHeld(daysList, 'days'), nextShown = hlSchedHeld(dayList, 'day');
+    const tasksChanged = !hlSchedSame(nextTasks, HLS.tasksRaw);
+    const daysChanged = !hlSchedSame(nextDays, HLS.daysRaw);
+    const shownChanged = !hlSchedSame(nextShown, HLS.shownRaw);
     if (tasksChanged) {
       HLS.tasksRaw = nextTasks;
-      HLS.tasks = nextTasks;
-      changed = true;
+      HLS.tasks = nextTasks.flat().sort(function (a, b) { return a.next - b.next; });
     }
     if (daysChanged) {
       HLS.daysRaw = nextDays;
       HLS.days = {}; HLS.marks = []; HLS.highlights = [];
-      nextDays.forEach(function (d) {
-        HLS.days[d.date] = d;
+      nextDays.flat().forEach(function (d) {
+        const before = HLS.days[d.date];
+        HLS.days[d.date] = before ? Object.assign({}, before, { tasks: before.tasks + d.tasks, events: (before.events || 0) + (d.events || 0), span: before.span || d.span }) : d;
+      });
+      Object.values(HLS.days).forEach(function (d) {
         const at = hlSchedDate(d.date).getTime();
         for (let i = d.tasks; i > 0; i--) HLS.marks.push({ at: at });
         if (d.events > 0) HLS.highlights.push({ at: at, count: d.events, span: d.span || 'single' });
       });
-      changed = true;
     }
     if (shownChanged) {
-      HLS.shown = nextShown;
-      const sortedRuns = (nextShown?.ran || []).slice().sort(function (x, y) { return x.at - y.at; });
+      HLS.shownRaw = nextShown;
+      const shown = nextShown.flat();
+      HLS.shown = shown.length ? { date: shown[0].date, events: shown.flatMap(function (d) { return d.events || []; }), ran: shown.flatMap(function (d) { return d.ran; }) } : null;
+      const sortedRuns = (HLS.shown?.ran || []).slice().sort(function (x, y) { return x.at - y.at; });
       HLS.runIds = sortedRuns.map(function (r) { return r.id; });
       syncKeyedRows(RUN_ROW, runSigs, sortedRuns.map(function (r) { return [r.id, r]; }));
-      changed = true;
     }
     if (tasksChanged || shownChanged) {
-      const dayEvents = nextShown?.events || [];
+      const dayEvents = HLS.shown?.events || [];
       const eventEntries = dayEvents.map(function (ev) { return ['evt:' + ev.id, { kind: 'event', data: ev }]; });
       const taskEntries = HLS.tasks.map(function (t) { return ['task:' + t.id, { kind: 'task', data: t }]; });
       HLS.onlyTaskRowKeys = taskEntries.map(function (e) { return e[0]; });
       HLS.taskRowKeys = [...eventEntries.map(function (e) { return e[0]; }), ...HLS.onlyTaskRowKeys];
       syncKeyedRows(TASK_ROW, taskRowSigs, [...eventEntries, ...taskEntries]);
-      changed = true;
     }
-    if ((changed || forceRender) && ui.shown('schedule')) ui.render();
+    if ((tasksChanged || daysChanged || shownChanged || forceRender) && ui.shown('schedule')) ui.render();
   }
   [taskList, daysList, dayList].forEach(function (list) {
     list.on(function (_items, _change, scope) {
       if (ui.signal.aborted) return;
-      if (scope === HLS_SCOPES.tasks || scope === HLS_SCOPES.days || scope === HLS_SCOPES.day) hlSchedApply();
+      if (Object.values(HLS_SCOPES).some(function (scopes) { return scopes.includes(scope); })) hlSchedApply();
       if (list === taskList && scope === upcomingScope()) showUpcoming();
     });
   });
   /* The page now shows other queries (another month, day or search): hold those, showing them once read. */
   function hlSchedRead(forceRender) {
     const span = hlSchedSpan(), day = HLS.day || (HLS.day = hlSchedYmd(new Date()));
-    const only = hlSchedParams();
-    HLS_SCOPES.tasks = hlSchedScopeOf(only);
-    HLS_SCOPES.days = hlSchedScopeOf(Object.assign({ from: hlSchedYmd(span[0]), to: hlSchedYmd(span[1]) }, only));
-    HLS_SCOPES.day = hlSchedScopeOf(Object.assign({ date: day }, only));
-    const want = [taskList.load(HLS_SCOPES.tasks), daysList.load(HLS_SCOPES.days), dayList.load(HLS_SCOPES.day)];
+    const asks = hlSchedAsks(), scopes = function (about) { return asks.map(function (only) { return hlSchedScopeOf(Object.assign({}, about, only)); }); };
+    HLS_SCOPES.tasks = scopes({});
+    HLS_SCOPES.days = scopes({ from: hlSchedYmd(span[0]), to: hlSchedYmd(span[1]) });
+    HLS_SCOPES.day = scopes({ date: day });
+    /* Another host that does not answer takes nothing from what this one shows. */
+    const load = function (list, which) { return HLS_SCOPES[which].map(function (scope, i) { const read = list.load(scope); return i ? read.catch(function () {}) : read; }); };
+    const want = [].concat(load(taskList, 'tasks'), load(daysList, 'days'), load(dayList, 'day'));
     hlSchedApply(forceRender);
     return Promise.all(want).then(function () { hlSchedApply(); });
   }
+  /* All there is comes from this host, and from each topic on another one that lets its own be seen now. */
+  function hlSchedAsks() {
+    const only = hlSchedParams();
+    return only.topic ? [only] : [only].concat(ui.topicCatalog().filter(function (topic) { return ui.away(topic.id) && !ui.cant(topic.id, 'schedule.tasks'); })
+      .map(function (topic) { return { topic: topic.id, q: only.q }; }));
+  }
+  /* Whether this is not open for something of a topic on another host. */
+  function hlSchedFixed(item, op) { return !!ui.away(item.topicId || '') && !!ui.cant(item.topicId, op); }
   const wd = (n) => tr('wd' + n);
   const taskOpLabel = (task) => task.op || (task.steps?.length ? tr('stepsLabel', task.steps.length, task.steps.map((s) => s.as).join(', ')) : '');
   const taskTitle = (task) => task.title || taskOpLabel(task);
@@ -145,7 +160,7 @@ export default function (ui) {
   const topicMeta = (item) => {
     const rawTitle = item.topicId ? topicTitleOf(item.topicId) : undefined;
     const topicName = item.topicId ? (rawTitle || tr('deletedTopic')) : '';
-    const go = item.open || item.ref || (item.topicId && rawTitle !== undefined ? 'chat-' + item.topicId : '');
+    const go = item.open || item.ref || (item.topicId && rawTitle !== undefined ? ui.topicAddress(item.topicId) : '');
     return { topicName, go, canGo: !!go, goLabel: go && tr('goAddress', go) };
   };
   const formatArgs = (args) => args && typeof args === 'object' && (Array.isArray(args) ? args.length : Object.keys(args).length) ? JSON.stringify(args, null, 2) : '';
@@ -174,7 +189,7 @@ export default function (ui) {
       go ? { k: tr('kvGo'), v: go } : null,
     ].filter(Boolean);
     return {
-      id: r.id, at: r.at, key: r.id, title: ui.formatHm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
+      id: r.id, at: r.at, key: r.id, canRemove: !hlSchedFixed(r, 'schedule.run_remove'), title: ui.formatHm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
       state: tr('out' + r.outcome),
       sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.title && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
       kv: kv, argsText: formatArgs(r.steps?.length ? r.steps : r.args), go, canGo, goLabel,
@@ -192,7 +207,7 @@ export default function (ui) {
         : ev.remindState === 'sent' ? tr('evtRemindSent')
         : tr('evtRemindAt', hlSchedWhen(ev.remind.at, today));
       return {
-        id: ev.id, rowKey: 'evt:' + ev.id, isEvent: true, isTask: false,
+        id: ev.id, rowKey: 'evt:' + ev.id, canEvent: !hlSchedFixed(ev, 'schedule.event_update'), canTask: false,
         title: ev.title, event: ev, on: false, running: false,
         bad: ev.remindState === 'failed', error: ev.remind?.error || '',
         state: state,
@@ -209,7 +224,7 @@ export default function (ui) {
       : t.last ? tr('disabledLast', hlSchedWhen(t.last.at, today), tr('out' + t.last.outcome))
       : tr('disabled');
     return {
-      id: t.id, rowKey: 'task:' + t.id, isEvent: false, isTask: true,
+      id: t.id, rowKey: 'task:' + t.id, canEvent: false, canTask: !hlSchedFixed(t, 'schedule.update'),
       title: taskTitle(t), on: t.enabled, task: t,
       running: running, bad: !!error, error: error,
       state: state,
@@ -246,7 +261,7 @@ export default function (ui) {
       mode: HLS.mode, modes: [{ v: 'week', label: tr('modeWeek') }, { v: 'month', label: tr('modeMonth') }],
       search: { key: 'schedule', inputId: 'hl-sched-q', placeholder: tr('s04'), types: [], defaultScope: false },
       calendar: { anchor: HLS.anchor, value: d.getTime(), today: todayMs, mode: HLS.mode, marks: HLS.marks, highlights: HLS.highlights, act: ui.key('hlSchedDay'), args: {} },
-      dayKey: day + '\0' + (HLS_SCOPES.day || ''),
+      dayKey: day + '\0' + HLS_SCOPES.day,
       dayTitle: dayHead + tr('dayRunsSuffix'),
       items: ui.keyedList(runIds, readRunRow), hasItems: runIds.length > 0,
       none: !runIds.length, noneText: tr(narrowed ? 'noneFiltered' : 'noneFinished'),
@@ -268,16 +283,16 @@ export default function (ui) {
   actions.hlSchedToggle = function ({ id }, control) {
     // The shared switch sets its checked state before invoking the action.
     const enabled = control.getAttribute('aria-checked') === 'true';
-    return ui.request('PATCH', '/api/schedule/tasks/' + id, { enabled }).catch(ui.fail);
+    return ui.request('PATCH', '/api/schedule/tasks/' + encodeURIComponent(id), { enabled }).catch(ui.fail);
   };
-  actions.hlSchedRun = function (d) { ui.request('POST', '/api/schedule/tasks/' + d.id + '/run').catch(ui.fail); };
+  actions.hlSchedRun = function (d) { ui.request('POST', '/api/schedule/tasks/' + encodeURIComponent(d.id) + '/run').catch(ui.fail); };
   actions.hlSchedRemove = function (d) {
     const t = HLS.tasks.find(function (x) { return x.id === d.id; }); if (!t) return;
-    ui.dialog({ title: tr('dlgDelTitle'), text: tr('dlgDelText', taskTitle(t)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/tasks/' + t.id)); } });
+    ui.dialog({ title: tr('dlgDelTitle'), text: tr('dlgDelText', taskTitle(t)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/tasks/' + encodeURIComponent(t.id))); } });
   };
   actions.hlSchedRunRemove = function (d) {
     const r = (HLS.shown?.ran || []).find(function (x) { return x.id === d.id; }); if (!r) return;
-    ui.dialog({ title: tr('dlgDelRunTitle'), text: tr('dlgDelRunText', taskTitle(r)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/runs/' + r.id)); } });
+    ui.dialog({ title: tr('dlgDelRunTitle'), text: tr('dlgDelRunText', taskTitle(r)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/runs/' + encodeURIComponent(r.id))); } });
   };
   const schedKinds = () => [['once', tr('once')], ['every', tr('kindEvery')], ['daily', tr('kindDaily')], ['weekly', tr('kindWeekly')]];
   function hlSchedLocal(at) { const d = new Date(at), pad = (n) => String(n).padStart(2, '0'); return hlSchedYmd(d) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
@@ -296,7 +311,7 @@ export default function (ui) {
     return 'custom';
   }
   function activeTopics() {
-    const topics = ui.topicCatalog().filter((t) => t.archivedAt == null).map((t) => [t.id, ui.topicPath(t.id).map((x) => x.title).join(' › ')]);
+    const topics = ui.topicCatalog().filter((t) => ui.hostsWork(t) || (ui.away(t.id) && !ui.cant(t.id, 'schedule.create'))).map((t) => [t.id, ui.topicPath(t.id).map((x) => x.title).join(' › ')]);
     topics.sort((a, b) => a[1].localeCompare(b[1]));
     return topics;
   }
@@ -432,7 +447,7 @@ export default function (ui) {
           same = !!w && w.kind === 'daily' && w.time === rule.time && JSON.stringify(w.days || null) === JSON.stringify(rule.days || null);
         }
         const body = Object.assign(same ? {} : { when: rule }, cur?.key ? {} : readBinding());
-        return ui.save((cur ? ui.request('PATCH', '/api/schedule/tasks/' + cur.id, body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; }));
+        return ui.save((cur ? ui.request('PATCH', '/api/schedule/tasks/' + encodeURIComponent(cur.id), body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; }));
       },
     };
   }
@@ -497,7 +512,7 @@ export default function (ui) {
             body.remind = { beforeMinutes: Number(remindVal) };
           }
         }
-        return ui.save((cur ? ui.request('PATCH', '/api/schedule/events/' + cur.id, body) : ui.request('POST', '/api/schedule/events', body)).then(function () { HLS.dialog = null; }));
+        return ui.save((cur ? ui.request('PATCH', '/api/schedule/events/' + encodeURIComponent(cur.id), body) : ui.request('POST', '/api/schedule/events', body)).then(function () { HLS.dialog = null; }));
       },
     };
   }
@@ -565,7 +580,7 @@ export default function (ui) {
   actions.hlSchedEventEdit = hlSchedEventForm;
   actions.hlSchedEventRemove = function (d) {
     const ev = (HLS.shown?.events || []).find(function (x) { return x.id === d.id; }); if (!ev) return;
-    ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/events/' + ev.id)); } });
+    ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/events/' + encodeURIComponent(ev.id))); } });
   };
   const REDRAWS = ['hl-sch-kind', 'hl-sch-topic', 'hl-evt-mode', 'hl-evt-remind'];
   document.addEventListener('change', function (e) { if (REDRAWS.includes(e.target?.id)) redrawForm(); }, { signal: ui.signal });
@@ -580,7 +595,7 @@ export default function (ui) {
     if (ui.shown('run')) ui.render('hlScheduleRun');
   }
   function updateUpcoming() {
-    const topicId = ui.shown('run') ? (ui.topic()?.id || '') : '';
+    const open = ui.shown('run') ? (ui.topic()?.id || '') : '', topicId = open && !(ui.away(open) && ui.cant(open, 'schedule.tasks')) ? open : '';
     if (topicId === runTopicId) return;
     runTopicId = topicId;
     runTasks = [];
@@ -589,7 +604,7 @@ export default function (ui) {
   function update() {
     updateUpcoming();
     /* Start reads after the page or pane is visible. A model may also be sampled while it is being replaced. */
-    const seen = ui.shown('schedule') ? JSON.stringify(hlSchedParams()) : '';
+    const seen = ui.shown('schedule') ? JSON.stringify(hlSchedAsks()) : '';
     if (seen === HLS.seen) return;
     HLS.seen = seen;
     if (seen) hlSchedRead().catch(ui.fail);

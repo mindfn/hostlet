@@ -5,7 +5,7 @@ let hlNewCreated = null;
 A.hlNew = function () { hlDraftFlush(); hlComposerPickerClose(); hlNewCreated = null; HU.newParent = ''; HU.newFrom = null; HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; go('chat', {}); render(true); focusField(HL_COMPOSE_INPUT); };
 A.send = function () {
   const t = HL.topic;
-  if (HU.newSending || (t && hlTopic(t.id)?.archivedAt != null)) return;
+  if (HU.newSending || (t && hlCant(t.id, 'channel.send'))) return;
   if (!t) {
     const raw = (document.getElementById(HL_COMPOSE_INPUT)?.value ?? HU.newText).trim();
     if (!raw) return;
@@ -42,7 +42,7 @@ function hlStartComposerTopic(raw, ready, from) {
       await hlSaveDraftDirectories(made.id, directories);
     }
     if (from && content.trim() && !made.relayed) {
-      await hlFetch('POST', '/api/topics/' + made.id + '/relay', {
+      await hlFetch('POST', '/api/topics/' + encodeURIComponent(made.id) + '/relay', {
         fromTopic: from.topic, fromThread: from.thread, content: hlSerializeTopicMarks(content.trim(), null, false),
       });
       made.relayed = true;
@@ -61,7 +61,7 @@ function hlStartComposerTopic(raw, ready, from) {
   }).catch(hlFail);
 }
 /* The composer's one button stops every turn that runs in this topic. */
-A.stop = function () { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + t.id + '/stop').catch(hlFail); };
+A.stop = function () { const t = HL.topic; if (t) hlFetch('POST', '/api/topics/' + encodeURIComponent(t.id) + '/stop').catch(hlFail); };
 /* There is one composer and one draft per channel. Selecting a reply or quote only sets the delivery target. */
 function hlIsComposer(id) { return id === HL_COMPOSE_INPUT; }
 function hlComposerDraft() { return HL.topic; }
@@ -103,13 +103,13 @@ function hlComposerModel(o) {
     hasQuote: !!o.hasQuote, quoteLabel: o.quoteLabel || '',
     hasFloor: !!o.hasFloor, floorLabel: o.floorLabel || '',
     attach: draft ? hlAttachmentRow(draft, o.inputId) : (o.attach || null),
-    placeholder: tc('hl.composer.topicHint', o.placeholder),
-    input: { value: text, sending: !!o.sending, disabled: !!o.sending },
+    placeholder: o.cant || tc('hl.composer.topicHint', o.placeholder),
+    input: { value: text, sending: !!o.sending, disabled: !!o.sending || !!o.cant },
     value: text, sending: !!o.sending
   };
 }
 async function hlSaveDraftDirectories(topicId, directories) {
-  const path = '/api/topics/' + topicId;
+  const path = '/api/topics/' + encodeURIComponent(topicId);
   const read = function () { return hlFetch('GET', path); };
   let topic = await read();
   for (const directory of directories) {
@@ -126,7 +126,7 @@ async function hlSaveDraftDirectories(topicId, directories) {
 }
 async function hlSendDraftPayload(topicId, body, revision, directories) {
   if (directories.length) await hlSaveDraftDirectories(topicId, directories);
-  const path = '/api/topics/' + topicId;
+  const path = '/api/topics/' + encodeURIComponent(topicId);
   if (body.content || body.attachments?.length) return hlFetch('POST', path + '/messages', { ...body, draftRevision: revision });
   if (revision === undefined) return {};
   const draft = await hlFetch('PUT', path + '/draft', { revision: revision });
@@ -393,7 +393,7 @@ function hlAddDraftAttachment(topicOrId, input, attachment) {
         hlAddDraftAttachment(topicId, input, attachment);
         return;
       }
-      const latest = await hlFetch('GET', '/api/topics/' + topicId + '/draft');
+      const latest = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topicId) + '/draft');
       if (hlTopicSending(topicId)) {
         hlAddDraftAttachment(topicId, input, attachment);
         return;
@@ -404,7 +404,7 @@ function hlAddDraftAttachment(topicOrId, input, attachment) {
       const quote = !replyTo && latest?.quote && !HL_DELETED.has(latest.quote) ? latest.quote : null;
       const refs = Array.isArray(latest?.refs) ? latest.refs.slice() : [];
       hlStageDraftAttachments(topicId, [attachment], revision + 1);
-      const saved = await hlFetch('PUT', '/api/topics/' + topicId + '/draft', {
+      const saved = await hlFetch('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/draft', {
         revision: revision, text: nextText, replyTo: replyTo, quote: quote, refs: refs,
       });
       if (!saved?.conflict) {
@@ -416,7 +416,7 @@ function hlAddDraftAttachment(topicOrId, input, attachment) {
   }).catch(hlFail);
 }
 async function hlStoreDraftFile(topicId, source) {
-  const path = '/api/topics/' + topicId + '/attachments';
+  const path = '/api/topics/' + encodeURIComponent(topicId) + '/attachments';
   const original = source.url || source.path;
   if (original) {
     try {
@@ -439,6 +439,8 @@ async function hlStoreDraftFile(topicId, source) {
 }
 function hlAddComposerFiles(input, sources) {
   if (!sources.length || hlComposerSending(HL.topic)) return;
+  const cant = HL.topic && hlCant(HL.topic.id, 'messages.reference_attachment');
+  if (cant) return toast(cant);
   const put = function (t) {
     const topicId = t.id;
     return Promise.all(sources.map(function (source) {
@@ -696,7 +698,7 @@ function hlDropDeletedDraftTarget(topicOrId) {
     }
     if (initialSlot && !initialSlot.replyTo && !initialSlot.quote) return;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const latest = await hlFetch('GET', '/api/topics/' + topicId + '/draft');
+      const latest = await hlFetch('GET', '/api/topics/' + encodeURIComponent(topicId) + '/draft');
       const hasReply = Boolean(latest?.replyTo && (HL_DELETED.has(latest.replyTo) || (clearedReply && latest.replyTo === clearedReply)));
       const hasQuote = Boolean(!latest?.replyTo && latest?.quote && (HL_DELETED.has(latest.quote) || (clearedQuote && latest.quote === clearedQuote)));
       if (!hasReply && !hasQuote) return;
@@ -705,7 +707,7 @@ function hlDropDeletedDraftTarget(topicOrId) {
       const replyTo = hasReply ? null : (latest?.replyTo || null);
       const quote = hasQuote ? null : (!replyTo && latest?.quote ? latest.quote : null);
       const refs = Array.isArray(latest?.refs) ? latest.refs.slice() : [];
-      const saved = await hlFetch('PUT', '/api/topics/' + topicId + '/draft', {
+      const saved = await hlFetch('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/draft', {
         revision: revision, text: text, replyTo: replyTo, quote: quote, refs: refs,
       });
       if (!saved?.conflict) {

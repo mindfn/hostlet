@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import type { Disposer, Plugin } from '../runtime/runtime.ts';
 import {
   EMPTY_PARTS, Phase, STAMP_OWNER, createPartsList, promptFingerprintRuns,
@@ -47,6 +48,10 @@ export interface SessionContext {
   /** MCP servers contributed by `session.mcp` hooks. */
   readonly mcpServers: readonly McpServer[];
   addMcpServers(servers: readonly McpServer[]): void;
+  /** Directories of this computer contributed by `session.input` hooks, for the client to work in beside those the topic refers to. */
+  readonly dirs: readonly string[];
+  /** A path that is not absolute is passed over: it would be read from wherever the host was started. */
+  addDirs(dirs: readonly string[]): void;
   /** Non-text static fingerprints contributed by `session.input` hooks, keyed by apply dimension. */
   readonly extraFingerprints: Readonly<Record<ApplyDimension, readonly SessionFingerprintEntry[]>>;
   addFingerprint(dimension: ApplyDimension, value: string): void;
@@ -65,7 +70,7 @@ const DIMENSIONS: readonly ApplyDimension[] = ['prompt', 'tools', 'model', 'opti
 
 export function createSessionContext(topic: Topic, member: Member, lang: Lang): SessionContext & StampableContext {
   const systemPrompt = createPartsList();
-  const mcpServers: McpServer[] = [];
+  const mcpServers: McpServer[] = [], dirs: string[] = [];
   const extraFingerprints: Record<ApplyDimension, { source: string; value: string }[]> = {
     prompt: [], tools: [], model: [], options: [],
   };
@@ -77,6 +82,8 @@ export function createSessionContext(topic: Topic, member: Member, lang: Lang): 
     systemPrompt,
     get mcpServers() { return mcpServers; },
     addMcpServers(servers) { mcpServers.push(...servers); },
+    dirs,
+    addDirs(paths) { dirs.push(...paths.filter((path) => isAbsolute(path))); },
     extraFingerprints,
     addFingerprint(dimension, value) {
       extraFingerprints[dimension].push({ source: '', value });
@@ -361,7 +368,7 @@ declare module '../runtime/runtime.ts' {
     'session.init': SessionContext;
     /** Pure, read-only MCP servers to hand to a member's CLI when its instance starts. */
     'session.mcp': SessionContext;
-    /** Pure, read-only state fingerprints for non-text static inputs (e.g. client-read skill links or native MCP files), keyed by apply dimension. */
+    /** Pure, read-only non-text static inputs: more directories to work in, and fingerprints of what a client reads by itself (e.g. skill links or native MCP files), keyed by apply dimension. */
     'session.input': SessionContext;
     /** Side-effecting preparation run right before starting or restarting an instance (e.g. syncing skill symlinks or reconciling notices). Never called during change checks. */
     'session.prepare': SessionContext;
@@ -857,7 +864,8 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const extraFor = (dim: ApplyDimension) => sessionCtx.extraFingerprints[dim]
         .map(({ source, value }) => [source, value] as const)
         .sort(([a], [b]) => a.localeCompare(b));
-      const dirs = topics.refsOf(topicId).map((ref) => ref.path);
+      const referred = topics.refsOf(topicId).map((ref) => ref.path);
+      const dirs = sessionCtx.dirs.length ? [...new Set([...referred, ...sessionCtx.dirs])] : referred;
       const { model, ...otherOptions } = member.options;
       const promptParts = promptFingerprintRuns(systemPromptParts);
       const fingerprints: StartFingerprints = {
@@ -1418,7 +1426,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
     };
     ctx.phase(Phase.SESSION_INIT, { title: '会话开始', group: '一段会话', about: '纯只读的静态提示词片段：汇总后计入 prompt 指纹，变更时按适配器能力刷新。', order: 10, mode: 'pipeline' });
     ctx.phase(Phase.SESSION_MCP, { title: '交给客户端的工具', group: '一段会话', about: '纯只读的 MCP 服务清单：实例启动时交给客户端，并计入 tools 指纹。', order: 20, mode: 'pipeline' });
-    ctx.phase(Phase.SESSION_INPUT, { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入（如客户端自读 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22, mode: 'pipeline' });
+    ctx.phase(Phase.SESSION_INPUT, { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入：额外的工作目录，以及客户端自读内容（如 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22, mode: 'pipeline' });
     ctx.phase(Phase.SESSION_PREPARE, { title: '启动前准备', group: '一段会话', about: '仅在真正拉起或重启实例前执行的准备工作（如同步工作目录软链、对账来源提示），变更检查阶段不触碰磁盘。', order: 25, mode: 'pipeline' });
     ctx.phase(Phase.SESSION_ENDED, { title: '会话结束', group: '一段会话', about: '某主题的成员客户端会话因封存、切换客户端或账号、失效或过期结束时触发。', order: 30, mode: 'event' });
     ctx.on('capability.changed', ({ group, kind, value }) => {

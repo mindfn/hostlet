@@ -250,7 +250,7 @@ export default function (ui) {
       { id: 'hl-mem-tags', label: t('noteTags'), value: note?.tags.join(', ') || '', placeholder: t('noteTagsPh') },
     ];
     if (note) fields.push({ id: 'hl-mem-state', label: t('noteState'), value: note.state, options: [['active', t('noteActive')], ['retired', t('retired')]] });
-    else if (topic && topic.archivedAt == null) fields.push({ id: 'hl-mem-scope', label: t('noteScope'), value: '', options: [['', t('global')], [topic.id, topic.title]] });
+    else if (topic && ui.hostsWork(topic)) fields.push({ id: 'hl-mem-scope', label: t('noteScope'), value: '', options: [['', t('global')], [topic.id, topic.title]] });
     ui.dialog({
       title: note ? t('noteEdit') : t('noteNew'), ok: note ? t('save') : t('noteSaveNew'), fields,
       on() {

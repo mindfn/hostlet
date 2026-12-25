@@ -1,7 +1,12 @@
+import { elsewhere } from 'hostlet/sdk';
 import type { Plan } from './index.ts';
-import { planRefs, withPrerequisites } from './console/view.mjs';
+import { planAddress, planRefs as plansIn, withPrerequisites as withPlans } from './console/view.mjs';
 
-export { planRefs, withPrerequisites };
+export { planAddress as namedPlan };
+
+/** A plan waits for those of this host. One of another that its text names is only named, and stays in the text. */
+export const planRefs = (text: string) => plansIn(text).filter((id) => !elsewhere(id));
+export const withPrerequisites = (text: string, ids: readonly string[]) => withPlans(text, [...plansIn(text).filter(elsewhere), ...ids]);
 
 /** Follow direct prerequisites until the edited plan would be reached again. */
 export function prerequisitePath(plans: ReadonlyMap<string, Plan>, from: string, to: string): string[] | undefined {

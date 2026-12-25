@@ -4,7 +4,7 @@
 /* from cafe.css */ .clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 /* from cafe.css */ .pdl-title-button { border: 0; background: none; padding: var(--sp-xs) var(--sp-xs); margin-left: calc(-1 * var(--sp-xs)); border-radius: var(--r-s); text-align: left; cursor: text; }
 /* from cafe.css */ .pdl-title-button:hover { background: var(--bg-hover); }
-.chat-title.inline-edit { overflow: visible; display: flex; align-items: center; margin-left: calc(-1 * var(--sp-xs)); }
+.chat-title.inline-edit { flex: 1 1 auto; overflow: visible; display: flex; align-items: center; margin-left: calc(-1 * var(--sp-xs)); }
 .chat-title.inline-edit > .inline-edit-input { width: 100%; height: var(--ctl-s); padding: 0 var(--sp-xs); border-radius: var(--r-s); font: inherit; color: inherit; }
 /* from cafe.css */ .pdl-people-picker { display: inline-flex; align-items: center; gap: var(--sp-xs); height: var(--ctl-s); padding: 0 var(--sp-xs); border: 0; background: none; border-radius: var(--r-s); cursor: pointer; color: var(--fg-muted); font-size: var(--fs-m); }
 /* from cafe.css */ .pdl-people-picker:hover { background: var(--bg-hover); color: var(--fg-strong); }

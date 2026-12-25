@@ -1,10 +1,12 @@
 import type { ServerResponse } from 'node:http';
-import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
+import type { Disposer, Events, Plugin, PluginScope } from '../runtime/runtime.ts';
+import { elsewhere } from './address.ts';
 import { errorText, log, newId } from './util.ts';
 
 /**
  * What a collection sends: the same items its query returns, never a separate event shape.
- * `replace` is the whole list, `upsert` adds or updates items by key, `remove` drops keys.
+ * `replace` is the whole list, `upsert` adds or updates items by key, `remove` drops keys. Of a topic kept elsewhere it
+ * is only known that something changed (`Push.stale`): `{ op: 'stale', topic }`, and the page reads again what it shows of it.
  */
 export type CollectionChange<T> = ({ op: 'replace'; items: T[] } | { op: 'upsert'; items: T[] } | { op: 'remove'; ids: string[] }) & {
   /** For a query asked within a scope (a topic's participants): which one. A page holding another scope ignores it. */
@@ -69,6 +71,18 @@ export interface ScopedCollection<T> {
   read(scope: string): Promise<T[]>;
 }
 
+/** How a scoped collection is read. */
+export interface ScopedSpec<T> {
+  list: (scope: string) => T[] | Promise<T[]>;
+  /**
+   * Whose what it lists is: as the plugin declares, unless it says so itself. For a topic kept elsewhere, a list of what
+   * is a `topic`'s is not read or sent from here: the plugin that answers for the topic sends it (`send`, with the topic).
+   */
+  scope?: PluginScope;
+  /** `false`: sent to every connection that takes the event, also when it does not look at the topic. For what is small and seldom changes. */
+  byTopic?: boolean;
+}
+
 /**
  * A query as the scope its view is pushed under: its parameters in key order, empty ones left out. A console that
  * holds the view (a plugin's declared request marked `pushed`, or `ui.resource` with `scoped`) keys it the same way.
@@ -102,15 +116,12 @@ export interface Subscription {
 }
 
 /**
- * The topic a scope belongs to: the scope itself when it is a topic id, or a query's `id` / `topicId` when that is
- * one. A scope with no topic (a global list, '') belongs to none: every connection that takes the event gets it.
+ * The topic a scope belongs to: the scope itself when it is a topic id, or a query's `topicId` / `id` / `topic` when that
+ * is one. A scope with no topic (a global list, '') belongs to none: every connection that takes the event gets it.
  */
 export function scopeTopic(scope: string): string | undefined {
-  if (scope.startsWith('top_') && !scope.includes('=')) return scope;
-  if (!scope.includes('=')) return undefined;
-  const params = new URLSearchParams(scope);
-  const id = params.get('topicId') ?? params.get('id');
-  return id?.startsWith('top_') ? id : undefined;
+  const params = new URLSearchParams(scope), named = scope.includes('=') ? ['topicId', 'id', 'topic'].map((key) => params.get(key) ?? '') : [scope];
+  return named.find((id) => id.startsWith('top_') || elsewhere(id)?.topicId === id);
 }
 
 /** Plugins name the events of their own that the console should hear about. */
@@ -118,7 +129,7 @@ export interface Push {
   /** Register a pushed collection: the event is `name`, its data a CollectionChange of `list()` items. */
   collection<T>(name: string, spec: CollectionSpec<T>): Collection<T>;
   /** Register a collection read per scope: the event is `name`, its data a CollectionChange that names the scope. */
-  scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }): ScopedCollection<T>;
+  scoped<T>(name: string, spec: ScopedSpec<T>): ScopedCollection<T>;
   /** Send to all consoles, or to one connection identified by push.connected. `about` narrows it (see PushAbout). */
   send(event: string, payload: unknown, client?: string, about?: PushAbout): void;
   /** A connection says what it takes; false when it is not connected. */
@@ -130,6 +141,8 @@ export interface Push {
    */
   wants(event: string, topic?: string): boolean;
   forward(event: keyof Events & string): Disposer;
+  /** What this plugin keeps in a topic of another host has changed there. For whoever answers for that topic to say. */
+  stale(plugin: string, topicId: string): void;
   /** A new connection; `subscription` is what it takes from the start, else it gets everything until it subscribes. */
   connect(res: ServerResponse, subscription?: Subscription): void;
   /** Associate work with a live browser connection. Replacing it or disconnecting releases it. */
@@ -142,6 +155,8 @@ declare module '../runtime/runtime.ts' {
   }
   interface Events {
     'push.connected': { id: string };
+    /** What a plugin pushes may read differently now, on this topic when it is known which. For who shows it on another host: `push` looks at the consoles of this one alone. */
+    'push.changed': { plugin: string; topicId?: string };
   }
 }
 
@@ -156,6 +171,7 @@ export const pushPlugin: Plugin = {
     type Client = { res: ServerResponse; held: Map<string, Disposer>; sub?: Sub };
     const subOf = ({ topics, events }: Subscription): Sub => ({ topics: new Set(topics), events: new Set(events) });
     const clients = new Map<string, Client>();
+    const lists = new Map<string, Set<string>>();   /* what each plugin pushes, by the name of the plugin */
     // A transport can end an event stream before Node delivers its close event.
     const write = (res: ServerResponse | undefined, frame: string) => {
       if (res && !res.writableEnded && !res.destroyed) res.write(frame);
@@ -190,7 +206,7 @@ export const pushPlugin: Plugin = {
     let active = true;
     const push: Push & {
       collection<T>(name: string, spec: CollectionSpec<T>, live?: () => boolean): Collection<T>;
-      scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live?: () => boolean): ScopedCollection<T>;
+      scoped<T>(name: string, spec: ScopedSpec<T>, live?: () => boolean): ScopedCollection<T>;
     } = {
       send,
       wants,
@@ -261,14 +277,16 @@ export const pushPlugin: Plugin = {
           },
         };
       },
-      scoped<T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }, live: () => boolean = () => active): ScopedCollection<T> {
+      scoped<T>(name: string, spec: ScopedSpec<T>, live: () => boolean = () => active): ScopedCollection<T> {
+        const away = (scope: string) => spec.scope === 'topic' && !!elsewhere(scopeTopic(scope) ?? '');
+        const lookedAt = (scope: string) => (spec.byTopic === false ? undefined : scopeTopic(scope));
         const change = <T>(data: CollectionChange<T>, client?: string) => {
-          const topic = data.scope === undefined ? undefined : scopeTopic(data.scope);
+          const topic = data.scope === undefined ? undefined : lookedAt(data.scope);
           push.send(name, data, client, topic === undefined ? undefined : { topic });
         };
         /* A scope nobody takes (the event, or the topic it belongs to) is not read again for everyone; its next read
            (when one opens it) is sent. */
-        const untaken = (scope: string) => !wants(name, scopeTopic(scope));
+        const untaken = (scope: string) => !wants(name, lookedAt(scope));
         /* Per scope: the latest whole list being read for everyone (an older read that returns later is dropped), and
            what was last sent to everyone (the same list is not sent again). Kept for the most recent scopes only. */
         const reading = new Map<string, number>();
@@ -286,6 +304,7 @@ export const pushPlugin: Plugin = {
           name,
           list: spec.list,
           async replace(scope, client) {
+            if (away(scope)) return;
             if (client !== undefined) {
               const items = await spec.list(scope);
               if (live()) change({ op: 'replace', scope, items }, client);
@@ -309,8 +328,8 @@ export const pushPlugin: Plugin = {
             remember(scope, json);
             change({ op: 'replace', scope, items });
           },
-          upsert: (scope, items) => { if (items.length) { remember(scope, undefined); change({ op: 'upsert', scope, items }); } },
-          remove: (scope, ids) => { if (ids.length) { remember(scope, undefined); change({ op: 'remove', scope, ids }); } },
+          upsert: (scope, items) => { if (items.length && !away(scope)) { remember(scope, undefined); change({ op: 'upsert', scope, items }); } },
+          remove: (scope, ids) => { if (ids.length && !away(scope)) { remember(scope, undefined); change({ op: 'remove', scope, ids }); } },
           async read(scope) {
             const items = await spec.list(scope);
             if (live() && !reading.has(scope) && !untaken(scope)) remember(scope, JSON.stringify(items));
@@ -332,6 +351,9 @@ export const pushPlugin: Plugin = {
           },
         };
         return collection;
+      },
+      stale(plugin, topicId) {
+        for (const name of lists.get(plugin) ?? []) push.send(name, { op: 'stale', topic: topicId });
       },
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),
       connect(res, subscription) {
@@ -357,10 +379,39 @@ export const pushPlugin: Plugin = {
       },
     };
     /* Each plugin's collections are tied to that plugin's run, and all of them to the host's. */
-    ctx.provide('push', push, (caller) => Object.assign(Object.create(push) as Push, {   /* the rest reads through to push */
-      collection: <T>(name: string, spec: CollectionSpec<T>) => push.collection(name, spec, () => active && caller.live()),
-      scoped: <T>(name: string, spec: { list: (scope: string) => T[] | Promise<T[]> }) => push.scoped(name, spec, () => active && caller.live()),
-    }));
+    ctx.provide('push', push, (caller) => {
+      const live = () => active && caller.live();
+      const changed = (scope = '') => {
+        const topicId = scopeTopic(scope);
+        ctx.runtime.emit('push.changed', { plugin: caller.name, ...(topicId && { topicId }) });
+      };
+      const names = lists.get(caller.name) ?? new Set<string>();
+      lists.set(caller.name, names);
+      return Object.assign(Object.create(push) as Push, {   /* the rest reads through to push */
+        collection<T>(name: string, spec: CollectionSpec<T>): Collection<T> {
+          const made = push.collection(name, spec, live);
+          names.add(name);
+          return {
+            ...made,
+            replace: (client) => { made.replace(client); if (client === undefined) changed(); },
+            upsert: (items) => { made.upsert(items); if (items.length) changed(); },
+            remove: (ids) => { made.remove(ids); if (ids.length) changed(); },
+            sync: () => { made.sync(); changed(); },
+          };
+        },
+        scoped<T>(name: string, spec: ScopedSpec<T>): ScopedCollection<T> {
+          const made = push.scoped(name, { scope: caller.scope, ...spec }, live);
+          names.add(name);
+          return {
+            ...made,
+            async replace(scope, client) { await made.replace(scope, client); if (client === undefined) changed(scope); },
+            upsert: (scope, items) => { made.upsert(scope, items); if (items.length) changed(scope); },
+            remove: (scope, ids) => { made.remove(scope, ids); if (ids.length) changed(scope); },
+            sync: (only) => { made.sync(only); changed(); },
+          };
+        },
+      });
+    });
     const beat = setInterval(() => clients.forEach(({ res }) => write(res, ': beat\n\n')), 25_000);
     beat.unref();
     ctx.effect(() => {

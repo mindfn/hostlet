@@ -4,12 +4,12 @@ export {
   replaceFile, resolveCommand, revealFile, writeExclusiveFile,
 } from '#platform';
 export type { Browser } from '#platform';
-export { address, addressLink, addressRules, topicLink } from '../core/address.ts';
+export { address, addressLink, addressRules, conversationAt, elsewhere, topicLink, written } from '../core/address.ts';
 export { archiveMetadata, archivePath, extractTarGz, stripArchiveRoot } from '../core/archive.ts';
 export { cleanupPreview, dirVersion, fileVersion, measureEntry, measurePath, measureTree } from '../core/disk-usage.ts';
 export type { MeasureTreeOptions, MeasuredEntry, Reclaimable, StorageUsage, TreeUsage } from '../core/disk-usage.ts';
 export { writeDocuments } from '../core/documents.ts';
-export { ArgsError, HttpError, HANDLED, OperationReceiptError, operationErrorCause, operationErrorText, sendUserFile } from '../core/entry.ts';
+export { ArgsError, FROM_ELSEWHERE, HttpError, HANDLED, OperationReceiptError, operationErrorCause, operationErrorText, sendUserFile, topicField } from '../core/entry.ts';
 export { defaultI18n, ljoin, ltext } from '../core/i18n.ts';
 export { OWNER_ID } from '../core/members.ts';
 export { referenceMark, withFiles } from '../core/messages.ts';
@@ -61,11 +61,11 @@ export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';
 export type { Config, ProjectedConfigField, ProjectedConfigGroup } from '../core/config.ts';
 export type * from '../core/config-schema.ts';
-export type { ApprovalResult, Caller, Entry, Op, PolicyEntry, PolicySource, PreparedOp, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
+export type { ApprovalResult, Caller, DeclaredOp, Entry, Op, PolicyEntry, PolicySource, PreparedOp, RemoteFile, RemoteSaid, RemoteSaying, Resolver, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
 export type { AdapterImplementation, ApplyDimension, Instances, KeyProvider, MemberJob, MemberJobs, MemberOptionsProvider, SessionEndInfo, SessionEndReason, StartFingerprints } from '../core/instances.ts';
-export type { Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply } from '../core/members.ts';
+export type { MemberAsks, Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply, PluginMemberUpdate } from '../core/members.ts';
 export type { Messages, SavedAttachment } from '../core/messages.ts';
 export { mentions } from '../../console/sdk-browser/mentions.mjs';
 export type { MentionCandidate, MentionParse } from '../../console/sdk-browser/mentions.mjs';

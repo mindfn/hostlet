@@ -2,17 +2,18 @@ import { appendFileSync, closeSync, existsSync, openSync, readSync } from 'node:
 import { basename, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Plugin } from '../runtime/runtime.ts';
+import { conversationAt, elsewhere } from './address.ts';
 import { ATTACHMENT_RECORDS, attachmentInputPath, attachmentLocation, referenceAttachment, saveAttachment } from './attachments.ts';
 import type { AttachmentLocation, SavedAttachment } from './attachments.ts';
 export type { SavedAttachment } from './attachments.ts';
 import { HttpError, sendUserFile } from './entry.ts';
 import { OWNER_ID } from './members.ts';
 import { stripMentionMarks } from './mentions.ts';
-import { createMessageSearch, searchLine, type SearchMessages } from './message-search.ts';
+import { createMessageSearch, searchLine, searchTogether, type SearchMessages } from './message-search.ts';
 import { array, object } from './ops.ts';
 import { dialogueParts, normalizeSteps, stepSummary } from './parts.ts';
 import type { StepSummary } from './parts.ts';
-import { requireTopic } from './topics.ts';
+import { requireHere, requireTopic } from './topics.ts';
 import { messageSchema } from './types.ts';
 import type { Message, MessageStatus, Part, Sender } from './types.ts';
 import { log, newId } from './util.ts';
@@ -224,7 +225,8 @@ export function referenceMark(message: Pick<Message, 'parts'>): string {
       const title = ref.title.replace(/[[\]\\]/g, '\\$&');
       const to = ref.recipients?.length ? ' · ' + ref.recipients.join(', ') : '';
       const brief = ref.summary ? ` ${ref.summary}` : '';
-      return `${ref.dir === 'in' ? '↙' : '↗'} [${title}](#${ref.address})${to}${brief}`;
+      // One told of by another host names its topic only.
+      return `${ref.dir === 'in' ? '↙' : '↗'} ${ref.address ? `[${title}](#${ref.address})` : title}${to}${brief}`;
     });
   return marks.length ? ` ${marks.join(' · ')}` : '';
 }
@@ -349,7 +351,7 @@ export function referenceExcerpt(content: string): string {
   const text = searchLine(first.replace(/^(?:(?:#{1,6}|[-+*]|\d+[.)])\s+|>\s*)+/, '')
     .replace(/!?\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1')
     .replace(/(`+|\*{1,3}|__)(.+?)\1/g, '$2'));
-  if (/^(?:msg|plan)_[a-z0-9]+$/.test(text)) return '';
+  if (elsewhere(text) || /^(?:msg|plan)_[a-z0-9]+$/.test(text)) return '';
   const characters = [...text];
   return characters.length > 52 ? characters.slice(0, 52).join('') + '…' : text;
 }
@@ -645,7 +647,8 @@ export const messagesPlugin: Plugin = {
     /** Append records to the topic's own channel. */
     const record = (topicId: string, ...lines: unknown[]) => {
       const topic = topics.get(topicId);
-      if (topic) appendFileSync(join(topic.dir, 'channel.jsonl'), lines.map((line) => {
+      // The conversation of a remote topic is kept by its host. A reply being written for it here is a draft.
+      if (topic && !elsewhere(topic.id)) appendFileSync(join(topic.dir, 'channel.jsonl'), lines.map((line) => {
         // The channel stores the edge only. The floor is an index projection.
         const { thread: _root, ...entry } = line as Partial<Message>;
         return JSON.stringify(entry) + '\n';
@@ -922,6 +925,7 @@ export const messagesPlugin: Plugin = {
       saveAttachment(topicId, rawName, data) {
         const topic = requireTopic(topics, topicId);
         if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+        requireHere(topics, topicId);
         return saveAttachment(topic.dir, rawName, data);
       },
       attachment(topicId, path) {
@@ -947,7 +951,7 @@ export const messagesPlugin: Plugin = {
           record(topicId, tombstone);
         });
         const event = { topicId, id, by, at };
-        if (visibleTo(message.visibility, OWNER_ID)) push.send('message.deleted', event);
+        if (visibleTo(message.visibility, OWNER_ID)) push.send('message.deleted', event, undefined, { topic: topicId, light: event });
         if (message.from.kind === 'member' && message.read.length && visibleTo(message.visibility, OWNER_ID)) {
           notifyReads(topicId, message.read);
         }
@@ -985,6 +989,7 @@ export const messagesPlugin: Plugin = {
       },
       publish({ id = newId('msg'), topicId, from, content, to = [], visibility, replyTo, threadable, attachments = [], note, parts = [], steps, read = [] }, recordChange) {
         if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
+        requireHere(topics, topicId);
         const packed = packParts(parts, steps);
         const message = store.tx(() => {
           db.prepare('INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, reply_to, root, threadable, attachments, content, parts, steps, note, read_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -1146,7 +1151,7 @@ export const messagesPlugin: Plugin = {
         summary: { type: 'boolean', description: '只读可显示的正文和步骤计数，工具输入、结果与思考按单条消息读取' },
       }, ['id']),
       output: array(messageOutput), sdk: true,
-      http: ['GET', '/api/topics/:id/messages'], agent: true, topic: 'id', reach: 'any',
+      scope: 'topic', http: ['GET', '/api/topics/:id/messages'], agent: true, topic: 'id', reach: 'any',
       run({ id, before, after, from, limit, view: mode, thread, summary }, caller) {
         const viewerId = caller.member?.id ?? OWNER_ID;
         const replies = enrichOut(messages.forMember(viewerId).page(requireTopic(topics, id).id, { before, after, from, limit, view: mode, thread }), viewerId);
@@ -1157,7 +1162,7 @@ export const messagesPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'messages.detail', about: '打开一条可见消息的完整内容与执行步骤。',
       input: object({ id: topicId, messageId: stringValue }, ['id', 'messageId']), output: messageOutput,
-      http: ['GET', '/api/topics/:id/messages/:messageId'],
+      scope: 'topic', http: ['GET', '/api/topics/:id/messages/:messageId'],
       run({ id, messageId }, caller) {
         requireTopic(topics, id);
         const viewerId = caller.member?.id ?? OWNER_ID;
@@ -1167,19 +1172,21 @@ export const messagesPlugin: Plugin = {
         return enrichOut([detailed], viewerId)[0]!;
       },
     }));
-    ctx.when('console', (registry) => registry.registerLabels(({ addresses, memberId }) => {
+    ctx.when('console', (registry) => registry.registerLabels(async ({ addresses, memberId }) => {
       const history = messages.forMember(memberId);
       const labels: Record<string, string> = Object.create(null);
-      for (const address of addresses) {
-        const match = /^chat-([^/?]+)\/([^/?]+)$/.exec(address);
-        if (!match) continue;
-        const topic = topics.get(match[1]!);
-        if (!topic || topic.deletedAt !== null) continue;
-        const message = history.get(match[2]!);
-        if (message?.topicId !== topic.id) continue;
+      await Promise.all([...addresses].map(async (address) => {
+        const { topicId, messageId } = conversationAt(address) ?? {};
+        if (!topicId || !messageId) return;
+        const topic = topics.get(topicId);
+        if (!topic || topic.deletedAt !== null) return;
+        const message = elsewhere(topicId)
+          ? await entry.invoke('messages.detail', { id: topicId, messageId }).catch(() => undefined) as Message | undefined
+          : history.get(messageId);
+        if (message?.topicId !== topic.id) return;
         const sender = message.from.kind === 'member' ? members.get(message.from.id)?.name : message.from.id;
         labels[address] = referenceExcerpt(messageGist(message)) || [sender, topic.title].filter(Boolean).join(' · ');
-      }
+      }));
       return labels;
     }));
     ctx.effect(entry.op({
@@ -1188,22 +1195,23 @@ export const messagesPlugin: Plugin = {
         topicId, scope: { type: 'string', enum: ['topic', 'subtree', 'all'], description: 'topic：当前主题；subtree：当前主题及各级子主题；all：全部主题。' }, q: stringValue, author: memberKey, toMe: booleanValue,
         beforeAt: { type: 'integer' }, beforeId: stringValue, limit: { type: 'integer' },
       }),
-      http: ['GET', '/api/messages/search'],
-      run({ topicId, scope, q, author, toMe, beforeAt, beforeId, limit }, caller) {
+      scope: 'topic', http: ['GET', '/api/messages/search'], topic: 'topicId',
+      async run({ topicId, scope, ...sought }, caller) {
+        const { beforeAt, beforeId, ...by } = sought;
         if ((beforeAt === undefined) !== (beforeId === undefined)) throw new HttpError(400, '消息查找的时间与编号游标要一起提供');
         const id = topicId === undefined ? undefined : requireTopic(topics, topicId).id;
-        const topicIds = scope && id !== undefined ? topics.scopeIds(id, scope) : undefined;
-        return messages.forMember(caller.member?.id ?? OWNER_ID).search({
-          topicId: id, topicIds,
-          q, author, toMe, limit,
-          before: beforeAt === undefined ? undefined : { createdAt: beforeAt, id: beforeId! },
-        });
+        const topicIds = id === undefined ? topics.list().map((topic) => topic.id) : topics.scopeIds(id, scope ?? 'topic');
+        const here = messages.forMember(caller.member?.id ?? OWNER_ID).search({ ...by, topicIds, before: beforeAt === undefined ? undefined : { createdAt: beforeAt, id: beforeId! } });
+        // A topic kept elsewhere is looked through there. One that does not answer, or does not allow it, is left out.
+        const away = topicIds.filter((one) => elsewhere(one)).map((one) => entry.invoke('messages.search', { ...sought, topicId: one }, caller).catch(() => undefined) as ReturnType<SearchMessages>);
+        const pages = await Promise.all([here, ...away]);
+        return away.length ? searchTogether(pages.filter(Boolean), sought.limit) : pages[0];
       },
     }));
     ctx.effect(entry.op({
       name: 'messages.locate', about: '按固定地址查找主题里的消息位置、所在楼和是否仍可见。',
       input: object({ id: topicId, messageId: { type: 'string', description: '消息编号' } }, ['id', 'messageId']),
-      http: ['GET', '/api/topics/:id/messages/:messageId/locate'],
+      scope: 'topic', http: ['GET', '/api/topics/:id/messages/:messageId/locate'],
       run: ({ id, messageId }, caller) => messages.forMember(caller.member?.id ?? OWNER_ID).locate(requireTopic(topics, id).id, messageId),
     }));
     ctx.effect(entry.op({
@@ -1239,7 +1247,7 @@ export const messagesPlugin: Plugin = {
       input: object({ id: topicId, source: { type: 'string', description: '选中的绝对路径或 file: URL' } }, ['id', 'source']),
       output: object({ path: stringValue, name: stringValue, size: countValue }, ['path', 'name', 'size']),
       localPage: true,
-      http: ['POST', '/api/topics/:id/attachments/reference'],
+      scope: 'topic', http: ['POST', '/api/topics/:id/attachments/reference'],
       run({ id, source }) {
         const topic = requireTopic(topics, id);
         if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
@@ -1250,6 +1258,6 @@ export const messagesPlugin: Plugin = {
       const file = messages.attachment(params.id!, 'attachments/' + params.name)?.file;
       if (!file) throw new HttpError(404, '附件不存在或原件已不可读');
       return sendUserFile(res, file, raw);
-    }));
+    }, { remoteContent: 'id' }));
   },
 };

@@ -61,7 +61,8 @@ function hlDocumentSync() {
       const frame = el.dataset.documentFrame;
       const previewBinding = frame ? hlResourceProvider()?.previewDocument?.(frame) : undefined;
       const page = previewBinding?.page;
-      const context = frame ? previewBinding?.context : hlDocumentTarget(el);
+      const found = frame ? previewBinding?.context : hlDocumentTarget(el);
+      const context = found && !hlCant(found.topicId, 'annotations.list') ? found : undefined;
       const key = context && hlDocumentKey(context.topicId, context.resource);
       let mount = HL_DOCUMENT_MOUNTS.get(el);
       if (mount && (mount.key !== key || mount.page !== page)) {
@@ -87,6 +88,8 @@ function hlDocumentSync() {
           member: function (id) { return hlIdentity(id) || null; },
           listen: hlDocumentListen,
           readOnly: function () { return hlTopic(context.topicId)?.archivedAt != null; },
+          can: function (op) { return !hlCant(context.topicId, op); },
+          afar: webAway(context.topicId) ? context.topicId : undefined,
           openRun: function (turn) { hlOpen(hlDocumentRunAddress(context.topicId, turn)); },
           location: hlSelectionLocation,
           changed: hlSelectionSchedule

@@ -2,7 +2,7 @@
  * delivery (a2a-delivery.ts) together, owns the public service surface, and declares the operations. */
 import type { Plugin } from '../runtime/runtime.ts';
 import { Phase } from '../sdk/hooks.ts';
-import { address } from './address.ts';
+import { address, elsewhere } from './address.ts';
 import { createDeliveryModule, type DeliveryModule } from './a2a-delivery.ts';
 import { createTurnKernel } from './a2a-kernel.ts';
 import type { A2A, LiveCursors, LiveTurn, TurnKernelHooks, TurnRecord, TurnRef } from './a2a-types.ts';
@@ -91,7 +91,13 @@ export const a2aPlugin: Plugin = {
     const hiddenFrom = (memberId: string) => (turns: TurnRef[]): Set<string> => {
       const hidden = new Set<string>();
       const replies = messages.unseen(turns.map(({ replyId }) => replyId), memberId);
+      const elsewhere = kernel.remoteTurns(turns.filter(({ replyId }) => replies.get(replyId) === 'missing').map(({ id }) => id));
       const orphans = turns.filter(({ id, replyId }) => {
+        // Its reply is on another host. The work was done here, for the owner and whoever did it to look back on.
+        if (elsewhere.has(id)) {
+          if (memberId !== OWNER_ID && memberId !== elsewhere.get(id)) hidden.add(id);
+          return false;
+        }
         const unseen = replies.get(replyId);
         if (unseen === 'hidden') hidden.add(id);
         return unseen === 'missing';
@@ -147,6 +153,22 @@ export const a2aPlugin: Plugin = {
       held: delivery.held,
       appendDuringHold: delivery.appendDuringHold,
       readNow: delivery.readNow,
+      runRemote({ topicId, memberId, text }) {
+        const topic = topics.get(topicId), member = members.get(memberId);
+        if (!topic || !elsewhere(topicId) || topic.deletedAt !== null) throw new HttpError(404, '没有这个远端主题');
+        if (!member?.enabled || member.kind !== 'agent') throw new HttpError(409, '这个成员不存在或已停用');
+        if (!delivery.worksIn(topicId, memberId)) throw new HttpError(409, '这个成员不在这个主题的成员名单里');
+        if (kernel.isStopped() || delivery.held() || kernel.isBusy(topicId, memberId)) throw new HttpError(409, '这个成员现在不能开始新回合');
+        const live = kernel.openTurn(topicId, memberId, 'host', 0);
+        // The kernel prepares the input again once the client is up. It is fetched from the other host only once.
+        let given: Promise<string | undefined> | undefined;
+        kernel.sendTurn(live, async () => {
+          const input = await (given ??= text());
+          return input?.trim() ? { text: input, parts: [] } : undefined;
+        });
+        return { turnId: live.turnId };
+      },
+      sendRemote: delivery.sendRemote,
       retry: delivery.retry,
       claimInterrupted: delivery.claimInterrupted,
       markRead: delivery.markRead,
@@ -208,7 +230,7 @@ export const a2aPlugin: Plugin = {
         message: messageOutput, targets: strings, open: stringValue,
         draft: draftSchema,
       }, ['message', 'targets']), sdk: true,
-      http: ['POST', '/api/topics/:id/messages'],
+      scope: 'topic', http: ['POST', '/api/topics/:id/messages'],
       run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision }) {
         const content = words.trim();
         const found = requireTopic(topics, id);
@@ -246,9 +268,9 @@ export const a2aPlugin: Plugin = {
       messageId: turn.messageId, turnId: turn.turnId, delivered: turn.delivered, read: turn.read, unclaimed: turn.unclaimed,
     });
     const pushed = [
-      push.scoped('channel.unread', { list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
-      push.scoped('channel.stalled', { list: (topicId) => visibleStalled(topicId, OWNER_ID) }),
-      push.scoped('channel.retries', { list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
+      push.scoped('channel.unread', { scope: 'topic', list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
+      push.scoped('channel.stalled', { scope: 'topic', list: (topicId) => visibleStalled(topicId, OWNER_ID) }),
+      push.scoped('channel.retries', { scope: 'topic', list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
       push.scoped('channel.live', { list: (topicId) => a2a.live(topicId, { viewer: OWNER_ID }).map(cursorsOf) }),
     ];
     const touched = new Set<string>();
@@ -283,7 +305,7 @@ export const a2aPlugin: Plugin = {
         view: { type: 'string', enum: ['timeline', 'floors'], description: '重连快照消息范围的视图模式，默认 timeline；floors 按楼内最新消息序号补齐整楼' },
         summary: { type: 'boolean', description: '重连快照中的历史消息和回合使用摘要；运行中的回复保留流式更新所需的片段' },
       }, ['id']), output: channelStateOutput, sdk: true,
-      http: ['GET', '/api/topics/:id/state'], agent: true, topic: 'id', reach: 'any',
+      scope: 'topic', http: ['GET', '/api/topics/:id/state'], agent: true, topic: 'id', reach: 'any',
       run({ id, from, view: mode, summary }, caller) {
         const topic = requireTopic(topics, id);
         const memberId = caller.member?.id ?? OWNER_ID;
@@ -338,7 +360,7 @@ export const a2aPlugin: Plugin = {
         id: topicId, replyId: { type: 'string', description: '失败或已取消的回复消息编号' },
         turnId: { type: 'string', description: '要重试的那次回合编号' },
       }, ['id', 'replyId', 'turnId']),
-      http: ['POST', '/api/topics/:id/turns/:replyId/retry'], run: ({ id, replyId, turnId }) => a2a.retry(id, replyId, turnId),
+      scope: 'topic', http: ['POST', '/api/topics/:id/turns/:replyId/retry'], run: ({ id, replyId, turnId }) => a2a.retry(id, replyId, turnId),
     }));
     const liveTurn = (id: string, memberId?: string, turnId?: string) =>
       a2a.live(id).some((item) => item.memberId === memberId && item.turnId === turnId);
@@ -377,12 +399,12 @@ export const a2aPlugin: Plugin = {
     ctx.effect(entry.op({
       name: 'channel.read_now', about: '让成员现在就读等着它的消息，必要时打断进行中的回合。',
       input: object({ id: topicId, memberId: { ...memberKey, member: true } }, ['id', 'memberId']),
-      http: ['POST', '/api/topics/:id/read-now'], run: ({ id, memberId }) => a2a.readNow(requireTopic(topics, id).id, memberId),
+      scope: 'topic', http: ['POST', '/api/topics/:id/read-now'], run: ({ id, memberId }) => a2a.readNow(requireTopic(topics, id).id, memberId),
     }));
 
     ctx.effect(entry.op({
       name: 'channel.read', about: '推进机主的频道已读位置，或只把指定的收件箱消息标为已读。',
-      input: object({ id: topicId, messageId: { type: ['string', 'array', 'null'], items: { type: 'string' }, description: '消息编号或编号列表，空值推进普通频道游标' } }, ['id']), http: ['POST', '/api/topics/:id/read'],
+      input: object({ id: topicId, messageId: { type: ['string', 'array', 'null'], items: { type: 'string' }, description: '消息编号或编号列表，空值推进普通频道游标' } }, ['id']), scope: 'topic', http: ['POST', '/api/topics/:id/read'], archived: true,
       run({ id, messageId }) {
         requireTopic(topics, id);
         if (messageId == null) {

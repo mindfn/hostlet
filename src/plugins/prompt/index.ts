@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  addressRules, ANCHOR_PREVIEW, ArgsError, createTopicContext, defaultI18n, EXCERPT_MARK, HttpError, measureParts, messageGist, object, Phase, referenceMark,
-  shorten, visibleInTurn, withExcerpts, withFiles,
+  address, addressRules, ANCHOR_PREVIEW, ArgsError, createTopicContext, defaultI18n, EXCERPT_MARK, HttpError, measureParts, messageGist, object, Phase, referenceMark,
+  shorten, visibleInTurn, withExcerpts, withFiles, written,
 } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Lang, Member, Message, Part, PartSourceMetric, Plugin } from 'hostlet/sdk';
 import { fitOpening, openingText } from './opening.ts';
@@ -85,7 +85,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const readText = (file: string) => existsSync(file) ? readFileSync(file, 'utf8') : '';
       const readPrompt = (file: string) => readText(file).trim();
       const nameOf = (message: Pick<Message, 'from'>, lang: Lang = currentLang()) =>
-        message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? message.from.id)
+        message.from.kind === 'member' ? (members.toldName(message.from.id, lang) ?? message.from.id)
             : message.from.kind === 'system' ? (lang === 'en' ? 'System' : '系统') : message.from.id;
       const sent = new Map<string, SummarySnapshot>();
       const carried = new Map<string, {
@@ -325,7 +325,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ? ` (${[m.id, ...(m.thread ? [`in floor of ${named(m.thread)}`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`replying to ${named(m.replyTo)}`] : [])].join(', ')})`
           : `（${[m.id, ...(m.thread ? [`在 ${named(m.thread)} 那一楼里`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`回复 ${named(m.replyTo)}`] : [])].join('，')}）`;
         const anchor = (m: Message, full = false) => {
-          const recipients = m.to.map((id) => members.get(id)?.name ?? id);
+          const recipients = m.to.map((id) => members.toldName(id, lang) ?? id);
           const location = [m.id, `#${m.seq}`, m.thread ?? (en ? 'main line' : '主线')];
           if (m.replyTo) location.push(`↩ ${m.replyTo}`);
           const gist = m.deletedAt === undefined ? full ? said(m) : preview(m) : (en ? '(deleted)' : '（已删除）');
@@ -336,12 +336,12 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         // Only what the structure of a message says about it and this member, never a guess from its words.
         const relation = (m: Message) => {
           const handed = m.parts.find((p): p is Extract<Part, { type: 'reference' }> => p.type === 'reference' && p.dir === 'in'
-            && p.address !== `chat-${topicId}` && !p.address.startsWith(`chat-${topicId}/`));
+            && p.address !== address.topic(topicId) && !p.address.startsWith(address.topic(topicId) + '/'));
           if (handed) return en ? `${nameOf(m, lang)} handed this to you from "${handed.title}"` : `${nameOf(m, lang)} 从「${handed.title}」交给你`;
           const card = m.parts.find((p): p is Extract<Part, { type: 'card' }> => p.type === 'card' && p.state === 'answered');
           if (card) {
             const whose = m.from.kind === 'member' && m.from.id === member.id ? (en ? 'Your card' : '你发的卡片') : (en ? `${nameOf(m, lang)}'s card` : `${nameOf(m, lang)} 的卡片`);
-            const by = card.answer ? members.get(card.answer.by)?.name ?? card.answer.by : '';
+            const by = card.answer ? members.toldName(card.answer.by, lang) ?? card.answer.by : '';
             return en ? `${whose} was answered${by ? ` by ${by}` : ''}` : `${whose}有了答复${by ? `，${by} 作答` : ''}`;
           }
           if (m.terminal?.status === 'failed') return en ? `${nameOf(m, lang)} read your message, and that turn failed` : `${nameOf(m, lang)} 读了你发给它的消息，那一轮失败了`;
@@ -352,8 +352,9 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const pointedAt = (m: Message) => {
           const seen = new Set<string>();
           const pointed: string[] = [];
-          for (const [, targetTopic, id] of m.content.matchAll(/(?:#chat-(top_[0-9a-z]+)\/)?\b(msg_[0-9a-z]+)\b/g)) {
+          for (const [, near, far, id] of m.content.matchAll(/(?:(?:#chat-(top_[0-9a-z]+)|([a-z][a-z0-9]*:[a-z0-9]+\/topic\/top_[0-9a-z]+)\/chat)\/)?\b(msg_[0-9a-z]+)\b/g)) {
             if (pointed.length >= 3) break;
+            const targetTopic = near ?? far;
             const key = `${targetTopic ?? topicId}/${id}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -362,7 +363,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               if (id !== m.id && id !== m.thread && id !== m.replyTo && target && target.deletedAt === undefined) pointed.push(named(id));
             } else {
               const other = topics.get(targetTopic);
-              if (other) pointed.push(en ? `"${other.title}" #chat-${targetTopic}/${id}` : `「${other.title}」#chat-${targetTopic}/${id}`);
+              if (other) pointed.push(`${en ? `"${other.title}" ` : `「${other.title}」`}${written(address.message(targetTopic, id!))}`);
             }
           }
           return pointed.slice(0, 3);
@@ -429,7 +430,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const state = () => {
             if (!running.length) return '';
             const shown = running.slice(0, 6).map(({ memberId, replyTo }) => {
-              const name = (members.get(memberId)?.name ?? memberId).replace(/\s+/g, ' ');
+              const name = (members.toldName(memberId, lang) ?? memberId).replace(/\s+/g, ' ');
               return replyTo ? (en ? `${name} replying to ${replyTo}` : `${name} 回复 ${replyTo}`) : name;
             });
             const rest = running.length - shown.length;

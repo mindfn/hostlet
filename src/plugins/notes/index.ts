@@ -24,7 +24,7 @@ export function notesPlugin(home: Home): Plugin {
       const topics = ctx.get('topics');
       const members = ctx.get('members');
       const push = ctx.get('push');
-      const store = new NoteStore((topicId) => topicId ? join(home.topicsPath(topicId), 'notes.jsonl') : home.path('notes.jsonl'));
+      const store = new NoteStore((topicId) => topicId ? join(topics.get(topicId)!.dir, 'notes.jsonl') : home.path('notes.jsonl'));
       function scopeIds(which: MemoryScope = 'all', topicId?: string): string[] | undefined {
         if (which === 'all') return undefined;
         if (!topicId) throw new HttpError(400, '请指定列出笔记的主题');

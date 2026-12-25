@@ -672,7 +672,7 @@ export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange
       if (!doc) return undefined;
       return { ...doc, where: whereOf(doc.origin), ...(context ? { context: { before: neighbour(message, 'before', place), after: neighbour(message, 'after', place) } } : {}) };
     }
-    const match = /^(topic|page|file):([^:]+)(?::(.+))?$/.exec(id);
+    const match = /^(topic|page|file):((?:[a-z][a-z0-9]*:[a-z0-9]+\/topic\/)?[^:]+)(?::(.+))?$/.exec(id);
     const topic = match && live(match[2]!);
     if (!topic || !match) return undefined;
     if (match[1] === 'topic') {

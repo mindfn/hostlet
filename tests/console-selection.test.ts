@@ -7,6 +7,7 @@ const i18nScript = new Script(readFileSync(new URL('../console/pdl/engine/i18n.j
 const themeI18n = JSON.parse(readFileSync(new URL('../console/theme/theme.json', import.meta.url), 'utf8')).i18n;
 const textAnchor = new Script(readFileSync(new URL('../console/app/text-anchor.js', import.meta.url), 'utf8'));
 const script = new Script(readFileSync(new URL('../console/app/selection.js', import.meta.url), 'utf8'));
+const webLinks = new Script(readFileSync(new URL('../console/pdl/platform/web-links.js', import.meta.url), 'utf8'));
 const composer = new Script(readFileSync(new URL('../console/app/compose-quote.js', import.meta.url), 'utf8'));
 function selection() {
   const context = createContext({
@@ -16,6 +17,7 @@ function selection() {
   });
   i18nScript.runInContext(context);
   new Script(`defineI18n('zh', ${JSON.stringify(themeI18n.zh)}); defineI18n('en', ${JSON.stringify(themeI18n.en)});`).runInContext(context);
+  webLinks.runInContext(context);
   textAnchor.runInContext(context);
   script.runInContext(context);
   composer.runInContext(context);

@@ -10,6 +10,7 @@ rtBind('panel', {
   visible: function () { void S.thread; return S.route === 'chat' && !!HL.topic; },
   exists: function (k) { return hlPanelViewAllowed(k) && k !== hlEffectiveMain(); },
   shown: function (k) { return hlEffectiveMain() === k; },
+  cant: function (k) { return hlViewCant(k); },
   acts: function (k) {
     return hlMainViewAllowed(k) ? { type: 'button', iconOnly: true, size: 'xs', icon: 'panelLeft', label: tc('hl.main.putMain'),
       act: 'hlMainPlace', args: { k: k } } : null;
@@ -38,7 +39,7 @@ rtBind('panel', {
   badge: function (k) { return VIEW_ENTRIES.get(k)?.badge?.(); },
   menu: function () {
     const main = hlEffectiveMain(), home = rtHome('panel');
-    return hlViewEntries('panel').map(function (v) { return v.id; }).filter(function (k) { return k !== main && k !== home; });
+    return hlViewMenu('panel').map(function (v) { return v.id; }).filter(function (k) { return k !== main && k !== home; });
   },
   content: function (f, a) { return hlResourceProvider()?.panelContent?.(f, a) || f; },
   chromeVM: function () { return { width: S.ws.width, launcherOpen: S.ws.pop === 'launcher', wide: !!S.panelWide }; },

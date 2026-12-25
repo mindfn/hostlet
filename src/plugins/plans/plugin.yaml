@@ -1,4 +1,5 @@
 pluginId: plans
+scope: topic
 foundation: true
 mcpServers: [plans]
 console: console/

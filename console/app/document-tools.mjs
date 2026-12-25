@@ -16,7 +16,7 @@ export async function resolveDocumentReference(index, reference) {
 }
 
 export function documentRunAddress(topicId, { turnId }) {
-  return '#chat-' + topicId + '?turn=' + encodeURIComponent(turnId);
+  return '#' + webAddress(topicId) + '?turn=' + encodeURIComponent(turnId);
 }
 
 export function mountDocumentTools(container, adapter) {

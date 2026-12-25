@@ -1209,6 +1209,7 @@ function renderLocal(keep, changed) {
   popFieldsPut(fields);
   PAINT_SYNC.forEach(function (f) { f(); });
   scrimSync();
+  if (ov || pops.length) popSnap();   /* a dialog that took the place of another in the same host */
   reuseApply(keep0);
   applyTheme();
   treeFlush();

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { removePathSync } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { Phase } from '../sdk/hooks.ts';
-import { address } from './address.ts';
+import { address, conversationAt, elsewhere } from './address.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
 import type { Home } from './home.ts';
@@ -163,21 +163,31 @@ export interface Topics {
   /** Every topic that has a folder, removed ones included. */
   all(): Topic[];
   get(id: string): Topic | undefined;
+  /** The topic whose folder goes by this name in the topics directory. */
+  ofFolder(name: string): Topic | undefined;
   children(id: string | null): Topic[];
   hasActiveChildren(id: string): boolean;
   navigationCounts(): { total: number; archiveCount: number };
   page(view: TopicPage, parentId: string, q: string, after: TopicCursor | null, limit: number): Topic[];
   status: TopicStatus;
   treeVersion(): number;
-  /** From the root down to the topic itself. */
+  /** From the root down to the topic itself, as far as it takes anything from them (see `place`). */
   path(id: string, includeDeleted?: boolean): Topic[];
-  /** Topic ids in a scope: this topic, its ancestor chain, its subtree, or every live topic. */
+  /** Where it hangs in this host's tree, for showing it there. `path` is what it takes from: it ends below the nearest remote topic, and a remote one is on its own. */
+  place(id: string, includeDeleted?: boolean): Topic[];
+  /** Topic ids in a scope: this topic, what it takes from, its subtree (a remote topic has none), or every live topic. */
   scopeIds(id: string, scope: 'topic' | 'lineage' | 'subtree' | 'all'): string[];
   /** The topic's own directory references, then its ancestors' (nearest first), without repeats. */
   refsOf(id: string): DirRef[];
   topicRefsOf(id: string): DescribedTopicRef[];
   referencedBy(id: string): DescribedTopicRef[];
   create(input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string }, by?: string): Topic;
+  /**
+   * Take in a topic that lives on another host, under an address its protocol's resolver answers for. Again for
+   * one already here: brings it back from the trash and follows its title. Leaving is `remove`. `members`
+   * are the agents of this host that work in it. Without any, nobody does.
+   */
+  attach(input: { id: string; title: string; members?: string[] }): Topic;
   update(id: string, patch: TopicPatch, by?: string): Topic;
   updateWithChange(id: string, patch: TopicPatch, by?: string): { topic: Topic; change?: TreeChange };
   isArchived(id: string): boolean;
@@ -247,6 +257,11 @@ export function requireTopic(topics: Topics, id: string): Topic {
   const topic = topics.get(id);
   if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个 topic');
   return topic;
+}
+
+/** What is said in a topic living on another host is kept there: none of it is written or delivered here. */
+export function requireHere(topics: Topics, id: string): void {
+  if (elsewhere(id)) throw new HttpError(409, '这个主题在另一台宿主上，消息和附件都存在那边，还不能从这里写进去');
 }
 
 export interface TopicBaseContext {
@@ -363,6 +378,7 @@ export interface ContextBlock {
 }
 
 type Row = Record<string, string | number | null>;
+type Ownership = { plugin?: string; system?: boolean };
 const UNTITLED = '新主题';
 const SYSTEM_TITLE = '系统';
 const SYSTEM_SUMMARY = '收纳系统运行与插件自动创建的主题。';
@@ -414,11 +430,12 @@ export function topicsPlugin(home: Home): Plugin {
       const realRoot = realpathSync(root);
       const nativeRoot = realpathSync.native(root);
       const logFile = join(root, 'tree-log.jsonl');
-      const dirOf = (id: string) => join(root, id);
+      /** No file system takes a `/` in a name, and Windows no `:`. The topic.json in it says whose folder it is. */
+      const dirOf = (id: string) => join(root, id.replace(/[:/]+/g, '-'));
       const isOwnTopicDir = (id: string, path: string) => {
         const own = dirOf(id);
         if (withinDir(own, path)) return true;
-        const realOwn = existsSync(own) ? realpathSync.native(own) : join(nativeRoot, id);
+        const realOwn = existsSync(own) ? realpathSync.native(own) : join(nativeRoot, basename(own));
         return withinDir(realOwn, realpathSync.native(path));
       };
       const summaryFile = (id: string) => join(dirOf(id), 'summary.md');
@@ -427,7 +444,7 @@ export function topicsPlugin(home: Home): Plugin {
       const owners = new Map<string, string>();
       const systems = new Set<string>();
       const trashChanges = new Map<string, string>();
-      const ownedTopic = <T extends Topic>(topic: T, ownership?: { plugin?: string; system?: boolean }): T => {
+      const ownedTopic = <T extends Topic>(topic: T, ownership?: Ownership): T => {
         if (ownership?.plugin) owners.set(topic.id, ownership.plugin);
         if (ownership?.system) systems.add(topic.id);
         Object.defineProperties(topic, {
@@ -440,11 +457,12 @@ export function topicsPlugin(home: Home): Plugin {
         const file = join(root, entry.name, 'topic.json');
         if (entry.isDirectory() && existsSync(file)) {
           const { trashChangeId, plugin, system, autoTitle, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string };
-          if (trashChangeId) trashChanges.set(entry.name, trashChangeId);
-          all.set(entry.name, ownedTopic({
+          const id = elsewhere(stored.id) ? stored.id : entry.name;
+          if (trashChangeId) trashChanges.set(id, trashChangeId);
+          all.set(id, ownedTopic({
             ...stored, ...(autoTitle === true ? { autoTitle: true as const } : {}),
             caps: stored.caps ?? {}, view: stored.view ?? null, archivedAt: stored.archivedAt ?? null,
-            deletedAt: stored.deletedAt ?? null, id: entry.name, dir: dirOf(entry.name),
+            deletedAt: stored.deletedAt ?? null, id, dir: dirOf(id),
           }, { plugin, system: system === true }));
         }
       }
@@ -479,9 +497,9 @@ export function topicsPlugin(home: Home): Plugin {
         }
         return out;
       };
-      const save = (topic: Topic, trashChangeId = trashChanges.get(topic.id)) => {
+      const save = (topic: Topic, trashChangeId: string | null = trashChanges.get(topic.id) ?? null) => {
         const { dir: _dir, ...stored } = topic;
-        writeFileSync(join(topic.dir, 'topic.json'), `${JSON.stringify({ ...stored, trashChangeId }, null, 2)}\n`);
+        writeFileSync(join(topic.dir, 'topic.json'), `${JSON.stringify({ ...stored, trashChangeId: trashChangeId ?? undefined }, null, 2)}\n`);
         index.write(topic);
       };
       const live = (topic: Topic | undefined): topic is Topic => !!topic && topic.deletedAt === null;
@@ -489,6 +507,12 @@ export function topicsPlugin(home: Home): Plugin {
         const out: Topic[] = [];
         for (let at = all.get(id); at && (includeDeleted || live(at)) && !out.includes(at); at = at.parentId ? all.get(at.parentId) : undefined) out.unshift(at);
         return out;
+      };
+      // What a topic takes from those above it (folders, summaries, switches, skills) stays on this host, and nothing is
+      // taken from another: a remote topic is on its own, and below one it starts afresh.
+      const takesFrom = (id: string, includeDeleted = false): Topic[] => {
+        const path = pathOf(id, includeDeleted), last = path.findLastIndex((topic) => elsewhere(topic.id));
+        return path.slice(last === path.length - 1 ? last : last + 1);
       };
       const topicPlugins = () => ctx.runtime.list().filter(({ topicSwitch }) => topicSwitch);
       const status = makeTopicStatus(ctx, pathOf);
@@ -540,8 +564,18 @@ export function topicsPlugin(home: Home): Plugin {
         if (!live(parent)) throw new Error('没有这个父主题');
         if (parent.archivedAt !== null) throw new HttpError(409, `父主题「${parent.title}」已归档`);
       };
+      const needLocal = (topic: Topic, status = 409) => {
+        if (elsewhere(topic.id)) throw new HttpError(status, `「${topic.title}」在另一台宿主上，这一项由对方决定`);
+      };
+      /** Archiving or removing a topic takes everything under it along. A remote one is left on its own, so it says so first. */
+      const keepRemotes = (under: Topic[]) => {
+        const remote = under.filter((topic) => elsewhere(topic.id));
+        if (remote.length) {
+          throw new HttpError(409, `下面有别的宿主上的主题：${remote.map(({ title }) => `「${title}」`).join('、')}。请先把它移到别处，或单独退出`);
+        }
+      };
       /** Apply a change to one topic and return the resulting log entry. */
-      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string, opts?: { keepAutoTitle?: boolean }) => {
+      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string, opts?: { keepAutoTitle?: boolean; unlogged?: true }) => {
         const patch: Partial<Editable> = rawPatch.view !== undefined ? { ...rawPatch, view: normalizeView(rawPatch.view) } : rawPatch;
         if (patch.parentId !== undefined && patch.parentId !== null) {
           checkParent(patch.parentId);
@@ -566,7 +600,7 @@ export function topicsPlugin(home: Home): Plugin {
           save(next);
           Object.assign(topic, after);
           if (clearAutoTitle) delete topic.autoTitle;
-          const entry = Object.keys(after).length ? record(topic.id, before, after, by) : undefined;
+          const entry = Object.keys(after).length && !opts?.unlogged ? record(topic.id, before, after, by) : undefined;
           announce(topic, { before, prior });
           if ('title' in after) ctx.runtime.emit('address.changed', { addresses: [address.topic(topic.id)] });
           return entry;
@@ -683,7 +717,16 @@ export function topicsPlugin(home: Home): Plugin {
       const sameDeletion = (topic: Topic, other: Topic) =>
         other.deletedAt !== null && trashChanges.get(topic.id) === trashChanges.get(other.id);
       const deletionBatch = (root: Topic) => [root, ...under(root.id, true).filter((t) => sameDeletion(root, t))];
-      const applyDeletion = (topic: Topic, affected: Topic[], deletedAt: number | null, by: string, parentId = topic.parentId) => {
+      const applyDeletion = (topic: Topic, affected: Topic[], deletedAt: number | null, by: string, parentId = topic.parentId, unlogged = false) => {
+        if (deletedAt !== null) {
+          // Leaving a topic of another host is about that one alone.
+          if (elsewhere(topic.id) && affected.length > 1) {
+            throw new HttpError(409, `下面还有主题：${affected.slice(1).map(({ title }) => `「${title}」`).join('、')}。请先把它们移到别处或垃圾桶，再退出「${topic.title}」`);
+          }
+          keepRemotes(affected.filter((item) => item !== topic));
+          // Removing it is leaving it, which drops this host's access. What is said there may talk a member into it.
+          if (elsewhere(topic.id) && by !== 'owner') throw new HttpError(403, '退出别的宿主上的主题只能由机主来做');
+        }
         const moved = parentId !== topic.parentId;
         return status.topology(affected.map((t) => t.id), moved ? topic.id : undefined, () => {
           const before = { deletedAt: topic.deletedAt, ...(moved ? { parentId: topic.parentId } : {}) };
@@ -693,9 +736,10 @@ export function topicsPlugin(home: Home): Plugin {
           // The root is written last on deletion, and first on restoration.
           for (const item of deletedAt === null ? affected : affected.slice().reverse()) {
             const patch = item === topic ? after : { deletedAt };
-            save(ownedTopic({ ...item, ...patch }), changeId);
+            save(ownedTopic({ ...item, ...patch }), unlogged ? null : changeId);
             Object.assign(item, patch);
-            trashChanges.set(item.id, changeId);
+            if (unlogged) trashChanges.delete(item.id);
+            else trashChanges.set(item.id, changeId);
           }
           const ids = affected.map((t) => t.id);
           const affectedDrafts = (selectDraftsFor.all(JSON.stringify(ids)) as Row[]).map(draftRow);
@@ -703,12 +747,12 @@ export function topicsPlugin(home: Home): Plugin {
             if (deletedAt === null) pushedDrafts.upsert(affectedDrafts);
             else pushedDrafts.remove(affectedDrafts.map((d) => d.topicId));
           }
-          const entry = record(topic.id, before, after, by, ids, changeId);
+          const entry = unlogged ? undefined : record(topic.id, before, after, by, ids, changeId);
           for (const item of affected) announce(item, { prior: prior.get(item.id)!, ...(item === topic ? { trashChanged: ids } : {}) });
           return entry;
         });
       };
-      const restoreBatch = (topic: Topic, affected: Topic[], by: string): RestoredTopic => {
+      const restoreBatch = (topic: Topic, affected: Topic[], by: string, unlogged?: true): RestoredTopic => {
         let reason: string | undefined;
         if (topic.parentId) {
           const parent = all.get(topic.parentId);
@@ -721,7 +765,7 @@ export function topicsPlugin(home: Home): Plugin {
             if (pathOf(parent.id).length + height > maxDepth()) reason = `原位置超过主题树的 ${maxDepth()} 层上限`;
           }
         }
-        applyDeletion(topic, affected, null, by, reason ? null : topic.parentId);
+        applyDeletion(topic, affected, null, by, reason ? null : topic.parentId, unlogged);
         return { topic, restored: affected.map((t) => t.id), movedToRoot: !!reason, ...(reason ? { reason } : {}) };
       };
       const expiry = (deletedAt: number, days: number) => days > 0 ? deletedAt + days * DAY : null;
@@ -794,8 +838,7 @@ export function topicsPlugin(home: Home): Plugin {
         return { entry, topic, affected, history };
       };
 
-      const createTopic = (input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string; pinned?: boolean; view?: TopicView | null }, by: string, ownership?: { plugin?: string; system?: boolean }) => {
-        const id = newId('top');
+      const createTopic = (input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string; pinned?: boolean; view?: TopicView | null }, by: string, ownership?: Ownership, id = newId('top')) => {
         const now = Date.now();
         const title = input.title?.trim() ?? '';
         const refs = normalizeRefs(id, input.refs ?? [], []);
@@ -814,29 +857,32 @@ export function topicsPlugin(home: Home): Plugin {
         ownedTopic(topic, ownership);
         save(topic);
         all.set(id, topic);
-        record(id, { deletedAt: now }, { deletedAt: null }, by);
+        // Joining a topic elsewhere is no edit of this tree: undoing it would leave that topic.
+        if (!elsewhere(id)) record(id, { deletedAt: now }, { deletedAt: null }, by);
         return announce(topic, { prior: null, ...(refs.some(isDirRef) ? { before: { refs: [] } } : {}) });
       };
       const topics: Topics = {
         list: () => [...all.values()].filter(live).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActiveAt - a.lastActiveAt),
         all: () => [...all.values()],
         get: (id) => all.get(id),
+        ofFolder: (name) => all.get(name) ?? [...all.values()].find(({ dir }) => dir === join(root, name)),
         children: (id) => index.children(id).map((child) => all.get(child)!),
         hasActiveChildren: index.hasChildren,
         navigationCounts: index.counts,
         page: (view, parentId, q, after, limit) => index.page(view, parentId, q, after, limit).map((id) => all.get(id)!),
         status,
         treeVersion: () => treeVersion,
-        path: pathOf,
+        path: takesFrom,
+        place: pathOf,
         scopeIds(id, scope) {
           if (scope === 'all') return topics.list().map((topic) => topic.id);
-          if (scope === 'lineage') return pathOf(id).map((topic) => topic.id);
+          if (scope === 'lineage') return takesFrom(id).map((topic) => topic.id);
           if (!live(all.get(id))) return [];
           return scope === 'subtree' ? [id, ...index.descendants(id, false)] : [id];
         },
         describe(id) {
           const topic = need(id);
-          const path = pathOf(id);
+          const path = takesFrom(id);
           return {
             topic, path: path.map((t) => ({ id: t.id, title: t.title })), level: path.length, maxDepth: maxDepth(), summary: topics.summary(id),
             above: path.slice(0, -1).map((t) => ({ id: t.id, title: t.title, dir: t.dir, summary: topics.summary(t.id), archivedAt: t.archivedAt })),
@@ -845,7 +891,7 @@ export function topicsPlugin(home: Home): Plugin {
           };
         },
         uses(id, capId, fallback) {
-          const said = pathOf(id).reverse().find((t) => capId in t.caps);
+          const said = takesFrom(id).reverse().find((t) => capId in t.caps);
           return said ? said.caps[capId]! : fallback;
         },
         pluginEnabled(topicId, plugin) {
@@ -861,7 +907,7 @@ export function topicsPlugin(home: Home): Plugin {
         },
         refsOf(id) {
           const seen = new Set<string>();
-          return pathOf(id).reverse().flatMap((t) => t.refs.filter(isDirRef)).filter((r) => !seen.has(r.path) && seen.add(r.path));
+          return takesFrom(id).reverse().flatMap((t) => t.refs.filter(isDirRef)).filter((r) => !seen.has(r.path) && seen.add(r.path));
         },
         topicRefsOf(id) {
           return need(id).refs.filter(isTopicRef).flatMap((ref) => {
@@ -876,6 +922,16 @@ export function topicsPlugin(home: Home): Plugin {
           });
         },
         create: (input, by = 'owner') => createTopic(input, by),
+        attach({ id, title: given, members }) {
+          const title = given.trim(), by = elsewhere(id)?.protocol;
+          if (!by || elsewhere(id)!.topicId !== id) throw new HttpError(400, '远端主题的编号要带上来源');
+          if (!title) throw new HttpError(400, '远端主题要有标题');
+          const here = all.get(id);
+          if (here && here.deletedAt !== null) restoreBatch(here, [here], by, true);
+          const topic = here ?? createTopic({ title }, by, undefined, id);
+          change(topic, { title, ...(members ? { members: [...new Set(members)] } : {}) }, by, { unlogged: true });
+          return topic;
+        },
         update(id, patch, by) {
           return topics.updateWithChange(id, patch, by).topic;
         },
@@ -900,7 +956,11 @@ export function topicsPlugin(home: Home): Plugin {
         archiveTargets(id) {
           const topic = need(id);
           if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
-          return topic.archivedAt === null ? [topic, ...under(id).filter((t) => t.archivedAt === null)] : [];
+          needLocal(topic);
+          if (topic.archivedAt !== null) return [];
+          const below = under(id).filter((t) => t.archivedAt === null);
+          keepRemotes(below);
+          return [topic, ...below];
         },
         archive(id, by = 'owner') {
           const affected = topics.archiveTargets(id);
@@ -909,6 +969,7 @@ export function topicsPlugin(home: Home): Plugin {
         unarchive(id, by = 'owner') {
           const topic = need(id);
           if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
+          needLocal(topic);
           if (topic.archivedAt === null) return;
           const latest = currentArchives();
           const batch = latest.get(id);
@@ -919,7 +980,7 @@ export function topicsPlugin(home: Home): Plugin {
         remove(id, by = 'owner') {
           const topic = need(id);
           if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
-          return applyDeletion(topic, [topic, ...under(id)], Date.now(), by);
+          return applyDeletion(topic, [topic, ...under(id)], Date.now(), by)!;
         },
         trash: () => trashRows(trashed().sort((a, b) => b.deletedAt - a.deletedAt)),
         restore(id, by = 'owner') {
@@ -927,7 +988,9 @@ export function topicsPlugin(home: Home): Plugin {
           return restoreBatch(topic, deletionBatch(topic), by);
         },
         purge(id) {
-          return erase([needDeleted(id), ...under(id, true).filter((t) => t.deletedAt !== null)]);
+          const topic = needDeleted(id);
+          // Nothing left together with a remote topic, so what is in the trash below it was put there by itself.
+          return erase(elsewhere(topic.id) ? [topic] : [topic, ...under(id, true).filter((t) => t.deletedAt !== null)]);
         },
         emptyTrash: () => erase(trashed()),
         purgeExpired() {
@@ -961,6 +1024,7 @@ export function topicsPlugin(home: Home): Plugin {
         },
         setSummary(id, text, by = 'owner') {
           const topic = needActive(id);
+          needLocal(topic, 403);
           writeSummary(id, text);
           record(id, {}, {}, by);
           announce(topic);
@@ -1103,9 +1167,9 @@ export function topicsPlugin(home: Home): Plugin {
       ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
         const labels: Record<string, string> = Object.create(null);
         for (const href of addresses) {
-          const match = /^chat-([^/?]+)$/.exec(href);
-          if (!match) continue;
-          const topic = all.get(match[1]!);
+          const { topicId, messageId } = conversationAt(href) ?? {};
+          if (!topicId || messageId) continue;
+          const topic = all.get(topicId);
           if (!topic || topic.deletedAt !== null) continue;
           labels[href] = topic.title;
         }

@@ -8,6 +8,7 @@ import type { ResourceView } from 'hostlet/sdk';
 const html = readFileSync(new URL('../src/plugins/works/web/view.html', import.meta.url), 'utf8');
 const markdownText = readFileSync(new URL('../console/pdl/library/markdown-text.js', import.meta.url), 'utf8');
 const referenceLabels = readFileSync(new URL('../console/app/reference-labels.js', import.meta.url), 'utf8');
+const webLinks = readFileSync(new URL('../console/pdl/platform/web-links.js', import.meta.url), 'utf8');
 const parser = html.slice(html.indexOf('const mdTokens ='), html.indexOf('const pageControls ='));
 const origin = 'http://127.0.0.1:4305';
 
@@ -41,15 +42,17 @@ function markdown(
   view: Pick<ResourceView, 'resource' | 'url'> = { resource: topicResource('top_reader', 'chapter.md') },
   standalone = true,
   pdlIndex: Record<string, { views?: Record<string, { route?: string; item?: boolean }>; resources?: Record<string, Record<string, unknown>> }> = { plans: { views: { plans: { route: 'plans', item: true } } } },
+  topic = 'top_reader',
 ) {
   const messages: unknown[] = [], root = new Element('article');
   const ctx: Record<string, unknown> = {
     root, source, view, pdlIndex, URL, URLSearchParams,
-    topic: 'top_reader', location: new URL('/works/view.html?topic=top_reader', origin),
+    topic, location: new URL('/works/view.html?topic=' + topic, origin),
     standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag), querySelectorAll: () => [] },
     window: { parent: { postMessage: (message: unknown) => messages.push(JSON.parse(JSON.stringify(message))) } },
-    webLinkTarget: () => 'browser',
   };
+  runInNewContext(webLinks, ctx);
+  if (!topic.includes('-')) ctx.webLinkTarget = () => 'browser';
   runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nmdSyncDocumentIndex(pdlIndex, false);\nmdBlocks(root, source.split("\\n"), view);\nmdArticleState = { article: root, text: source, view };', ctx);
   const syncIndex = (nextIndex: Record<string, unknown>) => (ctx.mdSyncDocumentIndex as (i: Record<string, unknown>, r: boolean) => boolean)(nextIndex, true);
   return { root, messages, syncIndex };
@@ -384,6 +387,14 @@ test('Markdown auto-links bare canonical references and external URLs while keep
 });
 
 
+test('Markdown of another host reads the addresses in it as that host wrote them', () => {
+  const pdlIndex = { plans: { views: { plans: { route: 'plans', item: true } } } }, topic = 'share:f1/topic/top_reader';
+  const text = '#chat-top_reader/msg_1 [文档](res:topic/top_reader/artifacts/b.md) #plans/plan_1 [其他](#chat-top_mine) `#chat-top_reader`';
+  const { root } = markdown(text, { resource: topicResource(topic, 'a.md') }, true, pdlIndex, topic);
+  const links = root.find('a').map(({ href }) => decodeURIComponent(href));
+  assert.deepEqual(links, [`/#${topic}/chat/msg_1`, `/works/view.html?topic=${topic}&resource=${topic}/artifacts/b.md`, `/#${topic}/plans/plan_1`, '/#share:f1/topic/top_mine', `/#${topic}`]);
+});
+
 test('Markdown viewer links only whole internal addresses in inline code', () => {
   const pdlIndex = {
     plans: { views: { plans: { route: 'plans', item: true } } },
@@ -484,4 +495,15 @@ test('Markdown viewer links only whole internal addresses in inline code', () =>
     'x`#chat-top_alpha/msg_beta`y',
     '`#chat-top_alpha/msg_beta`',
   ]);
+});
+
+test('a path of a disk or of a host in a document of another one is only named', () => {
+  const view = { resource: topicResource('share:f1/topic/top_reader', 'a.md'), url: '/p/share%3Af1%2Ftopic%2Ftop_reader/0/artifacts/a.md' };
+  const { root } = markdown([
+    '[next](b.md)', '[message](#chat-top_reader/msg_1)', '[web](https://example.test/x)',
+    '[disk](file:///Users/someone/a.md)', '[path](/Users/someone/a.md)', '![route](/api/topics)', '[home](~/a.md)', '![beside](c.png)',
+  ].join('\n\n'), view, false, undefined, 'share:f1/topic/top_reader');
+  assert.deepEqual(root.find('a').map((link) => link.children[0]), ['next', 'message', 'web']);
+  assert.deepEqual(root.find('img').map((image) => image.alt), ['beside']);
+  for (const [at, words] of [[3, 'disk'], [4, 'path'], [5, 'route'], [6, 'home']] as const) assert.equal(root.find('p')[at]!.children.join(''), words);
 });

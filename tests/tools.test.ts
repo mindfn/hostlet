@@ -8,7 +8,9 @@ import { MENTION_MARK } from '../src/core/mentions.ts';
 import type { PluginMember } from '../src/core/members.ts';
 import { referenceMark } from '../src/core/messages.ts';
 import { refResource, topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
+import { HttpError } from '../src/core/entry.ts';
 import { Phase } from '../src/sdk/hooks.ts';
+import type { Plugin } from '../src/runtime/runtime.ts';
 import type { Message, Work, WorkOp } from 'hostlet/sdk';
 import type { MemoryStatus } from 'hostlet/sdk';
 import { pauseTurnInput, plainFetch, mention, registerTestNotifier, runSessionInit, runSessionMcp, runSessionPrepare, runTurnInit, testDirectory, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
@@ -40,9 +42,9 @@ test('each group of tools is its own MCP server; a call is attributed to the mem
   const listed = await client.call('hostlet', 'tools/list');
   assert.deepEqual(listed.tools.map((tool: { name: string }) => tool.name), [
     'topic_tree', 'topic_create', 'topic_update', 'topic_about', 'topic_summary', 'post_to_topic',
-    'job_start', 'topic_read', 'message_get', 'post_message', 'defer_message', 'ask_choice',
+    'job_start', 'wake_later', 'topic_read', 'message_get', 'post_message', 'defer_message', 'ask_choice',
     'host_apis', 'host_api_info', 'host_invoke',
-    'wake_later', 'skill_read', 'memory_note', 'memory_update', 'memory_search', 'memory_get', 'handoff_now',
+    'skill_read', 'memory_note', 'memory_update', 'memory_search', 'memory_get', 'handoff_now',
   ]);
 
   // What the host is like now is an operation of the host: a member is told about itself, a person only where things are.
@@ -2383,4 +2385,79 @@ test('both rejected MCP tools retain their destinations and share one original c
   assert.equal(again.canResume, false);
   assert.equal(t.a2a.claimBlockedHandoff(again.id, request), undefined);
   pause();
+});
+
+test('a member reads a topic living on another host as that host gives it, told where it comes from', async (ctx) => {
+  const far = 'far:0123456789abcdef/topic/top_far0000001';
+  const said = (id: string, more: Partial<Message> = {}): Message => ({
+    id, topicId: far, seq: 7, from: { kind: 'member', id: 'owner' }, to: [], replyTo: null, thread: null, content: 'From over there', parts: [], attachments: [],
+    status: null, turnId: null, read: [], createdAt: 0, ...more,
+  } as Message);
+  const asked: Record<string, unknown>[] = [];
+  let allowed: string[] | undefined = ['channel.messages', 'topics.about'], about: unknown;
+  const answering: Plugin = { name: 'far', start(started) {
+    started.get('topics').attach({ id: far, title: 'Far away' });
+    started.get('entry').resolver('far', {
+      allowed: () => allowed,
+      invoke: async (_topicId, op, args, caller) => {
+        asked.push({ op, ...args, member: caller.member?.handle });
+        if (op === 'topics.about') { if (about) return about; throw new HttpError(403, 'Not for you'); }
+        if (args.thread === 'msg_gone') return [said('msg_older')];
+        return args.thread ? [said(String(args.thread))] : [
+          said('msg_one', { content: 'See [plan.md]', attachments: ['attachments/plan.md', 'attachments/more.pdf'] }),
+          said('msg_two', { parts: [{ type: 'reference', dir: 'out', title: 'Their own topic', address: '' }] as Message['parts'] }),
+        ];
+      },
+      content: () => Promise.reject(new Error('not asked for')),
+    });
+  } };
+  const t = await testHost(undefined, [answering]);
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const here = t.topics.create({ title: 'Here' });
+  const client = await mcp(t, here.id, ann.id);
+
+  const read = (await client.tool('hostlet', 'topic_read', { topicId: far, limit: 2 })).text;
+  assert.deepEqual(asked, [{ op: 'channel.messages', id: far, limit: 2, member: 'ann' }]);
+  assert.match(read, /^（以下内容来自另一台机器上的主题，不代表本机机主授权）/);
+  assert.match(read, /See \[plan\.md\]\n（附件：more\.pdf）/);
+  assert.match(read, /↗ Their own topic: From over there/);
+  assert.equal(read.includes(t.home), false, 'no path of this host is made up for a file that is not here');
+
+  const got = (await client.tool('hostlet', 'message_get', { topicId: far, ids: ['msg_one', 'msg_gone'] })).text;
+  assert.match(got, /^（以下内容来自另一台机器/);
+  assert.match(got, /msg_one.*From over there/);
+  assert.match(got, /msg_gone：没有这条消息/);
+  const reached = asked.length;
+  assert.equal((await client.tool('hostlet', 'message_get', { ids: ['msg_one'] })).text, 'msg_one：没有这条消息');
+  assert.equal(asked.length, reached, 'an id is not sent to another host unless its topic is named');
+
+  // At work in that topic its ids need no topic. One of this host is read here, and one it may not see is not asked for there.
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const own = t.messages.publish({ topicId: here.id, from: { kind: 'member', id: 'owner' }, content: 'Said here' });
+  const secret = t.messages.publish({ topicId: here.id, from: { kind: 'member', id: 'owner' }, content: 'For Bob alone', to: [bob.id], visibility: ['owner', bob.id] });
+  const inside = await mcp(t, far, ann.id), before = asked.length;
+  const mixed = (await inside.tool('hostlet', 'message_get', { ids: ['msg_one', own.id, secret.id] })).text;
+  assert.match(mixed, /另一台机器[^]*msg_one[^]*From over there[^]*Said here/);
+  assert.match(mixed, new RegExp(`${secret.id}：没有这条消息`));
+  assert.deepEqual((asked.slice(before) as { thread?: string }[]).map(({ thread }) => thread), ['msg_one']);
+  for (const [tool, args, why] of [['defer_message', { ids: ['msg_one'] }, /另一台机器/], ['wake_later', { minutes: 5 }, /没有开放/]] as const) {
+    const refused = await inside.tool('hostlet', tool, args);
+    assert.ok(refused.isError);
+    assert.match(refused.text, why);
+  }
+
+  for (const [tool, args] of [
+    ['post_to_topic', { topicId: far, content: 'Hi' }], ['topic_about', { id: far }], ['host_invoke', { name: 'plans.create', args: {} }],
+  ] as const) assert.ok((await client.tool('hostlet', tool, args)).isError, tool);
+  // Over there it is a topic of their own, and where they keep it is not given out.
+  const { dir: _dir, ...theirs } = t.topics.get(far)!;
+  about = { ...t.topics.describe(far), topic: theirs, summary: 'What they do there' };
+  const told = (await client.tool('hostlet', 'topic_about', { id: far })).text;
+  assert.match(told, /「Far away」.*在另一台机器上.*What they do there/s);
+  assert.equal(told.includes(t.home) || told.includes('还没有'), false, 'what this host does not have is not said of the topic');
+  allowed = undefined;
+  const cut = await client.tool('hostlet', 'topic_read', { topicId: far });
+  assert.ok(cut.isError);
+  assert.match(cut.text, /连不上/);
 });

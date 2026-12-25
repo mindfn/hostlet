@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { address, errorText, HttpError, newId, object, queryScope, renamePathSync, topicPathResource } from 'hostlet/sdk';
+import { address, elsewhere, errorText, HttpError, newId, object, queryScope, renamePathSync, topicPathResource } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, Topic } from 'hostlet/sdk';
 import { fetchArticle, mediaOf, readFeed, saveOriginal, webUrl } from './content.ts';
 import type { FeedEntry } from './content.ts';
@@ -127,7 +127,8 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       const who = id ? members.get(id) : undefined;
       return who?.enabled && who.kind === 'agent' && a2a.worksIn(topicId, who.id) ? who : undefined;
     };
-    const digestMember = (topicId: string, book: Book) => selectedMember(book.topicDigestBy[topicId] ?? defaultMember(), topicId);
+    /** Whoever sorts what is new is asked in the topic, which this host cannot do in one that is kept elsewhere. */
+    const digestMember = (topicId: string, book: Book) => elsewhere(topicId) ? undefined : selectedMember(book.topicDigestBy[topicId] ?? defaultMember(), topicId);
     /* A request is open while its message still waits for the member it was sent to. A request whose message never
        committed has no receipt, so it is not open either. */
     const openRequests = (item: Item): SummaryRequest[] => {

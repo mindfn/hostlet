@@ -94,7 +94,8 @@ export default function (ui) {
     const pending = c.state === 'pending';
     const to = c.to || [];
     const owner = ownerId();
-    const mine = pending && (!permission || m.status === 'processing') && to.includes(owner);
+    /* A card of a conversation on another host is answered there. A permission asked for by a turn that runs here is not one. */
+    const mine = pending && to.includes(owner) && (permission ? m.status === 'processing' : !ui.away(m.topicId ?? ''));
     const a = c.answer;
     const d = drafts[key] || { picked: [], text: '' };
     const picked = a ? a.picked || [] : d.picked;
@@ -307,7 +308,8 @@ export default function (ui) {
     }
     pendingCards = pendingCards.filter((x) => cardKey(x.id, cardOf(x)?.ask) !== key);
     const owner = ownerId();
-    const waitingForOwner = (c.to || []).includes(owner) && (c.ask !== undefined || (m.to || []).includes(owner));
+    /* One of a conversation on another host is answered there, so it does not wait here. */
+    const waitingForOwner = (c.to || []).includes(owner) && (c.ask !== undefined || (m.to || []).includes(owner) && !ui.away(m.topicId ?? ''));
     if (c.state === 'pending' && waitingForOwner) {
       pendingCards.push({ ...m, to: c.to || [], parts: [c] });
       pendingCards.sort((a, b) => a.createdAt - b.createdAt);
@@ -444,7 +446,7 @@ export default function (ui) {
           messageId: m.id,
           from: m.from,
           createdAt: m.createdAt,
-          go: 'chat-' + m.topicId + '/' + m.id,
+          go: ui.topicAddress(m.topicId, m.id),
           goLabel: ui.t('goCard'),
           deleteMid: c.ask === undefined ? m.id : '',
           tone: 'warn',

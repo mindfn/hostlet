@@ -1,7 +1,9 @@
 import { sep } from 'node:path';
 import { HttpError } from './entry.ts';
 
-export type ResourceRef = `res:topic/${string}/${string}` | `res:ref/${string}/${string}` | `res:work/${string}/${string}`;
+type Kind = 'topic' | 'ref' | 'work';
+/** Of this host, or of the one its protocol and owner tell: `elsewhere` in address.ts. */
+export type ResourceRef = `${'res:' | `${string}:${string}/`}${Kind}/${string}/${string}`;
 export type ResourceChange = { topicId: string; resource: ResourceRef; entry?: { path: string; nextPath?: string } } &
   ({ kind: 'created' | 'updated' | 'deleted' | 'retention' } | { kind: 'moved'; nextResource: ResourceRef });
 export type ResourceLocation =
@@ -10,31 +12,36 @@ export type ResourceLocation =
   | { kind: 'work'; topicId: string; workId: string };
 
 export const encodedPath = (path: string) => path.split('/').map(encodeURIComponent).join('/');
-export const topicPathResource = (topicId: string, path: string): ResourceRef => `res:topic/${topicId}/${encodedPath(path)}`;
+/** What is kept elsewhere has the address of its owner before it. */
+const addressIn = (kind: Kind, owner: string, path: string) =>
+  (owner.includes('/') ? `${owner.replace(/\/[a-z]+\//, `/${kind}/`)}/${path}` : `res:${kind}/${owner}/${path}`) as ResourceRef;
+export const topicPathResource = (topicId: string, path: string): ResourceRef => addressIn('topic', topicId, encodedPath(path));
 /** A topic's formal outputs live in `artifacts/`; storage cleanup never scans it. */
 export const topicResource = (topicId: string, path: string): ResourceRef => topicPathResource(topicId, 'artifacts/' + path);
-export const inTopicArtifacts = (topicId: string, resource: ResourceRef) => resource.startsWith(`res:topic/${topicId}/artifacts/`);
-export const refResource = (refId: string, path: string): ResourceRef => `res:ref/${refId}/${encodedPath(path)}`;
-export const workResource = (topicId: string, workId: string): ResourceRef => `res:work/${topicId}/${encodeURIComponent(workId)}`;
+export const inTopicArtifacts = (topicId: string, resource: ResourceRef) => resource.startsWith(topicPathResource(topicId, 'artifacts/'));
+export const refResource = (refId: string, path: string): ResourceRef => addressIn('ref', refId, encodedPath(path));
+export const workResource = (topicId: string, workId: string): ResourceRef => addressIn('work', topicId, encodeURIComponent(workId));
 
 export const resourceWithin = (resource: string, parent: ResourceRef) =>
   resource === parent || resource.startsWith(parent.endsWith('/') ? parent : parent + '/');
 
 /** Decode canonical resource addresses, rejecting ambiguous paths before any file lookup. */
 export function parseResource(resource: string): ResourceLocation | undefined {
-  const [prefix, owner, ...rest] = resource.split('/');
-  if (!owner || !/^[\w-]+$/.test(owner)) return;
-  if (!rest.length || (prefix === 'res:work' && rest.length !== 1)) return;
+  const [, at, kind, id, tail] = /^(res:|[a-z][a-z0-9]{0,15}:[a-z0-9]{1,32}\/)(topic|ref|work)\/([\w-]+)\/([^]*)$/.exec(resource) ?? [];
+  if (!id || tail === undefined) return;
+  const rest = tail.split('/');
+  if (kind === 'work' && rest.length !== 1) return;
   let parts: string[];
   try {
     parts = rest.map(decodeURIComponent);
     if (parts.some((part, i) => encodeURIComponent(part) !== rest[i] || part.includes('/') || part.includes('\0') ||
       (sep === '\\' && part.includes('\\')) || part === '.' || part === '..' || (!part && parts.length !== 1))) return;
   } catch { return; } // malformed encoding in a supplied address
-  const path = parts.join('/');
-  if (prefix === 'res:topic' && path) return { kind: 'topic', topicId: owner, path };
-  if (prefix === 'res:ref') return { kind: 'ref', refId: owner, path };
-  if (prefix === 'res:work' && path) return { kind: 'work', topicId: owner, workId: path };
+  const path = parts.join('/'), place = at === 'res:' ? '' : at;
+  if (kind === 'ref') return { kind, refId: (place && `${place}ref/`) + id, path };
+  if (!path) return;
+  const topicId = (place && `${place}topic/`) + id;
+  return kind === 'work' ? { kind, topicId, workId: path } : { kind: 'topic', topicId, path };
 }
 
 export interface Locator extends Record<string, unknown> {

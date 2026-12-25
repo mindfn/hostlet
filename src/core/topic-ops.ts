@@ -1,3 +1,4 @@
+import { elsewhere } from './address.ts';
 import { topicOrder } from './topic-index.ts';
 import type { Ctx } from '../runtime/runtime.ts';
 import { HttpError, type Op } from './entry.ts';
@@ -116,7 +117,7 @@ export function topicOps(ctx: Ctx): void {
     if (!found || found.deletedAt !== null) throw new HttpError(404, `没有这个主题：${id}`);
     return found;
   };
-  const pathText = (id: string) => topics.path(id).map((t) => t.title).join(' › ');
+  const pathText = (id: string) => topics.place(id).map((t) => t.title).join(' › ');
   const topicLabel = (id: string) => {
     const topic = topics.get(id);
     return topic ? `「${topic.title}」（${id}）` : id;
@@ -158,14 +159,28 @@ export function topicOps(ctx: Ctx): void {
      an unchanged one is not sent. */
   const push = ctx.get('push');
   const aboutPush = push.scoped<TopicAbout>('topic.about', {
+    scope: 'topic',
     list: (id) => { const found = topics.get(id); return found && found.deletedAt === null ? [topics.describe(id)] : []; },
   });
   const capsPush = push.scoped('topic.caps', { list: capRows });
+  /** What can be done on a topic now; no list when nothing is held back. */
+  const opsOf = (topic: Topic) => {
+    if (elsewhere(topic.id)) return entry.remoteOps(topic.id)!;
+    const kept = (op: Op) => op.http[0] === 'GET' || op.archived;
+    return { ops: topic.archivedAt === null ? null : entry.ops().ops.filter(kept).map(({ name }) => name), reachable: true };
+  };
+  const opsPush = push.scoped('topic.ops', {
+    byTopic: false,   /* the tree shows it of topics that are not open */
+    list: (id) => { const found = topics.get(id); return found && found.deletedAt === null ? [opsOf(found)] : []; },
+  });
+  ctx.on('topic.remote_changed', ({ topicId }) => opsPush.sync((id) => id === topicId));
+  ctx.on('plugin.changed', () => opsPush.sync());
   const trashPush = push.collection('trash', { list: () => topics.trash(), key: (item) => item.id });
   /* An overview follows every update of a topic on its path; capabilities only a switch, a move or a reference
      change; the trash only topics going in or out of it. */
   ctx.on('topic.updated', ({ topic, capsChanged, tree, refsBefore, trashChanged }) => {
     aboutPush.sync();
+    opsPush.sync((id) => id === topic.id);
     if (capsChanged?.length || tree || refsBefore) capsPush.sync();
     if (trashChanged?.length || topic.deletedAt != null) trashPush.sync();
   });
@@ -277,7 +292,7 @@ export function topicOps(ctx: Ctx): void {
       const version = { ...topics.status.version(), treeVersion: topics.treeVersion() };
       if (view === 'lookup') {
         const found = new Map<string, Topic>();
-        for (const id of new Set(ids)) for (const topic of topics.path(id)) found.set(topic.id, topic);
+        for (const id of new Set(ids)) for (const topic of topics.place(id)) found.set(topic.id, topic);
         return { ...version, items: [...found.values()].map(navigationRow) };
       }
       const wanted = parents ?? [{ id: '', cursor }];
@@ -293,7 +308,7 @@ export function topicOps(ctx: Ctx): void {
       const ancestors = new Map<string, Topic>();
       if (view !== 'tree') {
         for (const page of pages) for (const row of page.items) {
-          for (const topic of topics.path(row.topic.id).slice(0, -1)) ancestors.set(topic.id, topic);
+          for (const topic of topics.place(row.topic.id).slice(0, -1)) ancestors.set(topic.id, topic);
         }
       }
       return { ...version, pages, ancestors: [...ancestors.values()].map(navigationRow),
@@ -315,7 +330,7 @@ export function topicOps(ctx: Ctx): void {
     http: ['GET', '/api/topics'], agent: true, tool: tool('topic_tree'),
     run({ rootId, depth, includeArchived = true }: { rootId?: string; depth?: number; includeArchived?: boolean }) {
       if (rootId !== undefined) need(rootId);
-      const unread = ctx.get('a2a').unreadCounts(OWNER_ID);
+      const unread = topics.status.values('unread');
       const all = topics.list();
       const anchor = rootId ?? null;
       const included = new Set<string>();
@@ -331,7 +346,7 @@ export function topicOps(ctx: Ctx): void {
       walk(anchor, anchor === null ? 0 : 1);
       return all
         .filter((topic) => included.has(topic.id) && (includeArchived || topic.archivedAt === null))
-        .map((topic) => ({ ...topic, unreadCount: unread.get(topic.id) ?? 0 }));
+        .map((topic) => ({ ...topic, unreadCount: (unread.get(topic.id) as number | undefined) ?? 0 }));
     },
     text(all: Topic[], { rootId }: { rootId?: string }) {
       const lines: string[] = [];
@@ -385,15 +400,22 @@ export function topicOps(ctx: Ctx): void {
     run: (args: { id: string }) => need(args.id),
   });
   op({
+    name: 'topics.ops', about: '在一个主题上现在能做哪些操作。ops 为 null 表示不限；已归档的主题只能浏览、取消归档和删除；在另一台宿主上的主题看对方开放了哪些，reachable 为 false 表示现在连不上对方。',
+    input: object({ id }, ['id']),
+    output: object({ ops: { type: ['array', 'null'], items: stringValue }, reachable: { type: 'boolean' } }, ['ops', 'reachable']),
+    http: ['GET', '/api/topics/:id/ops'], agent: true, topic: 'id', reach: 'any',
+    run: async ({ id: which }) => (await opsPush.read(need(which).id))[0]!,
+  });
+  op({
     name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
     input: object({
-      id, title: { type: 'string' }, parentId: { type: ['string', 'null'], description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层` }, tags: strings(),
+      id, title: { type: 'string' }, parentId: { type: ['string', 'null'], scope: 'host', description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层` }, tags: { ...strings(), scope: 'host' },
       refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
-      pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
+      pinned: { type: 'boolean', scope: 'host', description: '人在侧栏里把它置顶' },
       members: { type: ['array', 'null'], items: { type: 'string', member: true }, description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
       defaultMember: { type: ['string', 'null'], member: true, description: '没点名的消息交给谁；null 或留空清除' },
       view: {
-        type: ['object', 'null'] as const,
+        type: ['object', 'null'] as const, scope: 'host',
         description: '主题的呈现视图（如 { main: "files", panel: "chat" }）；传 null 恢复默认对话视图。',
         properties: {
           main: { type: 'string' as const },
@@ -405,7 +427,7 @@ export function topicOps(ctx: Ctx): void {
       },
     }, ['id']),
     output: topicOutput, sdk: true,
-    http: ['PATCH', '/api/topics/:id'], agent: true, topic: 'id', reach: 'below', tool: tool('topic_update'),
+    scope: 'topic', http: ['PATCH', '/api/topics/:id'], agent: true, topic: 'id', reach: 'below', tool: tool('topic_update'),
     approval: ({ id, parentId }) => {
       const parent = parentOf(parentId);
       return {
@@ -437,7 +459,8 @@ export function topicOps(ctx: Ctx): void {
     op({
       name: `topics.${name}`, about,
       output: topicOutput, sdk: true,
-      input: object({ id }, ['id']), http: ['POST', `/api/topics/:id/${name}`], agent: true, topic: 'id', reach: 'below', named: true,
+      input: object({ id }, ['id']), scope: 'topic', http: ['POST', `/api/topics/:id/${name}`], agent: true, topic: 'id', reach: 'below', named: true,
+      ...(name === 'unarchive' ? { archived: true } : {}),
       targets: name === 'archive' ? ({ id }) => topics.archiveTargets(id).map((topic) => topic.id) : undefined,
       approval: ({ id }) => {
         const below = name === 'archive' ? topics.archiveTargets(id).slice(1) : [];
@@ -461,7 +484,7 @@ export function topicOps(ctx: Ctx): void {
     name: 'topics.remove', about: '把主题及其子主题移入垃圾桶。主题已在垃圾桶时重复执行也成功。可以在垃圾桶恢复，也可以用 topics.undo 撤销本批删除。',
     input: object({ id }, ['id']),
     output: object({ ...topicName, under: { type: 'integer' }, alreadyTrashed: { type: 'boolean', enum: [true] } }, ['id', 'title', 'under']), sdk: true,
-    http: ['DELETE', '/api/topics/:id'], agent: true, topic: 'id', reach: 'below', named: true,
+    archived: true, http: ['DELETE', '/api/topics/:id'], agent: true, topic: 'id', reach: 'below', named: true,
     approval: ({ id }) => ({
       title: '删除主题', target: topicLabel(id),
       impact: '将主题移入垃圾桶，可从垃圾桶恢复',
@@ -494,7 +517,7 @@ export function topicOps(ctx: Ctx): void {
       if (!topic || topic.deletedAt === null) throw new HttpError(404, '垃圾桶里没有这个主题');
       return {
         id, title: topic.title, summary: topics.summary(id),
-        originalPath: topics.path(id, true).map((part) => part.title).join(' › '),
+        originalPath: topics.place(id, true).map((part) => part.title).join(' › '),
         messages: ctx.get('messages').forMember(caller.member?.id ?? OWNER_ID).page(id, { limit: 20 }).map(({ id, from, createdAt, content }) => ({
           id, createdAt, who: from.kind === 'member' ? nameOf(from.id) : from.id, content: stripMentionMarks(content).slice(0, 4000),
         })),
@@ -523,9 +546,11 @@ export function topicOps(ctx: Ctx): void {
     name: 'topics.about', about: '一个主题的全部说明：在树上的位置、摘要、上级主题的摘要、子主题、引用的目录、产物和主题目录。',
     input: object({ id }, ['id']),
     output: topicAboutOutput, sdk: true,
-    http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about', true),
+    scope: 'topic', http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about', true),
     run: async (args: { id: string }) => (await aboutPush.read(need(args.id).id))[0]!,
-    text: async (about: TopicAbout) => {
+    text: async (about: TopicAbout, { id }: { id: string }) => {
+      // Over there it is a topic of its own, so whether it is a remote one is said here.
+      if (elsewhere(id)) return topicText({ ...about, topic: { ...about.topic, id } });
       const topicCtx = createTopicContext({ topic: about.topic, opening: false });
       await ctx.runtime.runPipeline(Phase.TOPIC_CONTEXT, topicCtx);
       return topicText(about, topicCtx.blocks.filter((block) => block.section === 'topic').map((block) => blockText(block)));
@@ -603,7 +628,7 @@ export function topicOps(ctx: Ctx): void {
     name: 'topics.ref_add', about: '引用一个目录或另一个主题。path 和 topicId 选填一个，note 是备注。只有目录引用会继承给子主题。',
     input: object(refFields, ['id']),
     output: topicOutput, sdk: true,
-    http: ['POST', '/api/topics/:id/refs'], agent: true, topic: 'id', reach: 'own',
+    scope: 'topic', http: ['POST', '/api/topics/:id/refs'], agent: true, topic: 'id', reach: 'own',
     validate: (args: RefArgs) => { refFrom(args); },
     approval: ({ id, path, topicId }) => ({
       title: '添加引用', target: topicLabel(id), impact: topicId ? `引用${topicLabel(topicId)}` : path,
@@ -620,7 +645,7 @@ export function topicOps(ctx: Ctx): void {
     name: 'topics.ref_update', about: '更新本主题目录引用的实际路径，保留原来的引用编号。',
     input: object({ id, refId: { type: 'string', description: '本主题目录引用的编号' }, path: refFields.path }, ['id', 'refId', 'path']),
     output: topicOutput, sdk: true,
-    http: ['PATCH', '/api/topics/:id/refs/:refId'], agent: true, topic: 'id',
+    scope: 'topic', http: ['PATCH', '/api/topics/:id/refs/:refId'], agent: true, topic: 'id',
     run({ id, refId, path }, caller) {
       const found = need(id);
       const ref = found.refs.filter(isDirRef).find((ref) => ref.refId === refId);
@@ -634,7 +659,7 @@ export function topicOps(ctx: Ctx): void {
     name: 'topics.ref_remove', about: '去掉当前主题自己的目录或主题引用。path 和 topicId 选填一个。',
     input: object(refFields, ['id']),
     output: topicOutput, sdk: true,
-    http: ['POST', '/api/topics/:id/refs/remove'], agent: true, topic: 'id',
+    scope: 'topic', http: ['POST', '/api/topics/:id/refs/remove'], agent: true, topic: 'id',
     run(args: RefArgs, caller) {
       const found = need(args.id);
       const key = refKey(refFrom(args));
@@ -646,7 +671,7 @@ export function topicOps(ctx: Ctx): void {
     about: '整份替换一个主题的摘要（当前状态的快照，不是往后追加）：只写用途、入口、稳定规则和当前卡点，不写进行中事项、待办安排或逐条进展；建议不超过 10 行或 1500 字，超过配置上限会拒绝保存。',
     input: object({ id, text: { type: 'string' } }, ['id', 'text']),
     output: summarySetOutput, sdk: true,
-    http: ['PUT', '/api/topics/:id/summary'], agent: true, topic: 'id', tool: tool('topic_summary', true),
+    scope: 'topic', http: ['PUT', '/api/topics/:id/summary'], agent: true, topic: 'id', tool: tool('topic_summary', true),
     run(args: { id: string; text: string }, caller) {
       const target = need(args.id);
       const chars = args.text.trim().length;

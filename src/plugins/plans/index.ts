@@ -3,7 +3,7 @@ import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, visibleTo } from 'hostlet/sdk';
+import { address, array, describeCondition, elsewhere, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ConsumerOutcome, ExternalPluginContext, Home, Lang, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
 import {
   ACTION_CARD,
@@ -40,7 +40,7 @@ import {
 } from './progress.ts';
 import { migratePlansV2OnStart } from './migrate.ts';
 import { answeredBlockedWait, blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
-import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
+import { namedPlan, planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
 import { PlanLedger, readBookFile } from './ledger.ts';
 import {
@@ -125,6 +125,7 @@ export interface Plan {
 const LABEL: Record<Plan['state'], string> = { later: '记着', doing: '在做', done: '做完', dropped: '不做了' };
 const stringValue = { type: 'string' } as const;
 const numberValue = { type: 'number' } as const;
+const memberValue = { type: 'string', member: true } as const;
 const textDetails = ['description', 'trigger', 'when', 'dependencies'] as const;
 const detailFields = {
   description: { type: 'string', description: '目标、交付内容和已知条件' },
@@ -165,7 +166,8 @@ function editDetails(plan: Plan, input: Details) {
   for (const key of textDetails) {
     if (input[key] === undefined) continue;
     const value = input[key].trim();
-    if (value) plan[key] = value;
+    // The number of a plan and nothing else is that plan.
+    if (value) plan[key] = key === 'dependencies' && /^plan_[a-z0-9]+$/.test(value) ? namedPlan(value) : value;
     else delete plan[key];
   }
 }
@@ -176,23 +178,23 @@ const sourceDocOutput = object({
 const planFields = {
   ...detailFields, dispatch: dispatchField, sourceDeleted: { type: 'boolean' },
   jump: object({ kind: { type: 'string', enum: ['acceptance', 'card', 'current', 'handoff', 'receipt', 'source', 'document', 'work', 'home'] }, url: stringValue }, ['kind', 'url']),
-  createdBy: stringValue,
-  handler: stringValue,
+  createdBy: memberValue,
+  handler: memberValue,
   laterBucket: { type: 'string', enum: ['ready', 'conditions', 'parked'] },
   id: stringValue, title: stringValue, from: object({ message: stringValue, doc: docField }),
-  messageSource: object({ from: object({ kind: stringValue, id: stringValue }, ['kind', 'id']), excerpt: stringValue, url: stringValue }, ['from', 'excerpt']),
+  messageSource: object({ from: object({ kind: stringValue, id: memberValue }, ['kind', 'id']), excerpt: stringValue, url: stringValue }, ['from', 'excerpt']),
   documentSource: sourceDocOutput,
   state: { type: 'string', enum: Object.keys(LABEL) },
   at: stringValue, pinned: { type: 'boolean' },
   trail: array(object({
-    at: numberValue, by: stringValue, where: stringValue, why: stringValue, assignee: stringValue, waitingOn: stringValue, waitingCheck: stringValue,
+    at: numberValue, by: memberValue, where: stringValue, why: stringValue, assignee: memberValue, waitingOn: memberValue, waitingCheck: stringValue,
     what: { type: 'string', enum: stepKinds },
   }, ['at', 'by', 'what'])),
   topicId: stringValue,
-  waiting: object({ on: stringValue, accept: { type: 'boolean' }, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
+  waiting: object({ on: memberValue, accept: { type: 'boolean' }, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
   acceptance: acceptanceOutput, statement: stringValue,
   statementSource: sourceDocOutput,
-  assignee: stringValue, ready: { type: 'boolean' }, due: { type: 'boolean' }, lastWorkAt: numberValue,
+  assignee: memberValue, ready: { type: 'boolean' }, due: { type: 'boolean' }, lastWorkAt: numberValue,
   escalation: object({ level: numberValue, lastAt: numberValue }, ['level', 'lastAt']),
   activity: object({
     kind: { type: 'string', enum: activityKinds }, reason: { type: 'string', enum: activityReasons }, detail: stringValue,
@@ -200,7 +202,7 @@ const planFields = {
   autoHold: {
     ...object({
       reason: { type: 'string', enum: ['quota', 'busy', 'unavailable', 'retry', 'credential'] },
-      member: stringValue, until: numberValue,
+      member: memberValue, until: numberValue,
     }, ['reason']),
     description: '自动开工条件已满足但暂缓：quota 额度受限、busy 成员在做条数已满、unavailable 成员不可用、retry 上次交办失败后退避、credential 凭据暂不可用；until 是下次复查时间',
   },
@@ -463,16 +465,19 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const need = (id: unknown): Topic => {
       const topic = topics.get(String(id ?? ''));
       if (!topic || topic.deletedAt) throw new Error(`没有这个主题：${String(id ?? '')}`);
+      if (elsewhere(topic.id)) throw new HttpError(409, `「${topic.title}」在另一台宿主上，本机的规划不能记到那里，也不能交到那里做`);
       return topic;
     };
     const active = (topic: Topic) => {
       if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
       return topic;
     };
+    /** Whether a plan can be given to somebody: an agent, or a member of another host that takes part by itself. */
+    const takesWork = (member: ReturnType<typeof members.get>): member is NonNullable<typeof member> => !!member?.enabled && (member.kind === 'agent' || !!member.persona) && members.canReceive(member.id);
     const checkAssignee = (id?: string, topic?: Topic) => {
       if (!id) return;
       const member = members.get(id);
-      if (!member || member.kind !== 'agent' || !member.enabled || !members.canReceive(id)) throw new Error(`没有可承接的成员：${id}`);
+      if (!takesWork(member)) throw new Error(`没有可承接的成员：${id}`);
       if (topic && !a2a.worksIn(topic.id, id)) throw new Error(`成员 ${member.name} 不在主题「${topic.title}」的成员里`);
     };
     const checkedDispatch = (dispatch: Dispatch) => {
@@ -689,7 +694,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       for (const place of places) {
         for (const head of history.heads(place, receipt.since).toReversed()) {
           if (!head.content.startsWith('开始做一条规划：「') || !head.content.includes(`（${plan.id}）`)) continue;
-          const assignee = head.to.find((id) => members.get(id)?.kind === 'agent');
+          const assignee = head.to.find((id) => takesWork(members.get(id)));
           const step: Step = { at: head.createdAt, by: head.from.id, what: 'started', where: address.message(place, head.id),
             ...(assignee ? { assignee } : {}), ...receipt.stamp };
           return { at: place, step };
@@ -794,17 +799,20 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         return { ...plan.from, ...(assignment ? { assignment } : {}) };
       },
     });
-    ctx.when('console', (registry) => registry.registerLabels(({ addresses }) => {
+    ctx.when('console', (registry) => registry.registerLabels(async ({ addresses }) => {
       const prefix = address.page('plans') + '/';
-      const labels: Record<string, string> = {};
-      let matched = false;
+      const labels: Record<string, string> = {}, there = new Set<string>();
       for (const href of addresses) {
-        if (!href.startsWith(prefix)) continue;
-        matched = true;
-        const found = ledger.get(href.slice(prefix.length));
+        const at = elsewhere(href);
+        if (at && href.startsWith(`${at.topicId}/${prefix}`)) there.add(at.topicId);
+        const found = href.startsWith(prefix) && ledger.get(href.slice(prefix.length));
         if (found) labels[href] = found.plan.title;
       }
-      return matched ? labels : undefined;
+      await Promise.all([...there].map(async (topic) => {
+        const plans = await entry.invoke('plans.list', { topic, closed: true }).catch(() => []) as Plan[];
+        for (const { id, title } of plans) if (addresses.has(id)) labels[id] = title;
+      }));
+      return labels;
     }));
     const find = (id: unknown) => {
       const found = ledger.get(String(id));
@@ -813,6 +821,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const who = (caller: Caller) => caller.member?.id ?? OWNER_ID;
     const nameOf = (id: string) => members.get(id)?.name ?? id;
+    /** The same for agents to read, who are told which of them are outsiders. */
+    const toldOf = (id: string) => members.toldName(id) ?? id;
     const pathText = (id: string) => topics.path(id).map((t) => t.title).join(' › ');
     const messageAt = (id: unknown, memberId?: string) => {
       const message = (memberId ? messages.forMember(memberId) : messages).get(String(id));
@@ -918,7 +928,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       (doc.topicId ? `${topics.get(doc.topicId)?.title ?? doc.topicId} › ${doc.path}` : doc.resource)
       + (doc.section ? `「${doc.section}」` : '') + (doc.unavailable ? '（原件不可用）' : '');
     const sourceText = (plan: { from: Plan['from']; messageSource?: { from: Sender; excerpt: string }; sourceDeleted?: boolean; documentSource?: SourceDoc }) => [
-      plan.messageSource ? `${plan.messageSource.from.kind === 'member' ? nameOf(plan.messageSource.from.id) : plan.messageSource.from.id}：「${plan.messageSource.excerpt}」`
+      plan.messageSource ? `${plan.messageSource.from.kind === 'member' ? toldOf(plan.messageSource.from.id) : plan.messageSource.from.id}：「${plan.messageSource.excerpt}」`
         : plan.from.message ? '（原消息已删除）' : '',
       plan.documentSource ? docLabel(plan.documentSource) : '',
     ].filter(Boolean).join('　');
@@ -1008,7 +1018,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (receipt && availableMessage(receipt, viewer)) return { kind: 'receipt', url: receipt };
       if (source) return { kind: 'source', url: source };
       if (document) return { kind: 'document', url: document };
-      return working?.deletedAt === null ? { kind: 'work', url: address.topic(working.id) } : { kind: 'home', url: address.topic(home.id) };
+      return working && readableTopic(working.id, viewer) ? { kind: 'work', url: address.topic(working.id) } : { kind: 'home', url: address.topic(home.id) };
     };
     const noted = (plan: Plan) => plan.trail[0]!;
     const summaryProgressSteps = new Set<Step['what']>(['noted', 'started', 'done', 'dropped', 'reopened']);
@@ -1162,6 +1172,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               target = url.hash;
             }
             target = target.replace(/^#/, '');
+            const away = elsewhere(target);
+            if (away) return readableTopic(away.topicId, viewer);
             if (target.startsWith('res:')) return visibleResource(canonicalResource(target));
             if (target.startsWith('chat-')) {
               const [location, query] = target.split('?', 2);
@@ -1180,7 +1192,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             }
             if (isAbsolute(target)) {
               const path = relative(hostHome.topicsDir, target);
-              if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)) return readableTopic(path.split(sep)[0]!, viewer);
+              if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)) return readableTopic(topics.ofFolder(path.split(sep)[0]!)?.id ?? '', viewer);
             }
             return true;
           };
@@ -1513,7 +1525,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     // A message that names a plan (its id) is part of what happened to it, unless the trail points at that message already.
     ctx.on('message.appended', ({ message }) => {
       if (own) return;
-      const named = new Set(message.content.match(/plan_[a-z0-9]+/g) ?? []);
+      const named = new Set(message.content.match(/(?<!\/topic\/top_[a-z0-9]+\/plans\/)plan_[a-z0-9]+(?!\w)/g) ?? []);
       if (!named.size) return;
       const where = address.message(message.topicId, message.id);
       const byTopic = new Map<string, { topic: Topic; hits: Set<string> }>();
@@ -1572,7 +1584,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     });
 
-    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }, recipient?: string, note?: string) {
+    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, by?: Sender, recipient?: string, note?: string) {
+      // Only the plugin a member belongs to speaks as that member. What it asks for here is passed on, and says whose word it is.
+      const passed = !by && caller.member?.kind === 'plugin', from: Sender = by ?? (passed ? sender : { kind: 'member', id: who(caller) });
       const sources: string[] = [];
       if (plan.from.message) {
         const url = plan.from.message;
@@ -1607,9 +1621,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return {
         from,
         ...(memberId ? { targets: [memberId], requireRecipient: true } : {}),
-        ...(caller.member ? { fromTopic: caller.topicId! } : {}),
+        ...(caller.member && !passed ? { fromTopic: caller.topicId! } : {}),
         content: [
           `开始做一条规划：「${plan.title}」（${plan.id}）`,
+          ...(passed ? [`- 交办人：${toldOf(who(caller))}`] : []),
           `- 它记在主题「${pathText(home.id)}」（${home.id}）里。`,
           ...(followup ? [followup] : []),
           ...(note?.trim() ? [`- 补充说明：${note.trim()}`] : []),
@@ -1620,7 +1635,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           ...(plan.statement ? [`- 临时验收声明：${plan.statement}`] : []),
           ...(unmet(plan.acceptance, running).length ? [`- 验收项（全部通过才能标 done，结果用 plan_set 的 check 记录）：`, ...unmet(plan.acceptance, running).map((item) => `  - ${acceptanceLine(item, running)}`)] : []),
           `- 等别人复核或答复时用 plan_set 的 waiting: { on, why } 声明，恢复时填 waiting: null；中途需机主确认或做选择时，自行发 ask_choice / 审批卡并用 where 绑到该卡（职责仍在负责人，不发结项卡）；仅交付全部完成、前后一致且无待机主选择事项时，才传 waiting: { on, why, accept: true } 交验结项（仅剩结构化机主验收项时自动发验收卡）。`,
-          `- 合入或上线验收后，用 plan_set 回写同一条 ${plan.id} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
+          `- 合入或上线验收后，用 plan_set 回写同一条 #${planAddress(plan)} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
         ].join('\n'),
       };
     }
@@ -1637,7 +1652,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         throw error;
       }
       const where = sent ? address.message(target.id, sent.message.id) : self ? decidedAt(undefined, caller) : undefined;
-      const assignee = sent?.targets.find((id) => members.get(id)?.kind === 'agent') ?? (self ? caller.member!.id : undefined);
+      const assignee = sent?.targets.find((id) => takesWork(members.get(id))) ?? (self ? caller.member!.id : undefined);
       if (!assignee) {
         dropReceipt(plan.id);
         throw new HttpError(400, '进入进行中需要明确负责成员（请指定承接成员或由承接成员本人接手）');
@@ -1684,6 +1699,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
+      if (caller.member) entry.prepare('topics.create', { parentId: parent.id, title: plan.title }, caller);
       const lead = memberId || caller.member?.id || parent.defaultMember;
       const delivery = handoff(home, plan, caller, memberId, from, memberId, note);
       a2a.checkNewTopicSend(delivery, lead);
@@ -1800,7 +1816,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         summary: { type: 'boolean', description: 'true：仅返回看板摘要字段（精简经过、省去详细正文），展开或编辑时按单条接口读全文' },
       }),
       output: array(planOutput), sdk: true,
-      http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans', eager: true },
+      http: ['GET', '/api/plans'], agent: true, topic: 'topic', reach: 'any', named: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans', eager: true },
       run(args: { topic?: string; state?: Plan['state']; closed?: boolean; summary?: boolean }, caller) {
         const viewer = who(caller);
         if (!args.topic && !args.state && args.closed && args.summary && viewer === OWNER_ID) return pushed.list();
@@ -1818,12 +1834,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             placeText(plan) ? `在${placeText(plan)}` : '',
             plan.assignee ? `${nameOf(plan.assignee)} 跟进` : '',
             plan.ready ? '依赖就绪' : '', plan.due ? '已到期' : '',
-            plan.prerequisites.length ? '前置：' + plan.prerequisites.map((id) => '#plans/' + id).join('、') : '',
+            plan.prerequisites.length ? '前置：' + plan.prerequisites.map(namedPlan).join('、') : '',
             status && status.kind !== 'waiting' && status.reason !== 'declared' && status.reason !== 'external' ? activity[status.kind] + (status.detail ? `（${status.detail}）` : '') : '',
             plan.waiting
               ? (isExternalWaiting(plan.waiting)
                 ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}`
-                : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}`)
+                : `等 ${toldOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}`)
               : '',
             status?.kind === 'stalled' && ['idle', 'unstarted'].includes(status.reason) ? '无人推进' : '',
             status?.reason === 'busy' ? '正忙于本主题其他回合' : '',
@@ -1842,7 +1858,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       about: '按编号读取规划正文、完整经过与验收清单。出处、验收资料与核验备注按读者可见范围返回，归档后仍可读。',
       input: object({ id: { type: 'string', description: '规划的编号（plan_…）' } }, ['id']),
       output: planOutput, sdk: true,
-      http: ['GET', '/api/plans/:id'], agent: true,
+      http: ['GET', '/api/plans/:id'], agent: true, targets: ({ id }) => [find(id).topic.id], reach: 'any',
       run({ id }: { id: string }, caller) {
         const viewer = who(caller);
         const initial = find(id);
@@ -2248,6 +2264,15 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (handedOffAcrossTopics) crossTopicHandoffs.add(result);
         return result;
     }
+    /** The topics a start or an arrangement names. */
+    const destinations = (preset: Dispatch | undefined, { topic, parent, title }: StartOptions) =>
+      [topic, parent, ...(topic || parent ? [] : [preset?.parent, title ? undefined : preset?.topic])].filter((id) => id !== undefined);
+    /** The topics a change to a plan is about: the one that keeps it, the one it is moved to, and any its work is or is to be sent to. */
+    const planTargets = ({ id, topic, at, member, state, dispatch }: PlanSetArgs) => {
+      const { topic: home, plan } = find(id), arranged = dispatch === undefined ? plan.dispatch : dispatch ?? undefined;
+      const sent = at !== undefined || member !== undefined || state === 'doing' && plan.state !== 'doing';
+      return [home.id, ...(topic ? [topic] : []), ...(dispatch ? destinations(dispatch, {}) : []), ...(sent ? destinations(arranged, { topic: at ?? (member && plan.at) }) : [])];
+    };
     op({
       name: 'plans.set',
       about: '改规划状态或元信息：waiting 声明等谁（on）或等外部条件（check：周期调用免审批只读操作并用条件求值，满足自动结项或唤醒，null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派负责成员，done 用原编号标完（where 指向验收回执），暂缓退回 later 并写原因（可填 when 定时开工，dispatch: null 清空自动安排），dropped 写原因放弃。',
@@ -2269,7 +2294,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         topic: { type: 'string', description: '挪到这个主题里记着' },
       }, ['id']),
       output: planOutput, sdk: true,
-      http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
+      http: ['PATCH', '/api/plans/:id'], agent: true, targets: planTargets, reach: 'any', tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
       run: (args, caller) => runPlanSet(args, caller),
       text: (plan: View, args: { waiting?: { check?: unknown } | null }) => {
         const waitText = !plan.waiting ? ''
@@ -2277,7 +2302,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             ? `等外部条件（${plan.waiting.check.label || plan.waiting.check.op}）：${plan.waiting.why}（每 ${plan.waiting.check.everyMinutes ?? 5} 分钟检查，满足后${(plan.waiting.check.onMet ?? 'done') === 'wake' ? '唤醒负责人' : '自动结项'}）${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。${args.waiting?.check ? '已登记等待，本轮请直接收尾，勿重复轮询。' : ''}`
             : plan.waiting.on === OWNER_ID && plan.waiting.accept === true
               ? `已提交机主确认结项：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`
-              : `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
+              : `等 ${toldOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。`;
         const handoffHint = crossTopicHandoffs.has(plan) ? CROSS_TOPIC_HANDOFF_HINT : '';
         return `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${pathText(plan.topicId)}」里。${waitText}${handoffHint}`;
       },
@@ -2305,7 +2330,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         parent: { type: 'string', description: '新开子主题时的父主题编号；省略按执行安排或归属主题' },
       }, ['id']),
       output: object({ ...planFields, woke: array(stringValue), created: { type: 'boolean' } }, [...requiredPlan, 'at', 'woke']), sdk: true,
-      http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans', eager: true },
+      http: ['POST', '/api/plans/:id/start'], agent: true, reach: 'any',
+      targets: ({ id, ...to }) => { const { topic, plan } = find(id); return [topic.id, ...destinations(plan.dispatch, to)]; }, tool: { server: 'plans', name: 'plan_start', plugin: 'plans', eager: true },
       run: runPlanStart,
       text: (plan: View & { woke: string[]; created?: boolean }, _args, caller) => {
         const handoffHint = caller.member && plan.at && plan.at !== caller.topicId && plan.woke.length > 0 ? CROSS_TOPIC_HANDOFF_HINT : '';
@@ -2324,8 +2350,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (targetTopic.archivedAt !== null || targetTopic.deletedAt !== null) return undefined;
       const assignee = assigneeOf(plan);
       const member = assignee ? members.get(assignee) : undefined;
-      if (!assignee || !member || member.kind !== 'agent' || !member.enabled || !members.canReceive(assignee)
-        || !a2a.worksIn(targetTopic.id, assignee)) return undefined;
+      if (!assignee || !takesWork(member) || !a2a.worksIn(targetTopic.id, assignee)) return undefined;
       return { targetTopic, memberId: assignee };
     };
     const reassignCandidatesFor = (home: Topic, plan: Plan) => {
@@ -2336,7 +2361,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return {
         workTopicId,
         candidates: members.list()
-          .filter((m) => m.kind === 'agent' && m.enabled && members.canReceive(m.id) && a2a.worksIn(workTopicId, m.id) && m.id !== currentAssignee)
+          .filter((m) => takesWork(m) && a2a.worksIn(workTopicId, m.id) && m.id !== currentAssignee)
           .map((m) => ({ value: m.id, label: `${m.name} (@${m.handle})` })),
       };
     };
@@ -2347,8 +2372,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (targetTopic.archivedAt !== null || targetTopic.deletedAt !== null) throw new HttpError(409, tr('outcome.topicClosed'));
       const chosen = memberId?.trim();
       const member = chosen ? members.get(chosen) : undefined;
-      if (!chosen || !member || member.kind !== 'agent' || !member.enabled || !members.canReceive(chosen)
-        || !a2a.worksIn(targetTopic.id, chosen) || chosen === assigneeOf(plan)) {
+      if (!chosen || !takesWork(member) || !a2a.worksIn(targetTopic.id, chosen) || chosen === assigneeOf(plan)) {
         throw new HttpError(409, tr('outcome.memberStale'));
       }
       return { targetTopic, memberId: chosen };
@@ -2670,7 +2694,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           assignee: seen.assignee, waiting: seen.waiting,
           sub: [
             `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.at && seen.at !== topicId && topics.get(seen.at) ? `在「${topics.get(seen.at)!.title}」做` : '',
-            `出处：${sourceText(seen)}`, `${nameOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
+            `出处：${sourceText(seen)}`, `${toldOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
           ].filter(Boolean).join('　· '),
           fallbackText: seen.messageSource?.url || seen.documentSource?.url || !seen.documentSource ? '' : docLabel(seen.documentSource),
         };
@@ -2711,14 +2735,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               if (!row.waiting) return line(row);
               const targetText = isExternalWaiting(row.waiting)
                 ? `外部条件（${row.waiting.check.label || row.waiting.check.op}）`
-                : nameOf(row.waiting.on);
+                : toldOf(row.waiting.on);
               return `${line(row)}　· 在等 ${targetText}：${clip(row.waiting.why, 160)}`;
             }),
             compact: mine.map((row) => {
               const targetText = !row.waiting ? ''
                 : isExternalWaiting(row.waiting)
                   ? `外部条件(${clip(row.waiting.check.label || row.waiting.check.op, 20)})`
-                  : nameOf(row.waiting.on);
+                  : toldOf(row.waiting.on);
               const wait = row.waiting ? `　· 在等 ${targetText}${row.waiting.why.trim() ? `：${clip(row.waiting.why, 24)}` : ''}` : '';
               return `- ${row.id}${wait}　· ${clip(row.title, 24)}`;
             }),

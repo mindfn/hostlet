@@ -118,8 +118,8 @@ export function mcpPlugin(home: Home): Plugin {
         }
         return kept;
       };
-      const activeTopics = new Set(topics.list().map((topic) => topic.id));
-      dropSecrets((key) => key.startsWith('topic:') && !activeTopics.has(key.split(':')[1]!));
+      const active = topics.list().map((topic) => topicPrefix(topic.id));
+      dropSecrets((key) => key.startsWith('topic:') && !active.some((prefix) => key.startsWith(prefix)));
       // The platform's server names, including those of plugins switched off, belong to the tools service.
       const platformNames = () => new Set(ctx.when('tools')?.reservedServers() ?? []);
       const managed = (server: Saved, topic: Topic | undefined, kind: ManagedSource['kind']): ManagedSource =>

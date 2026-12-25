@@ -172,7 +172,7 @@ function setTime(node, date, at) {
 function entryBody() { return element('div', 'annotation-body'); }
 
 function entryRow(options, cardId, id, syncActions) {
-  const { t, api, updated, date, who, openRun } = options;
+  const { t, api, updated, date, who, openRun, can } = options;
   const node = element('li'), caption = element('div', 'annotation-entry-meta');
   const author = element('strong'), when = element('time'), body = entryBody();
   const controls = element('span', 'annotation-entry-controls');
@@ -222,8 +222,10 @@ function entryRow(options, cardId, id, syncActions) {
     author.textContent = who(data.by);
     setTime(when, date, data.at);
     run.hidden = !data.turnId || !openRun;
-    controls.hidden = readOnly;
-    if (readOnly && draft) close();
+    const fixed = readOnly || data.readOnly;
+    edit.hidden = fixed || !can('annotations.edit_entry');
+    remove.hidden = fixed || !can('annotations.remove_entry');
+    if (edit.hidden && draft) close();
     history.hidden = !data.history?.length;
     if (history.hidden) return;
     edited.textContent = t.edited(who(data.editedBy));
@@ -244,8 +246,11 @@ function entryRow(options, cardId, id, syncActions) {
   return { node, draw, get editing() { return !!draft; } };
 }
 
+/** What may be done with a card, each by itself. */
+const CHANGES = ['append', 'ask', 'decide', 'edit_entry', 'remove_entry'].map((name) => 'annotations.' + name);
+
 function cardRow(options) {
-  const { t, api, jump, location, updated, link, openRun, compact, who, member } = options;
+  const { t, api, jump, location, updated, link, openRun, compact, who, member, can } = options;
   const card = element('article', 'annotation-card'), heading = element('div', 'annotation-heading');
   const title = element('strong'), decision = element('span', 'annotation-decision'), quote = element('blockquote');
   const meta = element('div', 'annotation-controls annotation-meta');
@@ -292,7 +297,7 @@ function cardRow(options) {
   });
   const accept = decide(t.accept, 'accepted'), reject = decide(t.reject, 'rejected');
   function syncActions() {
-    actions.hidden = record.readOnly || !draft.form.hidden || [...entryViews.values()].some((entry) => entry.editing);
+    actions.hidden = record.readOnly || [accept, reject, reply].every((one) => one.hidden) || !draft.form.hidden || [...entryViews.values()].some((entry) => entry.editing);
   }
   const close = () => {
     draft.form.reset();
@@ -326,7 +331,7 @@ function cardRow(options) {
   card.append(entries, actions, draft.form, deliveries, problem);
 
   function drawDelivery(data) {
-    const next = JSON.stringify([data.delivery, data.readOnly, data.delivery?.targets.map(({ memberId }) => who(memberId))]);
+    const next = JSON.stringify([data.delivery, data.readOnly, can('annotations.ask'), data.delivery?.targets.map(({ memberId }) => who(memberId))]);
     if (deliveryState === next) return;
     deliveryState = next;
     deliveries.replaceChildren(...(data.delivery?.targets ?? []).map((target) => {
@@ -335,7 +340,7 @@ function cardRow(options) {
       line.dataset.status = target.status;
       line.append(status);
       if (target.turnId && openRun) line.append(button(t.viewRun, () => openRun(target)));
-      if (!data.readOnly && ['failed', 'unwritten', 'unreached'].includes(target.status)) {
+      if (!data.readOnly && can('annotations.ask') && ['failed', 'unwritten', 'unreached'].includes(target.status)) {
         const retry = button(t.retry, async () => {
           retry.disabled = true;
           problem.textContent = '';
@@ -362,7 +367,9 @@ function cardRow(options) {
     decision.textContent = isReview
       ? (data.decision ? t[data.decision.outcome] + ' · ' + who(data.decision.by) : (compact ? '' : t.review))
       : (data.locator ? '' : t.note);
-    accept.hidden = reject.hidden = !isReview || !!data.decision;
+    accept.hidden = reject.hidden = !isReview || !!data.decision || !can('annotations.decide');
+    reply.hidden = !can('annotations.append');
+    recipient.hidden = ask.hidden = !can('annotations.ask');
     quote.textContent = data.excerpt;
     quote.hidden = !data.excerpt;
     origin.hidden = !data.available;
@@ -374,7 +381,7 @@ function cardRow(options) {
       share.hidden = !data.available || !href;
       if (href) share.href = href;
     }
-    if (data.readOnly && !draft.form.hidden) close();
+    if ((data.readOnly || reply.hidden) && !draft.form.hidden) close();
     syncActions();
     const people = data.followup.options.map((id) => member(id) ?? { id, name: id, handle: id });
     const choices = JSON.stringify(people);
@@ -399,17 +406,20 @@ function cardRow(options) {
   return { card, draw };
 }
 
-/** Keep the editor in place while the card receives updates. options.member(id) names the ids cards carry. */
-export function cardsView(container, options) {
+/**
+ * Keep the editor in place while the card receives updates. options.member(id) names the ids cards carry. options.can(op)
+ * says what may be done now, everything when it is not given.
+ */
+export function cardsView(container, { can = () => true, ...options }) {
   const rows = new Map();
   const date = new Intl.DateTimeFormat(options.locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const member = (id) => options.member?.(id) ?? null, who = (id) => member(id)?.name || id;
   let shown = [], names = '';
-  /* The names on the shown cards, so a member's rename redraws them. */
+  /* The names on the shown cards and what may be done with them, so that a rename or a permission redraws them. */
   const namesOf = (data) => JSON.stringify(data.map((card) => [
     card.entries.flatMap((entry) => [entry.by, entry.editedBy, ...(entry.history ?? []).map(({ by }) => by)]),
     card.decision?.by, card.followup.options, card.delivery?.targets.map(({ memberId }) => memberId),
-  ].flat(2).filter(Boolean).map((id) => member(id) ?? id)));
+  ].flat(2).filter(Boolean).map((id) => member(id) ?? id)).concat(CHANGES.map(can)));
   function show(data) {
     shown = data;
     names = namesOf(data);
@@ -417,7 +427,7 @@ export function cardsView(container, options) {
     for (const id of rows.keys()) if (!keep.has(id)) rows.delete(id);
     const nodes = data.map((record) => {
       let row = rows.get(record.id);
-      if (!row) { row = cardRow({ ...options, date, member, who }); rows.set(record.id, row); }
+      if (!row) { row = cardRow({ ...options, date, member, who, can }); rows.set(record.id, row); }
       row.draw(record);
       return row.card;
     });

@@ -369,21 +369,26 @@ function hlTopicQueryHandler(param) {
   const entry = HL_TOPIC_QUERIES.get(param);
   return entry && plugOn(entry.plugin) ? entry.handler : null;
 }
-function hlTopicIndicatorDots(own) {
-  if (!own || !HL_TOPIC_INDICATORS.size) return [];
-  const dots = [];
+/* What plugins show behind a topic's title. A dot says that something goes on in it, and a folded branch sums these up.
+   An icon says what kind of topic it is, which is only about that one. */
+function hlTopicIndicators(own) {
+  const shown = { dots: [], icons: [] };
+  if (!own) return shown;
   HL_TOPIC_INDICATORS.forEach(function (spec, kind) {
     if (!plugOn(spec.plugin)) return;
     const count = own[kind];
-    if (count > 0) dots.push({ dot: spec.dot || 'run', tip: typeof spec.tip === 'function' ? spec.tip(count) : String(spec.tip || '') });
+    if (!(count > 0)) return;
+    const tip = typeof spec.tip === 'function' ? spec.tip(count) : String(spec.tip || '');
+    if (spec.icon) shown.icons.push({ icon: spec.icon, tip: tip });
+    else shown.dots.push({ dot: spec.dot || 'run', tip: tip });
   });
-  return dots;
+  return shown;
 }
 function hlTopicIndicatorTips(state) {
   if (!state || !HL_TOPIC_INDICATORS.size) return [];
   const tips = [];
   HL_TOPIC_INDICATORS.forEach(function (spec, kind) {
-    if (!plugOn(spec.plugin)) return;
+    if (spec.icon || !plugOn(spec.plugin)) return;
     const count = state[kind];
     if (count > 0) {
       const text = typeof spec.tip === 'function' ? spec.tip(count) : String(spec.tip || '');
@@ -557,7 +562,8 @@ function hlPluginBind(pk, registration, module) {
     vm: function (name) { return typeof vmRead === 'function' ? vmRead.apply(null, arguments) : undefined; },
     hasAction: function (name) { return typeof A[name] === 'function'; },
     pluginState: function (topicId) { return (S.plug[pk] ||= Object.create(null))[topicId] ||= Object.create(null); },
-    pluginData: function (spec) { return typeof VM.plugin === 'function' ? VM.plugin(pk, spec) : {}; },
+    /* The plugin's declared reads. `input` is what their `@name` parameters are taken from: each value is read and kept by itself. */
+    pluginData: function (spec, input) { return typeof VM.plugin === 'function' ? VM.plugin(pk, spec, input) : {}; },
     pluginWrite: function (op, body) { return plugWrite(pk, op, body); },
     pluginEnabled: function (name) { return typeof plugOn === 'function' && plugOn(name); },
     isLocalConsole: function () { return typeof webLocalConsole === 'function' && webLocalConsole(); },
@@ -572,6 +578,13 @@ function hlPluginBind(pk, registration, module) {
     hasTopicCatalog: function () { return typeof HL_TOPIC_CATALOG !== 'undefined' && !!HL_TOPIC_CATALOG; },
     readTopicCatalog: function () { return typeof hlTopicCatalogRead === 'function' ? hlTopicCatalogRead() : Promise.resolve(); },
     topicViewSpec: function (topicId) { return typeof hlTopicViewSpec === 'function' ? hlTopicViewSpec(topicId) : null; },
+    /* Why an operation cannot be done on a topic now ('' when it can), and whether this host's own work can be put in it. */
+    cant: hlCant,
+    hostsWork: hlHostsWork,
+    away: webAway,
+    /* The address of a topic or of a message in it, and what any address leads to. */
+    topicAddress: webAddress,
+    readAddress: webReadAddress,
     topicWorksHere: function (topicId, member) { return typeof hlWorksHere === 'function' ? hlWorksHere(topicId)(member) : true; },
     member: function (id) { return id ? (hlMember(id) || null) : null; },
     members: function () { return Array.isArray(HL.members) ? HL.members.slice() : []; },
@@ -729,7 +742,7 @@ function hlPluginBind(pk, registration, module) {
       if (controller.signal.aborted) return function () {};
       if (typeof kind !== 'string' || !kind) throw new Error('Topic indicator kind is required');
       if (HL_TOPIC_INDICATORS.has(kind)) throw new Error('Topic indicator already registered: ' + kind);
-      const entry = { plugin: pk, dot: spec?.dot || 'run', tip: spec?.tip };
+      const entry = { plugin: pk, icon: spec?.icon, dot: spec?.dot, tip: spec?.tip };
       HL_TOPIC_INDICATORS.set(kind, entry);
       if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
       render(true);
@@ -737,6 +750,7 @@ function hlPluginBind(pk, registration, module) {
         if (HL_TOPIC_INDICATORS.get(kind) === entry) {
           HL_TOPIC_INDICATORS.delete(kind);
           if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
+          render(true);
         }
       };
       unbind.push(release);
@@ -1045,8 +1059,8 @@ function plugWrapValue(read, value) {
   return value;
 }
 /* A request marked `pushed: "<event>"` is a view the plugin pushes per query (a scoped collection whose one row is
-   the view, scoped by the query as queryScope keys it): read once, then kept in step from the push. Only a reconnect
-   reads it again. `invalidateOn` instead reads again on each named event. */
+   the view, scoped by the query as queryScope keys it): read once, then kept in step from the push. Only a reconnect,
+   or a change on another host, reads it again. `invalidateOn` instead reads again on each named event. */
 function plugReadEvents(request) {
   return request.pushed ? [request.pushed, 'push.connected'] : request.invalidateOn ?? [];
 }
@@ -1071,14 +1085,27 @@ function plugRead(read) {
     if (!controller.signal.aborted) read.error = true;
   }).then(function () { if (!controller.signal.aborted) { read.controller = null; render(true); } });
 }
-/* The view as pushed for the query this read shows; a read still on its way is older and dropped. */
+/* The view as pushed for the query this read shows; a read still on its way is older and dropped. Of a topic kept on
+   another host only its change is told, and what is shown of it, or of every topic, is read again. */
 function plugPushed(read, change) {
+  if (change?.op === 'stale') {
+    const topic = hlScopeTopic(plugScope(read.query)) || read.topicId;
+    if (topic && topic !== change.topic) return false;
+    return read.dirty = true;
+  }
   if (change?.op !== 'replace' || change.scope !== plugScope(read.query) || read.sent !== JSON.stringify(read.query)) return false;
   read.controller?.abort();
   read.controller = null;
   read.error = false;
   plugSet(read, change.items?.[0]);
   return true;
+}
+/* What the plugin reads this page shows have of a topic on another host is read again with the next render. */
+function plugAgain(topic) {
+  plugProjected.forEach(function (key) {
+    const read = PLUG_CACHE.get(key);
+    if (read) plugPushed(read, { op: 'stale', topic: topic });
+  });
 }
 /* The topics of the plugin reads this page shows: the topic a read belongs to, and the one its query names (the
    scope its pushed view comes under). Said to the host with the rest of what the page looks at (hlSubscribe). */
@@ -1212,9 +1239,8 @@ CHANGES.plugSet = INPUTS.plugSet = function (e) { A.plugSet(Object.assign(action
 CHANGES.plugin = function (e) { return A.plugin(Object.assign(actionArgs(e.target), { v: e.target.value })); };
 
 A.openTopic = function (d) {
-  if (typeof d.id !== 'string' || !/^[\w-]+$/.test(d.id)) return;
-  const address = 'chat-' + d.id + (d.mid ? '/' + d.mid : '');
-  return hlOpen(address);
+  if (typeof d.id !== 'string' || !/^[\w-]+$/.test(d.id) && webAway(d.id) !== d.id) return;
+  return hlOpen(webAddress(d.id, d.mid));
 };
 A.openMessage = A.openTopic;
 A.openTab = function (d) {

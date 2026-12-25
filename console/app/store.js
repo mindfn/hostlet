@@ -21,10 +21,9 @@ pdlReads('who', {
   live: function (id, turn) { const t = HL.topic; if (!t) return ''; return (turn != null ? !!t.live[turn] && t.live[turn].memberId === id : Object.keys(t.live).some(function (k) { return t.live[k].memberId === id; })) ? 'streaming' : ''; },
   handleWho: function (handle) { const q = handle.replace(/^@/, '').toLowerCase(), m = hlIdentities().find(function (x) { return x.handle.toLowerCase() === q; }); return m ? { kind: 'member', id: m.id } : null; }
 });
-ENGINE_PARTS.addressParam = function (route, args) {
+ENGINE_PARTS.addressOf = function (route) {
   const t = HL.topic;
-  if (route !== 'chat' || !t) return args.p;
-  return t.id + (t.addressMid ? '/' + t.addressMid : '');
+  return route === 'chat' && t ? webAddress(t.id, t.addressMid) : undefined;
 };
 ENGINE_PARTS.navState = function () { return {}; };
 ENGINE_PARTS.navRestore = function () {};

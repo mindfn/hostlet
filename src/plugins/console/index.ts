@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { address, array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
+import { address, array, elsewhere, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
 import type { AddressLabelResolver, ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { registerBrowserOpening } from './browser.ts';
 import { registerConsoleBundles } from './bundle.ts';
@@ -49,7 +49,7 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
       list: () => [...shown].map(([address, label]) => ({ address, label })),
       key: (row) => row.address,
     });
-    const topicOf = (href: string) => /^chat-([^/?]+)/.exec(href)?.[1] ?? /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href)?.[1];
+    const topicOf = (href: string) => elsewhere(href)?.topicId ?? /^chat-([^/?]+)/.exec(href)?.[1] ?? /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href)?.[1];
     const topicShape = (id: string) => { const topic = topics.get(id); return JSON.stringify([topic?.title, topic?.deletedAt ?? null]); };
     const labelResolvers = new Set<{ resolve: AddressLabelResolver }>();
     const labelsOf = async (addresses: Iterable<string>, memberId: string): Promise<Record<string, string>> => {

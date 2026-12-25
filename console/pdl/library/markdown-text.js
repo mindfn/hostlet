@@ -5,16 +5,18 @@ function mdEscape(text) {
 }
 function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
 /* Canonical bare links shared by console and document viewer:
-   #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
-const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
+   #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://...
+   What is kept on another host starts with its protocol and owner instead: share:<owner>/topic/<topic>[/<path>]. */
+const MD_AWAY = '[a-z][a-z0-9]{0,15}:[a-z0-9]{1,32}/(?=[a-z][a-z0-9_-]*/[a-z]+_)';
+const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/|' + MD_AWAY + ')(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
 const MD_CODE_SPAN_SOURCE = '(?<!`)(?<ticks>`+)(?!`)(?<code>[^\\n]+?)(?<!`)\\k<ticks>(?!`)';
 const MD_WHOLE_BARE_LINK = new RegExp('^(?:' + MD_BARE_LINK_SOURCE + ')$', 'u');
 function mdCodeAddress(text) {
-  return /^(?:#|res:)/.test(text) && !/\s|%(?![0-9a-f]{2})/i.test(text) && MD_WHOLE_BARE_LINK.test(text);
+  return /^(?:#|res:|[a-z][a-z0-9]*:[a-z0-9]+\/)/.test(text) && !/\s|%(?![0-9a-f]{2})/i.test(text) && MD_WHOLE_BARE_LINK.test(text);
 }
 const MD_URL_NON_UNDER = '(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’_])';
 const MD_UNDER_PUNCT_END = '(?:$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]|[.,;:!?](?=$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]))';
-const MD_UNDER_HEAD = '(?:https?://|res:[a-z][a-z0-9_-]*/|#(?:chat-|member-|[a-z][a-z0-9_-]*/))';
+const MD_UNDER_HEAD = '(?:https?://|res:[a-z][a-z0-9_-]*/|' + MD_AWAY + '|#(?:chat-|member-|[a-z][a-z0-9_-]*/))';
 const MD_UNDER_URL = '(?=(?<underUrl>' + MD_UNDER_HEAD + '(?:' + MD_URL_NON_UNDER + '|_(?!_*' + MD_UNDER_PUNCT_END + '))+))\\k<underUrl>';
 const MD_EMPHASIS_SOURCE = [
   '(?<star>\\*{2,3})(?=[^\\s*])(?<starBody>.+?)(?<=[^\\s*])\\k<star>',
@@ -87,14 +89,19 @@ function mdBuildResourceKinds(index, activeTopicId) {
   return kinds;
 }
 
-/* Parse canonical resource URIs (res:<kind>/<owner>/<path>) through caller-provided kind handlers. */
+/* The kind of resource an address leads to, '' for an address that is of none. */
+function mdResourceKind(address) { return /^(?:res:|[a-z][a-z0-9]*:[a-z0-9]+\/)([a-z][a-z0-9_-]*)\//.exec(String(address || ''))?.[1] || ''; }
+
+/* Parse canonical resource URIs (res:<kind>/<owner>/<path>) through caller-provided kind handlers. Those of another host have
+   its protocol and owner for `res:`, and so has the id of the topic or directory they are in. */
 function mdParseResourceUri(href, kinds) {
-  const head = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(href);
+  const head = /^(res:|[a-z][a-z0-9]{0,15}:[a-z0-9]{1,32}\/)([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(href);
   if (!head) return null;
-  const kind = head[1], owner = head[2], handler = kinds && kinds.get(kind);
+  const kind = head[2], handler = kinds && kinds.get(kind);
   if (!handler) return null;
-  const line = handler.lineSuffix ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(head[3])?.[0] || '' : '';
-  const tail = line ? head[3].slice(0, -line.length) : head[3];
+  const owner = head[1] === 'res:' ? head[3] : head[1] + (handler.owner === 'active' ? kind : 'topic') + '/' + head[3];
+  const line = handler.lineSuffix ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(head[4])?.[0] || '' : '';
+  const tail = line ? head[4].slice(0, -line.length) : head[4];
   const rest = tail.split('/');
   if (!rest.length || (handler.singleSegment && rest.length !== 1)) return null;
   let decoded;
@@ -112,7 +119,7 @@ function mdParseResourceUri(href, kinds) {
     label: handler.label ? handler.label(path, line, owner) : '',
     labelMode: handler.labelMode || 'path',
     plugin: handler.plugin || null,
-    resource: ['res:' + kind, owner].concat(decoded.map(encodeURIComponent)).join('/'),
+    resource: [head[1] + kind, head[3]].concat(decoded.map(encodeURIComponent)).join('/'),
   };
 }
 

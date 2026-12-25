@@ -51,6 +51,8 @@ export interface Action {
   danger?: boolean;
 }
 
+export type PluginScope = 'topic' | 'host';
+
 export interface Plugin {
   name: string;
   /** For people: what it is called, what it adds, and which kind of extension it is (shown where plugins are listed). */
@@ -67,6 +69,8 @@ export interface Plugin {
   implements?: readonly string[];
   /** MCP server names declared in `plugin.yaml` (populated by the package loader); reserved while it is off. */
   mcpServers?: readonly string[];
+  /** Whose what it keeps is: a topic's, and then it is asked for where that topic is kept, or this host's, which is what goes without saying. */
+  scope?: PluginScope;
   /** Per-topic switch resolved from the package declaration and its installation source. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   start(ctx: Ctx): void | Promise<void>;
@@ -96,6 +100,7 @@ export interface ServiceCaller {
   /** What people call the plugin: its title, else its name. */
   title: string;
   core: boolean;
+  scope: PluginScope;
   live: () => boolean;
 }
 
@@ -608,8 +613,8 @@ export class Runtime {
     if (!found.view) return found.value as Services[K];
     const ctx = caller.ctx;
     const live = () => caller.ctx === ctx && (caller.state === 'starting' || caller.state === 'started');
-    const { name: plugin, title = plugin, core = false } = caller.plugin;
-    return found.view({ name: plugin, title, core, live }) as Services[K];
+    const { name: plugin, title = plugin, core = false, scope = 'host' } = caller.plugin;
+    return found.view({ name: plugin, title, core, scope, live }) as Services[K];
   }
 
   _provide(name: string, value: unknown, owner: Entry, view?: (caller: ServiceCaller) => unknown): Disposer {

@@ -25,12 +25,21 @@ interface MessageSearch {
   limit?: number;
 }
 
-export type SearchMessages = (opts: MessageSearch) => Promise<{ hits: MessageHit[]; more: boolean }>;
+type SearchPage = { hits: MessageHit[]; more: boolean };
+export type SearchMessages = (opts: MessageSearch) => Promise<SearchPage>;
 
 const BATCH = 128;
 const MAX_CANDIDATES = 256;
 const TRIGRAM_PROBES = 8;
 const positioned = 'seq IS NOT NULL AND deleted_at IS NULL';
+
+const pageSize = (limit = 40) => Math.max(1, Math.min(100, limit));
+
+/** One page of several, for topics that are looked through in different places. */
+export function searchTogether(pages: SearchPage[], limit?: number): SearchPage {
+  const hits = pages.flatMap((page) => page.hits).sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1)), size = pageSize(limit);
+  return { hits: hits.slice(0, size), more: hits.length > size || pages.some(({ more }) => more) };
+}
 
 export function searchLine(text: string): string { return text.replace(/\s+/gu, ' ').trim(); }
 
@@ -180,7 +189,7 @@ export function createMessageSearch(store: Store, topics: Topics, members: Membe
   const timeline = [scan(false, false), scan(false, true)] as const;
   const topicTimeline = [scan(true, false), scan(true, true)] as const;
 
-  return async (memberId: string | null, { topicId, topicIds, q, author, toMe, before, limit = 40 }: MessageSearch): ReturnType<SearchMessages> => {
+  return async (memberId: string | null, { topicId, topicIds, q, author, toMe, before, limit }: MessageSearch): ReturnType<SearchMessages> => {
     const needle = q && searchLine(q);
     const recipient = toMe ? memberId : null;
     const hits: MessageHit[] = [];
@@ -196,7 +205,7 @@ export function createMessageSearch(store: Store, topics: Topics, members: Membe
         names.set(member.id, pattern.test(searchLine(member.name || member.id)) || pattern.test('@' + member.handle));
       }
     }
-    const size = Math.max(1, Math.min(100, limit));
+    const size = pageSize(limit);
     const collect = (rows: SearchRow[]): boolean => {
       for (const row of rows) {
         if (!row.visible || !scoped.has(row.topic_id)) continue;

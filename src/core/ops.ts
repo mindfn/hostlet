@@ -18,10 +18,12 @@ export interface Schema {
   oneOf?: readonly Schema[];
   anyOf?: readonly Schema[];
   items?: Schema;
-  /** A member ID or handle on the way in, an ID when the operation runs. */
+  /** The id of a member. On the way in a handle will do as well. An `output` says it too: whoever shows the result on another host reads it there. */
   member?: true;
   /** A field a person fills in through the console. */
   secret?: true;
+  /** What this field changes is this host's own, whatever the operation is about (`Op.scope`). */
+  scope?: 'host';
   [more: string]: unknown;
 }
 

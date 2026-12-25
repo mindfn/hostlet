@@ -43,7 +43,7 @@ const PLUGIN_STATE_EXT = /\.(?:json|jsonl|db|db-wal|db-shm|sqlite|sqlite3)$/i;
 const INTERNAL_API_PATH = /^\/api\/(?:plans|jobs|topics)(?:\/|$)/i;
 
 const WORKSPACE_SEGMENT = /(?:^|\/)(?:tmp|artifacts|attachments)\//i;
-const TOPIC_DIR_SUFFIX = /(?:^|\/)top_[a-z0-9]+\/$/i;
+const TOPIC_DIR_SUFFIX = /(?:^|\/)top_[a-z0-9-]+\/$/i;
 const HAS_CD_COMMAND = /(?:^|[\s;&|(])cd(?:\s|$)/;
 
 const canonicalPrefix = (value: string) => `${comparablePath(resolve(value)).replace(/\/$/, '')}/`;

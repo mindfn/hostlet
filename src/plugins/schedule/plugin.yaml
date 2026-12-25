@@ -1,6 +1,7 @@
 pluginId: schedule
+scope: topic
 console: console/
-name: 定时任务
+name: 日程
 description:
   default: 管理通用日程事项与定时任务，支持时间范围安排、应用联动、可选提醒和执行记录。
   translations:

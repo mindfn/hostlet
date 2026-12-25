@@ -5,7 +5,7 @@ import { appendFile, lstat, readFile, realpath, stat, writeFile } from 'node:fs/
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
+  elsewhere, array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
   object, packageRoot, parseResource, Phase, refResource, removePath, removePathSync, replaceFile, resourceField, resourceWithin,
   sandboxUserContent, sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
@@ -630,18 +630,52 @@ export default function worksPlugin(home: Home): Plugin {
           throw new Error(`已写入 ${path}。更新产物记录时出错：${errorText(error)}`);
         }
       };
-      const write = (topic: Topic, input: { path: string; content: string }, by: string) => {
+      const revisionOf = (bytes: Buffer) => hash('sha256', bytes);
+      /** Whoever writes a file under this lock sees it as the last one left it. */
+      const saveLock = createFileLock();
+      /** Put the bytes in place of the file in one step. `verify` runs right before that, and what it returns comes back. */
+      const replace = async <T>(file: string, bytes: Buffer, mode: number, verify: () => T): Promise<T> => {
+        const temp = join(dirname(file), '.' + newId('edit'));
+        let staged = false, moved = false;
+        try {
+          writeExclusiveFile(temp, bytes, mode);
+          staged = true;
+          const verified = await replaceFile(temp, file, verify);
+          moved = true;
+          return verified;
+        } finally {
+          if (staged && !moved) {
+            try { removePathSync(temp, { force: true }); }
+            catch { /* best-effort cleanup of the staged file */ }
+          }
+        }
+      };
+      const write = async (topic: Topic, input: { path: string; content: string; revision?: string }, by: string) => {
         const base = join(topic.dir, 'artifacts');
         const root = join(realpathSync.native(topic.dir), 'artifacts');
         const folder = lstatSync(root, { throwIfNoEntry: false });
         if (folder && !folder.isDirectory()) throw new Error(`主题目录 artifacts/ 须为实际目录：${base}`);
         const file = topicFile(root, input.path);
         const rel = relativeFile(root, file)!;
-        const existed = existsSync(file);
-        const book = bookOf(topic);
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, input.content);
-        return authoredWrite(topic, book, topicResource(topic.id, rel), join(base, rel), file, existed, by);
+        const bytes = Buffer.from(input.content);
+        /** What is there now, unless the writer has seen something else. */
+        const verify = () => {
+          // The topic may have been archived or removed while another write held the file.
+          writable(topic.id);
+          const existed = existsSync(file);
+          if (input.revision === undefined) return existed;
+          if (input.revision === '' && existed) throw new HttpError(409, '这个文件已经有了。先用 files.edit 读它最新的正文和版本，再带上版本写');
+          if (input.revision !== '' && !(existed && revisionOf(readFileSync(file)) === input.revision)) {
+            throw new HttpError(409, existed ? '这个文件在你读过之后被改了。先用 files.edit 读最新的正文和版本，再写' : '这个文件已经不在了');
+          }
+          return existed;
+        };
+        return saveLock(file, async () => {
+          const mode = verify() ? statSync(file).mode & 0o777 : 0o666 & ~process.umask();
+          mkdirSync(dirname(file), { recursive: true });
+          const { existed, book } = await replace(file, bytes, mode, () => ({ existed: verify(), book: bookOf(topic) }));
+          return { ...authoredWrite(topic, book, topicResource(topic.id, rel), join(base, rel), file, existed, by), revision: revisionOf(bytes) };
+        });
       };
       const contentUrl = (id: string, resource: ResourceRef) => `/api/topics/${id}/works/content?` + new URLSearchParams({ resource });
       const fileView = (id: string, resource: ResourceRef, path: string, url?: string, title = basename(path)): ResolvedResource => {
@@ -691,7 +725,7 @@ export default function worksPlugin(home: Home): Plugin {
       };
       const realTopicsDir = realpathSync.native(home.topicsDir);
       const topicAtPath = (path: string, file: string) =>
-        (relativeFile(realTopicsDir, file) ?? relativeFile(home.topicsDir, resolve(path)))?.split('/', 1)[0];
+        topics.ofFolder((relativeFile(realTopicsDir, file) ?? relativeFile(home.topicsDir, resolve(path)))?.split('/', 1)[0] ?? '')?.id;
       const readingTarget = (topic: Topic, originalId: string | undefined, read: (from: Topic) => Openable | undefined) => {
         const available = read(topic);
         if (available) return { topic, resource: available };
@@ -769,12 +803,10 @@ export default function worksPlugin(home: Home): Plugin {
         if (!editor) throw new HttpError(415, '这个格式只支持阅读');
         return { topic, ...path, editor };
       };
-      const revisionOf = (bytes: Buffer) => hash('sha256', bytes);
-      const saveLock = createFileLock();
       ctx.effect(entry.op({
-        name: 'files.edit', about: '读取完整的可编辑正文及原件版本。',
+        name: 'files.edit', about: '读取文件完整的可编辑正文和版本（revision）。用 works.write 改已有的产物时带上这个版本。',
         input: object({ id: { type: 'string' }, resource: resourceField }, ['id', 'resource']),
-        http: ['GET', '/api/topics/:id/files/edit'],
+        http: ['GET', '/api/topics/:id/files/edit'], topic: 'id', agent: true,
         async run({ id, resource }) {
           const { file, editor } = editTarget(id, resource);
           const bytes = readFileSync(file);
@@ -782,12 +814,12 @@ export default function worksPlugin(home: Home): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'files.save', about: '按读取时的版本将正文改动写回原件。',
+        name: 'files.save', about: '按 files.edit 读取时的版本将正文改动写回原件：文本给完整的 text，Word 文档给改过的 runs。',
         input: object({
           id: { type: 'string' }, resource: resourceField, revision: { type: 'string' },
           text: { type: 'string' }, runs: array(object({ index: { type: 'integer' }, text: { type: 'string' } }, ['index', 'text'])),
         }, ['id', 'resource', 'revision']),
-        http: ['PUT', '/api/topics/:id/files/edit'],
+        http: ['PUT', '/api/topics/:id/files/edit'], topic: 'id', agent: true,
         async run({ id, resource, revision, text, runs }, caller) {
           const initial = editTarget(id, resource);
           const bytes = readFileSync(initial.file);
@@ -803,23 +835,10 @@ export default function worksPlugin(home: Home): Plugin {
           return saveLock(initial.file, async () => {
             let current = verify();
             if (bytes.equals(updated)) return { revision };
-            const temp = join(dirname(current.file), '.' + newId('edit'));
-            let book: Book;
-            let moved = false;
-            try {
-              const mode = statSync(current.file).mode & 0o777;
-              writeExclusiveFile(temp, updated, mode);
-              book = await replaceFile(temp, current.file, () => {
-                current = verify();
-                return bookOf(current.topic);
-              });
-              moved = true;
-            } finally {
-              if (!moved) {
-                try { removePathSync(temp, { force: true }); }
-                catch { /* best-effort cleanup of the staged edit file */ }
-              }
-            }
+            const book = await replace(current.file, updated, statSync(current.file).mode & 0o777, () => {
+              current = verify();
+              return bookOf(current.topic);
+            });
             authoredWrite(current.topic, book, resource as ResourceRef, current.path, current.file, true, actorOf(caller));
             return { revision: revisionOf(updated) };
           });
@@ -861,7 +880,7 @@ export default function worksPlugin(home: Home): Plugin {
           return target.topic.id === id ? view : { ...view, topicId: target.topic.id };
         },
       }));
-      const nameOf = (id: string) => (id ? members.get(id)?.name ?? id : '');
+      const nameOf = (id: string) => (id ? members.toldName(id) ?? id : '');
       const fileAuthors = (w: Work) => {
         const label = (id: string | undefined, basis?: FileBasis) =>
           (nameOf(id ?? '') || '未确认') + (basis === 'turn' ? '（回合推定）' : '');
@@ -1585,10 +1604,13 @@ export default function worksPlugin(home: Home): Plugin {
           id: { type: 'string' },
           path: { type: 'string', description: '相对于主题 artifacts/ 的文件路径，如 reports/plan.md' },
           content: { type: 'string', description: '要写入的 UTF-8 文本内容' },
+          revision: { type: 'string', description: '读到的版本（取自 files.edit 或上一次写入），文件被别人改过就不写。空串表示只新建。省略则直接覆盖' },
         }, ['id', 'path', 'content']),
         http: ['POST', '/api/topics/:id/works/write'], topic: 'id', agent: true,
-        run: ({ id, path, content }, caller) => write(writable(id), { path, content }, actorOf(caller)),
-        text: (work: Stored) => `已写入 ${work.path}（${work.id}）。`,
+        run: ({ id, path, content, revision }, caller) => write(writable(id), { path, content, revision }, actorOf(caller)),
+        // A path on another host is not told here. The address is.
+        text: (work: { path?: string; id?: string; resource: string; revision: string }) =>
+          `已写入 ${work.path ? `${work.path}（${work.id}）` : work.resource}。版本 ${work.revision}`,
       }));
       ctx.effect(entry.op({
         name: 'works.remove', about: '按资源地址从主题页移除一件产物。文件仍留在原处。',
@@ -1647,7 +1669,7 @@ export default function worksPlugin(home: Home): Plugin {
       ctx.effect(entry.op({
         name: 'works.observe', about: '记下工作台观测事件（查看、定位等），只进工作台流水，不产生批注。要写批注用 annotations.create，读取用 annotations.list。',
         input: object({ id: { type: 'string' }, ...eventFields }, ['id', 'event']),
-        http: ['POST', '/api/topics/:id/works/events'], topic: 'id', agent: true, maxBody: 2 * EVENT_SIZE,
+        http: ['POST', '/api/topics/:id/works/events'], topic: 'id', agent: true, archived: true, maxBody: 2 * EVENT_SIZE,
         run: ({ id, ...input }, caller) => observe(need(id), publicEvent(input), actorOf(caller)),
         text: (op: WorkOp) => op.event === 'annotate' ? '已记录批注观测（批注请用 annotations.create）' : `已记录 ${op.event}`,
       }));
@@ -1711,7 +1733,7 @@ export default function worksPlugin(home: Home): Plugin {
         topics(sourceId?: string) {
           const sources = sourceId ? [sourceId] : topics.list().filter((topic) => ownList(topic).length).map((topic) => topic.id);
           const affected = new Set(sources);
-          for (const id of affected) for (const child of topics.children(id)) affected.add(child.id);
+          for (const id of affected) for (const child of topics.children(id)) if (!elsewhere(child.id)) affected.add(child.id);
           for (const id of sources) for (const ref of topics.referencedBy(id)) affected.add(ref.topicId);
           return affected;
         },
@@ -1749,7 +1771,7 @@ export default function worksPlugin(home: Home): Plugin {
         res.once('close', () => stream.destroy());
         stream.on('error', (error) => res.destroy(error)).pipe(res);
         return HANDLED;
-      }));
+      }, { remoteContent: 'id' }));
       // The viewer page and its document libraries, straight from where npm put them.
       const mount = (prefix: string, dir: string) => { if (existsSync(dir)) ctx.effect(entry.files(prefix, dir)); };
       const here = fileURLToPath(new URL('.', import.meta.url));

@@ -125,7 +125,7 @@ function hlSelectionObject(element, topic) {
 }
 function hlReadSelection() {
   const topic = HL.topic, record = topic && hlTopic(topic.id), selection = document.getSelection?.();
-  if (S.route !== 'chat' || !record || record.archivedAt != null || !selection?.rangeCount || selection.isCollapsed) return null;
+  if (S.route !== 'chat' || !record || hlCant(topic.id, 'channel.send') || !selection?.rangeCount || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
   const elementOf = function (node) { return node.nodeType === 1 ? node : node.parentElement; };
   const element = elementOf(range.startContainer);
@@ -158,7 +158,7 @@ function hlReadSelection() {
 function hlSelectionSource(value) {
   let source;
   const validResource = typeof value?.resource === 'string' && (
-    typeof hlParseResourceLink === 'function' ? !!hlParseResourceLink(value.resource) : /^res:(topic|ref|work)\//.test(value.resource)
+    typeof hlParseResourceLink === 'function' ? !!hlParseResourceLink(value.resource) : /^(?:res:|[a-z][a-z0-9]*:[a-z0-9]+\/)(topic|ref|work)\//.test(value.resource)
   );
   if (validResource) source = { resource: value.resource };
   else if (typeof value?.surface === 'string' && value.surface && typeof value.target === 'string' && value.target) {
@@ -168,9 +168,9 @@ function hlSelectionSource(value) {
   return source;
 }
 function hlSelectionAddress(topicId, source) {
-  const message = source.surface === 'message' && /^msg_[\w-]+$/.test(source.target) ? '/' + source.target : '';
+  const mid = source.surface === 'message' && /^msg_[\w-]+$/.test(source.target) ? source.target : '';
   const encoded = encodeURIComponent(JSON.stringify(source)).replace(/[!'()*]/g, function (c) { return '%' + c.charCodeAt(0).toString(16); });
-  return '#chat-' + topicId + message + '?source=' + encoded;
+  return '#' + webAddress(topicId, mid) + '?source=' + encoded;
 }
 function hlSelectionFromAddress(value) {
   try { return hlSelectionSource(JSON.parse(decodeURIComponent(value))); }

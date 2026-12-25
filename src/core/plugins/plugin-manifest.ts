@@ -69,7 +69,7 @@ const pluginTopicView = object({
 }, ['main']);
 const manifestSchema: Schema = { ...object({
   pluginId: str, version: str, name: str, icon: str, console: str,
-  foundation: bool, implements: array(str), mcpServers: array(str), topicSwitch,
+  foundation: bool, implements: array(str), mcpServers: array(str), scope: { type: 'string', enum: ['topic', 'host'] }, topicSwitch,
   description: localizedTextSchema, title: localizedTextSchema,
   steps: array(localizedStep),
   configuration: array(configField), configurationVariants: variants,

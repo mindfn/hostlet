@@ -1,4 +1,5 @@
 import { STAMP_OWNER, createPartsList, type PartsList, type PromptPart, type StampableContext } from '../sdk/hooks.ts';
+import type { RemoteSaid } from './entry.ts';
 import type { HandoffConsumer } from './blocked-handoffs.ts';
 import type { PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberReply } from './members.ts';
 import { messageGist } from './messages.ts';
@@ -211,6 +212,10 @@ export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
   requireRecipient?: boolean;
   quote?: boolean; gather?: boolean; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
 };
+export type RemoteSend = Pick<SendInput, 'topicId' | 'content' | 'replyTo' | 'targets' | 'fromTopic' | 'fromThread' | 'summary'> & {
+  /** The owner or an agent, by id. */
+  from: string;
+};
 export type SendOptions = { recordChange?: (message: Message) => void };
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
 export type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'> & Partial<Pick<Topic, 'id'>>;
@@ -309,6 +314,18 @@ export interface A2A extends HandoffConsumer {
   readNow(topicId: string, memberId: string): Promise<void>;
   /** Interrupt the member's turn; with `force`, end its instance. Without `memberId`, every running turn in the topic. */
   stop(topicId: string, memberId?: string, opts?: { force?: boolean; expectedTurnId?: string; reason?: string }): Promise<void>;
+  /**
+   * Have an agent of this host work in a topic that lives on another one. `text` is all it is given, asked for once when
+   * the turn starts; nothing cancels it. What it answers is in the event of the turn's end, for the plugin that answers
+   * for the topic to take there: no conversation is written here. Refused while the agent is at work in that topic or
+   * deliveries are held, so whoever asks keeps the queue.
+   */
+  runRemote(input: { topicId: string; memberId: string; text: () => Promise<string | undefined> }): { turnId: string };
+  /**
+   * Say something in a topic that lives on another host, as the owner or as an agent named for it. It resolves once that
+   * host has it. Sent on from a topic of this host, it leaves a receipt there, and nothing of that topic goes along.
+   */
+  sendRemote(input: RemoteSend): Promise<RemoteSaid>;
   /** Retry a failed or canceled reply in place, waiting if the member is busy here. */
   retry(topicId: string, replyId: string, turnId: string): RetryResult;
   queuedRetries(topicId: string, viewerId: string): QueuedRetry[];
@@ -501,7 +518,8 @@ export const turnInputParts = Symbol('turn input parts');
 export const turnSessionParts = Symbol('turn session prompt parts');
 export type TextMessage = { id: string | undefined; start: number; prefix?: string };
 export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
-  [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string> };
+  /** `away`: it spoke by itself in a topic on another host. The id it got there names nothing here and is not kept. */
+  [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string>; away?: true };
   [textMessage]?: TextMessage;
   [processMessages]: Set<string>;
   [configuredModel]?: string;

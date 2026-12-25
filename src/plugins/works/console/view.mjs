@@ -28,7 +28,7 @@ export default function (ui) {
     const searchKey = 'works-overview-' + topic.id;
     const query = ui.search.value(searchKey, { defaultScope: false }).q.trim().toLowerCase();
     const items = query ? all.filter(w => [w.title, w.path, w.url].some(value => value?.toLowerCase().includes(query))) : all;
-    const archived = topic.archivedAt != null;
+    const canRemove = !ui.cant(topic.id, 'works.remove'), canRetain = !ui.cant(topic.id, 'files.retain');
     /* A row's subtitle, composed here: the work's own detail, where it is shared from and who made it (topics and
        members named as they are now), when, and whether it is retained. */
     const name = function (id, basis) {
@@ -43,8 +43,8 @@ export default function (ui) {
       const sub = [w.detail, from, w.from?.note, ...authors, w.at && new Date(w.at).toLocaleString(), w.retention?.protected && ui.tc('hl.files.retained')]
         .filter(Boolean).join('　· ');
       return {
-        id: w.id, title: w.title, sub, canRemove: !w.from && !archived,
-        canRetain: !!w.retention && !archived, retainLabel: ui.tc(w.retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
+        id: w.id, title: w.title, sub, canRemove: !w.from && canRemove,
+        canRetain: !!w.retention && canRetain, retainLabel: ui.tc(w.retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
       };
     };
     function section(name, works) {
@@ -312,8 +312,13 @@ export default function (ui) {
   roots.hold(function (id) { return id === filesState.topic; });
   roots.on(function (list, _change, id) {
     if (id !== filesState.topic) return;
+    const gone = filesState.roots.map(function (r) { return r.root; }).filter(function (root) { return !list.some(function (r) { return r.root === root; }); });
     filesState.roots = list.slice();
     if (Array.isArray(filesState.dirs[''])) filesState.dirs[''] = rootRows(list);
+    /* What could not be read may be there now. What was open of a root that is gone goes with it. */
+    for (const key of Object.keys(filesState.dirs)) if (filesState.dirs[key] === 'failed') delete filesState.dirs[key];
+    if (gone.length) followFiles(function (key) { return gone.includes(rootIn(key)) ? '' : undefined; });
+    if (gone.includes(rootIn(filesState.filesAutoDir))) filesState.filesAutoDir = '';
     ui.render();
   });
   function rootRows(list) { return list.map(function (r) { return { ...r, path: r.root + ':', fullPath: r.dir, dir: true }; }); }
@@ -369,8 +374,16 @@ export default function (ui) {
     });
   }
 
-  function parseKey(key) { const i = key.indexOf(':'); return { root: key.slice(0, i), path: key.slice(i + 1) }; }
-  function fileParams(key) { return key.startsWith('res:') ? { resource: key } : parseKey(key); }
+  /* `<root>:<path>`: the root is 0, or the id of a directory, which may have a colon of its own. */
+  function parseKey(key) { const i = key.startsWith('0:') ? 1 : key.indexOf(':', key.indexOf('ref_')); return { root: key.slice(0, i), path: key.slice(i + 1) }; }
+  /* The root a place in Files is under, by its key in the tree or by its address. An attachment is under none. */
+  function rootIn(key) {
+    if (!isAddress(key)) return parseKey(key).root;
+    const [, at, kind, id, path] = /^(res:|[^/]+\/)([^/]+)\/([^/]+)\/(.*)/.exec(key), owner = at === 'res:' ? id : at + kind + '/' + id;
+    return kind === 'ref' ? owner : owner === filesState.topic && path.startsWith('artifacts/') ? '0' : undefined;
+  }
+  function isAddress(key) { return !!ui.readAddress(key).resource; }
+  function fileParams(key) { return isAddress(key) ? { resource: key } : parseKey(key); }
   function treeParent(key) {
     const { root, path } = parseKey(key);
     return path ? root + ':' + path.slice(0, Math.max(0, path.lastIndexOf('/'))) : '';
@@ -381,9 +394,11 @@ export default function (ui) {
     if (!current || (!force && (filesState.dirs[dir] || filesState.dirReads[dir]))) return;
     const dirs = filesState.dirs, dirReads = filesState.dirReads;
     const scope = dir === '' ? '' : folderScope(current.id, dir);
+    /* Nothing is pushed for a folder on another host, so it is read each time it is unfolded. */
+    const afresh = force || !!ui.away(current.id ?? '');
     const read = dir === ''
       ? fetchRoots(current.id).then(rootRows)
-      : (force ? folders.refresh(scope) : folders.load(scope)).then(function () { return folderRows(dir, folders.list(scope)); });
+      : (afresh ? folders.refresh(scope) : folders.load(scope)).then(function () { return folderRows(dir, folders.list(scope)); });
     dirReads[dir] = read;
     if (!Array.isArray(dirs[dir])) dirs[dir] = read;
     const isCurrent = function () { return filesState.dirs === dirs && dirReads[dir] === read; };
@@ -407,7 +422,7 @@ export default function (ui) {
   }
 
   ui.tree.onFold('hl-files', function (_open, path, isOpen) {
-    if (isOpen) return;
+    if (isOpen && filesState.dirs[path] !== 'failed') return;
     delete filesState.dirs[path];
     delete filesState.dirReads[path];
     const loaded = ui.tree.loaded('hl-files');
@@ -415,10 +430,12 @@ export default function (ui) {
   });
 
   function filesTargetDir(id = ui.topic()?.id) {
-    const raw = ui.topicViewSpec(id)?.args?.dir;
-    if (typeof raw !== 'string' || !raw.trim()) return '0:artifacts';
-    const clean = raw.trim().replace(/\/+$/, '');
-    return clean.includes(':') ? clean : '0:' + clean.replace(/^\/+/, '');
+    const raw = ui.topicViewSpec(id)?.args?.dir, clean = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+    const wanted = !clean ? '0:artifacts' : clean.includes(':') ? clean : '0:' + clean.replace(/^\/+/, '');
+    /* A topic on another host may show the directories it refers to and nothing of its own, which is known once its roots are. */
+    if (!roots.ready(id)) return ui.away(id ?? '') ? '' : wanted;
+    const list = roots.list(id), root = parseKey(wanted).root;
+    return list.some(function (r) { return r.root === root; }) ? wanted : list.length ? list[0].root + ':' : '';
   }
   function filesAncestors(dir) {
     const { root, path } = parseKey(dir), out = [root + ':'];
@@ -439,7 +456,7 @@ export default function (ui) {
   function fileKey(path) {
     const id = 'file:' + path;
     ui.registerTempView({
-      id, view: 'ws.file', title: (filesState.files[path]?.path || parseKey(path).path).split('/').pop(), icon: 'file',
+      id, view: 'ws.file', requireOp: 'files.read', title: (filesState.files[path]?.path || parseKey(path).path).split('/').pop(), icon: 'file',
       data: function () { return ui.vm(ui.key('hlFile'), path, filesState.topic); },
     });
     return id;
@@ -475,17 +492,19 @@ export default function (ui) {
     fileRead(p, false);
     const f = filesState.files[p], path = f.path || parseKey(p).path, mode = filesState.mode[p] || 'render';
     const html = f.renderer === 'html', frameKey = fileFrameKey(p, topic);
-    const viewer = filesState.locations[p] || (!html && f.viewer);
+    /* A page is shown in place only from its source; the viewer shows it without. */
+    const viewer = filesState.locations[p] || ((!html || ui.cant(topic, 'files.preview_source')) && f.viewer);
     const preview = html && !viewer && mode === 'render' ? f.url : '';
     const text = !preview && !viewer && f.kind === 'text', image = !viewer && f.kind === 'image';
+    const showMd = text && !!f.text && f.renderer === 'markdown' && mode === 'render';
     return {
       path, key: p, canGoBack, toolbar: canGoBack || !viewer || !!slot,
       side: slot?.side || 'left', canClose: !!slot, canLink: slot?.canLink, linkLabel: ui.tc(filesState.link ? 'hl.files.linkOff' : 'hl.files.linkOn'),
-      revealLabel: revealLabel(false),
+      canReveal: !ui.cant(topic, 'files.reveal'), revealLabel: revealLabel(false),
       problem: f.problem || (!viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
-      text: f.text || '', mode, canPreview: html && !viewer, preview,
+      text: showMd ? f.text : f.text || '', mode, canPreview: html && !viewer, preview,
       previewTools: { frame: frameKey }, viewer, frameKey, canDocumentTools: text && f.capabilities?.annotatable,
-      showMd: text && f.renderer === 'markdown' && mode === 'render', showText: text && !(f.renderer === 'markdown' && mode === 'render'),
+      showMd, showText: text && !showMd,
       image, imageData: image ? { src: f.url + '?t=' + Math.round(f.modifiedAt), alt: p } : null,
       truncated: text && !!f.truncated,
     };
@@ -497,8 +516,11 @@ export default function (ui) {
     const topic = ui.topicById(current.id);
     dirRead('');
     const open = ui.tree.ensureFolds('hl-files');
-    const resume = filesState.filesResume;
-    if (resume.startsWith('res:')) setFilesPick(resume);
+    const resume = filesState.filesResume, byAddress = isAddress(resume), known = roots.ready(current.id);
+    const under = byAddress && !ui.away(topic?.id ?? '') ? undefined : rootIn(resume);
+    if (resume && known && under !== undefined && !roots.list(current.id).some(function (r) { return r.root === under; })) setFilesPick('');
+    else if (resume && ui.away(topic?.id ?? '') && !known) { /* it is not known yet whether that is still open */ }
+    else if (byAddress) setFilesPick(resume);
     else if (resume) {
       const dir = treeParent(resume);
       filesAncestors(dir).forEach(function (key) { open[key] = true; dirRead(key, true); });
@@ -510,7 +532,7 @@ export default function (ui) {
       const target = filesTargetDir(current.id);
       if (filesState.filesAutoDir !== target) {
         filesState.filesAutoDir = target;
-        filesAncestors(target).forEach(function (dir) { open[dir] = true; dirRead(dir, true); });
+        if (target) filesAncestors(target).forEach(function (dir) { open[dir] = true; dirRead(dir, true); });
       }
       const entries = filesState.dirs[target];
       if (Array.isArray(entries) && !filesState.filesPick && !filesState.filesResume && !filesState.filesCleared) {
@@ -519,7 +541,9 @@ export default function (ui) {
       }
     }
     Object.keys(open).forEach(function (d) { if (open[d]) dirRead(d); });
-    const writable = topic?.archivedAt === null;
+    const may = function (op) { return !!topic && !ui.cant(topic.id, op); };
+    const canRetain = may('files.retain'), canEdit = may('files.rename'), canMkdir = may('files.mkdir');
+    const canReveal = may('files.reveal'), canLocate = may('files.locate');
     const tree = {};
     for (const [directory, entries] of Object.entries(filesState.dirs)) {
       if (!Array.isArray(entries)) continue;
@@ -529,10 +553,10 @@ export default function (ui) {
         const detail = [e.dir ? '' : ui.formatSize(e.size), retention?.protected && ui.tc('hl.files.retained')].filter(Boolean).join(' · ');
         return {
           name: e.name, path: e.path, editKey: 'file:' + e.path, selectStem: !e.dir, dir: e.dir, icon, size: detail,
-          revealLabel: revealLabel(!!e.dir),
-          canRetain: writable && !!retention, retainLabel: ui.tc(retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
+          canReveal, canLocate, revealLabel: revealLabel(!!e.dir),
+          canRetain: canRetain && !!retention, retainLabel: ui.tc(retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
           cur: !e.dir && [filesState.filesPick, filesState.compare].some(function (pick) { return pick && (e.path === pick || e.resource === pick); }),
-          canCompare: !e.dir, hasActions: true, canEdit: writable && e.canEdit, canMkdir: writable && e.canMkdir,
+          canCompare: !e.dir, canEdit: canEdit && e.canEdit, canMkdir: canMkdir && e.canMkdir,
         };
       });
     }
@@ -562,7 +586,7 @@ export default function (ui) {
   }
   /* A tree path and a resource address can name the same original. */
   function originalOf(key) {
-    if (!key || key.startsWith('res:')) return key;
+    if (!key || isAddress(key)) return key;
     const listed = filesState.dirs[treeParent(key)];
     return filesState.files[key]?.resource || (Array.isArray(listed) && listed.find(function (e) { return e.path === key; })?.resource) || key;
   }
@@ -871,7 +895,7 @@ export default function (ui) {
     const current = ui.topic();
     if (!change?.entry || !current || ui.route().route !== 'chat') return false;
     if (filesState.topic !== current.id) return false;
-    const dirs = filesState.dirs, open = ui.tree.folds('hl-files') || {}, loaded = ui.tree.loaded('hl-files') || {};
+    const dirs = filesState.dirs;
     const roots = filesState.roots.length
       ? filesState.roots
       : Array.isArray(dirs['']) ? dirs[''].map(function (r) { return { root: r.root, dir: r.fullPath }; }) : [];
@@ -892,6 +916,15 @@ export default function (ui) {
       if (match) return match.next ? match.next + key.slice(match.key.length) : '';
     };
     if (!changed.length && !Object.keys(filesState.files).some((key) => relocate(key) !== undefined)) return false;
+    followFiles(relocate);
+    if (change.kind === 'moved' || change.kind === 'deleted') ui.render();
+    else ui.drawSoon();
+    return true;
+  }
+  /* Everything shown of a place that moved follows it, and what went away is closed. `relocate` gives the new key,
+     '' for one that is gone, and nothing for one that is not concerned. */
+  function followFiles(relocate) {
+    const dirs = filesState.dirs, open = ui.tree.folds('hl-files') || {}, loaded = ui.tree.loaded('hl-files') || {};
     /* The listings come pushed; only those of a folder that moved or went away are dropped (an open one is read at
        its new place). */
     for (const key of Object.keys(dirs)) {
@@ -926,7 +959,7 @@ export default function (ui) {
     if (nextPick !== undefined) {
       if (filesState.filesResume) {
         filesState.filesResume = nextPick;
-        ui.store.set(lastFileKey(current.id), nextPick);
+        ui.store.set(lastFileKey(filesState.topic), nextPick);
       } else setFilesPick(nextPick);
     }
     settleSides();
@@ -943,9 +976,6 @@ export default function (ui) {
       ui.deleteView(tab);
     }
     ui.panel.setOpen(panelOpen);
-    if (change.kind === 'moved' || change.kind === 'deleted') ui.render();
-    else ui.drawSoon();
-    return true;
   }
 
   function openMountedFile({ topicId, resource }) {
@@ -1089,7 +1119,7 @@ export default function (ui) {
   ui.registerExportDestination({
     id: 'work',
     label: ui.tc('hl.select.saveWork'),
-    available: function (topic) { return !!topic && topic.archivedAt == null; },
+    available: function (topic) { return !!topic && !ui.cant(topic.id, 'works.write'); },
     write: function ({ topicId, name, content }) {
       return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/works/write', { path: name, content })
         .then(function () { ui.toast(ui.tc('hl.select.saved', name)); });
@@ -1110,6 +1140,7 @@ export default function (ui) {
       return resource ? { resource, topicId: url.searchParams.get('topic') || undefined } : null;
     },
     observe: function (topicId, payload) {
+      if (ui.cant(topicId, 'works.observe')) return Promise.resolve();
       return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/works/events', payload);
     },
     openBrowser: function () {

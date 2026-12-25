@@ -17,17 +17,62 @@ function webPreviewAddress(input) {
 
 function webFileMount(value) {
   const url = URL.parse(value, location.origin);
-  const match = url?.origin === location.origin && /^\/p\/([\w-]+)\/([\w-]+)\/(.*)$/.exec(url.pathname);
+  const match = url?.origin === location.origin && /^\/p\/([^/]+)\/([^/]+)\/(.*)$/.exec(url.pathname);
   if (!match) return null;
-  const [, topicId, root, path] = match;
-  const file = !path || path.endsWith('/') ? path + 'index.html' : path;
-  const resource = root === '0' ? `res:topic/${topicId}/${file}` : `res:ref/${root}/${file}`;
+  const [topicId, root] = match.slice(1, 3).map(decodeURIComponent), path = match[3];
+  const file = !path || path.endsWith('/') ? path + 'index.html' : path, owner = root === '0' ? topicId : root;
+  const resource = (owner.includes('/') ? '' : root === '0' ? 'res:topic/' : 'res:ref/') + owner + '/' + file;
   return { url, topicId, resource };
 }
 
 function webLinkTarget(url) {
   if (url.origin === location.origin) return url.pathname.startsWith('/p/') ? 'file' : 'host';
   return webPreviewAddress(url.href) ? 'preview' : 'browser';
+}
+
+/* What is kept on another host goes by a URI, which is its id and its address in one: `share:<owner>/topic/top_x` is a topic,
+   and what is in it follows, `/chat/msg_y`, `/plans/plan_y`, `/artifacts/a.md`. This is the topic one is or is in, '' for what is
+   of this host. The same rule as `elsewhere` in src/core/address.ts. */
+function webAway(id) { return /^([a-z][a-z0-9]{0,15}:[a-z0-9]{1,32}\/topic\/top_[a-z0-9]{1,32})(?:[/?#]\S*)?$/.exec(id)?.[1] ?? ''; }
+
+/* The address of a topic, or of a message in it. */
+function webAddress(topicId, mid) {
+  const away = webAway(topicId);
+  return (away ? topicId : 'chat-' + topicId) + (mid ? (away ? '/chat/' : '/') + mid : '');
+}
+
+/* What an address leads to, of this host or of another: a conversation { topicId, mid, query }, an entry on a page
+   { page, item }, a file or work { resource }. `text` is the address without what stood before it. */
+function webReadAddress(address) {
+  const given = String(address || ''), elsewhere = /^[a-z][a-z0-9]{0,15}:[a-z0-9]{1,32}\//;
+  const text = /^res:/.test(given) || elsewhere.test(given) ? given : given.replace(/^[^#]*#/, '');
+  if (text.startsWith('res:')) return { text, resource: text };
+  const away = webAway(text);
+  const chat = away ? /^(?:\/chat\/([^/?]+))?(?:\?(.*))?$/.exec(text.slice(away.length)) : /^chat-[^/?]+(?:\/([^?]+))?(?:\?(.*))?$/.exec(text);
+  if (chat) return { text, topicId: away || /^chat-([^/?]+)/.exec(text)[1], mid: chat[1], query: chat[2] };
+  if (!elsewhere.test(text)) {
+    const [, page, item] = /^([^/]+)\/([^/]+)$/.exec(text) ?? [];
+    return { text, page, item };
+  }
+  /* The files of a topic that go to another host are all in these two folders. */
+  const [, page] = away && /^\/(?!(?:artifacts|attachments)\/)([a-z][a-z0-9_-]*)\/[a-z]+_[a-z0-9]+$/.exec(text.slice(away.length)) || [];
+  return page ? { text, page, item: text } : /^[^/]+\/[a-z][a-z0-9_-]*\/[\w-]+\/./.test(text) ? { text, resource: text } : { text };
+}
+
+/* The link to the page that an address of another host leads to, '' when it leads to none: to a file, or it is of this host. */
+function webPageLink(address) {
+  const { text, resource } = webReadAddress(address);
+  return webAway(text) && !resource ? '#' + text : '';
+}
+
+/* An address in a file is of the host the file is on, as a relative link is of the page it stands in. */
+function webResolve(address, topicId) {
+  const away = webAway(topicId), place = away.slice(0, away.indexOf('/') + 1);
+  if (!away) return address;
+  return address.replace(/^res:(?=[a-z])/, place)
+    .replace(/^#chat-(top_[a-z0-9]+)(?:\/([\w-]+))?(?=\?|$)/, function (_, topic, mid) { return webAddress(place + 'topic/' + topic, mid); })
+    .replace(/^#(?=[a-z][a-z0-9_-]*\/[a-z]+_[a-z0-9]+$)/, away + '/')
+    .replace(/res%3A(?=[a-z]+%2F)/gi, encodeURIComponent(place));
 }
 
 async function webOpenExternal(url) {

@@ -38,7 +38,7 @@ const inboxPlugin: Plugin = {
     const notices = ctx.get('notices');
     const language = ctx.get('i18n');
     const push = ctx.get('push');
-    const pathText = (id: string) => topics.path(id, true).map((topic) => topic.title).join(' › ');
+    const pathText = (id: string) => topics.place(id, true).map((topic) => topic.title).join(' › ');
     const parentName = (id?: string | null) => (id && pathText(id)) || ltext('host.notice.tree.root');
 
     let active = true;
