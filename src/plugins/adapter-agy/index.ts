@@ -9,7 +9,7 @@ import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
-import { openAgyWithMcpRecovery } from './mcp-recovery.ts';
+import { openAgyWithMcpRecovery, takeAgyMcpStartupRetry } from './mcp-recovery.ts';
 import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
 import { agySessionFailure, agyStartupFailure, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
@@ -124,8 +124,10 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
   const adapter = {
     ...acpAdapter(sdk, client),
     open(ctx: sdk.InstanceContext) {
+      const mcpRetry = { reopened: false };
       return openAgyWithMcpRecovery(ctx, () => {
         let privateLog: string | undefined;
+        let cachedMcpReadyFailure: string | undefined;
         const attempt = acpAdapter(sdk, {
           ...client,
           prepare({ command, cwd }) {
@@ -153,8 +155,19 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
           },
         });
         return {
-          instance: withAgyMcpLoading(attempt, home.storage.temporary).open(ctx),
-          startupFailure: (input) => privateLog && agyStartupFailure(privateLog, { checkExperiments: input.mcpServers.length > 0 }),
+          instance: withAgyMcpLoading(attempt, home.storage.temporary, {
+            onReadyTimeout: ({ cachedPending }) => {
+              cachedMcpReadyFailure = cachedPending.length
+                ? `agy MCP 握手未在首条提示前完成：${cachedPending.join(', ')}`
+                : undefined;
+            },
+          }).open(ctx),
+          startupFailure: (input) => {
+            const mcp = cachedMcpReadyFailure;
+            cachedMcpReadyFailure = undefined;
+            const terminal = privateLog && agyStartupFailure(privateLog, { checkExperiments: input.mcpServers.length > 0 });
+            return takeAgyMcpStartupRetry(mcpRetry, terminal, mcp);
+          },
         };
       });
     },

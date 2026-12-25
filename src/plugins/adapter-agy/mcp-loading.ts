@@ -70,6 +70,8 @@ export interface AgyMcpLoadingOptions {
   warnBytes?: number;
   readyTimeoutMs?: number;
   readyPollMs?: number;
+  /** Called after the bounded wait when cached config servers still have no fresh tools/list schema. */
+  onReadyTimeout?: (details: { pending: readonly string[]; cachedPending: readonly string[] }) => void;
   /** For unit tests with fake adapters that do not execute a real `agy` binary. */
   forceWrap?: boolean;
 }
@@ -572,8 +574,12 @@ export function withAgyMcpLoading(
                 { timeoutMs: readyTimeoutMs, pollMs: readyPollMs, isAborted: () => stopped, baselineMtimes },
               );
               if (readyCheck.pending.length && !stopped) {
+                const cachedPending = readyCheck.pending.filter((name) => (cachedSizes.get(name)?.size ?? 0) > 0);
+                options.onReadyTimeout?.({ pending: readyCheck.pending, cachedPending });
                 ctx.log(
-                  `agy mcp_config ready timeout (${readyTimeoutMs}ms); continuing with pending server(s): ${readyCheck.pending.join(', ')}`,
+                  `agy mcp_config ready timeout (${readyTimeoutMs}ms); topic=${ctx.topicId}; `
+                  + `continuing with pending server(s): ${readyCheck.pending.join(', ')}`
+                  + (cachedPending.length ? `; cached pending: ${cachedPending.join(', ')}` : ''),
                 );
               }
 
