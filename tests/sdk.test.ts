@@ -275,7 +275,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     const a2a = host.runtime.get('a2a');
     a2a.hold(true);
     const exposed = new Map(entry.ops().ops.filter((op) => op.sdk).map((op) => [op.name, op]));
-    assert.equal(exposed.size, 28);
+    assert.equal(exposed.size, 29);
     const inProcess = sdk.createClient(entry);
     const overHttp = sdk.createClient({ url: host.url, headers: { 'x-client': 'sdk-test' } });
     for (const [mode, client] of [['in-process', inProcess], ['HTTP', overHttp]] as const) {
@@ -345,6 +345,8 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       await call('plans.set', { id: plan.id, state: 'done' });
       const closed = await call<{ id: string }[]>('plans.list', { topic: id, closed: true });
       assert.ok(closed.some((one) => one.id === plan.id));
+      const history = await call<{ items: { id: string }[]; total: number }>('plans.history', { topic: id });
+      assert.deepEqual([history.items.map((one) => one.id), history.total], [closed.map((one) => one.id), closed.length]);
       assert.deepEqual([...checked].sort(), [...exposed.keys()].sort());
     }
 
@@ -487,7 +489,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
     assert.match(await toolText(mcp, 'plan_list'), new RegExp(plan.id));
     assert.match(await toolText(mcp, 'plan_start', { id: plan.id, topic: topic.id }), /开始了/);
     assert.match(await toolText(mcp, 'plan_set', { id: plan.id, state: 'done' }), /现在是做完/);
-    const closed = await json<{ id: string; state: string }[]>('/api/plans?closed=true');
+    const closed = await json<{ id: string; state: string }[]>(`/api/plans?topic=${topic.id}&closed=true`);
     assert.deepEqual(closed.map(({ id, state }) => [id, state]), [[plan.id, 'done']]);
 
     const index = (await pdl())[plans.name];

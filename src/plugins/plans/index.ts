@@ -40,7 +40,7 @@ import {
 } from './progress.ts';
 import { migratePlansV2OnStart } from './migrate.ts';
 import { answeredBlockedWait, blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
-import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
+import { planMentions, planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
 import { PlanLedger, readBookFile } from './ledger.ts';
 import {
@@ -189,6 +189,10 @@ const planFields = {
     what: { type: 'string', enum: stepKinds },
   }, ['at', 'by', 'what'])),
   topicId: stringValue,
+  linked: {
+    ...array(object({ id: stringValue, title: stringValue, state: stringValue }, ['id', 'title', 'state'])),
+    description: '依赖事项和经过理由里提到的规划，现在的标题和状态',
+  },
   waiting: object({ on: stringValue, accept: { type: 'boolean' }, check: externalCheckOutputSchema, why: stringValue, since: numberValue, seq: numberValue, until: numberValue, where: stringValue }, ['why', 'since']),
   acceptance: acceptanceOutput, statement: stringValue,
   statementSource: sourceDocOutput,
@@ -208,6 +212,8 @@ const planFields = {
 } satisfies Record<string, Schema>;
 const requiredPlan = ['id', 'title', 'from', 'state', 'createdBy', 'trail', 'topicId', 'jump', 'prerequisites'] as const;
 const planOutput = object(planFields, requiredPlan);
+const lineageFields = ['id', 'title', 'state', 'topicId', 'at', 'prerequisites', 'from', 'messageSource', 'documentSource'] as const;
+const HISTORY_PAGE = 20, HISTORY_LIMIT = 100;
 
 const OPEN: Plan['state'][] = ['later', 'doing'];
 const link = (label: string, to: string) => `[${label.replace(/\[/g, '［').replace(/\]/g, '］').replace(/\s+/g, ' ')}](#${to})`;
@@ -1011,6 +1017,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return working?.deletedAt === null ? { kind: 'work', url: address.topic(working.id) } : { kind: 'home', url: address.topic(home.id) };
     };
     const noted = (plan: Plan) => plan.trail[0]!;
+    const closedAt = (plan: Plan) => (plan.trail.findLast((step) => step.what === plan.state) ?? plan.trail.at(-1)!).at;
     const summaryProgressSteps = new Set<Step['what']>(['noted', 'started', 'done', 'dropped', 'reopened']);
     const compactTrail = (trail: Step[], state: Plan['state']): Step[] => {
       if (trail.length <= 2) return trail;
@@ -1027,7 +1034,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return [...keep].sort((a, b) => a - b).map((i) => trail[i]!);
     };
     /** A plan as it is listed: with the topic it is kept in, its source in a few words, and how the topic that does it stands. */
-    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean }) => {
+    const viewOf = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean }) => {
       const summary = !!opts?.summary;
       const syncUnwatchedConsole = () => {
         const live = unwatchedConsoleVersion();
@@ -1278,7 +1285,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       };
       return buildView();
     };
-    type View = ReturnType<typeof view>;
+    /** Its view, with what the plans it mentions are called now: a page holds the open ones only, and names change. */
+    const view = (...args: Parameters<typeof viewOf>) => {
+      const shown = viewOf(...args);
+      const refs = new Set([shown.dependencies, ...shown.trail.map((step) => step.why)].flatMap((text) => text ? planMentions(text) : []));
+      const linked = [...refs].flatMap((id) => {
+        const plan = ledger.get(id)?.plan;
+        return plan ? [{ id, title: plan.title, state: plan.state }] : [];
+      });
+      return linked.length ? { ...shown, linked } : shown;
+    };
+    type View = ReturnType<typeof viewOf> & { linked?: { id: string; title: string; state: Plan['state'] }[] };
     const order = (a: Plan, b: Plan) => Number(!!b.pinned) - Number(!!a.pinned) || noted(a).at - noted(b).at;
 
     // What this plugin says itself is not a mention of the plans it names.
@@ -1760,10 +1777,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       viewer: string,
     ): View[] => {
       const closedOnly = state !== undefined && !OPEN.includes(state);
+      if (!topic && (closed || closedOnly)) throw new HttpError(400, '列出已了结的规划要带 topic；跨主题用 plans.history 分页读取');
       const useTracker = viewer === OWNER_ID && !!progressTracker;
       if (useTracker && !closedOnly) progressTracker!.flush();
-      const needClosed = !!closed || closedOnly;
-      const pool = topic ? ledger.forTopic(topic) : needClosed ? ledger.all() : ledger.openEntries();
+      const pool = topic ? ledger.forTopic(topic) : ledger.openEntries();
       const filtered = pool
         .filter(({ topic: home, plan }) => (!topic || home.id === topic || plan.at === topic)
           && (state ? plan.state === state : closed || OPEN.includes(plan.state)))
@@ -1785,26 +1802,25 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         read?.close();
       }
     };
+    /* The open plans only: what has been closed grows without end and is read a page at a time (plans.history). */
     const pushed = ctx.get('push').collection('plans', {
-      list: () => listPlans({ closed: true, summary: true }, OWNER_ID),
+      list: () => listPlans({ summary: true }, OWNER_ID),
       key: (item) => item.id,
     });
     syncPlans = () => pushed.sync();
     op({
       name: 'plans.list',
-      about: '列出规划的标题、状态、归属、出处和承接主题。不带参数只列未了结项。用 host_invoke 调 plans.get，传 id 可读单条详情。',
+      about: '列出规划的标题、状态、归属、出处和承接主题。不带参数只列未了结项，已了结的要带 topic，跨主题用 host_invoke 调 plans.history。用 host_invoke 调 plans.get，传 id 可读单条详情。',
       input: object({
         topic: { type: 'string', description: '只要这个主题提的和在这个主题里做的' },
-        state: { type: 'string', enum: Object.keys(LABEL), description: 'later 记着 / doing 在做 / done 做完 / dropped 不做了' },
-        closed: { type: 'boolean', description: 'true：做完的和不做了的也要' },
+        state: { type: 'string', enum: Object.keys(LABEL), description: 'later 记着 / doing 在做 / done 做完 / dropped 不做了，后两个要带 topic' },
+        closed: { type: 'boolean', description: 'true：做完的和不做了的也要，须带 topic' },
         summary: { type: 'boolean', description: 'true：仅返回看板摘要字段（精简经过、省去详细正文），展开或编辑时按单条接口读全文' },
       }),
       output: array(planOutput), sdk: true,
       http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans', eager: true },
       run(args: { topic?: string; state?: Plan['state']; closed?: boolean; summary?: boolean }, caller) {
-        const viewer = who(caller);
-        if (!args.topic && !args.state && args.closed && args.summary && viewer === OWNER_ID) return pushed.list();
-        return listPlans(args, viewer);
+        return listPlans(args, who(caller));
       },
       text(list: View[]) {
         const groups = new Map<string, View[]>();
@@ -1835,6 +1851,64 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           `「${pathText(topicId)}」（${topicId}）`,
           ...plans.map(describe),
         ].join('\n')).join('\n\n') || '（没有）';
+      },
+    });
+    op({
+      name: 'plans.history',
+      about: '分页列出已了结的规划（做完、不做了），最近了结的在前，每条是摘要，正文用 plans.get 读。total 是符合条件的总数，nextCursor 传给 before 续读下一页。',
+      input: object({
+        topic: { type: 'string', description: '只要这个主题提的和在这个主题里做的，省略时不限主题' },
+        lineage: { type: 'boolean', description: 'true：连同它的各级上级主题' },
+        state: { type: 'string', enum: ['done', 'dropped'], description: '只要做完的或不做了的' },
+        q: { type: 'string', description: '按标题、出处或主题路径查找' },
+        limit: { type: 'integer', minimum: 1, maximum: HISTORY_LIMIT, description: `每页条数，默认 ${HISTORY_PAGE}，上限 ${HISTORY_LIMIT}` },
+        before: { type: 'string', description: '上一页的 nextCursor' },
+      }),
+      output: object({ items: array(planOutput), total: numberValue, nextCursor: stringValue }, ['items', 'total']), sdk: true,
+      http: ['GET', '/api/plans/history'], agent: true,
+      run({ topic, lineage, state, q, limit = HISTORY_PAGE, before }: {
+        topic?: string; lineage?: boolean; state?: 'done' | 'dropped'; q?: string; limit?: number; before?: string;
+      }, caller) {
+        const viewer = who(caller);
+        const cursor = before === undefined ? undefined : /^(\d+)_(plan_\w+)$/.exec(before);
+        if (limit < 1 || limit > HISTORY_LIMIT) throw new HttpError(400, `每页条数须在 1 到 ${HISTORY_LIMIT} 之间`);
+        if (cursor === null) throw new HttpError(400, '续读位置 before 请原样填上一页的 nextCursor');
+        const places = topic === undefined ? undefined : new Set(lineage ? topics.path(topic).map(({ id }) => id) : [topic]);
+        const words = q?.trim().toLowerCase();
+        const row = (home: Topic, plan: Plan) => view(home, plan, undefined, viewer, { summary: true });
+        const found = ledger.all()
+          .filter(({ topic: home, plan }) => !OPEN.includes(plan.state) && (!state || plan.state === state)
+            && (!places || places.has(home.id) || (!!plan.at && places.has(plan.at)))
+            // What the source says is read as the reader may see it, and only when the plan's own words do not match.
+            && (!words || [() => plan.title, () => pathText(home.id), () => sourceText(row(home, plan))].some((text) => text().toLowerCase().includes(words))))
+          // The time it was closed does not change while it stays closed, so neither does the place a page ends at.
+          .map((entry) => ({ ...entry, at: closedAt(entry.plan) }))
+          .sort((a, b) => b.at - a.at || (a.plan.id < b.plan.id ? 1 : -1));
+        const from = cursor ? found.findIndex(({ at, plan }) => at < Number(cursor[1]) || (at === Number(cursor[1]) && plan.id < cursor[2]!)) : 0;
+        const page = from < 0 ? [] : found.slice(from, from + limit), last = page.at(-1);
+        return {
+          items: page.map(({ topic: home, plan }) => row(home, plan)),
+          total: found.length,
+          ...(last && from + limit < found.length ? { nextCursor: `${last.at}_${last.plan.id}` } : {}),
+        };
+      },
+    });
+    op({
+      name: 'plans.lineage',
+      about: '列出有前置关系的规划（含已了结的），每条只带标题、状态、主题、出处和前置编号，用来画谱系图。',
+      output: array(object(Object.fromEntries(lineageFields.map((key) => [key, planFields[key]])), ['id', 'title', 'state', 'topicId', 'prerequisites'])),
+      http: ['GET', '/api/plans/lineage'],
+      run(_args: unknown, caller) {
+        const viewer = who(caller), linked = new Set<string>();
+        for (const [id, plan] of ledger.planMap()) {
+          for (const ref of planRefs(plan.dependencies ?? '')) if (ledger.get(ref)) linked.add(id).add(ref);
+        }
+        return [...linked].flatMap((id) => {
+          const hit = ledger.get(id);
+          if (!hit) return [];
+          const shown = viewOf(hit.topic, hit.plan, undefined, viewer, { summary: true });
+          return [Object.fromEntries(lineageFields.flatMap((key) => shown[key] === undefined ? [] : [[key, shown[key]]]))];
+        });
       },
     });
     op({
