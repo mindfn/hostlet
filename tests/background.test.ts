@@ -1925,6 +1925,7 @@ test('instances.job_stop supports cross-topic owner approval standalone and in m
   assert.equal(afterCard1.outcome?.ok, true, afterCard1.outcome?.text);
 
   // 2) Multi-step option card combining channel.stop + instances.job_stop (the incident scenario) succeeds end-to-end.
+  t.config.set('settings', 'a2a.autoAllow', false);
   t.a2a.send({ topicId: remote.id, from: { kind: 'member', id: ann.id }, targets: [bob.id], content: '!ask' });
   await until(() => t.a2a.live(remote.id).some((turn) => turn.memberId === bob.id), 'bob live turn in remote topic');
   const liveTurn = t.a2a.live(remote.id).find((turn) => turn.memberId === bob.id)!;
@@ -1950,7 +1951,9 @@ test('instances.job_stop supports cross-topic owner approval standalone and in m
   assert.equal(multiAsked.isError, false, multiAsked.text);
   const cardId2 = /msg_\w+/.exec(multiAsked.text)![0];
   await answerCard(cardId2, { approved: true, picked: ['1'] });
-  await until(() => t.a2a.live(remote.id).length === 0 && !background.get(remoteWatch2), 'both channel.stop and cross-topic job_stop to complete');
+  // The stopped watch reports to bob, which may start another turn: only the turn named on the card has to be gone.
+  await until(() => t.a2a.turns(remote.id, { turnId: liveTurn.turnId })[0]?.status === 'canceled' && !background.get(remoteWatch2),
+    'both channel.stop and cross-topic job_stop to complete');
   const afterCard2 = t.messages.get(cardId2)!.parts[0] as { outcome?: { ok: boolean; text?: string } };
   assert.equal(afterCard2.outcome?.ok, true, afterCard2.outcome?.text);
 
