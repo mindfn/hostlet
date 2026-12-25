@@ -255,7 +255,12 @@ function hlSessModel(key) {
 }
 /* The combined projection for tests and tools: a session tab, or the legacy per-turn view. */
 VM.hlTraj = function () {
+  HL_RUN_VER.get('turns');
+  HL_RUN_VER.get('trace');
+  HL_CHAT.get('stream');
+  HL_CHAT.get('live');
   const k = HU.trajFocus || '';
+  if (k.indexOf('sess:') === 0) HL_RUN_VER.get('participants');
   return k.indexOf('sess:') === 0 ? hlSessModel(k) : hlTrajModel(k);
 };
 function hlSessionOfTurn(t, mid, turn) {

@@ -61,7 +61,7 @@ function hlTopicSetCapsRead(id) {
   return hlFetch('GET', '/api/topics/' + id + '/caps').then(function (caps) {
     const list = Array.isArray(caps) ? caps : [];
     if (HU.topicSet && HU.topicSet.id === id) HU.topicSet.caps = list;
-    if (HL.about && HL.about.id === id) HL.about.caps = list;
+    if (HL.about && HL.about.id === id) { HL.about.caps = list; HL_VER.touch('about'); }
     render(true);
     return list;
   }, hlFail);

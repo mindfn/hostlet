@@ -26,7 +26,7 @@ export default function (ui) {
   /* The page's list, as the host pushes it (one view): read when first shown, then kept in step. */
   const listView = ui.resource('skills', { scoped: true, key: function () { return 'view'; }, read: function () { return ui.request('GET', '/api/skills').then(function (r) { return [r]; }); } });
   listView.hold(function () { return !!ui.shown?.('skills'); });
-  listView.on(function (items) { if (items[0]) { state.data = items[0]; ui.render(); } });
+  listView.on(function (items) { if (items[0]) { state.data = items[0]; ui.render('page'); } });
   function readSkills() { return listView.load(''); }
   function skillSource(skill) {
     if (skill.layer === 'plugin') return t('skillPlugin', skill.plugin);
@@ -62,11 +62,11 @@ export default function (ui) {
     const name = d.k.slice(2);
     state.sel = d.k;
     history.replaceState(null, '', '#skills/' + encodeURIComponent(name));
-    ui.render();
+    ui.render('page');
     if (state.texts[name]) { d.after?.(); return; }
     ui.request('GET', '/api/skills/' + encodeURIComponent(name)).then(function (s) {
       state.texts[name] = s.text;
-      ui.render();
+      ui.render('page');
       if (ui.shown?.('skills') && state.sel === d.k) d.after?.();
     }, ui.fail);
   }
@@ -127,7 +127,7 @@ export default function (ui) {
         field.buttonLabel = t('skillChangeFile');
         field.foot = picked.path || picked.file.name || picked.url;
         form.error = '';
-        ui.render();
+        ui.render([]);
       }, ui.fail);
     },
     hlSkillInstall() {
@@ -160,7 +160,7 @@ export default function (ui) {
     }
   };
   const inputs = {
-    hlSkillQ(e) { state.q = e.target.value; ui.render(); }
+    hlSkillQ(e) { state.q = e.target.value; ui.render('page'); }
   };
 
   return {

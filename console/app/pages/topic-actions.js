@@ -78,7 +78,7 @@ A.hlSubNew = function (d) {
   HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = '';
   HU.newParent = id; HU.newFrom = null;
   hlTopicFolds()[hlTopicKey(id)] = true; hlTopicFoldsSave();
-  go('chat', {}); render(true); focusField(HL_COMPOSE_INPUT);
+  go('chat', { keep: true }); render(true); focusField(HL_COMPOSE_INPUT);
 };
 /* A floor that grew into work of its own becomes a subtopic of this topic, started the same way: say what it is. */
 A.hlPromote = function (d) {
@@ -98,6 +98,7 @@ A.hlMove = function () {
 VM.hlMove = function () {
   const t = HL.topic, p = HLP.move;
   if (!p || t?.id !== p.topic) return { rows: [] };
+  HL_CHAT.get('stream');
   const ids = new Set(p.ids), selected = t.messages.filter((m) => ids.has(m.id));
   const latest = new Map(), count = new Map();
   t.messages.forEach(function (x) {
@@ -110,6 +111,7 @@ VM.hlMove = function () {
     return !x.thread && x.seq != null && !ids.has(x.id) && selected.some((m) => m.thread !== x.id);
   }).sort(function (a, b) { return latest.get(b.id) - latest.get(a.id); });
   const rows = heads.map(function (x) {
+    HL_STREAM_ROW.get(x.id);
     const replies = count.get(x.id);
     return { id: x.id, title: hlLine(x.gist || x.content, 60) || tc('hl.common.system'),
       sub: [who(hlFrom(x.from), 'text'), hlMsgTime(x.createdAt), replies ? tc('hl.move.replies', replies) : ''].filter(Boolean).join(' · ') };
@@ -162,7 +164,7 @@ A.hlDelete = function (d) {
       if (HL_TOPIC_OPEN || HL.topic || (S.thread && S.thread !== open)) return;
       const next = data.pages[0].items[0];
       if (next) { hlNavRemember([...data.ancestors, next]); return A.hlTopic({ id: next.topic.id }); }
-      go('chat', {});
+      go('chat', { keep: true });
     });
   }).catch(hlFail);
 };

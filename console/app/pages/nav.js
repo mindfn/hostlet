@@ -55,11 +55,14 @@ function hlRevealTopic(id) {
 function hlTopicFiltering() { return !!HU.topicQ.trim(); }
 function hlCurrentNavTopic() { return S.route === 'chat' && HL.topic ? hlTopic(HL.topic.id) : null; }
 VM.hlNavTop = function () {
-  return { q: HU.topicQ, filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
+  const rawTopic = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
+  const hasNavTopic = !!(S.route === 'chat' && rawTopic && HL.topics.has(rawTopic.id));
+  if (typeof HL_CHAT !== 'undefined') HL_CHAT.get('hasNavTopic');
+  return { q: HU.topicQ, filtering: hlTopicFiltering(), locateDisabled: !hasNavTopic };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
 /* Only the desktop column has a collapse preference. The drawer lives in S.navOpen. */
-function hlNavCanHide() { return !DRAWER_MEDIA.matches && (S.route === 'chat' || S.route === 'home'); }
+function hlNavCanHide() { return !VIEWPORT.drawer && (S.route === 'chat' || S.route === 'home'); }
 function hlDrawerLayoutChanged() {
   if (!DRAWER_MEDIA.matches) S.navOpen = false;
   const visit = hlPanelVisit;
@@ -76,6 +79,7 @@ function hlNavHidden() {
   if (!hlNavCanHide()) return false;
   if (HU.navCollapsed === true) return true;
   if (HU.navCollapsed === false) return false;
+  HL_NAV_VER.get('meta');
   return HL_NAV.total <= 1 && !HL_NAV.archiveCount && !HL.trash.length;
 }
 function hlNavCollapseOnce() {
@@ -243,11 +247,15 @@ function hlNavTreeBranch(parentKey) {
   return { items: pdlKeyedList(keys, function (id) { return hlNavTreeRow(parentKey, id); }) };
 }
 VM.hlNav = function () {
-  const filtering = hlTopicFiltering(), page = HL_NAV.pages.get('');
-  const showTree = !filtering && !!(HL_NAV.archiveCount || page?.next || page?.failed ||
-    page?.ids.some(hlTopic) || hlNavSelectedExtras().has(''));
+  const filtering = hlTopicFiltering();
+  const rootPage = HL_NAV.pages.get('');
+  const showTree = !filtering && !!(HL_NAV.archiveCount || rootPage?.next || rootPage?.failed ||
+    rootPage?.ids.some(function (id) { return HL.topics.has(id); }) || HL_NAV_EXTRAS.has(''));
+  HL_NAV_VER.get('showTree');
+  if (filtering) HL_NAV_VER.get('search');
   const search = HL_NAV.search;
   const items = filtering && search?.key === hlNavSearchKey() ? search.ids.map(hlTopic).filter(Boolean).map(function (t) { return hlNavTopicRow(t, false); }) : [];
+  HL_NAV_VER.get('meta');
   return { filtering: filtering, hits: items.length ? [{ key: 'hits', title: '', items: items }] : [],
     searchLoading: filtering && !!search?.loading, searchMore: filtering && !!search?.next,
     noHits: filtering && !!search && !search.loading && !search.failed && !items.length, tree: hlNavTreeBranch,

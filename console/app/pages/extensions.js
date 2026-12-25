@@ -302,6 +302,7 @@ function hlPluginJobItems() {
 function hlPluginJobAccepted(job) {
   HL_PLUGIN_JOBS.live.add(job.id);   /* Started here: shown even when it ended before the reply came back. */
   if (!(HLP.pluginJobs || []).some(function (one) { return one.id === job.id; })) HLP.pluginJobs = [job].concat(HLP.pluginJobs || []);
+  else HLP_VER.touch('pluginJobs');
   render(true);
 }
 function hlInstallNpm(name) {
@@ -315,14 +316,17 @@ function hlInstallNpm(name) {
 }
 A.hlPluginJobOpen = function (d) {
   HL_PLUGIN_JOBS.dismissed.add(d.id);
+  HLP_VER.touch('pluginJobs');
   return A.hlExtPick({ k: 'p:' + d.name });
 };
 A.hlPluginJobReplace = function (d) {
   HL_PLUGIN_JOBS.dismissed.add(d.id);
+  HLP_VER.touch('pluginJobs');
   return hlFetch('POST', '/api/plugins/install', { source: { kind: 'npm', package: d.package }, replace: true }).then(hlPluginJobAccepted, hlFail);
 };
 A.hlPluginJobDismiss = function (d) {
   HL_PLUGIN_JOBS.dismissed.add(d.id);
+  HLP_VER.touch('pluginJobs');
   render(true);
 };
 A.hlCatalogInstall = function (d) {

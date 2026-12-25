@@ -101,15 +101,26 @@ function pdlItem(id, slot) {
   return acts.length ? '<div class="nav-row" data-entry="' + id + '" data-from="' + slot + '">' + html + acts.map(function (a) { return ITEM_ACTIONS[a] ? ITEM_ACTIONS[a](id) : ''; }).join('') + '</div>' : html;
 }
 function pdlSlot(slot, p) {
-  const list = pdlNodeHidden(slot) ? [] : pdlKids(slot);
-  /* 分组标题：编辑布局时可以拖动调整分组顺序（标题带着它下面的入口一起走）、可以改名 */
-  const head = function (id) {
-    const ed = S.editLayout;
-    const label = pdlHeadLabel(id);
-    const edit = ed && typeof inlineEditReg === 'function' ? inlineEditReg({ key: 'navHead:' + id, value: label, act: 'rename', args: { entity: 'navHead', id: id }, label: tc('pdlDoc.renameTitle') }) : null;
-    return lrSection(label, ed ? btn(tc('common.rename'), { sm: true, iconOnly: true, icon: 'pen', act: 'rename', cls: 'pdl-head-act', data: argAttrs({ entity: 'navHead', id: id }) }) : '', { v: 'nav', edit: edit, attrs: ' data-head="' + h(id) + '" data-from="' + slot + '"' + (ed ? ' data-edit="head"' : '') });
+  const draw = function () {
+    const list = pdlNodeHidden(slot) ? [] : pdlKids(slot);
+    /* 分组标题：编辑布局时可以拖动调整分组顺序（标题带着它下面的入口一起走）、可以改名 */
+    const head = function (id) {
+      const ed = S.editLayout;
+      const label = pdlHeadLabel(id);
+      const edit = ed && typeof inlineEditReg === 'function' ? inlineEditReg({ key: 'navHead:' + id, value: label, act: 'rename', args: { entity: 'navHead', id: id }, label: tc('pdlDoc.renameTitle') }) : null;
+      return lrSection(label, ed ? btn(tc('common.rename'), { sm: true, iconOnly: true, icon: 'pen', act: 'rename', cls: 'pdl-head-act', data: argAttrs({ entity: 'navHead', id: id }) }) : '', { v: 'nav', edit: edit, attrs: ' data-head="' + h(id) + '" data-from="' + slot + '"' + (ed ? ' data-edit="head"' : '') });
+    };
+    return '<div class="pdl-slot" data-slot="' + slot + '">' + list.map(function (id) { return id[0] === '#' ? head(id) : pdlItem(id, slot); }).join('') + '</div>';
   };
-  return '<div class="pdl-slot" data-slot="' + slot + '">' + list.map(function (id) { return id[0] === '#' ? head(id) : pdlItem(id, slot); }).join('') + '</div>';
+  if (typeof ctLeaf !== 'function') return draw();
+  const base = 'slot:' + slot + '@' + (PV.region || '') + ':' + (PV.tabKey || '');
+  let key = base;
+  if (typeof CT_SEEN !== 'undefined' && CT_SEEN) {
+    let n = 1;
+    while (CT_SEEN.has(key)) key = base + '~' + (++n);
+  }
+  if (CT_UP.some(function (u) { return u === base || u.indexOf(base + '~') === 0; })) return draw();
+  return ctLeaf(key, '', draw, true);
 }
 /* 页面插槽里的元素（输入框工具、消息操作……）：一个图标按钮（组件库的 btn）。和状态的绑定都写在入口的声明里（不读应用的状态、不认动作名）：
    open.args 里的 @字段 取这一处的上下文（视图模型给的 ctx）；pressed = { when: '@字段', title, icon }：条件成立时按下（aria-pressed），名字 / 图标换成它的；
@@ -248,7 +259,7 @@ function rtPanes(r) {
   const pane = function (k) { const sk = navTabKey(r, k), s = navStack(sk), top = s[s.length - 1]; return '<div class="panel-body scroll" data-layer="' + top.id + '" data-lc="' + h(sk) + '"' + ctGridAttr(r) + '>' + navWith(sk, top, function () { return rtBody(r, k, function () { return k === home ? rtHomeRecent(r) + b.view(k) : b.view(k); }); }) + '</div>'; };
   rtSeen(r, cur);
   const vis = ENGINE_PARTS.tabVisible(r), slots = [];
-  rtKeys(r).forEach(function (k) { const s = NAV.st[navTabKey(r, k)]; if (s) s.forEach(function (l, i) { if (i < s.length - 1 || vis.indexOf(k) < 0) slots.push(l); }); });
+  rtKeys(r).forEach(function (k) { const s = navStGet(navTabKey(r, k)); if (s) s.forEach(function (l, i) { if (i < s.length - 1 || vis.indexOf(k) < 0) slots.push(l); }); });
   const rest = projSlots(slots).map(projTag).join('');
   if (!pair) return pane(cur) + rest;
   const framed = function (k, other) {

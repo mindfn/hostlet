@@ -334,6 +334,7 @@ function hlChatFindCancel() {
   clearTimeout(HL_CHAT_FIND.timer);
   HL_CHAT_FIND.controller.abort();
   HL_CHAT_FIND = null;
+  HL_CHAT.touch('find');
 }
 function hlChatFindCurrent(job) { return HL_CHAT_FIND === job && job.key === hlChatFindKey(); }
 async function hlChatFindRead(job) {
@@ -345,6 +346,7 @@ async function hlChatFindRead(job) {
   }
   job.loading = true;
   job.failed = false;
+  HL_CHAT.touch('find');
   try {
     const page = await hlFetch('GET', '/api/messages/search?' + query, undefined, job.controller.signal);
     if (!hlChatFindCurrent(job)) return;
@@ -355,6 +357,7 @@ async function hlChatFindRead(job) {
     job.failed = true;
   }
   job.loading = false;
+  HL_CHAT.touch('find');
   render(true);
 }
 onRender(function () {
@@ -366,6 +369,7 @@ onRender(function () {
   const pattern = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu') : undefined;
   const job = HL_CHAT_FIND = { key: key, pattern: pattern, controller: new AbortController(), hits: [], settled: new Map(),
     loading: true, more: false, failed: false };
+  HL_CHAT.touch('find');
   job.timer = setTimeout(function () { hlChatFindRead(job); }, 160);
 });
 /* Live replies acquire their history position at message.appended. Keep the hit even if the search page was read before that. */
@@ -373,9 +377,10 @@ function hlChatFindSettled(m) {
   const job = HL_CHAT_FIND;
   if (hlChatSearchScope() !== 'topic' || !job || !hlChatFindCurrent(job)) return;
   const hit = hlChatFindLocalHit(m.topicId, m, job.pattern);
-  if (hit) job.settled.set(hit.id, hit);
+  if (hit) { job.settled.set(hit.id, hit); HL_CHAT.touch('find'); }
 }
 function hlChatFindModel() {
+  HL_CHAT.get('find');
   const key = hlChatFindKey();
   if (!key) return null;
   const job = HL_CHAT_FIND?.key === key ? HL_CHAT_FIND : null;
@@ -392,7 +397,10 @@ function hlChatFindModel() {
     return b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
   });
   /* Hits from subtopics or other topics may not be in the navigation cache yet; hlTopicRef fetches them and repaints. */
-  const hits = ordered.filter(function (hit) { return !HL_DELETED.has(hit.id) && hlTopicRef(hit.topicId); });
+  const hits = ordered.filter(function (hit) {
+    HL_DELETED_VER.get(hit.id);
+    return !HL_DELETED.has(hit.id) && hlTopicRef(hit.topicId);
+  });
   return { hits: hits, loading: !job || job.loading, more: job?.more, failed: job?.failed };
 }
 function hlLiveMessage(turn) {
@@ -435,17 +443,18 @@ VM.hlTopicShell = function () {
     archived: archived,
     archivePath: archived ? hlTopicPath(t.id).map(function (x) { return x.title; }).join(' › ') : '',
     mainIsConversation: main === HL_CONVERSATION.id,
-    panelClosed: !!t && !S.panel,
+    panelClosed: !!t && !navTabOpen('panel'),
   };
 };
 VM.hlTopicHead = function () {
+  HL_CHAT.get('head');
   const t = HL.topic, topic = t && hlTopic(t.id);
   const navHidden = hlNavHidden();
-  if (!topic) return { navHidden: navHidden, showHeader: navHidden || DRAWER_MEDIA.matches };
+  if (!topic) return { navHidden: navHidden, showHeader: navHidden || VIEWPORT.drawer };
   const tabs = hlMainState(t.id), archived = topic.archivedAt != null;
   const hasLocalMain = hlMainHasLocalOverride(t.id), hasCustomView = !!topic.view?.main;
   return {
-    navHidden: navHidden, showHeader: true, hasTopic: true, panelClosed: !S.panel,
+    navHidden: navHidden, showHeader: true, hasTopic: true, panelClosed: !navTabOpen('panel'),
     id: topic.id, title: topic.title, titleEditKey: 'topic-head:' + topic.id, archived: archived, canArchive: topic.archivedAt === null,
     pinned: topic.pinned, pinLabel: topic.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'),
     searchOpen: S.chatSearchOpen, hasChildren: hlNavChild(topic.id),
@@ -462,6 +471,7 @@ VM.hlTopicHead = function () {
   };
 };
 VM.hlStream = function () {
+  HL_CHAT.get('stream');
   const t = HL.topic, topic = t && hlTopic(t.id);
   const greet = (function () { const h = new Date().getHours(); return tc(h < 5 ? 'hl.chat.greetLate' : h < 11 ? 'hl.chat.greetMorning' : h < 13 ? 'hl.chat.greetNoon' : h < 18 ? 'hl.chat.greetAfternoon' : 'hl.chat.greetEvening', HL.owner.name || tc('hl.common.you')); })();
   const available = hlRecipients(t?.id);
@@ -493,6 +503,9 @@ VM.hlStream = function () {
 };
 VM.hlSearch = function () {
   if (!S.chatSearchOpen || S.route !== 'chat' || !HL.topic) return null;
+  HL_RUN_VER.get('participants');
+  HL_CHAT.get('live');
+  HL_CHAT.get('find');
   const t = HL.topic;
   const members = [
     { id: HL_CHAT_TO_ME, label: tc('hl.chat.mentionsToMe'), icon: 'at', sub: tc('hl.chat.mentionsToMeSub') },
@@ -526,6 +539,7 @@ function hlComposerFloor(t, at) {
   return { thread: at.thread, mid: at.mid || at.thread, count: count, head: head ? hlLine(head.gist || head.content, 18) : tc('hl.chat.newsDeletedFloor') };
 }
 VM.hlComposer = function () {
+  HL_CHAT.get('composer');
   const t = HL.topic, topic = t && hlTopic(t.id);
   const name = function (id) { return hlIdentity(id)?.name || id; };
   if (!t || !topic) {
@@ -581,7 +595,7 @@ function hlNewsItems(t) {
     };
   });
 }
-A.hlNewsDismiss = function (d) { if (d && d.k) { HU.newsDismissed.add(d.k); render(true); } };
+A.hlNewsDismiss = function (d) { if (d && d.k) { HU.newsDismissed.add(d.k); HL_ATTENTION_VER.touch('dismiss'); render(true); } };
 PAGES.chat = function () { return pdlView('page.topic'); };
 PAGES.home = function () { return pdlView('page.topic'); };
 
@@ -610,7 +624,7 @@ A.hlTopic = function (d) {
       if (hlTopicLocateFollow() && from !== d.id && navInteraction === HL_NAV_INTERACTION && !hlTopicFiltering()) {
         hlQueueTopicLocate(d.id, 'follow');
       }
-      go('chat', { p: d.id, after: show });
+      go('chat', { p: d.id, keep: true, after: show });
       return;
     }
     // Staying in this topic skips both the navigation reset and the new workbench visit.
@@ -640,6 +654,7 @@ function hlEarlier(t = HL.topic) {
     t.before = hlPageCursor(page, view) ?? before;
     t.more = page.length >= 50;
     hlStreamMarkDirty();
+    if (typeof HL_RUN_VER !== 'undefined') HL_RUN_VER.touch('trace');
     return t.more;
   }).finally(function () {
     if (t.earlierPromise === req) {

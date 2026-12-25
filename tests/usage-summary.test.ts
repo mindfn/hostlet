@@ -343,7 +343,7 @@ test('the usage panel reads again when its question changes, not when another to
   test.after(() => stop.abort());
   let shown: { topicId: string; tab: string; key: string } | null = null;
   const view = usageView({
-    key: (name: string) => name, vm: () => shown, signal: stop.signal, render() {}, lang: () => 'en', t: (name: string) => name,
+    key: (name: string) => name, vm: () => shown, shown: () => Boolean(shown), signal: stop.signal, render() {}, lang: () => 'en', t: (name: string) => name,
     identity: () => undefined, topicById: () => undefined,
     search: { value: (key: string) => filters[key] ??= { conds: [], q: '' }, clear: (key: string) => { filters[key] = { conds: [], q: '' }; }, pick() {} },
     request: (_method: string, path: string) => {

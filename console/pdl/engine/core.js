@@ -59,12 +59,23 @@ const store = {
 /* 读取记录（按数据 / 状态局部更新，见 frame.js 的 ctLeaf）：正在画的容器各有一个集合，画的时候读到的来源记进去。
    界面状态（S、应用的 CS）套一层只记读取的代理：画的时候读到的顶层键记成 ~S.键 / ~CS.键（读出来的仍是原对象，身份不变）；
    声明式的 set / toggle / pick 按路径知道改了哪个顶层键，只重画读过它的容器 */
-const READ_SCOPES = [], TRACKED = new Map();
+const READ_SCOPES = [], TRACKED = new Map(), TRACKED_PROXY = new WeakSet();
 let READ_OWN = null;   /* 正在画的那一块自己读的（不含它里面的子视图、单元交上来的）：数据只碰到某个子视图自己读的东西时，只重画它（frame.js renderLocal） */
 function pdlTrack(o, name) {
   if (TRACKED.has(o)) return TRACKED.get(o).proxy;
-  const proxy = new Proxy(o, { get: function (t, k) { if (READ_SCOPES.length && typeof k === 'string') { for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add('~' + name + '.' + k); if (READ_OWN) READ_OWN.add('~' + name + '.' + k); } return t[k]; } });
+  const proxy = new Proxy(o, {
+    get: function (t, k) {
+      const v = t[k];
+      if (TRACKED_PROXY.has(v)) return v;
+      if (READ_SCOPES.length && typeof k === 'string') {
+        for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add('~' + name + '.' + k);
+        if (READ_OWN) READ_OWN.add('~' + name + '.' + k);
+      }
+      return v;
+    }
+  });
   TRACKED.set(o, { proxy: proxy, name: name });
+  TRACKED_PROXY.add(proxy);
   return proxy;
 }
 /* 键级响应式状态（O(1) 变更通知，不走 stateSnap 整对象 JSON.stringify）：
@@ -125,9 +136,9 @@ function keyedChanged() {
   return out;
 }
 /* 懒求值键集合：视图模型签名只含键序列与结构签名。普通数组操作仍读取行内容。
-   不变式：readItem 只能读受追踪来源（pdlKeyed / pdlReads / pdlTrack）。 */
+   不变式：readItem 只能读受追踪来源（pdlKeyed / pdlTrack）。 */
 const PDL_KEYED_LISTS = new WeakMap();
-let VM_KEYS_ONLY = false;
+let PDL_KEYS_ONLY = false;
 function pdlKeyedList(keys, readItem, opts) {
   const ks = keys.map(String), sig = opts?.sig;
   const signature = { __pdlKeys: ks, __sig: sig };
@@ -139,7 +150,7 @@ function pdlKeyedList(keys, readItem, opts) {
   };
   const list = new Proxy(ks.slice(), {
     get: function (t, prop, recv) {
-      if (prop === 'toJSON' && VM_KEYS_ONLY) return toJSON;
+      if (prop === 'toJSON' && PDL_KEYS_ONLY) return toJSON;
       const idx = indexOfProp(prop);
       if (idx >= 0) return readItem(ks[idx]);
       return Reflect.get(t, prop, recv);
@@ -154,17 +165,6 @@ function pdlKeyedList(keys, readItem, opts) {
   return list;
 }
 function pdlKeyedListInfo(list) { return PDL_KEYED_LISTS.get(list); }
-/* 应用登记给界面读的数据函数（视图模型、身份、计数、条件……）：画的时候的每一次调用连同参数和结果记在正在画的那一块名下，
-   下次渲染开头照原样重算、比出变没变（frame.js vmSeen / vmChanged）；不在画的时候调用不记。
-   同一个名字是同一个登记点：声明它的一层给默认值，别的层按名字取到同一个再登记（引擎不认名字里有什么） */
-const PDL_READS = {};
-function pdlReads(kind, o) {
-  if (PDL_READS[kind]) return Object.assign(PDL_READS[kind], o);
-  const raw = {}, now = function (k) { return function () { return raw[k]; }; };   /* 重算时用现在登记的那个函数（换掉了就是新的） */
-  const p = new Proxy({}, { set: function (t, k, fn) { raw[k] = fn; t[k] = typeof fn !== 'function' ? fn : function () { const args = Array.prototype.slice.call(arguments); while (args.length && args[args.length - 1] === undefined) args.pop(); if (!READ_SCOPES.length) return fn.apply(this, args); const got = new Set(); READ_SCOPES.push(got); let v; try { v = fn.apply(this, args); } finally { READ_SCOPES.pop(); } vmSeen(kind + ':' + String(k), now(k), args, v, got); return v; }; return true; } });   /* 画的时候：连同这次调用读到的数据来源一起记下 */
-  Object.keys(o || {}).forEach(function (k) { p[k] = o[k]; });
-  return PDL_READS[kind] = p;
-}
 const S = pdlTrack({
   /* 路由、参数、空间、弹窗栈都由投影的运行时状态推出（proj.js 的 S.route / S.param / S.space / S.popOrder）；应用自己的字段由应用登记（app/state.js） */
   menu: null, dialog: null, toast: null,
@@ -194,7 +194,7 @@ const MENU_FNS = {};
 /* 单选组（radio 动作）：功能模块登记自己的分组 RADIO_GROUPS[组] = function (值)，和 MENU_FNS 一样 */
 const RADIO_GROUPS = {};
 /* 入口的计数徽标：入口声明 badge: 名字，功能模块登记 BADGES[名字]() 返回数（和 WHEN 一样，引擎不认入口 id） */
-const BADGES = pdlReads('badge');
+const BADGES = {};
 const CHANGES = {};
 const FORMS = {};
 /* 区域可以替换的外壳部分：NAV_OVERRIDE[space]() 返回整个二级列表 HTML；KEY_FNS 里的函数返回 true 表示已处理按键 */
@@ -206,6 +206,32 @@ const POPUPS = {};
 const POP_HOLD = {};
 /* A view and its tabs use the same identity and placement. The theme chooses where to show them. */
 const VIEW_ENTRIES = new Map(), WS_GROUPS = [];
+const VIEW_ENTRIES_VER = pdlKeyed('viewEntries');
+(function () {
+  const rawSet = VIEW_ENTRIES.set.bind(VIEW_ENTRIES);
+  const rawDelete = VIEW_ENTRIES.delete.bind(VIEW_ENTRIES);
+  const rawClear = VIEW_ENTRIES.clear.bind(VIEW_ENTRIES);
+  VIEW_ENTRIES.set = function (k, v) {
+    const prev = VIEW_ENTRIES.get(k);
+    const out = rawSet(k, v);
+    VIEW_ENTRIES_VER.touch(k);
+    if (prev?.entry || v?.entry) VIEW_ENTRIES_VER.touchStruct();
+    return out;
+  };
+  VIEW_ENTRIES.delete = function (k) {
+    const prev = VIEW_ENTRIES.get(k);
+    if (!rawDelete(k)) return false;
+    VIEW_ENTRIES_VER.touch(k);
+    if (prev?.entry) VIEW_ENTRIES_VER.touchStruct();
+    return true;
+  };
+  VIEW_ENTRIES.clear = function () {
+    if (!VIEW_ENTRIES.size) return;
+    rawClear();
+    VIEW_ENTRIES_VER.touchAll();
+    VIEW_ENTRIES_VER.touchStruct();
+  };
+})();
 function viewPlacesOf(spec) {
   return Array.isArray(spec?.places) && spec.places.length ? spec.places : ['panel'];
 }
@@ -980,8 +1006,8 @@ function openPageRoute(route, a, t, o) {
     if (o.after) o.after();
   };
   if (o.exit) { navOpen({ f: route, a: a, into: o.into, exit: o.exit, after: after }, t); return; }
-  if (!sp && (!address || cur === navStack(c)[0]) && navRouteOf(cur) === route && (cur.a.p == null ? null : String(cur.a.p)) === (param == null ? null : String(param))) {   /* 已经在这儿：重画，回到顶 */
-    navReset(); navHash(); render(false); document.querySelectorAll('.main, .main-col').forEach(function (el) { el.scrollTop = 0; }); after(); return;
+  if (!sp && (!address || cur === navStack(c)[0]) && navRouteOf(cur) === route && (cur.a.p == null ? null : String(cur.a.p)) === (param == null ? null : String(param))) {   /* 已经在这儿：重画，回到顶（keep 表示同路由切内容，保留局部更新与滚动） */
+    navReset(); navHash(); render(!!o.keep); if (!o.keep) document.querySelectorAll('.main, .main-col').forEach(function (el) { el.scrollTop = 0; }); after(); return;
   }
   if (address) { navSwitchC(c, route, a, { address: true, space: sp, after: after }); return; }
   navReset();

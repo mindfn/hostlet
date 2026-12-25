@@ -30,6 +30,7 @@ function cardForm(mid, rev, item) {
 
 export default function (ui) {
   let pendingCards = [];
+  let cardsSource = null;
   const drafts = Object.create(null);
   const busy = Object.create(null);
   const follow = Object.create(null);
@@ -275,12 +276,22 @@ export default function (ui) {
       }
     }
     const changed = JSON.stringify(pendingCards) !== JSON.stringify(incoming);
+    const affected = changed ? pendingCards.concat(incoming) : [];
     pendingCards = incoming;
     for (const m of pendingCards) {
       const c = cardOf(m);
       if (c) maxRev.set(cardKey(m.id, c.ask), Math.max(maxRev.get(cardKey(m.id, c.ask)) ?? -1, c.rev));
     }
-    if (changed) ui.drawSoon();
+    if (changed) {
+      const touched = new Set();
+      for (const m of affected) {
+        if (!m?.topicId || touched.has(m.id)) continue;
+        touched.add(m.id);
+        ui.touchMessage(m.topicId, m.id, false);
+      }
+      cardsSource?.touch({ attention: true });
+      ui.drawSoon([]);
+    }
   }
 
   function hydratePendingCards(list) {
@@ -296,7 +307,10 @@ export default function (ui) {
       projectCard(m, c);
       changed = true;
     }
-    if (changed) ui.drawSoon();
+    if (changed) {
+      cardsSource?.touch({ attention: true });
+      ui.drawSoon([]);
+    }
   }
 
   function projectCard(m, c) {
@@ -315,7 +329,7 @@ export default function (ui) {
       delete drafts[key];
       delete busy[key];
     }
-    if (m.topicId) ui.touchMessage(m.topicId, m.id);
+    if (m.topicId) ui.touchMessage(m.topicId, m.id, false);
   }
 
   /* Both the POST and the final update must arrive on this page. Either can arrive first. */
@@ -340,7 +354,8 @@ export default function (ui) {
         maxRev.set(key, ask.rev);
         projectCard(m, ask);
       });
-      ui.drawSoon();
+      cardsSource?.touch({ attention: true });
+      ui.drawSoon([]);
       return true;
     }
     const c = cardOf(m);
@@ -356,7 +371,8 @@ export default function (ui) {
     }
     projectCard(m, c);
     checkFollow(m.id, c.outcome);
-    ui.drawSoon();
+    cardsSource?.touch({ attention: true });
+    ui.drawSoon([]);
     return true;
   }
 
@@ -368,20 +384,23 @@ export default function (ui) {
     if (open) follow[mid] = { open, at: location.hash };
     const topicId = findMsg(mid)?.topicId || ui.topic()?.id || '';
     busy[key] = true;
-    if (topicId) ui.touchMessage(topicId, mid);
-    ui.render();
+    if (topicId) ui.touchMessage(topicId, mid, false);
+    cardsSource?.touch({ attention: false });
+    ui.render([]);
     return ui.request('POST', '/api/cards/' + mid + '/answer', Object.assign({ rev: c.rev, ask: c.ask }, answer)).then((now) => {
       const entry = follow[mid];
       if (entry) entry.accepted = true;
       if (c.ask === undefined) putCard(now, true);
       checkFollow(mid);
-      ui.render();
+      cardsSource?.touch({ attention: false });
+      ui.render([]);
     }, (error) => {
       delete follow[mid];
       delete busy[key];
-      if (topicId) ui.touchMessage(topicId, mid);
+      if (topicId) ui.touchMessage(topicId, mid, false);
+      cardsSource?.touch({ attention: false });
       ui.fail(error);
-      ui.render();
+      ui.render([]);
     });
   }
 
@@ -403,10 +422,13 @@ export default function (ui) {
       if (k === mid || k.startsWith(prefix)) maxRev.delete(k);
     }
     ui.config.resetPrefix('card-input:' + mid + ':');
-    if (changed) ui.drawSoon();
+    if (changed) {
+      cardsSource?.touch({ attention: true });
+      ui.drawSoon([]);
+    }
   }
 
-  ui.registerInboxSource({
+  cardsSource = ui.registerInboxSource({
     id: 'cards',
     title: function () { return ui.t('inboxTitle'); },
     order: 10,
@@ -552,8 +574,9 @@ export default function (ui) {
         } else {
           choice.picked = selected ? [] : [v];
         }
-        if (msg?.topicId) ui.touchMessage(msg.topicId, card);
-        ui.render();
+        if (msg?.topicId) ui.touchMessage(msg.topicId, card, false);
+        cardsSource?.touch({ attention: false });
+        ui.render([]);
       },
       send({ card }, triggerEl) {
         const source = cardOf(findMsg(card));

@@ -26,7 +26,7 @@ export default function (ui) {
   /* The page's list, as the host pushes it (one view): read when first shown, then kept in step. */
   const listView = ui.resource('mcp', { scoped: true, key: function () { return 'view'; }, read: function () { return ui.request('GET', '/api/mcp').then(function (r) { return [r]; }); } });
   listView.hold(function () { return !!ui.shown?.('mcp'); });
-  listView.on(function (items) { if (items[0]) { state.data = items[0]; ui.render(); } });
+  listView.on(function (items) { if (items[0]) { state.data = items[0]; ui.render('page'); } });
   function readMcp() { return listView.load(''); }
   function schemaType(p) {
     if (!p || typeof p !== 'object') return 'any';
@@ -104,7 +104,7 @@ export default function (ui) {
   function pick(d) {
     state.sel = d.k;
     history.replaceState(null, '', '#mcp/' + encodeURIComponent(d.k.slice(2)));
-    ui.render();
+    ui.render('page');
     d.after?.();
   }
 
@@ -134,8 +134,8 @@ export default function (ui) {
         } });
     },
     hlMcpProbe(d) {
-      state.probing = d.name; ui.render();
-      ui.request('POST', '/api/mcp/' + encodeURIComponent(d.name) + '/probe').then(function (r) { ui.toast(t('probeOk', r.tools.length)); }, ui.fail).then(function () { state.probing = ''; ui.render(); });   /* the tools found come back pushed */
+      state.probing = d.name; ui.render('page');
+      ui.request('POST', '/api/mcp/' + encodeURIComponent(d.name) + '/probe').then(function (r) { ui.toast(t('probeOk', r.tools.length)); }, ui.fail).then(function () { state.probing = ''; ui.render('page'); });   /* the tools found come back pushed */
     },
     hlMcpTool(d) {
       const m = state.data || { host: [], external: [] }, isHost = d.k && d.k.indexOf('h:') === 0, serverName = (d.k || '').slice(2);
@@ -163,7 +163,7 @@ export default function (ui) {
     }
   };
   const inputs = {
-    hlMcpQ(e) { state.q = e.target.value; ui.render(); }
+    hlMcpQ(e) { state.q = e.target.value; ui.render('page'); }
   };
 
   return {

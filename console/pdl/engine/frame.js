@@ -667,6 +667,15 @@ function patchSegs(live, next) {
   });
 }
 /* 记下整棵树里每个段的签名（整页重建之后用） */
+function segInvalidate(el) {
+  if (!el || !SHELL.el) return;
+  for (let cur = el; cur && cur !== SHELL.el; cur = cur.parentElement) {
+    if (!cur.parentElement || cur.parentElement.firstChild?.nodeType !== 8) continue;
+    for (let prev = cur.previousSibling; prev; prev = prev.previousSibling) {
+      if (prev.nodeType === 8 && prev.data.indexOf(PK) === 0) { SEG.delete(prev); break; }
+    }
+  }
+}
 function recordSegs(node) {
   if (!node) return;
   if (node.nodeType === 1) {
@@ -705,10 +714,10 @@ function mountShell(cls, style, key, pieces, ov) {
 /* 容器拼接处的标记（组件库拼身体的几个孩子时用） */
 function ctKid(k) { return '<!--' + PK + k.key + '-->' + projTag(k); }
 
-/* 变了什么由渲染自己比出来：谁改的都一样（宿主、数据推送、动作、计时器），调用方只说“画”，不报改了什么。
-   - 界面状态（pdlTrack 登记的 S、CS、NAV……）：上一次渲染时的样子，顶层键 → 值，值是对象时连同它的内容（改到多深都算）；
-   - 视图模型：每一块画的时候读到的视图模型（vmRead）记下名字、参数、上下文和值；渲染开头按原来的上下文重算一遍，和上次的值比。
-   读过变了的东西的块重画，其余交回上一次的一块；第一次渲染（还没有记录）全部画 */
+/* 变了什么由显式依赖驱动：
+   - 界面状态（pdlTrack 登记的 S、CS、NAV……）：上一次渲染时的快照，顶层键 → 值，值是对象时连同它的内容；
+   - 业务与插件数据（pdlKeyed）：读时登记单键/结构 token，写时 O(1) 标脏（KEYED_DIRTY）。
+   读过变了的键的块或行重画，其余交回上一次的一块；第一次渲染（还没有记录）全部画 */
 let STATE_SNAP = null, STATE_READS = new Set();
 function stateSnap(keys) {
   const snap = new Map();
@@ -728,36 +737,11 @@ function stateChanged(before, after) {
   before.forEach(function (_, k) { if (!after.has(k)) out.push('~' + k); });
   return out;
 }
-/* 读到的应用数据（pdlReads 登记的函数）：键（~vm:类:名字|参数）→ { fn 取现在登记的函数, args, ctx 画它时的上下文, json 值, src 它读到的数据来源 } */
-const VM_SEEN = new Map();
-function vmJson(v) {
-  const previous = VM_KEYS_ONLY;
-  VM_KEYS_ONLY = true;
+function pdlJson(v) {
+  const previous = PDL_KEYS_ONLY;
+  PDL_KEYS_ONLY = true;
   try { return JSON.stringify(v); } catch (e) { return null; }   /* 比不了的值（循环引用）：每次都算变了 */
-  finally { VM_KEYS_ONLY = previous; }
-}
-let VM_REDO = false;   /* 正在重算：里面套着调的别的数据函数不更新记录（不然轮到比它时已经是新值） */
-function vmSeen(name, fn, args, v, got) {
-  if (!READ_SCOPES.length || VM_REDO) return;
-  const k = '~vm:' + name + (args.length ? '|' + vmJson(args) : '');   /* ~ 开头：界面这边的读取，不是要向宿主要的数据来源 */
-  readNote(k);
-  const src = new Set(); got.forEach(function (r) { if (r[0] !== '~') src.add(r); });
-  VM_SEEN.set(k, { fn: fn, at: fn(), args: args, ctx: { tab: PV.tabKey, region: PV.region, nav: NAV_CTX }, json: vmJson(v), src: src });
-}
-function vmChanged() {
-  const out = [], tab = PV.tabKey, region = PV.region, nav = NAV_CTX, scope = new Set(), own = READ_OWN;
-  READ_SCOPES.push(scope); READ_OWN = null; VM_REDO = true;   /* 重算不算哪一块读的 */
-  try {
-    VM_SEEN.forEach(function (e, k) {
-      PV.tabKey = e.ctx.tab; PV.region = e.ctx.region; NAV_CTX = e.ctx.nav;
-      const f = e.fn(); if (f !== e.at) { out.push(k); return; }   /* 函数换掉了（重新登记）：算变了 */
-      const got = new Set(); READ_SCOPES.push(got);
-      let v = null; try { v = typeof f === 'function' ? f.apply(null, e.args) : null; } catch (err) { v = null; } finally { READ_SCOPES.pop(); }
-      const j = vmJson(v), more = Array.from(got).some(function (r) { return r[0] !== '~' && !e.src.has(r); });   /* 要读的数据来源多了（读回来的数据带出新的依赖）：重画一次，画的时候登记 */
-      if (j === null || j !== e.json || more) out.push(k);
-    });
-  } finally { READ_SCOPES.pop(); READ_OWN = own; VM_REDO = false; PV.tabKey = tab; PV.region = region; NAV_CTX = nav; }
-  return out;
+  finally { PDL_KEYS_ONLY = previous; }
 }
 /* Reconcile subscriptions from their living owners. A child update can stop reading a key
    while its ancestors keep the same DOM and HTML; their cached transitive reads are not owners. */
@@ -770,7 +754,6 @@ function renderAfter(keep) {
   Object.values(POP_READS).forEach(function (p) { add(p.own); });
   if (typeof unitsLiveReads === 'function') unitsLiveReads(add);
   STATE_READS = live;
-  VM_SEEN.forEach(function (_, k) { if (!live.has(k)) VM_SEEN.delete(k); });
   if (READ_SINK) {
     READ_SINK.clear();
     live.forEach(function (r) { if (r[0] !== '~') Set.prototype.add.call(READ_SINK, r); });
@@ -871,14 +854,13 @@ function render(keep, skipTransition) {
 function renderView(keep) {
   RENDER_BEFORE.forEach(function (f) { f(keep); });   /* 画之前的钩子先跑：宿主在这里开这一轮的读取集合，重算视图模型时读到的数据来源也登记得上 */
   const kd = typeof keyedChanged === 'function' ? keyedChanged() : [];
-  RENDER_CHANGED = STATE_SNAP ? stateChanged(STATE_SNAP, stateSnap(STATE_READS)).concat(kd, vmChanged()) : null;
+  RENDER_CHANGED = STATE_SNAP ? stateChanged(STATE_SNAP, stateSnap(STATE_READS)).concat(kd) : null;
   if (!RENDER_CHANGED || !renderLocal(keep, RENDER_CHANGED)) renderAll(keep);
 }
 /* 定义变了：下一次用新一代定义重画。仍保留行的键，让分批绘制知道哪些行已经在页面上；重画后回收消失的容器。 */
 let RENDER_GEN = 0;   /* 第几代定义：组件自己留的画法（列表单元）按它作废 */
 function renderForget() {
   Object.keys(CT_PIECE).forEach(function (k) { delete CT_PIECE[k]; });
-  VM_SEEN.clear();
   STATE_SNAP = null;
   STATE_READS.clear();
   SHELL_OWN = null;
@@ -1036,14 +1018,69 @@ function keptStub(k, html) {
   return m[0].replace(/^<\w+/, '$& data-kept="' + h(k) + '"') + '></' + m[1] + '>';
 }
 const KEPT_RE = /<(\w+) data-kept="([^"]*)"[^>]*><\/\1>/g;
-function keptExpand(html) { return html.indexOf(' data-kept="') < 0 ? html : html.replace(KEPT_RE, function (m, tag, k) { return keptExpand(KEPT_HTML[k.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&')]); }); }
+function keptKeyDecode(k) { return k.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
+function keptMaterialize(k) {
+  const p = CT_PIECE[k];
+  if (!p || !p.stale) return KEPT_HTML[k];
+  const prevChanged = RENDER_CHANGED, nested = !!CT_SEEN;
+  p.sig = null;
+  p.stale = false;
+  RENDER_CHANGED = null;
+  if (!nested) ctBegin();
+  try {
+    const res = withRenderContext(p.ctx, function () {
+      return ctLeaf(k, p.input, p.draw, p.localRoot);
+    });
+    const html = typeof res === 'string' ? res : (res && res.html) || '';
+    const full = keptExpand(html);
+    const next = CT_PIECE[k];
+    if (next && next.up.length) piecesStale(next.up, next.reads);
+    KEPT_HTML[k] = full;
+    return full;
+  } finally {
+    if (!nested) ctEnd(new Set([k]));
+    RENDER_CHANGED = prevChanged;
+  }
+}
+function keptExpand(html) { return html.indexOf(' data-kept="') < 0 ? html : html.replace(KEPT_RE, function (m, tag, k) { const key = keptKeyDecode(k); return keptExpand(CT_PIECE[key]?.stale ? keptMaterialize(key) : KEPT_HTML[key]); }); }
+function keptExpandTrack(html) {
+  if (typeof html !== 'string' || html.indexOf(' data-kept="') < 0) return { html: html, stale: false };
+  let stale = false;
+  const expand = function (s) {
+    return s.indexOf(' data-kept="') < 0 ? s : s.replace(KEPT_RE, function (m, tag, k) {
+      const key = keptKeyDecode(k);
+      if (CT_PIECE[key]?.stale) stale = true;
+      return expand(KEPT_HTML[key]);
+    });
+  };
+  return { html: expand(html), stale: stale };
+}
 function keptFill() {
   document.querySelectorAll('[data-kept]').forEach(function (n) {
-    const t = document.createElement('template'); t.innerHTML = KEPT_HTML[n.dataset.kept];
-    const r = t.content.firstElementChild; Array.prototype.forEach.call(n.attributes, function (a) { if (a.name !== 'data-kept') r.setAttribute(a.name, a.value); });   /* 壳上后来加的（容器键、所属的层）照抄 */
+    const k = n.dataset.kept, wasStale = !!(CT_PIECE[k] && CT_PIECE[k].stale);
+    const t = document.createElement('template'); t.innerHTML = wasStale ? keptMaterialize(k) : KEPT_HTML[k];
+    const r = t.content.firstElementChild;
+    if (r) {
+      if (wasStale) {
+        ['data-c', 'data-layer', 'hidden'].forEach(function (name) {
+          if (n.hasAttribute(name) && !r.hasAttribute(name)) r.setAttribute(name, n.getAttribute(name));
+        });
+      } else {
+        Array.prototype.forEach.call(n.attributes, function (a) { if (a.name !== 'data-kept') r.setAttribute(a.name, a.value); });   /* 壳上后来加的（容器键、所属的层）照抄 */
+      }
+    }
     n.replaceWith(t.content);
   });
   KEPT_HTML = {};
+}
+/* 局部/行级就地重画后，外层缓存的 HTML 过期，同时必须继承子块新读到的依赖，避免后续整页重画误判留壳 */
+function piecesStale(up, reads) {
+  up.forEach(function (u) {
+    const p = CT_PIECE[u];
+    if (!p) return;
+    p.stale = true;
+    reads.forEach(function (r) { p.reads.add(r); });
+  });
 }
 /* A retained child contributes to its ancestors' redraw checks and keeps its own subscription. */
 function readsReplay(reads) {
@@ -1071,12 +1108,13 @@ function ctLeaf(k, sig, draw, localRoot) {
   if (CT_SEEN) CT_SEEN.add(k);
   const was = CT_PIECE[k];
   const back = JSON.stringify([BACK.page, BACK.detail, BACK.placed]);   /* 外层交下来的返回也是这一块的输入：标题行可能取走了它 */
-  if (RENDER_CHANGED && was && was.sig === sig && was.back === back && !readsHit(was.reads, RENDER_CHANGED)) {   /* RENDER_CHANGED 为空数组时什么都不用重画 */
+  const canStub = !!was && (typeof was.piece !== 'string' || !!(localRoot || /^<div class="vw-view/.test(was.piece)));
+  if (RENDER_CHANGED && was && was.sig === sig && was.back === back && (!was.stale || canStub) && !readsHit(was.reads, RENDER_CHANGED)) {   /* RENDER_CHANGED 为空数组时什么都不用重画 */
     if (CT_CACHED) CT_CACHED.add(k);
     readsReplay(was.reads);
     was.took.forEach(function (r) { BACK[r] = null; });   /* 上次画的时候取走了外层的返回：这次照样取走，外层不再另画一个 */
     if (was.focus) PROJ_FOCUS = true;
-    return typeof was.piece === 'string' ? (localRoot || /^<div class="vw-view/.test(was.piece) ? keptStub(k, was.piece) : was.piece) : Object.assign({}, was.piece, { html: keptStub(k, was.piece.html) });   /* 只交一个壳：比对时原来那棵整个留着（patchEl） */
+    return typeof was.piece === 'string' ? (canStub ? keptStub(k, was.piece) : was.piece) : Object.assign({}, was.piece, { html: keptStub(k, was.piece.html) });   /* 只交一个壳：比对时原来那棵整个留着（patchEl） */
   }
   const reads = new Set(), own = new Set(), own0 = READ_OWN, focus0 = PROJ_FOCUS, ctx = captureRenderContext();
   READ_SCOPES.push(reads); READ_OWN = own; CT_UP.push(k);
@@ -1102,11 +1140,12 @@ function ctLeaf(k, sig, draw, localRoot) {
   const focus = PROJ_FOCUS; PROJ_FOCUS = focus0 || focus;
   reads.forEach(function (r) { for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add(r); });
   const took = ['page', 'detail'].filter(function (r) { return ctx.back[r] && !BACK[r]; });
-  const full = typeof x === 'string' ? keptExpand(x) : x && Object.assign({}, x, { html: keptExpand(x.html) });   /* 记下的是完整的一块：里面没重画的子块交的是壳，换回它们的内容（下次整块交回时不缺） */
-  CT_PIECE[k] = x != null ? { sig: LEAF_DIRTY.delete(k) ? null : sig, input: sig, back: back, took: took, reads: reads, own: own, up: ctx.up, pop: POP_CUR, ctx: ctx, draw: draw, focus: focus, piece: full, localRoot: localRoot } : null;
+  const exp = typeof x === 'string' ? keptExpandTrack(x) : x ? keptExpandTrack(x.html) : { html: '', stale: false };
+  const full = typeof x === 'string' ? exp.html : x && Object.assign({}, x, { html: exp.html });   /* 记下的是完整的一块：里面没重画的子块交的是壳，换回它们的内容（下次整块交回时不缺） */
+  CT_PIECE[k] = x != null ? { sig: LEAF_DIRTY.delete(k) ? null : sig, input: sig, back: back, took: took, reads: reads, own: own, up: ctx.up, pop: POP_CUR, ctx: ctx, draw: draw, focus: focus, piece: full, localRoot: localRoot, stale: exp.stale } : null;
   /* 画出来是空的也照样记下（读过什么）：之后数据让它有了内容，命中它的那次变化才不会落空——页面上没有它的节点，局部重画就退回整页这一遍 */
   /* 重画出来和上一次一模一样（按时间重算了、显示没变）：当作没变，原来的节点整个留着——不比对，本地展开、滚动这类运行时的状态不受影响 */
-  if (RENDER_CHANGED && was && typeof x === 'string' && tickless(full) === tickless(was.piece) && (localRoot || /^<div class="vw-view/.test(full))) return keptStub(k, full);
+  if (RENDER_CHANGED && was && !was.stale && !exp.stale && typeof x === 'string' && tickless(full) === tickless(was.piece) && (localRoot || /^<div class="vw-view/.test(full))) return keptStub(k, full);
   return x;
 }
 /* 只重画子视图（数据推送的快路）：变了的来源只碰到页面上某几个子视图自己读的东西（外壳、容器、弹窗自己都没读）时，
@@ -1166,7 +1205,7 @@ function renderLocal(keep, changed) {
     } finally { ctEnd(new Set(targets.map(function (t) { return t.k; }))); }
   }
   targets.forEach(function (t) {
-    t.same = !!(CT_PIECE[t.k] && tickless(CT_PIECE[t.k].piece) === tickless(t.p.piece));
+    t.same = !t.p.stale && !!(CT_PIECE[t.k] && tickless(CT_PIECE[t.k].piece) === tickless(t.p.piece));
     if (!t.same) t.leaf = projLeafOf(t.k, t.p.up);
   });
   if (targets.some(function (t) {
@@ -1193,13 +1232,14 @@ function renderLocal(keep, changed) {
     if (el.querySelectorAll) el.querySelectorAll('.scroll').forEach(function (sc) { touchedScrolls.add(sc); });
   };
   targets.forEach(function (t) {
-    t.p.up.forEach(function (u) { if (CT_PIECE[u]) CT_PIECE[u].sig = null; });
+    const next = CT_PIECE[t.k];
+    if (next) piecesStale(t.p.up, next.reads);
     if (t.same) return;   /* 只有会走的字不同（节拍自己更新它）：和上一次一样，节点不碰 */
     const parent = t.el.parentElement;
     const n = t.tpl.content.firstElementChild;
     if (n) projAttrsKeep(t.el, n, t.leaf);
-    if (!n || !patchEl(t.el, n)) { t.el.replaceWith(t.tpl.content); noteScrolls(parent); }
-    else noteScrolls(t.el);
+    if (!n || !patchEl(t.el, n)) { t.el.replaceWith(t.tpl.content); segInvalidate(parent); noteScrolls(parent); }
+    else { segInvalidate(t.el); noteScrolls(t.el); }
   });
   rows.forEach(function (p) { noteScrolls(p.el); });
   renderRows(rows);
@@ -1234,7 +1274,7 @@ function projPieces(k) {
     if (n.flat || k === pdlTree().key) { kids.forEach(function (x) { x.layer = (x.layer ? x.layer + ' ' : '') + s[0].id; }); return kids; }
     return [ENGINE_PARTS.ctBox(k, n, kids, s[0].id)];
   }
-  const s = NAV.st[k], top = s && s[s.length - 1];
+  const s = navStGet(k), top = s && s[s.length - 1];
   if (top && top.f !== '@' && !(n.pages || n.space || n.tabs)) {   /* 没有子容器的容器也有自己的叠：开着东西就画打开的那一层；有角色的容器（页面、空间、标签）的叠由它自己的组件画 */
     CT_SHOWN[k] = true;
     return [ENGINE_PARTS.ctBox(k, n, [ctLeaf('cover:' + k, top.id + '|' + top.f, function () { return projCover(k, top); })], null)];
@@ -1312,7 +1352,7 @@ function navVisible() {
   };
   walk(pdlTree().key); return out;
 }
-function navLive() { const ids = {}; Object.keys(NAV.st).forEach(function (c) { NAV.st[c].forEach(function (l) { ids[l.id] = l; }); }); Object.keys(NAV.kept).forEach(function (c) { navKeptLayers(c).forEach(function (l) { ids[l.id] = l; }); }); return ids; }   /* 留着的兄弟（切走的栈）也活着 */
+function navLive() { const ids = {}; Object.keys(NAV_RAW.st).forEach(function (c) { NAV_RAW.st[c].forEach(function (l) { ids[l.id] = l; }); }); Object.keys(NAV_RAW.kept).forEach(function (c) { (NAV_RAW.kept[c] || []).forEach(function (x) { x.st.forEach(function (l) { ids[l.id] = l; }); }); }); return ids; }   /* 留着的兄弟（切走的栈）也活着 */
 /* 一层里的滚动区按键认（id + 类名 + 同键的第几个），不按下标：重画以后多一个少一个滚动区（折叠、代码块）不会对错位置 */
 function layerScrollKeys(el) { const n = {}; return Array.prototype.map.call(el.querySelectorAll('.scroll'), function (x) { const b = (x.id || x.dataset.covid || '') + '|' + x.className.split(' ')[0]; n[b] = (n[b] || 0) + 1; return [x, b + ':' + n[b]]; }); }
 function layerScrollOf(x) { return x.classList?.contains('stick-end') && (ANCHOR.get(x)?.bottom || scrollAtBottom(x)) ? { bottom: true } : x.scrollTop; }

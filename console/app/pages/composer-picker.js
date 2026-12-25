@@ -32,6 +32,9 @@ function hlRecipients(tid) {
   return HL.members.filter(hlWorksHere(tid)).filter(function (m) { return m.canReceive; });
 }
 function hlMentionAllMembers(topic, available) {
+  HL_RUN_VER.get('participants');
+  HL_CHAT.get('stream');
+  HL_CHAT.get('live');
   const seen = new Set(), participants = new Set();
   topic.messages.forEach(function (m) {
     if (m.from.kind === 'member') seen.add(m.from.id);
@@ -243,9 +246,10 @@ function hlDraftUpsertLocal(topicId, text, revision, replyTo, quote, refs) {
   const hasContent = Boolean(String(text || '').trim() || list.length);
   const idx = HL.drafts.findIndex(function (d) { return typeof d !== 'string' && d.topicId === topicId; });
   if (idx >= 0 && HL.drafts[idx].revision > revision) return;
-  if (!hasContent) { if (idx >= 0) HL.drafts.splice(idx, 1); return; }
+  if (!hasContent) { if (idx >= 0) { HL.drafts.splice(idx, 1); HL_VER.touch('drafts'); } return; }
   const entry = { topicId: topicId, replyTo: rid, quote: qid, refs: list, revision: revision, text: text, updatedAt: Date.now() };
   if (idx >= 0) HL.drafts[idx] = entry; else HL.drafts.unshift(entry);
+  HL_VER.touch('drafts');
   return entry;
 }
 function hlCancelDraftSave(topicId) {

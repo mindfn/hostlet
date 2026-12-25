@@ -3,6 +3,7 @@ export default function (ui) {
   const t = ui.t;
   const FILES_VIEW_ID = 'files', PREVIEW_VIEW_ID = 'preview';
   const PREVIEW_CHANNEL = 'hostlet-frame/v1';
+  const fileVer = ui.keyed('file'), previewVer = ui.keyed('preview');
 
   /* ── Works overview ── */
   /* The overview of the topic shown, as the host pushes it per topic (what it holds and what its ancestors and the
@@ -13,7 +14,7 @@ export default function (ui) {
     read: function (id) { return ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/works'); },
   });
   overview.hold(function (id) { return id === ui.topic()?.id && ui.shown('overview'); });
-  overview.on(function (_items, _change, id) { if (id === ui.topic()?.id) ui.render(); });
+  overview.on(function (_items, _change, id) { if (id === ui.topic()?.id) ui.render('hlWorksOverview'); });
   function overviewItems(id) {
     if (!id) return null;
     const items = overview.list(id);
@@ -314,7 +315,7 @@ export default function (ui) {
     if (id !== filesState.topic) return;
     filesState.roots = list.slice();
     if (Array.isArray(filesState.dirs[''])) filesState.dirs[''] = rootRows(list);
-    ui.render();
+    ui.render('hlFiles');
   });
   function rootRows(list) { return list.map(function (r) { return { ...r, path: r.root + ':', fullPath: r.dir, dir: true }; }); }
   function folderScope(id, dir) {
@@ -352,7 +353,7 @@ export default function (ui) {
       const was = before.find(function (e) { return e.path === entry.path; });
       if (was && filesState.files[entry.path] && JSON.stringify(was.capabilities) !== JSON.stringify(entry.capabilities)) fileRead(entry.path, true);
     }
-    ui.render();
+    ui.render('hlFiles');
   });
   function folderRows(dir, list) {
     const { root } = parseKey(dir);
@@ -394,7 +395,7 @@ export default function (ui) {
       filesState.problem = '';
       const loaded = ui.tree.loaded('hl-files');
       if (loaded) loaded[dir] = true;
-      ui.render();
+      ui.render('hlFiles');
     }, function (e) {
       if (!isCurrent()) return;
       delete dirReads[dir];
@@ -402,7 +403,7 @@ export default function (ui) {
       if (!dir) filesState.problem = String(e.message || e);
       else if (quiet) { const folds = ui.tree.folds('hl-files'); if (folds) delete folds[dir]; }
       else ui.fail(e);
-      ui.render();
+      ui.render('hlFiles');
     });
   }
 
@@ -457,7 +458,8 @@ export default function (ui) {
       .then(function (f) {
         if (filesState.files !== files || filesState.fileVer[p] !== ver) return;
         files[p] = f;
-        ui.render();
+        fileVer.touch(p);
+        ui.render([]);
         return f;
       });
     files[p] = { ...(cached || { loading: true }), reading };
@@ -472,6 +474,7 @@ export default function (ui) {
 
   function fileModel(p, topic, canGoBack = false, slot) {
     if (!p || topic !== ensureTopic()?.id) return null;
+    fileVer.get(p);
     fileRead(p, false);
     const f = filesState.files[p], path = f.path || parseKey(p).path, mode = filesState.mode[p] || 'render';
     const html = f.renderer === 'html', frameKey = fileFrameKey(p, topic);
@@ -620,7 +623,7 @@ export default function (ui) {
       showOn(side, p, follow && pick ? back.concat(pick) : follow ? back : []);
     }
     filesState.filesCleared = false;
-    ui.render();
+    ui.render('hlFiles');
   }
 
   let fileOpenTurn = 0;
@@ -632,6 +635,7 @@ export default function (ui) {
     cancelPreviewLocation();
     if (here) {
       delete filesState.locations[p];
+      fileVer.touch(p);
       pickFile(p, false);
       return;
     }
@@ -641,6 +645,7 @@ export default function (ui) {
     if (rendered) filesState.mode[p] = 'render';
     if (initialUrl) filesState.locations[p] = initialUrl;
     else delete filesState.locations[p];
+    fileVer.touch(p);
     if (ui.viewOpen(FILES_VIEW_ID)) pickFile(p, true);
     else ui.panel.openTab(fileKey(p));
     return file;
@@ -652,14 +657,14 @@ export default function (ui) {
     if (at < 0) return;
     stopLink();
     showOn(side, back[at], back.slice(0, at));
-    ui.render();
+    ui.render('hlFiles');
   };
   actions.hlFileCompareClose = function (d) {
     fileOpenTurn++;
     if (d.side === 'left') setFilesPick('');
     else closeCompare();
     settleSides();
-    ui.render();
+    ui.render('hlFiles');
   };
   /* Two viewers of the same kind link what both declare. Linking starts by itself once both pages are ready,
      from where both actually are, asked fresh from each viewer. A side the user unlinked stays unlinked
@@ -702,14 +707,14 @@ export default function (ui) {
         filesState.linkMuted = { frame: frames[1], resource: filesState.files[filesState.compare].resource };
         linkControl('right', { muted: true });
       }
-      ui.render();
+      ui.render('hlFiles');
     });
   }
   actions.hlFileLink = function () {
     filesState.linkDeclined = !!filesState.link;
     if (!filesState.link) return startLink();
     stopLink();
-    ui.render();
+    ui.render('hlFiles');
   };
   /* Beside the file being read, or the one just closed when Files is too narrow to show the tree beside it. */
   function openCompare(p) {
@@ -718,7 +723,7 @@ export default function (ui) {
     /* Already on the right beside the same left: nothing changes, so a link stays. */
     if (left === filesState.filesPick && sameOriginal(filesState.compare, p)) {
       filesState.side = 'right';
-      ui.render();
+      ui.render('hlFiles');
       return;
     }
     fileOpenTurn++;
@@ -727,7 +732,7 @@ export default function (ui) {
     if (left !== filesState.filesPick) showOn('left', left, []);
     showOn('right', p, []);
     fileRead(p, false);
-    ui.render();
+    ui.render('hlFiles');
   }
 
   /* Which side is in use: the side of the element or frame just used, or of the viewer that sent a link. */
@@ -784,11 +789,11 @@ export default function (ui) {
     }
     if (data.event === 'ready') {
       filesState.linkReady[side] = { frame: fileFrameKey(slotOf(side).pick, filesState.topic), viewer: data.viewer };
-      if (filesState.compare) ui.render();
+      if (filesState.compare) ui.render('hlFiles');
     }
     if (!filesState.link) return;
     /* A reloaded viewer is a new page: it no longer follows, and is no longer muted. */
-    if (data.viewer !== filesState.linkViewers[side]) { stopLink(); ui.render(); return; }
+    if (data.viewer !== filesState.linkViewers[side]) { stopLink(); ui.render('hlFiles'); return; }
     const other = side === 'left' ? 'right' : 'left', sign = side === 'left' ? 1 : -1, offset = filesState.linkOffset;
     const signed = { time: sign * offset.time, scroll: sign * offset.scroll, page: sign * offset.page };
     for (const aspect of linkAspects()) {
@@ -805,9 +810,9 @@ export default function (ui) {
     closeCompare();
     setFilesPick('');
     filesState.filesCleared = true;
-    ui.render();
+    ui.render('hlFiles');
   };
-  actions.hlFileMode = function (d) { cancelPreviewLocation(); filesState.mode[d.p] = d.v; ui.render(); };
+  actions.hlFileMode = function (d) { cancelPreviewLocation(); filesState.mode[d.p] = d.v; fileVer.touch(d.p); ui.render([]); };
   actions.hlFileReload = function (d) { fileRead(d.p, true); };
   actions.hlFileReveal = function (d) {
     const current = ui.topic();
@@ -915,6 +920,8 @@ export default function (ui) {
       if (next && filesState.mode[key]) filesState.mode[next] = filesState.mode[key];
       delete filesState.mode[key];
       delete filesState.locations[key];
+      fileVer.touch(key);
+      if (next) fileVer.touch(next);
     }
     filesState.filesBack = filesState.filesBack.map((key) => relocate(key) ?? key).filter(Boolean);
     filesState.compareBack = filesState.compareBack.map((key) => relocate(key) ?? key).filter(Boolean);
@@ -943,8 +950,8 @@ export default function (ui) {
       ui.deleteView(tab);
     }
     ui.panel.setOpen(panelOpen);
-    if (change.kind === 'moved' || change.kind === 'deleted') ui.render();
-    else ui.drawSoon();
+    if (change.kind === 'moved' || change.kind === 'deleted') ui.render('hlFiles');
+    else ui.drawSoon('hlFiles');
     return true;
   }
 
@@ -991,6 +998,7 @@ export default function (ui) {
 
   models.hlPreview = function (key = PREVIEW_VIEW_ID) {
     ensureTopic();
+    previewVer.get(key);
     const tab = previewTab(key);
     if (!tab) return null;
     const page = tab.addresses[tab.at], frameKey = previewFrameKey(key, tab);
@@ -1026,7 +1034,8 @@ export default function (ui) {
       tab.at++;
     }
     tab.version++;
-    if (ui.viewOpen(key)) ui.render();
+    previewVer.touch(key);
+    if (ui.viewOpen(key)) ui.render([]);
     else ui.panel.openTab(key, { from: null });
     return previewFrameKey(key, tab);
   }
@@ -1056,9 +1065,10 @@ export default function (ui) {
     if (!tab.addresses[next]) return;
     tab.at = next;
     tab.version++;
-    ui.render();
+    previewVer.touch(d.key);
+    ui.render([]);
   };
-  actions.hlPreviewReload = function (d) { previewTab(d.key).version++; ui.render(); };
+  actions.hlPreviewReload = function (d) { previewTab(d.key).version++; previewVer.touch(d.key); ui.render([]); };
   actions.hlPreviewExternal = function (d) {
     const tab = previewTab(d.key);
     return ui.openUrl(new URL(tab.addresses[tab.at].src, location.origin).href);
@@ -1155,13 +1165,13 @@ export default function (ui) {
     const id = ui.topic()?.id;
     if (!id) return;
     ensureTopic();
-    fetchRoots(id).then(function () { ui.render(); }, function () {});
+    fetchRoots(id).then(function () { ui.render('hlFiles'); }, function () {});
   }
 
   ui.onTopicChange(function (nextId) {
     if (nextId) {
       ensureTopic();
-      fetchRoots(nextId).then(function () { ui.render(); }, function () {});
+      fetchRoots(nextId).then(function () { ui.render('hlFiles'); }, function () {});
     } else {
       resetTopic(null);
     }

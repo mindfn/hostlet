@@ -1,6 +1,51 @@
 /* Data layer: reads over fetch, pushes over server-sent events. Everything the pages show is in HL. */
 'use strict';
-const HL = { topics: new Map(), trash: [], members: [], adapters: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, drafts: [], topic: null, ready: false };
+const HL_VER = pdlKeyed('hl');
+const HL_TOPIC_VER = pdlKeyed('hlTopic');
+const HL_CHAT = pdlKeyed('hlChat');
+const HL_LIVE = pdlKeyed('hlLive');
+const HL_RUN_VER = pdlKeyed('hlRun');
+const HL_DELETED_VER = pdlKeyed('hlDeleted');
+const HL_ATTENTION_VER = pdlKeyed('hlAttention');
+const HL_TOPIC_LOCAL_VER = pdlKeyed('hlTopicLocal');
+function hlReactiveObj(target, ver, specs) {
+  Object.keys(specs).forEach(function (prop) {
+    const cfg = specs[prop], key = cfg.key || prop, store = cfg.ver || ver;
+    let val = cfg.init;
+    Object.defineProperty(target, prop, {
+      enumerable: true,
+      configurable: true,
+      get: function () { store.get(key); return val; },
+      set: function (next) {
+        if (Object.is(val, next)) return;
+        val = next;
+        store.touch(key);
+      },
+    });
+  });
+  return target;
+}
+let HL_TOPIC_RAW = null;
+const HL = hlReactiveObj({ topics: new Map() }, HL_VER, {
+  trash: { init: [] },
+  members: { init: [] },
+  adapters: { init: [] },
+  owner: { init: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true } },
+  drafts: { init: [] },
+  about: { init: null },
+  ready: { init: false },
+});
+Object.defineProperty(HL, 'topic', {
+  enumerable: true,
+  configurable: true,
+  get: function () { HL_CHAT.get('topic'); return HL_TOPIC_RAW; },
+  set: function (next) {
+    if (Object.is(HL_TOPIC_RAW, next)) return;
+    HL_TOPIC_RAW = next;
+    HL_CHAT.touch('topic');
+  },
+});
+function hlTopicRaw() { return HL_TOPIC_RAW; }
 /* What is open on screen (popups): kept where the engine watches, so opening and closing draws only what changed. */
 const HU = pdlTrack({ pop: null, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
@@ -239,13 +284,32 @@ function hlSetOwner(owner) {
     hlStreamTouchAll();
   }
   Object.assign(HL.owner, { avatarPath: undefined }, owner);
+  HL_VER.touch('owner');
 }
-function hlTopic(id) { return HL.topics.get(id); }
+function hlTopic(id) {
+  if (!id) return undefined;
+  HL_TOPIC_VER.get(id);
+  return HL.topics.get(id);
+}
+function hlTopicMetaChanged(prev, next) {
+  if (!prev) return true;
+  if (prev.deletedAt !== next.deletedAt || prev.title !== next.title || prev.pinned !== next.pinned
+      || prev.archivedAt !== next.archivedAt || prev.parentId !== next.parentId
+      || prev.defaultMember !== next.defaultMember || prev.dir !== next.dir || prev.path !== next.path
+      || prev.plugin !== next.plugin || prev.system !== next.system) return true;
+  return JSON.stringify(prev.caps) !== JSON.stringify(next.caps)
+    || JSON.stringify(prev.view) !== JSON.stringify(next.view)
+    || JSON.stringify(prev.tags) !== JSON.stringify(next.tags)
+    || JSON.stringify(prev.refs) !== JSON.stringify(next.refs)
+    || JSON.stringify(prev.members) !== JSON.stringify(next.members);
+}
 function hlRememberTopic(topic) {
   const prev = HL.topics.get(topic.id);
   const oldParent = prev?.parentId;
   if (topic.deletedAt != null) HL.topics.delete(topic.id);
   else HL.topics.set(topic.id, topic);
+  if (hlTopicMetaChanged(prev, topic)) HL_TOPIC_VER.touch(topic.id);
+  if (!prev || topic.deletedAt != null) HL_TOPIC_VER.touchStruct();
   const changed = !prev || prev.title !== topic.title || prev.pinned !== topic.pinned || prev.archivedAt !== topic.archivedAt
     || prev.parentId !== topic.parentId || prev.lastActiveAt !== topic.lastActiveAt || prev.deletedAt !== topic.deletedAt;
   if (changed) {
@@ -299,10 +363,14 @@ function hlUpdateMessage(t, m) {
 function hlMsgRemoved(d) {
   if (HL_DELETED.has(d.id)) return;
   HL_DELETED.add(d.id);
+  HL_DELETED_VER.touch(d.id);
   const t = HL.topic;
   if (t && t.id === d.topicId) {
     hlSyncChanged(t);
     hlStreamMarkDirty();
+    hlRunTouchAll();
+    HL_RUN_VER.touch('turns');
+    HL_RUN_VER.touch('trace');
     t.messages = hlVisibleMessages(t.messages);
     delete t.live[d.id];
     delete t.queuedRetries?.[d.id];
@@ -355,11 +423,13 @@ function hlResource(name, spec, owner = '') {
   }
   if (!spec) throw new Error('unknown resource: ' + name);
   let def = spec;
+  const ver = pdlKeyed('res:' + name);
   const keyOf = function (item) { return def.key ? def.key(item) : item.id; };
   const states = new Map(), listeners = new Set(), holders = new Set();
   const resourceAbort = new AbortController();
   const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
   const notify = function (state, change) {
+    ver.touch(scopeOf(state.scope));
     HL_RESOURCE_TELLING++;
     try {
       listeners.forEach(function (fn) {
@@ -409,6 +479,7 @@ function hlResource(name, spec, owner = '') {
     if (held) state.heldAt = now;
     if (now - state.heldAt < HL_RESOURCE_GRACE_MS) return true;
     states.delete(k);
+    ver.touch(k);
     hlSubscribeSoon();   /* the page may take it no more */
     return false;
   };
@@ -501,8 +572,8 @@ function hlResource(name, spec, owner = '') {
       disposeIfUnused();
     },
     /* What is held for the scope (empty until the first read returns; asking starts that read). */
-    list: function (scope) { return (hlResourceAsked() ? touch(scope) : stateFor(scope, false))?.items || []; },
-    ready: function (scope) { return !!stateFor(scope, false)?.ready; },
+    list: function (scope) { ver.get(scopeOf(scope)); return (hlResourceAsked() ? touch(scope) : stateFor(scope, false))?.items || []; },
+    ready: function (scope) { ver.get(scopeOf(scope)); return !!stateFor(scope, false)?.ready; },
     load: load,
     /* Read again on request (a reload the person asked for, or after a failed read). */
     refresh: function (scope) {
@@ -511,6 +582,7 @@ function hlResource(name, spec, owner = '') {
       return def.read ? read(state, true) : reread(state);
     },
     get: function (id, scope) {
+      ver.get(scopeOf(scope));
       const state = hlResourceAsked() ? touch(scope) : stateFor(scope, false);
       return id == null || !state ? undefined : state.byKey.get(id);
     },
@@ -816,6 +888,7 @@ function hlParticipantsApply(topic, participants) {
   topic.participantsSig = sig;
   if (changed) {
     hlRunSyncParticipants(participants);
+    HL_RUN_VER.touch('participants');
     if (first) render(true);
     else hlDrawSoon();
   }
@@ -843,6 +916,7 @@ hlChannelPush('channel.unread', function (t, items) {
   if (JSON.stringify(next) === JSON.stringify(t.unread || [])) return false;
   if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, next);
   t.unread = next;
+  HL_CHAT.touch('unread');
   if (typeof hlViewportReadSync === 'function') hlViewportReadSync();
   return true;
 });
@@ -870,6 +944,7 @@ hlChannelPush('channel.live', function (t, items) {
       changed = true;
     });
   });
+  if (changed && ((typeof hlViewShown === 'function' && hlViewShown('run')) || HU.trajFocus)) HL_RUN_VER.touch('trace');
   return changed;
 });
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
@@ -929,6 +1004,7 @@ function hlRunSessionTurnsRead(topic, memberId, session, known) {
       (topic.runTurns ??= {})[hlTurnId(turn)] = turn;
     });
     hlRunTouchMember(memberId);
+    HL_RUN_VER.touch('turns');
     render(true);
   });
 }
@@ -959,14 +1035,17 @@ function hlTraceRead(topic, key, earlier) {
     hlTraceKeep(topic, turns);
     if (turns.length) read.oldest = turns[turns.length - 1].id;
     read.more = turns.length >= HL_TRACE_PAGE;
+    HL_RUN_VER.touch('trace');
     render(true);
   }, function (error) {
     if (reads.get(key) !== read) return;
     read.reading = null;
     if (!earlier) reads.delete(key);
-    if (HL.topic === topic) hlFail(error);
+    HL_RUN_VER.touch('trace');
+    if (HL.topic === topic) { hlFail(error); render(true); }
   });
   reads.set(key, read);
+  HL_RUN_VER.touch('trace');
   return reading;
 }
 function hlTraceMore(topic, key) {
@@ -984,6 +1063,7 @@ function hlTraceFull(topic, turnId) {
       const records = topic.traceTurns ??= {};
       records[turn.id] = Object.assign({}, records[turn.id], turn, { full: true });
     }
+    HL_RUN_VER.touch('trace');
     render(true);
   }, function (error) {
     if (reads.get(turnId) === reading) reads.delete(turnId);
@@ -1028,7 +1108,10 @@ function hlStreamPlace(id) {
   if (hlEffectiveMain(id) === HL_CONVERSATION.id) return 'main';
   return S.panel && ENGINE_PARTS.tabVisible('panel').includes(HL_CONVERSATION.id) ? 'panel' : '';
 }
-function hlStreamVisible(id) { return document.visibilityState === 'visible' && !!hlStreamPlace(id); }
+function hlStreamVisible(id) {
+  HL_VER.get('visible');
+  return document.visibilityState === 'visible' && !!hlStreamPlace(id);
+}
 function hlViewedTopic() { return HL.topic && hlStreamVisible(HL.topic.id) ? HL.topic.id : undefined; }
 const HL_READS = new Map();
 function hlReadViewed() {
@@ -1162,6 +1245,7 @@ function hlQueueTopicDetails(topic) {
         if (topic.turns[hlTurnId(live)]?.endedAt != null) delete topic.live[mid];
       }
       hlRunTouchAll();
+      HL_RUN_VER.touch('turns');
       hlStreamMarkDirty();
       if (S.route === 'chat') hlDrawSoon();
     }, function (error) {
@@ -1322,6 +1406,9 @@ async function hlResyncTopic() {
     t.before = Math.min(t.before ?? from, from);
     t.more = from > 1 && t.more;
     hlRunTouchAll();
+    HL_RUN_VER.touch('turns');
+    HL_RUN_VER.touch('trace');
+    HL_CHAT.touch('unread');
     hlStreamMarkDirty();
     hlParticipantsRead(t);
     hlDrawSoon();
@@ -1587,6 +1674,8 @@ function hlPushHandlers(es) {
     const gone = new Set(change.ids);
     for (const id of gone) {
       HL.topics.delete(id);
+      HL_TOPIC_VER.touch(id);
+      HL_TOPIC_VER.touchStruct();
       delete HU.composeRefs[id];
       hlAttachKeep(id, []);
     }
@@ -1611,6 +1700,8 @@ function hlPushHandlers(es) {
     delete t.queuedRetries?.[d.turn.messageId];
     if (d.turn.thread && d.turn.thread !== d.turn.messageId && !d.turn.threadDeleted) hlEnsureFloor(t, d.turn.thread);
     hlRunTouchMember(d.turn.memberId);
+    HL_RUN_VER.touch('turns');
+    HL_RUN_VER.touch('trace');
     hlStreamMarkDirty();
   });
   on('turn.model', function (d) {
@@ -1619,6 +1710,7 @@ function hlPushHandlers(es) {
     turn.model = d.model;
     const moved = hlLiveTouchActivity(t, turn, Date.now());
     hlRunTouchMember(turn.memberId);
+    if ((typeof hlViewShown === 'function' && hlViewShown('run')) || HU.trajFocus) HL_RUN_VER.touch('trace');
     if (moved) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
   });
@@ -1644,7 +1736,8 @@ function hlPushHandlers(es) {
     }
     if (!changed) return false;
     const moved = hlLiveTouchActivity(t, turn, Date.now());
-    if (typeof hlViewShown === 'function' && hlViewShown('run')) hlRunTouchMember(turn.memberId);
+    if (typeof hlViewShown === 'function' && hlViewShown('run')) { hlRunTouchMember(turn.memberId); HL_RUN_VER.touch('trace'); }
+    else if (HU.trajFocus) HL_RUN_VER.touch('trace');
     if (moved || (d.part && !hlIsSimpleStreamPart(d.part))) { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
   });
@@ -1663,6 +1756,8 @@ function hlPushHandlers(es) {
     if (t.turns[tid]) t.turns[tid] = d.turn;
     else t.turns = { [tid]: d.turn, ...t.turns };
     hlRunTouchMember(d.turn.memberId);
+    HL_RUN_VER.touch('turns');
+    HL_RUN_VER.touch('trace');
     hlStreamMarkDirty();
   });
   on('message.appended', function (d) {
@@ -1679,6 +1774,9 @@ function hlPushHandlers(es) {
       }
       if (!t.messages.some(function (x) { return x.id === m.id; })) t.messages.push(m);
       hlStreamMarkDirty();
+      HL_RUN_VER.touch('trace');
+      if (active?.memberId) hlRunTouchMember(active.memberId);
+      if (m.from?.kind === 'member' && m.from.id !== 'owner') hlRunTouchMember(m.from.id);
       if (m.thread && m.thread !== m.id && !m.threadDeleted) hlEnsureFloor(t, m.thread);
     }
     return !!t || activity;
@@ -1696,6 +1794,8 @@ function hlPushHandlers(es) {
         turn.parts = m.parts;
         const moved = hlLiveTouchActivity(t, turn, Date.now());
         hlSyncChanged(t);
+        hlRunTouchMember(turn.memberId);
+        HL_RUN_VER.touch('trace');
         if (moved || structural) { hlStreamMarkDirty(); hlStreamTouch(m.id); }
         else hlStreamTouchFast(m.id);
         return true;
@@ -1704,7 +1804,12 @@ function hlPushHandlers(es) {
     }
     const updated = t ? hlUpdateMessage(t, m) : false;
     if (updated && m.thread && !m.threadDeleted) hlEnsureFloor(t, m.thread);
-    if (updated) { hlSyncChanged(t); hlStreamMarkDirty(); }
+    if (updated) {
+      hlSyncChanged(t);
+      hlStreamMarkDirty();
+      HL_RUN_VER.touch('trace');
+      if (m.from?.kind === 'member' && m.from.id !== 'owner') hlRunTouchMember(m.from.id);
+    }
     return updated;
   });
   on('message.deleted', hlMsgRemoved);
@@ -1739,6 +1844,7 @@ function hlListen() {
     resume = setTimeout(hlConnect, 50);
   }
   document.addEventListener('visibilitychange', function () {
+    HL_VER.touch('visible');
     hlViewChanged();
     if (document.visibilityState === 'visible') {
       if (typeof tickSync === 'function') tickSync(true);

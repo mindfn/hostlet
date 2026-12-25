@@ -135,7 +135,7 @@ export default function (ui) {
       const oldMode = modeOf();
       state.status = value;
       if (value.sync.state === 'ready' && state.mode && !value.modes.some((entry) => entry.id === state.mode)) state.mode = undefined;
-      if (ui.shown('memory')) ui.render();
+      if (ui.shown('memory')) ui.render('view');
       if (value.sync.state !== 'ready') return;
       const refresh = state.refresh || oldMode !== modeOf();
       state.refresh = false;
@@ -148,31 +148,31 @@ export default function (ui) {
   noteList.hold('memory');
   noteList.on((items) => {
     state.notes = items.slice().sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
-    if (ui.shown('memory')) ui.render();
+    if (ui.shown('memory')) ui.render('view');
   });
 
   function readInspect(q) {
     const read = ++inspectRead;
     state.inspectLoading = true;
     state.inspectError = undefined;
-    ui.render();
+    ui.render('view');
     const qs = q ? '?q=' + encodeURIComponent(q) : '';
     return ui.request('GET', '/api/memory/engines/fts-tree/inspect' + qs).then((data) => {
       if (read !== inspectRead) return;
       state.inspectData = data;
       state.inspectLoading = false;
-      ui.render();
+      ui.render('view');
     }, (error) => {
       if (read !== inspectRead) return;
       state.inspectError = error.message;
       state.inspectLoading = false;
-      ui.render();
+      ui.render('view');
     });
   }
 
   function find(q) {
     state.submitted = q;
-    if (!q) { state.search = null; state.found = null; ui.render(); return Promise.resolve(); }
+    if (!q) { state.search = null; state.found = null; ui.render('view'); return Promise.resolve(); }
     const params = new URLSearchParams({ q });
     if (state.mode) params.set('mode', state.mode);
     const ls = ui.search.value('memory', { defaultScope: false }), conds = ls.conds || [];
@@ -183,7 +183,7 @@ export default function (ui) {
     if (since.until) params.set('until', since.until);
     const request = state.search = ui.request('GET', '/api/memory/search?' + params);
     return request.then((r) => {
-      if (state.search === request) { state.found = r; ui.render(); }
+      if (state.search === request) { state.found = r; ui.render('view'); }
     }, (error) => {
       if (state.search === request) throw error;
     });
@@ -192,7 +192,7 @@ export default function (ui) {
   actions.tab = ({ v }) => {
     if (!tabKeys.some(([id]) => id === v)) return;
     state.tab = v;
-    ui.render();
+    ui.render('view');
     if (v === 'notes') return noteList.load().catch(ui.fail);
     if (v === 'inspect') {
       const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
@@ -201,7 +201,7 @@ export default function (ui) {
   };
 
   actions.rebuild = () => {
-    state.busy = true; ui.render();
+    state.busy = true; ui.render('view');
     return ui.request('POST', '/api/memory/rebuild').then(() => {
       state.refresh = true;
       const followups = [];
@@ -214,14 +214,14 @@ export default function (ui) {
         followups.push(find(state.submitted));
       }
       return Promise.all(followups);
-    }).catch(ui.fail).finally(() => { state.busy = false; ui.render(); });
+    }).catch(ui.fail).finally(() => { state.busy = false; ui.render('view'); });
   };
 
   changes.mode = (e) => {
     const id = e.target.value;
     state.mode = id === state.status?.modes[0]?.id ? undefined : id;
     if (state.submitted) return find(state.submitted).catch(ui.fail);
-    ui.render();
+    ui.render('view');
   };
 
   actions.search = () => {

@@ -10,7 +10,7 @@ function hlWho(m) {
   else if (m.color?.primary) color = 'oklch(from var(--name-1) l c ' + senderHue(m.color.primary) + ')';
   return { id: m.id, kind: m.kind, persona: m.persona, icon: m.icon, name: m.name || (m.id === 'owner' ? tc('hl.common.you') : ''), handle: '@' + m.handle, avatarPath: m.avatarPath, color: color, tint: m === HL.owner ? 6 : HL.members.indexOf(m) % 6 + 1 };
 }
-pdlReads('who', {
+Object.assign(WHO_DATA, {
   member: function (id) {
     const m = hlIdentity(id);
     return m ? { ...hlWho(m), profile: hlHasMemberSettings(m) } : { id: id, name: tc('hl.common.removedMember'), handle: '' };
@@ -18,7 +18,16 @@ pdlReads('who', {
   members: function () { return hlIdentities().map(hlWho); },
   me: function () { return hlWho(HL.owner); },
   /* Is this member at work in the topic that is open (`turn`: on this reply of it)? Every avatar of it drawn there pulses, on one beat. */
-  live: function (id, turn) { const t = HL.topic; if (!t) return ''; return (turn != null ? !!t.live[turn] && t.live[turn].memberId === id : Object.keys(t.live).some(function (k) { return t.live[k].memberId === id; })) ? 'streaming' : ''; },
+  live: function (id, turn) {
+    if (typeof HL_CHAT !== 'undefined') HL_CHAT.get('topic');
+    if (typeof HL_LIVE !== 'undefined') {
+      if (turn != null) HL_LIVE.get('t:' + turn);
+      else HL_LIVE.get('m:' + id);
+    }
+    const t = HL.topic;
+    if (!t) return '';
+    return (turn != null ? !!t.live[turn] && t.live[turn].memberId === id : Object.keys(t.live).some(function (k) { return t.live[k].memberId === id; })) ? 'streaming' : '';
+  },
   handleWho: function (handle) { const q = handle.replace(/^@/, '').toLowerCase(), m = hlIdentities().find(function (x) { return x.handle.toLowerCase() === q; }); return m ? { kind: 'member', id: m.id } : null; }
 });
 ENGINE_PARTS.addressParam = function (route, args) {

@@ -85,7 +85,12 @@ export default function (ui) {
     const tasksChanged = nextTasks !== HLS.tasksRaw && !(nextTasks.length === 0 && HLS.tasksRaw?.length === 0);
     const daysChanged = nextDays !== HLS.daysRaw && !(nextDays.length === 0 && HLS.daysRaw?.length === 0);
     const shownChanged = nextShown !== HLS.shown;
-    let changed = false;
+    let changed = false, structChanged = !!forceRender;
+    const sameKeys = function (a, b) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    };
     if (tasksChanged) {
       HLS.tasksRaw = nextTasks;
       HLS.tasks = nextTasks;
@@ -101,11 +106,15 @@ export default function (ui) {
         if (d.events > 0) HLS.highlights.push({ at: at, count: d.events, span: d.span || 'single' });
       });
       changed = true;
+      structChanged = true;
     }
     if (shownChanged) {
+      const prevDate = HLS.shown?.date;
       HLS.shown = nextShown;
       const sortedRuns = (nextShown?.ran || []).slice().sort(function (x, y) { return x.at - y.at; });
-      HLS.runIds = sortedRuns.map(function (r) { return r.id; });
+      const nextRunIds = sortedRuns.map(function (r) { return r.id; });
+      if (prevDate !== nextShown?.date || !sameKeys(HLS.runIds, nextRunIds)) structChanged = true;
+      HLS.runIds = nextRunIds;
       syncKeyedRows(RUN_ROW, runSigs, sortedRuns.map(function (r) { return [r.id, r]; }));
       changed = true;
     }
@@ -113,12 +122,15 @@ export default function (ui) {
       const dayEvents = nextShown?.events || [];
       const eventEntries = dayEvents.map(function (ev) { return ['evt:' + ev.id, { kind: 'event', data: ev }]; });
       const taskEntries = HLS.tasks.map(function (t) { return ['task:' + t.id, { kind: 'task', data: t }]; });
-      HLS.onlyTaskRowKeys = taskEntries.map(function (e) { return e[0]; });
-      HLS.taskRowKeys = [...eventEntries.map(function (e) { return e[0]; }), ...HLS.onlyTaskRowKeys];
+      const nextOnlyTaskRowKeys = taskEntries.map(function (e) { return e[0]; });
+      const nextTaskRowKeys = [...eventEntries.map(function (e) { return e[0]; }), ...nextOnlyTaskRowKeys];
+      if (!sameKeys(HLS.onlyTaskRowKeys, nextOnlyTaskRowKeys) || !sameKeys(HLS.taskRowKeys, nextTaskRowKeys)) structChanged = true;
+      HLS.onlyTaskRowKeys = nextOnlyTaskRowKeys;
+      HLS.taskRowKeys = nextTaskRowKeys;
       syncKeyedRows(TASK_ROW, taskRowSigs, [...eventEntries, ...taskEntries]);
       changed = true;
     }
-    if ((changed || forceRender) && ui.shown('schedule')) ui.render();
+    if ((changed || forceRender) && ui.shown('schedule')) ui.render(structChanged ? 'hlSchedule' : []);
   }
   [taskList, daysList, dayList].forEach(function (list) {
     list.on(function (_items, _change, scope) {
@@ -233,7 +245,7 @@ export default function (ui) {
     return topic ? { topic: topic, scope: scope, q: q } : { q: q };
   }
   models.hlSchedule = function () {
-    const today = hlSchedYmd(new Date()), todayMs = hlSchedDate(today).getTime();
+    const today = SCHED_DAY.get('today') || hlSchedYmd(new Date()), todayMs = hlSchedDate(today).getTime();
     const day = HLS.day || today, d = hlSchedDate(day), a = new Date(HLS.anchor), span = hlSchedSpan();
     const ls = ui.search.value('schedule', { defaultScope: false });
     const narrowed = !!(hlSchedScope() !== 'all' || (ls.q || '').trim());
@@ -517,7 +529,7 @@ export default function (ui) {
       else if (f.id && !f.control) carry[f.id] = f.value;
     });
     Object.assign(open, HLS.dialog.build(carry));
-    ui.render();
+    ui.render([]);
   }
   function hlSchedCreateDialog(pane) {
     const draft = taskDraft(), panes = { cur: pane, items: [{ v: 'event', label: tr('paneEvent') }, { v: 'task', label: tr('paneTask') }] };

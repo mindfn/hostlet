@@ -10,7 +10,7 @@ export default function (ui) {
         (failure) => {
           if (reading === request && !ui.signal.aborted) {
             error = failure.message;
-            if (shown) ui.render();
+            if (shown) ui.render('status');
           }
           throw failure;
         },
@@ -21,14 +21,14 @@ export default function (ui) {
   recovery.on((items) => {
     status = items[0] ?? null;
     error = '';
-    if (shown) ui.render();
+    if (shown) ui.render('status');
   });
   function read() {
     return recovery.refresh().catch(() => {});
   }
   return {
     update() {
-      const active = ui.vm('plugin:ops/dashboard')?.tab === 'performance';
+      const active = (ui.shown('ops') || ui.shown('ops.topic')) && ui.vm('plugin:ops/dashboard')?.tab === 'performance';
       if (active === shown) return;
       shown = active;
       if (active) recovery.load().catch(() => {});

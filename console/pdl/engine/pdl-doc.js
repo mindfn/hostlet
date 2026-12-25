@@ -155,17 +155,20 @@ const PDL_SYS_THEMES = [];   /* 系统主题描述由当前主题的数据登记
 function pdlPackThemes() { return THEME_SRC.packs().map(function (t) { return { id: 'pack:' + t.id, name: t.name, src: t.src, skin: 'default', palette: t.id }; }); }
 /* 主题文档放在哪：应用登记 THEME_DOCS = { read() → Promise<主题|null>, write(主题) }（宿主保存，清缓存也还在）；没登记时存在浏览器里。启动时先读回来（theme 阶段：最先，读完主题文档再读主题包） */
 let THEME_DOCS = null, THEMES_HELD = null, THEMES_WRITE = Promise.resolve();
+const THEME_VER = pdlKeyed('theme');
 function pdlThemes({ stored = false } = {}) {
+  THEME_VER.get('themes');
   const t = (THEME_DOCS ? THEMES_HELD && pdlClone(THEMES_HELD) : store.get('pdl-themes-v1', null)) || { active: PDL_SYS_THEMES[0].id, customs: [] };
   /* 只在本页使用的副本上回落。原选择留给下次启动，也避免在错误的基线上编辑派生文档。 */
   if (!stored && PACK_FAILED && pdlActivePack(t) === PACK_FAILED) t.active = PDL_SYS_THEMES[0].id;
   return t;
 }
 function pdlThemesSave(t) {
-  if (!THEME_DOCS) { store.set('pdl-themes-v1', t); return; }
+  if (!THEME_DOCS) { store.set('pdl-themes-v1', t); THEME_VER.touch('themes'); return; }
   const j = JSON.stringify(t);
   if (j === JSON.stringify(pdlThemes({ stored: true }))) return;
   THEMES_HELD = JSON.parse(j);
+  THEME_VER.touch('themes');
   THEMES_WRITE = Promise.resolve(THEME_DOCS.write(t));
 }
 /* 主题包（spec 主题包）：所有主题都是主题包，一套加载规则。包在两处：内置的随代码发布（只读），导入的由后端解开、按主题 id 存成目录；后端两处一起列出（builtin 标出内置）。
@@ -177,7 +180,7 @@ function pdlThemesSave(t) {
    同一包内切换外观时同步当前文档；换包时等选择存好，再重新启动页面以加载组件。 */
 let THEME_PACKS = null, PACK_LIST = [], PACK_LOADED = null, PACK_FAILED = null;
 const PACK_BASE = 'default';
-function pdlThemePacks() { return PACK_LIST.map(function (p) { return { id: 'pkg:' + p.id, name: p.name, src: p.version, skin: 'default', palette: defaultPalette(), theme: p.id, builtin: !!p.builtin }; }); }
+function pdlThemePacks() { THEME_VER.get('packs'); return PACK_LIST.map(function (p) { return { id: 'pkg:' + p.id, name: p.name, src: p.version, skin: 'default', palette: defaultPalette(), theme: p.id, builtin: !!p.builtin }; }); }
 function pdlActivePack(t) {
   const id = t.customs.find(c => c.id === t.active)?.theme || (t.active.startsWith('pkg:') ? t.active.slice(4) : null);
   return id === PACK_BASE ? null : id;
@@ -210,11 +213,13 @@ function pdlThemesRefresh(next) {
   if (JSON.stringify(normalized) === JSON.stringify(THEMES_HELD)) return false;
   if (normalized?.active !== THEMES_HELD?.active) PACK_FAILED = null;
   THEMES_HELD = normalized ? pdlClone(normalized) : null;
+  THEME_VER.touch('themes');
   if (pdlThemeSync()) render(true);
   return true;
 }
 function pdlPacksRefresh(list, changedId) {
   PACK_LIST = (list || []).filter(function (p) { return p.id !== PACK_BASE; });
+  THEME_VER.touch('packs');
   if (PACK_FAILED && changedId === PACK_FAILED && PACK_LIST.some(p => p.id === changedId)) {
     PACK_FAILED = null;
     if (!pdlThemeSync()) return;

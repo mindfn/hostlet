@@ -2,7 +2,7 @@
 'use strict';
 /* Open the composer for a new topic. */
 let hlNewCreated = null;
-A.hlNew = function () { hlDraftFlush(); hlComposerPickerClose(); hlNewCreated = null; HU.newParent = ''; HU.newFrom = null; HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; go('chat', {}); render(true); focusField(HL_COMPOSE_INPUT); };
+A.hlNew = function () { hlDraftFlush(); hlComposerPickerClose(); hlNewCreated = null; HU.newParent = ''; HU.newFrom = null; HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; go('chat', { keep: true }); render(true); focusField(HL_COMPOSE_INPUT); };
 A.send = function () {
   const t = HL.topic;
   if (HU.newSending || (t && hlTopic(t.id)?.archivedAt != null)) return;
@@ -56,7 +56,7 @@ function hlStartComposerTopic(raw, ready, from) {
     hlNewCreated = null;
     HU.newParent = ''; HU.newFrom = null; HU.newText = '';
     hlNewTopicRefs.clear(); localStorage.removeItem('hostlet.newDraft');
-    go('chat', { p: made.id });
+    go('chat', { p: made.id, keep: true });
     if (!made.relayed) return ready(t);
   }).catch(hlFail);
 }

@@ -11,8 +11,8 @@ export default function (ui) {
     key: () => 'metrics', read: () => ui.request('GET', '/api/prompts/metrics').then((row) => [row]),
   });
   for (const list of [hookList, metricsList]) list.hold(() => visible);
-  hookList.on((items) => { hooks = items.slice().sort((a, b) => a.order - b.order); if (visible) ui.render(); });
-  metricsList.on((items) => { promptMetrics = items[0] ?? null; if (visible) ui.render(); });
+  hookList.on((items) => { hooks = items.slice().sort((a, b) => a.order - b.order); if (visible) ui.render('rules'); });
+  metricsList.on((items) => { promptMetrics = items[0] ?? null; if (visible) ui.render('rules'); });
   function load() {
     return Promise.all([hookList.load(), metricsList.load()]).catch(ui.fail);
   }
@@ -81,7 +81,7 @@ export default function (ui) {
             return ui.request('PUT', '/api/prompts/file', { edit: 'persona', member: context.member.id, text: value });
           },
         });
-        if (visible) ui.render();
+        if (visible) ui.render('personaFields');
       }, function (error) {
         if (!!form && ui.dialogState() === form && !ui.signal.aborted) ui.fail(error);
       });
@@ -97,7 +97,7 @@ export default function (ui) {
     actions: {
       stage(d) {
         stage = +d.i;
-        ui.render();
+        ui.render('rules');
       },
       hookAction(d) {
         const p = hooks?.[stage] || hooks?.[0];
