@@ -214,7 +214,7 @@ Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md)
 - **Architecture docs**: [docs/topic-design.md](./docs/topic-design.md) & [docs/host-design.md](./docs/host-design.md)
 - **Contributing (humans & Coding Agents)**: [CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
 - **Verification checks**: `npm run typecheck`, `npm test`, `node --conditions=source src/main.ts --home <dir> --check`
-- **Packaging & releases**: `npm pack` builds the host and SDK with the web console and bundled libraries; pushing a matching `v<version>` tag (or running the **Release** workflow) verifies the tarball on Linux, macOS, and Windows, creates the GitHub Release with installers, and publishes the verified tarball to npm via OIDC Trusted Publishing.
+- **Packaging & releases**: `npm pack` builds the host and SDK with the web console and bundled libraries; CI tests the tarball on Linux, macOS, and Windows and builds the installers from it. Pushing a matching `v<version>` tag (or running the **Release** workflow) on a commit that CI has passed on `main` creates the GitHub Release from those files and publishes the same tarball to npm via OIDC Trusted Publishing.
 
 ## Community
 

@@ -1,6 +1,7 @@
 name: Release
-# A version tag (or a manual run) tests the package on three systems, creates the GitHub Release from that
-# tarball (with the macOS and Windows desktop installers CI built from it), then publishes the same tarball to npm through trusted publishing (OIDC, no token).
+# A version tag (or a manual run) releases a commit CI has passed on main: it creates the GitHub Release from the files
+# that CI run tested (the npm tarball, the macOS and Windows desktop installers), building and testing nothing again, then
+# publishes the same tarball to npm through trusted publishing (OIDC, no token).
 # If npm publishing failed, re-run the npm job, or run this workflow with npm_retry_run set to the id of that
 # Release run: it publishes the tarball that run verified, provided it still matches its Release asset.
 run-name: ${{ inputs.npm_retry_run && format('npm retry of {0}', inputs.npm_retry_run) || '' }}
@@ -10,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       npm_retry_run:
-        description: Only publish to npm the tarball verified by this earlier Release run id, skipping build and Release
+        description: Only publish to npm the tarball of this earlier Release run id, without creating a Release
         required: false
         default: ''
       npm_resubmit:
@@ -26,14 +27,12 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    if: github.event_name != 'workflow_dispatch' || inputs.npm_retry_run == ''
-    uses: ./.github/workflows/ci.yml
   release:
-    needs: verify
+    if: github.event_name != 'workflow_dispatch' || inputs.npm_retry_run == ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     outputs:
       tag: ${{ steps.publish.outputs.tag }}
     steps:
@@ -41,18 +40,35 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Only a push to main counts: a pull request's run may come from a fork, and tests a merge that is not this commit.
+      - name: Find the CI run that passed this commit on main
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$commit&event=push&branch=main&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          if [ -z "$run" ]; then
+            echo "CI has not passed for $commit on main. Re-run this job once it has." >&2
+            exit 1
+          fi
+          echo "Releasing what CI run $run tested for $commit."
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v8
+        with:
+          pattern: hostlet-*
+          merge-multiple: true
+          path: artifacts
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
+      # The npm job, or a later retry of it, takes the tarball from this run.
+      - uses: actions/upload-artifact@v7
         with:
           name: hostlet-package
-          path: artifacts
-      - uses: actions/download-artifact@v8
-        with:
-          name: hostlet-desktop-mac
-          path: artifacts
-      - uses: actions/download-artifact@v8
-        with:
-          name: hostlet-desktop-windows
-          path: artifacts
+          path: artifacts/hostlet.tgz
+          if-no-files-found: error
+          overwrite: true
       - name: Publish the verified tarball and installers
         id: publish
         env:
@@ -73,7 +89,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   # A Release created with GITHUB_TOKEN triggers no other workflow, so npm publishing follows in this run.
-  # It checks out no code and publishes only the tarball that a Release run's CI verified.
+  # It checks out no code and publishes only the tarball that a Release run took from CI.
   npm:
     needs: release
     if: >-
@@ -109,10 +125,8 @@ jobs:
             [ "$(jq -r '.head_repository.full_name' <<<"$run")" = "$GITHUB_REPOSITORY" ] ||
             { echo "Run $RUN is not a Release run of $GITHUB_REPOSITORY." >&2; exit 1; }
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?filter=latest&per_page=100" --jq '.jobs[]' | jq -s .)
-          jq -e '["verify / pack", "verify / test (ubuntu-latest)", "verify / test (macos-latest)",
-              "verify / test (windows-latest)", "release"] - [.[] | select(.conclusion == "success") | .name] == []' \
-            <<<"$jobs" >/dev/null ||
-            { echo "Run $RUN did not pass CI and create its Release." >&2; exit 1; }
+          jq -e 'any(.[]; .name == "release" and .conclusion == "success")' <<<"$jobs" >/dev/null ||
+            { echo "Run $RUN did not create its Release." >&2; exit 1; }
           echo "HEAD_SHA=$(jq -r .head_sha <<<"$run")" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:

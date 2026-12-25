@@ -214,7 +214,7 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 - **架构设计文档**：[docs/topic-design.md](./docs/topic-design.md) · [docs/host-design.md](./docs/host-design.md)
 - **参与贡献（人类开发者与 Coding Agent）**：[CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
 - **本地验证命令**：`npm run typecheck`、`npm test`、`node --conditions=source src/main.ts --home <dir> --check`
-- **打包与发版**：`npm pack` 会编译宿主、控制台、SDK 及随包库；推送匹配版本号的 `v<version>` 标签后，GitHub Actions 会在 Linux / macOS / Windows 三端全量验证并自动创建 GitHub Release、经 OIDC 发布到 npm。
+- **打包与发版**：`npm pack` 会编译宿主、控制台、SDK 及随包库；CI 会在 Linux / macOS / Windows 三端全量验证，并用同一个包构建安装包。在 `main` 上已通过 CI 的提交推送匹配版本号的 `v<version>` 标签后，GitHub Actions 直接用这些文件创建 GitHub Release，并经 OIDC 发布到 npm。
 
 ## 社区与友链
 
