@@ -381,6 +381,9 @@ export const messagesPlugin: Plugin = {
         WHERE NEW.from_kind = 'member' AND NEW.seq IS NOT NULL AND NEW.deleted_at IS NULL
           AND (NEW.status IS NULL OR NEW.status != 'processing')
           AND typeof(read.value) = 'text';`;
+    const VISIBILITY_KEY = `CASE WHEN substr(to_members, 1, 1) = '{' THEN to_members ELSE '' END`;
+    const TOPIC_SEQ_INDEX_SQL = `CREATE INDEX messages_topic_seq ON messages (topic_id, seq, deleted_at, from_kind, from_id, (${HAS_CONTENT}), (${VISIBILITY_KEY}))`;
+    const TOPIC_ROOT_SEQ_INDEX_SQL = `CREATE INDEX messages_topic_root_seq ON messages (topic_id, root, seq, deleted_at, (${VISIBILITY_KEY}))`;
     const create = () => db.exec(`
       CREATE TABLE messages (
         id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, seq INTEGER, from_kind TEXT NOT NULL, from_id TEXT NOT NULL,
@@ -388,8 +391,8 @@ export const messagesPlugin: Plugin = {
         parts TEXT NOT NULL DEFAULT '[]', steps TEXT, status TEXT, turn_id TEXT, retry_of TEXT, note TEXT, terminal_reason TEXT, read_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
         deleted_at INTEGER, deleted_by TEXT
       );
-      CREATE INDEX messages_topic_seq ON messages (topic_id, seq);
-      CREATE INDEX messages_topic_root_seq ON messages (topic_id, root, seq);
+      ${TOPIC_SEQ_INDEX_SQL};
+      ${TOPIC_ROOT_SEQ_INDEX_SQL};
       CREATE INDEX messages_parent ON messages(reply_to);
       CREATE INDEX messages_topic_repliers ON messages (topic_id, (${HAS_CONTENT}), from_id, seq)
         WHERE from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL;
@@ -540,6 +543,14 @@ export const messagesPlugin: Plugin = {
       || READ_INDEXES.some((name) => !readIndexesHave.includes(name))
       || PART_TRIGGERS.some((name) => !triggersHave.includes(name))
       || READ_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
+    const normalizeSql = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+    const ensureIndex = (name: string, ddl: string) => {
+      const current = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(name) as { sql: string | null } | undefined;
+      if (current?.sql && normalizeSql(current.sql) === normalizeSql(ddl)) return;
+      store.tx(() => db.exec(`DROP INDEX IF EXISTS ${name}; ${ddl}`));
+    };
+    ensureIndex('messages_topic_seq', TOPIC_SEQ_INDEX_SQL);
+    ensureIndex('messages_topic_root_seq', TOPIC_ROOT_SEQ_INDEX_SQL);
     db.exec(`CREATE INDEX IF NOT EXISTS messages_topic_repliers
       ON messages (topic_id, (${HAS_CONTENT}), from_id, seq)
       WHERE from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL`);
@@ -613,23 +624,19 @@ export const messagesPlugin: Plugin = {
     const unseenAmong = db.prepare(`SELECT ids.value AS id, m.id IS NULL AS missing FROM json_each(?) AS ids
       LEFT JOIN messages AS m ON m.id = ids.value
       WHERE m.id IS NULL OR (m.to_members LIKE '{%' AND NOT message_visible(m.to_members, ?))`);
+    const selectLastSeq = db.prepare('SELECT MAX(seq) AS seq FROM messages WHERE topic_id = ?');
     const lastSeq = (topicId: string) =>
-      ((db.prepare('SELECT MAX(seq) AS seq FROM messages WHERE topic_id = ?').get(topicId) as Row).seq as number | null) ?? 0;
+      ((selectLastSeq.get(topicId) as Row).seq as number | null) ?? 0;
+    // Public rows store a plain list; only object routes carry a visibility restriction and need the JS predicate.
+    const visibleExpr = (param = '?') => `((${VISIBILITY_KEY}) = '' OR message_visible((${VISIBILITY_KEY}), ${param}))`;
     // Only messages with something to read contribute to unread counts and background context.
     const fromOthers = `deleted_at IS NULL AND NOT (from_kind = 'member' AND from_id = $reader)
-      AND ${HAS_CONTENT}`;
-    const countUnread = fromOthers + ' AND message_visible(to_members, $reader)';
+      AND (${HAS_CONTENT}) = 1`;
+    const countUnread = `${fromOthers} AND ${visibleExpr('$reader')}`;
     const countAfter = db.prepare(`
-      SELECT COUNT(*) AS count FROM messages WHERE topic_id = $topic AND seq > $seq AND ${countUnread}
+      SELECT COUNT(*) AS count FROM messages INDEXED BY messages_topic_seq
+      WHERE topic_id = $topic AND seq > $seq AND ${countUnread}
     `);
-    const grouped = (within: string) => db.prepare(`
-      WITH positions AS MATERIALIZED (SELECT key AS id, value AS seq FROM json_each($positions))
-      SELECT topic_id, COUNT(*) AS count FROM messages LEFT JOIN positions ON positions.id = messages.topic_id
-      WHERE messages.seq > COALESCE(positions.seq, 0) AND ${countUnread} ${within}
-      GROUP BY topic_id
-    `);
-    const allCounts = grouped('');
-    const selectedCounts = grouped('AND topic_id IN (SELECT value FROM json_each($ids))');
     const saveReplySteps = db.prepare("UPDATE messages SET steps = ? WHERE id = ? AND status = 'processing'");
     const packParts = (parts: readonly Part[], explicitSteps?: StepSummary, fallbackSteps?: StepSummary) => {
       const clean = dialogueParts(parts);
@@ -666,28 +673,29 @@ export const messagesPlugin: Plugin = {
       ctx.runtime.emit('message.changed', event);
       return message;
     };
-    const visibleHistory = 'topic_id = ? AND deleted_at IS NULL AND message_visible(to_members, ?)';
+    const visibleHistory = `topic_id = ? AND deleted_at IS NULL AND ${visibleExpr('?')}`;
     const heads = db.prepare(`SELECT id, seq, from_kind, from_id, to_members, reply_to, root, content, status, created_at FROM messages
       WHERE ${visibleHistory} AND seq IS NOT NULL AND created_at >= ? ORDER BY seq`);
-    const forward = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
-    const floorLastSeq = db.prepare(`SELECT MAX(seq) AS seq FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL AND root = ?`);
+    const forward = db.prepare(`SELECT * FROM messages INDEXED BY messages_topic_seq WHERE ${visibleHistory} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
+    const timelineAfter = db.prepare(`SELECT * FROM messages INDEXED BY messages_topic_seq WHERE ${visibleHistory} AND seq > ? ORDER BY seq LIMIT ?`);
+    const timelineBefore = db.prepare(`SELECT * FROM messages INDEXED BY messages_topic_seq WHERE ${visibleHistory} AND seq < ? ORDER BY seq DESC LIMIT ?`);
+    const floorLastSeq = db.prepare(`SELECT MAX(seq) AS seq FROM messages INDEXED BY messages_topic_root_seq WHERE ${visibleHistory} AND seq IS NOT NULL AND root = ?`);
     const selectReceipts = db.prepare(`
       SELECT s.id AS source_id, r.member_id, r.reply_id, m.id AS visible_reply_id, m.status, m.turn_id,
         (m.content != '' OR m.parts != '[]' OR m.attachments != '[]') AS has_content
-      FROM messages s
+      FROM json_each(?) AS wanted
+      JOIN messages s ON s.id = wanted.value AND s.topic_id = ? AND s.deleted_at IS NULL
+        AND (substr(s.to_members, 1, 1) != '{' OR message_visible(s.to_members, ?))
       LEFT JOIN message_reads r ON r.topic_id = s.topic_id AND r.source_id = s.id
-      LEFT JOIN messages m ON m.id = r.reply_id AND m.deleted_at IS NULL AND message_visible(m.to_members, ?)
-      WHERE s.topic_id = ?
-        AND s.id IN (SELECT value FROM json_each(?))
-        AND s.deleted_at IS NULL
-        AND message_visible(s.to_members, ?)
+      LEFT JOIN messages m ON m.id = r.reply_id AND m.deleted_at IS NULL
+        AND (substr(m.to_members, 1, 1) != '{' OR message_visible(m.to_members, ?))
       ORDER BY s.id, r.member_id, r.reply_seq DESC
     `);
     const queryReceipts = (topicId: string, sourceIds: Iterable<string>, viewerId: string | null, includeEmpty = false) => {
       const ids = [...new Set(sourceIds)];
       const bySource = new Map<string, MessageReceipts>();
       if (!ids.length) return bySource;
-      const rows = selectReceipts.all(viewerId, topicId, JSON.stringify(ids), viewerId) as {
+      const rows = selectReceipts.all(JSON.stringify(ids), topicId, viewerId, viewerId) as {
         source_id: string; member_id: string | null; reply_id: string | null; visible_reply_id: string | null;
         status: MessageStatus | null; turn_id: string | null; has_content: number | null;
       }[];
@@ -711,9 +719,9 @@ export const messagesPlugin: Plugin = {
       return bySource;
     };
     const floorScope = `${visibleHistory} AND root = ? AND seq IS NOT NULL`;
-    const older = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq < ? ORDER BY seq DESC LIMIT ?`);
-    const newer = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
-    const remaining = db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${floorScope} AND seq < ?`);
+    const older = db.prepare(`SELECT * FROM messages INDEXED BY messages_topic_root_seq WHERE ${floorScope} AND seq < ? ORDER BY seq DESC LIMIT ?`);
+    const newer = db.prepare(`SELECT * FROM messages INDEXED BY messages_topic_root_seq WHERE ${floorScope} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
+    const remaining = db.prepare(`SELECT COUNT(*) AS n FROM messages INDEXED BY messages_topic_root_seq WHERE ${floorScope} AND seq < ?`);
     const floorPage = (topic: string, viewer: string | null, root: string, before: number, cap: number, from?: number) => {
       const rows = from === undefined ? older.all(topic, viewer, root, before, cap).reverse()
         : newer.all(topic, viewer, root, from, before, cap);
@@ -725,16 +733,16 @@ export const messagesPlugin: Plugin = {
       return page;
     };
     const floorsBackward = db.prepare(`SELECT root AS floor_id, MAX(seq) AS last_seq, COUNT(*) AS count
-      FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
+      FROM messages INDEXED BY messages_topic_root_seq WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY root HAVING MAX(seq) < ? ORDER BY last_seq DESC LIMIT ?`);
     const floorsForward = db.prepare(`SELECT root AS floor_id, MAX(seq) AS last_seq, COUNT(*) AS count
-      FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
+      FROM messages INDEXED BY messages_topic_root_seq WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY root HAVING MAX(seq) >= ? AND MAX(seq) < ? ORDER BY last_seq ASC LIMIT ?`);
     const floorsAfter = db.prepare(`SELECT root AS floor_id, MAX(seq) AS last_seq, COUNT(*) AS count
-      FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
+      FROM messages INDEXED BY messages_topic_root_seq WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY root HAVING MAX(seq) > ? ORDER BY last_seq ASC LIMIT ?`);
     const floorsRange = db.prepare(`SELECT root AS floor_id
-      FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
+      FROM messages INDEXED BY messages_topic_root_seq WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY root HAVING MAX(seq) >= ?`);
     const loadFloors = (topicId: string, memberId: string | null, floorIds: string[]) => {
       const page: Message[] = [];
@@ -758,7 +766,7 @@ export const messagesPlugin: Plugin = {
       }
       return picked;
     };
-    const floorAudiences = db.prepare("SELECT to_members FROM messages WHERE topic_id = ? AND root = ? AND id != root AND deleted_at IS NULL AND seq IS NOT NULL");
+    const floorAudiences = db.prepare('SELECT to_members FROM messages INDEXED BY messages_topic_root_seq WHERE topic_id = ? AND root = ? AND id != root AND deleted_at IS NULL AND seq IS NOT NULL');
     const view = (memberId: string | null): MessageReader => ({
       floorCount(topicId, root, scope) {
         let count = 0;
@@ -819,9 +827,8 @@ export const messagesPlugin: Plugin = {
           const rows = forward.all(topicId, memberId, from, before ?? Number.MAX_SAFE_INTEGER, Math.max(0, Math.min(cap, 200))) as Row[];
           return rows.map(read);
         }
-        if (after !== undefined) return (db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq > ? ORDER BY seq LIMIT ?`).all(topicId, memberId, after, cap) as Row[]).map(read);
-        const rows = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq < ? ORDER BY seq DESC LIMIT ?`)
-          .all(topicId, memberId, before ?? Number.MAX_SAFE_INTEGER, cap) as Row[];
+        if (after !== undefined) return (timelineAfter.all(topicId, memberId, after, cap) as Row[]).map(read);
+        const rows = timelineBefore.all(topicId, memberId, before ?? Number.MAX_SAFE_INTEGER, cap) as Row[];
         return rows.reverse().map(read);
       }),
       heads(topicId, since) {
@@ -930,9 +937,16 @@ export const messagesPlugin: Plugin = {
       lastSeq,
       countAfter: (topicId, seq, memberId) => (countAfter.get({ $topic: topicId, $seq: seq, $reader: memberId }) as { count: number }).count,
       countsAfter(positions, memberId, ids) {
-        const args = { $positions: JSON.stringify(Object.fromEntries(positions)), $reader: memberId };
-        const rows = (ids ? selectedCounts.all({ ...args, $ids: JSON.stringify([...ids]) }) : allCounts.all(args)) as { topic_id: string; count: number }[];
-        return new Map(rows.map(({ topic_id, count }) => [topic_id, count]));
+        return ctx.runtime.span('sqlite.read', { database: 'host', query: 'messages.countsAfter', scoped: Boolean(ids) }, () => {
+          const counts = new Map<string, number>();
+          const countTopic = (topicId: string) => {
+            const count = (countAfter.get({ $topic: topicId, $seq: positions.get(topicId) ?? 0, $reader: memberId }) as { count: number }).count;
+            if (count > 0) counts.set(topicId, count);
+          };
+          if (ids) for (const topicId of ids) countTopic(topicId);
+          else for (const topic of topics.all()) countTopic(topic.id);
+          return counts;
+        });
       },
       remove(id, by) {
         const message = stored(id, { includeDeleted: true });
@@ -1092,12 +1106,13 @@ export const messagesPlugin: Plugin = {
       after(topicId, seq, memberId, cutoff = Number.MAX_SAFE_INTEGER, opts) {
         const { floor, latest } = opts ?? {};
         const reader = opts?.visibility === undefined || opts.visibility === 'all' ? null : memberId;
+        const index = typeof floor === 'string' ? 'messages_topic_root_seq' : 'messages_topic_seq';
         const scope = floor === null ? 'AND root = id' : typeof floor === 'string' ? 'AND root = ?' : '';
         const args: (string | number | null)[] = [topicId, seq, cutoff, reader];
         if (typeof floor === 'string') args.push(floor);
         if (latest !== undefined) args.push(latest);
         const rows = db.prepare(
-          `SELECT * FROM messages WHERE topic_id = ? AND seq > ? AND seq <= ? AND ${fromOthers} AND message_visible(to_members, ?)
+          `SELECT * FROM messages INDEXED BY ${index} WHERE topic_id = ? AND seq > ? AND seq <= ? AND ${fromOthers} AND ${visibleExpr('?')}
              AND (status IS NULL OR status = 'completed') ${scope}
              ORDER BY seq ${latest === undefined ? 'ASC' : 'DESC LIMIT ?'}`,
         ).all({ $reader: memberId }, ...args) as Row[];
@@ -1106,11 +1121,12 @@ export const messagesPlugin: Plugin = {
       },
       floorBefore(topicId, before, memberId, floor, visibility) {
         const reader = visibility === undefined || visibility === 'all' ? null : memberId;
+        const index = floor === null ? 'messages_topic_seq' : 'messages_topic_root_seq';
         const scope = floor === null ? 'AND root = id' : 'AND root = ?';
         const args: (string | number | null)[] = [topicId, before, reader];
         if (floor !== null) args.push(floor);
-        const rows = db.prepare(`SELECT * FROM messages WHERE topic_id = ? AND seq IS NOT NULL AND seq < ? AND deleted_at IS NULL
-          AND (status IS NULL OR status = 'completed') AND message_visible(to_members, ?) ${scope} ORDER BY seq`).all(...args) as Row[];
+        const rows = db.prepare(`SELECT * FROM messages INDEXED BY ${index} WHERE topic_id = ? AND seq IS NOT NULL AND seq < ? AND deleted_at IS NULL
+          AND (status IS NULL OR status = 'completed') AND ${visibleExpr('?')} ${scope} ORDER BY seq`).all(...args) as Row[];
         return rows.map(read);
       },
       repliers(topicId) {
