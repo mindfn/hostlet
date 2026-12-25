@@ -5,18 +5,50 @@ import { runInNewContext } from 'node:vm';
 
 const html = readFileSync(new URL('../src/plugins/works/web/view.html', import.meta.url), 'utf8');
 const pptxCode = html.slice(html.indexOf('let disposePptx;'), html.indexOf('\nlet mediaReady,'));
+const locatorCode = html.slice(html.indexOf('function rangeContainer('), html.indexOf('\n/* A selection is recorded once'));
 
 type Listener = (event?: unknown) => void;
 
-function makeNode(tag: string) {
+interface MockNode {
+  tag: string;
+  nodeType: number;
+  className: string;
+  hidden: boolean;
+  open: boolean;
+  isConnected: boolean;
+  parentElement: MockNode | null;
+  children: MockNode[];
+  listeners: Map<string, Set<Listener>>;
+  style: Record<string, string>;
+  height: number;
+  width: number;
+  readonly widthWrites: number;
+  textContent: string;
+  readonly textWrites: number;
+  append(...nodes: MockNode[]): void;
+  contains(node: unknown): boolean;
+  closest(selector: string): MockNode | null;
+  addEventListener(name: string, fn: Listener): void;
+  removeEventListener(name: string, fn: Listener): void;
+  dispatch(name: string): void;
+}
+
+function makeNode(tag: string): MockNode {
   let text = '';
   let textWrites = 0;
   let width = 0;
   let widthWrites = 0;
-  return {
+  const node: MockNode = {
     tag,
+    nodeType: 1,
+    className: '',
+    hidden: false,
+    open: false,
     isConnected: true,
-    style: {} as Record<string, string>,
+    parentElement: null,
+    children: [],
+    listeners: new Map(),
+    style: {},
     height: 0,
     get width() { return width; },
     set width(value: number) { width = value; widthWrites++; },
@@ -24,7 +56,35 @@ function makeNode(tag: string) {
     get textContent() { return text; },
     set textContent(value: string) { text = value; textWrites++; },
     get textWrites() { return textWrites; },
+    append(...nodes: MockNode[]) {
+      for (const child of nodes) {
+        child.parentElement = node;
+        node.children.push(child);
+      }
+    },
+    contains(target: unknown): boolean {
+      if (target === node) return true;
+      return node.children.some((child) => child.contains(target));
+    },
+    closest(selector: string): MockNode | null {
+      for (let cur: MockNode | null = node; cur; cur = cur.parentElement) {
+        if (selector === cur.tag || (selector.startsWith('.') && cur.className.split(/\s+/).includes(selector.slice(1)))) return cur;
+      }
+      return null;
+    },
+    addEventListener(name: string, fn: Listener) {
+      let group = node.listeners.get(name);
+      if (!group) { group = new Set(); node.listeners.set(name, group); }
+      group.add(fn);
+    },
+    removeEventListener(name: string, fn: Listener) {
+      node.listeners.get(name)?.delete(fn);
+    },
+    dispatch(name: string) {
+      for (const fn of [...(node.listeners.get(name) ?? [])]) fn();
+    },
   };
+  return node;
 }
 
 function makeZip(files: Record<string, string | Buffer>) {
@@ -173,22 +233,37 @@ function makeOffCanvasPptx() {
 }
 
 function createHarness() {
-  const children: ReturnType<typeof makeNode>[] = [];
+  const children: MockNode[] = [];
   const notice = makeNode('span');
   const pagehide = new Set<Listener>();
   const observers: { callback: () => void; disconnected: boolean }[] = [];
   let toolsUpdates = 0;
+  let quotePositions = 0;
+  let selectionCleared = 0;
+  let selectedAnchor: MockNode | null = null;
   let goPage: ((n: number) => Promise<void>) | undefined;
-  const stage = {
+  const stage = Object.assign(makeNode('div'), {
     clientWidth: 800,
-    append(node: ReturnType<typeof makeNode>) { children.push(node); },
-  };
+    append(...nodes: MockNode[]) {
+      for (const node of nodes) {
+        node.parentElement = stage;
+        children.push(node);
+      }
+    },
+  });
   const ctx: Record<string, unknown> = {
     stage,
+    anchorRoot: stage,
     devicePixelRatio: 1,
     $: (id: string) => (id === 'notice' ? notice : makeNode('span')),
     document: { createElement: (tag: string) => makeNode(tag) },
     documentTools: { update() { toolsUpdates++; } },
+    positionQuote: () => { quotePositions++; },
+    getSelection: () => ({
+      get rangeCount() { return selectedAnchor ? 1 : 0; },
+      get anchorNode() { return selectedAnchor; },
+      removeAllRanges() { selectedAnchor = null; selectionCleared++; },
+    }),
     fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }),
     pager: async (_count: number, show: (n: number) => Promise<void>) => {
       goPage = show;
@@ -218,14 +293,18 @@ function createHarness() {
     pagehide,
     observers,
     stage,
+    get anchorRoot() { return ctx.anchorRoot as MockNode; },
     get toolsUpdates() { return toolsUpdates; },
+    get quotePositions() { return quotePositions; },
+    get selectionCleared() { return selectionCleared; },
+    setSelectedAnchor(node: MockNode | null) { selectedAnchor = node; },
     get goPage() { return goPage!; },
   };
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-test('PPTX viewer redraws once when async images finish, preserves text/canvas, and cleans up on pagehide/reload', async () => {
+test('PPTX viewer collapses slide text by default, redraws async images cleanly, and cleans up on pagehide/reload', async () => {
   const harness = createHarness();
   const renders: number[] = [];
   const textLayerCalls: unknown[] = [];
@@ -233,7 +312,7 @@ test('PPTX viewer redraws once when async images finish, preserves text/canvas, 
   let unsubscribed = 0;
   let destroyed = 0;
   const deck = {
-    slideCount: 3,
+    slideCount: 4,
     slideSize: { width: 960, height: 540 },
     async render(index: number) {
       renders.push(index);
@@ -244,7 +323,7 @@ test('PPTX viewer redraws once when async images finish, preserves text/canvas, 
     },
     textLayer(index: number, opts: unknown) {
       textLayerCalls.push([index, opts]);
-      return [{ text: `Slide ${index + 1}` }];
+      return index === 2 ? [] : [{ text: `Slide ${index + 1}` }];
     },
     onAssetsReady(cb: () => void) {
       assetListeners.add(cb);
@@ -256,7 +335,16 @@ test('PPTX viewer redraws once when async images finish, preserves text/canvas, 
   };
 
   await harness.showPptx('/deck.pptx', async () => deck);
-  const [canvas, notes] = harness.children as [ReturnType<typeof makeNode>, ReturnType<typeof makeNode>];
+  const [canvas, details] = harness.children as [MockNode, MockNode];
+  assert.equal(details.tag, 'details');
+  assert.equal(details.className, 'slide-text');
+  assert.equal(details.open, false, 'slide text starts collapsed by default');
+  assert.equal(details.hidden, false, 'toggle is shown when the slide has text');
+  const [summary, notes] = details.children as [MockNode, MockNode];
+  assert.equal(summary.tag, 'summary');
+  assert.equal(notes.tag, 'pre');
+  assert.equal(harness.anchorRoot, notes, 'text anchors bind to notes without shifting offsets for summary');
+  assert.equal(harness.notice.textContent, '', 'header notice stays clean without redundant bottom-text hint');
   assert.deepEqual(renders, [0]);
   assert.equal(notes.textContent, 'Slide 1');
   assert.doesNotMatch(notes.textContent, /PANTONE/);
@@ -264,37 +352,63 @@ test('PPTX viewer redraws once when async images finish, preserves text/canvas, 
   assert.equal(canvas.widthWrites, 1);
   assert.equal(notes.textWrites, 1);
 
-  // When async image decode finishes, the current slide redraws once without resetting canvas.width or notes DOM.
+  // When async image decode finishes, the current slide redraws once without resetting canvas.width, notes DOM or fold state.
   for (const cb of [...assetListeners]) cb();
   await flush();
   assert.deepEqual(renders, [0, 0]);
   assert.equal(canvas.widthWrites, 1);
   assert.equal(notes.textWrites, 1);
+  assert.equal(details.open, false);
 
-  // Multiple notifications before the next draw coalesce into a single repaint on the current page.
+  // Opening the text drawer persists across slide navigation, hides on text-free slides, and clears selection on collapse.
+  details.open = true;
+  details.dispatch('toggle');
+  const updatesAfterOpen = harness.toolsUpdates;
   await harness.goPage(2);
   assert.deepEqual(renders, [0, 0, 1]);
   assert.equal(notes.textContent, 'Slide 2');
+  assert.equal(details.open, true);
+  assert.equal(details.hidden, false);
   for (const cb of [...assetListeners]) { cb(); cb(); }
   await flush();
   assert.deepEqual(renders, [0, 0, 1, 1]);
+
+  await harness.goPage(3);
+  assert.equal(notes.textContent, '');
+  assert.equal(details.hidden, true, 'slides without extracted text hide the toggle');
+  assert.equal(details.open, true);
+
+  await harness.goPage(4);
+  assert.equal(notes.textContent, 'Slide 4');
+  assert.equal(details.hidden, false);
+  assert.equal(details.open, true);
+
+  harness.setSelectedAnchor(notes);
+  details.open = false;
+  details.dispatch('toggle');
+  assert.equal(harness.selectionCleared, 1, 'collapsing clears selection inside the hidden text block');
+  assert.ok(harness.toolsUpdates > updatesAfterOpen);
+  assert.ok(harness.quotePositions >= 2);
 
   // Persisted pagehide (bfcache) keeps the deck alive; non-persisted pagehide disposes everything.
   for (const fn of [...harness.pagehide]) fn({ persisted: true });
   assert.equal(destroyed, 0);
   assert.equal(unsubscribed, 0);
   assert.equal(harness.observers[0]!.disconnected, false);
+  assert.equal(harness.anchorRoot, notes);
 
   for (const fn of [...harness.pagehide]) fn({ persisted: false });
   assert.equal(destroyed, 1);
   assert.equal(unsubscribed, 1);
   assert.equal(harness.observers[0]!.disconnected, true);
   assert.equal(harness.pagehide.size, 0);
+  assert.equal(details.listeners.get('toggle')?.size ?? 0, 0);
+  assert.equal(harness.anchorRoot, harness.stage, 'dispose restores anchorRoot to stage');
 
   // Stale callbacks after dispose never render again.
   harness.observers[0]!.callback();
   await flush();
-  assert.deepEqual(renders, [0, 0, 1, 1]);
+  assert.deepEqual(renders, [0, 0, 1, 1, 2, 3]);
 
   // Opening a new deck disposes the previous one cleanly (in-place reload path).
   let secondDestroyed = 0;
@@ -316,6 +430,69 @@ test('PPTX viewer redraws once when async images finish, preserves text/canvas, 
   }));
   assert.equal(secondDestroyed, 1);
   assert.equal(secondUnsub, 1);
+});
+
+test('restoreLocator expands collapsed details for text annotations and leaves page-only jumps collapsed', async () => {
+  const outer = makeNode('details');
+  const inner = makeNode('details');
+  const pre = makeNode('pre');
+  pre.textContent = 'Slide 2 Heading';
+  inner.append(pre);
+  outer.append(inner);
+  const textNode = { nodeType: 3, parentElement: pre };
+  let currentPage = 1;
+  let toolsUpdates = 0;
+  const scrolls: unknown[] = [];
+  const highlights: unknown[] = [];
+  const stage = Object.assign(makeNode('div'), {
+    clientHeight: 600,
+    getBoundingClientRect: () => ({ top: 0, left: 0, right: 800, bottom: 600 }),
+    scrollBy(opts: unknown) { scrolls.push(opts); },
+  });
+  const ctx: Record<string, unknown> = {
+    Node: { ELEMENT_NODE: 1 },
+    stage,
+    anchorRoot: pre,
+    fileEditor: null,
+    showSource: null,
+    pdfLayer: null,
+    waitForPdfLayer: null,
+    activeLocator: null,
+    goPage: async (page: number) => { currentPage = page; },
+    seek: async () => true,
+    matchesPage: (locator: { page?: number }) => !Number.isInteger(locator.page) || currentPage === locator.page,
+    locationLabel: () => '',
+    $: () => makeNode('div'),
+    documentTools: { update() { toolsUpdates++; } },
+    highlight: (_name: string, ranges: unknown[]) => { highlights.push(ranges.length); },
+    rangeFor: (_root: unknown, locator: { text?: string }) => {
+      if (!locator.text || !pre.textContent.includes(locator.text)) return null;
+      return {
+        startContainer: textNode,
+        getBoundingClientRect: () => (outer.open && inner.open
+          ? { top: 420, left: 20, right: 200, bottom: 440, width: 180, height: 20 }
+          : { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      };
+    },
+  };
+  runInNewContext(locatorCode, ctx);
+  const restoreLocator = ctx.restoreLocator as (locator: Record<string, unknown>) => Promise<boolean>;
+
+  // Page-only locator switches page without opening collapsed slide text.
+  assert.equal(await restoreLocator({ page: 2 }), true);
+  assert.equal(currentPage, 2);
+  assert.equal(outer.open, false);
+  assert.equal(inner.open, false);
+  assert.equal(toolsUpdates, 0);
+  assert.deepEqual(scrolls, []);
+
+  // Text locator opens ancestor <details> before measuring geometry and scrolling.
+  assert.equal(await restoreLocator({ page: 2, text: 'Slide 2 Heading' }), true);
+  assert.equal(outer.open, true);
+  assert.equal(inner.open, true);
+  assert.equal(toolsUpdates, 1);
+  assert.deepEqual(highlights, [0, 1]);
+  assert.deepEqual(JSON.parse(JSON.stringify(scrolls)), [{ top: 220, left: 0 }]);
 });
 
 test('pptxSlideText excludes left/right off-canvas master boxes while keeping vertically overflowed body text', async () => {
