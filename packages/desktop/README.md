@@ -76,8 +76,8 @@ Windows tools from GitHub).
 
 The app carries `hostlet` installed as `npm i -g hostlet` lays it out (`Resources/hostlet`) and its own Node 24
 (`Resources/node`); electron-builder's `afterPack` copies both in, as it leaves `node_modules` out of extra resources.
-`stage` drops what hostlet never loads (pdf.js's canvas for Node, node-pty's builds for other systems, source maps, debug
-symbols), and Electron keeps only its English and Chinese locales.
+`stage` drops what hostlet never loads (parts of pdf.js and node-pty, type declarations, source maps, debug symbols: see
+`dropUnused`) and opens a terminal with what is left of node-pty. Electron keeps only its English and Chinese locales.
 
 `dist` goes past electron-builder's options in two places. The disk images are converted to LZMA. On Windows it changes
 the NSIS template in `node_modules`: the unpacked program is moved into the program folder instead of copied, no copy of

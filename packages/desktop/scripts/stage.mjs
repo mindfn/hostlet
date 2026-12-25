@@ -6,7 +6,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
@@ -46,19 +46,40 @@ for (const arch of ARCHES) {
   run('npm', ['install', tarball, '--omit=dev', `--os=${platform}`, `--cpu=${arch}`, '--no-audit', '--no-fund', '--no-package-lock',
     '--registry=https://registry.npmjs.org'], installed);
   dropUnused(join(installed, 'node_modules'), `${platform}-${arch}`);
+  if (platform === process.platform && arch === process.arch) openTerminal(join(installed, 'node_modules', 'node-pty'));
   unpacked = join(installed, 'node_modules', 'hostlet');
 }
 
-/** Leaves out what hostlet never loads: pdf.js's canvas for Node (the console draws PDFs in the page), node-pty's builds
- * for other systems, xterm's sources, and debug symbols and source maps. Every file here is one more to unpack at install. */
+/** Leaves out what hostlet never loads. Every file here is one more to unpack at install:
+ * - pdf.js: its canvas for Node (the console draws PDFs in the page), its builds for older browsers, minified copies.
+ * - node-pty: the builds for other systems, its sources, and the copies of conpty next to the one its Windows build loads.
+ * - xterm's sources, type declarations (hostlet's own stay: plugin authors read them), debug symbols and source maps. */
 function dropUnused(modules, system) {
-  const drop = (path) => rmSync(path, { recursive: true, force: true });
-  drop(join(modules, '@napi-rs'));
-  drop(join(modules, '@xterm', 'xterm', 'src'));
+  const drop = (...path) => rmSync(join(modules, ...path), { recursive: true, force: true });
+  drop('@napi-rs');
+  for (const name of ['legacy', 'types', 'image_decoders']) drop('pdfjs-dist', name);
   const prebuilds = join(modules, 'node-pty', 'prebuilds');
   if (!existsSync(join(prebuilds, system))) throw new Error(`node-pty has no build for ${system}`);
-  for (const name of readdirSync(prebuilds)) if (name !== system) drop(join(prebuilds, name));
-  for (const name of readdirSync(modules, { recursive: true })) if (/\.(map|pdb)$/.test(name)) drop(join(modules, name));
+  for (const name of readdirSync(prebuilds)) if (name !== system) drop('node-pty', 'prebuilds', name);
+  for (const name of ['build', 'src', 'third_party', 'scripts', 'typings']) drop('node-pty', name);
+  drop('node-addon-api');
+  drop('@xterm', 'xterm', 'src');
+  for (const name of readdirSync(modules, { recursive: true })) {
+    const types = /\.d\.[cm]?ts$/.test(name) && !name.startsWith(`hostlet${sep}`);
+    const minified = name.startsWith(join('pdfjs-dist', 'build')) && name.endsWith('.min.mjs');
+    if (types || minified || /\.(map|pdb)$/.test(name)) drop(name);
+  }
+}
+
+/** node-pty finds its native files by path: open a terminal with what is left of it, on the system it was staged for. */
+function openTerminal(nodePty) {
+  const said = execFileSync(process.execPath, ['-e', `
+    const [shell, args] = process.platform === 'win32' ? ['cmd.exe', ['/c', 'echo staged']] : ['/bin/sh', ['-c', 'echo staged']];
+    const terminal = require(process.argv[1]).spawn(shell, args, {});
+    terminal.onData((data) => process.stdout.write(data));
+    terminal.onExit(({ exitCode }) => setTimeout(() => process.exit(exitCode), 200));
+  `, nodePty], { encoding: 'utf8', timeout: 60_000 });
+  if (!said.includes('staged')) throw new Error(`the staged node-pty opened no terminal: ${JSON.stringify(said)}`);
 }
 const { version } = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8'));
 
