@@ -1998,7 +1998,7 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
   const { run } = cardNav();
   run(`
     HL.members = [
-      { id: 'mem_vela', name: 'Vela', handle: 'astra', kind: 'agent', avatarPath: '/avatars/vela.svg', tint: 2 },
+      { id: 'mem_vela', name: 'Vela', handle: 'astra', kind: 'agent', avatarPath: '/api/members/mem_vela/avatar/vela.png', tint: 2 },
       { id: 'mem_clay', name: 'Clay', handle: 'clay', kind: 'agent', tint: 4 }
     ];
     const base = {
@@ -2201,13 +2201,13 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
         name: 'missing-cli', title: 'Missing CLI', icon: '/clients/kimi.svg',
         detected: { installed: false, note: '没有找到 kimi 命令' },
         capabilities: { detect: true, append: false, keys: ['openai'], command: 'kimi' },
-        memberTemplate: { name: 'Umbra', avatarPath: '/avatars/kimi.svg' },
+        memberTemplate: { name: 'Umbra' },
       },
       {
         name: 'missing-bare', title: 'Missing Bare', icon: '/clients/claude.svg',
         detected: { installed: false },
         capabilities: { detect: true, append: false, keys: ['anthropic'], command: 'missing' },
-        memberTemplate: { name: 'Clay', avatarPath: '/avatars/claude.svg' },
+        memberTemplate: { name: 'Clay' },
       },
     ];
     globalThis.__saved = [];
@@ -2309,6 +2309,30 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
   assert.equal(handoffRow.value, '80', 'template options.handoffAt pre-fills the form');
   assert.equal(run("__requests.some((r) => r.url.includes('/api/prompts/persona'))"), false, 'create mode does not fetch persona for an unsaved member');
 
+  // Without a picture the form shows the mark of the chosen client. This adapter still names a picture in its template, as released ones do.
+  const lead = () => JSON.parse(run("JSON.stringify((({ avatar, links }) => ({ shown: fromOf(avatar.lead).avatarPath, links: links.map((l) => l.act) }))(S.dialog.fields.find((f) => f.id === 'hl-m-photo')))"));
+  assert.deepEqual(lead(), { shown: '/clients/codex.svg', links: ['hlAvatarPick'] });
+  await run("CHANGES.hlMemberClient({ target: { value: 'custom-acp' } })");
+  assert.equal(lead().shown, '', 'a client without a mark leaves the initial');
+  await run("CHANGES.hlMemberClient({ target: { value: 'agent' } })");
+  run("S.dialog.fields.find((f) => f.id === 'hl-m-photo').avatar.lead.avatarPath = 'data:image/png;base64,AA=='");
+  assert.equal(lead().shown, 'data:image/png;base64,AA==');
+  run("A.hlAvatarClear({ id: 'hl-m-photo' })");
+  assert.deepEqual(lead(), { shown: '/clients/codex.svg', links: ['hlAvatarPick'] }, 'removing a picture goes back to the mark');
+  run("DIRTY.find((d) => d.form === 'hlMemberEdit').drop(); S.dialog = null;");
+
+  // An edited member is given with the mark as its avatarPath: only a picture of its own can be removed. A client no longer there leaves nothing behind.
+  const edit = (row: object) => run(`HL.members.push(${JSON.stringify({ kind: 'agent', options: {}, enabled: true, ...row })}); void hlMemberOpenForm(HL.members.pop(), { creating: false });`);
+  edit({ id: 'marked', name: 'Marked', handle: 'marked', adapter: 'agent', avatarPath: '/clients/codex.svg', icon: '/clients/codex.svg' });
+  assert.deepEqual(lead(), { shown: '/clients/codex.svg', links: ['hlAvatarPick'] });
+  edit({ id: 'own', name: 'Own', handle: 'own', adapter: 'agent', avatarPath: '/api/members/own/avatar/a.png', icon: '/clients/codex.svg' });
+  assert.deepEqual(lead(), { shown: '/api/members/own/avatar/a.png', links: ['hlAvatarPick', 'hlAvatarClear'] });
+  edit({ id: 'gone', name: 'Gone', handle: 'gone', adapter: 'gone' });
+  await run("CHANGES.hlMemberClient({ target: { value: 'agent' } })");
+  assert.equal(lead().shown, '/clients/codex.svg');
+  await run("CHANGES.hlMemberClient({ target: { value: 'gone' } })");
+  assert.equal(lead().shown, '');
+
   // Cancelling closes the form without calling POST /api/members.
   run("DIRTY.find((d) => d.form === 'hlMemberEdit').drop(); S.dialog = null;");
   assert.equal(run('__saved.length'), 0);
@@ -2319,7 +2343,7 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
   assert.equal(run('__saved.length'), 1);
   assert.deepEqual(JSON.parse(run('JSON.stringify(__saved[0])')), {
     adapter: 'agent', name: 'Dex 3', handle: 'agent3',
-    options: { handoffAt: 0.8, env: { LANG: 'zh' } }, avatarPath: '/avatars/codex.svg', color: { primary: '#123C34' }, key: '', env: {},
+    options: { handoffAt: 0.8, env: { LANG: 'zh' } }, color: { primary: '#123C34' }, key: '', env: {},
   });
 
   // Choosing generic ACP opens the form, blocks empty command even while options are still pending, accepts manual model, and never sends draft command in options URL.
@@ -14612,9 +14636,9 @@ test('keys page shows local defaults and managed accounts together with deduplic
       if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
       if (path === '/api/adapters') {
         return Promise.resolve([
-          { name: 'codex', title: 'Codex', memberTemplate: { name: 'Dex', avatarPath: '/avatars/codex.svg' }, capabilities: { detect: true, quota: true, command: 'codex', keys: ['openai-responses'] }, detected: { installed: true, version: 'codex-cli 0.42.0' } },
-          { name: 'claude', title: 'Claude', memberTemplate: { name: 'Clay', avatarPath: '/avatars/claude.svg' }, capabilities: { detect: true, quota: false, command: 'claude', keys: ['anthropic'] }, detected: { installed: true, version: '2.1.0' } },
-          { name: 'kimi', title: 'Kimi', memberTemplate: { name: 'Umbra', avatarPath: '/avatars/kimi.svg' }, capabilities: { detect: true, quota: true, command: 'kimi acp', keys: ['openai'] }, detected: { installed: true, version: '2.6.3' } },
+          { name: 'codex', title: 'Codex', memberTemplate: { name: 'Dex' }, capabilities: { detect: true, quota: true, command: 'codex', keys: ['openai-responses'] }, detected: { installed: true, version: 'codex-cli 0.42.0' } },
+          { name: 'claude', title: 'Claude', memberTemplate: { name: 'Clay' }, capabilities: { detect: true, quota: false, command: 'claude', keys: ['anthropic'] }, detected: { installed: true, version: '2.1.0' } },
+          { name: 'kimi', title: 'Kimi', memberTemplate: { name: 'Umbra' }, capabilities: { detect: true, quota: true, command: 'kimi acp', keys: ['openai'] }, detected: { installed: true, version: '2.6.3' } },
           { name: 'echo', title: 'Echo', capabilities: { detect: true, quota: false, command: '', keys: [] }, detected: { installed: true } },
         ]);
       }

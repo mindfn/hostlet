@@ -48,7 +48,7 @@ const kimiClient: AcpClient = {
   quotaAccountEnv: ['KIMI_CODE_HOME', 'HOME', 'USERPROFILE', 'KIMI_API_KEY', 'MOONSHOT_API_KEY',
     'KIMI_MODEL_API_KEY', 'KIMI_MODEL_NAME', 'KIMI_MODEL_PROVIDER_TYPE', 'KIMI_MODEL_BASE_URL'],
   quotaOptionsKey: kimiQuotaOptionsKey,
-  memberTemplate: { name: 'Umbra', color: { primary: '#2B2140' }, avatarPath: '/avatars/kimi.svg', options: { handoffAt: 0.85 } },
+  memberTemplate: { name: 'Umbra', color: { primary: '#2B2140' }, options: { handoffAt: 0.85 } },
   icon: '/clients/kimi.svg',
   account: {
     env: (dir) => ({ ...KIMI_CLEAN_AUTH_ENV, KIMI_CODE_HOME: join(dir, '.kimi-code') }),

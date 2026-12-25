@@ -83,6 +83,7 @@ test('ops schema supports anyOf required branches across check, memberInput, ope
 });
 
 test('members.save patches existing agent and plugin members by id without losing fields and validates before approval', async (t) => {
+  const picture = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
   const host = await testHost();
   let active = host;
   t.after(() => active.close());
@@ -100,7 +101,7 @@ test('members.save patches existing agent and plugin members by id without losin
     env: { CUSTOM_FLAG: '1' },
     key: apiKey,
     color: { primary: '#336699' },
-    avatarPath: '/avatars/codex.svg',
+    avatarPng: picture,
     enabled: false,
   });
 
@@ -117,7 +118,7 @@ test('members.save patches existing agent and plugin members by id without losin
   assert.match(ownerEdit.body.error, /members\.owner_set/);
   assert.equal(host.members.list().filter((m) => m.kind === 'agent').length, 2);
 
-  // HTTP: renaming preserves handle, adapter, options, env, key, color, avatarPath and enabled.
+  // HTTP: renaming preserves handle, adapter, options, env, key, color, picture and enabled.
   const renamed = await req(host, 'POST', '/api/members', { id: pat.id, name: 'Pat Prime' });
   assert.equal(renamed.status, 200);
   assert.deepEqual(renamed.body, {
@@ -126,7 +127,7 @@ test('members.save patches existing agent and plugin members by id without losin
   });
 
   // HTTP: clearing optional fields with explicit null clears only those fields and keeps everything else.
-  const clearedByNull = await req(host, 'POST', '/api/members', { id: pat.id, key: null, color: null, avatarPath: null, env: null });
+  const clearedByNull = await req(host, 'POST', '/api/members', { id: pat.id, key: null, color: null, avatarPng: null, env: null });
   assert.equal(clearedByNull.status, 200);
   assert.equal(clearedByNull.body.key, undefined);
   assert.equal(clearedByNull.body.color, undefined);
@@ -135,8 +136,8 @@ test('members.save patches existing agent and plugin members by id without losin
   assert.deepEqual(clearedByNull.body.options, pat.options);
   assert.equal(clearedByNull.body.handle, 'pat');
 
-  // Restore color/avatarPath/env so subsequent approval check verifies full preservation too.
-  assert.equal((await req(host, 'POST', '/api/members', { id: pat.id, color: pat.color, avatarPath: pat.avatarPath, env: pat.env })).status, 200);
+  // Restore color/picture/env so subsequent approval check verifies full preservation too.
+  assert.equal((await req(host, 'POST', '/api/members', { id: pat.id, color: pat.color, avatarPng: picture, env: pat.env })).status, 200);
 
   // Empty PATCH (only id): true no-op returning existing member without emitting members.changed.
   const memberEvents = await countEvents(host, 'members.changed');

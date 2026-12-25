@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { testHost, until } from './helpers.ts';
 
-test('each built-in quick-add template has an English name and one identifying colour in its served avatar', async () => {
+test('each built-in quick-add template has an English name and colour, and its members are shown with the client mark', async () => {
   const t = await testHost();
   const expected = { agy: 'Pollux', claude: 'Clay', codex: 'Dex', kimi: 'Umbra', opencode: 'Tilde', echo: 'Echo' };
   const adapters = new Map(t.instances.adapters().map(({ name, adapter }) => [name, adapter]));
@@ -19,16 +19,10 @@ test('each built-in quick-add template has an English name and one identifying c
   assert.equal(adapters.get('echo')?.icon, undefined, 'a client without a declared product mark keeps the initial avatar');
   for (const [id, name] of Object.entries(expected)) {
     const template = adapters.get(id)?.memberTemplate;
-    assert.ok(template && typeof template.color === 'object' && template.avatarPath, id);
+    assert.ok(template && typeof template.color === 'object', id);
+    assert.equal('avatarPath' in template, false, `${id} brings no picture of its own`);
     assert.equal(template.name, name);
     assert.equal(template.options?.handoffAt, 0.85, id);
-    const result = await fetch(t.host.url + template.avatarPath);
-    assert.equal(result.status, 200);
-    assert.match(result.headers.get('content-type')!, /^image\/svg\+xml/);
-    const svg = await result.text();
-    const paints = svg.match(/#[a-f\d]{6}/ig) ?? [];
-    const chromatic = paints.filter(hex => !(hex.slice(1, 3) === hex.slice(3, 5) && hex.slice(3, 5) === hex.slice(5, 7)));
-    assert.deepEqual([...new Set(chromatic)], [template.color.primary], id);
   }
   const draft = { ...adapters.get('echo')!.memberTemplate, adapter: 'echo', handle: 'echo' };
   const save = (body: object) => fetch(t.host.url + '/api/members', {
@@ -40,7 +34,16 @@ test('each built-in quick-add template has an English name and one identifying c
   const renamed = await save({ id: member.id, adapter: 'echo', handle: 'echo', name: 'Renamed' });
   assert.equal(renamed.status, 200);
   assert.deepEqual(t.members.get(member.id)?.color, draft.color);
-  assert.equal(t.members.get(member.id)?.avatarPath, draft.avatarPath);
+  type Row = { id: string; icon?: string; avatarPath?: string };
+  const rows = async () => new Map((await (await fetch(t.host.url + '/api/members')).json() as Row[]).map((row) => [row.id, row]));
+  const codex = t.members.save({ name: 'Dex', adapter: 'codex' }), gone = t.members.save({ name: 'Gone', adapter: 'not-installed' });
+  const listed = await rows();
+  assert.deepEqual([listed.get(codex.id)?.icon, listed.get(codex.id)?.avatarPath], ['/clients/codex.svg', '/clients/codex.svg']);
+  assert.equal(t.members.get(codex.id)?.avatarPath, undefined, 'only the rows given out name the mark');
+  assert.equal((await fetch(t.host.url + '/clients/codex.svg')).status, 200);
+  assert.equal((await (await fetch(t.host.url + '/api/members/' + codex.id)).json()).icon, '/clients/codex.svg');
+  for (const id of [member.id, gone.id]) assert.equal('icon' in listed.get(id)! || 'avatarPath' in listed.get(id)!, false, 'a client without a mark, or one that is not there, leaves the initial');
+  assert.doesNotMatch(readFileSync(join(t.home, 'members.json'), 'utf8'), /clients\/codex/, 'the mark is looked up, not stored with the member');
   await t.close();
 });
 

@@ -93,7 +93,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
     quotaAccountEnv: ['HOME', 'USERPROFILE', 'GEMINI_HOME', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...Object.keys(AGY_CLEAN_AUTH_ENV)],
     quotaOptionsKey: agyQuotaOptionsKey,
     append: 'supersede',
-    memberTemplate: { name: 'Pollux', color: { primary: '#2B3A8C' }, avatarPath: '/avatars/agy.svg', options: { handoffAt: 0.85 } },
+    memberTemplate: { name: 'Pollux', color: { primary: '#2B3A8C' }, options: { handoffAt: 0.85 } },
     icon: '/clients/agy.svg',
     accountArgs: agyAccountArgs,
     account: {

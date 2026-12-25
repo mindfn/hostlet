@@ -21,7 +21,7 @@ const memberOutput = object({
   ...memberSchema.properties,
   envKeys: { ...array({ type: 'string' }), description: '已配置的环境变量名（列表、推送及成员调用仅返回键名，不回显值）' },
   persona: { type: 'boolean', const: true, description: '插件成员声明为对话身份时为 true' },
-  icon: { type: 'string', description: '插件成员声明的头像图形，控制台图标库里的图形名' },
+  icon: { type: 'string', description: '插件成员声明的头像图形，控制台图标库里的图形名；客户端成员则是所用客户端的图标地址，没有上传头像时 avatarPath 也是它' },
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
   topics: { ...array({ type: 'string' }), description: '插件成员只在这些主题里收件，不含子主题；没有这一项就是所有主题' },
@@ -40,7 +40,6 @@ type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'a
   env?: Record<string, string | null> | null;
   key?: string | null;
   color?: Member['color'] | null;
-  avatarPath?: string | null;
 };
 type MemberEdit = MemberFields & ({ id: string; name?: string; adapter?: string } | { id?: string; name: string; adapter: string });
 type StoredMember = Member & { avatarPng?: string };
@@ -199,7 +198,8 @@ export function membersPlugin(home: Home): Plugin {
       const pluginMembersFile = home.path('plugin-members.json');
       const iconsDir = home.path('member-icons');
       const ownerAvatarFile = home.path('owner-avatar.json');
-      const readAll = () => readJson<StoredMember[]>(membersFile, []).map(({ avatarPng, ...member }) =>
+      // The address of a client member's picture follows from the picture: it is neither read from the file nor written to it.
+      const readAll = () => readJson<StoredMember[]>(membersFile, []).map(({ avatarPng, avatarPath: _path, ...member }) =>
         withPicture({ ...member, kind: 'agent' }, avatarPng ? profilePicture(avatarPng) : undefined));
       let profiles = readAll();
       const find = (id: string) => profiles.find(({ member }) => member.id === id);
@@ -248,9 +248,8 @@ export function membersPlugin(home: Home): Plugin {
       const write = (next: Profile[]) => {
         // Write the image and the settings together. Only the image URL belongs in public member data.
         writeJson(membersFile, next.map(({ member, picture }): StoredMember => {
-          if (!picture) return member;
           const { avatarPath: _path, ...identity } = member;
-          return { ...identity, avatarPng: picture.png };
+          return picture ? { ...identity, avatarPng: picture.png } : identity;
         }));
         profiles = next;
       };
@@ -281,10 +280,10 @@ export function membersPlugin(home: Home): Plugin {
       if (taken) throw new Error(`@${handle} 已经是「${taken.name}」的 @ 名，换一个`);
     };
     const prepareSave = ({
-      id, adapter, avatarPng, options: optionsInput, env: envInput, key: keyInput, color: colorInput, avatarPath: avatarPathInput, ...raw
+      id, adapter, avatarPng, options: optionsInput, env: envInput, key: keyInput, color: colorInput, ...raw
     }: MemberEdit) => {
       const input = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) as Partial<Member>;
-      validateAppearance({ color: colorInput, avatarPath: avatarPathInput });
+      validateAppearance({ color: colorInput });
       if (optionsInput !== undefined && optionsInput !== null) {
         if (Array.isArray(optionsInput) || typeof optionsInput !== 'object') throw new HttpError(400, '成员选项需要是对象');
         for (const key of Object.keys(optionsInput)) {
@@ -381,18 +380,9 @@ export function membersPlugin(home: Home): Plugin {
         if (colorInput === null) delete member.color;
         else member.color = colorInput;
       }
-      let nextPicture = existing?.picture;
-      if (avatarPng === null || avatarPathInput === null) {
-        delete member.avatarPath;
-        nextPicture = undefined;
-      } else if (uploadedPicture !== undefined) {
-        nextPicture = uploadedPicture;
-      } else if (avatarPathInput !== undefined) {
-        member.avatarPath = avatarPathInput;
-        if (avatarPathInput !== existing?.member.avatarPath) nextPicture = undefined;
-      }
       if (!member.key) delete member.key;
-      return { kind: 'agent' as const, existing, profile: withPicture(member, nextPicture) };
+      delete member.avatarPath;
+      return { kind: 'agent' as const, existing, profile: withPicture(member, avatarPng === undefined ? existing?.picture : uploadedPicture) };
     };
     const onlyIn = (topics: readonly string[] | null | undefined) => topics ? { topics: [...new Set(topics)] } : {};
     const service: Members = {
@@ -537,16 +527,25 @@ export function membersPlugin(home: Home): Plugin {
       };
     };
     type MemberRow = MemberProfile & { canReceive: boolean; envKeys?: string[] };
-    const projectMemberRow = (member: MemberProfile, includeEnv: boolean): MemberRow => ({
-      ...projectSavedMember(member, includeEnv),
-      canReceive: service.canReceive(member.id),
-    });
+    /* A client member without a picture is shown with its client's mark. Looked up for each row: a member follows its
+       client, and nothing of the client is stored with it. */
+    const clientIcon = (member: MemberProfile) => member.kind === 'agent'
+      ? ctx.when('instances')?.adapters().find(({ name }) => name === member.adapter)?.adapter.icon : undefined;
+    const projectMemberRow = (member: MemberProfile, includeEnv: boolean): MemberRow => {
+      const icon = clientIcon(member);
+      return {
+        ...(icon && { icon, avatarPath: icon }),
+        ...projectSavedMember(member, includeEnv),
+        canReceive: service.canReceive(member.id),
+      };
+    };
     const memberRows = (): MemberRow[] => service.list().map((member) => projectMemberRow(member, false));
 
     /* The member list is a pushed collection in the shape GET /api/members returns (with env reduced to envKeys): any
        change to a member sends only rows that differ. */
     const pushed = ctx.get('push').collection<MemberRow>('members', { list: memberRows, key: (member) => member.id });
     ctx.on('members.changed', () => pushed.sync());
+    ctx.on('adapter.changed', () => pushed.sync());
     ctx.provide('members', service);
 
     const entry = ctx.get('entry');
@@ -589,7 +588,6 @@ export function membersPlugin(home: Home): Plugin {
           env: { type: ['object', 'null'], description: '成员专属环境变量模板，支持 ${name} 引用系统可见配置或宿主环境变量；编辑同适配器成员时按键级合并（单键传 null 删除，整项传 null 清空全部）；成员不可直填值，须用 fill 请机主录入' },
           key: { type: ['string', 'null'], description: '所选 API 密钥或客户端账号的编号；null 或留空清除，省略保留原值' },
           color: { ...color, type: ['string', 'object', 'null'], description: '成员的主题色（primary）或固定文字颜色；null 清除，省略保留原值' },
-          avatarPath: { ...avatarPath, type: ['string', 'null'], description: '成员头像在本地控制台的资源路径；null 清除，省略保留原值' },
           avatarPng: avatarPngInput,
           enabled: { ...enabled, description: '是否启用' },
         }),

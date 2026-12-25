@@ -156,7 +156,7 @@ function hlQuickMember(adapter) {
     handle = adapter.name + number;
   }
   return { name: number === 1 ? base : base + ' ' + number, handle: handle, adapter: adapter.name, options: pdlClone(template.options || {}),
-    color: template.color, avatarPath: template.avatarPath };
+    color: template.color, icon: adapter.icon };
 }
 VM.hlClients = function () {
   return { empty: tc(HLP.adapters ? 'hl.members.noClients' : 'hl.pdl.s147'), clients: (HLP.adapters || []).map(function (a) {

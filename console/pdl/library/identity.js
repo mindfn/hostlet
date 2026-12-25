@@ -54,7 +54,7 @@ function fromOf(x) {
   if (x.kind === 'user') return { kind: 'user', userId: x.userId || 'me' };
   if (x.kind === 'external') return x;
   if (x.kind === 'system') return { kind: 'system', service: x.service || x.id || 'system', name: x.name };
-  if (x.id == null && x.name != null) return { kind: 'draft', name: x.name, tint: x.tint, color: x.color, fixedColor: x.fixedColor, avatarPath: x.avatarPath };   /* 还不是成员的身份（新建成员的表单、所有者）：名字 + 代表色，不按 id 去查 */
+  if (x.id == null && x.name != null) return { kind: 'draft', name: x.name, tint: x.tint, color: x.color, fixedColor: x.fixedColor, avatarPath: x.avatarPath || glyphSrc(x.icon) };   /* 还不是成员的身份（新建成员的表单、所有者）：名字 + 代表色，没选头像时用所选客户端的图标，不按 id 去查 */
   return { kind: 'agent', catId: x.id, name: x.name };   /* 传进来的是成员对象 */
 }
 /* 声明了颜色的身份：只取色相（数据），明度 / 彩度跟当前主题的成员色走——CSS 相对颜色直接算，主题变了自动跟着变，不在渲染时读样式 */

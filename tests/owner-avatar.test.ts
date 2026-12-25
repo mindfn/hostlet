@@ -53,7 +53,7 @@ test('the owner is read from memory and follows every change to the settings, ma
   await t.close();
 });
 
-test('member avatars keep independent addresses and leave template avatars intact until edited', async () => {
+test('member avatars keep independent addresses and come from the uploaded picture alone', async () => {
   let t = await testHost();
   const save = (body: object) => fetch(t.host.url + '/api/members', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const readPicture = async (path: string, png: string) => {
@@ -63,10 +63,9 @@ test('member avatars keep independent addresses and leave template avatars intac
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), Buffer.from(png, 'base64'));
   };
-  const template = '/avatars/codex.svg';
-  const first = t.members.save({ name: 'First', adapter: 'echo', avatarPath: template });
-  const second = t.members.save({ name: 'Second', adapter: 'echo', avatarPath: template });
-  assert.equal((await (await save({ ...first, kind: undefined, name: 'First edited' })).json()).avatarPath, template);
+  const first = t.members.save({ name: 'First', adapter: 'echo' });
+  const second = t.members.save({ name: 'Second', adapter: 'echo' });
+  assert.equal((await save({ id: first.id, avatarPath: '/clients/codex.svg' })).status, 400, 'a picture is uploaded, not pointed at');
   const changed = await (await save({ id: first.id, name: first.name, adapter: first.adapter, avatarPng: black, color: { primary: '#127869' } })).json();
   const other = await (await save({ id: second.id, name: second.name, adapter: second.adapter, avatarPng: white })).json();
   assert.equal(changed.avatarPng, undefined);
@@ -76,7 +75,7 @@ test('member avatars keep independent addresses and leave template avatars intac
   assert.equal((await fetch(t.host.url + changed.avatarPath.replace(first.id, second.id))).status, 404);
   assert.equal((await save({ id: first.id, name: 'Rejected', adapter: 'echo', avatarPng: 'wrong' })).status, 400);
   assert.deepEqual(t.members.get(first.id), changed);
-  assert.equal((await (await save({ ...changed, kind: undefined, enabled: false })).json()).avatarPath, changed.avatarPath);
+  assert.equal((await (await save({ id: first.id, enabled: false })).json()).avatarPath, changed.avatarPath);
 
   await t.close(true);
   t = await testHost(t.home);
@@ -89,5 +88,20 @@ test('member avatars keep independent addresses and leave template avatars intac
   await readPicture(other.avatarPath, white);
   await fetch(t.host.url + '/api/members/' + other.id, { method: 'DELETE' });
   assert.equal((await fetch(t.host.url + other.avatarPath)).status, 404);
+  await t.close();
+});
+
+test('a member saved with the address of a picture the host no longer has is shown with its client mark', async () => {
+  let t = await testHost();
+  const { id } = t.members.save({ name: 'Dex', adapter: 'codex' });
+  await t.close(true);
+  const file = join(t.home, 'members.json');
+  writeFileSync(file, JSON.stringify(JSON.parse(readFileSync(file, 'utf8')).map((member: object) => ({ ...member, avatarPath: '/avatars/codex.svg' }))));
+  t = await testHost(t.home);
+  const row = async () => (await (await fetch(t.host.url + '/api/members')).json()).find((member: { id: string }) => member.id === id);
+  assert.deepEqual([(await row()).avatarPath, (await row()).icon], ['/clients/codex.svg', '/clients/codex.svg']);
+  t.members.save({ id, avatarPng: black });
+  assert.match((await row()).avatarPath, /^\/api\/members\//);
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /avatarPath/);
   await t.close();
 });

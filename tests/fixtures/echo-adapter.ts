@@ -90,7 +90,7 @@ function open(ctx: InstanceContext): Instance {
 
 export const echoAdapter: Adapter = {
   title: '回声（不调用模型，用来试用和测试）',
-  memberTemplate: { name: 'Echo', color: { primary: '#5B6B7A' }, avatarPath: '/avatars/echo.svg', options: { handoffAt: 0.85 } },
+  memberTemplate: { name: 'Echo', color: { primary: '#5B6B7A' }, options: { handoffAt: 0.85 } },
   detect: async () => ({ installed: true }),
   append: true,
   protocols: ['openai', 'openai-responses', 'anthropic', 'gemini'],

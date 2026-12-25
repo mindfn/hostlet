@@ -131,7 +131,7 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       ],
       quotaOptionsKey: opencodeQuotaOptionsKey,
       quota: opencodeQuota,
-      memberTemplate: { name: 'Tilde', color: { primary: '#3DD6D0' }, avatarPath: '/avatars/opencode.svg', options: { handoffAt: 0.85 } },
+      memberTemplate: { name: 'Tilde', color: { primary: '#3DD6D0' }, options: { handoffAt: 0.85 } },
       icon: '/clients/opencode.svg',
       inputExcludesCache: true,
       outputExcludesThought: true,

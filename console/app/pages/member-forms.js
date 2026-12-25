@@ -7,7 +7,7 @@ A.hlMemberAdd = function (d) {
 };
 /* Create a member from template + form changes, stripping read-only host fields. */
 function hlMemberSave(m, more) {
-  const { kind, canReceive, envKeys, ...profile } = m;
+  const { kind, canReceive, envKeys, icon, ...profile } = m;
   return hlFetch('POST', '/api/members', Object.assign(profile, more));
 }
 function hlOptionEqual(a, b) {
@@ -123,6 +123,7 @@ function hlMemberBuildFields(popup) {
   }
   const base = ['hl-m-name', 'hl-m-handle', 'hl-m-photo', 'hl-m-color'].map(function (id) { return current.get(id); })
     .concat(client, hasCredentials ? [key] : [], [{ block: { type: 'component', use: 'configForm', props: '$.memberConfigForm' } }]);
+  if (clients.length) current.get('hl-m-photo').avatar.lead.icon = clients.find(function (a) { return a.name === edit.adapter; })?.icon;   /* shown until a picture is chosen */
   popup.baseFields.splice(0, popup.baseFields.length, ...base);
 }
 async function hlMemberEditSave(popup) {
@@ -296,7 +297,7 @@ function hlMemberOpenForm(m, opts) {
     (typeof getComputedStyle === 'function' && typeof document !== 'undefined' && document.documentElement
       ? getComputedStyle(document.documentElement).getPropertyValue('--name-' + tint).trim()
       : '');
-  const photo = hlAvatarField('hl-m-photo', { name: m.name, avatarPath: m.avatarPath, fixedColor: original });
+  const photo = hlAvatarField('hl-m-photo', { name: m.name, avatarPath: m.avatarPath === m.icon ? undefined : m.avatarPath, icon: m.icon, fixedColor: original });   /* the client's mark is not a picture to remove */
   const snapshot = pdlClone(m);
   const envLoaded = creating || (snapshot.env && typeof snapshot.env === 'object');
   const edit = {
