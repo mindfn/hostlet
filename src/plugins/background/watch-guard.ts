@@ -46,7 +46,10 @@ const WORKSPACE_SEGMENT = /(?:^|\/)(?:tmp|artifacts|attachments)\//i;
 const TOPIC_DIR_SUFFIX = /(?:^|\/)top_[a-z0-9]+\/$/i;
 const HAS_CD_COMMAND = /(?:^|[\s;&|(])cd(?:\s|$)/;
 
-const canonicalPrefix = (value: string) => `${comparablePath(resolve(value))}/`;
+const canonicalPrefix = (value: string) => {
+  const path = comparablePath(resolve(value));
+  return path.endsWith('/') ? path : `${path}/`;
+};
 
 function addRootPrefixes(target: Set<string>, dir?: string): void {
   if (!dir) return;
@@ -235,6 +238,7 @@ function matchHostPluginState(trimmed: string, hasCd: boolean, homeRootPrefixes:
 
 function matchInternalStatePath(
   written: string,
+  hasSeparator: boolean,
   hasCd: boolean,
   rootPrefixes: readonly string[],
   homeRootPrefixes: readonly string[],
@@ -262,7 +266,7 @@ function matchInternalStatePath(
   }
 
   // Declared topic internal directories (e.g. `traces/`): require a slash so bare words never match.
-  if (written.includes('/')) {
+  if (hasSeparator || written.includes('/')) {
     const segments = written.split('/');
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!.toLowerCase();
@@ -305,7 +309,7 @@ export function assertExternalWatchCommand(command: string, ctx: WatchGuardConte
     }
     const written = expandWrittenPath(candidate, ctx);
     if (!written) continue;
-    const hit = matchInternalStatePath(written, hasCd, rootPrefixes, homeRootPrefixes, topicRootPrefixes, rules);
+    const hit = matchInternalStatePath(written, /[\\/]/.test(candidate), hasCd, rootPrefixes, homeRootPrefixes, topicRootPrefixes, rules);
     if (hit) {
       throw new HttpError(400, `外部等待（watch: true）用于等待外部系统或外部任务，不允许轮询宿主内部状态（${hit}）。等跨主题处理结果请由目标主题完成后经 post_to_topic 回传；等规划或宿主只读状态条件请用 plan_set 的 waiting.check，不要用 watch 轮询内部文件。`);
     }

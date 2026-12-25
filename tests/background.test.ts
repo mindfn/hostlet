@@ -1734,6 +1734,9 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
     'cat annotations.json',
     'cat notes.jsonl',
     'ls traces/turn_1.jsonl',
+    'ls traces/',
+    'test -d traces/',
+    'ls handoff/',
     'cat ./handoff/note.md',
     // Explicit host-scoped path is still blocked even when command also uses cd
     `cd /tmp && cat ${JSON.stringify(join(topicB.dir, 'plans.json'))}`,
@@ -1830,6 +1833,8 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
     'cd /tmp/external-repo && test -f summary.md',
     'cat /tmp/external-repo/plans.json',
     'echo handoff',
+    'ls traces',
+    'ls handoff',
   ];
   for (const command of allowedCommands) {
     assert.doesNotThrow(() => assertExternalWatchCommand(command, guardCtx), `should allow: ${command}`);
