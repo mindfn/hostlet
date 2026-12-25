@@ -395,6 +395,35 @@ test('comparablePath gives every spelling of one path the same form on each OS',
   }
 });
 
+test('comparablePath resolves a Windows root-relative single-letter folder under the base drive', () => {
+  const windows = (path: string, base = 'D:\\a\\hostlet\\topics') => comparablePath(path, { base, platform: 'win32' });
+  assert.equal(windows('\\a\\hostlet\\topics\\x'), 'd:/a/hostlet/topics/x');
+  assert.equal(windows('\\q\\tmp\\data', 'D:\\work'), 'd:/q/tmp/data');
+  assert.equal(windows('//a/hostlet/topics/x'), 'd:/a/hostlet/topics/x');
+  assert.equal(windows('/a\\hostlet\\topics\\x'), 'd:/a/hostlet/topics/x');
+  assert.equal(windows('/a/hostlet/topics/x'), 'a:/hostlet/topics/x');
+  for (const platform of ['darwin', 'linux'] as const) {
+    assert.equal(comparablePath('\\a\\hostlet\\topics\\x', { base: '/data', platform }), '/a/hostlet/topics/x');
+  }
+});
+
+test('comparablePath drops trailing slashes except on roots', () => {
+  const windows = (path: string) => comparablePath(path, { base: 'Q:\\Data\\topics', platform: 'win32' });
+  assert.equal(windows('Q:\\tmp\\Data\\'), 'q:/tmp/data');
+  assert.equal(windows('/q/tmp/Data/'), 'q:/tmp/data');
+  assert.equal(windows('..\\Top_A\\'), '../top_a');
+  assert.equal(windows('Q:\\'), 'q:/');
+  assert.equal(windows('/q/'), 'q:/');
+  assert.equal(windows('Q:'), 'q:');
+  for (const platform of ['darwin', 'linux'] as const) {
+    const posix = (path: string) => comparablePath(path, { base: '/data', platform });
+    assert.equal(posix('/data/'), '/data');
+    assert.equal(posix('/data///'), '/data');
+    assert.equal(posix('/'), '/');
+    assert.equal(posix('///'), '/');
+  }
+});
+
 test('file names and interactive shells follow the local OS rules', () => {
   for (const platform of ['darwin', 'win32', 'linux'] as const) {
     assert.equal(isNativeFileName('文档 & note.txt', { platform }), true);
