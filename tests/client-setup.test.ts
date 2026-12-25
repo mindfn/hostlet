@@ -254,6 +254,7 @@ test('client-setup probes silently with cooldown, keeps PTY running after dialog
   writeFileSync(join(pkgDir, 'plugin.yaml'), `pluginId: adapter-demo
 version: 0.1.0
 name: DemoCLI
+implements: [adapter]
 runtime:
   entrypoint: index.ts
 configuration:
@@ -307,6 +308,18 @@ configuration:
         name: 'adapter-demo',
         title: 'DemoCLI',
         start(ctx) {
+          const detect = async () => {
+            const s = readState();
+            return s.installed ? { installed: true, version: s.version } : { installed: false, note: '没有找到 demo-cli 命令' };
+          };
+          ctx.implement('adapter', {
+            name: 'demo',
+            adapter: {
+              title: 'DemoCLI',
+              detect,
+              open() { throw new Error('unused'); },
+            },
+          });
           const client = createClientSetup(ctx, {
             host: sdk,
             home,
@@ -314,10 +327,7 @@ configuration:
             id: 'demo',
             title: 'DemoCLI',
             command: 'demo-cli',
-            detect: async () => {
-              const s = readState();
-              return s.installed ? { installed: true, version: s.version } : { installed: false, note: '没有找到 demo-cli 命令' };
-            },
+            detect,
             setup: {
               startupDelayMs: 10,
               cooldownMs: 60_000,
@@ -411,6 +421,12 @@ configuration:
     );
 
     // 5. Launch upgrade -> returns terminal render; duplicate click returns same path; detaching stream leaves PTY running!
+    const pushedAdapters: { op: string; items?: { name: string; detected: { installed: boolean; version?: string } }[] }[] = [];
+    const unwatchAdapters = t.watchPush('adapters', (change) => pushedAdapters.push(change as typeof pushedAdapters[number]));
+    const beforeAdapters = await (await fetch(`${t.host.url}/api/adapters`)).json() as { name: string; detected: { installed: boolean; version?: string } }[];
+    assert.deepEqual(beforeAdapters.find((a) => a.name === 'demo')?.detected, { installed: true, version: '1.0.0' });
+    pushedAdapters.length = 0;
+
     const upRes1 = await post(`${t.host.url}/api/plugins/adapter-demo/client/upgrade`);
     assert.equal(upRes1.status, 200);
     const up1 = await upRes1.json() as { state: string; step: string; render: string; data: { path: string; title: string; note: string } };
@@ -437,8 +453,15 @@ configuration:
     await reader.cancel();
     writeState({ installed: true, version: '1.1.0', latest: '1.1.0', script: okScript });
 
-    // Background process finishes, withdraws update notice, posts completion receipt, and returns status to default check step.
+    // Background process finishes, withdraws update notice, posts completion receipt, pushes updated adapter detection, and returns status to default check step.
     await until(() => notices.list().some((n) => n.key === 'client-setup:demo' && n.text.includes('升级完成')), 'background completion notice');
+    await until(
+      () => pushedAdapters.some((c) => c.items?.some((i) => i.name === 'demo' && i.detected.installed && i.detected.version === '1.1.0')),
+      'detached terminal completion pushes fresh adapter detection',
+    );
+    const afterAdapters = await (await fetch(`${t.host.url}/api/adapters`)).json() as { name: string; detected: { installed: boolean; version?: string } }[];
+    assert.deepEqual(afterAdapters.find((a) => a.name === 'demo')?.detected, { installed: true, version: '1.1.0' });
+    unwatchAdapters();
     assert.equal(notices.list().some((n) => n.key === 'client-update:demo'), false, 'stale update notice is withdrawn after upgrade');
     const doneNotice = notices.list().find((n) => n.key === 'client-setup:demo')!;
     assert.equal(doneNotice.open, 'plugins/adapter-demo');
@@ -477,12 +500,29 @@ configuration:
     assert.match(settled.label, /已是当前安装来源可获得的最新版本：1\.1\.0/);
     assert.equal(notices.list().some((n) => n.key === 'client-update:demo'), false, 'stale update notice withdrawn');
 
-    // 7. Missing client shows install step.
+    // 7. Missing client shows install step, and completing install after closing the terminal window pushes installed: true.
     writeState({ installed: false, version: '', latest: null, script: okScript });
     const statusRes = await post(`${t.host.url}/api/plugins/adapter-demo/client/status`);
     const statusBody = await statusRes.json() as { step: string; label: string };
     assert.equal(statusBody.step, 'install');
     assert.match(statusBody.label, /install demo-cli/);
+
+    const installPushes: { op: string; items?: { name: string; detected: { installed: boolean; version?: string } }[] }[] = [];
+    const unwatchInstall = t.watchPush('adapters', (change) => installPushes.push(change as typeof installPushes[number]));
+    await fetch(`${t.host.url}/api/adapters?fresh=true`);
+    installPushes.length = 0;
+    const installRes = await post(`${t.host.url}/api/plugins/adapter-demo/client/install`);
+    assert.equal(installRes.status, 200);
+    const installBody = await installRes.json() as { data: { path: string } };
+    const installStream = await post(`${t.host.url}${installBody.data.path}/stream`);
+    assert.equal(installStream.status, 200);
+    await installStream.body!.cancel();
+    writeState({ installed: true, version: '1.2.0', latest: '1.2.0', script: okScript });
+    await until(
+      () => installPushes.some((c) => c.items?.some((i) => i.name === 'demo' && i.detected.installed && i.detected.version === '1.2.0')),
+      'detached install pushes newly installed version to adapters collection',
+    );
+    unwatchInstall();
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await t.close();

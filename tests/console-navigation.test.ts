@@ -361,10 +361,10 @@ test('plugin configuration operations with terminal resultRender open the view t
   assert.equal(nav.run('opened[0].result.title'), '升级 Demo');
   assert.equal(nav.run('opened[0].text'), '关闭窗口不会中断后台升级');
 
-  // Exiting the terminal triggers adapter refresh and status re-read.
+  // Exiting the terminal re-reads status only; host-side client-setup refreshes & pushes adapters when the process exits.
   await nav.run('opened[0].result.onExit()');
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('adapterReads'), 1);
+  assert.equal(nav.run('adapterReads'), 0);
 
   // Manual check with saved:true refreshes sibling statusCall.
   await nav.run("A.pcfOp({ p: 'adapter-demo', f: 'clientCheckUpdate', a: 'check' })");
@@ -2178,21 +2178,29 @@ test('adapters are read once, kept in step by pushes, and probed again on reques
   const { run } = consoleNav(true);
   run(`
     globalThis.requests = [];
-    hlFetch = () => new Promise(resolve => requests.push(resolve));
+    globalThis.paths = [];
+    hlFetch = (_method, path) => { paths.push(path); return new Promise(resolve => requests.push(resolve)); };
     globalThis.push = (name, change) => HL_EVENTS.dispatch(name, { data: JSON.stringify(change) });
   `);
   const first = run('hlAdaptersRead()');
   run('hlAdaptersRead()');
   assert.equal(run('requests.length'), 1);
+  assert.equal(run('paths[0]'), '/api/adapters');
   run("requests[0]([{name:'old'}])");
   await first;
   run("push('adapters', { op: 'upsert', items: [{ name: 'new' }] })");
   assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'old,new');
   const probe = run('hlAdaptersRead(true)');
   assert.equal(run('requests.length'), 2);
+  assert.equal(run('paths[1]'), '/api/adapters?fresh=true');
   run("requests[1]([{name:'new'}])");
   await probe;
   assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'new');
+  // SSE reconnect re-reads the cached snapshot without forcing a fresh CLI probe.
+  run("HL_EVENTS.dispatch('push.connected', { data: '{}' })");
+  assert.equal(run('requests.length'), 3);
+  assert.equal(run('paths[2]'), '/api/adapters');
+  run("requests[2]([{name:'new'}])");
 });
 
 test('adding a client opens a pre-filled new member form, creates only on save, and leaves no member on cancel', async () => {
@@ -14861,6 +14869,7 @@ test('keys page switches add-account dialog between terminal login and subscript
       account_tok_on: { loggedIn: true, quota: false, canLogin: false, token: tokenInfo },
       account_tok_off: { loggedIn: false, quota: false, canLogin: false, token: tokenInfo },
     };
+    globalThis.__adapterPaths = [];
     globalThis.hlFetch = (method, path, body) => {
       if (method === 'POST') __posts.push({ path, body });
       if (path === '/api/keys') return Promise.resolve(storedKeys.slice());
@@ -14868,10 +14877,14 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve([]);
-      if (path === '/api/keys/accounts/clients') return Promise.resolve([
-        { name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] },
-        { name: 'claude', title: 'Claude Code', methods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] },
-      ]);
+      if (path === '/api/adapters' || path === '/api/adapters?fresh=true') {
+        __adapterPaths.push(path);
+        return Promise.resolve([
+          { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+          { name: 'claude', title: 'Claude Code', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] } },
+          { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+        ]);
+      }
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new1', dir: '/tmp/account_new1' });
       if (path === '/api/keys/accounts') {
         const created = { id: body.id, name: body.name, adapter: body.adapter, adapterTitle: 'Claude Code', method: body.method, methodName: tokenInfo.label, dir: body.dir, icon: '/clients/claude.svg', color: '#C96A4B' };
@@ -14898,6 +14911,7 @@ test('keys page switches add-account dialog between terminal login and subscript
   assert.equal(vm.accounts[1].clearToken, false);
 
   await nav.run("A['plugin:keys/hlAccountAdd']()");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__adapterPaths)') as string), ['/api/adapters?fresh=true']);
   // Default first client is Codex (one method) -> no method field, button is 登录, name follows the choice
   assert.equal(nav.run('!!dlgFieldById("hl-account-method")'), false);
   assert.equal(nav.run('S.dialog.ok'), '登录');
@@ -14962,7 +14976,10 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
     ];
     globalThis.hlFetch = (method, path) => {
       __requests.push(method + ' ' + path);
-      if (path === '/api/adapters') return Promise.reject(new Error('aggregate unavailable'));
+      if (path === '/api/adapters' || path === '/api/adapters?fresh=true') return Promise.resolve([
+        { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+        { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+      ]);
       if (path === '/api/keys') return Promise.resolve(keys.slice());
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
@@ -14985,7 +15002,6 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (method === 'POST' && path === '/api/keys/account_good/logout') {
         return Promise.resolve({ loggedIn: false, warning: '客户端注销未成功，已直接清理本地凭据文件' });
       }
-      if (path === '/api/keys/accounts/clients') return Promise.resolve([{ name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] }]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new', dir: '/tmp/account_new' });
       if (path === '/api/adapters/qiniu/quota/state?member=m_qiniu') return Promise.resolve({ windows: [] });
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
@@ -15018,6 +15034,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.doesNotMatch(clearedTier.accounts[0].sub, /Pro/);
 
   await nav.run("A['plugin:keys/hlAccountAdd']()");
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__requests)') as string).includes('GET /api/adapters?fresh=true'), true);
   assert.equal(nav.run('S.dialog.accountAdd.clients.length'), 1);
   assert.equal(nav.run('S.dialog.accountAdd.clients[0].name'), 'codex');
   nav.run('S.dialog = null');
@@ -23099,6 +23116,51 @@ test('a resource is one cache per name: read once, shared, and kept in step by p
   assert.equal(nav.run('reads'), 1);
   assert.deepEqual(nav.json('heard'), ['replace:a1', 'upsert:a2,b1', 'remove:a2']);
   assert.deepEqual(nav.json('one.list()'), [{ id: 'a', v: 2 }]);
+});
+
+test('cold first read preserves adapter order and includes a failed probe in the console resource', async (t) => {
+  const { testHost } = await import('./helpers.ts');
+  const h = await testHost();
+  t.after(() => h.close());
+  const echo = h.instances.adapters().find(({ name }) => name === 'echo')!.adapter;
+  const slowGate = Promise.withResolvers<{ installed: boolean; version: string }>();
+  const quickGate = Promise.withResolvers<{ installed: boolean; version: string }>();
+  const brokenGate = Promise.withResolvers<{ installed: boolean }>();
+  t.after(h.registerAdapter('slow', { ...echo, title: 'Slow', detect: () => slowGate.promise }));
+  t.after(h.registerAdapter('quick', { ...echo, title: 'Quick', detect: () => quickGate.promise }));
+  t.after(h.registerAdapter('broken', { ...echo, title: 'Broken', detect: () => brokenGate.promise }));
+  const nav = resourceNav();
+  const pushes: string[] = [];
+  t.after(h.watchPush('adapters', (change: any) => {
+    pushes.push(change.op + ':' + (change.items?.map((i: any) => i.name) ?? change.ids).join(','));
+    (nav.run('push') as any)('adapters', change);
+  }));
+  let http: any[] = [];
+  (nav.run('globalThis') as any).realRead = async () => {
+    http = await (await fetch(h.host.url + '/api/adapters')).json();
+    return http;
+  };
+  const loading = nav.run(`(async () => {
+    globalThis.r = hlResource('adapters');
+    r.define({ key: (a) => a.name, resident: true, read: () => realRead() });
+    await r.load();
+  })()`);
+  // Settle quick, then fail broken, and only last settle slow — no partial push may land before slow finishes.
+  await new Promise((r) => setTimeout(r, 20));
+  quickGate.resolve({ installed: true, version: 'q' });
+  await new Promise((r) => setTimeout(r, 20));
+  brokenGate.reject(new Error('boom'));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(pushes, [], 'no incomplete push while slow cold probe is still running');
+  slowGate.resolve({ installed: true, version: 's' });
+  await loading;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(nav.json('r.list().map((i) => i.name)'), http.map((r) => r.name));
+  const brokenRow = nav.json("r.list().find((i) => i.name === 'broken')");
+  assert.equal(brokenRow?.detected?.installed, false);
+  assert.match(brokenRow?.detected?.note ?? '', /boom/);
+  assert.equal(pushes.length, 1);
+  assert.match(pushes[0], /^replace:/);
 });
 
 test('a push that lands while a read is on its way is replayed on the snapshot it returns', async () => {

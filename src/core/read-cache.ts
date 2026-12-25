@@ -5,6 +5,8 @@
  */
 export interface ReadCache {
   read<T>(key: string, fresh: boolean, producer: () => T | Promise<T>): Promise<T>;
+  /** Start a fresh read that supersedes any in-flight read while keeping the previous snapshot until it settles. */
+  refresh<T>(key: string, producer: () => T | Promise<T>): Promise<T>;
   peek<T>(key: string): { value?: T; updatedAt?: number; refreshing: boolean; failure?: { message: string; at: number; retryAt: number } };
   invalidate(matches: (key: string) => boolean): void;
   clear(): void;
@@ -87,6 +89,9 @@ export function createReadCache({ ttlMs, staleWhileRevalidate = 0, backoff, onSe
         }
       }
       return join<T>(active ?? start(key, producer));
+    },
+    refresh<T>(key: string, producer: () => T | Promise<T>): Promise<T> {
+      return join<T>(start(key, producer));
     },
     peek<T>(key: string) {
       const row = snapshots.get(key);
