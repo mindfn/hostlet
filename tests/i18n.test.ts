@@ -171,7 +171,7 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     t.topics.setSummary(topic.id, 'English summary body');
     t.say(topic.id, `${mention('beta')} again`);
     await until(() => t.a2a.turns(topic.id).length === 2 && t.a2a.turns(topic.id)[0]?.status === 'completed', 'second echo turn');
-    const refreshed = t.a2a.turns(topic.id)[0]!.inputText;
+    const refreshed = t.turnInput(t.a2a.turns(topic.id)[0]);
     assert.match(refreshed, /Topic context changed: Updated Current topic summary/, refreshed);
     assert.doesNotMatch(refreshed, /English summary body/);
   } finally {

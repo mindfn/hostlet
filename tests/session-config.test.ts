@@ -97,8 +97,8 @@ test('external MCP follows local and inherited switches, moving the topic, and d
   assert.equal(docs(await t.turn(true)), undefined, 'the parent change reaches the child');
   t.topics.update(child.id, { parentId: other.id });
   assert.equal(docs(await t.turn(true))?.url, url, 'the child now follows its new ancestry');
-  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（docs）/);
-  assert.match(t.turns()[0]!.inputText, /保留原会话续接/);
+  assert.match(t.turnInput(t.turns()[0]), /外部 MCP 配置已变化（docs）/);
+  assert.match(t.turnInput(t.turns()[0]), /保留原会话续接/);
 
   const pending = await t.waitForPermission();
   const busy = t.instance();
@@ -125,16 +125,16 @@ test('only effective external MCP connection changes restart an instance', async
   await t.post('/api/mcp', { ...http, description: 'updated description', env: 'Y=two\nX=one' });
   await t.post('/api/mcp', { ...stdio, env: 'B=two\nA=one' });
   await t.turn(false);
-  assert.doesNotMatch(t.turns()[0]!.inputText, /外部 MCP 配置已变化/);
+  assert.doesNotMatch(t.turnInput(t.turns()[0]), /外部 MCP 配置已变化/);
 
   await t.post('/api/mcp', { ...http, env: 'X=changed\nY=two' });
   assert.deepEqual(handed(await t.turn(true), 'docs')?.headers, { X: 'changed', Y: 'two' });
-  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（docs）/);
-  assert.match(t.turns()[0]!.inputText, /保留原会话续接/);
-  assert.equal(t.turns()[0]!.inputText.match(/外部 MCP 配置已变化/g)?.length, 1);
+  assert.match(t.turnInput(t.turns()[0]), /外部 MCP 配置已变化（docs）/);
+  assert.match(t.turnInput(t.turns()[0]), /保留原会话续接/);
+  assert.equal(t.turnInput(t.turns()[0]).match(/外部 MCP 配置已变化/g)?.length, 1);
   await t.post('/api/mcp', { ...stdio, env: 'A=changed\nB=two' });
   assert.deepEqual(handed(await t.turn(true), 'local')?.env, { A: 'changed', B: 'two' });
-  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（local）/);
+  assert.match(t.turnInput(t.turns()[0]), /外部 MCP 配置已变化（local）/);
   await t.post('/api/mcp', { ...stdio, target: 'sample-mcp read --mode', env: 'A=changed\nB=two' });
   assert.deepEqual(handed(await t.turn(true), 'local')?.args, ['read', '--mode']);
   await t.post('/api/mcp', { ...http, target: 'https://example.test/new-mcp', env: 'X=changed\nY=two' });
@@ -190,8 +190,8 @@ for (const scenario of ['new-session', 'expired-session', 'failed-start-then-rev
       const turn = latest()!;
       assert.equal(turn.status, expected, turn.error ?? undefined);
       return {
-        notice: /外部 MCP 配置已变化（fixture-mcp）/.test(turn.inputText),
-        claimsPreserved: /MCP 刷新会保留原会话续接/.test(turn.inputText),
+        notice: /外部 MCP 配置已变化（fixture-mcp）/.test(lab.turnInput(turn)),
+        claimsPreserved: /MCP 刷新会保留原会话续接/.test(lab.turnInput(turn)),
         sessionId: lab.instances.session(topic.id, member.id),
       };
     };
@@ -282,8 +282,8 @@ test('external MCP notices use the actual StartInput collected after preparation
   const handed = (name: string) => starts.at(-1)!.mcpServers.find((server) => server.name === name);
   assert.equal(handed('docs')?.headers?.['X-Fixture'], 'before');
   assert.equal(handed('maps')?.headers?.['X-Fixture'], 'rotated');
-  assert.match(latest()!.inputText, /外部 MCP 配置已变化（maps）/);
-  assert.doesNotMatch(latest()!.inputText, /外部 MCP 配置已变化（[^）]*docs/);
+  assert.match(lab.turnInput(latest()), /外部 MCP 配置已变化（maps）/);
+  assert.doesNotMatch(lab.turnInput(latest()), /外部 MCP 配置已变化（[^）]*docs/);
 });
 
 test('external MCP notices and baselines follow same-session retries', async (testing) => {
@@ -340,10 +340,10 @@ test('external MCP notices and baselines follow same-session retries', async (te
   await until(() => latest()?.id !== failed.id && latest()?.status === 'completed', 'retried turn to complete');
   const retried = latest()!;
   assert.equal(retried.sessionId, failed.sessionId);
-  assert.match(retried.inputText, /请接着刚才中断的地方继续完成/);
+  assert.match(lab.turnInput(retried), /请接着刚才中断的地方继续完成/);
   await configure('maps', 'rotated');
   const next = await run('check second change\n!say done', 'completed');
-  const announced = (turn: typeof retried) => /外部 MCP 配置已变化（([^）]+)）/.exec(turn.inputText)?.[1] ?? null;
+  const announced = (turn: typeof retried) => /外部 MCP 配置已变化（([^）]+)）/.exec(lab.turnInput(turn))?.[1] ?? null;
   assert.deepEqual(starts, [
     { continued: false, servers: { docs: 'before', maps: 'before' } },
     { continued: true, servers: { docs: 'rotated', maps: 'before' } },
@@ -490,12 +490,12 @@ test('empty eager lists match omitted declarations in StartInput', async () => {
   assert.equal(started.mcpServers.find((server) => server.name === 'sdk-lazy-fixture')?.eager, undefined);
   eager = undefined;
   await t.turn(false);
-  assert.doesNotMatch(t.turns()[0]!.inputText, /外部 MCP 配置已变化/);
+  assert.doesNotMatch(t.turnInput(t.turns()[0]), /外部 MCP 配置已变化/);
   eager = ['core'];
   started = await t.turn(true);
   assert.deepEqual(started.mcpServers.find((server) => server.name === 'sdk-lazy-fixture')?.eager, ['core']);
   assert.ok(started.changed?.includes('tools'));
-  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（sdk-lazy-fixture）/);
+  assert.match(t.turnInput(t.turns()[0]), /外部 MCP 配置已变化（sdk-lazy-fixture）/);
   await t.close();
 });
 
@@ -563,10 +563,10 @@ for (const skillsDir of [undefined, '.recording/skills']) {
     const first = await t.turn(true);
     assert.doesNotMatch(first.systemPrompt ?? '', /^- (project|global|other)-guide：/m);
     if (!skillsDir) {
-      const openingTurn = t.turns()[0]!;
-      assert.match(openingTurn.inputText, /- project-guide：how to use project-guide/);
-      assert.match(openingTurn.inputText, /- global-guide：how to use global-guide/);
-      assert.doesNotMatch(openingTurn.inputText, /- other-guide：/);
+      const openingInput = t.turnInput(t.turns()[0]);
+      assert.match(openingInput, /- project-guide：how to use project-guide/);
+      assert.match(openingInput, /- global-guide：how to use global-guide/);
+      assert.doesNotMatch(openingInput, /- other-guide：/);
       assert.doesNotMatch((await topicContext(t.host.runtime, { topicId: child.id, member: t.member })).join('\n'), /project-guide/, 'the skill list is opening context only');
     }
     await assertSkill('project-guide', above);
@@ -736,8 +736,8 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
   assert.equal(acp.starts.at(-1)!.opening, true);
   assert.equal(acp.starts.at(-1)!.sessionId, undefined);
   assert.match(acp.starts.at(-1)!.systemPrompt ?? '', /Rule alpha\./);
-  assert.match(acpNewTurn.inputText, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`), 'new session receives current topic summary pointer');
-  assert.match(acpNewTurn.inputText, /原因：规则变化重开（prompt）[\s\S]*你为那段会话留的笔记：\nCarry forward: finish B6 verification\.[\s\S]*\n---\n\n/, 'new session receives the last session and its notes before separator');
+  assert.match(t.turnInput(acpNewTurn), new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`), 'new session receives current topic summary pointer');
+  assert.match(t.turnInput(acpNewTurn), /原因：规则变化重开（prompt）[\s\S]*你为那段会话留的笔记：\nCarry forward: finish B6 verification\.[\s\S]*\n---\n\n/, 'new session receives the last session and its notes before separator');
 
   await runTurn(rMember, 'after rules change');
   assert.equal(t.instances.session(topic.id, rMember.id), liveS1, 'prompt: restart keeps sessionId');
@@ -757,9 +757,9 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
   assert.notEqual(acpS3, acpS2, 'persisted fingerprint detects prompt change after host restart and opens a new session');
   assert.equal(acp.starts[0]!.opening, true);
   assert.equal(acp.starts[0]!.sessionId, undefined);
-  assert.match(postRestartTurn.inputText, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`));
-  assert.match(postRestartTurn.inputText, new RegExp(`原因：规则变化重开（prompt），会话 ${acpS2}`));
-  assert.doesNotMatch(postRestartTurn.inputText, /Carry forward: finish B6 verification\./, 'notes from s1 are dropped once s2 ends without notes');
+  assert.match(t.turnInput(postRestartTurn), new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`));
+  assert.match(t.turnInput(postRestartTurn), new RegExp(`原因：规则变化重开（prompt），会话 ${acpS2}`));
+  assert.doesNotMatch(t.turnInput(postRestartTurn), /Carry forward: finish B6 verification\./, 'notes from s1 are dropped once s2 ends without notes');
 
   await runTurn(reloadedLive, 'after host restart');
   assert.equal(t.instances.session(topic.id, reloadedLive.id), liveS1, 'prompt: restart still resumes saved session after host restart');

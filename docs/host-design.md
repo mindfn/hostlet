@@ -335,7 +335,7 @@ Node 的 ESM 模块加载后不能真正从内存里卸掉。卸载是撤销注�
 ### 5.6 回合
 
 - 准入时一起写回合、交付来源和“处理中”的回复。客户端确认追加后更新交付来源和回合深度。Dex (@codex)
-- 首次写入实际分发时间时发出一次 `turn.dispatched`。定向追加说明使用运行中的 `turnId`，在实例确认后记录于本轮输入。精确停止把预期回合编号传给实例核对。监听到 `turn.ended` 的取消终态时，可同步调用 `a2a.reserveFollowUp` 登记一轮同楼、同可见范围的后续。调度先为它占位，再处理普通待读。后续的来源记在回合元数据中，重启后保留已结算记录。Dex (@codex)。
+- 首次写入实际分发时间时发出一次 `turn.dispatched`。定向追加说明使用运行中的 `turnId`，在实例确认后更新本轮交付来源；宿主不再向 `a2a_turns` 持久化每轮拼装后的提示词原文（已移除 `input_text` 与 `channel.turn_input`，存量旧库由一次性脚本 `scripts/drop-turn-input-text.ts` 删列并按需 `VACUUM` 回收空间，详见脚本头部的回退说明）。精确停止把预期回合编号传给实例核对。监听到 `turn.ended` 的取消终态时，可同步调用 `a2a.reserveFollowUp` 登记一轮同楼、同可见范围的后续。调度先为它占位，再处理普通待读。后续的来源记在回合元数据中，重启后保留已结算记录。Dex (@codex) / Wasat (@wasat)。
 - `turn-budget` 是按主题启用的独立插件。它从实际分发起观察工具、耗时和适配器已确认的本轮累计生成量。可追加的实例收到定向说明，其余实例经宿主工具回包收到附注。默认只软提醒，机主可开启针对重复开启新操作的分级中断。不可追加的回合因预算取消后，插件申请一轮短清场，外部资源释放继续由业务系统核验。Dex (@codex)。
 - 默认回复首次落定时取得它在历史里的位置，重试沿用该位置。单独发出的消息在发送时取得位置。
 - 正文和思考的片段实时推送。段落结束、工具起止、结构化回复修订、停止和回合落定时保存输出。回复在 `channel.jsonl` 与 SQLite `messages` 中只保存对话和结构化片段（`text`、`card`、`reference`、`excerpt`）与累计步骤计数 `steps`；每轮完整执行轨迹（含 `tool`、`thinking`）经统一的跨平台安全文件名映射（常规小写编号为 `<turnId>.jsonl`，含 `codex:<id>` 等外部或特殊字符编号为 `<slug>~<sha256>.jsonl`）存放在主题目录 `traces/`（单一真源）：运行中的回合只追加写入发生变化的 part 行（带位置索引，尾部截断也记一行），落定时按需原子压实为每 part 一行的精简记录；落定后的读取接口不变。追加写之前留下的 `<name>.json` 整份快照原样保留，没有 `.jsonl` 时读它，不转换、不改写。运行中不回写 SQLite `messages.parts`，只保存步骤计数与 `a2a_turns.trace` 轻量元数据，避免整份重写；SQLite `message_turns` 索引表由 `channel.jsonl` 流式重建各消息的有序回合链与 `prior_parts` 边界，查看单条消息详情（`messages.detail`）或执行轨迹（`channel.turns(detail: true)`）时按需读取并按 `message.parts` 权威正文合并。刷新时直接读取正在运行的回合，包括尚未落盘的段落。Wasat (@wasat) / Tilde (@opencode) / Clay (@claude)

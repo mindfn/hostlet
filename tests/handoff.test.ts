@@ -134,7 +134,7 @@ test('a manual seal ends the session directly and the next opening says when, wh
   await turns(1, 'first turn');
   const s1 = t.instances.session(topic.id, member.id)!;
   assert.ok(s1);
-  const first = t.a2a.turns(topic.id)[0]!.inputText;
+  const first = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.equal(sections(first).resume, -1, 'a member new to the topic has no resume section');
   assert.equal(sections(first).pickup, -1, 'nor anything to pick up');
   assert.ok(sections(first).topic >= 0);
@@ -151,11 +151,12 @@ test('a manual seal ends the session directly and the next opening says when, wh
   await turns(2, 'opening turn');
   const opening = t.a2a.turns(topic.id)[0]!;
   assert.notEqual(opening.sessionId, s1);
-  const at = sections(opening.inputText);
-  assert.ok(at.topic > 0 && at.resume > at.topic, opening.inputText);
-  assert.match(opening.inputText.slice(0, at.topic), /在主线找你/, '① comes before the scene');
-  assert.match(opening.inputText, /原因：手动封存或成员交接（sealed）/);
-  assert.ok(opening.inputText.includes(`channel.turns({ id: "${topic.id}", memberId: "${member.id}", sessionId: "${s1}", summary: true })`));
+  const openingInput = t.turnInput(opening);
+  const at = sections(openingInput);
+  assert.ok(at.topic > 0 && at.resume > at.topic, openingInput);
+  assert.match(openingInput.slice(0, at.topic), /在主线找你/, '① comes before the scene');
+  assert.match(openingInput, /原因：手动封存或成员交接（sealed）/);
+  assert.ok(openingInput.includes(`channel.turns({ id: "${topic.id}", memberId: "${member.id}", sessionId: "${s1}", summary: true })`));
 });
 
 test('the context threshold seals the session the turn used, and only while it is still current', async (tCtx) => {
@@ -180,7 +181,7 @@ test('the context threshold seals the session the turn used, and only while it i
   await turns(3, 'opening after threshold');
   const s2 = t.instances.session(topic.id, member.id)!;
   assert.notEqual(s2, s1);
-  assert.match(t.a2a.turns(topic.id)[0]!.inputText, /原因：上下文到达封存阈值（threshold）/);
+  assert.match(t.turnInput(t.a2a.turns(topic.id)[0]), /原因：上下文到达封存阈值（threshold）/);
 
   // Sealed by hand while the turn runs: the turn's own session is no longer current, so the threshold leaves it.
   client.holdNext();
@@ -212,7 +213,7 @@ test('sealing during an active turn retires the instance and the next turn opens
   await turns(2, 'next turn');
   const next = t.a2a.turns(topic.id)[0]!;
   assert.notEqual(next.sessionId, live);
-  assert.ok(next.inputText.includes(`会话 ${live}`));
+  assert.ok(t.turnInput(next).includes(`会话 ${live}`));
 });
 
 test('switching adapter or account ends the session with that reason and writes no file', async (tCtx) => {
@@ -231,7 +232,7 @@ test('switching adapter or account ends the session with that reason and writes 
 
   t.say(topic.id, `${mention('ann')} 用新客户端继续`);
   await turns(2, 'opening on adapter-b');
-  const opening = t.a2a.turns(topic.id)[0]!.inputText;
+  const opening = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.match(opening, /原因：切换客户端（adapter）/);
   assert.ok(opening.includes(`会话 ${s1}`));
 
@@ -241,7 +242,7 @@ test('switching adapter or account ends the session with that reason and writes 
   t.members.save({ ...t.members.get(member.id)!, key: key.id });
   t.say(topic.id, `${mention('ann')} 换账号继续`);
   await turns(3, 'opening on the new key');
-  assert.match(t.a2a.turns(topic.id)[0]!.inputText, new RegExp(`原因：切换账号（account），会话 ${s2}`));
+  assert.match(t.turnInput(t.a2a.turns(topic.id)[0]), new RegExp(`原因：切换账号（account），会话 ${s2}`));
 });
 
 test('a session that is gone opens a replacement whose resume section says so', async (tCtx) => {
@@ -258,7 +259,7 @@ test('a session that is gone opens a replacement whose resume section says so', 
   await turns(2, 'replacement opening');
   const opening = t.a2a.turns(topic.id)[0]!;
   assert.notEqual(opening.sessionId, s1);
-  assert.match(opening.inputText, new RegExp(`原因：原会话已不存在（gone），会话 ${s1}`));
+  assert.match(t.turnInput(opening), new RegExp(`原因：原会话已不存在（gone），会话 ${s1}`));
 });
 
 test('handoff_now notes reach the next opening only, and go when a later session ends without notes', async (tCtx) => {
@@ -279,7 +280,7 @@ test('handoff_now notes reach the next opening only, and go when a later session
 
   t.say(topic.id, `${mention('ann')} 第二段`);
   await turns(3, 'second session');
-  const second = t.a2a.turns(topic.id)[0]!.inputText;
+  const second = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.ok(second.includes(notes), second);
   assert.ok(second.indexOf(notes) > sections(second).resume);
 
@@ -287,7 +288,7 @@ test('handoff_now notes reach the next opening only, and go when a later session
   assert.equal(existsSync(file), false, 'the second session ended without notes: the old ones go');
   t.say(topic.id, `${mention('ann')} 第三段`);
   await turns(4, 'third session');
-  assert.ok(!t.a2a.turns(topic.id)[0]!.inputText.includes('目标：完成发布'));
+  assert.ok(!t.turnInput(t.a2a.turns(topic.id)[0]).includes('目标：完成发布'));
 });
 
 test('the opening puts this batch first, then what the member has open here, the topic, and the last session', async (tCtx) => {
@@ -329,7 +330,7 @@ test('the opening puts this batch first, then what the member has open here, the
   await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, ann.id) !== undefined, 'ann opening');
   const all = t.a2a.turns(topic.id, { memberId: ann.id });
   // The quorum card wakes ann as soon as delivery resumes: that turn is the opening.
-  const text = all.find((turn) => turn.sessionId !== all.at(-1)!.sessionId && turn.inputText.includes('[你所在的主题]'))!.inputText;
+  const text = t.turnInput(all.find((turn) => turn.sessionId !== all.at(-1)!.sessionId && t.turnInput(turn).includes('[你所在的主题]')));
   const at = sections(text);
   assert.ok(at.pickup > 0 && at.topic > at.pickup && at.resume > at.topic, text);
   assert.match(text.slice(0, at.pickup), /本批|找你/, '① comes first');
@@ -348,7 +349,7 @@ test('the opening puts this batch first, then what the member has open here, the
 
   t.say(topic.id, `${mention('bob')} 你也来`);
   await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, bob.id) !== undefined, 'bob opening');
-  const bobText = t.a2a.turns(topic.id, { memberId: bob.id })[0]!.inputText;
+  const bobText = t.turnInput(t.a2a.turns(topic.id, { memberId: bob.id })[0]);
   assert.equal(sections(bobText).resume, -1, 'another member’s ended session is not bob’s to resume');
   assert.ok(!bobText.slice(0, sections(bobText).topic).includes(approval.id));
 });
@@ -396,14 +397,14 @@ test('referenced topics cut from an opening are not counted as sent, so the next
 
   t.say(topic.id, `${mention('ann')} 第一轮`);
   await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'opening');
-  const opening = t.a2a.turns(topic.id)[0]!.inputText;
+  const opening = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.ok(!opening.includes(`（${ref.id}）`), opening);
   assert.ok(opening.includes('引用的主题（需要时可按编号用 topic_about 读摘要）：\n（另有 1 项，用 topic_about 查看各主题）'), opening);
   assert.ok(opening.includes(`主题目录：${topic.dir}`), 'the topic location is kept');
 
   t.say(topic.id, `${mention('ann')} 第二轮`);
   await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'next turn');
-  const next = t.a2a.turns(topic.id)[0]!.inputText;
+  const next = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.ok(next.includes('主题上下文有变化') && next.includes(`新增：「Source」（${ref.id}）`), next);
 });
 
@@ -503,7 +504,7 @@ test('opening in another floor omits earlier floor replies and hides scoped back
   t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], replyTo: floorB.id, content: '@ann B楼新开' });
   await idle(2);
 
-  const opening = t.a2a.turns(topic.id)[0]!.inputText;
+  const opening = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.ok(!opening.includes('FLOOR_A_SECRET_REPLY'), 'Floor A reply body must not appear in Floor B opening');
   assert.ok(!opening.includes(scopedJobId), 'a background job started from a scoped message must not leak into a public opening');
 });
@@ -522,7 +523,7 @@ test('the default opening budget holds with many ordinary assigned plans', async
   }
   t.say(topic.id, `${mention('ann')} 继续`);
   await until(() => t.a2a.turns(topic.id).some(({ status }) => status === 'completed'), 'first delivered turn');
-  const input = t.a2a.turns(topic.id).find(({ status }) => status === 'completed')!.inputText;
+  const input = t.turnInput(t.a2a.turns(topic.id).find(({ status }) => status === 'completed'));
   const start = input.indexOf('[接手点');
   const end = input.indexOf('\n\n---\n\n', start);
   assert.ok(start >= 0 && end > start);
@@ -613,7 +614,7 @@ test('a background job from a discarded scoped turn stays hidden, and a vanished
   await entry.invoke('instances.seal', { id: topic.id, memberId: ann.id });
   t.say(topic.id, `${mention('ann')} 公开开场`);
   await idle(2);
-  const publicOpening = t.a2a.turns(topic.id)[0]!.inputText;
+  const publicOpening = t.turnInput(t.a2a.turns(topic.id)[0]);
   const publicScene = publicOpening.slice(0, publicOpening.indexOf('\n\n---\n\n'));
   assert.ok(!publicScene.includes(scopedJobId) && !publicScene.includes('SECRET_SCOPED_CMD'),
     'job started in a NO_REPLY scoped turn must stay hidden in a public opening');
@@ -624,7 +625,7 @@ test('a background job from a discarded scoped turn stays hidden, and a vanished
   await entry.invoke('instances.seal', { id: topic.id, memberId: ann.id });
   t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], visibility: [ann.id, 'owner'], content: '@ann 同范围再开' });
   await idle(3);
-  const scopedOpening = t.a2a.turns(topic.id)[0]!.inputText;
+  const scopedOpening = t.turnInput(t.a2a.turns(topic.id)[0]);
   const scopedScene = scopedOpening.slice(0, scopedOpening.indexOf('\n\n---\n\n'));
   assert.ok(scopedScene.includes(scopedJobId) && scopedScene.includes('SECRET_SCOPED_CMD'),
     'same-scope opening retains the scoped job');
@@ -659,10 +660,11 @@ test('a single overlong keep line or waiting reason stays within budget while pr
   t.say(topic.id, `${mention('ann')} 继续`);
   await until(() => t.a2a.turns(topic.id).some(({ status }) => status === 'completed'), 'first delivered turn');
   const turn = t.a2a.turns(topic.id).find(({ status }) => status === 'completed')!;
-  const start = turn.inputText.indexOf('[接手点');
-  const end = turn.inputText.indexOf('\n\n---\n\n', start);
+  const turnInput = t.turnInput(turn);
+  const start = turnInput.indexOf('[接手点');
+  const end = turnInput.indexOf('\n\n---\n\n', start);
   assert.ok(start >= 0 && end > start);
-  const opening = turn.inputText.slice(start, end);
+  const opening = turnInput.slice(start, end);
   assert.ok(opening.includes(plan.id) && opening.includes('在等 Bob'), 'keeps plan id and waiting target');
   assert.ok([...opening].length <= 6000, `one plan produced ${[...opening].length} chars against 6000 budget`);
 });
@@ -734,7 +736,7 @@ test('many child topics trim into the default budget, and a tight budget keeps t
   }
   t.say(parent.id, `${mention('ann')} 继续`);
   await until(() => t.a2a.turns(parent.id).some(({ status }) => status === 'completed'), 'parent opening');
-  const parentInput = t.a2a.turns(parent.id).find(({ status }) => status === 'completed')!.inputText;
+  const parentInput = t.turnInput(t.a2a.turns(parent.id).find(({ status }) => status === 'completed'));
   const pStart = parentInput.indexOf('[你所在的主题');
   const pEnd = parentInput.indexOf('\n\n---\n\n', pStart);
   const parentOpening = parentInput.slice(pStart, pEnd);
@@ -757,7 +759,7 @@ test('many child topics trim into the default budget, and a tight budget keeps t
   assert.equal(res.status, 200, await res.text());
   t.say(tight.id, `${mention('ann')} 继续`);
   await until(() => t.a2a.turns(tight.id).some(({ status }) => status === 'completed'), 'tight opening');
-  const tightInput = t.a2a.turns(tight.id).find(({ status }) => status === 'completed')!.inputText;
+  const tightInput = t.turnInput(t.a2a.turns(tight.id).find(({ status }) => status === 'completed'));
   const tStart = tightInput.indexOf('[接手点');
   const tEnd = tightInput.indexOf('\n\n---\n\n', tStart);
   const tightOpening = tightInput.slice(tStart, tEnd);

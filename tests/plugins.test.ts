@@ -798,7 +798,7 @@ test('sealing on request: the session is closed quietly and the next one opens w
   const background = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [], content: 'recent public note' }).message;
   const question = t.say(topic.id, `${mention('ann')} continue`).message;
   await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).length === 5, 'reply in the new session');
-  const nextInput = t.a2a.turns(topic.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
+  const nextInput = t.turnInput(t.a2a.turns(topic.id).sort((x, y) => y.startedAt - x.startedAt)[0]);
   assert.match(nextInput, new RegExp(`^\\[本批 1 条给你\\] 默认回复会在用户 的 ${question.id} 下开楼。\\n\\n\\[你所在的主题\\][\\s\\S]*\\[续接[\\s\\S]*会话 ${before}[\\s\\S]*\\n---\\n\\n\\[给你的消息\\][\\s\\S]*@ann continue[\\s\\S]*\\[旁观背景：只需知道，不用回\\][\\s\\S]*${background.id}.*recent public note`));
   assert.ok(!nextInput.includes(first.id), 'a new session keeps the last scan and does not repeat the previous addressed input');
   assert.doesNotMatch(nextInput, /最近聊了什么/);

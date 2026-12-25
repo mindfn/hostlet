@@ -499,14 +499,6 @@ function hlStep(p, key) {
   const tone = p.status === 'failed' ? 'danger' : '', icon = p.agent ? 'robot' : HL_TOOL_ICONS[p.kind] || 'wrench';
   return { key: key, kind: 'tool', icon: icon, title: (p.agent ? tc('hl.msg.subagentPrefix') : '') + p.name, sub: hlLine(p.input, 110), state: p.status === 'running' ? tc('hl.common.running') : p.status === 'failed' ? tc('hl.common.failed') : '', tone: tone, running: p.status === 'running', input: p.input || '', output: p.output || '', trimmed: !!p.trimmed };
 }
-function hlReceived(topic, turn, key) {
-  const input = turn?.inputText ?? turn?.inputPreview;
-  if (!input) return null;
-  const read = topic.turnInputs?.get(hlTurnId(turn));
-  return { key: key, kind: 'context', icon: 'inbox', title: tc('hl.msg.received'),
-    sub: hlLine(input.replace(/^\[topic 里的新消息\]\s*/, ''), 110),
-    text: turn.inputText ?? read?.text ?? tc(read?.failed ? 'hl.common.failed' : 'hl.common.loading') };
-}
 function hlReadReceipt(m) {
   return m?.status === 'completed' && m.turnId && !m.content && !m.parts?.length && !m.attachments?.length;
 }
@@ -526,8 +518,6 @@ function hlItem(x, working, archived, adjacent, savedById) {
   }
   const parts = live ? live.parts : m.parts || [], u = turn && turn.usage, segs = [], trace = [];
   let hidden = live ? 0 : m.steps?.count || 0;
-  const received = x.retried && hlReceived(HL.topic, turn, m.id + ':in');
-  if (received) trace.push(received);
   parts.forEach(function (p, i) {
     if (p.type === 'text') { if (p.text.trim()) segs.push({ key: m.id + ':' + segs.length, html: live ? hlMdFrom(p.text, m.from) : hlMdKept(p, m.from) }); }
     else if (p.type === 'reference' && p.dir === 'out') { segs.push({ key: m.id + ':r' + i, via: hlRelay(p) }); }

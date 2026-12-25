@@ -301,8 +301,8 @@ test('plugin member send and reply persist binary attachments atomically and ser
   assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), png);
   await until(() => host.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'Ann receives attachment paths');
   const annTurn = host.a2a.turns(topic.id).find((turn) => turn.memberId === ann.id)!;
-  assert.ok(annTurn.inputText.includes(join(topic.dir, 'attachments/photo.png')));
-  assert.ok(annTurn.inputText.includes(join(topic.dir, 'attachments/report.pdf')));
+  assert.ok(host.turnInput(annTurn).includes(join(topic.dir, 'attachments/photo.png')));
+  assert.ok(host.turnInput(annTurn).includes(join(topic.dir, 'attachments/report.pdf')));
 
   // String attachment paths and invalid items are rejected without touching disk.
   const badString = await api(host, '/api/fixture/accounts/send', {

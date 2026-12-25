@@ -198,7 +198,7 @@ test('restart: choosing now pauses delivery, asks the running turn to end and wa
   await until(() => asked() === 1, 'the host is told to go once the turn has ended', 8000);
   const turn = t.a2a.turns(one.id)[0]!;
   assert.ok(turn.trace?.read.includes(closeNotice()!.id), 'ann read it within its turn');
-  assert.match(turn.inputText, /— 追加 —[\s\S]*宿主要重启/);
+  assert.match(t.turnInput(turn), /— 追加 —[\s\S]*宿主要重启/);
   assert.ok(!t.history(two.id).some((line) => line.startsWith('bob')), 'bob was not started');
   assert.deepEqual(JSON.parse(readFileSync(pending, 'utf8')).stopped.length, 1);
   await t.close(true);
@@ -243,8 +243,8 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
     const attempt = records().find(({ id }) => id === running.get(to[0]!))!;
     assert.ok(delivered(attempt).includes(id));
     assert.deepEqual(attempt.trace?.read, []);
-    assert.match(attempt.inputText, /— 追加 —/);
-    assert.ok(attempt.inputText.includes(content.split('\n')[0]!));
+    assert.match(t.turnInput(attempt), /— 追加 —/);
+    assert.ok(t.turnInput(attempt).includes(content.split('\n')[0]!));
     assert.ok(notices.filter((notice) => notice.id !== id).every(({ id }) => !delivered(attempt).includes(id)));
   }
   assert.equal(notices.find(({ to }) => to[0] === ann.id)?.thread, null);
@@ -257,7 +257,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
   assert.equal(held.body.waiting.holding, true);
   const ordinary = t.a2a.send({ topicId: topic.id, from: owner, targets: [bob.id], replyTo: floor.id, content: 'Ordinary follow-up while held', visibility }).message;
   assert.ok(t.a2a.unread(topic.id).some(({ messageId }) => messageId === ordinary.id));
-  assert.ok(records().every(({ inputText }) => !inputText.includes(ordinary.content)));
+  assert.ok(records().every((attempt) => !t.turnInput(attempt).includes(ordinary.content)));
   assert.equal(t.a2a.live(topic.id).length, 2);
 });
 
@@ -340,7 +340,7 @@ test('restart: a person can say not to wait, also for a request that is waiting;
   await until(() => back.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'and is woken by it', 12_000);
   const attempts = back.a2a.turns(topic.id);
   assert.deepEqual(attempts.map((turn) => [turn.status, turn.replyId]), [['completed', live.messageId], ['failed', live.messageId]]);
-  assert.match(attempts[0]!.inputText, /请接着刚才中断的地方继续完成[\s\S]*宿主重启好了/);
+  assert.match(back.turnInput(attempts[0]), /请接着刚才中断的地方继续完成[\s\S]*宿主重启好了/);
   const history = back.messages.page(topic.id);
   assert.deepEqual(history.filter((m) => m.from.id === ann.id).map((m) => m.id), [live.messageId]);
   assert.deepEqual(back.messages.get(live.messageId)?.read, [original.id]);
@@ -1204,8 +1204,8 @@ test('restart: choosing now sends wrap-up notices once turns dispatch later duri
   assert.ok(annTurn.trace?.read.includes(annNotices[0]!.id));
   assert.ok(bobTurn.trace?.read.includes(bobNotices[0]!.id));
   assert.ok(danTurn.trace?.read.includes(danNotices[0]!.id));
-  assert.match(bobTurn.inputText, /— 追加 —[\s\S]*宿主要重启/);
-  assert.match(danTurn.inputText, /— 追加 —[\s\S]*宿主要重启/);
+  assert.match(t.turnInput(bobTurn), /— 追加 —[\s\S]*宿主要重启/);
+  assert.match(t.turnInput(danTurn), /— 追加 —[\s\S]*宿主要重启/);
 
   const saved = JSON.parse(readFileSync(pending, 'utf8')) as { stopped: Array<{ topicId: string; memberId: string; turnId?: string }> };
   assert.deepEqual(

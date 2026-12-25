@@ -106,7 +106,7 @@ test('a message with a mention wakes that member; its reply enters the history',
   const saved = JSON.parse(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n')[0]!) as Message;
   assert.deepEqual([saved.id, saved.content], [sent.message.id, '@ann hello']);
   await until(idle, 'turn to end');
-  assert.ok(!t.a2a.turns(topic.id)[0]!.inputText.includes(MENTION_MARK));
+  assert.ok(!t.turnInput(t.a2a.turns(topic.id)[0]).includes(MENTION_MARK));
   assert.deepEqual(t.history(topic.id), ['user: @ann hello', 'ann: Ann 收到：@ann hello  未展开 0 条。']);
   await t.close();
 });
@@ -400,8 +400,8 @@ test('relay: a reply that opens a line with @name wakes that member, who reads t
   assert.match(history[2]!, /^bob: /);
   assert.equal(history.length, 3);
   const bobTurn = t.a2a.turns(topic.id).find((turn) => turn.memberId === t.members.list()[1]!.id)!;
-  assert.match(bobTurn.inputText, /我看完了/, 'the woken member is given the reply it was woken for');
-  assert.match(bobTurn.inputText, /@ann go/, 'and everything else it had not seen');
+  assert.match(t.turnInput(bobTurn), /我看完了/, 'the woken member is given the reply it was woken for');
+  assert.match(t.turnInput(bobTurn), /@ann go/, 'and everything else it had not seen');
   await t.close();
 });
 
@@ -497,7 +497,7 @@ test('busy member that can append: the new input joins the running turn', async 
   const history = t.history(topic.id);
   assert.equal(history.length, 3);
   assert.match(history[2]!, /追加/);
-  assert.match(t.a2a.turns(topic.id)[0]!.inputText, /second/);
+  assert.match(t.turnInput(t.a2a.turns(topic.id)[0]), /second/);
   await t.close();
 });
 
@@ -656,7 +656,7 @@ test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own 
     [firstFloor.id, first.id, [first.id, next.id, last.id]], [main.id, main.id, [main.id, more.id]],
     [secondFloor.id, other.id, [other.id]],
   ]);
-  const text = turns[0]!.inputText;
+  const text = t.turnInput(turns[0]);
   // Tree order follows latest activity while the trigger and settlement stay in channel order.
   const offsets = ordered.toReversed().map((m) => text.indexOf('\n' + m.content));
   assert.ok(offsets.every((value, index) => value >= 0 && (!index || value > offsets[index - 1]!)), text);
@@ -665,9 +665,9 @@ test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own 
   assert.equal(text.match(/NO_REPLY/g)?.length, 1);
   for (const message of ordered) assert.ok(text.includes(`post_message(replyTo=${message.id})`));
   assert.deepEqual(turns[1]!.trace?.delivered, [main.id, more.id, other.id]);
-  assert.doesNotMatch(turns[1]!.inputText, /回到第一楼的问题|主线待处理期间的旁观消息/);
+  assert.doesNotMatch(t.turnInput(turns[1]), /回到第一楼的问题|主线待处理期间的旁观消息/);
   assert.deepEqual(turns[2]!.trace?.delivered, [other.id]);
-  assert.doesNotMatch(turns[2]!.inputText, /回到第一楼的问题|defer_message/);
+  assert.doesNotMatch(t.turnInput(turns[2]), /回到第一楼的问题|defer_message/);
   await t.close();
 });
 
@@ -703,11 +703,11 @@ test('an append keeps the original reply position and delivers other floors in o
   const mainReply = t.messages.get(mainTurn!.replyId)!;
   assert.deepEqual([firstReply.thread, firstReply.replyTo, firstReply.read], [head.id, first.id, [first.id, same.id]]);
   assert.deepEqual([mainReply.thread, mainReply.replyTo, mainReply.read], [main.id, main.id, [main.id]]);
-  assert.match(firstTurn!.inputText, /独立的主线问题[\s\S]*楼里再补一句/);
-  assert.match(firstTurn!.inputText, /defer_message/);
-  assert.doesNotMatch(firstTurn!.inputText, /主线问题之后的旁观消息/);
-  assert.match(mainTurn!.inputText, /主线问题之后的旁观消息/);
-  assert.doesNotMatch(mainTurn!.inputText, /楼里再补一句|defer_message/);
+  assert.match(t.turnInput(firstTurn), /独立的主线问题[\s\S]*楼里再补一句/);
+  assert.match(t.turnInput(firstTurn), /defer_message/);
+  assert.doesNotMatch(t.turnInput(firstTurn), /主线问题之后的旁观消息/);
+  assert.match(t.turnInput(mainTurn), /主线问题之后的旁观消息/);
+  assert.doesNotMatch(t.turnInput(mainTurn), /楼里再补一句|defer_message/);
   await t.close();
 });
 
@@ -984,7 +984,7 @@ test('a reply that failed is for the agent whose message its turn had read; a pe
   await until(() => turnsOf(a.id).length === 1 && idle(), 'pat to fail and ann to be told');
   const failed = t.messages.page(topic.id, { limit: 50 }).find((m) => m.replyTo === called.id)!;
   assert.deepEqual([failed.status, failed.to], ['failed', [a.id]], 'the failed reply itself is what ann is woken to read');
-  assert.match(turnsOf(a.id)[0]!.inputText, /Pat 读了你发给它的消息，那一轮失败了[\s\S]*（失败：按要求失败）/, 'and she is told that it failed, and why');
+  assert.match(t.turnInput(turnsOf(a.id)[0]), /Pat 读了你发给它的消息，那一轮失败了[\s\S]*（失败：按要求失败）/, 'and she is told that it failed, and why');
   // Ann's own turn fails as well: the failed reply's visible content is itself the `!fail` command.
   const hers = t.messages.page(topic.id, { limit: 50 }).find((m) => m.replyTo === failed.id)!;
   assert.deepEqual([hers.status, hers.to], ['failed', []], 'a turn that fails on reading a failed reply tells nobody');
@@ -1361,7 +1361,7 @@ test('a member new to a topic, or back after a handoff, is given what was said l
     t.say(topic.id, `${mention('ann')} ${text}`);
     await until(idle, 'ann to answer');
   }
-  const input = (memberId: string) => t.a2a.turns(topic.id).filter((turn) => turn.memberId === memberId).sort((x, y) => x.startedAt - y.startedAt).map((turn) => turn.inputText);
+  const input = (memberId: string) => t.a2a.turns(topic.id).filter((turn) => turn.memberId === memberId).sort((x, y) => x.startedAt - y.startedAt).map((turn) => t.turnInput(turn));
   t.say(topic.id, `${mention('bob')} 你怎么看`);
   await until(idle, 'bob to answer');
   const first = input(b.id)[0]!;
@@ -1399,7 +1399,7 @@ test('read or unread is kept per message and per member; the position only says 
   assert.deepEqual(t.a2a.unread(topic.id).filter((u) => u.memberId !== 'owner').map((u) => u.memberId), [b.id], 'what is addressed to him is unread whatever else went by');
   t.say(topic.id, `${mention('bob')} 现在看一下`);
   await until(idle, 'bob to answer');
-  const input = t.a2a.turns(topic.id).filter((turn) => turn.memberId === b.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
+  const input = t.turnInput(t.a2a.turns(topic.id).filter((turn) => turn.memberId === b.id).sort((x, y) => y.startedAt - x.startedAt)[0]);
   assert.match(input, /给 bob 的，夹在中间/, 'everything addressed to him is handed over, however far back');
   assert.match(input, /路过的第 50 条/, 'with the last few of the rest');
   assert.doesNotMatch(input, /路过的第 7 条/, 'not all fifty');
@@ -1410,7 +1410,7 @@ test('read or unread is kept per message and per member; the position only says 
   // The next turn starts from the newest: what was left out is not handed over later either.
   t.say(topic.id, `${mention('bob')} 再来一句`);
   await until(idle, 'bob again');
-  const next = t.a2a.turns(topic.id).filter((turn) => turn.memberId === b.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
+  const next = t.turnInput(t.a2a.turns(topic.id).filter((turn) => turn.memberId === b.id).sort((x, y) => y.startedAt - x.startedAt)[0]);
   assert.doesNotMatch(next, /路过的/, 'the position moved to the newest in one step');
   await t.close();
 });
@@ -1432,7 +1432,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   const inFloor = reply(under.message.id);
   assert.deepEqual([inFloor.thread, inFloor.to], [asked.id, [b.id]], 'woken in the floor, ann answers in the floor');
   assert.equal(reply(inFloor.id).thread, asked.id, 'and so does bob, whom her answer there woke');
-  const told = t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id)!.inputText;
+  const told = t.turnInput(t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id));
   assert.match(told, new RegExp(`\\[给你的消息\\]\\ntopic_read\\(thread=${under.message.id}\\)\\n↳ [^\\n]*@ann go\\n  ↳ →用户 Ann [^\\n]*\\n    ① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
 
   // A floor is flat: under a message that is in one is in the same one.
@@ -1483,7 +1483,7 @@ test('a turn says which messages it read, while it runs and on its reply once it
   assert.deepEqual(active.trace?.read, []);
   assert.deepEqual(t.messages.get(active.replyId)!.read, []);
   assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: a.id }).map(({ messageId }) => messageId), [first.id, second.id]);
-  const appendedInput = active.inputText;
+  const appendedInput = t.turnInput(active);
   assert.ok(appendedInput.includes(second.id), 'and is handed over with its id, to be answered by itself');
   assert.match(appendedInput, /@ann second/);
   await until(idle, 'turn to end');

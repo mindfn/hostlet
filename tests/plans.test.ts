@@ -1260,7 +1260,7 @@ test('the travel review at hop eleven reaches Dex once in its own floor through 
   await until(() => !kept(t, work.id)[0]?.waiting, 'the real receiver reply to update the same plan after restarting');
   const reply = kept(t, work.id)[0]!.trail.findLast((s) => s.what === 'continued')!;
   const receiver = t.a2a.turns(work.id).find((turn) => turn.memberId === dex.id && turn.trace?.read.includes(nudge.id));
-  assert.ok(receiver && receiver.inputText.includes('11c272f'));
+  assert.ok(receiver && t.turnInput(receiver).includes('11c272f'));
   assert.equal(receiver.depth, h.depth);
   assert.deepEqual([reply.by, reply.where], [dex.id, address.message(work.id, receiver.replyId)]);
   assert.equal(nudges().length, 1);

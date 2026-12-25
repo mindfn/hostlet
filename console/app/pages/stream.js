@@ -328,8 +328,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
   const queued = t.queuedRetries?.[m.id];
   const waitingOnMid = queued?.waitingOnTurnId ? (liveByTurnId.get(queued.waitingOnTurnId) || '') : '';
   const retryRead = x.retried ? t.retryPartsReads?.get(m) : null;
-  const inputRead = x.retried ? t.turnInputs?.get(hlTurnId(turn)) : null;
-  const retrySig = x.retried ? [t.expandedRetries.has(m.id), hlObjId(retryRead), !!retryRead?.failed, hlObjId(inputRead), inputRead?.text?.length || 0, !!inputRead?.failed].join('|') : '';
+  const retrySig = x.retried ? [t.expandedRetries.has(m.id), hlObjId(retryRead), !!retryRead?.failed].join('|') : '';
   const floorSig = entry.floor ? [entry.floor.open, entry.floor.toggle, entry.floor.alert, entry.floor.label].join('|') : '';
   const viaSig = entry.viaReader ? [hlObjId(entry.viaReader.m), !!entry.viaReader.turn, entry.viaReader.m.thread || '', hlObjId(plan.byId.get(entry.viaReader.m.thread)?.m)].join('|') : '';
   const liveSig = live ? [hlObjId(live), live.model || '', live.priorParts || 0, (live.read || []).join(','), live.parts.map(function (p) {
@@ -528,7 +527,6 @@ A.hlRetryToggle = function (d) {
   else {
     const message = topic.messages.find(function (item) { return item.id === d.mid; });
     if (message && topic.retryPartsReads?.get(message)?.failed) topic.retryPartsReads.delete(message);
-    if (topic.turnInputs?.get(message?.turnId)?.failed) topic.turnInputs.delete(message.turnId);
     expanded.add(d.mid);
   }
   hlStreamMarkDirty();

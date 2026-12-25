@@ -534,7 +534,6 @@ test('channel, instances and files declare the console routes and member access'
     'GET /api/topics/{id}/state': ['channel.state', true],
     'GET /api/topics/{id}/participants': ['channel.participants', true],
     'GET /api/topics/{id}/turns': ['channel.turns', true],
-    'GET /api/topics/{id}/turns/{turnId}/input': ['channel.turn_input', null],
     'POST /api/topics/{id}/stop': ['channel.stop', 'approve'],
     'POST /api/topics/{id}/read-now': ['channel.read_now', null],
     'POST /api/topics/{id}/read': ['channel.read', null],
@@ -2125,8 +2124,8 @@ test('successive host requests get separate approval cards that can be answered 
   assert.equal(t.card(firstId).answer!.by, 'owner');
   assert.deepEqual(t.card(firstId).outcome, { ok: true, text: '已执行' });
   assert.deepEqual(t.card(firstId).items!.map((item) => item.result), [{ ok: true }]);
-  assert.match(approved.inputText, /- 目标：@pat[\s\S]*操作参数（JSON）[\s\S]*"member": "@pat"[\s\S]*已同意。Proceed with the persona change\.\n执行：已完成：已执行/);
-  assert.doesNotMatch(approved.inputText, /→ 已完成/);
+  assert.match(t.turnInput(approved), /- 目标：@pat[\s\S]*操作参数（JSON）[\s\S]*"member": "@pat"[\s\S]*已同意。Proceed with the persona change\.\n执行：已完成：已执行/);
+  assert.doesNotMatch(t.turnInput(approved), /→ 已完成/);
   assert.equal(readFileSync(join(t.home, 'prompts', 'renamed.md'), 'utf8'), persona.text);
   assert.deepEqual(t.pending().map((one) => one.id), [secondId]);
   assert.deepEqual(t.card(secondId), other);
@@ -2139,7 +2138,7 @@ test('successive host requests get separate approval cards that can be answered 
   assert.equal(t.card(secondId).answer!.text, note);
   assert.equal(t.card(secondId).outcome, undefined);
   assert.equal(t.card(secondId).items![0]!.result, undefined);
-  assert.match(rejected.inputText, /已拒绝。先保留现有的默认设置/);
+  assert.match(t.turnInput(rejected), /已拒绝。先保留现有的默认设置/);
   assert.deepEqual(readPluginSettings(t.home, 'skills').disabled ?? [], []);
   assert.deepEqual(t.card(firstId).outcome, { ok: true, text: '已执行' });
   assert.deepEqual(t.pending(), []);
@@ -2198,8 +2197,8 @@ test('a failed approved operation reports its reason and hands the card to the m
   const failure = { ok: false, text: '没有这个服务' };
   assert.deepEqual(card.items!.map((item) => item.result), [failure]);
   assert.deepEqual(card.outcome, failure);
-  assert.match(received.inputText, /已同意\n执行：失败：没有这个服务/);
-  assert.equal(received.inputText.match(/没有这个服务/g)?.length, 1);
+  assert.match(t.turnInput(received), /已同意\n执行：失败：没有这个服务/);
+  assert.equal(t.turnInput(received).match(/没有这个服务/g)?.length, 1);
   await t.close();
 });
 

@@ -997,43 +997,49 @@ test('a turn scoped away from the owner stays out of the ordinary console and is
   assert.deepEqual(turn.reply?.read, [hidden.message.id]);
   assert.deepEqual([turn.memberId, turn.status, turn.reply?.content], [ann.id, 'completed', 'scoped-output']);
   assert.deepEqual(turn.reply?.visibility, [ann.id]);
-  assert.match(turn.inputText, /scoped-private/);
+  assert.match(t.turnInput(turn), /scoped-private/);
+  assert.equal('inputText' in turn, false);
   assert.equal(turn.trace?.parts.some(({ type }) => type === 'tool'), true);
   assert.equal(turn.reply?.parts.some(({ type }) => type === 'tool'), false);
   assert.deepEqual(turn.reply?.steps, { count: 1, tools: 1, failed: 0 });
-  const narrowed = await json<(Omit<TurnRecord, 'inputText'> & { inputPreview: string })[]>(t, `${url}/turns?summary=true&detail=true&turnId=${turn.id}`);
+  const narrowed = await json<TurnRecord[]>(t, `${url}/turns?summary=true&detail=true&turnId=${turn.id}`);
   assert.equal(narrowed.length, 1);
   assert.equal('inputText' in narrowed[0]!, false);
-  assert.equal(narrowed[0]!.inputPreview, turn.inputText.slice(0, 240));
+  assert.equal('inputPreview' in narrowed[0]!, false);
   /* The list's read keeps every step but not a tool's output (the whole turn is read without summary). */
   assert.deepEqual(narrowed[0]!.trace, { ...turn.trace!, parts: turn.trace!.parts.map((part) => {
     if (part.type !== 'tool') return part;
     const { output: _output, ...rest } = part;
     return { ...rest, trimmed: true };
   }) });
-  assert.deepEqual(await json(t, `${url}/turns/${turn.id}/input`), { inputText: turn.inputText });
+  assert.equal((await fetch(`${t.host.url}${url}/turns/${turn.id}/input`)).status, 404);
   const updates = JSON.stringify(pushed);
   assert.ok(updates.includes(publicMessage.message.id), 'the ordinary console received public updates');
   for (const id of [hidden.message.id, turn.id, turn.replyId]) {
     assert.ok(!updates.includes(id), 'no scoped message or turn was sent to the ordinary console');
   }
   const outsider = await memberTool(t, topic.id, bob);
-  assert.doesNotMatch((await outsider('host_invoke', { name: 'channel.turns', args: { detail: true } })).text, /scoped-private|scoped-output/);
+  assert.doesNotMatch((await outsider('host_invoke', { name: 'channel.turns', args: { detail: true } })).text, new RegExp(`scoped-private|scoped-output|${turn.id}`));
+  assert.doesNotMatch((await outsider('host_invoke', { name: 'channel.turns', args: { summary: true } })).text, new RegExp(`scoped-private|scoped-output|${turn.id}`));
   const insider = await memberTool(t, topic.id, ann);
-  assert.match((await insider('host_invoke', { name: 'channel.turns', args: {} })).text, /scoped-output/, 'the member on the list reads its own turn');
+  assert.match((await insider('host_invoke', { name: 'channel.turns', args: {} })).text, new RegExp(turn.id), 'the member on the list reads its own turn');
+  assert.match((await insider('host_invoke', { name: 'channel.turns', args: { summary: true } })).text, /scoped-output/, 'summary preview exposes the member’s own scoped output');
   await t.close();
 });
 
-test('the console history omits tool payloads and the full input until a detail is opened', async () => {
+test('the console history omits tool payloads and never stores or serves raw turn prompt text', async () => {
   const t = await testHost();
   try {
     const topic = t.topics.create({ title: 'History projections' });
     const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
     const original = t.a2a.send({ topicId: topic.id, from: owner, targets: [member.id], content: 'Context '.repeat(1000) + '\n!tool\n!say The visible reply' });
     await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the history turn to end');
+    const cols = (t.host.runtime.get('store').db.prepare('PRAGMA table_info(a2a_turns)').all() as { name: string }[]).map((c) => c.name);
+    assert.equal(cols.includes('input_text'), false, 'new a2a_turns table omits input_text');
     const turn = t.a2a.turns(topic.id)[0]!;
     const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
-    assert.equal(projected.inputText, turn.inputText.slice(0, 240));
+    assert.equal('inputText' in turn, false);
+    assert.equal('inputText' in projected, false);
     assert.deepEqual(projected.trace?.parts, []);
     assert.deepEqual(projected.preview, { content: 'The visible reply', steps: { count: 1, tools: 1, failed: 0 } });
     const reply = t.messages.get(turn.replyId)!;
@@ -1050,7 +1056,7 @@ test('the console history omits tool payloads and the full input until a detail 
     assert.deepEqual(compact[1]?.steps, { count: 1, tools: 1, failed: 0 });
     assert.deepEqual(turns[0]?.preview, { content: 'The visible reply', steps: compact[1]?.steps });
     assert.equal('inputText' in turns[0]!, false);
-    assert.ok(String(turns[0]?.inputPreview).length <= 240);
+    assert.equal('inputPreview' in turns[0]!, false);
     assert.deepEqual(reconnect.messages, compact);
     assert.deepEqual(reconnect.turns, turns);
 
@@ -1058,10 +1064,12 @@ test('the console history omits tool payloads and the full input until a detail 
     const detailed = await json<Message>(t, `${url}/messages/${reply.id}`);
     assert.equal(detailed.steps, undefined);
     assert.deepEqual(detailed, out({ ...replyBase, parts: turn.trace!.parts }));
-    assert.deepEqual(await json(t, `${url}/turns/${turn.id}/input`), { inputText: turn.inputText });
+    assert.equal((await fetch(`${t.host.url}${url}/turns/${turn.id}/input`)).status, 404);
     assert.equal((await json<Message[]>(t, `${url}/messages`))[1]?.parts.some((part) => part.type === 'tool'), false);
     assert.deepEqual((await json<Message[]>(t, `${url}/messages`))[1]?.steps, { count: 1, tools: 1, failed: 0 });
-    assert.equal((await json<TurnRecord[]>(t, `${url}/turns`))[0]?.inputText, turn.inputText);
+    const listedTurns = await json<Record<string, unknown>[]>(t, `${url}/turns`);
+    assert.equal('inputText' in listedTurns[0]!, false);
+    assert.equal('inputPreview' in listedTurns[0]!, false);
 
     const other = t.topics.create({ title: 'Other history' });
     const missing = await fetch(`${t.host.url}/api/topics/${other.id}/messages/${reply.id}`);
@@ -1302,7 +1310,7 @@ test('a standalone NO_REPLY quietly records the completed turn and read receipts
   assert.deepEqual(message?.parts, []);
   assert.deepEqual(message?.steps, { count: 1, tools: 1, failed: 0 });
   assert.deepEqual([turn.memberId, turn.status, turn.usage?.outputTokens], [reader.id, 'completed', 8]);
-  assert.match(turn.inputText, /仅有知会或已全部答复时，只输出一行 NO_REPLY/);
+  assert.match(t.turnInput(turn), /仅有知会或已全部答复时，只输出一行 NO_REPLY/);
   assert.deepEqual(turn.trace?.read, [input.id]);
   assert.deepEqual(turn.trace?.parts.map((part) => part.type), ['tool']);
   assert.deepEqual(t.a2a.live(topic.id), []);
@@ -1599,7 +1607,7 @@ test('history pages and live replies identify deleted references without returni
   const recent = await json<WithRefs<Message>[]>(t, `${path}?limit=2`);
   assert.deepEqual(recent[0], { ...out(wake), threadDeleted: true, readBy: { [ann.id]: { replyId: recent[1]!.id, state: 'answered' } } });
   assert.equal(recent[1]?.threadDeleted, true);
-  assert.doesNotMatch(t.a2a.turns(topic.id)[0]!.inputText, /removed floor title/);
+  assert.doesNotMatch(t.turnInput(t.a2a.turns(topic.id)[0]), /removed floor title/);
   await t.close();
 });
 
@@ -1629,7 +1637,7 @@ test('deleting input while an instance starts keeps it out of the turn it is abo
   await remove(t, removed.id);
   release.resolve();
   await until(() => t.a2a.live(topic.id).length === 0, 'the turn to finish');
-  const input = t.a2a.turns(topic.id)[0]!.inputText;
+  const input = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.match(input, /continue with this/);
   assert.ok(input.includes(`${removed.id}（已删除）`));
   assert.doesNotMatch(input, /withdrawn before delivery/);

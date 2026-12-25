@@ -10,9 +10,48 @@ function hlTurnOutput(turn, live, m) {
   // The summary omits the trace. The chat row only supplies output for its current attempt.
   return m && (!m.turnId || !turn?.id || turn.id === m.turnId) ? m : { parts: [] };
 }
+function hlReceived(topic, turn, live, key, byMsgId) {
+  const delivered = (live?.delivered ?? turn?.trace?.delivered) || [];
+  const read = (live?.read ?? turn?.trace?.read) || [];
+  const deferred = (!live && turn?.trace?.deferred) || [];
+  const ids = [], seen = new Set();
+  for (const list of [delivered, read, deferred]) {
+    for (const mid of list) {
+      if (!mid || seen.has(mid)) continue;
+      seen.add(mid);
+      ids.push(mid);
+    }
+  }
+  if (!ids.length) return null;
+  const readSet = new Set(read), deferredSet = new Set(deferred);
+  const running = !!live || turn?.status === 'running';
+  const firstMsg = byMsgId ? byMsgId.get(ids[0]) : (topic?.messages || []).find(function (m) { return m.id === ids[0]; });
+  let sub = '';
+  if (firstMsg) {
+    const who = firstMsg.from?.kind !== 'member' ? firstMsg.from?.id
+      : firstMsg.from.id === 'owner' ? HL.owner.name : (hlMember(firstMsg.from.id) || {}).name || firstMsg.from.id;
+    const body = hlLine(firstMsg.gist || firstMsg.content || '', 80);
+    const head = [who, body].filter(Boolean).join(tc('hl.common.colon'));
+    sub = ids.length > 1 ? tc('hl.msg.receivedSummaryMore', head, ids.length) : head;
+  } else {
+    const parts = [ids.length === 1 ? tc('hl.msg.receivedCountOne') : tc('hl.msg.receivedCount', ids.length)];
+    if (deferredSet.size) parts.push(tc('hl.msg.receivedDeferredCount', deferredSet.size));
+    const unsettled = ids.filter(function (mid) { return !readSet.has(mid) && !deferredSet.has(mid); }).length;
+    if (!running && unsettled && readSet.size) parts.push(tc('hl.msg.receivedReadCount', readSet.size));
+    sub = parts.join(' · ');
+  }
+  const lines = ids.map(function (mid) {
+    const tag = running ? tc('hl.msg.receivedRunning')
+      : deferredSet.has(mid) ? tc('hl.msg.receivedDeferred')
+      : readSet.has(mid) ? tc('hl.msg.receivedRead')
+      : tc('hl.msg.receivedUnsettled');
+    return '- #chat-' + topic.id + '/' + mid + ' · ' + tag;
+  });
+  return { key: key, kind: 'context', icon: 'inbox', title: tc('hl.msg.received'), sub: sub, text: lines.join('\n') };
+}
 function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, currentSessionId, backKey) {
   const t = HL.topic, name = function (f) { return f.kind !== 'member' ? f.id : f.id === 'owner' ? HL.owner.name : (hlMember(f.id) || {}).name || f.id; };
-  const records = hlTurnRecords(t), byReply = new Map(all.map(function (x) { return [x.m.id, x]; })), represented = new Set(), replies = new Set();
+  const records = hlTurnRecords(t), byReply = new Map(all.map(function (x) { return [x.m.id, x]; })), byMsgId = new Map((t.messages || []).map(function (m) { return [m.id, m]; })), represented = new Set(), replies = new Set();
   const entries = [];
   for (const turn of Object.values(records)) {
     if (HL_DELETED.has(turn.replyId)) continue;
@@ -42,7 +81,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
       const want = sessionId == null || sessionId === '' ? null : sessionId;
       if (got !== want) return null;
     }
-    const received = hlReceived(t, turn, id + ':in');
+    const received = hlReceived(t, turn, live, id + ':in', byMsgId);
     if (received) items.push(rec(received));
     const fallbackToContent = Boolean(output.content?.trim() && !parts.some(function (p) { return p.type === 'text'; }));
     parts.forEach(function (p, i) {
@@ -67,7 +106,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     const by = [], readIds = (live ? live.read : output.read) || (m.replyTo ? [m.replyTo] : []);
     let byOwner = false;
     readIds.forEach(function (id) {
-      const q = t.messages.find(function (y) { return y.id === id; }), w = q ? name(q.from) : '';
+      const q = byMsgId.get(id), w = q ? name(q.from) : '';
       if (q && q.from?.kind === 'member' && q.from.id === HL.owner.id) byOwner = true;
       if (w && by.indexOf(w) < 0) by.push(w);
     });
@@ -112,7 +151,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
   }
   const detail = !pick ? { none: true, kv: [], go: '' } : { none: false, title: pick.title, kv: of.about.filter(function (x) { return x[1]; }).map(function (x) { return { k: x[0], v: x[1] }; }),
     /* A step cut short in the list shows its start until its turn has been read whole (hlTraceFull). */
-    md: pick.kind === 'say' || pick.kind === 'think' ? pick.text + (pick.trimmed ? '…' : '') : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'tool' ? '' : pick.text,
+    md: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'context' ? pick.text + (pick.trimmed ? '…' : '') : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'context' || pick.kind === 'tool' ? '' : pick.text,
     input: pick.input + (pick.trimmed && pick.kind === 'tool' && pick.input ? '…' : ''), output: pick.trimmed && pick.kind === 'tool' ? tc('hl.common.loading') : pick.output,
     go: of.go };
   const focus = scope ? (shown.length ? tc('hl.msg.trajFocusTitle', shown[0].title) : tc('hl.msg.trajFocusEmpty')) : '';
@@ -122,19 +161,12 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
 /* Each open turn has its own pick: two trajectory tabs can sit side by side and show different records. */
 function hlTrajPickOf() { return HU.trajPickOf || (HU.trajPickOf = {}); }
 function hlTrajMid(d) { return d && d.mid != null && d.mid !== '' ? d.mid : (HU.trajFocus || ''); }
-function hlInputTurn(key) { return key?.endsWith(':in') ? key.slice(0, -3) : ''; }
-function hlOpenTurnInput(topic, id) {
-  if (!topic || !id) return;
-  if (topic.turnInputs?.get(id)?.failed) topic.turnInputs.delete(id);
-  hlTurnInputRead(topic, hlTurnRecords(topic)[id]);
-}
 A.hlTrajPick = function (d) {
   const key = hlTrajMid(d), of = hlTrajPickOf();
   of[key] = of[key] === d.k ? '' : d.k;
   hlTrajBackOf()[key] = '';
   if (HU.trajTarget) HU.trajTarget[key] = '';
   if (key === (HU.trajFocus || '')) HU.trajPick = of[key];
-  hlOpenTurnInput(HL.topic, hlInputTurn(of[key]));
   hlOpenTurnFull(HL.topic, of[key]);
   render(true);
 };
@@ -158,8 +190,6 @@ onRender(function () {
   for (const mid of topic.expandedRetries || []) {
     const message = topic.messages.find(function (item) { return item.id === mid; });
     if (message?.steps && !topic.live[mid]) hlRetryPartsRead(topic, message);
-    const turn = topic.turns[message?.turnId || mid];
-    if (turn?.inputPreview && rowOpen('hl-retry-trace-' + mid, mid + ':in')) hlTurnInputRead(topic, turn);
   }
 });
 /* The step whose detail was last closed, per open list: the list comes back to it. */

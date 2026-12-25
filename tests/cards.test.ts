@@ -80,8 +80,8 @@ test('an approval card of a plugin: more is added while it waits, it is answered
   assert.deepEqual([original!.id, reply!.from.id, reply!.replyTo, reply!.read], [sent.id, a.id, sent.id, [sent.id]], 'the requester replies to the original card');
   const turns = t.a2a.turns(topic.id);
   assert.deepEqual(turns.map((turn) => turn.replyId), [reply!.id]);
-  assert.match(turns[0]!.inputText, new RegExp(`① tester 的卡片有了答复，${t.members.owner().name} 作答（${sent.id}） · replyTo=${sent.id}\\n`), 'the requester is told whose card was answered and by whom');
-  assert.ok(turns[0]!.inputText.includes(now.content), 'the requester sees the same order in the delivered text');
+  assert.match(t.turnInput(turns[0]), new RegExp(`① tester 的卡片有了答复，${t.members.owner().name} 作答（${sent.id}） · replyTo=${sent.id}\\n`), 'the requester is told whose card was answered and by whom');
+  assert.ok(t.turnInput(turns[0]).includes(now.content), 'the requester sees the same order in the delivered text');
 
   // A card whose sender is not there now cannot be answered: nobody would act on the answer.
   undo();
@@ -255,7 +255,7 @@ test('a choice card of a member: what can be answered follows the card, and the 
   await until(() => t.messages.page(topic.id).length === 2 && idle(), 'ann to read the answer and reply');
   const [first, reply] = t.messages.page(topic.id);
   assert.deepEqual([first!.id, first!.from.id, reply!.from.id, reply!.replyTo, reply!.read], [one.id, a.id, a.id, one.id, [one.id]], 'no message was said for the person: the member\'s reply answers the card itself');
-  assert.match(t.a2a.turns(topic.id)[0]!.inputText, new RegExp(`① 你发的卡片有了答复，${t.members.owner().name} 作答（${one.id}） · replyTo=${one.id}\\n［选项卡 · 单选 · 已答］部署到哪个环境？\\n1\\. 预发\\n   先跑一天\\n2\\. 生产\\n${t.members.owner().name}：选了「预发」`), 'the turn was given the card with its answer');
+  assert.match(t.turnInput(t.a2a.turns(topic.id)[0]), new RegExp(`① 你发的卡片有了答复，${t.members.owner().name} 作答（${one.id}） · replyTo=${one.id}\\n［选项卡 · 单选 · 已答］部署到哪个环境？\\n1\\. 预发\\n   先跑一天\\n2\\. 生产\\n${t.members.owner().name}：选了「预发」`), 'the turn was given the card with its answer');
   assert.deepEqual(t.inbox('owner'), [], 'and the person has nothing left to read of it');
 
   // More than one, and words of one's own: beside what is picked, or instead of it.
@@ -432,7 +432,7 @@ test('a plugin card reported during its handler goes back to the requester once 
   assert.deepEqual([reply!.from.id, reply!.replyTo, reply!.read], [a.id, sent.id, [sent.id]]);
   const turns = t.a2a.turns(topic.id);
   assert.deepEqual(turns.map((turn) => turn.replyId), [reply!.id]);
-  assert.ok(turns[0]!.inputText.includes(expected));
+  assert.ok(t.turnInput(turns[0]).includes(expected));
   await t.close();
 });
 
@@ -452,7 +452,7 @@ test('a throwing plugin handler writes its failure and hands the card back to th
   assert.deepEqual(lines(sent.id).map((m) => card(m).rev), [0, 1, 2]);
   const turns = t.a2a.turns(topic.id);
   assert.deepEqual(turns.map((turn) => turn.replyId), [reply!.id]);
-  assert.match(turns[0]!.inputText, /已同意\n执行：失败：改动失败/);
+  assert.match(t.turnInput(turns[0]), /已同意\n执行：失败：改动失败/);
   await t.close();
 });
 
@@ -641,7 +641,7 @@ test('immediately opened quorum card delivers its own id and rev in the invited 
   assert.ok(cardText(sent.parts[0] as Card, (id) => t.members.get(id)!.name).includes('cards.answer（id、rev=0、approved、text）'));
   assert.ok(cardText(sent.parts[0] as Card, (id) => t.members.get(id)!.name, sent.id).includes(`cards.answer（id=${sent.id}、rev=0、approved、text）`));
   await until(() => t.a2a.turns(topic.id).length === 1 && idle(), 'invited signer turn to run');
-  assert.ok(t.a2a.turns(topic.id)[0]!.inputText.includes(expected), 'delivered turn input carries the exact id and rev');
+  assert.ok(t.turnInput(t.a2a.turns(topic.id)[0]).includes(expected), 'delivered turn input carries the exact id and rev');
 });
 
 test('unified triad persists card.by/card.to, enforces single allowAgentTarget gate, and isolates agent cards from owner inbox', async (ctx) => {

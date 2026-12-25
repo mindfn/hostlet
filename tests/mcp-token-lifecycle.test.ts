@@ -255,10 +255,11 @@ test('sessions older than 15 days open a fresh session with handoff context on n
   assert.notEqual(s2, s1, 'session older than 15 days automatically opens a fresh session');
   assert.equal(rec.starts.at(-1)!.sessionId, undefined);
   assert.equal(rec.starts.at(-1)!.opening, true);
-  assert.match(turn3.inputText, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`), 'opening turn injects the current topic summary pointer');
-  assert.doesNotMatch(turn3.inputText.split('[续接')[0]!, /主题最新摘要：用于验证 15 天自动交接重开。/, 'opening topic context does not inject the summary body');
-  assert.ok(turn3.inputText.includes(`原因：会话超过 15 天自动重开（expired），会话 ${s1}`), 'opening turn says why the last session ended');
-  assert.match(turn3.inputText, /你为那段会话留的笔记：\n上次进度：已完成第一阶段，下一步做第二阶段。/, 'opening turn injects the notes left for it');
+  const turn3Input = t.turnInput(turn3);
+  assert.match(turn3Input, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`), 'opening turn injects the current topic summary pointer');
+  assert.doesNotMatch(turn3Input.split('[续接')[0]!, /主题最新摘要：用于验证 15 天自动交接重开。/, 'opening topic context does not inject the summary body');
+  assert.ok(turn3Input.includes(`原因：会话超过 15 天自动重开（expired），会话 ${s1}`), 'opening turn says why the last session ended');
+  assert.match(turn3Input, /你为那段会话留的笔记：\n上次进度：已完成第一阶段，下一步做第二阶段。/, 'opening turn injects the notes left for it');
   assert.deepEqual(
     t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })),
     [{ sessionId: s1, reason: 'expired' }],
@@ -290,7 +291,8 @@ test('sessions older than 15 days open a fresh session with handoff context on n
   assert.notEqual(s3, s2);
   assert.equal(rec.starts[0]!.sessionId, undefined);
   assert.equal(rec.starts[0]!.opening, true);
-  assert.ok(turn4.inputText.includes(`原因：会话超过 15 天自动重开（expired），会话 ${s2}`));
-  assert.doesNotMatch(turn4.inputText, /上次进度/, 'notes go with the session after the one they were left for');
+  const turn4Input = t.turnInput(turn4);
+  assert.ok(turn4Input.includes(`原因：会话超过 15 天自动重开（expired），会话 ${s2}`));
+  assert.doesNotMatch(turn4Input, /上次进度/, 'notes go with the session after the one they were left for');
   assert.ok(t.instances.sessionEnds(topic.id).some((end) => end.sessionId === s2 && end.reason === 'expired'));
 });

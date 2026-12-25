@@ -200,7 +200,7 @@ test('a dispatched failure continues the same session and leaves its retry in th
   const [retried] = annTurns();
   assert.equal(retried!.sessionId, failed!.sessionId);
   const retryInput = `[系统] 上一轮未能完成（原因：${failed!.error}），请接着刚才中断的地方继续完成，不要重复已经完成的部分。`;
-  assert.equal(retried!.inputText, retryInput);
+  assert.equal(t.turnInput(retried), retryInput);
   assert.equal(retried!.depth, failed!.depth);
   const retryText = `Ann 收到：${retryInput}`;
   const retryParts = [{ type: 'text', text: retryText }];
@@ -285,10 +285,11 @@ test('before dispatch, retry replays all the original read messages in order', a
   assert.equal(t.a2a.retry(topic.id, failed!.replyId, failed!.id).mode, 'replay');
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the replay to finish');
   const [replayed] = t.a2a.turns(topic.id);
-  assert.match(replayed!.inputText, /\n---\n\n\[系统\] 上一轮未能完成（原因：failed before the instance was called）[\s\S]*FIRST REQUEST[\s\S]*SECOND REQUEST/);
-  assert.doesNotMatch(replayed!.inputText, /EARLIER CONTEXT/, 'a replay does not project an ordinary background window');
-  assert.equal(replayed!.inputText.match(/FIRST REQUEST/g)?.length, 1);
-  assert.equal(replayed!.inputText.match(/SECOND REQUEST/g)?.length, 1);
+  const replayedInput = t.turnInput(replayed);
+  assert.match(replayedInput, /\n---\n\n\[系统\] 上一轮未能完成（原因：failed before the instance was called）[\s\S]*FIRST REQUEST[\s\S]*SECOND REQUEST/);
+  assert.doesNotMatch(replayedInput, /EARLIER CONTEXT/, 'a replay does not project an ordinary background window');
+  assert.equal(replayedInput.match(/FIRST REQUEST/g)?.length, 1);
+  assert.equal(replayedInput.match(/SECOND REQUEST/g)?.length, 1);
   assert.equal(replayed!.replyId, failed!.replyId);
   assert.equal(t.messages.page(topic.id).length, 4, 'one reply to the three original posts');
   await t.close();
@@ -308,7 +309,7 @@ test('after sealing a session, retry replays the original request into a new one
   const [retried] = t.a2a.turns(topic.id);
   assert.ok(retried!.dispatchedAt);
   assert.notEqual(retried!.sessionId, failed!.sessionId);
-  assert.match(retried!.inputText, /\[你所在的主题\][\s\S]*\n---\n\n\[系统\] 上一轮未能完成[\s\S]*REPEAT THIS REQUEST/);
+  assert.match(t.turnInput(retried), /\[你所在的主题\][\s\S]*\n---\n\n\[系统\] 上一轮未能完成[\s\S]*REPEAT THIS REQUEST/);
   assert.deepEqual(t.messages.get(retried!.replyId)!.read, []);
   assert.deepEqual(retried!.trace?.delivered, [message.id]);
   assert.equal(retried!.replyId, failed!.replyId);
@@ -684,7 +685,7 @@ test('replay omits inputs settled by an independent reply before a failure', asy
   assert.equal(t.a2a.retry(topic.id, live.messageId, live.turnId).mode, 'replay');
   await until(() => cards.pending({ topicId: topic.id }).length === 1, 'permission for the replay');
   const [replay] = t.a2a.turns(topic.id);
-  assert.match(replay!.inputText, /ORIGINAL SECOND/);
+  assert.match(t.turnInput(replay), /ORIGINAL SECOND/);
   assert.deepEqual(replay!.trace?.delivered, [second.id]);
   const permission = t.messages.get(live.messageId)!.parts.findLast((part) => part.type === 'card');
   assert.ok(permission?.type === 'card' && permission.rev > 0);
@@ -1205,8 +1206,8 @@ test('an unexpected host exit resumes turns in place with their saved output and
     assert.equal(reply.thread, index === 0 ? floor : reads[index]![0]);
     assert.ok(!t.messages.page(topicId).some((m) => m.from.kind === 'system' && m.from.id === 'a2a'));
   }
-  assert.match(t.a2a.turns(before)[0]!.inputText, /上一轮未能完成[\s\S]*UNSENT REQUEST/);
-  assert.match(t.a2a.turns(after)[0]!.inputText, /\[系统\] .*请接着刚才中断的地方继续完成/);
-  assert.doesNotMatch(t.a2a.turns(after)[0]!.inputText, /SENT REQUEST|APPENDED REQUEST/);
+  assert.match(t.turnInput(t.a2a.turns(before)[0]), /上一轮未能完成[\s\S]*UNSENT REQUEST/);
+  assert.match(t.turnInput(t.a2a.turns(after)[0]), /\[系统\] .*请接着刚才中断的地方继续完成/);
+  assert.doesNotMatch(t.turnInput(t.a2a.turns(after)[0]), /SENT REQUEST|APPENDED REQUEST/);
   assert.deepEqual(t.a2a.turns(canceled).map((turn) => turn.status), ['canceled']);
 });

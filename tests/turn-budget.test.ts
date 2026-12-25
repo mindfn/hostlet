@@ -136,7 +136,7 @@ test('elapsed budget starts once at dispatch even when preparation overruns and 
     assert.equal(f.appended.length, 0);
     t.mock.timers.tick(1);
     await observe(() => f.appended.length === 1, 'elapsed reminder');
-    await observe(() => f.lab.a2a.turns(f.topic.id)[0]?.inputText.includes('已达到软预算') === true, 'accepted append in turn input');
+    await observe(() => f.lab.turnInput(f.lab.a2a.turns(f.topic.id)[0]).includes('已达到软预算'), 'accepted append in turn input');
     assert.equal(f.lab.messages.page(f.topic.id).length, 1);
     assert.equal(dispatched.length, 1);
   } finally {

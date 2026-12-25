@@ -7546,8 +7546,8 @@ test('chat header keeps search and the trajectory keeps every turn', () => {
         { id: 'm3', seq: 3, createdAt: 3, from: { kind: 'member', id: 'codex' }, content: '@me 已修复侧栏折叠持久化', parts: [{ type: 'text', text: '已修复侧栏折叠持久化' }], read: ['m1'], thread: null },
       ],
       live: {}, turns: {
-        t2: { id: 't2', replyId: 'm2', memberId: 'agy', startedAt: 2, endedAt: 3, inputText: '请检查搜索逻辑' },
-        t3: { id: 't3', replyId: 'm3', memberId: 'codex', startedAt: 3, endedAt: 4, inputText: '侧栏折叠' },
+        t2: { id: 't2', replyId: 'm2', memberId: 'agy', startedAt: 2, endedAt: 3, trace: { delivered: ['m1'], read: ['m1'], deferred: [], parts: [] } },
+        t3: { id: 't3', replyId: 'm3', memberId: 'codex', startedAt: 3, endedAt: 4, trace: { delivered: ['m1'], read: ['m1'], deferred: [], parts: [] } },
       },
       unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set(),
       participants: [
@@ -8080,8 +8080,8 @@ function consoleTrajectory(withMessageFrame = false, withCards = false) {
     const second = { id: 'second', createdAt: 2, from: first.from, parts: [{ type: 'thinking', text: '另一轮' }] };
     HL.topic = { id: 'here', messages: [first, second], live: {}, unread: [], attach: [], text: '草稿',
       turns: {
-        first: { replyId: 'first', memberId: 'helper', sessionId: 's-one', startedAt: 1, inputText: '收到一' },
-        second: { replyId: 'second', memberId: 'helper', sessionId: 's-two', startedAt: 2, inputText: '收到二' },
+        first: { replyId: 'first', memberId: 'helper', sessionId: 's-one', startedAt: 1, trace: { delivered: ['ask-one'], read: ['ask-one'], deferred: [], parts: first.parts } },
+        second: { replyId: 'second', memberId: 'helper', sessionId: 's-two', startedAt: 2, trace: { delivered: ['ask-two'], read: ['ask-two'], deferred: [], parts: second.parts } },
       },
       participants: [{ memberId: 'helper', enabled: true, eligible: true, state: 'ended', sessionId: null, turnCount: 2, unreadCount: 0,
         sessions: [{ sessionId: 's-one', firstAt: 1, lastAt: 1, kind: 'previous', reason: 'sealed', turnCount: 1 }, { sessionId: 's-two', firstAt: 2, lastAt: 2, kind: 'current', turnCount: 1 }] }] };
@@ -8290,7 +8290,8 @@ test('a turn address opens the list and only an explicit step address opens the 
   assert.equal(run('chat().trajDetail.output'), '输出');
   run("hlOpen('chat-here?turn=first&step=in')");
   await settlePanel();
-  assert.equal(run('chat().trajDetail.pre'), '收到一');
+  assert.equal(run('chat().trajDetail.md'), '- #chat-here/ask-one · 已结清');
+  assert.equal(run('chat().trajDetail.pre'), '');
 });
 
 test('a turn without a stored reply keeps its selection while its steps load and pages back for nothing', async () => {
@@ -8299,7 +8300,7 @@ test('a turn without a stored reply keeps its selection while its steps load and
     let resolveDetail;
     const pages = [];
     HL.topic.more = true;
-    HL.topic.turns.old = { id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first', inputPreview: '旧的一轮' };
+    HL.topic.turns.old = { id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first' };
     hlFetch = (_method, url) => {
       if (url.includes('detail=true')) return new Promise(done => { resolveDetail = done; });
       if (url.includes('/messages')) pages.push(url);
@@ -8333,7 +8334,8 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
   assert.equal(run('chat().trajDetail.none'), true);
   assert.equal(run('selection()'), '[]');
   run("A.hlTrajPick({ k: 'first:in' })");
-  assert.match(run('chat().trajDetail.pre'), /收到一/);
+  assert.match(run('chat().trajDetail.md'), /#chat-here\/ask-one · 已结清/);
+  assert.equal(run('chat().trajDetail.pre'), '');
   run("A.hlRunTurnOpen({ mid: 'first' })");
   assert.equal(run('chat().trajDetail.none'), true, 'opening the same turn again closes the detail');
 
@@ -8728,7 +8730,8 @@ test('settling a silent turn moves its trajectory and read receipt to the indepe
     const posted = { id: 'posted', topicId: 'here', from: first.from, to: ['owner'], createdAt: 5, content: '独立答复正文', parts: [], read: ['asked'], replyTo: 'asked' };
     const live = { messageId: 'live', turnId: 'turn-1', topicId: 'here', memberId: 'helper', parts: [], read: [], startedAt: 4 };
     const running = { id: live.turnId, topicId: 'here', memberId: 'helper', replyId: live.messageId, status: 'running', startedAt: 4 };
-    const completed = { ...running, replyId: 'posted', status: 'completed', inputText: '请单独答复', endedAt: 1004, usage: { model: '测试模型', inputTokens: 11, outputTokens: 2 } };
+    const completed = { ...running, replyId: 'posted', status: 'completed', endedAt: 1004, usage: { model: '测试模型', inputTokens: 11, outputTokens: 2 },
+      trace: { delivered: ['asked'], read: ['asked'], deferred: [], parts: [{ type: 'thinking', text: '先想一下' }, { type: 'tool', name: 'post_message', status: 'done' }, { type: 'text', text: '独立答复正文' }] } };
     emit('message.appended', { message: original });
     emit('turn.started', { turn: live });
     emit('message.appended', { message: posted });
@@ -8772,7 +8775,7 @@ test('a standalone silent turn keeps its empty reply and the same step target fr
     const original = { id: 'asked', topicId: 'here', from: { kind: 'member', id: 'owner' }, to: ['helper'], createdAt: 3, content: 'FYI', parts: [] };
     const live = { messageId: 'quiet', turnId: 'turn-quiet', topicId: 'here', memberId: 'helper', parts: [], read: ['asked'], startedAt: 4 };
     const completed = { id: live.turnId, replyId: live.messageId, topicId: 'here', memberId: 'helper', status: 'completed', startedAt: 4, endedAt: 1004,
-      inputText: 'FYI', usage: { outputTokens: 8 }, trace: { read: ['asked'], parts: [{ type: 'tool', name: 'topic_read', status: 'done' }] } };
+      usage: { outputTokens: 8 }, trace: { delivered: ['asked'], read: ['asked'], deferred: [], parts: [{ type: 'tool', name: 'topic_read', status: 'done' }] } };
     emit('message.appended', { message: original });
     emit('turn.started', { turn: live });
     const quiet = () => chat().items.find(x => x.mid === 'quiet');
@@ -8837,7 +8840,8 @@ test('stored references link receipts and incoming posts independently of their 
     const incoming = { ...first, id: 'incoming', content: incomingBody, parts: [{ type: 'reference', dir: 'in', title: '来源', address: 'chat-first' }] };
     const literal = { ...first, id: 'literal', content: '→ 发到了主题 [目标](#chat-other/msg_task)，叫了 帮手：\n\n原样显示', parts: [] };
     HL.topic.messages.push(fresh, empty, settled, incoming, literal);
-    HL.topic.turns['turn-2'] = { id: 'turn-2', replyId: 'settled', startedAt: 1, endedAt: 1001, inputText: '交办任务', usage: { model: '测试模型', inputTokens: 25, outputTokens: 0 } };
+    HL.topic.turns['turn-2'] = { id: 'turn-2', replyId: 'settled', startedAt: 1, endedAt: 1001,
+      trace: { delivered: ['ask-2'], read: ['ask-2'], deferred: [], parts: settled.parts }, usage: { model: '测试模型', inputTokens: 25, outputTokens: 0 } };
     const post = id => chat().items.find(x => x.mid === id);
     const frame = id => {
       const p = post(id);
@@ -9017,22 +9021,27 @@ function runPanel(withSchedule = false) {
   return { ...nav, json: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')')) };
 }
 
-test('opening a session reads its steps and choosing the input row reads just that prompt', async () => {
+test('opening a session reads its steps and renders trace message references without fetching /input', async () => {
   const { run } = runPanel();
   await run(`
+    HL.owner = { id: 'owner', name: 'lang' };
     HL.members = [member('a')];
     const input = '/api/topics/first/turns/turn-one/input';
     const sessionKey = hlSessKey('a', 'session:s');
     const tracePath = hlTurnSessionPath({ id: 'first' }, 'a', 's') + '&detail=true';
-    const body = { id: 'msg-one', from: { kind: 'member', id: 'a' }, content: '结果', seq: 1, createdAt: 2,
+    const asked = { id: 'msg-ask', from: { kind: 'member', id: 'owner' }, content: '请核对轨迹引用', seq: 1, createdAt: 1, parts: [] };
+    const body = { id: 'msg-one', from: { kind: 'member', id: 'a' }, content: '结果', seq: 2, createdAt: 2,
       parts: [{ type: 'text', text: '结果' }], turnId: 'turn-one' };
     const turn = { id: 'turn-one', replyId: body.id, memberId: 'a', sessionId: 's', startedAt: 1, endedAt: 2,
-      status: 'completed', inputPreview: '输入摘录' };
-    const trace = { ...turn, trace: { read: [], parts: [{ type: 'tool', name: 'echo', output: '工具完整结果' }] } };
-    reply(topicPath('first', 'messages?view=floors&summary=true'), [body]);
-    reply(topicPath('first', 'turns?summary=true'), [turn]);
-    reply(tracePath, [trace]);
-    reply(input, { inputText: '输入完整原文' });
+      status: 'completed' };
+    const emptyTurn = { id: 'turn-empty', replyId: 'msg-empty', memberId: 'a', sessionId: 's', startedAt: 3, endedAt: 4,
+      status: 'completed' };
+    const trace = { ...turn, trace: { delivered: ['msg-ask', 'msg-defer', 'msg-miss'], read: ['msg-ask'], deferred: ['msg-defer'],
+      parts: [{ type: 'tool', name: 'echo', output: '工具完整结果' }] } };
+    const emptyTrace = { ...emptyTurn, trace: { delivered: [], read: [], deferred: [], parts: [{ type: 'text', text: '续跑完成' }] } };
+    reply(topicPath('first', 'messages?view=floors&summary=true'), [asked, body]);
+    reply(topicPath('first', 'turns?summary=true'), [turn, emptyTurn]);
+    reply(tracePath, [trace, emptyTrace]);
     hlOpenTopic('first');
   `);
   await settlePanel();
@@ -9043,23 +9052,38 @@ test('opening a session reads its steps and choosing the input row reads just th
   assert.equal(run('VM.hlRun().traj.find(g => g.cur).id'), 'turn-one');
   assert.equal(run('requested(tracePath)'), 1);
   assert.equal(run('requested(input)'), 0);
+  assert.equal(run("hlSessModel(sessionKey).traj.find(g => g.id === 'turn-one').items[0].sub"), 'lang：请核对轨迹引用（共 3 条）');
+  assert.equal(run("hlSessModel(sessionKey).traj.find(g => g.id === 'turn-empty').items.some(i => i.kind === 'context')"), false);
   run("A.hlTrajPick({ mid: sessionKey, k: 'turn-one:p0' })");
   assert.equal(run('hlSessModel(sessionKey).trajDetail.output'), '工具完整结果');
   await run(`
     const refreshedTrace = Promise.withResolvers();
     reply(tracePath, refreshedTrace.promise);
     reply(topicPath('first', 'state?from=1&view=floors&summary=true'), {
-      live: [], unread: [], messages: [body], turns: [turn], through: 1,
+      live: [], unread: [], messages: [asked, body], turns: [turn, emptyTurn], through: 2,
     });
     hlResyncTopic();
   `);
   assert.equal(run('requested(tracePath)'), 2);
   assert.equal(run('hlSessModel(sessionKey).trajDetail.output'), '工具完整结果');
-  run('refreshedTrace.resolve([trace])');
+  run('refreshedTrace.resolve([trace, emptyTrace])');
   run("A.hlTrajPick({ mid: sessionKey, k: 'turn-one:in' })");
   await settlePanel();
-  assert.equal(run('requested(input)'), 1);
-  assert.equal(run('hlSessModel(sessionKey).trajDetail.pre'), '输入完整原文');
+  assert.equal(run('requested(input)'), 0);
+  assert.equal(run('hlSessModel(sessionKey).trajDetail.pre'), '');
+  assert.equal(
+    run('hlSessModel(sessionKey).trajDetail.md'),
+    '- #chat-first/msg-ask · 已结清\n- #chat-first/msg-defer · 已延后\n- #chat-first/msg-miss · 未结清',
+  );
+  // Rendered Markdown turns each canonical message link into an hlGo anchor with async reference-label lookup.
+  const renderedMd = run('mdLite(hlSessModel(sessionKey).trajDetail.md)') as string;
+  assert.match(renderedMd, /data-act="hlGo"[^>]*data-a="chat-first\/msg-ask"/);
+  assert.match(renderedMd, /data-reference-label="chat-first\/msg-ask"/);
+  assert.match(renderedMd, /data-reference-label="chat-first\/msg-defer"/);
+  assert.match(renderedMd, /data-reference-label="chat-first\/msg-miss"/);
+  // When none of the referenced messages are loaded in topic.messages, the list row falls back to counts without fetching.
+  run('HL.topic.messages = [body]');
+  assert.equal(run("hlSessModel(sessionKey).traj.find(g => g.id === 'turn-one').items[0].sub"), '3 条消息 · 已延后 1 · 已结清 1');
 });
 
 const settlePanel = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -9825,11 +9849,13 @@ test('expanded execution rows fetch member history, retain real reply addresses,
     HL.members = [member('recent'), member('sealed')];
     HLP.adapters = [{ name: 'echo', capabilities: { quota: false } }];
     const historyPath = topicPath('first', 'turns?memberId=old&withoutSession=true&limit=50&summary=true');
-    const oldTurn = { memberId: 'old', replyId: 'old-reply', status: 'completed', inputText: '原始输入', startedAt: 1000, endedAt: 2000 };
+    const oldTurn = { id: 'old-turn', memberId: 'old', replyId: 'old-reply', status: 'completed', startedAt: 1000, endedAt: 2000 };
+    const oldTrace = { ...oldTurn, trace: { delivered: ['old-ask'], read: ['old-ask'], deferred: [], parts: [{ type: 'text', text: '很早的回复' }] } };
     const oldMessage = { id: 'old-reply', seq: 1, createdAt: 2000, from: { kind: 'member', id: 'old' }, content: '很早的回复', parts: [] };
     const recent = { messageId: 'live-reply', memberId: 'recent', startedAt: 6000, parts: [{ type: 'text', text: '当前回复' }] };
     const history = Promise.withResolvers();
     reply(historyPath, history.promise);
+    reply(historyPath + '&detail=true', [oldTrace]);
     reply(topicPath('first', 'participants'), [
       participant('recent', { state: 'running', turnCount: 1, sessionId: 'recent-session', sessions: [
         { kind: 'current', sessionId: 'recent-session', turnCount: 1, firstAt: 6000, lastAt: 6000 },
@@ -9864,7 +9890,7 @@ test('expanded execution rows fetch member history, retain real reply addresses,
     A.hlRunTurnOpen({ mid: 'old-reply' });
   `);
   assert.equal(run('VM.hlChat().traj[0].mid'), 'old-reply');
-  assert.match(run("VM.hlChat().traj[0].items.map(x => x.text).join(' ')"), /原始输入.*很早的回复/);
+  assert.match(run("VM.hlChat().traj[0].items.map(x => x.text).join(' ')"), /#chat-first\/old-ask.*很早的回复/);
   const sess = run("hlSessKey('old','unknown')");
   assert.equal(run('S.panel'), 'run');
   assert.equal(run('HU.runSessionKey'), sess);
@@ -10286,6 +10312,7 @@ test('previous sessions explain their end reason only when the host recorded one
 test('session reads are scoped to an open section, retry after failure and ignore late results after navigation', async () => {
   const { run, json } = runPanel();
   await run(`
+    HL.owner = { id: 'owner', name: 'lang' };
     HL.members = [member('a')];
     const oldId = 'older/id';
     const participants = [participant('a', { turnCount: 3, sessionId: 'current', sessions: [
@@ -15425,6 +15452,7 @@ test('Markdown delegates unrecognized schemes through MD_REF.link and opens cano
 test('floors sort by latest activity by default and the topic menu toggles between floor and timeline views', async () => {
   const { run, json } = runPanel();
   await run(`
+    HL.owner = { id: 'owner', name: 'lang' };
     HL.members = [member('a')];
     const head = { id: 'msg_1', seq: 1, createdAt: 1000, from: { kind: 'member', id: 'owner' }, content: '旧楼主', parts: [] };
     const midMain = { id: 'msg_2', seq: 2, createdAt: 2000, from: { kind: 'member', id: 'owner' }, content: '中间主线', parts: [] };

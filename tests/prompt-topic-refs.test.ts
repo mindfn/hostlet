@@ -29,7 +29,7 @@ async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha su
     emitTurnEnded(t.host.runtime, {
       turn: {
         id: turnId, topicId: topic.id, memberId: ann.id, status, origin: 'host', replyId: 'msg_test',
-        inputText: '', model: null, usage: null, error: null, depth: 0, startedAt: at, endedAt: at, dispatchedAt: at, sessionId: null,
+        model: null, usage: null, error: null, depth: 0, startedAt: at, endedAt: at, dispatchedAt: at, sessionId: null,
       },
     });
   };
@@ -68,13 +68,14 @@ async function referenceDeliveryFixture() {
       return row?.status === 'completed';
     }, `completion ${label}`);
     const done = row!;
-    const mark = done.inputText.indexOf(`@ann ${label}\n`);
+    const doneInput = t.turnInput(done);
+    const mark = doneInput.indexOf(`@ann ${label}\n`);
     assert.ok(mark >= 0 && done.dispatchedAt !== null);
-    const prefix = done.inputText.slice(0, mark);
+    const prefix = doneInput.slice(0, mark);
     return {
       turn: done.id,
       session: done.sessionId,
-      text: done.inputText,
+      text: doneInput,
       refs: contextLines(prefix),
     };
   };
@@ -289,7 +290,7 @@ test('a stale composition of a canceled turn cannot confirm the snapshot of its 
     await until(() => record(follow)?.status === 'completed', 'follow up complete');
     const last = say('one more');
     await until(() => record(last)?.status === 'completed', 'second follow up complete');
-    const inputs = [replacement, follow, last].map((id) => record(id)!.inputText);
+    const inputs = [replacement, follow, last].map((id) => t.turnInput(record(id)));
     assert.ok(inputs[0]!.includes(refPointer('Source', ref.id)), inputs[0]);
     assert.match(inputs[1]!, /主题上下文有变化：.*Source/, inputs[1]);
     assert.doesNotMatch(inputs[2]!, /主题上下文有变化|「Source」/, inputs[2]);

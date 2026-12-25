@@ -1212,6 +1212,15 @@
      "retryQueued": "{0} · 重试已排队，成员空闲或宿主恢复后自动开始",
      "retryWaitingOn": "查看进行中的回复",
      "received": "收到",
+     "receivedSummaryMore": "{0}（共 {1} 条）",
+     "receivedCountOne": "1 条消息",
+     "receivedCount": "{0} 条消息",
+     "receivedReadCount": "已结清 {0}",
+     "receivedDeferredCount": "已延后 {0}",
+     "receivedRead": "已结清",
+     "receivedDeferred": "已延后",
+     "receivedUnsettled": "未结清",
+     "receivedRunning": "处理中",
      "usingTool": "正在用 {0}",
      "thinking": "正在想",
      "preparing": "正在准备",
@@ -2721,6 +2730,15 @@
      "retryQueued": "{0} · Retry queued. It starts when the member is free or the host resumes.",
      "retryWaitingOn": "View active reply",
      "received": "Input",
+     "receivedSummaryMore": "{0} ({1} messages)",
+     "receivedCountOne": "1 message",
+     "receivedCount": "{0} messages",
+     "receivedReadCount": "{0} settled",
+     "receivedDeferredCount": "{0} deferred",
+     "receivedRead": "Settled",
+     "receivedDeferred": "Deferred",
+     "receivedUnsettled": "Unsettled",
+     "receivedRunning": "In progress",
      "usingTool": "Using {0}",
      "thinking": "Thinking",
      "preparing": "Preparing",
@@ -7716,17 +7734,6 @@
            }
           },
           {
-           "type": "pre",
-           "text": "@text",
-           "when": {
-            "of": "@kind",
-            "map": {
-             "context": true,
-             "_": false
-            }
-           }
-          },
-          {
            "type": "label",
            "text": "t:hl.pdl.s204",
            "when": "@input"
@@ -8068,17 +8075,6 @@
             "of": "@kind",
             "map": {
              "think": true,
-             "_": false
-            }
-           }
-          },
-          {
-           "type": "pre",
-           "text": "@text",
-           "when": {
-            "of": "@kind",
-            "map": {
-             "context": true,
              "_": false
             }
            }

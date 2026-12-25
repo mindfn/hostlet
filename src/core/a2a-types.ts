@@ -94,8 +94,6 @@ export interface TurnRecord {
   status: 'running' | 'completed' | 'failed' | 'canceled';
   origin: 'host' | 'self';
   replyId: string;
-  /** Exactly what was handed to the member for this turn, appended input included. */
-  inputText: string;
   /** The model recorded at execution time, when the adapter could identify it. */
   model: string | null;
   /** The configured model for this attempt, present when it differs from the reported model. */
@@ -123,11 +121,10 @@ export type SettledUsage = Pick<TurnRecord, 'id' | 'topicId' | 'memberId' | 'ses
   endedAt: number; client: string | null;
 };
 
-export function turnPreview({ inputText, trace, preview, ...turn }: TurnRecord, detail = false) {
+export function turnPreview({ trace, preview, ...turn }: TurnRecord, detail = false) {
   const compact = preview ?? (trace ? { content: textOf(trace.parts).slice(0, 120), steps: stepSummary(trace.parts) } : undefined);
   return {
     ...turn,
-    inputPreview: inputText.slice(0, 240),
     ...(detail ? { trace } : compact ? { preview: compact } : {}),
   };
 }

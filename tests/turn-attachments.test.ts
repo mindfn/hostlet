@@ -98,9 +98,9 @@ test('Codex starts and steers with only the images from each delivered message b
   assert.deepEqual(steer!.input.slice(1), [{ type: 'localImage', path: join(topic.dir, next.path) }]);
 
   const live = host.a2a.live(topic.id)[0]!;
-  const savedInput = await fetch(`${host.host.url}/api/topics/${topic.id}/turns/${live.turnId}/input`);
-  assert.equal(savedInput.status, 200);
-  assert.deepEqual(await savedInput.json(), { inputText: start!.input[0]!.text + '\n\n— 追加 —\n' + steer!.input[0]!.text });
+  assert.equal(host.turnInput(live.turnId), start!.input[0]!.text + '\n\n— 追加 —\n' + steer!.input[0]!.text);
+  const removedInput = await fetch(`${host.host.url}/api/topics/${topic.id}/turns/${live.turnId}/input`);
+  assert.equal(removedInput.status, 404);
 });
 
 test('Claude keeps text input and sends base64 images in a resumed session', async (t) => {

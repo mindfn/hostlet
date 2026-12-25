@@ -62,7 +62,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS a2a_turns (
       id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, member_id TEXT NOT NULL, status TEXT NOT NULL, origin TEXT NOT NULL,
-      reply_id TEXT NOT NULL, input_text TEXT NOT NULL DEFAULT '', usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
+      reply_id TEXT NOT NULL, usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
       started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
     );
     CREATE INDEX IF NOT EXISTS a2a_turns_topic ON a2a_turns (topic_id, started_at);
@@ -181,10 +181,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const topic = topics.get(topicId);
     return topic ? readTurnTrace(topic.dir, turnId) : undefined;
   };
+  const turnColumns = 'id, topic_id, member_id, status, origin, reply_id, usage, error, depth, started_at, ended_at, dispatched_at, session_id, model, trace';
+  const aliasedTurnColumns = 't.id, t.topic_id, t.member_id, t.status, t.origin, t.reply_id, t.usage, t.error, t.depth, t.started_at, t.ended_at, t.dispatched_at, t.session_id, t.model, t.trace';
   const saveTrace = db.prepare('UPDATE a2a_turns SET trace = ? WHERE id = ?');
-  const turnById = db.prepare('SELECT * FROM a2a_turns WHERE id = ?');
+  const turnById = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ?`);
   const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
-  const turnInput = db.prepare('SELECT input_text FROM a2a_turns WHERE topic_id = ? AND id = ?');
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
   const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
@@ -355,7 +356,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       topicId: row.topic_id as string,
       memberId: row.member_id as string,
       origin: row.origin as TurnRecord['origin'],
-      inputText: row.input_text as string,
       model: row.model as string | null,
       usage: readUsage(row),
       depth: row.depth as number,
@@ -412,13 +412,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       AND (? IS NULL OR (t.started_at, t.rowid) < (SELECT b.started_at, b.rowid FROM a2a_turns AS b WHERE b.id = ?))
     ORDER BY t.started_at DESC, t.rowid DESC LIMIT ?
   `;
-  const filteredTurns = db.prepare(`SELECT t.* ${turnFilters}`);
-  const filteredTurnPreviews = db.prepare(`
-    SELECT t.id, t.topic_id, t.member_id, t.status, t.origin, t.reply_id,
-      substr(t.input_text, 1, 240) AS input_text, t.usage, t.error, t.depth,
-      t.started_at, t.ended_at, t.dispatched_at, t.session_id, t.model, t.trace
-    ${turnFilters}
-  `);
+  const filteredTurns = db.prepare(`SELECT ${aliasedTurnColumns} ${turnFilters}`);
   const logFailed = (turn: TurnRecord) =>
     log('a2a', `turn failed: topic=${turn.topicId} member=${members.get(turn.memberId)?.name ?? turn.memberId} reply=${turn.replyId} dispatched=${turn.dispatchedAt !== null} reason=${turn.error ?? 'unknown'}`);
 
@@ -459,7 +453,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       if (row?.status === 'running') logFailed({ ...readTurn(row, settledAttempt), error: interruptedReason });
     }
     db.prepare("UPDATE a2a_turns SET status = 'failed', error = ?, ended_at = ? WHERE status = 'running'").run(interruptedReason, Date.now());
-    const recoverable = db.prepare("SELECT * FROM a2a_turns WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC");
+    const recoverable = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC`);
     const found: { turn: TurnRecord }[] = [];
     for (const row of recoverable.all() as Row[]) {
       if (messages.stored(row.reply_id as string)?.turnId !== row.id) continue;
@@ -714,7 +708,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           const input = await ready(refreshed);
           if (!input) return;
           live[turnInputParts] = input.parts ?? EMPTY_PARTS;
-          db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
           return adapterInput(live, input);
         }, adapter => {
           live[turnSessionParts] = instances.sessionPromptParts(topicId, memberId);
@@ -884,7 +877,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       if (input.parts?.length) {
         live[turnInputParts] = Object.freeze([...live[turnInputParts], ...input.parts]);
       }
-      db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${input.text}`, turnId);
     });
     return true;
   };
@@ -1149,7 +1141,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         if (!sessionId.trim()) throw new HttpError(400, 'sessionId 不能为空');
       }
       const preparing = sessionId !== undefined || withoutSession ? preparingSessions(topicId) : '{}';
-      const rows = (summary ? filteredTurnPreviews : filteredTurns).all(preparing, topicId, memberId, memberId, turnId, turnId,
+      const rows = filteredTurns.all(preparing, topicId, memberId, memberId, turnId, turnId,
         sessionId ?? null, sessionId ?? null, withoutSession ? 1 : 0, before, before, limit) as Row[];
       return rows.map((row) => (summary ? readTurnPreview(row) : readTurn(row)));
     },
@@ -1160,7 +1152,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     failedInputs,
     latestTurnId: (topicId: string, memberId: string) => latestTurn.get(topicId, memberId)?.id as string | undefined,
     turnForReply: (turnId: string, replyId: string) => {
-      const row = db.prepare('SELECT * FROM a2a_turns WHERE id = ? AND reply_id = ?').get(turnId, replyId) as Row | undefined;
+      const row = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ? AND reply_id = ?`).get(turnId, replyId) as Row | undefined;
       return row ? readTurn(row) : undefined;
     },
     recentHostTurnMembers: (topicId: string) => {
@@ -1170,7 +1162,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       `).all(topicId) as { member_id: string }[];
       return rows.map((row) => row.member_id);
     },
-    turnInputText: (topicId: string, turnId: string) => (turnInput.get(topicId, turnId) as { input_text: string } | undefined)?.input_text,
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],
     deferredOf: (live: RunningTurn): ReadonlySet<string> => live[deferred],

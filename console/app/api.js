@@ -992,20 +992,6 @@ function hlTraceFull(topic, turnId) {
   reads.set(turnId, reading);
   return reading;
 }
-function hlTurnInputRead(topic, turn) {
-  if (!turn?.inputPreview || turn.inputText !== undefined) return;
-  const reads = topic.turnInputs ??= new Map(), id = hlTurnId(turn);
-  if (reads.has(id)) return;
-  const read = {};
-  reads.set(id, read);
-  return hlFetch('GET', '/api/topics/' + topic.id + '/turns/' + encodeURIComponent(id) + '/input').then(function (result) {
-    read.text = result.inputText;
-    if (HL.topic === topic && reads.get(id) === read) { hlStreamMarkDirty(); hlDrawSoon(); }
-  }, function (error) {
-    read.failed = true;
-    if (HL.topic === topic && reads.get(id) === read) { hlStreamMarkDirty(); hlFail(error); hlDrawSoon(); }
-  });
-}
 function hlRetryPartsRead(topic, message) {
   const reads = topic.retryPartsReads ??= new WeakMap();
   if (reads.has(message)) return;

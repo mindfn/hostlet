@@ -567,7 +567,7 @@ test('agy retries a startup diagnostic in the live session, while Kimi can reply
   const [replayed] = t.a2a.turns(one.id);
   assert.notEqual(replayed!.sessionId, lost!.sessionId);
   assert.equal(replayed!.replyId, lost!.replyId);
-  assert.match(replayed!.inputText, /\[你所在的主题\][\s\S]*\n---\n\n\[系统\] 上一轮未能完成[\s\S]*LOST SESSION REQUEST/);
+  assert.match(t.turnInput(replayed), /\[你所在的主题\][\s\S]*\n---\n\n\[系统\] 上一轮未能完成[\s\S]*LOST SESSION REQUEST/);
   assert.deepEqual(replayed!.trace?.delivered, [original.id]);
   assert.deepEqual(t.messages.get(replayed!.replyId)!.read, []);
   assert.ok(t.a2a.pending({ topicId: one.id, memberId: agy.id }).some(({ messageId }) => messageId === original.id));
@@ -662,7 +662,7 @@ for (const partial of [false, true]) {
       const reason = `agent executor error: generating and executing: ${cause}`;
       assert.equal(failed!.status, 'failed');
       assert.equal(failed!.error, reason);
-      assert.match(failed!.inputText, /ORIGINAL REQUEST/);
+      assert.match(t.turnInput(failed), /ORIGINAL REQUEST/);
       assert.deepEqual(failed!.usage, {
         inputTokens: 3_172_439, outputTokens: 9_187, cachedReadTokens: 3_113_191, totalTokens: 3_181_626,
       });

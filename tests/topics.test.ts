@@ -587,7 +587,7 @@ test('an existing member instance receives linked summary changes on its next tu
       const latest = t.a2a.turns(source.id)[0];
       return latest?.status === 'completed' && t.messages.get(latest.replyId)?.replyTo === message.id;
     }, 'the member to finish this turn');
-    return t.a2a.turns(source.id)[0]!.inputText;
+    return t.turnInput(t.a2a.turns(source.id)[0]);
   };
   const opening = await say('开始');
   assert.ok(opening.includes(`上级主题「项目」（${parent.id}）：${path(parent.id)}\n  主题目录：${parent.dir}`), opening);
@@ -650,7 +650,7 @@ test('untitled topics keep autoTitle through first-message naming, prompt topic-
   t.say(explicitUntitled.id, `${mention('ann')} 不应覆盖显式标题`);
   await until(() => t.a2a.turns(explicitUntitled.id).some((turn) => turn.status === 'completed'), 'explicit title turn');
   assert.equal(t.topics.get(explicitUntitled.id)?.title, '新主题');
-  assert.doesNotMatch(t.a2a.turns(explicitUntitled.id)[0]!.inputText, /标题提示：/);
+  assert.doesNotMatch(t.turnInput(t.a2a.turns(explicitUntitled.id)[0]), /标题提示：/);
 
   // Untitled topic starts with autoTitle: true, keeps it after first-sentence auto naming and non-title updates.
   const fresh = t.topics.create({});
@@ -665,7 +665,7 @@ test('untitled topics keep autoTitle through first-message naming, prompt topic-
   assert.equal(t.topics.get(fresh.id)?.title, expectedAutoTitle);
   assert.equal(t.topics.get(fresh.id)?.autoTitle, true);
 
-  const firstInput = t.a2a.turns(fresh.id)[0]!.inputText;
+  const firstInput = t.turnInput(t.a2a.turns(fresh.id)[0]);
   assert.match(firstInput, /标题提示：当前标题为自动生成的临时标题，请先读 `topic-tidy` 完成新主题首轮整理/);
 
   // topic_about (opening !== true) does not include the opening-only autoTitle hint.
@@ -675,7 +675,7 @@ test('untitled topics keep autoTitle through first-message naming, prompt topic-
   // Second turn in the same session does not repeat the opening hint.
   t.say(fresh.id, `${mention('ann')} 继续`);
   await until(() => t.a2a.turns(fresh.id).filter((turn) => turn.status === 'completed').length === 2, 'second turn');
-  assert.doesNotMatch(t.a2a.turns(fresh.id)[0]!.inputText, /标题提示：/);
+  assert.doesNotMatch(t.turnInput(t.a2a.turns(fresh.id)[0]), /标题提示：/);
 
   // Updating other fields or passing blank title preserves autoTitle.
   t.topics.update(fresh.id, { parentId: parent.id, tags: ['rfc'] });

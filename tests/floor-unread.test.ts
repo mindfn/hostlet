@@ -12,7 +12,7 @@ const idleIn = (t: Host, topicId: string) => t.a2a.live(topicId).length === 0 &&
 const waitIdle = (t: Host, topicId: string, what = 'the topic to settle') => until(() => idleIn(t, topicId), what);
 const inputOf = (t: Host, topicId: string, memberId: string, index = -1) => {
   const turns = t.a2a.turns(topicId).filter((turn) => turn.memberId === memberId).sort((a, b) => a.startedAt - b.startedAt);
-  return turns.at(index)!.inputText;
+  return t.turnInput(turns.at(index));
 };
 
 /** Call the MCP address the host would hand to this member's CLI. */
@@ -486,8 +486,8 @@ test('the frozen cutoff keeps later same-floor background in the next window', a
   await until(() => turns().length >= 2 && idleIn(t, topicId), 'the return floor turn to finish');
 
   const [first, second] = turns();
-  assert.equal(first!.inputText.includes(marker), false, 'the comment arrived after the first input was dispatched');
-  assert.equal(second!.inputText.includes(marker), true, 'delivered-position progress does not skip the concurrent comment');
+  assert.equal(t.turnInput(first).includes(marker), false, 'the comment arrived after the first input was dispatched');
+  assert.equal(t.turnInput(second).includes(marker), true, 'delivered-position progress does not skip the concurrent comment');
   await t.close();
 });
 
@@ -557,8 +557,8 @@ test('sealed replay retains a lookup anchor for the complete directly answered o
   await until(() => t.a2a.turns(topicId).length === 2 && t.a2a.turns(topicId).every((turn) => turn.status === 'failed'), 'the replay to fail');
   const replay = t.a2a.turns(topicId).find((turn) => turn.id !== original.id)!;
   for (const turn of [original, replay]) {
-    assert.ok(turn.inputText.includes(parent.id) && turn.inputText.includes('Original decision.'));
-    assert.doesNotMatch(turn.inputText, new RegExp(tail));
+    assert.ok(t.turnInput(turn).includes(parent.id) && t.turnInput(turn).includes('Original decision.'));
+    assert.doesNotMatch(t.turnInput(turn), new RegExp(tail));
   }
   assert.ok(t.messages.forMember(ann.id).get(parent.id)?.content.endsWith(tail));
   await t.close();
@@ -577,13 +577,14 @@ test('a fresh session returning to a floor reserves its head before newer backgr
   for (let i = 0; i < 5; i++) t.a2a.send({ topicId, from: owner, content: `new background ${i}`, targets: [], replyTo: head.id });
   t.a2a.send({ topicId, from: owner, content: 'Another visit to the thread', targets: [ann.id], replyTo: direct.id });
   await until(() => t.a2a.turns(topicId).length === 2 && idleIn(t, topicId), 'the fresh-session floor return');
-  const first = t.a2a.turns(topicId).find((turn) => turn.inputText.includes('First visit'))!;
-  const second = t.a2a.turns(topicId).find((turn) => turn.inputText.includes('Another visit to the thread'))!;
+  const first = t.a2a.turns(topicId).find((turn) => t.turnInput(turn).includes('First visit'))!;
+  const second = t.a2a.turns(topicId).find((turn) => t.turnInput(turn).includes('Another visit to the thread'))!;
   assert.notEqual(first.sessionId, second.sessionId);
-  assert.ok(second.inputText.includes(head.id) && second.inputText.includes('Thread origin'));
-  assert.match(second.inputText, /Another visit to the thread/);
-  assert.ok(!second.inputText.includes(tail) && t.messages.forMember(ann.id).get(head.id)?.content.endsWith(tail));
-  assert.match(second.inputText, /Specific decision to revisit/);
+  const secondInput = t.turnInput(second);
+  assert.ok(secondInput.includes(head.id) && secondInput.includes('Thread origin'));
+  assert.match(secondInput, /Another visit to the thread/);
+  assert.ok(!secondInput.includes(tail) && t.messages.forMember(ann.id).get(head.id)?.content.endsWith(tail));
+  assert.match(secondInput, /Specific decision to revisit/);
   await t.close();
 });
 
@@ -659,7 +660,7 @@ test('a progress note in the floor does not settle intervening background', asyn
   send('Follow up in the same floor', { replyTo: root.id });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up turn to finish');
 
-  const next = turns()[1]!.inputText;
+  const next = t.turnInput(turns()[1]);
   assert.match(next, new RegExp(marker), 'a member’s own floor writing does not advance floor progress past unseen background');
   await t.close();
 });
@@ -694,7 +695,7 @@ test('a same-floor topic_read during a turn shows the late message but leaves it
   cards.answer(card.id, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the unclaimed tail to open one more turn');
 
-  const next = turns()[1]!.inputText;
+  const next = t.turnInput(turns()[1]);
   assert.match(next, new RegExp(tailInput.id), 'the tail that was only read is handed over as a task');
   assert.match(next, new RegExp(marker), 'a short tail read does not advance floor progress over uncovered background');
   assert.equal(pending(tailInput.id), false, 'the turn that receives it settles it');
@@ -728,11 +729,11 @@ test('continuous topic_read does not advance the public scan', async () => {
   const ask = card.parts[0] as { ask: string; rev: number };
   cards.answer(card.id, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the primary turn and the read-but-unclaimed tail to finish');
-  assert.match(turns()[1]!.inputText, new RegExp(marker), 'only successful ordinary delivery confirms the window');
+  assert.match(t.turnInput(turns()[1]), new RegExp(marker), 'only successful ordinary delivery confirms the window');
   send('Follow up after a continuous read', { replyTo: root.id });
   await until(() => turns().length === 3 && idleIn(t, topicId), 'the follow-up turn to finish');
 
-  const next = turns()[2]!.inputText;
+  const next = t.turnInput(turns()[2]);
   assert.doesNotMatch(next, new RegExp(marker), 'covered background is not repeated');
   assert.match(next, /Follow up after a continuous read/);
   await t.close();
@@ -783,8 +784,8 @@ test('public dispatch never turns private history into a background anchor', asy
   await idle(3);
 
   const [, publicTurn, groupTurn] = turns();
-  assert.doesNotMatch(publicTurn!.inputText, new RegExp(marker), 'a public turn never receives the scoped note');
-  assert.doesNotMatch(groupTurn!.inputText, new RegExp(marker), 'only public background can be projected');
+  assert.doesNotMatch(t.turnInput(publicTurn), new RegExp(marker), 'a public turn never receives the scoped note');
+  assert.doesNotMatch(t.turnInput(groupTurn), new RegExp(marker), 'only public background can be projected');
   await t.close();
 });
 
@@ -815,9 +816,9 @@ test('a public append cannot carry a private anchor', async () => {
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the scoped follow-up to finish');
 
   const [publicTurn, groupTurn] = turns();
-  assert.match(publicTurn!.inputText, /Additional public question/, 'the public append was delivered');
-  assert.doesNotMatch(publicTurn!.inputText, new RegExp(marker), 'the public input never carries the scoped note');
-  assert.doesNotMatch(groupTurn!.inputText, new RegExp(marker), 'only public background can be projected');
+  assert.match(t.turnInput(publicTurn), /Additional public question/, 'the public append was delivered');
+  assert.doesNotMatch(t.turnInput(publicTurn), new RegExp(marker), 'the public input never carries the scoped note');
+  assert.doesNotMatch(t.turnInput(groupTurn), new RegExp(marker), 'only public background can be projected');
   await t.close();
 });
 
@@ -852,7 +853,7 @@ test('a short public page cannot reveal scoped background', async () => {
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the scoped follow-up to finish');
 
   const groupTurn = turns()[1]!;
-  assert.doesNotMatch(groupTurn.inputText, new RegExp(marker), 'only public background can be projected');
+  assert.doesNotMatch(t.turnInput(groupTurn), new RegExp(marker), 'only public background can be projected');
   await t.close();
 });
 
@@ -934,16 +935,16 @@ test('a sealed replay that showed only the addressed tail does not cover the gap
   await until(() => turns().length === 3 && idleIn(t, topicId), 'the replay and the read-but-unclaimed tail to finish');
 
   const later3 = turns().slice(1);
-  assert.ok(later3.some((turn) => turn.inputText.includes(tail.id)), 'the tail that was only read gets a delivery of its own');
-  assert.ok(later3.some((turn) => turn.inputText.includes(marker)), 'reading the tail did not cover the unread third message');
+  assert.ok(later3.some((turn) => t.turnInput(turn).includes(tail.id)), 'the tail that was only read gets a delivery of its own');
+  assert.ok(later3.some((turn) => t.turnInput(turn).includes(marker)), 'reading the tail did not cover the unread third message');
 
   const later = send('NEW_TOPIC_NOTE_AFTER_CATCH_UP', { targets: [], replyTo: head.id });
   send('Review the next week\n!say ok', { replyTo: head.id });
   await until(() => turns().length === 4 && idleIn(t, topicId), 'the catch-up turn to finish');
   send('Any other updates?\n!say done', { replyTo: head.id });
   await until(() => turns().length === 5 && idleIn(t, topicId), 'the confirmation turn to finish');
-  assert.match(turns()[3]!.inputText, new RegExp(later.content), 'new background is served once delivered');
-  assert.doesNotMatch(turns()[4]!.inputText, new RegExp(later.content), 'new background is not repeated after continuous coverage');
+  assert.match(t.turnInput(turns()[3]), new RegExp(later.content), 'new background is served once delivered');
+  assert.doesNotMatch(t.turnInput(turns()[4]), new RegExp(later.content), 'new background is not repeated after continuous coverage');
   await t.close();
 });
 
@@ -961,11 +962,11 @@ test('an omission notice lets coverage pass over the omitted background', async 
   send('Latest agenda note', { targets: [], replyTo: head.id });
   send('Read this agenda\n!say ready', { replyTo: head.id });
   await until(() => turns().length === 1 && idleIn(t, topicId), 'the first turn to finish');
-  assert.match(turns()[0]!.inputText, /共 2 条未读没有展开。topic_read\(after=1\)/, 'the head anchors the tree and the sibling notes exceed the budget');
+  assert.match(t.turnInput(turns()[0]), /共 2 条未读没有展开。topic_read\(after=1\)/, 'the head anchors the tree and the sibling notes exceed the budget');
   send('Proceed with the agenda\n!say done', { replyTo: head.id });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up to finish');
-  assert.doesNotMatch(turns()[1]!.inputText, /First agenda note/, 'the omitted note counts as covered and is not repeated');
-  assert.doesNotMatch(turns()[1]!.inputText, /Latest agenda note/, 'delivered background is not repeated either');
+  assert.doesNotMatch(t.turnInput(turns()[1]), /First agenda note/, 'the omitted note counts as covered and is not repeated');
+  assert.doesNotMatch(t.turnInput(turns()[1]), /Latest agenda note/, 'delivered background is not repeated either');
   await t.close();
 });
 
@@ -995,7 +996,7 @@ test('a turn resumed after a restart can read a later same-floor message without
   assert.match(read.text, new RegExp(late.id), 'the recovery turn sees the late message');
   assert.equal(pending(t, late.id), true, 'seeing it does not claim it');
   await until(() => !pending(t, late.id) && idleIn(t, topicId), 'the late message to be delivered after the recovery turn', 15_000);
-  assert.ok(turns(t).at(-1)!.inputText.includes(late.id), 'it arrives in a turn of its own');
+  assert.ok(t.turnInput(turns(t).at(-1)).includes(late.id), 'it arrives in a turn of its own');
   await t.close();
 });
 
@@ -1028,7 +1029,7 @@ test('fifty unread nodes: directed trees come first and only two old parent exce
   t.a2a.hold(false);
   await waitIdle(t, topicId);
   const turns = t.a2a.turns(topicId).reverse().slice(1);
-  const input = turns[0]!.inputText;
+  const input = t.turnInput(turns[0]);
   assert.deepEqual(turns.map((turn) => turn.trace!.delivered), [[a.id, other.id], [other.id]]);
   assert.deepEqual(turns.map((turn) => turn.trace!.read), [[a.id], [other.id]]);
   for (const id of [a.id, other.id, b.id, parent.id, prior.id]) assert.ok(input.includes(id));

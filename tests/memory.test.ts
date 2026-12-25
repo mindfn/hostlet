@@ -90,7 +90,7 @@ async function mcp(t: Host, topicId: string, member: Member) {
 function ended(t: Host, message: Message, topicId = message.topicId): { turn: TurnRecord; message: Message } {
   const turn: TurnRecord = {
     id: 'test-turn', topicId, memberId: message.from.id, status: 'completed', origin: 'host',
-    replyId: message.id, inputText: '', model: null, usage: null, error: null, depth: 0, startedAt: message.createdAt,
+    replyId: message.id, model: null, usage: null, error: null, depth: 0, startedAt: message.createdAt,
     endedAt: Date.now(), dispatchedAt: message.createdAt, sessionId: null,
   };
   const payload = { turn, message };
@@ -343,7 +343,7 @@ test('memory anchors add verify-only pointers for explicit new-input identifiers
   emitTurnEnded(rt, {
     turn: {
       id: endedInit.turnId, topicId: topic.id, memberId: member.id, status: 'completed', origin: 'host',
-      replyId: endedMessage.id, inputText: '', model: null, usage: null, error: null, depth: 0,
+      replyId: endedMessage.id, model: null, usage: null, error: null, depth: 0,
       startedAt: endedMessage.createdAt, endedAt: Date.now(), dispatchedAt: null, sessionId: null,
     },
   });
@@ -409,7 +409,7 @@ test('memory anchors reach real echo turns only within the remaining input budge
 
   t.a2a.send({ topicId: topic.id, from: owner, content: '请核对 `budget_mech`', targets: [member.id] });
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'echo consumes trigger');
-  const input = t.a2a.turns(topic.id)[0]!.inputText;
+  const input = t.turnInput(t.a2a.turns(topic.id)[0]);
   assert.ok(input.indexOf('请核对 `budget_mech`') < input.indexOf(note.id), input);
   assert.ok(input.indexOf(note.id) < input.indexOf('未展开'), input);
   assert.ok(!input.includes('正文不应进入提示'), input);
@@ -418,7 +418,7 @@ test('memory anchors reach real echo turns only within the remaining input budge
   const tightTopic = t.topics.create({ title: '无余量锚点' });
   t.a2a.send({ topicId: tightTopic.id, from: owner, content: '请核对 `budget_mech`', targets: [member.id] });
   await until(() => t.a2a.turns(tightTopic.id)[0]?.status === 'completed', 'echo consumes tight-budget trigger');
-  const tight = t.a2a.turns(tightTopic.id)[0]!.inputText;
+  const tight = t.turnInput(t.a2a.turns(tightTopic.id)[0]);
   assert.ok(tight.includes('请核对 `budget_mech`'), tight);
   assert.ok(!tight.includes(note.id) && !tight.includes('记忆线索'), tight);
 });

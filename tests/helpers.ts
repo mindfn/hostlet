@@ -9,7 +9,7 @@ import type { Ctx, Events, LifecyclePhase, LifecyclePhases, Plugin, Runtime, Ser
 import type { ModelFamilyResolver } from '../src/sdk/contracts.ts';
 import { EMPTY_PARTS, Phase } from '../src/sdk/hooks.ts';
 import { blockText } from '../src/sdk/topic-text.ts';
-import type { Adapter, Member, Message } from '../src/core/types.ts';
+import type { Adapter, Member, Message, SessionRefresh } from '../src/core/types.ts';
 import type { Lang } from '../src/core/i18n.ts';
 import type { TurnContextInput, TurnEndContext, TurnRecord } from '../src/core/a2a-types.ts';
 import { createTurnContext } from '../src/core/a2a-types.ts';
@@ -116,10 +116,38 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
       ctx.implement('adapter', { name: 'plain', adapter: plainAdapter });
     },
   };
+  const turnInputs = new Map<string, string>();
+  const captureTurnInputsPlugin: Plugin = {
+    name: 'test-capture-turn-inputs',
+    start(ctx) {
+      const instances = ctx.get('instances');
+      const sendToInstance = instances.send;
+      instances.send = (topicId, memberId, input, current, prepare, onDispatch) => {
+        let preparedText: string | undefined;
+        const wrappedPrepare = prepare
+          ? async (refreshed?: SessionRefresh) => {
+              const ready = await prepare(refreshed);
+              if (ready) preparedText = ready.text;
+              return ready;
+            }
+          : undefined;
+        return sendToInstance(topicId, memberId, input, current, wrappedPrepare, (adapter) => {
+          turnInputs.set(input.turnId, preparedText ?? input.text);
+          onDispatch?.(adapter);
+        });
+      };
+      const appendToInstance = instances.append;
+      instances.append = async (topicId, memberId, input) => {
+        await appendToInstance(topicId, memberId, input);
+        const prev = turnInputs.get(input.turnId) ?? '';
+        turnInputs.set(input.turnId, `${prev}\n\n— 追加 —\n${input.text}`);
+      };
+    },
+  };
   // Every failed turn makes recovery probe its endpoints. Tests never reach the public defaults; a test that wants
   // probing names its own endpoints (or injects a probe) before the host starts.
   if (!('endpoints' in readPluginSettings(home, 'recovery'))) writePluginSettings(home, 'recovery', { endpoints: [] });
-  const host = await startHost(['--home', home], [echoAdapterPlugin, plainPlugin, ...extra]);
+  const host = await startHost(['--home', home], [echoAdapterPlugin, plainPlugin, captureTurnInputsPlugin, ...extra]);
   const get = host.runtime.get.bind(host.runtime);
   const listeners = new Set<{ name: string; read: (payload: unknown) => void }>();
   const push = get('push');
@@ -145,6 +173,8 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
     topics: get('topics'),
     messages: get('messages'),
     a2a: get('a2a'),
+    turnInput: (turnOrId: string | { id: string } | undefined) =>
+      (typeof turnOrId === 'string' ? turnInputs.get(turnOrId) : turnOrId ? turnInputs.get(turnOrId.id) : undefined) ?? '',
     inbox: (memberId: string) => inboxFor(plainCtx!, memberId),
     participants: (topicId: string, viewer = 'owner') => topicParticipants(host.runtime, topicId, viewer),
     instances: get('instances'),

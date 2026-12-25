@@ -311,8 +311,8 @@ export const a2aPlugin: Plugin = {
         withoutSession: { type: 'boolean', description: '为 true 时只读缺少会话编号的历史回合，此时不能同时指定 sessionId' },
         limit: { type: 'integer', description: '最多读几轮，默认 50' },
         before: { type: 'string', description: '只读这一回合之前开始的回合（按开始时间从新到旧翻下一页）' },
-        detail: { type: 'boolean', description: '在控制台打开执行轨迹，读取该轮原始输入和回复' },
-        summary: { type: 'boolean', description: '省略完整输入。未要求 detail 时只读步骤计数和回复摘录；要求 detail 时保留每一步，但正文、思考和工具输入只留开头，工具输出省略（trimmed）' },
+        detail: { type: 'boolean', description: '在控制台打开执行轨迹，读取该轮执行过程和回复' },
+        summary: { type: 'boolean', description: '未要求 detail 时只读步骤计数和回复摘录；要求 detail 时保留每一步，但正文、思考和工具输入只留开头，工具输出省略（trimmed）' },
       }, ['id']), http: ['GET', '/api/topics/:id/turns'], agent: true, topic: 'id', reach: 'any',
       run({ id, turnId, memberId, sessionId, withoutSession, limit, before, detail, summary }, caller) {
         const turns = a2a.turns(requireTopic(topics, id).id, { turnId, memberId, sessionId, withoutSession, limit, before, summary: summary && !detail });
@@ -329,17 +329,6 @@ export const a2aPlugin: Plugin = {
           });
         }
         return visibleTurns(turns, caller.member?.id ?? OWNER_ID, summary);
-      },
-    }));
-    ctx.effect(entry.op({
-      name: 'channel.turn_input', about: '查看这一回合实际收到的输入原文，包括中途追加的内容。',
-      input: object({ id: topicId, turnId: stringValue }, ['id', 'turnId']),
-      output: object({ inputText: stringValue }, ['inputText']),
-      http: ['GET', '/api/topics/:id/turns/:turnId/input'],
-      run({ id, turnId }) {
-        const inputText = kernel.turnInputText(requireTopic(topics, id).id, turnId);
-        if (inputText === undefined) throw new HttpError(404, '回合不存在');
-        return { inputText };
       },
     }));
     ctx.effect(entry.group('a2a', '频道消息与回合控制'));

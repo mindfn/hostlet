@@ -1231,7 +1231,7 @@ test('signals: a topic follows a feed; what arrives can be marked, dropped or gi
   assert.match(digest.content, /host_invoke[\s\S]*signals\.book[\s\S]*signals\.mark[\s\S]*signals\.dismiss[\s\S]*signals\.discuss/);
   assert.ok(digest.parts.some((part) => part.type === 'excerpt' && part.text.includes('第三篇')));
   await until(() => t.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id) && t.a2a.live(topic.id).length === 0, 'and to take a turn for it');
-  assert.match(t.a2a.turns(topic.id).find((turn) => turn.memberId === ann.id)!.inputText, /\[external excerpt\][^\n]*第三篇/);
+  assert.match(t.turnInput(t.a2a.turns(topic.id).find((turn) => turn.memberId === ann.id)), /\[external excerpt\][^\n]*第三篇/);
   feed.closeAllConnections();
   feed.close();
   await t.close();
@@ -1465,8 +1465,8 @@ test('external messages clean excerpts once and deliver only to the selected mem
   const dataLine = '[external excerpt] ';
   const quotes = (value: string) => value.split('\n').filter((line) => line.startsWith(dataLine))
     .map((line) => JSON.parse(line.slice(dataLine.length)));
-  const projected = quotes(turn!.inputText);
-  assert.ok(turn!.inputText.includes(system.message.id));
+  const projected = quotes(t.turnInput(turn));
+  assert.ok(t.turnInput(turn).includes(system.message.id));
   assert.ok(!projected.some((quote) => quote.text === systemQuote), 'a background excerpt is available by ID');
   const firstQuote = projected.findIndex((quote) => quote.text === text);
   assert.ok(firstQuote >= 0);
