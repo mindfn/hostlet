@@ -125,6 +125,13 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
   http: HttpBinding;
   /** `true`: members see it and can call it. `'approve'`: a member asks and a person approves. Without it, only a person can. */
   agent?: true | 'approve';
+  /**
+   * Optional async pre-resolution run once on an unapproved fresh call, after access, topic/member resolution and
+   * schema/fill checks, and before synchronous `prepare` (`normalize` / `validate` / `targets` / `grant` / `bind` /
+   * approval). Skipped on approval replay (`caller.approved`), co-sign checks (`liveScope`), owner fill submission, and
+   * direct synchronous `entry.prepare` callers. Cannot be combined with `cache`.
+   */
+  resolve?(args: OpInput<I>, caller: Caller, inputs?: readonly ApprovalInput[]): OpInput<I> | Promise<OpInput<I>>;
   /** Canonicalize validated arguments before computing approval scope or saving an executable step. */
   normalize?(args: OpInput<I>, caller: Caller, inputs?: readonly ApprovalInput[]): OpInput<I>;
   /** Boundary validation performed before approval and again before approved execution. */
@@ -300,6 +307,12 @@ export interface Entry {
   signPolicy(opName: string, opts?: { grantKey?: string; outside?: boolean }): ResolvedSign | undefined;
   /** Resolve an operation and check its arguments for a proposal without executing it. `resolved` re-checks stored args; `resolvedMembers` keeps already-resolved member ids. */
   prepare(name: string, args: unknown, caller: Caller, opts?: PrepareOptions): PreparedOp;
+  /**
+   * Run an operation's optional async `resolve` hook (when unapproved) after access, topic/member and schema/fill
+   * checks, returning a synchronous finisher that re-verifies live state and completes `prepare()` without yielding
+   * again. Multi-step proposals resolve every step first, then invoke all finishers and send the card in one tick.
+   */
+  resolve(name: string, args: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>): Promise<() => PreparedOp>;
   /** Do an operation for someone: whether they may, whether the arguments fit, then its `run`. Every way in ends here. */
   invoke(name: string, args: unknown, caller?: Caller, opts?: Omit<PrepareOptions, 'resolved'>): Promise<unknown>;
   /** `invoke`, and the result as a member is told it: the operation's `text`, or JSON with @ handles. */
@@ -700,13 +713,18 @@ export function entryPlugin(home: Home): Plugin {
        * say which, so what it does cannot land in another topic by a wrong id. Where the declaration lets it point
        * further it may name one. A target outside the direct reach needs approval.
        */
-      const placed = (op: Op, args: Record<string, unknown>, own: string, resolved?: boolean): { args: Record<string, unknown>; outside?: Topic } => {
+      const placed = (op: Op, args: Record<string, unknown>, own: string, mode: 'fresh' | 'afterResolve' | 'stored'): { args: Record<string, unknown>; outside?: Topic } => {
         const field = op.topic!;
         const named = args[field];
         if (!op.reach) {
-          if (!resolved && named !== undefined) throw new ArgsError(`${op.name} 做的是你所在的主题，不带 ${field}`, { kind: 'topic_own', op: op.name, field });
-          if (resolved && typeof named === 'string' && named !== own) return { args, outside: ctx.get('topics').get(named) };
-          return { args: { ...args, [field]: own } };
+          if (mode === 'fresh' && named !== undefined) {
+            throw new ArgsError(`${op.name} 做的是你所在的主题，不带 ${field}`, { kind: 'topic_own', op: op.name, field });
+          }
+          if (mode === 'afterResolve' && named !== undefined && named !== own) {
+            throw new ArgsError(`${op.name} 做的是你所在的主题，不能改为其他主题（${field}）`, { kind: 'topic_own', op: op.name, field });
+          }
+          if (mode === 'stored' && typeof named === 'string' && named !== own) return { args, outside: ctx.get('topics').get(named) };
+          return { args: named === own ? args : { ...args, [field]: own } };
         }
         if (named === undefined) return { args: op.named ? args : { ...args, [field]: own } };
         const outside = typeof named !== 'string' ? undefined
@@ -722,7 +740,15 @@ export function entryPlugin(home: Home): Plugin {
         if (!ctx.get('members').get(id)) throw new ArgsError(`成员已经不在了：${id}`);
         return id;
       };
-      const prepare: Entry['prepare'] = (name, args, caller, opts) => {
+      type Preflight = {
+        op: DeclaredOp;
+        asked: unknown;
+        unapproved: boolean;
+        placement?: { args: Record<string, unknown>; outside?: Topic };
+        form?: ReturnType<typeof prepareInputs>;
+        parsed: unknown;
+      };
+      const preflight = (name: string, args: unknown, caller: Caller, opts?: PrepareOptions): Preflight => {
         const op = table.get(name);
         if (!op) throw new HttpError(404, `没有 ${name} 这个接口`);
         if (caller.member && !available(op, caller.topicId)) {
@@ -730,10 +756,10 @@ export function entryPlugin(home: Home): Plugin {
         }
         if (caller.member && !op.agent) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
         const asked = args ?? {};
-        const unapproved = caller.member && !caller.approved;
+        const unapproved = !!(caller.member && !caller.approved);
         const resolved = !!opts?.resolved;
         const placement = unapproved && caller.topicId && op.topic && typeof asked === 'object' && !Array.isArray(asked)
-          ? placed(op, asked as Record<string, unknown>, caller.topicId, resolved) : undefined;
+          ? placed(op, asked as Record<string, unknown>, caller.topicId, resolved ? 'stored' : 'fresh') : undefined;
         const addressed = placement?.args ?? asked;
         const publicArgs = unapproved && !resolved
           ? memberArgs(op.input, addressed, opts?.resolvedMembers ? knownMember : (ref) => ctx.get('members').requireId(ref))
@@ -744,6 +770,10 @@ export function entryPlugin(home: Home): Plugin {
         const parsed = form?.args ?? publicArgs;
         const problem = check(form?.schema ?? op.input, parsed, '', !!caller.member);
         if (problem) throw new ArgsError(problem);
+        return { op, asked, unapproved, placement, form, parsed };
+      };
+      const finishPrepare = (pre: Preflight, caller: Caller, opts?: PrepareOptions): PreparedOp => {
+        const { op, asked, unapproved, placement, form, parsed } = pre;
         const full = op.normalize ? op.normalize(parsed, caller, form?.inputs) : parsed;
         op.validate?.(full, caller, form && { inputs: form.inputs, submitted: opts?.values !== undefined });
         const targets = unapproved || caller.approved ? op.targets?.(full) : undefined;
@@ -781,6 +811,47 @@ export function entryPlugin(home: Home): Plugin {
           ...(needsApproval ? { needsApproval } : {}),
         };
       };
+      const finishResolved = (
+        name: string, pre: Preflight, resolvedArgs: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>,
+      ): PreparedOp => {
+        const { op, asked, unapproved } = pre;
+        if (table.get(name) !== op) {
+          throw new HttpError(409, `${name} 在准备期间已变更或不可用，请重试`);
+        }
+        if (caller.member) {
+          if (!available(op, caller.topicId)) {
+            throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
+          }
+          if (!op.agent) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
+          const liveMember = ctx.get('members').get(caller.member.id);
+          if (!liveMember?.enabled) throw new HttpError(403, '提请的成员已停用或移除');
+          if (caller.topicId) {
+            const liveTopic = ctx.get('topics').get(caller.topicId);
+            if (!liveTopic || liveTopic.deletedAt !== null) throw new HttpError(404, '这个主题已经不在了');
+          }
+        }
+        const placement = unapproved && caller.topicId && op.topic && resolvedArgs !== null && typeof resolvedArgs === 'object' && !Array.isArray(resolvedArgs)
+          ? placed(op, resolvedArgs as Record<string, unknown>, caller.topicId, 'afterResolve') : undefined;
+        const addressed = placement?.args ?? resolvedArgs;
+        const publicArgs = unapproved
+          ? memberArgs(op.input, addressed, opts?.resolvedMembers ? knownMember : (ref) => ctx.get('members').requireId(ref))
+          : addressed;
+        const form = opts?.fill?.length ? prepareInputs(op.input, publicArgs, opts.fill, op.topic,
+          op.fillField && ((keys) => op.fillField!(publicArgs, keys)), opts.values) : undefined;
+        const parsed = form?.args ?? publicArgs;
+        const problem = check(form?.schema ?? op.input, parsed, '', !!caller.member);
+        if (problem) throw new ArgsError(problem);
+        return finishPrepare({ op, asked, unapproved, placement, form, parsed }, caller, opts);
+      };
+      const prepare: Entry['prepare'] = (name, args, caller, opts) =>
+        finishPrepare(preflight(name, args, caller, opts), caller, opts);
+      const resolve: Entry['resolve'] = async (name, args, caller, opts) => {
+        const pre = preflight(name, args, caller, opts);
+        const resolvedArgs = !caller.approved && pre.op.resolve
+          ? await pre.op.resolve(structuredClone(pre.parsed), caller, pre.form?.inputs)
+          : pre.parsed;
+        return () => finishResolved(name, pre, resolvedArgs, caller, opts);
+      };
       const call = (name: string, args: unknown, caller: Caller, opts?: Omit<PrepareOptions, 'resolved'>) => {
         const declaration = table.get(name);
         const attributes = { operation: declaration?.name ?? '(unknown)',
@@ -789,7 +860,10 @@ export function entryPlugin(home: Home): Plugin {
           // What members ask for is written down, one line a call: which, who, and how it went.
           const who = caller.member ? `${name} by @${caller.member.handle} in ${caller.topicId}` : undefined;
           try {
-            const request = prepare(name, args, caller, opts);
+            const pre = preflight(name, args, caller, opts);
+            const request = !caller.approved && pre.op.resolve
+              ? finishResolved(name, pre, await pre.op.resolve(structuredClone(pre.parsed), caller, pre.form?.inputs), caller, opts)
+              : finishPrepare(pre, caller, opts);
             const { op, args: full, outside, grant } = request;
             const target = outside && `「${outside.title}」（${outside.id}）`;
             const pending = request.needsApproval;
@@ -838,6 +912,12 @@ export function entryPlugin(home: Home): Plugin {
           if (!Number.isFinite(decl.cache.ttlMs) || decl.cache.ttlMs <= 0) throw new Error(`cache ttlMs must be positive and finite: ${decl.name}`);
           const swr = decl.cache.staleWhileRevalidate ?? 0;
           if (!Number.isFinite(swr) || swr < 0) throw new Error(`cache staleWhileRevalidate must be nonnegative and finite: ${decl.name}`);
+        }
+        if (decl.resolve !== undefined && typeof decl.resolve !== 'function') {
+          throw new Error(`resolve must be a function: ${decl.name}`);
+        }
+        if (decl.cache && decl.resolve) {
+          throw new Error(`a cached operation cannot declare resolve: ${decl.name}`);
         }
         if (decl.tellWhen !== undefined && !(Array.isArray(decl.tellWhen) && decl.tellWhen.every((one) => approvalResults.includes(one)))) {
           throw new Error(`tellWhen is a list of ${approvalResults.join(', ')}: ${decl.name}`);
@@ -936,6 +1016,7 @@ export function entryPlugin(home: Home): Plugin {
         }),
         signPolicy,
         prepare,
+        resolve,
         invoke,
         async say(name, args, caller, opts) {
           try {
