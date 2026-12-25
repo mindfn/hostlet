@@ -561,3 +561,31 @@ test('a plugin member registered for some topics is never the default of all', a
   const notice = host.host.runtime.get('notices').list().find((one) => one.key === 'a2a:default-member');
   assert.match(notice?.text ?? '', /「Bo」现在只在部分主题里。已切换为「Ann」/);
 });
+
+test('the picture uploaded for somebody can be read by whoever they are, and its address serves no other', async (suite) => {
+  const { register, plugin } = guestbook();
+  const host = await testHost(undefined, [plugin]);
+  suite.after(() => host.close());
+  const own = readFileSync(new URL('../console/icon-192.png', import.meta.url)).toString('base64');
+  const hers = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
+  const his = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==';
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo', avatarPng: hers });
+  const plain = host.members.save({ name: 'Plain', handle: 'plain', adapter: 'codex' });
+  const bo = register();
+  const shown = ((await api(host, '/api/members')).body as { id: string; avatarPath?: string }[]).find(({ id }) => id === plain.id)!;
+  assert.match(shown.avatarPath!, /^\/clients\//, 'shown with the mark of its client, which is not a picture of its own');
+  assert.deepEqual(['owner', plain.id, bo.id, 'mem_nobody'].map((id) => host.members.picture(id)), [undefined, undefined, undefined, undefined]);
+  host.members.setOwner({ avatarPng: own });
+  host.members.save({ id: bo.id, name: 'Bo', avatarPng: his });
+  for (const [id, png] of [['owner', own], [ann.id, hers], [bo.id, his]] as const) {
+    const { file, bytes } = host.members.picture(id)!, path = (host.members.get(id) as { avatarPath?: string }).avatarPath!;
+    assert.equal(bytes.toString('base64'), png, id);
+    assert.ok(path.endsWith(`/${file}`));
+    const served = await fetch(host.host.url + path);
+    assert.equal(Buffer.from(await served.arrayBuffer()).toString('base64'), png);
+    assert.equal((await fetch(host.host.url + path.replace(file, `${'0'.repeat(64)}.png`))).status, 404);
+  }
+  host.members.save({ id: ann.id, avatarPng: null });
+  host.members.setOwner({ avatarPng: null });
+  assert.deepEqual([host.members.picture(ann.id), host.members.picture('owner')], [undefined, undefined], 'taken off, it is gone');
+});
