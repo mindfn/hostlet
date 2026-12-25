@@ -616,7 +616,7 @@ test('credential status is row-local while the static account list keeps its reg
   assert.equal(stillBroken.icon, '/clients/snapshot.svg');
 });
 
-test('account client catalog isolates unhealthy adapters and projects only public method fields', async (t) => {
+test('adapters catalog isolates unhealthy adapters, filters usable login methods, and projects only public fields', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
@@ -625,22 +625,34 @@ test('account client catalog isolates unhealthy adapters and projects only publi
     methods: [
       { id: 'login', name: 'Login', login: [process.execPath] as [string] },
       { id: 'token', name: 'Token', token: { label: 'Token label', placeholder: 'tok…', help: 'safe help', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) } },
+      { id: 'broken', name: 'Broken' },
     ],
+  };
+  const emptyAccount = {
+    env: (dir: string) => ({ PROFILE: dir }),
+    methods: [{ id: 'unusable', name: 'Unusable' }],
   };
   t.after(h.registerAdapter('catalog-healthy', { ...echo, title: 'Catalog Healthy', account, detect: async () => ({ installed: true }) }));
   t.after(h.registerAdapter('catalog-not-installed', { ...echo, title: 'Catalog Missing', account, detect: async () => ({ installed: false }) }));
   t.after(h.registerAdapter('catalog-throws', { ...echo, title: 'Catalog Throws', account, detect: async () => { throw new Error('raw detect detail'); } }));
-  const rows = await (await fetch(h.host.url + '/api/keys/accounts/clients')).json() as any[];
+  t.after(h.registerAdapter('catalog-unusable', { ...echo, title: 'Catalog Unusable', account: emptyAccount, detect: async () => ({ installed: true }) }));
+  const rows = await (await fetch(h.host.url + '/api/adapters')).json() as any[];
   const row = rows.find((item) => item.name === 'catalog-healthy');
   assert.ok(row, 'the healthy adapter is listed');
-  assert.deepEqual(row.methods, [
+  assert.equal(row.detected.installed, true);
+  assert.equal(row.capabilities.account, true);
+  assert.deepEqual(row.capabilities.accountMethods, [
     { id: 'login', name: 'Login' },
     { id: 'token', name: 'Token', token: { label: 'Token label', placeholder: 'tok…', help: 'safe help' } },
   ]);
-  assert.equal(JSON.stringify(row).includes('env'), false);
+  assert.equal(JSON.stringify(row.capabilities.accountMethods).includes('env'), false);
   for (const name of ['catalog-not-installed', 'catalog-throws']) {
-    assert.equal(rows.some((item) => item.name === name), false, name + ' is excluded');
+    const found = rows.find((item) => item.name === name);
+    assert.equal(found?.detected?.installed, false, name + ' is marked uninstalled without breaking other adapters');
   }
+  const unusable = rows.find((item) => item.name === 'catalog-unusable');
+  assert.equal(unusable?.capabilities?.account, false);
+  assert.equal(unusable?.capabilities?.accountMethods, undefined);
 });
 
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {

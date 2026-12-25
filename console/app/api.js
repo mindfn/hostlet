@@ -415,11 +415,11 @@ function hlResource(name, spec, owner = '') {
   /* Pushes that arrive while a read is on its way are kept and replayed on top of the snapshot it returns, so a read
      never wipes out a change pushed meanwhile. A read overtaken by a later one (or by the plugin that defines the
      resource being loaded again) writes nothing. */
-  const read = function (state) {
+  const read = function (state, fresh) {
     const mine = ++state.reading;
     state.queued = [];
     const settle = function () { if (mine === state.reading) { state.inFlight = null; state.queued = []; } };
-    state.inFlight = new Promise(function (resolve) { resolve(def.read(state.scope)); }).then(function (list) {
+    state.inFlight = new Promise(function (resolve) { resolve(def.read(state.scope, { fresh: !!fresh })); }).then(function (list) {
       if (mine !== state.reading || states.get(scopeOf(state.scope)) !== state) return settle();
       state.items = Array.isArray(list) ? list.slice() : [];
       state.missing.clear();
@@ -508,7 +508,7 @@ function hlResource(name, spec, owner = '') {
     refresh: function (scope) {
       const state = stateFor(scope, true);
       state.heldAt = Date.now();
-      return def.read ? read(state) : reread(state);
+      return def.read ? read(state, true) : reread(state);
     },
     get: function (id, scope) {
       const state = hlResourceAsked() ? touch(scope) : stateFor(scope, false);

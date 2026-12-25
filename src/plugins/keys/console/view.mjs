@@ -23,7 +23,11 @@ export default function (ui) {
     if (known) syncQuotaTargets();
   });
   function loadAdapters() {
-    return adapterList.load().then(function () { return adapterRows; }, function (error) {
+    return adapterList.load().then(function () {
+      adapterRows = adapterList.list();
+      adaptersFailed = false;
+      return adapterRows;
+    }, function (error) {
       adaptersFailed = true;
       throw error;
     });
@@ -671,11 +675,14 @@ changes.hlAccountAddClient = function (e) { hlAccountAddSync(e.target.value, '')
 changes.hlAccountAddMethod = function (e) { hlAccountAddSync(ui.dialogState()?.accountAdd?.adapter, e.target.value); };
 actions.hlAccountAdd = async function () {
   const previous = ui.dialogState(), route = ui.route().route;
-  const [draft, clients] = await Promise.all([
+  const [draft, adapters] = await Promise.all([
     ui.request('POST', '/api/keys/accounts/draft', {}),
-    ui.request('GET', '/api/keys/accounts/clients'),
+    loadAdapters(),
   ]).catch(function (error) { ui.fail(error); return []; });
-  if (!draft || !clients || ui.dialogState() !== previous || ui.route().route !== route) return;
+  if (!draft || !adapters || ui.dialogState() !== previous || ui.route().route !== route) return;
+  const clients = adapters
+    .filter(function (a) { return a.detected?.installed && a.capabilities?.account && a.capabilities.accountMethods?.length; })
+    .map(function (a) { return { name: a.name, title: a.title || a.name, methods: a.capabilities.accountMethods }; });
   if (!clients.length) {
     ui.toast(t('noAccountClients'));
     return;

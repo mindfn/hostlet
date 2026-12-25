@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { object } from '../src/core/ops.ts';
 import type { Op } from '../src/core/entry.ts';
+import { createReadCache } from '../src/core/read-cache.ts';
 import { testHost } from './helpers.ts';
 
 function clock(t: TestContext, start = 1_800_000_000_000) {
@@ -411,4 +412,53 @@ test('undefined and false are cached values rather than cache misses', async (t)
   } finally {
     await h.close();
   }
+});
+
+test('ReadCache.refresh supersedes an in-flight read while keeping the previous snapshot and ignoring stale completions', async (t) => {
+  clock(t);
+  const settled: string[] = [];
+  const cache = createReadCache({ ttlMs: 60_000, staleWhileRevalidate: Infinity, onSettled: (key) => settled.push(key) });
+
+  assert.deepEqual(await cache.read('k', false, async () => ({ v: 1 })), { v: 1 });
+  assert.deepEqual(cache.peek('k').value, { v: 1 });
+  settled.length = 0;
+
+  // Start an in-flight refresh (old) then supersede it with a newer refresh (fresh).
+  const oldGate = Promise.withResolvers<{ v: number }>();
+  const freshGate = Promise.withResolvers<{ v: number }>();
+  const oldRead = cache.refresh('k', () => oldGate.promise);
+  const freshRead = cache.refresh('k', () => freshGate.promise);
+  assert.deepEqual(cache.peek('k').value, { v: 1 }, 'previous snapshot stays intact while refresh is in flight');
+  assert.equal(cache.peek('k').refreshing, true);
+
+  // Case A: superseded old flight resolves BEFORE the newer flight finishes.
+  oldGate.resolve({ v: 0 });
+  assert.deepEqual(await oldRead, { v: 0 });
+  await settle();
+  assert.deepEqual(cache.peek('k').value, { v: 1 }, 'superseded completion must not overwrite snapshot');
+  assert.equal(cache.peek('k').refreshing, true, 'superseded completion must not clear newer flight');
+  assert.deepEqual(settled, [], 'superseded completion must not trigger onSettled');
+
+  freshGate.resolve({ v: 2 });
+  assert.deepEqual(await freshRead, { v: 2 });
+  assert.deepEqual(cache.peek('k').value, { v: 2 });
+  assert.equal(cache.peek('k').refreshing, false);
+  assert.deepEqual(settled, ['k']);
+
+  // Case B: superseded old flight resolves AFTER the newer flight has already settled.
+  const slowOld = Promise.withResolvers<{ v: number }>();
+  const fastNew = Promise.withResolvers<{ v: number }>();
+  const slowPromise = cache.refresh('k', () => slowOld.promise);
+  const fastPromise = cache.refresh('k', () => fastNew.promise);
+  fastNew.resolve({ v: 3 });
+  assert.deepEqual(await fastPromise, { v: 3 });
+  slowOld.resolve({ v: -1 });
+  assert.deepEqual(await slowPromise, { v: -1 });
+  await settle();
+  assert.deepEqual(cache.peek('k').value, { v: 3 }, 'late superseded completion must not overwrite newer snapshot');
+
+  // Case C: a failing refresh leaves the previous snapshot untouched.
+  await assert.rejects(cache.refresh('k', async () => { throw new Error('boom'); }), /boom/);
+  assert.deepEqual(cache.peek('k').value, { v: 3 });
+  assert.equal(cache.peek('k').refreshing, false);
 });

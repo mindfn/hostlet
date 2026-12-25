@@ -733,7 +733,6 @@ function pcfOperationResult(state, op, from, result) {
       data: result.data,
       title: title,
       onExit: function () {
-        if (typeof hlAdaptersRead === 'function') hlAdaptersRead(true).catch(function () {});
         if (pcfOperationActive(state, op) && op.field.statusCall && !op.request) {
           pcfOperationRequest(state, op, null, op.field.statusCall);
         }

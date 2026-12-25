@@ -338,10 +338,10 @@ test('plugin configuration operations with terminal resultRender open the view t
   assert.equal(nav.run('opened[0].result.title'), '升级 Demo');
   assert.equal(nav.run('opened[0].text'), '关闭窗口不会中断后台升级');
 
-  // Exiting the terminal triggers adapter refresh and status re-read.
+  // Exiting the terminal re-reads status only; host-side client-setup refreshes & pushes adapters when the process exits.
   await nav.run('opened[0].result.onExit()');
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(nav.run('adapterReads'), 1);
+  assert.equal(nav.run('adapterReads'), 0);
 
   // Manual check with saved:true refreshes sibling statusCall.
   await nav.run("A.pcfOp({ p: 'adapter-demo', f: 'clientCheckUpdate', a: 'check' })");
@@ -2155,21 +2155,29 @@ test('adapters are read once, kept in step by pushes, and probed again on reques
   const { run } = consoleNav(true);
   run(`
     globalThis.requests = [];
-    hlFetch = () => new Promise(resolve => requests.push(resolve));
+    globalThis.paths = [];
+    hlFetch = (_method, path) => { paths.push(path); return new Promise(resolve => requests.push(resolve)); };
     globalThis.push = (name, change) => HL_EVENTS.dispatch(name, { data: JSON.stringify(change) });
   `);
   const first = run('hlAdaptersRead()');
   run('hlAdaptersRead()');
   assert.equal(run('requests.length'), 1);
+  assert.equal(run('paths[0]'), '/api/adapters');
   run("requests[0]([{name:'old'}])");
   await first;
   run("push('adapters', { op: 'upsert', items: [{ name: 'new' }] })");
   assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'old,new');
   const probe = run('hlAdaptersRead(true)');
   assert.equal(run('requests.length'), 2);
+  assert.equal(run('paths[1]'), '/api/adapters?fresh=true');
   run("requests[1]([{name:'new'}])");
   await probe;
   assert.equal(run('HLP.adapters.map(a => a.name).join()'), 'new');
+  // SSE reconnect re-reads the cached snapshot without forcing a fresh CLI probe.
+  run("HL_EVENTS.dispatch('push.connected', { data: '{}' })");
+  assert.equal(run('requests.length'), 3);
+  assert.equal(run('paths[2]'), '/api/adapters');
+  run("requests[2]([{name:'new'}])");
 });
 
 test('adding a client opens a pre-filled new member form, creates only on save, and leaves no member on cancel', async () => {
@@ -14845,9 +14853,10 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve([]);
-      if (path === '/api/keys/accounts/clients') return Promise.resolve([
-        { name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] },
-        { name: 'claude', title: 'Claude Code', methods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] },
+      if (path === '/api/adapters') return Promise.resolve([
+        { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+        { name: 'claude', title: 'Claude Code', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] } },
+        { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
       ]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new1', dir: '/tmp/account_new1' });
       if (path === '/api/keys/accounts') {
@@ -14939,7 +14948,10 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
     ];
     globalThis.hlFetch = (method, path) => {
       __requests.push(method + ' ' + path);
-      if (path === '/api/adapters') return Promise.reject(new Error('aggregate unavailable'));
+      if (path === '/api/adapters') return Promise.resolve([
+        { name: 'codex', title: 'Codex', detected: { installed: true }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+        { name: 'missing', title: 'Missing', detected: { installed: false }, capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }] } },
+      ]);
       if (path === '/api/keys') return Promise.resolve(keys.slice());
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve([{ key: 'account_good', tier: 'Pro' }]);
@@ -14962,7 +14974,6 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (method === 'POST' && path === '/api/keys/account_good/logout') {
         return Promise.resolve({ loggedIn: false, warning: '客户端注销未成功，已直接清理本地凭据文件' });
       }
-      if (path === '/api/keys/accounts/clients') return Promise.resolve([{ name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] }]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new', dir: '/tmp/account_new' });
       if (path === '/api/adapters/qiniu/quota/state?member=m_qiniu') return Promise.resolve({ windows: [] });
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));

@@ -1,21 +1,10 @@
 type CommandProbe = Pick<typeof import('hostlet/sdk'), 'firstLine' | 'onPath'>;
 
 /** PATH determines installation. A version is optional once the command is found. */
-async function probeCommand(command: string, { firstLine, onPath }: CommandProbe) {
+export async function detectCommand(command: string, { firstLine, onPath }: CommandProbe) {
   if (!(await onPath(command))) return { installed: false, note: `没有找到 ${command} 命令` };
   const version = await firstLine(command, ['--version']);
   return { installed: true, ...(version ? { version } : {}) };
-}
-
-const probing = new Map<string, ReturnType<typeof probeCommand>>();
-
-/** Overlapping lists share a probe. A later list checks PATH and the version again. */
-export function detectCommand(command: string, probeWith: CommandProbe) {
-  const running = probing.get(command);
-  if (running) return running;
-  const probe = probeCommand(command, probeWith).finally(() => probing.delete(command));
-  probing.set(command, probe);
-  return probe;
 }
 
 /** Render the same whitespace-delimited syntax used by the editable command field. */

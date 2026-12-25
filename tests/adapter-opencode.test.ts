@@ -94,23 +94,23 @@ test('OpenCode exposes official and Google AI Ultra login methods statically wit
     body: JSON.stringify({ adapter: 'opencode', name, method }),
   });
 
-  // Listing keys stays completely offline; account client discovery only runs standard detect (--version).
+  // Listing keys stays completely offline; the removed account-clients route returns 404.
   assert.equal((await fetch(h.host.url + '/api/keys')).status, 200);
+  assert.equal((await fetch(h.host.url + '/api/keys/accounts/clients')).status, 404);
   assert.deepEqual(cli.calls(), []);
-  const catalog = await find('/api/keys/accounts/clients');
-  assert.deepEqual(catalog.methods.map((m: { id: string; name: string }) => [m.id, m.name]), [
-    ['opencode', 'OpenCode 官方登录'],
-    ['google-ai-plan', 'Google AI Ultra'],
-  ]);
-  assert.deepEqual(cli.calls(), ['--version']);
 
-  // Adapter discovery exposes account + quota statically and only runs detect (--version).
+  // Adapter discovery exposes account + quota statically and caches standard detect (--version).
   const adapter = await find('/api/adapters');
   assert.equal(adapter.capabilities.account, true);
   assert.equal(adapter.capabilities.quota, true);
-  assert.deepEqual(adapter.capabilities.accountMethods, catalog.methods);
+  assert.deepEqual(adapter.capabilities.accountMethods.map((m: { id: string; name: string }) => [m.id, m.name]), [
+    ['opencode', 'OpenCode 官方登录'],
+    ['google-ai-plan', 'Google AI Ultra'],
+  ]);
   assert.equal(adapter.detected.version, 'opencode v2.5.1');
-  assert.deepEqual(cli.calls(), ['--version', '--version']);
+  assert.deepEqual(cli.calls(), ['--version']);
+  assert.equal((await find('/api/adapters')).detected.version, 'opencode v2.5.1');
+  assert.deepEqual(cli.calls(), ['--version']);
 
   // Explicit creation works for both official `opencode` and `google-ai-plan`, priming isolated DBs without model fetches.
   const official = await add('Official', 'opencode');
@@ -126,7 +126,7 @@ test('OpenCode exposes official and Google AI Ultra login methods statically wit
   assert.equal(planBody.loggedIn, false);
 
   const list = '--standalone auth list --format json';
-  assert.deepEqual(cli.calls(), ['--version', '--version', list, list, list, list]);
+  assert.deepEqual(cli.calls(), ['--version', list, list, list, list]);
 });
 
 test('integration sign-in reads only a well-formed auth list and isolates opencode from google-ai-plan', () => {

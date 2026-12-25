@@ -422,45 +422,6 @@ export default function keysPlugin(home: Home): Plugin {
           return row;
         },
       }));
-      const validCatalogMethod = (method: ClientLoginMethod) => {
-        const login = typeof method.login === 'function' || (Array.isArray(method.login) && method.login.length > 0);
-        const token = method.token;
-        const usableToken = !!token && typeof token.label === 'string' && !!token.label.trim() && typeof token.env === 'function';
-        return login || usableToken;
-      };
-      const withTimeout = async <T>(work: Promise<T>, ms: number): Promise<T> => {
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          return await Promise.race([
-            work,
-            new Promise<T>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); }),
-          ]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      };
-      ctx.effect(entry.op({
-        name: 'keys.account_clients', about: '列出可新建账号的健康客户端及登录方式。',
-        http: ['GET', '/api/keys/accounts/clients'], workload: 'external',
-        run: async () => {
-          const rows = await Promise.allSettled(instances.adapters().map(async ({ name, adapter }) => {
-            const account = adapter.account;
-            if (!account || typeof account.env !== 'function') return null;
-            const methods = account.methods.filter(validCatalogMethod).map((method) => ({
-              id: method.id,
-              name: method.name,
-              ...(method.token ? { token: publicToken(method.token) } : {}),
-            }));
-            if (!methods.length) return null;
-            if (adapter.detect) {
-              const detected = await withTimeout(adapter.detect(), 10_000);
-              if (!detected?.installed) return null;
-            }
-            return { name, title: adapter.title || name, methods };
-          }));
-          return rows.flatMap((row) => row.status === 'fulfilled' && row.value ? [row.value] : []);
-        },
-      }));
       ctx.effect(entry.op({
         name: 'keys.account_draft', about: '按当前数据目录预览新账号的编号和目录。',
         http: ['POST', '/api/keys/accounts/draft'], localPage: true, run: directories.draft,

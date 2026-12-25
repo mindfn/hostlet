@@ -508,7 +508,10 @@ export function createClientSetup(
       run.exited = true;
       try {
         if (disposed) return;
-        const after = await opts.detect().catch(() => ({ installed: false } as Detection));
+        const instances = ctx.when('instances');
+        const hasAdapter = instances?.adapters().some((item) => item.name === id);
+        const after = await (hasAdapter ? instances!.detect(id, { fresh: true }) : opts.detect())
+          .catch(() => ({ installed: false } as Detection));
         const succeeded = exit.code === 0 && !exit.signal;
         if (succeeded) {
           const beforeNorm = beforeVersion ? (parseSemver(beforeVersion)?.normalized ?? beforeVersion) : undefined;

@@ -5,7 +5,11 @@ const HLP = { adapters: null, instances: [], config: null, plugins: [] };
 STATE_ROOTS.hl = function () { return HU; };
 /* The clients the host supports (with the latest probe of each), the host's directories, the injection points and
    the npm install jobs: each pushed in its query's shape and read when a page first needs it. */
-const HL_ADAPTERS = hlResource('adapters', { key: function (a) { return a.name; }, resident: true, read: function () { return hlFetch('GET', '/api/adapters'); } });
+const HL_ADAPTERS = hlResource('adapters', {
+  key: function (a) { return a.name; },
+  resident: true,
+  read: function (_scope, opts) { return hlFetch('GET', opts?.fresh ? '/api/adapters?fresh=true' : '/api/adapters'); },
+});
 HL_ADAPTERS.on(function (items) { HLP.adapters = items; hlDrawSoon(); });
 /* Asking again probes the clients again (after a login or install finished). */
 function hlAdaptersRead(probe) {

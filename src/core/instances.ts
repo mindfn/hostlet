@@ -11,7 +11,8 @@ import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
 import { SessionGoneError, TurnFailureError } from './types.ts';
-import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, SessionRefresh, StartInput, Topic, TurnInput } from './types.ts';
+import type { Adapter, ApplyDimension, ApplyMode, ClientLoginMethod, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, SessionRefresh, StartInput, Topic, TurnInput } from './types.ts';
+import { createReadCache } from './read-cache.ts';
 import { layerEnv, proxyEnv, proxySecrets, withoutProxy } from './spawn.ts';
 import { errorText, log } from './util.ts';
 
@@ -259,8 +260,12 @@ type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<Instanc
  * (topic, member) → at most one instance. Instances are created, continued, stopped and reclaimed here and
  * nowhere else. The session id of each pair is kept so a later instance can continue it.
  */
+export type AdapterDetection = { installed: boolean; version?: string; note?: string; [key: string]: unknown };
+
 export interface Instances {
   adapters(): { name: string; adapter: Adapter }[];
+  /** Check whether this adapter's client is installed, sharing cached probes unless `fresh` is set. */
+  detect(name: string, opts?: { fresh?: boolean }): Promise<AdapterDetection>;
   /** Hand a turn to the pair's instance, reporting the resolved adapter before the client can emit turn events. */
   send(topicId: string, memberId: string, input: TurnInput, current: () => boolean, prepare?: (refreshed?: SessionRefresh) => Promise<TurnInput | undefined>,
     onDispatch?: (adapter: string) => void): Promise<void>;
@@ -1216,6 +1221,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
       },
       work: (memberId) => [...workOwners].flatMap(({ read }) => read(memberId)),
       adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
+      detect(name, opts) {
+        const adapter = adapterOf(name);
+        if (!adapter) return Promise.resolve({ installed: false });
+        return detectAdapter(name, adapter, opts?.fresh === true);
+      },
       async send(topicId, memberId, input, current, prepare, onDispatch) {
         const k = key(topicId, memberId);
         delivering.set(k, input.turnId);
@@ -1453,14 +1463,68 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const memberId = { type: 'string', member: true } as const;
     const topicId = { type: 'string', description: '主题编号' } as const;
     const memberKey = { type: 'string', description: '成员编号' } as const;
-    /* The clients the host supports, pushed as a collection in the shape GET /api/adapters returns. Whether a client
-       is installed is probed: the latest probe is part of its row, and asking for the list probes again. */
-    type Detected = { installed: boolean; note?: string; [key: string]: unknown };
-    const detected = new Map<string, Detected>();
-    const probe = (name: string, adapter: Adapter) => adapter.detect
-      ? adapter.detect().catch((error) => ({ installed: false, note: String(error) })).then((found) => { detected.set(name, found as Detected); })
-      : Promise.resolve();
-    const adapterRow = (name: string, adapter: Adapter) => ({
+    /* The clients the host supports, pushed as a collection in the shape GET /api/adapters returns. Client detection
+       is cached per adapter (5m TTL + indefinite stale-while-revalidate): warm and stale reads return immediately
+       while stale probes refresh in the background and push diffs; `fresh: true` starts a new probe superseding any
+       in-flight one while keeping the previous snapshot until it settles. */
+    const DETECTION_TTL_MS = 300_000;
+    const DETECTION_TIMEOUT_MS = 10_000;
+    const pendingAdapterChanges = new Set<string>();
+    const detectionCache = createReadCache({
+      ttlMs: DETECTION_TTL_MS,
+      staleWhileRevalidate: Infinity,
+      onSettled: () => pushedAdapters.sync(),
+    });
+    const runDetect = async (adapter: Adapter): Promise<AdapterDetection> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => adapter.detect!() as Promise<AdapterDetection>),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('检测超时')), DETECTION_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const detectAdapter = async (name: string, adapter: Adapter, fresh = false): Promise<AdapterDetection> => {
+      if (!adapter.detect) {
+        pendingAdapterChanges.delete(name);
+        return { installed: true };
+      }
+      const dirty = pendingAdapterChanges.delete(name);
+      const read = fresh || dirty
+        ? detectionCache.refresh<AdapterDetection>(name, () => runDetect(adapter))
+        : detectionCache.read<AdapterDetection>(name, false, () => runDetect(adapter));
+      try {
+        return await read;
+      } catch (error) {
+        return detectionCache.peek<AdapterDetection>(name).value ?? { installed: false, note: String(error) };
+      }
+    };
+    const usableAccountMethod = (method: ClientLoginMethod) => {
+      const login = typeof method.login === 'function' || (Array.isArray(method.login) && method.login.length > 0);
+      const token = method.token;
+      const usableToken = !!token && typeof token.label === 'string' && !!token.label.trim() && typeof token.env === 'function';
+      return login || usableToken;
+    };
+    const adapterRow = (name: string, adapter: Adapter, found: AdapterDetection) => {
+      const accountMethods = adapter.account && typeof adapter.account.env === 'function'
+        ? adapter.account.methods.filter(usableAccountMethod).map((method) => ({
+          id: method.id,
+          name: method.name,
+          ...(method.token ? {
+            token: {
+              label: method.token.label,
+              ...(method.token.placeholder ? { placeholder: method.token.placeholder } : {}),
+              ...(method.token.help ? { help: method.token.help } : {}),
+            },
+          } : {}),
+        }))
+        : [];
+      return {
         name,
         title: adapter.title,
         memberTemplate: adapter.memberTemplate,
@@ -1469,37 +1533,54 @@ export const instancesPlugin = (home: Home): Plugin => ({
         // What this client can do, as its adapter declares it. The console shows it; the host acts on the same declarations.
         capabilities: {
           detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
-          keys: adapter.protocols ?? [], account: !!adapter.account,
-          ...(adapter.account ? {
-            accountMethods: adapter.account.methods.map((method) => ({
-              id: method.id,
-              name: method.name,
-              ...(method.token ? {
-                token: {
-                  label: method.token.label,
-                  ...(method.token.placeholder ? { placeholder: method.token.placeholder } : {}),
-                  ...(method.token.help ? { help: method.token.help } : {}),
-                },
-              } : {}),
-            })),
-          } : {}),
+          keys: adapter.protocols ?? [], account: accountMethods.length > 0,
+          ...(accountMethods.length ? { accountMethods } : {}),
           command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
         },
-        detected: adapter.detect ? detected.get(name) ?? { installed: false } : { installed: true },
-      });
+        detected: found,
+      };
+    };
     const pushedAdapters = push.collection('adapters', {
-      list: () => instances.adapters().map(({ name, adapter }) => adapterRow(name, adapter)),
+      list: () => instances.adapters().flatMap(({ name, adapter }) => {
+        const found = adapter.detect ? detectionCache.peek<AdapterDetection>(name).value : { installed: true };
+        return found ? [adapterRow(name, adapter, found)] : [];
+      }),
       key: (row) => row.name,
     });
-    const probeAll = () => Promise.all(instances.adapters().map(({ name, adapter }) => probe(name, adapter)));
-    ctx.on('plugin.changed', () => { void probeAll().then(() => pushedAdapters.sync()); });
+    ctx.on('adapter.changed', ({ name }) => {
+      if (ctx.runtime.ready) pendingAdapterChanges.add(name);
+    });
+    ctx.on('plugin.changed', () => {
+      if (!ctx.runtime.ready || home.checkOnly || !pendingAdapterChanges.size) return;
+      const changed = [...pendingAdapterChanges];
+      pendingAdapterChanges.clear();
+      for (const name of changed) {
+        const adapter = adapterOf(name);
+        if (!adapter) {
+          detectionCache.invalidate((key) => key === name);
+          continue;
+        }
+        if (adapter.detect) void detectAdapter(name, adapter, true);
+        else detectionCache.invalidate((key) => key === name);
+      }
+      pushedAdapters.sync();
+    });
+    ctx.effect(() => {
+      pendingAdapterChanges.clear();
+      detectionCache.clear();
+    });
     ctx.effect(entry.op({
       name: 'members.adapters', about: '列出宿主支持的客户端、安装情况和适配器能力。',
+      input: object({
+        fresh: { type: 'boolean', description: '强制重新探测所有客户端的安装情况与版本。' },
+      }),
       http: ['GET', '/api/adapters'], agent: true,
-      run: async () => {
-        await probeAll();
-        pushedAdapters.sync();
-        return pushedAdapters.list();
+      run: async ({ fresh }) => {
+        const force = fresh === true;
+        const active = instances.adapters();
+        return Promise.all(
+          active.map(async ({ name, adapter }) => adapterRow(name, adapter, await detectAdapter(name, adapter, force))),
+        );
       },
     }));
     const OPTIONS_CACHE_TTL_MS = 600_000;
