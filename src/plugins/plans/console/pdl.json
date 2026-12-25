@@ -293,6 +293,22 @@
      "row": "plans.row"
     },
     {
+     "type": "list",
+     "id": "hl-plans",
+     "when": "$.historyList",
+     "scroll": true,
+     "from": "$.history",
+     "next": {
+      "key": "hl-plans-next",
+      "act": "plugin:plans/hlPlansMore",
+      "when": "$.more.is",
+      "busy": "$.more.busy",
+      "remaining": "$.more.remaining"
+     },
+     "empty": "$.empty",
+     "row": "plans.row"
+    },
+    {
      "type": "view",
      "id": "config.group",
      "when": "$.settingsShown",
@@ -349,8 +365,6 @@
    "grpRunning": "在跑",
    "grpMemberWait": "等成员",
    "grpExternalWait": "等外部",
-   "grpDone": "做完",
-   "grpDropped": "不做了",
    "fltPlanned": "规划",
    "fltDoing": "进行中",
    "fltClosed": "结项",
@@ -533,8 +547,6 @@
    "grpRunning": "Running",
    "grpMemberWait": "Waiting on members",
    "grpExternalWait": "Waiting on external conditions",
-   "grpDone": "Done",
-   "grpDropped": "Dropped",
    "fltPlanned": "Planned",
    "fltDoing": "In progress",
    "fltClosed": "Closed",

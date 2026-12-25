@@ -24,7 +24,7 @@ test('the plans page and workbench share search, counted states, lineage and row
   const { views, rows, inserts } = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
   assert.equal(views['page.plans'].blocks[1].id, 'hl.plans');
   assert.equal(views['ws.plans'].blocks[0].id, 'hl.plans');
-  const [sections, search, states, , , graph, list, settings] = views['hl.plans'].blocks;
+  const [sections, search, states, , , graph, open, closed, settings] = views['hl.plans'].blocks;
   assert.deepEqual([sections.items[0].type, settings.id, settings.when], ['seg', 'config.group', '$.settingsShown']);
   assert.equal(search.type, 'toolbar');
   assert.equal(search.items[0].use, 'labelSearch');
@@ -32,8 +32,10 @@ test('the plans page and workbench share search, counted states, lineage and row
     ['select', 'plugin:plans/hlPlansGroupBy', '$.list']);
   assert.equal(search.items[2].act, 'plugin:plans/hlPlansToggleView');
   assert.deepEqual([states.type, states.items.map((item: { type: string }) => item.type)], ['toolbar', ['seg']]);
-  assert.deepEqual([graph.use, graph.when, list.when], ['graph', '$.graph', '$.list']);
-  assert.equal(list.row, 'plans.row', 'the board and the overview share one row template');
+  assert.deepEqual([graph.use, graph.when, open.when, closed.when], ['graph', '$.graph', '$.list', '$.historyList']);
+  assert.deepEqual([open.id, open.row, closed.id, closed.row], ['hl-plans', 'plans.row', 'hl-plans', 'plans.row'], 'the board and the overview share one row template');
+  assert.deepEqual([open.pagination, open.next], [{ resetOn: '$.filterKey' }, undefined], 'the open plans are all at hand');
+  assert.deepEqual([closed.from, closed.next.act, closed.next.when], ['$.history', 'plugin:plans/hlPlansMore', '$.more.is'], 'the closed ones come a page at a time');
   const row = rows['plans.row'];
   assert.equal(row.cols, undefined, 'the plan actions use the standard hover area');
   assert.deepEqual(row.acts.map((action: { act: string }) => action.act), [
@@ -125,7 +127,7 @@ test('done or dropped, a plan stays, with who decided, where and why; a change m
   assert.deepEqual(kept(t, home.id)[0]!.trail.map((step) => [step.what, step.by, step.why]), [['noted', 'owner', undefined], ['dropped', 'owner', '用不上']], 'it is still there');
   assert.deepEqual(said(t, home.id), [`plans: 用户 把规划${planLink(id, '做个按钮')}标成了不做了：用不上。`]);
   assert.deepEqual((await api(t, 'GET', '/api/plans')).body, [], 'what is listed without asking is what is still open');
-  assert.deepEqual((await api(t, 'GET', '/api/plans?closed=true')).body.map((p: Plan) => [p.id, p.state]), [[id, 'dropped']]);
+  assert.deepEqual((await api(t, 'GET', `/api/plans?topic=${home.id}&closed=true`)).body.map((p: Plan) => [p.id, p.state]), [[id, 'dropped']]);
   const aboutHome = String(await t.host.runtime.get('entry').say('topics.about', { id: home.id }, {}));
   assert.match(aboutHome, /规划：（还没有）/);
   assert.match(aboutHome, new RegExp(`已了结的规划：1 条（需要时用 plan_list\\(topic: "${home.id}", closed: true\\) 查看）`));
@@ -676,7 +678,7 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
   assert.equal((await api(t, 'PATCH', path, { state: 'dropped', why: '  ' })).status, 400);
   assert.deepEqual(changes, []);
   assert.match(await tool(t, work!.id, ann.id, 'plans', 'plan_set', { id, state: 'done', where: receipt.id }), /做完/);
-  const closed = (await api(t, 'GET', '/api/plans?state=done')).body;
+  const closed = (await api(t, 'GET', `/api/plans?topic=${moved!.id}&state=done`)).body;
   assert.deepEqual(closed.map((p: Plan) => [p.id, p.from.message, p.trail.findLast((s) => s.what === 'done')?.where]),
     [[id, address.message(home!.id, original.id), address.message(work!.id, receipt.id)]]);
   assert.deepEqual(await pages(), [work, moved].map((topic) => 'page:' + topic!.id + ':plans-closed').sort());
@@ -689,7 +691,7 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
   assert.deepEqual(changes, [], 'deleting a source does not write a plan');
   assert.equal((await inPages('CorrectedSource')).total, 0);
   assert.deepEqual((await inPages(id)).hits.map((hit) => hit.where.url), ['#plans/' + id, '#plans/' + id]);
-  assert.equal((await api(t, 'GET', '/api/plans?closed=true')).body[0].sourceDeleted, true);
+  assert.equal((await api(t, 'GET', path)).body.sourceDeleted, true);
   assert.equal((await api(t, 'PATCH', path, { state: 'later', trigger: '' })).body.trigger, undefined);
   assert.deepEqual(await pages(), ['page:' + moved!.id + ':plans']);
   const prompts = (await runSessionInit(t.host.runtime, { topicId: home!.id, member: ann })).systemPrompt.snapshot();
@@ -714,7 +716,7 @@ test('a plan completed without a handoff links to its receipt, then its survivin
   const receipt = t.messages.publish({ topicId: work.id, from: owner, content: 'Navigation accepted' });
   const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Navigation', message: source.id })).body;
   await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, state: 'done', where: receipt.id });
-  const completed = async () => (await api(t, 'GET', '/api/plans?state=done')).body[0];
+  const completed = async () => (await api(t, 'GET', '/api/plans/history')).body.items[0];
   assert.deepEqual((await completed()).jump, { kind: 'receipt', url: address.message(work.id, receipt.id) });
   await api(t, 'DELETE', '/api/messages/' + receipt.id);
   assert.deepEqual((await completed()).jump, { kind: 'source', url: address.message(home.id, source.id) });
@@ -805,7 +807,7 @@ test('plans can share prerequisites across topics and reject newly introduced cy
     return response.body;
   };
   const set = (p: Plan, patch: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + p.id, patch);
-  const read = async (p: Plan) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((item: Plan) => item.id === p.id);
+  const read = async (p: Plan) => (await api(t, 'GET', `/api/plans/${p.id}`)).body;
   const a = await note(home, 'A');
   const b = await note(side, 'B', { prerequisites: [a.id] });
   const c = await note(side, 'C', { dependencies: 'Coordinate the rollout\n' + planLink(a.id, 'A') });
@@ -1210,7 +1212,7 @@ test('declared review reminders stay with the actual request and its audience, i
   assert.ok(memory && !JSON.stringify(await memory.docs(work.id)).includes(result));
   t.topics.remove(review.id);
   t.topics.purge(review.id);
-  const afterPurge = (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === plan.id);
+  const afterPurge = (await api(t, 'GET', `/api/plans/${plan.id}`)).body;
   assert.ok(!JSON.stringify(afterPurge).includes(request.id) && !JSON.stringify(afterPurge).includes(result));
 });
 
@@ -1748,7 +1750,7 @@ test('a noted plan with an arrangement starts by itself when its prerequisites a
   const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
   const note = async (title: string, body: Record<string, unknown> = {}) =>
     (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home), ...body })).body.id as string;
-  const get = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const get = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const dispatch = { mode: 'existing', topic: work.id, member: ann.id };
   const first = await note('Prerequisite');
   const next = await note('Follows the prerequisite', { dependencies: '#plans/' + first, dispatch });
@@ -1794,7 +1796,7 @@ test('an automatic start goes to the default member of the topic it goes to, and
   const work = t.topics.create({ title: 'Delivery', defaultMember: ann.id });
   const note = async (title: string, body: Record<string, unknown> = {}) =>
     (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home), ...body })).body.id as string;
-  const get = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const get = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const sent = (topicId: string) => t.messages.page(topicId).filter((m) => m.from.id === 'plans' && m.to.length);
 
   // No member in the arrangement: the default member of the existing topic, or of the parent of a new one.
@@ -1853,7 +1855,7 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   assert.match(handoff.content, /验收项.*\n.*\[自验·待验\] npm test → run the full suite → all pass/);
   const turn = (await runTurnInit(t.host.runtime, { topicId: work.id, turnId: 'turn_plans_prompt', member: ann, messages: [], append: false, addressed: [] })).input.join('\n');
   assert.match(turn, /「Accepted work」.*还有验收项没通过[\s\S]*\[机主验·待验\] 4170 plans page/);
-  const get = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan & { acceptance: { id: string; state: string; checked?: { by: string; host: string } }[] }) => p.id === noted.id);
+  const get = async () => (await api(t, 'GET', `/api/plans/${noted.id}`)).body;
   const check = (memberId: string, body: Record<string, unknown>) => tool(t, work.id, memberId, 'plans', 'plan_set', { id: noted.id, ...body });
 
   assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { statement: 'not a resource' })).status, 400);
@@ -1942,7 +1944,7 @@ test('the closeout card carries the statement, returns work to the assignee and 
   assert.match(first.part.body!, /打开验收声明/);
   assert.ok(decodeURIComponent(first.part.body!).includes(statement));
   assert.equal(first.part.items?.[0]?.title, 'shows the assignee');
-  const list = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((plan: Plan) => plan.id === id);
+  const list = async () => (await api(t, 'GET', `/api/plans/${id}`)).body;
   assert.deepEqual((await list()).jump, { kind: 'acceptance', url: address.message(work.id, first.message.id) });
 
   await set({ acceptance: [{ ...acceptance[0], id: self }, { ...acceptance[1], id: owner, result: 'shows the new assignee' }] });
@@ -2120,7 +2122,7 @@ test('a plugin target counts by the version the plugin runs: an update on the ho
   };
   writePlugin('1.0.0');
   await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: source } });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const noted = (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Deployed sample', doc: summaryDoc(topic),
     acceptance: [{ entry: 'sample', action: 'run it', result: 'works', by: 'owner', target: { host: entry.url, plugin: probe } }] })).body;
   assert.equal(noted.acceptance?.length, 1, JSON.stringify(noted));
@@ -2150,7 +2152,7 @@ test('a built-in plugin target counts by the code the host process started from,
   const entry = t.host.runtime.get('entry');
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Schedule' });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const noted = (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Scheduled work', doc: summaryDoc(topic),
     acceptance: [{ entry: 'schedule page', action: 'add a task', result: 'it runs', by: 'owner', target: { host: entry.url, plugin: 'schedule' } }] })).body;
   await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
@@ -2178,7 +2180,7 @@ test('a built-in plugin read again in the same process counts by the code it was
   const entry = t.host.runtime.get('entry');
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Tools' });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const noted = (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Topic tools', doc: summaryDoc(topic),
     acceptance: [{ entry: 'topic tools', action: 'use them', result: 'they work', by: 'owner', target: { host: entry.url, plugin: 'schedule' } }] })).body;
   await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
@@ -2221,7 +2223,7 @@ test('a declared wait accepts a disabled or quota-limited member, wakes on re-en
   const home = t.topics.create({ title: 'Goals' });
   const work = t.topics.create({ title: 'Review' });
   t.topics.update(work.id, { members: [ann.id, pat.id] });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
   const nudges = () => t.messages.page(work.id).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划'));
 
@@ -2302,7 +2304,7 @@ test('deferring a doing plan to later either schedules auto-restart via when+dis
   t.a2a.hold(true);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
 
   // 1. Deferring a doing plan with a future ISO `when` auto-fills `dispatch` to its existing work topic & assignee and auto-starts on time.
@@ -2355,7 +2357,7 @@ test('auto-start schedules a wake at the adapter quota reset time and retries on
   t.a2a.hold(true);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
   const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
 
   const entry = t.host.runtime.get('entry');
@@ -2555,7 +2557,7 @@ test('a console target tracks live served static assets without host restart and
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Console UI' });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
 
   const fetched = await fetchConsoleAssetsDigest(entry.url);
   assert.match(fetched!, /^[0-9a-f]{12}$/, 'HTTP fallback computes a live console assets digest');
@@ -2715,7 +2717,7 @@ test('built-in ancestor passes survive plugin reload, members stay gated, and th
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Acceptance Gate' });
-  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const read = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
 
   // 1. A pass recorded on an ancestor commit of HEAD stays passed across plans plugin reload and keeps the closeout card eligible.
   const parentCommit = (() => { try { return execFileSync('git', ['rev-parse', '--short', 'HEAD~1'], { encoding: 'utf8' }).trim(); } catch { return undefined; } })();
@@ -3011,7 +3013,7 @@ test('members can correct or drop owner acceptance items the owner has not passe
   const [one, two] = noted.acceptance.map((item: { id: string }) => item.id);
   await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
   const set = (body: Record<string, unknown>) => tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noted.id, ...body });
-  const get = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === noted.id);
+  const get = async () => (await api(t, 'GET', `/api/plans/${noted.id}`)).body;
   const wholeList = (change?: { result?: string; dropSecond?: boolean }) => [
     { ...items[0], id: one, ...(change?.result ? { result: change.result } : {}) },
     ...(change?.dropSecond ? [] : [{ ...items[1], id: two }]),
@@ -3061,7 +3063,7 @@ test('marking a waited plan done clears the waiting declaration', async (ctx) =>
   const done = await api(t, 'PATCH', '/api/plans/' + noted.id, { state: 'done' });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   assert.equal(done.body.waiting, undefined, 'done clears the declared wait');
-  assert.equal((await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === noted.id).waiting, undefined);
+  assert.equal((await api(t, 'GET', `/api/plans/${noted.id}`)).body.waiting, undefined);
 });
 
 test('the member-facing plan_note and plan_set schemas stay small', async (ctx) => {
@@ -3310,13 +3312,14 @@ test('summary listing compacts closed/detail payloads while GET /api/plans/:id s
 
   // Trash & restore moved topic to verify ledger projection stays synchronized across trash lifecycle.
   t.topics.remove(moved.id);
-  const whileTrashed = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string }[];
+  const history = async () => (await api(t, 'GET', '/api/plans/history')).body.items as Record<string, unknown>[];
+  const whileTrashed = await history();
   assert.equal(whileTrashed.some((p) => p.id === closedId), false);
   t.topics.restore(moved.id);
 
   // Summary listing omits description & closed acceptance, compacts trail, keeps open acceptance & exact jump.
-  const summaryList = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
-  const fullList = (await api(t, 'GET', '/api/plans?closed=true')).body as Record<string, unknown>[];
+  const summaryList = [...(await api(t, 'GET', '/api/plans?summary=true')).body, ...await history()] as Record<string, unknown>[];
+  const fullList = [...(await api(t, 'GET', '/api/plans')).body, ...(await api(t, 'GET', `/api/plans?topic=${moved.id}&closed=true`)).body] as Record<string, unknown>[];
   const openSummary = summaryList.find((p) => p.id === openId) as {
     summary?: boolean; description?: string; acceptance?: unknown[]; trail: { what: string }[]; jump: unknown;
   };
@@ -3363,6 +3366,88 @@ test('summary listing compacts closed/detail payloads while GET /api/plans/:id s
   assert.equal(detailClosed.body.description, closedFull.description);
   assert.equal(detailClosed.body.acceptance?.length, 1);
   assert.equal(detailClosed.body.trail.some((s: { what: string }) => s.what === 'mentioned'), true);
+});
+
+test('closed plans are read a page at a time, last closed first, under filters the server answers over all of them', async (ctx) => {
+  let t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }), pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const parent = t.topics.create({ title: '上级' }), child = t.topics.create({ title: '下级', parentId: parent.id }), work = t.topics.create({ title: '承接' });
+  const secret = t.messages.publish({ topicId: child.id, from: { kind: 'member', id: ann.id }, visibility: ['owner', ann.id], content: '只给 Ann 的话' });
+  await t.close(true);
+  // Twelve closed plans, some within the same millisecond, and an open one.
+  const plan = (n: number, topicId: string, state: string, at: number, extra: object = {}): Plan => ({
+    id: 'plan_h' + String(n).padStart(2, '0'), title: '规划 ' + n, from: {}, state, trail: [{ at: 1000 + n, by: ann.id, what: 'noted' }, { at, by: ann.id, what: state }], ...extra,
+  } as Plan);
+  const home = Array.from({ length: 10 }, (_, i) => plan(i, child.id, i % 5 === 4 ? 'dropped' : 'done', 5000 + Math.floor(i / 4)));
+  home[3] = { ...home[3]!, at: work.id, from: { message: address.message(child.id, secret.id) } };
+  const open = plan(20, child.id, 'later', 1);
+  open.trail.length = 1;
+  writeFileSync(join(child.dir, 'plans.json'), JSON.stringify({ items: [...home, open] }));
+  writeFileSync(join(parent.dir, 'plans.json'), JSON.stringify({ items: [plan(10, parent.id, 'done', 9000), plan(11, parent.id, 'done', 10)] }));
+  t = await testHost(t.home);
+
+  const history = async (query = '') => (await api(t, 'GET', '/api/plans/history' + (query && '?' + query))).body as { items: (Plan & { summary?: boolean })[]; total: number; nextCursor?: string };
+  const walk = async (query: string, between?: () => Promise<unknown>) => {
+    const ids: string[] = [];
+    for (let before = ''; ;) {
+      const page = await history(query + (before && '&before=' + encodeURIComponent(before)));
+      ids.push(...page.items.map(({ id }) => id));
+      if (!page.nextCursor) return ids;
+      before = page.nextCursor;
+      await between?.();
+      between = undefined;
+    }
+  };
+  const order = ['h10', 'h09', 'h08', 'h07', 'h06', 'h05', 'h04', 'h03', 'h02', 'h01', 'h00', 'h11'].map((id) => 'plan_' + id);
+  const all = await history();
+  assert.deepEqual([all.items.map(({ id }) => id), all.total, all.nextCursor], [order, 12, undefined]);
+  assert.ok(all.items.every((item) => item.summary));
+  assert.deepEqual(await walk('limit=5'), order);
+  assert.deepEqual(await walk('limit=1'), order, 'plans closed within the same millisecond are each listed once');
+  assert.equal((await history('limit=5')).total, 12);
+
+  // What changes while someone reads on moves nothing across the place a page ended at.
+  assert.deepEqual(await walk('limit=4', async () => {
+    assert.equal((await api(t, 'PATCH', '/api/plans/plan_h07', { state: 'later' })).status, 200);   // the one the page ended at
+    assert.equal((await api(t, 'PATCH', '/api/plans/plan_h02', { pinned: true, title: '改名' })).status, 200);
+    assert.equal((await api(t, 'PATCH', '/api/plans/plan_h20', { state: 'dropped', why: '不做' })).status, 200);
+  }), order);
+  assert.equal((await history('limit=1')).items[0]!.id, 'plan_h20', 'the one closed meanwhile is first on a new read');
+
+  assert.deepEqual((await history('topic=' + work.id)).items.map(({ id }) => id), ['plan_h03'], 'what is done in a topic counts as its own');
+  assert.equal((await history('topic=' + child.id)).total, 10);
+  assert.equal((await history(`topic=${child.id}&lineage=true`)).total, 12, 'with the topics above it');
+  assert.deepEqual((await history('state=dropped')).items.map(({ id }) => id), ['plan_h20', 'plan_h09', 'plan_h04']);
+  const found = async (q: string) => (await history('q=' + encodeURIComponent(q))).items.map(({ id }) => id);
+  assert.deepEqual([await found(' 改名 '), await found('上级 › 下级').then((ids) => ids.length), await found('没有的')], [['plan_h02'], 10, []]);
+
+  // A source someone may not read neither shows nor answers a search.
+  assert.deepEqual(await found('只给 ann'), ['plan_h03']);
+  const asked = async (member: typeof ann) => await t.host.runtime.get('entry').invoke('plans.history', { q: '只给 Ann' }, { member, topicId: child.id }) as { total: number };
+  assert.deepEqual([(await asked(ann)).total, (await asked(pat)).total], [1, 0]);
+
+  // Lists that would grow without end are refused, and say where to read them.
+  for (const path of ['/api/plans?closed=true', '/api/plans?state=done', '/api/plans?state=dropped&summary=true']) {
+    const refused = await api(t, 'GET', path);
+    assert.deepEqual([refused.status, /plans\.history/.test(refused.body.error)], [400, true], path);
+  }
+  assert.match(await tool(t, child.id, ann.id, 'plans', 'plan_list', { closed: true }), /要带 topic.*plans\.history/);
+  for (const query of ['before=plan_h07', 'before=', 'limit=0', 'limit=101', 'state=later']) assert.equal((await api(t, 'GET', '/api/plans/history?' + query)).status, 400, query);
+});
+
+test('the lineage lists only the plans linked by prerequisites, closed ones too', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const home = t.topics.create({ title: '归属' });
+  const note = async (title: string, prerequisites?: string[]) => (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title, doc: summaryDoc(home), ...(prerequisites && { prerequisites }) })).body.id as string;
+  const first = await note('第一步'), second = await note('第二步', [first]);
+  await note('不相关');
+  await api(t, 'PATCH', '/api/plans/' + first, { state: 'done' });
+  const nodes = (await api(t, 'GET', '/api/plans/lineage')).body as Record<string, unknown>[];
+  assert.deepEqual(nodes.map((node) => [node.id, node.state, node.prerequisites]).toSorted(), [[first, 'done', []], [second, 'later', [first]]].toSorted());
+  assert.equal(nodes.some((node) => 'trail' in node), false);
+  assert.equal((nodes[0]!.documentSource as { path: string }).path, 'summary.md');
 });
 
 test('scoped progress evaluation ignores unrelated topic read/touch churn and async directory digest matches sync digest', async (ctx) => {
@@ -3524,8 +3609,9 @@ test('materialized owner view cache avoids repeated per-plan rebuilds while inva
   await api(t, 'PATCH', `/api/plans/${secretPlan.id}`, { state: 'done', where: secretMsg.id, why: '仅机主与 Ann 可见的秘密回执' });
 
   // Warm summary & full owner caches and let background memory indexing settle.
-  const firstSummary = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
-  const firstFull = (await api(t, 'GET', '/api/plans?closed=true')).body as Record<string, unknown>[];
+  const inHome = `/api/plans?topic=${home.id}&closed=true`;
+  const firstSummary = (await api(t, 'GET', inHome + '&summary=true')).body as Record<string, unknown>[];
+  const firstFull = (await api(t, 'GET', inHome)).body as Record<string, unknown>[];
   assert.equal(firstSummary.length, 2);
   assert.equal(firstFull.length, 2);
   await new Promise((r) => setTimeout(r, 60));
@@ -3542,35 +3628,35 @@ test('materialized owner view cache avoids repeated per-plan rebuilds while inva
   // Plain topics.touch does not invalidate cached views.
   t.topics.touch(work.id);
   pathCalls = 0;
-  await api(t, 'GET', '/api/plans?closed=true&summary=true');
-  await api(t, 'GET', '/api/plans?closed=true');
+  await api(t, 'GET', inHome + '&summary=true');
+  await api(t, 'GET', inHome);
   assert.equal(pathCalls, 0, 'warm summary/full reads after topics.touch must reuse materialized view cache');
 
   // 1. Source message revision invalidates affected plan view immediately.
   t.messages.revise(srcMsg.id, { content: '修订后的出处文本', parts: [] });
-  const afterRevise = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; messageSource: { excerpt: string } }[];
+  const afterRevise = (await api(t, 'GET', inHome + '&summary=true')).body as { id: string; messageSource: { excerpt: string } }[];
   assert.match(afterRevise.find((p) => p.id === closedPlan.id)!.messageSource.excerpt, /修订后的出处文本/);
 
   // 2. Member and topic renames leave the rows as they are (the page names them) while members' text follows.
   t.members.save({ id: ann.id, name: 'AnnRenamed' });
   t.topics.update(home.id, { title: '改名后归属主题' });
-  const afterRename = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; messageSource: { from: { id: string } } }[];
+  const afterRename = (await api(t, 'GET', inHome + '&summary=true')).body as { id: string; messageSource: { from: { id: string } } }[];
   assert.equal(afterRename.find((p) => p.id === closedPlan.id)!.messageSource.from.id, ann.id);
-  assert.match(String(await t.host.runtime.get('entry').say('plans.list', { closed: true }, {})), /「改名后归属主题」[\s\S]*AnnRenamed：/);
+  assert.match(String(await t.host.runtime.get('entry').say('plans.list', { topic: home.id, closed: true }, {})), /「改名后归属主题」[\s\S]*AnnRenamed：/);
 
   // 4. Source message deletion invalidates and sets sourceDeleted immediately.
   const delRes = await api(t, 'DELETE', `/api/messages/${srcMsg.id}`);
   assert.equal(delRes.status, 200);
-  const afterDelete = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string; sourceDeleted?: boolean }[];
+  const afterDelete = (await api(t, 'GET', inHome + '&summary=true')).body as { id: string; sourceDeleted?: boolean }[];
   assert.equal(afterDelete.find((p) => p.id === closedPlan.id)!.sourceDeleted, true);
 
   // 5. Non-owner viewers never inherit owner's cached view and keep visibility isolation.
   const ownerSecret = firstFull.find((p) => p.id === secretPlan.id)!;
   assert.match(JSON.stringify(ownerSecret), /仅机主与 Ann 可见的秘密回执/);
-  const patList = await t.host.runtime.get('entry').invoke('plans.list', { closed: true }, { member: pat, topicId: home.id }) as Record<string, unknown>[];
+  const patList = await t.host.runtime.get('entry').invoke('plans.list', { topic: home.id, closed: true }, { member: pat, topicId: home.id }) as Record<string, unknown>[];
   const patSecret = patList.find((p) => p.id === secretPlan.id)!;
   assert.doesNotMatch(JSON.stringify(patSecret), /仅机主与 Ann 可见的秘密回执/);
-  const annList = await t.host.runtime.get('entry').invoke('plans.list', { closed: true }, { member: ann, topicId: home.id }) as Record<string, unknown>[];
+  const annList = await t.host.runtime.get('entry').invoke('plans.list', { topic: home.id, closed: true }, { member: ann, topicId: home.id }) as Record<string, unknown>[];
   const annSecret = annList.find((p) => p.id === secretPlan.id)!;
   assert.match(JSON.stringify(annSecret), /仅机主与 Ann 可见的秘密回执/);
 });
@@ -4642,7 +4728,7 @@ test('legacy pending confirmation card without waiting.accept is auto-closed on 
   assert.equal(afterStructured.waiting?.on, 'owner');
 });
 
-test('plans push sends incremental GET /api/plans?closed=true&summary=true rows without whole-board replace or legacy signals', async (ctx) => {
+test('plans push sends the open plans GET /api/plans?summary=true lists, row by row, without whole-board replace or legacy signals', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   t.a2a.hold(true);
@@ -4658,10 +4744,10 @@ test('plans push sends incremental GET /api/plans?closed=true&summary=true rows 
   ctx.after(t.watchPush('plans', (event) => pushes.push(JSON.parse(JSON.stringify(event)) as PlanPush)));
   ctx.after(t.watchPush('plans.changed', () => legacy.push('plans.changed')));
   ctx.after(t.watchPush('plans.progress', () => legacy.push('plans.progress')));
-  const summaryRows = async () => (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
+  const summaryRows = async () => (await api(t, 'GET', '/api/plans?summary=true')).body as Record<string, unknown>[];
   const drain = () => pushes.splice(0, pushes.length);
 
-  // Creating preId pushes its summary row (upsert once baseline is already synced, or replace on first sync) matching GET /api/plans?closed=true&summary=true.
+  // Creating preId pushes its summary row (upsert once baseline is already synced, or replace on first sync) matching GET /api/plans?summary=true.
   const preId = (await api(t, 'POST', `/api/topics/${child.id}/plans`, { title: '前置任务', message: srcMsg.id })).body.id as string;
   await until(() => pushes.some((p) => (p.op === 'upsert' || p.op === 'replace') && p.items?.some((item) => item.id === preId)), 'preId pushed');
   const firstPush = drain().findLast((p) => p.op === 'upsert' || p.op === 'replace')!;
@@ -4675,15 +4761,28 @@ test('plans push sends incremental GET /api/plans?closed=true&summary=true rows 
   assert.equal(depPush.some((p) => p.op === 'replace'), false, 'subsequent sync uses upsert, never replace');
   assert.deepEqual(depPush.flatMap((p) => p.items ?? []).map((item) => item.id), [depId], 'only newly added plan is upserted');
 
-  // Completing prerequisite pushes BOTH the completed plan and the dependent plan whose ready flag flipped.
+  // Completing a prerequisite takes it off the board and pushes the dependent plan whose ready flag and named title flipped.
+  assert.deepEqual((await summaryRows()).find((r) => r.id === depId)!.linked, [{ id: preId, title: '前置任务', state: 'later' }]);
   assert.equal((await api(t, 'PATCH', `/api/plans/${preId}`, { state: 'done', why: '完成前置' })).status, 200);
   await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === depId && item.ready === true)),
     'completing prerequisite pushes ready dependent plan');
-  const doneBatch = drain().flatMap((p) => (p.op === 'upsert' ? p.items ?? [] : []));
-  assert.ok(doneBatch.some((item) => item.id === preId && item.state === 'done'));
-  assert.ok(doneBatch.some((item) => item.id === depId && item.ready === true));
-  const afterDoneRows = await summaryRows();
-  assert.deepEqual(doneBatch.findLast((item) => item.id === depId), afterDoneRows.find((r) => r.id === depId));
+  const doneBatch = drain();
+  assert.deepEqual(doneBatch.flatMap((p) => p.ids ?? []), [preId]);
+  assert.ok(doneBatch.every((p) => p.op !== 'replace' && !p.items?.some((item) => item.id === preId)), 'a closed plan is not pushed');
+  const [dependent] = await summaryRows();
+  assert.deepEqual(dependent!.linked, [{ id: preId, title: '前置任务', state: 'done' }]);
+  assert.deepEqual(doneBatch.flatMap((p) => p.items ?? []).findLast((item) => item.id === depId), dependent);
+
+  // What happens to a closed plan is pushed only as far as an open one shows it; reopened, it is on the board again.
+  assert.equal((await api(t, 'PATCH', `/api/plans/${preId}`, { why: '补一句' , state: 'done' })).status, 200);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(drain(), []);
+  assert.equal((await api(t, 'PATCH', `/api/plans/${preId}`, { title: '前置任务（改名）' })).status, 200);
+  await until(() => pushes.some((p) => p.op === 'upsert'), 'the plan that names it follows its title');
+  assert.deepEqual(drain().flatMap((p) => p.items ?? []).map((item) => [item.id, (item.linked as { title: string }[])[0]!.title]), [[depId, '前置任务（改名）']]);
+  assert.equal((await api(t, 'PATCH', `/api/plans/${preId}`, { state: 'later' })).status, 200);
+  await until(() => pushes.some((p) => p.op === 'upsert' && p.items?.some((item) => item.id === preId)), 'a reopened plan comes back');
+  drain();
 
   // Rows name topics by id: renaming a topic, with or without plans, pushes no plan rows.
   t.topics.update(emptyTopic.id, { title: '无规划主题改名' });

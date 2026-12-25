@@ -175,6 +175,29 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string, fixt
   `);
 }
 
+/** Reads of plans answered as the host answers them: the open ones whole, the closed ones a page at a time, last closed first. */
+const planReads = `
+  globalThis.planRead = (path, plans) => {
+    const url = new URL(path, 'http://host'), q = url.searchParams, open = (p) => p.state === 'later' || p.state === 'doing';
+    const closedAt = (p) => p.trail.findLast((s) => s.what === p.state).at, summary = (p) => ({ ...p, summary: true });
+    const places = (p) => !q.get('topic') || [p.topicId, p.at].some((id) => id === q.get('topic') || (q.get('lineage') && ui_path(q.get('topic')).includes(id)));
+    const ui_path = (id) => { const ids = []; for (let t = HL.topics.get(id); t; t = HL.topics.get(t.parentId)) ids.push(t.id); return ids; };
+    if (url.pathname === '/api/plans') return Promise.resolve(plans.filter((p) => (q.get('state') ? p.state === q.get('state') : open(p)) && places(p)));
+    if (url.pathname === '/api/plans/history') {
+      const found = plans.filter((p) => !open(p) && places(p) && (!q.get('q') || p.title.toLowerCase().includes(q.get('q')))).sort((a, b) => closedAt(b) - closedAt(a));
+      const from = q.get('before') ? found.findIndex((p) => p.id === q.get('before')) + 1 : 0, limit = Number(q.get('limit'));
+      const items = found.slice(from, from + limit);
+      return Promise.resolve({ items: items.map(summary), total: found.length, ...(from + limit < found.length ? { nextCursor: items.at(-1).id } : {}) });
+    }
+    if (url.pathname === '/api/plans/lineage') {
+      const ids = new Set(plans.flatMap((p) => p.prerequisites.length ? [p.id, ...p.prerequisites] : []));
+      return Promise.resolve(plans.filter((p) => ids.has(p.id)).map(({ trail, ...p }) => p));
+    }
+    const found = plans.find((p) => '/api/plans/' + p.id === url.pathname);
+    return found ? Promise.resolve(found) : Promise.reject(Object.assign(new Error('没有这条规划'), { status: 404 }));
+  };
+`;
+
 /** One event on the push stream, as the plugin's listeners and the page's shared resources both hear it. */
 function pluginPush(nav: ReturnType<typeof consoleNav>, name: string, data?: unknown) {
   nav.run(`HL_EVENTS.dispatch(${JSON.stringify(name)}, { data: ${JSON.stringify(data === undefined ? undefined : JSON.stringify(data))} })`);
@@ -15929,6 +15952,7 @@ test('topic mark boundaries isolate literal prefixes before @mentions, nested #t
 
 test('plans board renders 3 tabs, mutually exclusive status buckets, handler/disabled targets, defer-to-later and dispatch-none editor', async () => {
   const nav = consoleNav(true);
+  nav.run(planReads);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
   const waitUntil = Date.parse('2026-12-01T17:00:00.000Z');
@@ -16021,14 +16045,10 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
     ];
     globalThis.Event = class Event { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } };
     globalThis.__plans = plans;
+    globalThis.__push = (plan) => { plans.push(plan); PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [plan] }); };
     hlFetch = (method, path, body) => {
-      if (method === 'GET' && (path === '/api/plans?closed=true&summary=true' || path === '/api/plans?closed=true')) return Promise.resolve(plans);
-      if (method === 'GET' && path.startsWith('/api/plans/')) {
-        const id = decodeURIComponent(path.slice('/api/plans/'.length));
-        const found = plans.find((p) => p.id === id);
-        return found ? Promise.resolve(found) : Promise.reject(new Error('not found ' + id));
-      }
-      if (method === 'PATCH') { globalThis.__patches.push({ path, body }); return Promise.resolve({}); }
+      if (method === 'PATCH') { globalThis.__patches.push({ path, body }); return Promise.resolve(plans.find((p) => path.endsWith(p.id))); }
+      if (method === 'GET' && path.startsWith('/api/plans')) return planRead(path, plans);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
     const values = Object.create(null);
@@ -16090,7 +16110,7 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   assert.equal(documents.find((g: { title: string }) => g.title.endsWith('「归档」')).count, '待落实 1');
   assert.equal(documents.at(-1).title, '未关联文档');
   nav.run("A['plugin:plans/hlPlansState']({v: 'closed'});");
-  assert.deepEqual(groups().map((g: { count: string; items: string[] }) => [g.count, g.items]), [['待落实 2', ['plan_done']]]);
+  assert.deepEqual([groups(), JSON.parse(nav.run(`JSON.stringify(${model}.history.map((p) => p.id))`))], [[], ['plan_done']], 'closed plans are one list, by when they were closed');
 
   // Done quick-action button is shown on open plans, defer button only on doing plans.
   nav.run("A['plugin:plans/hlPlansState']({v: 'doing'});");
@@ -16100,7 +16120,7 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
   const laterRow = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_hold'))`));
   assert.deepEqual([laterRow.canDone, laterRow.canDefer], [true, false]);
   nav.run("A['plugin:plans/hlPlansState']({v: 'closed'});");
-  const closedRow = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_done'))`));
+  const closedRow = JSON.parse(nav.run(`JSON.stringify(${model}.history.find((r) => r.id === 'plan_done'))`));
   assert.deepEqual([closedRow.canDone, closedRow.canDefer], [false, false]);
 
   nav.run("A['plugin:plans/hlPlanDone']({ id: 'plan_wait' });");
@@ -16157,7 +16177,7 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
 
   // External condition wait groups into `st:external` ("等外部"), never `st:owner`, and editor supports clearing it.
   nav.run(`
-    __plans.push({
+    __push({
       id: 'plan_ext', title: 'Wait for PR #2453', state: 'doing', topicId: 'top_p',
       at: 'top_p', assignee: 'mem_ann', from: { message: 'chat-top_p/msg_ext' }, messageSource: { from: { kind: 'member', id: 'owner' }, excerpt: '等合入', url: 'chat-top_p/msg_ext' },
       jump: { kind: 'handoff', url: 'chat-top_p/msg_ext' }, prerequisites: [], createdBy: 'mem_ann',
@@ -16186,7 +16206,7 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
 
   // Mid-task wait on owner keeps handler as assignee, stays out of `st:owner` ("等你"), and shows "当前处理人：<负责人> · 等机主处理：<why>".
   nav.run(`
-    __plans.push({
+    __push({
       id: 'plan_mid_owner', title: '形象与物理动作首版预览', state: 'doing', topicId: 'top_p',
       at: 'top_p', assignee: 'mem_bob', handler: 'mem_bob', from: { message: 'chat-top_p/msg_mid' }, messageSource: { from: { kind: 'member', id: 'owner' }, excerpt: '做一版看看', url: 'chat-top_p/msg_mid' },
       jump: { kind: 'card', url: 'chat-top_p/msg_choice1' }, prerequisites: [], createdBy: 'mem_ann',
@@ -16206,6 +16226,7 @@ test('plans board renders 3 tabs, mutually exclusive status buckets, handler/dis
 
 test('plans row-tail quick jump separates pending acceptance cards from topic jump with composer reference prefill', async () => {
   const nav = consoleNav(true);
+  nav.run(planReads);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
   nav.run(`
@@ -16285,10 +16306,7 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
       return true;
     };
     hlFetch = (method, path) => {
-      if (method === 'GET' && path.startsWith('/api/plans?topic=top_work&state=doing')) {
-        return Promise.resolve(plans.filter((p) => p.state === 'doing'));
-      }
-      if (method === 'GET' && path.startsWith('/api/plans')) return Promise.resolve(plans);
+      if (method === 'GET' && path.startsWith('/api/plans')) return planRead(path, plans);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
     render = () => {};
@@ -16300,7 +16318,7 @@ test('plans row-tail quick jump separates pending acceptance cards from topic ju
 
   const rowOf = (tab: string, id: string) => {
     nav.run(`A['plugin:plans/hlPlansState']({ v: ${JSON.stringify(tab)} });`);
-    return JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === ${JSON.stringify(id)}))`));
+    return JSON.parse(nav.run(`JSON.stringify((({ groups, history }) => [...groups.flatMap((g) => g.items), ...history])(VM['plugin:plans/hlPlans']()).find((r) => r.id === ${JSON.stringify(id)}))`));
   };
 
   // 1. Doing + pending acceptance card -> tasks icon, direct jump, no composer prefill.
@@ -20016,8 +20034,9 @@ test('Historical Markdown links only whole internal addresses in inline code', (
   assert.match(fencedHtml, /<pre><code>`#chat-top_alpha\/msg_beta`<\/code><\/pre>/);
 });
 
-test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-expands on deep jump, and avoids spurious refetches', async () => {
+test('the board reads closed plans a page at a time, lazy-loads detail on expand/edit, finds one by its address, and avoids spurious refetches', async () => {
   const nav = consoleNav(true);
+  nav.run(planReads);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
   nav.run(`
@@ -20029,8 +20048,7 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
       { id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 1 },
       { id: 'top_b', title: '主题乙', tags: [], archivedAt: null, createdAt: 2 },
     ]);
-    const summaries = [];
-    const details = Object.create(null);
+    const plans = [];
     for (let i = 1; i <= 45; i++) {
       const id = 'plan_' + String(i).padStart(2, '0');
       const topicId = i <= 25 ? 'top_a' : 'top_b';
@@ -20040,11 +20058,7 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
         from: { message: 'chat-' + topicId + '/msg_' + i }, source: '原话 ' + i,
         jump: { kind: 'source', url: 'chat-' + topicId + '/msg_' + i }, prerequisites: [],
       };
-      summaries.push({
-        ...base, summary: true,
-        trail: [{ at: 1000 + i, by: 'mem_ann', what: 'noted' }, { at: 5000 - i, by: 'mem_ann', what: 'done' }],
-      });
-      details[id] = {
+      plans.push({
         ...base,
         description: '详细正文 #' + i,
         trail: [
@@ -20052,17 +20066,14 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
           { at: 2000 + i, by: 'mem_ann', what: 'mentioned', where: 'chat-' + topicId + '/msg_m' + i },
           { at: 5000 - i, by: 'mem_ann', what: 'done', why: '结项说明 #' + i },
         ],
-      };
+      });
     }
+    globalThis.__plans = plans;
     globalThis.__fetches = [];
     globalThis.__renders = 0;
     hlFetch = (method, path) => {
       globalThis.__fetches.push(method + ' ' + path);
-      if (method === 'GET' && path === '/api/plans?closed=true&summary=true') return Promise.resolve(summaries);
-      if (method === 'GET' && path.startsWith('/api/plans/')) {
-        const id = decodeURIComponent(path.slice('/api/plans/'.length));
-        return details[id] ? Promise.resolve(details[id]) : Promise.reject(new Error('missing ' + id));
-      }
+      if (method === 'GET' && path.startsWith('/api/plans')) return planRead(path, plans);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
     val = (id) => S.dialog?.fields?.find((f) => f.id === id)?.value ?? '';
@@ -20075,77 +20086,256 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   nav.run("go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
   await new Promise((resolve) => setTimeout(resolve, 30));
 
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const fetched = () => JSON.parse(nav.run('JSON.stringify(__fetches.splice(0))')) as string[];
+  assert.deepEqual(fetched(), ['GET /api/plans?summary=true', 'GET /api/plans/history?limit=20'], 'the open plans, and the first of the closed ones for how many there are');
   nav.run("A['plugin:plans/hlPlansState']({ v: 'closed' });");
 
   const readState = () => JSON.parse(nav.run(`JSON.stringify((() => {
     const vm = VM['plugin:plans/hlPlans']();
     return {
-      filterKey: vm.filterKey,
-      shownIds: vm.groups.flatMap((g) => g.items.map((r) => r.id)),
-      counts: vm.groups.map((g) => [g.key, g.count, g.items.length]),
+      more: vm.more, lists: [vm.list, vm.historyList],
+      shownIds: [...vm.groups.flatMap((g) => g.items), ...vm.history].map((r) => r.id),
       closedFilterCount: vm.filters.find((f) => f.v === 'closed')?.count,
     };
   })())`));
+  const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => 'plan_' + String(from + i).padStart(2, '0'));
 
-  // The model hands the whole grouped list to the shared list component, which pages it (20 rows, load-more tail, reset on filterKey).
+  // The tab counts all of them; the list goes on below as pages are read.
   const page1 = readState();
-  assert.equal(page1.shownIds.length, 45);
-  assert.equal(page1.closedFilterCount, 45);
-  assert.deepEqual(page1.counts, [['st:done', 45, 45]]);
-  nav.run("CHANGES['plugin:plans/hlPlansGroupBy']({ target: { value: 'topic' } });");
-  assert.deepEqual(readState().counts, [['top_a', 25, 25], ['top_b', 20, 20]]);
-  const plansPdl = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
-  const plansList = JSON.stringify(plansPdl);
-  assert.match(plansList, /"id":"hl-plans"[^}]*"pagination":\{"resetOn":"\$\.filterKey"\}/);
-  assert.doesNotMatch(plansList, /hlPlansMore|showMore|hasMore/);
-
-  // Switching filter changes the reset key; deep jump to a closed plan switches straight to the 'closed' tab (never 'all').
-  nav.run("A['plugin:plans/hlPlansState']({ v: 'doing' });");
-  assert.notEqual(readState().filterKey, page1.filterKey);
+  assert.deepEqual([page1.lists, page1.closedFilterCount], [[false, true], 45]);
+  assert.deepEqual(page1.shownIds, ids(1, 20), 'last closed first');
+  assert.deepEqual(page1.more, { is: true, busy: false, remaining: 25 });
+  nav.run("A['plugin:plans/hlPlansMore'](); A['plugin:plans/hlPlansMore']();");
+  await settle();
+  assert.deepEqual(fetched(), ['GET /api/plans/history?limit=20&before=plan_20'], 'asked twice, a page is read once');
+  assert.deepEqual(readState().shownIds, ids(1, 40));
+  nav.run("A['plugin:plans/hlPlansMore']();");
+  await settle();
+  assert.deepEqual([readState().shownIds, readState().more.is], [ids(1, 45), false]);
 
   // Switching chat topic while fresh triggers ZERO extra GET /api/plans requests.
-  nav.run("__fetches.length = 0; go('chat-top_b'); HL.topic = HL.topics.get('top_b'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'topic switch on fresh snapshot must not refetch /api/plans');
+  fetched();
+  nav.run("A['plugin:plans/hlPlansState']({ v: 'doing' }); go('chat-top_b'); HL.topic = HL.topics.get('top_b'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
+  await settle();
+  assert.deepEqual(fetched(), [], 'topic switch on fresh snapshot must not refetch /api/plans');
 
-  // Plain topic.updated is ignored by plans view (no refetch); plans pushes update renamed rows in place with zero fetches.
+  // Plain topic.updated is ignored by plans view (no refetch).
   assert.equal(nav.run("Boolean(PLUG_INDEX.get('plans').ui.events['topic.updated'])"), false, 'plans no longer refetches on topic.updated');
   assert.equal(nav.run("Boolean(PLUG_INDEX.get('plans').ui.events['plans.changed'])"), false, 'plans no longer listens to legacy plans.changed');
   assert.equal(nav.run("Boolean(PLUG_INDEX.get('plans').ui.events['plans.progress'])"), false, 'plans no longer listens to legacy plans.progress');
 
-  // Deep-jumping to plan #43 opens its row (the shared list always draws its open row) and lazy-loads only its detail.
-  nav.run("PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_43' });");
-  const afterJump = readState();
-  assert.equal(afterJump.shownIds.includes('plan_43'), true);
+  // The server answers a search over all of them, once the typing pauses; the pages read under it are its own.
+  nav.run("A['plugin:plans/hlPlansState']({ v: 'closed' }); labelSearchValue('plans', { defaultScope: false }).q = '规划 #4'; VM['plugin:plans/hlPlans']();");
+  assert.equal(readState().closedFilterCount, null, 'how many match is not known yet');
+  assert.deepEqual(readState().shownIds, ['plan_04', ...ids(40, 45)], 'what is at hand is narrowed at once');
+  nav.run("A['plugin:plans/hlPlansMore']();");
+  assert.deepEqual([readState().more.is, fetched()], [false, []], 'the next page of one filter is not read under another');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(fetched(), ['GET /api/plans/history?limit=20&q=' + new URLSearchParams({ q: '规划 #4' }).toString().slice(2)]);
+  assert.deepEqual([readState().closedFilterCount, readState().shownIds], [7, ['plan_04', ...ids(40, 45)]]);
+  nav.run("labelSearchValue('plans', { defaultScope: false }).q = ''; VM['plugin:plans/hlPlans']();");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual([fetched(), readState().shownIds], [['GET /api/plans/history?limit=20'], [...ids(1, 20)]]);
+
+  // Deep-jumping to a plan the pages do not hold reads that plan alone and once, and opens its row on top of them.
+  nav.run("for (const i of [1, 2]) PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_43' });");
+  await settle();
+  assert.deepEqual(fetched(), ['GET /api/plans/plan_43']);
+  assert.deepEqual(readState().shownIds, ['plan_43', ...ids(1, 20)]);
   assert.equal(nav.run("S.folds['row:hl-plans']"), 'plan_43', 'deep jump opens the row the list reveals');
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_43']);
-  const expandedRow = JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === 'plan_43'))`));
-  assert.equal(expandedRow.hasMentions, true, 'lazy-loaded full detail populates mentions on expanded row');
-  nav.run("__fetches.length = 0; go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans';");
+  const expandedRow = JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().history.find((r) => r.id === 'plan_43'))`));
+  assert.equal(expandedRow.hasMentions, true, 'the detail it was found by fills the expanded row');
+  nav.run("A['plugin:plans/hlPlansMore']();");
+  await settle();
+  nav.run("A['plugin:plans/hlPlansMore']();");
+  await settle();
+  assert.deepEqual(readState().shownIds, ['plan_43', ...ids(1, 42), 'plan_44', 'plan_45'], 'it stays where it was opened, once, when its page is read');
+  fetched();
+  nav.run("labelSearchValue('plans', { defaultScope: false }).q = '规划 #1'; VM['plugin:plans/hlPlans']();");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  nav.run("PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_30' });");
+  await settle();
   readState();
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), []);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual([nav.run("labelSearchValue('plans').q"), readState().shownIds], ['', ['plan_30', ...ids(1, 20)]], 'a search that hides it is cleared, and it is still there');
+  fetched();
+  nav.run("globalThis.__toasts = []; toast = (text) => { __toasts.push(text); }; PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_none' });");
+  await settle();
+  assert.deepEqual(fetched(), ['GET /api/plans/plan_none']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__toasts)')), ['找不到这一条规划']);
+  assert.equal(nav.run("S.folds['row:hl-plans']"), 'plan_30', 'an address of no plan changes nothing');
+
+  // Nothing is pushed for a closed plan, so its detail is read each time its row is opened, and kept while it stays open.
+  nav.run("S.folds['row:hl-plans'] = 'plan_02';");
+  readState();
+  await settle();
+  readState();
+  assert.deepEqual(fetched(), ['GET /api/plans/plan_02']);
+  nav.run("S.folds['row:hl-plans'] = null;");
+  readState();
+  nav.run("__plans[1].trail.splice(2, 0, { at: 2100, by: 'mem_ann', what: 'mentioned' }); S.folds['row:hl-plans'] = 'plan_02';");
+  readState();
+  await settle();
+  assert.deepEqual(fetched(), ['GET /api/plans/plan_02']);
+  assert.equal(JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().history.find((r) => r.id === 'plan_02').mentions.length)`)), 2);
 
   // Opening edit on an unexpanded summary row lazy-loads GET /api/plans/:id and populates full description.
-  nav.run("__fetches.length = 0;");
-  await nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_02' })");
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_02']);
-  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'plan-description')?.value"), '详细正文 #2');
+  await nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_03' })");
+  assert.deepEqual(fetched(), ['GET /api/plans/plan_03']);
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'plan-description')?.value"), '详细正文 #3');
 
-  // A pushed upsert updates the row in place with ZERO /api/plans refetches.
-  nav.run(`__fetches.length = 0; PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{
-    id: 'plan_43', title: '规划项 #43（已更名）', state: 'done', topicId: 'top_b',
-    from: { message: 'chat-top_b/msg_43' }, messageSource: { from: { kind: 'member', id: 'mem_ann' }, excerpt: '出处 #43', url: 'chat-top_b/msg_43' }, jump: { kind: 'receipt', url: 'chat-top_b/msg_43' },
-    prerequisites: [], summary: true, trail: [{ at: 1043, by: 'mem_ann', what: 'noted' }, { at: 2043, by: 'mem_ann', what: 'done', why: '完成 #43' }],
-  }] });`);
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'plans push updates board in place without refetching /api/plans');
-  assert.equal(nav.run("VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === 'plan_43')?.title"), '规划项 #43（已更名）');
+  // A plan closed elsewhere leaves the open ones: the closed ones are read again, as many as were there.
+  nav.run("A['plugin:plans/hlPlansMore']();");
+  await settle();
+  fetched();
+  nav.run(`__plans.push({ ...__plans[0], id: 'plan_new', title: '刚结项', trail: [{ at: 1, by: 'mem_ann', what: 'noted' }, { at: 9000, by: 'mem_ann', what: 'done' }] });
+    PLUG_INDEX.get('plans').ui.events.plans({ op: 'remove', ids: ['plan_new'] });`);
+  await settle();
+  assert.deepEqual(fetched(), ['GET /api/plans/history?limit=40']);
+  assert.deepEqual([readState().shownIds.slice(0, 2), readState().shownIds.length, readState().closedFilterCount, readState().more.remaining], [['plan_30', 'plan_new'], 40, 46, 6]);
+
+  // One opened again comes with a push and is among the open ones only.
+  nav.run("Object.assign(__plans[4], { state: 'later' }); PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [__plans[4]] });");
+  assert.equal(readState().shownIds.includes('plan_05'), false);
+  await settle();
+  assert.equal(readState().closedFilterCount, 45);
+  nav.run("A['plugin:plans/hlPlansState']({ v: 'later' });");
+  assert.deepEqual([readState().shownIds, readState().lists], [['plan_05'], [true, false]]);
+});
+
+test('closed plans follow what happens to them elsewhere: one reopened from any page, and one opened by its address', async () => {
+  const nav = consoleNav(true);
+  nav.run(planReads);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', enabled: true, canReceive: true, adapter: 'echo' }];
+    fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 1 }]);
+    globalThis.__plans = Array.from({ length: 30 }, (_, i) => ({ id: 'plan_' + (i + 1), title: '旧标题 ' + (i + 1), state: 'done', topicId: 'top_a', from: {},
+      jump: { kind: 'home', url: 'chat-top_a' }, prerequisites: [], trail: [{ at: 1, by: 'mem_ann', what: 'noted' }, { at: 5000 - i, by: 'mem_ann', what: 'done' }] }));
+    globalThis.__fetches = [];
+    globalThis.__failing = '';
+    hlFetch = (method, path) => { __fetches.push(path); return __failing && path.startsWith(__failing) ? Promise.reject(new Error('down')) : planRead(path, __plans); };
+    globalThis.__errors = 0;
+    render = () => {};
+    hlFail = () => { __errors++; };
+    /* As another page or a member changes a plan: what the host has, then what it pushes. */
+    globalThis.__set = (id, fields, step) => {
+      const plan = __plans.find((p) => p.id === id), was = plan.state;
+      Object.assign(plan, fields);
+      if (step) plan.trail = [...plan.trail, { by: 'mem_ann', ...step }];
+      const open = plan.state !== 'done';
+      if (open || was !== 'done') PLUG_INDEX.get('plans').ui.events.plans(open ? { op: 'upsert', items: [{ ...plan, summary: true }] } : { op: 'remove', ids: [id] });
+    };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const fetched = () => JSON.parse(nav.run('JSON.stringify(__fetches.splice(0))')) as string[];
+  const board = () => JSON.parse(nav.run(`JSON.stringify((() => {
+    const vm = VM['plugin:plans/hlPlans']();
+    return { closed: vm.filters.find((f) => f.v === 'closed').count, rows: vm.history.map((r) => [r.id, r.title]) };
+  })())`)) as { closed: number; rows: [string, string][] };
+  nav.run("go('plans'); VM['plugin:plans/hlPlans'](); A['plugin:plans/hlPlansState']({ v: 'closed' });");
+  await settle();
+  assert.deepEqual([board().closed, board().rows.length], [30, 20]);
+
+  // Reopened, or started again right away, though its page was never read: there is one fewer closed.
+  nav.run("__set('plan_28', { state: 'later' }, { at: 6000, what: 'reopened' });");
+  await settle();
+  nav.run("__set('plan_27', { state: 'doing' }, { at: 6100, what: 'started' });");
+  await settle();
+  assert.equal(board().closed, 28);
+  fetched();
+  nav.run("__set('plan_27', { title: '还在做' });");
+  await settle();
+  assert.deepEqual(fetched(), [], 'a change to an open plan reads nothing');
+
+  // One opened by its address is what the host has now, not what it was when it was opened.
+  nav.run("PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_29' });");
+  await settle();
+  assert.deepEqual(board().rows[0], ['plan_29', '旧标题 29']);
+  nav.run("__set('plan_29', { state: 'later' }, { at: 7000, what: 'reopened' });");
+  assert.equal(board().rows.some(([id]) => id === 'plan_29'), false);
+  nav.run("__set('plan_29', { state: 'done', title: '新标题 29' }, { at: 9000, what: 'done' });");
+  await settle();
+  assert.deepEqual(board().rows.filter(([id]) => id === 'plan_29'), [['plan_29', '新标题 29']]);
+
+  // While nothing was heard, as with the connection down, it may have changed as well: read by its id when no page holds it.
+  nav.run("PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_30' });");
+  await settle();
+  nav.run("__plans.find((p) => p.id === 'plan_30').title = '断线时改的'; __fetches.length = 0; PLUG_INDEX.get('plans').ui.events['push.connected']();");
+  await settle();
+  assert.deepEqual([fetched().filter((path) => path.startsWith('/api/plans/plan_')), board().rows[0]], [['/api/plans/plan_30'], ['plan_30', '断线时改的']]);
+  nav.run("__plans.splice(__plans.findIndex((p) => p.id === 'plan_30'), 1); PLUG_INDEX.get('plans').ui.events['push.connected']();");
+  await settle();
+  assert.equal(board().rows.some(([id]) => id === 'plan_30'), false, 'one that is gone leaves the list');
+
+  // A read of the graph that failed is tried once, and again when the graph is next opened.
+  nav.run("__failing = '/api/plans/lineage'; __errors = 0; __fetches.length = 0; A['plugin:plans/hlPlansToggleView']();");
+  for (let i = 0; i < 3; i++) { board(); await settle(); }
+  assert.deepEqual([fetched(), nav.run('__errors')], [['/api/plans/lineage'], 1]);
+  nav.run("__failing = ''; A['plugin:plans/hlPlansToggleView'](); A['plugin:plans/hlPlansToggleView']();");
+  board();
+  await settle();
+  assert.deepEqual(fetched(), ['/api/plans/lineage']);
+});
+
+test('the lineage graph links closed plans the board does not hold, and rows name the plans they mention', async () => {
+  const nav = consoleNav(true);
+  nav.run(planReads);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'mem_ann', name: 'Ann', handle: 'ann', enabled: true, canReceive: true, adapter: 'echo' }];
+    fixtureTopics([{ id: 'top_a', title: '主题甲', tags: [], archivedAt: null, createdAt: 1 }]);
+    const plan = (id, state, extra) => ({ id, title: '标题 ' + id, state, topicId: 'top_a', from: {}, jump: { kind: 'home', url: 'chat-top_a' }, prerequisites: [],
+      trail: [{ at: 1000, by: 'mem_ann', what: 'noted' }, ...(state === 'done' ? [{ at: 2000, by: 'mem_ann', what: 'done' }] : [])], ...extra });
+    globalThis.__plans = [
+      plan('plan_root', 'done'), plan('plan_mid', 'done', { prerequisites: ['plan_root'] }),
+      plan('plan_next', 'later', { prerequisites: ['plan_mid', 'plan_gone'], dependencies: '#plans/plan_mid #plans/plan_gone',
+        linked: [{ id: 'plan_mid', title: '标题 plan_mid', state: 'done' }] }),
+      plan('plan_alone', 'later'),
+    ];
+    globalThis.__fetches = [];
+    hlFetch = (method, path) => { __fetches.push(path); return planRead(path, __plans); };
+    render = () => {};
+    hlFail = (err) => { throw err; };
+  `);
+  mountConsolePlugin(nav, 'plans');
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const model = () => JSON.parse(nav.run("JSON.stringify(VM['plugin:plans/hlPlans']())"));
+  nav.run("go('plans'); VM['plugin:plans/hlPlans']();");
+  await settle();
+
+  // The row carries what its prerequisites are called; one that is gone is said to be.
+  nav.run("S.folds['row:hl-plans'] = 'plan_next';");
+  const [facts] = model().groups.flatMap((g: { items: { id: string; facts: unknown[] }[] }) => g.items).find((r: { id: string }) => r.id === 'plan_next').facts;
+  assert.match(JSON.stringify(facts), /标题 plan_mid.*做完.*plan_gone · 规划不可用/);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches.splice(0))')), ['/api/plans?summary=true', '/api/plans/history?limit=20'], 'naming them reads nothing more');
+
+  nav.run("A['plugin:plans/hlPlansToggleView']();");
+  assert.equal(model().graph.empty, '正在读取规划…');
+  await settle();
+  const graph = model().graph;
+  assert.deepEqual(graph.nodes.map((n: { id: string; on: boolean }) => [n.id, n.on]).toSorted(), [['plan_mid', false], ['plan_next', true], ['plan_root', false]]);
+  assert.equal(graph.edges.length, 2);
+  nav.run("PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{ ...__plans[2], title: '改名' }] });");
+  assert.equal(model().graph.nodes.find((n: { id: string }) => n.id === 'plan_next').text, '改名', 'an open one is as the board has it');
+  await settle();
+  model();
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['/api/plans/lineage', '/api/plans/lineage'], 'a change is followed while the graph is shown');
 });
 
 test('ws.plans and overview merge incremental plans pushes in place, preserve untouched full caches, replay in-flight pushes, and reread on reconnect', async () => {
   const nav = consoleNav(true);
+  nav.run(planReads);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/tabs.js');
   nav.run(`
@@ -20174,12 +20364,10 @@ test('ws.plans and overview merge incremental plans pushes in place, preserve un
     globalThis.__holdBoard = null;
     hlFetch = (method, path) => {
       globalThis.__fetches.push(method + ' ' + path);
-      if (method === 'GET' && path === '/api/plans?closed=true&summary=true') {
-        if (globalThis.__holdBoard) return new Promise((resolve) => { globalThis.__holdBoard = () => resolve([...globalThis.__openList, closedPlan]); });
-        return Promise.resolve([...globalThis.__openList, closedPlan]);
+      if (method === 'GET' && path === '/api/plans?summary=true' && globalThis.__holdBoard) {
+        return new Promise((resolve) => { globalThis.__holdBoard = () => resolve([...globalThis.__openList]); });
       }
-      if (method === 'GET' && path === '/api/plans?topic=top_a&state=doing') return Promise.resolve([...globalThis.__openList]);
-      if (method === 'GET' && path === '/api/plans/plan_closed') return Promise.resolve(closedFull);
+      if (method === 'GET' && path.startsWith('/api/plans')) return planRead(path, [...globalThis.__openList, closedFull]);
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
     render = () => {};
@@ -20188,10 +20376,10 @@ test('ws.plans and overview merge incremental plans pushes in place, preserve un
   mountConsolePlugin(nav, 'plans');
   nav.run("go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
   await new Promise((r) => setTimeout(r, 30));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?summary=true', 'GET /api/plans/history?limit=20']);
 
   // Expand closed plan so its full detail is cached.
-  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); S.folds['row:hl-plans'] = 'plan_closed'; VM['plugin:plans/hlPlans']().groups[0].items[0];");
+  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); S.folds['row:hl-plans'] = 'plan_closed'; VM['plugin:plans/hlPlans']().history[0];");
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_closed']);
 
@@ -20212,7 +20400,7 @@ test('ws.plans and overview merge incremental plans pushes in place, preserve un
   assert.equal(afterUpsert.doingRunning, true, 'open plan live signal updated in place from upsert');
 
   // Re-reading expanded closed plan does NOT re-fetch GET /api/plans/plan_closed after unrelated plan upsert.
-  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); VM['plugin:plans/hlPlans']().groups[0].items[0];");
+  nav.run("__fetches.length = 0; A['plugin:plans/hlPlansState']({ v: 'closed' }); VM['plugin:plans/hlPlans']().history[0];");
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'untouched expanded closed plan stays cached');
 
@@ -20229,12 +20417,13 @@ test('ws.plans and overview merge incremental plans pushes in place, preserve un
   assert.equal(nav.run("VM['plugin:plans/hlPlansOverview']().visible"), false, 'removed plan leaves overview');
   nav.run("S.panel = 'plans'; A['plugin:plans/hlPlansState']({ v: 'doing' });");
   assert.equal(nav.run("VM['plugin:plans/hlPlans']().groups.length"), 0, 'removed plan leaves board');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'plans remove triggers zero GET requests');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/history?limit=20'], 'a plan that left may have been closed: only those are read again');
 
   // Reconnect triggers a single fresh board read and replays any push that arrived while the read was in flight.
   nav.run("__fetches.length = 0; __holdBoard = true; PLUG_INDEX.get('plans').ui.events['push.connected']();");
   await new Promise((r) => setTimeout(r, 30));
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')).toSorted(), ['GET /api/plans/history?limit=20', 'GET /api/plans?summary=true']);
   nav.run("PLUG_INDEX.get('plans').ui.events.plans({ op: 'upsert', items: [{ ...__openState, title: '在途重放标题' }] }); __holdBoard();");
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(nav.run("VM['plugin:plans/hlPlans']().groups[0]?.items[0]?.title"), '在途重放标题', 'in-flight push replayed over reconnect snapshot');

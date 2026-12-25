@@ -1,7 +1,7 @@
 import type { Plan } from './index.ts';
-import { planRefs, withPrerequisites } from './console/view.mjs';
+import { planMentions, planRefs, withPrerequisites } from './console/view.mjs';
 
-export { planRefs, withPrerequisites };
+export { planMentions, planRefs, withPrerequisites };
 
 /** Follow direct prerequisites until the edited plan would be reached again. */
 export function prerequisitePath(plans: ReadonlyMap<string, Plan>, from: string, to: string): string[] | undefined {

@@ -315,7 +315,7 @@ test('the public SDK operations describe their actual successful JSON responses'
     'topics.remove', 'topics.about', 'topics.caps', 'topics.cap_set', 'topics.ref_add',
     'topics.ref_update', 'topics.ref_remove', 'topics.summary_set', 'topics.log', 'topics.undo',
     'channel.messages', 'channel.send', 'channel.state', 'members.list', 'members.get', 'members.owner', 'host.status',
-    'plans.note', 'plans.list', 'plans.get', 'plans.set', 'plans.start',
+    'plans.note', 'plans.list', 'plans.history', 'plans.get', 'plans.set', 'plans.start',
   ].sort();
   type Operation = {
     operationId: string;
@@ -413,9 +413,10 @@ test('the public SDK operations describe their actual successful JSON responses'
   const plan = await call<{ id: string }>('plans.note', topic + '/plans', { title: 'Try a client', message: followup.message.id });
   await call('plans.get', '/api/plans/' + plan.id);
   await call('plans.list');
-  await call('plans.list', '/api/plans?closed=true&summary=true');
+  await call('plans.list', `/api/plans?topic=${here.id}&closed=true&summary=true`);
   await call('plans.start', `/api/plans/${plan.id}/start`, { topic: child.id, member: ann.id });
   await call('plans.set', `/api/plans/${plan.id}`, { state: 'done', pinned: true, why: 'Verified' });
+  await call('plans.history', '/api/plans/history');
   assert.deepEqual([...checked].sort(), expected);
   await t.close();
 });
