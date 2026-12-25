@@ -332,21 +332,37 @@ export default function hostApiPlugin(home: Home): Plugin {
           if (!title?.trim() || !options.length) throw new ArgsError('提请方案需要标题（title）和选项（options）');
           const requester = { ...caller, why, ...(replyTo !== undefined ? { replyTo } : {}) };
           const body = reason(requester);
+          if (!options.some((option) => option.steps.length)) throw new ArgsError('至少一个选项需要有操作');
+          if (!ctx.when('cards')) throw new ArgsError('请先启用卡片插件');
+          const declaredOps = entry.ops(caller.topicId).ops;
+          for (const { steps } of options) {
+            for (const step of steps) {
+              const found = declaredOps.find((one) => one.name === step.name);
+              if (found?.agent && found.signers) throw new ArgsError(`${step.name} 指定了签名人，请单独提请`);
+            }
+          }
+          const resolvedOptions: { id: string; label: string; detail?: string; open?: string; steps: typeof options[number]['steps']; finishers: (() => PreparedOp)[] }[] = [];
+          for (const [index, { label, detail, steps, open }] of options.entries()) {
+            const id = String(index + 1);
+            const finishers: (() => PreparedOp)[] = [];
+            for (const step of steps) {
+              finishers.push(await entry.resolve(step.name, step.args, requester, { fill: step.fill }));
+            }
+            resolvedOptions.push({ id, label, detail, open, steps, finishers });
+          }
+          const cards = ctx.when('cards');
+          if (!cards) throw new ArgsError('请先启用卡片插件');
           const stepsByOption: Record<string, Step[]> = {};
           const items: Omit<CardItem, 'id' | 'result'>[] = [];
-          const offered = options.map(({ label, detail, steps, open }, index) => {
-            const id = String(index + 1);
-            stepsByOption[id] = steps.map(({ name: op, args, fill }) => {
-              const prepared = entry.prepare(op, args, requester, { fill });
-              if (prepared.op.signers) throw new ArgsError(`${op} 指定了签名人，请单独提请`);
+          const offered = resolvedOptions.map(({ id, label, detail, open, steps, finishers }) => {
+            stepsByOption[id] = finishers.map((finish, stepIndex) => {
+              const prepared = finish();
+              if (prepared.op.signers) throw new ArgsError(`${steps[stepIndex]!.name} 指定了签名人，请单独提请`);
               items.push({ ...approvalItem(prepared, requester), option: id });
               return approvalStep(prepared);
             });
             return { id, label, detail, open: steps.length ? open : undefined };
           });
-          if (!items.length) throw new ArgsError('至少一个选项需要有操作');
-          const cards = ctx.when('cards');
-          if (!cards) throw new ArgsError('请先启用卡片插件');
           const message = cards.send({
             topicId: caller.topicId, from: sender,
             card: { kind: 'approval', title, by: caller.member.id, body, options: offered, items, data: { options: stepsByOption } },
@@ -362,7 +378,7 @@ export default function hostApiPlugin(home: Home): Plugin {
           // else (not for members, cannot be done now) is said by whoever refused.
           const op = entry.ops(caller.topicId).ops.find((one) => one.name === name);
           const original = operationErrorCause(error);
-          if (!op && !(original instanceof HttpError && original.status === 403)) find(name, caller.topicId);
+          if (!op && original instanceof HttpError && original.status === 404) find(name, caller.topicId);
           if (op && original instanceof ArgsError) {
             const diagnosed = new Error(`${operationErrorText(original)}\n${describe(op)}`);
             throw error instanceof OperationReceiptError ? new OperationReceiptError(diagnosed, error.suffix) : diagnosed;
