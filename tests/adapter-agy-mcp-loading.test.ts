@@ -412,6 +412,41 @@ test('withAgyMcpLoading bypasses non-agy custom commands (e.g. fake-acp test har
   assert.deepEqual(seen!.mcpServers, inputServers);
 });
 
+test('withAgyMcpLoading reports cached pending servers after the bounded readiness wait', async (t) => {
+  const dir = makeDir(t);
+  const realGemini = join(dir, 'account', '.gemini');
+  const cache = join(realGemini, 'antigravity-cli', 'mcp');
+  writeCachedTool(cache, 'stalled', 'old_tool', 'cached', Math.floor(Date.now() / 1000) - 120);
+  const temps = fakeTempFactory(join(dir, 'temps'));
+  let timeout: { pending: readonly string[]; cachedPending: readonly string[] } | undefined;
+  const wrapped = withAgyMcpLoading({
+    title: 'Gemini',
+    applies: { tools: 'restart', prompt: 'new-session', model: 'restart', options: 'restart' },
+    open: () => ({
+      pid: 101,
+      async start() { return 'sess_stalled'; },
+      send() {},
+      async interrupt() {},
+      answer() {},
+      async stop() {},
+    }),
+  }, temps.create, { readyTimeoutMs: 25, readyPollMs: 5, onReadyTimeout: (details) => { timeout = details; } });
+  const inst = wrapped.open({
+    topicId: 'top_stalled',
+    member: { id: 'mem_1', kind: 'agent', name: 'Pollux', handle: 'pollux', adapter: 'agy', enabled: true, options: {} },
+    emit() {},
+    log() {},
+  });
+  await inst.start({
+    cwd: dir,
+    opening: true,
+    options: {},
+    env: { GEMINI_HOME: realGemini },
+    mcpServers: [{ name: 'stalled', url: 'http://127.0.0.1:1/mcp/stalled' }],
+  });
+  assert.deepEqual(timeout, { pending: ['stalled'], cachedPending: ['stalled'] });
+});
+
 test('auditEagerBudget sums actual cached UTF-8 bytes across ACP and config eager tools', (t) => {
   const dir = makeDir(t);
   const cache = join(dir, 'mcp');

@@ -126,6 +126,7 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
     open(ctx: sdk.InstanceContext) {
       return openAgyWithMcpRecovery(ctx, () => {
         let privateLog: string | undefined;
+        let cachedMcpReadyFailure: string | undefined;
         const attempt = acpAdapter(sdk, {
           ...client,
           prepare({ command, cwd }) {
@@ -153,8 +154,25 @@ export const agyAdapterPlugin = (home: Home, ext?: ExternalPluginContext): Plugi
           },
         });
         return {
-          instance: withAgyMcpLoading(attempt, home.storage.temporary).open(ctx),
-          startupFailure: (input) => privateLog && agyStartupFailure(privateLog, { checkExperiments: input.mcpServers.length > 0 }),
+          instance: withAgyMcpLoading(attempt, home.storage.temporary, {
+            onReadyTimeout: ({ pending, cachedPending }) => {
+              cachedMcpReadyFailure = cachedPending.length
+                ? `agy MCP 握手未在首条提示前完成：${cachedPending.join(', ')}`
+                : undefined;
+              if (cachedPending.length) {
+                ctx.log(
+                  `agy MCP startup retry candidate: topic=${ctx.topicId}; pending=${pending.join(', ')}; `
+                  + `cached=${cachedPending.join(', ')}; acpLog=${privateLog ?? '(unavailable)'}`,
+                );
+              }
+            },
+          }).open(ctx),
+          startupFailure: (input) => {
+            const mcp = cachedMcpReadyFailure;
+            cachedMcpReadyFailure = undefined;
+            const terminal = privateLog && agyStartupFailure(privateLog, { checkExperiments: input.mcpServers.length > 0 });
+            return terminal ?? mcp;
+          },
         };
       });
     },
