@@ -42,6 +42,9 @@ const KIMI_ABOUT = '通过 kimi acp 接 Kimi。实测：它在回合进行中不
 const kimiClient: AcpClient = {
   id: 'kimi', title: 'Kimi', command: KIMI_COMMAND, args: ['acp'], skillsDir: '.kimi-code/skills',
   textBeforeTools: 'progress',
+  // Measured (2.10.2): a call is first reported as pending, titled with the tool's name, or `tool` while that is not known;
+  // the next report turns the title into a sentence.
+  toolCall: ({ title, status }) => status === 'pending' && title && title !== 'tool' && !/\s/.test(title) ? { name: title } : undefined,
   quotaAccountEnv: ['KIMI_CODE_HOME', 'HOME', 'USERPROFILE', 'KIMI_API_KEY', 'MOONSHOT_API_KEY',
     'KIMI_MODEL_API_KEY', 'KIMI_MODEL_NAME', 'KIMI_MODEL_PROVIDER_TYPE', 'KIMI_MODEL_BASE_URL'],
   quotaOptionsKey: kimiQuotaOptionsKey,
