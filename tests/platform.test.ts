@@ -413,7 +413,7 @@ test('canonicalPath resolves lexical segments and uses the deepest existing phys
       assert.equal(canonicalPath(join(link, '..', 'link', 'new.txt')), join(realpathSync.native(real), 'new.txt'));
       const literalBackslashes = join(root, 'a\\ b.txt');
       writeFileSync(literalBackslashes, 'literal');
-      assert.equal(canonicalPath(literalBackslashes), literalBackslashes);
+      assert.equal(canonicalPath(literalBackslashes), join(realpathSync.native(root), 'a\\ b.txt'));
     } else {
       assert.equal(canonicalPath(join(root, '.', 'real', '..', 'new.txt')), join(root, 'new.txt'));
     }
