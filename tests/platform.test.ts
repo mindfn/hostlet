@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  comparablePath, createFileLock, interactiveShell, isNativeFileName, isProcessAlive, listBrowsers, openBrowser,
+  canonicalPath, comparablePath, createFileLock, interactiveShell, isNativeFileName, isProcessAlive, listBrowsers, openBrowser,
   pickDirectory, pickFiles, quoteWindowsCommandArg, removePath, removePathSync, renamePath, renamePathSync,
-  replaceFile, resolveCommand, revealCommand, runCommand,
+  replaceFile, resolveCommand, revealCommand, runCommand, runCommandSync,
 } from '#platform';
 import { commandShim, npmShim } from './fixtures/command-shim.ts';
 
@@ -56,6 +56,13 @@ test('runCommand runs a command found on PATH, a Windows .cmd shim included, and
   const pid = Number(readFileSync(pidFile, 'utf8'));
   for (let left = 100; isProcessAlive(pid) && left; left--) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(isProcessAlive(pid), false, 'a timeout ends what the shim started too');
+});
+
+test('runCommandSync uses the same platform command boundary for short checks', () => {
+  const result = runCommandSync(process.execPath, ['-e', 'process.stdout.write(process.cwd())'], {
+    cwd: process.cwd(), env: process.env, timeout: 5_000,
+  });
+  assert.equal(result.stdout, process.cwd());
 });
 
 test('resolveCommand starts what a Windows launcher runs, so an argument arrives as written', (t) => {
@@ -392,6 +399,27 @@ test('comparablePath gives every spelling of one path the same form on each OS',
     assert.equal(posix('/My\\ Data//Plans.json'), '/My Data/Plans.json');
     assert.equal(posix('/c/data'), '/c/data');
     assert.equal(posix('../top_a/plans.json'), '../top_a/plans.json');
+  }
+});
+
+test('canonicalPath resolves lexical segments and uses the deepest existing physical ancestor', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hostlet-canonical-path-'));
+  try {
+    const real = join(root, 'real');
+    mkdirSync(real);
+    const link = join(root, 'link');
+    if (process.platform !== 'win32') {
+      symlinkSync(real, link, 'dir');
+      assert.equal(canonicalPath(join(link, '..', 'link', 'new.txt')), join(realpathSync.native(real), 'new.txt'));
+      const literalBackslashes = join(root, 'a\\ b.txt');
+      writeFileSync(literalBackslashes, 'literal');
+      assert.equal(canonicalPath(literalBackslashes), join(realpathSync.native(root), 'a\\ b.txt'));
+    } else {
+      assert.equal(canonicalPath(join(root, '.', 'real', '..', 'new.txt')), join(realpathSync.native(root), 'new.txt'));
+    }
+    assert.equal(canonicalPath('C:\\Topic\\..\\Topic\\File', { platform: 'win32', base: 'D:\\work' }), 'C:\\Topic\\File');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

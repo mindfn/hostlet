@@ -1,4 +1,5 @@
-import { win32 } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { posix, win32 } from 'node:path';
 
 export function isNativeFileName(name: string, { rejectDeviceNames = false, platform = process.platform } = {}): boolean {
   if (/[/\0]/.test(name)) return false;
@@ -8,6 +9,36 @@ export function isNativeFileName(name: string, { rejectDeviceNames = false, plat
 }
 
 const trimTrailingSlash = (path: string) => path === '/' || /^[a-z]:\/$/.test(path) ? path : path.replace(/\/+$/, '');
+
+export interface CanonicalPathOptions {
+  base?: string;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Make a path safe for comparisons and process-local lock keys. Existing junctions and symlinks are followed
+ * through the deepest existing ancestor, while a not-yet-created tail stays attached. This is a lexical,
+ * process-local canonical form, not a cross-process locking primitive.
+ */
+export function canonicalPath(path: string, { base = process.cwd(), platform = process.platform }: CanonicalPathOptions = {}): string {
+  const pathApi = platform === 'win32' ? win32 : posix;
+  const absolute = pathApi.resolve(base, path);
+  if (platform !== process.platform) return pathApi.normalize(absolute);
+  let existing = absolute;
+  const tail: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = pathApi.dirname(existing);
+    if (parent === existing) return pathApi.normalize(absolute);
+    tail.unshift(pathApi.basename(existing));
+    existing = parent;
+  }
+  try {
+    const physical = realpathSync.native(existing);
+    return pathApi.normalize(tail.length ? pathApi.join(physical, ...tail) : physical);
+  } catch {
+    return pathApi.normalize(absolute);
+  }
+}
 
 /**
  * A path as a command line writes it, in the one spelling that lets two be compared: `/` separators, none repeated and

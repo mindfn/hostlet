@@ -1,6 +1,4 @@
-import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { promisify } from 'node:util';
 import type { ApiKey, ConfigField } from 'hostlet/sdk';
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -78,12 +76,12 @@ export function contextWindowOption(editable: boolean, inherited?: number): Conf
   };
 }
 
-const runCatalog = promisify(execFile);
+type RunCommand = typeof import('hostlet/sdk').runCommand;
 
 /** Read a client's catalog without surfacing its raw output, which may include credentials. */
-export async function catalogOutput(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+export async function catalogOutput(runCommand: RunCommand, command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
   try {
-    const { stdout } = await runCatalog(command, args, { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 10_000, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await runCommand(command, args, { cwd: tmpdir(), env, timeout: 10_000, maxBuffer: 8 * 1024 * 1024 });
     return stdout;
   } catch {
     throw new Error(`无法读取 ${command} 的模型窗口目录`);

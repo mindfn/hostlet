@@ -65,7 +65,9 @@ export function migrateKeyAccountDisplay(home: string, catalog: unknown, apply =
   const staging = mkdtempSync(join(dirname(file), '.key-account-display-'));
   try {
     const next = join(staging, 'keys.json');
-    preparePrivateFiles([backup, next]);
+    // One call per directory: each call makes its own directory private.
+    preparePrivateFiles([backup]);
+    preparePrivateFiles([next]);
     writeFileSync(backup, source, { mode: 0o600 });
     writeFileSync(next, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
     renameSync(next, file);

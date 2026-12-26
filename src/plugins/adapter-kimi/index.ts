@@ -68,7 +68,7 @@ const kimiClient: AcpClient = {
   // provider for this process only. The model's name is required, and is what switches it on.
   keys: { protocols: ['openai', 'anthropic'], contextWindow: true },
   async modelWindows(env) {
-    const listing = JSON.parse(await catalogOutput(KIMI_COMMAND, ['provider', 'list', '--json'], env)) as {
+    const listing = JSON.parse(await catalogOutput(sdk.runCommand, KIMI_COMMAND, ['provider', 'list', '--json'], env)) as {
       models: Record<string, { maxContextSize?: number }>;
     };
     return new Map(Object.entries(listing.models).map(([alias, model]) => [alias, windowTokens(model.maxContextSize)]));

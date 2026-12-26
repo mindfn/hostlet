@@ -1,9 +1,8 @@
-import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual, promisify } from 'node:util';
-import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, visibleTo } from 'hostlet/sdk';
+import { isDeepStrictEqual } from 'node:util';
+import { address, array, describeCondition, errorText, HttpError, ltext, newId, object, OWNER_ID, Phase, runCommand, runCommandSync, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ConsumerOutcome, ExternalPluginContext, Home, Lang, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
 import {
   ACTION_CARD,
@@ -63,7 +62,6 @@ import {
 export { isExternalWaiting, isMemberWaiting };
 export type { ExternalWaiting, MemberWaiting, Waiting };
 
-const execFileAsync = promisify(execFile);
 const CLEAN_COMMIT = /^[0-9a-f]{7,40}$/;
 
 const stepKinds = ['noted', 'started', 'done', 'dropped', 'reopened', 'retitled', 'moved', 'mentioned', 'suspended', 'resumed', 'waiting', 'continued', 'reminded', 'checked', 'acceptanceAsked', 'sourceCorrected'] as const;
@@ -272,8 +270,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!hasGitRepo || !CLEAN_COMMIT.test(tip) || ancestorsByTip.has(tip)) return Promise.resolve();
       const pending = inflightAncestors.get(tip);
       if (pending) return pending;
-      const job = execFileAsync('git', ['--no-optional-locks', 'rev-list', tip], {
-        cwd: repoDir, maxBuffer: 16 * 1024 * 1024, timeout: 10_000,
+      const job = runCommand('git', ['--no-optional-locks', 'rev-list', tip], {
+        cwd: repoDir, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
       }).then(({ stdout }) => {
         const byPrefix7 = new Map<string, string[]>();
         for (const line of stdout.split('\n')) {
@@ -308,7 +306,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (cached !== undefined) return cached;
       let ancestor = false;
       try {
-        execFileSync('git', ['--no-optional-locks', 'merge-base', '--is-ancestor', older, newer], { cwd: repoDir, stdio: 'ignore', timeout: 2_000 });
+        runCommandSync('git', ['--no-optional-locks', 'merge-base', '--is-ancestor', older, newer], { cwd: repoDir, timeout: 2_000 });
         ancestor = true;
       } catch {
         ancestor = false;

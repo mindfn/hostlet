@@ -46,7 +46,7 @@ export interface ClientAccountToken {
 export type ClientLoginCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]]);
 
 /** A logout command; a function may return nothing when the account is already signed out at execution time. */
-export type ClientLogoutCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]] | undefined);
+export type ClientLogoutCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]] | undefined | Promise<[string, ...string[]] | undefined>);
 
 /** One way to sign in to a client: an interactive login, or a pasted subscription token. */
 export interface ClientLoginMethod {

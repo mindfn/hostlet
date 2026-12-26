@@ -3,13 +3,12 @@ import {
   readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, symlinkSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { removePath, removePathSync, renamePath } from '#platform';
+import { removePath, removePathSync, renamePath, runCommandSync } from '#platform';
 import { openStorage } from './storage.ts';
 import { errorText, log } from './util.ts';
 
@@ -782,9 +781,9 @@ function readBootCode(): Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVers
   if (!existsSync(join(codeRoot, '.git'))) {
     return { codeVersion };
   }
-  const git = (...args: string[]) => execFileSync('git', ['--no-optional-locks', '-C', codeRoot, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const git = (...args: string[]) => runCommandSync('git', ['--no-optional-locks', '-C', codeRoot, ...args], {
+    cwd: codeRoot, env: process.env, timeout: 10_000,
+  }).stdout;
   const boot: Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> = { codeVersion };
   try {
     boot.codeCommit = git('rev-parse', '--short', 'HEAD').trim() || undefined;

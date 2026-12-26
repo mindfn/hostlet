@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
-const client = basename(process.argv[1]);
+const client = process.env.HOSTLET_FIXTURE_CLIENT ?? basename(process.argv[1]);
 const args = process.argv.slice(2);
 
 if (args.includes('--version')) {

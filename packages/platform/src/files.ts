@@ -1,7 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, constants, futimesSync, openSync, readFileSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rm as fsRm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { canonicalPath } from './paths.ts';
 
 const WINDOWS_RETRY_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
@@ -11,7 +14,10 @@ const RETRYABLE_REMOVE_CODES = new Set([...RETRYABLE_RENAME_CODES, 'ENOTEMPTY'])
 export function createFileLock(platform: NodeJS.Platform = process.platform) {
   const tails = new Map<string, Promise<void>>();
   return async function withFileLock<T>(files: string | readonly string[], task: () => Promise<T>): Promise<T> {
-    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => platform === 'win32' ? file.toLowerCase() : file))].sort();
+    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => {
+      const canonical = canonicalPath(file, { platform });
+      return platform === 'win32' ? canonical.replace(/[\\/]+/g, '\\').toLowerCase() : canonical;
+    }))].sort();
     const waits = keys.map((key) => {
       const prior = tails.get(key) ?? Promise.resolve();
       let release!: () => void;
@@ -166,27 +172,47 @@ export function removePathSync(path: string, options: RemovePathSyncOptions = {}
   retrySync(() => remove(path, flags), options, RETRYABLE_REMOVE_CODES);
 }
 
-const WINDOWS_CREATE_PRIVATE_FILES = `
-$ErrorActionPreference = 'Stop'
-$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$security = [System.Security.AccessControl.FileSecurity]::new()
-$sections = [System.Security.AccessControl.AccessControlSections]::Access
-$security.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$($user.Value))", $sections)
-foreach ($path in $env:HOSTLET_PRIVATE_DOCUMENTS.Split([char]10)) {
-  $file = [System.IO.FileStream]::new($path, [System.IO.FileMode]::CreateNew,
-    [System.Security.AccessControl.FileSystemRights]::Write,
-    [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, $security)
-  $file.Dispose()
-  $actual = [System.IO.File]::GetAccessControl($path, $sections)
-  $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-  if (-not $actual.AreAccessRulesProtected -or $rules.Length -ne 1 -or
-      $rules[0].IdentityReference.Value -ne $user.Value -or $rules[0].IsInherited -or
-      $rules[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
-      $rules[0].FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) {
-    throw 'The filesystem did not apply the private file ACL.'
+let cachedWindowsSid: string | undefined;
+const windowsSystemTool = (name: string) => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name);
+
+function windowsUserSid(): string {
+  if (cachedWindowsSid) return cachedWindowsSid;
+  const output = execFileSync(windowsSystemTool('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 30_000,
+  });
+  const sid = /S-\d(?:-\d+)+/.exec(output)?.[0];
+  if (!sid) throw new Error('无法确定当前 Windows 用户的 SID');
+  cachedWindowsSid = sid;
+  return cachedWindowsSid;
+}
+
+function runIcacls(path: string, ...args: string[]): void {
+  execFileSync(windowsSystemTool('icacls.exe'), [path, ...args], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 30_000,
+  });
+}
+
+/** The accounts a descriptor names by an alias instead of the SID. */
+const SID_ALIASES: Record<string, string> = { 'S-1-5-18': 'SY', 'S-1-5-19': 'LS', 'S-1-5-20': 'NS' };
+
+/** Each named file in `stage` must give this account full control and nobody else anything. */
+function verifyPrivateFiles(stage: string, names: readonly string[], sid: string): void {
+  // Saved outside the stage: `*` would match the list while it is being written.
+  const saved = join(tmpdir(), `hostlet-acl-${randomUUID()}`);
+  const principals = [sid, sid.endsWith('-500') ? 'LA' : SID_ALIASES[sid]];
+  try {
+    runIcacls(join(stage, '*'), '/save', saved);
+    const bytes = readFileSync(saved);
+    // UTF-16LE, without a BOM on some versions: a line with the name, then one with its descriptor.
+    const lines = bytes.toString(bytes.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+    for (const name of names) {
+      const [, principal] = /^D:P(?:AI)?\(A;;FA;;;([^;()]+)\)$/.exec(lines[lines.indexOf(name) + 1] ?? '') ?? [];
+      if (!principal || !principals.includes(principal)) throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
+    }
+  } finally {
+    fsRmSync(saved, { force: true });
   }
 }
-`;
 
 function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
   const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -200,11 +226,20 @@ function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
   }).trim();
 }
 
-/** Reserve empty files with an exclusive DACL before the caller writes private bytes on Windows. */
+/**
+ * Reserve empty files with an exclusive DACL before the caller writes private bytes on Windows. They share one temporary
+ * directory of the caller's own, which becomes private as well, so nobody can open a file before its DACL is in place.
+ * The number of processes does not grow with the files: starting one takes a second or more on a busy machine.
+ */
 export function preparePrivateFiles(paths: readonly string[]): void {
   if (process.platform !== 'win32' || !paths.length) return;
-  // Windows paths cannot contain a line feed. Splitting them needs no PowerShell module.
-  runFileSecurity(WINDOWS_CREATE_PRIVATE_FILES, { HOSTLET_PRIVATE_DOCUMENTS: paths.join('\n') });
+  const stage = dirname(paths[0]!);
+  if (paths.some((path) => dirname(path) !== stage)) throw new Error('私密文件必须位于同一个暂存目录');
+  const sid = windowsUserSid();
+  runIcacls(stage, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`);
+  for (const path of paths) writeFileSync(path, '', { flag: 'wx' });
+  runIcacls(join(stage, '*'), '/inheritance:r', '/grant:r', `*${sid}:F`);
+  verifyPrivateFiles(stage, paths.map((path) => basename(path)), sid);
 }
 
 const WINDOWS_DIRECTORY_ACCESS = `

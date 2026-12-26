@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import { hash } from 'node:crypto';
 import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { appendFile, lstat, readFile, realpath, stat, writeFile } from 'node:fs/promises';
@@ -7,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
   object, packageRoot, parseResource, Phase, refResource, removePath, removePathSync, replaceFile, resourceField, resourceWithin,
-  sandboxUserContent, sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
+  runCommand, sandboxUserContent, sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
@@ -35,18 +34,7 @@ const opTimeFormat = new Intl.DateTimeFormat(undefined, {
 const HEX_SHA = /^[0-9a-f]{40,64}$/;
 
 function gitAsync(repo: string, args: string[], input?: string): Promise<string> {
-  return new Promise((resolvePromise, reject) => {
-    const child = execFile('git', ['-C', repo, ...args], {
-      encoding: 'utf8',
-      timeout: 10_000,
-      maxBuffer: 10 * 1024 * 1024,
-    }, (error, stdout) => {
-      if (error) reject(error);
-      else resolvePromise(stdout.trim());
-    });
-    if (input !== undefined) child.stdin?.end(input);
-    else child.stdin?.end();
-  });
+  return runCommand('git', ['-C', repo, ...args], { cwd: repo, timeout: 10_000, input }).then(({ stdout }) => stdout.trim());
 }
 
 function findPackedRef(packed: string, refRel: string): string | undefined {

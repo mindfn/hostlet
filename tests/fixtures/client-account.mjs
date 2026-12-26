@@ -6,7 +6,7 @@ import { basename, dirname, join, relative } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
 // A subscription simulator. It can only write in the test host's generated account directories.
-const agy = basename(process.argv[1]) === 'agy';
+const agy = (process.env.HOSTLET_FIXTURE_CLIENT ?? basename(process.argv[1])) === 'agy';
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log(agy ? '1.5.20' : 'devin 3000.15.14'); process.exit(0); }
 const optionEnd = args.indexOf('--');

@@ -2,13 +2,27 @@ import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import type { Member, QuotaWindow } from '../src/core/types.ts';
 import { openLoginLink } from '../src/plugins/keys/login-link.ts';
-import { assertPrivateDirectory, directoryPermissions, setCustomDirectoryAccess } from './file-permissions.ts';
+import { assertPrivateDirectory, assertPrivateFile, directoryPermissions, setCustomDirectoryAccess } from './file-permissions.ts';
 import { mention, plainFetch, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
+
+function installFixtureCommand(bin: string, name: string, fixture: string): void {
+  if (process.platform === 'win32') {
+    // Keep this in the same shape as an npm launcher so the platform can bypass cmd.exe and
+    // pass JSON-bearing arguments to the native Node executable without cmd quoting loss.
+    copyFileSync(fixture, join(bin, name));
+    writeFileSync(join(bin, `${name}.cmd`), `@echo off\r\nnode "%~dp0\\${name}" %*\r\n`);
+    return;
+  }
+  const command = join(bin, name);
+  copyFileSync(fixture, command);
+  chmodSync(command, 0o755);
+}
 
 test('an account login opens one complete authorization URL from plain text or OSC 8 terminal output', async () => {
   const endpoint = 'https://auth.example.test/authorize';
@@ -655,7 +669,7 @@ test('adapters catalog isolates unhealthy adapters, filters usable login methods
   assert.equal(unusable?.capabilities?.accountMethods, undefined);
 });
 
-test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
+test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
@@ -668,10 +682,9 @@ test('native logins stay separate through terminal login, model discovery, turns
   }) satisfies typeof entry.invoke);
   const bin = join(h.home, 'bin');
   mkdirSync(bin);
+  const fixture = fileURLToPath(new URL('./fixtures/client-account.mjs', import.meta.url));
   for (const name of ['agy', 'devin']) {
-    const command = join(bin, name);
-    copyFileSync(new URL('./fixtures/client-account.mjs', import.meta.url), command);
-    chmodSync(command, 0o755);
+    installFixtureCommand(bin, name, fixture);
   }
   const developerHome = join(h.home, 'Developer Home');
   mkdirSync(developerHome);
@@ -745,7 +758,7 @@ test('native logins stay separate through terminal login, model discovery, turns
         assert.ok(Object.hasOwn(account, field), field + ' is projected');
       }
       assert.equal(account.loggedIn, false);
-      assert.equal(statSync(join(h.home, 'secrets', 'accounts', account.id)).mode & 0o777, 0o700);
+      assertPrivateDirectory(join(h.home, 'secrets', 'accounts', account.id));
       if (adapter === 'devin') {
         const nativeStore = join(account.dir, 'data', 'devin', 'cli');
         mkdirSync(nativeStore, { recursive: true });
@@ -808,7 +821,7 @@ test('native logins stay separate through terminal login, model discovery, turns
   }
 });
 
-test('claude, codex and kimi isolate managed accounts, support claude long-lived tokens, clean conflicting child env only, and leave local defaults untouched', { skip: process.platform === 'win32' }, async (t) => {
+test('claude, codex and kimi isolate managed accounts, support claude long-lived tokens, clean conflicting child env only, and leave local defaults untouched', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
@@ -822,10 +835,9 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
 
   const bin = join(h.home, 'bin');
   mkdirSync(bin);
+  const fixture = fileURLToPath(new URL('./fixtures/multi-client-account.mjs', import.meta.url));
   for (const name of ['claude', 'codex', 'kimi']) {
-    const command = join(bin, name);
-    copyFileSync(new URL('./fixtures/multi-client-account.mjs', import.meta.url), command);
-    chmodSync(command, 0o755);
+    installFixtureCommand(bin, name, fixture);
   }
   const developerHome = join(h.home, 'Developer Home');
   mkdirSync(developerHome);
@@ -924,7 +936,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.equal((await request(`/api/keys/${claudeTokA.id}/login`, 'POST', {})).status, 409);
 
   // Secret stays only in 0600 secrets/keys.json and never leaks into keys.json or GET /api/keys.
-  assert.equal(statSync(join(h.home, 'secrets', 'keys.json')).mode & 0o777, 0o600);
+  assertPrivateFile(join(h.home, 'secrets', 'keys.json'));
   assert.ok(!readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
   assert.ok(!(await (await request('/api/keys')).text()).includes('sk-ant-oat01-token-A'));
 

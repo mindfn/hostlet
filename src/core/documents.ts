@@ -15,11 +15,18 @@ export function writeDocuments(home: Home, writes: DocumentWrite[]): void {
   if (!writes.length) return;
   const stage = home.storage.temporary('documents');
   try {
-    const files = writes.map((write, i) => ({
-      ...write,
-      next: join(stage.path, `next-${i}`),
-      backup: existsSync(write.path) ? join(stage.path, `before-${i}`) : undefined,
-    }));
+    const hasPrivate = writes.some(({ mode }) => mode === 0o600);
+    const hasPublic = writes.some(({ mode }) => mode !== 0o600);
+    const privateStage = hasPrivate && hasPublic ? join(stage.path, 'private') : stage.path;
+    if (privateStage !== stage.path) mkdirSync(privateStage, { recursive: true });
+    const files = writes.map((write, i) => {
+      const root = write.mode === 0o600 ? privateStage : stage.path;
+      return {
+        ...write,
+        next: join(root, `next-${i}`),
+        backup: existsSync(write.path) ? join(root, `before-${i}`) : undefined,
+      };
+    });
     preparePrivateFiles(files.filter(({ mode }) => mode === 0o600)
       .flatMap(({ next, backup }) => backup ? [next, backup] : [next]));
     for (const { path, value, mode, next, backup } of files) {

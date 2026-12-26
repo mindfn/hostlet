@@ -19,7 +19,7 @@ function fakeOpencode() {
   writeFileSync(usageFile, JSON.stringify({ location: { directory: '/tmp' }, data: null }));
   const install = (version: string) => {
     if (process.platform === 'win32') {
-      writeFileSync(join(bin, 'opencode.cmd'), `@echo off\r\n>>"%~dp0calls" echo %*\r\necho ${version}\r\n`);
+      writeFileSync(join(bin, 'opencode.cmd'), `@echo off\r\n>>"%~dp0calls" echo %*\r\nif /I "%~1"=="--version" (echo ${version} & exit /b 0)\r\nif /I "%~1"=="--standalone" if /I "%~2"=="auth" if /I "%~3"=="list" if /I "%~4"=="--format" if /I "%~5"=="json" if "%OPENCODE_DISABLE_MODELS_FETCH%"=="1" (if not "%OPENCODE_DB%"=="" copy /y nul "%OPENCODE_DB%" >nul & type "%~dp0auth.json" & exit /b 0)\r\nif /I "%~1"=="--standalone" if /I "%~2"=="api" if /I "%~3"=="get" if /I "%~4"=="/api/experimental/usage/limits" if "%OPENCODE_DISABLE_MODELS_FETCH%"=="1" (if defined FAKE_OPENCODE_USAGE_FAIL (echo boom 1>&2 & exit /b 1) else (type "%~dp0usage.json" & exit /b 0))\r\nexit /b 1\r\n`);
     } else {
       writeFileSync(join(bin, 'opencode'), `#!/bin/sh
 echo "$*" >> "${log}"
@@ -76,14 +76,14 @@ test('OpenCode factory and testHost start without launching OpenCode or connecti
   assertIdle();
 });
 
-test('OpenCode exposes official and Google AI Ultra login methods statically with quota capability', { skip: process.platform === 'win32' }, async (t) => {
+test('OpenCode exposes official and Google AI Ultra login methods statically with quota capability', async (t) => {
   isolatePath(t);
   const cli = fakeOpencode();
   const h = await testHost();
   t.after(() => h.close());
   // Keep discovery from launching unrelated installed clients.
   writeFileSync(join(cli.bin, 'which'), '#!/bin/sh\n[ -x "${0%/*}/$1" ] && echo "${0%/*}/$1"\n', { mode: 0o755 });
-  process.env.PATH = cli.bin;
+  process.env.PATH = process.platform === 'win32' ? [cli.bin, join(process.env.SystemRoot!, 'System32')].join(delimiter) : cli.bin;
   const find = async (path: string) => {
     const response = await fetch(h.host.url + path);
     assert.equal(response.status, 200);
@@ -290,7 +290,7 @@ test('goKeyUsageUrl matches only official OpenCode Go inference endpoints', () =
   assert.equal(goKeyUsageUrl(undefined), undefined);
 });
 
-test('OpenCode quota probes accounts without touching unprimed DBs, coalesces account and member reads, and supports Go keys', { skip: process.platform === 'win32' }, async (t) => {
+test('OpenCode quota probes accounts without touching unprimed DBs, coalesces account and member reads, and supports Go keys', async (t) => {
   isolatePath(t);
   const cli = fakeOpencode();
   // Unprimed OPENCODE_DB path returns [] without launching OpenCode or creating the file.

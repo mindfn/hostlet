@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -261,12 +261,12 @@ export function startChild(command: string, args: readonly string[], opts: Child
   let proc: ChildProcess;
   if (windows) {
     if (opts.shell) {
-      proc = spawn(command, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: true });
+      proc = spawn(command, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: true, windowsHide: true });
     } else {
       const { file, args: resolved } = resolveCommand(command, args, env);
       proc = typeof resolved === 'string'
-        ? spawn(file, [resolved], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsVerbatimArguments: true })
-        : spawn(file, resolved, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+        ? spawn(file, [resolved], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsVerbatimArguments: true, windowsHide: true })
+        : spawn(file, resolved, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     }
   } else {
     const spawnId = randomUUID();
@@ -274,7 +274,7 @@ export function startChild(command: string, args: readonly string[], opts: Child
     // macOS hides environment data for protected system binaries such as /bin/sh.
     // The watchdog also exposes its spawn ID in its args so outer watchdogs can spot it.
     proc = spawn('/bin/sh', ['-c', POSIX_LAUNCH, 'hostlet', `HOSTLET_SPAWN_ID=${spawnId}`, ...argv], {
-      cwd, env: { ...env, HOSTLET_SPAWN_ID: spawnId }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true,
+      cwd, env: { ...env, HOSTLET_SPAWN_ID: spawnId }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true, windowsHide: true,
     });
   }
   const watchdog = proc.stdio[3] as Duplex | undefined;
@@ -309,7 +309,7 @@ export function startChild(command: string, args: readonly string[], opts: Child
       watchdog.write(force ? 'kill\n' : 'term\n');
     } else if (windows && proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
       // Once the root exits, taskkill cannot identify its original tree by PID.
-      spawnSync('taskkill', ['/pid', String(proc.pid), '/T', ...(force ? ['/F'] : [])]);
+      spawnSync('taskkill', ['/pid', String(proc.pid), '/T', ...(force ? ['/F'] : [])], { windowsHide: true });
     }
   };
   if (watchdog) {
@@ -416,6 +416,26 @@ export interface CommandOptions {
   env: NodeJS.ProcessEnv;
   /** Milliseconds until the command and what it started are ended. */
   timeout: number;
+  /** Optional stdin payload for a short-lived command. */
+  input?: string;
+  /** Maximum captured stdout bytes before the process tree is stopped. */
+  maxBuffer?: number;
+}
+
+export interface SyncCommandOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** Milliseconds until the command is ended. */
+  timeout: number;
+}
+
+/** Set one variable of a child's environment. Windows takes a name in any case, so another spelling of it is replaced. */
+export function setEnv(env: NodeJS.ProcessEnv, name: string, value: string | undefined, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32') {
+    const upper = name.toUpperCase();
+    for (const key of Object.keys(env)) if (key !== name && key.toUpperCase() === upper) delete env[key];
+  }
+  env[name] = value;
 }
 
 /**
@@ -423,49 +443,80 @@ export interface CommandOptions {
  * shim runs too. A failed start, a non-zero exit or a timeout rejects, and the error carries `code`, `killed` and the
  * output, as the one of Node's `execFile` does.
  */
-export async function runCommand(command: string, args: readonly string[], { timeout, ...options }: CommandOptions): Promise<{ stdout: string; stderr: string }> {
+export async function runCommand(command: string, args: readonly string[], { timeout, input, maxBuffer = 10 * 1024 * 1024, ...options }: CommandOptions): Promise<{ stdout: string; stderr: string }> {
   let stdout = '';
+  let stdoutBytes = 0;
+  let exceeded = false;
   let killed = false;
   const child = startChild(command, args, { ...options, onLine() {} });
-  child.proc.stdout!.on('data', (chunk: string) => { stdout += chunk; });
-  child.proc.stdin!.end();
+  child.proc.stdout!.on('data', (chunk: string) => {
+    stdout += chunk;
+    stdoutBytes += Buffer.byteLength(chunk);
+    if (!exceeded && stdoutBytes > maxBuffer) {
+      exceeded = true;
+      void child.stop(true);
+    }
+  });
+  if (input === undefined) child.proc.stdin!.end();
+  else child.proc.stdin!.end(input);
   const timer = setTimeout(() => {
     killed = true;
     void child.stop(true);
   }, timeout);
   const { code, stderr } = await child.exited;
   clearTimeout(timer);
-  if (code === 0 && !killed) return { stdout, stderr };
-  throw Object.assign(new Error(`${command} ${killed ? 'timed out' : `ended with ${code ?? 'no exit code'}`}`), { code, killed, stdout, stderr });
+  if (code === 0 && !killed && !exceeded) return { stdout, stderr };
+  throw Object.assign(new Error(`${command} ${exceeded ? 'output too large' : killed ? 'timed out' : `ended with ${code ?? 'no exit code'}`}`), {
+    code: exceeded ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : code, killed, stdout, stderr,
+  });
+}
+
+/** Synchronous counterpart for small platform checks that cannot yield to an async caller. */
+export function runCommandSync(command: string, args: readonly string[], { cwd, env, timeout }: SyncCommandOptions): { stdout: string; stderr: string } {
+  const windows = process.platform === 'win32';
+  const resolved = windows ? resolveCommand(command, args, env) : { file: command, args: [...args] as string[] | string };
+  const result = typeof resolved.args === 'string'
+    ? spawnSync(resolved.file, [resolved.args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: true, windowsHide: true, timeout, encoding: 'utf8' })
+    : spawnSync(resolved.file, resolved.args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout, encoding: 'utf8' });
+  const stdout = String(result.stdout ?? '');
+  const stderr = String(result.stderr ?? '');
+  const spawnError = result.error as (Error & { code?: string }) | undefined;
+  const timedOut = spawnError?.code === 'ETIMEDOUT' || result.signal !== null;
+  if (result.status === 0 && !result.error) return { stdout, stderr };
+  throw Object.assign(new Error(`${command} ${timedOut ? 'timed out' : `ended with ${result.status ?? 'no exit code'}`}`), {
+    code: spawnError?.code ?? result.status,
+    killed: timedOut,
+    stdout,
+    stderr,
+  });
 }
 
 /** Whether `command` can be started from PATH. */
 export function onPath(command: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   const probe = process.platform === 'win32' ? 'where' : 'which';
   return new Promise((resolve) => {
-    const proc = spawn(probe, [command], { stdio: 'ignore', env });
+    const proc = spawn(probe, [command], { stdio: 'ignore', env, windowsHide: true });
     proc.once('error', () => resolve(false));
     proc.once('exit', (code) => resolve(code === 0));
   });
 }
 
-const lineOptions = { encoding: 'utf8', timeout: 8000, shell: process.platform === 'win32' } as const;
+const LINE_TIMEOUT_MS = 8000;
 const firstNonblank = (stdout: string) => stdout.split(/\r?\n/).find((line) => line.trim())?.trim();
 
 /** First line a command prints, or undefined when it cannot run. */
 export function firstLine(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    const proc = execFile(command, args, { ...lineOptions, env }, (error, stdout) => {
-      resolve(error ? undefined : firstNonblank(stdout));
-    });
-    proc.stdin!.end();
-  });
+  return runCommand(command, args, { cwd: process.cwd(), env, timeout: LINE_TIMEOUT_MS, maxBuffer: 1024 * 1024 })
+    .then(({ stdout }) => firstNonblank(stdout), () => undefined);
 }
 
 /** Synchronous first-line probe with the same timeout and output rules. */
 export function firstLineSync(command: string, args: readonly string[], env: NodeJS.ProcessEnv): string | undefined {
-  const result = spawnSync(command, [...args], { ...lineOptions, env });
-  return result.status === 0 ? firstNonblank(result.stdout) : undefined;
+  try {
+    return firstNonblank(runCommandSync(command, args, { cwd: process.cwd(), env, timeout: LINE_TIMEOUT_MS }).stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 export function interactiveShell(env: NodeJS.ProcessEnv = process.env, platform = process.platform): [string, ...string[]] {

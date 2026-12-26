@@ -29,7 +29,7 @@ export function layerEnv(...layers: (NodeJS.ProcessEnv | undefined)[]): NodeJS.P
     for (const [name, value] of Object.entries(layer)) {
       const proxy = proxyName(name);
       if (!proxy) {
-        out[name] = value;
+        platform.setEnv(out, name, value);
         continue;
       }
       const lower = proxy.toLowerCase();
@@ -101,8 +101,12 @@ export function startChild(command: string, args: readonly string[], { env, memb
   return platform.startChild(command, args, { ...opts, env: childEnv(env, member) });
 }
 
-export function runCommand(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number }): Promise<{ stdout: string; stderr: string }> {
+export function runCommand(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number; input?: string; maxBuffer?: number }): Promise<{ stdout: string; stderr: string }> {
   return platform.runCommand(command, args, { ...opts, env: childEnv(env) });
+}
+
+export function runCommandSync(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number }): { stdout: string; stderr: string } {
+  return platform.runCommandSync(command, args, { ...opts, env: childEnv(env) });
 }
 
 export function onPath(command: string): Promise<boolean> {

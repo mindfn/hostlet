@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
 import { posix } from 'node:path';
+import { runCommandSync } from 'hostlet/sdk';
 
 const builtinDir = 'src/plugins';
 type Builtin = { id: string; source: { kind: string; path: string } };
@@ -8,9 +8,9 @@ type Builtin = { id: string; source: { kind: string; path: string } };
 export function restartAlternatives(
   root: string, bootCommit: string, reloadable: ReadonlySet<string>,
 ): { plugins: string[]; refreshConsole: boolean; changed: boolean } | undefined {
-  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const git = (...args: string[]) => runCommandSync('git', ['-C', root, ...args], {
+    cwd: root, timeout: 10_000,
+  }).stdout;
   let paths: string[];
   let builtins: Builtin[] = [];
   try {

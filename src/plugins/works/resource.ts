@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-import { encodedPath, HttpError, parseResource, refResource, topicPathResource } from 'hostlet/sdk';
+import { canonicalPath, encodedPath, HttpError, parseResource, refResource, topicPathResource } from 'hostlet/sdk';
 import type { DirRef, ResourceRef, Topic } from 'hostlet/sdk';
 
 export const TOPIC_ROOT = '0';
@@ -65,8 +65,9 @@ export const previewFile = (topicId: string, root: FileRoot, path: string) => `/
 
 /** Both the requested path and the resolved file must stay in the root. */
 export function insideFileRoot(dir: string, path: string): string {
+  const canonicalRoot = canonicalPath(dir);
   const check = (file: string) => {
-    if (relativeFile(dir, file) === undefined) throw new HttpError(400, '只能看这个目录里面的文件');
+    if (relativeFile(canonicalRoot, canonicalPath(file)) === undefined) throw new HttpError(400, '只能看这个目录里面的文件');
   };
   const target = resolve(dir, path || '.');
   check(target);

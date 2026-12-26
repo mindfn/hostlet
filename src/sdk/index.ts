@@ -1,5 +1,5 @@
 export {
-  comparablePath, createFileLock, interactiveShell, isNativeFileName, linkDirectory, listBrowsers, openBrowser, openNoFollow,
+  canonicalPath, comparablePath, createFileLock, interactiveShell, isNativeFileName, linkDirectory, listBrowsers, openBrowser, openNoFollow,
   pickDirectory, pickFiles, protectPrivateDirectory, removePath, removePathSync, renamePath, renamePathSync,
   replaceFile, resolveCommand, revealFile, writeExclusiveFile,
 } from '#platform';
@@ -23,7 +23,7 @@ export {
   inTopicArtifacts, locatorField, parseResource, refResource, resourceField, resourceWithin, topicPathResource,
   topicResource, validateLocator, workResource,
 } from '../core/resource.ts';
-export { firstLine, firstLineSync, layerEnv, onPath, proxyEnv, proxySecrets, runCommand, spawnEnv, startChild, withoutProxy } from '../core/spawn.ts';
+export { firstLine, firstLineSync, layerEnv, onPath, proxyEnv, proxySecrets, runCommand, runCommandSync, spawnEnv, startChild, withoutProxy } from '../core/spawn.ts';
 export { createReadCache } from '../core/read-cache.ts';
 export type { ReadCache } from '../core/read-cache.ts';
 export { redactText } from '../core/instances.ts';
