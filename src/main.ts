@@ -38,7 +38,7 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= runtime.shutdown(true).finally(stopLogging).finally(release);
   try {
-    const problems = await startServices(home, runtime, extra);
+    const problems = await startServices(home, runtime, extra, stop);
     return { runtime, home, url: runtime.get('entry').url, problems, stop };
   } catch (error) {
     await stop().catch(() => {});
@@ -46,13 +46,13 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   }
 }
 
-async function startServices(home: Home, runtime: Runtime, extra: Plugin[]) {
+async function startServices(home: Home, runtime: Runtime, extra: Plugin[], stop: () => Promise<void>) {
   // While the core comes up, a failure goes to the host log in full and to the terminal once, as the error startHost throws.
   let coreStarting = true;
   runtime.onError = (where, error) => log('runtime', where, error, { terminal: !coreStarting });
   const packages = pluginPackages(home, runtime);
   const core: Plugin[] = [
-    storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), proxyPlugin, i18nPlugin, noticesPlugin(home), membersPlugin(home),
+    storePlugin(home), pushPlugin, entryPlugin(home, stop), configPlugin(home), proxyPlugin, i18nPlugin, noticesPlugin(home), membersPlugin(home),
     topicsPlugin(home), messagesPlugin, instancesPlugin(home), homePlugin(home), a2aPlugin, packages.plugin,
   ];
   for (const plugin of core) await runtime.load(plugin);

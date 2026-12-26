@@ -2,7 +2,7 @@
 // console from hostlet://app through that socket, and opens external links in its own browser window when the owner
 // chose the built-in browser. Only Electron's standard APIs; nothing of the host is imported here.
 import { app, BaseWindow, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
@@ -40,6 +40,8 @@ let mainWindow;
 let browserWindow;
 let browserPage;
 let browserBar;
+let startupWindow;
+let hostReady = false;
 /** In a smoke run: every forwarded request with the Origin it carried and the host's answer. */
 const forwarded = [];
 let tray;
@@ -72,15 +74,14 @@ function answers(path) {
 
 /** The data folder the Windows installer recorded (HKCU\Software\Hostlet\DataDir), if any. */
 function installedDataDir() {
-  if (!WINDOWS) return undefined;
-  try {
-    // PowerShell, told to print UTF-8: `reg query` prints in the system code page, which garbles non-ASCII paths.
-    const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-ItemProperty -Path 'HKCU:\\Software\\Hostlet' -Name DataDir -ErrorAction Stop).DataDir";
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    return out.trim() || undefined;
-  } catch {
-    return undefined;
-  }
+  if (!WINDOWS) return Promise.resolve(undefined);
+  // Do not block Electron's main thread on PowerShell. The first 32-bit PowerShell launch can take several seconds.
+  const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-ItemProperty -Path 'HKCU:\\Software\\Hostlet' -Name DataDir -ErrorAction Stop).DataDir";
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      resolve(error ? undefined : stdout.trim() || undefined);
+    });
+  });
 }
 
 /**
@@ -88,9 +89,9 @@ function installedDataDir() {
  * hostlet uses from a terminal. The shell's own folder stays in use where it already exists (the default up to
  * v0.1.0-alpha.8; it also points to data moved in Settings), and for a run from source or a smoke run.
  */
-function dataDir() {
+function dataDir(recorded) {
   const own = join(app.getPath('userData'), 'home');
-  return installedDataDir() ?? (!app.isPackaged || SMOKE || existsSync(own) ? own : join(homedir(), '.hostlet'));
+  return recorded ?? (!app.isPackaged || SMOKE || existsSync(own) ? own : join(homedir(), '.hostlet'));
 }
 
 /** Variables a shell sets for itself, not for the programs it runs. */
@@ -140,12 +141,13 @@ function loginShellEnv() {
   });
 }
 
-function startHost(shellEnv) {
+function startHost(shellEnv, recordedDataDir) {
+  hostReady = false;
   const env = { ...process.env, ...shellEnv, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
   // The folder is passed as --home, not HOSTLET_HOME: the host treats an environment home as fixed, while a --home one
   // can be moved in Settings -> Storage (the host then records the new place in that folder's .env and migrates). An
   // explicit HOSTLET_HOME still wins.
-  const home = env.HOSTLET_HOME ? [] : ['--home', dataDir()];
+  const home = env.HOSTLET_HOME ? [] : ['--home', dataDir(recordedDataDir)];
   delete env.HOSTLET_HOST;
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
@@ -168,6 +170,7 @@ function startHost(shellEnv) {
   });
   host.once('exit', async (code, signal) => {
     host = undefined;
+    hostReady = false;
     // Something the host started may still hold its stderr open.
     await Promise.race([heard, new Promise((resolve) => setTimeout(resolve, 1000))]);
     if (!quitting) fail(`hostlet stopped (${signal ?? `exit code ${code}`}).\n\n${said}`.trim());
@@ -178,6 +181,7 @@ let failed = false;
 function fail(text) {
   if (failed) return;
   failed = true;
+  closeStartup();
   console.error(`[desktop] ${text}`);
   if (SMOKE) { process.exitCode = 1; return void app.quit(); }
   dialog.showErrorBox('Hostlet', text);
@@ -254,6 +258,12 @@ function consolePreferences() {
 }
 
 function openConsole() {
+  if (!hostReady) {
+    startupWindow?.show();
+    startupWindow?.focus();
+    return;
+  }
+  closeStartup();
   if (mainWindow) { mainWindow.show(); mainWindow.focus(); return; }
   mainWindow = new BrowserWindow({ width: 1440, height: 920, show: !SMOKE, title: 'Hostlet', webPreferences: consolePreferences() });
   guard(mainWindow.webContents);
@@ -345,6 +355,11 @@ function limitPermissions(target, allowed, fromHost) {
  * still running. The host tries its code before it accepts one; what went wrong then is shown here.
  */
 function requestRestart() {
+  if (!hostReady) {
+    startupWindow?.show();
+    startupWindow?.focus();
+    return;
+  }
   openConsole();
   const refused = (why) => {
     console.error(`[desktop] the host did not take the restart: ${why}`);
@@ -379,6 +394,28 @@ function makeTray() {
   tray.on('click', openConsole);
 }
 
+function closeStartup() {
+  if (!startupWindow) return;
+  const window = startupWindow;
+  startupWindow = undefined;
+  if (!window.isDestroyed()) window.close();
+}
+
+/** Show immediate feedback while login-shell discovery and the first host start run in the background. */
+function openStartup() {
+  if (SMOKE || startupWindow) return;
+  const zh = app.getLocale().startsWith('zh');
+  startupWindow = new BrowserWindow({
+    width: 380, height: 160, resizable: false, minimizable: false, maximizable: false, show: true, title: 'Hostlet',
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+  startupWindow.on('closed', () => { startupWindow = undefined; });
+  const heading = zh ? 'Hostlet 正在启动' : 'Hostlet is starting';
+  const detail = zh ? '正在准备宿主环境，请稍候…' : 'Preparing the host environment…';
+  const html = `<!doctype html><meta charset="utf-8"><style>body{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:32px;color:#333}h2{font-size:20px;font-weight:500;margin:0 0 14px}p{margin:0;color:#666}</style><h2>${heading}</h2><p>${detail}</p>`;
+  void startupWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+}
+
 /** Stop the host before leaving; bin/hostlet.js passes the signal on and the host stops its members cleanly. */
 app.on('before-quit', (event) => {
   if (quitting && !host) return;
@@ -386,13 +423,33 @@ app.on('before-quit', (event) => {
   if (!host) return;
   event.preventDefault();
   const running = host;
-  const force = setTimeout(() => running.kill('SIGKILL'), 15_000);
+  let forced = false;
+  const forceStop = () => {
+    if (forced) return;
+    forced = true;
+    // Windows has no signal a Node process can catch. If graceful stop did not answer in time, end the whole tree.
+    if (WINDOWS) {
+      try { execFileSync('taskkill', ['/pid', String(running.pid), '/T', '/F'], { stdio: 'ignore' }); }
+      catch { try { running.kill(); } catch {} }
+    } else {
+      try { running.kill('SIGKILL'); } catch {}
+    }
+  };
+  const force = setTimeout(forceStop, 15_000);
   running.once('exit', () => { clearTimeout(force); app.quit(); });
-  // Windows has no signal a Node process can catch, and ending bin/hostlet.js would leave the host it keeps running:
-  // end the whole tree (the host, its members' clients). SQLite keeps what was committed.
   if (WINDOWS) {
-    try { execFileSync('taskkill', ['/pid', String(running.pid), '/T', '/F'], { stdio: 'ignore' }); }
-    catch { running.kill(); }
+    const body = '{}';
+    const req = request({
+      socketPath: socket, agent: false, method: 'POST', path: '/api/host/stop',
+      headers: { host: 'app', 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+    }, (res) => {
+      res.resume();
+      if ((res.statusCode ?? 500) >= 400) forceStop();
+    });
+    // A transient pipe error does not prove that the host ignored the request. Keep the 15-second grace period and
+    // let the timeout decide when to kill the tree.
+    req.once('error', (error) => console.error(`[desktop] graceful stop request failed: ${error.message}`));
+    req.end(body);
   } else running.kill('SIGTERM');
 });
 // A smoke run reports through its exit code, once the host is gone.
@@ -523,16 +580,19 @@ app.whenReady().then(async () => {
   // Windows and Linux: no File/Edit/View/Window bar over the console (editing keys still work in text fields).
   // macOS keeps its menu, which carries the standard shortcuts.
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
+  if (!SMOKE) { makeTray(); openStartup(); }
   const shellEnv = loginShellEnv();
+  const recordedDataDir = installedDataDir();
   try { socket = await prepareSocket(); }
   catch (error) { return fail(error.message); }
   protocol.handle('hostlet', forward);
   limitPermissions(session.defaultSession, CONSOLE_PERMISSIONS, true);
   limitPermissions(session.fromPartition('persist:browser'), SITE_PERMISSIONS, false);
-  startHost(await shellEnv);
+  const [environment, recorded] = await Promise.all([shellEnv, recordedDataDir]);
+  startHost(environment, recorded);
   try { if (!await untilListening()) return; }
   catch (error) { return fail(error.message); }
-  if (!SMOKE) makeTray();
+  hostReady = true;
   openConsole();
   if (SMOKE) await smoke().catch((error) => { console.error(`[desktop] smoke failed: ${error.stack}`); process.exitCode = 1; app.quit(); });
 });

@@ -5,8 +5,8 @@
 ; Reinstalls and upgrades keep the recorded folder and do not ask: from then on it moves only through
 ; Settings -> Storage, which migrates the data and leaves a pointer behind.
 ;
-; Any other data folder must be empty (or not exist yet), since a later move carries along everything in it, and is kept
-; apart from the program folder (fixed, per user) so the two stay easy to tell apart.
+; A first start records pre-existing entries in a non-empty data folder as user files, so a later move carries only
+; Hostlet's own files. The folder remains apart from the program folder (fixed, per user) so the two stay easy to tell apart.
 
 ; Before it installs or uninstalls, electron-builder looks for processes running from the program folder, through PowerShell.
 ; The first start of the 32-bit PowerShell on a machine takes 6 seconds or more, and this installer is 32-bit. So a first
@@ -138,18 +138,8 @@ Function hostletCheckDataDir
   ${If} $R8 == "$PROFILE\.hostlet"
     Return
   ${EndIf}
-  ; Empty, or not there yet. An existing library is kept by a reinstall (the recorded folder) or moved in Settings;
-  ; a folder with anything in it is someone's files, which a later move would carry away.
-  FindFirst $R4 $R5 "$R8\*"
-  ${DoWhile} $R5 != ""
-    ${If} $R5 != "."
-    ${AndIf} $R5 != ".."
-      StrCpy $hostletProblem "Choose an empty folder for Hostlet's data: $R8 already holds files."
-      ${Break}
-    ${EndIf}
-    FindNext $R4 $R5
-  ${Loop}
-  FindClose $R4
+  ; A first host start writes .hostlet-migration.json and records existing entries as foreign user files. Do not reject
+  ; a non-empty folder here: this is the same ownership boundary used by Settings -> Storage migration.
 FunctionEnd
 
 ; An upgrade first runs the uninstaller recorded for the current install, on the folder it was installed in, whatever
@@ -283,7 +273,7 @@ FunctionEnd
 !macro customPageAfterChangeDir
   !define MUI_PAGE_HEADER_TEXT "Data folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Where Hostlet keeps your topics, members and settings."
-  !define MUI_DIRECTORYPAGE_TEXT_TOP "Hostlet keeps its data in this folder. It can grow large; choose an empty folder on another drive if this one is short of space. The default is the folder hostlet uses from a terminal. You can move it later in Settings -> Storage."
+  !define MUI_DIRECTORYPAGE_TEXT_TOP "Hostlet keeps its data in this folder. It can grow large; choose a folder on another drive if this one is short of space. Existing files are kept as user files. The default is the folder hostlet uses from a terminal. You can move it later in Settings -> Storage."
   !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "Data folder"
   !define MUI_DIRECTORYPAGE_VARIABLE $hostletDataDir
   !define MUI_DIRECTORYPAGE_VERIFYONLEAVE

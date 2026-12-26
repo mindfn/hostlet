@@ -76,6 +76,31 @@ test('a failed database open gives the home back in the same process', async () 
   await (await start(home)).stop();
 });
 
+test('first use records pre-existing home entries as foreign files before a move', async () => {
+  const source = testDirectory('foreign-source-');
+  const target = testDirectory('foreign-target-');
+  const userFile = join(source, 'from-before-hostlet.txt');
+  writeFileSync(userFile, 'keep');
+
+  const first = await start(source);
+  try {
+    const manifest = JSON.parse(readFileSync(join(source, '.hostlet-migration.json'), 'utf8')) as { foreign: string[] };
+    assert.deepEqual(manifest.foreign, ['from-before-hostlet.txt']);
+    first.home.setLocation('home', target);
+  } finally {
+    await first.stop();
+  }
+
+  const moved = await start(source);
+  try {
+    assert.equal(moved.home.root, target);
+    assert.equal(readFileSync(userFile, 'utf8'), 'keep');
+    assert.equal(existsSync(join(target, 'from-before-hostlet.txt')), false);
+  } finally {
+    await moved.stop();
+  }
+});
+
 test('a busy destination stops the start before consuming either migration or moving any data', async () => {
   const source = testDirectory('pending-');
   const target = testDirectory('occupied-');

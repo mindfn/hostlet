@@ -198,6 +198,12 @@ function writeMigrationManifest(target: string, kind: 'home' | 'topics', nestedP
   return !existed;
 }
 
+/** Register files already present when a data directory is first enabled. */
+function ensureHomeMigrationManifest(root: string, topicsDir: string): void {
+  if (existsSync(join(root, MIGRATION_MANIFEST))) return;
+  writeMigrationManifest(root, 'home', topicsDir);
+}
+
 function isSubpath(parent: string, child: string): boolean {
   const rel = relative(parent, child);
   return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
@@ -695,6 +701,7 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
     // A different process may have committed a redirect between reading .env and acquiring the source.
     const initial = resolveRoots(argv);
     if (realpathSync.native(initial.root) !== source.root) throw new Error('Hostlet home changed during startup');
+    if (!initial.checkOnly) ensureHomeMigrationManifest(initial.root, initial.topicsDir);
     const pending = initial.checkOnly ? null : readPending(initial.root);
     const outcomes: MigrationOutcome[] = [];
     if (pending) {

@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { Plugin } from '../runtime/runtime.ts';
 import type { Home } from './home.ts';
+import { log } from './util.ts';
 
 export interface Store {
   /** The one embedded database. Each module creates and reads only its own tables. */
@@ -53,7 +54,18 @@ export function storePlugin(home: Home, file = home.path('hostlet.db')): Plugin 
       });
     },
     stop() {
-      db?.close();
+      const opened = db;
+      db = undefined;
+      if (!opened) return;
+      try {
+        // Flush the host database after all other plugins have stopped writing.
+        opened.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch (error) {
+        log('store', 'WAL checkpoint failed', error);
+        process.exitCode = 1;
+      } finally {
+        opened.close();
+      }
     },
   };
 }

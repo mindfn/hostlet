@@ -16,6 +16,7 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
   which keeps logins and never shares the console's. No response header is changed.
 - Closing the window keeps the host running in the tray; Quit stops it.
+- The tray and a small startup window appear immediately while the login shell and host are prepared, so a slow shell does not look like a frozen app.
 - **The terminal's environment.** Opened from Finder or the Dock, an app gets launchd's bare environment (PATH
   `/usr/bin:/bin:/usr/sbin:/sbin`). On macOS and Linux the shell reads the environment of the user's login shell
   (`$SHELL -i -l`, so `.zprofile` and `.zshrc` both count) and starts the host with it, so the host finds and starts the
@@ -27,8 +28,9 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   there, and Settings → Storage can move it. A run from source keeps to
   `~/Library/Application Support/@hostlet/desktop/home`.
   On Windows the first install asks for the data folder (default `%USERPROFILE%\.hostlet`; a silent first install takes
-  `/DATADIR=<path>`) and records it in `HKCU\Software\Hostlet\DataDir`. Any folder but the default must be empty and
-  apart from the program folder (fixed, per user). Reinstalls and upgrades keep the recorded one without asking. The
+  `/DATADIR=<path>`) and records it in `HKCU\Software\Hostlet\DataDir`. A non-empty folder is allowed; the first host
+  start records its existing entries as user files so later moves keep them in place. The folder stays apart from the
+  program folder (fixed, per user). Reinstalls and upgrades keep the recorded one without asking. The
   shell passes the folder as `--home`, so Settings → Storage can move it later; an environment `HOSTLET_HOME` stays fixed.
 - **Permissions** are refused unless listed: the console's own pages may notify, use the clipboard and go full screen;
   sites in the built-in browser may only go full screen and write to the clipboard.
@@ -69,8 +71,9 @@ to upgrade it and changes nothing: move any data out in Settings, uninstall it, 
 `scripts/installer-check.ps1` (run by CI on Windows) checks upgrade, uninstall and reinstall around such data, and
 that a refused install changes nothing.
 
-Windows installs are not code-signed: SmartScreen warns on first run (**More info → Run anyway**). Quitting stops the
-host and its members' clients at once (Windows has no signal a Node process can catch); SQLite keeps what was committed.
+Windows installs are not code-signed: SmartScreen warns on first run (**More info → Run anyway**). Quitting asks the host
+to stop through its keyed private socket and checkpoint SQLite, then waits up to 15 seconds before ending the process
+tree as a fallback. Members are stopped by the host's normal shutdown path.
 The Windows installer is built and checked on CI's Windows runner (building it on macOS needs electron-builder's
 Windows tools from GitHub).
 
