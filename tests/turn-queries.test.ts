@@ -12,6 +12,7 @@ const databaseOf = (t: Host) => t.host.runtime.get('store').db;
 const allowed = [
   { sql: /^UPDATE a2a_turns SET status = 'failed'.* WHERE status = 'running'$/, why: 'once per start' },
   { sql: /WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC$/, why: 'once per start' },
+  { sql: /GROUP BY member_id ORDER BY MAX\(started_at\) DESC$/, why: 'sorts one row per member of a topic' },
 ];
 
 test('every statement on the turns table finds its rows through an index and sorts nothing', async (test) => {
@@ -31,10 +32,11 @@ test('every statement on the turns table finds its rows through an index and sor
   const [turn] = t.a2a.turns(topic.id);
   assert.equal([...t.a2a.recentContacts(topic.id)].length > 0, true);
   assert.throws(() => t.a2a.retry(topic.id, turn!.replyId, turn!.id));
+  assert.deepEqual([[...t.a2a.turnSummaries(topic.id)].length, [...t.a2a.settledUsage(0, Date.now() + 1)].length], [1, 1]);
   for await (const _batch of t.a2a.usageBatches(0, Date.now() + 1));
 
   const onTurns = [...prepared].filter((sql) => /\ba2a_turns\b/.test(sql) && !/^(INSERT|CREATE|DROP)/.test(sql));
-  for (const known of [/ORDER BY started_at, id$/, /WHERE id = \? AND reply_id = \?$/, /^SELECT t\.id.* c\.client FROM a2a_turns t LEFT JOIN/, /WHERE topic_id = \? AND origin = 'host' AND rowid > \? ORDER BY started_at DESC, rowid DESC$/, ...allowed.map(({ sql }) => sql)]) {
+  for (const known of [/ORDER BY started_at, id$/, /WHERE id = \? AND reply_id = \?$/, /usage FROM a2a_turns WHERE topic_id = \? ORDER BY started_at DESC, rowid DESC$/, /AS trace_model_mismatch FROM a2a_turns t LEFT JOIN/, /WHERE topic_id = \? AND origin = 'host' AND rowid > \? ORDER BY started_at DESC, rowid DESC$/, /^SELECT t\.id.* c\.client FROM a2a_turns t LEFT JOIN/, ...allowed.map(({ sql }) => sql)]) {
     assert.ok(onTurns.some((sql) => known.test(sql)), `not prepared by this test: ${known}`);
   }
   const db = databaseOf(t);
@@ -44,6 +46,35 @@ test('every statement on the turns table finds its rows through an index and sor
     return plan.some((step) => /TEMP B-TREE/.test(step) || (/^SCAN /.test(step) && !/VIRTUAL TABLE/.test(step))) ? [{ sql, plan }] : [];
   });
   assert.deepEqual(slow, []);
+});
+
+test('turns can be read side by side, each reading left and taken up again', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topics = ['One', 'Two'].map((title) => t.topics.create({ title }));
+  for (const topic of topics) {
+    for (let i = 0; i < 3; i++) {
+      t.say(topic.id, `${mention('ann')} hello ${i}`);
+      await until(() => t.a2a.live(topic.id).length === 0 && t.a2a.turns(topic.id).length === i + 1, 'the turn to end');
+    }
+  }
+  const sideBySide = (open: (() => Iterable<string>)[]) => {
+    const readings = open.map((read) => read()[Symbol.iterator]()), read: string[][] = open.map(() => []);
+    for (let left = open.length; left;) {
+      left = 0;
+      readings.forEach((reading, n) => { const { value, done } = reading.next(); if (!done) { read[n]!.push(value); left++; } });
+    }
+    return read;
+  };
+  const inTopic = (n: number) => function* () { for (const { turn } of t.a2a.turnSummaries(topics[n]!.id)) yield turn.id; };
+  const settled = (from: number) => function* () { for (const { id } of t.a2a.settledUsage(from, Date.now() + 1)) yield id; };
+  const middle = [...t.a2a.settledUsage(0, Date.now() + 1)][3]!.endedAt;
+  for (const [readings, lengths] of [[[inTopic(0), inTopic(1), inTopic(0)], [3, 3, 3]], [[settled(0), settled(middle), settled(0)], [6, 3, 6]]] as const) {
+    const whole = readings.map((read) => [...read()]);
+    assert.deepEqual(whole.map((ids) => ids.length), lengths);
+    assert.deepEqual(sideBySide([...readings]), whole);
+  }
 });
 
 test('indexes of an older database are brought to their declared shape in place, once', async (test) => {

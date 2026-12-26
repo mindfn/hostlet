@@ -132,7 +132,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     COALESCE(t.model, json_extract(t.usage, '$.model')) AS model, t.ended_at, t.usage, c.client`;
   const billRange = `FROM a2a_turns t LEFT JOIN a2a_turn_clients c ON c.turn_id = t.id
     WHERE t.ended_at >= ? AND t.ended_at < ?`;
-  const settledBills = db.prepare(`SELECT ${billColumns}, t.status, t.reply_id, t.started_at,
+  /* What is handed out while it is read gets a statement per reading: iterating a statement again ends the reading still
+     open on it, and callers read side by side. */
+  const settledBills = () => db.prepare(`SELECT ${billColumns}, t.status, t.reply_id, t.started_at,
     json_extract(t.trace, '$.failure') AS trace_failure,
     json_extract(t.trace, '$.modelMismatch') AS trace_model_mismatch ${billRange}`);
   const readBill = (row: Row) => ({
@@ -217,7 +219,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const turnById = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ?`);
   const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE topic_id = ? AND reply_id = ? ORDER BY started_at, id');
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
-  const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
+  const selectTurnSummaries = () => db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
   // A participant's turns, counted as the reader may see them: `hidden` (JSON ids) are left out. With nothing hidden the
   // statements stay on their covering indexes.
@@ -953,7 +955,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const a2aQueries = {
     *turnSummaries(topicId: string) {
-      for (const row of selectTurnSummaries.iterate(topicId) as Iterable<Row>) {
+      for (const row of selectTurnSummaries().iterate(topicId) as Iterable<Row>) {
         yield { memberId: row.member_id as string, turn: readTurnSummary(row), usage: readUsage(row) };
       }
     },
@@ -1045,7 +1047,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       return readTurnSummary(last.row);
     },
     *settledUsage(from: number, until: number) {
-      for (const row of settledBills.iterate(from, until) as Iterable<Row>) {
+      for (const row of settledBills().iterate(from, until) as Iterable<Row>) {
         const failure = row.trace_failure === 'session' ? 'session' as const : undefined;
         const modelMismatch = row.trace_model_mismatch as string | null;
         yield {

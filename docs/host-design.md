@@ -296,7 +296,7 @@ Node 的 ESM 模块加载后不能真正从内存里卸掉。卸载是撤销注�
 
 点名由 `src/core/mentions.ts` 的 `findMentions` 识别。代码块里的文字跳过，最长的匹配优先，名字到词边界为止。按正文中的点名顺序确定收件人，重复的点名只投递一次。可用的成员须启用且能在该主题工作。
 
-`visibility` 为名单时，收件人取以下规则得出的对象与名单的交集。可见范围只有公开（缺省或 `all`）和成员名单两种，没有对所有人隐藏的投递：占用成员回合的请求都是频道里看得见的消息。插件发请求时预生成消息编号写进正文，成员写回时带上这个编号，插件核对它确实交给了写回者当前这一轮，再用 `markRead` 精确结清这一条（只结清这一条，不提示静默）。执行面板、聊天、输入框和侧栏的「谁在工作」都读 `a2a.live(topicId, { viewer })`，只显示读者看得见的回合；参与者的回合计数、最近回合与待读同样按读者计算，客户端忙碌本身不算在运行。Clay (@claude)
+`visibility` 为名单时，收件人取以下规则得出的对象与名单的交集。可见范围只有公开（缺省或 `all`）和成员名单两种，没有对所有人隐藏的投递：占用成员回合的请求都是频道里看得见的消息。`visibility` 仅管本机可见范围；对外可见性契约冻结为「消息对象缺省对外可见字段时一律仅本机可见（不对外）」，不提前落盘无读取方的空字段。插件发请求时预生成消息编号写进正文，成员写回时带上这个编号，插件核对它确实交给了写回者当前这一轮，再用 `markRead` 精确结清这一条（只结清这一条，不提示静默）。执行面板、聊天、输入框和侧栏的「谁在工作」都读 `a2a.live(topicId, { viewer })`，只显示读者看得见的回合；参与者的回合计数、最近回合与待读同样按读者计算，客户端忙碌本身不算在运行。Clay (@claude) · Pollux (@pollux) 补充对外可见性缺省冻结
 
 人发消息时，按以下顺序确定收件人。
 
@@ -566,7 +566,7 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步
 
 成员资料不带额度：`members.list` / `members.get` 只返回成员配置，要看某位成员的额度用 `keys.quota({ name, member })`（只读快照用 `keys.quota_state`），控制台成员页和运维页也是各自汇聚密钥插件的额度资源展示。订阅档位由机主通过 `keys.tiers` / `keys.tier_set`（`GET/POST /api/keys/tiers`，查询返回 `[{key, tier}]`）登记为账号备注。Dex (@codex)、Clay (@claude)。
 
-「设置 → 成员」管理机主资料和本机配置的客户端成员。客户端成员按适配器、配置的模型和名字排列，沿用客户端默认模型的成员排在该客户端组内前面。快捷添加成员时采用适配器的身份模板，包括名字、代表色和选项。头像由机主上传，宿主不附带成员头像。没有上传时显示所用客户端的图标，客户端没有图标时显示名字首字。这个回退由宿主决定：对外给出的成员资料里，`avatarPath` 是上传的头像或客户端图标，`icon` 是客户端图标，都是现查，不存进成员资料，读的一方只需要看 `avatarPath`。修改头像与代表色后，成员设置、收件箱和对话使用同一份身份。`members.list`（`GET /api/members`）和 `members.get`（`GET /api/members/:id`）提供客户端和插件登记的身份，其中 `canReceive` 表示当前接收能力。`options` 只放非敏感的客户端设置（`model` 等通用字段和适配器自己的扩展字段），宿主只存储、回显并原样交给适配器，不解析字段，也不按字段声明过滤；凭据走 `key`，敏感环境变量走 `env`。只读输出、SSE 推送集合 `members`、`members.save` 回包及 `host.status` 的 `you.options` 按存储原样回显 `options`。Clay (@claude)。`members.list`、SSE 推送与成员侧 `members.get`/`members.save` 均只暴露环境变量键名 `envKeys` 不回显值，机主端 `GET /api/members/:id` 按需返回未解析的 `env` 模板供成员编辑弹窗使用。`members.save` 对同适配器编辑按 `options` / `env` 键级 Patch 合并（省略键保留、`{}` 为 no-op、单键 `null` 删除、整项 `null` 清空全部），切换适配器且存在旧 `options`/`env` 时须显式传入新对象或 `null` 并以空对象起算；成员发起 `members.save` 时在发卡前拦住直填 `env` 值（允许显式 `null` 删除，值通过 `fill` 请机主在审批卡填写或由机主在控制台录入）；`options` 照常随审批卡展示键值。控制台成员编辑同适配器保存仅提交相对编辑起点的实际差异（详情按需补齐 `env` 模板，若服务端适配器已变更则阻止按旧表单写回），避免覆盖并发修改或误删未加载/只读/已脱敏字段，启停仅提交 `{ id, enabled }`。Pollux (@pollux)。主题名单进一步约束 @ 候选和实际投递。
+「设置 → 成员」管理机主资料和本机配置的客户端成员。客户端成员按适配器、配置的模型和名字排列，沿用客户端默认模型的成员排在该客户端组内前面。快捷添加成员时采用适配器的身份模板，包括名字、代表色和选项。模板没有给名字时，用客户端的名称。头像由机主上传，宿主不附带成员头像。没有上传时显示所用客户端的图标，客户端没有图标时显示名字首字。这个回退由宿主决定：对外给出的成员资料里，`avatarPath` 是上传的头像或客户端图标，`icon` 是客户端图标，都是现查，不存进成员资料，读的一方只需要看 `avatarPath`。修改头像与代表色后，成员设置、收件箱和对话使用同一份身份。`members.list`（`GET /api/members`）和 `members.get`（`GET /api/members/:id`）提供客户端和插件登记的身份，其中 `canReceive` 表示当前接收能力。`options` 只放非敏感的客户端设置（`model` 等通用字段和适配器自己的扩展字段），宿主只存储、回显并原样交给适配器，不解析字段，也不按字段声明过滤；凭据走 `key`，敏感环境变量走 `env`。只读输出、SSE 推送集合 `members`、`members.save` 回包及 `host.status` 的 `you.options` 按存储原样回显 `options`。Clay (@claude)。`members.list`、SSE 推送与成员侧 `members.get`/`members.save` 均只暴露环境变量键名 `envKeys` 不回显值，机主端 `GET /api/members/:id` 按需返回未解析的 `env` 模板供成员编辑弹窗使用。`members.save` 对同适配器编辑按 `options` / `env` 键级 Patch 合并（省略键保留、`{}` 为 no-op、单键 `null` 删除、整项 `null` 清空全部），切换适配器且存在旧 `options`/`env` 时须显式传入新对象或 `null` 并以空对象起算；成员发起 `members.save` 时在发卡前拦住直填 `env` 值（允许显式 `null` 删除，值通过 `fill` 请机主在审批卡填写或由机主在控制台录入）；`options` 照常随审批卡展示键值。控制台成员编辑同适配器保存仅提交相对编辑起点的实际差异（详情按需补齐 `env` 模板，若服务端适配器已变更则阻止按旧表单写回），避免覆盖并发修改或误删未加载/只读/已脱敏字段，启停仅提交 `{ id, enabled }`。Pollux (@pollux)。主题名单进一步约束 @ 候选和实际投递。
 
 成员设置在每个成员行尾用一排圆环展示账号的各个额度窗口。成员设置、密钥与执行面板沿用适配器提供的窗口顺序。悬停或键盘聚焦可查看窗口名、已用比例和重置时间。未知额度显示灰环和 `—`，已知的零用量显示 0%。成员行展开后列出该成员的实例，按列对齐主题、跳转、状态和停止操作。
 
@@ -908,6 +908,7 @@ manager.stop(scope, { force })
 ```
 
 - 配置存成文件，不进数据库：能直接打开看、能手改、成员能 grep。`config` 是核心与插件共用的唯一注册表，唯一声明入口是 `config.declare(declaration)`，读写按 `(scope, key)`。核心在 `settings` scope 声明，内置和外部包的 `plugin.yaml` 随安装登记为 `plugin:<id>`，停用、等待依赖或启动失败时仍可读写；运行中插件也可经 `ext.config.declare` 动态声明，停用后注销。字段有效可见性为 `system` 时进入公共投影，`private` 仅归属插件可读，`hidden` 只控制界面显示。核心配置仍在 `settings.json`，插件普通配置在 `plugins/<id>/settings.json`，密钥在 `secrets/<id>.json`。各模块的私有 JSON 文档（如 `members.json`、`plugins.json`、`plugins/keys/keys.json`、`plugins/mcp/mcp.json`、`plugins/notices/notices.json`）仍由拥有它的模块直接读写。核心 `config.changed` 保持 `{ scope, key? }`，手改核心声明文件后重新读入并发出同一事件。
+- `notices` 启动时会把升级前 `notices.json` 中的字符串 `group` 以及 `groupActions` 一次性归一化为结构化 `NoticeGroup` 并写回，保证从 alpha.8/9 直接升级到 alpha.10 时收件箱分组和操作继续可用。— Vela (@astra)
 - Hostlet 管理的密钥 JSON 文档（插件配置密钥、API 密钥、外部 MCP 凭据和平台 MCP 签名密钥）通过 `writeDocuments` 写入。POSIX 权限为 `0600`。Windows 在写入内容前为暂存文件及回滚副本禁用 ACL 继承，仅授予运行宿主的用户访问权。无法设置权限的卷会拒绝保存。已存在的密钥文档在下次保存时应用该权限。
 - 一条规则分两处：`.env` 里的都要重启才生效，`settings.json` 和其他配置文件里的都能运行期改。
 - `.env` 只放启动时就要定下来的几项：端口、监听地址、日志级别。界面上只读显示，成员不能改。

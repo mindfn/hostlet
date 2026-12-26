@@ -36,6 +36,10 @@ const editableTopic = {
   archivedAt, deletedAt: fields.deletedAt,
 } as const;
 export const topicOutput = { ...topicSchema, properties: { ...fields, ...editableTopic } };
+const topicGetOutput = object(
+  { ...topicOutput.properties, summaryVersion: stringValue },
+  [...topicOutput.required, 'summaryVersion'],
+);
 const topicListOutput = array(object({ ...topicOutput.properties, unreadCount: { type: 'integer' } }, [...topicOutput.required, 'unreadCount']));
 
 const topicName = { id: stringValue, title: stringValue };
@@ -43,12 +47,12 @@ const topicLink = object({ topicId: stringValue, title: stringValue, path: strin
   ['topicId', 'title', 'path', 'summary', 'archivedAt']);
 const topicAboutOutput = object({
   topic: topicOutput, path: array(object(topicName, ['id', 'title'])),
-  level: { type: 'integer' }, maxDepth: numberValue, summary: stringValue,
+  level: { type: 'integer' }, maxDepth: numberValue, summary: stringValue, summaryVersion: stringValue,
   above: array(object({ ...topicName, dir: stringValue, summary: stringValue, archivedAt }, ['id', 'title', 'dir', 'summary', 'archivedAt'])),
   children: array(object(topicName, ['id', 'title'])),
   refs: array(dirRef),
   topicRefs: array(topicLink), referencedBy: array(topicLink),
-}, ['topic', 'path', 'level', 'maxDepth', 'summary', 'above', 'children', 'refs', 'topicRefs', 'referencedBy']);
+}, ['topic', 'path', 'level', 'maxDepth', 'summary', 'summaryVersion', 'above', 'children', 'refs', 'topicRefs', 'referencedBy']);
 
 const topicCapsOutput = array(object({
   id: stringValue, title: stringValue, about: stringValue, group: stringValue, default: booleanValue,
@@ -64,8 +68,9 @@ const SUMMARY_SOFT_CHARS = 1500;
 const okOutput = object({ ok: { type: 'boolean', enum: [true] } }, ['ok']);
 const summarySetOutput = object({
   ok: { type: 'boolean', enum: [true] },
+  summaryVersion: { type: 'string', description: '保存后摘要的内容哈希版本' },
   warning: { type: 'string', description: '超过建议字数上限时的提醒；摘要仍已保存' },
-}, ['ok']);
+}, ['ok', 'summaryVersion']);
 
 /**
  * The tree of topics as operations: what the console does to it and what members do to it are these, each
@@ -379,10 +384,13 @@ export function topicOps(ctx: Ctx): void {
     text: (made: Topic) => `已开主题「${pathText(made.id)}」，编号 ${made.id}。`,
   });
   op({
-    name: 'topics.get', workload: 'local', about: '一个主题本身：标题、在谁下面、标签、引用的目录、谁在里面干活、主题目录。',
-    input: object({ id }, ['id']), output: topicOutput, sdk: true,
+    name: 'topics.get', workload: 'local', about: '一个主题本身：标题、在谁下面、标签、引用的目录、谁在里面干活、主题目录和当前摘要版本。',
+    input: object({ id }, ['id']), output: topicGetOutput, sdk: true,
     http: ['GET', '/api/topics/:id'], agent: true, topic: 'id', reach: 'any',
-    run: (args: { id: string }) => need(args.id),
+    run: (args: { id: string }) => {
+      const topic = need(args.id);
+      return { ...topic, summaryVersion: topics.summaryVersion(topic.id) };
+    },
   });
   op({
     name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
@@ -643,11 +651,18 @@ export function topicOps(ctx: Ctx): void {
   });
   op({
     name: 'topics.summary_set',
-    about: '整份替换一个主题的摘要（当前状态的快照，不是往后追加）：只写用途、入口、稳定规则和当前卡点，不写进行中事项、待办安排或逐条进展；建议不超过 10 行或 1500 字，超过配置上限会拒绝保存。',
-    input: object({ id, text: { type: 'string' } }, ['id', 'text']),
+    about: '整份替换一个主题的摘要（当前状态的快照，不是往后追加）：只写用途、入口、稳定规则和当前卡点，不写进行中事项、待办安排或逐条进展；建议不超过 10 行或 1500 字，超过配置上限会拒绝保存。上一版非本人所写时须传 expectedVersion（来自 topic_about 或 409 返回的 summaryVersion）。',
+    input: object({
+      id,
+      text: { type: 'string' },
+      expectedVersion: {
+        type: 'string',
+        description: '基于哪一版摘要修改（来自 topic_about 或 GET /api/topics/:id 的 summaryVersion）。上一版非本人所写时必须提供且匹配，否则返回 409 并附最新摘要与版本号。',
+      },
+    }, ['id', 'text']),
     output: summarySetOutput, sdk: true,
     http: ['PUT', '/api/topics/:id/summary'], agent: true, topic: 'id', tool: tool('topic_summary', true),
-    run(args: { id: string; text: string }, caller) {
+    run(args: { id: string; text: string; expectedVersion?: string }, caller) {
       const target = need(args.id);
       const chars = args.text.trim().length;
       const maxChars = config.get<number>('settings', SUMMARY_MAX_CHARS);
@@ -659,16 +674,22 @@ export function topicOps(ctx: Ctx): void {
           ltext('host.err.summaryTooLong', { chars, max: maxChars }),
         );
       }
-      topics.setSummary(target.id, args.text, caller.member?.id);
+      const summaryVersion = topics.setSummary(
+        target.id,
+        args.text,
+        caller.member?.id,
+        args.expectedVersion !== undefined ? { expectedVersion: args.expectedVersion } : undefined,
+      );
       if (chars > SUMMARY_SOFT_CHARS) {
         return {
           ok: true as const,
+          summaryVersion,
           warning: `摘要过长（${chars} 字，建议不超过 ${SUMMARY_SOFT_CHARS} 字）：摘要是当前状态的快照，请把过程与历史进展挪到 RFC 或规划回执后精简重写。`,
         };
       }
-      return { ok: true as const };
+      return { ok: true as const, summaryVersion };
     },
-    text: (result: { ok: true; warning?: string }) => (result?.warning ? `摘要已更新。提示：${result.warning}` : '摘要已更新。'),
+    text: (result: { ok: true; summaryVersion: string; warning?: string }) => (result?.warning ? `摘要已更新。提示：${result.warning}` : '摘要已更新。'),
   });
   op({
     name: 'topics.log', about: '主题树最近的改动：谁、改了哪个主题的什么，每条有编号（撤销时用）。',

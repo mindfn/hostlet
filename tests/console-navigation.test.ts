@@ -25438,3 +25438,91 @@ test('regression: drawer resize, move dialog, mention picker @all, session trace
   assert.equal(nav.run('__dashOnChat'), 0, 'ops/dashboard must run 0 times on chat frames');
   assert.ok((nav.run('__dashOnOps') as number) > 0, 'ops/dashboard still runs when ops page is shown');
 });
+
+test('overview summary edit sends locked expectedVersion and resolves 409 conflicts without losing draft', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/theme.js', 'pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`
+    pdlThemeLoad({ frags: pdl.frags, views: pdl.views, rows: pdl.rows }, {});
+    const topic = { id: 'top_sum', title: '摘要锁测试', tags: [], view: null, archivedAt: null };
+    fixtureTopics([topic]);
+    HL.topic = { id: topic.id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    hlMainReset(topic.id);
+    HL.about = { id: topic.id, about: { summary: '初版摘要', summaryVersion: '1111111111111111', topic: { refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] } };
+    globalThis.render = () => {};
+    globalThis.__calls = [];
+    globalThis.__toasts = [];
+    globalThis.__aboutReads = 0;
+    toast = (msg, _a, tone) => { globalThis.__toasts.push({ msg, tone }); };
+    hlAboutRead = async () => { globalThis.__aboutReads++; };
+    globalThis.__server = { summary: '初版摘要', version: '1111111111111111' };
+    hlFetch = async (method, path, body) => {
+      globalThis.__calls.push({ method, path, body });
+      if (method === 'PUT' && path === '/api/topics/top_sum/summary') {
+        if (body.expectedVersion !== globalThis.__server.version) {
+          throw Object.assign(new Error('摘要已被更新'), {
+            status: 409,
+            data: { summary: globalThis.__server.summary, summaryVersion: globalThis.__server.version },
+          });
+        }
+        globalThis.__server.summary = body.text;
+        globalThis.__server.version = '3333333333333333';
+        HL.about.about.summary = body.text;
+        HL.about.about.summaryVersion = '3333333333333333';
+        return { ok: true, summaryVersion: '3333333333333333' };
+      }
+      return { ok: true };
+    };
+  `);
+
+  // 1. Open editor (locks v1), simulate another member pushing v2 into server + HL.about before owner saves.
+  nav.run(`
+    A.hlOverviewEditSummary();
+    INPUTS.hlOverviewSummary({ target: { value: '机主本地改稿' } });
+    globalThis.__server = { summary: '成员并发新摘要', version: '2222222222222222' };
+    HL.about.about.summary = '成员并发新摘要';
+    HL.about.about.summaryVersion = '2222222222222222';
+  `);
+  await nav.run("A.hlOverviewSaveSummary();");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__calls)") as string).at(-1), {
+    method: 'PUT',
+    path: '/api/topics/top_sum/summary',
+    body: { text: '机主本地改稿', expectedVersion: '1111111111111111' },
+  }, 'save sends the version captured when editing started, not the newer pushed version');
+
+  // 409 keeps editor open with user draft intact and exposes latest summary for comparison.
+  const conflictVm = JSON.parse(nav.run("JSON.stringify(VM.hlOverview())") as string);
+  assert.equal(conflictVm.editingSummary, true);
+  assert.equal(conflictVm.summaryDraft, '机主本地改稿');
+  assert.equal(conflictVm.summaryConflict, true);
+  assert.equal(conflictVm.summaryConflictText, '成员并发新摘要');
+  assert.equal(nav.run("globalThis.__aboutReads"), 1);
+  const conflictHtml = nav.run("pdlView('ws.overview')") as string;
+  assert.match(conflictHtml, /data-act="hlOverviewReloadSummary"/);
+  assert.match(conflictHtml, /data-act="hlOverviewOverwriteSummary"/);
+  assert.doesNotMatch(conflictHtml, /data-act="hlOverviewSaveSummary"/);
+  assert.match(conflictHtml, /成员并发新摘要/);
+
+  // 2. Loading latest replaces draft, clears conflict, and locks onto v2.
+  nav.run("A.hlOverviewReloadSummary();");
+  const reloadedVm = JSON.parse(nav.run("JSON.stringify(VM.hlOverview())") as string);
+  assert.equal(reloadedVm.summaryConflict, false);
+  assert.equal(reloadedVm.summaryDraft, '成员并发新摘要');
+
+  // 3. Another concurrent change hits 409 again, then owner merges and explicitly overwrites with the conflict's latest version.
+  nav.run(`
+    INPUTS.hlOverviewSummary({ target: { value: '成员并发新摘要 + 机主补充' } });
+    globalThis.__server = { summary: '第三次并发更新', version: '222222222222222b' };
+  `);
+  await nav.run("A.hlOverviewSaveSummary();");
+  assert.equal(nav.run("VM.hlOverview().summaryConflict"), true);
+  assert.equal(nav.run("VM.hlOverview().summaryConflictText"), '第三次并发更新');
+  await nav.run("A.hlOverviewOverwriteSummary();");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__calls)") as string).at(-1), {
+    method: 'PUT',
+    path: '/api/topics/top_sum/summary',
+    body: { text: '成员并发新摘要 + 机主补充', expectedVersion: '222222222222222b' },
+  });
+  assert.equal(nav.run("VM.hlOverview().editingSummary"), false);
+});

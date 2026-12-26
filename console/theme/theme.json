@@ -1332,6 +1332,10 @@
      "summaryEmpty": "还没有摘要。用途明确后，可以在这里写下要做什么、期望交付什么。",
      "summaryLabel": "内容",
      "summaryHelp": "当前状态的快照（整份替换，非追加）：只写用途、入口、稳定规则和当前卡点；不写进行中事项、待办安排或逐条进展，建议不超过 10 行或 1500 字。",
+     "summaryConflict": "摘要在你编辑期间已被更新。你的草稿仍保留在输入框中，可先对照下方最新内容合并后覆盖保存，或加载最新版本重新编辑。",
+     "summaryReload": "加载最新",
+     "summaryOverwrite": "覆盖保存",
+     "summaryLatest": "当前最新摘要",
      "edit": "编辑",
      "parent": "父主题",
      "dirs": "工作目录",
@@ -2850,6 +2854,10 @@
      "summaryEmpty": "No summary yet. Once the purpose is clear, describe the goal and expected deliverables here.",
      "summaryLabel": "Content",
      "summaryHelp": "A current-state snapshot (replaces the whole summary): state the goal, entry links, stable rules, and active blockers. Omit ongoing tasks, next steps, and progress logs; aim for ≤10 lines or 1,500 chars.",
+     "summaryConflict": "The summary was updated while you were editing. Your draft is still in the box—merge from the latest summary below and overwrite, or load the latest version.",
+     "summaryReload": "Load latest",
+     "summaryOverwrite": "Overwrite",
+     "summaryLatest": "Latest summary",
      "edit": "Edit",
      "parent": "Parent topic",
      "dirs": "Working directories",
@@ -6077,10 +6085,60 @@
         "primary": true,
         "act": "hlOverviewSaveSummary",
         "busy": "$.summarySaving",
-        "when": "$.editingSummary"
+        "when": [
+         "$.editingSummary",
+         "!$.summaryConflict"
+        ]
        }
       ],
       "blocks": [
+       {
+        "type": "notice",
+        "tone": "warn",
+        "text": "t:hl.overview.summaryConflict",
+        "when": [
+         "$.editingSummary",
+         "$.summaryConflict"
+        ],
+        "action": [
+         {
+          "type": "button",
+          "sm": true,
+          "label": "t:hl.overview.summaryReload",
+          "act": "hlOverviewReloadSummary"
+         },
+         {
+          "type": "button",
+          "sm": true,
+          "primary": true,
+          "label": "t:hl.overview.summaryOverwrite",
+          "act": "hlOverviewOverwriteSummary",
+          "busy": "$.summarySaving"
+         }
+        ]
+       },
+       {
+        "type": "disclosure",
+        "key": "hl-ov-summary-latest",
+        "open": true,
+        "title": "t:hl.overview.summaryLatest",
+        "when": [
+         "$.editingSummary",
+         "$.summaryConflict"
+        ],
+        "blocks": [
+         {
+          "type": "markdown",
+          "text": "$.summaryConflictText",
+          "when": "$.summaryConflictText"
+         },
+         {
+          "type": "empty",
+          "text": "$.summaryConflictEmpty",
+          "when": "$.summaryConflictEmpty"
+         }
+        ]
+       },
        {
         "type": "input",
         "id": "hl-ov-summary",
