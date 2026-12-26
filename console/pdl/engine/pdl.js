@@ -127,9 +127,27 @@ function pdlRegisterNodes(frag, pk, inserts) {
 /* 延迟加载：宿主给了加载口 ENGINE_PARTS.pluginLoad(插件) → Promise<子树> 时，插件登记的是索引（插入、模板、行、图标、文案、节点的声明）；
    子树（视图的内容、弹窗、请求）在它第一次投影时取回：画到它插进来的节点、它的模板，或者打开它的节点。取回后登记、再画。
    没有加载口时登记的就是整个片段。插件撤掉时一起忘掉 */
+const PDL_PLUGIN_LOAD = pdlKeyed('pdlPluginLoad');
 const PDL_PLUGIN_LOADED = {};
+function pdlPluginNeedsTree(pk, sub) {
+  if (PDL_INSERT_SKIPS[pk]?.length) return true;
+  const skipped = Object.values(PDL_INSERT_SKIPS).flat();
+  if (!skipped.length || !sub?.views || !Object.keys(sub.views).length) return false;
+  const anchors = new Set();
+  skipped.forEach(function (x) { if (x.anchor) anchors.add(x.anchor); if (x.fallback) anchors.add(x.fallback); });
+  let hit = false;
+  const walk = function (x, rid) {
+    if (hit || !x || typeof x !== 'object') return;
+    if (Array.isArray(x)) { x.forEach(function (y) { walk(y, null); }); return; }
+    if (pdlEName({ node: x, rid: rid }).some(function (n) { return anchors.has(n); })) { hit = true; return; }
+    Object.keys(x).forEach(function (k) { walk(x[k], null); });
+  };
+  Object.keys(sub.views).forEach(function (id) { walk(sub.views[id], id); });
+  return hit;
+}
 function pdlPluginNeed(pk) {
   if (!ENGINE_PARTS.pluginLoad || !PDL_PLUGIN_FRAGS[pk]) return;
+  if (!PDL_PLUGIN_FRAGS[pk].loaded) PDL_PLUGIN_LOAD.get(pk);
   if (PDL_PLUGIN_LOADED[pk]) return PDL_PLUGIN_LOADED[pk];
   const at = PDL_PLUGIN_LOADED[pk] = ENGINE_PARTS.pluginLoad(pk).then(async function (sub) {
     const frag = PDL_PLUGIN_FRAGS[pk]; if (PDL_PLUGIN_LOADED[pk] !== at || !frag) return;
@@ -140,7 +158,8 @@ function pdlPluginNeed(pk) {
     if (PDL_PLUGIN_LOADED[pk] !== at) return;
     pdlRegisterNodes(sub, pk, frag.inserts);
     PDL_PLUGIN_FRAGS[pk] = Object.assign({}, frag, { views: Object.assign({}, frag.views, sub.views), popups: sub.popups, requests: sub.requests, loaded: true });
-    if (frag.inserts) pdlTreeChanged(); else renderForget();   /* 插入可能锚在刚取回的子树里：从头再插一遍 */
+    if (pdlPluginNeedsTree(pk, sub)) pdlTreeChanged();
+    else PDL_PLUGIN_LOAD.touch(pk);
     render(true);
   }).catch(function (error) {
     if (PDL_PLUGIN_LOADED[pk] !== at) return;
@@ -332,8 +351,8 @@ function pdlInsertsApply() {
     const freshTree = stale.length ? pdlTreeIndex() : tree;
     if (pdlInsertOne(freshTree, ins, node)) return;
     if (ins.fallback && pdlInsertOne(freshTree, Object.assign({ id: ins.id }, ins.fallback), node)) return;
-    if (ENGINE_PARTS.pluginLoad && !PDL_PLUGIN_FRAGS[pk].loaded) return;   /* 锚点可能在它还没取回的子树里：取回后重算，在那之前不算找不到 */
-    (PDL_INSERT_SKIPS[pk] = PDL_INSERT_SKIPS[pk] || []).push({ id: ins.id, anchor: ins.anchor, reason: 'missing' });
+    const reason = ENGINE_PARTS.pluginLoad && !PDL_PLUGIN_FRAGS[pk].loaded ? 'deferred' : 'missing';   /* 锚点可能在它还没取回的子树里：取回后重算，在那之前不算找不到 */
+    (PDL_INSERT_SKIPS[pk] = PDL_INSERT_SKIPS[pk] || []).push({ id: ins.id, anchor: ins.anchor, ...(ins.fallback ? { fallback: ins.fallback.anchor } : {}), reason: reason });
   });
   pdlEntryReset();
   PV_LOC.lang = null;   /* 本地化的副本按节点缓存：树变了重新取 */
@@ -1032,7 +1051,7 @@ function pdlEffective() {
   const pages = { system: { blocks: sysOrder().map(function (id) { const b = PDL_PAGES.system.blocks.find(function (x) { return x.id === id; }) || {}; return { id: id, when: b.when || null, visible: pdlWhen(b.when) }; }) } };
   return { pdl: '0.1', layout: S.layout || 'three', theme: S.pdlPalette + '/' + stMode(), route: S.route, tabs: Object.keys(REGION_TABS).reduce(function (o, r) { o[r] = rtCur(r); return o; }, {}), userAdjusted: !!S.pdlDoc,
     rules: ['rules apply above every layer, plugins cannot override'], slots: slots, pages: pages,
-    plugins: PDL_PLUGINS.map(function (k) { const f = PDL_PLUGIN_FRAGS[k]; return { id: k, enabled: plugOn(k), inserts: f.inserts || [], insertsSkipped: PDL_INSERT_SKIPS[k] || [], nodes: Object.keys(f.views || {}) }; }),
+    plugins: PDL_PLUGINS.map(function (k) { const f = PDL_PLUGIN_FRAGS[k]; return { id: k, enabled: plugOn(k), inserts: f.inserts || [], insertsSkipped: (PDL_INSERT_SKIPS[k] || []).filter(function (x) { return x.reason !== 'deferred'; }), nodes: Object.keys(f.views || {}) }; }),
     merge: ['theme tree', 'custom theme (by id)', 'plugin inserts (priority, then plugin id)'], guards: Object.keys(PDL_GUARDS), slotItems: Object.keys(PDL_SLOT_ITEMS).reduce(function (o, k) { o[k] = { cardinality: PDL_SLOTS[k] && PDL_SLOTS[k].cardinality, items: PDL_SLOT_ITEMS[k].map(function (x) { return { id: x.id, key: x.key || null, match: x.match || null, priority: x.priority, plugin: x.plugin || null, active: pdlWhen(x.when) }; }) }; return o; }, {}), skin: S.pdlSkin, views: pdlViewTree(),
     layout: { defaults: PDL_LAYOUT, skin: PDL_LAYOUT_SKINS[S.pdlSkin] || null, effective: pdlLayout() }, popups: PDL_POPUPS, popupStack: (S.popOrder || []).slice(), projection: navSnapshot(), tree: pdlTree(), space: space() };
 }

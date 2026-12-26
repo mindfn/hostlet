@@ -369,7 +369,7 @@ function unitOwnerVisible(container) {
 }
 
 /* Tier 1 规划：找出仅行单元 own 命中的行，在隔离作用域重算并校验单根与形状相容性；不相容则升格至宿主视图/弹窗 Tier 2 */
-function unitsPlanRows(changed, hitViewSet, hitPopSet) {
+function unitsPlanRows(changed, hitViewSet, hitPopSet, exactViews) {
   const patches = [], upgradeViews = new Set(), upgradePops = new Set();
   let fallback = false;
   const candidates = [];
@@ -377,7 +377,7 @@ function unitsPlanRows(changed, hitViewSet, hitPopSet) {
   ROW_UNITS.forEach(function (container) {
     if (container.ownerPop && hitPopSet.has(container.ownerPop)) return;
     if (container.ownerView && hitViewSet.has(container.ownerView)) return;
-    if (container.up.some(function (u) { return hitViewSet.has(u); })) return;
+    if (!exactViews && container.up.some(function (u) { return hitViewSet.has(u); })) return;
     container.units.forEach(function (u) {
       if (readsHit(u.own, changed)) {
         candidates.push({ container: container, unit: u });

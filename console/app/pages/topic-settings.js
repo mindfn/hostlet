@@ -12,7 +12,7 @@ function hlTopicLinkRow(ref, canRemove) {
 VM.hlOverview = function () {
   const topic = HL.topic && hlTopic(HL.topic.id);
   if (!topic) return { tagChips: [], summary: '', summaryEmpty: '', canEdit: false, canEditSummary: false, editingSummary: false, summaryDraft: '', summarySaving: false, summaryConflict: false, summaryConflictText: '', summaryConflictEmpty: '', parentRows: [], hasParent: false, dirRows: [], refRows: [], hasRefs: false, refsEmpty: '', backrefRows: [], hasBackrefs: false, maintainerMd: '' };
-  const about = HL.about && HL.about.id === topic.id ? HL.about.about : null;
+  const about = hlTopicAbout(topic.id);
   const archived = topic.archivedAt != null;
   const summary = about ? (about.summary || '') : '';
   const above = about?.above || [];
@@ -56,8 +56,11 @@ VM.hlOverview = function () {
 /* Capabilities for the topic currently edited in topic settings (or the open topic). */
 function hlTopicSetCaps(id) {
   if (!id) return [];
+  if (id === HL.topic?.id) {
+    const caps = hlTopicCaps(id);
+    if (caps) return caps;
+  }
   if (HU.topicSet && HU.topicSet.id === id && Array.isArray(HU.topicSet.caps)) return HU.topicSet.caps;
-  if (HL.about && HL.about.id === id && Array.isArray(HL.about.caps)) return HL.about.caps;
   return [];
 }
 function hlTopicSetCapsRead(id) {
@@ -65,7 +68,6 @@ function hlTopicSetCapsRead(id) {
   return hlFetch('GET', '/api/topics/' + id + '/caps').then(function (caps) {
     const list = Array.isArray(caps) ? caps : [];
     if (HU.topicSet && HU.topicSet.id === id) HU.topicSet.caps = list;
-    if (HL.about && HL.about.id === id) { HL.about.caps = list; HL_VER.touch('about'); }
     render(true);
     return list;
   }, hlFail);
@@ -122,7 +124,8 @@ A.hlTopicSet = function (d) {
     const open = HL.topic;
     return hlTopicCatalogRead().then(function () { if (HL.topic === open) return A.hlTopicSet({ id: id, tab: d && d.tab }); }, hlFail);
   }
-  const cachedCaps = HL.about && HL.about.id === id && Array.isArray(HL.about.caps) ? HL.about.caps : null;
+  const isOpen = id === HL.topic?.id;
+  const cachedCaps = isOpen ? hlTopicCaps(id) : null;
   HU.topicSet = { id: id, tab: d && d.tab === 'caps' ? 'caps' : 'basic', title: t.title, parentId: t.parentId || '', tags: t.tags.join(' '),
     members: (t.members || []).slice(), defaultMember: t.defaultMember || '', caps: cachedCaps };
   dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
@@ -132,7 +135,8 @@ A.hlTopicSet = function (d) {
     return hlPatch(id, { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members,
       defaultMember: fits ? who : '' });
   } });
-  if (!cachedCaps) hlTopicSetCapsRead(id);
+  if (isOpen) { if (!cachedCaps) HL_TOPIC_CAPS.load(id).catch(hlFail); }
+  else hlTopicSetCapsRead(id);
 };
 A.hlTsTab = function (d) { const s = hlTsKeep(); if (!s) return; if (d.v === 'basic') s.tab = 'basic'; else { s.tab = 'caps'; HU.capTab = d.v; } render(true); };
 A.hlTsMember = function (d) { const s = hlTsKeep(); if (!s) return; const i = s.members.indexOf(d.id); if (i >= 0) s.members.splice(i, 1); else s.members.push(d.id); render(true); };
@@ -579,7 +583,7 @@ A.hlOverviewOpenFiles = function () { return hlResourceProvider()?.openBrowser?.
 A.hlOverviewEditSummary = function () {
   const id = HL.topic?.id, topic = id && hlTopic(id);
   if (!id || !topic || topic.archivedAt != null) return;
-  const about = HL.about?.id === id ? HL.about.about : null;
+  const about = hlTopicAbout(id);
   const summary = about?.summary || '';
   HU.overviewSummaryEdit = {
     topicId: id,
@@ -669,7 +673,7 @@ A.hlOverviewAddRef = async function () {
   const id = HL.topic?.id; if (!id) return;
   const candidates = await hlTopicCatalogRead();
   if (HL.topic?.id !== id) return;
-  const linked = new Set((HL.about?.id === id ? HL.about.about?.topicRefs || [] : []).map(function (r) { return r.topicId; }));
+  const linked = new Set((hlTopicAbout(id)?.topicRefs || []).map(function (r) { return r.topicId; }));
   const options = [['', tc('hl.overview.pickTopic')]].concat(candidates
     .filter(function (t) { return t.id !== id && !linked.has(t.id); })
     .map(function (t) {
@@ -696,9 +700,7 @@ A.hlOverviewRemoveRef = function (d) {
 /* What a topic uses: its own word, or (taken back) whatever the topic above or the default says. */
 function hlCapTargetId() { return S.dialog?.kind === 'hlTopicSet' && HU.topicSet?.id ? HU.topicSet.id : HL.topic?.id; }
 function hlCapRefresh(id) {
-  return id === HL.topic?.id
-    ? hlAboutRead(id).then(function () { if (HU.topicSet && HU.topicSet.id === id && HL.about && HL.about.id === id) HU.topicSet.caps = HL.about.caps; render(true); })
-    : hlTopicSetCapsRead(id);
+  return id === HL.topic?.id ? HL_TOPIC_CAPS.refresh(id).catch(hlFail) : hlTopicSetCapsRead(id);
 }
 function hlCapToggle(cap) {
   const id = hlCapTargetId(); if (!id) return;

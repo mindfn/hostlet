@@ -115,7 +115,7 @@ async function flush() {
   await Promise.resolve();
 }
 
-function sourceConsole() {
+async function sourceConsole() {
   const nav = consoleNav();
   const skillFactorySource = readPlugin('skills/console/view.mjs').replace('export default function', 'skillFactory = function');
   const mcpFactorySource = readPlugin('mcp/console/view.mjs').replace('export default function', 'mcpFactory = function');
@@ -174,10 +174,22 @@ function sourceConsole() {
         { id: 'tools:demo-tool', title: 'demo-tool', group: 'Tools', on: true, own: null },
       ];
     }
-    function openTopic(id, tab, caps) {
+    async function openTopic(id, tab, caps) {
       const topic = id === 'top_one' ? topicOne : topicTwo;
       HL.topic = { id: id };
-      HL.about = { id: id, about: { topic: topic, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, caps: caps === undefined ? capsFixture() : caps, roots: [] };
+      const prevFetch = hlFetch;
+      const aboutRow = { topic: topic, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] };
+      const capsList = caps === undefined ? capsFixture() : caps;
+      hlFetch = async function (method, path) {
+        if (method === 'GET' && path === '/api/topics/' + id + '/about') return aboutRow;
+        if (method === 'GET' && path === '/api/topics/' + id + '/caps') return capsList;
+        return prevFetch.apply(this, arguments);
+      };
+      try {
+        await Promise.all([HL_TOPIC_ABOUT.refresh(id), HL_TOPIC_CAPS.refresh(id)]);
+      } finally {
+        hlFetch = prevFetch;
+      }
       HU.topicSet = { id: id, tab: 'caps', members: [] };
       HU.capTab = tab;
       S.dialog = { kind: 'hlTopicSet', ok: 'save' };
@@ -189,8 +201,8 @@ function sourceConsole() {
     }
     skillConflict = ${JSON.stringify(skillConflict)};
     mcpSource = ${JSON.stringify(mcpSource)};
-    openTopic('top_one', 'g:Skill');
   `);
+  await nav.run("openTopic('top_one', 'g:Skill')");
   return nav;
 }
 
@@ -202,8 +214,8 @@ const mcpSource = {
   name: 'demo-mcp', text: 'MCP text\nsecond line', choice: null, state: 'local',
   local: true, upstream: true, upstreamVersion: 'mcp-v1',
 };
-const panel = (nav: ReturnType<typeof sourceConsole>, expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
-const sent = (nav: ReturnType<typeof sourceConsole>) => JSON.parse(nav.run('JSON.stringify(sent.map(function (r) { return [r.method, r.path, r.body]; }))'));
+const panel = (nav: Awaited<ReturnType<typeof sourceConsole>>, expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
+const sent = (nav: Awaited<ReturnType<typeof sourceConsole>>) => JSON.parse(nav.run('JSON.stringify(sent.map(function (r) { return [r.method, r.path, r.body]; }))'));
 
 test('sourceChoices renders warning markdown, escaped rows, aligned state and action columns', () => {
   const { run } = consoleRows();
@@ -242,7 +254,7 @@ test('sourceChoices renders warning markdown, escaped rows, aligned state and ac
 });
 
 test('source panels stay on their own capability group tabs and warning-only MCP stays visible without an MCP cap', async () => {
-  const nav = sourceConsole();
+  const nav = await sourceConsole();
   nav.run('skillCtl.models.hlSkillSources(); mcpCtl.models.hlMcpSources();');
   assert.equal(nav.run('sent.length'), 2, 'both models load on first use');
   nav.run('resolveGet(0, [skillConflict]); resolveGet(0, { warning: "", sources: [mcpSource] });');
@@ -260,7 +272,7 @@ test('source panels stay on their own capability group tabs and warning-only MCP
   assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel'), null);
   assert.equal(panel(nav, 'mcpCtl.models.hlMcpSources().panel'), null);
 
-  nav.run('openTopic("top_one", "", [])');
+  await nav.run('openTopic("top_one", "", [])');
   nav.run('pushed("mcp.sources", { op: "replace", scope: "top_one", items: [{ warning: "upstream unavailable", sources: [] }] })');
   await flush();
   assert.equal(nav.run('getQueue.length'), 0, 'the pushed sources are shown without a read');
@@ -270,7 +282,7 @@ test('source panels stay on their own capability group tabs and warning-only MCP
 });
 
 test('loads on demand, keeps each topic apart, and takes what is pushed for the topic shown', async () => {
-  const nav = sourceConsole();
+  const nav = await sourceConsole();
   assert.equal(nav.run('sent.length'), 0);
   nav.run('skillCtl.models.hlSkillSources()');
   assert.equal(nav.run('sent.length'), 1);
@@ -282,7 +294,7 @@ test('loads on demand, keeps each topic apart, and takes what is pushed for the 
   await flush();
   assert.ok(panel(nav, 'skillCtl.models.hlSkillSources().panel'), 'a push during the read is kept over the older read');
 
-  nav.run('openTopic("top_two", "g:Skill")');
+  await nav.run('openTopic("top_two", "g:Skill")');
   assert.equal(panel(nav, 'skillCtl.models.hlSkillSources().panel'), null);
   assert.equal(nav.run('sent.length'), 2);
   assert.match(nav.run('sent[1].path'), /^\/api\/topics\/top_two\/skills\/conflicts$/);
@@ -299,7 +311,7 @@ test('loads on demand, keeps each topic apart, and takes what is pushed for the 
 });
 
 test('skill and MCP picks post exact bodies and show the choice pushed back', async () => {
-  const nav = sourceConsole();
+  const nav = await sourceConsole();
   nav.run('skillCtl.models.hlSkillSources(); mcpCtl.models.hlMcpSources();');
   nav.run('resolveGet(0, [skillConflict]); resolveGet(0, { warning: "", sources: [mcpSource] });');
   await flush();
@@ -339,7 +351,7 @@ test('skill and MCP picks post exact bodies and show the choice pushed back', as
 });
 
 test('detail dialogs use gotIt acknowledgement and dialogSubmit closes them without reopening', async () => {
-  const nav = sourceConsole();
+  const nav = await sourceConsole();
   nav.run('skillCtl.models.hlSkillSources()');
   nav.run('resolveGet(0, [skillConflict])');
   await flush();
@@ -355,7 +367,7 @@ test('detail dialogs use gotIt acknowledgement and dialogSubmit closes them with
 });
 
 test('a pending dialog retries only while its contributing fragment is still mounted', async () => {
-  const nav = sourceConsole();
+  const nav = await sourceConsole();
   nav.run(`
     const owner = { aborted: false };
     let failSave;
@@ -372,8 +384,8 @@ test('a pending dialog retries only while its contributing fragment is still mou
 });
 
 test('archived topics keep rows and detail actions but offer no source picks', async () => {
-  const nav = sourceConsole();
-  nav.run('topicOne.archivedAt = 123; fixtureTopics([topicOne, topicTwo]); openTopic("top_one", "g:Skill");');
+  const nav = await sourceConsole();
+  await nav.run('topicOne.archivedAt = 123; fixtureTopics([topicOne, topicTwo]); openTopic("top_one", "g:Skill");');
   nav.run('skillCtl.models.hlSkillSources()');
   nav.run('resolveGet(0, [skillConflict])');
   await flush();
