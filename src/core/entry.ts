@@ -421,6 +421,10 @@ export function entryPlugin(home: Home): Plugin {
     core: true,
     async start(ctx) {
       const routes: Route[] = [];
+      // Runtime.ready becomes true before onReady callbacks run. The private desktop stop route must wait for the
+      // host.started event itself, otherwise a request during that final startup window is acknowledged and lost.
+      let hostStarted = false;
+      ctx.on('host.started', () => { hostStarted = true; });
       const mounts: { prefix: string; source: StaticSource; userContent?: true }[] = [];
       const requested = process.env.HOSTLET_HOST ?? home.env.HOSTLET_HOST ?? '127.0.0.1';
       const host = requested === '::1' || requested === 'localhost' ? requested : '127.0.0.1';
@@ -1118,7 +1122,7 @@ export function entryPlugin(home: Home): Plugin {
         route('POST', '/api/host/stop', ({ res }) => {
           // The socket is live before every plugin has settled. A 200 here would make the desktop shell
           // stop retrying even though there is no listener for host.stop yet.
-          if (!ctx.runtime.ready) {
+          if (!hostStarted) {
             res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', connection: 'close' })
               .end(JSON.stringify({ error: 'host is still starting' }));
             return HANDLED;
