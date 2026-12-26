@@ -34,7 +34,7 @@ test('every statement on the turns table finds its rows through an index and sor
   for await (const _batch of t.a2a.usageBatches(0, Date.now() + 1));
 
   const onTurns = [...prepared].filter((sql) => /\ba2a_turns\b/.test(sql) && !/^(INSERT|CREATE|DROP)/.test(sql));
-  for (const known of [/ORDER BY started_at, id$/, /WHERE id = \? AND reply_id = \?$/, /^SELECT t\.id.* c\.client FROM a2a_turns t LEFT JOIN/, /WHERE topic_id = \? AND origin = 'host' ORDER BY started_at DESC, rowid DESC$/, ...allowed.map(({ sql }) => sql)]) {
+  for (const known of [/ORDER BY started_at, id$/, /WHERE id = \? AND reply_id = \?$/, /^SELECT t\.id.* c\.client FROM a2a_turns t LEFT JOIN/, /WHERE topic_id = \? AND origin = 'host' AND rowid > \? ORDER BY started_at DESC, rowid DESC$/, ...allowed.map(({ sql }) => sql)]) {
     assert.ok(onTurns.some((sql) => known.test(sql)), `not prepared by this test: ${known}`);
   }
   const db = databaseOf(t);

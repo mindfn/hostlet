@@ -61,9 +61,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const key = pairKey;
   const interrupted = new Map<string, { turn: TurnRecord; notice?: (turn: InterruptedTurn) => RecoveryNotice }>();
   const retryQueue = new Map<string, RetryRequest[]>();
-  // A changed topic default is a routing boundary. It is consumed by the next ordinary
-  // no-mention send, while operational notices leave the boundary intact.
-  const changedDefaults = new Set<string>();
   const insertRetryRow = db.prepare('INSERT INTO a2a_retries (reply_id, topic_id, member_id, turn_id, queued_at) VALUES (?, ?, ?, ?, ?)');
   const deleteRetryRow = db.prepare('DELETE FROM a2a_retries WHERE reply_id = ?');
 
@@ -232,11 +229,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       return { to, note };
     }
 
-    // This is the next ordinary no-mention send after a settings change. Consume the
-    // boundary now, even when the new default is unavailable and the send explains why.
-    const useRecent = !changedDefaults.delete(topic.id);
     let previous: string | undefined;
-    if (useRecent) for (const id of recentContacts(topic.id)) {
+    for (const id of recentContacts(topic.id)) {
         if (id === connector) continue;
         if (available(id)) return { to: [id] };
         if (!members.get(id)?.enabled) continue;
@@ -1173,11 +1167,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     ctx.on('topic.updated', ({ topic }) => {
       const previous = rosters.get(topic.id);
       rosters.set(topic.id, topic.members);
+      const hadDefault = defaults.has(topic.id);
       const previousDefault = defaults.get(topic.id);
-      defaults.set(topic.id, topic.defaultMember ?? null);
-      // A freshly created topic is only being registered here. Its absent default is not a
-      // user change and must not suppress the first conversation fallback.
-      if (previousDefault !== undefined && previousDefault !== (topic.defaultMember ?? null)) changedDefaults.add(topic.id);
+      const nextDefault = topic.defaultMember ?? null;
+      defaults.set(topic.id, nextDefault);
+      // Persist a boundary only when a topic gets a non-empty default. Clearing it restores
+      // the previous conversation immediately. A newly-created topic is merely registered.
+      if (hadDefault && previousDefault !== nextDefault) kernel.setConversationBoundary(topic.id, !!nextDefault);
       const closed = topic.deletedAt !== null || topic.archivedAt !== null;
       if (!closed && previous === topic.members) return;
       const admits = admittedTo(topic);

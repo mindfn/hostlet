@@ -69,6 +69,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       reply_id TEXT NOT NULL, usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
       started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
     );
+    CREATE TABLE IF NOT EXISTS a2a_route_boundaries (
+      topic_id TEXT PRIMARY KEY, turn_rowid INTEGER NOT NULL
+    );
     DROP INDEX IF EXISTS a2a_turns_ended;
     ${turnClientsSchema}
   `);
@@ -172,10 +175,15 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
   const recentTurns = db.prepare(`
-    SELECT member_id, reply_id, trace FROM a2a_turns
-    WHERE topic_id = ? AND origin = 'host'
+    SELECT member_id, reply_id, trace, depth FROM a2a_turns
+    WHERE topic_id = ? AND origin = 'host' AND rowid > ?
     ORDER BY started_at DESC, rowid DESC
   `);
+  const routeBoundary = db.prepare('SELECT turn_rowid FROM a2a_route_boundaries WHERE topic_id = ?');
+  const latestTopicRow = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS turn_rowid FROM a2a_turns WHERE topic_id = ?');
+  const saveRouteBoundary = db.prepare(`INSERT INTO a2a_route_boundaries (topic_id, turn_rowid) VALUES (?, ?)
+    ON CONFLICT(topic_id) DO UPDATE SET turn_rowid = excluded.turn_rowid`);
+  const clearRouteBoundary = db.prepare('DELETE FROM a2a_route_boundaries WHERE topic_id = ?');
   const readMeta = (row: Row): SavedTurnMeta => {
     const parsed = JSON.parse(row.trace as string) as SavedTurnMeta;
     return {
@@ -1172,11 +1180,18 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const row = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ? AND reply_id = ?`).get(turnId, replyId) as Row | undefined;
       return row ? readTurn(row) : undefined;
     },
-    recentHostTurnMembers: (topicId: string) => {
+    setConversationBoundary: (topicId: string, changedToMember: boolean) => {
+      if (changedToMember) {
+        const row = latestTopicRow.get(topicId) as { turn_rowid: number };
+        saveRouteBoundary.run(topicId, row.turn_rowid);
+      } else clearRouteBoundary.run(topicId);
+    },
+    recentHostTurnMembers: function* (topicId: string): Iterable<string> {
       // A host turn can be opened by a system notice or a non-conversational plugin. Those turns
       // are addressed work, but they do not establish who the owner is talking to next. Inspect
       // the turn's frozen inputs instead of identifying any particular notice-producing plugin.
-      const seen = new Set<string>(), result: string[] = [];
+      const seen = new Set<string>(), fallback = new Set<string>();
+      const boundary = (routeBoundary.get(topicId) as { turn_rowid: number } | undefined)?.turn_rowid ?? 0;
       const conversational = (message: Message) => {
         if (message.from.kind !== 'member') return false;
         if (message.from.id === OWNER_ID) return true;
@@ -1185,20 +1200,24 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         return !!sender && (sender.kind === 'person' || sender.kind === 'agent'
           || (sender.kind === 'plugin' && (!!sender.persona || members.acceptsDelivery(message.from.id))));
       };
-      for (const row of recentTurns.iterate(topicId) as Iterable<{ member_id: string; reply_id: string; trace: string }>) {
+      for (const row of recentTurns.iterate(topicId, boundary) as Iterable<{ member_id: string; reply_id: string; trace: string; depth: number }>) {
         if (seen.has(row.member_id)) continue;
         const reply = messages.stored(row.reply_id);
-        if (!reply || (reply.status !== 'processing' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length)) continue;
+        if (!reply || (reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length)) continue;
         let delivered: string[] = [];
         try { delivered = (JSON.parse(row.trace) as { delivered?: unknown }).delivered as string[] ?? []; } catch { /* old or partial rows have no usable source */ }
         if (!delivered.some((id) => {
           const message = messages.stored(id);
           return !!message && conversational(message);
         })) continue;
-        seen.add(row.member_id);
-        result.push(row.member_id);
+        if (row.depth === 0) {
+          seen.add(row.member_id);
+          yield row.member_id;
+        } else {
+          fallback.add(row.member_id);
+        }
       }
-      return result;
+      for (const memberId of fallback) if (!seen.has(memberId)) yield memberId;
     },
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],

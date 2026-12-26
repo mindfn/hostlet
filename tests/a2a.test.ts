@@ -154,6 +154,57 @@ test('changing a topic default takes effect on the next unmentioned send', async
   await t.close();
 });
 
+test('a member relay does not replace the member the owner was talking to', async () => {
+  const t = await testHost();
+  const { a, b, topic, idle } = setup(t);
+  t.say(topic.id, `${mention('ann')} start\n!say (at)bob please take this`);
+  await until(idle, 'the relay to finish');
+  assert.deepEqual(t.say(topic.id, 'continue with Ann').targets, [a.id]);
+  await until(idle, 'Ann to answer again');
+  assert.equal(t.a2a.turns(topic.id).some((turn) => turn.memberId === b.id), true);
+  await t.close();
+});
+
+test('a failed empty reply remains the conversation recipient', async () => {
+  const t = await testHost();
+  const { a, b, topic, idle } = setup(t);
+  t.topics.update(topic.id, { defaultMember: a.id });
+  t.say(topic.id, `${mention('bob')} fail\n!fail`);
+  await until(idle, 'Bob to fail');
+  const reply = t.messages.page(topic.id).at(-1)!;
+  assert.equal(reply.status, 'failed');
+  assert.deepEqual(t.say(topic.id, 'retry with Bob').targets, [b.id]);
+  await until(idle, 'Bob to retry');
+  await t.close();
+});
+
+test('clearing a topic default keeps the current conversation', async () => {
+  const t = await testHost();
+  const { a, b, topic, idle } = setup(t);
+  t.say(topic.id, `${mention('ann')} first`);
+  await until(idle, 'Ann to answer');
+  t.topics.update(topic.id, { defaultMember: b.id });
+  t.topics.update(topic.id, { defaultMember: '' });
+  assert.deepEqual(t.say(topic.id, 'continue with Ann').targets, [a.id]);
+  await until(idle, 'Ann to answer again');
+  await t.close();
+});
+
+test('a changed topic default survives a host restart', async () => {
+  const first = await testHost();
+  const { a, b, topic, idle } = setup(first);
+  first.say(topic.id, `${mention('ann')} first`);
+  await until(idle, 'Ann to answer');
+  first.topics.update(topic.id, { defaultMember: b.id });
+  const topicId = topic.id;
+  await first.close(true);
+
+  const second = await testHost(first.home);
+  assert.deepEqual(second.say(topicId, 'use Bob after restart').targets, [b.id]);
+  await until(() => second.a2a.live(topicId).length === 0 && second.a2a.unread(topicId).every((u) => u.memberId === 'owner'), 'Bob to answer');
+  await second.close();
+});
+
 test('a new topic with no default falls to its sole available member', async () => {
   const t = await testHost();
   const { a, b, topic, idle } = setup(t);

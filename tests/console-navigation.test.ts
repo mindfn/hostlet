@@ -12652,7 +12652,8 @@ test('an incoming child-topic receipt stays visible when its floor is folded', (
       messages: [
         { id: 'head', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主线', parts: [] },
         reply('ordinary-1', 1, []), reply('ordinary-2', 2, []),
-        reply('receipt', 3, [{ type: 'reference', dir: 'in', address: 'chat-child/msg-result', title: '子主题结果' }]),
+        reply('same-topic-reference', 3, [{ type: 'reference', dir: 'in', address: 'chat-top_receipt/msg-local', title: '同主题引用' }]),
+        reply('receipt', 4, [{ type: 'reference', dir: 'in', address: 'chat-child/msg-result', title: '子主题结果' }]),
       ] };
     HLP.config = { groups: [{ scope: 'settings', fields: [
       { key: 'chat.floorFoldAt', value: 1 }, { key: 'chat.floorTail', value: 0 },
@@ -12660,6 +12661,29 @@ test('an incoming child-topic receipt stays visible when its floor is folded', (
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
     ['head', 'floor:omit:head:0', 'receipt'], 'the receipt remains visible while ordinary replies fold');
+});
+
+test('an in-reference from the same topic still folds with ordinary replies', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
+    fixtureTopics([{ id: 'top_local_ref', title: '楼', archivedAt: null }]);
+    const reply = (id, n, parts) => ({ id, seq: n, createdAt: n, from: { kind: 'member', id: 'agy' }, content: id, parts, thread: 'head' });
+    HL.topic = { id: 'top_local_ref', text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 9,
+      messages: [
+        { id: 'head', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主线', parts: [] },
+        reply('ordinary-1', 1, []),
+        reply('same-topic-reference', 2, [{ type: 'reference', dir: 'in', address: 'chat-top_local_ref/msg-local', title: '同主题引用' }]),
+      ] };
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 }, { key: 'chat.floorTail', value: 0 },
+    ] }] };
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['head'], 'same-topic references fold with ordinary replies');
 });
 
 test('a long floor loads one older slice at a time without changing the main list cursor', async () => {
