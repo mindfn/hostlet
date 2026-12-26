@@ -432,6 +432,7 @@ interface Route extends RouteLimits {
 const said = (error: unknown): error is Error => error instanceof Error && Object.getPrototypeOf(error) === Error.prototype && !('code' in error);
 const refuse = (res: ServerResponse, text: string) => void res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: text }));
 
+/** Start the HTTP/socket entry. The private desktop stop route emits a host lifecycle event. */
 export function entryPlugin(home: Home): Plugin {
   let server: Server | undefined;
   return {
@@ -439,6 +440,10 @@ export function entryPlugin(home: Home): Plugin {
     core: true,
     async start(ctx) {
       const routes: Route[] = [];
+      // Runtime.ready becomes true before onReady callbacks run. The private desktop stop route must wait for the
+      // host.started event itself, otherwise a request during that final startup window is acknowledged and lost.
+      let hostStarted = false;
+      ctx.on('host.started', () => { hostStarted = true; });
       const mounts: { prefix: string; source: StaticSource; userContent?: true }[] = [];
       const requested = process.env.HOSTLET_HOST ?? home.env.HOSTLET_HOST ?? '127.0.0.1';
       const host = requested === '::1' || requested === 'localhost' ? requested : '127.0.0.1';
@@ -1128,6 +1133,31 @@ export function entryPlugin(home: Home): Plugin {
         push.connect(res, query.has('events') ? { events: listed(query.get('events')), topics: listed(query.get('topics')) } : undefined);
         return HANDLED;
       });
+      // The desktop shell is the only caller of this private stop route. Socket authentication above has already
+      // checked LISTEN_KEY, and TCP listeners never register it. Finish the response before shutting the runtime down
+      // so the shell can distinguish a graceful stop from a lost host and avoid keeper restarts.
+      if (socket && key) {
+        let stopping = false;
+        route('POST', '/api/host/stop', ({ res }) => {
+          // The socket is live before every plugin has settled. A 200 here would make the desktop shell
+          // stop retrying even though there is no listener for host.stop yet.
+          if (!hostStarted) {
+            res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', connection: 'close' })
+              .end(JSON.stringify({ error: 'host is still starting' }));
+            return HANDLED;
+          }
+          if (stopping) {
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(JSON.stringify({ ok: true }));
+            return HANDLED;
+          }
+          stopping = true;
+          res.once('finish', () => {
+            setImmediate(() => ctx.runtime.emit('host.stop', {}));
+          });
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(JSON.stringify({ ok: true }));
+          return HANDLED;
+        });
+      }
       /* A page says what it takes (the events it listens to, the topics open on it), replacing what it said last: other
          pushes stop reaching it. It reads what it starts looking at after this returns. */
       const strings = { type: 'array', items: { type: 'string' } } as const;

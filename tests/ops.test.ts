@@ -722,6 +722,7 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'HEAD /assets/:file',
     'HEAD /index.html',
     'POST /api/console/theme-packs/upload',
+    'POST /api/host/stop',
     'POST /api/plugins/install/archive',
     'POST /api/topics/:id/attachments',
     'POST /mcp/:server',

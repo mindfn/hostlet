@@ -17,7 +17,7 @@ const PENDING_FILE = 'pending-migration.json';
 const HOME_LOCK = '.hostlet.lock';
 const MIGRATION_MANIFEST = '.hostlet-migration.json';
 const IGNORED_EXTERNAL_ENTRIES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
-const RESERVED_HOME_ENTRIES = new Set([
+export const RESERVED_HOME_ENTRIES = new Set([
   'data', 'backups', 'uploads', 'cache', 'tmp', 'cards',
   'settings.json', 'members.json', 'plugins.json', 'plugin-members.json',
   'owner-avatar.json', 'notes.jsonl', 'member-icons', 'plugins', 'prompts',
@@ -196,6 +196,16 @@ function writeMigrationManifest(target: string, kind: 'home' | 'topics', nestedP
   const existed = existsSync(file);
   writeFileSync(file, `${JSON.stringify({ version: 1, foreign }, null, 2)}\n`, 'utf8');
   return !existed;
+}
+
+/** Register files already present when a data directory is first enabled. */
+function ensureHomeMigrationManifest(root: string, topicsDir: string): void {
+  if (existsSync(join(root, MIGRATION_MANIFEST))) return;
+  // A home made by an older Hostlet has no manifest. Its reserved names are the only reliable ownership
+  // signal, so preserve the old migration behavior instead of marking the database and secrets as user files.
+  if (readdirSync(root).some((name) => [...RESERVED_HOME_ENTRIES].some((reserved) =>
+    name === reserved || ((process.platform === 'darwin' || process.platform === 'win32') && name.toLowerCase() === reserved.toLowerCase())))) return;
+  writeMigrationManifest(root, 'home', topicsDir);
 }
 
 function isSubpath(parent: string, child: string): boolean {
@@ -695,6 +705,7 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
     // A different process may have committed a redirect between reading .env and acquiring the source.
     const initial = resolveRoots(argv);
     if (realpathSync.native(initial.root) !== source.root) throw new Error('Hostlet home changed during startup');
+    if (!initial.checkOnly) ensureHomeMigrationManifest(initial.root, initial.topicsDir);
     const pending = initial.checkOnly ? null : readPending(initial.root);
     const outcomes: MigrationOutcome[] = [];
     if (pending) {

@@ -45,7 +45,16 @@ Check 'and leaves what it holds' ((Get-Content $note) -eq 'kept')
 Remove-Item $note
 Remove-Item 'HKCU:\Software\Hostlet' -Recurse
 
-Check 'first install' ((Install @('/S', "/DATADIR=$work\data")) -eq 0)
+$chosen = Join-Path $work 'data'
+New-Item -ItemType Directory -Force $chosen | Out-Null
+$preexisting = Join-Path $chosen 'from-before-install.txt'
+Set-Content $preexisting 'keep'
+$reserved = Join-Path $work 'reserved'
+New-Item -ItemType Directory -Force (Join-Path $reserved 'plugins') | Out-Null
+Check 'first install rejects a Hostlet-managed name' ((Install @('/S', "/DATADIR=$reserved")) -eq 2)
+Check 'reserved-name refusal leaves no program install' (-not (Test-Path (Join-Path $prog 'Hostlet.exe')))
+Check 'first install accepts a non-empty data folder' ((Install @('/S', "/DATADIR=$chosen")) -eq 0)
+Check 'first install keeps pre-existing data' ((Get-Content $preexisting) -eq 'keep')
 Check 'program file list written' (Test-Path (Join-Path $prog 'resources\program-files.txt'))
 Check 'program folder recorded' ((Get-ItemProperty 'HKCU:\Software\Hostlet').ProgramDir -eq $prog)
 

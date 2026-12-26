@@ -219,4 +219,9 @@ test('with a listen key, every request over the socket carries it; Windows takes
   assert.ok((list.result?.tools?.length ?? 0) > 0);
   bridge.stdin!.end();
   assert.ok((await t.host.runtime.get('tools').probe('hostlet')).length > 0);
+  const refusedStop = await overSocket(socket, 'POST', '/api/host/stop', { 'x-hostlet-key': 'wrong' }, '{}');
+  assert.equal(refusedStop.status, 403);
+  const stopped = await overSocket(socket, 'POST', '/api/host/stop', { 'x-hostlet-key': key, origin: 'hostlet://app' }, '{}');
+  assert.equal(stopped.status, 200, stopped.text);
+  await t.host.stop();
 });

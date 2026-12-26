@@ -87,12 +87,32 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   // One Ctrl+C arrives here several times: from the terminal, and again from bin/hostlet.js and from npm, which pass on
   // the one they got. What follows within a second is the same request; a later one is the owner not wanting to wait.
   let asked: number | undefined;
-  host.runtime._listen('host.restart', () => void host.stop().then(() => process.exit(asked === undefined ? AGAIN : 0)));
+  let exitCode = 0;
+  let stopping: Promise<void> | undefined;
+  const stopAndExit = (code: number) => {
+    // A normal stop requested while a restart is still winding down cancels the keeper restart. The first request wins
+    // only until another explicit stop arrives, which is what the desktop shell uses when the owner clicks Quit.
+    exitCode = code;
+    if (!stopping) {
+      stopping = host.stop().then(() => process.exit(exitCode), (error) => {
+        console.error(`hostlet could not stop cleanly: ${errorText(error)}`);
+        process.exit(1);
+      });
+    }
+    return stopping;
+  };
+  host.runtime._listen('host.stop', () => {
+    // A desktop quit wins over a restart already in progress. Keep the marker so a later restart event
+    // cannot hand the keeper an AGAIN exit code after the owner has asked to quit.
+    asked ??= performance.now();
+    void stopAndExit(0);
+  });
+  host.runtime._listen('host.restart', () => void stopAndExit(asked === undefined ? AGAIN : 0));
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       if (asked === undefined) {
-        void host.stop().then(() => process.exit(0));
         asked = performance.now();
+        void stopAndExit(0);
       } else if (performance.now() - asked > 1000) process.exit(1);
     });
   }

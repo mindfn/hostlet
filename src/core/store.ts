@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { Plugin } from '../runtime/runtime.ts';
 import type { Home } from './home.ts';
+import { log } from './util.ts';
 
 export interface Store {
   /** The one embedded database. Each module creates and reads only its own tables. */
@@ -53,7 +54,11 @@ export function storePlugin(home: Home, file = home.path('hostlet.db')): Plugin 
       });
     },
     stop() {
-      db?.close();
+      const opened = db;
+      db = undefined;
+      if (!opened) return;
+      // DatabaseSync.close() completes SQLite's normal WAL shutdown after all plugins have stopped writing.
+      opened.close();
     },
   };
 }

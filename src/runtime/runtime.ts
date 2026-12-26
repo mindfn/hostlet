@@ -20,6 +20,8 @@ export interface Events {
   'plugins.settled': { failed: { name: string; error: string }[] };
   /** The host is closing, before plugin teardown can stop their instances. */
   'host.stopping': Record<string, never>;
+  /** A private desktop shell requested a normal process exit after the host has stopped. */
+  'host.stop': Record<string, never>;
   /** A plugin added or withdrew an implementation for a declared capability group. */
   'capability.changed': { group: string; plugin: string; kind: 'added' | 'removed'; value: unknown };
 }
