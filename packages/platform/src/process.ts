@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -513,23 +513,22 @@ export function onPath(command: string, env: NodeJS.ProcessEnv): Promise<boolean
   });
 }
 
-const lineOptions = { encoding: 'utf8', timeout: 8000, shell: process.platform === 'win32' } as const;
+const lineOptions = { timeout: 8000 } as const;
 const firstNonblank = (stdout: string) => stdout.split(/\r?\n/).find((line) => line.trim())?.trim();
 
 /** First line a command prints, or undefined when it cannot run. */
 export function firstLine(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    const proc = execFile(command, args, { ...lineOptions, env, windowsHide: true }, (error, stdout) => {
-      resolve(error ? undefined : firstNonblank(stdout));
-    });
-    proc.stdin!.end();
-  });
+  return runCommand(command, args, { cwd: process.cwd(), env, timeout: lineOptions.timeout, maxBuffer: 1024 * 1024 })
+    .then(({ stdout }) => firstNonblank(stdout), () => undefined);
 }
 
 /** Synchronous first-line probe with the same timeout and output rules. */
 export function firstLineSync(command: string, args: readonly string[], env: NodeJS.ProcessEnv): string | undefined {
-  const result = spawnSync(command, [...args], { ...lineOptions, env, windowsHide: true });
-  return result.status === 0 ? firstNonblank(result.stdout) : undefined;
+  try {
+    return firstNonblank(runCommandSync(command, args, { cwd: process.cwd(), env, timeout: lineOptions.timeout }).stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 export function interactiveShell(env: NodeJS.ProcessEnv = process.env, platform = process.platform): [string, ...string[]] {

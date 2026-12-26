@@ -13,7 +13,10 @@ import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
 function installFixtureCommand(bin: string, name: string, fixture: string): void {
   if (process.platform === 'win32') {
-    writeFileSync(join(bin, `${name}.cmd`), `@echo off\r\nset "HOSTLET_FIXTURE_CLIENT=${name}"\r\n"${process.execPath}" "${fixture}" %*\r\n`);
+    // Keep this in the same shape as an npm launcher so the platform can bypass cmd.exe and
+    // pass JSON-bearing arguments to the native Node executable without cmd quoting loss.
+    copyFileSync(fixture, join(bin, name));
+    writeFileSync(join(bin, `${name}.cmd`), `@echo off\r\nnode "%~dp0\\${name}" %*\r\n`);
     return;
   }
   const command = join(bin, name);
