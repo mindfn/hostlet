@@ -226,7 +226,7 @@ button.tw:is(:hover, :focus-visible) { color: var(--accent-fg); }   /* 行本身
 .lr, .rp-cat, .msg, .scap { --wash: color-mix(in oklab, var(--c, var(--identity-fallback)) var(--d-wash), transparent); }
 .app.bg-shell > .main, .main-col, .cover { --glass-page: color-mix(in srgb, var(--bg-page) var(--bg-veil, 92%), transparent); }
 /* 独立底面和显式设置的用户容器从同一张全局图绘制，不受后方表面浓度影响。 */
-.rail, .nav, .panel, .main, .main-col, .cover, .ct-box { --surface-paint: none; --surface-content: none; }
+.rail, .nav, .panel, .main, .main-col, .cover, .ct-box { --surface-paint: none; --surface-content: none; --surface-own: linear-gradient(var(--glass-surface), var(--glass-surface)), var(--shell-img, var(--page-img)); }   /* --surface-own：独立底面自己画的那一层（本层的玻璃色叠在全局图上） */
 .app.bg-shell :is([data-c], [data-bg-owner]) { backdrop-filter: var(--surface-filter, none); -webkit-backdrop-filter: var(--surface-filter, none); }
 .app.bg-shell :is(.rail, .nav, .panel, .main:not(.split-host), .main-col, .cover, .ct-box)::before { content: var(--surface-content); position: absolute; inset: calc(-1 * var(--surface-blur)); background: var(--surface-paint) center / cover fixed; filter: blur(var(--surface-blur)); clip-path: inset(var(--surface-blur)); z-index: -1; pointer-events: none; }
 .main, .main-col, .cover, .ct-box { --glass-surface: var(--glass-page); }

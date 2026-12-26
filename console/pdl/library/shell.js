@@ -203,7 +203,7 @@ ENGINE_PARTS.ctSurfaceCss = function () {
   const bg = bgState(), rules = [];
   pdlTreeWalk(pdlTree(), function (n) {
     const p = bg.planes[n.key], independent = p.mode === 'absolute';
-    const paint = bg.shell && independent ? 'linear-gradient(var(--glass-surface), var(--glass-surface)), var(--shell-img, var(--page-img))' : 'none';
+    const paint = bg.shell && independent ? 'var(--surface-own)' : 'none';
     rules.push('[data-c="' + CSS.escape(n.key) + '"], [data-bg-owner="' + CSS.escape(n.key) + '"] { --bg-veil:' + (bg.shell ? p.value : 100) + '%; --surface-paint:' + paint + '; --surface-content:' + (bg.shell && independent ? '""' : 'none') + '; --surface-blur:' + p.blur + 'px; --surface-filter:' + (independent ? 'blur(0px)' : p.blur ? 'blur(' + p.blur + 'px)' : 'none') + '; }');
   });
   return rules.join('\n');
