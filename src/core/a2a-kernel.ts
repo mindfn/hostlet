@@ -171,6 +171,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       AND COALESCE(model, json_extract(usage, '$.model')) != ''
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
+  const recentTurns = db.prepare(`
+    SELECT member_id, reply_id, trace FROM a2a_turns
+    WHERE topic_id = ? AND origin = 'host'
+    ORDER BY started_at DESC, rowid DESC
+  `);
   const readMeta = (row: Row): SavedTurnMeta => {
     const parsed = JSON.parse(row.trace as string) as SavedTurnMeta;
     return {
@@ -1168,11 +1173,32 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       return row ? readTurn(row) : undefined;
     },
     recentHostTurnMembers: (topicId: string) => {
-      const rows = db.prepare(`
-        SELECT member_id FROM a2a_turns WHERE topic_id = ? AND origin = 'host' AND depth = 0
-        GROUP BY member_id ORDER BY MAX(started_at) DESC
-      `).all(topicId) as { member_id: string }[];
-      return rows.map((row) => row.member_id);
+      // A host turn can be opened by a system notice or a non-conversational plugin. Those turns
+      // are addressed work, but they do not establish who the owner is talking to next. Inspect
+      // the turn's frozen inputs instead of identifying any particular notice-producing plugin.
+      const seen = new Set<string>(), result: string[] = [];
+      const conversational = (message: Message) => {
+        if (message.from.kind !== 'member') return false;
+        if (message.from.id === OWNER_ID) return true;
+        if (message.threadable === false) return false;
+        const sender = members.get(message.from.id);
+        return !!sender && (sender.kind === 'person' || sender.kind === 'agent'
+          || (sender.kind === 'plugin' && (!!sender.persona || members.acceptsDelivery(message.from.id))));
+      };
+      for (const row of recentTurns.iterate(topicId) as Iterable<{ member_id: string; reply_id: string; trace: string }>) {
+        if (seen.has(row.member_id)) continue;
+        const reply = messages.stored(row.reply_id);
+        if (!reply || (reply.status !== 'processing' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length)) continue;
+        let delivered: string[] = [];
+        try { delivered = (JSON.parse(row.trace) as { delivered?: unknown }).delivered as string[] ?? []; } catch { /* old or partial rows have no usable source */ }
+        if (!delivered.some((id) => {
+          const message = messages.stored(id);
+          return !!message && conversational(message);
+        })) continue;
+        seen.add(row.member_id);
+        result.push(row.member_id);
+      }
+      return result;
     },
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],

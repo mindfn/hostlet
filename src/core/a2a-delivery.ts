@@ -61,6 +61,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const key = pairKey;
   const interrupted = new Map<string, { turn: TurnRecord; notice?: (turn: InterruptedTurn) => RecoveryNotice }>();
   const retryQueue = new Map<string, RetryRequest[]>();
+  // A changed topic default is a routing boundary. It is consumed by the next ordinary
+  // no-mention send, while operational notices leave the boundary intact.
+  const changedDefaults = new Set<string>();
   const insertRetryRow = db.prepare('INSERT INTO a2a_retries (reply_id, topic_id, member_id, turn_id, queued_at) VALUES (?, ?, ?, ?, ?)');
   const deleteRetryRow = db.prepare('DELETE FROM a2a_retries WHERE reply_id = ?');
 
@@ -196,7 +199,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   function* recentContacts(topicId: string): Iterable<string> {
     yield* kernel.recentHostTurnMembers(topicId);
-    yield* messages.repliers(topicId);
   }
 
   /** Resolve a participant's mentions, reply and fallback in that order. An incoming connector cannot answer itself. */
@@ -230,13 +232,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       return { to, note };
     }
 
+    // This is the next ordinary no-mention send after a settings change. Consume the
+    // boundary now, even when the new default is unavailable and the send explains why.
+    const useRecent = !changedDefaults.delete(topic.id);
     let previous: string | undefined;
-    for (const id of recentContacts(topic.id)) {
-      if (id === connector) continue;
-      if (available(id)) return { to: [id] };
-      if (!members.get(id)?.enabled) continue;
-      previous ??= id;
-    }
+    if (useRecent) for (const id of recentContacts(topic.id)) {
+        if (id === connector) continue;
+        if (available(id)) return { to: [id] };
+        if (!members.get(id)?.enabled) continue;
+        previous ??= id;
+      }
     const other = (id: string | undefined) => id === connector ? undefined : id;
     const topicDefault = topic.defaultMember && members.get(topic.defaultMember)?.enabled ? other(topic.defaultMember) : undefined;
     const configured = topicDefault || (previous ? undefined : other(reconcileGlobalDefault()));
@@ -1164,9 +1169,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   const startWatchers = () => {
     const rosters = new Map(topics.all().map((topic) => [topic.id, topic.members]));
+    const defaults = new Map(topics.all().map((topic) => [topic.id, topic.defaultMember ?? null]));
     ctx.on('topic.updated', ({ topic }) => {
       const previous = rosters.get(topic.id);
       rosters.set(topic.id, topic.members);
+      const previousDefault = defaults.get(topic.id);
+      defaults.set(topic.id, topic.defaultMember ?? null);
+      // A freshly created topic is only being registered here. Its absent default is not a
+      // user change and must not suppress the first conversation fallback.
+      if (previousDefault !== undefined && previousDefault !== (topic.defaultMember ?? null)) changedDefaults.add(topic.id);
       const closed = topic.deletedAt !== null || topic.archivedAt !== null;
       if (!closed && previous === topic.members) return;
       const admits = admittedTo(topic);

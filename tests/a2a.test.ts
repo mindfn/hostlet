@@ -126,6 +126,34 @@ test('no mention follows the latest conversation or the configured default in a 
   await t.close();
 });
 
+test('an operational notice does not become the next conversation recipient', async () => {
+  const t = await testHost();
+  const { a, b, topic, idle } = setup(t);
+  t.say(topic.id, `${mention('ann')} first`);
+  await until(idle, 'ann to reply');
+  const notice = t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: '后台提醒', targets: [b.id] });
+  assert.deepEqual(notice.targets, [b.id]);
+  await until(idle, 'the notice to finish');
+  assert.deepEqual(t.say(topic.id, '继续').targets, [a.id], 'the latest conversation member remains the recipient');
+  await until(idle, 'ann to reply again');
+  await t.close();
+});
+
+test('changing a topic default takes effect on the next unmentioned send', async () => {
+  const t = await testHost();
+  const { a, b, topic, idle } = setup(t);
+  t.say(topic.id, `${mention('ann')} first`);
+  await until(idle, 'ann to reply');
+  t.topics.update(topic.id, { defaultMember: b.id });
+  assert.deepEqual(t.say(topic.id, 'use the new default').targets, [b.id]);
+  await until(idle, 'bob to reply');
+  t.say(topic.id, `${mention('ann')} explicit`);
+  await until(idle, 'ann to reply explicitly');
+  assert.deepEqual(t.say(topic.id, 'continue with the conversation').targets, [a.id]);
+  await until(idle, 'ann to reply again');
+  await t.close();
+});
+
 test('a new topic with no default falls to its sole available member', async () => {
   const t = await testHost();
   const { a, b, topic, idle } = setup(t);

@@ -176,7 +176,7 @@ const cardItemSchema = object({
   id: stringValue, title: stringValue, detail: stringValue, result: cardResultSchema, option: stringValue,
   inputs: array(approvalInputSchema),
   fields: array(object({ label: stringValue, value: stringValue, tone: { type: 'string', enum: ['warn'] } }, ['label', 'value'])),
-  code: object({ label: stringValue, text: stringValue }, ['label', 'text']),
+  code: object({ label: stringValue, text: stringValue, open: booleanValue }, ['label', 'text']),
 }, ['id']);
 export type CardItem = FromSchema<typeof cardItemSchema>;
 
