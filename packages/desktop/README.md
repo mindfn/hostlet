@@ -28,9 +28,9 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   there, and Settings → Storage can move it. A run from source keeps to
   `~/Library/Application Support/@hostlet/desktop/home`.
   On Windows the first install asks for the data folder (default `%USERPROFILE%\.hostlet`; a silent first install takes
-  `/DATADIR=<path>`) and records it in `HKCU\Software\Hostlet\DataDir`. A non-empty folder is allowed; the first host
-  start records its existing entries as user files so later moves keep them in place. The folder stays apart from the
-  program folder (fixed, per user). Reinstalls and upgrades keep the recorded one without asking. The
+  `/DATADIR=<path>`) and records it in `HKCU\Software\Hostlet\DataDir`. A non-empty folder is allowed when it has no
+  Hostlet-managed top-level names; the first host start records its other entries as user files so later moves keep
+  them in place. The folder stays apart from the program folder (fixed, per user). Reinstalls and upgrades keep the recorded one without asking. The
   shell passes the folder as `--home`, so Settings → Storage can move it later; an environment `HOSTLET_HOME` stays fixed.
 - **Permissions** are refused unless listed: the console's own pages may notify, use the clipboard and go full screen;
   sites in the built-in browser may only go full screen and write to the clipboard.

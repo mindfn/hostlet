@@ -201,6 +201,10 @@ function writeMigrationManifest(target: string, kind: 'home' | 'topics', nestedP
 /** Register files already present when a data directory is first enabled. */
 function ensureHomeMigrationManifest(root: string, topicsDir: string): void {
   if (existsSync(join(root, MIGRATION_MANIFEST))) return;
+  // A home made by an older Hostlet has no manifest. Its reserved names are the only reliable ownership
+  // signal, so preserve the old migration behavior instead of marking the database and secrets as user files.
+  if (readdirSync(root).some((name) => [...RESERVED_HOME_ENTRIES].some((reserved) =>
+    name === reserved || ((process.platform === 'darwin' || process.platform === 'win32') && name.toLowerCase() === reserved.toLowerCase())))) return;
   writeMigrationManifest(root, 'home', topicsDir);
 }
 

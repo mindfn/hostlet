@@ -5,8 +5,9 @@
 ; Reinstalls and upgrades keep the recorded folder and do not ask: from then on it moves only through
 ; Settings -> Storage, which migrates the data and leaves a pointer behind.
 ;
-; A first start records pre-existing entries in a non-empty data folder as user files, so a later move carries only
-; Hostlet's own files. The folder remains apart from the program folder (fixed, per user) so the two stay easy to tell apart.
+; A first start records pre-existing user entries in a non-empty data folder, so a later move carries only Hostlet's
+; own files. Existing Hostlet-managed top-level names are rejected to avoid mixing ownership. The folder remains apart
+; from the program folder (fixed, per user) so the two stay easy to tell apart.
 
 ; Before it installs or uninstalls, electron-builder looks for processes running from the program folder, through PowerShell.
 ; The first start of the 32-bit PowerShell on a machine takes 6 seconds or more, and this installer is 32-bit. So a first
@@ -107,6 +108,40 @@ Function hostletWithin
   ${EndIf}
 FunctionEnd
 
+; If $R5 is a Hostlet-managed top-level name, copy the spelling found on disk to $R9. The list mirrors
+; RESERVED_HOME_ENTRIES in src/core/home.ts; the installer rejects these names so a first run cannot mix them with user files.
+Function hostletReservedHomeName
+  StrCpy $R9 ""
+  StrCmp /I $R5 "data" hostletReservedHomeNameFound
+  StrCmp /I $R5 "backups" hostletReservedHomeNameFound
+  StrCmp /I $R5 "uploads" hostletReservedHomeNameFound
+  StrCmp /I $R5 "cache" hostletReservedHomeNameFound
+  StrCmp /I $R5 "tmp" hostletReservedHomeNameFound
+  StrCmp /I $R5 "cards" hostletReservedHomeNameFound
+  StrCmp /I $R5 "settings.json" hostletReservedHomeNameFound
+  StrCmp /I $R5 "members.json" hostletReservedHomeNameFound
+  StrCmp /I $R5 "plugins.json" hostletReservedHomeNameFound
+  StrCmp /I $R5 "plugin-members.json" hostletReservedHomeNameFound
+  StrCmp /I $R5 "owner-avatar.json" hostletReservedHomeNameFound
+  StrCmp /I $R5 "notes.jsonl" hostletReservedHomeNameFound
+  StrCmp /I $R5 "member-icons" hostletReservedHomeNameFound
+  StrCmp /I $R5 "plugins" hostletReservedHomeNameFound
+  StrCmp /I $R5 "prompts" hostletReservedHomeNameFound
+  StrCmp /I $R5 "secrets" hostletReservedHomeNameFound
+  StrCmp /I $R5 "skills" hostletReservedHomeNameFound
+  StrCmp /I $R5 "logs" hostletReservedHomeNameFound
+  StrCmp /I $R5 "topics" hostletReservedHomeNameFound
+  StrCmp /I $R5 "hostlet.db" hostletReservedHomeNameFound
+  StrCmp /I $R5 "hostlet.db-wal" hostletReservedHomeNameFound
+  StrCmp /I $R5 "hostlet.db-shm" hostletReservedHomeNameFound
+  StrCmp /I $R5 "data.db" hostletReservedHomeNameFound
+  StrCmp /I $R5 "data.db-wal" hostletReservedHomeNameFound
+  StrCmp /I $R5 "data.db-shm" hostletReservedHomeNameFound
+  Return
+hostletReservedHomeNameFound:
+  StrCpy $R9 $R5
+FunctionEnd
+
 ; Checks $hostletDataDir against the install folder in $R7; sets $hostletProblem to a message, or "" when it is fine.
 Function hostletCheckDataDir
   StrCpy $hostletProblem ""
@@ -138,8 +173,28 @@ Function hostletCheckDataDir
   ${If} $R8 == "$PROFILE\.hostlet"
     Return
   ${EndIf}
-  ; A first host start writes .hostlet-migration.json and records existing entries as foreign user files. Do not reject
-  ; a non-empty folder here: this is the same ownership boundary used by Settings -> Storage migration.
+  ; User files are allowed, but a reserved top-level name would be mixed with Hostlet's own data before the first start.
+  ; Keep this list in sync with RESERVED_HOME_ENTRIES in src/core/home.ts.
+  StrCpy $R6 ""
+  FindFirst $R4 $R5 "$R8\*"
+  ${DoWhile} $R5 != ""
+    ${If} $R5 != "."
+    ${AndIf} $R5 != ".."
+      Call hostletReservedHomeName
+      ${If} $R9 != ""
+        ${If} $R6 == ""
+          StrCpy $R6 $R9
+        ${Else}
+          StrCpy $R6 "$R6, $R9"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    FindNext $R4 $R5
+  ${Loop}
+  FindClose $R4
+  ${If} $R6 != ""
+    StrCpy $hostletProblem "Choose a data folder without Hostlet-managed names: $R8 contains $R6."
+  ${EndIf}
 FunctionEnd
 
 ; An upgrade first runs the uninstaller recorded for the current install, on the folder it was installed in, whatever
@@ -273,7 +328,7 @@ FunctionEnd
 !macro customPageAfterChangeDir
   !define MUI_PAGE_HEADER_TEXT "Data folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Where Hostlet keeps your topics, members and settings."
-  !define MUI_DIRECTORYPAGE_TEXT_TOP "Hostlet keeps its data in this folder. It can grow large; choose a folder on another drive if this one is short of space. Existing files are kept as user files. The default is the folder hostlet uses from a terminal. You can move it later in Settings -> Storage."
+  !define MUI_DIRECTORYPAGE_TEXT_TOP "Hostlet keeps its data in this folder. It can grow large; choose a folder on another drive if this one is short of space. Existing user files are kept, but Hostlet-managed names cannot be mixed in. The default is the folder hostlet uses from a terminal. You can move it later in Settings -> Storage."
   !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "Data folder"
   !define MUI_DIRECTORYPAGE_VARIABLE $hostletDataDir
   !define MUI_DIRECTORYPAGE_VERIFYONLEAVE

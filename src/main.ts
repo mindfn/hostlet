@@ -38,7 +38,7 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= runtime.shutdown(true).finally(stopLogging).finally(release);
   try {
-    const problems = await startServices(home, runtime, extra, stop);
+    const problems = await startServices(home, runtime, extra);
     return { runtime, home, url: runtime.get('entry').url, problems, stop };
   } catch (error) {
     await stop().catch(() => {});
@@ -46,13 +46,13 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   }
 }
 
-async function startServices(home: Home, runtime: Runtime, extra: Plugin[], stop: () => Promise<void>) {
+async function startServices(home: Home, runtime: Runtime, extra: Plugin[]) {
   // While the core comes up, a failure goes to the host log in full and to the terminal once, as the error startHost throws.
   let coreStarting = true;
   runtime.onError = (where, error) => log('runtime', where, error, { terminal: !coreStarting });
   const packages = pluginPackages(home, runtime);
   const core: Plugin[] = [
-    storePlugin(home), pushPlugin, entryPlugin(home, stop), configPlugin(home), proxyPlugin, i18nPlugin, noticesPlugin(home), membersPlugin(home),
+    storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), proxyPlugin, i18nPlugin, noticesPlugin(home), membersPlugin(home),
     topicsPlugin(home), messagesPlugin, instancesPlugin(home), homePlugin(home), a2aPlugin, packages.plugin,
   ];
   for (const plugin of core) await runtime.load(plugin);
@@ -87,12 +87,27 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   // One Ctrl+C arrives here several times: from the terminal, and again from bin/hostlet.js and from npm, which pass on
   // the one they got. What follows within a second is the same request; a later one is the owner not wanting to wait.
   let asked: number | undefined;
-  host.runtime._listen('host.restart', () => void host.stop().then(() => process.exit(asked === undefined ? AGAIN : 0)));
+  let exitCode = 0;
+  let stopping: Promise<void> | undefined;
+  const stopAndExit = (code: number) => {
+    // A normal stop requested while a restart is still winding down cancels the keeper restart. The first request wins
+    // only until another explicit stop arrives, which is what the desktop shell uses when the owner clicks Quit.
+    exitCode = code;
+    if (!stopping) {
+      stopping = host.stop().then(() => process.exit(exitCode), (error) => {
+        console.error(`hostlet could not stop cleanly: ${errorText(error)}`);
+        process.exit(1);
+      });
+    }
+    return stopping;
+  };
+  host.runtime._listen('host.stop', () => void stopAndExit(0));
+  host.runtime._listen('host.restart', () => void stopAndExit(asked === undefined ? AGAIN : 0));
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       if (asked === undefined) {
-        void host.stop().then(() => process.exit(0));
         asked = performance.now();
+        void stopAndExit(0);
       } else if (performance.now() - asked > 1000) process.exit(1);
     });
   }

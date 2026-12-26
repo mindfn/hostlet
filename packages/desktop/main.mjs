@@ -142,6 +142,7 @@ function loginShellEnv() {
 }
 
 function startHost(shellEnv, recordedDataDir) {
+  if (quitting) return;
   hostReady = false;
   const env = { ...process.env, ...shellEnv, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
   // The folder is passed as --home, not HOSTLET_HOME: the host treats an environment home as fixed, while a --home one
@@ -436,20 +437,31 @@ app.on('before-quit', (event) => {
     }
   };
   const force = setTimeout(forceStop, 15_000);
-  running.once('exit', () => { clearTimeout(force); app.quit(); });
+  let retryTimer;
+  running.once('exit', () => { clearTimeout(force); clearTimeout(retryTimer); app.quit(); });
   if (WINDOWS) {
     const body = '{}';
-    const req = request({
-      socketPath: socket, agent: false, method: 'POST', path: '/api/host/stop',
-      headers: { host: 'app', 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-    }, (res) => {
-      res.resume();
-      if ((res.statusCode ?? 500) >= 400) forceStop();
-    });
-    // A transient pipe error does not prove that the host ignored the request. Keep the 15-second grace period and
-    // let the timeout decide when to kill the tree.
-    req.once('error', (error) => console.error(`[desktop] graceful stop request failed: ${error.message}`));
-    req.end(body);
+    let answered = false;
+    let retry;
+    const sendStop = () => {
+      if (answered || forced) return;
+      const req = request({
+        socketPath: socket, agent: false, method: 'POST', path: '/api/host/stop',
+        headers: { host: 'app', origin: ORIGIN, 'x-hostlet-key': KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        if ((res.statusCode ?? 500) < 400) { answered = true; clearTimeout(retryTimer); retryTimer = undefined; }
+        else retry();
+      });
+      req.once('error', retry);
+      req.end(body);
+    };
+    retry = () => {
+      if (answered || forced) return;
+      if (retryTimer) return;
+      retryTimer = setTimeout(() => { retryTimer = undefined; sendStop(); }, 100);
+    };
+    sendStop();
   } else running.kill('SIGTERM');
 });
 // A smoke run reports through its exit code, once the host is gone.

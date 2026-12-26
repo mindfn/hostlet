@@ -51,6 +51,9 @@ $preexisting = Join-Path $chosen 'from-before-install.txt'
 Set-Content $preexisting 'keep'
 Check 'first install accepts a non-empty data folder' ((Install @('/S', "/DATADIR=$chosen")) -eq 0)
 Check 'first install keeps pre-existing data' ((Get-Content $preexisting) -eq 'keep')
+$reserved = Join-Path $work 'reserved'
+New-Item -ItemType Directory -Force (Join-Path $reserved 'plugins') | Out-Null
+Check 'first install rejects a Hostlet-managed name' ((Install @('/S', "/DATADIR=$reserved")) -eq 2)
 Check 'program file list written' (Test-Path (Join-Path $prog 'resources\program-files.txt'))
 Check 'program folder recorded' ((Get-ItemProperty 'HKCU:\Software\Hostlet').ProgramDir -eq $prog)
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import {
   chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
@@ -96,6 +97,37 @@ test('first use records pre-existing home entries as foreign files before a move
     assert.equal(moved.home.root, target);
     assert.equal(readFileSync(userFile, 'utf8'), 'keep');
     assert.equal(existsSync(join(target, 'from-before-hostlet.txt')), false);
+  } finally {
+    await moved.stop();
+  }
+});
+
+test('an old home without a manifest still moves its database and secrets', async () => {
+  const source = testDirectory('legacy-source-');
+  const target = testDirectory('legacy-target-');
+  const first = await start(source);
+  await first.stop();
+  rmSync(join(source, '.hostlet-migration.json'), { force: true });
+  const db = new DatabaseSync(join(source, 'hostlet.db'));
+  db.exec('CREATE TABLE probe(value); INSERT INTO probe VALUES (1),(2),(3)');
+  db.close();
+  mkdirSync(join(source, 'secrets'), { recursive: true });
+  writeFileSync(join(source, 'secrets', 'probe'), 'secret');
+
+  const running = await start(source);
+  try {
+    assert.equal(existsSync(join(source, '.hostlet-migration.json')), false);
+    running.home.setLocation('home', target);
+  } finally {
+    await running.stop();
+  }
+
+  const moved = await start(source);
+  try {
+    const movedDb = new DatabaseSync(join(target, 'hostlet.db'), { readOnly: true });
+    assert.equal((movedDb.prepare('SELECT count(*) n FROM probe').get() as { n: number }).n, 3);
+    movedDb.close();
+    assert.equal(readFileSync(join(target, 'secrets', 'probe'), 'utf8'), 'secret');
   } finally {
     await moved.stop();
   }

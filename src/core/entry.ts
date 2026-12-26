@@ -413,8 +413,8 @@ interface Route extends RouteLimits {
 const said = (error: unknown): error is Error => error instanceof Error && Object.getPrototypeOf(error) === Error.prototype && !('code' in error);
 const refuse = (res: ServerResponse, text: string) => void res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: text }));
 
-/** Start the HTTP/socket entry. `stop` is only wired for the private desktop socket route. */
-export function entryPlugin(home: Home, stop?: () => Promise<void>): Plugin {
+/** Start the HTTP/socket entry. The private desktop stop route emits a host lifecycle event. */
+export function entryPlugin(home: Home): Plugin {
   let server: Server | undefined;
   return {
     name: 'entry',
@@ -1113,19 +1113,16 @@ export function entryPlugin(home: Home, stop?: () => Promise<void>): Plugin {
       // The desktop shell is the only caller of this private stop route. Socket authentication above has already
       // checked LISTEN_KEY, and TCP listeners never register it. Finish the response before shutting the runtime down
       // so the shell can distinguish a graceful stop from a lost host and avoid keeper restarts.
-      if (socket && key && stop) {
+      if (socket && key) {
         let stopping = false;
         route('POST', '/api/host/stop', ({ res }) => {
           if (stopping) {
-            res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: 'stop already in progress' }));
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(JSON.stringify({ ok: true }));
             return HANDLED;
           }
           stopping = true;
           res.once('finish', () => {
-            setImmediate(() => void stop().catch((error) => {
-              log('entry', 'graceful stop failed', error);
-              process.exitCode = 1;
-            }));
+            setImmediate(() => ctx.runtime.emit('host.stop', {}));
           });
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(JSON.stringify({ ok: true }));
           return HANDLED;
