@@ -469,7 +469,7 @@ export interface Adapter {
   title: string;
   /** Defaults copied when a person adds a member of this client. Without a `name` the member is called by the client's `title`. */
   memberTemplate?: Partial<Pick<Member, 'name' | 'color'>> & { options?: Member['options'] };
-  /** The client product's own mark, a console asset path (`/clients/claude.svg`). A member without a picture of its own is shown with it. Absent: the initial is shown. */
+  /** The client product's own mark, a console asset path (`/clients/claude.svg`). A member without a picture of its own is shown with it, on the member's colour: give it a light ground of its own. Absent: the initial is shown. */
   icon?: string;
   detect?(): Promise<{ installed: boolean; version?: string; note?: string }>;
   /** What can be chosen for a member. Answers may be remembered for a while; `fresh` asks the client again, which also shows whether it can be used at all. */
