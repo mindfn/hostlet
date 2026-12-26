@@ -1,4 +1,5 @@
 import { setGlobalProxyFromEnv } from 'node:http';
+import { envCaseInsensitive } from '#platform';
 import type { Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import type { ConfigField } from './config-schema.ts';
@@ -49,6 +50,14 @@ export const proxyPlugin: Plugin = {
     ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: PROXY_NAMES.map(field) }));
     const started = proxyVariables(process.env);
     const write = (env: NodeJS.ProcessEnv) => {
+      if (envCaseInsensitive()) {
+        for (const name of PROXY_NAMES) {
+          const value = Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        return;
+      }
       for (const name of SPELLINGS) {
         const value = env[name];
         if (value === undefined) delete process.env[name];

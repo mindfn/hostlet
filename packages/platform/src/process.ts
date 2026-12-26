@@ -445,6 +445,11 @@ export function mergeEnv(layers: readonly (NodeJS.ProcessEnv | undefined)[], pla
   return out;
 }
 
+/** Whether environment variable names compare case-insensitively on the target platform. */
+export function envCaseInsensitive(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32';
+}
+
 /**
  * Run a command to its end and return what it printed. It is started as `startChild` starts one, so a Windows `.cmd`
  * shim runs too. A failed start, a non-zero exit or a timeout rejects, and the error carries `code`, `killed` and the

@@ -5,5 +5,5 @@ export {
   removePath, removePathSync, renamePath, renamePathSync, replaceFile, writeExclusiveFile,
 } from './files.ts';
 export { canonicalPath, comparablePath, isNativeFileName } from './paths.ts';
-export { firstLine, firstLineSync, interactiveShell, isProcessAlive, isProcessTreeAlive, mergeEnv, onPath, quoteWindowsCommandArg, resolveCommand, runCommand, runCommandSync, startChild } from './process.ts';
+export { envCaseInsensitive, firstLine, firstLineSync, interactiveShell, isProcessAlive, isProcessTreeAlive, mergeEnv, onPath, quoteWindowsCommandArg, resolveCommand, runCommand, runCommandSync, startChild } from './process.ts';
 export type { Child, ChildOptions } from './process.ts';

@@ -203,8 +203,7 @@ function verifyPrivateAcl(path: string, stage: string, sid: string): void {
     const [type, , rights, , , principal] = aces[0]?.split(';') ?? [];
     const principalMatches = principal === sid || (principal === 'LA' && sid.endsWith('-500'));
     if (aces.length !== 1 || type !== 'A' || rights !== 'FA' || !principalMatches) {
-      const savedDescriptor = text.split(/\r?\n/).find((line) => line.includes('D:'))?.trim() ?? '(missing)';
-      throw new Error(`Windows 私密文件 ACL 不是当前用户独占 FullControl: ${savedDescriptor}`);
+      throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
     }
   } finally {
     try { fsRmSync(aclFile, { force: true }); } catch { /* preserve the ACL verification error */ }
