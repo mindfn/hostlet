@@ -25,7 +25,13 @@ const PDL_BLOCKS = {};
 const PV_DRAW = {};
 const PDL_ROWS = {};             /* 行模板：按名字引用 */
 const PDL_COMPONENTS = {};
-function pdlComponent(name) { return PV.component ? PV.component(name) : PDL_COMPONENTS[name]; }
+function pdlComponent(name) {
+  if (typeof name === 'string' && name.indexOf('plugin:') === 0 && typeof pdlPluginNeed === 'function') {
+    const slash = name.indexOf('/');
+    if (slash > 7) pdlPluginNeed(name.slice(7, slash));
+  }
+  return PV.component ? PV.component(name) : PDL_COMPONENTS[name];
+}
 const PDL_REPLACES = {};   /* 插件替换的块：块类型 → [{ pk, use }]（登记在 pdl.js 的 pdlReplacesSet） */
 function pdlReplaced(t) { const r = (PDL_REPLACES[t] || []).find(function (x) { return plugOn(x.pk); }); return r ? PDL_COMPONENTS[r.use] : null; }   /* 画块时：启用中的插件替换了它就用插件的 */       /* 组件库里有名字的复合组件：块 component / 片段 use 只能引用这里的 */
 const VM = {};       /* 绑定层：视图模型 */

@@ -473,15 +473,20 @@ VM.hlTopicHead = function () {
 VM.hlStream = function () {
   HL_CHAT.get('stream');
   const t = HL.topic, topic = t && hlTopic(t.id);
-  const greet = (function () { const h = new Date().getHours(); return tc(h < 5 ? 'hl.chat.greetLate' : h < 11 ? 'hl.chat.greetMorning' : h < 13 ? 'hl.chat.greetNoon' : h < 18 ? 'hl.chat.greetAfternoon' : 'hl.chat.greetEvening', HL.owner.name || tc('hl.common.you')); })();
-  const available = hlRecipients(t?.id);
-  const id = topic?.defaultMember || hlDefaultMemberId();
-  const recipient = id ? available.find(function (m) { return m.id === id; }) : available.length === 1 ? available[0] : null;
-  const parent = !t && HU.newParent ? hlTopic(HU.newParent) : null;
-  const intro = parent && HU.newFrom ? tc('hl.chat.introPromote', HU.newFrom.head, parent.title)
-    : parent ? tc('hl.chat.introSubtopic', parent.title)
-    : recipient ? tc('hl.chat.introWith', recipient.name) : tc('hl.chat.introPlain');
+  const welcome = function () {
+    const h = new Date().getHours();
+    const greet = tc(h < 5 ? 'hl.chat.greetLate' : h < 11 ? 'hl.chat.greetMorning' : h < 13 ? 'hl.chat.greetNoon' : h < 18 ? 'hl.chat.greetAfternoon' : 'hl.chat.greetEvening', HL.owner.name || tc('hl.common.you'));
+    const available = hlRecipients(t?.id);
+    const id = topic?.defaultMember || hlDefaultMemberId();
+    const recipient = id ? available.find(function (m) { return m.id === id; }) : available.length === 1 ? available[0] : null;
+    const parent = !t && HU.newParent ? hlTopic(HU.newParent) : null;
+    const intro = parent && HU.newFrom ? tc('hl.chat.introPromote', HU.newFrom.head, parent.title)
+      : parent ? tc('hl.chat.introSubtopic', parent.title)
+      : recipient ? tc('hl.chat.introWith', recipient.name) : tc('hl.chat.introPlain');
+    return { greet: greet, intro: intro, available: available };
+  };
   if (!t || !topic) {
+    const { greet, intro } = welcome();
     const hasMembers = HL.members.some(function (m) { return m.adapter || m.canReceive; });
     return { none: true, hasTopic: false, id: '', items: [], empty: true, more: false, earlier: null, channel: false, archived: false, needMember: !hasMembers, fresh: hasMembers, greet: greet, intro: tc('hl.chat.introTopicHint', intro), post: true, filtering: false };
   }
@@ -490,6 +495,8 @@ VM.hlStream = function () {
   const { all } = plan;
   const selected = hlSelectedMessages(t);
   const topicId = topic.id;
+  const showWelcome = !archived && !all.length;
+  const { greet, intro, available } = showWelcome ? welcome() : { greet: '', intro: '', available: [] };
   /* The stream keeps every floor together; a member is a search condition, not a filter on the conversation. */
   const items = pdlKeyedList(plan.keys, function (mid) { return hlStreamReadItem(topicId, mid); });
   return {
@@ -497,7 +504,7 @@ VM.hlStream = function () {
     earlier: t.more ? { act: 'hlEarlier', loading: !!t.earlierLoading, label: tc('hl.chat.loadEarlier'), loadingLabel: tc('hl.common.loadingShort') } : null,
     channel: true, archived: archived,
     selection: t.selection ? { count: tc('hl.select.count', selected.length), empty: !selected.length, writable: !archived } : null,
-    needMember: false, fresh: !archived && !all.length && available.length > 0, greet: greet, intro: intro,
+    needMember: false, fresh: showWelcome && available.length > 0, greet: greet, intro: intro,
     post: true, filtering: false
   };
 };

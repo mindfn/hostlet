@@ -318,6 +318,19 @@ function hlObjId(o) {
 }
 let HL_STREAM_PLAN = null, HL_STREAM_USE_PLAN = null, HL_STREAM_FP_TOPIC = null;
 const HL_STREAM_FP = new Map();
+function hlLivePartFp(p) {
+  if (!p || typeof p !== 'object') return String(p ?? '');
+  return hlObjId(p) + ':' + p.type + ':' + (p.text?.length || 0) + ':' + (p.status || '') + ':' + (p.rev || '') + ':' + (p.state || '');
+}
+function hlLiveMsgFp(m) {
+  return Object.keys(m).sort().map(function (k) {
+    const v = m[k];
+    if (k === 'parts') return k + '=' + (Array.isArray(v) ? v.map(hlLivePartFp).join(';') : '');
+    if (k === 'from') return k + '=' + (v ? (v.kind || '') + ':' + (v.id || '') : '');
+    if (v && typeof v === 'object') return k + '=' + hlObjId(v);
+    return k + '=' + (v ?? '');
+  }).join('|');
+}
 function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
   if (entry.kind === 'earlier') return 'earlier|' + S.lang + '|' + entry.count + '|' + entry.before;
   if (entry.kind === 'omit') return 'om|' + S.lang + '|' + entry.count + '|' + entry.floorMid + '|' + entry.start + '|' + entry.end;
@@ -338,13 +351,21 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
   const retryRead = x.retried ? t.retryPartsReads?.get(m) : null;
   const retrySig = x.retried ? [t.expandedRetries.has(m.id), hlObjId(retryRead), !!retryRead?.failed].join('|') : '';
   const floorSig = entry.floor ? [entry.floor.open, entry.floor.toggle, entry.floor.alert, entry.floor.label].join('|') : '';
-  const viaSig = entry.viaReader ? [hlObjId(entry.viaReader.m), !!entry.viaReader.turn, entry.viaReader.m.thread || '', hlObjId(plan.byId.get(entry.viaReader.m.thread)?.m)].join('|') : '';
-  const liveSig = live ? [hlObjId(live), live.model || '', live.priorParts || 0, (live.read || []).join(','), live.parts.map(function (p) {
-    return p.type + ':' + (p.text?.length || 0) + ':' + (p.status || '') + ':' + (p.rev || '') + ':' + (p.state || '');
-  }).join(';')].join('|') : '';
+  const viaThread = entry.viaReader ? plan.byId.get(entry.viaReader.m.thread) : null;
+  const viaSig = entry.viaReader ? [
+    entry.viaReader.turn ? hlObjId(entry.viaReader.turn) : hlObjId(entry.viaReader.m),
+    !!entry.viaReader.turn,
+    entry.viaReader.m.thread || '',
+    viaThread ? (viaThread.turn ? hlObjId(viaThread.turn) : hlObjId(viaThread.m)) : 0,
+  ].join('|') : '';
+  const liveSig = live ? [
+    hlObjId(live), live.model || '', live.priorParts || 0, (live.read || []).join(','),
+    (live.parts || []).map(hlLivePartFp).join(';'),
+    hlLiveMsgFp(m),
+  ].join('|') : '';
   return [
     t.id, plan.archived, plan.canCompose, S.lang, HL_MEMBERS_VER, HL_OWNER_VER,
-    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted,
+    live ? hlObjId(plan.savedById.get(m.id)) : hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted,
     typeof hlMsgPluginVer === 'function' ? hlMsgPluginVer(t.id, m.id) : 0,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',

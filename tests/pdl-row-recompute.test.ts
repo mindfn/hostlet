@@ -21,7 +21,7 @@ function consoleRows() {
     ResizeObserver: class { observe() {} },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     document: {
-      addEventListener() {}, getElementById() { return null; }, querySelector: query,
+      addEventListener() {}, getElementById(id: string) { return id === 'app' ? { firstElementChild: null } : null; }, querySelector: query,
       querySelectorAll(selector: string) {
         if (selector === '[data-uk], [data-units-container]') return [...nodes.values()];
         const node = query(selector);
@@ -1284,5 +1284,424 @@ test('piecesStale propagates late reads from Tier-1 row patches and Tier-2 rende
     childWatchedInReads: true,
     childFresh: true,
     verify: [],
+  });
+});
+
+test('renderAll keeps row-only containers, materializes detached stubs, and skips covered-layer patches', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const rows = pdlKeyed('allRows'), shellKey = pdlKeyed('allShell');
+    rows.set('a', 'A1');
+    rows.set('b', 'B1');
+    shellKey.set('x', 'S1');
+    keyedChanged();
+
+    let navDraws = 0, mountMode = 'keep', visibleLayers = { L1: true };
+    const makeNode = (uk, html, layerId, covered = false) => {
+      const n = {
+        nodeType: 1, tagName: 'DIV', html, isConnected: true, dataset: { uk },
+        parentElement: null,
+        closest(sel) {
+          if (sel === '[data-layer]') return layerId ? { dataset: { layer: layerId } } : null;
+          if (sel === '.layer-covered') return n._covered ? n : null;
+          return null;
+        },
+        _covered: covered,
+      };
+      return n;
+    };
+
+    const liveNodes = new Map();
+    const origQsa = document.querySelectorAll, origCreate = document.createElement;
+    document.body = { classList: { toggle() {} } };
+    document.querySelectorAll = (sel) => {
+      if (sel === '[data-uk], [data-units-container]') return Array.from(liveNodes.values());
+      const m = /^\\[data-uk="(.*)"\\]$/.exec(sel);
+      if (m) {
+        const node = liveNodes.get(m[1]);
+        return node ? [node] : [];
+      }
+      if (sel === '[data-kept]') return Array.from(globalThis.__stubs || []);
+      return [];
+    };
+    document.createElement = () => {
+      const tpl = { content: { firstElementChild: null } };
+      Object.defineProperty(tpl, 'innerHTML', {
+        set(html) { tpl.content.firstElementChild = { nodeType: 1, outerHTML: html, html, attributes: [], hasAttribute() { return false; }, setAttribute() {} }; },
+      });
+      return tpl;
+    };
+    patchEl = (node, next) => { node.html = next.html; return true; };
+
+    // Stub shell plumbing around renderAll
+    globalThis.bgState = () => ({});
+    S.tweaks = S.tweaks || {};
+    globalThis.space = () => 'ws';
+    globalThis.ctGridSync = () => {};
+    globalThis.pdlTree = () => ({ key: 'root', kids: [] });
+    globalThis.overlaysRead = () => '';
+    globalThis.popFieldsTake = () => ({});
+    globalThis.popFieldsPut = () => {};
+    globalThis.reuseNodes = () => new Map();
+    globalThis.reuseApply = () => {};
+    globalThis.scrimSync = () => {};
+    globalThis.popSnap = () => false;
+    globalThis.applyTheme = () => {};
+    globalThis.treeFlush = () => {};
+    globalThis.anchorKeepAll = () => {};
+    globalThis.navCapture = () => {
+      const fn = () => false;
+      fn.vis = { ...visibleLayers };
+      return fn;
+    };
+    globalThis.navPlace = () => () => {};
+    globalThis.projPieces = () => {
+      shellKey.get('x');
+      const navPiece = ctLeaf('leaf:nav', '', () => {
+        navDraws++;
+        const view = ctLeaf('view:nav.list@:', '', () => {
+          const u = pdlUnits({
+            id: 'nav-rows',
+            items: pdlKeyedList(['a', 'b'], (id) => rows.get(id)),
+            draw: (val, _r, key) => '<div class="row">' + key + ':' + val + '</div>',
+          });
+          return '<div class="vw-view" data-view="nav.list">' + u.html + '</div>';
+        }, true);
+        return { key: 'nav', html: '<aside class="nav">' + view + '</aside>', col: '200px' };
+      });
+      return [navPiece];
+    };
+    globalThis.__stubs = [];
+    globalThis.__materialized = [];
+    globalThis.mountShell = (_cls, _style, _key, pieces) => {
+      globalThis.__stubs = [];
+      if (mountMode === 'keep') return;
+      // Detach live nodes to simulate remount or covering
+      liveNodes.forEach((n) => { n.isConnected = false; });
+      if (mountMode === 'detach-stub') {
+        const html = pieces[0].html;
+        if (html.includes('data-kept="leaf:nav"')) {
+          globalThis.__stubs.push({
+            dataset: { kept: 'leaf:nav' }, attributes: [], hasAttribute() { return false; },
+            replaceWith(frag) { globalThis.__materialized.push(frag.firstElementChild?.html || ''); },
+          });
+        }
+      }
+    };
+
+    // Initial full paint
+    RENDER_CHANGED = null;
+    renderAll(true);
+    ROW_UNITS.get('nav-rows').units.forEach((u) => {
+      liveNodes.set(u.unitKey, makeNode(u.unitKey, u.html, 'L1'));
+    });
+    const draws0 = navDraws;
+
+    // 1. Shell changes (forces renderAll) + 1 row changes while live DOM kept -> leaf:nav NOT redrawn, row patched in place
+    shellKey.set('x', 'S2');
+    rows.set('a', 'A2');
+    RENDER_CHANGED = keyedChanged();
+    renderAll(true);
+    const draws1 = navDraws;
+    const nodeAHtml1 = liveNodes.get(ROW_UNITS.get('nav-rows').units.get('a').unitKey).html;
+
+    // 2. Shell changes + row 'b' changes, mountShell replaces leaf:nav with [data-kept] stub (not covered) -> must materialize fresh B2
+    mountMode = 'detach-stub';
+    shellKey.set('x', 'S3');
+    rows.set('b', 'B2');
+    RENDER_CHANGED = keyedChanged();
+    renderAll(true);
+    const draws2 = navDraws;
+    const materializedHasB2 = globalThis.__materialized.some((s) => s.includes('b:B2'));
+
+    // Re-mount fresh nodes on layer L1
+    liveNodes.clear();
+    ROW_UNITS.get('nav-rows').units.forEach((u) => {
+      liveNodes.set(u.unitKey, makeNode(u.unitKey, u.html, 'L1'));
+    });
+
+    // 3. Layer L1 becomes covered this frame while row 'a' changes -> no forced piecesStale/keptMaterialize, unit marked dirty
+    mountMode = 'covered';
+    visibleLayers = { L1: false };
+    shellKey.set('x', 'S4');
+    rows.set('a', 'A3');
+    RENDER_CHANGED = keyedChanged();
+    const staleBeforeCover = CT_PIECE['leaf:nav'].stale;
+    renderAll(true);
+    const draws3 = navDraws;
+    const unitADirty = ROW_UNITS.get('nav-rows').units.get('a').dirty;
+    const ownerSigAfterCover = CT_PIECE['view:nav.list@:'].sig;
+
+    document.querySelectorAll = origQsa;
+    document.createElement = origCreate;
+
+    globalThis.__renderAllRowRes = {
+      draws0, draws1, nodeAHtml1HasA2: nodeAHtml1.includes('a:A2'),
+      draws2, materializedHasB2,
+      staleBeforeCover, draws3, unitADirty, ownerSigAfterCover,
+    };
+  `);
+  assert.deepEqual(value('__renderAllRowRes'), {
+    draws0: 1,
+    draws1: 1,
+    nodeAHtml1HasA2: true,
+    draws2: 2,
+    materializedHasB2: true,
+    staleBeforeCover: false,
+    draws3: 2,
+    unitADirty: true,
+    ownerSigAfterCover: null,
+  });
+});
+
+test('renderAll handles nested branch row patches and shape upgrades when an ancestor piece is dirty, and preserves reads from null ctLeaf', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const outerKey = pdlKeyed('outerSig');
+    const rowData = pdlKeyed('branchRow');
+    const optKey = pdlKeyed('optLeaf');
+    outerKey.set('k', 'O1');
+    rowData.set('c1', { text: 'C1', shape: 'leaf' });
+    optKey.set('on', false);
+
+    let outerDraws = 0, branchDraws = 0, optDraws = 0;
+    const liveNodes = new Map();
+    const makeEl = (uk, html) => ({
+      isConnected: true,
+      dataset: { uk },
+      html,
+      parentElement: { tagName: 'DIV' },
+      closest() { return null; },
+      replaceWith(frag) { this.html = frag.innerHTML || frag.firstElementChild?.outerHTML || ''; },
+    });
+    const origQsa = document.querySelectorAll;
+    const origCreate = document.createElement;
+    document.querySelectorAll = (sel) => {
+      const m = /\\[data-uk="([^"]+)"\\]/.exec(sel);
+      if (m) {
+        const uk = m[1].replace(/\\\\(.)/g, '$1');
+        const el = liveNodes.get(uk);
+        return el ? [el] : [];
+      }
+      return origQsa.call(document, sel);
+    };
+    document.createElement = (tag) => {
+      if (tag === 'template') {
+        let html = '';
+        return {
+          set innerHTML(v) { html = String(v); },
+          get innerHTML() { return html; },
+          get content() { return { firstElementChild: { outerHTML: html, nodeType: 1, tagName: 'DIV', hasAttribute: () => false, getAttribute: () => null }, childElementCount: 1, innerHTML: html }; },
+        };
+      }
+      return origCreate.call(document, tag);
+    };
+    globalThis.patchEl = (el, node) => { el.html = node.outerHTML; return true; };
+    globalThis.segInvalidate = () => {};
+    globalThis.bgState = () => ({ shell: '', g: 0 });
+    globalThis.navCapture = () => { const fn = () => false; fn.vis = {}; return fn; };
+    globalThis.navPlace = () => () => {};
+    globalThis.ctGridSync = () => {};
+    globalThis.overlaysRead = () => '';
+    globalThis.mountShell = () => {};
+    globalThis.popFieldsTake = () => null;
+    globalThis.popFieldsPut = () => {};
+    globalThis.popSnap = () => false;
+    globalThis.reuseNodes = () => null;
+    globalThis.reuseApply = () => {};
+    globalThis.scrimSync = () => {};
+    globalThis.applyTheme = () => {};
+    globalThis.treeFlush = () => {};
+    globalThis.scKeys = () => [];
+    globalThis.anchorKeepAll = () => {};
+    globalThis.renderAfter = () => {};
+    globalThis.space = () => 'workspace';
+    globalThis.pdlTree = () => ({ key: 'shell' });
+    globalThis.projPieces = () => {
+      const outer = ctLeaf('leaf:outer', '', () => {
+        outerDraws++;
+        outerKey.get('k');
+        const branch = ctLeaf('view:branch@:', 'b', () => {
+          branchDraws++;
+          const u = pdlUnits({
+            id: 'branch-rows',
+            items: [{ id: 'c1' }],
+            keyOf: (it) => it.id,
+            draw: (it) => {
+              const v = rowData.get(it.id);
+              return { html: '<div class="row">' + v.shape + ':' + v.text + '</div>', meta: { shape: v.shape } };
+            },
+          });
+          return '<div class="lr-kids">' + u.html + '</div>';
+        }, true);
+        return { key: 'outer', html: '<div class="outer">' + branch + '</div>', col: '1fr' };
+      });
+      const opt = ctLeaf('leaf:opt', '', () => {
+        optDraws++;
+        if (!optKey.get('on')) return null;
+        return { key: 'opt', html: '<aside class="opt">OPEN</aside>', col: '300px' };
+      });
+      return opt ? [outer, opt] : [outer];
+    };
+
+    // Initial full paint: opt returns null, so optKey|on must bubble back into SHELL_OWN
+    RENDER_CHANGED = null;
+    renderAll(true);
+    const shellOwnsOptWhenNull = SHELL_OWN.has('~k:"optLeaf"|"on"');
+    const u0 = ROW_UNITS.get('branch-rows').units.get('c1');
+    liveNodes.set(u0.unitKey, makeEl(u0.unitKey, u0.html));
+    keyedChanged();
+
+    // 1. Ancestor (leaf:outer) is dirty AND child branch row text changes (same shape) -> branch stays cached, row patches in place
+    outerKey.set('k', 'O2');
+    rowData.set('c1', { text: 'C2', shape: 'leaf' });
+    RENDER_CHANGED = keyedChanged();
+    renderAll(true);
+    const afterSameShape = {
+      outerDraws, branchDraws,
+      nodeHtml: liveNodes.get(u0.unitKey).html,
+      branchStale: CT_PIECE['view:branch@:'].stale,
+    };
+
+    // 2. Ancestor (leaf:outer) is dirty AND child branch row shape changes (leaf -> branch) -> unitsPlanRows upgrades view:branch@:
+    outerKey.set('k', 'O3');
+    rowData.set('c1', { text: 'C3', shape: 'branch' });
+    RENDER_CHANGED = keyedChanged();
+    renderAll(true);
+    const afterShapeUpgrade = {
+      outerDraws, branchDraws,
+      unitHtml: ROW_UNITS.get('branch-rows').units.get('c1').html,
+    };
+
+    // 3. optKey flips false -> true -> renderLocal MUST fall back to renderAll because SHELL_OWN kept optKey|on
+    optKey.set('on', true);
+    const localResult = renderLocal(true, keyedChanged());
+
+    document.querySelectorAll = origQsa;
+    document.createElement = origCreate;
+
+    globalThis.__nestedRes = {
+      shellOwnsOptWhenNull,
+      afterSameShape: {
+        outerDraws: afterSameShape.outerDraws,
+        branchDraws: afterSameShape.branchDraws,
+        hasC2: afterSameShape.nodeHtml.includes('leaf:C2'),
+        branchStale: afterSameShape.branchStale,
+      },
+      afterShapeUpgrade: {
+        outerDraws: afterShapeUpgrade.outerDraws,
+        branchDraws: afterShapeUpgrade.branchDraws,
+        hasBranchC3: afterShapeUpgrade.unitHtml.includes('branch:C3'),
+      },
+      localFellBackForNullLeaf: localResult === false,
+    };
+  `);
+  assert.deepEqual(value('__nestedRes'), {
+    shellOwnsOptWhenNull: true,
+    afterSameShape: {
+      outerDraws: 2,
+      branchDraws: 1,
+      hasC2: true,
+      branchStale: true,
+    },
+    afterShapeUpgrade: {
+      outerDraws: 3,
+      branchDraws: 2,
+      hasBranchC3: true,
+    },
+    localFellBackForNullLeaf: true,
+  });
+});
+
+test('pdlPluginNeed updates locally without renderForget, handles deferred inserts via PDL_INSERT_SKIPS, and subscribes lazy popups/components', async () => {
+  const { run, value } = consoleRows();
+  await run(`(async () => {
+    let releaseNormal, releaseDeferred, releasePop, releaseComp;
+    const pending = {
+      normal: new Promise((r) => { releaseNormal = r; }),
+      withIns: new Promise((r) => { releaseDeferred = r; }),
+      lazyPop: new Promise((r) => { releasePop = r; }),
+      lazyComp: new Promise((r) => { releaseComp = r; }),
+    };
+    let renders = 0;
+    globalThis.render = () => { renders++; };
+    globalThis.pdlTreeChanged = () => { globalThis.__treeChanges = (globalThis.__treeChanges || 0) + 1; RENDER_GEN++; };
+    ENGINE_PARTS.pluginLoad = (pk) => pending[pk];
+    ENGINE_PARTS.framePopup = (k) => '<div data-frame-pop="' + k + '">POP_OK</div>';
+    S.plugins = {
+      normal: { installed: true, on: true },
+      withIns: { installed: true, on: true },
+      lazyPop: { installed: true, on: true },
+      lazyComp: { installed: true, on: true },
+    };
+    PDL_PLUGIN_FRAGS.normal = { views: { 'normal.v1': {}, 'normal.v2': {} } };
+    PDL_PLUGIN_FRAGS.withIns = { views: { 'withIns.v': {} }, inserts: [{ id: 'ins1', anchor: 'withIns.anchor', at: 'inside', node: { type: 'text', text: 'hi' } }] };
+    PDL_PLUGIN_FRAGS.lazyPop = { views: { 'lazyPop.v': { popup: 'lazyPop.box' } } };
+    PDL_PLUGIN_FRAGS.lazyComp = { views: {} };
+    PDL_VIEWS['lazyPop.v'] = { plugin: 'lazyPop', popup: 'lazyPop.box' };
+    PDL_INSERT_SKIPS.withIns = [{ id: 'ins1', anchor: 'withIns.anchor', reason: 'deferred' }];
+
+    // 1. Two renders call pdlPluginNeed('normal') while in-flight -> BOTH subscribe to pdlPluginLoad|normal
+    const reads1 = new Set(), reads2 = new Set();
+    READ_SCOPES.push(reads1); READ_OWN = reads1; pdlPluginNeed('normal'); READ_SCOPES.pop(); READ_OWN = null;
+    READ_SCOPES.push(reads2); READ_OWN = reads2; pdlPluginNeed('normal'); READ_SCOPES.pop(); READ_OWN = null;
+
+    // 2. Lazy popup open via S.popOn subscribes OV_READS via popLayer()
+    S.popOn['lazyPop.box'] = true;
+    const popReads = new Set();
+    READ_SCOPES.push(popReads); READ_OWN = popReads; popLayer(); READ_SCOPES.pop(); READ_OWN = null;
+
+    // 3. Lazy custom component subscribes via pdlComponent()
+    const compReads = new Set();
+    READ_SCOPES.push(compReads); READ_OWN = compReads; pdlComponent('plugin:lazyComp/card'); READ_SCOPES.pop(); READ_OWN = null;
+
+    keyedChanged();
+    const genBeforeNormal = RENDER_GEN;
+    releaseNormal({ views: { 'normal.v1': { blocks: [] } } });
+    await pending.normal;
+    await Promise.resolve(); await Promise.resolve();
+    const genAfterNormal = RENDER_GEN;
+    const dirtyAfterNormal = keyedChanged();
+
+    // 4. Lazy popup resolves without renderForget and registers POPUPS['lazyPop.box']
+    releasePop({ views: { 'lazyPop.v': { popup: 'lazyPop.box', blocks: [] } }, popups: { 'lazyPop.box': { at: 'center', exit: ['esc'], drag: false } } });
+    await pending.lazyPop;
+    await Promise.resolve(); await Promise.resolve();
+    const genAfterPop = RENDER_GEN;
+    const dirtyAfterPop = keyedChanged();
+    const popRendered = typeof POPUPS['lazyPop.box'] === 'function' && POPUPS['lazyPop.box']().includes('POP_OK');
+
+    // 5. Plugin with deferred insert in PDL_INSERT_SKIPS triggers pdlTreeChanged()
+    pdlPluginNeed('withIns');
+    releaseDeferred({ views: { 'withIns.v': { blocks: [{ type: 'box', id: 'withIns.anchor', blocks: [] }] } } });
+    await pending.withIns;
+    await Promise.resolve(); await Promise.resolve();
+    const treeChanges = globalThis.__treeChanges || 0;
+
+    releaseComp({});
+    await pending.lazyComp;
+
+    globalThis.__lazyRes = {
+      bothSubscribed: reads1.has('~k:"pdlPluginLoad"|"normal"') && reads2.has('~k:"pdlPluginLoad"|"normal"'),
+      popSubscribed: popReads.has('~k:"pdlPluginLoad"|"lazyPop"'),
+      compSubscribed: compReads.has('~k:"pdlPluginLoad"|"lazyComp"'),
+      genUnchangedOnNormal: genAfterNormal === genBeforeNormal,
+      dirtyAfterNormal,
+      genUnchangedOnPop: genAfterPop === genAfterNormal,
+      dirtyAfterPop,
+      popRendered,
+      treeChanges,
+    };
+  })()`);
+  assert.deepEqual(value('__lazyRes'), {
+    bothSubscribed: true,
+    popSubscribed: true,
+    compSubscribed: true,
+    genUnchangedOnNormal: true,
+    dirtyAfterNormal: ['~k:"pdlPluginLoad"|"normal"'],
+    genUnchangedOnPop: true,
+    dirtyAfterPop: ['~k:"pdlPluginLoad"|"lazyPop"'],
+    popRendered: true,
+    treeChanges: 1,
   });
 });

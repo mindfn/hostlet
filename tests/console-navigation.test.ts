@@ -111,6 +111,23 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
       }
     }
     function fixtureTopicAdd(topic) { fixtureTopics([...HL.topics.values(), topic]); return topic; }
+    async function fixtureAbout(id, about, caps) {
+      const prevFetch = hlFetch;
+      const row = about ? Object.assign({}, about, { topic: Object.assign({ id: id }, about.topic || {}) }) : null;
+      hlFetch = async function (method, path) {
+        if (method === 'GET' && path === '/api/topics/' + id + '/about') return row;
+        if (method === 'GET' && path === '/api/topics/' + id + '/caps') return Array.isArray(caps) ? caps : [];
+        return prevFetch.apply(this, arguments);
+      };
+      try {
+        await Promise.all([
+          about !== undefined ? HL_TOPIC_ABOUT.refresh(id) : Promise.resolve(),
+          caps !== undefined ? HL_TOPIC_CAPS.refresh(id) : Promise.resolve(),
+        ]);
+      } finally {
+        hlFetch = prevFetch;
+      }
+    }
 
     Object.assign(PDL_LAYOUT, pdl.layout);
     Object.assign(PDL_SPACES, pdl.spaces);
@@ -2654,10 +2671,10 @@ test('the workspace sidebar emerges with the tree and follows a single persisted
   assert.equal(run("store.get('navCollapsed')"), true);
 });
 
-test('plugin topic views isolate state, read public child data, and fall back when unregistered', () => {
+test('plugin topic views isolate state, read public child data, and fall back when unregistered', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js');
-  const result = JSON.parse(nav.run(`
+  const result = JSON.parse(await nav.run(`(async () => {
     document.visibilityState = 'hidden';
     const listed = [{ name: 'board', state: 'started' }];
     fixtureTopics([
@@ -2675,7 +2692,7 @@ test('plugin topic views isolate state, read public child data, and fall back wh
     const inSelector = hlMainViewOptions().some(([key]) => key === 'board.list');
     const onRight = hlPanelViewAllowed('board.list');
     A.plugSet({ plugin: 'board', k: 'filter', v: 'open' });
-    HL.about = { id: 'top_parent', about: { children: [{ id: 'top_child', title: 'Child' }] } };
+    await fixtureAbout('top_parent', { children: [{ id: 'top_child', title: 'Child' }] });
     HL_NAV.state.apply([{ type: 'set', path: ['top_parent', 'top_child'], group: 'tree', values: { running: ['member'], mentions: 1 } }]);
     const source = 'host:subtopics.@topicId';
     const projection = VM.plugin('board', { status: source, parent: 'host:currentTopic.title' }, { topicId: 'top_child' });
@@ -2685,9 +2702,9 @@ test('plugin topic views isolate state, read public child data, and fall back wh
     const childState = VM.plugin('board', {}, {}).state;
     HL.topic = { id: 'top_parent', text: 'draft' };
     hlPluginIndexApply([], {});
-    JSON.stringify({ main: viewId, inSelector, onRight, projection, rejects, childState,
-      fallback: VM.hlTopicShell().mainViewId, panel: S.panel, saved: S.plug.board.top_parent, draft: HL.topic.text })
-  `));
+    return JSON.stringify({ main: viewId, inSelector, onRight, projection, rejects, childState,
+      fallback: VM.hlTopicShell().mainViewId, panel: S.panel, saved: S.plug.board.top_parent, draft: HL.topic.text });
+  })()`));
   assert.deepEqual(result, {
     main: 'board.list', inSelector: true, onRight: false,
     projection: { input: { topicId: 'top_child' }, state: { filter: 'open' }, load: '', pending: false, parent: 'Parent',
@@ -5733,7 +5750,7 @@ test('pushed address labels repaint the addresses the page shows, without readin
   });
 });
 
-test('the overview uses the home icon and leaves parent changes in topic settings', () => {
+test('the overview uses the home icon and leaves parent changes in topic settings', async () => {
   assert.deepEqual(JSON.parse(consoleNav().run("JSON.stringify([pdlText(VIEW_ENTRIES.get('overview').title), VIEW_ENTRIES.get('overview').icon])")), ['概览', 'home']);
   assert.deepEqual(pdl.layout.regions.panel.chrome.home, { key: 'overview' });
   const toolbar = pdl.views['ws.overview'].blocks[0];
@@ -5741,14 +5758,14 @@ test('the overview uses the home icon and leaves parent changes in topic setting
 
   const nav = consoleNav(true);
   assert.equal(nav.run("'parentLabel' in VM.hlOverview()"), false);
-  nav.run(`
-    const parent = { id: 'parent', title: '项目', tags: [], archivedAt: null };
-    const child = { id: 'child', title: '实施', tags: [], parentId: parent.id, archivedAt: null };
+  await nav.run(`(async () => {
+    globalThis.parent = { id: 'parent', title: '项目', tags: [], archivedAt: null };
+    globalThis.child = { id: 'child', title: '实施', tags: [], parentId: parent.id, archivedAt: null };
     fixtureTopics([parent, child]);
     HL.topic = { id: child.id };
-    HL.about = { id: child.id, about: { topic: child, summary: '', above: [{ id: parent.id, title: parent.title, dir: '/tmp/p', summary: '', archivedAt: null }], refs: [], topicRefs: [], referencedBy: [] }, caps: [], roots: [] };
+    await fixtureAbout(child.id, { topic: child, summary: '', above: [{ id: parent.id, title: parent.title, dir: '/tmp/p', summary: '', archivedAt: null }], refs: [], topicRefs: [], referencedBy: [] }, []);
     HU.topicSet = { id: child.id, members: [] };
-  `);
+  })()`);
   assert.equal(nav.run("'parentLabel' in VM.hlOverview()"), false);
   assert.equal(nav.run('VM.hlOverview().parentRows[0].title'), '项目');
   assert.equal(nav.run('VM.hlTopicSet().parentId'), 'parent');
@@ -6468,16 +6485,17 @@ test('plugin identities keep their authorship and delivery roles outside member 
 test('a plugin member registered for some topics is offered in those alone and in no global list, and stays the default there', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'app/config-form.js');
-  nav.run(`
+  await nav.run(`(async () => {
     hlEnsure = () => {};
     const agent = (id) => ({ id, name: id, handle: id, kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true });
     const plugin = (id, extra) => ({ id, name: id, handle: id, kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, ...extra });
     HL.members = [agent('ann'), agent('ben'), plugin('open'), plugin('guest', { topics: ['here'] }), plugin('hidden', { topics: [] })];
     fixtureTopics([{ id: 'here', title: 'Here', tags: [], members: ['ann'], defaultMember: 'guest' }, { id: 'other', title: 'Other', tags: [] }]);
     HL.topic = { id: 'here', messages: [], live: {} };
+    await fixtureAbout('here', undefined, []);
     HL_TOPIC_CATALOG = new Set(['here', 'other']);
     hlTopicSetCapsRead = () => {};
-  `);
+  })()`);
   const offered = (id?: string) => nav.run(`hlRecipients(${JSON.stringify(id)}).map(m => m.id).join(',')`);
   assert.equal(offered('here'), 'ann,guest', 'whatever the topic\'s own list says');
   assert.equal(offered('other'), 'ann,ben,open');
@@ -9324,7 +9342,7 @@ test('topic plugin switches hide registered views and keep blocked skill control
   assert.equal(nav.run("requests.some(r => r.method === 'PUT')"), false);
   nav.run(`
     hlRememberTopic({ ...hlTopic('child'), caps: { [switchId]: true } });
-    HL.about.caps = caps(true, true);
+    emit('topic.caps', { op: 'replace', scope: 'child', items: caps(true, true) });
   `);
   assert.deepEqual(nav.json("viewAvailability('child')"), [true, true]);
   nav.run("hlRememberTopic({ ...hlTopic('child'), caps: { [switchId]: true, 'view:route': false } });");
@@ -16928,13 +16946,14 @@ test('topic tree, file tree, custom theme and overview summary edit inline witho
   const nav = consoleNav(true);
   nav.load('pdl/engine/theme.js', 'pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
-  nav.run(`
+  await nav.run(`(async () => {
     pdlThemeLoad({ frags: pdl.frags, views: pdl.views, rows: pdl.rows }, {});
     const topic = { id: 'top_row', title: '导航主题', tags: [], view: null, archivedAt: null };
     fixtureTopics([topic]);
     HL.topic = { id: topic.id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
     hlMainReset(topic.id);
-    HL.about = { id: topic.id, about: { summary: '旧摘要内容', topic: { refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] } };
+    const aboutData = { summary: '旧摘要内容', topic: { id: topic.id, refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] };
+    await fixtureAbout(topic.id, aboutData, []);
     globalThis.render = () => {};
     globalThis.__calls = [];
     globalThis.__dialogs = [];
@@ -16950,11 +16969,14 @@ test('topic tree, file tree, custom theme and overview summary edit inline witho
         ];
       }
       globalThis.__calls.push({ method, path, body });
-      if (method === 'PUT' && path.endsWith('/summary')) HL.about.about.summary = body.text;
+      if (method === 'PUT' && path.endsWith('/summary')) {
+        aboutData.summary = body.text;
+        await fixtureAbout(topic.id, aboutData);
+      }
       return { ok: true };
     };
     hlAboutRead = async () => {};
-  `);
+  })()`);
   mountConsolePlugin(nav, 'works');
   nav.run(`
     treeFoldSet('hl-files', '0:', true);
@@ -17051,12 +17073,12 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
 
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js');
-  nav.run(`
+  await nav.run(`(async () => {
     const cur = { id: 'top_cur', title: '当前', tags: [], members: [], archivedAt: null };
     const other = { id: 'top_other', title: '别的父题', tags: ['ops'], members: [], archivedAt: null };
     fixtureTopics([cur, other]);
     HL.topic = { id: cur.id };
-    HL.about = { id: cur.id, about: { topic: cur, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, caps: [{ id: 'skill:cur', title: 'cur', group: 'Skill', on: true, own: null }], roots: [] };
+    await fixtureAbout(cur.id, { topic: cur, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, [{ id: 'skill:cur', title: 'cur', group: 'Skill', on: true, own: null }]);
     globalThis.__capCalls = [];
     let otherCaps = [
       { id: 'skill:travel', title: 'travel', about: '旅行', group: 'Skill', on: true, own: null },
@@ -17078,7 +17100,7 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
     };
     globalThis.__topBar = ${JSON.stringify(pdl.views['dlg.hlTopicSet'].blocks[0])};
     A.hlTopicSet({ id: 'top_other' });
-  `);
+  })()`);
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__capCalls)')), [['GET', '/api/topics/top_other/caps', null]]);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlTopicSet().tabs)')), [
@@ -17135,10 +17157,10 @@ test('sidebar topic row menu includes settings and loads/updates caps for non-cu
   assert.equal(nav.run('VM.hlTopicSet().capResetDisabled'), true);
 });
 
-test('multi-select member picker renders removable chips and an add trigger without losing empty hint', () => {
+test('multi-select member picker renders removable chips and an add trigger without losing empty hint', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
-  nav.run(`
+  await nav.run(`(async () => {
     HL.members = [
       { id: 'mem_a', name: 'Alpha', handle: 'alpha', adapter: 'echo', enabled: true, canReceive: true },
       { id: 'mem_b', name: 'Beta', handle: 'beta', adapter: 'echo', enabled: true, canReceive: true },
@@ -17146,10 +17168,10 @@ test('multi-select member picker renders removable chips and an add trigger with
     const t = { id: 'top_m', title: '成员测试', tags: [], members: [], defaultMember: '', archivedAt: null };
     fixtureTopics([t]);
     HL.topic = { id: t.id, live: {} };
-    HL.about = { id: t.id, about: { topic: t, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, caps: [], roots: [] };
+    await fixtureAbout(t.id, { topic: t, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, []);
     HU.topicSet = { id: t.id, tab: 'basic', title: t.title, parentId: '', tags: '', members: [], defaultMember: '', caps: [] };
     globalThis.__memberCtl = pdl.views['dlg.hlTopicSet'].blocks[1].blocks[7].items[0];
-  `);
+  })()`);
   const emptyHtml = nav.run('pvControl(__memberCtl, {}, VM.hlTopicSet())') as string;
   assert.match(emptyHtml, /class="chips tag-ed"/);
   assert.match(emptyHtml, /class="faint chip-empty">不限制（所有成员）<\/span>/);
@@ -25134,8 +25156,7 @@ test('external plugin patterns (memory-atlas unscoped ui.render, github direct H
     plugSet(readEntry, { items: [{ id: 'i1', title: 'v2' }, { id: 'i2', title: 'new' }], count: 2 });
     globalThis.__plugListChangeDirty = keyedChanged();
 
-    // 4. HL.about.caps mutation + visibilitychange (BADGES.hlPanelChat)
-    HL.about = { id: 'top_2', caps: [] };
+    // 4. visibilitychange (BADGES.hlPanelChat)
     const visReads = __readsOf(() => hlStreamVisible('top_2'));
     globalThis.__visReads = visReads.reads;
     keyedChanged();
@@ -25464,13 +25485,14 @@ test('overview summary edit sends locked expectedVersion and resolves 409 confli
   const nav = consoleNav(true);
   nav.load('pdl/engine/theme.js', 'pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
-  nav.run(`
+  await nav.run(`(async () => {
     pdlThemeLoad({ frags: pdl.frags, views: pdl.views, rows: pdl.rows }, {});
     const topic = { id: 'top_sum', title: '摘要锁测试', tags: [], view: null, archivedAt: null };
     fixtureTopics([topic]);
     HL.topic = { id: topic.id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
     hlMainReset(topic.id);
-    HL.about = { id: topic.id, about: { summary: '初版摘要', summaryVersion: '1111111111111111', topic: { refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] } };
+    globalThis.__aboutData = { summary: '初版摘要', summaryVersion: '1111111111111111', topic: { id: topic.id, refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] };
+    await fixtureAbout(topic.id, globalThis.__aboutData, []);
     globalThis.render = () => {};
     globalThis.__calls = [];
     globalThis.__toasts = [];
@@ -25489,22 +25511,22 @@ test('overview summary edit sends locked expectedVersion and resolves 409 confli
         }
         globalThis.__server.summary = body.text;
         globalThis.__server.version = '3333333333333333';
-        HL.about.about.summary = body.text;
-        HL.about.about.summaryVersion = '3333333333333333';
+        globalThis.__aboutData = { ...globalThis.__aboutData, summary: body.text, summaryVersion: '3333333333333333' };
+        await fixtureAbout(topic.id, globalThis.__aboutData);
         return { ok: true, summaryVersion: '3333333333333333' };
       }
       return { ok: true };
     };
-  `);
+  })()`);
 
-  // 1. Open editor (locks v1), simulate another member pushing v2 into server + HL.about before owner saves.
-  nav.run(`
+  // 1. Open editor (locks v1), simulate another member pushing v2 into server + topic.about before owner saves.
+  await nav.run(`(async () => {
     A.hlOverviewEditSummary();
     INPUTS.hlOverviewSummary({ target: { value: '机主本地改稿' } });
     globalThis.__server = { summary: '成员并发新摘要', version: '2222222222222222' };
-    HL.about.about.summary = '成员并发新摘要';
-    HL.about.about.summaryVersion = '2222222222222222';
-  `);
+    globalThis.__aboutData = { ...globalThis.__aboutData, summary: '成员并发新摘要', summaryVersion: '2222222222222222' };
+    await fixtureAbout('top_sum', globalThis.__aboutData);
+  })()`);
   await nav.run("A.hlOverviewSaveSummary();");
   assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__calls)") as string).at(-1), {
     method: 'PUT',
@@ -25546,4 +25568,138 @@ test('overview summary edit sends locked expectedVersion and resolves 409 confli
     body: { text: '成员并发新摘要 + 机主补充', expectedVersion: '222222222222222b' },
   });
   assert.equal(nav.run("VM.hlOverview().editingSummary"), false);
+});
+
+test('flicker fixes: HL.about removed with HL_VIEW_CAPS isolation, live stream fp stability, and HL_MEMBERS coalescing + lazy hlStream recipients', async () => {
+  const nav = runPanel();
+  nav.load('pdl/engine/pdl-doc.js');
+  await nav.run(`(async () => {
+    fixtureTopics([
+      { id: 't1', title: 'Topic 1', tags: [], archivedAt: null, deletedAt: null, caps: {} },
+    ]);
+    HL.members = [{ id: 'm1', name: 'M1', handle: 'm1', kind: 'agent', adapter: 'echo', enabled: true, canReceive: true }];
+    HL.ready = true;
+    HL.topic = { id: 't1', text: '', messages: [{ id: 'msg1', seq: 1, from: { kind: 'member', id: 'owner' }, content: 'hi', createdAt: 1 }], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    hlPluginIndexApply([{ name: 'travel', state: 'started' }], {
+      travel: { revision: 't', topicViews: [{ id: 'travel.custom', title: 'Custom', places: ['custom'], cap: 'view:custom', pluginCap: 'plugin:travel' }], views: { 'travel.custom': {} } },
+    });
+    reply('/api/topics/t1/about', { topic: { id: 't1' }, summary: 's1', above: [], refs: [], topicRefs: [], referencedBy: [] });
+    reply('/api/topics/t1/caps', [{ id: 'plugin:travel', on: true, own: null }, { id: 'view:custom', on: false, own: null }]);
+    await hlAboutRead('t1');
+
+    // 1. HL.about no longer exists; hlPluginViewAvailable subscribes ONLY to hlViewCaps, not topic.about or topic.caps
+    const availReads = new Set();
+    READ_SCOPES.push(availReads); READ_OWN = availReads;
+    const availBefore = VIEW_ENTRIES.get('travel.custom').available('t1');
+    READ_SCOPES.pop(); READ_OWN = null;
+
+    keyedChanged();
+    emit('topic.about', { op: 'replace', scope: 't1', items: [{ topic: { id: 't1' }, summary: 's2', above: [], refs: [], topicRefs: [], referencedBy: [] }] });
+    const dirtyOnAbout = keyedChanged();
+
+    // Caps push that keeps view availability unchanged must NOT touch hlViewCaps
+    emit('topic.caps', { op: 'replace', scope: 't1', items: [{ id: 'plugin:travel', on: true, own: null }, { id: 'view:custom', on: false, own: null }, { id: 'skill:other', on: true, own: null }] });
+    const dirtyOnUnchangedCaps = keyedChanged();
+
+    // Caps push that flips a non-main/non-panel view's availability MUST touch hlViewCaps
+    emit('topic.caps', { op: 'replace', scope: 't1', items: [{ id: 'plugin:travel', on: true, own: null }, { id: 'view:custom', on: true, own: true }] });
+    const dirtyOnFlippedCaps = keyedChanged();
+    const availAfter = VIEW_ENTRIES.get('travel.custom').available('t1');
+
+    // 2. Synthetic live message + viaReader do not dirty hlStreamRow on repeated hlStreamSync,
+    //    yet startedAt (createdAt), text delta, and part replacement all invalidate accurately.
+    const liveTurn = {
+      turnId: 'turn_1', messageId: 'msg_live', memberId: 'm1',
+      startedAt: 1000, seq: null, thread: 'msg_live', replyTo: null,
+      parts: [{ type: 'text', text: 'hello' }], read: ['msg1'],
+    };
+    HL.topic.live['msg_live'] = liveTurn;
+    hlStreamSync(HL.topic);
+    keyedChanged();
+    hlStreamSync(HL.topic);
+    hlStreamSync(HL.topic);
+    const livePhantomDirty = keyedChanged().filter((k) => k.includes('hlStreamRow'));
+
+    liveTurn.startedAt = 2000;
+    hlStreamSync(HL.topic);
+    const liveCreatedAtDirty = keyedChanged().filter((k) => k.includes('hlStreamRow'));
+
+    liveTurn.parts[0].text += ' world';
+    hlStreamSync(HL.topic);
+    const liveDeltaDirty = keyedChanged().filter((k) => k.includes('hlStreamRow'));
+
+    liveTurn.parts[0] = { type: 'text', text: 'hello world' };
+    hlStreamSync(HL.topic);
+    const liveReplaceDirty = keyedChanged().filter((k) => k.includes('hlStreamRow'));
+    delete HL.topic.live['msg_live'];
+
+    // 3. Non-empty VM.hlStream does NOT subscribe to HL.members or HL.owner; empty topic still does.
+    const streamReadsNonEmpty = new Set();
+    READ_SCOPES.push(streamReadsNonEmpty); READ_OWN = streamReadsNonEmpty;
+    VM.hlStream();
+    READ_SCOPES.pop(); READ_OWN = null;
+
+    HL.topic.messages = [];
+    hlStreamSync(HL.topic);
+    const streamReadsEmpty = new Set();
+    READ_SCOPES.push(streamReadsEmpty); READ_OWN = streamReadsEmpty;
+    const emptyVm = VM.hlStream();
+    READ_SCOPES.pop(); READ_OWN = null;
+
+    // 4. HL_MEMBERS.on coalesces bursts via hlDrawSoon (both replace and upsert)
+    let syncRenders = 0, drawSoonCalls = 0;
+    const origRender = render, origDrawSoon = hlDrawSoon;
+    render = () => { syncRenders++; };
+    hlDrawSoon = () => { drawSoonCalls++; };
+    reply('/api/members', HL.members);
+    await HL_MEMBERS.refresh();
+    for (let i = 0; i < 30; i++) {
+      emit('members', { op: 'upsert', items: [{ id: 'm_burst_' + i, name: 'B' + i, handle: 'b' + i, kind: 'plugin', enabled: true, canReceive: false }] });
+    }
+    const syncBeforeRaf = syncRenders;
+    const drawSoonCount = drawSoonCalls;
+    render = origRender;
+    hlDrawSoon = origDrawSoon;
+
+    globalThis.__flickerTest = {
+      hasAboutProp: 'about' in HL,
+      availBefore, availAfter,
+      availSubscribedViewCaps: availReads.has('~k:"hlViewCaps"|"t1"'),
+      availSubscribedAbout: availReads.has('~k:"res:topic.about"|"t1"'),
+      availSubscribedCaps: availReads.has('~k:"res:topic.caps"|"t1"'),
+      dirtyOnAboutHasViewCaps: dirtyOnAbout.some((k) => k.includes('hlViewCaps')),
+      dirtyOnUnchangedCapsHasViewCaps: dirtyOnUnchangedCaps.some((k) => k.includes('hlViewCaps')),
+      dirtyOnFlippedCapsHasViewCaps: dirtyOnFlippedCaps.some((k) => k.includes('hlViewCaps')),
+      livePhantomDirty,
+      liveCreatedAtDirty: liveCreatedAtDirty.length,
+      liveDeltaDirty: liveDeltaDirty.length,
+      liveReplaceDirty: liveReplaceDirty.length,
+      nonEmptyReadsMembers: streamReadsNonEmpty.has('~k:"hl"|"members"'),
+      nonEmptyReadsOwner: streamReadsNonEmpty.has('~k:"hl"|"owner"'),
+      emptyReadsMembers: streamReadsEmpty.has('~k:"hl"|"members"'),
+      emptyFresh: emptyVm.fresh,
+      syncBeforeRaf, drawSoonCount,
+    };
+  })()`);
+  assert.deepEqual(nav.json('__flickerTest'), {
+    hasAboutProp: false,
+    availBefore: false,
+    availAfter: true,
+    availSubscribedViewCaps: true,
+    availSubscribedAbout: false,
+    availSubscribedCaps: false,
+    dirtyOnAboutHasViewCaps: false,
+    dirtyOnUnchangedCapsHasViewCaps: false,
+    dirtyOnFlippedCapsHasViewCaps: true,
+    livePhantomDirty: [],
+    liveCreatedAtDirty: 1,
+    liveDeltaDirty: 1,
+    liveReplaceDirty: 1,
+    nonEmptyReadsMembers: false,
+    nonEmptyReadsOwner: false,
+    emptyReadsMembers: true,
+    emptyFresh: true,
+    syncBeforeRaf: 0,
+    drawSoonCount: 31,
+  });
 });

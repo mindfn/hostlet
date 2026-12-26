@@ -186,14 +186,8 @@ function hlPluginViewAvailable(plugin, view, topicId) {
   if (view.localPage && !webLocalConsole()) return false;
   if (view.activeTopic && (!hlTopic(topicId) || hlTopic(topicId).archivedAt != null)) return false;
   if (!view.cap && !view.pluginCap) return true;
-  const caps = HL.about?.id === topicId ? HL.about?.caps || [] : [];
-  const path = hlTopicPath(topicId).reverse();
-  const uses = function (cap, fallback) {
-    if (!cap) return true;
-    const setting = path.find(function (t) { return Object.hasOwn(t.caps || {}, cap); });
-    return setting ? setting.caps[cap] : caps.find(function (c) { return c.id === cap; })?.on ?? fallback;
-  };
-  return uses(view.pluginCap, true) && uses(view.cap, false);
+  const caps = hlTopicViewCaps(topicId);
+  return hlCapUses(topicId, caps, view.pluginCap, true) && hlCapUses(topicId, caps, view.cap, false);
 }
 
 function hlViewShown(id) {
@@ -1263,7 +1257,7 @@ VM.hlPluginTopics = hlTopicCatalog;
 VM.hlPluginMembers = function () { return hlIdentities().map(function (m) { return { ...hlWho(m), canReceive: m.canReceive === true }; }); };
 VM.hlPluginComposer = function () { HL_CHAT.get('composerText'); return { text: HL.topic?.text || HU.newText }; };
 VM.hlPluginSubtopics = function () {
-  const id = plugTopicId(), children = HL.about?.id === id ? HL.about.about?.children || [] : [];
+  const id = plugTopicId(), children = hlTopicAbout(id)?.children || [];
   return Object.fromEntries(children.map(function (child) {
     if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.get(child.id);
     const t = hlTopicRef(child.id), path = hlNavPath(child.id), own = HL_NAV.state.own(path);

@@ -2,6 +2,7 @@
 'use strict';
 const HL_VER = pdlKeyed('hl');
 const HL_TOPIC_VER = pdlKeyed('hlTopic');
+const HL_VIEW_CAPS = pdlKeyed('hlViewCaps');
 const HL_CHAT = pdlKeyed('hlChat');
 const HL_LIVE = pdlKeyed('hlLive');
 const HL_RUN_VER = pdlKeyed('hlRun');
@@ -32,7 +33,6 @@ const HL = hlReactiveObj({ topics: new Map() }, HL_VER, {
   adapters: { init: [] },
   owner: { init: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true } },
   drafts: { init: [] },
-  about: { init: null },
   ready: { init: false },
 });
 Object.defineProperty(HL, 'topic', {
@@ -428,12 +428,12 @@ function hlResource(name, spec, owner = '') {
   const states = new Map(), listeners = new Set(), holders = new Set();
   const resourceAbort = new AbortController();
   const scopeOf = function (scope) { return def.scoped ? String(scope ?? '') : ''; };
-  const notify = function (state, change) {
+  const notify = function (state, change, prevItems) {
     ver.touch(scopeOf(state.scope));
     HL_RESOURCE_TELLING++;
     try {
       listeners.forEach(function (fn) {
-        try { fn(state.items, change, state.scope); } catch (error) { console.error(error); }
+        try { fn(state.items, change, state.scope, prevItems); } catch (error) { console.error(error); }
       });
     } finally { HL_RESOURCE_TELLING--; }
   };
@@ -492,13 +492,14 @@ function hlResource(name, spec, owner = '') {
     const settle = function () { if (mine === state.reading) { state.inFlight = null; state.queued = []; } };
     state.inFlight = new Promise(function (resolve) { resolve(def.read(state.scope, { fresh: !!fresh })); }).then(function (list) {
       if (mine !== state.reading || states.get(scopeOf(state.scope)) !== state) return settle();
+      const prevItems = state.items;
       state.items = Array.isArray(list) ? list.slice() : [];
       state.missing.clear();
       state.ready = true;
       index(state);
       state.queued.forEach(function (change) { apply(state, change); });
       settle();
-      notify(state, { op: 'replace', items: state.items, scope: state.scope });
+      notify(state, { op: 'replace', items: state.items, scope: state.scope }, prevItems);
     }, function (error) { settle(); throw error; });   /* a failed read keeps what the page holds; the next reconnect reads again */
     return state.inFlight;
   };
@@ -510,10 +511,11 @@ function hlResource(name, spec, owner = '') {
     if (!ids.length) return Promise.resolve();
     return Promise.resolve(def.readIds(ids, state.scope)).then(function (found) {
       if (mine !== state.byIds || states.get(scopeOf(state.scope)) !== state) return;
+      const prevItems = state.items;
       state.items = Array.isArray(found) ? found.slice() : [];
       index(state);
       ids.forEach(function (id) { if (!state.byKey.has(id)) state.missing.add(id); });
-      notify(state, { op: 'replace', items: state.items, scope: state.scope });
+      notify(state, { op: 'replace', items: state.items, scope: state.scope }, prevItems);
     });
   };
   const load = function (scope) {
@@ -537,7 +539,8 @@ function hlResource(name, spec, owner = '') {
     if (!state || !alive(scopeOf(change.scope), state)) return;   /* nobody on this page holds that list */
     if (state.inFlight) state.queued.push(change);
     if (!state.ready && def.read && state.reading) return;   /* the read on its way brings it */
-    if (apply(state, change)) notify(state, change);
+    const prevItems = state.items;
+    if (apply(state, change)) notify(state, change, prevItems);
   }, { counted: false, signal: resourceAbort.signal });
   HL_EVENTS.listen('push.connected', function () {
     states.forEach(function (state, k) {
@@ -573,6 +576,7 @@ function hlResource(name, spec, owner = '') {
     },
     /* What is held for the scope (empty until the first read returns; asking starts that read). */
     list: function (scope) { ver.get(scopeOf(scope)); return (hlResourceAsked() ? touch(scope) : stateFor(scope, false))?.items || []; },
+    peek: function (scope) { return stateFor(scope, false)?.items || []; },
     ready: function (scope) { ver.get(scopeOf(scope)); return !!stateFor(scope, false)?.ready; },
     load: load,
     /* Read again on request (a reload the person asked for, or after a failed read). */
@@ -696,7 +700,7 @@ HL_MEMBERS.on(function (list, change) {
   hlRunTouchAll();
   hlStreamTouchAll();
   hlMdInvalidate();
-  render(true);
+  hlDrawSoon();
 });
 const HL_TRASH_KEEP = 'topics.trashKeepDays';
 function hlConfigGroup(scope) { return HLP.config?.groups?.find(function (group) { return group.scope === scope; }) || null; }
@@ -834,22 +838,49 @@ const HL_TOPIC_ABOUT = hlResource('topic.about', {
 const HL_TOPIC_CAPS = hlResource('topic.caps', {
   scoped: true, read: function (id) { return hlFetch('GET', '/api/topics/' + id + '/caps'); },
 });
-[HL_TOPIC_ABOUT, HL_TOPIC_CAPS].forEach(function (resource) {
-  resource.hold(function (id) { return HL.topic?.id === id; });
-  resource.on(function (items, change, id) { if (HL.topic?.id === id) hlAboutApply(id); });
-});
-function hlAboutApply(id) {
-  if (!HL_TOPIC_ABOUT.ready(id) || !HL_TOPIC_CAPS.ready(id)) return;
-  const views = hlTopicViewAvailability(id);
-  HL.about = { id: id, about: HL_TOPIC_ABOUT.list(id)[0], caps: HL_TOPIC_CAPS.list(id) };
-  if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
-  render(true);
+function hlTopicAbout(id) {
+  if (!id || !HL_TOPIC_ABOUT.ready(id)) return null;
+  return HL_TOPIC_ABOUT.list(id)[0] || null;
 }
+function hlTopicCaps(id) {
+  if (!id || !HL_TOPIC_CAPS.ready(id)) return null;
+  return HL_TOPIC_CAPS.list(id);
+}
+function hlCapUses(topicId, caps, cap, fallback) {
+  if (!cap) return true;
+  const path = hlTopicPath(topicId).reverse();
+  const setting = path.find(function (t) { return Object.hasOwn(t.caps || {}, cap); });
+  return setting ? setting.caps[cap] : (caps || []).find(function (c) { return c.id === cap; })?.on ?? fallback;
+}
+function hlTopicViewCaps(id) {
+  if (!id) return [];
+  HL_VIEW_CAPS.get(id);
+  return HL_TOPIC_CAPS.peek(id);
+}
+function hlCapViewsSig(id, caps) {
+  if (!id || typeof VIEW_ENTRIES === 'undefined') return '';
+  const out = [];
+  VIEW_ENTRIES.forEach(function (view, viewId) {
+    if (!view.cap && !view.pluginCap) return;
+    out.push(viewId + ':' + (hlCapUses(id, caps, view.pluginCap, true) && hlCapUses(id, caps, view.cap, false) ? 1 : 0));
+  });
+  return out.join(',');
+}
+HL_TOPIC_ABOUT.hold(function (id) { return HL.topic?.id === id; });
+HL_TOPIC_CAPS.hold(function (id) { return HL.topic?.id === id; });
+HL_TOPIC_ABOUT.on(function (items, change, id) {
+  if (HL.topic?.id === id) render(true);
+});
+HL_TOPIC_CAPS.on(function (items, change, id, prevItems) {
+  if (hlCapViewsSig(id, prevItems || []) !== hlCapViewsSig(id, items || [])) {
+    HL_VIEW_CAPS.touch(id);
+    if (S.route === 'chat' && HL.topic?.id === id) hlPanelApplyTopic(id);
+  }
+  if (HL.topic?.id === id) render(true);
+});
 function hlAboutRead(id) {
   if (HL.topic?.id !== id) return Promise.resolve();
-  return Promise.all([HL_TOPIC_ABOUT.load(id), HL_TOPIC_CAPS.load(id)]).then(function () {
-    if (HL.topic?.id === id) hlAboutApply(id);
-  }, function () {});
+  return Promise.all([HL_TOPIC_ABOUT.load(id), HL_TOPIC_CAPS.load(id)]).then(function () {}, function () {});
 }
 function hlParticipantsReadSoon(topic) {
   if (!topic || HL.topic !== topic) return;
@@ -1646,7 +1677,7 @@ function hlPushHandlers(es) {
     const previous = hlTopic(topic.id);
     const here = HL.topic?.id === topic.id && topic.deletedAt === null;
     const id = HL.topic?.id;
-    const path = id && ((HL.about?.id === id && HL.about.about?.path) || hlTopicPath(id));
+    const path = id && (HL_TOPIC_ABOUT.peek(id)[0]?.path || hlTopicPath(id));
     const upstream = !here && path && path.some(function (t) { return t.id === topic.id; })
       && (previous?.parentId !== topic.parentId || JSON.stringify(previous?.caps) !== JSON.stringify(topic.caps));
     const views = (here || upstream) && S.route === 'chat' ? hlTopicViewAvailability(id) : null;
