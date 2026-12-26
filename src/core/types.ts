@@ -467,8 +467,8 @@ export interface QuotaContext {
 export interface Adapter {
   /** Shown when choosing an adapter for a member. */
   title: string;
-  /** Defaults copied when a person adds a member of this client. */
-  memberTemplate?: Pick<Member, 'name' | 'color'> & { options?: Member['options'] };
+  /** Defaults copied when a person adds a member of this client. Without a `name` the member is called by the client's `title`. */
+  memberTemplate?: Partial<Pick<Member, 'name' | 'color'>> & { options?: Member['options'] };
   /** The client product's own mark, a console asset path (`/clients/claude.svg`). A member without a picture of its own is shown with it. Absent: the initial is shown. */
   icon?: string;
   detect?(): Promise<{ installed: boolean; version?: string; note?: string }>;
