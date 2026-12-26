@@ -756,7 +756,6 @@ const LOADING_DELAY_MS = 150;
 let loadingToken = 0, loadingTimer = 0;
 
 function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   if (bytes < 1024) return Math.round(bytes) + ' B';
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0) + ' KB';
   return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
@@ -768,47 +767,40 @@ function startLoading(delay = LOADING_DELAY_MS) {
   const bar = $('viewer-loading-bar'), fill = $('viewer-loading-fill');
   clearTimeout(loadingTimer);
   loadingTimer = 0;
-  let label = '正在加载…', detailText = '', ratio = null, active = true;
+  let label = '正在加载…', detailText = '', ratio = null;
   const paint = () => {
-    if (!active || token !== loadingToken || !box) return;
-    if (text && text.textContent !== label) text.textContent = label;
-    if (detail && detail.textContent !== detailText) detail.textContent = detailText;
-    if (bar) {
-      if (ratio === null) {
-        if (!bar.hasAttribute('data-indeterminate')) bar.setAttribute('data-indeterminate', '');
-        if (fill && fill.style.width) fill.style.width = '';
-      } else {
-        if (bar.hasAttribute('data-indeterminate')) bar.removeAttribute('data-indeterminate');
-        const nextWidth = Math.round(ratio * 100) + '%';
-        if (fill && fill.style.width !== nextWidth) fill.style.width = nextWidth;
-      }
+    if (token !== loadingToken) return;
+    text.textContent = label;
+    detail.textContent = detailText;
+    if (ratio === null) {
+      bar.setAttribute('data-indeterminate', '');
+      fill.style.width = '';
+    } else {
+      bar.removeAttribute('data-indeterminate');
+      fill.style.width = Math.round(ratio * 100) + '%';
     }
   };
   paint();
-  if (box) box.hidden = true;
-  if (delay <= 0) {
-    if (box) box.hidden = false;
-  } else {
+  box.hidden = delay > 0;
+  if (delay > 0) {
     loadingTimer = setTimeout(() => {
       loadingTimer = 0;
-      if (!active || token !== loadingToken || !box) return;
-      paint();
+      if (token !== loadingToken) return;
       box.hidden = false;
     }, delay);
   }
   return {
     phase(nextLabel, keepDetail = false) {
-      if (!active || token !== loadingToken) return;
+      if (token !== loadingToken) return;
       label = nextLabel;
       if (!keepDetail) detailText = '';
       ratio = null;
       paint();
     },
     bytes(loaded, total) {
-      if (!active || token !== loadingToken) return;
-      const hasTotal = Number.isFinite(total) && total > 0 && loaded <= total;
-      if (hasTotal) {
-        ratio = Math.max(0, Math.min(1, loaded / total));
+      if (token !== loadingToken) return;
+      if (total > 0 && loaded <= total) {
+        ratio = loaded / total;
         label = '正在下载…';
         detailText = formatBytes(loaded) + ' / ' + formatBytes(total) + ' · ' + Math.round(ratio * 100) + '%';
       } else if (loaded > 0) {
@@ -823,12 +815,11 @@ function startLoading(delay = LOADING_DELAY_MS) {
       paint();
     },
     done() {
-      if (!active) return;
-      active = false;
       if (token !== loadingToken) return;
+      loadingToken++;
       clearTimeout(loadingTimer);
       loadingTimer = 0;
-      if (box) box.hidden = true;
+      box.hidden = true;
     },
   };
 }
@@ -842,33 +833,25 @@ async function withLoading(fn, delay) {
 async function readContent(url, as, loading) {
   const response = await fetch(url);
   if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
-  const reader = response.body?.getReader?.();
-  if (!reader) return response[as]();
-  const encoded = !!response.headers?.get?.('content-encoding');
-  const rawTotal = encoded ? 0 : Number(response.headers?.get?.('content-length'));
-  const total = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
+  const reader = response.body.getReader();
+  const total = response.headers.get('content-encoding') ? 0 : Number(response.headers.get('content-length')) || 0;
   let loaded = 0;
   const chunks = [];
-  loading?.bytes?.(0, total);
+  loading.bytes(0, total);
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (!value?.byteLength) continue;
+    if (!value.byteLength) continue;
     chunks.push(value);
     loaded += value.byteLength;
-    loading?.bytes?.(loaded, total);
+    loading.bytes(loaded, total);
   }
-  if (as === 'blob') return new Blob(chunks, { type: response.headers?.get?.('content-type') || '' });
-  let bytes;
-  if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
-    bytes = chunks[0];
-  } else {
-    bytes = new Uint8Array(loaded);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+  if (as === 'blob') return new Blob(chunks, { type: response.headers.get('content-type') || '' });
+  const bytes = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
   if (as === 'text') return new TextDecoder().decode(bytes);
   if (as === 'json') return JSON.parse(new TextDecoder().decode(bytes));
@@ -881,14 +864,14 @@ async function showSpreadsheet(content, ext, loading) {
     const [, blob] = await Promise.all([
       script('/works/lib/read-excel-file/read-excel-file.min.js'),
       readContent(content, 'blob', loading).then((data) => {
-        loading?.phase?.('正在渲染…', true);
+        loading.phase('正在渲染…', true);
         return data;
       }),
     ]);
     sheets = await window.readXlsxFile(blob);
   } else {
     source = await readContent(content, 'text', loading);
-    loading?.phase?.('正在渲染…', true);
+    loading.phase('正在渲染…', true);
     sheets = [{ data: delimitedRows(source, ext === 'tsv' ? '\t' : ',') }];
   }
   const view = element(stage, 'div');
@@ -949,7 +932,7 @@ async function showPdf(content, loading) {
     standardFontDataUrl: base + 'standard_fonts/', wasmUrl: base + 'wasm/',
   });
   docLoading.onProgress = ({ loaded, total }) => {
-    if (typeof loaded === 'number') loading?.bytes?.(loaded, typeof total === 'number' ? total : 0);
+    loading.bytes(loaded, total || 0);
   };
   const fit = () => { if (container.clientWidth) viewer.currentScaleValue = 'page-width'; };
   const resize = new ResizeObserver(fit);
@@ -961,7 +944,7 @@ async function showPdf(content, loading) {
     void docLoading.destroy();
   });
   const pdf = await docLoading.promise;
-  loading?.phase?.('正在渲染…', true);
+  loading.phase('正在渲染…', true);
   const initialized = new Promise((resolve) => eventBus.on('pagesinit', resolve, { once: true }));
   linkService.setDocument(pdf);
   viewer.setDocument(pdf);
@@ -1012,13 +995,13 @@ async function loadPptxOpen(load = () => import('/works/lib/pptx-wasm/index.js')
   return Presentation.open;
 }
 
-async function showPptx(content, openPresentation, loading) {
+async function showPptx(content, loading, openPresentation) {
   disposePptx?.();
   disposePptx = undefined;
   const [open, data] = await Promise.all([
     openPresentation ? Promise.resolve(openPresentation) : loadPptxOpen(),
     readContent(content, 'arrayBuffer', loading).then((buffer) => {
-      loading?.phase?.('正在渲染…', true);
+      loading.phase('正在渲染…', true);
       return buffer;
     }),
   ]);
@@ -1240,13 +1223,13 @@ async function renderViewer({ content, open: { renderer }, ...view }, loading) {
     const [, buffer] = await Promise.all([
       script('/works/lib/jszip/jszip.min.js').then(() => script('/works/lib/docx-preview/docx-preview.min.js')),
       readContent(content, 'arrayBuffer', loading).then((data) => {
-        loading?.phase?.('正在渲染…', true);
+        loading.phase('正在渲染…', true);
         return data;
       }),
     ]);
     await window.docx.renderAsync(buffer, stage);
   } else if (renderer === 'pptx') {
-    await showPptx(content, undefined, loading);
+    await showPptx(content, loading);
   } else if (renderer === 'binary') {
     const download = element(stage, 'a', '下载原件');
     download.href = content;

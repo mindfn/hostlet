@@ -295,7 +295,7 @@ function createHarness(options: { fetch?: (...args: unknown[]) => Promise<unknow
       get anchorNode() { return selectedAnchor; },
       removeAllRanges() { selectedAnchor = null; selectionCleared++; },
     }),
-    fetch: options.fetch ?? (async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) })),
+    fetch: options.fetch ?? (async () => new Response(new Uint8Array(8), { status: 200 })),
     pager: async (_count: number, show: (n: number) => Promise<void>) => {
       goPage = show;
       await show(1);
@@ -327,7 +327,7 @@ function createHarness(options: { fetch?: (...args: unknown[]) => Promise<unknow
     withLoading: ctx.withLoading as <T>(fn: (loading: unknown) => Promise<T>, delay?: number) => Promise<T>,
     readContent: ctx.readContent as (url: string, as: string, loading?: unknown) => Promise<unknown>,
     loadPptxOpen: ctx.loadPptxOpen as (load?: () => Promise<unknown>) => Promise<unknown>,
-    showPptx: ctx.showPptx as (content: string, open?: unknown, loading?: unknown) => Promise<void>,
+    showPptx: ctx.showPptx as (content: string, loading: unknown, open?: unknown) => Promise<void>,
     pptxSlideText: ctx.pptxSlideText as (deck: unknown, index: number) => string,
     children,
     notice,
@@ -375,7 +375,7 @@ test('PPTX viewer collapses slide text by default, redraws async images cleanly,
     destroy() { destroyed++; },
   };
 
-  await harness.showPptx('/deck.pptx', async () => deck);
+  await harness.showPptx('/deck.pptx', harness.startLoading(0), async () => deck);
   const [canvas, details] = harness.children as [MockNode, MockNode];
   assert.equal(details.tag, 'details');
   assert.equal(details.className, 'slide-text');
@@ -463,8 +463,8 @@ test('PPTX viewer collapses slide text by default, redraws async images cleanly,
     onAssetsReady: () => () => { secondUnsub++; },
     destroy: () => { secondDestroyed++; },
   };
-  await harness.showPptx('/deck.pptx', async () => second);
-  await harness.showPptx('/deck.pptx', async () => ({
+  await harness.showPptx('/deck.pptx', harness.startLoading(0), async () => second);
+  await harness.showPptx('/deck.pptx', harness.startLoading(0), async () => ({
     ...second,
     onAssetsReady: () => () => {},
     destroy: () => {},
@@ -593,30 +593,23 @@ test('pptxSlideText excludes left/right off-canvas master boxes while keeping ve
 test('viewer loading indicator stays hidden on fast loads, tracks streaming bytes, and clears on error', async () => {
   const snapshots: Array<{ hidden: boolean; text: string; detail: string; width: string; indet: boolean }> = [];
   const fetchGate = Promise.withResolvers<void>();
-  const nextChunk = [Promise.withResolvers<{ done: boolean; value?: Uint8Array }>(), Promise.withResolvers<{ done: boolean; value?: Uint8Array }>(), Promise.withResolvers<{ done: boolean; value?: Uint8Array }>()];
-  let step = 0;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
   let fetchMode: 'stream' | 'gzip' | 'fail' = 'stream';
   const harness = createHarness({
     fetch: async () => {
-      if (fetchMode === 'stream') await fetchGate.promise;
-      if (fetchMode === 'fail') return { ok: false, status: 502 };
-      const headers = new Map<string, string>(
-        fetchMode === 'gzip'
-          ? [['content-length', '4'], ['content-encoding', 'gzip']]
-          : [['content-length', '1048576']],
-      );
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
-        body: {
-          getReader: () => ({
-            read: async () => (fetchMode === 'gzip'
-              ? (step++ === 0 ? { done: false, value: new Uint8Array(2048) } : { done: true })
-              : nextChunk[step++]!.promise),
-          }),
+      if (fetchMode === 'stream') {
+        await fetchGate.promise;
+        const body = new ReadableStream<Uint8Array>({ start(controller) { streamController = controller; } });
+        return new Response(body, { status: 200, headers: { 'content-length': '1048576' } });
+      }
+      if (fetchMode === 'fail') return new Response(null, { status: 502 });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(2048));
+          controller.close();
         },
-      };
+      });
+      return new Response(body, { status: 200, headers: { 'content-length': '4', 'content-encoding': 'gzip' } });
     },
   });
   const snap = () => ({
@@ -627,32 +620,36 @@ test('viewer loading indicator stays hidden on fast loads, tracks streaming byte
     indet: harness.loadingNodes.bar.hasAttribute('data-indeterminate'),
   });
 
-  // Fast completion within the reveal delay never unhides the indicator.
-  await harness.withLoading(async () => {
+  // Fast completion within the reveal delay never unhides the indicator, and done() invalidates stale updates.
+  let staleHandle!: ReturnType<typeof harness.startLoading>;
+  await harness.withLoading(async (loading) => {
+    staleHandle = loading as ReturnType<typeof harness.startLoading>;
     assert.equal(harness.loadingNodes.box.hidden, true);
   }, 50);
+  staleHandle.phase('stale');
+  staleHandle.bytes(512, 1024);
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(harness.loadingNodes.box.hidden, true);
+  assert.notEqual(harness.loadingNodes.text.textContent, 'stale');
 
   // Slow streamed download shows indeterminate state during TTFB, determinate byte progress on chunks, and hides on done.
-  const slow = harness.withLoading(async (loading) => {
+  await harness.withLoading(async (loading) => {
     const promise = harness.readContent('/big.pptx', 'arrayBuffer', loading);
     await new Promise((r) => setTimeout(r, 35));
     snapshots.push(snap());
     fetchGate.resolve();
     await flush();
     snapshots.push(snap());
-    nextChunk[0]!.resolve({ done: false, value: new Uint8Array(262144) });
+    streamController.enqueue(new Uint8Array(262144));
     await flush();
     snapshots.push(snap());
-    nextChunk[1]!.resolve({ done: false, value: new Uint8Array(786432) });
+    streamController.enqueue(new Uint8Array(786432));
     await flush();
     snapshots.push(snap());
-    nextChunk[2]!.resolve({ done: true });
+    streamController.close();
     const buf = await promise as ArrayBuffer;
     assert.equal(buf.byteLength, 1048576);
   }, 15);
-  await slow;
   assert.equal(snapshots[0]!.hidden, false);
   assert.equal(snapshots[0]!.text, '正在加载…');
   assert.equal(snapshots[0]!.indet, true);
@@ -670,7 +667,6 @@ test('viewer loading indicator stays hidden on fast loads, tracks streaming byte
 
   // Content-encoded stream ignores compressed Content-Length so received bytes never exceed 100%.
   fetchMode = 'gzip';
-  step = 0;
   let gzipDetail = '';
   let gzipIndet = false;
   await harness.withLoading(async (loading) => {
@@ -693,20 +689,19 @@ test('viewer loading indicator stays hidden on fast loads, tracks streaming byte
 
 test('showPptx starts pptx-wasm initialization concurrently with content download', async () => {
   const events: string[] = [];
-  const contentGate = Promise.withResolvers<ArrayBuffer>();
+  const contentGate = Promise.withResolvers<Uint8Array>();
   const wasmGate = Promise.withResolvers<void>();
   const harness = createHarness({
     fetch: async () => {
       events.push('fetch:start');
-      return {
-        ok: true,
-        status: 200,
-        arrayBuffer: async () => {
-          const buf = await contentGate.promise;
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(await contentGate.promise);
           events.push('fetch:done');
-          return buf;
+          controller.close();
         },
-      };
+      });
+      return new Response(body, { status: 200, headers: { 'content-length': '16' } });
     },
   });
 
@@ -735,13 +730,13 @@ test('showPptx starts pptx-wasm initialization concurrently with content downloa
     events.push('wasm:done');
     return openFn;
   };
-  const running = harness.showPptx('/big.pptx');
+  const running = harness.withLoading((loading) => harness.showPptx('/big.pptx', loading), 0);
   await flush();
   assert.deepEqual(events, ['wasm:start', 'fetch:start'], 'both WASM init and content fetch start before either completes');
   wasmGate.resolve();
   await flush();
   assert.deepEqual(events, ['wasm:start', 'fetch:start', 'wasm:done'], 'WASM finishes without waiting for content download');
-  contentGate.resolve(new ArrayBuffer(16));
+  contentGate.resolve(new Uint8Array(16));
   await running;
   assert.deepEqual(events, ['wasm:start', 'fetch:start', 'wasm:done', 'fetch:done']);
 });
