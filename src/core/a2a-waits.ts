@@ -40,6 +40,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   const finish = db.prepare("UPDATE a2a_waits SET state = ?, result = ? WHERE source = ? AND member = ? AND state = 'pending'");
   const complete = db.prepare('UPDATE a2a_waits SET receipt = ? WHERE source = ? AND receipt IS NULL');
   const results = db.prepare('SELECT * FROM a2a_waits WHERE receipt = ? AND author = ? ORDER BY rowid');
+  const hasReceipt = db.prepare('SELECT 1 FROM a2a_waits WHERE receipt = ? AND author = ? LIMIT 1');
   const drop = db.prepare('DELETE FROM a2a_waits WHERE source = ?');
   const enqueue = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
 
@@ -183,5 +184,6 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     });
     return { ...message, content: [message.content, ...lines].join('\n') };
   }
-  return { register, recordClaim, isResult, settled, input, schedule };
+  const isReceipt = (messageId: string, author: string) => hasReceipt.get(messageId, author) !== undefined;
+  return { register, recordClaim, isResult, isReceipt, settled, input, schedule };
 }

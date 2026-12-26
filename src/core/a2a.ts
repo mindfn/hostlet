@@ -134,6 +134,7 @@ export const a2aPlugin: Plugin = {
       withReplyModels: kernel.withReplyModels,
       withReplyDetail: kernel.withReplyDetail,
       turns: kernel.turns,
+      handoffRecipient: delivery.handoffRecipient,
       checkNewTopicSend: delivery.checkNewTopicSend,
       send: delivery.send,
       checkTargets: delivery.checkTargets,

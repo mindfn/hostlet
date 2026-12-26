@@ -176,7 +176,7 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
   assert.deepEqual([child.title, child.parentId, child.defaultMember], ['第一件', home.id, pat.id]);
   await until(() => t.history(child.id).length === 2 && t.a2a.live(child.id).length === 0, 'the member there to answer');
   assert.equal(t.history(child.id)[0], [
-    `user: 开始做一条规划：「第一件」（${first}）`, `- 它记在主题「提的地方」（${home.id}）里。`,
+    `plans: 开始做一条规划：「第一件」（${first}）`, `- 它记在主题「提的地方」（${home.id}）里。`,
     `- 出处：[用户：「这个以后再做」](#chat-${home.id}/${raised.id})，消息编号 ${raised.id}，用 message_get 读全文`,
     '- 等别人复核或答复时用 plan_set 的 waiting: { on, why } 声明，恢复时填 waiting: null；中途需机主确认或做选择时，自行发 ask_choice / 审批卡并用 where 绑到该卡（职责仍在负责人，不发结项卡）；仅交付全部完成、前后一致且无待机主选择事项时，才传 waiting: { on, why, accept: true } 交验结项（仅剩结构化机主验收项时自动发验收卡）。',
     `- 合入或上线验收后，用 plan_set 回写同一条 ${first} 为 done，where 填验收回执消息编号。先不做就改回 later 并写原因；放弃用 dropped 写原因。`,
@@ -184,6 +184,10 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
   assert.match(t.history(child.id)[1]!, /^pat: /);
   const kickoff = t.messages.page(child.id)[0]!;
   const answer = t.messages.page(child.id)[1]!;
+  assert.equal(kickoff.threadable, true, 'plans handoff opens a floor');
+  assert.deepEqual(kickoff.parts, [{ type: 'text', text: '', answerTo: pat.id }]);
+  assert.equal(answer.thread, kickoff.id, 'assignee reply joins the plans handoff floor');
+  assert.deepEqual(answer.to, [], 'replying to a plans handoff floor never auto-addresses owner');
   assert.deepEqual(kept(t, home.id)[0]!.trail.map((step) => [step.what, step.by, step.where]), [['noted', 'owner', undefined], ['started', 'owner', `chat-${child.id}/${kickoff.id}`], ['mentioned', pat.id, `chat-${child.id}/${answer.id}`]], 'the message that hands it over is where it started, not a mention besides; the answer that names it is one');
   assert.deepEqual(said(t, home.id), [`plans: 用户 开始做规划${planLink(first, '第一件')}：在主题 [第一件](#chat-${child.id}/${kickoff.id})。`]);
   assert.equal((await api(t, 'POST', `/api/plans/${first}/start`, {})).status, 400, 'it is being done already');
@@ -3785,7 +3789,7 @@ test('v2 handoff isolation: same topic and same waited person never cross-clear,
   assert.equal(aAfter.waiting, undefined, 'answering A card clears Plan A');
   assert.equal(aAfter.handler, ann.id);
   assert.equal(bAfter.waiting?.on, pat.id, 'Plan B stays waiting untouched');
-  const wakeAnn = t.messages.page(work.id, { limit: 50 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(planA.id));
+  const wakeAnn = t.messages.page(work.id, { limit: 50 }).find((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(planA.id));
   assert.ok(wakeAnn, 'clearing wait wakes Plan A assignee');
 
   // Re-declare a newer wait (seq 2) on Plan A; the already-answered old card cannot be re-answered or clear seq 2!
@@ -3799,7 +3803,7 @@ test('v2 handoff isolation: same topic and same waited person never cross-clear,
   await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: planB.id, waiting: null });
   assert.equal((await read(planB.id)).waiting, undefined);
   assert.equal(cardFor(planB.id), undefined, 'explicit waiting: null closes pending action card');
-  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(bob.id) && m.content.includes(planB.id)),
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(bob.id) && m.content.includes(planB.id)),
     'explicit waiting: null wakes Plan B assignee');
 });
 
@@ -3877,7 +3881,7 @@ test('v2 4-tier escalation ladder, reload persistence, deleted creator skipping,
 
   const read = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
   const cards = t.host.runtime.get('cards');
-  const plansMsgs = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.content.includes(id));
+  const plansMsgs = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.content.includes(id));
   const ownerActionCard = (planId = id) => cards.pending().find((m) => {
     const p = m.parts[0];
     return p?.type === 'card' && p.kind === 'approval.plan-action' && p.data?.plan === planId && (p.to ?? []).includes('owner');
@@ -3979,7 +3983,7 @@ test('v2 card answer on waiting.where clears waiting and wakes assignee', async 
   const answered = await api(t, 'POST', `/api/cards/${cardMsg.id}/answer`, { rev: cardPart.rev, picked: [cardPart.options[0].id] });
   assert.equal(answered.status, 200);
   await until(() => !kept(t, work.id).find((p) => p.id === plan.id)?.waiting, 'card answer clears waiting');
-  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(plan.id)),
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(plan.id)),
     'answering the waited card wakes the assignee');
 });
 
@@ -4308,7 +4312,7 @@ test('waiting.check polls read-only op with condition, suppresses owner confirma
   // Even after stallMinutes passes, no stall nudge fires AND siblingReady auto-started because external wait freed the concurrency slot!
   ctx.mock.timers.tick(90_000);
   await Promise.resolve();
-  const nudges = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id));
+  const nudges = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id));
   assert.equal(nudges.length, 0, 'external wait without until must NOT stall-nudge');
   const siblingNow = (await api(t, 'GET', `/api/plans/${siblingReady.id}`)).body;
   assert.equal(siblingNow.state, 'doing', 'external wait releases assignee autoStartPerMember slot');
@@ -4421,7 +4425,7 @@ test('waiting.check handles failWhen, onMet=wake, acceptance gate preservation, 
   assert.equal(p1After.state, 'doing');
   assert.equal(p1After.waiting, undefined);
   assert.match(p1After.trail.at(-1).why, /外部条件未满足/);
-  assert.ok(t.messages.page(work.id, { limit: 30 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(p1)));
+  assert.ok(t.messages.page(work.id, { limit: 30 }).some((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(p1)));
 
   // 4. onMet: "wake" clears wait and wakes assignee without closing.
   mode = 'open';
@@ -4596,7 +4600,7 @@ test('mid-task owner check-in ("出了一版请看看") emits no confirm card, k
   const confirmCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-acceptance'));
   const actionCards = () => t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.parts.some((p) => p.type === 'card' && p.kind === 'approval.plan-action'));
   assert.equal(confirmCards().length, 0, 'still zero confirmation cards after stallMinutes');
-  const nudgesToAnn = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id));
+  const nudgesToAnn = t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id));
   assert.equal(nudgesToAnn.length, 0, 'mid-task owner waits never nudge assignee');
   assert.equal(actionCards().some((m) => m.parts[0]?.type === 'card' && m.parts[0].data?.plan === p1), false, 'bound choice card suppresses duplicate action card');
   assert.equal(actionCards().some((m) => m.parts[0]?.type === 'card' && m.parts[0].data?.plan === p2 && m.parts[0].data?.kind === 'owner-wait'), true, 'plain-text owner wait without card emits owner-wait intervention card');
@@ -4608,7 +4612,7 @@ test('mid-task owner check-in ("出了一版请看看") emits no confirm card, k
   assert.equal((await api(t, 'POST', `/api/cards/${choiceMsg.id}/answer`, { rev: choicePart.rev, picked: [choicePart.options[0].id] })).status, 200);
   await until(() => !kept(t, work.id).find((p) => p.id === p1)?.waiting, 'choice answer clears mid-task wait');
   assert.equal(kept(t, work.id).find((p) => p.id === p1)?.state, 'doing');
-  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(p1)));
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(p1)));
 });
 
 test('waiting.accept validation rejects non-owner, external checks, and pending choice cards, and accepts explicit closeout confirmation', async (ctx) => {
@@ -4701,7 +4705,7 @@ test('legacy pending confirmation card without waiting.accept is auto-closed on 
   assert.equal(afterLegacy.handler, ann.id);
   assert.equal(afterLegacy.trail.at(-1).what, 'continued');
   assert.equal(afterLegacy.trail.at(-1).where, address.message(work.id, legacyCardId));
-  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(legacyId)),
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(legacyId)),
     'legacy confirm cleanup wakes assignee');
 
   const structuredPart = cards.get(structuredCardId)?.parts.find((p) => p.type === 'card');
@@ -4803,7 +4807,7 @@ test('plan nudges and escalations include original floor, verifiable state, late
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const home = t.topics.create({ title: '催办上下文归属' });
   const work = t.topics.create({ title: '催办上下文承接' });
-  const plansMsgs = () => t.messages.page(work.id, { limit: 100 }).filter((m) => m.from.id === 'plans');
+  const plansMsgs = () => t.messages.page(work.id, { limit: 100 }).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划'));
 
   // 1) Still pending + processing-window closeout (#432 scenario): waiting.where omitted, teammate replied in handoff floor.
   const noted = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '跨系列复核任务', doc: summaryDoc(home) })).body;
@@ -4877,7 +4881,7 @@ test('plan nudges and escalations include original floor, verifiable state, late
   // Tier 1 to Pat: delivered inside the restricted floor with restricted visibility ['owner', pat.id].
   ctx.mock.timers.tick(60_000);
   await api(t, 'GET', `/api/plans/${notedPriv.id}`);
-  const patMsgs = t.messages.forMember(pat.id).page(work.id, { limit: 100 }).filter((m) => m.from.id === 'plans' && m.content.includes(notedPriv.id));
+  const patMsgs = t.messages.forMember(pat.id).page(work.id, { limit: 100 }).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.content.includes(notedPriv.id));
   assert.equal(patMsgs.length, 1);
   assert.deepEqual(patMsgs[0]!.visibility, ['owner', pat.id]);
   assert.match(patMsgs[0]!.content, /SECRET-WAIT-WHY/);
@@ -4887,7 +4891,7 @@ test('plan nudges and escalations include original floor, verifiable state, late
   // Tier 2 escalation to Ann (NOT in ['owner', pat.id]): posted publicly in work, MUST redact restricted why/floor/receipt!
   ctx.mock.timers.tick(60_000);
   await api(t, 'GET', `/api/plans/${notedPriv.id}`);
-  const annEsc = t.messages.forMember(ann.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(notedPriv.id));
+  const annEsc = t.messages.forMember(ann.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(notedPriv.id));
   assert.ok(annEsc, 'Tier 2 escalation reaches assignee Ann');
   assert.match(annEsc.content, /存在受限可见的等待交办/);
   assert.match(annEsc.content, new RegExp(`原楼：#${startedPrivWhere}`), 'still links public handoff floor when safe');
@@ -4918,7 +4922,7 @@ test('plan nudges and escalations include original floor, verifiable state, late
   await api(t, 'GET', `/api/plans/${notedRoom.id}`);
   ctx.mock.timers.tick(60_000); // Tier 2 -> Ann in public work
   await api(t, 'GET', `/api/plans/${notedRoom.id}`);
-  const annRoomEsc = t.messages.forMember(ann.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(notedRoom.id));
+  const annRoomEsc = t.messages.forMember(ann.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(notedRoom.id));
   assert.ok(annRoomEsc, 'Tier 2 escalation reaches Ann in public work');
   assert.equal(annRoomEsc.content.includes(room.id), false, 'never exposes restricted-room topic id');
   assert.equal(annRoomEsc.content.includes(roomMsg.id), false, 'never exposes restricted-room floor message id');
@@ -4944,7 +4948,7 @@ test('plan nudges and escalations include original floor, verifiable state, late
   assert.ok(patSharedNudge && patSharedNudge.content.includes('SHARED-PRIV-WHY'), 'Tier 1 restricted nudge preserves wait reason');
   ctx.mock.timers.tick(60_000); // Tier 2 -> Ann posted publicly in work
   await api(t, 'GET', `/api/plans/${notedSharedPriv.id}`);
-  const bobSeesAnnEsc = t.messages.forMember(bob.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(notedSharedPriv.id));
+  const bobSeesAnnEsc = t.messages.forMember(bob.id).page(work.id, { limit: 100 }).find((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划') && m.to.includes(ann.id) && m.content.includes(notedSharedPriv.id));
   assert.ok(bobSeesAnnEsc, 'public Tier 2 escalation is delivered in work');
   assert.match(bobSeesAnnEsc.content, /存在受限可见的等待交办/);
   assert.equal(bobSeesAnnEsc.content.includes('SHARED-PRIV-WHY'), false, 'Tier 2 body redacts wait reason when delivery place is wider than origin');
@@ -5584,4 +5588,101 @@ test('tier 4 owner intervention card offers redeliver to available assignee as f
   assert.ok(disT4.type === 'card' && disT4.data?.kind === 'blocked');
   assert.equal(disT4.options?.some((o) => o.id === 'redeliver'), false, 'unavailable assignee has no redeliver option');
   assert.equal(disT4.options?.[0]?.id, 'reassign');
+});
+
+test('non-member plan handoffs speak as plans with threadable floor and answerTo, keep background loops out of owner inbox, preserve main-line recent contact, and reject ambiguous unnamed starts with 409', async (ctx) => {
+  let bgNotify!: (input: { topicId: string; replyTo: string; targets: string[]; content: string }) => { message: { id: string } };
+  const bgProbe: Plugin = {
+    name: 'plans-bg-probe',
+    start(c) {
+      const reg = c.get('members').register(c, { name: 'BgProbe', handle: 'bgprobe' });
+      bgNotify = (input) => reg.send(input);
+    },
+  };
+  const t = await testHost(undefined, [bgProbe]);
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: '总控' });
+  const work = t.topics.create({ title: '执行子题', defaultMember: ann.id });
+  const drain = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  const cards = t.host.runtime.get('cards');
+
+  // 1. Ambiguous unnamed start (2 agents, no topic/global default): returns 409 without creating an orphan topic or empty message.
+  const noDefaultHome = t.topics.create({ title: '无默认成员主题' });
+  const ambiguous = (await api(t, 'POST', `/api/topics/${noDefaultHome.id}/plans`, { title: '缺省成员测试', doc: summaryDoc(noDefaultHome) })).body;
+  const topicsBefore = t.topics.list().length;
+  const msgsBefore = t.messages.page(noDefaultHome.id).length;
+  const failChild = await api(t, 'POST', `/api/plans/${ambiguous.id}/start`, {});
+  assert.equal(failChild.status, 409);
+  assert.equal(t.topics.list().length, topicsBefore, 'failed unnamed new-topic start must not create an orphan child topic');
+  const failExisting = await api(t, 'POST', `/api/plans/${ambiguous.id}/start`, { topic: noDefaultHome.id });
+  assert.equal(failExisting.status, 409);
+  assert.equal(t.messages.page(noDefaultHome.id).length, msgsBefore, 'failed unnamed existing-topic start must not publish an empty message');
+
+  // 2. Tier 4 action card reassign (owner clicks card): handoff speaks as `plans` (not `owner`), opens a threadable floor,
+  // carries `answerTo: pat.id`, and subsequent operational background replies inside that floor never enter owner's inbox.
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-26T00:00:00Z') });
+  const plan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '算子打榜子任务', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+  // Trigger Tier 4 blocked card by disabling Ann (leaving Pat as reassign candidate).
+  t.members.save({ ...ann, enabled: false });
+  await api(t, 'GET', '/api/plans');
+  const t4Msg = cards.pending().find((m) => m.parts[0]?.type === 'card' && m.parts[0].kind === 'approval.plan-action' && m.parts[0].data?.plan === plan.id)!;
+  const t4Card = t4Msg.parts[0]!;
+  assert.ok(t4Card.type === 'card' && t4Card.options?.some((o) => o.id === 'reassign'));
+  ctx.mock.timers.reset();
+  t.a2a.hold(false);
+
+  const ans = await api(t, 'POST', `/api/cards/${t4Msg.id}/answer`, {
+    rev: t4Card.rev, approved: true, picked: ['reassign'],
+    inputs: { reassign: { '/member': pat.id } },
+  });
+  assert.equal(ans.status, 200);
+  await until(() => t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === pat.id), 'pat replies to reassigned handoff');
+  await idle(t, work.id);
+  // Re-enable Ann (work's defaultMember) for the subsequent main-line routing check.
+  t.members.save({ ...ann, enabled: true });
+
+  const handoffs = t.messages.page(work.id, { limit: 50 }).filter((m) => m.content.startsWith('开始做一条规划'));
+  const reassignedHead = handoffs.at(-1)!;
+  assert.deepEqual(reassignedHead.from, { kind: 'member', id: 'plans' }, 'Tier 4 reassign handoff speaks as plans, not owner');
+  assert.equal(reassignedHead.threadable, true, 'plans handoff opens a floor');
+  assert.deepEqual(reassignedHead.parts, [{ type: 'text', text: '', answerTo: pat.id }]);
+  const patFirst = t.messages.page(work.id, { limit: 50 }).find((m) => m.from.id === pat.id && m.replyTo === reassignedHead.id)!;
+  assert.equal(patFirst.thread, reassignedHead.id, 'assignee reply threads under the plans handoff head');
+  assert.deepEqual(patFirst.to, [], 'assignee reply to plans handoff never enters owner inbox');
+  assert.equal(kept(t, home.id).find((p) => p.id === plan.id)!.trail.findLast((s) => s.what === 'started')?.by, 'owner', 'trail still attributes card action to owner');
+
+  // Simulate multi-turn background execution loop inside the reassigned floor.
+  for (let i = 1; i <= 3; i++) {
+    const notice = bgNotify({ topicId: work.id, replyTo: reassignedHead.id, targets: [pat.id], content: `后台切片 ${i} 完成\n!say 切片 ${i} 跑完，继续下一片` }).message;
+    await until(() => t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === pat.id && m.replyTo === notice.id), `pat reply ${i}`);
+    await idle(t, work.id);
+  }
+  assert.deepEqual(t.inbox('owner').filter((item) => item.topicId === work.id), [], 'multi-turn background loop inside plans floor pushes zero messages to owner inbox');
+
+  // 3. Pin behavior 2b: plans handoff to non-default Pat does NOT hijack main-line recentHostTurnMembers (still routes to work.defaultMember Ann).
+  const unmarkedMain = t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '主线随便问一句' });
+  assert.deepEqual(unmarkedMain.targets, [ann.id], 'plans handoff does not replace main-line conversation recipient');
+  await idle(t, work.id);
+
+  // 4. Behavior 2a: owner replying directly to the `from: plans` handoff head routes to Pat via `answerTo` (even though work.defaultMember is Ann).
+  const directReply = t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, replyTo: reassignedHead.id, content: '这一单顺便看下日志' });
+  assert.deepEqual(directReply.targets, [pat.id], 'direct owner reply on plans handoff head routes to assignee via answerTo');
+  await idle(t, work.id);
+
+  // 5. Unnamed start into an existing topic uses core handoffRecipient (topic defaultMember Ann), not recent contacts.
+  const unnamedPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '按主题默认成员交办', doc: summaryDoc(home) })).body;
+  t.a2a.hold(true);
+  const unnamedRes = await api(t, 'POST', `/api/plans/${unnamedPlan.id}/start`, { topic: work.id });
+  assert.equal(unnamedRes.status, 200);
+  const unnamedHead = t.messages.page(work.id, { limit: 100 }).findLast((m) => m.content.includes(unnamedPlan.id))!;
+  assert.deepEqual(unnamedHead.from, { kind: 'member', id: 'plans' });
+  assert.deepEqual(unnamedHead.to, [ann.id]);
+  assert.equal(unnamedHead.threadable, true);
+  assert.deepEqual(unnamedHead.parts, [{ type: 'text', text: '', answerTo: ann.id }]);
+  await drain();
 });

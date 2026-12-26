@@ -1587,7 +1587,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     });
 
-    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }, recipient?: string, note?: string) {
+    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from?: Sender, recipient?: string, note?: string) {
       const sources: string[] = [];
       if (plan.from.message) {
         const url = plan.from.message;
@@ -1619,9 +1619,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const followup = startedBefore
         ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${legible(startedBefore.where) ? `，最近交办 ${link('交办', startedBefore.where!)}` : ''}${progress?.where && legible(progress.where) ? `，最近进展 ${link('进展', progress.where)}` : ''}；先读原楼和最近交单再动手，避免重做。`
         : undefined;
+      // Non-member dispatches (action cards, board actions, auto-start) speak as `plans` rather than impersonating
+      // the owner so background work floors do not turn into owner-headed conversations. `threadable: true` keeps
+      // replies in the handoff floor, and `answerTo` routes direct owner replies on the head straight to the assignee.
+      const actualFrom: Sender = from ?? (caller.member ? { kind: 'member', id: caller.member.id } : sender);
+      const pluginHandoff = actualFrom.kind === 'member' && actualFrom.id === sender.id;
+      const targets = pluginHandoff ? (memberId ? [memberId] : []) : memberId ? [memberId] : undefined;
       return {
-        from,
-        ...(memberId ? { targets: [memberId], requireRecipient: true } : {}),
+        from: actualFrom,
+        ...(pluginHandoff ? { threadable: true } : {}),
+        ...(targets !== undefined ? { targets, requireRecipient: true } : {}),
+        ...(pluginHandoff && memberId ? { parts: [{ type: 'text' as const, text: '', answerTo: memberId }] } : {}),
         ...(caller.member ? { fromTopic: caller.topicId! } : {}),
         content: [
           `开始做一条规划：「${plan.title}」（${plan.id}）`,
@@ -1695,13 +1703,20 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (existing) {
         const target = need(existing);
         checkAssignee(memberId, target);
-        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from, memberId, note), stamp) };
+        const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined);
+        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, resolved, from, memberId, note), stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
       const lead = memberId || caller.member?.id || parent.defaultMember;
-      const delivery = handoff(home, plan, caller, memberId, from, memberId, note);
-      a2a.checkNewTopicSend(delivery, lead);
+      const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient({ defaultMember: lead }, { kind: 'agent' }) : undefined);
+      const delivery = handoff(home, plan, caller, resolved, from, memberId, note);
+      try {
+        a2a.checkNewTopicSend(delivery, lead);
+      } catch (error) {
+        dropReceipt(plan.id);
+        throw error;
+      }
       const target = topics.create({
         title: options.title?.trim() || plan.title,
         parentId: parent.id,
@@ -1755,7 +1770,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         } else if (args.state === 'doing') {
           const target = need(args.at ?? caller.topicId ?? topic.id);
           const self = !!caller.member && target.id === caller.topicId;
-          woke = assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller)).woke;
+          const resolved = !caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined;
+          woke = assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller, resolved)).woke;
         }
         save([[topic, [...bookOf(topic), plan]]], [plan.at]);
         const result = view(topic, plan, undefined, who(caller));

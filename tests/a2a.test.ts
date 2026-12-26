@@ -2780,3 +2780,146 @@ test('every view of who is at work shows the viewer only the turns they can see'
   assert.deepEqual(running(), [ann.id]);
   calls[1]!.emit({ type: 'turn_end', turn: calls[1]!.input.turnId, outcome: 'completed' });
 });
+
+test('answersOwner floor-head inheritance excludes non-conversational operational notices and peer quorum cards while keeping peer replies, owner-answered cards, mixed batches, and direct replyTo', async (ctx) => {
+  let notify!: (input: { topicId: string; replyTo?: string; targets: string[]; content: string; parts?: Message['parts'] }) => { message: Message };
+  const opsPlugin: Plugin = {
+    name: 'ops-probe',
+    start(c) {
+      const reg = c.get('members').register(c, { name: 'OpsProbe', handle: 'opsprobe' });
+      notify = (input) => reg.send(input);
+    },
+  };
+  const t = await testHost(undefined, [opsPlugin]);
+  ctx.after(() => t.close());
+  const { a, b, topic, idle } = setup(t);
+  const ownerInboxIds = () => t.inbox('owner').filter((item) => item.topicId === topic.id).map((item) => item.messageId);
+  const clearOwnerInbox = () => { for (const id of ownerInboxIds()) t.a2a.markRead(topic.id, 'owner', id); };
+
+  // Owner opens the floor addressing Ann.
+  const head = t.say(topic.id, `${mention('ann')} 帮我盯一下任务\n!say 收到，开始跟进`).message;
+  await until(idle, 'ann initial reply');
+  assert.equal(ownerInboxIds().length, 1, 'initial direct reply answers owner');
+  clearOwnerInbox();
+
+  // 1. Operational plugin notice (non-conversational, cannot be @-mentioned) wakes Ann in owner's floor -> NO auto to: ['owner'].
+  const bgNotice = notify({ topicId: topic.id, replyTo: head.id, targets: [a.id], content: '后台作业切片 1 完成\n!say 切片 1 已入库，继续跑切片 2' }).message;
+  await until(idle, 'ann handles operational notice');
+  const bgReply = t.messages.page(topic.id).find((m) => m.from.id === a.id && m.replyTo === bgNotice.id)!;
+  assert.equal(bgReply.thread, head.id);
+  assert.deepEqual(bgReply.to, [], 'reply to operational plugin notice in owner floor must not auto-address owner');
+  assert.deepEqual(ownerInboxIds(), []);
+
+  // 2. Peer-signed quorum card (non-conversational sender, answer.by is peer, not owner) -> NO auto to: ['owner'].
+  const quorumCard = notify({
+    topicId: topic.id, replyTo: head.id, targets: [a.id], content: '同伴复核卡已签核\n!say 收到同伴签名，准备排队门禁',
+    parts: [{
+      type: 'card', kind: 'approval', title: '复核提交', state: 'answered', rev: 1, by: a.id,
+      answer: { by: b.id, at: Date.now(), approved: true, via: 'quorum' },
+    }],
+  }).message;
+  await until(idle, 'ann handles quorum card');
+  const quorumReply = t.messages.page(topic.id).find((m) => m.from.id === a.id && m.replyTo === quorumCard.id)!;
+  assert.deepEqual(quorumReply.to, [], 'quorum card settled by peer does not auto-address owner');
+  assert.deepEqual(ownerInboxIds(), []);
+
+  // 3. Separate post_message(replyTo) targeting operational notice stays quiet; targeting owner's head hits branch 1.
+  const postToBg = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, replyTo: bgNotice.id, content: '补充一条后台说明' });
+  assert.deepEqual(postToBg.targets, [], 'post_message replying to operational notice does not auto-address owner');
+  const postToOwner = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, replyTo: head.id, content: '全部跑完，汇报结论' });
+  assert.deepEqual(postToOwner.targets, ['owner'], 'post_message directly replying to owner message still auto-addresses owner');
+  clearOwnerInbox();
+
+  // 4. Owner-answered approval card (non-conversational sender, card.state === answered && answer.by === owner) -> auto to: ['owner'].
+  const ownerCard = notify({
+    topicId: topic.id, replyTo: head.id, targets: [a.id], content: '审批卡已批准\n!say 已按你的批准执行完毕',
+    parts: [{
+      type: 'card', kind: 'approval', title: '执行操作', state: 'answered', rev: 1, by: a.id,
+      answer: { by: 'owner', at: Date.now(), approved: true },
+    }],
+  }).message;
+  await until(idle, 'ann handles owner-answered approval card');
+  const ownerCardReply = t.messages.page(topic.id).find((m) => m.from.id === a.id && m.replyTo === ownerCard.id)!;
+  assert.deepEqual(ownerCardReply.to, ['owner'], 'card answered by owner inside owner floor keeps auto-addressing owner');
+  clearOwnerInbox();
+
+  // 5. Conversational peer reply in owner's floor -> Ann summarizing without @bob auto-addresses owner.
+  const peerMsg = t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: b.id }, replyTo: head.id, targets: [a.id],
+    content: '子任务核查通过\n!say 汇总结论：子任务全部通过',
+  }).message;
+  await until(idle, 'ann summarizes peer reply');
+  const summaryReply = t.messages.page(topic.id).find((m) => m.from.id === a.id && m.replyTo === peerMsg.id)!;
+  assert.deepEqual(summaryReply.to, ['owner'], 'omitting peer mention on a conversational reply inside owner floor reports back to owner');
+  clearOwnerInbox();
+
+  // 6. Mixed batch (operational notice + conversational peer reply delivered together) -> still auto-addresses owner.
+  t.a2a.hold(true);
+  const mixedBg = notify({ topicId: topic.id, replyTo: head.id, targets: [a.id], content: '后台顺带完成' }).message;
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: b.id }, replyTo: head.id, targets: [a.id], content: '同伴补充完毕\n!say 合并汇报完成' });
+  t.a2a.hold(false);
+  await until(idle, 'ann handles mixed batch');
+  const mixedReply = t.messages.page(topic.id).find((m) => m.from.id === a.id && m.replyTo === mixedBg.id)!;
+  assert.deepEqual(mixedReply.to, ['owner'], 'mixed batch containing a conversational trigger still auto-addresses owner');
+  clearOwnerInbox();
+
+  // 7. Member's own expired/unanswered card waking itself (not answered by owner) -> NO auto to: ['owner'].
+  const selfCard = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: a.id }, replyTo: head.id,
+    content: '一张选项卡',
+    parts: [{ type: 'card', kind: 'choice', title: '选一个', state: 'pending', rev: 0, by: a.id, options: [{ id: '1', label: 'A' }] }],
+  });
+  t.messages.revise(selfCard.id, {
+    content: '已过期的选项卡\n!say 卡片已过期，先静默收口',
+    parts: [{ type: 'card', kind: 'choice', title: '选一个', state: 'closed', closeReason: 'expired', rev: 1, by: a.id, options: [{ id: '1', label: 'A' }] }],
+    tell: [a.id],
+  });
+  await until(idle, 'ann settles self-expired card');
+  const expiredReply = t.messages.page(topic.id).find((m) => m.from.id === a.id && m.read.includes(selfCard.id))!;
+  assert.deepEqual(expiredReply.to, [], 'self-authored closed/expired card without owner answer must not auto-address owner');
+});
+
+test('a2a.handoffRecipient unifies unnamed handoff routing with sole-member fallback only when no defaults are configured', async (ctx) => {
+  let scopedId = '';
+  let setScopedTopics!: (topics: string[] | null) => void;
+  const scopedPlugin: Plugin = {
+    name: 'scoped-probe',
+    start(c) {
+      const reg = c.get('members').register(c, { name: 'Scoped', handle: 'scoped', topics: [], receive: async () => {} });
+      scopedId = reg.sender.id;
+      setScopedTopics = (topics) => reg.update({ topics });
+    },
+  };
+  const t = await testHost(undefined, [scopedPlugin]);
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Single Agent' });
+
+  // Zero-config single agent: falls back to the sole eligible agent (topic-scoped plugin with topics:[] is excluded).
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), ann.id);
+  assert.equal(t.a2a.handoffRecipient({}, { kind: 'agent' }), ann.id);
+
+  // Adding a second agent with no defaults configured -> ambiguous, returns undefined unless fallback supplied.
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), undefined);
+  assert.equal(t.a2a.handoffRecipient(topic.id, { fallback: bob.id }), bob.id);
+
+  // Configured global default wins; if global default is excluded by topic roster, do NOT reroute to sole remaining member.
+  t.config.set('settings', 'a2a.defaultMember', bob.id);
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id);
+  t.topics.update(topic.id, { members: [ann.id] });
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), undefined, 'configured default excluded from topic roster must not silently fall back to sole remaining member');
+
+  // Topic default overrides global default; disabled topic default is treated as unset.
+  t.topics.update(topic.id, { members: [], defaultMember: ann.id });
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), ann.id);
+  t.members.save({ ...ann, enabled: false });
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id, 'disabled topic default falls through to global default');
+
+  // New-topic descriptor skips members restricted to specific topics while existing topic accepts them.
+  setScopedTopics([topic.id]);
+  t.topics.update(topic.id, { defaultMember: scopedId });
+  assert.equal(t.a2a.handoffRecipient(topic.id), scopedId);
+  assert.equal(t.a2a.handoffRecipient({ defaultMember: scopedId }), bob.id, 'topic-scoped default falls through to global default for a new topic');
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id, 'kind: agent skips non-agent plugin default and falls through to global default agent');
+});

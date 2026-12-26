@@ -250,6 +250,29 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const resolveTargets = (targets: string[] | undefined) => targets?.map((ref) => members.resolve(ref)?.id ?? ref);
+  /**
+   * Single default-target chain for unnamed handoffs (cross-topic relay and plan dispatch):
+   * topic default -> global default -> optional fallback (e.g. sender) -> sole eligible member
+   * only when neither default is configured.
+   */
+  const handoffRecipient = (
+    topic: RecipientTopic,
+    { fallback, visibility, kind }: { fallback?: string; visibility?: Message['visibility']; kind?: Member['kind'] } = {},
+  ): string | undefined => {
+    const here = admittedTo(topic);
+    const eligible = (id: string) => usable(id) && here(id) && visibleTo(visibility, id)
+      && !isPerson(id) && (!kind || members.get(id)?.kind === kind);
+    const topicDefault = topic.defaultMember && members.get(topic.defaultMember)?.enabled ? topic.defaultMember : undefined;
+    const globalDefault = reconcileGlobalDefault() || undefined;
+    const candidates = [topicDefault, globalDefault, fallback];
+    const picked = candidates.find((id): id is string => !!id && eligible(id));
+    if (picked) return picked;
+    if (!topicDefault && !globalDefault) {
+      const avail = members.list().filter((m) => eligible(m.id));
+      if (avail.length === 1) return avail[0]!.id;
+    }
+    return undefined;
+  };
   const sendRecipients = (topic: RecipientTopic, { from, content, targets, requireRecipient }: NewTopicSend, visibility: Message['visibility'], handedOver: boolean,
     personRoute?: () => { to: string[]; note?: string }): { to: string[]; note?: string } => {
     const here = admittedTo(topic);
@@ -260,8 +283,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const to = [...new Set(route.to)].filter(eligible);
     // A forward supplies the names from its new note, even when that list is empty.
     if (handedOver && !route.to.length) {
-      const candidates = [topic.defaultMember, config.get<string>('settings', 'a2a.defaultMember'), sender];
-      const handler = candidates.find((id): id is string => !!id && !isPerson(id) && eligible(id));
+      const handler = handoffRecipient(topic, { fallback: sender, visibility });
       if (handler) to.push(handler);
     }
     if (!to.length && (handedOver || requireRecipient)) throw new HttpError(409, '没有可见且能接收此消息的成员。请指定可在该主题接手的成员。');
@@ -968,10 +990,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   let handoffs!: ReturnType<typeof blockedHandoffs>;
 
   /**
-   * Whether an agent reply without explicit recipients answers the owner:
-   * either one of the messages it directly answers is from the owner, or it lands in a floor
-   * started by the owner where this member was addressed on the floor head.
+   * Whether an agent reply without explicit recipients answers the owner.
+   * "Unnamed means to the owner" only holds when the member directly answers the owner, or lands in an
+   * owner-headed floor where it was addressed on the floor head AND either could have mentioned its trigger
+   * yet chose not to (another conversational participant), or received an explicit closure / owner-present
+   * signal (its own gather completion receipt, or a card answered by the owner). Replies to non-conversational
+   * notices (background jobs, reminders, operational plugins, peer quorum cards) cannot mention their sender,
+   * so their empty `to` expresses no intent to report back to the owner.
    */
+  const answeredByOwner = (m: Message): boolean =>
+    m.parts.some((part) => part.type === 'card' && part.state === 'answered' && part.answer?.by === OWNER_ID);
+
   const answersOwner = (
     senderId: string,
     answeredIds: readonly string[],
@@ -981,13 +1010,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   ): boolean => {
     if (!visibleTo(visibility, OWNER_ID)) return false;
     if (parts?.some((part) => part.type === 'card' && part.state === 'pending')) return false;
-    if (answeredIds.some((id) => {
-      const m = messages.stored(id);
-      return m?.from.kind === 'member' && m.from.id === OWNER_ID;
-    })) return true;
+    const answered = answeredIds.map((id) => messages.stored(id)).filter((m): m is Message => !!m);
+    if (answered.some((m) => m.from.kind === 'member' && m.from.id === OWNER_ID)) return true;
     if (!floorId) return false;
     const head = messages.stored(floorId, { includeDeleted: true });
-    return head?.from.kind === 'member' && head.from.id === OWNER_ID && head.to.includes(senderId);
+    if (!(head?.from.kind === 'member' && head.from.id === OWNER_ID && head.to.includes(senderId))) return false;
+    return answered.some((m) =>
+      (m.from.kind === 'member' && m.from.id !== senderId && isConversationalSender(m.from))
+      || waits.isReceipt(m.id, senderId)
+      || answeredByOwner(m));
   };
 
   const kernelHooks: TurnKernelHooks = {
@@ -1211,8 +1242,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     ctx.effect(() => clearTimeout(catchUp));
   };
 
-  const methods: Pick<A2A, 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
+  const methods: Pick<A2A, 'handoffRecipient' | 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
     | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'settleFailed' | 'markSeen' | 'defer'> = {
+  handoffRecipient(topic, opts) {
+    const target = typeof topic === 'string' ? topics.get(topic) : topic;
+    return target ? handoffRecipient(target, opts) : undefined;
+  },
   checkNewTopicSend(input, defaultMember) {
     const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
     const { to } = sendRecipients({ defaultMember }, { ...input, targets: resolveTargets(input.targets) },

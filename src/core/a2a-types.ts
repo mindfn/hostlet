@@ -259,6 +259,8 @@ export interface A2A extends HandoffConsumer {
   /** Called by a registered plugin member handle. Destination and sender are taken from the grant. */
   replyToDelivery(sender: PluginMember['sender'], credential: string, content: string, targets?: PluginMemberReply['targets'], attachments?: PluginMemberReply['attachments']): Message;
   checkTargets(topicId: string, targets: string[]): void;
+  /** Who takes an unnamed handoff into a topic: topic default, global default, optional fallback, or the sole eligible member when neither default is set. */
+  handoffRecipient(topic: string | RecipientTopic, opts?: { fallback?: string; visibility?: Message['visibility']; kind?: Member['kind'] }): string | undefined;
   /** Check the first, unquoted hand-off before creating a topic with the given default member. */
   checkNewTopicSend(input: NewTopicSend, defaultMember?: string): void;
   /** Would this member be woken in this topic: a topic can say who works in it, and then only those are. A person is never kept out. */
