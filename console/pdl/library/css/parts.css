@@ -170,7 +170,6 @@ form.search { margin: 0; }
 /* from workspace.css */ .ws-fnotice { padding: 0 var(--sp-l) var(--sp-s); }
 /* from workspace.css */ .ws-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-hair); }   /* 列能收窄（长名字省略，不把格子撑出容器） */
 .ws-grid > * { min-width: 0; }   /* 格子里的行也能收窄（很窄的并排窗格里不横向滚动） */
-/* from workspace.css */ .ws-all { align-self: flex-start; margin: var(--sp-xs) var(--sp-s); font-size: var(--fs-m); }
 /* from workspace.css */ .ws-split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-s); padding: var(--sp-s); }
 .ws-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line-strong); border-radius: var(--r-m); overflow: hidden; }
 /* from workspace.css */ .ws-dhead { display: flex; align-items: flex-start; gap: var(--sp-m); flex-wrap: wrap; }

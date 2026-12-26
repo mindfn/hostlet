@@ -17,7 +17,7 @@ export interface AttachmentLocation {
 }
 
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
-export const ATTACHMENT_RECORDS = '.attachment-refs';
+const ATTACHMENT_RECORDS = '.attachment-refs';
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const files = 'attachments';
 

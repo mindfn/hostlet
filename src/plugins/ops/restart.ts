@@ -227,7 +227,6 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       busyChecks.add(entry);
       return () => void busyChecks.delete(entry);
     },
-    pending: () => ({ queued: !!queue, coreChanged: coreChanged() }),
   });
   const coreStatus = (running: string | undefined, queued: boolean, previous?: string) => {
     const pending = queued ? '重启已排队（未生效）' : '重启未排队';

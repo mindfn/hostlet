@@ -7,7 +7,7 @@ import type { Part } from './types.ts';
 import { errorText, log } from './util.ts';
 
 /** Topic-root directory holding per-turn execution traces (tool calls and thinking). */
-export const TRACE_DIR = 'traces';
+const TRACE_DIR = 'traces';
 
 const TRACE_EXT = '.jsonl';
 const PLAIN_TURN_ID = /^[a-z0-9_-]{1,120}$/;

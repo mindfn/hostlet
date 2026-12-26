@@ -1,7 +1,7 @@
 import type { TurnRecord } from '../core/a2a.ts';
 import type { Op } from '../core/entry.ts';
 import type { Notice } from '../core/notices.ts';
-import type { Locator, ResourceChange, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
+import type { Locator, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
 import type { Child } from '../core/spawn.ts';
 import type { Card, CardAnswer, CardCloseReason, CardItem, CardResult, ClientAccountStorage, InputValues, Member, Message, Sender, Signature, Topic, TopicView as PluginTopicView } from '../core/types.ts';
 import type { Action, Ctx, Disposer, Events } from '../runtime/runtime.ts';
@@ -518,8 +518,6 @@ export type RestartBusyCheck = () => string | string[] | undefined | Promise<str
 export interface RestartService {
   /** Asked each time a restart waits for work to finish. */
   registerBusy(check: RestartBusyCheck): Disposer;
-  /** Whether a restart is queued, and whether code on disk still needs one to take effect: the provider owns both. */
-  pending(): { queued: boolean; coreChanged: boolean };
 }
 
 declare module '../runtime/runtime.ts' {
@@ -961,9 +959,6 @@ declare module '../runtime/runtime.ts' {
       resourceWithin: typeof resourceWithin;
       open(topic: Topic, resource: string, locator?: Locator): ResourceView | undefined;
     };
-  }
-  interface Events {
-    'resource.changed': ResourceChange;
   }
   interface Capabilities {
     viewer: ViewerRegistration;

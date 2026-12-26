@@ -310,7 +310,7 @@ function pvPart(p, sc, root) {
     if (!p.variant && !tone && !tip && !p.form && !p.note) return inner;
     return '<' + tag + (cls ? ' class="' + cls + '"' : '') + pvNote(p.note) + (p.form ? ' data-form="' + p.form + '"' : '') + (tip ? ' data-tip="' + h(tip) + '"' : '') + '>' + inner + '</' + tag + '>';
   }
-  if (p.who) { const w = pv(p.who, sc, root); if (Array.isArray(w)) return '<span class="hb-av">' + w.map(function (x) { return avatar(WHO_DATA.member(x), 'sm'); }).join('') + '</span>'; const x = who(w, p.form || 'avatar', { size: p.size || PV.leadSize || 's', health: !!pv(p.health, sc, root), handle: p.handle }); return x; }
+  if (p.who) { const w = pv(p.who, sc, root); if (Array.isArray(w)) return '<span class="hb-av">' + w.map(function (x) { return avatar(WHO_DATA.member(x), 'sm'); }).join('') + '</span>'; const x = who(w, p.form || 'avatar', { size: p.size || PV.leadSize || 's', handle: p.handle }); return x; }
   if (p.tint != null) return tintDot(pv(p.tint, sc, root));   /* 色调点（标签颜色） */
   if (p.icon) {   /* 图标；可带文字（variant 给样式，如计数 n、类型 kind） */
     const ic = icon(pv(p.icon, sc, root), ICON_STEP[pv(p.size, sc, root)] || 15), tone = pv(p.tone, sc, root), tip = pv(p.tip, sc, root), t = p.text != null ? pvText(p.text, sc, root) : '';
