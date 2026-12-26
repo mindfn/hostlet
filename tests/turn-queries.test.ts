@@ -12,7 +12,6 @@ const databaseOf = (t: Host) => t.host.runtime.get('store').db;
 const allowed = [
   { sql: /^UPDATE a2a_turns SET status = 'failed'.* WHERE status = 'running'$/, why: 'once per start' },
   { sql: /WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC$/, why: 'once per start' },
-  { sql: /GROUP BY member_id ORDER BY MAX\(started_at\) DESC$/, why: 'sorts one row per member of a topic' },
 ];
 
 test('every statement on the turns table finds its rows through an index and sorts nothing', async (test) => {
