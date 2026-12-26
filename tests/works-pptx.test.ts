@@ -788,3 +788,11 @@ test('sendFile emits weak ETag, answers 304 on If-None-Match, invalidates on edi
   assert.ok(etag2 && etag2 !== etag1);
   assert.equal(await updated.text(), 'hello-world-v2-updated');
 });
+
+test('viewer header enlarges touch targets and clears iframe top seam under pointer: coarse', () => {
+  const coarse = html.slice(html.indexOf('@media (pointer: coarse)'));
+  assert.match(coarse, /header\s*\{\s*padding:\s*16px 12px 10px;\s*\}/);
+  assert.match(coarse, /header :is\(button, select\)\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;[^}]*touch-action:\s*manipulation;/);
+  assert.match(coarse, /#file-actions summary\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;[^}]*touch-action:\s*manipulation;/);
+  assert.match(coarse, /#viewer-loading\s*\{\s*inset:\s*71px 0 0;\s*\}/);
+});
