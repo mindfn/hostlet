@@ -6,9 +6,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OWNER_ID } from '../src/core/members.ts';
 import type { Adapter, Member } from '../src/core/types.ts';
-import type { Plugin } from '../src/runtime/runtime.ts';
+import type { Ctx, Plugin } from '../src/runtime/runtime.ts';
 import type { ReviewRecord, ReviewService } from '../src/sdk/contracts.ts';
-import { listAllReviews } from '../src/plugins/model-profiles/review-source.ts';
+import { extractReviewObservations, listAllReviews } from '../src/plugins/model-profiles/review-source.ts';
 import { actionableEvidenceForModel, computeMeasured, demoteExpiredLines, validateFamilyTagUpdate, validateProfileWrite } from '../src/plugins/model-profiles/rules.ts';
 import type { Observation, ProfileRecord, ProfilesBook } from '../src/plugins/model-profiles/types.ts';
 import { ProfilesStore, renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfilePending } from '../src/plugins/model-profiles/storage.ts';
@@ -1558,7 +1558,7 @@ test('review source paginates beyond 100 records without silent truncation and t
     },
   };
 
-  const fetched = listAllReviews(pagedService);
+  const fetched = await listAllReviews(pagedService);
   assert.equal(fetched.length, 125);
   assert.equal(calls, 2);
 
@@ -1568,7 +1568,7 @@ test('review source paginates beyond 100 records without silent truncation and t
       return { items: [makeRecord(1)], next: 'msg_card_0001' };
     },
   };
-  assert.throws(() => listAllReviews(loopingService), /重复卡号|分页游标/);
+  await assert.rejects(listAllReviews(loopingService), /重复卡号|分页游标/);
 
   // Empty page with non-null next cursor MUST throw.
   const stalledService: ReviewService = {
@@ -1576,7 +1576,7 @@ test('review source paginates beyond 100 records without silent truncation and t
       return { items: [], next: 'stuck_cursor' };
     },
   };
-  assert.throws(() => listAllReviews(stalledService), /空页/);
+  await assert.rejects(listAllReviews(stalledService), /空页/);
 
   // End-to-end rebuild with 125 paginated records from a review provider counts all 125 in measured.review!
   let records125: ReviewRecord[] = [];
@@ -1616,6 +1616,57 @@ test('review source paginates beyond 100 records without silent truncation and t
       measured: { review?: { submitted: number; firstPassApproved: number; reviewerTestsPassed: number } };
     };
     assert.deepEqual(stats.measured.review, { submitted: 125, firstPassApproved: 125, reviewerTestsPassed: 125 });
+  } finally {
+    await t.close();
+  }
+});
+
+test('a pass over the reviews gives way to other work and reads turns only for the relayer held to account', async () => {
+  let ctx: Ctx | undefined, records: ReviewRecord[] = [];
+  const provider: Plugin = {
+    name: 'review-relayed',
+    start(own) {
+      ctx = own;
+      own.provide('review', {
+        list(opts) {
+          for (const until = performance.now() + 10; performance.now() < until;);   // a page of a long history
+          const start = opts?.after ? records.findIndex((r) => r.card === opts.after) + 1 : 0;
+          const items = records.slice(start, start + 100);
+          return { items, next: start + items.length < records.length ? items.at(-1)!.card : null };
+        },
+      });
+    },
+  };
+  const t = await testHost(undefined, [provider]);
+  try {
+    const now = Date.now(), topic = t.topics.create({ title: 'Relayed work' });
+    const [author, relayer, reviewer] = ['author', 'relayer', 'reviewer'].map((handle) => t.members.save({ name: handle, handle, adapter: 'echo' }));
+    const wish = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: OWNER_ID }, content: 'What is wanted' });
+    const handover = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: relayer!.id }, content: 'What was passed on' });
+    t.host.runtime.get('store').db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at, session_id, model, trace, usage)
+      VALUES ('turn_relayer', ?, ?, 'completed', 'host', 'msg_other', ?, ?, 'fixture', 'relayer-model', '{}', NULL)`)
+      .run(topic.id, relayer!.id, handover.createdAt - 1000, handover.createdAt + 1000);
+    records = Array.from({ length: 250 }, (_, i): ReviewRecord => ({
+      dir: '/tmp/repo', repo: 'repo-1', branch: 'main', commit: String(i).padStart(40, '0'), plan: 'plan_none', reviewer: reviewer!.id,
+      card: `msg_card_${String(i).padStart(4, '0')}`, author: author!.id, topicId: topic.id, at: now + i,
+      source: { message: `chat-${topic.id}/${wish.id}`, assignment: `chat-${topic.id}/${handover.id}` },
+      status: i ? 'approved' : 'rejected', updates: [],
+      signatures: [{ by: reviewer!.id, at: now + i, approved: i > 0, text: 'read', values: i ? {} : { stage: '转述', reason: '遗漏', source: wish.id } }],
+    }));
+    const reads: unknown[] = [], turns = t.a2a.turns;
+    t.a2a.turns = (id, opts) => { reads.push(opts); return turns(id, opts); };
+    let others = 0, on = true;
+    const other = () => { others++; if (on) setImmediate(other); };
+    setImmediate(other);
+    const found = await extractReviewObservations(ctx!, 0);
+    on = false;
+
+    assert.equal(found.length, 251);
+    const [relayed, ...more] = found.filter((obs) => obs.role === '转述');
+    assert.equal(more.length, 0);
+    assert.deepEqual([relayed!.member, relayed!.model, relayed!.client, relayed!.sign], [relayer!.id, 'relayer-model', 'echo', '-']);
+    assert.ok(others >= 2, 'other work runs between the pages');
+    assert.deepEqual(reads, [{ memberId: relayer!.id, limit: 200, summary: true }]);
   } finally {
     await t.close();
   }
