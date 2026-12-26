@@ -46,6 +46,19 @@ test('ACP applies an option that appears only after the model switch', async (t)
   });
 });
 
+test('ACP logs a warning when the requested option is gone after the model switch', async (t) => {
+  const host = await testHost(undefined, [acpClientPlugin(sdk, {
+    id: 'acp-effort-vanishes', title: 'ACP effort vanishes', command: process.execPath, args: [fixture, '--vanishes'],
+  } as any, 'ACP effort vanishes fixture')]);
+  t.after(() => host.close());
+
+  const member = host.members.save({ name: 'Vanishes', adapter: 'acp-effort-vanishes', options: { engine: 'm/new', effort: 'max' } });
+  const actual = await run(host, member, 'hi');
+  assert.deepEqual(actual, { changes: [['engine', 'm/new']], model: 'm/new', effort: 'default' });
+  const log = readFileSync(join(host.home, 'logs', 'host.log'), 'utf8');
+  assert.match(log, /ACP config option warning: effort="max" is unavailable in configOptions/);
+});
+
 test('ACP logs a visible warning when a client reports a different effective config option', async (t) => {
   const host = await testHost(undefined, [acpClientPlugin(sdk, {
     id: 'acp-effort-mismatch', title: 'ACP effort mismatch', command: process.execPath, args: [fixture, '--mismatch'],

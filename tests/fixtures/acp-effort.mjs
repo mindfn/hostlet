@@ -3,15 +3,17 @@ import { createInterface } from 'node:readline';
 
 const mismatch = process.argv.includes('--mismatch');
 const appears = process.argv.includes('--appears');
-const tables = appears
-  ? { 'm/old': [], 'm/new': ['low', 'medium', 'high', 'xhigh', 'max', 'default'] }
-  : { 'm/old': ['low', 'high', 'max'], 'm/new': ['low', 'medium', 'high', 'xhigh', 'max', 'default'] };
+const vanishes = process.argv.includes('--vanishes');
+const tables = {
+  'm/old': appears ? [] : ['low', 'high', 'max'],
+  'm/new': vanishes ? [] : ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+};
 let model = 'm/old', effort = 'max';
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 const config = () => [
   { id: 'engine', name: 'Model', category: 'model', type: 'select', currentValue: model, options: Object.keys(tables).map((value) => ({ value, name: value })) },
   { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select', currentValue: effort, options: tables[model].map((value) => ({ value, name: value })) },
-].filter((option) => option.id !== 'effort' || !appears || option.options.length > 0);
+].filter((option) => option.options.length > 0);
 const changes = [];
 
 createInterface({ input: process.stdin }).on('line', (line) => {
