@@ -101,7 +101,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     }
     return stopping;
   };
-  host.runtime._listen('host.stop', () => void stopAndExit(0));
+  host.runtime._listen('host.stop', () => {
+    // A desktop quit wins over a restart already in progress. Keep the marker so a later restart event
+    // cannot hand the keeper an AGAIN exit code after the owner has asked to quit.
+    asked ??= performance.now();
+    void stopAndExit(0);
+  });
   host.runtime._listen('host.restart', () => void stopAndExit(asked === undefined ? AGAIN : 0));
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {

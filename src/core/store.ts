@@ -57,15 +57,8 @@ export function storePlugin(home: Home, file = home.path('hostlet.db')): Plugin 
       const opened = db;
       db = undefined;
       if (!opened) return;
-      try {
-        // Flush the host database after all other plugins have stopped writing.
-        opened.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-      } catch (error) {
-        log('store', 'WAL checkpoint failed', error);
-        process.exitCode = 1;
-      } finally {
-        opened.close();
-      }
+      // DatabaseSync.close() completes SQLite's normal WAL shutdown after all plugins have stopped writing.
+      opened.close();
     },
   };
 }

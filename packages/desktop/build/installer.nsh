@@ -112,31 +112,31 @@ FunctionEnd
 ; RESERVED_HOME_ENTRIES in src/core/home.ts; the installer rejects these names so a first run cannot mix them with user files.
 Function hostletReservedHomeName
   StrCpy $R9 ""
-  StrCmp /I $R5 "data" hostletReservedHomeNameFound
-  StrCmp /I $R5 "backups" hostletReservedHomeNameFound
-  StrCmp /I $R5 "uploads" hostletReservedHomeNameFound
-  StrCmp /I $R5 "cache" hostletReservedHomeNameFound
-  StrCmp /I $R5 "tmp" hostletReservedHomeNameFound
-  StrCmp /I $R5 "cards" hostletReservedHomeNameFound
-  StrCmp /I $R5 "settings.json" hostletReservedHomeNameFound
-  StrCmp /I $R5 "members.json" hostletReservedHomeNameFound
-  StrCmp /I $R5 "plugins.json" hostletReservedHomeNameFound
-  StrCmp /I $R5 "plugin-members.json" hostletReservedHomeNameFound
-  StrCmp /I $R5 "owner-avatar.json" hostletReservedHomeNameFound
-  StrCmp /I $R5 "notes.jsonl" hostletReservedHomeNameFound
-  StrCmp /I $R5 "member-icons" hostletReservedHomeNameFound
-  StrCmp /I $R5 "plugins" hostletReservedHomeNameFound
-  StrCmp /I $R5 "prompts" hostletReservedHomeNameFound
-  StrCmp /I $R5 "secrets" hostletReservedHomeNameFound
-  StrCmp /I $R5 "skills" hostletReservedHomeNameFound
-  StrCmp /I $R5 "logs" hostletReservedHomeNameFound
-  StrCmp /I $R5 "topics" hostletReservedHomeNameFound
-  StrCmp /I $R5 "hostlet.db" hostletReservedHomeNameFound
-  StrCmp /I $R5 "hostlet.db-wal" hostletReservedHomeNameFound
-  StrCmp /I $R5 "hostlet.db-shm" hostletReservedHomeNameFound
-  StrCmp /I $R5 "data.db" hostletReservedHomeNameFound
-  StrCmp /I $R5 "data.db-wal" hostletReservedHomeNameFound
-  StrCmp /I $R5 "data.db-shm" hostletReservedHomeNameFound
+  StrCmp $R5 "data" hostletReservedHomeNameFound
+  StrCmp $R5 "backups" hostletReservedHomeNameFound
+  StrCmp $R5 "uploads" hostletReservedHomeNameFound
+  StrCmp $R5 "cache" hostletReservedHomeNameFound
+  StrCmp $R5 "tmp" hostletReservedHomeNameFound
+  StrCmp $R5 "cards" hostletReservedHomeNameFound
+  StrCmp $R5 "settings.json" hostletReservedHomeNameFound
+  StrCmp $R5 "members.json" hostletReservedHomeNameFound
+  StrCmp $R5 "plugins.json" hostletReservedHomeNameFound
+  StrCmp $R5 "plugin-members.json" hostletReservedHomeNameFound
+  StrCmp $R5 "owner-avatar.json" hostletReservedHomeNameFound
+  StrCmp $R5 "notes.jsonl" hostletReservedHomeNameFound
+  StrCmp $R5 "member-icons" hostletReservedHomeNameFound
+  StrCmp $R5 "plugins" hostletReservedHomeNameFound
+  StrCmp $R5 "prompts" hostletReservedHomeNameFound
+  StrCmp $R5 "secrets" hostletReservedHomeNameFound
+  StrCmp $R5 "skills" hostletReservedHomeNameFound
+  StrCmp $R5 "logs" hostletReservedHomeNameFound
+  StrCmp $R5 "topics" hostletReservedHomeNameFound
+  StrCmp $R5 "hostlet.db" hostletReservedHomeNameFound
+  StrCmp $R5 "hostlet.db-wal" hostletReservedHomeNameFound
+  StrCmp $R5 "hostlet.db-shm" hostletReservedHomeNameFound
+  StrCmp $R5 "data.db" hostletReservedHomeNameFound
+  StrCmp $R5 "data.db-wal" hostletReservedHomeNameFound
+  StrCmp $R5 "data.db-shm" hostletReservedHomeNameFound
   Return
 hostletReservedHomeNameFound:
   StrCpy $R9 $R5

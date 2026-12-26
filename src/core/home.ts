@@ -17,7 +17,7 @@ const PENDING_FILE = 'pending-migration.json';
 const HOME_LOCK = '.hostlet.lock';
 const MIGRATION_MANIFEST = '.hostlet-migration.json';
 const IGNORED_EXTERNAL_ENTRIES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
-const RESERVED_HOME_ENTRIES = new Set([
+export const RESERVED_HOME_ENTRIES = new Set([
   'data', 'backups', 'uploads', 'cache', 'tmp', 'cards',
   'settings.json', 'members.json', 'plugins.json', 'plugin-members.json',
   'owner-avatar.json', 'notes.jsonl', 'member-icons', 'plugins', 'prompts',

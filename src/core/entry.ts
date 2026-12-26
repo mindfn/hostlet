@@ -1116,6 +1116,13 @@ export function entryPlugin(home: Home): Plugin {
       if (socket && key) {
         let stopping = false;
         route('POST', '/api/host/stop', ({ res }) => {
+          // The socket is live before every plugin has settled. A 200 here would make the desktop shell
+          // stop retrying even though there is no listener for host.stop yet.
+          if (!ctx.runtime.ready) {
+            res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', connection: 'close' })
+              .end(JSON.stringify({ error: 'host is still starting' }));
+            return HANDLED;
+          }
           if (stopping) {
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', connection: 'close' }).end(JSON.stringify({ ok: true }));
             return HANDLED;
