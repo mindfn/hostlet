@@ -2819,6 +2819,61 @@ ${implementLines}
   return dir;
 }
 
+test('Hostlet compatibility blocks install, falls back on boot without losing the override, and resumes it once compatible', async (t) => {
+  const builtinRoot = testDirectory('compat-builtins-');
+  makeCapabilityPackage(join(builtinRoot, 'compat-builtin'), 'compat-builtin', { name: 'Compat Built-in' });
+  writeFileSync(join(builtinRoot, 'builtin.json'), JSON.stringify({
+    installed: [{ id: 'compat-builtin', version: '1.0.0', source: { kind: 'builtin', path: 'compat-builtin' }, installedAt: 0, updatedAt: 0 }],
+  }));
+  const homeDir = testDirectory('compat-home-');
+  const overrideDir = join(homeDir, 'plugins', 'compat-builtin', '.override');
+  mkdirSync(overrideDir, { recursive: true });
+  writeFileSync(join(overrideDir, 'package.json'), JSON.stringify({ name: 'compat-builtin', version: '0.5.0', engines: { hostlet: '>=99.0.0' } }));
+  writeFileSync(join(overrideDir, 'plugin.yaml'), 'pluginId: compat-builtin\nname: Compat Override\nversion: 0.5.0\nhostlet: ">=99.0.0"\n');
+  writeFileSync(join(overrideDir, 'index.mjs'), "export default { name: 'compat-builtin', start() {} };\n");
+  writeFileSync(join(homeDir, 'plugins.json'), JSON.stringify({ installed: [{
+    id: 'compat-builtin', version: '0.5.0', codeDir: '.override', source: { kind: 'local-directory', path: 'compat-builtin' }, installedAt: 1, updatedAt: 1,
+  }] }));
+
+  const boot = async (home: ReturnType<typeof openHome>) => {
+    const runtime = new Runtime();
+    const packages = pluginPackages(home, runtime);
+    for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
+    await packages.load([], builtinRoot);
+    await runtime.finishStart(packages.recoverReadyFailures);
+    return { runtime, packages };
+  };
+  const home = openHome(['--home', homeDir]);
+  let first = await boot(home);
+  t.after(async () => { await first.runtime.shutdown(true).catch(() => {}); });
+  const detail = await (await fetch(`${first.runtime.get('entry').url}/api/plugins/compat-builtin`)).json() as { version?: string; overrideWarning?: string; overrides?: string };
+  assert.equal(detail.version, '0.5.0');
+  assert.equal(detail.overrides, 'builtin');
+  assert.match(detail.overrideWarning ?? '', /不兼容/);
+
+  const other = testDirectory('compat-other-');
+  writeFileSync(join(other, 'plugin.yaml'), 'pluginId: compat-other\nversion: 0.1.0\n');
+  writeFileSync(join(other, 'index.mjs'), "export default { name: 'compat-other', start() {} };\n");
+  assert.equal((await fetch(`${first.runtime.get('entry').url}/api/plugins/install`, directoryInstall(other))).status, 200);
+  const saved = JSON.parse(readFileSync(join(homeDir, 'plugins.json'), 'utf8')) as { installed: { id: string }[] };
+  assert.ok(saved.installed.some((item) => item.id === 'compat-builtin'), 'the shadowed override record survives another install');
+
+  const incompatible = testDirectory('compat-install-');
+  writeFileSync(join(incompatible, 'package.json'), JSON.stringify({ name: 'compat-install', version: '0.1.0', engines: { hostlet: '>=99.0.0' } }));
+  writeFileSync(join(incompatible, 'plugin.yaml'), 'pluginId: compat-install\nversion: 0.1.0\nhostlet: ">=99.0.0"\n');
+  writeFileSync(join(incompatible, 'index.mjs'), "export default { name: 'compat-install', start() {} };\n");
+  assert.equal((await fetch(`${first.runtime.get('entry').url}/api/plugins/install`, directoryInstall(incompatible))).status, 400);
+
+  await first.runtime.shutdown(true);
+  writeFileSync(join(overrideDir, 'package.json'), JSON.stringify({ name: 'compat-builtin', version: '0.5.0', engines: { hostlet: '>=0.1.0-alpha.9' } }));
+  writeFileSync(join(overrideDir, 'plugin.yaml'), 'pluginId: compat-builtin\nname: Compat Override\nversion: 0.5.0\nhostlet: ">=0.1.0-alpha.9"\n');
+  (home as { codeVersion?: string }).codeVersion = '0.1.0-alpha.10';
+  first = await boot(home);
+  t.after(async () => { await first.runtime.shutdown(true).catch(() => {}); });
+  assert.equal(first.runtime.list().find((item) => item.name === 'compat-builtin')?.state, 'started');
+  assert.equal((await (await fetch(`${first.runtime.get('entry').url}/api/plugins/compat-builtin`)).json() as { version?: string }).version, '0.5.0');
+});
+
 test('plugin.yaml validates capability group implements declarations', () => {
   assert.deepEqual(Object.keys(CAPABILITY_GROUPS).sort(), ['adapter', 'key-provider', 'memory', 'model-family', 'permission-prompt', 'viewer']);
   assert.equal(CAPABILITY_GROUPS['key-provider'].cardinality, 'multiple');

@@ -120,6 +120,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         },
         plugins: {
           updateAvailable: '插件「{name}」有新版本：{installed} → {latest}',
+          bundledUpdate: '插件「{name}」随包版本更新，可一键切回',
           startFailed: '插件 {name} 启动失败：{error}',
         },
         groups: {
@@ -278,6 +279,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         },
         plugins: {
           updateAvailable: 'Plugin "{name}" has a new version: {installed} → {latest}',
+          bundledUpdate: 'Plugin "{name}" has an updated bundled version; switch back with one click',
           startFailed: 'Plugin {name} failed to start: {error}',
         },
         groups: {

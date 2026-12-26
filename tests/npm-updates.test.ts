@@ -13,6 +13,7 @@ import { npmRelease, type NpmRelease } from '../src/core/plugins/npm.ts';
 import {
   PASSIVE_UPDATE_COOLDOWN_MS,
   PLUGIN_UPDATE_NOTICE_GROUP,
+  PLUGIN_UPDATE_NOTICE_PREFIX,
   pluginUpdateChecker,
   pluginUpdateNoticeKey,
   type NpmUpdateCache,
@@ -208,6 +209,34 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
   calls.length = 0;
   await checker.reconcileAndCheck(new AbortController().signal);
   assert.deepEqual(calls, [], 'muted plugin is skipped on passive check');
+});
+
+test('pluginUpdateChecker caches a no-compatible result and does not probe it on every startup', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const target: NpmUpdateTarget = {
+    id: 'legacy-host', package: '@updates/legacy-host', version: '1.0.0', title: 'Legacy Host', hostVersion: '0.1.0-alpha.9',
+  };
+  let calls = 0;
+  const checker = pluginUpdateChecker({
+    home: lab.host.home,
+    notices: () => lab.host.runtime.get('notices'),
+    listNpm: () => [target],
+    getNpm: (id) => id === target.id ? target : undefined,
+    cooldownMs: 60 * 60 * 1000,
+    async fetchCompatibleRelease() {
+      calls += 1;
+      return {
+        latest: { package: target.package, version: '2.0.0', integrity: sum(Buffer.from('latest')), hostlet: '>=0.1.0-alpha.10' },
+        release: null,
+        latestCompatible: false,
+      };
+    },
+  });
+  await checker.reconcileAndCheck(new AbortController().signal);
+  await checker.reconcileAndCheck(new AbortController().signal);
+  assert.equal(calls, 1);
+  assert.deepEqual(lab.host.runtime.get('notices').list().filter((item) => item.key?.startsWith(PLUGIN_UPDATE_NOTICE_PREFIX)), []);
 });
 
 test('startup async npm update check posts grouped notices, respects 24h cooldown, skips --check, and withdraws on upgrade/switch/uninstall', async (t) => {

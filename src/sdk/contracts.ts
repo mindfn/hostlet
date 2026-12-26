@@ -37,6 +37,8 @@ export interface ConfigurationOperationResult {
 export interface PluginManifest {
   pluginId: string;
   version?: string;
+  /** Semver range of Hostlet versions this plugin can run with. */
+  hostlet?: string;
   name?: string;
   /** Keep this core capability out of the console's default plugin list and its enable/disable controls. */
   foundation?: boolean;
