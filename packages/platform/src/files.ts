@@ -200,7 +200,9 @@ function verifyPrivateAcl(path: string, stage: string, sid: string): void {
     const text = bytes.includes(0) ? bytes.toString('utf16le') : bytes.toString('utf8');
     const descriptor = text.match(/D:P(?:AI)?((?:\([^\r\n()]*\))+)/)?.[1];
     const aces = descriptor ? [...descriptor.matchAll(/\(([^)]*)\)/g)].map((match) => match[1]) : [];
-    if (aces.length !== 1 || !new RegExp(`^A;[^;]*;FA;;;${sid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`).test(aces[0])) {
+    const [type, , rights, , , principal] = aces[0]?.split(';') ?? [];
+    const principalMatches = principal === sid || (principal === 'LA' && sid.endsWith('-500'));
+    if (aces.length !== 1 || type !== 'A' || rights !== 'FA' || !principalMatches) {
       const savedDescriptor = text.split(/\r?\n/).find((line) => line.includes('D:'))?.trim() ?? '(missing)';
       throw new Error(`Windows 私密文件 ACL 不是当前用户独占 FullControl: ${savedDescriptor}`);
     }
