@@ -83,7 +83,7 @@ test('OpenCode exposes official and Google AI Ultra login methods statically wit
   t.after(() => h.close());
   // Keep discovery from launching unrelated installed clients.
   writeFileSync(join(cli.bin, 'which'), '#!/bin/sh\n[ -x "${0%/*}/$1" ] && echo "${0%/*}/$1"\n', { mode: 0o755 });
-  process.env.PATH = cli.bin;
+  process.env.PATH = process.platform === 'win32' ? [cli.bin, join(process.env.SystemRoot!, 'System32')].join(delimiter) : cli.bin;
   const find = async (path: string) => {
     const response = await fetch(h.host.url + path);
     assert.equal(response.status, 200);
