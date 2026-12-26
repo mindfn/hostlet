@@ -655,12 +655,14 @@ function hlComposerPaste(e) {
   if (text) hlReplaceDraftSelection(e, text, hlDraftMarkSelection(el), text.includes(HL_MENTION_MARK));
 }
 document.addEventListener('paste', hlComposerPaste);
-document.addEventListener('dragover', function (e) { if (S.route === 'chat' && e.dataTransfer && [].indexOf.call(e.dataTransfer.types, 'Files') >= 0) e.preventDefault(); });
-document.addEventListener('drop', function (e) {
-  if (S.route !== 'chat' || !e.dataTransfer || !e.dataTransfer.files.length) return;
-  e.preventDefault();
-  if (hlComposerSending(HL.topic)) return;
-  hlAddComposerFiles(HL_COMPOSE_INPUT, hlTransferredFileSources(e.dataTransfer, e.isTrusted));
+onStart('boot', function () {
+  document.addEventListener('dragover', function (e) { if (S.route === 'chat' && e.dataTransfer && [].indexOf.call(e.dataTransfer.types, 'Files') >= 0) e.preventDefault(); });
+  document.addEventListener('drop', function (e) {
+    if (S.route !== 'chat' || !e.dataTransfer || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    if (hlComposerSending(HL.topic)) return;
+    hlAddComposerFiles(HL_COMPOSE_INPUT, hlTransferredFileSources(e.dataTransfer, e.isTrusted));
+  });
 });
 /* Two ways to answer a message. Both edit the same channel draft and only update its delivery target. */
 function hlSyncDraftTarget(t) {

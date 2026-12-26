@@ -10,7 +10,7 @@ const script = new Script(readFileSync(new URL('../console/app/selection.js', im
 const composer = new Script(readFileSync(new URL('../console/app/compose-quote.js', import.meta.url), 'utf8'));
 function selection() {
   const context = createContext({
-    S: { lang: 'zh' }, A: {}, VM: {}, NAV_RESET: [], document: { addEventListener() {} }, URL,
+    S: { lang: 'zh' }, A: {}, VM: {}, NAV_RESET: [], document: { addEventListener() {} }, URL, onStart() {},
     location: { origin: 'http://localhost:4226' },
     hlStripMentionMarks: (value: string) => value.replaceAll('\u2063', ''),
   });
