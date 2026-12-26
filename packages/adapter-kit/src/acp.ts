@@ -707,16 +707,66 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
         else if (input.changed?.includes('prompt')) preface = `${heading}\n\n${rules}`;
       }
 
-      for (const option of (opened?.configOptions ?? []) as ConfigOption[]) {
-        const modelOption = isModelOption(option);
+      let configOptions = (opened?.configOptions ?? []) as ConfigOption[];
+      // A model change can replace the available values and reset every other option. Set it first, then
+      // use each response's configOptions as the state for the next option instead of the session-open snapshot.
+      const optionOrder = [...configOptions].sort((a, b) => Number(isModelOption(b)) - Number(isModelOption(a)));
+      const initialById = new Map(optionOrder.map((option) => [option.id, option]));
+      const pending = optionOrder.map(({ id }) => id);
+      const queued = new Set(pending);
+      const attempted = new Set<string>();
+      const enqueue = (id: string) => {
+        if (attempted.has(id) || queued.has(id)) return;
+        pending.push(id);
+        queued.add(id);
+      };
+      let hasFreshOptions = true;
+      while (pending.length) {
+        const id = pending.shift()!;
+        queued.delete(id);
+        const option = configOptions.find((current) => current.id === id);
+        const source = option ?? initialById.get(id);
+        if (!source) continue;
+        const modelOption = isModelOption(option ?? source);
         // A keyed model ID can be written by hand. Use the same client value as the launch config.
-        const configured = modelOption && selected ? prepared?.model ?? selected.model : input.options[option.id];
-        if (typeof configured !== 'string') continue;
+        const configured = modelOption && selected ? prepared?.model ?? selected.model : input.options[id];
+        if (typeof configured !== 'string') {
+          attempted.add(id);
+          continue;
+        }
         const wanted = modelOption && !selected ? configured.trim() : configured;
-        if (!wanted || wanted === option.currentValue) continue;
+        if (!wanted) {
+          attempted.add(id);
+          continue;
+        }
+        if (!option) {
+          if (hasFreshOptions) {
+            ctx.log(`ACP config option warning: ${id}=${JSON.stringify(wanted)} is unavailable in configOptions`);
+          }
+          continue;
+        }
+        if (hasFreshOptions && wanted === option.currentValue) {
+          attempted.add(id);
+          continue;
+        }
+        attempted.add(id);
         const before = sessionModel;
         try {
           const updated = await started.request('session/set_config_option', { sessionId, configId: option.id, value: wanted }, 30_000);
+          const returned = Array.isArray(updated?.configOptions) ? updated.configOptions as ConfigOption[] : undefined;
+          if (returned) {
+            configOptions = returned;
+            hasFreshOptions = true;
+            for (const current of returned) if (!attempted.has(current.id)) enqueue(current.id);
+          } else {
+            // Do not let a response without state make a later option look already applied from the old snapshot.
+            hasFreshOptions = false;
+            ctx.log(`ACP config option warning: ${option.id}=${JSON.stringify(wanted)} response did not include configOptions`);
+          }
+          const effective = returned?.find(({ id }) => id === option.id)?.currentValue;
+          if (returned && effective !== wanted) {
+            ctx.log(`ACP config option warning: ${option.id} requested ${JSON.stringify(wanted)}, effective ${JSON.stringify(effective)}`);
+          }
           const model = modelOf(updated);
           if (model) {
             sessionModel = { name: model };
