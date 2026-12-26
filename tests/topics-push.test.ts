@@ -17,7 +17,9 @@ test('topics push their changed rows, the open overview and the trash in the que
 
   t.topics.update(parent.id, { title: 'parent renamed' });
   await until(() => seen['topic.about']!.length > 0, 'the overview push');
-  assert.deepEqual(JSON.parse(JSON.stringify(seen.topics!.at(-1))), { op: 'upsert', items: [await get(t, `/api/topics/${parent.id}`)] }, 'the row is the query data');
+  const { summaryVersion: parentSummaryVersion, ...parentRow } = await get(t, `/api/topics/${parent.id}`) as Record<string, unknown>;
+  assert.equal(parentSummaryVersion, t.topics.summaryVersion(parent.id));
+  assert.deepEqual(JSON.parse(JSON.stringify(seen.topics!.at(-1))), { op: 'upsert', items: [parentRow] }, 'the row is the query data');
   const aboutChange = seen['topic.about']!.at(-1) as CollectionChange<typeof about> & { scope: string };
   assert.equal(aboutChange.scope, child.id);
   assert.deepEqual(JSON.parse(JSON.stringify(aboutChange)), { op: 'replace', scope: child.id, items: [await get(t, `/api/topics/${child.id}/about`)] });

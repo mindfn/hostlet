@@ -41,6 +41,7 @@ export function topicText(about: TopicAbout, extras: string[] = []): string {
     ...(linked ? [linked] : []),
     ...(about.referencedBy.length ? [`被以下主题引用：${about.referencedBy.map(label).join('、')}`] : []),
     about.children.length ? `子主题：${about.children.map((c) => `「${c.title}」（${c.id}）`).join('、')}` : '子主题：没有',
+    `摘要版本：${about.summaryVersion}`,
     `摘要：${about.summary.trim() || '（还没有）'}`,
     ...extras.map((part) => part.trim()).filter(Boolean),
   ];
