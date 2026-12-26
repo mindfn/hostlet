@@ -39,13 +39,17 @@ export function layerEnv(...layers: (NodeJS.ProcessEnv | undefined)[]): NodeJS.P
       normalized[lower] = value;
     }
     const merged = platform.mergeEnv([out, normalized]);
-    // Keep both proxy spellings in the public layer result. They carry the same value even though Windows treats them as one name.
-    for (const name of PROXY_NAMES) if (Object.hasOwn(normalized, name)) {
-      merged[name] = normalized[name];
-      merged[name.toLowerCase()] = normalized[name];
-    }
     for (const name of Object.keys(out)) delete out[name];
     Object.assign(out, merged);
+    // Keep both proxy spellings in the public layer result. They carry the same value even though Windows treats them as one name.
+    for (const name of PROXY_NAMES) {
+      const existing = Object.keys(out).find((key) => key.toUpperCase() === name);
+      if (existing) {
+        const value = out[existing];
+        out[name] = value;
+        out[name.toLowerCase()] = value;
+      }
+    }
   }
   return out;
 }

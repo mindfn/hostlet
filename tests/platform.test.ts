@@ -415,7 +415,7 @@ test('canonicalPath resolves lexical segments and uses the deepest existing phys
       writeFileSync(literalBackslashes, 'literal');
       assert.equal(canonicalPath(literalBackslashes), join(realpathSync.native(root), 'a\\ b.txt'));
     } else {
-      assert.equal(canonicalPath(join(root, '.', 'real', '..', 'new.txt')), join(root, 'new.txt'));
+      assert.equal(canonicalPath(join(root, '.', 'real', '..', 'new.txt')), join(realpathSync.native(root), 'new.txt'));
     }
     assert.equal(canonicalPath('C:\\Topic\\..\\Topic\\File', { platform: 'win32', base: 'D:\\work' }), 'C:\\Topic\\File');
   } finally {
