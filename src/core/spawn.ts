@@ -24,13 +24,22 @@ const proxyName = (name: string) => {
  */
 export function layerEnv(...layers: (NodeJS.ProcessEnv | undefined)[]): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
+  const windows = process.platform === 'win32';
   for (const layer of layers) {
     if (!layer) continue;
     for (const [name, value] of Object.entries(layer)) {
       const proxy = proxyName(name);
       if (!proxy) {
+        if (windows) {
+          const upper = name.toUpperCase();
+          for (const existing of Object.keys(out)) if (existing.toUpperCase() === upper) delete out[existing];
+        }
         out[name] = value;
         continue;
+      }
+      if (windows) {
+        const upper = proxy.toUpperCase();
+        for (const existing of Object.keys(out)) if (existing.toUpperCase() === upper) delete out[existing];
       }
       const lower = proxy.toLowerCase();
       if (name !== lower && Object.hasOwn(layer, lower)) continue;
@@ -100,8 +109,12 @@ export function startChild(command: string, args: readonly string[], { env, memb
   return platform.startChild(command, args, { ...opts, env: childEnv(env, member) });
 }
 
-export function runCommand(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number }): Promise<{ stdout: string; stderr: string }> {
+export function runCommand(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number; input?: string; maxBuffer?: number }): Promise<{ stdout: string; stderr: string }> {
   return platform.runCommand(command, args, { ...opts, env: childEnv(env) });
+}
+
+export function runCommandSync(command: string, args: readonly string[], { env, ...opts }: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number }): { stdout: string; stderr: string } {
+  return platform.runCommandSync(command, args, { ...opts, env: childEnv(env) });
 }
 
 export function onPath(command: string): Promise<boolean> {

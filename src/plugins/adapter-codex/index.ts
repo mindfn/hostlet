@@ -11,6 +11,7 @@ import type {
   Adapter, ApiKey, AskOption, ClientSession, Ctx, ExternalPluginContext, Home, Instance, InstanceContext, McpServer,
   ConfigField, Plugin, QuotaContext, QuotaWindow, ToolKind, TurnInput, Usage,
 } from 'hostlet/sdk';
+import * as sdk from 'hostlet/sdk';
 import { ResponsesModels, responsesTracing } from './responses-model.ts';
 
 /** Clears inherited Codex/OpenAI auth variables for spawned child processes without touching host or system config. */
@@ -563,7 +564,7 @@ async function modelCatalog(_fresh?: boolean, key?: ApiKey, env?: NodeJS.Process
       .catch(() => undefined);
     return { models, configuredModel: config?.model, configuredWindow: windowTokens(config?.model_context_window) };
   }, { key, env });
-  const windowsPromise = key ? Promise.resolve(undefined) : catalogOutput('codex', [...(env ? CODEX_FILE_STORE_ARGS : []), 'debug', 'models'], env)
+  const windowsPromise = key ? Promise.resolve(undefined) : catalogOutput('codex', [...(env ? CODEX_FILE_STORE_ARGS : []), 'debug', 'models'], env, sdk.runCommand)
     .then((stdout) => {
       const raw = JSON.parse(stdout) as { models: { slug: string; context_window?: number }[] };
       return { windows: new Map(raw.models.map(({ slug, context_window }) => [slug, windowTokens(context_window)])) };

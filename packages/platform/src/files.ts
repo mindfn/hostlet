@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rm as fsRm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { canonicalPath } from './paths.ts';
 
 const WINDOWS_RETRY_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
@@ -11,7 +12,7 @@ const RETRYABLE_REMOVE_CODES = new Set([...RETRYABLE_RENAME_CODES, 'ENOTEMPTY'])
 export function createFileLock(platform: NodeJS.Platform = process.platform) {
   const tails = new Map<string, Promise<void>>();
   return async function withFileLock<T>(files: string | readonly string[], task: () => Promise<T>): Promise<T> {
-    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => platform === 'win32' ? file.toLowerCase() : file))].sort();
+    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => canonicalPath(file, { platform })))].sort();
     const waits = keys.map((key) => {
       const prior = tails.get(key) ?? Promise.resolve();
       let release!: () => void;
@@ -166,27 +167,20 @@ export function removePathSync(path: string, options: RemovePathSyncOptions = {}
   retrySync(() => remove(path, flags), options, RETRYABLE_REMOVE_CODES);
 }
 
-const WINDOWS_CREATE_PRIVATE_FILES = `
-$ErrorActionPreference = 'Stop'
-$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$security = [System.Security.AccessControl.FileSecurity]::new()
-$sections = [System.Security.AccessControl.AccessControlSections]::Access
-$security.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$($user.Value))", $sections)
-foreach ($path in $env:HOSTLET_PRIVATE_DOCUMENTS.Split([char]10)) {
-  $file = [System.IO.FileStream]::new($path, [System.IO.FileMode]::CreateNew,
-    [System.Security.AccessControl.FileSystemRights]::Write,
-    [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, $security)
-  $file.Dispose()
-  $actual = [System.IO.File]::GetAccessControl($path, $sections)
-  $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-  if (-not $actual.AreAccessRulesProtected -or $rules.Length -ne 1 -or
-      $rules[0].IdentityReference.Value -ne $user.Value -or $rules[0].IsInherited -or
-      $rules[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
-      $rules[0].FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) {
-    throw 'The filesystem did not apply the private file ACL.'
-  }
+function windowsUserSid(): string {
+  const output = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 5_000,
+  });
+  const sid = /S-\d(?:-\d+)+/.exec(output)?.[0];
+  if (!sid) throw new Error('无法确定当前 Windows 用户的 SID');
+  return sid;
 }
-`;
+
+function runIcacls(paths: readonly string[], ...args: string[]): string {
+  return execFileSync('icacls.exe', [...paths, ...args], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 10_000,
+  });
+}
 
 function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
   const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -201,10 +195,30 @@ function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
 }
 
 /** Reserve empty files with an exclusive DACL before the caller writes private bytes on Windows. */
-export function preparePrivateFiles(paths: readonly string[]): void {
+export function preparePrivateFiles(paths: readonly string[], stage = paths[0] ? dirname(paths[0]) : ''): void {
   if (process.platform !== 'win32' || !paths.length) return;
-  // Windows paths cannot contain a line feed. Splitting them needs no PowerShell module.
-  runFileSecurity(WINDOWS_CREATE_PRIVATE_FILES, { HOSTLET_PRIVATE_DOCUMENTS: paths.join('\n') });
+  if (!stage || paths.some((path) => dirname(path) !== stage)) throw new Error('私密文件必须位于同一个暂存目录');
+  const sid = windowsUserSid();
+  // Make the temporary directory private once. Files inherit this ACL while they are created,
+  // then receive a protected file DACL before the caller writes any bytes.
+  runIcacls([stage], '/reset');
+  runIcacls([stage], '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`);
+  const created: string[] = [];
+  try {
+    for (const path of paths) {
+      writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+      created.push(path);
+    }
+    runIcacls(paths, '/reset');
+    runIcacls(paths, '/inheritance:r', '/grant:r', `*${sid}:F`);
+    // /verify makes icacls re-read the resulting descriptors before content is written.
+    runIcacls(paths, '/verify');
+  } catch (error) {
+    for (const path of created.reverse()) {
+      try { fsRmSync(path, { force: true }); } catch { /* preserve the original ACL error */ }
+    }
+    throw error;
+  }
 }
 
 const WINDOWS_DIRECTORY_ACCESS = `

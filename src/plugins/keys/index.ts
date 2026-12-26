@@ -42,7 +42,7 @@ const PROTOCOLS: ApiKey['protocol'][] = ['openai', 'openai-responses', 'anthropi
 
 async function runLogout(logout: ClientLogoutCommand, directory: string, env: NodeJS.ProcessEnv) {
   try {
-    const result = typeof logout === 'function' ? logout(env) : logout;
+    const result = typeof logout === 'function' ? await logout(env) : logout;
     if (!result) return; // already signed out when the command is built
     const [command, ...args] = result;
     await runCommand(command, args, { cwd: directory, env, timeout: 15_000 });

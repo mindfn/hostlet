@@ -1,8 +1,6 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
 import {
   acpClientPlugin, createClientSetup, detectCommand, githubLatestRelease, homebrewUpgrade, npmUpgrade, shellCommand, windowTokens,
   type ClientSetup, type ClientSetupController,
@@ -11,7 +9,8 @@ import type { ClientLoginMethod, Ctx, ExternalPluginContext, Home, Plugin } from
 import * as sdk from 'hostlet/sdk';
 import { OPENCODE_COMMAND, opencodeQuota, opencodeQuotaOptionsKey } from './quota.ts';
 
-const runOpencode = promisify(execFile);
+const runOpencode = (command: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; maxBuffer?: number }) =>
+  sdk.runCommand(command, args, options);
 
 /**
  * Validate the official `auth list --format json` shape and return the integration's stored credential. Status and
@@ -77,15 +76,16 @@ function loginMethod(spec: {
       if (!existsSync(db)) return false;
       // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
       const { stdout } = await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'],
-        { cwd: dir, env: sdk.spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000, encoding: 'utf8' });
+        { cwd: dir, env: sdk.spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000 });
       return integrationSignedIn(stdout, spec.id);
     },
     login: [OPENCODE_COMMAND, '--standalone', 'auth', 'login', ...spec.loginArgs],
     // v2 needs the credential id or label when no terminal is attached; decide from the list at execution time.
-    logout: (env) => {
-      const credentials = { cwd: tmpdir(), env: sdk.spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000, encoding: 'utf8' as const };
+    logout: async (env) => {
+      const credentials = { cwd: tmpdir(), env: sdk.spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000 };
       try {
-        return integrationLogout(String(execFileSync(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'], credentials)), spec.id);
+        const { stdout } = await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'], credentials);
+        return integrationLogout(stdout, spec.id);
       } catch (error) {
         throw new sdk.HttpError(409, error instanceof Error ? error.message : '无法确定要注销的凭据');
       }
@@ -138,7 +138,7 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       async modelWindows(env) {
         // The CLI prints each provider/model ID followed by one JSON object. v2 removed `--verbose`; only that one
         // case means "no windows", so any other failure still surfaces instead of hiding a real problem.
-        const options = { cwd: tmpdir(), env: sdk.spawnEnv(env), timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' as const };
+        const options = { cwd: tmpdir(), env: sdk.spawnEnv(env), timeout: 10_000, maxBuffer: 8 * 1024 * 1024 };
         let raw: string;
         try {
           ({ stdout: raw } = await runOpencode(OPENCODE_COMMAND, ['models', '--verbose'], options));
@@ -170,7 +170,7 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
           const db = join(dir, 'opencode.db');
           if (!existsSync(db)) {
             await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'], {
-              cwd: dir, timeout: 30_000, encoding: 'utf8',
+              cwd: dir, timeout: 30_000,
               env: {
                 ...process.env,
                 OPENCODE_API_KEY: undefined, OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_DB: db,

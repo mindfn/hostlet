@@ -12,5 +12,6 @@ export {
   catalogOutput, configuredContextWindow, contextWindowOption, keyedModel, keyedOptions, listModels,
   modelWindowFill, windowTokens,
 } from './models.ts';
+export type { CatalogCommandRunner } from './models.ts';
 export { RpcFailure, startRpc, stopRpc } from './rpc.ts';
 export type { RpcError, RpcPeer } from './rpc.ts';

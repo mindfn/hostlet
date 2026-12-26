@@ -1,9 +1,7 @@
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { promisify } from 'node:util';
 import { commandLine, quotaEnvironment } from 'hostlet/adapter-kit';
-import { spawnEnv } from 'hostlet/sdk';
+import { runCommand, spawnEnv } from 'hostlet/sdk';
 import type { QuotaContext, QuotaWindow } from 'hostlet/sdk';
 
 export const OPENCODE_COMMAND = 'opencode';
@@ -11,7 +9,8 @@ const CLI_TIMEOUT_MS = 15_000;
 const KEY_TIMEOUT_MS = 8_000;
 const UNAVAILABLE = 'OpenCode 暂时无法读取账号额度';
 
-const runOpencode = promisify(execFile);
+const runOpencode = (command: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; maxBuffer?: number }) =>
+  runCommand(command, args, options);
 
 const goWindowLabels = [
   ['monthly', 'OpenCode Go · 月度'],
@@ -232,7 +231,6 @@ export async function opencodeQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> 
         cwd: tmpdir(),
         env: spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }),
         timeout: CLI_TIMEOUT_MS,
-        encoding: 'utf8',
       },
     ));
   } catch (error) {
