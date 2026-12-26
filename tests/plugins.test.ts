@@ -2849,7 +2849,7 @@ test('Hostlet compatibility blocks install, falls back on boot without losing th
   const detail = await (await fetch(`${first.runtime.get('entry').url}/api/plugins/compat-builtin`)).json() as { version?: string; overrideWarning?: string; overrides?: string };
   assert.equal(detail.version, '0.5.0');
   assert.equal(detail.overrides, 'builtin');
-  assert.match(detail.overrideWarning ?? '', /不兼容/);
+  assert.match(detail.overrideWarning ?? '', /^插件要求 Hostlet >=99\.0\.0，/);
 
   const other = testDirectory('compat-other-');
   writeFileSync(join(other, 'plugin.yaml'), 'pluginId: compat-other\nversion: 0.1.0\n');

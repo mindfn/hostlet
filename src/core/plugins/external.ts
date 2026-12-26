@@ -414,7 +414,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const fallback = bundled.get(name);
     const stale = staleOverride(name);
     const shadow = shadowed.get(name);
-    const warning = shadow?.readError ? `已安装的覆盖版本因不兼容或读取失败暂用随包版：${shadow.readError}` : undefined;
+    const warning = shadow?.readError;
     return {
       ...applyManifest({ ...baseInfo, enabled, version, source, installedAt, updatedAt, external: true }, manifest),
       ...(source.kind === 'npm' ? { version } : {}),
