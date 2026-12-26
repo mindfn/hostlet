@@ -148,14 +148,11 @@ export class FileChanges {
   }
 
   private directory(path: string): void {
-    const first = mkdirSync(path, { recursive: true });
-    if (!first) return;
-    this.undo.push(() => {
-      for (let dir = path; ; dir = dirname(dir)) {
-        rmdirSync(dir);
-        if (dir === first) return;
-      }
-    });
+    const created: string[] = [];
+    for (let dir = path; !existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) created.push(dir);
+    if (!created.length) return;
+    mkdirSync(path, { recursive: true });
+    this.undo.push(() => { for (const dir of created) rmdirSync(dir); });
   }
 }
 

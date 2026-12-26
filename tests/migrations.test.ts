@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { before, test, type TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { registerMessageSearchText } from '../src/core/message-search.ts';
 import { FileChanges, migrate, pendingMigrations, SCHEMA_VERSION, type DataRoots, type Step } from '../src/core/migrations.ts';
 import { steps } from '../src/core/migrations/v1.ts';
@@ -208,9 +208,9 @@ test('a directory of an older host is converted once, and the host then finds ev
   for (const { trace } of host.a2a.turns(old.topic)) assert.ok(Array.isArray(trace?.delivered) && trace.delivered.length, 'a turn names what it was given');
   assert.deepEqual(runtime.get('notes').list({ topicId: null } as never).map((note: { text: string }) => note.text), ['OLD GLOBAL NOTE']);
   assert.equal(existsSync(join(home, 'data', 'plans', 'patrol.json')), false);
+  // Closed before the host removes the directory: Windows does not delete an open file.
   const observations = new DatabaseSync(join(home, 'data', 'model-profiles', 'observations.sqlite'), { readOnly: true });
-  t.after(() => observations.close());
-  assert.equal((observations.prepare("SELECT count(*) AS n FROM observations WHERE id = 'turn:1'").get() as { n: number }).n, 1);
+  try { assert.equal((observations.prepare("SELECT count(*) AS n FROM observations WHERE id = 'turn:1'").get() as { n: number }).n, 1); } finally { observations.close(); }
   assert.ok(host.topics.all().some(({ plugin, view }) => plugin === 'model-profiles' && view?.main === 'model-profiles.board'));
 });
 
@@ -228,7 +228,7 @@ test('an error at any step puts the database and every file back', () => {
       assert.throws(() => migrate(roots(home), failing), /BOOM.*数据已全部还原/s);
       assert.deepEqual(contents(home), before, `step ${at}`);
       assert.equal(existsSync(join(home, 'backups')), false, 'nothing is left to need a backup for');
-      rmSync(home, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 });
     }
   }
 });
@@ -245,7 +245,7 @@ test('a run cut off anywhere goes on from what it finds, to the same end', (t) =
     for (const step of steps.slice(0, at + 1)) withDb(home, (db) => step({ ...roots(home), db })?.files?.(files));
     migrate(roots(home));
     assert.deepEqual(contents(home), wanted, `cut off after step ${at}`);
-    rmSync(home, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
@@ -274,7 +274,7 @@ test('--check names what is waiting and leaves every byte, with a clean and with
 test('--check does not claim a directory for this version: an older host may go on using it', () => {
   const home = testDirectory('migrate-empty-');
   const start = (...more: string[]) => spawnSync(process.execPath, ['--conditions=source', '-e',
-    `import(${JSON.stringify(join(root, 'src/main.ts'))}).then(async ({ startHost }) => { const host = await startHost(${JSON.stringify(['--home', home, ...more])}); await host.stop(); process.exit(0); })`],
+    `import(${JSON.stringify(pathToFileURL(join(root, 'src/main.ts')).href)}).then(async ({ startHost }) => { const host = await startHost(${JSON.stringify(['--home', home, ...more])}); await host.stop(); process.exit(0); })`],
     { encoding: 'utf8', env: { ...process.env, HOSTLET_PORT: '0', HOSTLET_LISTEN: '', HOSTLET_TOPICS_DIR: '' } });
   assert.equal(start('--check').status, 0);
   assert.equal(versionOf(home), 0);
@@ -343,8 +343,11 @@ test('a database of a plugin that a step replaces is put back with its log, as a
   live.exec(`PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
     CREATE TABLE observations (id TEXT PRIMARY KEY, source TEXT NOT NULL, at INTEGER NOT NULL, model TEXT, client TEXT, data TEXT NOT NULL);
     INSERT INTO observations VALUES ('turn:9', 'turn', 9, NULL, NULL, '{}');`);
-  for (const suffix of ['', '-wal', '-shm']) cpSync(join(image, `observations.sqlite${suffix}`), `${target}${suffix}`);
+  // A connection holds a lock on its -shm that Windows enforces, so only the database and its log are copied while
+  // it is open. The shared memory beside them is rebuilt by whoever opens them; any content stands for it here.
+  for (const suffix of ['', '-wal']) cpSync(join(image, `observations.sqlite${suffix}`), `${target}${suffix}`);
   live.close();
+  writeFileSync(`${target}-shm`, Buffer.alloc(32_768));
   assert.ok(lstatSync(`${target}-wal`).size > 0);
   const before = tree(dir);
   assert.throws(() => migrate(roots(home), [...steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]), /BOOM.*数据已全部还原/s);
