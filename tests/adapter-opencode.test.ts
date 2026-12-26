@@ -19,7 +19,7 @@ function fakeOpencode() {
   writeFileSync(usageFile, JSON.stringify({ location: { directory: '/tmp' }, data: null }));
   const install = (version: string) => {
     if (process.platform === 'win32') {
-      writeFileSync(join(bin, 'opencode.cmd'), `@echo off\r\n>>"%~dp0calls" echo %*\r\nif "%*"=="--version" (echo ${version} & exit /b 0)\r\nif "%*"=="--standalone auth list --format json" if "%OPENCODE_DISABLE_MODELS_FETCH%"=="1" (if not "%OPENCODE_DB%"=="" copy /y nul "%OPENCODE_DB%" >nul & type "%~dp0auth.json" & exit /b 0)\r\nif "%*"=="--standalone api get /api/experimental/usage/limits" if "%OPENCODE_DISABLE_MODELS_FETCH%"=="1" (if defined FAKE_OPENCODE_USAGE_FAIL (echo boom 1>&2 & exit /b 1) else (type "%~dp0usage.json" & exit /b 0))\r\nexit /b 1\r\n`);
+      writeFileSync(join(bin, 'opencode.cmd'), `@echo off\r\n>>"%~dp0calls" echo %*\r\nif /I "%~1"=="--version" (echo ${version} & exit /b 0)\r\nif /I "%~1"=="--standalone" if /I "%~2"=="auth" if /I "%~3"=="list" if /I "%~4"=="--format" if /I "%~5"=="json" if "%OPENCODE_DISABLE_MODELS_FETCH%"=="1" (if not "%OPENCODE_DB%"=="" copy /y nul "%OPENCODE_DB%" >nul & type "%~dp0auth.json" & exit /b 0)\r\nif /I "%~1"=="--standalone" if /I "%~2"=="api" if /I "%~3"=="get" if /I "%~4"=="/api/experimental/usage/limits" if "%OPENCODE_DISABLE_MODELS_FETCH%"=="1" (if defined FAKE_OPENCODE_USAGE_FAIL (echo boom 1>&2 & exit /b 1) else (type "%~dp0usage.json" & exit /b 0))\r\nexit /b 1\r\n`);
     } else {
       writeFileSync(join(bin, 'opencode'), `#!/bin/sh
 echo "$*" >> "${log}"

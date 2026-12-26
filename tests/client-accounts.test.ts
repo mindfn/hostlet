@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import type { Member, QuotaWindow } from '../src/core/types.ts';
@@ -9,6 +10,16 @@ import { openLoginLink } from '../src/plugins/keys/login-link.ts';
 import { assertPrivateDirectory, assertPrivateFile, directoryPermissions, setCustomDirectoryAccess } from './file-permissions.ts';
 import { mention, plainFetch, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
+
+function installFixtureCommand(bin: string, name: string, fixture: string): void {
+  if (process.platform === 'win32') {
+    writeFileSync(join(bin, `${name}.cmd`), `@echo off\r\nset "HOSTLET_FIXTURE_CLIENT=${name}"\r\n"${process.execPath}" "${fixture}" %*\r\n`);
+    return;
+  }
+  const command = join(bin, name);
+  copyFileSync(fixture, command);
+  chmodSync(command, 0o755);
+}
 
 test('an account login opens one complete authorization URL from plain text or OSC 8 terminal output', async () => {
   const endpoint = 'https://auth.example.test/authorize';
@@ -668,10 +679,9 @@ test('native logins stay separate through terminal login, model discovery, turns
   }) satisfies typeof entry.invoke);
   const bin = join(h.home, 'bin');
   mkdirSync(bin);
+  const fixture = fileURLToPath(new URL('./fixtures/client-account.mjs', import.meta.url));
   for (const name of ['agy', 'devin']) {
-    const command = join(bin, name);
-    copyFileSync(new URL('./fixtures/client-account.mjs', import.meta.url), command);
-    chmodSync(command, 0o755);
+    installFixtureCommand(bin, name, fixture);
   }
   const developerHome = join(h.home, 'Developer Home');
   mkdirSync(developerHome);
@@ -822,10 +832,9 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
 
   const bin = join(h.home, 'bin');
   mkdirSync(bin);
+  const fixture = fileURLToPath(new URL('./fixtures/multi-client-account.mjs', import.meta.url));
   for (const name of ['claude', 'codex', 'kimi']) {
-    const command = join(bin, name);
-    copyFileSync(new URL('./fixtures/multi-client-account.mjs', import.meta.url), command);
-    chmodSync(command, 0o755);
+    installFixtureCommand(bin, name, fixture);
   }
   const developerHome = join(h.home, 'Developer Home');
   mkdirSync(developerHome);
