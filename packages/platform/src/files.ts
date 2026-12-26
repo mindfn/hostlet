@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, futimesSync, openSync, readFileSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rm as fsRm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonicalPath } from './paths.ts';
@@ -12,7 +12,10 @@ const RETRYABLE_REMOVE_CODES = new Set([...RETRYABLE_RENAME_CODES, 'ENOTEMPTY'])
 export function createFileLock(platform: NodeJS.Platform = process.platform) {
   const tails = new Map<string, Promise<void>>();
   return async function withFileLock<T>(files: string | readonly string[], task: () => Promise<T>): Promise<T> {
-    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => canonicalPath(file, { platform })))].sort();
+    const keys = [...new Set((typeof files === 'string' ? [files] : files).map((file) => {
+      const canonical = canonicalPath(file, { platform });
+      return platform === 'win32' ? canonical.replace(/[\\/]+/g, '\\').toLowerCase() : canonical;
+    }))].sort();
     const waits = keys.map((key) => {
       const prior = tails.get(key) ?? Promise.resolve();
       let release!: () => void;
@@ -167,19 +170,38 @@ export function removePathSync(path: string, options: RemovePathSyncOptions = {}
   retrySync(() => remove(path, flags), options, RETRYABLE_REMOVE_CODES);
 }
 
+let cachedWindowsSid: string | undefined;
+const windowsSystemTool = (name: string) => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name);
+
 function windowsUserSid(): string {
-  const output = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+  if (cachedWindowsSid) return cachedWindowsSid;
+  const output = execFileSync(windowsSystemTool('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 5_000,
   });
   const sid = /S-\d(?:-\d+)+/.exec(output)?.[0];
   if (!sid) throw new Error('无法确定当前 Windows 用户的 SID');
-  return sid;
+  cachedWindowsSid = sid;
+  return cachedWindowsSid;
 }
 
-function runIcacls(paths: readonly string[], ...args: string[]): string {
-  return execFileSync('icacls.exe', [...paths, ...args], {
+function runIcacls(path: string, ...args: string[]): string {
+  return execFileSync(windowsSystemTool('icacls.exe'), [path, ...args], {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 10_000,
   });
+}
+
+function verifyPrivateAcl(path: string, stage: string, sid: string): void {
+  const aclFile = join(stage, `.private-acl-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  try {
+    runIcacls(path, '/save', aclFile);
+    const bytes = readFileSync(aclFile);
+    const text = bytes[0] === 0xff && bytes[1] === 0xfe ? bytes.toString('utf16le') : bytes.toString('utf8');
+    const descriptor = text.match(/D:P(?:\([^\r\n()]*\))+\s*$/m)?.[0].trim();
+    const expected = `D:P(A;;FA;;;${sid})`;
+    if (descriptor !== expected) throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
+  } finally {
+    try { fsRmSync(aclFile, { force: true }); } catch { /* preserve the ACL verification error */ }
+  }
 }
 
 function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
@@ -201,18 +223,18 @@ export function preparePrivateFiles(paths: readonly string[], stage = paths[0] ?
   const sid = windowsUserSid();
   // Make the temporary directory private once. Files inherit this ACL while they are created,
   // then receive a protected file DACL before the caller writes any bytes.
-  runIcacls([stage], '/reset');
-  runIcacls([stage], '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`);
+  runIcacls(stage, '/reset');
+  runIcacls(stage, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`);
   const created: string[] = [];
   try {
     for (const path of paths) {
       writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
       created.push(path);
     }
-    runIcacls(paths, '/reset');
-    runIcacls(paths, '/inheritance:r', '/grant:r', `*${sid}:F`);
-    // /verify makes icacls re-read the resulting descriptors before content is written.
-    runIcacls(paths, '/verify');
+    for (const path of paths) {
+      runIcacls(path, '/inheritance:r', '/grant:r', `*${sid}:F`);
+      verifyPrivateAcl(path, stage, sid);
+    }
   } catch (error) {
     for (const path of created.reverse()) {
       try { fsRmSync(path, { force: true }); } catch { /* preserve the original ACL error */ }

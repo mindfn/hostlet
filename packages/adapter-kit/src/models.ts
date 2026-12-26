@@ -84,9 +84,11 @@ export type CatalogCommandRunner = (command: string, args: readonly string[], op
 }) => Promise<{ stdout: string; stderr: string }>;
 
 /** Read a client's catalog without surfacing its raw output, which may include credentials. */
-export async function catalogOutput(command: string, args: string[], env: NodeJS.ProcessEnv | undefined, run: CatalogCommandRunner): Promise<string> {
+export async function catalogOutput(command: string, args: string[], env: NodeJS.ProcessEnv | undefined, run?: CatalogCommandRunner): Promise<string> {
   try {
-    const { stdout } = await run(command, args, { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 10_000, maxBuffer: 8 * 1024 * 1024 });
+    const execute = run ?? ((name: string, argv: readonly string[], options: Parameters<CatalogCommandRunner>[2]) =>
+      import('hostlet/sdk').then(({ runCommand }) => runCommand(name, argv, options)));
+    const { stdout } = await execute(command, args, { cwd: tmpdir(), env: env ?? {}, timeout: 10_000, maxBuffer: 8 * 1024 * 1024 });
     return stdout;
   } catch {
     throw new Error(`无法读取 ${command} 的模型窗口目录`);

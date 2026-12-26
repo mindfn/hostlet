@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { mergeEnv } from '#platform';
 import { layerEnv, spawnEnv, startChild, withLoopback } from '../src/core/spawn.ts';
 import type { Adapter, QuotaContext, StartInput } from '../src/core/types.ts';
 import { mention, testHost, until } from './helpers.ts';
@@ -44,6 +45,11 @@ test('a proxy variable is one name in either case, the nearest layer wins and re
     assert.ok(Object.hasOwn(stacked, name) && stacked[name] === undefined, `${name} stays removed`);
   }
   assert.equal(stacked.no_proxy, '.corp');
+});
+
+test('the platform environment merge is case-insensitive only on Windows', () => {
+  assert.deepEqual(mergeEnv([{ https_proxy: 'low' }, { HTTPS_PROXY: 'high' }], 'win32'), { HTTPS_PROXY: 'high' });
+  assert.deepEqual(mergeEnv([{ https_proxy: 'low' }, { HTTPS_PROXY: 'high' }], 'darwin'), { https_proxy: 'low', HTTPS_PROXY: 'high' });
 });
 
 test('a proxied environment keeps loopback direct without repeating it', () => {

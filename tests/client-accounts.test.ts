@@ -655,7 +655,7 @@ test('adapters catalog isolates unhealthy adapters, filters usable login methods
   assert.equal(unusable?.capabilities?.accountMethods, undefined);
 });
 
-test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
+test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
@@ -808,7 +808,7 @@ test('native logins stay separate through terminal login, model discovery, turns
   }
 });
 
-test('claude, codex and kimi isolate managed accounts, support claude long-lived tokens, clean conflicting child env only, and leave local defaults untouched', { skip: process.platform === 'win32' }, async (t) => {
+test('claude, codex and kimi isolate managed accounts, support claude long-lived tokens, clean conflicting child env only, and leave local defaults untouched', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');

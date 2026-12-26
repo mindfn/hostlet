@@ -76,13 +76,13 @@ function loginMethod(spec: {
       if (!existsSync(db)) return false;
       // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
       const { stdout } = await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'],
-        { cwd: dir, env: sdk.spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000 });
+        { cwd: dir, env: sdk.layerEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000 });
       return integrationSignedIn(stdout, spec.id);
     },
     login: [OPENCODE_COMMAND, '--standalone', 'auth', 'login', ...spec.loginArgs],
     // v2 needs the credential id or label when no terminal is attached; decide from the list at execution time.
     logout: async (env) => {
-      const credentials = { cwd: tmpdir(), env: sdk.spawnEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000 };
+      const credentials = { cwd: tmpdir(), env: sdk.layerEnv(env, { OPENCODE_DISABLE_MODELS_FETCH: '1' }), timeout: 15_000 };
       try {
         const { stdout } = await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'], credentials);
         return integrationLogout(stdout, spec.id);
@@ -138,7 +138,7 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       async modelWindows(env) {
         // The CLI prints each provider/model ID followed by one JSON object. v2 removed `--verbose`; only that one
         // case means "no windows", so any other failure still surfaces instead of hiding a real problem.
-        const options = { cwd: tmpdir(), env: sdk.spawnEnv(env), timeout: 10_000, maxBuffer: 8 * 1024 * 1024 };
+        const options = { cwd: tmpdir(), env: sdk.layerEnv(env), timeout: 10_000, maxBuffer: 8 * 1024 * 1024 };
         let raw: string;
         try {
           ({ stdout: raw } = await runOpencode(OPENCODE_COMMAND, ['models', '--verbose'], options));
@@ -172,7 +172,6 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
             await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'], {
               cwd: dir, timeout: 30_000,
               env: {
-                ...process.env,
                 OPENCODE_API_KEY: undefined, OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_DB: db,
                 OPENCODE_DISABLE_MODELS_FETCH: '1',
                 XDG_DATA_HOME: join(dir, 'prime', 'data'), XDG_CONFIG_HOME: join(dir, 'prime', 'config'), XDG_CACHE_HOME: join(dir, 'prime', 'cache'),

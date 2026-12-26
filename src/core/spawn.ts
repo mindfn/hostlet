@@ -24,28 +24,28 @@ const proxyName = (name: string) => {
  */
 export function layerEnv(...layers: (NodeJS.ProcessEnv | undefined)[]): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
-  const windows = process.platform === 'win32';
   for (const layer of layers) {
     if (!layer) continue;
+    const normalized: NodeJS.ProcessEnv = {};
     for (const [name, value] of Object.entries(layer)) {
       const proxy = proxyName(name);
       if (!proxy) {
-        if (windows) {
-          const upper = name.toUpperCase();
-          for (const existing of Object.keys(out)) if (existing.toUpperCase() === upper) delete out[existing];
-        }
-        out[name] = value;
+        normalized[name] = value;
         continue;
-      }
-      if (windows) {
-        const upper = proxy.toUpperCase();
-        for (const existing of Object.keys(out)) if (existing.toUpperCase() === upper) delete out[existing];
       }
       const lower = proxy.toLowerCase();
       if (name !== lower && Object.hasOwn(layer, lower)) continue;
-      out[proxy] = value;
-      out[lower] = value;
+      normalized[proxy] = value;
+      normalized[lower] = value;
     }
+    const merged = platform.mergeEnv([out, normalized]);
+    // Keep both proxy spellings in the public layer result. They carry the same value even though Windows treats them as one name.
+    for (const name of PROXY_NAMES) if (Object.hasOwn(normalized, name)) {
+      merged[name] = normalized[name];
+      merged[name.toLowerCase()] = normalized[name];
+    }
+    for (const name of Object.keys(out)) delete out[name];
+    Object.assign(out, merged);
   }
   return out;
 }

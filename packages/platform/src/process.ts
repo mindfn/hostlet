@@ -429,6 +429,22 @@ export interface SyncCommandOptions {
   timeout: number;
 }
 
+/** Merge child-process environment layers, respecting Windows' case-insensitive variable names. */
+export function mergeEnv(layers: readonly (NodeJS.ProcessEnv | undefined)[], platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const layer of layers) {
+    if (!layer) continue;
+    for (const [name, value] of Object.entries(layer)) {
+      if (platform === 'win32') {
+        const upper = name.toUpperCase();
+        for (const existing of Object.keys(out)) if (existing.toUpperCase() === upper) delete out[existing];
+      }
+      out[name] = value;
+    }
+  }
+  return out;
+}
+
 /**
  * Run a command to its end and return what it printed. It is started as `startChild` starts one, so a Windows `.cmd`
  * shim runs too. A failed start, a non-zero exit or a timeout rejects, and the error carries `code`, `killed` and the

@@ -411,10 +411,13 @@ test('canonicalPath resolves lexical segments and uses the deepest existing phys
     if (process.platform !== 'win32') {
       symlinkSync(real, link, 'dir');
       assert.equal(canonicalPath(join(link, '..', 'link', 'new.txt')), join(realpathSync.native(real), 'new.txt'));
+      const literalBackslashes = join(root, 'a\\ b.txt');
+      writeFileSync(literalBackslashes, 'literal');
+      assert.equal(canonicalPath(literalBackslashes), literalBackslashes);
     } else {
       assert.equal(canonicalPath(join(root, '.', 'real', '..', 'new.txt')), join(root, 'new.txt'));
     }
-    assert.equal(canonicalPath('C:\\Topic\\..\\Topic\\File', { platform: 'win32', base: 'D:\\work' }), 'c:/topic/file');
+    assert.equal(canonicalPath('C:\\Topic\\..\\Topic\\File', { platform: 'win32', base: 'D:\\work' }), 'C:\\Topic\\File');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

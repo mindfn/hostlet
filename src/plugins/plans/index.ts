@@ -271,7 +271,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const pending = inflightAncestors.get(tip);
       if (pending) return pending;
       const job = runCommand('git', ['--no-optional-locks', 'rev-list', tip], {
-        cwd: repoDir, timeout: 10_000,
+        cwd: repoDir, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
       }).then(({ stdout }) => {
         const byPrefix7 = new Map<string, string[]>();
         for (const line of stdout.split('\n')) {

@@ -69,10 +69,10 @@ export function insideFileRoot(dir: string, path: string): string {
   const check = (file: string) => {
     if (relativeFile(canonicalRoot, canonicalPath(file)) === undefined) throw new HttpError(400, '只能看这个目录里面的文件');
   };
-  const target = canonicalPath(path || '.', { base: dir });
+  const target = resolve(dir, path || '.');
   check(target);
   if (!existsSync(target)) throw new HttpError(404, `没有这个文件：${path}`);
-  const real = canonicalPath(target);
+  const real = realpathSync.native(target);
   check(real);
   return real;
 }

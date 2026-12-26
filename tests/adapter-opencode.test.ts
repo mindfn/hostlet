@@ -76,7 +76,7 @@ test('OpenCode factory and testHost start without launching OpenCode or connecti
   assertIdle();
 });
 
-test('OpenCode exposes official and Google AI Ultra login methods statically with quota capability', { skip: process.platform === 'win32' }, async (t) => {
+test('OpenCode exposes official and Google AI Ultra login methods statically with quota capability', async (t) => {
   isolatePath(t);
   const cli = fakeOpencode();
   const h = await testHost();
@@ -290,7 +290,7 @@ test('goKeyUsageUrl matches only official OpenCode Go inference endpoints', () =
   assert.equal(goKeyUsageUrl(undefined), undefined);
 });
 
-test('OpenCode quota probes accounts without touching unprimed DBs, coalesces account and member reads, and supports Go keys', { skip: process.platform === 'win32' }, async (t) => {
+test('OpenCode quota probes accounts without touching unprimed DBs, coalesces account and member reads, and supports Go keys', async (t) => {
   isolatePath(t);
   const cli = fakeOpencode();
   // Unprimed OPENCODE_DB path returns [] without launching OpenCode or creating the file.
