@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import type { Member, QuotaWindow } from '../src/core/types.ts';
 import { openLoginLink } from '../src/plugins/keys/login-link.ts';
-import { assertPrivateDirectory, directoryPermissions, setCustomDirectoryAccess } from './file-permissions.ts';
+import { assertPrivateDirectory, assertPrivateFile, directoryPermissions, setCustomDirectoryAccess } from './file-permissions.ts';
 import { mention, plainFetch, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
@@ -745,7 +745,7 @@ test('native logins stay separate through terminal login, model discovery, turns
         assert.ok(Object.hasOwn(account, field), field + ' is projected');
       }
       assert.equal(account.loggedIn, false);
-      assert.equal(statSync(join(h.home, 'secrets', 'accounts', account.id)).mode & 0o777, 0o700);
+      assertPrivateDirectory(join(h.home, 'secrets', 'accounts', account.id));
       if (adapter === 'devin') {
         const nativeStore = join(account.dir, 'data', 'devin', 'cli');
         mkdirSync(nativeStore, { recursive: true });
@@ -924,7 +924,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.equal((await request(`/api/keys/${claudeTokA.id}/login`, 'POST', {})).status, 409);
 
   // Secret stays only in 0600 secrets/keys.json and never leaks into keys.json or GET /api/keys.
-  assert.equal(statSync(join(h.home, 'secrets', 'keys.json')).mode & 0o777, 0o600);
+  assertPrivateFile(join(h.home, 'secrets', 'keys.json'));
   assert.ok(!readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
   assert.ok(!(await (await request('/api/keys')).text()).includes('sk-ant-oat01-token-A'));
 
