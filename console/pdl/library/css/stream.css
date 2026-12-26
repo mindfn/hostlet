@@ -174,11 +174,7 @@
 /* 折叠开关（唯一一个）：无杆尖角，悬停 / 聚焦变强调色；bottom 紧贴在渐隐行下面居中，middle 在右侧（见下）；排队“还有 N 条”也是它 */
 .fold-tg { display: flex; align-items: center; justify-content: center; gap: var(--sp-xs); min-width: var(--ctl-s); height: var(--ic-m); padding: 0 var(--sp-xs); border: 0; background: none; color: var(--fg-faint); font-size: var(--fs-s); cursor: pointer; border-radius: var(--r-s); }
 .fold-tg:hover, .fold-tg:focus-visible { color: var(--accent-fg); }
-[data-fold="bottom"] > .fold-tg, .qbox .fold-tg, .gsec-b > .fold-tg { margin: var(--sp-hair) auto 0; }
-/* 分组列表的一段（gsection）：表头和行一起滚动（组标签从不吸顶） */
-.gsec-b { --row-indent: var(--indent-child); }   /* 父子分组：父标题和子项同一左边；子项只有内容块（标题 + 副行）缩进一个段首距离，右侧的时间、徽标照旧贴右边；嵌套的分组逐层累加 */
-.gsec-b .gsec-b { --row-indent: calc(var(--indent-child) * 2); }
-.gsec > .gsec-h > * { margin-top: 0; padding-top: var(--sp-s); }
+[data-fold="bottom"] > .fold-tg, .qbox .fold-tg { margin: var(--sp-hair) auto 0; }
 /* 对话卡片模板（提议 / 审批、提问、简报）的外框；回执是一行，不用卡片 */
 .vw-card { display: flex; flex-direction: column; gap: var(--sp-s); padding: var(--sp-m) var(--sp-l); border-radius: var(--r-l); background: var(--bg-group); max-width: min(var(--g-w), 100%); }
 .vw-card-t { display: flex; align-items: center; gap: var(--sp-xs); flex-wrap: wrap; }
@@ -265,8 +261,6 @@ button.msg-via:hover > .msg-via-pill { background: var(--bg-hover); }
 /* 打字时让位：typing-scope 里正在输入时，标了 hideWhileTyping 的元素淡出、不可点；停下后淡回 */
 [data-htype] { transition: opacity var(--dur-med) ease, visibility 0s linear 0s; }
 .typing-scope[data-typing] [data-htype] { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--dur-med) ease, visibility 0s linear var(--dur-med); }
-/* 分组段：收起只露需要注意的那几行；多出的几行在 data-more 时才露（开关只改段上的属性） */
-.gsec[data-collapsed] > .gsec-b > .gsec-rows, .gsec:not([data-collapsed]) > .gsec-b > .gsec-peek, .gsec:not([data-more]) .gsec-x { display: none; }
 /* 中间折叠展开时，尾巴藏起来（结构一直在，开关只改 data-open） */
 [data-fold="middle"][data-open="true"] > .fold-tail { display: none; }
 /* 过程记录：一直画着，收起时藏；开关的箭头展开时转 90°（开关只改属性，不重画消息） */

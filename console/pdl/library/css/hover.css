@@ -4,11 +4,10 @@
    操作卡（工具条、行操作、更多、图钉）：悬停停 --reveal-delay 才出现（指针只是划过、在对话之间点来点去时不闪）；离开后停 --reveal-hold 再淡出，停留期间仍然可以点。
    新画出来的节点已经在指针下面时也一样要等（@starting-style：从收着的样子开始过渡，不会一画出来就是露出的）。
    纯提示（只显示信息）：悬停约 0.5 秒后出现，离开立刻消失——用原生 title。 */
-.stream-message-actions, .lr-acts, .lr-section-acts, .workspace-group-hover, .nav-pin, .md-code-copy {
+.stream-message-actions, .lr-acts, .lr-section-acts, .nav-pin, .md-code-copy {
   pointer-events: auto; visibility: hidden;
   transition: opacity var(--reveal-fade) ease var(--reveal-hold), visibility 0s linear calc(var(--reveal-hold) + var(--reveal-fade)), color var(--dur-fast), background var(--dur-fast);
 }
-.workspace-group-heading:focus-within .workspace-group-hover,
 .stream-message:focus-within .stream-message-actions, .stream-message.tap-on .stream-message-actions,
 .md-code:focus-within > .md-code-copy, .md-code > .md-code-copy[data-copied],
 .nav-pin:focus-visible, .nav-pin[aria-pressed="true"],
@@ -20,7 +19,6 @@
 }
 /* Pure mouse hover reveals stay inside (hover: hover) so touch Safari never intercepts the first tap as hover emulation. */
 @media (hover: hover) {
-  .workspace-group-heading:hover .workspace-group-hover,
   .stream-message:hover .stream-message-actions,
   .md-code:hover > .md-code-copy,
   .nav-row:hover .nav-pin,
@@ -31,7 +29,7 @@
     transition: opacity var(--dur-fast) ease var(--reveal-delay), visibility 0s linear var(--reveal-delay), color var(--dur-fast), background var(--dur-fast);
   }
   @starting-style {
-    .workspace-group-heading:hover .workspace-group-hover, .stream-message:hover .stream-message-actions, .md-code:hover > .md-code-copy, .nav-row:hover .nav-pin, .lr-head:hover > .lr-end > .lr-acts, .lr-head:hover > .lr-aside > .lr-acts { visibility: hidden; opacity: 0; }
+    .stream-message:hover .stream-message-actions, .md-code:hover > .md-code-copy, .nav-row:hover .nav-pin, .lr-head:hover > .lr-end > .lr-acts, .lr-head:hover > .lr-aside > .lr-acts { visibility: hidden; opacity: 0; }
     [data-swap]:hover .swap-d { opacity: 1; }
   }
   .lr-head:hover > .lr-main { transition-delay: var(--reveal-delay); }

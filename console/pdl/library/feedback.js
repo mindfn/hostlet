@@ -70,7 +70,7 @@ Object.assign(LIB_CATALOG, {
   tooltip: { g: 'structure', inline: true, via: ['prop:tip', 'prop:help'], ex: function (s) { return btn(s.more, { act: 'noop', data: ' data-tip="' + h(s.sub) + '"' }) + helpTip(s.sub); } },
   toast: { g: 'alerts', inline: true, via: ['act:toast'], ex: function (s) { return toastHtml(s.toneText.ok, { label: tc('common.undo'), act: 'noop', data: '' }, { cls: 'cat-static' }); },
     tones: function (t, s) { return toastHtml(s.toneText[t], null, { cls: 'cat-static', tone: t }); } },
-  badge: { g: 'alerts', inline: true, via: ['type:threads', 'shell'], ex: function () { return badge(8) + badge(true) + badge(3, { at: true }) + badge(2, { tone: 'warn' }); },
+  badge: { g: 'alerts', inline: true, via: ['shell'], ex: function () { return badge(8) + badge(true) + badge(3, { at: true }) + badge(2, { tone: 'warn' }); },
     tones: function (t) { return badge(3, { tone: t }) + badge(true, { tone: t }); },
     count: function () { return badge(4) + badge(120) + badge(true) + badge(2, { at: true }); } }
 });

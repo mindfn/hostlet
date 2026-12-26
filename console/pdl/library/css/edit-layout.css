@@ -66,7 +66,7 @@
 @keyframes jiggle { 0%, 50%, 100% { rotate: calc(-1 * var(--u-jig, var(--jig))); } 25%, 75% { rotate: var(--u-jig, var(--jig)); } }
 body.edit-layout [data-edit] { animation: jiggle var(--loop) ease-in-out infinite; transform-origin: 50% 50%; }
 /* 编辑布局时元素在抖：抖动会让光标下的行反复进出悬停，悬停露出的操作不做延迟淡出（不然一直在重新开始过渡，页面停不下来） */
-body.edit-layout :is(.stream-message-actions, .lr-acts, .workspace-group-hover, .nav-pin) { transition: none; }
+body.edit-layout :is(.stream-message-actions, .lr-acts, .nav-pin) { transition: none; }
 body.edit-layout [data-edit]:nth-child(3n+1) { animation-delay: calc(var(--beat) * -.13); }
 body.edit-layout [data-edit]:nth-child(3n+2) { animation-delay: calc(var(--beat) * -.31); }
 body.edit-layout .nav-row[data-edit], body.edit-layout .lr-section-label[data-edit], body.edit-layout .composer-wrap[data-edit], body.edit-layout .lr[data-edit] { --u-jig: var(--jig-row); }
