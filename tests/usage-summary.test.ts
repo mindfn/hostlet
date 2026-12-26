@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import type { Usage } from '../src/core/types.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
 
@@ -152,40 +149,6 @@ test('usage groups ended attempts by the host calendar, includes missing fields 
   });
   assert.equal(badSubtree.isError, true);
   assert.match(badSubtree.text, /scopeTopicId/);
-
-  const before = await read();
-  const catalog = join(t.home, 'verified-clients.json');
-  const exact = { turnId: 'bill-4', topicId: first.id, memberId: ann.id, sessionId: 'old-session', adapter: 'claude' };
-  writeFileSync(catalog, JSON.stringify({ recoverable: [
-    exact, exact,
-    { ...exact, turnId: 'bill-5' },
-    { ...exact, turnId: 'bill-3', sessionId: 'client-session' },
-    { ...exact, turnId: 'bill-6', topicId: second.id, sessionId: 'client-session' },
-    { ...exact, turnId: 'bill-6', topicId: second.id, sessionId: 'client-session', adapter: 'plain' },
-  ] }));
-  const script = fileURLToPath(new URL('../scripts/import-turn-clients.mjs', import.meta.url));
-  const runImport = (...args: string[]) =>
-    JSON.parse(execFileSync(process.execPath, [script, join(t.home, 'hostlet.db'), catalog, ...args], { encoding: 'utf8' }));
-  const preview = runImport();
-  assert.deepEqual([preview.eligible, preview.written, preview.alreadyRecorded], [1, 0, 0]);
-  assert.deepEqual(preview.skipped, [{ turnId: 'bill-5', reason: 'identity mismatch' }]);
-  assert.deepEqual(preview.conflicts, [
-    { turnId: 'bill-6', source: 'catalog' },
-    { turnId: 'bill-3', source: 'recorded', existing: 'echo', proposed: 'claude' },
-  ]);
-  assert.deepEqual(await read(), before);
-  assert.equal(runImport('--apply').written, 1);
-  const after = await read();
-  assert.deepEqual(after.total, before.total);
-  assert.equal(after.unrecordedClient.turns, before.unrecordedClient.turns - 1);
-  assert.deepEqual(after.groups.filter(({ id }: { id: string }) => id === 'claude').map(({ inputTokens }: { inputTokens: number }) => inputTokens), [500]);
-  const repeated = runImport('--apply');
-  assert.deepEqual([repeated.eligible, repeated.written, repeated.alreadyRecorded], [0, 0, 1]);
-  writeFileSync(catalog, JSON.stringify({ recoverable: [{ ...exact, adapter: 'plain' }] }));
-  const conflict = runImport('--apply');
-  assert.equal(conflict.written, 0);
-  assert.deepEqual(conflict.conflicts, [{ turnId: exact.turnId, source: 'recorded', existing: 'claude', proposed: 'plain' }]);
-  assert.deepEqual(await read(), after);
 
   t.members.remove(bob.id);
   const removed = await read('&groupBy=member&memberId=' + bob.id);

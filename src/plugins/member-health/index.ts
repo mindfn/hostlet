@@ -113,7 +113,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
       ctx.effect(i18n.register(id, packs));
       const text = (key: keyof typeof packs.zh, params?: Record<string, string | number>) => i18n.render(msg(key, params));
       const stale = () => new HttpError(409, text('stale'));
-      const file = home.path('plugins', id, 'pending.json');
+      const file = home.path('data', id, 'pending.json');
       const saved = home.checkOnly ? [] : readJson<PendingRef[]>(file, []);
       const pending = new Map<string, PendingRef>(saved.map((ref) => [ref.replyId, ref]));
       const assigning = new Set<string>();

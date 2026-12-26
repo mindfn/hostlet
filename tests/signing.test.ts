@@ -572,7 +572,7 @@ test('expiry is enforced on answer, reuse and restart, and owner messages never 
   // 1. The owner quiet baseline lives in memory only: a fresh start creates no state file, and owner messages never write one.
   const baseHome = testDirectory('hostlet-sign-base-');
   const firstBoot = await testHost(baseHome);
-  const statePath = join(baseHome, 'plugins', 'host-api', 'signing.json');
+  const statePath = join(baseHome, 'data', 'host-api', 'signing.json');
   const baseTopic = firstBoot.topics.create({ title: 'quiet' });
   firstBoot.say(baseTopic.id, 'owner is here');
   assert.equal(existsSync(statePath), false, 'owner activity does not persist a signing state file');

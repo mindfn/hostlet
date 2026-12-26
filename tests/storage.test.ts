@@ -245,6 +245,7 @@ test('inventory separates the configured topics root and groups host data into c
   mkdirSync(join(home, 'plugins', 'fixture'));
   writeFileSync(join(home, 'backups', 'saved'), 'backup');
   writeFileSync(join(home, 'plugins', 'fixture', 'data'), 'plugin data');
+  writeFileSync(join(home, 'data.db'), 'old');
   // A volume rotated an hour ago is far inside the 30-day retention, yet the owner may clean it by hand.
   const rotated = join(home, 'logs', `host.log.${Date.now() - 3_600_000}.0123456789ab`);
   writeFileSync(rotated, 'old log lines');
@@ -271,7 +272,8 @@ test('inventory separates the configured topics root and groups host data into c
   assert.equal(byArea.get('plugins/fixture')?.bytes, 11);
   assert.ok(byArea.get('hostlet.db')!.bytes > 0);
   // "Other" is shown in parts: account directories, plugin data, databases, and what is left.
-  assert.ok(categories.plugins.bytes >= 11 && categories.database.bytes === byArea.get('hostlet.db')!.bytes + (byArea.get('data.db')?.bytes ?? 0));
+  assert.ok(categories.plugins.bytes >= 11 && categories.database.bytes === byArea.get('hostlet.db')!.bytes + 3);
+  assert.equal(categories.database.legacy, 3, 'a data.db of an old version is told apart');
   const parts = [categories.other, categories.accounts, categories.plugins, categories.database, categories.cache, categories.backups];
   assert.equal(parts.reduce((sum, part) => sum + part.bytes, 0), report.areas.reduce((sum, area) => sum + area.bytes, 0));
   assert.equal(report.usage.bytes, parts.reduce((sum, part) => sum + part.bytes, 0) + categories.topics.bytes);
@@ -1101,7 +1103,7 @@ test('global topic-root whitelist protects exact names and simple * globs, rejec
   assert.deepEqual(saved.entries, ['.venv-*', '*.local', 'foo..bar']);
   assert.deepEqual(saved.system, initialWl.system);
   assert.deepEqual((await getWhitelist()).entries, ['.venv-*', '*.local', 'foo..bar']);
-  const pluginSettings = () => JSON.parse(readFileSync(join(t.home, 'plugins', 'storage', 'settings.json'), 'utf8')) as Record<string, unknown>;
+  const pluginSettings = () => JSON.parse(readFileSync(join(t.home, 'data', 'storage', 'settings.json'), 'utf8')) as Record<string, unknown>;
   assert.deepEqual(pluginSettings().topicWhitelist, ['.venv-*', '*.local', 'foo..bar']);
   // Adding a system record name to custom whitelist does not drop or hijack its system attribution.
   const overlapRes = await put(['.venv-*', '*.local', 'foo..bar', 'plans.json']);

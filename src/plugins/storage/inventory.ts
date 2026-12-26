@@ -203,6 +203,7 @@ export async function cleanBackups(
   return cancelled ? { removed, files, bytes, failed, cancelled: true } : { removed, files, bytes, failed };
 }
 
+/** hostlet.db is the one in use. An old version left data.db behind, which is shown as such and never offered for cleanup. */
 const DATABASES: Record<string, string> = Object.fromEntries(['hostlet.db', 'data.db'].flatMap((db) => ['', '-wal', '-shm'].map((tail) => [db + tail, db])));
 
 async function scanGlobalAreas(home: Home, signal?: AbortSignal) {
@@ -295,7 +296,7 @@ export function assembleStorageCategories(
     backups: { ...sum((path) => path === 'backups'), items: [...backups] },
     accounts: { ...sum((path) => path === 'secrets/accounts'), reclaimable: offered(), sessions: offered('sessions') },
     plugins: sum(isPlugins),
-    database: sum(isDatabase),
+    database: { ...sum(isDatabase), legacy: sum((path) => path === 'data.db').bytes },
     other: sum((path) => path !== 'backups' && path !== 'secrets/accounts' && !cacheKinds.includes(path) && !isPlugins(path) && !isDatabase(path)),
   };
 }

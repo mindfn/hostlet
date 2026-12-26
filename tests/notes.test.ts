@@ -166,7 +166,7 @@ test('notes keeps working while memory plugin is disabled and memory reconciles 
   assert.equal((await memory.search('live_event_marker_v3')).total, 0);
 });
 
-test('runtime does not read legacy plugins/memory/notes.jsonl and reads home-root notes with archived history', async (t) => {
+test('global notes of the memory plugin of old are moved to the root, history and all, and read and indexed there', async (t) => {
   const home = testDirectory('notes-home-root-');
   const legacyDir = join(home, 'plugins', 'memory');
   mkdirSync(legacyDir, { recursive: true });
@@ -175,19 +175,9 @@ test('runtime does not read legacy plugins/memory/notes.jsonl and reads home-roo
   writeFileSync(join(legacyDir, 'notes.archive-1000-a.jsonl'), v1, 'utf8');
   writeFileSync(join(legacyDir, 'notes.jsonl'), v2, 'utf8');
 
-  // The runtime has no fallback to the legacy plugins/memory/notes.jsonl.
-  const before = await testHost(home);
-  try {
-    assert.equal(before.host.runtime.get('notes').get('note_legacy1'), undefined);
-    assert.deepEqual(before.host.runtime.get('notes').list({ scope: 'all' }), []);
-  } finally {
-    await before.host.stop();
-  }
-
-  // Global notes and their archives at <home>/ are read with history and indexed by memory.
-  writeFileSync(join(home, 'notes.archive-1000-a.jsonl'), v1, 'utf8');
-  writeFileSync(join(home, 'notes.jsonl'), v2, 'utf8');
   const after = await testHost(home);
+  assert.equal(existsSync(join(legacyDir, 'notes.jsonl')), false);
+  assert.equal(readFileSync(join(home, 'notes.archive-1000-a.jsonl'), 'utf8'), v1);
   t.after(() => after.close());
   const read = after.host.runtime.get('notes').read('note_legacy1', { history: true });
   assert.equal(read?.text, 'home root global note');

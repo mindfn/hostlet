@@ -117,7 +117,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       const timeoutMs = Math.trunc(1000 * Math.min(60, Math.max(1, Number(settings.probeTimeoutSeconds) || 1)));
       const maxRetries = Math.max(0, Math.floor(Number(settings.maxAutoRetries) || 0));
       const maxWaitMs = optionsMaxWaitMs ?? Math.max(0, Math.floor(Number(settings.maxWaitMinutes) || 0)) * 60_000;
-      const file = home.path('plugins', id, 'pending.json');
+      const file = home.path('data', id, 'pending.json');
       const empty: SavedRecovery = { outage: false, lastProbeAt: null, items: [], retryCounts: {} };
       const saved = home.checkOnly ? empty : readJson(file, empty);
       const pending = new Map(saved.items.map((item) => [item.replyId, item]));

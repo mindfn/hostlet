@@ -1,16 +1,12 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { rm } from 'node:fs/promises';
-import { DatabaseSync } from 'node:sqlite';
 import { SessionGoneError } from '../src/core/types.ts';
 import type { Adapter, InstanceEvent } from '../src/core/types.ts';
 import type { ContextBlock } from '../src/core/topics.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { fitOpening, openingText } from '../src/plugins/prompt/opening.ts';
-import { registerMessageSearchText } from '../src/core/message-search.ts';
-import { dropAutoHandoff, memberNotes } from '../scripts/drop-auto-handoff.ts';
 import { Phase } from '../src/sdk/hooks.ts';
 import { mention, runSessionMcp, testHost, until } from './helpers.ts';
 
@@ -433,55 +429,6 @@ test('topic_about renders only the topic section of the shared context', async (
   assert.ok(!rendered.includes('PICKUP_ONLY') && !rendered.includes('RESUME_ONLY'));
 });
 
-test('the offline script strips automatic handoff parts and withdraws undelivered seal requests', async () => {
-  assert.equal(memberNotes('[宿主自动结构化交接]\n- 原因'), '');
-  assert.equal(memberNotes('手写\n\n---\n\n[宿主自动结构化交接]\n- 原因'), '手写');
-  assert.equal(memberNotes('只有手写'), '只有手写');
-
-  const t = await testHost();
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: '旧数据' });
-  t.a2a.hold(true);
-  const notice = t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, content: 'Ann 已记录本主题的进度并封存客户端会话。' });
-  const request = t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id], visibility: [ann.id], content: '当前客户端会话即将封存。' }).message;
-  assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some((u) => u.messageId === request.id));
-  mkdirSync(join(topic.dir, 'handoff'), { recursive: true });
-  writeFileSync(join(topic.dir, 'handoff', 'ann.md'), '手写\n\n---\n\n[宿主自动结构化交接]\n- 原因\n');
-  writeFileSync(join(topic.dir, 'handoff', 'bob.md'), '[宿主自动结构化交接]\n- 原因\n');
-  const home = t.home;
-  const topicsDir = join(topic.dir, '..');
-  await t.close(true);
-  after(() => rm(home, { recursive: true, force: true }));
-
-  const preview = dropAutoHandoff(home, topicsDir);
-  assert.deepEqual(preview, { requests: [request.id], stripped: 1, removed: 1 });
-  assert.ok(existsSync(join(topic.dir, 'handoff', 'bob.md')), 'a preview changes nothing');
-  const applied = dropAutoHandoff(home, topicsDir, { apply: true });
-  assert.deepEqual(applied.requests, [request.id]);
-  assert.equal(readFileSync(join(topic.dir, 'handoff', 'ann.md'), 'utf8'), '手写\n');
-  assert.equal(existsSync(join(topic.dir, 'handoff', 'bob.md')), false);
-  const db = new DatabaseSync(join(home, 'hostlet.db'), { readOnly: true });
-  assert.deepEqual({ ...db.prepare('SELECT deleted_by FROM messages WHERE id = ?').get(request.id) }, { deleted_by: 'handoff' });
-  assert.deepEqual({ ...db.prepare('SELECT deleted_by FROM messages WHERE id = ?').get(notice.id) }, { deleted_by: null }, 'historical notices without addressees are untouched');
-  assert.equal(db.prepare('SELECT 1 FROM a2a_addressed WHERE message_id = ? AND read_at IS NULL').get(request.id), undefined);
-  db.close();
-  assert.ok(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').includes(`"op":"delete","id":"${request.id}"`));
-  assert.deepEqual(dropAutoHandoff(home, topicsDir), { requests: [], stripped: 0, removed: 0 }, 'a second run finds nothing');
-
-  // Reopen the host on the cleaned home: the withdrawn seal request must not fire; only the next real delivery opens a session.
-  const reopened = await testHost(home);
-  try {
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(reopened.a2a.turns(topic.id).length, 0, 'withdrawn seal request does not run after restart');
-    assert.equal(reopened.instances.session(topic.id, ann.id), undefined);
-    reopened.say(topic.id, `${mention('ann')} 重启后首轮真实投递`);
-    await until(() => !reopened.a2a.live(topic.id).length && reopened.a2a.turns(topic.id).length === 1, 'first real delivery opens a session');
-    assert.ok(reopened.instances.session(topic.id, ann.id));
-  } finally {
-    await reopened.close(true);
-  }
-});
-
 test('opening in another floor omits earlier floor replies and hides scoped background jobs from public turns', async (tCtx) => {
   const t = await testHost();
   tCtx.after(() => t.close());
@@ -533,48 +480,6 @@ test('the default opening budget holds with many ordinary assigned plans', async
   assert.ok(body.includes('我名下的规划：\n- 待验 1 '), 'keeps leading assigned plans as pick-up clues');
   assert.match(body, /（另有 \d+ 项，用 plan_list\(topic: "top_[a-z0-9]+"\) 查看）/);
   assert.ok(body.includes(`主题目录：${topic.dir}`), 'preserves topic locator');
-});
-
-test('an interrupted offline withdrawal heals both channel.jsonl and SQLite on retry', async (tCtx) => {
-  const t = await testHost();
-  tCtx.after(() => rm(t.home, { recursive: true, force: true }));
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: '迁移续跑' });
-  t.a2a.hold(true);
-  const req1 = t.a2a.send({
-    topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
-    visibility: [ann.id], content: '当前客户端会话即将封存。',
-  }).message;
-  const req2 = t.a2a.send({
-    topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
-    visibility: [ann.id], content: '当前客户端会话即将封存。',
-  }).message;
-  await t.close(true);
-  const topicsDir = join(topic.dir, '..');
-  const channel = join(topic.dir, 'channel.jsonl');
-
-  // Simulate req2 already marked deleted in SQLite by an earlier interrupted run without a channel tombstone.
-  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
-  registerMessageSearchText(db);
-  db.prepare('UPDATE a2a_addressed SET read_at = ? WHERE message_id = ?').run(Date.now(), req2.id);
-  db.prepare('UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?').run(Date.now(), 'handoff', req2.id);
-  db.close();
-
-  renameSync(channel, channel + '.fixture');
-  mkdirSync(channel);
-  try {
-    assert.throws(() => dropAutoHandoff(t.home, topicsDir, { apply: true }), { code: 'EISDIR' });
-  } finally {
-    rmdirSync(channel);
-    renameSync(channel + '.fixture', channel);
-  }
-
-  const applied = dropAutoHandoff(t.home, topicsDir, { apply: true });
-  assert.deepEqual(new Set(applied.requests), new Set([req1.id, req2.id]));
-  const events = readFileSync(channel, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
-  assert.equal(events.filter((e) => e.op === 'delete' && e.id === req1.id).length, 1);
-  assert.equal(events.filter((e) => e.op === 'delete' && e.id === req2.id).length, 1);
-  assert.deepEqual(dropAutoHandoff(t.home, topicsDir), { requests: [], stripped: 0, removed: 0 }, 'clean after retry');
 });
 
 test('a background job from a discarded scoped turn stays hidden, and a vanished origin omits the command', async (tCtx) => {
@@ -667,59 +572,6 @@ test('a single overlong keep line or waiting reason stays within budget while pr
   const opening = turnInput.slice(start, end);
   assert.ok(opening.includes(plan.id) && opening.includes('在等 Bob'), 'keeps plan id and waiting target');
   assert.ok([...opening].length <= 6000, `one plan produced ${[...opening].length} chars against 6000 budget`);
-});
-
-test('offline withdrawal refuses missing channel logs, repairs truncated appends, and holds across SQLite index rebuild', async (tCtx) => {
-  const t = await testHost();
-  tCtx.after(() => rm(t.home, { recursive: true, force: true }));
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: '权威日志与重建' });
-  t.a2a.hold(true);
-  const notice = t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, content: 'Ann 已记录本主题的进度并封存客户端会话。' });
-  const request = t.a2a.send({
-    topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
-    visibility: [ann.id], content: '当前客户端会话即将封存。',
-  }).message;
-  await t.close(true);
-
-  const topicsDir = join(topic.dir, '..');
-  const channel = join(topic.dir, 'channel.jsonl');
-
-  // 1. Missing channel.jsonl must throw and leave SQLite untouched.
-  renameSync(channel, `${channel}.missing`);
-  try {
-    assert.throws(() => dropAutoHandoff(t.home, topicsDir, { apply: true }), { code: 'ENOENT' });
-  } finally {
-    renameSync(`${channel}.missing`, channel);
-  }
-  const dbBefore = new DatabaseSync(join(t.home, 'hostlet.db'), { readOnly: true });
-  try {
-    assert.equal(dbBefore.prepare('SELECT deleted_at FROM messages WHERE id = ?').get(request.id)?.deleted_at, null);
-  } finally {
-    dbBefore.close();
-  }
-
-  // 2. Truncated partial tombstone at EOF is healed cleanly into valid JSONL on retry.
-  const partial = JSON.stringify({ op: 'delete', id: request.id, by: 'handoff', at: Date.now() }).slice(0, -5);
-  appendFileSync(channel, partial);
-  const applied = dropAutoHandoff(t.home, topicsDir, { apply: true });
-  assert.deepEqual(applied.requests, [request.id]);
-  const events = readFileSync(channel, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
-  assert.equal(events.filter((event) => event.op === 'delete' && event.id === request.id).length, 1);
-  assert.deepEqual(dropAutoHandoff(t.home, topicsDir, { apply: true }).requests, []);
-
-  // 3. Rebuilding hostlet.db from channel.jsonl keeps the withdrawn request deleted and preserves the historical notice.
-  for (const suffix of ['', '-wal', '-shm']) rmSync(join(t.home, `hostlet.db${suffix}`), { force: true });
-  const rebuilt = await testHost(t.home);
-  try {
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(rebuilt.messages.get(request.id), undefined, 'withdrawn seal request stays deleted after index rebuild');
-    assert.ok(rebuilt.messages.get(notice.id), 'historical public notice survives index rebuild');
-    assert.equal(rebuilt.a2a.turns(topic.id).length, 0, 'withdrawn seal request does not trigger after index rebuild');
-    assert.equal(rebuilt.a2a.pending({ topicId: topic.id, memberId: ann.id }).length, 0);
-  } finally {
-    await rebuilt.close(true);
-  }
 });
 
 test('many child topics trim into the default budget, and a tight budget keeps the plan id and waiting target', async (tCtx) => {

@@ -313,7 +313,7 @@ test('mcp.call strictly validates JSON-RPC/MCP responses, reads open SSE streams
   assert.equal(failTask.status, 200);
   const failRun = await api(t, 'POST', `/api/schedule/tasks/${failTask.body.id}/run`, {});
   assert.equal(failRun.status, 400);
-  const runsLog = readFileSync(join(t.home, 'plugins', 'schedule', 'runs.jsonl'), 'utf8');
+  const runsLog = readFileSync(join(t.home, 'data', 'schedule', 'runs.jsonl'), 'utf8');
   assert.doesNotMatch(runsLog, new RegExp(httpSecret));
   assert.match(runsLog, /\[REDACTED\]/);
 
@@ -435,7 +435,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     approved: 'owner',
     grant: prepared.grant?.key ?? prepared.binding ?? null,
   }) as { id: string };
-  assert.doesNotMatch(readFileSync(join(t.home, 'plugins', 'schedule', 'tasks.json'), 'utf8'), new RegExp(stdioSecret));
+  assert.doesNotMatch(readFileSync(join(t.home, 'data', 'schedule', 'tasks.json'), 'utf8'), new RegExp(stdioSecret));
 
   const ran = await api(t, 'POST', `/api/schedule/tasks/${task.id}/run`);
   assert.equal(ran.status, 200, JSON.stringify(ran.body));

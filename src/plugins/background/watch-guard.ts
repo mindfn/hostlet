@@ -36,7 +36,7 @@ const PLUGIN_PACKAGE_META_FILES = new Set([
   'builtin.json',
 ]);
 
-/** Runtime state file extensions under `~/.hostlet/plugins/<id>/` that must not be polled by `watch`. */
+/** Runtime state file extensions under `~/.hostlet/data/<id>/` and beside a plugin's code that must not be polled by `watch`. */
 const PLUGIN_STATE_EXT = /\.(?:json|jsonl|db|db-wal|db-shm|sqlite|sqlite3)$/i;
 
 /** Only block polling internal cross-topic/plan/job endpoints on this host; allow ops/status/plugins/memory probes. */
@@ -226,11 +226,11 @@ function matchHostPluginState(trimmed: string, hasCd: boolean, homeRootPrefixes:
     const dotHostlet = /(?:^|\/)\.hostlet\/(.+)$/i.exec(trimmed);
     if (dotHostlet) hostRelative = dotHostlet[1];
     else if (!hasCd) {
-      const upToHome = /^(?:\.\.\/){2}(plugins\/[^/]+\/.+)$/i.exec(trimmed);
+      const upToHome = /^(?:\.\.\/){2}((?:data|plugins)\/[^/]+\/.+)$/i.exec(trimmed);
       if (upToHome) hostRelative = upToHome[1];
     }
   }
-  if (!hostRelative || !/^plugins\/[^/]+\/.+$/i.test(hostRelative)) return undefined;
+  if (!hostRelative || !/^(?:data|plugins)\/[^/]+\/.+$/i.test(hostRelative)) return undefined;
   const leaf = hostRelative.slice(hostRelative.lastIndexOf('/') + 1).toLowerCase();
   if (!PLUGIN_STATE_EXT.test(leaf) || PLUGIN_PACKAGE_META_FILES.has(leaf)) return undefined;
   return hostRelative;
@@ -286,7 +286,7 @@ function matchInternalStatePath(
 
 /**
  * Reject `job_start(watch: true)` commands that poll declared Hostlet internal state files, host plugin state under
- * `~/.hostlet/plugins/`, or internal plans/jobs/topics APIs on this host, judged strictly on written paths without guessing `cwd` across `cd`.
+ * `~/.hostlet/data/` or `~/.hostlet/plugins/`, or internal plans/jobs/topics APIs on this host, judged strictly on written paths without guessing `cwd` across `cd`.
  */
 export function assertExternalWatchCommand(command: string, ctx: WatchGuardContext): void {
   const homeRootPrefixSet = new Set<string>();

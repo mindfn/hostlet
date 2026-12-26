@@ -86,7 +86,7 @@ export function mcpPlugin(home: Home): Plugin {
         ctx.runtime.emit('topic.capsChanged', {});
       };
       const secretsFile = home.path('secrets', 'mcp.json');
-      const doc = (topic?: Topic, filename = 'mcp.json') => topic ? join(topic.dir, filename) : home.path('plugins', 'mcp', filename);
+      const doc = (topic?: Topic, filename = 'mcp.json') => topic ? join(topic.dir, filename) : home.path('data', 'mcp', filename);
       const list = (topic?: Topic) => readJson<Saved[]>(doc(topic), []);
       const writeDoc = (topic: Topic | undefined, name: string, value: unknown) => {
         const path = doc(topic, name);

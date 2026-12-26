@@ -127,7 +127,7 @@ test('the signal workbench reads by topic scope and anchors annotations to the s
   const removed = t.topics.create({ title: 'Removed' });
   const home = t.topics.all().find(({ plugin }) => plugin === 'signals')!;
   assert.equal(t.topics.get(home.id)?.plugin, 'signals');
-  assert.equal(existsSync(join(t.home, 'plugins/signals/topic.json')), false);
+  assert.equal(existsSync(join(t.home, 'data/signals/topic.json')), false);
   assert.equal(t.config.project('plugin:signals').groups[0]?.fields.some((field) => field.key === 'inboxTopic') ?? false, false);
   const { invoke } = t.host.runtime.get('entry');
   for (const owner of [root, topic, archived, removed]) {

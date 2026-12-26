@@ -68,7 +68,7 @@ export default function keysPlugin(home: Home): Plugin {
       const members = ctx.get('members');
       const instances = ctx.get('instances');
       const push = ctx.get('push');
-      const listFile = home.path('plugins', 'keys', 'keys.json');
+      const listFile = home.path('data', 'keys', 'keys.json');
       const secretsFile = home.path('secrets', 'keys.json');
       const list = () => readJson<(Listed | Account)[]>(listFile, []);
       const writeList = (rows: (Listed | Account)[]) => {
@@ -115,7 +115,7 @@ export default function keysPlugin(home: Home): Plugin {
         forgetStatus(id);
         if (rest.length !== all.length) ctx.runtime.emit('key.changed', { id });
       }
-      const tiersFile = home.path('plugins', 'keys', 'account-tiers.json');
+      const tiersFile = home.path('data', 'keys', 'account-tiers.json');
       const readTiers = () => readJson<Record<string, string>>(tiersFile, {});
       const writeTiers = (tiers: Record<string, string>) => {
         writeJson(tiersFile, tiers);

@@ -3,7 +3,6 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, 
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { migrateHome } from '../scripts/split-traces.ts';
 import type { TurnRecord } from '../src/core/a2a.ts';
 import { appendTurnTrace, readTurnTrace, startTurnTrace, traceFileName, traceFilePath, writeTurnTrace } from '../src/core/turn-traces.ts';
 import type { Message, Part } from '../src/core/types.ts';
@@ -60,84 +59,6 @@ test('execution traces live under topic traces/, stay out of channel.jsonl and S
   assert.equal(detailMissing.content, 'Final answer');
   assert.equal(detailMissing.steps, undefined, 'missing trace still clears steps on detail read so UI does not spin forever');
   assert.deepEqual(detailMissing.parts, [{ type: 'text', text: 'Final answer' }]);
-});
-
-test('offline migration script splits legacy channel.jsonl and a2a_turns.trace idempotently and rebuilds cleanly', async (ctx) => {
-  const t = await testHost();
-  let reopened: Awaited<ReturnType<typeof testHost>> | undefined;
-  ctx.after(async () => {
-    await reopened?.close();
-    await t.close();
-  });
-
-  const topic = t.topics.create({ title: 'Legacy migration' });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  t.say(topic.id, `${mention('ann')} run\n!tool\n!say Migrated answer`);
-  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'turn to complete');
-  const [turn] = t.a2a.turns(topic.id);
-  const reply = t.messages.get(turn!.replyId)!;
-  const fullParts: Part[] = [
-    { type: 'thinking', text: 'Deep reasoning '.repeat(200) },
-    { type: 'tool', id: 'legacy-t1', name: 'shell', status: 'done', input: 'ls -la', output: 'X'.repeat(4000) },
-    { type: 'text', text: 'Migrated answer' },
-  ];
-  await t.close(true);
-
-  // Rewrite topic channel.jsonl and SQLite into the legacy pre-decoupling format.
-  const traceFile = traceFilePath(topic.dir, turn!.id)!;
-  if (existsSync(traceFile)) unlinkSync(traceFile);
-  const channelPath = join(topic.dir, 'channel.jsonl');
-  const legacyLines = readFileSync(channelPath, 'utf8').trimEnd().split('\n').map((raw) => {
-    const line = JSON.parse(raw) as Partial<Message>;
-    if (line.id === reply.id) {
-      const { steps: _s, ...withoutSteps } = line;
-      return JSON.stringify({ ...withoutSteps, parts: fullParts });
-    }
-    return raw;
-  });
-  writeFileSync(channelPath, `${legacyLines.join('\n')}\n`);
-
-  const legacyDb = new DatabaseSync(join(t.home, 'hostlet.db'));
-  legacyDb.prepare('UPDATE a2a_turns SET trace = ? WHERE id = ?')
-    .run(JSON.stringify({ parts: fullParts, read: turn!.trace!.read }), turn!.id);
-  legacyDb.close();
-
-  const dry = await migrateHome({ home: t.home, dryRun: true });
-  assert.equal(dry.turnsMigrated, 1);
-  assert.equal(dry.traceFilesWritten, 1);
-  assert.equal(dry.linesRewritten, 1);
-  assert.ok(dry.channelBytesAfter < dry.channelBytesBefore / 2);
-  assert.equal(existsSync(traceFile), false, 'dry-run makes no disk changes');
-
-  const applied = await migrateHome({ home: t.home, dryRun: false });
-  assert.equal(applied.turnsMigrated, 1);
-  assert.equal(applied.traceFilesWritten, 1);
-  assert.equal(applied.linesRewritten, 1);
-  assert.ok(existsSync(traceFile), 'trace file is extracted to traces/<turnId>.jsonl');
-  assert.ok(!readFileSync(channelPath, 'utf8').includes('"type":"tool"'));
-  assert.ok(!readFileSync(channelPath, 'utf8').includes('"type":"thinking"'));
-
-  // Second run is a no-op (idempotent).
-  const again = await migrateHome({ home: t.home, dryRun: false });
-  assert.equal(again.turnsMigrated, 0);
-  assert.equal(again.linesRewritten, 0);
-
-  // Restarting host rebuilds messages table cleanly via streaming reader and serves full details on demand.
-  reopened = await testHost(t.home);
-  const restored = reopened.messages.get(reply.id)!;
-  assert.equal(restored.content, 'Migrated answer');
-  assert.deepEqual(restored.parts, [{ type: 'text', text: 'Migrated answer' }]);
-  assert.deepEqual(restored.steps, { count: 2, tools: 1, failed: 0 });
-
-  const detail = await json<Message>(reopened, `/api/topics/${topic.id}/messages/${reply.id}`);
-  assert.equal(detail.steps, undefined);
-  assert.deepEqual(detail.parts, fullParts);
-
-  const turns = await json<TurnRecord[]>(reopened, `/api/topics/${topic.id}/turns?detail=true`);
-  assert.deepEqual(turns[0]?.trace?.parts, fullParts);
-
-  const summaries = await json<Record<string, unknown>[]>(reopened, `/api/topics/${topic.id}/turns?summary=true`);
-  assert.deepEqual(summaries[0]?.preview, { content: 'Migrated answer', steps: { count: 2, tools: 1, failed: 0 } });
 });
 
 test('messages.detail keeps latest card revision when hydrating a message with attached turn steps', async (ctx) => {
@@ -304,49 +225,6 @@ test('messages.detail preserves authoritative dialogue parts in order when any r
   assert.deepEqual(detailThree.parts, [first, toolOne, second, toolThree, third]);
 });
 
-test('offline migration preflight rejects in-progress replies or running turns before modifying any file or SQLite row', async () => {
-  for (const mode of ['processing-reply', 'running-turn'] as const) {
-    const home = testDirectory(`trace-preflight-${mode}-`);
-    const topicId = 'top_preflight';
-    const topicDir = join(home, 'topics', topicId);
-    mkdirSync(topicDir, { recursive: true });
-    const payload: Part[] = [{ type: 'text', text: 'Legacy reply' }, { type: 'tool', id: 't1', name: 'shell', status: 'done', output: 'ok' }];
-    const channelPath = join(topicDir, 'channel.jsonl');
-    const legacyChannel = `${JSON.stringify({ id: 'msg_legacy', topicId, seq: 1, from: { kind: 'member', id: 'fixture' }, parts: payload })}\n`;
-    writeFileSync(channelPath, legacyChannel);
-
-    const dbPath = join(home, 'hostlet.db');
-    const legacyTrace = JSON.stringify({ parts: payload, read: [] });
-    const db = new DatabaseSync(dbPath);
-    db.exec(`
-      CREATE TABLE a2a_turns (id TEXT PRIMARY KEY, topic_id TEXT, status TEXT, trace TEXT);
-      CREATE TABLE messages (id TEXT PRIMARY KEY, status TEXT, deleted_at INTEGER);
-    `);
-    if (mode === 'processing-reply') {
-      db.prepare("INSERT INTO messages (id, status) VALUES ('msg_open', 'processing')").run();
-      db.prepare("INSERT INTO a2a_turns VALUES (?, ?, 'completed', ?)").run('turn_legacy', topicId, legacyTrace);
-    } else {
-      db.prepare("INSERT INTO a2a_turns VALUES (?, ?, 'running', ?)").run('turn_legacy', topicId, legacyTrace);
-    }
-    db.close();
-
-    await assert.rejects(
-      migrateHome({ home, dryRun: false }),
-      mode === 'processing-reply' ? /1 in-progress replies/ : /1 running turns/,
-    );
-
-    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
-    assert.equal(readFileSync(channelPath, 'utf8'), legacyChannel, `${mode}: channel.jsonl stays untouched`);
-    assert.equal(
-      (verifyDb.prepare('SELECT trace FROM a2a_turns WHERE id = ?').get('turn_legacy') as { trace: string }).trace,
-      legacyTrace,
-      `${mode}: a2a_turns.trace stays untouched`,
-    );
-    assert.equal(existsSync(join(topicDir, 'traces', 'turn_legacy.jsonl')), false, `${mode}: no trace file written`);
-    verifyDb.close();
-  }
-});
-
 test('messages.detail finds on-disk traces via message.turnId after rebuilding SQLite from topic folders', async (ctx) => {
   const source = await testHost();
   let rebuilt: Awaited<ReturnType<typeof testHost>> | undefined;
@@ -426,98 +304,6 @@ test('messages.detail places a tool-only retry after earlier dialogue using pers
   assert.deepEqual(detail.parts, [first, retryTool]);
 });
 
-test('offline migration recovers channel-only tool payloads when a2a_turns is empty and refuses unrecoverable entries before writing', async (ctx) => {
-  // 1. Channel-only legacy message WITH turnId: recovered to traces/<turnId>.jsonl and readable after rebuild.
-  const seed = await testHost();
-  const topic = seed.topics.create({ title: 'Channel only' });
-  const topicId = topic.id;
-  await seed.close(true);
-
-  const home = testDirectory('trace-channel-fallback-');
-  mkdirSync(join(home, 'topics'));
-  const topicDir = join(home, 'topics', topicId);
-  cpSync(topic.dir, topicDir, { recursive: true });
-  const toolPart: Part = { type: 'tool', id: 't_chan', name: 'shell', status: 'done', input: 'pwd', output: '/tmp' };
-  const textPart: Part = { type: 'text', text: 'Channel answer' };
-  const legacyMessage = {
-    id: 'msg_channel_only', topicId, seq: 1,
-    from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-    content: 'Channel answer', parts: [toolPart, textPart], status: 'completed',
-    turnId: 'turn_channel_only', retryOf: null, note: null, read: [], createdAt: 100,
-  };
-  writeFileSync(join(topicDir, 'channel.jsonl'), `${JSON.stringify(legacyMessage)}\n`);
-  const db = new DatabaseSync(join(home, 'hostlet.db'));
-  db.exec('PRAGMA user_version = 1;');
-  db.close();
-
-  const migrated = await migrateHome({ home, dryRun: false });
-  assert.equal(migrated.traceFilesWritten, 1);
-  assert.equal(migrated.linesRewritten, 1);
-  assert.ok(existsSync(join(topicDir, 'traces', 'turn_channel_only.jsonl')));
-  assert.ok(!readFileSync(join(topicDir, 'channel.jsonl'), 'utf8').includes('"type":"tool"'));
-
-  const reopened = await testHost(home);
-  ctx.after(() => reopened.close());
-  const detail = await json<Message>(reopened, `/api/topics/${topicId}/messages/msg_channel_only`);
-  assert.deepEqual(detail.parts, [toolPart, textPart]);
-
-  // 2. Channel-only legacy message WITHOUT turnId: rejected during preflight before touching any file.
-  const badHome = testDirectory('trace-unrecoverable-');
-  const badTopicDir = join(badHome, 'topics', 'top_bad');
-  mkdirSync(badTopicDir, { recursive: true });
-  const badLine = `${JSON.stringify({ ...legacyMessage, topicId: 'top_bad', turnId: null })}\n`;
-  writeFileSync(join(badTopicDir, 'channel.jsonl'), badLine);
-  const badDb = new DatabaseSync(join(badHome, 'hostlet.db'));
-  badDb.exec('CREATE TABLE a2a_turns (id TEXT PRIMARY KEY, topic_id TEXT, status TEXT, trace TEXT);');
-  badDb.close();
-
-  await assert.rejects(migrateHome({ home: badHome, dryRun: false }), /without a recoverable turnId/);
-  assert.equal(readFileSync(join(badTopicDir, 'channel.jsonl'), 'utf8'), badLine);
-  assert.equal(existsSync(join(badTopicDir, 'traces')), false);
-});
-
-test('offline migration repairs corrupt or incomplete pre-existing trace files from channel.jsonl before stripping', async (ctx) => {
-  for (const [label, brokenContent] of [
-    ['corrupt JSON', '{"parts":'],
-    ['incomplete trace', JSON.stringify({ turnId: 'turn_repair', parts: [{ type: 'text', text: 'Only text' }] })],
-  ] as const) {
-    const seed = await testHost();
-    const topic = seed.topics.create({ title: `Repair ${label}` });
-    const topicId = topic.id;
-    await seed.close(true);
-
-    const home = testDirectory(`trace-repair-${label.replace(/\s+/g, '-')}-`);
-    mkdirSync(join(home, 'topics'));
-    const topicDir = join(home, 'topics', topicId);
-    cpSync(topic.dir, topicDir, { recursive: true });
-
-    const toolPart: Part = { type: 'tool', id: 't_rep', name: 'shell', status: 'done', input: 'ls', output: 'file.txt' };
-    const textPart: Part = { type: 'text', text: 'Recovered answer' };
-    const legacyMessage = {
-      id: 'msg_repair', topicId, seq: 1,
-      from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-      content: 'Recovered answer', parts: [toolPart, textPart], status: 'completed',
-      turnId: 'turn_repair', retryOf: null, note: null, read: [], createdAt: 100,
-    };
-    writeFileSync(join(topicDir, 'channel.jsonl'), `${JSON.stringify(legacyMessage)}\n`);
-    mkdirSync(join(topicDir, 'traces'), { recursive: true });
-    writeFileSync(join(topicDir, 'traces', 'turn_repair.jsonl'), brokenContent);
-    const db = new DatabaseSync(join(home, 'hostlet.db'));
-    db.exec('PRAGMA user_version = 1;');
-    db.close();
-
-    const migrated = await migrateHome({ home, dryRun: false });
-    assert.equal(migrated.traceFilesWritten, 1, `${label}: repairs unreadable/incomplete trace file`);
-    assert.equal(migrated.linesRewritten, 1);
-    assert.ok(!readFileSync(join(topicDir, 'channel.jsonl'), 'utf8').includes('"type":"tool"'));
-
-    const reopened = await testHost(home);
-    ctx.after(() => reopened.close());
-    const detail = await json<Message>(reopened, `/api/topics/${topicId}/messages/msg_repair`);
-    assert.deepEqual(detail.parts, [toolPart, textPart], `${label}: full steps stay readable after rebuild`);
-  }
-});
-
 test('channel rebuild reconstructs full ordered retry attempts in message_turns and serves every attempt step', async (ctx) => {
   const source = await testHost();
   let rebuilt: Awaited<ReturnType<typeof testHost>> | undefined;
@@ -557,7 +343,7 @@ test('channel rebuild reconstructs full ordered retry attempts in message_turns 
   assert.deepEqual(rebuiltDetail.parts.filter((part) => part.type === 'tool'), originalTools);
 });
 
-test('external and special turn IDs (e.g. codex:<id>) map safely without collisions across runtime and migration', async (ctx) => {
+test('external and special turn IDs (e.g. codex:<id>) map safely without collisions', async (ctx) => {
   assert.equal(traceFileName(''), undefined);
   assert.equal(traceFileName('turn_abc123'), 'turn_abc123.jsonl');
   const codexId = 'codex:fixture-external-turn';
@@ -568,7 +354,7 @@ test('external and special turn IDs (e.g. codex:<id>) map safely without collisi
   assert.ok(!traceFileName('../escape')?.includes('/'));
   assert.ok(!traceFileName('../escape')?.includes('..'));
 
-  // Seed legacy home containing both a visible codex:<id> reply and a DB-only silent codex:<id> turn.
+  // A home with both a visible codex:<id> reply and a DB-only silent codex:<id> turn.
   const seed = await testHost();
   const topic = seed.topics.create({ title: 'Codex self-origin migration' });
   const topicId = topic.id;
@@ -589,7 +375,7 @@ test('external and special turn IDs (e.g. codex:<id>) map safely without collisi
   const visibleMsg = {
     id: 'msg_codex_vis', topicId, seq: 1,
     from: { kind: 'member', id: 'codex_m' }, to: [], replyTo: null, thread: null, attachments: [],
-    content: 'Visible codex answer', parts: [visibleTool, visibleText], status: 'completed',
+    content: 'Visible codex answer', parts: [visibleText], status: 'completed',
     turnId: visibleTurnId, retryOf: null, note: null, read: [], createdAt: 100,
   };
   writeFileSync(join(topicDir, 'channel.jsonl'), `${JSON.stringify(visibleMsg)}\n`);
@@ -598,16 +384,16 @@ test('external and special turn IDs (e.g. codex:<id>) map safely without collisi
   db.prepare(`
     INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
     VALUES (?, ?, ?, 'completed', 'self', ?, 0, 100, 110, ?)
-  `).run(visibleTurnId, topicId, 'codex_m', 'msg_codex_vis', JSON.stringify({ read: [], parts: [visibleTool, visibleText] }));
+  `).run(visibleTurnId, topicId, 'codex_m', 'msg_codex_vis', JSON.stringify({ read: [], delivered: [], deferred: [] }));
   db.prepare(`
     INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
     VALUES (?, ?, ?, 'completed', 'self', ?, 0, 200, 210, ?)
-  `).run(silentTurnId, topicId, 'codex_m', 'msg_codex_silent', JSON.stringify({ read: [], parts: [silentTool] }));
+  `).run(silentTurnId, topicId, 'codex_m', 'msg_codex_silent', JSON.stringify({ read: [], delivered: [], deferred: [] }));
+  // The index of the copied database does not know the message written to the channel: built again from the channels.
+  db.exec('DROP TABLE messages');
   db.close();
-
-  const migrated = await migrateHome({ home, dryRun: false });
-  assert.equal(migrated.traceFilesWritten, 2);
-  assert.equal(migrated.linesRewritten, 1);
+  writeTurnTrace(topicDir, visibleTurnId, [visibleTool, visibleText]);
+  writeTurnTrace(topicDir, silentTurnId, [silentTool]);
   assert.ok(existsSync(traceFilePath(topicDir, visibleTurnId)!));
   assert.ok(existsSync(traceFilePath(topicDir, silentTurnId)!));
   assert.deepEqual(readTurnTrace(topicDir, visibleTurnId), [visibleTool, visibleText]);
@@ -620,206 +406,6 @@ test('external and special turn IDs (e.g. codex:<id>) map safely without collisi
   const turns = reopened.a2a.turns(topicId);
   const silent = turns.find((item) => item.id === silentTurnId);
   assert.deepEqual(silent?.trace?.parts, [silentTool]);
-});
-
-test('low-memory multi-line preflight recovers every retry slice from channel.jsonl when a2a_turns is empty', async (ctx) => {
-  const seed = await testHost();
-  const topic = seed.topics.create({ title: 'Multi-line fallback' });
-  const topicId = topic.id;
-  await seed.close(true);
-
-  const home = testDirectory('trace-multiline-fallback-');
-  mkdirSync(join(home, 'topics'));
-  const topicDir = join(home, 'topics', topicId);
-  cpSync(topic.dir, topicDir, { recursive: true });
-
-  const tool1: Part = { type: 'tool', id: 't1', name: 'shell', status: 'done', output: 'first attempt out' };
-  const text1: Part = { type: 'text', text: 'First text' };
-  const tool2: Part = { type: 'tool', id: 't2', name: 'shell', status: 'done', output: 'second attempt out' };
-  const text2: Part = { type: 'text', text: 'Second text' };
-  const base = {
-    id: 'msg_multi', topicId, seq: 1,
-    from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-    retryOf: null, note: null, read: [], createdAt: 100,
-  };
-  writeFileSync(join(topicDir, 'channel.jsonl'), [
-    JSON.stringify({ ...base, content: 'First text', parts: [tool1, text1], status: 'failed', turnId: 'codex:attempt-1' }),
-    JSON.stringify({ ...base, content: 'First text\n\nSecond text', parts: [tool1, text1, tool2, text2], status: 'completed', turnId: 'codex:attempt-2' }),
-  ].join('\n') + '\n');
-
-  const db = new DatabaseSync(join(home, 'hostlet.db'));
-  db.exec('PRAGMA user_version = 1;');
-  db.close();
-
-  const migrated = await migrateHome({ home, dryRun: false });
-  assert.equal(migrated.traceFilesWritten, 2);
-  assert.equal(migrated.linesRewritten, 2);
-  assert.deepEqual(readTurnTrace(topicDir, 'codex:attempt-1'), [tool1, text1]);
-  assert.deepEqual(readTurnTrace(topicDir, 'codex:attempt-2'), [tool2, text2]);
-
-  const reopened = await testHost(home);
-  ctx.after(() => reopened.close());
-  const detail = await json<Message>(reopened, `/api/topics/${topicId}/messages/msg_multi`);
-  assert.deepEqual(detail.parts, [tool1, text1, tool2, text2]);
-});
-
-test('migration keeps a complete on-disk trace over shorter legacy SQLite and refuses mutually divergent sources intact', async (ctx) => {
-  const toolPart: Part = { type: 'tool', id: 't_keep', name: 'shell', status: 'done', output: 'disk complete out' };
-  const thinkingPart: Part = { type: 'thinking', text: 'sqlite unique thinking' };
-  const textPart: Part = { type: 'text', text: 'Verified answer' };
-
-  // Case 1: complete readable on-disk trace + shorter stale SQLite trace + legacy channel tool -> keep-disk preserves tool step.
-  {
-    const seed = await testHost();
-    const topic = seed.topics.create({ title: 'Keep complete disk trace' });
-    const topicId = topic.id;
-    await seed.close(true);
-
-    const home = testDirectory('trace-keep-disk-');
-    mkdirSync(join(home, 'topics'));
-    const topicDir = join(home, 'topics', topicId);
-    cpSync(topic.dir, topicDir, { recursive: true });
-    cpSync(join(seed.home, 'hostlet.db'), join(home, 'hostlet.db'));
-
-    const turnId = 'turn_keep_disk';
-    writeTurnTrace(topicDir, turnId, [toolPart, textPart]);
-    const legacyMsg = {
-      id: 'msg_keep_disk', topicId, seq: 1,
-      from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-      content: 'Verified answer', parts: [toolPart, textPart], status: 'completed',
-      turnId, retryOf: null, note: null, read: [], createdAt: 100,
-    };
-    writeFileSync(join(topicDir, 'channel.jsonl'), `${JSON.stringify(legacyMsg)}\n`);
-
-    const db = new DatabaseSync(join(home, 'hostlet.db'));
-    db.prepare(`
-      INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
-      VALUES (?, ?, ?, 'completed', 'host', ?, 0, 100, 110, ?)
-    `).run(turnId, topicId, 'ann', 'msg_keep_disk', JSON.stringify({ read: [], parts: [textPart] }));
-    db.close();
-
-    const migrated = await migrateHome({ home, dryRun: false });
-    assert.equal(migrated.traceFilesWritten, 0);
-    assert.equal(migrated.linesRewritten, 1);
-    assert.deepEqual(readTurnTrace(topicDir, turnId), [toolPart, textPart]);
-
-    const reopened = await testHost(home);
-    ctx.after(() => reopened.close());
-    const detail = await json<Message>(reopened, `/api/topics/${topicId}/messages/msg_keep_disk`);
-    assert.deepEqual(detail.parts, [toolPart, textPart]);
-  }
-
-  // Case 2: complementary channel tool + SQLite-only thinking -> refuse preflight leaving channel, SQLite, and traces untouched.
-  {
-    const seed = await testHost();
-    const topic = seed.topics.create({ title: 'Divergent sources' });
-    const topicId = topic.id;
-    await seed.close(true);
-
-    const home = testDirectory('trace-divergent-');
-    mkdirSync(join(home, 'topics'));
-    const topicDir = join(home, 'topics', topicId);
-    cpSync(topic.dir, topicDir, { recursive: true });
-    cpSync(join(seed.home, 'hostlet.db'), join(home, 'hostlet.db'));
-
-    const turnId = 'turn_divergent';
-    const channelPath = join(topicDir, 'channel.jsonl');
-    const legacyMsg = {
-      id: 'msg_divergent', topicId, seq: 1,
-      from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-      content: 'Verified answer', parts: [toolPart, textPart], status: 'completed',
-      turnId, retryOf: null, note: null, read: [], createdAt: 100,
-    };
-    const channelBefore = `${JSON.stringify(legacyMsg)}\n`;
-    writeFileSync(channelPath, channelBefore);
-    const dbTraceBefore = JSON.stringify({ read: [], parts: [thinkingPart, textPart] });
-
-    const db = new DatabaseSync(join(home, 'hostlet.db'));
-    db.prepare(`
-      INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
-      VALUES (?, ?, ?, 'completed', 'host', ?, 0, 100, 110, ?)
-    `).run(turnId, topicId, 'ann', 'msg_divergent', dbTraceBefore);
-    db.close();
-
-    await assert.rejects(() => migrateHome({ home, dryRun: false }), /cannot be fully covered by any single source/);
-    assert.equal(readFileSync(channelPath, 'utf8'), channelBefore);
-    assert.equal(readTurnTrace(topicDir, turnId), undefined);
-    const verifyDb = new DatabaseSync(join(home, 'hostlet.db'), { readOnly: true });
-    const row = verifyDb.prepare('SELECT trace FROM a2a_turns WHERE id = ?').get(turnId) as { trace: string };
-    verifyDb.close();
-    assert.equal(row.trace, dbTraceBefore);
-  }
-
-  // Case 3: plain tool output differences ("Found 3 files" vs "Found 3 artifacts") are NOT historical path rewrites -> refuse intact;
-  // actual migrate-artifacts.ts path rewrites (res:topic/top_.../files/ -> artifacts/) are accepted.
-  {
-    const seed = await testHost();
-    const topic = seed.topics.create({ title: 'Plain output divergence' });
-    const topicId = topic.id;
-    await seed.close(true);
-
-    const home = testDirectory('trace-plain-diff-');
-    mkdirSync(join(home, 'topics'));
-    const topicDir = join(home, 'topics', topicId);
-    cpSync(topic.dir, topicDir, { recursive: true });
-    cpSync(join(seed.home, 'hostlet.db'), join(home, 'hostlet.db'));
-
-    const turnId = 'turn_plain_diff';
-    const channelPath = join(topicDir, 'channel.jsonl');
-    const chTool: Part = { type: 'tool', id: 't_plain', name: 'shell', status: 'done', output: 'Found 3 artifacts' };
-    const dbTool: Part = { type: 'tool', id: 't_plain', name: 'shell', status: 'done', output: 'Found 3 files' };
-    const channelBefore = `${JSON.stringify({
-      id: 'msg_plain', topicId, seq: 1,
-      from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-      content: 'Verified answer', parts: [chTool, textPart], status: 'completed',
-      turnId, retryOf: null, note: null, read: [], createdAt: 100,
-    })}\n`;
-    writeFileSync(channelPath, channelBefore);
-    const dbTraceBefore = JSON.stringify({ read: [], parts: [dbTool, textPart] });
-    const db = new DatabaseSync(join(home, 'hostlet.db'));
-    db.prepare(`
-      INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
-      VALUES (?, ?, ?, 'completed', 'host', ?, 0, 100, 110, ?)
-    `).run(turnId, topicId, 'ann', 'msg_plain', dbTraceBefore);
-    db.close();
-
-    await assert.rejects(() => migrateHome({ home, dryRun: false }), /cannot be fully covered by any single source/);
-    assert.equal(readFileSync(channelPath, 'utf8'), channelBefore);
-    assert.equal(readTurnTrace(topicDir, turnId), undefined);
-  }
-
-  {
-    const seed = await testHost();
-    const topic = seed.topics.create({ title: 'Actual artifacts rewrite' });
-    const topicId = topic.id;
-    await seed.close(true);
-
-    const home = testDirectory('trace-artifacts-rewrite-');
-    mkdirSync(join(home, 'topics'));
-    const topicDir = join(home, 'topics', topicId);
-    cpSync(topic.dir, topicDir, { recursive: true });
-    cpSync(join(seed.home, 'hostlet.db'), join(home, 'hostlet.db'));
-
-    const turnId = 'turn_art_rewrite';
-    const chTool: Part = { type: 'tool', id: 't_art', name: 'read', status: 'done', output: `res:topic/${topicId}/artifacts/rfc.md` };
-    const dbTool: Part = { type: 'tool', id: 't_art', name: 'read', status: 'done', output: `res:topic/${topicId}/files/rfc.md` };
-    writeFileSync(join(topicDir, 'channel.jsonl'), `${JSON.stringify({
-      id: 'msg_art', topicId, seq: 1,
-      from: { kind: 'member', id: 'ann' }, to: [], replyTo: null, thread: null, attachments: [],
-      content: 'Verified answer', parts: [chTool, textPart], status: 'completed',
-      turnId, retryOf: null, note: null, read: [], createdAt: 100,
-    })}\n`);
-    const db = new DatabaseSync(join(home, 'hostlet.db'));
-    db.prepare(`
-      INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, ended_at, trace)
-      VALUES (?, ?, ?, 'completed', 'host', ?, 0, 100, 110, ?)
-    `).run(turnId, topicId, 'ann', 'msg_art', JSON.stringify({ read: [], parts: [dbTool, textPart] }));
-    db.close();
-
-    const migrated = await migrateHome({ home, dryRun: false });
-    assert.equal(migrated.traceFilesWritten, 1);
-    assert.equal(migrated.linesRewritten, 1);
-  }
 });
 
 test('append trace writes only changed parts in place, compacts on settle, and keeps an already compact trace untouched', () => {

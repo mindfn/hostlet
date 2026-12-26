@@ -41,23 +41,6 @@ export interface NoticeGroup {
   actions?: NoticeAction[];
 }
 
-const LEGACY_NOTICE_GROUPS: Record<string, Pick<NoticeGroup, 'title' | 'titleI18n'>> = {
-  'client-update': { title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' } },
-  'client-setup': { title: '客户端安装与升级', titleI18n: { key: 'host.notice.groups.clientSetup' } },
-  'plugin-update': { title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
-  'plugin.failed': { title: '插件启动失败', titleI18n: { key: 'host.notice.groups.pluginFailed' } },
-};
-
-export function noticeGroupFromLegacyKey(key: string, memberNames = new Map<string, string>()): Omit<NoticeGroup, 'actions'> {
-  const known = LEGACY_NOTICE_GROUPS[key];
-  if (known) return { key, ...known };
-  if (key.startsWith('member-health:')) {
-    const member = memberNames.get(key.slice('member-health:'.length)) ?? key.slice('member-health:'.length);
-    return { key, title: `${member} · 回复失败`, titleI18n: { key: 'member-health.groupTitle', args: { member } } };
-  }
-  return { key, title: key };
-}
-
 /**
  * Something the host or a plugin tells the owner, outside any topic: a plugin was updated, an install ended, a
  * client has a new version. A notice can be cleared by hand. The console can also clear an informational notice
@@ -147,42 +130,9 @@ export function noticesPlugin(home: Home): Plugin {
     name: 'notices',
     core: true,
     start(ctx) {
-      const file = home.path('plugins', 'notices', 'notices.json');
-      const mutedFile = home.path('plugins', 'notices', 'muted.json');
-      type StoredNotice = Notice & { group?: NoticeGroup | string; groupActions?: NoticeAction[] };
-      const stored = readJson<StoredNotice[]>(file, []);
-      let changed = false;
-      let all = stored.map((notice) => {
-        if (!notice || typeof notice !== 'object' || Array.isArray(notice)) return notice as Notice;
-        const hasLegacyGroup = typeof notice.group === 'string';
-        const hasLegacyActions = Object.hasOwn(notice, 'groupActions');
-        if (!hasLegacyGroup && !hasLegacyActions) return notice as Notice;
-        const next = { ...notice } as StoredNotice;
-        const groupActions = Array.isArray(notice.groupActions) ? notice.groupActions : undefined;
-        if (hasLegacyActions) {
-          delete next.groupActions;
-          changed = true;
-        }
-        if (hasLegacyGroup) {
-          next.group = {
-            ...noticeGroupFromLegacyKey(notice.group as string),
-            ...(groupActions?.length ? { actions: groupActions } : {}),
-          };
-          changed = true;
-        } else if (groupActions?.length && next.group && typeof next.group === 'object' && !Array.isArray(next.group)
-          && !next.group.actions?.length) {
-          next.group = { ...next.group, actions: groupActions };
-          changed = true;
-        }
-        return next as Notice;
-      });
-      if (changed) {
-        try {
-          writeJson(file, all);
-        } catch (error) {
-          log('notices', `归一化旧通知分组写回失败：${errorText(error)}`);
-        }
-      }
+      const file = home.path('data', 'notices', 'notices.json');
+      const mutedFile = home.path('data', 'notices', 'muted.json');
+      let all = readJson<Notice[]>(file, []);
       let muted = readJson<NoticeMute[]>(mutedFile, []);
       const isMuted = (key?: string) => !!key && muted.some((rule) => noticeKeyMatchesMute(key, rule.key));
       /** One notice as the console reads it; the query and every push use this same shape. */

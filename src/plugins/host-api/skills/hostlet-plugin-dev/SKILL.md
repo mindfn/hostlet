@@ -33,7 +33,7 @@ my-plugin/
 2. 调 `host.plugin_install`，传入 `{ source: { kind: 'local-directory', path: '<修改后的插件目录>' }, replace: true }`（附 `why` 请机主批准）。宿主会保留原配置与密钥；覆盖内置插件时，插件状态会标出 `overrides: 'builtin'`。
 3. **区分两种回退方式**：
    - **覆盖内置插件后回退**：调 `host.plugin_uninstall`（需批准）会撤掉覆盖层并自动恢复宿主随包原版，保留既有配置、密钥与主题；
-   - **覆盖外部插件后回退**：不要调 `host.plugin_uninstall`（卸载外部插件会移除该插件目录、登记与配置，传 `purgeData: true` 还会清除密钥），应通过 `host.plugin_install` 带 `replace: true` 重新覆盖装回已知良好版本（本地目录、离线包或 npm 包）。
+   - **覆盖外部插件后回退**：不要调 `host.plugin_uninstall`（卸载会移除插件代码和登记，中断正在使用它的功能；`data/<id>/` 里的配置、数据和密钥默认保留，传 `purgeData: true` 会全部删除），应通过 `host.plugin_install` 带 `replace: true` 重新覆盖装回已知良好版本（本地目录、离线包或 npm 包）。
 
 ## 让成员发现操作与信任边界
 
@@ -69,7 +69,7 @@ ctx.use({
 
 ## 包目录与持久目录
 
-`ext.dir` 是安装包根目录，用于入口、静态资源和随包 Skill。覆盖安装会替换包目录。用工厂收到的 `home.path('data', ext.id)` 保存外部插件的 SQLite、同步状态等业务数据，写入前按需建立目录。配置统一写入 `plugins/<id>/settings.json`，密钥由宿主管理在 `secrets/<id>.json`（`0600`），通过 `ext.config` 和 `ext.secrets` 读取。覆盖升级时核对业务记录。
+`ext.dir` 是安装包根目录，用于入口、静态资源和随包 Skill。覆盖安装会替换包目录。用工厂收到的 `home.path('data', ext.id)` 保存外部插件的 SQLite、同步状态等业务数据，写入前按需建立目录。配置由宿主写在同一目录的 `data/<id>/settings.json`，密钥由宿主管理在 `secrets/<id>.json`（`0600`），通过 `ext.config` 和 `ext.secrets` 读取。覆盖升级时核对业务记录。
 
 ## 配置入口与两条路径的选用边界
 

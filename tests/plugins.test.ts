@@ -1085,7 +1085,7 @@ test('bundled packages share configuration, persistence and reloading with insta
     [dir, 'https://example.test/default', ['first', 'second'], false, 1]);
 
   const endpoint = 'https://example.test/edited', token = 'test-plugin-token';
-  const settings = home.path('plugins', id, 'settings.json'), secret = home.path('secrets', id + '.json');
+  const settings = home.path('data', id, 'settings.json'), secret = home.path('secrets', id + '.json');
   const locked = {
     fixedText: 'edited', fixedSize: '5', fixedUrl: endpoint, fixedActive: 'false', fixedMode: 'local',
     fixedTags: '[]', fixedRows: '[]', fixedEmptyRows: '[]',
@@ -1098,7 +1098,7 @@ test('bundled packages share configuration, persistence and reloading with insta
       assert.match((await response.json()).error, /只读/, key);
     }
   }
-  assert.equal(existsSync(home.path('plugins', id)), false);
+  assert.equal(existsSync(home.path('data', id)), false);
   assert.equal(existsSync(secret), false);
   assert.deepEqual(await state(), initially);
 
@@ -1213,7 +1213,7 @@ configuration:
 
   let t = await testHost();
   const topic = topicOwnership(t.topics).create({ title: 'Already bound', summary: 'Keep this topic' }, id);
-  const data = join(t.home, 'plugins', id);
+  const data = join(t.home, 'data', id);
   const saved = [
     [join(data, 'settings.json'), '{ "greeting": "from the bundled plugin" }\n'],
     [join(t.home, 'secrets', id + '.json'), '{ "token": "test-only-token" }\n'],
@@ -1232,7 +1232,7 @@ configuration:
   const detail = async () => (await request('/' + id)).json();
   const state = async () => (await request('/' + id + '/override-fixture')).json();
   const index = join(t.home, 'plugins.json');
-  const override = join(data, '.override');
+  const override = join(t.home, 'plugins', id, '.override');
   const restore = () => request('/' + id + '?purgeData=true', { method: 'DELETE' });
   assert.equal((await request('/install', directoryInstall(source))).status, 409);
   assert.equal(existsSync(override), false);
@@ -1300,7 +1300,8 @@ test('a previously installed root package takes precedence if its ID is now bund
   const dir = join(home, 'plugins', id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'index.mjs'), `export default { name: '${id}', title: 'Previously installed', start() {} };`);
-  writeFileSync(join(dir, 'settings.json'), '{"saved":"from the external package"}\n');
+  mkdirSync(join(home, 'data', id), { recursive: true });
+  writeFileSync(join(home, 'data', id, 'settings.json'), '{"saved":"from the external package"}\n');
   writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed: [
     { id, version: null, source: { kind: 'local-archive', filename: 'old.tgz' }, installedAt: 1, updatedAt: 1 },
   ] }));
@@ -1315,7 +1316,7 @@ test('a previously installed root package takes precedence if its ID is now bund
   assert.equal((await fetch(url, { method: 'DELETE' })).status, 200);
   assert.equal((await get()).title, '主题工具');
   assert.equal(existsSync(join(dir, 'index.mjs')), false);
-  assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), '{"saved":"from the external package"}\n');
+  assert.equal(readFileSync(join(home, 'data', id, 'settings.json'), 'utf8'), '{"saved":"from the external package"}\n');
   await t.close();
 });
 
@@ -1391,7 +1392,7 @@ test('directory installs are serialized, configure and reload, update imported c
   const inventory = () => JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8')).installed;
   const installed = join(t.home, 'plugins', 'fixture');
   const secrets = join(t.home, 'secrets', 'fixture.json');
-  const settings = join(installed, 'settings.json');
+  const settings = join(t.home, 'data', 'fixture', 'settings.json');
   const mcp = () => t.host.runtime.get('tools').probe('fixture');
   const results = await Promise.all([request('/install', directoryInstall(source)), request('/install', directoryInstall(source))]);
   assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
@@ -1461,7 +1462,8 @@ test('directory installs are serialized, configure and reload, update imported c
   await assert.rejects(mcp(), /没有这个服务/);
   assert.deepEqual(inventory(), []);
   assert.equal(existsSync(installed), false);
-  assert.equal(existsSync(secrets), true, 'the default uninstall retains only the secret file');
+  assert.equal(readFileSync(settings, 'utf8'), savedSettings, 'the default uninstall keeps the settings');
+  assert.equal(readFileSync(secrets, 'utf8'), savedSecrets, 'and the secrets');
   assert.equal((await request('/install', directoryInstall(source))).status, 200);
   assert.equal((await state()).configured, true);
   assert.equal((await request('/fixture/switch', jsonInit('POST', { action: 'disable' }))).status, 200);
@@ -1472,7 +1474,7 @@ test('directory installs are serialized, configure and reload, update imported c
   assert.equal((await request('/fixture/switch', jsonInit('POST', { action: 'disable' }))).status, 200);
   assert.equal((await request('/fixture?purgeData=true', { method: 'DELETE' })).status, 200);
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), []);
-  assert.equal(existsSync(secrets), false);
+  assert.deepEqual([existsSync(installed), existsSync(join(t.home, 'data', 'fixture')), existsSync(secrets)], [false, false, false]);
   assert.deepEqual(lifecycle.map(({ kind }) => kind), [
     'installed', 'configured', 'reloaded', 'configured', 'reloaded', 'updated', 'updated', 'uninstalled', 'installed',
     'disabled', 'enabled', 'reloaded', 'disabled', 'uninstalled',
@@ -1846,8 +1848,8 @@ test('signals creates a fresh declared topic instead of adopting a legacy file, 
   assert.ok(original, 'signals declares and binds its topic at startup');
   topicOwnership(t.topics).bind(original.id, null);
   const legacy = t.topics.create({ title: 'Legacy signals' });
-  mkdirSync(join(t.home, 'plugins', 'signals'), { recursive: true });
-  const legacyFile = join(t.home, 'plugins', 'signals', 'topic.json');
+  mkdirSync(join(t.home, 'data', 'signals'), { recursive: true });
+  const legacyFile = join(t.home, 'data', 'signals', 'topic.json');
   writeFileSync(legacyFile, JSON.stringify({ id: legacy.id }));
   const response = await fetch(`${t.host.url}/api/plugins/signals/reload`, { method: 'POST' });
   assert.equal(response.status, 200, await response.text());
@@ -2314,9 +2316,9 @@ test('config owns only declared settings; plugin and module documents persist in
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.deepEqual(changedScopes, []);
 
-  assert.equal(existsSync(join(t.home, 'plugins', 'keys', 'keys.json')), true);
-  assert.equal(existsSync(join(t.home, 'plugins', 'mcp', 'mcp.json')), true);
-  assert.equal(existsSync(join(t.home, 'plugins', 'notices', 'notices.json')), true);
+  assert.equal(existsSync(join(t.home, 'data', 'keys', 'keys.json')), true);
+  assert.equal(existsSync(join(t.home, 'data', 'mcp', 'mcp.json')), true);
+  assert.equal(existsSync(join(t.home, 'data', 'notices', 'notices.json')), true);
   assert.equal(existsSync(join(t.home, 'keys.json')), false);
   assert.equal(existsSync(join(t.home, 'mcp.json')), false);
   assert.equal(existsSync(join(t.home, 'notices.json')), false);
@@ -2391,7 +2393,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
     assert.equal((await postConfig('works', { keep: '5' })).status, 400);
     assert.equal((await postConfig('ops', { waitMinutes: '-2' })).status, 400);
     assert.equal((await postConfig('ops', { waitMinutes: '5' })).status, 200);
-    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'plugins', 'ops', 'settings.json'), 'utf8')), { waitMinutes: 5 });
+    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'data', 'ops', 'settings.json'), 'utf8')), { waitMinutes: 5 });
   } finally {
     await t.close();
   }

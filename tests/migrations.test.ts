@@ -1,0 +1,403 @@
+/* Data of older hosts is converted before anything reads it: all of it or nothing, from wherever a cut-off run stopped,
+   and `--check` only says what is waiting. */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs, { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { dirname, join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { before, test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { registerMessageSearchText } from '../src/core/message-search.ts';
+import { FileChanges, migrate, pendingMigrations, SCHEMA_VERSION, type DataRoots, type Step } from '../src/core/migrations.ts';
+import { steps } from '../src/core/migrations/v1.ts';
+import { testDirectory, testHost, until } from './helpers.ts';
+
+type Json = Record<string, any>;
+const root = fileURLToPath(new URL('../', import.meta.url));
+const roots = (home: string): DataRoots => ({ root: home, topicsDir: join(home, 'topics') });
+const read = (...path: string[]) => JSON.parse(readFileSync(join(...path), 'utf8'));
+const save = (path: string, value: unknown) => {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof value === 'string' ? value : `${JSON.stringify(value, null, 2)}\n`);
+};
+function withDb<T>(home: string, use: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(join(home, 'hostlet.db'));
+  try { registerMessageSearchText(db); return use(db); } finally { db.close(); }
+}
+const versionOf = (home: string) => withDb(home, (db) => (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+
+/** Every entry below a directory: directories, and files by permissions and content. */
+function tree(dir: string, skip: (path: string) => boolean = () => false): Record<string, string> {
+  const found: Record<string, string> = {};
+  const walk = (at: string) => {
+    for (const name of readdirSync(at)) {
+      const path = join(at, name), rel = relative(dir, path).replaceAll('\\', '/'), info = lstatSync(path);
+      if (skip(rel)) continue;
+      if (info.isDirectory()) { found[`${rel}/`] = 'directory'; walk(path); }
+      else found[rel] = `${(info.mode & 0o777).toString(8)} ${createHash('sha256').update(readFileSync(path)).digest('hex')}`;
+    }
+  };
+  walk(dir);
+  return found;
+}
+const isDatabase = (path: string) => path.startsWith('hostlet.db');
+/** What the data says, whatever the database file looks like on disk. */
+const contents = (home: string) => ({
+  files: tree(home, (path) => isDatabase(path) || path === 'backups'),
+  rows: withDb(home, (db) => Object.fromEntries((db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '%_fts%'").all() as { name: string }[])
+    .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row)).sort()]))),
+  version: versionOf(home),
+});
+
+interface Old { home: string; topic: string; ann: string; bob: string; failed: string; shadow: string; shadowReply: string; seal: string; pending: string; answered: string }
+let old: Old;
+
+/** One directory holding everything hosts since 0.1.0-alpha.7 stored in another way. Each test works on a copy. */
+before(async () => {
+  const t = await testHost(testDirectory('old-data-'));
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }), bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Old data' });
+  for (const content of ['hello', '!fail\nthis one fails']) {
+    t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content });
+    await until(() => !t.a2a.live(topic.id).length, 'the turn to end');
+  }
+  const failed = t.a2a.turns(topic.id).find((turn) => turn.status === 'failed')!;
+  const from = { kind: 'member', id: ann.id } as const;
+  const publish = (input: Json) => t.messages.publish({ topicId: topic.id, from, content: '', ...input } as never).id;
+  const card = (title: string, state: string) => ({ to: ['owner', bob.id], parts: [{ type: 'card', kind: 'choice.ask', rev: 0, title, options: [{ label: 'A' }], state, by: ann.id, to: ['owner'] }] });
+  const ids = {
+    shadow: publish({ to: [bob.id], content: 'SHADOW' }), shadowReply: publish({ from: { kind: 'member', id: bob.id }, to: [], content: 'SHADOW REPLY' }),
+    seal: publish({ from: { kind: 'system', id: '会话续接' }, to: [ann.id], content: 'SEAL' }),
+    pending: publish(card('PENDING', 'pending')), answered: publish(card('ANSWERED', 'answered')),
+  };
+  await t.close(true);
+  const { home } = t;
+  old = { home, topic: topic.id, ann: ann.id, bob: bob.id, failed: failed.replyId, ...ids };
+
+  const channel = join(home, 'topics', topic.id, 'channel.jsonl');
+  const strip = (parts: Json[]) => parts.map(({ by: _by, to: _to, ...part }) => part);
+  writeFileSync(channel, readFileSync(channel, 'utf8').split('\n').map((line) => {
+    if (!line) return line;
+    const row = JSON.parse(line) as Json;
+    if ([ids.shadow, ids.shadowReply, ids.seal].includes(row.id)) row.visibility = 'shadow';
+    if ([ids.pending, ids.answered].includes(row.id)) row.parts = strip(row.parts);
+    return JSON.stringify(row);
+  }).join('\n'));
+  withDb(home, (db) => {
+    for (const [id, to] of [[ids.shadow, [bob.id]], [ids.shadowReply, []], [ids.seal, [ann.id]]] as const) {
+      db.prepare('UPDATE messages SET to_members = ? WHERE id = ?').run(JSON.stringify({ to, visibility: 'shadow' }), id);
+    }
+    for (const id of [ids.pending, ids.answered]) {
+      const { parts } = db.prepare('SELECT parts FROM messages WHERE id = ?').get(id) as { parts: string };
+      db.prepare('UPDATE messages SET parts = ? WHERE id = ?').run(JSON.stringify(strip(JSON.parse(parts))), id);
+    }
+    assert.equal(db.prepare('UPDATE a2a_addressed SET read_at = NULL WHERE message_id = ?').run(ids.seal).changes, 1);
+    db.exec("UPDATE a2a_turns SET trace = json_remove(json_set(trace, '$.read', json(json_extract(trace, '$.delivered')), '$.delivered', json('{\"floor\":\"msg_x\",\"seq\":1}')), '$.deferred'); PRAGMA user_version = 0;");
+  });
+
+  // Settings and data beside the code, as they were.
+  for (const id of readdirSync(join(home, 'data'))) {
+    if (!['adapter-acp', 'fts-tree', 'model-profiles'].includes(id)) { mkdirSync(join(home, 'plugins'), { recursive: true }); renameSync(join(home, 'data', id), join(home, 'plugins', id)); }
+  }
+  const plugin = (...path: string[]) => join(home, 'plugins', ...path);
+  rmSync(plugin('ops'), { recursive: true, force: true });
+  rmSync(join(home, 'data', 'fts-tree'), { recursive: true, force: true });
+  rmSync(join(home, 'data', 'model-profiles'), { recursive: true, force: true });
+  save(plugin('member-health', 'pending.json'), []);
+  save(plugin('recovery', 'pending.json'), { outage: false, lastProbeAt: null, items: [], cooldowns: [{ replyId: 'x' }], retryCounts: {} });
+  save(plugin('notices', 'notices.json'), [
+    { id: 'ntc_fail', key: `recovery.fail:${failed.replyId}`, from, text: 'failed', at: 1, open: `chat-${topic.id}/${failed.replyId}`,
+      actions: [{ label: 'Retry', method: 'POST', path: `/api/topics/${topic.id}/turns/${failed.replyId}/retry`, body: { turnId: failed.id } }] },
+    { id: 'ntc_gone', key: 'recovery.fail:msg_gone', from, text: 'nobody can take this over', at: 1, open: `chat-${topic.id}/msg_gone`, actions: [{ label: 'Retry', method: 'POST', path: '/x', body: { turnId: 'turn_gone' } }] },
+    { id: 'ntc_group', key: 'client-update:claude', from: { kind: 'system', id: 'x' }, text: 'update', at: 1, group: 'client-update', groupActions: [{ label: 'All', open: 'members' }] },
+  ]);
+  save(plugin('restart', 'settings.json'), { waitMinutes: 7 });
+  save(plugin('schedule', 'tasks.json'), [{ id: 'task_1', op: 'schedule.remind', about: 'REMINDER', enabled: true, by: ann.id, topicId: topic.id, createdAt: 1, next: 4e12,
+    when: { kind: 'once', at: 4e12 }, args: { id: topic.id, content: 'x', thread: ids.shadow }, notify: { targets: ['owner'], thread: ids.shadow } }]);
+  save(plugin('schedule', 'settings.json'), { runKeepDays: 12 });
+  save(plugin('keys', 'keys.json'), [
+    { id: 'key_1', name: 'KEY', protocol: 'openai' }, { id: 'acc_login', name: 'LOGIN', adapter: 'claude' },
+    { id: 'acc_token', name: 'TOKEN', adapter: 'claude', authMode: 'token' }, { id: 'acc_other', name: 'OTHER', adapter: 'someone-elses' },
+  ]);
+  save(plugin('plans', 'patrol.json'), { version: 1, entries: {} });
+  save(plugin('memory', 'settings.json'), { engine: 'fts-tree' });
+  save(plugin('memory', 'notes.jsonl'), '{"id":"note_old","text":"OLD GLOBAL NOTE","who":"x","at":1,"updatedAt":1,"version":1,"state":"active","tags":[],"source":{"topicId":null}}\n');
+  save(plugin('memory', 'engines', 'fts-tree', 'index.db'), 'old index');
+  save(plugin('memory', 'venv', 'python'), 'left by a retired plugin');
+  save(join(home, 'data', 'model-profiles', 'observations.json'), [{ id: 'turn:1', source: 'turn', at: 5, member: ann.id, model: 'm', client: 'echo' }]);
+  const profiles = readdirSync(join(home, 'topics')).find((id) => existsSync(join(home, 'topics', id, 'topic.json')) && read(home, 'topics', id, 'topic.json').plugin === 'model-profiles')!;
+  save(join(home, 'topics', profiles, 'topic.json'), { ...read(home, 'topics', profiles, 'topic.json'), view: { main: 'topic:local', panel: 'chat' } });
+  save(join(home, 'topics', profiles, 'view.json'), { version: 1, data: { profiles: { file: 'data/profiles.json' } }, blocks: [] });
+  save(join(home, 'topics', topic.id, 'handoff', 'ann.md'), 'MY OWN\n\n---\n\n[宿主自动结构化交接]\nautomatic\n');
+  save(join(home, 'topics', topic.id, 'handoff', 'bob.md'), '[宿主自动结构化交接]\nautomatic only\n');
+  // An external plugin has its code there, an override of a bundled one below .override/.
+  save(plugin('sample', 'plugin.yaml'), 'pluginId: sample\nname: Sample\n');
+  save(plugin('sample', 'index.mjs'), "export default () => ({ name: 'sample', start() {} });\n");
+  save(plugin('sample', 'dist', 'state.json'), { code: true });
+  save(plugin('sample', 'settings.json'), { greeting: 'SAVED' });
+  save(plugin('skills', '.override', 'plugin.yaml'), 'code of an override');
+  save(plugin('skills', 'settings.json'), { some: 'setting' });
+  const source = { kind: 'local-directory', path: '/nowhere' };
+  save(join(home, 'plugins.json'), { installed: [{ id: 'sample', version: null, source, installedAt: 1, updatedAt: 1 }] });
+  rmSync(join(home, '.hostlet.lock'), { force: true });
+  rmSync(join(home, 'logs'), { recursive: true, force: true });
+});
+
+function copyOf(name: string): string {
+  const home = testDirectory(`migrate-${name}-`);
+  cpSync(old.home, home, { recursive: true });
+  return home;
+}
+
+test('a directory of an older host is converted once, and the host then finds everything in it', async (t) => {
+  const home = copyOf('all');
+  assert.equal(pendingMigrations(roots(home)).length, steps.length, 'the sample has something for every step');
+  migrate(roots(home));
+
+  assert.deepEqual(tree(join(home, 'plugins')), Object.fromEntries(Object.entries(tree(join(old.home, 'plugins')))
+    .filter(([path]) => (/^(sample\/|skills\/(\.override|$)|memory\/($|venv))/.test(path) && path !== 'sample/settings.json'))), 'only code stays, and what no installed plugin owns');
+  assert.deepEqual(read(home, 'data', 'sample', 'settings.json'), { greeting: 'SAVED' });
+  assert.deepEqual(read(home, 'data', 'skills', 'settings.json'), { some: 'setting' });
+  assert.deepEqual(read(home, 'data', 'ops', 'settings.json'), { waitMinutes: 7 });
+  assert.equal(existsSync(join(home, 'data', 'plans', 'patrol.json')), true, 'the plans plugin clears its own when it starts');
+  assert.equal(readFileSync(join(home, 'data', 'fts-tree', 'index', 'index.db'), 'utf8'), 'old index');
+  assert.match(readFileSync(join(home, 'notes.jsonl'), 'utf8'), /OLD GLOBAL NOTE/);
+
+  const [task] = read(home, 'data', 'schedule', 'tasks.json');
+  assert.deepEqual([task.args.fromThread, 'thread' in task.args, task.notify.fromThread, 'thread' in task.notify], [old.shadow, false, old.shadow, false]);
+  const [key, login, token, other] = read(home, 'data', 'keys', 'keys.json');
+  assert.deepEqual(key, { id: 'key_1', name: 'KEY', protocol: 'openai' });
+  assert.deepEqual([login.method, login.adapterTitle, login.dir], ['login', 'Claude Code', join('secrets', 'accounts', 'acc_login')]);
+  assert.deepEqual([token.method, 'authMode' in token], ['token', false]);
+  assert.deepEqual([other.adapterTitle, 'method' in other], ['someone-elses', false], 'nothing is guessed about a client nobody knows');
+
+  const notices = read(home, 'data', 'notices', 'notices.json') as Json[];
+  assert.deepEqual(notices.map(({ id }) => id), ['ntc_gone', 'ntc_group']);
+  assert.deepEqual([notices[1]!.group.key, notices[1]!.group.title, notices[1]!.group.actions.length, 'groupActions' in notices[1]!], ['client-update', '客户端更新', 1, false]);
+  assert.deepEqual((read(home, 'data', 'member-health', 'pending.json') as Json[]).map(({ replyId }) => replyId), [old.failed]);
+  assert.equal('cooldowns' in read(home, 'data', 'recovery', 'pending.json'), false);
+
+  const handoff = join(home, 'topics', old.topic, 'handoff');
+  assert.equal(readFileSync(join(handoff, 'ann.md'), 'utf8'), 'MY OWN\n');
+  assert.equal(existsSync(join(handoff, 'bob.md')), false);
+
+  const [backup] = readdirSync(join(home, 'backups'));
+  const kept = tree(join(home, 'backups', backup!));
+  assert.ok(kept['home/hostlet.db'], 'the database changed, so it was copied first');
+  assert.equal(kept[`topics/${old.topic}/channel.jsonl`], tree(join(old.home, 'topics'))[`${old.topic}/channel.jsonl`]);
+
+  const converted = contents(home);
+  assert.equal(converted.version, SCHEMA_VERSION);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+  migrate(roots(home));
+  assert.deepEqual(contents(home), converted, 'a second run finds nothing');
+
+  const host = await testHost(home);
+  t.after(() => host.close());
+  const { runtime } = host.host;
+  assert.deepEqual(host.host.problems, []);
+  const message = (id: string) => host.messages.stored(id, { includeDeleted: true })!;
+  assert.deepEqual([message(old.shadow).visibility, message(old.shadowReply).visibility], [[old.bob], [old.bob]]);
+  assert.equal(message(old.seal).deletedBy, 'handoff');
+  for (const id of [old.pending, old.answered]) {
+    const [part] = message(id).parts;
+    assert.deepEqual(part?.type === 'card' && [part.by, part.to], [old.ann, ['owner']]);
+  }
+  for (const { trace } of host.a2a.turns(old.topic)) assert.ok(Array.isArray(trace?.delivered) && trace.delivered.length, 'a turn names what it was given');
+  assert.deepEqual(runtime.get('notes').list({ topicId: null } as never).map((note: { text: string }) => note.text), ['OLD GLOBAL NOTE']);
+  assert.equal(existsSync(join(home, 'data', 'plans', 'patrol.json')), false);
+  const observations = new DatabaseSync(join(home, 'data', 'model-profiles', 'observations.sqlite'), { readOnly: true });
+  t.after(() => observations.close());
+  assert.equal((observations.prepare("SELECT count(*) AS n FROM observations WHERE id = 'turn:1'").get() as { n: number }).n, 1);
+  assert.ok(host.topics.all().some(({ plugin, view }) => plugin === 'model-profiles' && view?.main === 'model-profiles.board'));
+});
+
+test('an error at any step puts the database and every file back', () => {
+  const before = contents(old.home);
+  const boom = () => { throw new Error('BOOM'); };
+  for (let at = 0; at < steps.length; at++) {
+    const whole = steps.slice(0, at + 1);
+    // Once after the step, and once between its files and its rows.
+    for (const failing of [[...whole, () => ({ what: 'boom', files: boom })], [...whole.slice(0, -1), (data) => {
+      const work = steps[at]!(data);
+      return work && { ...work, files(files) { work.files?.(files); boom(); } };
+    }]] as Step[][]) {
+      const home = copyOf(`undo-${at}`);
+      assert.throws(() => migrate(roots(home), failing), /BOOM.*数据已全部还原/s);
+      assert.deepEqual(contents(home), before, `step ${at}`);
+      assert.equal(existsSync(join(home, 'backups')), false, 'nothing is left to need a backup for');
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a run cut off anywhere goes on from what it finds, to the same end', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const whole = copyOf('whole');
+  migrate(roots(whole));
+  const wanted = contents(whole);
+  for (let at = 0; at < steps.length; at++) {
+    const home = copyOf(`cut-${at}`);
+    // The files of the steps so far are written, their rows never committed, and nobody undid anything.
+    const files = new FileChanges(roots(home), 'cut-off');
+    for (const step of steps.slice(0, at + 1)) withDb(home, (db) => step({ ...roots(home), db })?.files?.(files));
+    migrate(roots(home));
+    assert.deepEqual(contents(home), wanted, `cut off after step ${at}`);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('--check names what is waiting and leaves every byte, with a clean and with an unfinished log', () => {
+  const run = (home: string) => spawnSync(process.execPath, ['--conditions=source', join(root, 'src/main.ts'), '--home', home, '--check'],
+    { encoding: 'utf8', env: { ...process.env, HOSTLET_PORT: '0', HOSTLET_LISTEN: '', HOSTLET_TOPICS_DIR: '' } });
+  const clean = copyOf('check');
+  // What a host that was killed leaves: the last changes are only in the log.
+  const killed = copyOf('check-log');
+  const live = new DatabaseSync(join(killed, 'hostlet.db'));
+  live.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE only_in_the_log (x);');
+  const image = testDirectory('migrate-image-');
+  cpSync(killed, image, { recursive: true, filter: (path) => !path.endsWith('-shm') });
+  live.close();
+  assert.ok(lstatSync(join(image, 'hostlet.db-wal')).size > 0);
+  for (const home of [clean, image]) {
+    const before = tree(home);
+    const { status, stdout } = run(home);
+    assert.equal(status, 0, stdout);
+    assert.equal(stdout.match(/^- /gm)?.length, steps.length, stdout);
+    assert.deepEqual(tree(home), before);
+    assert.equal(existsSync(join(home, '.hostlet.lock')), false);
+  }
+});
+
+test('--check does not claim a directory for this version: an older host may go on using it', () => {
+  const home = testDirectory('migrate-empty-');
+  const start = (...more: string[]) => spawnSync(process.execPath, ['--conditions=source', '-e',
+    `import(${JSON.stringify(join(root, 'src/main.ts'))}).then(async ({ startHost }) => { const host = await startHost(${JSON.stringify(['--home', home, ...more])}); await host.stop(); process.exit(0); })`],
+    { encoding: 'utf8', env: { ...process.env, HOSTLET_PORT: '0', HOSTLET_LISTEN: '', HOSTLET_TOPICS_DIR: '' } });
+  assert.equal(start('--check').status, 0);
+  assert.equal(versionOf(home), 0);
+  assert.equal(start().status, 0);
+  assert.equal(versionOf(home), SCHEMA_VERSION);
+  assert.equal(existsSync(join(home, 'backups')), false);
+});
+
+test('data of a newer host is refused, and so is data an older host still has open', () => {
+  const newer = copyOf('newer');
+  withDb(newer, (db) => db.exec('PRAGMA user_version = 99'));
+  const before = tree(newer, isDatabase);
+  assert.throws(() => pendingMigrations(roots(newer)), /version 99.*backups\//s);
+  assert.throws(() => migrate(roots(newer)), /version 99.*backups\//s);
+  assert.deepEqual(tree(newer, isDatabase), before);
+
+  const busy = copyOf('busy');
+  const running = new DatabaseSync(join(busy, 'hostlet.db'));
+  try {
+    running.exec('PRAGMA journal_mode = WAL');
+    running.prepare('SELECT count(*) FROM messages').get();
+    assert.throws(() => migrate(roots(busy)), /Stop the old hostlet/);
+  } finally { running.close(); }
+  assert.deepEqual(contents(busy), contents(old.home));
+});
+
+test('what an older host kept beside the code wins over a file of the same name, which goes to the backup', () => {
+  const home = copyOf('conflict');
+  save(join(home, 'data', 'schedule', 'settings.json'), { runKeepDays: 99 });
+  save(join(home, 'data', 'schedule', 'other.json'), { stays: true });
+  migrate(roots(home));
+  assert.deepEqual(read(home, 'data', 'schedule', 'settings.json'), { runKeepDays: 12 });
+  assert.deepEqual(read(home, 'data', 'schedule', 'other.json'), { stays: true });
+  const [backup] = readdirSync(join(home, 'backups'));
+  assert.deepEqual(read(home, 'backups', backup!, 'home', 'data', 'schedule', 'settings.json'), { runKeepDays: 99 });
+});
+
+test('what a newer host has written since is not replaced by what an earlier upgrade left behind', () => {
+  const home = copyOf('skipped');
+  // This one went through alpha.8 without the scripts of the time: new notes, a rebuilt index, new observations, an engine chosen.
+  save(join(home, 'data', 'fts-tree', 'index', 'index.db'), 'current index');
+  save(join(home, 'notes.jsonl'), '{"id":"note_new","text":"NEW","version":1}\n{"id":"note_old","text":"EDITED SINCE","version":2}\n');
+  save(join(home, 'plugins', 'ops', 'settings.json'), { waitMinutes: 3 });
+  save(join(home, 'settings.json'), { 'plugins.disabled': ['fts-tree'] });
+  save(join(home, 'plugins.json'), { installed: [...read(home, 'plugins.json').installed, { id: 'memory-atlas', version: null, source: { kind: 'local-directory', path: '/x' }, installedAt: 1, updatedAt: 1 }] });
+  const db = new DatabaseSync(join(home, 'data', 'model-profiles', 'observations.sqlite'));
+  db.exec("CREATE TABLE observations (id TEXT PRIMARY KEY, source TEXT NOT NULL, at INTEGER NOT NULL, model TEXT, client TEXT, data TEXT NOT NULL); INSERT INTO observations VALUES ('turn:2', 'turn', 9, NULL, NULL, '{}')");
+  db.close();
+  migrate(roots(home));
+
+  assert.equal(readFileSync(join(home, 'data', 'fts-tree', 'index', 'index.db'), 'utf8'), 'current index');
+  assert.equal(readFileSync(join(home, 'plugins', 'memory', 'engines', 'fts-tree', 'index.db'), 'utf8'), 'old index', 'left where it was');
+  const texts = readFileSync(join(home, 'notes.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line).text);
+  assert.deepEqual(texts, ['OLD GLOBAL NOTE', 'NEW', 'EDITED SINCE'], 'the last line of a note is its current version');
+  assert.deepEqual(read(home, 'data', 'ops', 'settings.json'), { waitMinutes: 3 });
+  assert.deepEqual(read(home, 'settings.json')['plugins.disabled'], ['fts-tree'], 'the engine chosen since stays');
+  const merged = new DatabaseSync(join(home, 'data', 'model-profiles', 'observations.sqlite'), { readOnly: true });
+  try { assert.deepEqual(merged.prepare('SELECT id FROM observations ORDER BY id').all().map((row) => row.id), ['turn:1', 'turn:2']); } finally { merged.close(); }
+});
+
+test('a database of a plugin that a step replaces is put back with its log, as a killed host left it', () => {
+  const home = copyOf('plugin-log');
+  const dir = join(home, 'data', 'model-profiles'), target = join(dir, 'observations.sqlite');
+  const image = testDirectory('migrate-plugin-log-');
+  const live = new DatabaseSync(join(image, 'observations.sqlite'));
+  live.exec(`PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+    CREATE TABLE observations (id TEXT PRIMARY KEY, source TEXT NOT NULL, at INTEGER NOT NULL, model TEXT, client TEXT, data TEXT NOT NULL);
+    INSERT INTO observations VALUES ('turn:9', 'turn', 9, NULL, NULL, '{}');`);
+  for (const suffix of ['', '-wal', '-shm']) cpSync(join(image, `observations.sqlite${suffix}`), `${target}${suffix}`);
+  live.close();
+  assert.ok(lstatSync(`${target}-wal`).size > 0);
+  const before = tree(dir);
+  assert.throws(() => migrate(roots(home), [...steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]), /BOOM.*数据已全部还原/s);
+  assert.deepEqual(tree(dir), before);
+  assert.equal(existsSync(join(home, 'backups')), false);
+  migrate(roots(home));
+  const merged = new DatabaseSync(target, { readOnly: true });
+  try { assert.deepEqual(merged.prepare('SELECT id FROM observations ORDER BY id').all().map((row) => row.id), ['turn:1', 'turn:9']); } finally { merged.close(); }
+});
+
+test('the memory engine of old becomes the one plugin that is on, and memory switched off stays off', () => {
+  const disabledAfter = (engine: string, disabled: string[], atlas: boolean) => {
+    const home = testDirectory('migrate-engine-');
+    save(join(home, 'plugins', 'memory', 'settings.json'), { engine });
+    save(join(home, 'settings.json'), { 'plugins.disabled': disabled, 'storage.logKeepDays': 41 });
+    save(join(home, 'plugins.json'), { installed: atlas ? [{ id: 'memory-atlas' }] : [] });
+    migrate(roots(home));
+    assert.equal(read(home, 'settings.json')['storage.logKeepDays'], 41);
+    return read(home, 'settings.json')['plugins.disabled'];
+  };
+  assert.deepEqual(disabledAfter('atlas', ['voice'], true), ['voice', 'fts-tree']);
+  assert.deepEqual(disabledAfter('fts-tree', [], true), ['memory-atlas']);
+  assert.deepEqual(disabledAfter('atlas', [], false), [], 'an engine that is not installed cannot be the one');
+  assert.deepEqual(disabledAfter('fts-tree', ['memory'], true).sort(), ['fts-tree', 'memory-atlas']);
+});
+
+test('topics kept outside the data directory are converted there, with their originals in a tree of their own', () => {
+  const home = copyOf('outside'), topicsDir = join(testDirectory('migrate-topics-'), 'elsewhere');
+  renameSync(join(home, 'topics'), topicsDir);
+  const before = tree(topicsDir);
+  assert.throws(() => migrate({ root: home, topicsDir }, [...steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]), /BOOM/);
+  assert.deepEqual(tree(topicsDir), before);
+  migrate({ root: home, topicsDir });
+  assert.equal(readFileSync(join(topicsDir, old.topic, 'channel.jsonl'), 'utf8').includes('"shadow"'), false);
+  const [backup] = readdirSync(join(home, 'backups'));
+  assert.equal(tree(join(home, 'backups', backup!, 'topics'))[`${old.topic}/channel.jsonl`], before[`${old.topic}/channel.jsonl`]);
+});
+
+test('files move and come back when code and data lie on different disks', (t: TestContext) => {
+  const home = testDirectory('migrate-disks-');
+  save(join(home, 'plugins', 'keys', 'keys.json'), [{ id: 'key_1', name: 'KEY', protocol: 'openai' }]);
+  save(join(home, 'plugins', 'plans', 'backups', 'v2', 'a.json'), { a: 1 });
+  const before = tree(home), rename = fs.renameSync;
+  const top = (path: fs.PathLike) => relative(home, String(path)).split(/[\\/]/)[0];
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (top(from) !== top(to)) throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' });
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.throws(() => migrate(roots(home), [...steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]), /BOOM.*数据已全部还原/s);
+  assert.deepEqual(tree(home), before);
+  migrate(roots(home));
+  assert.deepEqual(read(home, 'data', 'plans', 'backups', 'v2', 'a.json'), { a: 1 });
+  assert.deepEqual(readdirSync(join(home, 'plugins')), []);
+});

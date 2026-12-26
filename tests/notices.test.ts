@@ -32,7 +32,7 @@ test('notice add, update, and removeKey write failures keep the previously commi
   ctx.after(() => t.close());
 
   const notices = t.host.runtime.get('notices');
-  const file = join(t.home, 'plugins', 'notices', 'notices.json');
+  const file = join(t.home, 'data', 'notices', 'notices.json');
   const pushes: CollectionChange<Notice>[] = [];
   t.watchPush('notices', (payload) => pushes.push(payload as CollectionChange<Notice>));
   const takePushes = () => pushes.splice(0);
@@ -129,8 +129,8 @@ test('notice remove, clear, mute, and unmute write failures leave uncommitted st
   ctx.after(() => t.close());
 
   const notices = t.host.runtime.get('notices');
-  const noticesFile = join(t.home, 'plugins', 'notices', 'notices.json');
-  const mutedFile = join(t.home, 'plugins', 'notices', 'muted.json');
+  const noticesFile = join(t.home, 'data', 'notices', 'notices.json');
+  const mutedFile = join(t.home, 'data', 'notices', 'muted.json');
   const noticePushes: CollectionChange<Notice>[] = [];
   const mutedPushes: CollectionChange<NoticeMute>[] = [];
   const dismissed: string[][] = [];

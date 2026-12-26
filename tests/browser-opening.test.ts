@@ -55,7 +55,7 @@ test('macOS presents registered browser names and launches the stored choice wit
     assert.deepEqual(calls.pop(), { command: '/usr/bin/open', args: [url] });
     assert.equal((await select('/tmp/arbitrary.app')).status, 400);
     assert.equal((await select(native.id)).status, 200);
-    const saved = join(t.home, 'plugins', 'console', 'settings.json');
+    const saved = join(t.home, 'data', 'console', 'settings.json');
     assert.deepEqual(JSON.parse(readFileSync(saved, 'utf8')), { browser: native.id });
     assert.equal((await open()).status, 200);
     assert.deepEqual(calls.pop(), { command: '/usr/bin/open', args: ['-b', native.id, url] });
@@ -76,7 +76,7 @@ test('the built-in browser is a choice only on the desktop shell\'s local socket
     const shell = await testHost();
     const onShell = shell.host.runtime.get('entry');
     await onShell.invoke('console.browser_set', { browser: 'builtin' });
-    assert.deepEqual(JSON.parse(readFileSync(join(shell.home, 'plugins', 'console', 'settings.json'), 'utf8')), { browser: 'builtin' });
+    assert.deepEqual(JSON.parse(readFileSync(join(shell.home, 'data', 'console', 'settings.json'), 'utf8')), { browser: 'builtin' });
     assert.deepEqual(await onShell.invoke('console.open_browser', { url }), { open: 'builtin' });
     await shell.close();
 

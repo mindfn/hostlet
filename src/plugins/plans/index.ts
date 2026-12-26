@@ -490,14 +490,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       return dispatch;
     };
-    const ledger = new PlanLedger(topics, hostHome.path('plugins', 'plans', 'starts.json'));
+    const ledger = new PlanLedger(topics, hostHome.path('data', 'plans', 'starts.json'));
     const actionIndex = new PlanActionIndex(ctx, sender);
     if (!hostHome.checkOnly) {
       migratePlansV2OnStart({
         ctx,
         ledger,
-        patrolFile: hostHome.path('plugins', 'plans', 'patrol.json'),
-        backupDir: hostHome.path('plugins', 'plans', 'backups'),
+        patrolFile: hostHome.path('data', 'plans', 'patrol.json'),
+        backupDir: hostHome.path('data', 'plans', 'backups'),
       });
     }
     const bookOf = (topic: Topic) => ledger.bookOf(topic);

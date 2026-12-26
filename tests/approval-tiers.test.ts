@@ -327,7 +327,7 @@ test('an installed plugin: plain uninstall and switching off can be allowed for 
   writeFileSync(join(source, 'index.mjs'), "export default { name: 'tiers-ext', start() {} };");
   assert.equal((await t.post('/api/plugins/install', { source: { kind: 'local-directory', path: source } })).status, 200);
   const offer = async (name: string, args: object) => t.card(t.asked((await t.invoke(name, args)).text)!.id).remember;
-  assert.match((await offer('host.plugin_uninstall', { name: 'tiers-ext' }))!, /以后都允许：卸载插件 tiers-ext（当前安装，不清除密钥）/);
+  assert.match((await offer('host.plugin_uninstall', { name: 'tiers-ext' }))!, /以后都允许：卸载插件 tiers-ext（当前安装，保留配置、数据和密钥）/);
   assert.equal(await offer('host.plugin_uninstall', { name: 'tiers-ext', purgeData: true }), undefined);
   assert.match((await offer('host.plugin_switch', { name: 'tiers-ext', action: 'disable' }))!, /以后都允许：停用插件 tiers-ext/);
   assert.equal(await offer('host.plugin_switch', { name: 'tiers-ext', action: 'enable' }), undefined);

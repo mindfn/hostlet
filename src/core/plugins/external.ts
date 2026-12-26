@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { renamePath } from '#platform';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { removePath, renamePath } from '#platform';
 import { cp } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,7 @@ import { PLUGIN_ICON_EXT, PLUGIN_ICON_NAME, PLUGIN_ID, readPluginPackage, valida
 import type { PluginPackage } from './plugin-manifest.ts';
 import type { ConfigField, Setting } from 'hostlet/sdk';
 import { configOwnership } from '../config.ts';
+import { measurePath } from '../disk-usage.ts';
 import { topicOwnership, type TopicOwnership, type Topics } from '../topics.ts';
 import { hostletCompatibilityError, hostletRange, hostletSatisfies } from './compatibility.ts';
 
@@ -156,7 +157,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   const config = () => configOwnership(runtime.get('config'));
   const off = () => config().get<string[]>('settings', 'plugins.disabled');
   const stoppedByDefault = (item: Installation) => config().get<string[]>('settings', 'plugins.disabled').includes(item.record.id);
+  /** The code of an installed plugin. Its settings and whatever it saves are in `dataOf`, which outlives the code. */
   const dirOf = (id: string) => home.path('plugins', id);
+  const dataOf = (id: string) => home.path('data', id);
   const recordList = () => Array.from(new Map([...registered, ...shadowed]).values(), (item) => item.record)
     .filter(({ source }) => source.kind !== 'builtin');
   const saveIndex = (records: InstalledPlugin[]) => writeDocuments(home, [{ path: home.path('plugins.json'), value: { installed: records } }]);
@@ -724,14 +727,6 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return (await readPlugin(join(dir, pkg.entrypoint), home, ext)).name;
   }
 
-  function keepSettings(from: string, to: string): void {
-    const file = join(from, 'settings.json');
-    if (existsSync(file)) {
-      mkdirSync(to, { recursive: true });
-      copyFileSync(file, join(to, 'settings.json'));
-    }
-  }
-
   async function install(source: Source, populate: (dir: string) => Promise<void>, replace: boolean,
     { expectedId, version, basis }: { expectedId?: string; version?: string; basis?: Map<string, string> } = {}) {
     const stage = home.storage.temporary('plugin-install');
@@ -802,10 +797,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       before?.configDisposer?.();
       if (before) delete before.configDisposer;
       try {
-        if (occupied) {
-          if (!codeDir) keepSettings(dest, candidate);
-          await renamePath(dest, backup);
-        }
+        if (occupied) await renamePath(dest, backup);
         if (codeDir) mkdirSync(dataDir, { recursive: true });
         await renamePath(candidate, dest);
         const now = Date.now();
@@ -1487,10 +1479,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       item.configDisposer?.();
       delete item.configDisposer;
       try {
-        if (existsSync(item.dir)) {
-          await renamePath(item.dir, backup);
-          if (!item.record.codeDir) keepSettings(backup, item.dir);
-        }
+        if (existsSync(item.dir)) await renamePath(item.dir, backup);
         await loadPackage(fallback, { pkg });
         const running = runtime.list().find((info) => info.name === name);
         if (running?.state === 'failed') throw new Error(running.error ?? '随包版本启动失败');
@@ -1550,7 +1539,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const previousOff = off();
     const wasLiveUniqueGroups = uniqueGroupsOf(item.package?.manifest).filter((groupId) => isLiveInGroup(groupId, name));
     const stage = home.storage.temporary('plugin-uninstall');
-    const files = [dirOf(name), ...(purgeData ? [home.path(pluginSecretsFile(name))] : [])];
+    const files = [dirOf(name), ...(purgeData ? [dataOf(name), home.path(pluginSecretsFile(name))] : [])];
     const moved: { from: string; to: string }[] = [];
     let committed = false;
     let changedOff = false;
@@ -1602,6 +1591,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       await restoreItem(item);
       throw error;
     } finally {
+      // A plugin's data can be a hundred thousand files.
+      if (committed) for (const { to } of moved) await removePath(to, { recursive: true, force: true }).catch(() => {});
       if (committed || !moved.some(({ to }) => existsSync(to))) stage.release();
     }
     for (const enabledId of promotedStandbys) runtime.emit('plugin.changed', { name: enabledId, kind: 'enabled' });
@@ -1716,9 +1707,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         const item = registered.get(name);
         if (!item || item.record.source.kind === 'builtin') return undefined;
         if (bundled.has(name)) return { key: `${name}|${installation(item)}|builtin`, label: `将插件 ${name} 切回随包版` };
-        // Removing the secrets as well binds the same installation, but is asked for every time.
-        if (purgeData) return { key: `${name}|${installation(item)}|purge`, label: `卸载插件 ${name} 并清除密钥`, once: true as const };
-        return { key: `${name}|${installation(item)}`, label: `卸载插件 ${name}（当前安装，不清除密钥）` };
+        // Removing what it saved as well binds the same installation, but is asked for every time.
+        if (purgeData) return { key: `${name}|${installation(item)}|purge`, label: `卸载插件 ${name} 并删除配置、数据和密钥`, once: true as const };
+        return { key: `${name}|${installation(item)}`, label: `卸载插件 ${name}（当前安装，保留配置、数据和密钥）` };
       };
       /** Checked where the change happens, in the queue: what was allowed has to be what is there now. */
       const heldTo = (caller: Caller, current: { key: string } | undefined) => {
@@ -1867,20 +1858,39 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         name: 'host.plugin_jobs', about: '列出 npm 插件安装与升级任务：进行中的和最近结束的，新的在前。',
         http: ['GET', '/api/plugin-jobs'], run: () => jobs.list(),
       }));
+      /** What an uninstall leaves behind, or removes for good with `purgeData`. */
+      const dataUsage = async (name: string) => {
+        external(name);
+        const { files, bytes } = await measurePath(dataOf(name));
+        return { files, bytes, secrets: existsSync(home.path(pluginSecretsFile(name))) };
+      };
+      const measured = new Map<string, Awaited<ReturnType<typeof dataUsage>>>();
+      const sizeText = (bytes: number) => bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(1)} GB` : bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
       ctx.effect(entry.op({
-        name: 'host.plugin_uninstall', about: '卸载外部插件，或将覆盖过的内置插件切回随包版。卸载时 purgeData: true 会同时清除密钥，切回时保留配置与密钥。',
+        name: 'host.plugin_data', about: '查看外部插件保存的配置和数据占用的空间，以及有没有保存密钥。',
+        input: pluginName, http: ['GET', '/api/plugins/:name/data'], agent: true, run: ({ name }) => dataUsage(name),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_uninstall', about: '卸载外部插件，或将覆盖过的内置插件切回随包版。都保留 data/<id>/ 里的配置和数据，以及密钥。卸载时传 purgeData: true 则一并删除。',
         input: object({ name: stringValue, purgeData: booleanValue }, ['name']),
         http: ['DELETE', '/api/plugins/:name'], agent: 'approve',
-        // An ordinary uninstall of this installation. Removing the secrets as well is asked every time.
+        async resolve(args) {
+          measured.delete(args.name);
+          if (registered.has(args.name) && !bundled.has(args.name)) measured.set(args.name, await dataUsage(args.name));
+          return args;
+        },
+        // An ordinary uninstall of this installation. Removing what it saved as well is asked every time.
         grant: ({ name, purgeData }) => uninstallGrant(name, purgeData),
         grantKey: /^[^|]+\|[\w-]+:\d+:\d+(?:\|builtin)?$/,
         approval: ({ name, purgeData }) => bundled.has(name) ? {
           title: '切回随包版', target: name, impact: '移除覆盖代码并加载随包版本，保留配置、密钥和主题',
-        } : ({
-          title: '卸载外部插件', target: name,
-          impact: '卸载插件并删除安装目录和配置',
-          ...(purgeData ? { risk: '同时清除该插件的密钥，重新安装后需要重新填写' } : {}),
-        }),
+        } : (() => {
+          const usage = measured.get(name);
+          const saved = `配置和数据（${usage ? `${sizeText(usage.bytes)}，${usage.files} 个文件` : '大小未知'}）${usage?.secrets ? '以及密钥' : ''}`;
+          return purgeData
+            ? { title: '卸载外部插件并删除数据', target: name, impact: `删除插件代码、${saved}`, risk: '删除后不能恢复，重新安装时一切从头开始' }
+            : { title: '卸载外部插件', target: name, impact: `删除插件代码，保留${saved}，重新安装后继续使用` };
+        })(),
         run: ({ name, purgeData = false }, caller) => changePlugin(() => {
           heldTo(caller, uninstallGrant(name, purgeData));
           return uninstall(name, purgeData);

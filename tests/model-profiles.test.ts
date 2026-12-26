@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -12,8 +12,6 @@ import { extractReviewObservations, listAllReviews } from '../src/plugins/model-
 import { actionableEvidenceForModel, computeMeasured, demoteExpiredLines, validateFamilyTagUpdate, validateProfileWrite } from '../src/plugins/model-profiles/rules.ts';
 import type { Observation, ProfileRecord, ProfilesBook } from '../src/plugins/model-profiles/types.ts';
 import { ProfilesStore, renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfilePending } from '../src/plugins/model-profiles/storage.ts';
-import { migrateObservationsIndex } from '../scripts/migrate-model-profiles-observations.ts';
-import { migrateProfilesBook } from '../scripts/migrate-model-profiles-book.ts';
 import { mention, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -1998,133 +1996,5 @@ test('profiles.get and profiles.book compute stats on read without ever rewritin
     assert.equal(readFileSync(profilesFile, 'utf8'), beforeRaw);
   } finally {
     await t.close();
-  }
-});
-
-test('migrate-model-profiles-book strips derived fields, removes legacy view.json, and updates topic.json when requested', () => {
-  const home = testDirectory('mp-book-migrate-');
-  const topicDir = join(home, 'topics', 'top_profiles_legacy');
-  const dataDir = join(topicDir, 'data');
-  mkdirSync(dataDir, { recursive: true });
-  const now = Date.now();
-
-  const legacyBook = {
-    schemaVersion: 1,
-    updatedAt: now - 5000,
-    sources: { turn: true, mismatch: true, plan: true, member: true, review: true },
-    stats: [{ l: '模型画像', v: 1 }, { l: '观察索引', v: 999 }],
-    noModels: false,
-    noClients: true,
-    models: [
-      {
-        key: 'claude-opus-5-5',
-        kind: 'model',
-        families: ['anthropic'],
-        verifiedFamilies: ['anthropic'],
-        version: 4,
-        updatedAt: now - 10_000,
-        updatedBy: 'owner',
-        updatedByModel: null,
-        measured: { windowDays: 14, computedAt: now - 5000, turns: { total: 10, completed: 10, failed: 0, canceled: 0, failuresByClass: {}, inPlaceRetries: 0, avgDurationMs: 1000 } },
-        lines: { strengths: [], cautions: [], review: [{ text: '基线', evidence: [], selfDescribed: true }] },
-        meta: 'v4',
-        summary: 'anthropic',
-        detail: 'old detail',
-        caption: 'old caption',
-        card: 'old card',
-        pending: [{ text: '基线（自述）' }],
-      },
-    ],
-    clients: [],
-  };
-  const profilesPath = join(dataDir, 'profiles.json');
-  const viewPath = join(topicDir, 'view.json');
-  const topicJsonPath = join(topicDir, 'topic.json');
-  writeFileSync(profilesPath, `${JSON.stringify(legacyBook, null, 2)}\n`);
-  writeFileSync(viewPath, `${JSON.stringify({ version: 1, data: { profiles: { file: 'data/profiles.json' } }, blocks: [] }, null, 2)}\n`);
-  writeFileSync(topicJsonPath, `${JSON.stringify({ id: 'top_profiles_legacy', plugin: 'model-profiles', view: { main: 'topic:local', panel: 'chat' } }, null, 2)}\n`);
-
-  // Preview touches nothing.
-  const preview = migrateProfilesBook(home, { apply: false, offlineTopicView: true, now });
-  assert.equal(preview.applied, false);
-  assert.equal(preview.topics.length, 1);
-  assert.equal(preview.topics[0]!.profilesChanged, true);
-  assert.equal(preview.topics[0]!.removedViewJson, true);
-  assert.equal(preview.topics[0]!.updatedTopicView, true);
-  assert.equal(existsSync(viewPath), true);
-
-  // Apply strips derived fields, backs up originals, removes legacy view.json, and updates topic.json.
-  const applied = migrateProfilesBook(home, { apply: true, offlineTopicView: true, now });
-  assert.equal(applied.applied, true);
-  assert.ok(applied.backupDir && existsSync(join(applied.backupDir, 'topics', 'top_profiles_legacy', 'data', 'profiles.json')));
-  assert.ok(existsSync(join(applied.backupDir!, 'topics', 'top_profiles_legacy', 'view.json')));
-  assert.equal(existsSync(viewPath), false);
-
-  const migratedBook = JSON.parse(readFileSync(profilesPath, 'utf8')) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(migratedBook).sort(), ['clients', 'models', 'schemaVersion']);
-  const model = (migratedBook.models as Record<string, unknown>[])[0]!;
-  assert.equal(model.key, 'claude-opus-5-5');
-  assert.deepEqual(model.verifiedFamilies, ['anthropic']);
-  assert.equal(model.version, 4);
-  for (const derived of ['families', 'measured', 'meta', 'summary', 'detail', 'caption', 'card', 'pending']) {
-    assert.equal(derived in model, false);
-  }
-  const migratedTopic = JSON.parse(readFileSync(topicJsonPath, 'utf8')) as { view: { main: string; panel: string } };
-  assert.deepEqual(migratedTopic.view, { main: 'model-profiles.board', panel: 'chat' });
-
-  // Second run is a clean no-op.
-  const again = migrateProfilesBook(home, { apply: true, offlineTopicView: true, now });
-  assert.equal(again.applied, false);
-  assert.equal(again.topics.length, 0);
-});
-
-test('migrate-model-profiles-observations converts legacy observations.json into observations.sqlite cleanly', () => {
-  const home = testDirectory('mp-obs-migrate-');
-  const dataDir = join(home, 'data', 'model-profiles');
-  mkdirSync(dataDir, { recursive: true });
-  const now = Date.now();
-  const legacy: Observation[] = [
-    {
-      id: 'turn:a', source: 'turn', at: now - 2000, member: 'm1', model: 'gpt-6.2-sol', client: 'codex',
-      role: '执行', kind: 'completed', sign: '·', domain: 'top_1', link: '#chat-top_1/m1', workId: null,
-    },
-    {
-      id: 'turn:a', source: 'turn', at: now - 1000, member: 'm1', model: 'gpt-6.2-sol', client: 'codex',
-      role: '执行', kind: 'completed', sign: '·', domain: 'top_1', link: '#chat-top_1/m1', note: 'latest', workId: null,
-    },
-    {
-      id: 'review:c1:highlight:m2', source: 'review', at: now - 500, member: 'm1', model: 'gpt-6.2-sol', client: 'codex',
-      role: '实现', kind: '亮点', sign: '+', domain: 'top_1', link: '#chat-top_1/c1', note: '清晰', workId: 'c1',
-      judge: { member: 'm2', model: 'claude-opus-5-5' },
-    },
-  ];
-  const legacyPath = join(dataDir, 'observations.json');
-  writeFileSync(legacyPath, `${JSON.stringify(legacy, null, 2)}\n`);
-
-  // Preview mode touches nothing.
-  const preview = migrateObservationsIndex(home, { apply: false, now });
-  assert.equal(preview.sourceExists, true);
-  assert.equal(preview.rawRows, 3);
-  assert.equal(preview.uniqueRows, 2);
-  assert.equal(preview.applied, false);
-  assert.equal(existsSync(join(dataDir, 'observations.sqlite')), false);
-
-  // Apply mode creates backup + SQLite DB and removes legacy file when requested.
-  const applied = migrateObservationsIndex(home, { apply: true, removeSource: true, now });
-  assert.equal(applied.applied, true);
-  assert.equal(applied.uniqueRows, 2);
-  assert.equal(applied.removedSource, true);
-  assert.equal(existsSync(legacyPath), false);
-  assert.ok(applied.backupPath && existsSync(applied.backupPath));
-  assert.equal(existsSync(applied.targetPath), true);
-
-  const store = new ProfilesStore(join(home, 'topic'), dataDir);
-  try {
-    const loaded = store.readObservationsIndex();
-    assert.equal(loaded.size, 2);
-    assert.equal(loaded.get('turn:a')?.note, 'latest');
-    assert.equal(loaded.get('review:c1:highlight:m2')?.note, '清晰');
-  } finally {
-    store.close();
   }
 });

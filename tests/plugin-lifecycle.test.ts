@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { migrateRestartToOps } from '../scripts/migrate-restart-to-ops.ts';
 import { Runtime, type Events } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
@@ -255,29 +254,4 @@ test('ready failure of a dual provider restores both groups before settling in e
     const notices = h.host.runtime.get('notices').list().filter((n) => n.key?.startsWith('plugin.failed:'));
     assert.deepEqual(notices.map((n) => n.key), ['plugin.failed:test-a']);
   }
-});
-
-test('restart migration preflights all files, preserves ops settings and consumes each source once', () => {
-  const home = testDirectory('ops-migration-');
-  const from = join(home, 'plugins', 'restart'), to = join(home, 'plugins', 'ops');
-  for (const path of [from, to]) mkdirSync(path, { recursive: true });
-  const receipt = JSON.stringify({ stoppedAt: 1, askers: [{ note: 'resume' }], stopped: [] });
-  writeFileSync(join(from, 'pending.json'), receipt);
-  writeFileSync(join(from, 'settings.json'), '{"waitMinutes":4,"autoRestartMinutes":0}');
-  writeFileSync(join(to, 'settings.json'), '{"metrics":true,"trace":false}');
-  assert.deepEqual(migrateRestartToOps(home).files, ['settings.json', 'pending.json']);
-  assert.equal(existsSync(join(to, 'pending.json')), false);
-  writeFileSync(join(to, 'pending.json'), '{}');
-  assert.throws(() => migrateRestartToOps(home, true), /Conflicting pending/);
-  assert.equal(readFileSync(join(to, 'settings.json'), 'utf8'), '{"metrics":true,"trace":false}');
-  assert.equal(readFileSync(join(from, 'pending.json'), 'utf8'), receipt);
-  rmSync(join(to, 'pending.json'));
-  const { backup } = migrateRestartToOps(home, true);
-  assert.equal(readFileSync(join(backup!, 'restart-pending.json'), 'utf8'), receipt);
-  assert.equal(readFileSync(join(backup!, 'ops-settings.json'), 'utf8'), '{"metrics":true,"trace":false}');
-  assert.equal(readFileSync(join(to, 'pending.json'), 'utf8'), receipt);
-  assert.deepEqual(JSON.parse(readFileSync(join(to, 'settings.json'), 'utf8')), {
-    metrics: true, trace: false, waitMinutes: 4, autoRestartMinutes: 0,
-  });
-  assert.deepEqual(migrateRestartToOps(home, true), { files: [] });
 });

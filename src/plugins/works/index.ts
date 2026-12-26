@@ -1245,8 +1245,8 @@ export default function worksPlugin(home: Home): Plugin {
         }
       };
       // ── commits: what was committed during this topic's turns, in the repositories it references ──
-      mkdirSync(home.path('plugins', 'works'), { recursive: true });
-      const claimedFile = home.path('plugins', 'works', 'claimed.json');
+      mkdirSync(home.path('data', 'works'), { recursive: true });
+      const claimedFile = home.path('data', 'works', 'claimed.json');
       // An archive is a source for individually verified claims. It is never a project root or a source of new claims.
       const archivesFile = home.path('data', 'works', 'commit-archives.json');
       const archives: Record<string, string[]> = existsSync(archivesFile) ? JSON.parse(readFileSync(archivesFile, 'utf8')) : {};

@@ -22,7 +22,7 @@ import { testDirectory, testHost, until, writePluginSettings } from './helpers.t
 /** What recovery keeps about a failure, read from its own records: nothing else in the host asks it. */
 type RecoveryHost = { home: string; host: { runtime: { get(name: 'store'): { db: { prepare(sql: string): { get(...args: string[]): unknown } } } } } };
 const recoveryWaiting = (t: RecoveryHost, replyId: string, turnId: string) => {
-  const file = join(t.home, 'plugins', 'recovery', 'pending.json');
+  const file = join(t.home, 'data', 'recovery', 'pending.json');
   if (!existsSync(file)) return false;
   const saved = JSON.parse(readFileSync(file, 'utf8')) as { items?: { replyId: string; turnId: string }[]; candidates?: { replyId: string; turnId: string }[] };
   return [...saved.items ?? [], ...saved.candidates ?? []].some((item) => item.replyId === replyId && item.turnId === turnId);
@@ -144,7 +144,7 @@ const api = async <T>(host: Host, method: string, path: string, body?: Record<st
   return response.json() as Promise<T>;
 };
 const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
-const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
+const pendingFile = (t: Host) => join(t.home, 'data', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
   t.host.runtime.get('notices').list().find((item) => item.group?.key === 'member-health:' + memberId);
@@ -170,7 +170,7 @@ async function fixture(options: NonNullable<Parameters<typeof recoveryPlugin>[2]
   const calls: Call[] = [];
   writeJson(join(home, 'settings.json'), { 'plugins.disabled': ['recovery'] });
   // The probe is injected; endpoints only need to be present so that probing is on.
-  if (!readJson<{ endpoints?: unknown }>(join(home, 'plugins', 'recovery', 'settings.json'), {}).endpoints) {
+  if (!readJson<{ endpoints?: unknown }>(join(home, 'data', 'recovery', 'settings.json'), {}).endpoints) {
     writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/injected'] });
   }
   const t = await testHost(home, [controlled(calls)]);

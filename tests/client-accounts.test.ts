@@ -65,7 +65,7 @@ test('new accounts own their default or selected empty directory until removal',
   assert.equal(existsSync(join(account.dir, 'nested')), false);
   const renamed = await (await create({ dir: join(h.home, 'secrets', 'accounts', 'Second profile') })).json();
   assert.equal(renamed.managedDir, true);
-  const metadata = JSON.parse(readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8'));
+  const metadata = JSON.parse(readFileSync(join(h.home, 'data', 'keys', 'keys.json'), 'utf8'));
   assert.equal(metadata.find((item: { id: string }) => item.id === account.id).dir, join('secrets', 'accounts', account.id));
   assert.equal(metadata.find((item: { id: string }) => item.id === renamed.id).dir, join('secrets', 'accounts', 'Second profile'));
   writeFileSync(join(external, 'existing.txt'), 'pre-existing');
@@ -99,7 +99,7 @@ test('removal refuses overlapping or redirected account directories before touch
   const entry = h.host.runtime.get('entry');
   const account = await entry.invoke('keys.account_add', { adapter: 'kimi', name: 'Owner' }) as { id: string; dir: string };
   const remove = () => entry.invoke('keys.remove', { id: account.id });
-  const metadata = join(h.home, 'plugins', 'keys', 'keys.json');
+  const metadata = join(h.home, 'data', 'keys', 'keys.json');
   const records = JSON.parse(readFileSync(metadata, 'utf8'));
   const history = join(account.dir, 'history');
   writeFileSync(history, 'own data');
@@ -129,7 +129,7 @@ test('account removal decouples from members and still cleans local data when lo
   const entry = h.host.runtime.get('entry');
   const control = join(h.home, 'logout-control');
   const trace = join(h.home, 'logout-trace');
-  const metadata = join(h.home, 'plugins', 'keys', 'keys.json');
+  const metadata = join(h.home, 'data', 'keys', 'keys.json');
   const program = `
     const fs = require('node:fs');
     const [control, trace, metadata] = process.argv.slice(1);
@@ -311,8 +311,8 @@ test('an account without a stored method uses the client\'s only method, and sta
   const two = join(h.home, 'secrets', 'accounts', 'account_two1');
   for (const dir of [single, two]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(single, 'credential'), 'signed in', { mode: 0o600 });
-  mkdirSync(join(h.home, 'plugins', 'keys'), { recursive: true });
-  writeFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), `${JSON.stringify([
+  mkdirSync(join(h.home, 'data', 'keys'), { recursive: true });
+  writeFileSync(join(h.home, 'data', 'keys', 'keys.json'), `${JSON.stringify([
     { id: 'account_single1', name: 'Single', adapter: 'single-method' },
     { id: 'account_two1', name: 'Two', adapter: 'two-methods', adapterTitle: 'Two client', dir: two },
   ], null, 2)}\n`, { mode: 0o600 });
@@ -937,7 +937,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
 
   // Secret stays only in 0600 secrets/keys.json and never leaks into keys.json or GET /api/keys.
   assertPrivateFile(join(h.home, 'secrets', 'keys.json'));
-  assert.ok(!readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
+  assert.ok(!readFileSync(join(h.home, 'data', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
   assert.ok(!(await (await request('/api/keys')).text()).includes('sk-ant-oat01-token-A'));
 
   const claudeLogin = await json<{ id: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', { name: 'Claude-OAuth', adapter: 'claude', method: 'login' });

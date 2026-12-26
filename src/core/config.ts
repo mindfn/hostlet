@@ -178,7 +178,7 @@ export function configPlugin(home: Home): Plugin {
       const settingsFile = home.path('settings.json');
       const valuesFile = (scope: string) => {
         const id = pluginId(scope);
-        return id ? home.path('plugins', id, 'settings.json') : settingsFile;
+        return id ? home.path('data', id, 'settings.json') : settingsFile;
       };
       const secretsFile = (scope: string) => {
         const id = pluginId(scope);

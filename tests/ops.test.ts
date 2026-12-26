@@ -149,7 +149,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   const hostOps = groups.match(/^host — .*\n {2}(.+)$/m)?.[1]?.split(' · ');
   assert.deepEqual(hostOps?.sort(), [
     'approval_ops', 'hooks', 'status', 'storage', 'config', 'config_set（要批准）', 'plugins', 'plugin_catalog', 'plugin_detail', 'plugin_reload',
-    'plugin_switch（要批准）', 'plugin_install（要批准）', 'plugin_check_update', 'plugin_update（要批准）', 'plugin_uninstall（要批准）',
+    'plugin_switch（要批准）', 'plugin_install（要批准）', 'plugin_check_update', 'plugin_data', 'plugin_update（要批准）', 'plugin_uninstall（要批准）',
     'events', 'tools', 'restart_status', 'restart',
   ].sort());
   assert.match(groups, /^demo — 试验用的一组\n {2}echo · words · big（要批准） · here · below · gone · any$/m);
@@ -2168,7 +2168,7 @@ test('plugin approval cards show the relevant effects and flag overwrite and sec
     ['host.plugin_install', { source }, source.path, ['理由', '目标', '影响'], undefined],
     ['host.plugin_install', { source, replace: true }, source.path, ['理由', '目标', '影响', '风险'], /替换其代码/],
     ['host.plugin_uninstall', { name }, name, ['理由', '目标', '影响'], undefined],
-    ['host.plugin_uninstall', { name, purgeData: true }, name, ['理由', '目标', '影响', '风险'], /清除该插件的密钥/],
+    ['host.plugin_uninstall', { name, purgeData: true }, name, ['理由', '目标', '影响', '风险'], /删除后不能恢复/],
   ] as const) {
     const asked = await t.invoke(op, args, 'Prepare the change');
     assert.equal(asked.isError, false);

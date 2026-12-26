@@ -113,9 +113,10 @@ test('npm plugins use the configured scope registry, verify archives and keep da
   assert.deepEqual(await check(), { installed: first, available: null });
   assert.ok(requests.length > 0 && requests.every((path) => path.startsWith('/scoped/')));
 
-  const setting = join(packageDir, 'settings.json');
+  const setting = join(lab.home, 'data', pluginId, 'settings.json');
   const secret = join(lab.home, 'secrets', pluginId + '.json');
   mkdirSync(join(lab.home, 'secrets'), { recursive: true });
+  mkdirSync(join(lab.home, 'data', pluginId), { recursive: true });
   writeFileSync(setting, '{"note":"from the current package"}\n');
   writeFileSync(secret, '{"token":"test-only-token"}\n', { mode: 0o600 });
   latest = next;

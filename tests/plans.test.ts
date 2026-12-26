@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { address } from '../src/core/address.ts';
 import { HttpError } from '../src/core/entry.ts';
@@ -3893,7 +3892,7 @@ test('v2 4-tier escalation ladder, reload persistence, deleted creator skipping,
 
   // Reload plans mid-round: card state in channel persists without patrol.json and does NOT re-send Tier 1!
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
-  assert.equal(existsSync(join(t.home, 'plugins', 'plans', 'patrol.json')), false, 'patrol.json is retired');
+  assert.equal(existsSync(join(t.home, 'data', 'plans', 'patrol.json')), false, 'patrol.json is retired');
   ctx.mock.timers.tick(30_000);
   await read();
   assert.equal(plansMsgs().filter((m) => m.to.includes(pat.id)).length, 1, 'reload preserves card state without duplicate Tier 1');
@@ -4081,7 +4080,7 @@ test('a wait asked on a pending choice card is never bypassed by a closeout card
   assert.equal(kept(t, work.id)[0]!.acceptance?.[1]?.state, 'pending', 'the owner item is still to be checked');
 });
 
-test('v2 startup migration runs atomically on plugin reload with backups, clears live notices, seeds patrol baselines, and preview script is strictly read-only', async (ctx) => {
+test('v2 startup migration runs atomically on plugin reload with backups, clears live notices, and seeds patrol baselines', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   t.a2a.hold(true);
@@ -4146,24 +4145,11 @@ test('v2 startup migration runs atomically on plugin reload with backups, clears
   const rawBefore = `${JSON.stringify(initialPlans, null, 2)}\n`;
   writeFileSync(bookPath, rawBefore);
 
-  // 1. Preview script is strictly read-only even without --dry-run (never mutates disk while host runs).
-  const script = fileURLToPath(new URL('../scripts/migrate-plans-v2.mjs', import.meta.url));
-  const preview = JSON.parse(execFileSync(process.execPath, [script, '--home', t.home, '--json'], { encoding: 'utf8' }));
-  assert.equal(preview.summary.dryRun, true);
-  assert.equal(preview.summary.plansChanged, 4);
-  assert.equal(preview.summary.doingSuspendedScheduled, 1);
-  assert.equal(preview.summary.doingSuspendedIndefinite, 1);
-  assert.equal(preview.summary.laterSuspendedCleaned, 1);
-  assert.equal(preview.summary.waitingRestoredFrom404, 1);
-  assert.equal(preview.summary.patrolBaselinesSeeded, 1);
-  assert.equal(preview.summary.legacyAttentionRemoved, true);
-  assert.equal(readFileSync(bookPath, 'utf8'), rawBefore, 'preview script must never modify disk');
-
-  // 2. Hot-reloading plans runs atomic in-plugin migration with pre-migration backup and live notices cleanup.
+  // 1. Hot-reloading plans runs atomic in-plugin migration with pre-migration backup and live notices cleanup.
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
 
   // Verify pre-migration backup exists verbatim.
-  const backupsRoot = join(t.home, 'plugins', 'plans', 'backups');
+  const backupsRoot = join(t.home, 'data', 'plans', 'backups');
   const backupDirs = readdirSync(backupsRoot);
   assert.equal(backupDirs.length, 1, 'one timestamped backup directory created');
   assert.equal(readFileSync(join(backupsRoot, backupDirs[0]!, `${home.id}.plans.json`), 'utf8'), rawBefore);
@@ -4207,15 +4193,12 @@ test('v2 startup migration runs atomically on plugin reload with backups, clears
   // Verify live API exposes the restored ghost wait and startup baseline suppresses startup burst cards without patrol.json.
   const listed = (await api(t, 'GET', '/api/plans')).body as any[];
   assert.equal(listed.find((p) => p.id === 'plan_ghost')?.waiting?.why, '等复核');
-  assert.equal(existsSync(join(t.home, 'plugins', 'plans', 'patrol.json')), false, 'patrol.json is removed/never created');
+  assert.equal(existsSync(join(t.home, 'data', 'plans', 'patrol.json')), false, 'patrol.json is removed/never created');
   assert.equal(t.messages.page(work.id, { limit: 50 }).filter((m) => m.from.id === 'plans').length, 0, 'zero startup burst action cards');
 
-  // 3. Second hot-reload is 100% idempotent (0 new backups, 0 changes in preview).
+  // 2. A second hot-reload finds nothing left to do.
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
   assert.equal(readdirSync(backupsRoot).length, 1, 'second reload writes no new backup');
-  const secondPreview = JSON.parse(execFileSync(process.execPath, [script, '--home', t.home, '--json'], { encoding: 'utf8' }));
-  assert.equal(secondPreview.summary.plansChanged, 0);
-  assert.equal(secondPreview.summary.legacyAttentionRemoved, false);
 });
 
 test('startup baseline suppresses immediate tier-1 card bursts after deleting patrol.json on stock overdue doing plans', async (ctx) => {
@@ -4235,7 +4218,7 @@ test('startup baseline suppresses immediate tier-1 card bursts after deleting pa
   // Jump clock 2 hours ahead, plant a legacy patrol.json, and reload plans (simulating upgrade/restart switching off patrol.json).
   const now = Date.now() + 7_200_000;
   ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
-  const patrolDir = join(t.home, 'plugins', 'plans');
+  const patrolDir = join(t.home, 'data', 'plans');
   mkdirSync(patrolDir, { recursive: true });
   writeFileSync(join(patrolDir, 'patrol.json'), JSON.stringify({ version: 1, entries: {} }, null, 2));
   assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);

@@ -172,7 +172,7 @@ test('a credential proxy goes beneath the member env, and direct removes the hos
   const shown = await entry.invoke('keys.proxy_set', { id, proxy: saved }) as { proxy?: string };
   assert.equal(shown.proxy, 'http://user:****@credential.example:2', 'lists mask the password');
   await entry.invoke('keys.proxy_set', { id, proxy: shown.proxy });
-  const stored = () => (JSON.parse(readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8')) as { id: string; proxy?: string }[]).find((one) => one.id === id);
+  const stored = () => (JSON.parse(readFileSync(join(h.home, 'data', 'keys', 'keys.json'), 'utf8')) as { id: string; proxy?: string }[]).find((one) => one.id === id);
   assert.equal(stored()?.proxy, saved, 'the masked address sent back keeps the saved one');
   await assert.rejects(entry.invoke('keys.proxy_set', { id, proxy: 'ftp://nowhere' }), /代理地址/);
 

@@ -233,12 +233,12 @@ export function pauseTurnInput(t: Awaited<ReturnType<typeof testHost>>) {
 }
 
 export function readPluginSettings(home: string, plugin: string): Record<string, unknown> {
-  const file = join(home, 'plugins', plugin, 'settings.json');
+  const file = join(home, 'data', plugin, 'settings.json');
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> : {};
 }
 
 export function writePluginSettings(home: string, plugin: string, patch: Record<string, unknown>): void {
-  const dir = join(home, 'plugins', plugin);
+  const dir = join(home, 'data', plugin);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'settings.json'), `${JSON.stringify({ ...readPluginSettings(home, plugin), ...patch }, null, 2)}\n`);
 }

@@ -22,7 +22,7 @@ function setup(t: T) {
     return { status: res.status, body: (await res.json()) as any };
   };
   const choose = (choice: string) => call('POST', { choice }, '/choose');
-  return { call, choose, asked: () => asked, pending: join(t.home, 'plugins', 'ops', 'pending.json') };
+  return { call, choose, asked: () => asked, pending: join(t.home, 'data', 'ops', 'pending.json') };
 }
 
 async function memberOp(t: T, topicId: string, member: Member, name: string, args: Record<string, unknown>) {
@@ -765,7 +765,7 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   const running = active()[0]!;
   assert.equal(running.id, joined.id);
   assert.ok(running.text.includes(`**在等（2 个）**\n- Ann · [work](#chat-${topic.id})`));
-  const noticeFile = join(t.home, 'plugins', 'notices', 'notices.json');
+  const noticeFile = join(t.home, 'data', 'notices', 'notices.json');
   const lastWrite = statSync(noticeFile).mtimeMs;
   const lastChange = changes;
   t.host.runtime.emit('turn.started', { turn: t.a2a.live(topic.id)[0]! });

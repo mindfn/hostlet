@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { configOwnership } from '../src/core/config.ts';
@@ -371,7 +371,7 @@ test('saving configuration never restarts the plugin; a plugin reloads itself by
   await t.close();
 });
 
-test('uninstall removes ordinary configuration with the package; secrets follow purgeData', async () => {
+test('uninstall removes the code and keeps settings, data and secrets; purgeData removes those too, and both say how much there is', async () => {
   const id = 'purge-fixture';
   const source = packageSource(id, `configuration:
   - { key: endpoint, kind: url }
@@ -381,18 +381,34 @@ test('uninstall removes ordinary configuration with the package; secrets follow 
   await install(t, source);
   const scope = `plugin:${id}`;
   assert.equal((await putConfig(t, scope, { endpoint: 'https://example.test', token: 'purge-secret' })).status, 200);
-  const packageDir = join(t.home, 'plugins', id), settings = join(packageDir, 'settings.json'), secrets = join(t.home, 'secrets', `${id}.json`);
+  const packageDir = join(t.home, 'plugins', id), dataDir = join(t.home, 'data', id), settings = join(dataDir, 'settings.json'), secrets = join(t.home, 'secrets', `${id}.json`);
   assert.equal(existsSync(settings), true);
   assert.equal(existsSync(secrets), true);
+  mkdirSync(join(dataDir, 'cache'));
+  writeFileSync(join(dataDir, 'cache', 'big.bin'), Buffer.alloc(3 * 1024 ** 2));
+  const bytes = 3 * 1024 ** 2 + statSync(settings).size;
+  assert.deepEqual(await (await fetch(`${t.host.url}/api/plugins/${id}/data`)).json(), { files: 2, bytes, secrets: true });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const asked = async (args: Record<string, unknown>) => {
+    const prepared = (await t.host.runtime.get('entry').resolve('host.plugin_uninstall', args, { member, topicId: topic.id, why: 'test' }))();
+    return prepared.op.approval!(prepared.args as never, prepared.asked as never, { member }) as { impact: string; risk?: string };
+  };
+  const topic = t.topics.create({ title: 'Uninstall' });
+  const kept = await asked({ name: id }), purged = await asked({ name: id, purgeData: true });
+  assert.match(kept.impact, /保留配置和数据（3\.0 MB，2 个文件）以及密钥/);
+  assert.match(purged.impact, /删除插件代码、配置和数据（3\.0 MB，2 个文件）以及密钥/);
+  assert.ok(purged.risk);
+
   assert.equal((await fetch(`${t.host.url}/api/plugins/${id}`, { method: 'DELETE' })).status, 200);
-  assert.equal(existsSync(packageDir), false, 'ordinary configuration disappears with the package directory');
-  assert.equal(existsSync(secrets), true, 'default uninstall retains secrets');
+  assert.equal(existsSync(packageDir), false);
+  assert.equal(existsSync(settings), true, 'an ordinary uninstall keeps what the plugin saved');
+  assert.equal(existsSync(secrets), true);
   assert.equal(t.config.project(scope).groups.length, 0, 'static declaration is unregistered');
 
   await install(t, source);
-  assert.equal((await putConfig(t, scope, { token: 'purge-secret' })).status, 200);
+  assert.equal(t.config.get(scope, 'endpoint'), 'https://example.test', 'a reinstall goes on with it');
   assert.equal((await fetch(`${t.host.url}/api/plugins/${id}?` + new URLSearchParams({ purgeData: 'true' }), { method: 'DELETE' })).status, 200);
-  assert.equal(existsSync(secrets), false, 'purgeData removes secrets');
+  assert.deepEqual([existsSync(packageDir), existsSync(dataDir), existsSync(secrets)], [false, false, false]);
   await t.close();
 });
 

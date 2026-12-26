@@ -59,7 +59,7 @@ test('metrics are off by default, start without reloading, and retain history wh
   assert.equal((await settings({ metrics: false, trace: false })).status, 200, 'the owner console can write settings');
   assert.equal((await settings({ metrics: true, trace: true, otlpEndpoint: 'not a url' })).status, 400);
   assert.deepEqual(await readSettings(), { metrics: false, trace: false, otlpEndpoint: null }, 'a rejected update leaves memory unchanged');
-  assert.deepEqual(JSON.parse(readFileSync(join(h.home, 'plugins/ops/settings.json'), 'utf8')), { metrics: false, trace: false }, 'a rejected update leaves disk unchanged');
+  assert.deepEqual(JSON.parse(readFileSync(join(h.home, 'data/ops/settings.json'), 'utf8')), { metrics: false, trace: false }, 'a rejected update leaves disk unchanged');
   assert.equal((await settings({ otlpEndpoint: 'not a url' })).status, 400);
   const samples = url + '/api/ops/metrics';
   const route = url + '/api/topics/' + topic.id + '/messages';

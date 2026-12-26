@@ -361,20 +361,24 @@ A.hlPluginUninstall = function (d) {
   const plugin = HLP.plugins.find(function (p) { return p.name === d.name; });
   if (!plugin) return;
   const restore = plugin.overrides === 'builtin';
-  dialog({ title: tc(restore ? 'hl.ext.restoreBuiltinTitle' : 'hl.ext.uninstallTitle', plugin.title || plugin.name),
-    text: tc(restore ? 'hl.ext.restoreBuiltinText' : 'hl.ext.uninstallText'),
-    fields: restore ? [] : [{ id: 'hl-plugin-purge', check: tc('hl.ext.uninstallPurge') }],
-    ok: tc(restore ? 'hl.ext.restoreBuiltin' : 'hl.common.uninstall'), danger: !restore, on: function () {
-      const purge = !restore && document.getElementById('hl-plugin-purge').checked;
-      return hlFetch('DELETE', hlPluginPath(d.name) + (purge ? '?purgeData=true' : '')).then(function () {
-        cfReset('plugin:' + d.name);
-        if (restore) return hlReload('settings');
-        if (HU.extSel.plugins === 'p:' + d.name) {
-          HU.extSel.plugins = '';
-          if (S.route === 'plugins') history.replaceState(null, '', '#plugins');
-        }
-        render(true);
-      });
-    } });
+  const ask = function (saved) {
+    dialog({ title: tc(restore ? 'hl.ext.restoreBuiltinTitle' : 'hl.ext.uninstallTitle', plugin.title || plugin.name),
+      text: restore ? tc('hl.ext.restoreBuiltinText') : tc('hl.ext.uninstallText', saved),
+      fields: restore ? [] : [{ id: 'hl-plugin-purge', check: tc('hl.ext.uninstallPurge', saved) }],
+      ok: tc(restore ? 'hl.ext.restoreBuiltin' : 'hl.common.uninstall'), danger: !restore, on: function () {
+        const purge = !restore && document.getElementById('hl-plugin-purge').checked;
+        return hlFetch('DELETE', hlPluginPath(d.name) + (purge ? '?purgeData=true' : '')).then(function () {
+          cfReset('plugin:' + d.name);
+          if (restore) return hlReload('settings');
+          if (HU.extSel.plugins === 'p:' + d.name) {
+            HU.extSel.plugins = '';
+            if (S.route === 'plugins') history.replaceState(null, '', '#plugins');
+          }
+          render(true);
+        });
+      } });
+  };
+  if (restore) return ask();
+  return hlFetch('GET', hlPluginPath(d.name) + '/data').then(function (saved) { ask(FORMATS.bytes(saved.bytes)); }).catch(hlFail);
 };
 A.hlExtToggle = function (d, el) { return A.hlPluginToggle({ name: d.k.slice(2) }, el); };

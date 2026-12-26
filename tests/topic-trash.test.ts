@@ -141,7 +141,7 @@ test('purge is restricted to the trash and clears topic files, messages, drafts,
   assert.equal(await memory.get(note.id), undefined);
   assert.ok(!(await memory.search('需要清理的笔记')).hits.some((hit) => hit.id === note.id));
   for (const file of ['tasks.json', 'runs.jsonl']) {
-    const data = readFileSync(join(t.home, 'plugins', 'schedule', file), 'utf8');
+    const data = readFileSync(join(t.home, 'data', 'schedule', file), 'utf8');
     assert.ok(data.includes(keep.id));
     assert.ok(!data.includes(child.id));
   }

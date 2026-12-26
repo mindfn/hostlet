@@ -15,7 +15,7 @@ import { checkUsageSummary, mention, onPhase, testDirectory, testHost, until } f
 /** What recovery keeps about a failure, read from its own records: nothing else in the host asks it. */
 type RecoveryHost = { home: string; host: { runtime: { get(name: 'store'): { db: { prepare(sql: string): { get(...args: string[]): unknown } } } } } };
 const recoveryWaiting = (t: RecoveryHost, replyId: string, turnId: string) => {
-  const file = join(t.home, 'plugins', 'recovery', 'pending.json');
+  const file = join(t.home, 'data', 'recovery', 'pending.json');
   if (!existsSync(file)) return false;
   const saved = JSON.parse(readFileSync(file, 'utf8')) as { items?: { replyId: string; turnId: string }[]; candidates?: { replyId: string; turnId: string }[] };
   return [...saved.items ?? [], ...saved.candidates ?? []].some((item) => item.replyId === replyId && item.turnId === turnId);

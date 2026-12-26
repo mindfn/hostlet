@@ -156,7 +156,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         en: { checkEvery: 'Check interval (minutes)', timeout: 'Timeout (minutes, 0 for no limit)' },
       }));
       const jobs = new Map<string, LiveJob>();
-      const openFile = home.path('plugins', 'background', 'open.json');
+      const openFile = home.path('data', 'background', 'open.json');
       const openJobs = new Map(readJson<OpenJob[]>(openFile, []).map((job) => [job.jobId, job]));
       const histories = new Map<string, JobHistory>();
       let scanning: JobHistory | undefined;

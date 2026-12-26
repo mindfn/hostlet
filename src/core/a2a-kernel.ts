@@ -123,7 +123,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     sessionId: row.session_id as string | null,
   });
   const readUsage = (row: Row): Usage | null => {
-    const saved = row.usage ? JSON.parse(row.usage as string) as (Usage & { _inputFormat: 'inclusive' }) | null : null;
+    // Rows from before 0.1.0-alpha.11 carry a marker of their own.
+    const saved = row.usage ? JSON.parse(row.usage as string) as (Usage & { _inputFormat?: 'inclusive' }) | null : null;
     if (!saved) return null;
     const { _inputFormat, ...usage } = saved;
     return usage;
@@ -607,7 +608,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const closeTurn = (replyId: string, trace: TurnTrace) => {
       hooks.onTurnSettled(live, outcome, outcome === 'completed' ? live.read : []);
       db.prepare('UPDATE a2a_turns SET reply_id = ?, status = ?, usage = ?, error = ?, ended_at = ?, session_id = COALESCE(session_id, ?), trace = ? WHERE id = ?')
-        .run(replyId, outcome, live.usage ? JSON.stringify({ ...live.usage, _inputFormat: 'inclusive' }) : null, error ?? null, Date.now(),
+        .run(replyId, outcome, live.usage ? JSON.stringify(live.usage) : null, error ?? null, Date.now(),
           sessionId ?? instances.session(live.topicId, live.memberId) ?? null,
           JSON.stringify(savedMetaOf(live, trace.parts, {
             read: trace.read,
@@ -811,7 +812,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       // Usage reported while a session loads belongs to the instance, before it has a turn.
       if (event.turn === undefined && live.origin === 'host' && live.dispatchedAt === undefined) return;
       live.usage = { ...live.usage, ...event.usage };
-      db.prepare('UPDATE a2a_turns SET usage = ? WHERE id = ?').run(JSON.stringify({ ...live.usage, _inputFormat: 'inclusive' }), live.turnId);
+      db.prepare('UPDATE a2a_turns SET usage = ? WHERE id = ?').run(JSON.stringify(live.usage), live.turnId);
       return;
     }
     if (event.type === 'turn_end') {

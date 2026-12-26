@@ -692,41 +692,6 @@ export default function cardsPlugin(home?: Home): Plugin {
         messages.revise(message.id, { content: message.content, parts: message.parts.map(closedAsk) });
       }
     }
-    // Idempotent startup backfill: populate explicit `card.to` (and direct-agent `card.by`) on any
-    // legacy pre-triad pending cards so upgraded hosts can immediately answer them without a manual
-    // script (scoped to `pending` cards to avoid rewriting thousands of settled historical channel lines).
-    if (!home?.checkOnly) {
-      let backfilled = 0;
-      for (const message of messages.withPart({ type: 'card', state: 'pending' })) {
-        if (message.status === 'processing' || message.deletedAt !== undefined) continue;
-        const topic = topics.get(message.topicId);
-        if (!topic || topic.deletedAt !== null) continue;
-        const directAgent = message.from.kind === 'member' && isAgent(message.from.id);
-        const peopleTo = [...new Set(message.to.filter(isPerson))];
-        let changed = false;
-        const nextParts = message.parts.map((part) => {
-          if (part.type !== 'card' || part.state !== 'pending') return part;
-          const needBy = !part.by && directAgent;
-          const needTo = !Array.isArray(part.to) || part.to.length === 0;
-          if (!needBy && !needTo) return part;
-          changed = true;
-          return {
-            ...part,
-            ...(needBy ? { by: message.from.id } : {}),
-            ...(needTo ? { to: peopleTo.length ? peopleTo : [OWNER_ID] } : {}),
-          };
-        });
-        if (!changed) continue;
-        try {
-          messages.revise(message.id, { content: message.content, parts: nextParts });
-          backfilled++;
-        } catch (error) {
-          log('cards', `failed to backfill triad fields on ${message.id}`, error);
-        }
-      }
-      if (backfilled) log('cards', `backfilled triad fields on ${backfilled} legacy pending card(s)`);
-    }
-
     ctx.use({
       phase: Phase.TOPIC_CONTEXT,
       order: 10,

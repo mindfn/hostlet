@@ -105,7 +105,7 @@ test('muting notices clears open matches, emits notice.dismissed, blocks future 
   assert.equal(notices.list().some((n) => n.key === 'recovery.outage'), false);
 
   // Rules are persisted to plugins/notices/muted.json and survive a full host restart.
-  assert.equal(existsSync(join(t.home, 'plugins', 'notices', 'muted.json')), true);
+  assert.equal(existsSync(join(t.home, 'data', 'notices', 'muted.json')), true);
   const home = t.home;
   await t.close(true);
   t = await testHost(home);

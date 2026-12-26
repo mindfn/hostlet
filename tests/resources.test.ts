@@ -523,7 +523,7 @@ test('reordering and moving a reference keep its file, preview and commit claim 
   await t.a2a.stop(topic.id, ann.id, { force: true });
   const commit = (await entry.invoke('works.list', { id: topic.id }) as Work[]).find((w) => w.kind === 'commit')!;
   assert.deepEqual([commit.resource, commit.repo, commit.hash], [workResource(topic.id, 'commit:' + hash.slice(0, 12)), refId, hash]);
-  const bookFile = join(topic.dir, 'works.json'), claimsFile = join(t.home, 'plugins', 'works', 'claimed.json');
+  const bookFile = join(topic.dir, 'works.json'), claimsFile = join(t.home, 'data', 'works', 'claimed.json');
   const book = readFileSync(bookFile, 'utf8'), claims = readFileSync(claimsFile, 'utf8');
   assert.deepEqual(JSON.parse(book).heads, { [refId]: hash });
   assert.deepEqual(JSON.parse(claims), [refId + ':' + hash]);

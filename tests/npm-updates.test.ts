@@ -415,7 +415,7 @@ test('startup async npm update check posts grouped notices, respects 24h cooldow
   // Seed a stale notice for A@1.2.0 and an expired cache entry so startup probe checks A again.
   latestByPkg.set(pkgA, '1.2.0');
   for (const file of updateCacheFiles(lab.home)) rmSync(file, { force: true });
-  const noticesFile = join(lab.home, 'plugins', 'notices', 'notices.json');
+  const noticesFile = join(lab.home, 'data', 'notices', 'notices.json');
   const existingNotices = JSON.parse(readFileSync(noticesFile, 'utf8')) as Notice[];
   existingNotices.push({
     id: 'ntc_stale_test',
@@ -588,7 +588,7 @@ test('read-only notices.json errors are isolated on passive check, manual check,
   useIsolatedNpmConfig(t, 'plugin-ro-rc-', `registry=${registry}/default/\n@readonly:registry=${registry}/scoped/`);
 
   let lab = await testHost();
-  const noticesFile = join(lab.home, 'plugins', 'notices', 'notices.json');
+  const noticesFile = join(lab.home, 'data', 'notices', 'notices.json');
   t.after(() => {
     try { chmodSync(noticesFile, 0o600); } catch { /* ignore */ }
     return lab.close();
@@ -598,7 +598,7 @@ test('read-only notices.json errors are isolated on passive check, manual check,
   await lab.close(true);
 
   // Make notices.json read-only before startup passive check discovers 1.1.0.
-  mkdirSync(join(lab.home, 'plugins', 'notices'), { recursive: true });
+  mkdirSync(join(lab.home, 'data', 'notices'), { recursive: true });
   writeFileSync(noticesFile, '[]');
   chmodSync(noticesFile, 0o400);
   latest = '1.1.0';

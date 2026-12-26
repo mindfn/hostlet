@@ -24,7 +24,7 @@ type JobRow = {
 
 const longCommand = `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`;
 const openJobs = (t: Host): { jobId: string; topicId: string; checkTaskId?: string }[] =>
-  JSON.parse(readFileSync(join(t.home, 'plugins', 'background', 'open.json'), 'utf8'));
+  JSON.parse(readFileSync(join(t.home, 'data', 'background', 'open.json'), 'utf8'));
 const checks = (t: Host, topic: string) =>
   t.host.runtime.get('entry').invoke('schedule.tasks', { topic }) as Promise<Task[]>;
 
@@ -1745,9 +1745,9 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
     'sqlite3 "file:../../hostlet.db?mode=ro" "select 1"',
     'cat ~/.hostlet/topics/top_abc/plans.json',
     'cat $HOME/.hostlet/hostlet.db',
-    'cat ${HOME}/.hostlet/plugins/background/open.json',
-    'cat "$HOSTLET_HOME/plugins/schedule/tasks.json"',
-    `cat ${JSON.stringify(join(t.home, 'plugins', 'background', 'open.json'))}`,
+    'cat ${HOME}/.hostlet/data/background/open.json',
+    'cat "$HOSTLET_HOME/data/schedule/tasks.json"',
+    `cat ${JSON.stringify(join(t.home, 'data', 'background', 'open.json'))}`,
     'node -e \'const p=require("node:path"); p.join(require("node:os").homedir(), ".hostlet", "hostlet.db")\'',
     // Own host loopback internal plans/jobs/topics APIs (with and without scheme, IPv4/localhost/IPv6)
     `curl -fsS http://127.0.0.1:${ownPort}/api/plans/plan_123`,
@@ -1782,8 +1782,9 @@ test('watch rejects polling Hostlet internal state files and own loopback API wh
       `cat ${JSON.stringify(join(topicB.dir, 'custom-plugin.state.json'))}`,
       'ls custom-state-dir/item.json',
       `cat ${JSON.stringify(join(t.home, 'plugins', 'any-custom-plugin', 'state.json'))}`,
-      'cat ~/.hostlet/plugins/member-health/pending.json',
+      'cat ~/.hostlet/data/member-health/pending.json',
       'cat ../../plugins/custom/runtime.jsonl',
+      'cat ../../data/custom/runtime.jsonl',
     ]) {
       await assert.rejects(
         () => Promise.resolve(entry.invoke('instances.job_start', {
@@ -2062,7 +2063,7 @@ test('startup reconciliation sweeps orphan job_check tasks including crash-windo
   }) as { id: string };
 
   // Simulate crash between schedule.create and writing checkTaskId back to open.json.
-  const openFile = join(t.home, 'plugins', 'background', 'open.json');
+  const openFile = join(t.home, 'data', 'background', 'open.json');
   writeFileSync(openFile, JSON.stringify([{ jobId: crashWindowId, topicId: topic.id }]));
   await t.close(true);
 
@@ -2100,7 +2101,7 @@ test('re-enabling schedule reconciles pending open checks and sweeps orphan job_
   assert.equal(openJobs(t).some((j) => j.jobId === stoppedWhileDisabled), true, 'open entry waits for schedule recovery');
 
   await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'enable' });
-  const tasksFile = join(t.home, 'plugins', 'schedule', 'tasks.json');
+  const tasksFile = join(t.home, 'data', 'schedule', 'tasks.json');
   await until(() => {
     if (openJobs(t).length !== 0) return false;
     const saved = JSON.parse(readFileSync(tasksFile, 'utf8')) as Task[];

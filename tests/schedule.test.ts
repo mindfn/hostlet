@@ -26,7 +26,7 @@ const taskURL = '/api/schedule/tasks';
 const at = (text: string) => new Date(text).getTime();
 const ymd = (day: Date) => [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
 const dayURL = (date: Date | number = Date.now()) => '/api/schedule/day?date=' + ymd(new Date(date));
-const scheduleDir = (home: string) => join(home, 'plugins', 'schedule');
+const scheduleDir = (home: string) => join(home, 'data', 'schedule');
 const tasksFile = (home: string) => join(scheduleDir(home), 'tasks.json');
 const readTasks = (home: string): Task[] => JSON.parse(readFileSync(tasksFile(home), 'utf8'));
 const runsFile = (home: string) => join(scheduleDir(home), 'runs.jsonl');
@@ -2635,70 +2635,6 @@ test('permanent configuration or permission errors disable immediately while tem
   } finally {
     mock.timers.reset();
     await t.close();
-  }
-});
-
-test('migrateScheduleFromThread converts legacy args.thread and notify.thread offline so tasks fire cleanly after upgrade', async (suite) => {
-  const { migrateScheduleFromThread } = await import('../scripts/migrate-schedule-from-thread.ts');
-  const probe: Plugin = {
-    name: 'migrate_probe',
-    start(ctx) {
-      const entry = ctx.get('entry');
-      ctx.effect(entry.group('migrate_probe', '迁移测试'));
-      ctx.effect(entry.op({
-        name: 'migrate_probe.check', about: '返回命中对象', input: object({}), http: ['POST', '/api/migrate_probe/check'], agent: true,
-        run: () => ({ ok: true, count: 1 }),
-      }));
-    },
-  };
-  const t = await testHost(undefined, [probe]);
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'Migration topic', defaultMember: ann.id });
-  const floor = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '原楼头', to: [] });
-  const remindTask = await create(t, {
-    topicId: topic.id, op: 'schedule.remind', args: { id: topic.id, content: '历史提醒', targets: [ann.id] }, about: '历史提醒任务',
-  });
-  const notifyTask = await create(t, {
-    topicId: topic.id, op: 'migrate_probe.check', args: {}, about: '历史条件通知',
-    notify: { when: { path: 'count', gt: 0 }, content: '命中通知', targets: [ann.id] },
-  });
-  const home = t.home;
-  await t.close(true);
-
-  // Inject legacy `args.thread` and `notify.thread` directly into persisted tasks.json as pre-Step-A hosts wrote them.
-  const tasksPath = join(home, 'plugins', 'schedule', 'tasks.json');
-  const raw = JSON.parse(readFileSync(tasksPath, 'utf8')) as Record<string, unknown>[];
-  for (const row of raw) {
-    if (row.id === remindTask.id) (row.args as Record<string, unknown>).thread = floor.id;
-    if (row.id === notifyTask.id) (row.notify as Record<string, unknown>).thread = floor.id;
-  }
-  writeFileSync(tasksPath, JSON.stringify(raw, null, 2));
-
-  const preview = migrateScheduleFromThread(home, false);
-  assert.deepEqual(preview.changes, [
-    { id: remindTask.id, fields: ['args.thread -> args.fromThread'] },
-    { id: notifyTask.id, fields: ['notify.thread -> notify.fromThread'] },
-  ]);
-  assert.equal(preview.backup, undefined);
-
-  const applied = migrateScheduleFromThread(home, true);
-  assert.equal(applied.changes.length, 2);
-  assert.ok(applied.backup && existsSync(applied.backup));
-  assert.deepEqual(migrateScheduleFromThread(home, true).changes, [], 'second run is a no-op');
-
-  const restarted = await testHost(home, [probe]);
-  suite.after(() => restarted.close());
-  restarted.a2a.hold(true);
-  const runRemind = await api(restarted, 'POST', `${taskURL}/${remindTask.id}/run`);
-  assert.equal(runRemind.status, 200, JSON.stringify(runRemind.body));
-  const runNotify = await api(restarted, 'POST', `${taskURL}/${notifyTask.id}/run`);
-  assert.equal(runNotify.status, 200, JSON.stringify(runNotify.body));
-
-  const messages = restarted.messages.page(topic.id).filter((m) => m.from.id === 'schedule:reminder');
-  assert.equal(messages.length, 2);
-  for (const m of messages) {
-    assert.equal(m.thread, null);
-    assert.ok(m.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
   }
 });
 

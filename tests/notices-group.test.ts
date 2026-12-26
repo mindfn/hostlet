@@ -2,44 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { migrateNoticeGroups } from '../scripts/migrate-notice-groups.ts';
 import type { Notice, NoticeMute } from '../src/core/notices.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
 const annSender = { kind: 'member' as const, id: 'ann' };
 const bobSender = { kind: 'member' as const, id: 'bob' };
 const sysSender = { kind: 'system' as const, id: 'system' };
-
-test('host startup normalizes legacy string groups and writes the structured notices file back', async (ctx) => {
-  const home = testDirectory('legacy-notice-groups-');
-  mkdirSync(join(home, 'plugins', 'notices'), { recursive: true });
-  const noticesFile = join(home, 'plugins', 'notices', 'notices.json');
-  const groupActions = [{ label: '打开更新页', open: 'plugins/kimi' }];
-  writeFileSync(noticesFile, JSON.stringify([
-    {
-      id: 'ntc_legacy', key: 'client-update:kimi', group: 'client-update', groupActions,
-      from: sysSender, text: 'Kimi 有新版本', at: 1,
-    },
-    { id: 'ntc_custom', key: 'custom:one', group: 'custom-batch', from: sysSender, text: '自定义', at: 2 },
-  ], null, 2));
-
-  let t = await testHost(home);
-  ctx.after(() => t.close());
-  const notices = t.host.runtime.get('notices').list();
-  assert.deepEqual(notices[0]!.group, {
-    key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' }, actions: groupActions,
-  });
-  assert.equal(Object.hasOwn(notices[0]!, 'groupActions'), false);
-  assert.deepEqual(notices[1]!.group, { key: 'custom-batch', title: 'custom-batch' });
-
-  const persisted = JSON.parse(readFileSync(noticesFile, 'utf8')) as Record<string, unknown>[];
-  assert.deepEqual(persisted[0]!.group, notices[0]!.group);
-  assert.equal(Object.hasOwn(persisted[0]!, 'groupActions'), false);
-
-  await t.close(true);
-  t = await testHost(home);
-  assert.deepEqual(t.host.runtime.get('notices').list(), notices);
-});
 
 test('Notice.group persists across restart, supports atomic per-group clear with notice.dismissed, and composes cleanly with removeKey and mute', async (ctx) => {
   let t = await testHost();
@@ -179,54 +147,4 @@ test('refreshing only an actionable notice\'s actions keeps its time and place; 
   assert.ok(task.at > grouped.at);
   notices.remove(grouped.id, grouped.at);
   assert.ok(notices.list().some(({ id }) => id === task.id));
-});
-
-test('offline migrate-notice-groups script previews, backs up, converts legacy string groups and groupActions, and stays idempotent', () => {
-  const home = testDirectory('migrate-notice-groups-');
-  mkdirSync(join(home, 'plugins', 'notices'), { recursive: true });
-  writeFileSync(join(home, 'members.json'), JSON.stringify([{ id: 'mem_ann', name: 'Ann', handle: 'ann' }]));
-  const noticesFile = join(home, 'plugins', 'notices', 'notices.json');
-  const legacy = [
-    { id: 'ntc_1', key: 'client-update:kimi', group: 'client-update', from: { kind: 'system', id: 'adapter-kimi' }, text: 'Kimi 有新版本', at: 1 },
-    { id: 'ntc_2', key: 'plugin-update:foo', group: 'plugin-update', from: { kind: 'system', id: 'plugins' }, text: '插件更新', at: 2 },
-    {
-      id: 'ntc_3', key: 'member-health:msg_1', group: 'member-health:mem_ann',
-      groupActions: [{ label: '全部再试一次', method: 'POST', path: '/api/member-health/mem_ann/retry', body: { attempts: [] } }],
-      from: { kind: 'member', id: 'mem_ann' }, text: '失败', at: 3,
-    },
-    { id: 'ntc_4', key: 'custom:1', group: 'custom-batch', from: sysSender, text: '自定义', at: 4 },
-    { id: 'ntc_5', key: 'signals:top_1', from: sysSender, text: '信号', at: 5 },
-  ];
-  const before = JSON.stringify(legacy, null, 2);
-  writeFileSync(noticesFile, before);
-
-  // Preview is strictly read-only.
-  const preview = migrateNoticeGroups(home, false);
-  assert.deepEqual(preview, { file: noticesFile, total: 5, converted: 4, droppedGroupActions: 1, applied: false });
-  assert.equal(readFileSync(noticesFile, 'utf8'), before);
-
-  // Apply creates backup, converts groups, folds groupActions, preserves keys.
-  const applied = migrateNoticeGroups(home, true);
-  assert.equal(applied.applied, true);
-  assert.equal(applied.converted, 4);
-  assert.equal(applied.droppedGroupActions, 1);
-  assert.ok(applied.backup);
-  assert.equal(readFileSync(join(applied.backup!, 'notices.json'), 'utf8'), before);
-
-  const migrated = JSON.parse(readFileSync(noticesFile, 'utf8')) as Record<string, unknown>[];
-  assert.deepEqual(migrated[0]!.group, { key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' } });
-  assert.deepEqual(migrated[1]!.group, { key: 'plugin-update', title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } });
-  assert.deepEqual(migrated[2]!.group, {
-    key: 'member-health:mem_ann',
-    title: 'Ann · 回复失败',
-    titleI18n: { key: 'member-health.groupTitle', args: { member: 'Ann' } },
-    actions: [{ label: '全部再试一次', method: 'POST', path: '/api/member-health/mem_ann/retry', body: { attempts: [] } }],
-  });
-  assert.equal(Object.hasOwn(migrated[2]!, 'groupActions'), false);
-  assert.deepEqual(migrated[3]!.group, { key: 'custom-batch', title: 'custom-batch' });
-  assert.equal(migrated[4]!.group, undefined);
-
-  // Idempotent on second run.
-  const rerun = migrateNoticeGroups(home, true);
-  assert.deepEqual(rerun, { file: noticesFile, total: 5, converted: 0, droppedGroupActions: 0, applied: false });
 });

@@ -2,13 +2,11 @@
 import { test, type TestContext } from 'node:test';
 import type { InstanceContext, Member, TurnInput } from 'hostlet/sdk';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { basename, join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { testHost, until } from './helpers.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { topicResource } from '../src/core/resource.ts';
-import { migrateShadowVisibility } from '../scripts/migrate-shadow-visibility.ts';
 
 type Call = { input: TurnInput; emit: InstanceContext['emit'] };
 type Ref = { annotationId: string };
@@ -227,48 +225,6 @@ test('signal held detail follows a request settled without writeback',async t=>{
   const now=await read();
   console.log('signal settled without writeback',JSON.stringify({pending:pending().length,viewWaiting:!!latest.summaryPending,queryWaiting:!!now.summaryPending}));
   assert.equal(latest.summaryPending,now.summaryPending);
-});
-
-test('stored shadow messages convert offline to their recipients or author, nothing else changes', async (t) => {
-  const h = await testHost();
-  const a = h.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = h.topics.create({ title: 'Old shadow' });
-  h.a2a.hold(true);
-  const kept = h.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'public stays' });
-  const request = h.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'old' }, to: [a.id], content: 'old request' });
-  const reply = h.messages.publish({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: 'old reply' });
-  h.a2a.markRead(topic.id, a.id, request.id);
-  await h.close(true);
-  // What the retired plugins wrote: rewrite both rows as shadow in the channel file and the index.
-  const channel = join(topic.dir, 'channel.jsonl');
-  writeFileSync(channel, readFileSync(channel, 'utf8').split('\n').map((line) => {
-    if (!line.trim()) return line;
-    const row = JSON.parse(line);
-    return [request.id, reply.id].includes(row.id) ? JSON.stringify({ ...row, visibility: 'shadow' }) : line;
-  }).join('\n'));
-  const db = new DatabaseSync(join(h.home, 'hostlet.db'));
-  db.prepare(`UPDATE messages SET to_members = json_object('to', json(CASE WHEN json_type(to_members) = 'array' THEN to_members ELSE json_extract(to_members, '$.to') END), 'visibility', 'shadow') WHERE id IN (?, ?)`).run(request.id, reply.id);
-  db.close();
-  const before = readFileSync(channel, 'utf8').split('\n');
-
-  assert.deepEqual(await migrateShadowVisibility(h.home), { converted: 2, requests: 1, replies: 1, topics: 1, messages: 3, dryRun: true });
-  const out = join(h.home, '..', 'shadow-out-' + topic.id);
-  t.after(() => import('node:fs').then(({ rmSync }) => rmSync(out, { recursive: true, force: true })));
-  await assert.rejects(migrateShadowVisibility(h.home, h.home), /HOME 之外/);
-  const report = await migrateShadowVisibility(h.home, out);
-  assert.equal('written' in report && report.written, 1);
-  const converted = new DatabaseSync(join(out, 'hostlet.db'), { readOnly: true });
-  const route = (id: string) => JSON.parse((converted.prepare('SELECT to_members FROM messages WHERE id = ?').get(id) as { to_members: string }).to_members);
-  assert.deepEqual(route(request.id), { to: [a.id], visibility: [a.id] });
-  assert.deepEqual(route(reply.id), { to: [], visibility: [a.id] });
-  assert.equal((converted.prepare("SELECT COUNT(*) AS n FROM a2a_addressed WHERE read_at IS NULL").get() as { n: number }).n, 0);
-  converted.close();
-  const after = readFileSync(join(out, 'topics', basename(topic.dir), 'channel.jsonl'), 'utf8').split('\n');
-  assert.equal(after.length, before.length);
-  assert.equal(after.find((line) => line.includes(kept.id)), before.find((line) => line.includes(kept.id)), 'other lines stay byte for byte');
-  assert.ok(!after.join('\n').includes('"visibility":"shadow"'));
-  assert.ok(existsSync(join(h.home, 'hostlet.db')) && readFileSync(channel, 'utf8').includes('"visibility":"shadow"'), 'HOME is only read');
-  await assert.rejects(migrateShadowVisibility(h.home, out), /还不存在/);
 });
 
 test('a failed request is still retryable after another 20 turns by its recipient',async (t: TestContext)=>{

@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { removePath, removePathSync, renamePath, runCommandSync } from '#platform';
+import { MigrationsPending, pendingMigrations } from './migrations.ts';
 import { openStorage } from './storage.ts';
 import { errorText, log } from './util.ts';
 
@@ -697,7 +698,14 @@ function reserveDestination(from: string, to: string, allowExistingEnv = false, 
 
 /** Take the source before reading pending work, and both ends before consuming it or moving any files. */
 export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}) {
-  const source = lockHome(resolveRoots(argv).root);
+  const asked = resolveRoots(argv);
+  // `--check` leaves data that waits for its conversion as it found it, down to a lock file no host has made there yet.
+  const check = () => {
+    const steps = pendingMigrations(asked);
+    if (steps.length) throw new MigrationsPending(steps);
+  };
+  if (asked.checkOnly && !existsSync(join(asked.root, HOME_LOCK))) check();
+  const source = lockHome(asked.root);
   let destination: HomeLock | undefined;
   let keep: HomeLock | undefined;
   try {
@@ -762,6 +770,7 @@ export async function prepareHome(argv: readonly string[] = process.argv.slice(2
     const roots = pending ? resolveRoots(argv) : initial;
     const held = destination && outcomes.some(outcome => outcome.target === 'home' && outcome.ok) ? destination : source;
     if (realpathSync.native(roots.root) !== held.root) throw new Error('Hostlet home changed during migration');
+    if (roots.checkOnly) check();
     const home = openResolvedHome(roots, outcomes);
     keep = held;
     return { home, release: held.release };

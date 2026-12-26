@@ -176,7 +176,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
   const zh = (text: LText) => language.render(text, undefined, 'zh');
   const push = ctx.get('push');
   const waitMinutes = () => Number(ext.config.get('waitMinutes') ?? 10);
-  const file = home.path('plugins', ext.id, 'pending.json');
+  const file = home.path('data', ext.id, 'pending.json');
   const supervised = !!process.env.HOSTLET_SUPERVISED;
   const notifier = members.register(ctx, { name: '运维', handle: 'ops', icon: 'power', color: { primary: '#ae6448' } });
   const from = notifier.sender;

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,16 +19,6 @@ type Host = Awaited<ReturnType<typeof testHost>>;
 const owner = { kind: 'member', id: 'owner' } as const;
 const memoryOf = (t: Host): MemoryService => t.host.runtime.implementations('memory')[0]!.value;
 const notesOf = (t: Host) => t.host.runtime.get('notes');
-const migrateMemoryScript = fileURLToPath(new URL('../scripts/migrate-memory-pluginize.mjs', import.meta.url));
-function runMigrateMemory(home: string, ...args: string[]) {
-  return JSON.parse(execFileSync(process.execPath, [migrateMemoryScript, '--home', home, ...args], { encoding: 'utf8' })) as {
-    legacyEngine: string | null;
-    targetPlugin: string;
-    indexMoves: { engineId: string; pluginId: string; action: string }[];
-    settings: { afterDisabled: string[]; changed: boolean } | null;
-    nextStep?: string;
-  };
-}
 
 async function waitMemoryState(mem: MemoryService, target: 'settled' | 'ready' = 'ready', timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -1933,49 +1922,6 @@ test('reads never repair a broken index, and an explicit rebuild restores servic
   await memory.rebuild();
   assert.equal((await memory.search('read')).by, 'fixture');
   assert.deepEqual(writes, [...before, 'rebuild']);
-});
-
-test('migrate-memory-pluginize moves legacy engine indexes and migrates engine selection to plugins.disabled', () => {
-  const home = testDirectory('migrate-memory-pluginize-');
-  mkdirSync(join(home, 'plugins', 'memory', 'engines', 'atlas'), { recursive: true });
-  mkdirSync(join(home, 'plugins', 'memory', 'engines', 'fts-tree'), { recursive: true });
-  writeFileSync(join(home, 'plugins', 'memory', 'settings.json'), JSON.stringify({ engine: 'atlas' }));
-  writeFileSync(join(home, 'plugins', 'memory', 'engines', 'atlas', 'index.db'), 'atlas-db-bytes');
-  writeFileSync(join(home, 'plugins', 'memory', 'engines', 'atlas', 'sync.json'), '{"syncedAt":123}');
-  writeFileSync(join(home, 'plugins', 'memory', 'engines', 'fts-tree', 'index.db'), 'fts-db-bytes');
-  writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed: [{ id: 'memory-atlas' }] }));
-  writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['review', 'memory'] }));
-
-  const dry = runMigrateMemory(home, '--dry-run');
-  assert.equal(dry.legacyEngine, 'atlas');
-  assert.equal(dry.targetPlugin, 'memory-atlas');
-  assert.equal(dry.indexMoves.length, 2);
-  assert.deepEqual(dry.settings?.afterDisabled, ['review', 'fts-tree']);
-  assert.equal(existsSync(join(home, 'data', 'memory-atlas', 'index', 'index.db')), false);
-
-  const migrated = runMigrateMemory(home);
-  assert.equal(migrated.targetPlugin, 'memory-atlas');
-  assert.equal(readFileSync(join(home, 'data', 'memory-atlas', 'index', 'index.db'), 'utf8'), 'atlas-db-bytes');
-  assert.equal(readFileSync(join(home, 'data', 'fts-tree', 'index', 'index.db'), 'utf8'), 'fts-db-bytes');
-  assert.equal(existsSync(join(home, 'plugins', 'memory', 'settings.json.migrated')), true);
-  const updatedSettings = JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8')) as { 'plugins.disabled': string[] };
-  assert.deepEqual(updatedSettings['plugins.disabled'], ['review', 'fts-tree']);
-
-  // Online mode skips already-created fts-tree index and moves atlas index without mutating settings.json.
-  const onlineHome = testDirectory('migrate-memory-online-');
-  mkdirSync(join(onlineHome, 'plugins', 'memory', 'engines', 'atlas'), { recursive: true });
-  mkdirSync(join(onlineHome, 'plugins', 'memory', 'engines', 'fts-tree'), { recursive: true });
-  mkdirSync(join(onlineHome, 'data', 'fts-tree', 'index'), { recursive: true });
-  writeFileSync(join(onlineHome, 'plugins', 'memory', 'settings.json'), JSON.stringify({ engine: 'atlas' }));
-  writeFileSync(join(onlineHome, 'plugins', 'memory', 'engines', 'atlas', 'index.db'), 'live-atlas-vectors');
-  writeFileSync(join(onlineHome, 'plugins', 'memory', 'engines', 'fts-tree', 'index.db'), 'old-fts');
-  writeFileSync(join(onlineHome, 'data', 'fts-tree', 'index', 'index.db'), 'running-fts');
-  writeFileSync(join(onlineHome, 'plugins.json'), JSON.stringify({ installed: [{ id: 'memory-atlas' }] }));
-  const onlineRes = runMigrateMemory(onlineHome, '--online');
-  assert.equal(onlineRes.settings, null);
-  assert.match(onlineRes.nextStep ?? '', /memory-atlas/);
-  assert.equal(readFileSync(join(onlineHome, 'data', 'memory-atlas', 'index', 'index.db'), 'utf8'), 'live-atlas-vectors');
-  assert.equal(readFileSync(join(onlineHome, 'data', 'fts-tree', 'index', 'index.db'), 'utf8'), 'running-fts');
 });
 
 test('a rejected page cannot overwrite or impersonate the original provider on refresh', async (test) => {

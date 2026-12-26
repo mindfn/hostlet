@@ -160,10 +160,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const notices = ctx.get('notices');
       const push = ctx.get('push');
 
-      mkdirSync(home.path('plugins', 'schedule'), { recursive: true });
-      const tasksFile = home.path('plugins', 'schedule', 'tasks.json');
-      const runsFile = home.path('plugins', 'schedule', 'runs.jsonl');
-      const eventsFile = home.path('plugins', 'schedule', 'events.json');
+      mkdirSync(home.path('data', 'schedule'), { recursive: true });
+      const tasksFile = home.path('data', 'schedule', 'tasks.json');
+      const runsFile = home.path('data', 'schedule', 'runs.jsonl');
+      const eventsFile = home.path('data', 'schedule', 'events.json');
       let tasks: Task[] = existsSync(tasksFile) ? JSON.parse(readFileSync(tasksFile, 'utf8')) : [];
       let events: CalendarEvent[] = existsSync(eventsFile) ? JSON.parse(readFileSync(eventsFile, 'utf8')) : [];
       const runs = readRuns(runsFile);

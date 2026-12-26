@@ -10,6 +10,7 @@ import { i18nPlugin } from './core/i18n.ts';
 import { instancesPlugin } from './core/instances.ts';
 import { membersPlugin } from './core/members.ts';
 import { messagesPlugin } from './core/messages.ts';
+import { migrate, MigrationsPending } from './core/migrations.ts';
 import { noticesPlugin } from './core/notices.ts';
 import { pushPlugin } from './core/push.ts';
 import { homePlugin } from './core/storage.ts';
@@ -38,6 +39,8 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= runtime.shutdown(true).finally(stopLogging).finally(release);
   try {
+    // `--check` got here because nothing is left to convert.
+    if (!home.checkOnly) migrate(home);
     const problems = await startServices(home, runtime, extra);
     return { runtime, home, url: runtime.get('entry').url, problems, stop };
   } catch (error) {
@@ -75,6 +78,11 @@ async function startServices(home: Home, runtime: Runtime, extra: Plugin[]) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const host = await startHost().catch((error: unknown) => {
+    if (error instanceof MigrationsPending) {
+      console.log(`数据来自旧版本，正常启动时会先自动升级这 ${error.steps.length} 项，本次检查没有改动任何文件：`);
+      for (const step of error.steps) console.log(`- ${step}`);
+      process.exit(0);
+    }
     console.error(`hostlet could not start: ${errorText(error)}`);
     process.exit(1);
   });

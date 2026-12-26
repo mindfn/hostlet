@@ -57,7 +57,7 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
   const expireMs = () => numberSetting('approval.expire', 24) * 3_600_000;
   const name = (id: string) => members.get(id)?.name ?? id;
 
-  const file = home.path('plugins', 'host-api', 'signing.json');
+  const file = home.path('data', 'host-api', 'signing.json');
   const started = Date.now();
   const loaded = home.checkOnly ? undefined : readJson<Partial<State>>(file, {});
   const state: State = { cooldowns: loaded?.cooldowns ?? {} };

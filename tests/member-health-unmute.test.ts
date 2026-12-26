@@ -35,7 +35,7 @@ const api = async <T>(host: Host, method: string, path: string, body?: Record<st
   return response.json() as Promise<T>;
 };
 const status = (t: Host) => api<Status>(t, 'GET', '/api/recovery');
-const pendingFile = (t: Host) => join(t.home, 'plugins', 'recovery', 'pending.json');
+const pendingFile = (t: Host) => join(t.home, 'data', 'recovery', 'pending.json');
 const notice = (t: Host, key: string): Notice | undefined => t.host.runtime.get('notices').list().find((item) => item.key === key);
 const memberNotice = (t: Host, memberId: string): Notice | undefined =>
   t.host.runtime.get('notices').list().find((item) => item.group?.key === 'member-health:' + memberId);
@@ -61,7 +61,7 @@ async function fixture(options: NonNullable<Parameters<typeof recoveryPlugin>[2]
   const calls: Call[] = [];
   writeJson(join(home, 'settings.json'), { 'plugins.disabled': ['recovery'] });
   // The probe is injected; endpoints only need to be present so that probing is on.
-  if (!readJson<{ endpoints?: unknown }>(join(home, 'plugins', 'recovery', 'settings.json'), {}).endpoints) {
+  if (!readJson<{ endpoints?: unknown }>(join(home, 'data', 'recovery', 'settings.json'), {}).endpoints) {
     writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/injected'] });
   }
   const t = await testHost(home, [controlled(calls)]);
@@ -161,7 +161,7 @@ test('restart keeps the suppressed attempt as a health fact, and the next attemp
   assert.equal(notice(t,key),undefined);
   const home=t.home;
   await t.close(true);
-  const path=join(home,'plugins','member-health','pending.json');
+  const path=join(home,'data','member-health','pending.json');
   const records=readJson<{turnId:string;dismissed?:true}[]>(path,[]);
   const suppressed=records.find(r=>r.turnId===mutedTurn)!;
   assert.ok(suppressed);

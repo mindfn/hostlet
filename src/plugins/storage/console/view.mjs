@@ -435,7 +435,7 @@ export default function (ui) {
           row('backups', 'backups', t('backupsSub', (c.backups.items || []).length), c.backups.bytes, 'manageBackups', 'manage', !(c.backups.items || []).length),
           row('accounts', 'accounts', accountsSub, c.accounts.bytes, 'manageAccounts', 'manage', !(report.accounts || []).length),
           row('plugins', 'plugins', t('pluginsSub'), c.plugins.bytes),
-          row('database', 'database', t('databaseSub'), c.database.bytes),
+          row('database', 'database', c.database.legacy ? t('databaseLegacySub', size(c.database.legacy)) : t('databaseSub'), c.database.bytes),
           row('other', 'other', t('otherSub'), c.other.bytes)
         ]),
         refreshBusy: state.scanning || state.scanStarting,
