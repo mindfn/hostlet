@@ -79,7 +79,7 @@ export interface Home {
   codeCommit?: string;
   /** Whether that commit describes the worktree at startup. */
   codeCommitClean?: boolean;
-  /** The installed package version at startup, when this host does not run from a repository. */
+  /** The package version declared by the loaded host code, including source worktrees. */
   codeVersion?: string;
   /** Configured directory targets (mutable when user schedules or cancels a directory migration before restart). */
   locations(): HomeLocations;
@@ -766,13 +766,15 @@ const codeRoot = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
 /** Read with the startup modules, before a data migration can wait on I/O. */
 function readBootCode(): Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> {
+  const packageJson = JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')) as { version?: unknown };
+  const codeVersion = typeof packageJson.version === 'string' && packageJson.version.trim() ? packageJson.version.trim() : undefined;
   if (!existsSync(join(codeRoot, '.git'))) {
-    return { codeVersion: JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version };
+    return { codeVersion };
   }
   const git = (...args: string[]) => execFileSync('git', ['--no-optional-locks', '-C', codeRoot, ...args], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
   });
-  const boot: Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> = {};
+  const boot: Pick<Home, 'codeCommit' | 'codeCommitClean' | 'codeVersion'> = { codeVersion };
   try {
     boot.codeCommit = git('rev-parse', '--short', 'HEAD').trim() || undefined;
     boot.codeCommitClean = git('status', '--porcelain', '-z', '--untracked-files=normal', '--ignore-submodules=none') === '';

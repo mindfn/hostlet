@@ -28,7 +28,9 @@ if (releases.status === 404) {
     const response = await fetch(catalog.browser_download_url, { signal: AbortSignal.timeout(20_000) });
     if (!response.ok) throw new Error(`Downloading the plugin catalog failed: HTTP ${response.status}`);
     const data = await response.json();
-    if (!Array.isArray(data?.plugins) || data.plugins.some((plugin) => typeof plugin?.package !== 'string')) {
+    if (!Array.isArray(data?.plugins) || data.plugins.some((plugin) =>
+      typeof plugin?.package !== 'string' ||
+      (plugin.hostlet !== undefined && (typeof plugin.hostlet !== 'string' || !plugin.hostlet.trim())))) {
       throw new Error('The released plugin catalog is invalid');
     }
 

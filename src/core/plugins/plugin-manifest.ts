@@ -68,7 +68,7 @@ const pluginTopicView = object({
   main: str, panel: str, tabs: array(str), preset: str, args: dict(scalar),
 }, ['main']);
 const manifestSchema: Schema = { ...object({
-  pluginId: str, version: str, name: str, icon: str, console: str,
+  pluginId: str, version: str, hostlet: str, name: str, icon: str, console: str,
   foundation: bool, implements: array(str), mcpServers: array(str), topicSwitch,
   description: localizedTextSchema, title: localizedTextSchema,
   steps: array(localizedStep),

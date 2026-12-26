@@ -14,7 +14,10 @@ import { errorText, log, readJson } from '../util.ts';
 import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtime.ts';
 import { Phase } from '../../sdk/hooks.ts';
 import { readPlugin } from './index.ts';
-import { isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmRelease, sha512Integrity } from './npm.ts';
+import {
+  isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmCompatibleRelease, npmRelease,
+  npmReleaseCompatible, sha512Integrity,
+} from './npm.ts';
 import { pluginJobs, type PluginJob } from './npm-jobs.ts';
 import { pluginUpdateChecker, type NpmUpdateTarget } from './npm-updates.ts';
 import { pluginCatalog, type CatalogEntry } from './catalog.ts';
@@ -25,6 +28,7 @@ import type { PluginPackage } from './plugin-manifest.ts';
 import type { ConfigField, Setting } from 'hostlet/sdk';
 import { configOwnership } from '../config.ts';
 import { topicOwnership, type TopicOwnership, type Topics } from '../topics.ts';
+import { hostletCompatibilityError, hostletRange, hostletSatisfies } from './compatibility.ts';
 
 const stringValue = { type: 'string' } as const;
 const booleanValue = { type: 'boolean' } as const;
@@ -52,7 +56,8 @@ interface Installation {
   configDisposer?: Disposer;
 }
 
-type PluginSummary = PluginInfo & Partial<Omit<InstalledPlugin, 'id' | 'codeDir'>> & { external?: true; overrides?: 'builtin'; hasConfig?: boolean; foundation?: true; implements?: string[]; enabled: boolean;
+type PluginSummary = PluginInfo & Partial<Omit<InstalledPlugin, 'id' | 'codeDir'>> & {
+  external?: true; overrides?: 'builtin'; overrideStale?: true; overrideWarning?: string; hasConfig?: boolean; foundation?: true; implements?: string[]; enabled: boolean;
   /** For a built-in plugin: the commit of the code it was last read from. */
   code?: string };
 
@@ -71,6 +76,16 @@ function applyManifest(info: PluginSummary, manifest?: PluginManifest): PluginSu
 
 const builtinRoot = fileURLToPath(new URL('../../plugins/', import.meta.url));
 const codeRoot = fileURLToPath(new URL('../../../', import.meta.url));
+
+function declaredHostlet(dir: string, pkg: PluginPackage): string | undefined {
+  const identity = readJson<{ engines?: { hostlet?: unknown } }>(join(dir, 'package.json'), {});
+  const packageRange = hostletRange(identity.engines?.hostlet);
+  const manifestRange = hostletRange(pkg.manifest?.hostlet);
+  if (packageRange && manifestRange && packageRange !== manifestRange) {
+    throw new Error(`package.json engines.hostlet 与 plugin.yaml hostlet 不一致：${packageRange} !== ${manifestRange}`);
+  }
+  return packageRange ?? manifestRange;
+}
 
 /**
  * The code a package directory would load, as one digest: every file's path and bytes, following links the way the
@@ -101,6 +116,27 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   runtime.setCapabilityGroups(groups);
   const bundled = new Map<string, Installation>();
   const registered = new Map<string, Installation>();
+  const staleOverrides = new Map<string, { installed: string; bundled: string }>();
+  const bundledNoticeKey = (id: string) => `plugin-bundled:${id}`;
+  const syncBundledNotice = (id: string): void => {
+    if (!runtime.has('notices')) return;
+    const notices = runtime.get('notices');
+    const stale = staleOverrides.get(id);
+    const item = registered.get(id);
+    if (!stale || !item || item.record.source.kind === 'builtin' || !bundled.has(id)) {
+      notices.removeKey(bundledNoticeKey(id));
+      return;
+    }
+    const title = item.package?.manifest?.name ?? id;
+    notices.add({
+      key: bundledNoticeKey(id),
+      group: { key: 'plugin-update', title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
+      from: { kind: 'system', id: 'plugins' },
+      text: `插件「${title}」随包版本更新，可一键切回`,
+      i18n: { key: 'host.notice.plugins.bundledUpdate', args: { name: title, installed: stale.installed, bundled: stale.bundled } },
+      open: `plugins/${encodeURIComponent(id)}`,
+    });
+  };
   const config = () => configOwnership(runtime.get('config'));
   const off = () => config().get<string[]>('settings', 'plugins.disabled');
   const stoppedByDefault = (item: Installation) => config().get<string[]>('settings', 'plugins.disabled').includes(item.record.id);
@@ -359,10 +395,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     }
     const { version, source, installedAt, updatedAt } = item.record;
     const fallback = bundled.get(name);
+    const stale = staleOverrides.get(name);
     return {
       ...applyManifest({ ...baseInfo, enabled, version, source, installedAt, updatedAt, external: true }, manifest),
       ...(source.kind === 'npm' ? { version } : {}),
       ...(fallback ? { overrides: 'builtin' as const } : {}),
+      ...(stale ? { overrideStale: true as const, overrideWarning: '随包版本更新，可一键切回' } : {}),
       ...(fallback?.package?.manifest?.foundation ? { foundation: true as const } : {}),
       hasConfig: config().hasVisibleConfig(`plugin:${name}`),
     };
@@ -488,6 +526,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
   async function load(extra: readonly Plugin[] = [], root = builtinRoot): Promise<string[]> {
     const problems: string[] = [];
+    staleOverrides.clear();
     const disabled = new Set(off());
     const reserved = new Set(runtime.list().map(({ name }) => name));
     const shipped: PluginIndex = JSON.parse(readFileSync(join(root, 'builtin.json'), 'utf8'));
@@ -496,7 +535,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const installed = readIndex(index, home.path('plugins'), false, new Set([...reserved, ...extra.map(({ name }) => name)]), problems);
     const ordered: Installation[] = [];
     for (const [id, fallback] of bundled) {
-      const override = installed.get(id);
+      let override = installed.get(id);
       if (override) {
         // Keep the bundled policy even when its code is not started.
         try {
@@ -506,7 +545,24 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           log('host', problem);
           problems.push(problem);
         }
-        log('host', `插件 ${id} 使用本地覆盖版本`, override.record.source);
+        try {
+          const range = declaredHostlet(override.dir, override.package ?? readPluginPackage(override.dir, groups));
+          if (range && !hostletSatisfies(range, home.codeVersion)) {
+            log('host', `插件 ${id} 的本地覆盖版本不兼容当前 Hostlet，已使用随包版本`, hostletCompatibilityError(range, home.codeVersion));
+            override = undefined;
+          }
+        } catch (error) {
+          log('host', `插件 ${id} 的本地覆盖版本校验失败，已使用随包版本`, errorText(error));
+          override = undefined;
+        }
+        if (override) {
+          const overrideVersion = override.record.version ?? override.package?.manifest?.version;
+          const bundledVersion = fallback.package?.manifest?.version;
+          if (isNpmVersion(overrideVersion) && isNpmVersion(bundledVersion) && newerNpmVersion(bundledVersion, overrideVersion)) {
+            staleOverrides.set(id, { installed: overrideVersion, bundled: bundledVersion });
+          }
+          log('host', `插件 ${id} 使用本地覆盖版本`, override.record.source);
+        }
       }
       ordered.push(override ?? fallback);
     }
@@ -518,6 +574,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       registered.set(item.record.id, item);
       try {
         item.package = readPluginPackage(item.dir, groups);
+        if (item.record.source.kind !== 'builtin') {
+          const range = declaredHostlet(item.dir, item.package);
+          if (range && !hostletSatisfies(range, home.codeVersion)) throw new Error(hostletCompatibilityError(range, home.codeVersion));
+        }
         delete item.readError;
         for (const groupId of uniqueGroupsOf(item.package.manifest)) {
           const list = uniqueByGroup.get(groupId) ?? [];
@@ -579,6 +639,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     await Promise.all([...starts, ...extra.map((plugin) => runtime.load(plugin, { stopped: disabled.has(plugin.name) }))]);
 
     await startStandbys(uniqueByGroup, disabled);
+    for (const id of staleOverrides.keys()) syncBundledNotice(id);
     return problems;
   }
 
@@ -656,6 +717,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       let pkg: PluginPackage, id: string;
       try {
         pkg = readPluginPackage(candidate, groups);
+        const range = declaredHostlet(candidate, pkg);
+        if (range && !hostletSatisfies(range, home.codeVersion)) {
+          throw new Error(hostletCompatibilityError(range, home.codeVersion));
+        }
         if (source.kind === 'npm') {
           const identity = readJson<{ name?: string; version?: string }>(join(candidate, 'package.json'), {});
           if (identity.name !== source.package || identity.version !== version ||
@@ -818,6 +883,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const newPkg = source.kind === 'npm' ? source.package : undefined;
       updates.clear(id, oldPkg);
       if (newPkg && newPkg !== oldPkg) updates.clear(id, newPkg);
+      staleOverrides.delete(id);
+      syncBundledNotice(id);
       runtime.emit('plugin.changed', { name: id, kind: before ? 'updated' : 'installed' });
       return detail(id);
     } finally {
@@ -920,7 +987,14 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   /** Resolving and downloading wait for npm, not for other plugin changes; only the install itself takes its turn. */
   async function installNpm(pkg: string, replace: boolean, expected: { id: string; version: string; integrity: string } | undefined,
     basis: Map<string, string>, progress: (change: Partial<Pick<PluginJob, 'phase' | 'version'>>) => void) {
-    const release = await npmRelease(pkg, expected?.version);
+    const resolved = expected
+      ? { release: await npmRelease(pkg, expected.version), latestCompatible: true }
+      : await npmCompatibleRelease(pkg, home.codeVersion);
+    if (!resolved.release) throw new HttpError(409, 'latest 不兼容、无兼容更新');
+    const release = resolved.release;
+    if (!npmReleaseCompatible(release, home.codeVersion)) {
+      throw new HttpError(409, hostletCompatibilityError(release.hostlet, home.codeVersion));
+    }
     if (expected && release.integrity !== expected.integrity) throw new HttpError(409, 'npm 版本的完整性记录已变，请重新检查更新');
     progress({ phase: 'download', version: release.version });
     const stage = home.storage.temporary('plugin-npm');
@@ -959,29 +1033,34 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   const npmTarget = (id: string): NpmUpdateTarget | undefined => {
     const item = registered.get(id);
     if (!item || item.record.source.kind !== 'npm' || !isNpmVersion(item.record.version)) return undefined;
-    return { id, package: item.record.source.package, version: item.record.version, title: pluginLabel(id) };
+    return { id, package: item.record.source.package, version: item.record.version, title: pluginLabel(id), hostVersion: home.codeVersion ?? '' };
   };
   const updates = pluginUpdateChecker({
     home,
     notices: () => (runtime.has('notices') ? runtime.get('notices') : undefined),
     listNpm: () => Array.from(registered.keys(), npmTarget).filter((target): target is NpmUpdateTarget => !!target),
     getNpm: npmTarget,
+    fetchCompatibleRelease: npmCompatibleRelease,
   });
 
   async function checkUpdate(name: string) {
     const { source, version } = external(name).record;
     if (source.kind !== 'npm' || !isNpmVersion(version)) throw new HttpError(400, '只有 npm 安装的插件可检查 Registry 更新');
     const token = updates.begin(name);
-    const release = await npmRelease(source.package);
-    const available = newerNpmVersion(release.version, version) ? release : null;
+    const resolved = await npmCompatibleRelease(source.package, home.codeVersion);
+    const available = resolved.release && newerNpmVersion(resolved.release.version, version) ? resolved.release : null;
     const current = npmTarget(name);
     if (current && current.package === source.package && current.version === version) {
       await updates.record(current, available, token);
     }
-    return { installed: version, available };
+    return {
+      installed: version,
+      available,
+      ...(!resolved.latestCompatible && !available ? { message: 'latest 不兼容、无兼容更新', latest: resolved.latest } : {}),
+    };
   }
 
-  function update(name: string, caller: Caller, version?: string, integrity?: string) {
+  async function update(name: string, caller: Caller, version?: string, integrity?: string) {
     const { source, version: installed } = external(name).record;
     if (source.kind === 'npm') {
       if (!isNpmVersion(version) || !integrity || sha512Integrity(integrity) !== integrity) {
@@ -989,6 +1068,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       }
       jobs.idle(source.package);
       if (!isNpmVersion(installed) || !newerNpmVersion(version, installed)) throw new HttpError(409, '所选版本没有比已安装的版本新');
+      const release = await npmRelease(source.package, version);
+      if (!npmReleaseCompatible(release, home.codeVersion)) throw new HttpError(409, hostletCompatibilityError(release.hostlet, home.codeVersion));
       return npmJob({ package: source.package, version, name, replace: true }, caller, { id: name, version, integrity });
     }
     // Read where it comes from again in the queue: an uninstall or reinstall ahead of it may have changed that.
@@ -1425,6 +1506,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     for (const enabledId of promotedStandbys) runtime.emit('plugin.changed', { name: enabledId, kind: 'enabled' });
     for (const disabledId of disabledStandbys) runtime.emit('plugin.changed', { name: disabledId, kind: 'disabled' });
     updates.clear(name, item.record.source.kind === 'npm' ? item.record.source.package : undefined);
+    staleOverrides.delete(name);
+    syncBundledNotice(name);
     runtime.emit('plugin.changed', { name, kind: 'updated' });
     return { name };
   }
@@ -1493,6 +1576,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     for (const enabledId of promotedStandbys) runtime.emit('plugin.changed', { name: enabledId, kind: 'enabled' });
     for (const disabledId of disabledStandbys) runtime.emit('plugin.changed', { name: disabledId, kind: 'disabled' });
     updates.clear(name, item.record.source.kind === 'npm' ? item.record.source.package : undefined);
+    staleOverrides.delete(name);
+    syncBundledNotice(name);
     runtime.emit('plugin.changed', { name, kind: 'uninstalled' });
     return { name };
   }
@@ -1546,6 +1631,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         updateCheckAbort = undefined;
       });
       ctx.on('host.started', () => {
+        for (const id of registered.keys()) syncBundledNotice(id);
         const failed = list().filter((p) => p.state === 'failed').map(({ name, error }) => ({ name, error: error ?? '启动失败' }));
         runtime.emit('plugins.settled', { failed });
         if (home.checkOnly) return;
