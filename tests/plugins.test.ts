@@ -2821,7 +2821,7 @@ ${implementLines}
 
 test('Hostlet compatibility blocks install, falls back on boot without losing the override, and resumes it once compatible', async (t) => {
   const builtinRoot = testDirectory('compat-builtins-');
-  makeCapabilityPackage(join(builtinRoot, 'compat-builtin'), 'compat-builtin', { name: 'Compat Built-in' });
+  const builtinDir = makeCapabilityPackage(join(builtinRoot, 'compat-builtin'), 'compat-builtin', { name: 'Compat Built-in' });
   writeFileSync(join(builtinRoot, 'builtin.json'), JSON.stringify({
     installed: [{ id: 'compat-builtin', version: '1.0.0', source: { kind: 'builtin', path: 'compat-builtin' }, installedAt: 0, updatedAt: 0 }],
   }));
@@ -2872,6 +2872,11 @@ test('Hostlet compatibility blocks install, falls back on boot without losing th
   t.after(async () => { await first.runtime.shutdown(true).catch(() => {}); });
   assert.equal(first.runtime.list().find((item) => item.name === 'compat-builtin')?.state, 'started');
   assert.equal((await (await fetch(`${first.runtime.get('entry').url}/api/plugins/compat-builtin`)).json() as { version?: string }).version, '0.5.0');
+  assert.equal((await fetch(`${first.runtime.get('entry').url}/api/plugins/install`, directoryInstall(overrideDir, true))).status, 200);
+  writeFileSync(join(builtinDir, 'index.mjs'), "export default { name: 'compat-builtin', start() { } };\n// bundled code changed\n");
+  const stale = await (await fetch(`${first.runtime.get('entry').url}/api/plugins/compat-builtin`)).json() as { overrideStale?: boolean; overrideWarning?: string };
+  assert.equal(stale.overrideStale, true, 'a changed bundled code digest marks the override stale');
+  assert.equal(stale.overrideWarning, undefined, 'stale code uses the localized page label, not a hard-coded warning');
 });
 
 test('plugin.yaml validates capability group implements declarations', () => {

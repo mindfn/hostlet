@@ -44,6 +44,8 @@ interface InstalledPlugin {
   codeDir?: typeof overrideSubdir;
   installedAt: number;
   updatedAt: number;
+  /** Digest of the bundled code when a built-in override was installed. */
+  bundledDigest?: string;
 }
 interface PluginIndex {
   installed: InstalledPlugin[];
@@ -81,10 +83,10 @@ function declaredHostlet(dir: string, pkg: PluginPackage): string | undefined {
   const identity = readJson<{ engines?: { hostlet?: unknown } }>(join(dir, 'package.json'), {});
   const packageRange = hostletRange(identity.engines?.hostlet);
   const manifestRange = hostletRange(pkg.manifest?.hostlet);
-  if (packageRange !== manifestRange) {
-    throw new Error(`package.json engines.hostlet 与 plugin.yaml hostlet 不一致：${packageRange ?? '未声明'} !== ${manifestRange ?? '未声明'}`);
+  if (packageRange && manifestRange && packageRange !== manifestRange) {
+    throw new Error(`package.json engines.hostlet 与 plugin.yaml hostlet 不一致：${packageRange} !== ${manifestRange}`);
   }
-  return packageRange;
+  return packageRange ?? manifestRange;
 }
 
 /**
@@ -118,11 +120,6 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   const registered = new Map<string, Installation>();
   const shadowed = new Map<string, Installation>();
   const bundledNoticeKey = (id: string) => `plugin-bundled:${id}`;
-  const bundledVersion = (id: string): string | undefined => {
-    const item = bundled.get(id);
-    const version = item?.record.version ?? item?.package?.manifest?.version;
-    return isNpmVersion(version) ? version : undefined;
-  };
   const displayed = (id: string): Installation | undefined => {
     const active = registered.get(id);
     return active && active.record.source.kind !== 'builtin' ? active : shadowed.get(id) ?? active;
@@ -130,11 +127,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   const staleOverride = (id: string): { installed: string; bundled: string } | undefined => {
     const active = registered.get(id);
     const item = active && active.record.source.kind !== 'builtin' ? active : undefined;
-    if (!item) return undefined;
-    const installed = item.record.version ?? item.package?.manifest?.version;
-    const shipped = bundledVersion(id);
-    if (!isNpmVersion(installed) || !shipped || !newerNpmVersion(shipped, installed)) return undefined;
-    return { installed, bundled: shipped };
+    const fallback = bundled.get(id);
+    if (!item || !fallback || !item.record.bundledDigest) return undefined;
+    let shipped: string;
+    try { shipped = contentDigest(fallback.dir); } catch { return undefined; }
+    if (shipped === item.record.bundledDigest) return undefined;
+    return { installed: item.record.bundledDigest, bundled: shipped };
   };
   const syncBundledNotice = (id: string): void => {
     if (!runtime.has('notices')) return;
@@ -421,7 +419,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       ...applyManifest({ ...baseInfo, enabled, version, source, installedAt, updatedAt, external: true }, manifest),
       ...(source.kind === 'npm' ? { version } : {}),
       ...(fallback ? { overrides: 'builtin' as const } : {}),
-      ...(stale ? { overrideStale: true as const, overrideWarning: '随包版本更新，可一键切回' } : warning ? { overrideWarning: warning } : {}),
+      ...(stale ? { overrideStale: true as const } : warning ? { overrideWarning: warning } : {}),
       ...(fallback?.package?.manifest?.foundation ? { foundation: true as const } : {}),
       hasConfig: config().hasVisibleConfig(`plugin:${name}`),
     };
@@ -811,7 +809,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         if (codeDir) mkdirSync(dataDir, { recursive: true });
         await renamePath(candidate, dest);
         const now = Date.now();
+        let bundledDigest: string | undefined;
+        if (codeDir && bundled.has(id)) {
+          try { bundledDigest = contentDigest(bundled.get(id)!.dir); } catch (error) { log('host', `插件 ${id} 的随包代码摘要读取失败`, errorText(error)); }
+        }
         const record = { id, version: version ?? pkg.manifest?.version ?? null, source, ...(codeDir ? { codeDir } : {}),
+          ...(bundledDigest ? { bundledDigest } : {}),
           installedAt: previous?.record.installedAt ?? now, updatedAt: now };
         const item = { record, dir: dest };
         attempted = item;

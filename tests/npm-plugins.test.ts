@@ -11,6 +11,7 @@ const name = '@fixture/npm-fixture';
 const pluginId = 'npm-fixture';
 const first = '1.0.0-alpha.2';
 const next = '1.0.0-alpha.10';
+const incompatible = '1.0.0-alpha.11';
 const json = (method: string, body: unknown) => ({
   method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
@@ -32,9 +33,9 @@ async function settled(base: string, accepted: Response): Promise<{ status: numb
   }
 }
 
-function npmFixture(version: string, { throws = false, manifestId = pluginId, includeVersion = true } = {}) {
+function npmFixture(version: string, { throws = false, manifestId = pluginId, includeVersion = true, hostlet }: { throws?: boolean; manifestId?: string; includeVersion?: boolean; hostlet?: string } = {}) {
   return tarArchive([
-    ['package/package.json', JSON.stringify({ name, version, scripts: { preinstall: 'exit 2', prepare: 'exit 2' } })],
+    ['package/package.json', JSON.stringify({ name, version, ...(hostlet ? { engines: { hostlet } } : {}), scripts: { preinstall: 'exit 2', prepare: 'exit 2' } })],
     ['package/plugin.yaml', `pluginId: ${manifestId}
 ${includeVersion ? `version: ${version}\n` : ''}configuration:
   - { key: note, kind: string }
@@ -53,8 +54,10 @@ ${includeVersion ? `version: ${version}\n` : ''}configuration:
 test('npm plugins use the configured scope registry, verify archives and keep data on confirmed hot upgrades', async (t) => {
   const files = new Map([
     [first, npmFixture(first, { includeVersion: false })], [next, npmFixture(next)],
+    [incompatible, npmFixture(incompatible, { hostlet: '>=99.0.0' })],
     ['1.0.0', npmFixture('1.0.0', { throws: true })], ['1.0.1', npmFixture('1.0.1', { manifestId: 'different' })],
   ]);
+  const hostletByVersion = new Map([[incompatible, '>=99.0.0']]);
   let latest = first;
   let rejectedIntegrity: string | undefined;
   let wrongArchive: Buffer | undefined;
@@ -66,7 +69,8 @@ test('npm plugins use the configured scope registry, verify archives and keep da
     requests.push(path);
     if (path === '/scoped/' + name) {
       response.setHeader('content-type', 'application/json');
-      const versions = Object.fromEntries(Array.from(files, ([version, archive]) => [version, { name, version, dist: {
+      const versions = Object.fromEntries(Array.from(files, ([version, archive]) => [version, { name, version,
+        ...(hostletByVersion.has(version) ? { engines: { hostlet: hostletByVersion.get(version) } } : {}), dist: {
         tarball: `${registry}/scoped/fixture-${version}.tgz`,
         integrity: useWeakHash ? 'sha1-x' : rejectedIntegrity ?? sum(archive),
       } }]));
@@ -138,6 +142,12 @@ test('npm plugins use the configured scope registry, verify archives and keep da
   latest = '1.0.1';
   assert.equal((await upgrade({ version: latest, integrity: (await check()).available.integrity })).status, 400);
   assert.equal((await state()).version, next, 'an upgrade cannot change the plugin ID');
+  latest = incompatible;
+  const noCompatible = await check();
+  assert.equal(noCompatible.available, null);
+  assert.match(noCompatible.message, /latest 不兼容、无兼容更新/);
+  assert.equal((await upgrade({ version: incompatible, integrity: sum(files.get(incompatible)!) })).status, 409);
+  assert.equal((await state()).version, next, 'an incompatible upgrade is rejected before replacing the package');
   useWeakHash = true;
   assert.equal((await api(url)).status, 502);
 

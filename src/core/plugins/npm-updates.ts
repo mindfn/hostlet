@@ -2,7 +2,7 @@ import type { Home } from '../home.ts';
 import { ltext } from '../i18n.ts';
 import type { Notices } from '../notices.ts';
 import { errorText, log } from '../util.ts';
-import { isNpmVersion, newerNpmVersion, npmCompatibleRelease, npmRelease, type NpmRelease } from './npm.ts';
+import { isNpmVersion, newerNpmVersion, npmCompatibleRelease, type NpmRelease } from './npm.ts';
 
 export const PLUGIN_UPDATE_NOTICE_GROUP = 'plugin-update';
 export const PLUGIN_UPDATE_NOTICE_PREFIX = 'plugin-update:';
@@ -20,7 +20,7 @@ export interface NpmUpdateTarget {
   package: string;
   version: string;
   title: string;
-  hostVersion?: string;
+  hostVersion: string;
 }
 
 export interface NpmUpdateCache {
@@ -34,7 +34,6 @@ export interface PluginUpdateCheckerDeps {
   notices: () => Notices | undefined;
   listNpm: () => NpmUpdateTarget[];
   getNpm: (id: string) => NpmUpdateTarget | undefined;
-  fetchRelease?: typeof npmRelease;
   fetchCompatibleRelease?: typeof npmCompatibleRelease;
   cooldownMs?: number;
   timeoutMs?: number;
@@ -50,7 +49,6 @@ export function pluginUpdateNoticeKey(id: string): string {
  * and inbox notice publication/withdrawal.
  */
 export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
-  const fetchRelease = deps.fetchRelease ?? npmRelease;
   const fetchCompatibleRelease = deps.fetchCompatibleRelease;
   const cooldownMs = deps.cooldownMs ?? PASSIVE_UPDATE_COOLDOWN_MS;
   const timeoutMs = deps.timeoutMs ?? PASSIVE_UPDATE_TIMEOUT_MS;
@@ -198,13 +196,9 @@ export function pluginUpdateChecker(deps: PluginUpdateCheckerDeps) {
         const token = begin(target.id);
         let release: NpmRelease | undefined;
         try {
-          if (target.hostVersion !== undefined) {
-            const resolveRelease = fetchCompatibleRelease ?? npmCompatibleRelease;
-            const result = await resolveRelease(target.package, target.hostVersion, { timeoutMs, signal });
-            release = result.release ?? undefined;
-          } else {
-            release = await fetchRelease(target.package, undefined, { timeoutMs, signal });
-          }
+          const resolveRelease = fetchCompatibleRelease ?? npmCompatibleRelease;
+          const result = await resolveRelease(target.package, target.hostVersion, { timeoutMs, signal });
+          release = result.release ?? undefined;
         } catch {
           continue;
         }

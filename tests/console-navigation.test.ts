@@ -21139,6 +21139,11 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
     { name: 'enabled-stopped', on: true, state: '未运行', error: '' },
     { name: 'foundation-stopped', on: false, state: '未运行', error: '' },
   ]);
+  const fallbackNav = consoleNav(true);
+  fallbackNav.run(`HLP.plugins = [{ name: 'incompatible-override', title: 'Override', state: 'stopped', enabled: true, core: false, foundation: false, provides: [], needs: [], external: true, overrides: 'builtin', overrideWarning: '插件要求 Hostlet >=99.0.0，当前宿主是 0.1.0-alpha.9' }];`);
+  const fallbackItem = JSON.parse(fallbackNav.run('JSON.stringify(hlExtItems()[0])') as string) as { overrideNote: string; installInfo: string };
+  assert.match(fallbackItem.overrideNote, /本地覆盖版不可用/);
+  assert.match(fallbackItem.overrideNote, /插件要求 Hostlet/);
   const fullNav = consoleNav(true);
   fullNav.load('app/config-form.js', 'pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
