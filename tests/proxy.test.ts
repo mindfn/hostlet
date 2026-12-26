@@ -73,6 +73,18 @@ test('a child gets the nearest proxy in both spellings, nothing that was removed
   });
 });
 
+test('a child gets a proxy the host has in either spelling', (t) => {
+  t.after(() => setProxyEnv());
+  for (const name of ['HTTPS_PROXY', 'https_proxy']) {
+    setProxyEnv({ [name]: 'http://host.example:1' });
+    const env = spawnEnv();
+    assert.deepEqual([env.HTTPS_PROXY, env.https_proxy], ['http://host.example:1', 'http://host.example:1'], name);
+  }
+  // As the network settings leave it: written in both spellings, which are one variable on Windows.
+  setProxyEnv({ HTTPS_PROXY: 'http://settings.example:1', https_proxy: 'http://settings.example:1' });
+  assert.equal(spawnEnv().HTTPS_PROXY, 'http://settings.example:1');
+});
+
 test('system proxy settings apply to the host at once, fall back to the starting environment and are undone on stop', async (t) => {
   const proxy = await fakeProxy(t);
   setProxyEnv({ https_proxy: 'http://started.example:1' });

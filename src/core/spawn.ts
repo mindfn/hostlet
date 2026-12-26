@@ -33,7 +33,8 @@ export function layerEnv(...layers: (NodeJS.ProcessEnv | undefined)[]): NodeJS.P
         continue;
       }
       const lower = proxy.toLowerCase();
-      if (name !== lower && Object.hasOwn(layer, lower)) continue;
+      // Listed names only: on Windows `process.env` has every name in either case.
+      if (name !== lower && Object.keys(layer).includes(lower)) continue;
       out[proxy] = value;
       out[lower] = value;
     }
