@@ -195,10 +195,14 @@ function verifyPrivateAcl(path: string, stage: string, sid: string): void {
   try {
     runIcacls(path, '/save', aclFile);
     const bytes = readFileSync(aclFile);
-    const text = bytes[0] === 0xff && bytes[1] === 0xfe ? bytes.toString('utf16le') : bytes.toString('utf8');
-    const descriptor = text.match(/D:P(?:\([^\r\n()]*\))+\s*$/m)?.[0].trim();
-    const expected = `D:P(A;;FA;;;${sid})`;
-    if (descriptor !== expected) throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
+    // `icacls /save` writes UTF-16LE on Windows, and some versions omit the BOM.
+    // Detect the embedded NULs instead of relying on the optional BOM.
+    const text = bytes.includes(0) ? bytes.toString('utf16le') : bytes.toString('utf8');
+    const descriptor = text.match(/D:P((?:\([^\r\n()]*\))+)/)?.[1];
+    const aces = descriptor ? [...descriptor.matchAll(/\(([^)]*)\)/g)].map((match) => match[1]) : [];
+    if (aces.length !== 1 || aces[0] !== `A;;FA;;;${sid}`) {
+      throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
+    }
   } finally {
     try { fsRmSync(aclFile, { force: true }); } catch { /* preserve the ACL verification error */ }
   }
