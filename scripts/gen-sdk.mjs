@@ -53,7 +53,9 @@ function typeOf(schema = {}) {
         return `Record<string, ${valueType}>`;
       }
       const required = new Set(schema.required);
-      return `{ ${fields.map(([name, field]) => `${JSON.stringify(name)}${required.has(name) ? '' : '?'}: ${typeOf(field)}`).join('; ')} }`;
+      const members = fields.map(([name, field]) => `${JSON.stringify(name)}${required.has(name) ? '' : '?'}: ${typeOf(field)}`);
+      if (additional === true) members.push('[key: string]: unknown');
+      return `{ ${members.join('; ')} }`;
     }
     default:
       return 'unknown';

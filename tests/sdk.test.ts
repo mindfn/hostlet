@@ -126,8 +126,8 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       createMemoryCorpus, mountMemoryPlugin, tokenize,
       type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
       type InstanceEvent, type TurnAttachment, type TurnInput, type Op, type Caller, type Schema,
-      type ConsoleFragment, type Sender, type Topic, type Message, type Member, type MentionParse,
-      type TopicsCreateOutput, type TopicsAboutOutput, type PlansNoteInput,
+      type ConsoleFragment, type Sender, type Topic, type Message, type Member, type MentionParse, type Card, type Part,
+      type ChannelMessagesOutput, type TopicsCreateOutput, type TopicsAboutOutput, type PlansNoteInput,
       type PluginDelivery, type PluginMember, type PluginMemberAttachment, type PluginMemberRegistration, type SavedAttachment,
       type MemoryCorpus, type MemoryDoc, type MemoryEngine, type MemoryService,
     } from 'hostlet/sdk';
@@ -199,6 +199,20 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       },
     };
     const http = createClient({ url: 'http://127.0.0.1:4170' });
+    const checkCardPart = (rows: ChannelMessagesOutput, part: Part) => {
+      const first = rows[0]?.parts[0];
+      if (first?.type === 'card') {
+        const skeleton: [string, string, number, 'pending' | 'answered' | 'closed'] = [first.kind, first.title, first.rev, first.state];
+        const extended: unknown = first.live;
+        void skeleton;
+        void extended;
+      }
+      if (part.type === 'card') {
+        const full: Card = part;
+        void full.live?.render;
+      }
+    };
+    void checkCardPart;
     const topic: TopicsCreateOutput = await http.topics.create({ title: 'Example' });
     const about: TopicsAboutOutput = await http.topics.about({ id: topic.id });
     const doc = { resource: 'res:topic/' + about.topic.id + '/files/example.md', section: 'Next' };

@@ -5,7 +5,8 @@ import { test, type TestContext } from 'node:test';
 import { findMentions, MENTION_MARK } from '../src/core/mentions.ts';
 import { leadingMentionEnd } from '../console/sdk-browser/mentions.mjs';
 import { mentions } from 'hostlet/sdk';
-import type { Card, Message, TurnInput } from '../src/core/types.ts';
+import type { Message, TurnInput } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { Phase } from '../src/sdk/hooks.ts';
@@ -2922,4 +2923,59 @@ test('a2a.handoffRecipient unifies unnamed handoff routing with sole-member fall
   assert.equal(t.a2a.handoffRecipient(topic.id), scopedId);
   assert.equal(t.a2a.handoffRecipient({ defaultMember: scopedId }), bob.id, 'topic-scoped default falls through to global default for a new topic');
   assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id, 'kind: agent skips non-agent plugin default and falls through to global default agent');
+});
+
+test('pure outgoing receipts whitelist step parts and blank text, and non-conversational card sends rely on explicit threadable', async (ctx) => {
+  let seenInput = '';
+  let sendPlugin!: (input: { topicId: string; content: string; targets?: string[]; parts?: Message['parts']; threadable?: boolean }) => { message: Message };
+  const probePlugin: Plugin = {
+    name: 'receipt-probe',
+    start(c) {
+      const reg = c.get('members').register(c, { name: 'ReceiptProbe', handle: 'receiptprobe' });
+      sendPlugin = (input) => reg.send(input);
+      c.use({
+        phase: Phase.TURN_INIT,
+        handle(turnCtx) {
+          seenInput = turnCtx.messages.map((m) => m.id).join(',');
+        },
+        get: () => ({ title: 'record delivered messages' }),
+      });
+    },
+  };
+  const t = await testHost(undefined, [probePlugin]);
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Receipt whitelist' });
+  const outRef: Message['parts'][number] = { type: 'reference', dir: 'out', address: 'chat-top_other/msg_1', title: 'Other' };
+
+  // 1. Outgoing reference + step parts (tool / thinking) + blank text stays a pure outgoing receipt (omitted from background).
+  const pureReceipt = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '',
+    parts: [
+      { type: 'thinking', text: 'relaying' },
+      { type: 'tool', id: 't1', name: 'post_to_topic', status: 'done' },
+      outRef,
+      { type: 'text', text: '   ' },
+    ],
+  });
+  // 2. Outgoing reference combined with a card (or any other non-step payload) is NOT a pure outgoing receipt.
+  const cardWithOutRef = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '',
+    parts: [
+      outRef,
+      { type: 'card', kind: 'choice', title: '确认项', rev: 0, state: 'pending', options: [{ id: '1', label: '好' }] },
+    ],
+  });
+  // 3. Non-conversational plugin sending a card part without explicit threadable gets threadable: false (no core hasCard magic).
+  const rawPluginCard = sendPlugin({
+    topicId: topic.id, content: 'raw', targets: [],
+    parts: [{ type: 'card', kind: 'choice', title: '未声明 threadable', rev: 0, state: 'pending', options: [{ id: '1', label: '好' }] }],
+  }).message;
+  assert.equal(rawPluginCard.threadable, false);
+
+  t.say(topic.id, `${mention('ann')} 查一下背景\n!say 好的`);
+  await until(() => !t.a2a.live(topic.id).length && seenInput !== '', 'ann to process trigger with background');
+  const ids = seenInput.split(',');
+  assert.equal(ids.includes(pureReceipt.id), false, 'outgoing receipt with tool/thinking/blank text stays excluded from background');
+  assert.equal(ids.includes(cardWithOutRef.id), true, 'outgoing reference alongside a card stays visible in background');
 });

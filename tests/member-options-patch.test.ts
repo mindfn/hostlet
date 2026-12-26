@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { Adapter, Card, Member } from '../src/core/types.ts';
+import type { Adapter, Member } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
 

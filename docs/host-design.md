@@ -972,7 +972,7 @@ manager.stop(scope, { force })
 
 成员或插件要人给一个答复，发的是一张**卡**：人在卡上答，卡自己闭环。卡片由 `src/plugins/cards/` 提供，使用消息原位修订保存状态。停用卡片插件后，历史仍可阅读，依赖它的发卡工具随插件运行时停用，等待人工权限确认的回合结束。
 
-**独立发送的卡是 channel 里的一条消息**，它的 `parts` 里只有一块 `{ type: 'card', kind, title, body, by, data, rev, state, answer, outcome, … }`（`src/core/types.ts` 的 `Card`）。`from` 是发卡的，`to` 是被问的人。消息的 `content` 是这张卡的文字版（`cardText`，卡每变一次重算），所以交给成员的消息、搜索、记忆、在 `channel.jsonl` 里 grep，读到的都是卡现在的样子。
+**独立发送的卡是 channel 里的一条消息**，它的 `parts` 里只有一块 `{ type: 'card', kind, title, body, by, data, rev, state, answer, outcome, … }`。核心 `src/core/types.ts` 的 `partSchema` 对 `card` 只留 `{ type, kind, title, rev, state }` 最小骨架并允许扩展字段；跨插件完整 `Card` 类型族归纯类型文件 `src/sdk/contracts.ts`（`hostlet/sdk` 导出，`ops/scope.ts` 放行其改动不触发整机重启），`gen-sdk` 生成的 HTTP 输出类型里卡片仅含骨架与扩展索引签名，插件作者从 `hostlet/sdk` 的 `Card` 取完整类型。`from` 是发卡的，`to` 是被问的人。消息的 `content` 是这张卡的文字版（`cardText`，卡每变一次重算），所以交给成员的消息、搜索、记忆、在 `channel.jsonl` 里 grep，读到的都是卡现在的样子。
 
 **两种答法**，类型名的第一段决定：
 

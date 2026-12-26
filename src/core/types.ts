@@ -1,5 +1,6 @@
 /** Shared data types of the core. Storage and behaviour live in the module that owns each of them. */
-import type { Lang, LText } from './i18n.ts';
+import type { Card, CardItem } from '../sdk/contracts.ts';
+import type { Lang } from './i18n.ts';
 import type { ConfigField } from './config-schema.ts';
 import { array, object, type FromSchema, type Schema } from './ops.ts';
 
@@ -150,10 +151,6 @@ export interface AskOption {
   kind?: string;
 }
 
-/** Whether something was done, and what is to be said about it. `unconfirmed`: it may or may not have been done. */
-const cardResultSchema = object({ ok: booleanValue, text: stringValue, unconfirmed: booleanValue }, ['ok']);
-export type CardResult = FromSchema<typeof cardResultSchema>;
-
 /** An unfilled operation argument requested by a member, then described by the target declaration. */
 const requestFields = {
   path: { ...stringValue, description: '操作参数的 JSON Pointer，例如 /env 或 /updates/api.key' },
@@ -168,17 +165,6 @@ const approvalInputSchema = object({
 }, ['path', 'label', 'required', 'secret']);
 export type FillRequest = FromSchema<typeof fillRequestSchema>;
 export type ApprovalInput = FromSchema<typeof approvalInputSchema>;
-export type InputValues = Record<string, Record<string, string>>;
-export type CardCloseReason = 'withdrawn' | 'expired' | 'target_unavailable' | 'superseded';
-
-/** One thing to approve, with optional facts and an exact payload to inspect. */
-const cardItemSchema = object({
-  id: stringValue, title: stringValue, detail: stringValue, result: cardResultSchema, option: stringValue,
-  inputs: array(approvalInputSchema),
-  fields: array(object({ label: stringValue, value: stringValue, tone: { type: 'string', enum: ['warn'] } }, ['label', 'value'])),
-  code: object({ label: stringValue, text: stringValue, open: booleanValue }, ['label', 'text']),
-}, ['id']);
-export type CardItem = FromSchema<typeof cardItemSchema>;
 
 /** A structured value a member gives with its vote, as the sender of the card declares it. */
 export const signFieldSchema = object({
@@ -187,57 +173,19 @@ export const signFieldSchema = object({
 }, ['key', 'label', 'when']);
 export type SignField = FromSchema<typeof signFieldSchema>;
 
-/** One member's vote on a card that members may sign, with the turn it was given in. */
-const signatureSchema = object({
-  by: stringValue, at: numberValue, turnId: stringValue, approved: booleanValue, text: stringValue,
-  values: { type: 'object', additionalProperties: { type: 'string' } },
-}, ['by', 'at', 'approved', 'text']);
-export type Signature = FromSchema<typeof signatureSchema>;
-
-/**
- * Who besides the people a card asks may sign it, and how many votes settle it. Fixed once `openedAt` is set:
- * `who` is invited, `need` approvals settle it, a dissent either blocks member settlement (`block`) or rejects it.
- */
-const quorumSchema = object({
-  need: { type: 'integer' }, who: strings, openedAt: numberValue,
-  onReject: { type: 'string', enum: ['block', 'reject'] }, fields: array(signFieldSchema), blocked: stringValue,
-}, ['need', 'who']);
-export type Quorum = FromSchema<typeof quorumSchema>;
-
-/** What a person answered a card with; `via: 'quorum'` when members' signatures settled it. */
-const cardAnswerSchema = object({
-  by: stringValue, at: numberValue, picked: strings, text: stringValue, approved: booleanValue, remember: booleanValue,
-  filled: { type: 'object', additionalProperties: strings },
-  via: { type: 'string', enum: ['owner', 'quorum', 'consent'] }, signs: array(signatureSchema),
-  /** For `via: 'consent'`: the owner's own message the answer stands on, and the member that brought it. */
-  evidence: stringValue, relayedBy: stringValue,
-}, ['by', 'at']);
-export type CardAnswer = FromSchema<typeof cardAnswerSchema>;
-
-/** A question whose answer and outcome are kept on the same card. */
-const cardSchema = object({
-  kind: stringValue, ask: stringValue, to: strings, title: stringValue, body: stringValue, by: stringValue, data: record,
-  /** A part may say who a reply to its message goes to: the member it was asked on behalf of. */
-  answerTo: stringValue,
-  options: array(object({ id: stringValue, label: stringValue, detail: stringValue, image: stringValue, open: stringValue }, ['id', 'label'])),
-  multi: booleanValue, other: booleanValue, items: array(cardItemSchema),
-  approve: stringValue, reject: stringValue, remember: stringValue, rev: { type: 'integer' },
-  state: { type: 'string', enum: ['pending', 'answered', 'closed'] },
-  answer: cardAnswerSchema, outcome: cardResultSchema, note: stringValue,
-  closeReason: { type: 'string', enum: ['withdrawn', 'expired', 'target_unavailable', 'superseded'] },
-  quorum: quorumSchema, signs: array(signatureSchema), expiresAt: numberValue,
-  /**
-   * An approved step that is still running, shown by the result view a plugin declares for `render` (its pdl
-   * `results`), which is handed `data`. Gone once the card has an outcome.
-   */
-  live: object({ render: stringValue, data: record }, ['render', 'data']),
-}, ['kind', 'title', 'rev', 'state']);
-
-type LocalizedCard = {
-  /** Plugin-provided display text. Options use their answer ids. */
-  i18n?: { title: LText; body?: LText; options?: Record<string, LText> };
-};
-export type Card = FromSchema<typeof cardSchema> & LocalizedCard;
+/** Minimal structural skeleton for a card message part; plugin-owned fields live on `Card` in `sdk/contracts.ts`. */
+const cardPartSchema = {
+  type: 'object',
+  properties: {
+    type: { type: 'string', enum: ['card'] },
+    kind: stringValue,
+    title: stringValue,
+    rev: { type: 'integer' },
+    state: { type: 'string', enum: ['pending', 'answered', 'closed'] },
+  },
+  required: ['type', 'kind', 'title', 'rev', 'state'],
+  additionalProperties: true,
+} as const satisfies Schema;
 
 /** What a tool call does, in the vocabulary ACP clients report (ToolKind); the console picks its icon by it. */
 export const TOOL_KINDS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'other'] as const;
@@ -254,7 +202,7 @@ const partSchema = {
       type: { type: 'string', enum: ['tool'] }, id: stringValue, name: stringValue, input: stringValue, output: stringValue,
       status: { type: 'string', enum: ['running', 'done', 'failed'] }, agent: booleanValue, kind: { type: 'string', enum: TOOL_KINDS },
     }, ['type', 'id', 'name', 'status']),
-    object({ type: { type: 'string', enum: ['card'] }, ...cardSchema.properties }, ['type', ...cardSchema.required]),
+    cardPartSchema,
     object({
       type: { type: 'string', enum: ['reference'] }, dir: { type: 'string', enum: ['in', 'out'] },
       address: stringValue, title: stringValue, recipients: strings, summary: stringValue,

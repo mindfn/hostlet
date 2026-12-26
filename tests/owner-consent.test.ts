@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { object } from '../src/core/ops.ts';
-import type { Card } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
 
 const state = { runs: [] as string[], version: 1 };

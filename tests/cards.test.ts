@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { cardText } from '../src/plugins/cards/index.ts';
 import { object } from 'hostlet/sdk';
 import type { Answered } from 'hostlet/sdk';
-import type { Card, Message, Sender } from '../src/core/types.ts';
+import type { Message, Sender } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import { consumeCards, mention, pauseTurnInput, registerTestNotifier, runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;

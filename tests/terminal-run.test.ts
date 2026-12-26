@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { realpathSync, rmSync } from 'node:fs';
 import { test } from 'node:test';
-import type { Card, Message } from '../src/core/types.ts';
+import type { Message } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import type { RestartBusyCheck } from '../src/sdk/contracts.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { captureRegistrations, plainFetch, runSessionMcp, testDirectory, testHost, until } from './helpers.ts';

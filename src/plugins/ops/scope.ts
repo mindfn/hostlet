@@ -2,6 +2,8 @@ import { posix } from 'node:path';
 import { runCommandSync } from 'hostlet/sdk';
 
 const builtinDir = 'src/plugins';
+/** Pure type-declaration files that emit no runtime code and never require a host restart. */
+const typeOnlyFiles = new Set(['src/sdk/contracts.ts']);
 type Builtin = { id: string; source: { kind: string; path: string } };
 
 /** Give the narrower ways to apply a change, when the checkout establishes that the running host can stay up. */
@@ -32,7 +34,7 @@ export function restartAlternatives(
   const plugins = new Set<string>();
   let refreshConsole = false;
   for (const path of paths) {
-    if (path.startsWith('tests/') || path.startsWith('docs/')) continue;
+    if (path.startsWith('tests/') || path.startsWith('docs/') || typeOnlyFiles.has(path)) continue;
     // The browser SDK also has modules imported by the host, so it is shared code.
     if (path.startsWith('console/') && !path.startsWith('console/sdk-browser/')) {
       refreshConsole = true;

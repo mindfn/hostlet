@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { prepareInputs } from '../src/core/approval-inputs.ts';
 import { check, memberInput, object, openapi, type Schema } from '../src/core/ops.ts';
 import type { Events } from '../src/runtime/runtime.ts';
-import type { Card, Member } from '../src/core/types.ts';
+import type { Member } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import { runSessionMcp, testHost, until } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;

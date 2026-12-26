@@ -17,7 +17,7 @@ import { ljoin, ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
 import { messageGist, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
-import { cleanExternalText, cleanIncomingParts, withExcerpts } from './parts.ts';
+import { cleanExternalText, cleanIncomingParts, isStepPart, withExcerpts } from './parts.ts';
 import { topicOwnership } from './topics.ts';
 import type { Member, Message, Part, Sender, SessionRefresh, Topic } from './types.ts';
 import { errorText, log, newId } from './util.ts';
@@ -446,8 +446,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   /** An empty message whose only payload is outgoing cross-topic references. */
   const isPureOutgoingReceipt = (m: Message) => !m.content.trim() && !m.attachments.length
     && m.parts.some((part) => part.type === 'reference' && part.dir === 'out')
-    && !m.parts.some((part) => part.type === 'card' || part.type === 'excerpt'
-      || (part.type === 'reference' && part.dir !== 'out') || (part.type === 'text' && part.text.trim()));
+    && m.parts.every((part) => (part.type === 'reference' && part.dir === 'out')
+      || isStepPart(part)
+      || (part.type === 'text' && !part.text.trim()));
   // Freeze the public background independently of receipts. Do the audience check before counting omissions.
   const background = (topicId: string, memberId: string, cutoff: number, batch: Message[]) => {
     const start = cursorOf(topicId, memberId);
@@ -858,9 +859,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const answered = returning?.source ?? (replyTo === undefined ? undefined
       : messages.forMember(from.id).get(replyTo)
         ?? (!source && live && (live.delivered.includes(replyTo) || kernel.hasIndependentClaim(live, replyTo)) ? messages.stored(replyTo) : undefined));
-    const hasCard = Boolean(parts?.some((part) => part.type === 'card'));
     const conversational = isConversationalSender(from);
-    const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
+    const threadable = input.threadable ?? (conversational ? undefined : false);
     // The destination parent fixes placement. The floor root bounds both the message and its receipt.
     const boundary = source && answered?.thread ? messages.storedRouting(answered.thread) : answered;
     if (replyTo !== undefined && (answered?.topicId !== topicId || !boundary)) {

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { HANDLED, HttpError, OperationReceiptError, operationErrorText } from '../src/core/entry.ts';
 import { check, httpArgs, memberInput, object, type Schema } from '../src/core/ops.ts';
-import type { Card } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import { Phase, type InstanceContext, type TurnInput, type Work, type WorkOp } from 'hostlet/sdk';
 import { echoAdapter } from './fixtures/echo-adapter.ts';

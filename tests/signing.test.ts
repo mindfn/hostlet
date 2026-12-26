@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Answered, ApprovalRequestedEvent, ApprovalSettledEvent, Caller, Plugin } from 'hostlet/sdk';
-import type { Card, Member, Message } from '../src/core/types.ts';
+import type { Member, Message } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import { mention, pauseTurnInput, testDirectory, testHost, until } from './helpers.ts';
 
 type Execution = { op: string; args: unknown } & Pick<Caller, 'approved' | 'approvalCard'>;

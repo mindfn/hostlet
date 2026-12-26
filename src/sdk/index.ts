@@ -16,7 +16,7 @@ export { referenceMark, withFiles } from '../core/messages.ts';
 export { stripMentionMarks } from '../core/mentions.ts';
 export { array, check, memberArgs, memberInput, object } from '../core/ops.ts';
 export { fillRequestSchema, quotaWindowsFor } from '../core/types.ts';
-export type { ApprovalInput, FillRequest, InputValues } from '../core/types.ts';
+export type { ApprovalInput, FillRequest } from '../core/types.ts';
 export { packageRoot } from '../core/package.ts';
 export { cleanExternalText, EXCERPT_MARK, shorten, withExcerpts } from '../core/parts.ts';
 export {
@@ -74,8 +74,8 @@ export type { TempDirectory } from '../core/storage.ts';
 export type { Store } from '../core/store.ts';
 export type { ContextBlock, Topics } from '../core/topics.ts';
 export type {
-  Adapter, ApiKey, AskOption, Card, CardCloseReason, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginCommand, ClientLoginMethod, ClientLogoutCommand, ClientSession, ResolvedKey, Instance, InstanceContext,
-  InstanceEvent, McpServer, Member, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
+  Adapter, ApiKey, AskOption, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginCommand, ClientLoginMethod, ClientLogoutCommand, ClientSession, ResolvedKey, Instance, InstanceContext,
+  InstanceEvent, McpServer, Member, Message, Part, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField,
   StartInput, Topic, TurnAttachment, TurnFailure, TurnInput, Usage,
 } from '../core/types.ts';
 export type { Action, Capabilities, CapabilityEntry, Ctx, Disposer, Events, Plugin, ServiceCaller, Services, Span, SpanAttributes } from '../runtime/runtime.ts';
@@ -90,5 +90,5 @@ export { encodedPath } from '../core/resource.ts';
 export { ANCHOR_PREVIEW } from '../core/a2a-window.ts';
 export type { TurnSummary } from '../core/a2a.ts';
 export type { InstanceInfo } from '../core/instances.ts';
-export type { CardAnswer, DirRef } from '../core/types.ts';
+export type { DirRef } from '../core/types.ts';
 export type { Runtime } from '../runtime/runtime.ts';

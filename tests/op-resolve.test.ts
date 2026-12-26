@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { ArgsError, HttpError } from '../src/core/entry.ts';
 import { object } from '../src/core/ops.ts';
 import type { Op } from 'hostlet/sdk';
-import type { Card } from '../src/core/types.ts';
+import type { Card } from '../src/sdk/contracts.ts';
 import type { Ctx, Plugin } from '../src/runtime/runtime.ts';
 import { runSessionMcp, testDirectory, testHost, until } from './helpers.ts';
 

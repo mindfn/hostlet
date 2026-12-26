@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { restartAlternatives } from '../src/plugins/ops/scope.ts';
 import { testDirectory } from './helpers.ts';
 
@@ -36,8 +38,15 @@ test('restart scope uses the actual package roots and both committed and working
   commit('documentation and tests');
   assert.deepEqual(advice(), { plugins: [], refreshConsole: false, changed: true });
 
+  write('src/sdk/contracts.ts', 'export interface DemoCard { live?: boolean; }\n');
+  assert.deepEqual(advice(), { plugins: [], refreshConsole: false, changed: true });
+  write('src/plugins/different-directory/sub/leaf.ts', 'updated plugin');
+  assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: false, changed: true });
+  commit('pure type contracts and plugin');
+  assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: false, changed: true });
+
   write('console/app/view.js');
-  assert.deepEqual(advice(), { plugins: [], refreshConsole: true, changed: true });
+  assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: true, changed: true });
   write('src/plugins/different-directory/sub/leaf.ts', 'new plugin');
   commit('frontend and plugin');
   assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: true, changed: true });
@@ -56,4 +65,29 @@ test('restart scope uses the actual package roots and both committed and working
   git('restore', 'src/plugins/builtin.json');
   git('mv', 'src/core/shared.ts', 'src/plugins/different-directory/moved.ts');
   assert.equal(advice(), undefined, 'moving a core file still touches its former location');
+});
+
+test('src/sdk/contracts.ts emits no runtime code so scope.ts can exempt it from host restarts', () => {
+  const file = fileURLToPath(new URL('../src/sdk/contracts.ts', import.meta.url));
+  const source = readFileSync(file, 'utf8');
+  const { outputText, diagnostics = [] } = ts.transpileModule(source, {
+    fileName: file,
+    reportDiagnostics: true,
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ESNext,
+      removeComments: true,
+    },
+  });
+  assert.deepEqual(diagnostics, []);
+  const statements = ts.createSourceFile('contracts.js', outputText, ts.ScriptTarget.ESNext, true).statements;
+  const runtime = statements.filter((node) => !(
+    ts.isExportDeclaration(node)
+    && !node.moduleSpecifier
+    && node.exportClause
+    && ts.isNamedExports(node.exportClause)
+    && node.exportClause.elements.length === 0
+  ));
+  assert.deepEqual(runtime.map((node) => node.getText()), [],
+    'src/sdk/contracts.ts must remain type-only with zero runtime exports or side-effectful imports');
 });

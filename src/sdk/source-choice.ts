@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { defaultI18n, ltext } from '../core/i18n.ts';
 import { HttpError } from '../core/entry.ts';
 import type { LText } from '../core/i18n.ts';
-import type { Card, Sender, Topic } from '../core/types.ts';
+import type { Sender, Topic } from '../core/types.ts';
+import type { Card } from './contracts.ts';
 import type { Ctx } from '../runtime/runtime.ts';
 import type { SourceChoice } from './contracts.ts';
 

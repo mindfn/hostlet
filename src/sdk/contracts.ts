@@ -1,9 +1,10 @@
+import type { LText } from '../core/i18n.ts';
 import type { TurnRecord } from '../core/a2a.ts';
 import type { Op } from '../core/entry.ts';
 import type { Notice } from '../core/notices.ts';
 import type { Locator, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
 import type { Child } from '../core/spawn.ts';
-import type { Card, CardAnswer, CardCloseReason, CardItem, CardResult, ClientAccountStorage, InputValues, Member, Message, Sender, Signature, Topic, TopicView as PluginTopicView } from '../core/types.ts';
+import type { ApprovalInput, ClientAccountStorage, Member, Message, Sender, SignField, Topic, TopicView as PluginTopicView } from '../core/types.ts';
 import type { Action, Ctx, Disposer, Events } from '../runtime/runtime.ts';
 import type {
   ConfigDeclaration, ConfigField, ConfigSaveResult, ConfigurationStep, ConfigurationVariants, LocalizedText,
@@ -243,6 +244,103 @@ declare module '../runtime/runtime.ts' {
 }
 
 // Card producers and consumers.
+/** Whether something was done, and what is to be said about it. `unconfirmed`: it may or may not have been done. */
+export interface CardResult {
+  ok: boolean;
+  text?: string;
+  unconfirmed?: boolean;
+}
+
+export type InputValues = Record<string, Record<string, string>>;
+export type CardCloseReason = 'withdrawn' | 'expired' | 'target_unavailable' | 'superseded';
+
+/** One thing to approve, with optional facts and an exact payload to inspect. */
+export interface CardItem {
+  id: string;
+  title?: string;
+  detail?: string;
+  result?: CardResult;
+  option?: string;
+  inputs?: ApprovalInput[];
+  fields?: { label: string; value: string; tone?: 'warn' }[];
+  code?: { label: string; text: string; open?: boolean };
+}
+
+/** One member's vote on a card that members may sign, with the turn it was given in. */
+export interface Signature {
+  by: string;
+  at: number;
+  turnId?: string;
+  approved: boolean;
+  text: string;
+  values?: Record<string, string>;
+}
+
+/**
+ * Who besides the people a card asks may sign it, and how many votes settle it. Fixed once `openedAt` is set:
+ * `who` is invited, `need` approvals settle it, a dissent either blocks member settlement (`block`) or rejects it.
+ */
+export interface Quorum {
+  need: number;
+  who: string[];
+  openedAt?: number;
+  onReject?: 'block' | 'reject';
+  fields?: SignField[];
+  blocked?: string;
+}
+
+/** What a person answered a card with; `via: 'quorum'` when members' signatures settled it. */
+export interface CardAnswer {
+  by: string;
+  at: number;
+  picked?: string[];
+  text?: string;
+  approved?: boolean;
+  remember?: boolean;
+  filled?: Record<string, string[]>;
+  via?: 'owner' | 'quorum' | 'consent';
+  signs?: Signature[];
+  /** For `via: 'consent'`: the owner's own message the answer stands on, and the member that brought it. */
+  evidence?: string;
+  relayedBy?: string;
+}
+
+/** A question whose answer and outcome are kept on the same card. */
+export interface Card {
+  kind: string;
+  ask?: string;
+  to?: string[];
+  title: string;
+  body?: string;
+  by?: string;
+  data?: Record<string, unknown>;
+  /** A part may say who a reply to its message goes to: the member it was asked on behalf of. */
+  answerTo?: string;
+  options?: { id: string; label: string; detail?: string; image?: string; open?: string }[];
+  multi?: boolean;
+  other?: boolean;
+  items?: CardItem[];
+  approve?: string;
+  reject?: string;
+  remember?: string;
+  rev: number;
+  state: 'pending' | 'answered' | 'closed';
+  answer?: CardAnswer;
+  outcome?: CardResult;
+  note?: string;
+  closeReason?: CardCloseReason;
+  quorum?: Quorum;
+  signs?: Signature[];
+  expiresAt?: number;
+  /**
+   * An approved step that is still running, shown by the result view a plugin declares for `render` (its pdl
+   * `results`), which is handed `data`. Gone once the card has an outcome.
+   */
+  live?: { render: string; data: Record<string, unknown> };
+  /** Plugin-provided display text. Options use their answer ids. */
+  i18n?: { title: LText; body?: LText; options?: Record<string, LText> };
+}
+
 /** A card as its sender gives it: what is asked. Options and items given without an id are numbered. */
 export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'closeReason' | 'signs' | 'options' | 'items' | 'answerTo' | 'live'> & {
   options?: (Omit<NonNullable<Card['options']>[number], 'id'> & { id?: string })[];
