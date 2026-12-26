@@ -247,10 +247,12 @@ async function hlOpenTurnAddress(topic, encoded, after, step) {
 }
 
 function openAddress(t, after) { if (!hlOpen(t, after)) go(startRoute(), { address: true }); }
-window.addEventListener('hashchange', function (e) {
-  const t = location.hash.slice(1);
-  if (!t) return;
-  /* Commit the address with the page, after any leave check. */
-  history.replaceState(null, '', e.oldURL);
-  openAddress(t);
+onStart('boot', function () {
+  window.addEventListener('hashchange', function (e) {
+    const t = location.hash.slice(1);
+    if (!t) return;
+    /* Commit the address with the page, after any leave check. */
+    history.replaceState(null, '', e.oldURL);
+    openAddress(t);
+  });
 });

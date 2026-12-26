@@ -14027,9 +14027,12 @@ test('a main window holds tabs: one has no strip, a second adds it, and the visi
 
 test('page events that need the current page are not heard until the layout is in', async () => {
   const { run, heard } = consoleNav(true);
-  run("fixtureTopics([{ id: 'a', title: 'A' }]); HL.topic = hlTopic('a'); setTimeout = (fn) => { fn(); return 0; };");
-  const needsPage = ['selectionchange', 'pointerup', 'pointercancel', 'pagehide', 'dragover', 'drop'];
-  const fire = () => heard.filter(([type]) => needsPage.includes(type)).forEach(([, fn]) => fn({ target: { closest: () => null } }));
+  run("fixtureTopics([{ id: 'a', title: 'A' }]); HL.topic = hlTopic('a'); toast = () => {}; setTimeout = (fn) => { fn(); return 0; };");
+  const needsPage = ['selectionchange', 'pointerup', 'pointercancel', 'pagehide', 'dragover', 'drop', 'hashchange'];
+  const fire = () => ['#system', '#nowhere'].forEach((hash) => heard.filter(([type]) => needsPage.includes(type)).forEach(([, fn]) => {
+    run(`location.hash = '${hash}'`);
+    fn({ target: { closest: () => null }, oldURL: '#chat-a' });
+  }));
   run('const loadedTree = PDL_LAYOUT.tree; delete PDL_LAYOUT.tree; PDL_TREE_C = null;');
   assert.throws(() => run('S.route'), 'the layout is what tells the current page');
   assert.doesNotThrow(fire);
