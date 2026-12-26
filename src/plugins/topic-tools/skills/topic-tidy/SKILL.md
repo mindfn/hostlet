@@ -52,6 +52,7 @@ description: 在 hostlet 开主题并声明用途、界定主题归属与原楼�
 - **软约束与硬约束**：
   - **软约束**：控制在大约 **10 行或 1500 字**以内。`topic_summary`（`topics.summary_set`）写入超过 1500 字时仍会保存，但会在返回结果里提示过长，由作者把过程挪到 RFC 或规划回执后精简重写。
   - **硬约束**：超过系统配置 `topics.summaryMaxChars`（默认 **3000 字**）时，`topics.summary_set` 在入口直接返回 400 拒绝写入，不截断、不代改写。清理超长存量摘要时，先把原文存进主题的 `artifacts/摘要归档-<日期>.md`，再整段改写为短状态（保留入口链接与当前卡点）。
+  - **并发防互盖（`summaryVersion` 乐观锁）**：`topic_about` 和 `GET /api/topics/:id` 会返回当前 `summary.md` 的内容哈希 `summaryVersion`。本人连续改自己刚写的摘要（或首次补写空摘要）时可省略 `expectedVersion`；若上一版非本人所写（或磁盘被外部改动），调 `topic_summary` 须传入匹配的 `expectedVersion`，否则宿主返回 409 并附最新正文与 `summaryVersion`，对照合并后带新版本号重新保存即可。
 - 只要这个主题的目标、稳定规则、关键入口或当前卡点变了，做事的人在同一轮整段替换摘要；接手时发现摘要与现状对不上或已经写成了流水账，先归档并收短再做事。
 - 各主题共用的整理策略统一在本 skill 维护。
 
