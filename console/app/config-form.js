@@ -727,20 +727,12 @@ function pcfOperationResult(state, op, from, result) {
   if (kind === 'text') op.text = result.data;
   /* Any other kind is shown by the view a running plugin declares for it (its pdl `results`), in a dialog that hands
      the view the result; when the view says it is done, the field's status is read again. */
-  const shows = kind && kind !== 'img' && kind !== 'text' && result.data && typeof hlResultView === 'function' ? hlResultView(kind) : null;
-  if (shows) {
-    const title = result.data.title || from?.label || op.field.label || '';
-    const shown = {
-      kind: kind,
-      data: result.data,
-      title: title,
-      onExit: function () {
-        if (pcfOperationActive(state, op) && op.field.statusCall && !op.request) {
-          pcfOperationRequest(state, op, null, op.field.statusCall);
-        }
-      },
-    };
-    dialog({ title: title, layout: shows.layout, text: result.data.note || '', result: shown, body: { type: 'view', id: shows.view } });
+  if (kind && kind !== 'img' && kind !== 'text' && result.data && typeof hlOpenResult === 'function') {
+    hlOpenResult(kind, result.data, result.data.title || from?.label || op.field.label || '', function () {
+      if (pcfOperationActive(state, op) && op.field.statusCall && !op.request) {
+        pcfOperationRequest(state, op, null, op.field.statusCall);
+      }
+    });
   }
   if (result.label !== undefined) op.label = result.label;
   if (result.saved) {

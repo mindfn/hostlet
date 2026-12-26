@@ -101,6 +101,10 @@ export function cardText(card: Card, name: (memberId: string) => string, id?: st
       : `${name(by)}：${answerText(card)}`);
   }
   const outcome = card.outcome ?? (items.length === 1 ? items[0]?.result : undefined);
+  if (card.live && !card.outcome) {
+    const note = typeof card.live.data.note === 'string' ? card.live.data.note : '';
+    lines.push(`执行：进行中${note ? `，${note}` : ''}`);
+  }
   if (outcome) lines.push(`执行：${done(outcome)}`);
   if (items.length > 1 && items.some((item) => item.result)) {
     for (const [i, item] of items.entries()) {
@@ -504,6 +508,8 @@ export default function cardsPlugin(home?: Home): Plugin {
       });
     };
 
+    /* Approved cards with a step still running, by message, with their topic: the owner still has them to open. */
+    const running = new Map<string, string>();
     const refreshers = new Set<{ refresh: CardRefresher }>();
     const cards: Cards = {
       send({ topicId, from, card, to = [OWNER_ID], replyTo, fromThread, inbox, visibility, allowAgentTarget }) {
@@ -570,13 +576,25 @@ export default function cardsPlugin(home?: Home): Plugin {
         armExpiry();
         return updated;
       },
-      report(id, { results = {}, outcome, tell }) {
+      report(id, { results = {}, outcome, tell, live }) {
         const { message, card } = need(id);
         if (card.state !== 'answered') throw new Error('这张卡还没有答，没有结果可写');
         const unknown = Object.keys(results).find((key) => !card.items?.some((item) => item.id === key));
         if (unknown !== undefined) throw new Error(`这张卡里没有这一项：${unknown}`);
+        if (live) {
+          if (!card.answer?.approved || card.outcome || outcome) throw new Error('只有已批准、还没有执行结果的卡能显示正在执行的步骤');
+          if (typeof live.render !== 'string' || !live.render || !live.data || typeof live.data !== 'object' || Array.isArray(live.data)) {
+            throw new Error('live 要有 render 和 data');
+          }
+        }
         const items = card.items?.map((item) => (results[item.id] ? { ...item, result: results[item.id]! } : item));
-        return put(message, { ...card, ...(items ? { items } : {}), ...(outcome ? { outcome } : {}) }, tell);
+        // A step that is still running is shown until what was done is written, unless another starts with it.
+        const { live: was, ...rest } = card;
+        const now = live !== undefined ? live : outcome || Object.keys(results).length ? null : was;
+        const written = put(message, { ...rest, ...(items ? { items } : {}), ...(outcome ? { outcome } : {}), ...(now ? { live: now } : {}) }, tell);
+        if (now) running.set(id, message.topicId);
+        else running.delete(id);
+        return written;
       },
       close(id, note, opts) {
         const { message, card } = need(id);
@@ -692,6 +710,11 @@ export default function cardsPlugin(home?: Home): Plugin {
         messages.revise(message.id, { content: message.content, parts: message.parts.map(closedAsk) });
       }
     }
+    for (const message of messages.withPart({ type: 'card', state: 'answered' })) {
+      const card = cardOf(message);
+      if (card?.live && !card.outcome) running.set(message.id, message.topicId);
+    }
+
     ctx.use({
       phase: Phase.TOPIC_CONTEXT,
       order: 10,
@@ -725,7 +748,16 @@ export default function cardsPlugin(home?: Home): Plugin {
         const part = m.parts[0];
         return part?.type === 'card' && (part.to ?? []).includes(actorId) && m.to.includes(actorId) && visibleTo(m.visibility, actorId);
       });
-    const pendingForOwner = (topicId?: string) => pendingFor(OWNER_ID, topicId);
+    const runningFor = (actorId: string, topicId?: string) => [...running].flatMap(([id, at]) => {
+      if (topicId && at !== topicId) return [];
+      const message = messages.get(id);
+      const card = cardOf(message);
+      if (!message || message.deletedAt !== undefined || !card?.live || card.outcome || topics.get(at)?.deletedAt) return [];
+      return (card.to ?? []).includes(actorId) && message.to.includes(actorId) && visibleTo(message.visibility, actorId) ? [message] : [];
+    });
+    /** What waits for the owner: cards to answer, and approved ones with a step still running for them to open. */
+    const pendingForOwner = (topicId?: string) => [...pendingFor(OWNER_ID, topicId), ...runningFor(OWNER_ID, topicId)]
+      .sort((a, b) => a.createdAt - b.createdAt);
     /* The cards waiting for the owner, pushed whole as the collection `cards` (the rows GET /api/cards returns). */
     /* To everyone, the same list as last sent is not sent again (a turn ending or a message deleted elsewhere moves
        no card); a connection asking for its snapshot always gets it. */
@@ -764,8 +796,7 @@ export default function cardsPlugin(home?: Home): Plugin {
       clearTimeout(expiryTimer);
       expiryTimer = undefined;
     });
-    const cardsChanged = (topicId: string) => {
-      topics.status.refresh('cards', topicId);
+    const resendCards = () => {
       if (resend) return;
       resend = true;
       queueMicrotask(() => {
@@ -773,12 +804,22 @@ export default function cardsPlugin(home?: Home): Plugin {
         if (alive) sendCards(pendingForOwner());
       });
     };
+    const cardsChanged = (topicId: string) => {
+      topics.status.refresh('cards', topicId);
+      resendCards();
+    };
     const refreshCards = ({ message }: { message: Message }) => {
       if (message.parts.some((part) => part.type === 'card')) cardsChanged(message.topicId);
     };
     ctx.on('message.appended', refreshCards);
     ctx.on('message.changed', refreshCards);
-    ctx.on('message.deleted', ({ topicId }) => { cardsChanged(topicId); armExpiry(); });
+    ctx.on('message.deleted', ({ topicId, id }) => { running.delete(id); cardsChanged(topicId); armExpiry(); });
+    // A running step of a topic in the trash is not the owner's to open: they see it leave, and come back if restored.
+    ctx.on('topic.updated', ({ topic }) => { if ([...running.values()].includes(topic.id)) resendCards(); });
+    // Only a topic already in the trash is purged, so the owner's cards have left it out since.
+    ctx.on('topic.purged', ({ topicIds }) => {
+      for (const [id, at] of running) if (topicIds.includes(at)) running.delete(id);
+    });
     ctx.on('members.changed', scheduleTargetCheck);
     ctx.on('topic.updated', scheduleTargetCheck);
     ctx.use({
@@ -792,7 +833,7 @@ export default function cardsPlugin(home?: Home): Plugin {
     ctx.effect(entry.group('cards', '等人答复的选项卡、审批卡和回合里的权限确认'));
     ctx.effect(entry.op({
       name: 'cards.pending',
-      about: '还在等你答复的卡，各主题的一起；带 topicId 只要那个主题的。每张是一条消息，卡在它的 parts 里。',
+      about: '还在等你答复的卡，以及已批准、有一步正在执行等你打开的卡，各主题的一起；带 topicId 只要那个主题的。每张是一条消息，卡在它的 parts 里。',
       input: object({ topicId: { type: 'string' } }),
       http: ['GET', '/api/cards'],
       run: ({ topicId }) => pendingForOwner(topicId),

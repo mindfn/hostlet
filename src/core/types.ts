@@ -226,6 +226,11 @@ const cardSchema = object({
   answer: cardAnswerSchema, outcome: cardResultSchema, note: stringValue,
   closeReason: { type: 'string', enum: ['withdrawn', 'expired', 'target_unavailable', 'superseded'] },
   quorum: quorumSchema, signs: array(signatureSchema), expiresAt: numberValue,
+  /**
+   * An approved step that is still running, shown by the result view a plugin declares for `render` (its pdl
+   * `results`), which is handed `data`. Gone once the card has an outcome.
+   */
+  live: object({ render: stringValue, data: record }, ['render', 'data']),
 }, ['kind', 'title', 'rev', 'state']);
 
 type LocalizedCard = {

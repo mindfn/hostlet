@@ -13,6 +13,15 @@ function isApprovalKind(kind) {
   return typeof kind === 'string' && kind.split('.')[0] === 'approval';
 }
 
+/* Approved, with a step still running that the owner opens in the view its plugin declares. */
+function isLive(c) {
+  return !!c && c.state === 'answered' && !!c.live && !c.outcome && c.answer?.approved === true;
+}
+
+function waitsForOwner(c) {
+  return !!c && (c.state === 'pending' || isLive(c));
+}
+
 function cardForm(mid, rev, item) {
   return {
     scope: 'card-input:' + mid + ':' + rev + ':' + item.id,
@@ -34,6 +43,8 @@ export default function (ui) {
   const drafts = Object.create(null);
   const busy = Object.create(null);
   const follow = Object.create(null);
+  /* Cards approved on this page, by where the page was: a step that starts running there is opened once. */
+  const autoOpen = Object.create(null);
   const maxRev = new Map();
   let hydrated = false;
 
@@ -156,6 +167,11 @@ export default function (ui) {
     const quorumWaiting = qw.waiting;
     const quorumNote = !q || quorumWaiting ? '' : ui.t('quorum', qw.approvedCount, q.need)
       + (pending && q.blocked ? colon + q.blocked : '');
+    const live = approval && isLive(c) ? c.live : null;
+    const liveView = live ? ui.resultView(live.render) : null;
+    const liveHere = !!liveView && (!liveView.localPage || ui.isLocalConsole());
+    const liveNote = live ? [typeof live.data?.note === 'string' ? live.data.note : '', liveView && !liveHere ? ui.t('liveLocalOnly') : '']
+      .filter(Boolean).join(' · ') || ui.t('liveRunning') : '';
     return {
       mid: m.id,
       key,
@@ -233,7 +249,29 @@ export default function (ui) {
       quorumWaitText: qw.text,
       outcome: exec ? ui.t(exec.unconfirmed ? 'execUnconfirmed' : exec.ok ? 'execOk' : 'execFail') + (exec.text ? colon + exec.text : '') : '',
       outcomeTone: exec ? (exec.unconfirmed ? 'warn' : exec.ok ? 'ok' : 'danger') : '',
+      live: !!live,
+      liveNote,
+      liveCanOpen: liveHere,
+      liveIcon: liveView?.icon || '',
     };
+  }
+
+  function openLive(m, c) {
+    return ui.openResult(c.live.render, c.live.data, c.live.data?.title || cardTitle(m, c));
+  }
+
+  /*
+   * Seen from any path a card comes by (the owner's cards, a message change): open it once if this page's approval
+   * was taken. The running step can come before the answer's reply; it waits for it, as follow does.
+   */
+  function checkLive(m, c) {
+    const entry = autoOpen[m.id];
+    if (!entry || !c || c.ask !== undefined) return;
+    if (c.state === 'closed' || c.outcome || c.answer?.approved === false) { delete autoOpen[m.id]; return; }
+    if (!isLive(c)) return;
+    if (!entry.accepted) { entry.seen = [m, c]; return; }
+    delete autoOpen[m.id];
+    if (entry.at === location.hash && ui.isLocalConsole() && !ui.dialogState()) openLive(m, c);
   }
 
   function liveCardPart(msg, ask) {
@@ -260,7 +298,7 @@ export default function (ui) {
     for (const m of list || []) {
       if (!m || ui.isMessageDeleted(m.id)) continue;
       const c = cardOf(m);
-      if (!c || c.state !== 'pending' || isStaleCard(m, c)) continue;
+      if (!waitsForOwner(c) || isStaleCard(m, c)) continue;
       incoming.push(m);
     }
     const incomingKeys = new Set(incoming.map((m) => cardKey(m.id, cardOf(m)?.ask)));
@@ -281,6 +319,7 @@ export default function (ui) {
     for (const m of pendingCards) {
       const c = cardOf(m);
       if (c) maxRev.set(cardKey(m.id, c.ask), Math.max(maxRev.get(cardKey(m.id, c.ask)) ?? -1, c.rev));
+      checkLive(m, c);
     }
     if (changed) {
       const touched = new Set();
@@ -299,12 +338,13 @@ export default function (ui) {
     for (const m of list || []) {
       if (!m || ui.isMessageDeleted(m.id)) continue;
       const c = cardOf(m);
-      if (!c || c.state !== 'pending' || isStaleCard(m, c)) continue;
+      if (!waitsForOwner(c) || isStaleCard(m, c)) continue;
       const key = cardKey(m.id, c.ask);
       const current = pendingCards.find((one) => cardKey(one.id, cardOf(one)?.ask) === key);
       if (current && cardOf(current)?.rev >= c.rev) continue;
       maxRev.set(key, Math.max(maxRev.get(key) ?? -1, c.rev));
       projectCard(m, c);
+      checkLive(m, c);
       changed = true;
     }
     if (changed) {
@@ -322,7 +362,7 @@ export default function (ui) {
     pendingCards = pendingCards.filter((x) => cardKey(x.id, cardOf(x)?.ask) !== key);
     const owner = ownerId();
     const waitingForOwner = (c.to || []).includes(owner) && (c.ask !== undefined || (m.to || []).includes(owner));
-    if (c.state === 'pending' && waitingForOwner) {
+    if (waitsForOwner(c) && waitingForOwner) {
       pendingCards.push({ ...m, to: c.to || [], parts: [c] });
       pendingCards.sort((a, b) => a.createdAt - b.createdAt);
     } else {
@@ -371,6 +411,7 @@ export default function (ui) {
     }
     projectCard(m, c);
     checkFollow(m.id, c.outcome);
+    checkLive(m, c);
     cardsSource?.touch({ attention: true });
     ui.drawSoon([]);
     return true;
@@ -382,6 +423,7 @@ export default function (ui) {
     if (busy[key]) return;
     const open = answer.approved && c.options?.find((o) => o.id === answer.picked?.[0])?.open;
     if (open) follow[mid] = { open, at: location.hash };
+    if (answer.approved && c.ask === undefined && ui.isLocalConsole()) autoOpen[mid] = { at: location.hash };
     const topicId = findMsg(mid)?.topicId || ui.topic()?.id || '';
     busy[key] = true;
     if (topicId) ui.touchMessage(topicId, mid, false);
@@ -390,12 +432,16 @@ export default function (ui) {
     return ui.request('POST', '/api/cards/' + mid + '/answer', Object.assign({ rev: c.rev, ask: c.ask }, answer)).then((now) => {
       const entry = follow[mid];
       if (entry) entry.accepted = true;
+      const running = autoOpen[mid];
+      if (running) running.accepted = true;
       if (c.ask === undefined) putCard(now, true);
+      if (running?.seen) checkLive(...running.seen);
       checkFollow(mid);
       cardsSource?.touch({ attention: false });
       ui.render([]);
     }, (error) => {
       delete follow[mid];
+      delete autoOpen[mid];
       delete busy[key];
       if (topicId) ui.touchMessage(topicId, mid, false);
       cardsSource?.touch({ attention: false });
@@ -418,6 +464,7 @@ export default function (ui) {
       if (k === mid || k.startsWith(prefix)) { delete busy[k]; changed = true; }
     }
     if (follow[mid]) delete follow[mid];
+    delete autoOpen[mid];
     for (const k of Array.from(maxRev.keys())) {
       if (k === mid || k.startsWith(prefix)) maxRev.delete(k);
     }
@@ -452,10 +499,11 @@ export default function (ui) {
           ? (ui.identity(m.from.id)?.name || m.from.id)
           : m.from?.kind === 'system' ? ui.tc('hl.common.system') : (m.from?.id || '');
         const approval = isApprovalKind(c.kind);
-        const inboxWaiting = c.ask !== undefined
+        const inboxWaiting = model.live ? model.liveNote : c.ask !== undefined
           ? ui.t('waitConfirm')
           : model.quorumWaitText || ui.t(approval ? 'waitApprove' : 'waitPick');
-        const newsWaiting = model.quorumWaitText || ui.t(c.ask !== undefined ? 'newsAskPerm' : approval ? 'newsAskApprove' : 'newsAskChoice');
+        const newsWaiting = model.live ? model.liveNote
+          : model.quorumWaitText || ui.t(c.ask !== undefined ? 'newsAskPerm' : approval ? 'newsAskApprove' : 'newsAskChoice');
         const memberWaiting = c.ask !== undefined && m.from?.kind === 'member'
           ? { memberId: m.from.id, text: ui.t('waitingConfirm', c.title) }
           : null;
@@ -510,10 +558,11 @@ export default function (ui) {
       };
     },
     needsOwner(message, part) {
-      return part.state === 'pending' && (part.to || []).includes(ownerId()) && (part.ask !== undefined || (message.to || []).includes(ownerId()));
+      return waitsForOwner(part) && (part.to || []).includes(ownerId()) && (part.ask !== undefined || (message.to || []).includes(ownerId()));
     },
     deleteWarning(_message, part) {
-      return part.ask === undefined && part.state === 'pending' ? ui.t('delPendingCard') : '';
+      if (part.ask !== undefined) return '';
+      return part.state === 'pending' ? ui.t('delPendingCard') : isLive(part) ? ui.t('delLiveCard') : '';
     },
     searchText(part) {
       const out = [];
@@ -633,6 +682,11 @@ export default function (ui) {
       permission(d) {
         return answerCard(d.card, d, { picked: [d.option] });
       },
+      openLive({ card }) {
+        const m = findMsg(card);
+        const c = cardOf(m);
+        if (isLive(c)) openLive(m, c);
+      },
       pic(d) {
         ui.dialog({
           kind: 'hlMedia',
@@ -688,6 +742,7 @@ export default function (ui) {
       for (const k of Object.keys(drafts)) delete drafts[k];
       for (const k of Object.keys(busy)) delete busy[k];
       for (const k of Object.keys(follow)) delete follow[k];
+      for (const k of Object.keys(autoOpen)) delete autoOpen[k];
     },
   };
 }

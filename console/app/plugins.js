@@ -242,15 +242,26 @@ function hlExportDestinations(topic) {
   });
   return out;
 }
-/* The view a running plugin declares for showing an operation result of some kind (its pdl `results`), and how. */
+/* The view a running plugin declares for showing an operation result of some kind (its pdl `results`), and how.
+   `localPage`: it only opens in the local console. */
 function hlResultView(kind) {
   for (const pk of Object.keys(PDL_PLUGIN_FRAGS)) {
     const shows = plugOn(pk) && PDL_PLUGIN_FRAGS[pk].results?.[kind];
     if (shows && typeof shows.view === 'string') {
-      return Object.assign({ view: shows.view, layout: shows.layout }, typeof shows.icon === 'string' && shows.icon ? { icon: shows.icon } : {});
+      return Object.assign({ view: shows.view, layout: shows.layout },
+        typeof shows.icon === 'string' && shows.icon ? { icon: shows.icon } : {}, shows.localPage === true ? { localPage: true } : {});
     }
   }
   return null;
+}
+/* Show a result of some kind in a dialog of the view declared for it. `data.note` is said above it; the view calls
+   `onExit` once what it shows is over. What was shown is returned (the dialog's `result`), or null when it cannot be. */
+function hlOpenResult(kind, data, title, onExit) {
+  const shows = hlResultView(kind);
+  if (!shows || !data || (shows.localPage && !webLocalConsole())) return null;
+  const shown = { kind: kind, data: data, title: title || data.title || '', onExit: onExit };
+  dialog({ title: shown.title, layout: shows.layout, text: data.note || '', result: shown, body: { type: 'view', id: shows.view } });
+  return shown;
 }
 function hlInboxSources() {
   return [...HL_INBOX_SOURCES].filter(entry => plugOn(entry.plugin)).map(entry => entry.source).sort((a, b) => a.order - b.order);
@@ -615,6 +626,13 @@ function hlPluginBind(pk, registration, module) {
     pluginWrite: function (op, body) { return plugWrite(pk, op, body); },
     pluginEnabled: function (name) { return typeof plugOn === 'function' && plugOn(name); },
     isLocalConsole: function () { return typeof webLocalConsole === 'function' && webLocalConsole(); },
+    resultView: function (kind) { return hlResultView(kind); },
+    openResult: function (kind, data, title, onExit) {
+      if (controller.signal.aborted) return null;
+      const shown = hlOpenResult(kind, data, title, onExit);
+      if (shown) ownDialog = S.dialog;
+      return shown;
+    },
     isBooting: function () { return typeof START_BOOT !== 'undefined' && !!START_BOOT; },
     topic: hlPluginTopicSnapshot,
     topicById: function (id) { return id ? (hlTopic(id) || null) : null; },
