@@ -1654,10 +1654,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const coreStatus = async () => {
         const running = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : home.codeVersion;
         const disk = coreCommitNow();
-        const { queued, coreChanged } = ctx.when('restart')?.pending() ?? { queued: false, coreChanged: false };
-        const pending = queued ? '重启已排队（未生效）' : '重启未排队';
-        const stale = !queued && coreChanged ? '；磁盘核心改动尚未生效' : '';
-        return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}；${pending}${stale}。`;
+        return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}。`;
       };
       ctx.effect(entry.op({
         name: 'host.plugin_reload', about: '重新读取在运行的插件代码并重启该插件，给出它现在的状态。此操作适用于内置和外部插件。',

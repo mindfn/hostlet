@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
-import { topicText } from 'hostlet/sdk';
+import { topicText } from '../src/sdk/topic-text.ts';
 import type { TopicAbout } from '../src/core/topics.ts';
 import { mention, runTurnInit, testHost, until } from './helpers.ts';
 

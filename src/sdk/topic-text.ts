@@ -3,20 +3,13 @@ import type { ContextBlock, DescribedTopicRef, TopicAbout } from '../core/topics
 const label = (ref: DescribedTopicRef) => `「${ref.title}」（${ref.topicId}）${ref.archivedAt !== null ? '（已归档）' : ''}`;
 
 /** Opening turns carry the full list; later turns carry only what changed. */
-export function topicRefEntry(ref: DescribedTopicRef): string {
+function topicRefEntry(ref: DescribedTopicRef): string {
   return `- ${label(ref)}${ref.note ? `　· ${ref.note}` : ''}${ref.summary ? `\n  ${ref.summary.replace(/\r?\n/g, '\n  ')}` : ''}`;
 }
 
-export function topicRefsText(refs: DescribedTopicRef[]): string {
+function topicRefsText(refs: DescribedTopicRef[]): string {
   if (!refs.length) return '';
   return ['引用的主题：', ...refs.map(topicRefEntry)].join('\n');
-}
-
-/** What `topic.context` contributors returned, as blocks: a string is one `topic` block of one line. */
-export function contextBlocks(values: (string | ContextBlock | ContextBlock[] | undefined)[]): ContextBlock[] {
-  return values.flatMap((value) => typeof value === 'string'
-    ? (value.trim() ? [{ section: 'topic' as const, lines: [value.trim()] }] : [])
-    : value ?? []);
 }
 
 /** A block in words, with its last `cut` lines replaced by how many were left out and where to read them. */

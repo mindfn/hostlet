@@ -100,14 +100,12 @@
     "paneResizeBetween": "调整{0}与{1}分栏宽度",
     "paneResizeTip": "拖动调整栏宽，双击或按 Home 恢复默认",
     "alreadyOpen": "（已打开）",
-    "byBody": "内容 · {0}",
-    "byName": "文件名 · {0}",
     "chooseSplit": "选择并排的标签",
     "closeNamed": "关闭 {0}",
-    "launcher": "打开工具或文件",
-    "launcherSearch": "搜索文件和工具…",
+    "launcher": "打开工具",
+    "launcherSearch": "搜索工具…",
     "newActivity": "有新动态",
-    "noResults": "没有找到「{0}」相关的文件或工具。",
+    "noResults": "没有找到「{0}」相关的工具。",
     "openInWorkbench": "在工作台里打开{0}",
     "openTabs": "打开的内容",
     "panelDivider": "右侧面板分隔条",
@@ -122,7 +120,6 @@
     "unpinRailNamed": "从窄栏取下 {0}",
     "unpinTab": "取消固定",
     "unpinTabNamed": "取消固定 {0}",
-    "viewAll": "查看全部 {0} 条",
     "workbench": "工作台",
     "embeddedBy": "插件「{0}」",
     "loadError": "暂时读不到。",
@@ -169,10 +166,6 @@
      "resize": "拖动调整宽度",
      "resizeHint": "悬停方块的右边缘：出现手柄，拖动调整宽度；编辑布局时手柄隐藏，边缘用来移动区域"
     }
-   },
-   "cbauth": {
-    "healthTip": "回调授权：近 24 小时失败 {0} 次",
-    "topTools": "常用工具"
    },
    "chatNav": {
     "label": "消息导航",
@@ -1622,14 +1615,12 @@
     "paneResizeBetween": "Resize divider between {0} and {1}",
     "paneResizeTip": "Drag to resize, double-click or press Home to reset",
     "alreadyOpen": " (Open)",
-    "byBody": "Content · {0}",
-    "byName": "File name · {0}",
     "chooseSplit": "Choose a tab to split beside",
     "closeNamed": "Close {0}",
-    "launcher": "Open tool or file",
-    "launcherSearch": "Search files and tools…",
+    "launcher": "Open tool",
+    "launcherSearch": "Search tools…",
     "newActivity": "New activity",
-    "noResults": "No files or tools matching \"{0}\".",
+    "noResults": "No tools matching \"{0}\".",
     "openInWorkbench": "Open {0} in workbench",
     "openTabs": "Open tabs",
     "panelDivider": "Workbench divider",
@@ -1644,7 +1635,6 @@
     "unpinRailNamed": "Unpin {0} from rail",
     "unpinTab": "Unpin",
     "unpinTabNamed": "Unpin {0}",
-    "viewAll": "View all {0}",
     "workbench": "Workbench",
     "embeddedBy": "Plugin \"{0}\"",
     "loadError": "Temporarily unavailable.",
@@ -1691,10 +1681,6 @@
      "resize": "Drag to resize width",
      "resizeHint": "Hover the right edge to resize; in layout edit mode, drag edges to move regions"
     }
-   },
-   "cbauth": {
-    "healthTip": "Callback auth: {0} failure(s) in the last 24h",
-    "topTools": "Top tools"
    },
    "chatNav": {
     "label": "Message timeline",

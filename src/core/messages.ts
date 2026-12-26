@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, openSync, readSync } from 'node:
 import { basename, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Plugin } from '../runtime/runtime.ts';
-import { ATTACHMENT_RECORDS, attachmentInputPath, attachmentLocation, referenceAttachment, saveAttachment } from './attachments.ts';
+import { attachmentInputPath, attachmentLocation, referenceAttachment, saveAttachment } from './attachments.ts';
 import type { AttachmentLocation, SavedAttachment } from './attachments.ts';
 export type { SavedAttachment } from './attachments.ts';
 import { HttpError, sendUserFile } from './entry.ts';
@@ -1238,8 +1238,6 @@ export const messagesPlugin: Plugin = {
       },
     }));
 
-
-    ctx.when('works', (works) => works.registerTopicRecords({ name: ATTACHMENT_RECORDS, about: '聊天附件引用记录' }));
     ctx.effect(entry.route('POST', '/api/topics/:id/attachments', ({ params, query, body }) => {
       if (!Buffer.isBuffer(body)) throw new HttpError(400, '附件要原样传（application/octet-stream）');
       return messages.saveAttachment(params.id!, query.get('name') ?? '', body);

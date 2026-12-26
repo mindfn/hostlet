@@ -29,8 +29,24 @@ function sourcePath(file: string, specifier: string): string | undefined {
   if (specifier.startsWith('./') || specifier.startsWith('../')) return fileURLToPath(new URL(specifier, pathToFileURL(file)));
 }
 
+/** The local files `file` imports, with where it does so. */
+function localImports(file: string): { target: string; specifier: string; line: number }[] {
+  const code = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+  const found: { target: string; specifier: string; line: number }[] = [];
+  const visit = (node: ts.Node) => {
+    const expression = importSource(node);
+    const specifier = expression && literalPath(expression);
+    const target = specifier && sourcePath(file, specifier);
+    if (target) found.push({ target, specifier, line: code.getLineAndCharacterOfPosition(node.getStart(code)).line + 1 });
+    ts.forEachChild(node, visit);
+  };
+  visit(code);
+  return found;
+}
+
+const source = fileURLToPath(new URL('../src/', import.meta.url));
+
 test('built-in plugin imports stay outside host internals and other built-in packages', () => {
-  const source = fileURLToPath(new URL('../src/', import.meta.url));
   const plugins = join(source, 'plugins');
   const { installed } = JSON.parse(readFileSync(join(plugins, 'builtin.json'), 'utf8')) as {
     installed: { id: string; source: { path: string } }[];
@@ -41,23 +57,25 @@ test('built-in plugin imports stay outside host internals and other built-in pac
     const files = globSync('**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}', { cwd: current.dir, exclude: ['**/node_modules/**'] });
     for (const path of files) {
       const file = join(current.dir, path);
-      const code = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
-      const visit = (node: ts.Node) => {
-        const expression = importSource(node);
-        const specifier = expression && literalPath(expression);
-        const target = specifier && sourcePath(file, specifier);
-        if (target) {
-          const [area] = relative(source, target).split(sep);
-          const other = packages.find(({ dir }) => dir !== current.dir && (target === dir || target.startsWith(dir + sep)));
-          if (area === 'core' || area === 'runtime' || other) {
-            const line = code.getLineAndCharacterOfPosition(node.getStart(code)).line + 1;
-            violations.push(`${relative(source, file)}:${line} imports ${specifier}`);
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(code);
+      for (const { target, specifier, line } of localImports(file)) {
+        const [area] = relative(source, target).split(sep);
+        const other = packages.find(({ dir }) => dir !== current.dir && (target === dir || target.startsWith(dir + sep)));
+        if (area === 'core' || area === 'runtime' || other) violations.push(`${relative(source, file)}:${line} imports ${specifier}`);
+      }
     }
   }
+  assert.deepEqual(violations, []);
+});
+
+test('the core, the runtime and the SDK import neither plugins nor the console', () => {
+  const console = resolve(source, '../console');
+  /** One grammar for mentions, read by the host and in the browser: it holds no page and no state. */
+  const shared = join(console, 'sdk-browser', 'mentions.mjs');
+  const violations = ['core', 'runtime', 'sdk'].flatMap((area) => globSync('**/*.ts', { cwd: join(source, area) }).flatMap((path) => {
+    const file = join(source, area, path);
+    return localImports(file)
+      .filter(({ target }) => target !== shared && [join(source, 'plugins'), console].some((dir) => target.startsWith(dir + sep)))
+      .map(({ specifier, line }) => `${relative(source, file)}:${line} imports ${specifier}`);
+  }));
   assert.deepEqual(violations, []);
 });

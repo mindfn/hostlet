@@ -4,6 +4,13 @@ import { HttpError } from './entry.ts';
 export type ResourceRef = `res:topic/${string}/${string}` | `res:ref/${string}/${string}` | `res:work/${string}/${string}`;
 export type ResourceChange = { topicId: string; resource: ResourceRef; entry?: { path: string; nextPath?: string } } &
   ({ kind: 'created' | 'updated' | 'deleted' | 'retention' } | { kind: 'moved'; nextResource: ResourceRef });
+
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    /** A file, folder or registered work of a topic was made, changed, moved or removed, whoever did it. */
+    'resource.changed': ResourceChange;
+  }
+}
 export type ResourceLocation =
   | { kind: 'topic'; topicId: string; path: string }
   | { kind: 'ref'; refId: string; path: string }

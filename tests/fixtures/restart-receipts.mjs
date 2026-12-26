@@ -82,8 +82,7 @@ try {
     const invoke = await operations();
     const reload = await invoke('host.plugin_reload', { name: 'background' });
     assert.equal(reload.failed, false, reload.text);
-    const line = statusLine(reload.text);
-    assert.ok(line && !line.includes('磁盘核心改动尚未生效'), reload.text);
+    assert.equal(statusLine(reload.text), `核心提交：运行中 ${host.home.codeCommit}+changes；磁盘 ${head(root)}。`);
   } else if (scenario === 'docs') {
     const boot = head(root);
     assert.equal(boot, host.home.codeCommit);
@@ -96,8 +95,7 @@ try {
     assert.equal(reload.failed, false, reload.text);
     const restart = await invoke('host.restart', { note: 'scope check' });
     assert.equal(restart.failed, true, restart.text);
-    const line = statusLine(reload.text);
-    assert.ok(line && !line.includes('磁盘核心改动尚未生效'), reload.text);
+    assert.equal(statusLine(reload.text), `核心提交：运行中 ${boot}；磁盘 ${head(root)}。`);
     assert.equal((await api('GET')).waiting, null);
   } else if (scenario === 'install') {
     const path = join(root, 'package.json');
@@ -105,8 +103,7 @@ try {
     const invoke = await operations();
     const reload = await invoke('host.plugin_reload', { name: 'background' });
     assert.equal(reload.failed, false, reload.text);
-    const line = statusLine(reload.text);
-    assert.ok(line?.includes(`运行中 ${installed.version}；磁盘 ${installed.version}；`), reload.text);
+    assert.equal(statusLine(reload.text), `核心提交：运行中 ${installed.version}；磁盘 ${installed.version}。`);
     const newVersion = '0.1.0-review.6';
     writeFileSync(path, JSON.stringify({ ...installed, version: newVersion }, null, 2) + '\n');
     await api('POST', '', { check: false, note: 'seed review queue' });
@@ -141,9 +138,7 @@ try {
     assert.match(result.text, /receiptReviewExport/);
     const { waiting } = await api('GET');
     assert.equal(waiting.phase, 'pending');
-    const line = statusLine(result.text);
-    assert.ok(line?.includes(boot) && line.includes(head(root)) && line.includes('已排队'), result.text);
-    assert.ok(!line.includes('磁盘核心改动尚未生效'), result.text);
+    assert.equal(statusLine(result.text), `核心提交：运行中 ${boot}；磁盘 ${head(root)}。`);
   } else {
     throw new Error('unknown scenario ' + scenario);
   }
