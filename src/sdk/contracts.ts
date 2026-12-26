@@ -137,9 +137,10 @@ export interface ConsoleFragment {
   /**
    * Operation results of a kind (a config field's `resultRender`) this plugin shows: the console opens a dialog with
    * `view` (and `layout`) and hands it the result as `ui.dialogState().result` ({ kind, data, title, onExit }).
-   * An optional `icon` names the button icon shown on actions targeting this result kind.
+   * An optional `icon` names the button icon shown on actions targeting this result kind. `localPage` views open only
+   * on a local console; elsewhere a card's running step shows its note instead.
    */
-  results?: Record<string, { view: string; layout?: string; icon?: string }>;
+  results?: Record<string, { view: string; layout?: string; icon?: string; localPage?: true }>;
   icons?: Record<string, unknown>;
   i18n?: Record<string, unknown>;
   rows?: Record<string, unknown>;
@@ -243,7 +244,7 @@ declare module '../runtime/runtime.ts' {
 
 // Card producers and consumers.
 /** A card as its sender gives it: what is asked. Options and items given without an id are numbered. */
-export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'closeReason' | 'signs' | 'options' | 'items' | 'answerTo'> & {
+export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'closeReason' | 'signs' | 'options' | 'items' | 'answerTo' | 'live'> & {
   options?: (Omit<NonNullable<Card['options']>[number], 'id'> & { id?: string })[];
   items?: (Omit<CardItem, 'id' | 'result'> & { id?: string })[];
 };
@@ -268,8 +269,12 @@ export interface Cards {
   }): Message;
   /** Change what is asked (one more thing to approve, other words). Only while it waits for its answer. */
   update(id: string, patch: Partial<NewCard>): Message;
-  /** Once it is answered: write on the card what was done about it. `tell`: hand the card to these members to read. */
-  report(id: string, report: { results?: Record<string, CardResult>; outcome?: CardResult; tell?: string[] }): Message;
+  /**
+   * Once it is answered: write on the card what was done about it. `tell`: hand the card to these members to read.
+   * `live`: an approved step still running and the view that shows it (`null` clears it); it goes with the next
+   * `results` or `outcome` written without one, and cannot come with an outcome.
+   */
+  report(id: string, report: { results?: Record<string, CardResult>; outcome?: CardResult; tell?: string[]; live?: Card['live'] | null }): Message;
   /** Close a standalone card that still waits, leaving it in the channel and clearing its inbox receipts. */
   close(id: string, note?: string, opts?: { reason?: CardCloseReason }): Message;
   /**

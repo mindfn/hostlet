@@ -52,7 +52,11 @@
    "permWaiting": "等你确认",
    "permAnswered": "已答",
    "waitingConfirm": "等你确认：{0}",
-   "inboxTitle": "等你确认"
+   "inboxTitle": "等你确认",
+   "liveOpen": "打开",
+   "liveRunning": "正在执行",
+   "liveLocalOnly": "需在本机控制台打开",
+   "delLiveCard": "这张卡有一步还在执行，删除后会结束它，执行结果也不再写回。"
   },
   "en": {
    "answer": "Confirm",
@@ -105,7 +109,11 @@
    "permWaiting": "Waiting for you",
    "permAnswered": "Answered",
    "waitingConfirm": "Awaiting confirmation: {0}",
-   "inboxTitle": "Waiting for you"
+   "inboxTitle": "Waiting for you",
+   "liveOpen": "Open",
+   "liveRunning": "Running",
+   "liveLocalOnly": "Open it in the local console",
+   "delLiveCard": "A step of this card is still running. Deleting the card ends it, and its outcome is not written back."
   }
  },
  "templates": [
@@ -584,6 +592,29 @@
             "ro": true
            }
           ]
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "@live",
+        "items": [
+         {
+          "type": "status",
+          "text": "@liveNote"
+         },
+         {
+          "type": "grow"
+         },
+         {
+          "type": "button",
+          "icon": "@liveIcon",
+          "label": "t:cards.liveOpen",
+          "act": "plugin:cards/openLive",
+          "args": {
+           "card": "@mid"
+          },
+          "when": "@liveCanOpen"
          }
         ]
        },

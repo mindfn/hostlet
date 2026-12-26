@@ -619,7 +619,7 @@ actions.hlKeyQuotaRefresh = function (d) {
 async function hlAccountTerminal(account) {
   const terminal = await ui.request('POST', '/api/keys/' + account.id + '/login', {});
   const title = t('loginTitle', account.name);
-  const command = { kind: 'terminal', data: { path: terminal.path }, title: title, onExit: async function (frame) {
+  const command = ui.openResult('terminal', { path: terminal.path, note: account.dir ? t('loginDir', account.dir) : '' }, title, async function (frame) {
     if (frame.code !== 0 || frame.signal || ui.dialogState()?.result !== command) return;
     // Verifying a finished login belongs to the terminal, not the visibility-scoped row queue.
     // The row itself takes the status the host pushes once the login ends.
@@ -627,9 +627,7 @@ async function hlAccountTerminal(account) {
     if (!status?.loggedIn || ui.signal.aborted || ui.dialogState()?.result !== command) return;
     ui.closeDialog();
     ui.toast(t('loginSaved', account.name));
-  } };
-  ui.dialog({ title: title, layout: 'viewport', text: account.dir && t('loginDir', account.dir),
-    result: command, body: { type: 'view', id: 'ws.terminal' } });
+  });
 }
 function hlAccountAddFields(clients, adapterName, methodId, values) {
   const selected = clients.find(function (a) { return a.name === adapterName; }) || clients[0];

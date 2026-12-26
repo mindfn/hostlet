@@ -316,6 +316,7 @@ test('plugin configuration operations with terminal resultRender open the view t
     /* The terminal plugin is running: its fragment says which view shows a terminal result. */
     PDL_PLUGIN_FRAGS.terminal = ${readPlugin('terminal/console/pdl.json')};
     S.plugins.terminal = { installed: true, on: true };
+    webLocalConsole = () => true;
     const opened = [], sent = [];
     let adapterReads = 0;
     render = () => {};
@@ -376,7 +377,7 @@ test('plugin configuration operations with terminal resultRender open the view t
   ]);
 
   // With the terminal plugin off nothing declares how a terminal result is shown: the result stays a plain one.
-  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport', icon: 'terminal' });
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(hlResultView('terminal'))") as string), { view: 'ws.terminal', layout: 'viewport', icon: 'terminal', localPage: true });
   nav.run('S.plugins.terminal.on = false');
   assert.equal(nav.run("hlResultView('terminal')"), null);
   // Any custom resultRender declared in ConsoleFragment.results supplies its own view and icon generically.
@@ -2173,6 +2174,90 @@ for (const scenario of ['result-first', 'answer-first', 'failure', 'observer'] a
     }
     run("hlUpdateMessage(HL.topic, result); cardsEvents['message.changed']({ message: result })");
     assert.equal(run('JSON.stringify(opened)'), scenario === 'failure' ? '[]' : '["#chat-top_target"]');
+  });
+}
+
+for (const scenario of ['inbox', 'channel', 'remote', 'observer'] as const) {
+  test(`an approved step that runs in a local view opens once on the page that approved it (${scenario})`, async () => {
+    const { run } = cardNav();
+    run(`
+      PDL_PLUGIN_FRAGS.terminal = ${readPlugin('terminal/console/pdl.json')};
+      S.plugins.terminal = { installed: true, on: true };
+      webLocalConsole = () => ${scenario !== 'remote'};
+      const opened = [];
+      dialog = (d) => { opened.push(d); S.dialog = d; };
+      location.hash = ${JSON.stringify(scenario === 'channel' ? '#chat-top_source' : '#inbox')};
+      const source = { ...approval.parts[0], title: '在本机终端执行命令' };
+      const message = { ...approval, topicId: 'top_source', seq: 1, createdAt: 1, parts: [source] };
+      const saved = { ...source, rev: 1, state: 'answered', answer: { approved: true, by: 'owner', at: 1 } };
+      const live = { ...saved, rev: 2, live: { render: 'terminal', data: { path: '/api/terminals/t1', title: 'npm login', note: '第一次打开终端时开始执行' } } };
+      const running = { ...message, parts: [live] };
+      if (${scenario === 'channel'}) HL.topic = { id: message.topicId, messages: [message], live: {} };
+      cardsEvents.cards({ op: 'replace', items: [message] });
+      hlFetch = async () => ({ ...message, parts: [saved] });
+      globalThis.arrive = () => {
+        if (${scenario === 'channel'}) { hlUpdateMessage(HL.topic, running); cardsEvents['message.changed']({ message: running }); }
+        cardsEvents.cards({ op: 'replace', items: [running] });
+      };
+    `);
+    if (scenario !== 'observer') await run("A['plugin:cards/approve']({ card: message.id, yes: true, rev: 0 })");
+    run('arrive(); arrive()');
+    const shown = scenario === 'inbox' || scenario === 'channel';
+    assert.equal(run('opened.length'), shown ? 1 : 0);
+    if (shown) {
+      assert.deepEqual(JSON.parse(run('JSON.stringify([opened[0].result.kind, opened[0].result.data.path, opened[0].body.id, opened[0].text])') as string),
+        ['terminal', '/api/terminals/t1', 'ws.terminal', '第一次打开终端时开始执行']);
+    }
+    const html = run('drawCard(running)') as string;
+    if (scenario === 'remote') {
+      assert.match(html, /第一次打开终端时开始执行 · 需在本机控制台打开/);
+      assert.doesNotMatch(html, /plugin:cards\/openLive/);
+    } else {
+      assert.match(html, /第一次打开终端时开始执行/);
+      assert.match(html, /plugin:cards\/openLive/);
+      run('S.dialog = null');
+      run("A['plugin:cards/openLive']({ card: message.id })");
+      assert.equal(run('opened.length'), shown ? 2 : 1, 'opened again from the card');
+    }
+    const inbox = JSON.parse(run("JSON.stringify(hlInboxProjection(false).flatMap((group) => group.items).map((item) => item.sub))") as string) as string[];
+    assert.equal(inbox.length, 1, 'it still waits for the owner');
+    assert.match(inbox[0]!, /^第一次打开终端时开始执行/);
+    run("cardsEvents.cards({ op: 'replace', items: [] })");
+    assert.equal(run('hlInboxProjection(false).flatMap((group) => group.items).length'), 0);
+  });
+}
+
+for (const scenario of ['step-first', 'refused'] as const) {
+  test(`a running step opens only once this page's approval is taken (${scenario})`, async () => {
+    const { run } = cardNav();
+    run(`
+      PDL_PLUGIN_FRAGS.terminal = ${readPlugin('terminal/console/pdl.json')};
+      S.plugins.terminal = { installed: true, on: true };
+      webLocalConsole = () => true;
+      const opened = [];
+      dialog = (d) => { opened.push(d); S.dialog = d; };
+      globalThis.failed = [];
+      hlFail = (error) => { failed.push(error.message); };
+      location.hash = '#inbox';
+      const source = { ...approval.parts[0], title: '在本机终端执行命令' };
+      const message = { ...approval, topicId: 'top_source', seq: 1, createdAt: 1, parts: [source] };
+      const saved = { ...source, rev: 1, state: 'answered', answer: { approved: true, by: 'owner', at: 1 } };
+      const running = { ...message, parts: [{ ...saved, rev: 2, live: { render: 'terminal', data: { path: '/api/terminals/t1', note: 'n' } } }] };
+      cardsEvents.cards({ op: 'replace', items: [message] });
+      const request = Promise.withResolvers();
+      hlFetch = () => request.promise;
+    `);
+    const submission = run("A['plugin:cards/approve']({ card: message.id, yes: true, rev: 0 })") as Promise<unknown>;
+    // Another page's approval, or this one's before its reply: the step is seen while the answer is still out.
+    run("cardsEvents.cards({ op: 'replace', items: [running] })");
+    assert.equal(run('opened.length'), 0, 'not before the answer is taken');
+    if (scenario === 'refused') run("request.reject(Object.assign(new Error('这张卡已经答过了'), { status: 409 }))");
+    else run('request.resolve({ ...message, parts: [saved] })');
+    await submission;
+    // Nothing more comes until the outcome: the step seen early is opened when the reply comes.
+    if (scenario === 'refused') run("cardsEvents.cards({ op: 'replace', items: [running] })");
+    assert.equal(run('opened.length'), scenario === 'refused' ? 0 : 1);
+    assert.equal(run('failed.join()'), scenario === 'refused' ? '这张卡已经答过了' : '');
   });
 }
 
@@ -14629,7 +14714,13 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
       return [];
     };`);
   mountConsolePlugin(nav, 'keys');
-  nav.run("go('keys')");
+  nav.run(`
+    /* The terminal plugin is running on the local console: its fragment says which view shows a terminal. */
+    PDL_PLUGIN_FRAGS.terminal = ${readPlugin('terminal/console/pdl.json')};
+    S.plugins.terminal = { installed: true, on: true };
+    webLocalConsole = () => true;
+    go('keys');
+  `);
   await nav.run("A['plugin:keys/readQuotaAccounts']()");
   await nav.run("A['plugin:keys/hlAccountLogin']({ id: 'account_a' })");
   assert.equal(nav.run('S.dialog.result.kind'), 'terminal');

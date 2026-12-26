@@ -224,7 +224,8 @@ export default function hostApiPlugin(home: Home): Plugin {
               }
             }
           }
-          const written = cards.report(message.id, { results: { [id]: result }, outcome });
+          // A step may run for hours: what it did goes to the cards service there is now, not the one that approved it.
+          const written = (ctx.when('cards') ?? cards).report(message.id, { results: { [id]: result }, outcome });
           if (outcome) signer.settled(written, outcome.ok ? outcome.text ?? '已执行' : `失败：${outcome.text}`);
           if (!result.ok) return ended(steps, answer, 'failed');
           const how = answer.via === 'quorum'
