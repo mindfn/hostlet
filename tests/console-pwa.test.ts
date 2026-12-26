@@ -549,6 +549,16 @@ test('iOS PWA top edge paints root html, clears idle scrim backdrop-filter, and 
   assert.match(coarse, /\.main-col\s*>\s*\.layer:not\(\.layer-covered\)\s*>\s*\.vw-view\[data-view="page\.topic"\]\s*>\s*\.chat-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*z-index:\s*var\(--z-sticky\);[^}]*height:\s*calc\(var\(--row-h\)\s*\+\s*env\(safe-area-inset-top,\s*0px\)\);[^}]*padding-top:\s*env\(safe-area-inset-top,\s*0px\);[^}]*background:\s*var\(--bg-page\);/);
 });
 
+test('phone drawers fill short landscape screens, stay right-aligned when expanded, and paint an opaque floor under a background image', () => {
+  const responsiveCss = asset('pdl/library/css/responsive.css').toString();
+  const drawers = responsiveCss.slice(responsiveCss.indexOf('@media (max-width: 960px)'), responsiveCss.indexOf('@media (max-width: 640px)'));
+  // .split.wide > .panel carries inset: 0 from the workbench; the drawer must not inherit its left: 0 (it would cover the rail).
+  assert.match(drawers, /\.split\.has-panel \.panel\s*\{[^}]*position:\s*fixed;[^}]*right:\s*0;[^}]*left:\s*auto;/);
+  // Glass over the image would show the chat underneath; transparent or unloaded images must not either.
+  assert.match(drawers, /\.app\.bg-shell \.split\.has-panel \.panel\s*\{[^}]*background:\s*var\(--surface-own\)[^;}]*var\(--bg-page\);/);
+  assert.match(responsiveCss, /@media \(max-width: 640px\), \(max-width: 960px\) and \(max-height: 540px\)\s*\{\s*\.split\.has-panel \.panel\s*\{\s*--drawer-w:\s*calc\(100vw - var\(--drawer-inset\)\);/);
+});
+
 test('bundled console JS uses root-absolute dynamic imports so richRender loads /pdl/platform/rich-markdown.mjs', async t => {
   const { buildConsoleBundle } = await import('../src/plugins/console/bundle.ts');
   const consoleDir = fileURLToPath(new URL('../console', import.meta.url));

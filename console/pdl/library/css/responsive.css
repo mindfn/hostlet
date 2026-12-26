@@ -4,12 +4,17 @@
 @media (max-width: 960px) {
   .app { grid-template-columns: var(--app-cols-n, minmax(0, 1fr)); --drawer-inset: 0px; }   /* 侧栏收成抽屉（脱离排版）：同一个网格去掉侧栏那一列，不然主区会被排进侧栏的窄列 */
   .app:has(> .rail) { --drawer-inset: var(--rail-w); }
-  .nav { position: fixed; left: var(--drawer-inset); top: 0; bottom: 0; width: min(calc(70 * var(--unit)), calc(100vw - var(--drawer-inset) - var(--sp-l))); z-index: var(--z-drawer); transform: translateX(calc(-100% - var(--drawer-inset))); visibility: hidden; transition: transform var(--dur-med), visibility var(--dur-med); box-shadow: var(--shadow-raised); padding-top: env(safe-area-inset-top, 0); }
+  .nav { position: fixed; left: var(--drawer-inset); top: 0; bottom: 0; width: min(calc(70 * var(--unit)), calc(100vw - var(--drawer-inset) - var(--sp-l))); z-index: var(--z-drawer); transform: translateX(calc(-100% - var(--drawer-inset))); visibility: hidden; transition: transform var(--dur-med), visibility var(--dur-med); box-shadow: var(--shadow-raised); padding-top: env(safe-area-inset-top, 0); padding-left: max(0px, env(safe-area-inset-left, 0px) - var(--drawer-inset)); }
   .nav-open .nav { transform: none; visibility: visible; }
   .btn.nav-toggle { display: inline-flex; }
   .split.has-panel { grid-template-columns: minmax(0, 1fr); }
-  .split.has-panel .panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(var(--span-7), calc(100vw - var(--drawer-inset))); z-index: var(--z-drawer-top); box-shadow: var(--shadow-raised); padding-top: env(safe-area-inset-top, 0); }
-  .split.wide .panel { width: calc(100vw - var(--drawer-inset)); }
+  /* 抽屉贴着屏幕的右边（left: auto 盖掉宽屏铺满时的 inset: 0，否则带窄栏时会盖住窄栏）；铺满时左边也贴边。横屏时刘海和圆角在左右，贴边的一侧让出安全区（左侧不贴边时算出来是 0） */
+  .split.has-panel .panel { --drawer-w: min(var(--span-7), calc(100vw - var(--drawer-inset))); position: fixed; top: 0; right: 0; bottom: 0; left: auto; width: var(--drawer-w); z-index: var(--z-drawer-top); box-shadow: var(--shadow-raised); padding-top: env(safe-area-inset-top, 0); padding-right: env(safe-area-inset-right, 0px); padding-left: max(0px, env(safe-area-inset-left, 0px) - 100vw + var(--drawer-w)); }
+  .split.wide .panel { --drawer-w: calc(100vw - var(--drawer-inset)); }
+  /* 抽屉盖在对话上，后面不再是外壳的底图：有背景图时按独立底面自己画底图，只透出底图，不透出下面的对话。
+     模糊层在屏幕边缘会变淡（浏览器只拿屏幕以内的画面去模糊，加大外扩也没用），所以抽屉自己再垫一层不模糊的同一张底，变淡处露出的仍是底图；
+     最底下和外壳一样垫页面色：图有透明处、还没加载或加载失败时也不透出对话 */
+  .app.bg-shell > .nav, .app.bg-shell .split.has-panel .panel { --surface-content: ""; --surface-paint: var(--surface-own); --surface-filter: none; background: var(--surface-own) center / cover fixed var(--bg-page); }
   /* Keep the right edge clear of text even while the drawer is open so the stream does not reflow. */
   .main-col .stream-inner { padding-right: max(var(--g-r), var(--ctl-m)); }
   .notes-on .main { margin-right: 0; }
@@ -19,7 +24,6 @@
 }
 @media (max-width: 640px) {
   .app:has(> .rail) { --drawer-inset: var(--g-mod); grid-template-columns: var(--drawer-inset) minmax(0, 1fr); }
-  .split.has-panel .panel, .split.wide .panel { width: calc(100vw - var(--drawer-inset)); }
   .page { padding: var(--sp-l) var(--g-pad) calc(30 * var(--unit)); }
   .kvg { grid-template-columns: minmax(0, 1fr); row-gap: 0; } .kvg dd + dt { margin-top: var(--sp-s); }   /* 键值：同一个网格，窄屏换成标签在上、值在下 */
   .stream-inner { padding: var(--sp-m) var(--gutter-main) var(--sp-xl); }
@@ -29,6 +33,10 @@
   .plugin-float { left: 56px; }
   .greet { --fs-hero: var(--fs-title); }
   .type-row { grid-template-columns: 1fr; gap: var(--sp-hair); }
+}
+/* 窄屏，或矮屏（手机横屏）：抽屉旁边只剩一窄条对话，看不全也点不准，抽屉铺满 */
+@media (max-width: 640px), (max-width: 960px) and (max-height: 540px) {
+  .split.has-panel .panel { --drawer-w: calc(100vw - var(--drawer-inset)); }
 }
 /* 减少动态效果（主题 › 动态效果：跟随系统 / 减少 / 正常，见 theme.js）：只去掉过渡动画——时长 token 归零，所有用它们的过渡、FLIP、到达、展开收起、遮罩淡入、平滑滚动都瞬间完成。
    状态信号（光圈和状态点的颜色 + 节奏、执行中的节拍脉动、打字和流式输出）保留：它们是信息，不是装饰 */
