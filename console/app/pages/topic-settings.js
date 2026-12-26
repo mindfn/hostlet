@@ -453,7 +453,7 @@ function hlPanelRemember() {
   if (JSON.stringify(normalized) !== JSON.stringify(base)) hlPanelSaveProfile(normalized, { panelChanged: panelChanged, mainChanged: mainChanged });
 }
 onRender(hlPanelRemember);
-window.addEventListener('pagehide', hlPanelRemember);
+onStart('boot', function () { window.addEventListener('pagehide', hlPanelRemember); });
 function hlPanelApplyTopic(id) {
   if (!HL.topic || HL.topic.id !== id) return;
   const fresh = hlPanelVisit?.topic !== HL.topic;

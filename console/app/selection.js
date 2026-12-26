@@ -382,14 +382,17 @@ function hlSelectionStart() {
     const ref = hlSelectionTake();
     tools.run('annotate', { locator: ref.source.locator, excerpt: ref.excerpt });
   };
-  document.addEventListener('selectionchange', hlSelectionSchedule);
-  document.addEventListener('pointerdown', function (event) {
-    if (event.target.closest('[data-pop="' + HL_SELECTION_POP + '"] button')) event.preventDefault();
-    else if (event.button === 0) { hlSelecting = true; hlResourceProvider()?.clearExternalSelection?.(); }
+  /* 读选区要问当前页，页面布局随主题包读入，boot 阶段才有 */
+  onStart('boot', function () {
+    document.addEventListener('selectionchange', hlSelectionSchedule);
+    document.addEventListener('pointerdown', function (event) {
+      if (event.target.closest('[data-pop="' + HL_SELECTION_POP + '"] button')) event.preventDefault();
+      else if (event.button === 0) { hlSelecting = true; hlResourceProvider()?.clearExternalSelection?.(); }
+    });
+    const end = function () { hlSelecting = false; hlSelectionSchedule(); };
+    document.addEventListener('pointerup', end);
+    document.addEventListener('pointercancel', end);
   });
-  const end = function () { hlSelecting = false; hlSelectionSchedule(); };
-  document.addEventListener('pointerup', end);
-  document.addEventListener('pointercancel', end);
   NAV_RESET.push(function (options) {
     HU.selectionQuote = null;
     if (options.popupsOnly) return;

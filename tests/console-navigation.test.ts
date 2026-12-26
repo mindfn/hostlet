@@ -28,6 +28,8 @@ const scripts = scriptPaths.map((path) => new Script(read(path), { filename: pat
 /** `early`: library files the page loads before the console app (index.html order), for code that registers on load. */
 function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), early: string[] = []) {
   const layers = new Map<string, object>();
+  const heard: Array<[string, (event: unknown) => void]> = [];
+  const addEventListener = (type: string, fn: (event: unknown) => void) => { heard.push([type, fn]); };
   const location = { hash: '', origin: 'http://localhost:4170' };
   const context = createContext({
     mentionSyntax,
@@ -45,10 +47,10 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     },
     document: {
       visibilityState: 'visible',
-      body: { classList: { toggle() {} } }, addEventListener() {}, getElementById() { return null; }, querySelector() { return null; },
+      body: { classList: { toggle() {} } }, addEventListener, getElementById() { return null; }, querySelector() { return null; },
       querySelectorAll(selector: string) { return layers.has(selector) ? [layers.get(selector)] : []; },
     },
-    window: { addEventListener() {} },
+    window: { addEventListener },
     hlVisibleDocument() { return undefined; },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     MutationObserver: class { observe() {} },
@@ -137,7 +139,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), e
     });
     run("let dirty = true; formDraft('draft', { dirty: () => dirty, drop: () => { dirty = false; } });");
   }
-  return { run, load, state, click, dirtyMain };
+  return { run, load, state, click, dirtyMain, heard };
 }
 
 type ConsolePluginFixture = { fragment: string; factory: string };
@@ -14021,6 +14023,19 @@ test('a main window holds tabs: one has no strip, a second adds it, and the visi
   run("A.hlMainPlaceDo({ k: 'files', mode: 'add' })");
   assert.deepEqual(JSON.parse(run('JSON.stringify([hlMainState().tabs, hlEffectiveMain()])')), [['run', 'files'], 'files']);
   assert.equal(run('fixtureTopicAt(0).view.main'), 'files', 'placing a tab never writes the topic view');
+});
+
+test('page events that need the current page are not heard until the layout is in', async () => {
+  const { run, heard } = consoleNav(true);
+  run("fixtureTopics([{ id: 'a', title: 'A' }]); HL.topic = hlTopic('a'); setTimeout = (fn) => { fn(); return 0; };");
+  const needsPage = ['selectionchange', 'pointerup', 'pointercancel', 'pagehide', 'dragover', 'drop'];
+  const fire = () => heard.filter(([type]) => needsPage.includes(type)).forEach(([, fn]) => fn({ target: { closest: () => null } }));
+  run('const loadedTree = PDL_LAYOUT.tree; delete PDL_LAYOUT.tree; PDL_TREE_C = null;');
+  assert.throws(() => run('S.route'), 'the layout is what tells the current page');
+  assert.doesNotThrow(fire);
+  await run('PDL_LAYOUT.tree = loadedTree; Promise.allSettled(START.boot.map(async (fn) => fn()));');
+  for (const type of needsPage) assert.ok(heard.some(([name]) => name === type), type + ' is heard after boot');
+  assert.doesNotThrow(fire);
 });
 
 test('dropping on the topic header reuses the tab placement command and is scoped to the open topic', () => {
