@@ -153,7 +153,7 @@ ENGINE_PARTS.whoText = function (x, o) { return who(x, 'text', o); };
 /* 身份组件只更新自己的状态属性；业务状态由 WHO_DATA 给出。 */
 ENGINE_PARTS.whoSync = function () {
   document.querySelectorAll('[data-live]').forEach(function (el) {
-    const row = el.closest('[data-tid]'), st = row ? WHO_DATA.threadLive(row.dataset.tid, el.dataset.live) : WHO_DATA.live(el.dataset.live, el.hasAttribute('data-turn') ? el.dataset.turn : null);
+    const st = WHO_DATA.live(el.dataset.live, el.hasAttribute('data-turn') ? el.dataset.turn : null);
     if ((el.dataset.status || '') === st) return;
     el.setAttribute('data-status', st); if (el.classList.contains('avatar')) el.classList.toggle('run', !!st);
     localSync(el);

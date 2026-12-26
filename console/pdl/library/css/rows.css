@@ -81,7 +81,7 @@
 .dot[data-tone="live"] { background: var(--danger); animation: mo-rec var(--loop) ease-out infinite backwards; }   /* 录音中：每拍一次 */
 .dot[data-tone="run"] { background: var(--c, var(--identity-fallback)); animation: var(--mo-hold, var(--mo-row, mo-row)) var(--loop) ease-in-out infinite backwards; }   /* 执行中：身份色；异常时状态表挑的预设自己带颜色 */
 .dot[data-tone="info"] { animation: mo-row var(--loop) ease-in-out infinite backwards; }
-.lr-head { position: relative; display: flex; align-items: center; gap: var(--lr-gap); padding: var(--sp-xs) var(--lr-pad) var(--sp-xs) calc(var(--lr-pad) + var(--row-indent, 0px)); border-radius: var(--r-m); min-height: var(--row-h-1); }
+.lr-head { position: relative; display: flex; align-items: center; gap: var(--lr-gap); padding: var(--sp-xs) var(--lr-pad); border-radius: var(--r-m); min-height: var(--row-h-1); }
 .lr-head:has(.lr-sub) { min-height: var(--row-h); }   /* 有副行才是两行高 */
 .lr.done .lr-title { color: var(--fg-muted); }
 /* 展开区里的子行：前导图标悬挂在左侧留白里，文字和上面的说明对齐 */
@@ -134,15 +134,6 @@
 .lr[data-who-row].selected { background: color-mix(in srgb, var(--c, var(--identity-fallback)) 12%, var(--bg-selected)); box-shadow: inset 2.5px 0 0 var(--c, var(--identity-fallback)); }
 /* 行的几项通用能力（所有“一行一项”都走 lrow，这里是唯一的样子） */
 .lr-grip { flex: none; display: grid; place-items: center; color: var(--fg-faint); cursor: grab; margin-inline-end: var(--sp-xs); }   /* 可以拖动排序的行：行首的把手（整行都能拖，把手只是表达） */
-.lr-pre { position: absolute; left: var(--sp-hair); top: var(--sp-hair); z-index: var(--z-raised); display: grid; place-items: center; pointer-events: none; color: var(--accent); }
-.lr-pre .ic { width: calc(2.5 * var(--unit)); height: calc(2.5 * var(--unit)); }
-.lr-pre.live { pointer-events: auto; }
-.lr-pin { display: grid; place-items: center; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }
-.lr-pin[aria-pressed="false"] { color: var(--fg-muted); opacity: 0; }
-.lr:focus-within .lr-pin, .lr-pin:focus-visible { opacity: 1; }
-@media (hover: hover) {
-  .lr:hover .lr-pin { opacity: 1; }
-}
 .lr-aside { flex: none; align-self: stretch; display: grid; align-content: center; align-items: center; justify-items: end; }
 .lr-head:has(.lr-sub) > .lr-aside { align-content: start; }
 .lr-aside-d { display: flex; align-items: center; justify-content: flex-end; column-gap: var(--sp-xs); min-height: 1lh; white-space: nowrap; }
@@ -193,7 +184,7 @@
 button.tw { border: 0; background: none; padding: 0; cursor: pointer; }
 button.tw:is(:hover, :focus-visible) { color: var(--accent-fg); }   /* 行本身点了是选中时，展开指示是自己的开合按钮 */
 [aria-expanded="false"] > .tw { transform: none; }
-[aria-expanded="true"] > .tw, [aria-expanded="true"] > .workspace-group-button > .tw, .lr-node[data-open="true"] > .lr > .lr-head > .tw { transform: rotate(90deg); }
+[aria-expanded="true"] > .tw, .lr-node[data-open="true"] > .lr > .lr-head > .tw { transform: rotate(90deg); }
 .tw:has(> [data-i="doubleRight"]):not(:hover, :focus-visible) { color: color-mix(in oklab, var(--accent-fg) 45%, var(--fg-strong)); }
 .tw > [data-i="doubleRight"] > path {
   transform-box: fill-box;

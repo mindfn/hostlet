@@ -2711,7 +2711,7 @@ test('topic PDL uses the shared vocabulary and resolves row templates without mu
   assert.equal(nav.run("layout.components.get('plugin:topic-view-sample/badge')"), 'topic-view-sample');
   for (const block of [
     { type: 'button', act: 'hlArchive' }, { type: 'button', act: 'open', args: { action: 'hlArchive' } },
-    { type: 'chatpage' }, { type: 'stream' }, { type: 'threads' }, { type: 'pop' },
+    { type: 'chatpage' }, { type: 'stream' }, { type: 'pop' },
     { type: 'view', id: 'page.topic' }, { type: 'text', vm: 'hlTopicHead' },
     { type: 'split', variant: 'unknown', left: [], right: [] }, { type: 'text', undisclosed: true },
     { type: 'frame', src: 'artifacts/../topic.json' }, { type: 'frame', src: 'https://example.invalid' },
@@ -19667,11 +19667,11 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.match(sampleHtml, /<ul><li>[\s\S]*<code>routes\/workflow-sop\.ts<\/code>[\s\S]*<b><code>S0-3<\/code><\/b>[\s\S]*<code>@mindfn<\/code>/);
   assert.doesNotMatch(sampleHtml, /\*\*|`/);
   assert.doesNotMatch(sampleHtml, /class="mention"/);
-  assert.doesNotMatch(sampleHtml, /data-act="fileOpen"|ref-chip|data-act="msgJump"|data-act="thread"/);
+  assert.doesNotMatch(sampleHtml, /data-act="fileOpen"|ref-chip|data-act="msgJump"/);
 
   const securityText = [
     'Safe [GitHub Issue](https://github.com/mindfn/hostlet/issues/3?a=1&b=2) and [**bold** http](http://example.com/a) and [Preview](http://127.0.0.1:5173/demo).',
-    'Blocked [js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:1) [file](file:///etc/passwd) [res](res:topic/top_1/a.md) [chat](#chat-top_1) [thread](/thread/top_1) [rel](src/main.ts).',
+    'Blocked [js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:1) [file](file:///etc/passwd) [res](res:topic/top_1/a.md) [chat](#chat-top_1) [path](/etc/hosts) [rel](src/main.ts).',
     'Raw <script>alert(1)</script> and <img src=x onerror=alert(1)> and $a+b$.',
     '> Nested quote with *italic* and `inline`.',
     '```ts',
@@ -19692,8 +19692,8 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.doesNotMatch(secHtml, /<script|<img/i);
   assert.match(secHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(secHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
-  assert.doesNotMatch(secHtml, /href="(?:javascript|data|vbscript|file|res|#chat-|\/thread\/|src\/)/i);
-  assert.doesNotMatch(secHtml, /data-act="(?:fileOpen|msgJump|thread)"|md-rich/);
+  assert.doesNotMatch(secHtml, /href="(?:javascript|data|vbscript|file|res|#chat-|\/etc\/|src\/)/i);
+  assert.doesNotMatch(secHtml, /data-act="(?:fileOpen|msgJump)"|md-rich/);
   assert.match(secHtml, /<blockquote>Nested quote with <i>italic<\/i> and <code>inline<\/code>\.<\/blockquote>/);
   assert.match(secHtml, /<pre><code>[\s\S]*&lt;tag&gt;[\s\S]*<\/code><\/pre>/);
 
@@ -21677,10 +21677,8 @@ test('touch devices do not expose hover-reveal rules that cause iOS Safari doubl
   assert.doesNotMatch(hoverUnconditional, /\.stream-message:hover/, 'stream-message:hover reveal must stay inside @media (hover: hover)');
 
   assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-main/);
-  assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr:hover \.lr-pin/);
   const rowsUnconditional = stripHoverOnly(rowsCss);
   assert.doesNotMatch(rowsUnconditional, /\.lr-head:hover > \.lr-main/);
-  assert.doesNotMatch(rowsUnconditional, /\.lr:hover \.lr-pin/);
 
   assert.match(capsulesCss, /@media \(hover: hover\)\s*\{[\s\S]*\[data-swap\]:hover \.swap-d/);
   const capsulesUnconditional = stripHoverOnly(capsulesCss);

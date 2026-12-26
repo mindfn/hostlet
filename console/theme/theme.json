@@ -33,8 +33,6 @@
     "select": "选择",
     "status": {
      "connected": "已连接",
-     "draft": "草稿",
-     "error": "出错",
      "notInstalled": "未安装"
     },
     "undo": "撤销",
@@ -516,35 +514,6 @@
     "resetLayout": "恢复默认布局",
     "resetOff": "当前已经是默认布局",
     "viewPdl": "查看页面描述"
-   },
-   "threadRow": {
-    "empty": {
-     "pinned": "还没有置顶的对话。",
-     "favorites": "还没有收藏的对话。",
-     "project": "30 天内没有对话。"
-    },
-    "fixed": "固定",
-    "mention": "{0}",
-    "meta": {
-     "hub": "Hub",
-     "replied": "{0} 回复了",
-     "run": "{0} 执行中 · {1} 分",
-     "running": "{0} 已回复"
-    },
-    "more": "更多操作：{0}",
-    "name": "对话名",
-    "otherProjects": "其他项目",
-    "pending": "{0} 件待你决定",
-    "pinned": "已置顶",
-    "section": {
-     "pinned": "置顶",
-     "recent": "最近",
-     "system": "系统",
-     "favorites": "收藏"
-    },
-    "starred": "已收藏",
-    "unassigned": "未分类",
-    "unread": "{0} 条未读"
    },
    "timelinePlayer": {
     "note": {
@@ -1548,8 +1517,6 @@
     "select": "Select",
     "status": {
      "connected": "Connected",
-     "draft": "Draft",
-     "error": "Error",
      "notInstalled": "Not installed"
     },
     "undo": "Undo",
@@ -2031,35 +1998,6 @@
     "resetLayout": "Restore default layout",
     "resetOff": "Already using default layout",
     "viewPdl": "View page description"
-   },
-   "threadRow": {
-    "empty": {
-     "pinned": "No pinned topics yet.",
-     "favorites": "No starred topics yet.",
-     "project": "No topics in the last 30 days."
-    },
-    "fixed": "Fixed",
-    "mention": "{0}",
-    "meta": {
-     "hub": "Hub",
-     "replied": "{0} replied",
-     "run": "{0} running · {1}m",
-     "running": "{0} replied"
-    },
-    "more": "More actions: {0}",
-    "name": "Topic name",
-    "otherProjects": "Other projects",
-    "pending": "{0} waiting for you",
-    "pinned": "Pinned",
-    "section": {
-     "pinned": "Pinned",
-     "recent": "Recent",
-     "system": "System",
-     "favorites": "Starred"
-    },
-    "starred": "Starred",
-    "unassigned": "Uncategorized",
-    "unread": "{0} unread"
    },
    "timelinePlayer": {
     "note": {

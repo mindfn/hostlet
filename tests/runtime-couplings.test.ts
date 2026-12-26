@@ -94,11 +94,9 @@ test('the console component library draws no page of its own: no app data, no ho
   const handled = (act: string) => new RegExp(`\\bA\\.${act} = |\\b${act}: (async )?function`).test(handlers);
   /** Drawn by the component catalog's samples only. */
   const samples = ['noop', 'catalogDialog'];
-  /** The conversation list (`type: 'threads'`) and `/thread/` links, which no page uses. Remove this with them. */
-  const unused = ['thread'];
   const drawn = library.flatMap(({ path, text }) => [...text.matchAll(/(?:\bact: '|data-act=")([A-Za-z]\w*)['"]/g)].map(([, act]) => ({ act: act!, path })));
   assert.ok(drawn.length > 100, 'the library still writes its actions this way');
-  assert.deepEqual([...new Set(drawn.filter(({ act }) => !samples.includes(act) && !unused.includes(act) && !handled(act)).map(({ act, path }) => `${path}: ${act}`))], []);
+  assert.deepEqual([...new Set(drawn.filter(({ act }) => !samples.includes(act) && !handled(act)).map(({ act, path }) => `${path}: ${act}`))], []);
 });
 
 function held(calls: { input: TurnInput; emit: InstanceContext['emit'] }[]): Plugin {

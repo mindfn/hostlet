@@ -143,7 +143,6 @@ Object.assign(PDL_SCHEMA, {
   opts: { empty: 1, from: 1, when: 1 },
   chatpage: { bar: 1, body: 1, dock: 1, head: 1, side: 1, top: 1 },   /* 子容器 stream / composer 的顺序由用户层的 order['main.chat'] 决定 */
   ticks: { from: 1, older: 1, when: 1 },
-  threads: { from: 1, groups: 1, heads: 1, move: 1, note: 1, other: 1, rename: 1, when: 1 },
   range: { args: 1, change: 1, id: 1, input: 1, label: 1, max: 1, min: 1, step: 1, unit: 1, value: 1, when: 1 },
   reply: { ref: 1 },
   via: { via: 1, when: 1 },
@@ -231,7 +230,6 @@ const PDL_CATALOG = {
   chatpage: { g: 'message', ex: [{ type: 'chatpage', key: 'catalog.chat', head: [{ type: 'head', title: '$.title' }], body: [{ type: 'stream', id: 'catalog', from: '$.stream' }], dock: [{ type: 'notice', text: '$.placeholder' }] }] },
   ticks: { g: 'message', ex: [{ type: 'ticks', from: '$.ticks' }] },
   typed: { g: 'structure', ex: [{ type: 'typed', slot: 'chat.rich', of: 'card', data: '$', blocks: [{ type: 'notice', text: '$.label' }] }] },
-  threads: { g: 'rows', ex: [{ type: 'threads', from: '$.threads' }] },
   range: { g: 'basics', ex: [{ type: 'range', id: 'cat-range', min: 0, max: 100, step: 5, value: '$.range', unit: '%', input: 'noop', label: '$.label' }] },
   reply: { g: 'message', ex: [{ type: 'reply', ref: '$.reply' }] },
   via: { g: 'message', ex: [{ type: 'via', via: { icon: 'relayOut', dir: 'out', title: '$.title', summary: '$.sub', act: 'noop' } }] },
@@ -1559,15 +1557,6 @@ Object.assign(PDL_BLOCKS, {
     }).parts;
     const field = ad ? pvControl({ type: 'input', add: true, id: ad.id, placeholder: ad.placeholder || 't:tagManager.tagName', label: ad.label || 't:tagManager.newTag', go: ad.act, args: ad.args, goLabel: 't:common.create', tint: ad.tint }, sc, root) : '';
     return tagEditor({ chips: chips, empty: b.empty ? pvText(b.empty, sc, root) : '', field: field });
-  },
-  /* 对话列表：分组段 + 一个对话一行（数据形状见 rows.js threadRow / threadSections） */
-  threads: function (b, sc, root) {
-    const html = threadSections(pvList(b.from, sc, root), b, root, function (rows, part, movable) {
-      return pvRepeatRows(b, sc, root, rows, function (row, r) { return threadRow(row, b.rename, r, movable); },
-        { part: part, layout: movable, raw: true, keyOf: pvItemKey }).parts;
-    });
-    const note = pv(b.note, sc, root);
-    return note ? '<div data-note="' + h(note) + '">' + html + '</div>' : html;
   },
   /* A menu group can declare one or several entries per source item. Keep that source in its own row scope. */
   opts: function (b, sc, root) {

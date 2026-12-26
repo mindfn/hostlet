@@ -17,7 +17,7 @@ function hlTopicLocalProblem(id, archived) {
   return { text: text, actions: actions };
 }
 const HL_TOPIC_STATE = new Map();
-const HL_TOPIC_PRIVATE_BLOCKS = new Set(['app', 'chatpage', 'stream', 'threads', 'pop', 'dialog', 'form', 'send', 'upload', 'slot', 'typed', 'view', 'reply', 'avatar', 'more']);
+const HL_TOPIC_PRIVATE_BLOCKS = new Set(['app', 'chatpage', 'stream', 'pop', 'dialog', 'form', 'send', 'upload', 'slot', 'typed', 'view', 'reply', 'avatar', 'more']);
 const HL_TOPIC_PRIVATE_KEYS = new Set(['vm', 'sources', 'plugin', 'html', 'raw', 'form', 'menu', 'htmlId', 'ref', 'post', 'reload', '__proto__', 'prototype', 'constructor']);
 const HL_TOPIC_DISPATCHERS = new Set(['open', 'close', 'dialog', 'plugin', 'plugSet']);
 const HL_TOPIC_COMPONENTS = new Set(['bars', 'graph', 'diff', 'log', 'longText', 'bulletList']);

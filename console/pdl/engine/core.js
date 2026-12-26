@@ -799,7 +799,6 @@ function locateNode(attr, value, o) {
   o = o || {};
   const el = document.querySelector('[data-' + attr + '="' + CSS.escape(String(value)) + '"]:not(.layer-covered *, [inert] *)');
   if (!el) return false;
-  if (ENGINE_PARTS.reveal) ENGINE_PARTS.reveal(el);
   el.scrollIntoView({ block: o.at || 'center' });
   if (o.ring !== false) land(el, attr + ':' + value, 'emph-ring');
   return true;
@@ -1273,15 +1272,14 @@ Object.assign(A, {
   forward: function (d) { navForward(d.c); },
   copy: function (d, el) { copyText(d.v, el); },
   download: function (d) { PLATFORM.download(d.name, d.text != null ? d.text : { url: d.source }); },   /* 下载 / 导出：唯一的一处。source 是视图模型给的真实地址，或 text 是要导出的内容；name 是保存的文件名；怎么存由平台层决定 */
-  /* 改名：实体声明 name（字段名，默认 name）和 title（对话框标题）；inlineEdit 优先走组件库原地编辑，inline 时在原处变成输入框（S.renaming），提交带 v */
+  /* 改名：实体声明 name（字段名，默认 name）和 title（对话框标题）；inlineEdit 走组件库原地编辑，提交带 v */
   rename: function (d) {
     const e = entOf(d), x = entGet(e, d.id), k = e.name || 'name';
-    if (d.v != null) { const v = String(d.v).trim(); S.renaming = null; if (v && x) { const r = e.rename ? e.rename(x, v) : (x[k] = v, null); if (r && typeof r.then === 'function') return r.then(function () { render(true); }); } render(true); return; }
+    if (d.v != null) { const v = String(d.v).trim(); if (v && x) { const r = e.rename ? e.rename(x, v) : (x[k] = v, null); if (r && typeof r.then === 'function') return r.then(function () { render(true); }); } render(true); return; }
     if (e.inlineEdit && typeof inlineEditOpen === 'function') {
       const key = typeof e.inlineEdit === 'function' ? e.inlineEdit(x, d) : e.inlineEdit + ':' + String(d.id);
       if (key && inlineEditOpen(key)) return;
     }
-    if (e.inline) { S.renaming = { entity: d.entity, id: String(d.id) }; render(true); focusField(e.inline, 'all'); return; }
     const t = e.title ? e.title(x) : null;   /* title 给字，或给 { kind, args }：对话框的字在主题 dlg.<kind> 里 */
     dialog(Object.assign(t && typeof t === 'object' ? t : { title: t || tc('common.rename') }, { fields: [{ id: 'dlg-in', label: tc('common.name'), value: x[k], max: '120' }], ok: tc('common.save'), on: function () { const v = val('dlg-in'); const r = v && e.rename ? e.rename(x, v) : (v && (x[k] = v), null); if (r && typeof r.then === 'function') return r.then(function () { render(true); }); render(true); } }));
   },

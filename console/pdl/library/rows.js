@@ -1,5 +1,5 @@
 /* 边界：一个含义一个组件、不为接口定制、不按位置推导样式 */
-/* 列表行：行、列表、列轨、树、分段、对话行、行的更多、续读、触屏露出 */
+/* 列表行：行、列表、列轨、树、行的更多、续读、触屏露出 */
 /* 列表行：所有“一行一项”的列表都用它，面板不再自己写行样式。
    规则只在这里定一次：
    - 行高 --row-h；小行 --row-h-sm（展开区里的子行）
@@ -140,7 +140,6 @@ function lrow(o) {
   const rowKey = o.key == null ? '' : ' data-row-key="' + h(o.key) + '"';
   const titleHtml = editing ? inlineEditInput({ state: editSt, cls: 'inline-edit-row', label: o.edit.label }) : o.title;
   return '<div class="lr' + tone + (canOpen || (!editing && o.act) ? ' click' : '') + (o.disabled ? ' off' : '') + (o.hook ? ' ' + o.hook : '') + '"' + ' data-layout="' + L + '"' + rowKey + (editing ? ' data-editing="true"' : '') + (swap ? ' data-swap' : '') + (o.rootAttrs || '') + (o.orderable && o.key != null ? ' data-okey="' + h(o.key) + '" data-edit="order"' : '') + (canOpen ? ' data-open="' + !!o.open + '"' + (o.titleWrap && o.titleWrap !== 'auto' ? ' data-title-wrap="' + h(o.titleWrap) + '"' : '') : '') + (o.note ? ' data-note="' + o.note + '"' : '') + ' style="--acts:' + (nActs && !swap && !cols.length ? 'calc(' + nActs + ' * var(--ctl-s) + var(--sp-s))' : '0px') + ';--c:' + (o.color || 'initial') + (o.depth != null ? ';--d:' + o.depth : '') + '">' +
-    (o.pre ? '<span class="lr-pre' + (o.preLive ? ' live' : '') + '">' + o.pre + '</span>' : '') +
     '<div class="lr-head"' + click + focus + (o.cur ? ' aria-current="' + (o.cur === true ? 'true' : o.cur) + '"' : '') + (o.sel ? ' aria-selected="true"' : '') + (o.disabled ? ' aria-disabled="true"' : '') + (o.headAttrs || '') + (o.twisty && o.twisty !== 'leaf' && !o.twAct ? ' aria-expanded="' + (o.twisty === 'open') + '"' : '') + '>' + (o.orderable ? '<span class="lr-grip" aria-hidden="true">' + icon('grip', 14) + '</span>' : '') + tw + (o.lead || o.leadSlot ? '<span class="lr-lead">' + o.lead + '</span>' : '') +
       '<span class="lr-main"><span class="lr-line"><span class="lr-title">' + titleHtml + '</span>' + (o.inline || '') + '</span>' + (o.sub ? '<span class="lr-sub' + (o.subLines ? ' clamp" style="--sub-lines:' + o.subLines : '') + '">' + o.sub + '</span>' : '') + (o.meta ? '<span class="lr-sub lr-meta">' + o.meta + '</span>' : '') + '</span>' +
       /* 尾部（行的通用排法：内容 · 空白 · 操作）：数据列（状态、元信息）→ 悬停才出现的操作（改名、删除、⋯：也支持，但少用）→ 常显的控件（开关、主操作：一定支持）在最右。
@@ -355,7 +354,7 @@ function foldRow(d) {
 
 /* 触屏（hover: none）：悬停能露出的东西，点一下也能露出——行的操作、胶囊 / 头像堆展开、? 的说明；再点一下或点别处收起。
    胶囊、头像堆、? 第一下只展开（不执行它的动作）；展开后再点：收起，有动作的照常执行 */
-const TAP_HOST = '.rstack, .cap, .help-q, .stream-message, .workspace-thread-row, .lr, [data-swap]', TAP_PEEK = '.rstack, .cap, .help-q';
+const TAP_HOST = '.rstack, .cap, .help-q, .stream-message, .lr, [data-swap]', TAP_PEEK = '.rstack, .cap, .help-q';
 window.addEventListener('click', function (e) {
   if (!matchMedia('(hover: none)').matches) return;
   let host = e.target.closest ? e.target.closest(TAP_HOST) : null;
@@ -399,116 +398,11 @@ function popEntry(x) {
   const tail = (x.value != null ? '<span class="lr-meta">' + h(x.value) + '</span>' : '') + (x.go && !x.act ? '<span class="lr-meta">' + h(x.go) + '</span>' : '') + (x.chev && !branch ? icon('right', 14) : '') + (x.cur ? icon('check', 14) : '') + branch;
   return lrow({ layout: 'record', hook: 'pop-opt', rootAttrs: (x.stay ? ' data-stay' : '') + (x.why ? ' data-tip="' + h(x.why) + '"' : ''), act: x.act, data: argAttrs(x.args), lead: lead, title: title, sub: sub, cur: !!x.cur, sel: !!x.sel, disabled: !!x.disabled, cols: tail ? [{ w: 'ctl', v: tail }] : [] });
 }
-/* 分组列表的一段（组件库）：侧栏的置顶、对话组、项目、最近……都是它。
-   - 只有一个滚动：外面的列表（导航栏）。段里不再套滚动容器。
-   - 表头就是调用方给的那一行（比如“置顶 · 12 个对话”），和行一起滚动（组标签从不吸顶）；点表头（fold，data-f="sec"）收起 / 展开整段。
-   - 段就是通用的父子关系：表头是父，行是子；缩进、对齐、收起都由这一个分组渲染决定，段不能单独定制。
-   - 默认展开还是收起、几条以上折叠（limit 档位）由 PDL 按段的种类声明（groups: { pinned: { collapsed, limit } … }）；用户点过的状态盖在上面。
-   - 行默认只显示前 SEC_COUNT[limit] 条，下面是同一个折叠开关（foldTg）“还有 N 条”，原地展开、⌃ 收起。
-   - 收起整段、展开更多，按段记住（store 'secs'，刷新还在）。调用方自己管收起状态的段（对话组、项目）传 collapsed。 */
-const SEC_COUNT = { s: 5, m: 10, l: 15 };   /* 折叠阈值档位；默认 l = 15 */
-(function () { const s = store.get('secs', {}); Object.keys(s).forEach(function (k) { S.folds[FOLD_SEC + k] = s[k]; }); })();   /* 本机记着的分组段（存的格式不变：{ 段: { c, m } }） */
-function secSave() { const o = {}; Object.keys(S.folds).forEach(function (k) { if (k.indexOf(FOLD_SEC) === 0) o[k.slice(FOLD_SEC.length)] = S.folds[k]; }); store.set('secs', o); }
-function secSt(key, make) { return S.folds[FOLD_SEC + key] || (make ? (S.folds[FOLD_SEC + key] = {}) : null); }
-function secCollapsed(key, dflt) { const st = secSt(key); return st && st.c != null ? !!st.c : !!dflt; }
-/* ───────── 对话列表（组件库）：一个对话一行 + 分组段。视图模型只给数据，这里画 ─────────
-   行 { id, title, time, cur, pinned, renaming, fav, meta: [{ text, tone: run | err }], badge: { kind: draft | at | unread, n }, more: { menu, label } }
-   段 { key, head, rows, peek, collapsed, empty, gid }（所有段的行缩进相同：行内容左边和段表头左边对齐，一条规则，段不能单独缩进）；head：{ kind: 'sec', label, n, note } 段名 + “N 个对话”（点了收起整段）、
-   { kind: 'group', id, name, n, open } 对话组、{ kind: 'proj', id, name, tip, open, warn, fixed, n, add } 项目；{ other: { open, n } } 是“其他项目”开关 */
-function rowMore(menu, k, label, cls) { return btn(label || tc('common.moreActions'), { sm: true, iconOnly: true, icon: 'more', cls: cls, act: 'menu', data: ' data-menu="' + menu + '"' + MENU_DECL + (k != null ? ' data-k="' + h(k) + '"' : '') }); }
-const TROW_TONE = { run: { cls: 'run', dot: true }, err: { cls: 'workspace-row-error' } };   /* 行的状态：执行中（圆点按状态表挑节拍预设）、出错 */
-/* rn：原地改名的绑定（threads 块声明 rename = { form, path, blur }：回车提交给哪个表单、Esc 关掉哪个状态、失焦执行什么），组件不认识 */
-function threadRow(v, rn, root, movable) {
-  if (v.renaming && rn) return ('<form class="workspace-thread-row renaming" data-form="' + rn.form + '"><label class="sr" for="row-rename">' + h(tc('threadRow.name')) + '</label><input class="input" id="row-rename" value="') + h(v.title) + ('" maxlength="200" data-path="' + h(rn.path) + '" data-on-esc="close" data-on-blur="' + rn.blur + '"></form>');
-  /* 一项状态：可以带身份（who，颜色是这一项自己的能力，取不到就是组件的中性默认）和执行状态（status，和头像的圈读同一张表）；
-     runs：一条对话里有几只猫同时在执行时，按节拍轮流显示（通用轮换 data-rot，悬停不换） */
-  const one = function (m) { const tn = TROW_TONE[m.tone]; const c = m.who ? whoInfo(m.who).color : '', st = c ? '--c:' + c : '';
-    /* 执行中：圆点是唯一的 .dot（run 色调：身份色 + 状态表的颜色和节奏），不再用伪元素画 */
-    const dt = tn && tn.dot ? '<span class="dot" data-tone="run"' + (m.who ? ' data-live="' + h(m.who) + '" data-status="' + h(m.status || '') + '"' : m.status ? ' data-status="' + h(m.status) + '"' : '') + (st ? ' style="' + st + '"' : '') + '></span>' : '';
-    return tn ? '<span class="' + tn.cls + '"' + (m.who ? ' data-k="' + h(m.who) + '"' : '') + '>' + dt + h(m.text) + '</span>' : '<span>' + h(m.text) + '</span>'; };   /* data-k：这一项是谁（树键的一段）——轮换里换了顺序，节拍也按成员认，不按位置 */
-  const state = [];
-  if (v.hub) state.push({ text: tc('threadRow.meta.hub') });
-  if (v.bedroom) state.push({ text: tc('threadRow.meta.bedroom') });
-  if (v.runs && v.runs.length) state.push({ runs: v.runs.map(function (r) { return { who: r.who, status: r.status, tone: 'run', text: tc('threadRow.meta.run', whoInfo(r.who).name, Math.max(1, Math.round((r.secs || 0) / 60))) }; }) });
-  else if (v.failed) state.push({ text: tc('common.status.error'), tone: 'err' });
-  else if (v.running && v.who) state.push({ text: tc('threadRow.meta.running', whoInfo(v.who).name) });
-  else if (v.note || v.restored) state.push({ text: rn && rn.note ? pv(rn.note, v, root) : v.note });
-  else if (v.lastWho) state.push({ text: tc('threadRow.meta.replied', whoInfo(v.lastWho).name) });
-  const meta = (v.fav ? ['<span class="workspace-row-star" data-tip="' + h(tc('threadRow.starred')) + '">' + icon('star', 12) + '</span>'] : []).concat(state.map(function (m) {
-    if (!m.runs || m.runs.length < 2) return one(m.runs ? m.runs[0] : m);
-    return rotHtml('span', 'trow-rot', m.runs.map(function (r) { return one(r); })); }));
-  const n = (v.unread || 0) + (v.pending || 0), tip = [v.unread ? tc('threadRow.unread', v.unread) : '', v.pending ? tc('threadRow.pending', v.pending) : '', v.at ? tc('threadRow.mention', v.mention) : ''].filter(Boolean).join(' · ');
-  const bdg = n || v.at ? badge(n || true, { at: v.at, tip: tip }) : '';
-  /* 时间和草稿是同一格的状态（有草稿时显示“草稿”，主题色）：悬停时一起让位给操作 */
-  const stamp = v.draft && !bdg ? '<span class="trow-draft">' + h(tc('common.status.draft')) + '</span>' : h(rn && rn.time ? pv(rn.time, v, root) : v.time || '');
-  /* 一行对话就是一行 lrow：标题 · 第二行状态；行尾按行对齐（时间 / 计数），悬停的“更多”出现在时间的位置上（同一位置互斥）；置顶是左上角的标记 */
-  return lrow({ layout: 'item', hook: 'workspace-thread-row' + (v.pinned ? ' pinned' : ''), rootAttrs: ' data-tid="' + h(v.id) + '"' + (movable ? ' data-edit="move" data-move-key="' + h(v.id) + '"' : ''), act: 'thread', data: ' data-id="' + h(v.id) + '"', headAttrs: ' data-tip="' + h(v.title) + '"',
-    cur: v.cur ? 'page' : false, title: h(v.title), sub: meta.length ? meta.join(' · ') : '&#8203;', aside: [stamp, bdg], swap: true,   /* 状态行总在：没有状态时留空一行，所有对话行一样高 */
-    actsHtml: rn && rn.more ? (rn.acts || []).map(function (c) { return pvControl(c, v, root); }).join('') + rowMore(menuLive(rowMenuItems(rn.more.items, v, root)), v.id, pv(rn.more.label, v, root)) : '',   /* 悬停时换上来的：声明的操作按钮（acts）+ 更多 */
-    acts: rn && rn.more ? [] : [{ icon: 'more', label: tc('threadRow.more', v.title), act: 'menu', data: ' data-menu="' + (rn && rn.menu || '') + '" data-k="' + h(v.id) + '"' }],
-    /* 置顶是左上角的标记；主题声明了 pin 就是开关：置顶了一直在，没置顶时悬停这一行才出现，点一下切换（不占行尾的操作位，不挡标题） */
-    pre: rn && rn.pin ? '<button type="button" class="lr-pin"' + actAttrs(rn.pin.act, pvArgsObj(rn.pin.args, v, root)) + ' aria-pressed="' + !!v.pinned + '" data-tip="' + h(pv(rn.pin.label, v, root)) + '" aria-label="' + h(pv(rn.pin.label, v, root)) + '">' + icon('pin', 12) + '</button>'
-      : v.pinned ? '<span data-tip="' + h(tc('threadRow.pinned')) + '" aria-label="' + h(tc('threadRow.pinned')) + '">' + icon('pin', 12) + '</span>' : '',
-    preLive: !!(rn && rn.pin) });
-}
+function rowMore(menu, k, label) { return btn(label || tc('common.moreActions'), { sm: true, iconOnly: true, icon: 'more', act: 'menu', data: ' data-menu="' + menu + '"' + MENU_DECL + (k != null ? ' data-k="' + h(k) + '"' : '') }); }
 /* 行 / 行内的更多按钮仍是同一个 rowMore；只把菜单项与插槽按声明展开。 */
 function rowMenuItems(items, data, root) { return items.flatMap(function (it) { return it.slot ? pdlMenuItems(it.slot, pvArgsObj(it.args, data, root)) : pvMenu([it], data, root); }); }
 PDL_COMPONENTS.rowMore = function (p, sc, root) { return rowMore(menuLive(rowMenuItems(p.items, sc, root)), pv(p.k, sc, root), pv(p.label, sc, root)); };
 PDL_COMPONENTS.rowMore.catalog = { g: 'rows', view: 'chat.header', get props() { return pdlLoc(pdlQuery({ type: 'component' }).find(function (n) { return n.node.use === 'rowMore'; }).node.props); } };
-/* 段头（组件库，一个形式；置顶、最近、项目、对话组都是它）：三格——标题 ·（空白）· [数量 ⇄ 段的操作（项目的 + ⋯）] · 状态箭头（› 收起 / ⌄ 展开）。数量和操作同一格互斥，悬停时操作换上来；箭头是自己的一格，不参与互斥；点了收起 / 展开整段；右边悬停出现段的操作。
-   置顶、最近、对话组、项目都是它——不同的只是图标和点了交给谁 */
-function secHead(o) {
-  /* 整个头是开合的那一下（role=button，和可点的行一样）；段的操作（⋯、+）是它旁边的兄弟格子，不叠在开合按钮上面 */
-  return '<div class="workspace-group-heading" role="button" tabindex="0"' + (o.act ? ' data-act="' + o.act + '"' : '') + (o.data || '') + ' aria-expanded="' + !!o.open + '"' + (o.tip ? ' data-tip="' + h(o.tip) + '"' : '') + (o.note ? ' data-note="' + o.note + '"' : '') + '><span class="workspace-group-button"><span class="workspace-group-lead">' + icon(o.icon, 14) + '<span class="n">' + h(o.name) + '</span>' + (o.extra || '') + '</span>' + (o.n != null ? qty(o.n) : '') + twisty(o.open) + '</span>' + (o.acts ? '<span class="workspace-group-actions">' + o.acts + '</span>' : '') + '</div>';
-}
-/* 段头的绑定在主题的 threads 块里声明（heads[种类] = { icon, act, args, more: { menu, label }, add: { act, args } }，参数里的 @字段 取段头的数据）：
-   点表头改哪个状态、⋯ 打开哪个菜单、+ 去哪，组件不认识。kind = sec 的段自己开合（折叠组件的 fold sec），图标按段的 key 声明 */
-function threadSecHead(hd, dc, root) {
-  const d = (dc.heads || {})[hd.kind] || {}, ic = d.icon && typeof d.icon === 'object' ? d.icon[hd.key] || d.icon['*'] : d.icon;
-  if (hd.kind === 'sec') return secHead({ act: 'fold', data: ' data-f="sec" data-k="' + h(hd.key) + '"' + (hd.dflt ? ' data-dflt="1"' : ''), open: !hd.collapsed, icon: ic, name: tc('threadRow.section', hd.key), n: hd.n, note: hd.note });
-  const more = d.more ? rowMore(d.more.items ? menuLive(pvMenu(d.more.items, hd, root)) : d.more.menu, hd.id, pv(d.more.label, hd, root), 'workspace-group-hover') : '', add = hd.add && d.add ? btn(pv(d.add.label, hd, root), { iconOnly: true, icon: 'plus', sm: true, act: d.add.act, data: pvArgs(d.add.args, hd, root), cls: 'workspace-group-hover' }) : '';
-  return secHead({ act: d.act, data: pvArgs(d.args, hd, root), open: hd.open, icon: ic, name: hd.unassigned ? tc('threadRow.unassigned') : hd.name, tip: hd.tip, n: hd.n,
-    extra: (hd.warn ? lrDot('warn', hd.warn) : '') + (hd.fixed ? '<span class="t-s faint">' + h(tc('threadRow.fixed')) + '</span>' : ''), acts: hd.add ? add + more : more });
-}
-/* dc：threads 块的声明（groups 每种段的默认、heads 段头的绑定、other「其他项目」那一段的开合、rename 行的原地改名）。
-   「其他项目」是同一种段头（名字 · 数量 · 箭头），点了展开的是它下面的几段（other.sections） */
-function threadSections(list, dc, root, renderRows, parent = []) {
-  dc = dc || {}; const groups = dc.groups || {};
-  const keys = renderRows && typeof pdlUnitKeys === 'function' && pdlUnitKeys(list, pvItemKey);
-  return (list || []).map(function (s, index) {
-    const path = keys && parent.concat(keys[index]);
-    const dflt = (groups || {})[String(s.key || '').split(':')[0]] || {};
-    if (s.other) { const d = dc.other || {}; return secHead({ act: d.act, data: pvArgs(d.args, s.other, root), open: s.other.open, name: tc('threadRow.otherProjects'), n: s.other.n }) + (s.other.open ? threadSections(s.other.sections, dc, root, keys && renderRows, path) : ''); }
-    /* move（主题声明的动作）：对话能拖进别的分组、拖出到不分组的段；段是放下的容器（data-move-act + 它是哪一段）；rowDrop（段的数据）：放在这一段的行上是插进先后（insert）还是放到那一行上（onto） */
-    const mvAct = dc.move ? pv(dc.move, root, root) : '', mv = !!mvAct;
-    const rows = function (items, slot) { return path ? renderRows(items, path.concat(slot), mv) : items.map(function (v) { return threadRow(v, dc.rename, root, mv); }); };
-    return gsection({ key: s.key, collapsed: s.collapsed, dflt: !!dflt.collapsed, step: dflt.limit, rows: rows(s.rows, 'rows'), peek: rows(s.peek || [], 'peek'), empty: s.empty ? emptyState(tc('threadRow.empty', s.empty)) : '',
-      attrs: (s.gid ? ' data-gid="' + h(s.gid) + '"' : '') + (mv ? ' data-move="threads" data-move-act="' + h(mvAct) + '" data-to="' + h(s.gid || '') + '"' + (s.rowDrop ? ' data-move-rows="' + h(s.rowDrop) + '"' : '') : ''), head: threadSecHead(Object.assign({ key: s.key, collapsed: s.collapsed != null ? s.collapsed : secCollapsed(s.key, !!dflt.collapsed), dflt: !!dflt.collapsed }, s.head), dc, root) });
-  }).join('');
-}
-function gsection(o) {
-  const key = o.key, rows = o.rows || [], n = SEC_COUNT[o.step || 'l'];
-  const collapsed = o.collapsed != null ? !!o.collapsed : secCollapsed(key, !!o.dflt), more = !!(secSt(key) && secSt(key).m);
-  /* 所有行都画出来，收起 / “还有 N 条”只改段上的属性（data-collapsed / data-more），点开关是本地更新、不重画：
-     展开时露 .gsec-rows（多出的几条在 .gsec-x 里，data-more 时才露）；收起时只露 .gsec-peek（需要注意的那几行） */
-  const fold = rows.length > n ? secMoreTg(key, more, rows.length - n) : '';
-  return '<section class="gsec" data-sec="' + h(key) + '"' + (collapsed ? ' data-collapsed' : '') + (more ? ' data-more' : '') + (o.attrs || '') + '><div class="gsec-h">' + o.head + '</div><div class="gsec-b">' +
-    '<div class="gsec-rows">' + (rows.slice(0, n).join('') || (o.empty || '')) + (rows.length > n ? '<div class="gsec-x">' + rows.slice(n).join('') + '</div>' : '') + fold + '</div>' +
-    '<div class="gsec-peek">' + (o.peek || []).join('') + '</div></div></section>';
-}
-function secMoreTg(key, more, extra) { return foldTg(more, 'fold', ' data-f="more" data-k="' + h(key) + '"', more ? '' : tc('fold.moreHtml', '<span class="num">' + extra + '</span>'), more ? tc('common.collapse') : '', 'bottom'); }
-/* 段的收起 / 展开：本地更新（段的属性 + 表头箭头），不重画整页。对话组、项目的表头也走它（状态各自存，DOM 一样改） */
-function secFlip(el, collapsed) {
-  const sec = el && el.closest('.gsec'); if (!sec) { render(true); return; }
-  sec.toggleAttribute('data-collapsed', collapsed);
-  const b = sec.querySelector(':scope > .gsec-h .workspace-group-heading'); if (b) { b.setAttribute('aria-expanded', String(!collapsed));  }
-}
-function foldSec(d, el) { const st = secSt(d.k, true); st.c = !secCollapsed(d.k, d.dflt === '1'); secSave(); secFlip(el, st.c); };
-function foldMore(d, el) {
-  const st = secSt(d.k, true); st.m = !st.m; secSave();
-  const sec = el && el.closest('.gsec'); if (!sec) { render(true); return; }
-  sec.toggleAttribute('data-more', st.m); el.outerHTML = secMoreTg(d.k, st.m, sec.querySelectorAll(':scope .gsec-x > *').length);
-};
 /* A data table with an optional action on each row heading. Values are plain text. */
 PDL_COMPONENTS.dataTable = function (p) {
   const cell = function (tag, value, numeric, attrs) {
@@ -556,7 +450,5 @@ PDL_COMPONENTS.sourceChoices = function (p) {
 Object.assign(LIB_CATALOG, {
   lrow: { g: 'rows', via: ['type:list', 'type:settings'], ex: function (s) { return '<div class="group lr-list">' + s.rows.map(function (r) { return lrow({ layout: 'two', title: h(r.title), sub: h(r.sub), act: 'noop' }); }).join('') + '</div>'; } },
   ltree: { g: 'rows', via: ['type:tree'], ex: function (s) { return ltree('catalog-ltree', function (p) { return (s.tree[p] || []).map(function (n) { return { name: n.name, path: n.path, dir: n.dir, row: { title: '<span class="mono">' + h(n.name) + '</span>' } }; }); }, {}); } },
-  threadRow: { g: 'rows', via: ['type:threads'], ex: function (s) { return '<div class="workspace-threads">' + s.threads[0].rows.map(threadRow).join('') + '</div>'; } },
-  gsection: { g: 'rows', via: ['type:threads'], ex: function (s) { return threadSections(s.threads, {}); } },
   popEntry: { g: 'popups', via: ['type:opts'], ex: function (s) { return '<div class="pop-list cat-pop">' + s.pop.map(popEntry).join('') + '</div>'; } }
 });
