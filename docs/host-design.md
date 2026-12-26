@@ -908,6 +908,7 @@ manager.stop(scope, { force })
 ```
 
 - 配置存成文件，不进数据库：能直接打开看、能手改、成员能 grep。`config` 是核心与插件共用的唯一注册表，唯一声明入口是 `config.declare(declaration)`，读写按 `(scope, key)`。核心在 `settings` scope 声明，内置和外部包的 `plugin.yaml` 随安装登记为 `plugin:<id>`，停用、等待依赖或启动失败时仍可读写；运行中插件也可经 `ext.config.declare` 动态声明，停用后注销。字段有效可见性为 `system` 时进入公共投影，`private` 仅归属插件可读，`hidden` 只控制界面显示。核心配置仍在 `settings.json`，插件普通配置在 `plugins/<id>/settings.json`，密钥在 `secrets/<id>.json`。各模块的私有 JSON 文档（如 `members.json`、`plugins.json`、`plugins/keys/keys.json`、`plugins/mcp/mcp.json`、`plugins/notices/notices.json`）仍由拥有它的模块直接读写。核心 `config.changed` 保持 `{ scope, key? }`，手改核心声明文件后重新读入并发出同一事件。
+- `notices` 启动时会把升级前 `notices.json` 中的字符串 `group` 以及 `groupActions` 一次性归一化为结构化 `NoticeGroup` 并写回，保证从 alpha.8/9 直接升级到 alpha.10 时收件箱分组和操作继续可用。— Vela (@astra)
 - Hostlet 管理的密钥 JSON 文档（插件配置密钥、API 密钥、外部 MCP 凭据和平台 MCP 签名密钥）通过 `writeDocuments` 写入。POSIX 权限为 `0600`。Windows 在写入内容前为暂存文件及回滚副本禁用 ACL 继承，仅授予运行宿主的用户访问权。无法设置权限的卷会拒绝保存。已存在的密钥文档在下次保存时应用该权限。
 - 一条规则分两处：`.env` 里的都要重启才生效，`settings.json` 和其他配置文件里的都能运行期改。
 - `.env` 只放启动时就要定下来的几项：端口、监听地址、日志级别。界面上只读显示，成员不能改。
