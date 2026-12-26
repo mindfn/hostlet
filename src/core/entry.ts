@@ -362,15 +362,30 @@ const TYPES: Record<string, string> = {
 
 export const fileMime = (file: string): string => TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream';
 
-/** Stream a file. A byte range applies only when serving the file unchanged. */
+function matchesEtag(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  if (ifNoneMatch.trim() === '*') return true;
+  const bare = etag.replace(/^W\//, '');
+  return ifNoneMatch.split(',').some((tag) => tag.trim().replace(/^W\//, '') === bare);
+}
+
+/** Stream a file. A byte range and conditional validation apply only when serving the file unchanged. */
 export function sendFile(res: ServerResponse, file: string, raw?: IncomingMessage, tail?: string): typeof HANDLED {
-  const headers = {
+  const stat = statSync(file, { bigint: true });
+  const size = Number(stat.size);
+  const etag = tail === undefined ? `W/"${stat.size.toString(16)}-${stat.mtimeNs.toString(16)}"` : undefined;
+  const cacheControl = 'private, no-cache';
+  const headers: Record<string, string | number> = {
     'content-type': fileMime(file),
-    'cache-control': 'no-cache',
+    'cache-control': cacheControl,
+    ...(etag ? { etag } : {}),
     ...(raw && tail === undefined ? { 'accept-ranges': 'bytes' } : {}),
   };
-  const size = statSync(file).size;
   const range = tail === undefined ? /^bytes=(\d+)-(\d*)$/i.exec(raw?.headers.range ?? '') : null;
+  if (etag && !range && (!raw?.method || raw.method === 'GET' || raw.method === 'HEAD') && matchesEtag(raw?.headers['if-none-match'], etag)) {
+    res.writeHead(304, { 'cache-control': cacheControl, etag }).end();
+    return HANDLED;
+  }
   const start = Number(range?.[1] ?? 0);
   const end = Math.min(range?.[2] ? Number(range[2]) : size - 1, size - 1);
   if (range && start > end) {
@@ -381,6 +396,10 @@ export function sendFile(res: ServerResponse, file: string, raw?: IncomingMessag
     ...headers, 'content-length': end - start + 1 + (tail === undefined ? 0 : Buffer.byteLength(tail)),
     ...(range ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
   });
+  if (raw?.method === 'HEAD') {
+    res.end();
+    return HANDLED;
+  }
   if (size === 0) res.end(tail);
   else {
     const stream = createReadStream(file, { start, end });

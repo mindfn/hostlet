@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { plainFetch, testHost } from './helpers.ts';
 
 const html = readFileSync(new URL('../src/plugins/works/web/view.html', import.meta.url), 'utf8');
+const loadingCode = html.slice(html.indexOf('const LOADING_DELAY_MS ='), html.indexOf('\nasync function showSpreadsheet('));
 const pptxCode = html.slice(html.indexOf('let disposePptx;'), html.indexOf('\nlet mediaReady,'));
 const locatorCode = html.slice(html.indexOf('function rangeContainer('), html.indexOf('\n/* A selection is recorded once'));
 
@@ -19,6 +22,7 @@ interface MockNode {
   parentElement: MockNode | null;
   children: MockNode[];
   listeners: Map<string, Set<Listener>>;
+  attributes: Map<string, string>;
   style: Record<string, string>;
   height: number;
   width: number;
@@ -28,6 +32,9 @@ interface MockNode {
   append(...nodes: MockNode[]): void;
   contains(node: unknown): boolean;
   closest(selector: string): MockNode | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+  hasAttribute(name: string): boolean;
   addEventListener(name: string, fn: Listener): void;
   removeEventListener(name: string, fn: Listener): void;
   dispatch(name: string): void;
@@ -48,6 +55,7 @@ function makeNode(tag: string): MockNode {
     parentElement: null,
     children: [],
     listeners: new Map(),
+    attributes: new Map(),
     style: {},
     height: 0,
     get width() { return width; },
@@ -72,6 +80,9 @@ function makeNode(tag: string): MockNode {
       }
       return null;
     },
+    setAttribute(name: string, value: string) { node.attributes.set(name, value); },
+    removeAttribute(name: string) { node.attributes.delete(name); },
+    hasAttribute(name: string) { return node.attributes.has(name); },
     addEventListener(name: string, fn: Listener) {
       let group = node.listeners.get(name);
       if (!group) { group = new Set(); node.listeners.set(name, group); }
@@ -232,9 +243,16 @@ function makeOffCanvasPptx() {
   });
 }
 
-function createHarness() {
+function createHarness(options: { fetch?: (...args: unknown[]) => Promise<unknown> } = {}) {
   const children: MockNode[] = [];
   const notice = makeNode('span');
+  const loadingNodes = {
+    box: Object.assign(makeNode('div'), { hidden: true }),
+    text: makeNode('div'),
+    detail: makeNode('div'),
+    bar: makeNode('div'),
+    fill: makeNode('span'),
+  };
   const pagehide = new Set<Listener>();
   const observers: { callback: () => void; disconnected: boolean }[] = [];
   let toolsUpdates = 0;
@@ -251,11 +269,24 @@ function createHarness() {
       }
     },
   });
+  const byId: Record<string, MockNode> = {
+    notice,
+    'viewer-loading': loadingNodes.box,
+    'viewer-loading-text': loadingNodes.text,
+    'viewer-loading-detail': loadingNodes.detail,
+    'viewer-loading-bar': loadingNodes.bar,
+    'viewer-loading-fill': loadingNodes.fill,
+  };
   const ctx: Record<string, unknown> = {
     stage,
     anchorRoot: stage,
     devicePixelRatio: 1,
-    $: (id: string) => (id === 'notice' ? notice : makeNode('span')),
+    setTimeout,
+    clearTimeout,
+    TextDecoder,
+    Blob,
+    Uint8Array,
+    $: (id: string) => byId[id] ?? makeNode('span'),
     document: { createElement: (tag: string) => makeNode(tag) },
     documentTools: { update() { toolsUpdates++; } },
     positionQuote: () => { quotePositions++; },
@@ -264,7 +295,7 @@ function createHarness() {
       get anchorNode() { return selectedAnchor; },
       removeAllRanges() { selectedAnchor = null; selectionCleared++; },
     }),
-    fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }),
+    fetch: options.fetch ?? (async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) })),
     pager: async (_count: number, show: (n: number) => Promise<void>) => {
       goPage = show;
       await show(1);
@@ -284,9 +315,19 @@ function createHarness() {
       removeEventListener(name: string, fn: Listener) { if (name === 'pagehide') pagehide.delete(fn); },
     },
   };
-  runInNewContext(pptxCode, ctx);
+  runInNewContext(loadingCode + '\n' + pptxCode, ctx);
   return {
-    showPptx: ctx.showPptx as (content: string, open: () => Promise<unknown>) => Promise<void>,
+    ctx,
+    loadingNodes,
+    startLoading: ctx.startLoading as (delay?: number) => {
+      phase(label: string, keepDetail?: boolean): void;
+      bytes(loaded: number, total: number): void;
+      done(): void;
+    },
+    withLoading: ctx.withLoading as <T>(fn: (loading: unknown) => Promise<T>, delay?: number) => Promise<T>,
+    readContent: ctx.readContent as (url: string, as: string, loading?: unknown) => Promise<unknown>,
+    loadPptxOpen: ctx.loadPptxOpen as (load?: () => Promise<unknown>) => Promise<unknown>,
+    showPptx: ctx.showPptx as (content: string, open?: unknown, loading?: unknown) => Promise<void>,
     pptxSlideText: ctx.pptxSlideText as (deck: unknown, index: number) => string,
     children,
     notice,
@@ -547,4 +588,208 @@ test('pptxSlideText excludes left/right off-canvas master boxes while keeping ve
     if (prevCanvas === undefined) delete (globalThis as Record<string, unknown>).OffscreenCanvas;
     else (globalThis as Record<string, unknown>).OffscreenCanvas = prevCanvas;
   }
+});
+
+test('viewer loading indicator stays hidden on fast loads, tracks streaming bytes, and clears on error', async () => {
+  const snapshots: Array<{ hidden: boolean; text: string; detail: string; width: string; indet: boolean }> = [];
+  const fetchGate = Promise.withResolvers<void>();
+  const nextChunk = [Promise.withResolvers<{ done: boolean; value?: Uint8Array }>(), Promise.withResolvers<{ done: boolean; value?: Uint8Array }>(), Promise.withResolvers<{ done: boolean; value?: Uint8Array }>()];
+  let step = 0;
+  let fetchMode: 'stream' | 'gzip' | 'fail' = 'stream';
+  const harness = createHarness({
+    fetch: async () => {
+      if (fetchMode === 'stream') await fetchGate.promise;
+      if (fetchMode === 'fail') return { ok: false, status: 502 };
+      const headers = new Map<string, string>(
+        fetchMode === 'gzip'
+          ? [['content-length', '4'], ['content-encoding', 'gzip']]
+          : [['content-length', '1048576']],
+      );
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
+        body: {
+          getReader: () => ({
+            read: async () => (fetchMode === 'gzip'
+              ? (step++ === 0 ? { done: false, value: new Uint8Array(2048) } : { done: true })
+              : nextChunk[step++]!.promise),
+          }),
+        },
+      };
+    },
+  });
+  const snap = () => ({
+    hidden: harness.loadingNodes.box.hidden,
+    text: harness.loadingNodes.text.textContent,
+    detail: harness.loadingNodes.detail.textContent,
+    width: harness.loadingNodes.fill.style.width ?? '',
+    indet: harness.loadingNodes.bar.hasAttribute('data-indeterminate'),
+  });
+
+  // Fast completion within the reveal delay never unhides the indicator.
+  await harness.withLoading(async () => {
+    assert.equal(harness.loadingNodes.box.hidden, true);
+  }, 50);
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(harness.loadingNodes.box.hidden, true);
+
+  // Slow streamed download shows indeterminate state during TTFB, determinate byte progress on chunks, and hides on done.
+  const slow = harness.withLoading(async (loading) => {
+    const promise = harness.readContent('/big.pptx', 'arrayBuffer', loading);
+    await new Promise((r) => setTimeout(r, 35));
+    snapshots.push(snap());
+    fetchGate.resolve();
+    await flush();
+    snapshots.push(snap());
+    nextChunk[0]!.resolve({ done: false, value: new Uint8Array(262144) });
+    await flush();
+    snapshots.push(snap());
+    nextChunk[1]!.resolve({ done: false, value: new Uint8Array(786432) });
+    await flush();
+    snapshots.push(snap());
+    nextChunk[2]!.resolve({ done: true });
+    const buf = await promise as ArrayBuffer;
+    assert.equal(buf.byteLength, 1048576);
+  }, 15);
+  await slow;
+  assert.equal(snapshots[0]!.hidden, false);
+  assert.equal(snapshots[0]!.text, '正在加载…');
+  assert.equal(snapshots[0]!.indet, true);
+  assert.equal(snapshots[1]!.text, '正在下载…');
+  assert.equal(snapshots[1]!.detail, '0 B / 1.0 MB · 0%');
+  assert.equal(snapshots[1]!.width, '0%');
+  assert.equal(snapshots[1]!.indet, false);
+  assert.equal(snapshots[2]!.text, '正在下载…');
+  assert.equal(snapshots[2]!.detail, '256 KB / 1.0 MB · 25%');
+  assert.equal(snapshots[2]!.width, '25%');
+  assert.equal(snapshots[2]!.indet, false);
+  assert.equal(snapshots[3]!.detail, '1.0 MB / 1.0 MB · 100%');
+  assert.equal(snapshots[3]!.width, '100%');
+  assert.equal(harness.loadingNodes.box.hidden, true, 'loading card hides after completion');
+
+  // Content-encoded stream ignores compressed Content-Length so received bytes never exceed 100%.
+  fetchMode = 'gzip';
+  step = 0;
+  let gzipDetail = '';
+  let gzipIndet = false;
+  await harness.withLoading(async (loading) => {
+    await harness.readContent('/doc.md', 'text', loading);
+    gzipDetail = harness.loadingNodes.detail.textContent;
+    gzipIndet = harness.loadingNodes.bar.hasAttribute('data-indeterminate');
+  }, 0);
+  assert.equal(gzipDetail, '已接收 2.0 KB');
+  assert.equal(gzipIndet, true);
+  assert.equal(harness.loadingNodes.box.hidden, true);
+
+  // HTTP failures propagate while still hiding the loading card.
+  fetchMode = 'fail';
+  await assert.rejects(
+    () => harness.withLoading((loading) => harness.readContent('/missing.pptx', 'arrayBuffer', loading), 0),
+    /读取文件失败（502）/,
+  );
+  assert.equal(harness.loadingNodes.box.hidden, true);
+});
+
+test('showPptx starts pptx-wasm initialization concurrently with content download', async () => {
+  const events: string[] = [];
+  const contentGate = Promise.withResolvers<ArrayBuffer>();
+  const wasmGate = Promise.withResolvers<void>();
+  const harness = createHarness({
+    fetch: async () => {
+      events.push('fetch:start');
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => {
+          const buf = await contentGate.promise;
+          events.push('fetch:done');
+          return buf;
+        },
+      };
+    },
+  });
+
+  // loadPptxOpen awaits initWasm before returning Presentation.open.
+  const openFn = async () => ({
+    slideCount: 1,
+    slideSize: { width: 960, height: 540 },
+    async render() { return { complete: true }; },
+    text: () => 'Hi',
+    textLayer: () => [{ text: 'Hi' }],
+    onAssetsReady: () => () => {},
+    destroy: () => {},
+  });
+  let initCalled = 0;
+  const resolvedOpen = await harness.loadPptxOpen(async () => ({
+    Presentation: { open: openFn },
+    async initWasm() { initCalled++; },
+  }));
+  assert.equal(initCalled, 1);
+  assert.equal(resolvedOpen, openFn);
+
+  // Override loadPptxOpen in the VM context to verify showPptx kicks off WASM init before fetch settles.
+  harness.ctx.loadPptxOpen = async () => {
+    events.push('wasm:start');
+    await wasmGate.promise;
+    events.push('wasm:done');
+    return openFn;
+  };
+  const running = harness.showPptx('/big.pptx');
+  await flush();
+  assert.deepEqual(events, ['wasm:start', 'fetch:start'], 'both WASM init and content fetch start before either completes');
+  wasmGate.resolve();
+  await flush();
+  assert.deepEqual(events, ['wasm:start', 'fetch:start', 'wasm:done'], 'WASM finishes without waiting for content download');
+  contentGate.resolve(new ArrayBuffer(16));
+  await running;
+  assert.deepEqual(events, ['wasm:start', 'fetch:start', 'wasm:done', 'fetch:done']);
+});
+
+test('sendFile emits weak ETag, answers 304 on If-None-Match, invalidates on edit, and preserves 206 Range', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const topic = h.topics.create({ title: 'Cache Check' });
+  const dir = join(realpathSync(topic.dir), 'artifacts');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'sample.bin');
+  writeFileSync(file, 'hello-world-v1');
+  const contentUrl = `${h.host.url}/api/topics/${topic.id}/works/content?resource=${encodeURIComponent(`res:topic/${topic.id}/artifacts/sample.bin`)}`;
+
+  // Static viewer assets (/works/view.html and /works/lib/pptx-wasm/pptx_bg.wasm) return ETag + 304.
+  for (const path of ['/works/view.html', '/works/lib/pptx-wasm/pptx_bg.wasm']) {
+    const first = await plainFetch(h.host.url + path);
+    assert.equal(first.status, 200, path);
+    const etag = first.headers.get('etag');
+    assert.match(etag ?? '', /^W\/"[0-9a-f]+-[0-9a-f]+"$/, path);
+    assert.equal(first.headers.get('cache-control'), 'private, no-cache');
+    assert.ok((await first.arrayBuffer()).byteLength > 0);
+
+    const cached = await plainFetch(h.host.url + path, { headers: { 'if-none-match': etag! } });
+    assert.equal(cached.status, 304, path);
+    assert.equal(cached.headers.get('etag'), etag);
+    assert.equal((await cached.arrayBuffer()).byteLength, 0);
+  }
+
+  // /works/content returns ETag + 304, accepts strong/list If-None-Match, preserves 206 Range, and invalidates on write.
+  const first = await plainFetch(contentUrl);
+  assert.equal(first.status, 200);
+  const etag1 = first.headers.get('etag');
+  assert.match(etag1 ?? '', /^W\/"[0-9a-f]+-[0-9a-f]+"$/);
+  assert.equal(await first.text(), 'hello-world-v1');
+
+  const hit = await plainFetch(contentUrl, { headers: { 'if-none-match': `"other", ${etag1!.replace(/^W\//, '')}` } });
+  assert.equal(hit.status, 304);
+  assert.equal(await hit.text(), '');
+
+  const partial = await plainFetch(contentUrl, { headers: { range: 'bytes=0-4', 'if-none-match': etag1! } });
+  assert.equal(partial.status, 206);
+  assert.equal(await partial.text(), 'hello');
+
+  writeFileSync(file, 'hello-world-v2-updated');
+  const updated = await plainFetch(contentUrl, { headers: { 'if-none-match': etag1! } });
+  assert.equal(updated.status, 200);
+  const etag2 = updated.headers.get('etag');
+  assert.ok(etag2 && etag2 !== etag1);
+  assert.equal(await updated.text(), 'hello-world-v2-updated');
 });
