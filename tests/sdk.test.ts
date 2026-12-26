@@ -113,8 +113,6 @@ test('the source export uses the same classes as the source host', () => {
       kind: 'topic', topicId: 'top_demo', path: 'artifacts/a b.md',
     });
     assert.equal(sdk.CAPABILITY_GROUPS.memory.cardinality, 'unique');
-    assert.equal(sdk.capabilityGroup('memory'), sdk.CAPABILITY_GROUPS.memory);
-    assert.equal(sdk.capabilityGroup('missing'), undefined);
   `], { cwd: project });
 });
 

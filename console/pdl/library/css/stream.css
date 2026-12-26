@@ -221,10 +221,6 @@ button.msg-via:hover > .msg-via-pill { background: var(--bg-hover); }
 /* 执行圈画在头像外面（最大放到 1.5 倍）：直接装着它的容器为了省略文字而裁剪时（组件库里省略号的容器一律 overflow: clip），给圈留出裁剪余量 */
 :is(:has(> .avatar.run), :has(> * > .avatar.run)):not(html, body, .scroll, .scroll-x, .float-body) { overflow-clip-margin: var(--sp-s); }
 .scroll-x:has(.avatar.run) { margin-inline: calc(-1 * var(--sp-s)); padding-inline: var(--sp-s); }   /* 横向滚动条里有执行圈：两边留出圈的地方（内边距 + 等量负外边距，内容不挪） */   /* 这个属性不认 calc()：一格间距（8px）≥ 小 / 中头像的圈最大外扩 */
-/* 回调授权健康点：挂在头像右上角（名单类位置才有），黄 = 有失败，红 = 失败很多 */
-.av-wrap { position: relative; display: inline-flex; flex: none; }
-.av-health { position: absolute; top: calc(-1 * var(--sp-hair)); right: calc(-1 * var(--sp-hair)); width: var(--sp-s); height: var(--sp-s); border: 0; border-radius: 50%; padding: 0; background: var(--warn); box-shadow: 0 0 0 2px var(--surf-anchor); cursor: pointer; flex: none; }
-.av-health[data-health="broken"] { background: var(--danger); }
 /* 执行中的圈：按成员这一回合的状态（data-status，CatStatusType）查一张表——颜色和预设（预设自己定幅度和一个周期里脉冲几次）；所有位置的同一只猫一样
    | 状态                | 颜色     | 预设（次/周期） | 幅度 |
    | spawning / pending  | 成员色   | spawning 1      | 轻   |

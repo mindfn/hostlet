@@ -1,7 +1,7 @@
 /* 边界：一个含义一个组件、不为接口定制、不按位置推导样式 */
 /* 标签式容器（工作台）：标签条、启动面板、菜单、固定、收起的竖条、全部标签、并排 */
 'use strict';
-/* 工作台区域的外框：专注头、启动面板（工具 + 文件搜索）、并排、每个工具的加载 / 失败 / 过期 / 空状态（状态由组件库统一给出，文案来自 WS_SIMS 数据） */
+/* 工作台区域的外框：专注头、启动面板（工具）、并排、每个工具的加载 / 失败 / 过期 / 空状态（状态由组件库统一给出，文案来自 WS_SIMS 数据） */
 /* ───────────── 面板外壳 ───────────── */
 function wsHeadHtml() { return rtFocusHead('panel') || rtChrome('panel'); }
 /* 专注头（区域声明 chrome.focus：什么时候出现 when、名字后的后缀、头上的操作——操作自己也可以带 when）：当前项的图标 + 名字 + 后缀 · 空白 · 声明的操作。
@@ -33,14 +33,8 @@ function wsLauncher() {
   let body = '';
   if (q) {
     const tools = menu.filter(function (k) { const d = VIEW_ENTRIES.get(k); return (pdlText(d.title) + pdlText(d.about || '')).toLowerCase().includes(q); });
-    const byName = (REGION_TABS[r].files ? REGION_TABS[r].files() : []).filter(function (f) { return f.p.toLowerCase().split('/').pop().indexOf(q) >= 0; });
-    const byBody = (REGION_TABS[r].files ? REGION_TABS[r].files() : []).filter(function (f) { return byName.indexOf(f) < 0 && f.body.toLowerCase().indexOf(q) >= 0; });
-    const fileRow = function (f, snip) { return lrow({ layout: 'record', hook: 'ws-res', act: 'wsFile', data: ' data-p="' + h(f.p) + '"', lead: icon('file', 14), title: h(f.p.split('/').pop()), sub: '<span class="mono">' + h(snip ? wsSnippet(f.body, q) : f.p) + '</span>' }); };
-    body = (tools.length ? lrSection(tc('frame.tools'), '', { v: 'float' }) + '<div class="ws-grid">' + tools.map(tool).join('') + '</div>' : '') +
-      (byName.length ? lrSection(tc('frame.byName', byName.length), '', { v: 'float' }) + byName.slice(0, 5).map(function (f) { return fileRow(f); }).join('') : '') +
-      (byBody.length ? lrSection(tc('frame.byBody', byBody.length), '', { v: 'float' }) + byBody.slice(0, 5).map(function (f) { return fileRow(f, true); }).join('') : '') +
-      ((byName.length > 5 || byBody.length > 5) ? btn(tc('frame.viewAll', byName.length + byBody.length), { link: true, cls: 'ws-all', act: 'open', data: ' data-node="files" data-anchor="panel"' }) : '') +
-      (!tools.length && !byName.length && !byBody.length ? '<div class="u-p-m empty">' + h(tc('frame.noResults', S.wsQ.trim())) + '</div>' : '');
+    body = tools.length ? lrSection(tc('frame.tools'), '', { v: 'float' }) + '<div class="ws-grid">' + tools.map(tool).join('') + '</div>'
+      : '<div class="u-p-m empty">' + h(tc('frame.noResults', S.wsQ.trim())) + '</div>';
   } else {
     body = rtGroups().map(function (g) {
       const ks = menu.filter(function (k) { return rtGroupOf(k) === g[0]; });
@@ -62,7 +56,6 @@ function rtHomeRecent(r) {
   const ks = (seen.length ? seen : menu).slice(0, RT_HOME_RECENT);
   return ks.length ? '<div class="ws-recent"' + rtToolsAttr(r) + '>' + section({ title: tc('frame.recentOpened'), body: '<div class="ws-grid">' + ks.map(function (k) { return rtToolRow(r, k); }).join('') + '</div>' }) + '</div>' : '';   /* 和下面的小节同一种标题 */
 }
-function wsSnippet(body, q) { const i = body.toLowerCase().indexOf(q); const s = Math.max(0, i - 18); return (s ? '…' : '') + body.slice(s, i + q.length + 30).replace(/\n/g, ' ') + '…'; }
 function panelHtml() {
   const r = 'panel', b = REGION_TABS[r], ts = navTabs(r);
   if (!b.exists(navTabCur(r))) rtShow(r, rtHome(r));

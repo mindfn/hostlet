@@ -12,6 +12,8 @@ export const coreRecordEntries: readonly SystemTopicRecord[] = [
   { name: 'topic.json', owner: 'core', about: '主题元信息与目录引用' },
   { name: 'channel.jsonl', owner: 'core', about: '主题频道消息记录' },
   { name: 'summary.md', owner: 'core', about: '主题当前状态摘要' },
+  { name: 'traces', owner: 'core', about: '成员回合执行轨迹' },
+  { name: '.attachment-refs', owner: 'core', about: '聊天附件引用记录' },
   { name: '.git', owner: 'core', about: 'Git 仓库元数据' },
 ];
 export const coreRecords: readonly string[] = coreRecordEntries.map((entry) => entry.name);
