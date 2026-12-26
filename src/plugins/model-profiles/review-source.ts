@@ -1,3 +1,4 @@
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { address, OWNER_ID } from 'hostlet/sdk';
 import type {
   A2A, Ctx, Members, Messages, PlanSource, ReviewRecord, ReviewService, Services, Signature,
@@ -9,6 +10,17 @@ import type { Observation, SourceModule } from './types.ts';
 type Models = Services['models'];
 
 const PAGE_LIMIT = 100;
+const SLICE_MS = 8;
+
+/** Called between steps of a long pass: gives way to other work once the pass has held the event loop for SLICE_MS. */
+function pacer(): () => Promise<void> {
+  let resumed = performance.now();
+  return async () => {
+    if (performance.now() - resumed < SLICE_MS) return;
+    await yieldToLoop();
+    resumed = performance.now();
+  };
+}
 
 interface ActorInfo {
   member: string;
@@ -16,18 +28,18 @@ interface ActorInfo {
   client: string | null;
 }
 
-interface RelayerInfo {
-  member: string | null;
-  model: string | null;
+/** Who passed the work on, and in which message. Their model is looked up only for what is held against them. */
+interface Relayer {
+  member: string;
   client: string | null;
-  label: '无独立转述' | null;
+  assignment: string;
 }
 
 /**
  * Fetch every review record across all pages without silent truncation.
  * Throws if pagination stalls, loops, or returns duplicate cards.
  */
-export function listAllReviews(review: ReviewService): ReviewRecord[] {
+export async function listAllReviews(review: ReviewService, pace = pacer()): Promise<ReviewRecord[]> {
   const all: ReviewRecord[] = [];
   const seenCursors = new Set<string>();
   const seenCards = new Set<string>();
@@ -57,6 +69,7 @@ export function listAllReviews(review: ReviewService): ReviewRecord[] {
     }
     seenCursors.add(page.next);
     after = page.next;
+    await pace();
   }
 
   return all;
@@ -127,7 +140,7 @@ function resolveTurnModelInTopic(
       if (m) return m;
     }
   }
-  const turns = deps.a2a.turns(topicId, { memberId, limit: 200 });
+  const turns = deps.a2a.turns(topicId, { memberId, limit: 200, summary: true });
   if (replyId) {
     const byReply = turns.find((t) => t.replyId === replyId);
     if (byReply) return byReply.model ?? deps.models.turnModel(byReply.id) ?? null;
@@ -205,15 +218,15 @@ function resolveImplementer(
 function resolveRelayer(
   row: ReviewRecord,
   plan: PlanViewLike | undefined,
-  deps: { messages: Messages; a2a: A2A; models: Models; members: Members },
-): RelayerInfo {
+  deps: { messages: Messages; members: Members },
+): Relayer | null {
   const startedSteps = (plan?.trail ?? []).filter((step) => step.what === 'started' && step.where && step.at <= row.at);
   const latestStarted = startedSteps.at(-1);
   const assignment = row.source?.assignment ?? latestStarted?.where;
   const sourceMessage = row.source?.message ?? plan?.from?.message;
 
   if (!assignment || (sourceMessage && assignment.replace(/^#/, '') === sourceMessage.replace(/^#/, ''))) {
-    return { member: null, model: null, client: null, label: '无独立转述' };
+    return null;
   }
 
   const parsed = parseChatAddress(assignment);
@@ -224,21 +237,15 @@ function resolveRelayer(
   // When a member took on a plan directly in their own topic (`plan_note(state: 'doing')`), `where` may point
   // to the trigger message sent by someone else rather than an independent handoff message.
   if (matchedStep && matchedStep.by === matchedStep.assignee && msg && msg.from.id !== matchedStep.by) {
-    return { member: null, model: null, client: null, label: '无独立转述' };
+    return null;
   }
 
   const relayerMember = msg?.from.kind === 'member' ? msg.from.id : (matchedStep?.by ?? null);
   if (!relayerMember) {
-    return { member: null, model: null, client: null, label: '无独立转述' };
+    return null;
   }
 
-  const relayerModel = resolveMessageTurnModel(assignment, relayerMember, plan?.topicId, deps);
-  return {
-    member: relayerMember,
-    model: relayerModel,
-    client: deps.members.get(relayerMember)?.adapter ?? null,
-    label: null,
-  };
+  return { member: relayerMember, client: deps.members.get(relayerMember)?.adapter ?? null, assignment };
 }
 
 function pickFixJudge(
@@ -285,7 +292,8 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
   const a2a = ctx.get('a2a');
   const entry = ctx.get('entry');
 
-  const records = listAllReviews(review);
+  const pace = pacer();
+  const records = await listAllReviews(review, pace);
   if (!records.length) return [];
 
   const plansById = new Map<string, PlanViewLike>();
@@ -293,6 +301,7 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
     for (const id of new Set(records.map((row) => row.plan))) {
       const plan = await readPlan(entry, id);
       if (plan) plansById.set(id, plan);
+      await pace();
     }
   }
 
@@ -305,6 +314,7 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
   };
 
   for (const row of records) {
+    await pace();
     // Pending, withdrawn, and expired cards are void / unsettled and ignored completely.
     if (row.status === 'pending' || row.status === 'withdrawn' || row.status === 'expired') continue;
 
@@ -339,7 +349,7 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
         submitted: true,
         ...(firstPassApproved ? { firstPassApproved: true } : {}),
         ...(reviewerTestsPassed ? { reviewerTestsPassed: true } : {}),
-        ...(relayer.label ? { relayer: relayer.label } : {}),
+        ...(relayer ? {} : { relayer: '无独立转述' }),
       },
     });
 
@@ -398,13 +408,13 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
           judge,
         });
       } else if (effectiveStage === '转述') {
-        if (relayer.member) {
+        if (relayer) {
           pushIfInWindow({
             id: `review:${row.card}:reject:${sig.by}`,
             source: 'review',
             at: sig.at,
             member: relayer.member,
-            model: relayer.model,
+            model: resolveMessageTurnModel(relayer.assignment, relayer.member, plan?.topicId, deps),
             client: relayer.client,
             role: '转述',
             kind: reason,
@@ -579,14 +589,15 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
           }
         } else if (effectiveFixStage === '转述') {
           const origRelayer = resolveRelayer(orig, origPlan, deps);
-          if (origRelayer.member) {
-            const relayJudge = pickFixJudge(row, origRelayer.model, models);
+          if (origRelayer) {
+            const relayModel = resolveMessageTurnModel(origRelayer.assignment, origRelayer.member, origPlan?.topicId, deps);
+            const relayJudge = pickFixJudge(row, relayModel, models);
             pushIfInWindow({
               id: `review:${row.card}:fix:relay`,
               source: 'review',
               at: settledAt,
               member: origRelayer.member,
-              model: origRelayer.model,
+              model: relayModel,
               client: origRelayer.client,
               role: '转述',
               kind: '事后',
