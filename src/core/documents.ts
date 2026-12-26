@@ -28,7 +28,7 @@ export function writeDocuments(home: Home, writes: DocumentWrite[]): void {
       };
     });
     preparePrivateFiles(files.filter(({ mode }) => mode === 0o600)
-      .flatMap(({ next, backup }) => backup ? [next, backup] : [next]), privateStage);
+      .flatMap(({ next, backup }) => backup ? [next, backup] : [next]));
     for (const { path, value, mode, next, backup } of files) {
       if (backup) {
         // Writing into the protected backup keeps its permissions even if the previous file was too broad.

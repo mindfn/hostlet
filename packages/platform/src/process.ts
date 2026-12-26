@@ -429,25 +429,13 @@ export interface SyncCommandOptions {
   timeout: number;
 }
 
-/** Merge child-process environment layers, respecting Windows' case-insensitive variable names. */
-export function mergeEnv(layers: readonly (NodeJS.ProcessEnv | undefined)[], platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  for (const layer of layers) {
-    if (!layer) continue;
-    for (const [name, value] of Object.entries(layer)) {
-      if (platform === 'win32') {
-        const upper = name.toUpperCase();
-        for (const existing of Object.keys(out)) if (existing.toUpperCase() === upper) delete out[existing];
-      }
-      out[name] = value;
-    }
+/** Set one variable of a child's environment. Windows takes a name in any case, so another spelling of it is replaced. */
+export function setEnv(env: NodeJS.ProcessEnv, name: string, value: string | undefined, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32') {
+    const upper = name.toUpperCase();
+    for (const key of Object.keys(env)) if (key !== name && key.toUpperCase() === upper) delete env[key];
   }
-  return out;
-}
-
-/** Whether environment variable names compare case-insensitively on the target platform. */
-export function envCaseInsensitive(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'win32';
+  env[name] = value;
 }
 
 /**
@@ -513,19 +501,19 @@ export function onPath(command: string, env: NodeJS.ProcessEnv): Promise<boolean
   });
 }
 
-const lineOptions = { timeout: 8000 } as const;
+const LINE_TIMEOUT_MS = 8000;
 const firstNonblank = (stdout: string) => stdout.split(/\r?\n/).find((line) => line.trim())?.trim();
 
 /** First line a command prints, or undefined when it cannot run. */
 export function firstLine(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  return runCommand(command, args, { cwd: process.cwd(), env, timeout: lineOptions.timeout, maxBuffer: 1024 * 1024 })
+  return runCommand(command, args, { cwd: process.cwd(), env, timeout: LINE_TIMEOUT_MS, maxBuffer: 1024 * 1024 })
     .then(({ stdout }) => firstNonblank(stdout), () => undefined);
 }
 
 /** Synchronous first-line probe with the same timeout and output rules. */
 export function firstLineSync(command: string, args: readonly string[], env: NodeJS.ProcessEnv): string | undefined {
   try {
-    return firstNonblank(runCommandSync(command, args, { cwd: process.cwd(), env, timeout: lineOptions.timeout }).stdout);
+    return firstNonblank(runCommandSync(command, args, { cwd: process.cwd(), env, timeout: LINE_TIMEOUT_MS }).stdout);
   } catch {
     return undefined;
   }

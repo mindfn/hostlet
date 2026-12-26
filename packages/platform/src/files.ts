@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, futimesSync, openSync, readFileSync, renameSync as fsRenameSync, rmSync as fsRmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rm as fsRm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { canonicalPath } from './paths.ts';
 
 const WINDOWS_RETRY_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
@@ -176,7 +178,7 @@ const windowsSystemTool = (name: string) => join(process.env.SystemRoot ?? 'C:\\
 function windowsUserSid(): string {
   if (cachedWindowsSid) return cachedWindowsSid;
   const output = execFileSync(windowsSystemTool('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], {
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 5_000,
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 30_000,
   });
   const sid = /S-\d(?:-\d+)+/.exec(output)?.[0];
   if (!sid) throw new Error('无法确定当前 Windows 用户的 SID');
@@ -184,29 +186,31 @@ function windowsUserSid(): string {
   return cachedWindowsSid;
 }
 
-function runIcacls(path: string, ...args: string[]): string {
-  return execFileSync(windowsSystemTool('icacls.exe'), [path, ...args], {
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 10_000,
+function runIcacls(path: string, ...args: string[]): void {
+  execFileSync(windowsSystemTool('icacls.exe'), [path, ...args], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 30_000,
   });
 }
 
-function verifyPrivateAcl(path: string, stage: string, sid: string): void {
-  const aclFile = join(stage, `.private-acl-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+/** The accounts a descriptor names by an alias instead of the SID. */
+const SID_ALIASES: Record<string, string> = { 'S-1-5-18': 'SY', 'S-1-5-19': 'LS', 'S-1-5-20': 'NS' };
+
+/** Each named file in `stage` must give this account full control and nobody else anything. */
+function verifyPrivateFiles(stage: string, names: readonly string[], sid: string): void {
+  // Saved outside the stage: `*` would match the list while it is being written.
+  const saved = join(tmpdir(), `hostlet-acl-${randomUUID()}`);
+  const principals = [sid, sid.endsWith('-500') ? 'LA' : SID_ALIASES[sid]];
   try {
-    runIcacls(path, '/save', aclFile);
-    const bytes = readFileSync(aclFile);
-    // `icacls /save` writes UTF-16LE on Windows, and some versions omit the BOM.
-    // Detect the embedded NULs instead of relying on the optional BOM.
-    const text = bytes.includes(0) ? bytes.toString('utf16le') : bytes.toString('utf8');
-    const descriptor = text.match(/D:P(?:AI)?((?:\([^\r\n()]*\))+)/)?.[1];
-    const aces = descriptor ? [...descriptor.matchAll(/\(([^)]*)\)/g)].map((match) => match[1]) : [];
-    const [type, , rights, , , principal] = aces[0]?.split(';') ?? [];
-    const principalMatches = principal === sid || (principal === 'LA' && sid.endsWith('-500'));
-    if (aces.length !== 1 || type !== 'A' || rights !== 'FA' || !principalMatches) {
-      throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
+    runIcacls(join(stage, '*'), '/save', saved);
+    const bytes = readFileSync(saved);
+    // UTF-16LE, without a BOM on some versions: a line with the name, then one with its descriptor.
+    const lines = bytes.toString(bytes.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+    for (const name of names) {
+      const [, principal] = /^D:P(?:AI)?\(A;;FA;;;([^;()]+)\)$/.exec(lines[lines.indexOf(name) + 1] ?? '') ?? [];
+      if (!principal || !principals.includes(principal)) throw new Error('Windows 私密文件 ACL 不是当前用户独占 FullControl');
     }
   } finally {
-    try { fsRmSync(aclFile, { force: true }); } catch { /* preserve the ACL verification error */ }
+    fsRmSync(saved, { force: true });
   }
 }
 
@@ -222,31 +226,20 @@ function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
   }).trim();
 }
 
-/** Reserve empty files with an exclusive DACL before the caller writes private bytes on Windows. */
-export function preparePrivateFiles(paths: readonly string[], stage = paths[0] ? dirname(paths[0]) : ''): void {
+/**
+ * Reserve empty files with an exclusive DACL before the caller writes private bytes on Windows. They share one temporary
+ * directory of the caller's own, which becomes private as well, so nobody can open a file before its DACL is in place.
+ * The number of processes does not grow with the files: starting one takes a second or more on a busy machine.
+ */
+export function preparePrivateFiles(paths: readonly string[]): void {
   if (process.platform !== 'win32' || !paths.length) return;
-  if (!stage || paths.some((path) => dirname(path) !== stage)) throw new Error('私密文件必须位于同一个暂存目录');
+  const stage = dirname(paths[0]!);
+  if (paths.some((path) => dirname(path) !== stage)) throw new Error('私密文件必须位于同一个暂存目录');
   const sid = windowsUserSid();
-  // Make the temporary directory private once. Files inherit this ACL while they are created,
-  // then receive a protected file DACL before the caller writes any bytes.
-  runIcacls(stage, '/reset');
   runIcacls(stage, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`);
-  const created: string[] = [];
-  try {
-    for (const path of paths) {
-      writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
-      created.push(path);
-    }
-    for (const path of paths) {
-      runIcacls(path, '/inheritance:r', '/grant:r', `*${sid}:F`);
-      verifyPrivateAcl(path, stage, sid);
-    }
-  } catch (error) {
-    for (const path of created.reverse()) {
-      try { fsRmSync(path, { force: true }); } catch { /* preserve the original ACL error */ }
-    }
-    throw error;
-  }
+  for (const path of paths) writeFileSync(path, '', { flag: 'wx' });
+  runIcacls(join(stage, '*'), '/inheritance:r', '/grant:r', `*${sid}:F`);
+  verifyPrivateFiles(stage, paths.map((path) => basename(path)), sid);
 }
 
 const WINDOWS_DIRECTORY_ACCESS = `

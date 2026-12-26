@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { mergeEnv } from '#platform';
+import { setEnv } from '#platform';
 import { layerEnv, spawnEnv, startChild, withLoopback } from '../src/core/spawn.ts';
 import type { Adapter, QuotaContext, StartInput } from '../src/core/types.ts';
 import { mention, testHost, until } from './helpers.ts';
@@ -47,9 +47,16 @@ test('a proxy variable is one name in either case, the nearest layer wins and re
   assert.equal(stacked.no_proxy, '.corp');
 });
 
-test('the platform environment merge is case-insensitive only on Windows', () => {
-  assert.deepEqual(mergeEnv([{ https_proxy: 'low' }, { HTTPS_PROXY: 'high' }], 'win32'), { HTTPS_PROXY: 'high' });
-  assert.deepEqual(mergeEnv([{ https_proxy: 'low' }, { HTTPS_PROXY: 'high' }], 'darwin'), { https_proxy: 'low', HTTPS_PROXY: 'high' });
+test('a layer replaces a variable spelled in another case on Windows only', () => {
+  const set = (platform: NodeJS.Platform) => {
+    const env: NodeJS.ProcessEnv = { Path: 'host', KEEP: '1' };
+    setEnv(env, 'PATH', 'member', platform);
+    return env;
+  };
+  assert.deepEqual(set('win32'), { KEEP: '1', PATH: 'member' });
+  assert.deepEqual(set('linux'), { Path: 'host', KEEP: '1', PATH: 'member' });
+  assert.deepEqual(layerEnv({ Path: 'host', KEEP: '1' }, { PATH: 'member' }), set(process.platform));
+  assert.equal(Object.entries(layerEnv({ Token: 'host' }, { TOKEN: undefined })).some(([, value]) => value === 'host'), process.platform !== 'win32');
 });
 
 test('a proxied environment keeps loopback direct without repeating it', () => {

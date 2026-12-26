@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
   compareSemver, githubLatestRelease, homebrewLatestVersion, inspectInstallSource, isUpdateAvailable,
@@ -14,12 +14,29 @@ import { codexClientSetup } from '../src/plugins/adapter-codex/index.ts';
 import { kimiClientSetup } from '../src/plugins/adapter-kimi/index.ts';
 import { opencodeClientSetup } from '../src/plugins/adapter-opencode/index.ts';
 import { resolveCommand } from '../src/sdk/index.ts';
-import { npmShim } from './fixtures/command-shim.ts';
+import { commandShim, npmShim } from './fixtures/command-shim.ts';
 import { plainFetch, testHost, until } from './helpers.ts';
 
 function post(url: string, body = {}) {
   return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 }
+
+test('a plugin reads a client catalog with the host environment under its own, a Windows .cmd client included', async (t) => {
+  const { catalogOutput } = await import('hostlet/adapter-kit');
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet catalog-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'cli.mjs');
+  writeFileSync(script, `
+    if (process.argv[2] === 'fail') { console.error('secret-in-output'); process.exit(1); }
+    console.log(JSON.stringify([process.argv.slice(2), process.env.CATALOG_MARK, process.env.CATALOG_DROP ?? null]));
+  `);
+  commandShim(dir, 'catalog-cli', [script]);
+  process.env.CATALOG_DROP = 'host';
+  t.after(() => { delete process.env.CATALOG_DROP; });
+  const env = { PATH: `${dir}${delimiter}${process.env.PATH}`, CATALOG_MARK: 'account', CATALOG_DROP: undefined };
+  assert.deepEqual(JSON.parse(await catalogOutput('catalog-cli', ['models', 'list'], env)), [['models', 'list'], 'account', null]);
+  await assert.rejects(catalogOutput('catalog-cli', ['fail'], env), (error: Error) => !error.message.includes('secret-in-output'));
+});
 
 test('semver comparison, prerelease gating, and install-source detection handle real CLI formats', async (t) => {
   assert.equal(parseSemver('codex-cli 0.177.4')?.normalized, '0.177.4');
