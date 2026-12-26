@@ -105,6 +105,12 @@
   .viewer-loading-bar[data-indeterminate] span { position: absolute; width: 38%; animation: viewer-loading-slide 1.1s ease-in-out infinite; transition: none; }
   @keyframes viewer-loading-slide { 0% { inset-inline-start: -38%; } 100% { inset-inline-start: 100%; } }
   @media (prefers-reduced-motion: reduce) { .viewer-loading-bar[data-indeterminate] span { animation: none; inset-inline-start: 31%; } }
+  @media (pointer: coarse) {
+    header { padding: 16px 12px 10px; }
+    header :is(button, select) { min-height: 44px; min-width: 44px; white-space: nowrap; touch-action: manipulation; }
+    #file-actions summary { width: 44px; height: 44px; touch-action: manipulation; }
+    #viewer-loading { inset: 71px 0 0; }
+  }
   ::highlight(work-location) { background: color-mix(in srgb, var(--warn) 42%, transparent); }
 </style>
 </head>
