@@ -8,6 +8,7 @@ import { address } from './address.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
 import type { Home } from './home.ts';
+import { ltext } from './i18n.ts';
 import { array, object } from './ops.ts';
 import { topicOps } from './topic-ops.ts';
 import { makeTopicIndex, type TopicCursor, type TopicPage } from './topic-index.ts';
@@ -99,6 +100,8 @@ export interface TopicAbout {
   level: number;
   maxDepth: number;
   summary: string;
+  /** Content hash of the topic's current summary.md, used as optimistic concurrency version. */
+  summaryVersion: string;
   /** The topics above it, root first, with their summaries. */
   above: { id: string; title: string; dir: string; summary: string; archivedAt: number | null }[];
   children: { id: string; title: string }[];
@@ -206,7 +209,9 @@ export interface Topics {
    */
   noteActivity(id: string, at: number): void;
   summary(id: string): string;
-  setSummary(id: string, text: string, by?: string): void;
+  /** Content hash of the topic's current summary.md (dynamically computed from disk). */
+  summaryVersion(id: string): string;
+  setSummary(id: string, text: string, by?: string, opts?: { expectedVersion?: string }): string;
   log(limit?: number): TreeChange[];
   undoTargets(changeId: string): string[];
   undo(changeId: string, by?: string): void;
@@ -370,6 +375,25 @@ const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'pinned', 'caps',
 const KEEP_DAYS = 'topics.trashKeepDays';
 export const SUMMARY_MAX_CHARS = 'topics.summaryMaxChars';
 const DAY = 86_400_000;
+const normalizeSummary = (text: string) => text.replace(/\r\n?/g, '\n').trim();
+const summaryVersionOf = (text: string) => createHash('sha256').update(normalizeSummary(text)).digest('hex').slice(0, 16);
+type SummaryAuthor = { version: string; by: string };
+const parseSummaryAuthor = (raw: unknown): SummaryAuthor | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  return typeof obj.version === 'string' && typeof obj.by === 'string' ? { version: obj.version, by: obj.by } : undefined;
+};
+const summaryConflictError = ({ expectedVersion, currentSummary, currentVersion }: {
+  expectedVersion?: string; currentSummary: string; currentVersion: string;
+}) => new HttpError(
+  409,
+  expectedVersion !== undefined
+    ? `摘要版本冲突：expectedVersion 为 ${expectedVersion}，当前最新 summaryVersion 为 ${currentVersion}。请对照以下最新摘要合并后，带 expectedVersion: "${currentVersion}" 重新保存：\n\n${currentSummary || '（空）'}`
+    : `摘要上一版非你所写（当前 summaryVersion: ${currentVersion}），写入时须提供 expectedVersion。请对照以下最新摘要合并后，带 expectedVersion: "${currentVersion}" 重新保存：\n\n${currentSummary || '（空）'}`,
+  undefined,
+  ltext('host.err.summaryConflict', { summaryVersion: currentVersion }),
+  { summary: currentSummary, summaryVersion: currentVersion },
+);
 
 export function topicsPlugin(home: Home): Plugin {
   return {
@@ -422,11 +446,12 @@ export function topicsPlugin(home: Home): Plugin {
         return withinDir(realOwn, realpathSync.native(path));
       };
       const summaryFile = (id: string) => join(dirOf(id), 'summary.md');
-      const writeSummary = (id: string, text: string) => writeFileSync(summaryFile(id), `${text.trim()}\n`);
+      const writeSummary = (id: string, text: string) => writeFileSync(summaryFile(id), `${normalizeSummary(text)}\n`);
       const all = new Map<string, Topic>();
       const owners = new Map<string, string>();
       const systems = new Set<string>();
       const trashChanges = new Map<string, string>();
+      const summaryAuthors = new Map<string, SummaryAuthor>();
       const ownedTopic = <T extends Topic>(topic: T, ownership?: { plugin?: string; system?: boolean }): T => {
         if (ownership?.plugin) owners.set(topic.id, ownership.plugin);
         if (ownership?.system) systems.add(topic.id);
@@ -439,8 +464,10 @@ export function topicsPlugin(home: Home): Plugin {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         const file = join(root, entry.name, 'topic.json');
         if (entry.isDirectory() && existsSync(file)) {
-          const { trashChangeId, plugin, system, autoTitle, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string };
+          const { trashChangeId, summaryAuthor, plugin, system, autoTitle, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string; summaryAuthor?: unknown };
           if (trashChangeId) trashChanges.set(entry.name, trashChangeId);
+          const parsedAuthor = parseSummaryAuthor(summaryAuthor);
+          if (parsedAuthor) summaryAuthors.set(entry.name, parsedAuthor);
           all.set(entry.name, ownedTopic({
             ...stored, ...(autoTitle === true ? { autoTitle: true as const } : {}),
             caps: stored.caps ?? {}, view: stored.view ?? null, archivedAt: stored.archivedAt ?? null,
@@ -481,7 +508,8 @@ export function topicsPlugin(home: Home): Plugin {
       };
       const save = (topic: Topic, trashChangeId = trashChanges.get(topic.id)) => {
         const { dir: _dir, ...stored } = topic;
-        writeFileSync(join(topic.dir, 'topic.json'), `${JSON.stringify({ ...stored, trashChangeId }, null, 2)}\n`);
+        const summaryAuthor = summaryAuthors.get(topic.id);
+        writeFileSync(join(topic.dir, 'topic.json'), `${JSON.stringify({ ...stored, trashChangeId, summaryAuthor }, null, 2)}\n`);
         index.write(topic);
       };
       const live = (topic: Topic | undefined): topic is Topic => !!topic && topic.deletedAt === null;
@@ -761,6 +789,7 @@ export function topicsPlugin(home: Home): Plugin {
             systems.delete(item.id);
             index.erase(item.id);
             trashChanges.delete(item.id);
+            summaryAuthors.delete(item.id);
             removed.push(item.id);
           }
         } finally {
@@ -810,7 +839,9 @@ export function topicsPlugin(home: Home): Plugin {
           topic.parentId = input.parentId;
         }
         for (const sub of ['artifacts', 'tmp']) mkdirSync(join(topic.dir, sub), { recursive: true });
-        writeSummary(id, input.summary ?? '');
+        const initialSummary = normalizeSummary(input.summary ?? '');
+        writeSummary(id, initialSummary);
+        if (initialSummary) summaryAuthors.set(id, { version: summaryVersionOf(initialSummary), by });
         ownedTopic(topic, ownership);
         save(topic);
         all.set(id, topic);
@@ -837,8 +868,10 @@ export function topicsPlugin(home: Home): Plugin {
         describe(id) {
           const topic = need(id);
           const path = pathOf(id);
+          const summary = topics.summary(id);
           return {
-            topic, path: path.map((t) => ({ id: t.id, title: t.title })), level: path.length, maxDepth: maxDepth(), summary: topics.summary(id),
+            topic, path: path.map((t) => ({ id: t.id, title: t.title })), level: path.length, maxDepth: maxDepth(),
+            summary, summaryVersion: summaryVersionOf(summary),
             above: path.slice(0, -1).map((t) => ({ id: t.id, title: t.title, dir: t.dir, summary: topics.summary(t.id), archivedAt: t.archivedAt })),
             children: topics.children(id).sort((a, b) => a.createdAt - b.createdAt).map((t) => ({ id: t.id, title: t.title })), refs: topics.refsOf(id),
             topicRefs: topics.topicRefsOf(id), referencedBy: topics.referencedBy(id),
@@ -957,13 +990,33 @@ export function topicsPlugin(home: Home): Plugin {
         },
         summary(id) {
           const file = summaryFile(id);
-          return existsSync(file) ? readFileSync(file, 'utf8').trim() : '';
+          return existsSync(file) ? normalizeSummary(readFileSync(file, 'utf8')) : '';
         },
-        setSummary(id, text, by = 'owner') {
+        summaryVersion(id) {
+          return summaryVersionOf(topics.summary(id));
+        },
+        setSummary(id, text, by = 'owner', opts) {
           const topic = needActive(id);
+          const currentSummary = topics.summary(id);
+          const currentVersion = summaryVersionOf(currentSummary);
+          const expected = opts?.expectedVersion;
+          const author = summaryAuthors.get(id);
+          const writtenBySelf = author !== undefined && author.version === currentVersion && author.by === by;
+          const unwrittenEmpty = currentSummary === '' && author === undefined;
+          if (expected !== undefined) {
+            if (expected !== currentVersion) {
+              throw summaryConflictError({ expectedVersion: expected, currentSummary, currentVersion });
+            }
+          } else if (!writtenBySelf && !unwrittenEmpty) {
+            throw summaryConflictError({ currentSummary, currentVersion });
+          }
           writeSummary(id, text);
+          const nextVersion = summaryVersionOf(text);
+          summaryAuthors.set(id, { version: nextVersion, by });
+          save(topic);
           record(id, {}, {}, by);
           announce(topic);
+          return nextVersion;
         },
         log: (limit = 50) => readLog().slice(-limit).reverse(),
         undoTargets: (id) => undoPlan(id).affected.map((t) => t.id),

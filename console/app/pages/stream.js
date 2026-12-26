@@ -30,8 +30,16 @@ function hlFloorTailIndices(replies) {
   return keep;
 }
 function hlFloorNeedsOwner(t, x) { return hlDeliveryOf(t, x.m).needsOwner; }
+/* A receipt brought back from a child topic is the visible result of that handoff. Keep it with
+   the floor even when the surrounding replies are folded, so returning work cannot disappear. */
+function hlFloorIsIncomingReceipt(t, x) {
+  return !!x.m.parts?.some(function (part) {
+    return part.type === 'reference' && part.dir === 'in'
+      && typeof part.address === 'string' && !part.address.startsWith('chat-' + t.id + '/');
+  });
+}
 function hlFloorMustShow(t, x, liveTriggers) {
-  return !!x.turn || hlFloorNeedsOwner(t, x) || !!(liveTriggers && liveTriggers.has(x.m.id));
+  return !!x.turn || hlFloorNeedsOwner(t, x) || hlFloorIsIncomingReceipt(t, x) || !!(liveTriggers && liveTriggers.has(x.m.id));
 }
 function hlFloorCanFold(t, replies) {
   const tail = hlFloorTailIndices(replies), triggers = hlFloorLiveTriggers(replies);

@@ -176,7 +176,7 @@ const cardItemSchema = object({
   id: stringValue, title: stringValue, detail: stringValue, result: cardResultSchema, option: stringValue,
   inputs: array(approvalInputSchema),
   fields: array(object({ label: stringValue, value: stringValue, tone: { type: 'string', enum: ['warn'] } }, ['label', 'value'])),
-  code: object({ label: stringValue, text: stringValue }, ['label', 'text']),
+  code: object({ label: stringValue, text: stringValue, open: booleanValue }, ['label', 'text']),
 }, ['id']);
 export type CardItem = FromSchema<typeof cardItemSchema>;
 
@@ -467,9 +467,9 @@ export interface QuotaContext {
 export interface Adapter {
   /** Shown when choosing an adapter for a member. */
   title: string;
-  /** Defaults copied when a person adds a member of this client. */
-  memberTemplate?: Pick<Member, 'name' | 'color'> & { options?: Member['options'] };
-  /** The client product's own mark, a console asset path (`/clients/claude.svg`). A member without a picture of its own is shown with it. Absent: the initial is shown. */
+  /** Defaults copied when a person adds a member of this client. Without a `name` the member is called by the client's `title`. */
+  memberTemplate?: Partial<Pick<Member, 'name' | 'color'>> & { options?: Member['options'] };
+  /** The client product's own mark, a console asset path (`/clients/claude.svg`). A member without a picture of its own is shown with it, on the member's colour: give it a light ground of its own. Absent: the initial is shown. */
   icon?: string;
   detect?(): Promise<{ installed: boolean; version?: string; note?: string }>;
   /** What can be chosen for a member. Answers may be remembered for a while; `fresh` asks the client again, which also shows whether it can be used at all. */

@@ -11,7 +11,7 @@ function hlTopicLinkRow(ref, canRemove) {
 }
 VM.hlOverview = function () {
   const topic = HL.topic && hlTopic(HL.topic.id);
-  if (!topic) return { tagChips: [], summary: '', summaryEmpty: '', canEdit: false, canEditSummary: false, editingSummary: false, summaryDraft: '', summarySaving: false, parentRows: [], hasParent: false, dirRows: [], refRows: [], hasRefs: false, refsEmpty: '', backrefRows: [], hasBackrefs: false, maintainerMd: '' };
+  if (!topic) return { tagChips: [], summary: '', summaryEmpty: '', canEdit: false, canEditSummary: false, editingSummary: false, summaryDraft: '', summarySaving: false, summaryConflict: false, summaryConflictText: '', summaryConflictEmpty: '', parentRows: [], hasParent: false, dirRows: [], refRows: [], hasRefs: false, refsEmpty: '', backrefRows: [], hasBackrefs: false, maintainerMd: '' };
   const about = HL.about && HL.about.id === topic.id ? HL.about.about : null;
   const archived = topic.archivedAt != null;
   const summary = about ? (about.summary || '') : '';
@@ -34,6 +34,7 @@ VM.hlOverview = function () {
     ? '[' + tc('hl.overview.maintainer', plugin?.title || plugin?.name || topic.plugin) + '](#plugins/' + topic.plugin + ')'
     : topic.system ? tc('hl.overview.maintainerHost') : '';
   const summaryEdit = !archived && HU.overviewSummaryEdit?.topicId === topic.id ? HU.overviewSummaryEdit : null;
+  const summaryConflict = summaryEdit?.conflict || null;
   return {
     maintainerMd: maintainerMd,
     archived: archived, canEdit: !archived,
@@ -41,6 +42,9 @@ VM.hlOverview = function () {
     editingSummary: !!summaryEdit,
     summaryDraft: summaryEdit ? summaryEdit.text : summary,
     summarySaving: !!summaryEdit?.saving,
+    summaryConflict: !!summaryConflict,
+    summaryConflictText: summaryConflict ? summaryConflict.summary : '',
+    summaryConflictEmpty: summaryConflict && !summaryConflict.summary ? tc('hl.overview.summaryEmpty') : '',
     tagChips: topic.tags.map(function (g) { return { id: g, label: g, tag: g }; }),
     summary: summary, summaryEmpty: about && !summary ? tc('hl.overview.summaryEmpty') : '',
     parentRows: parentRows, hasParent: parentRows.length > 0,
@@ -575,8 +579,15 @@ A.hlOverviewOpenFiles = function () { return hlResourceProvider()?.openBrowser?.
 A.hlOverviewEditSummary = function () {
   const id = HL.topic?.id, topic = id && hlTopic(id);
   if (!id || !topic || topic.archivedAt != null) return;
-  const summary = HL.about?.id === id ? (HL.about.about?.summary || '') : '';
-  HU.overviewSummaryEdit = { topicId: id, text: summary, saving: false };
+  const about = HL.about?.id === id ? HL.about.about : null;
+  const summary = about?.summary || '';
+  HU.overviewSummaryEdit = {
+    topicId: id,
+    text: summary,
+    expectedVersion: typeof about?.summaryVersion === 'string' ? about.summaryVersion : undefined,
+    saving: false,
+    conflict: null,
+  };
   render(true);
   focusField('hl-ov-summary');
 };
@@ -588,7 +599,7 @@ A.hlOverviewCancelSummary = function () {
   HU.overviewSummaryEdit = null;
   render(true);
 };
-A.hlOverviewSaveSummary = function () {
+function hlOverviewCommitSummary(expectedVersion) {
   const edit = HU.overviewSummaryEdit, id = HL.topic?.id;
   if (!edit || !id || edit.topicId !== id || edit.saving) return;
   const el = document.getElementById('hl-ov-summary');
@@ -596,17 +607,47 @@ A.hlOverviewSaveSummary = function () {
   edit.text = text;
   edit.saving = true;
   render(true);
-  return hlFetch('PUT', '/api/topics/' + id + '/summary', { text: text }).then(function (r) {
+  const body = expectedVersion !== undefined ? { text: text, expectedVersion: expectedVersion } : { text: text };
+  return hlFetch('PUT', '/api/topics/' + id + '/summary', body).then(function (r) {
     if (HU.overviewSummaryEdit === edit) HU.overviewSummaryEdit = null;
     return hlAboutRead(id).then(function () { if (r && r.warning) toast(r.warning, null, 'warn'); });
   }, function (err) {
-    if (HU.overviewSummaryEdit === edit) edit.saving = false;
+    if (HU.overviewSummaryEdit === edit) {
+      edit.saving = false;
+      if (err && err.status === 409 && typeof err.data?.summaryVersion === 'string') {
+        edit.conflict = {
+          summary: typeof err.data.summary === 'string' ? err.data.summary : '',
+          summaryVersion: err.data.summaryVersion,
+        };
+        hlAboutRead(id);
+      }
+    }
     render(true);
     hlFail(err);
   });
+}
+A.hlOverviewSaveSummary = function () {
+  const edit = HU.overviewSummaryEdit;
+  return edit ? hlOverviewCommitSummary(edit.expectedVersion) : undefined;
+};
+A.hlOverviewReloadSummary = function () {
+  const edit = HU.overviewSummaryEdit, id = HL.topic?.id;
+  if (!edit || !id || edit.topicId !== id || edit.saving || !edit.conflict) return;
+  edit.text = edit.conflict.summary;
+  edit.expectedVersion = edit.conflict.summaryVersion;
+  edit.conflict = null;
+  render(true);
+  focusField('hl-ov-summary');
+};
+A.hlOverviewOverwriteSummary = function () {
+  const edit = HU.overviewSummaryEdit;
+  if (!edit || !edit.conflict) return;
+  const latest = edit.conflict.summaryVersion;
+  edit.expectedVersion = latest;
+  return hlOverviewCommitSummary(latest);
 };
 KEY_FNS.push(function (e) {
-  if (e.target && e.target.id === 'hl-ov-summary' && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing) {
+  if (e.target && e.target.id === 'hl-ov-summary' && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing && !HU.overviewSummaryEdit?.conflict) {
     e.preventDefault();
     A.hlOverviewSaveSummary();
     return true;

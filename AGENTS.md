@@ -8,6 +8,7 @@ A small local host where people and agent CLIs (Codex, Kimi, Devin, Claude…) w
 - `node --conditions=source src/main.ts --home <dir> --check` — does the code as it is now come up (exit code, and what did not)
 - `npm test` — `node --test`
 - `npm run typecheck` — `tsc --noEmit`
+- `node --conditions=source scripts/contract-baseline.ts` — part of a release commit, after the version is raised: freezes what plugins and pages can rely on (docs/host-design.md §4.6). Between releases, register an intended break with its reason in `tests/fixtures/contract-breaks.json`.
 
 ## Layout
 

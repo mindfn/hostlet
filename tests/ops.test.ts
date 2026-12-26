@@ -373,7 +373,9 @@ test('the public SDK operations describe their actual successful JSON responses'
   await call('topics.cap_set', topic + '/caps', { id: 'tools:plans', on: true });
   await call('topics.caps', topic + '/caps');
   await call('topics.ref_remove', topic + '/refs/remove', { topicId: child.id });
-  assert.deepEqual(await call('topics.summary_set', topic + '/summary', { text: 'Updated' }), { ok: true });
+  const summarySaved = await call<{ ok: true; summaryVersion: string }>('topics.summary_set', topic + '/summary', { text: 'Updated' });
+  assert.equal(summarySaved.ok, true);
+  assert.equal(summarySaved.summaryVersion, t.topics.summaryVersion(here.id));
   await call('topics.archive', childPath + '/archive');
   await call('topics.unarchive', childPath + '/unarchive');
   await call('topics.remove', childPath);
@@ -2422,12 +2424,6 @@ test('owner inputs use the MCP credential store and optional edits keep the orig
 });
 
 test('members can reload a running plugin directly, and core or stopped plugins are refused', async (ctx) => {
-  const supervised = process.env.HOSTLET_SUPERVISED;
-  ctx.after(() => {
-    if (supervised === undefined) delete process.env.HOSTLET_SUPERVISED;
-    else process.env.HOSTLET_SUPERVISED = supervised;
-  });
-  process.env.HOSTLET_SUPERVISED = '1';
   const t = await approvalHost();
   ctx.after(() => t.close());
   const runtime = t.host.runtime;
@@ -2461,7 +2457,7 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   assert.equal(reloaded.isError, false);
   const [pluginState, coreState] = reloaded.text.split('\n');
   assert.deepEqual((JSON.parse(pluginState!) as { name: string; state: string }[]).map((one) => [one.name, one.state]), [[plugin.name, 'started']], 'what comes back is that plugin as it is now');
-  assert.match(coreState!, new RegExp(`^核心提交：运行中 ${t.host.home.codeCommit}\\+changes；磁盘 [^；]+；重启未排队(?:；磁盘核心改动尚未生效)?。$`));
+  assert.match(coreState!, new RegExp(`^核心提交：运行中 ${t.host.home.codeCommit}\\+changes；磁盘 [^；]+。$`));
   assert.deepEqual([reads, starts], [1, 2]);
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), []);
   const undo = runtime.get('entry').route('GET', '/api/keep-during-reload', () => ({ ok: true }));
@@ -2474,20 +2470,15 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   const shared = new DOMException('shared reload failure', 'AbortError');
   Object.freeze(shared);
   failure = shared;
-  const withoutQueue = await t.invoke('host.plugin_reload', args);
-  assert.equal(withoutQueue.isError, true);
-  assert.match(withoutQueue.text, /重启未排队/);
-  assert.equal((await t.post('/api/host/restart', { check: false })).status, 200);
-  const withQueue = await t.invoke('host.plugin_reload', args);
-  assert.equal(withQueue.isError, true);
-  assert.match(withQueue.text, /重启已排队（未生效）/);
-  assert.doesNotMatch(withQueue.text, /重启未排队/);
+  const failed = await t.invoke('host.plugin_reload', args);
+  assert.equal(failed.isError, true);
+  assert.match(failed.text, /核心提交：运行中 [^；]+；磁盘 [^；]+。$/);
   assert.equal(shared.message, 'shared reload failure');
   const httpFailure = await reload();
   assert.equal(httpFailure.status, 500);
   const httpText = (await httpFailure.json()).error as string;
   assert.match(httpText, /shared reload failure/);
-  assert.match(httpText, /重启已排队（未生效）/);
+  assert.match(httpText, /核心提交：运行中/);
   assert.doesNotMatch(httpText, /only a getter/);
   await assert.rejects(runtime.get('entry').invoke('host.plugin_reload', args), (error) => error === shared);
   const frozen = Object.freeze(new Error('frozen plain plugin failure'));
@@ -2502,7 +2493,7 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   assert.equal((await t.post('/api/plugins/reload-demo/switch', { action: 'disable' })).status, 200);
   assert.equal((await t.invoke('host.plugin_reload', args)).isError, true);
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), [plugin.name]);
-  assert.deepEqual([reads, starts], [9, 4]);
+  assert.deepEqual([reads, starts], [8, 4]);
   assert.deepEqual(t.pending(), []);
 });
 
@@ -2924,7 +2915,7 @@ test('the tree of topics is the same operations for the console and for members;
   const topicTools = listed.filter((one) => one.name.startsWith('topic_') && one.name !== 'topic_read');
   assert.deepEqual(topicTools.map((one) => [one.name, Object.keys(one.inputSchema.properties).join(' '), one.inputSchema.required.join(' ')]), [
     ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'title parentId refs topicRefs tags summary', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members defaultMember view', ''],
-    ['topic_about', 'id', ''], ['topic_summary', 'text', 'text'],
+    ['topic_about', 'id', ''], ['topic_summary', 'text expectedVersion', 'text'],
   ]);
   assert.equal(await topicTool('topic_tree'), `${initialTree}\n- 新主题（${top.id}）\n- a（${a.id}）\n  - b（${b.id}） #t`);
   assert.match(await topicTool('topic_create', { title: 'c', summary: '第一份摘要' }), /^已开主题「a › b › c」，编号 top_/);
@@ -2933,23 +2924,36 @@ test('the tree of topics is the same operations for the console and for members;
   assert.equal(firstSummaries.get(c.id), '第一份摘要', 'the first notification has the summary supplied by the member');
   assert.match(await topicTool('topic_create', {}), /要给新主题一个标题/);
   assert.match(await topicTool('topic_create', { title: 'top one', parentId: 'root' }), /^已开主题「top one」/);
-  assert.match(await topicTool('topic_about'), new RegExp(`^主题：「a › b」（编号 ${b.id}）`));
+  const bAboutText = await topicTool('topic_about');
+  assert.match(bAboutText, new RegExp(`^主题：「a › b」（编号 ${b.id}）`));
+  assert.match(bAboutText, new RegExp(`摘要版本：${t.topics.summaryVersion(b.id)}`));
   assert.match(await topicTool('topic_about', { id: a.id }), new RegExp(`^主题：「a」（编号 ${a.id}）`), 'any topic can be read');
-  assert.equal(await topicTool('topic_summary', { text: '做到一半' }), '摘要已更新。');
+  // b's empty summary was explicitly saved by owner above, so ann must pass expectedVersion; omitting returns 409 text with version.
+  const missingVer = await topicTool('topic_summary', { text: '做到一半' });
+  assert.match(missingVer, new RegExp(`expectedVersion.*${t.topics.summaryVersion(b.id)}`));
+  assert.equal(await topicTool('topic_summary', { text: '做到一半', expectedVersion: t.topics.summaryVersion(b.id) }), '摘要已更新。');
   assert.match(await topicTool('topic_summary', { text: '写到别处', id: a.id }), /不带 id/);
   assert.deepEqual([t.topics.summary(b.id), t.topics.summary(a.id)], ['做到一半', '']);
 
-  // Soft warning over 1500 chars still saves intact; hard limit rejects with 400 without modifying disk.
+  // Owner overwriting ann's summary without expectedVersion gets 409 with latest text and summaryVersion.
   const softText = '摘'.repeat(1501);
-  const softRes = await json('PUT', `/api/topics/${b.id}/summary`, { text: softText });
+  const conflictRes = await json('PUT', `/api/topics/${b.id}/summary`, { text: softText });
+  assert.equal(conflictRes.status, 409);
+  assert.equal(conflictRes.body.summary, '做到一半');
+  assert.equal(conflictRes.body.summaryVersion, t.topics.summaryVersion(b.id));
+  assert.equal(conflictRes.body.i18n?.key, 'host.err.summaryConflict');
+
+  // Soft warning over 1500 chars still saves intact when expectedVersion matches; hard limit rejects with 400 without modifying disk.
+  const softRes = await json('PUT', `/api/topics/${b.id}/summary`, { text: softText, expectedVersion: conflictRes.body.summaryVersion });
   assert.equal(softRes.status, 200);
   assert.equal(softRes.body.ok, true);
+  assert.equal(softRes.body.summaryVersion, t.topics.summaryVersion(b.id));
   assert.match(softRes.body.warning, /摘要过长.*1501.*1500/);
   assert.equal(t.topics.summary(b.id), softText);
-  assert.match(await topicTool('topic_summary', { text: softText }), /^摘要已更新。提示：摘要过长/);
+  assert.match(await topicTool('topic_summary', { text: softText, expectedVersion: softRes.body.summaryVersion }), /^摘要已更新。提示：摘要过长/);
 
   const hardText = '长'.repeat(3001);
-  const hardRes = await json('PUT', `/api/topics/${b.id}/summary`, { text: hardText });
+  const hardRes = await json('PUT', `/api/topics/${b.id}/summary`, { text: hardText, expectedVersion: t.topics.summaryVersion(b.id) });
   assert.equal(hardRes.status, 400);
   assert.match(hardRes.body.error, /摘要过长.*3001.*3000.*RFC/);
   assert.equal(hardRes.body.i18n?.key, 'host.err.summaryTooLong');
@@ -2958,11 +2962,11 @@ test('the tree of topics is the same operations for the console and for members;
 
   // Hard limit is configurable via topics.summaryMaxChars and trims surrounding whitespace before counting.
   t.config.set('settings', 'topics.summaryMaxChars', 1000);
-  assert.equal((await json('PUT', `/api/topics/${b.id}/summary`, { text: `  ${'稳'.repeat(1000)}  ` })).status, 200);
+  assert.equal((await json('PUT', `/api/topics/${b.id}/summary`, { text: `  ${'稳'.repeat(1000)}  `, expectedVersion: t.topics.summaryVersion(b.id) })).status, 200);
   assert.equal((await json('PUT', `/api/topics/${b.id}/summary`, { text: '稳'.repeat(1001) })).status, 400);
   assert.equal(t.topics.summary(b.id), '稳'.repeat(1000));
   t.config.set('settings', 'topics.summaryMaxChars', 3000);
-  assert.equal(await topicTool('topic_summary', { text: '做到一半' }), '摘要已更新。');
+  assert.equal(await topicTool('topic_summary', { text: '做到一半', expectedVersion: t.topics.summaryVersion(b.id) }), '摘要已更新。');
 
   // Changing and removing: its own topic and what is under it. Where a topic is put is not limited.
   assert.match(await topicTool('topic_update', { id: a.id, title: 'mine now' }), /「a」（top_\w+）超出你的直接操作范围/);
@@ -3041,14 +3045,16 @@ test('member JSON spells known ids as @ handles, including the owner, and keeps 
   const tool = await hostlet(t, topic.id, ann.id);
   const invoke = async (name: string) => JSON.parse((await tool('host_invoke', { name })).text);
   const get = async (path: string) => (await fetch(`${t.host.url}${path}`)).json();
-  const personTopic = await get(`/api/topics/${topic.id}`) as { members: string[]; defaultMember: string };
+  const personTopic = await get(`/api/topics/${topic.id}`) as { members: string[]; defaultMember: string; summaryVersion: string };
   assert.deepEqual([personTopic.members, personTopic.defaultMember], [[ann.id, 'owner', removed.id], ann.id]);
+  assert.equal(personTopic.summaryVersion, t.topics.summaryVersion(topic.id));
   const memberTopic = { ...personTopic, members: ['@ann', '@lang', removed.id], defaultMember: '@ann' };
   assert.deepEqual(await invoke('topics.get'), memberTopic);
 
   const status = await invoke('host.status');
   assert.equal(status.you.instance.memberId, '@ann');
-  assert.deepEqual(status.topic, memberTopic);
+  const { summaryVersion: _sv, ...memberTopicRow } = memberTopic;
+  assert.deepEqual(status.topic, memberTopicRow);
   assert.deepEqual(await get('/api/host/status'), { paths: status.paths, retention: status.retention });
   const instances = await get('/api/instances') as { memberId: string }[];
   assert.deepEqual(instances.map((one) => one.memberId), [ann.id]);

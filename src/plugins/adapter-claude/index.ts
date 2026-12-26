@@ -497,7 +497,7 @@ const CLAUDE_STATIC_OPTIONS: readonly ConfigField[] = [
 
 export const claudeAdapter: Adapter = {
   title: 'Claude Code',
-  memberTemplate: { name: 'Clay', color: { primary: '#C96A4B' }, options: { handoffAt: 0.85 } },
+  memberTemplate: { name: 'Claude', color: { primary: '#C96A4B' }, options: { handoffAt: 0.85 } },
   icon: '/clients/claude.svg',
   detect: () => detectCommand('claude', { firstLine, onPath }),
   command: 'claude',

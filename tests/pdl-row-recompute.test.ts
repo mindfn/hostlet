@@ -63,7 +63,6 @@ test('repeated controls patch a changed keyed item and keep its untouched siblin
     { type: 'tiles', from: '$.rows', act: 'noop' },
     { type: 'choices', from: '$.rows', variant: 'multi', act: 'noop' },
     { type: 'steps', from: '$.rows', variant: 'progress', act: 'noop' },
-    { type: 'threads', from: '$.sections' },
     { type: 'opts', from: [{ from: '$.rows', item: { title: '@label', act: 'noop' } }] },
   ];
   for (const block of blocks) {

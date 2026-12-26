@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cardText } from '../src/plugins/cards/index.ts';
+import { object } from 'hostlet/sdk';
 import type { Answered } from 'hostlet/sdk';
 import type { Card, Message, Sender } from '../src/core/types.ts';
 import { consumeCards, mention, pauseTurnInput, registerTestNotifier, runSessionMcp, testHost, until } from './helpers.ts';
@@ -92,6 +93,34 @@ test('an approval card of a plugin: more is added while it waits, it is answered
   assert.deepEqual([card(closed).state, cards.pending().length], ['closed', 0]);
   assert.match(closed.content, /^［审批卡 · 已撤回］再来一次\n1\. 一件事\n已撤回：不用了$/);
   refused(() => cards.answer(orphan.id, 'owner', { rev: 1, approved: true }), 409, /已经关了/);
+  await t.close();
+});
+
+test('an approval operation without a summary opens its exact JSON payload by default', async () => {
+  const t = await testHost(undefined, [{
+    name: 'no-summary',
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('no_summary', '没有摘要的测试操作'));
+      ctx.effect(entry.op({
+        name: 'no_summary.run', about: '没有 approval 摘要的测试操作',
+        input: object({ value: { type: 'string' } }, ['value']),
+        http: ['POST', '/api/no-summary/run'], agent: 'approve',
+        run({ value }) { return { value }; },
+      }));
+    },
+  }]);
+  const a = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'no-summary' });
+  const cards = t.host.runtime.get('cards');
+  const receipt = await t.host.runtime.get('entry').invoke('no_summary.run', { value: 'keep-visible' },
+    { member: a, topicId: topic.id, why: '核对参数' });
+  assert.match(String(receipt), /审批/);
+  const card = cards.get(cards.pending()[0]!.id)!.parts[0];
+  assert.ok(card?.type === 'card');
+  assert.deepEqual(card.items?.[0]?.code, {
+    label: '操作参数（JSON）', text: JSON.stringify({ value: 'keep-visible' }, null, 2), open: true,
+  });
   await t.close();
 });
 

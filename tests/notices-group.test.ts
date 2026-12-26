@@ -10,6 +10,37 @@ const annSender = { kind: 'member' as const, id: 'ann' };
 const bobSender = { kind: 'member' as const, id: 'bob' };
 const sysSender = { kind: 'system' as const, id: 'system' };
 
+test('host startup normalizes legacy string groups and writes the structured notices file back', async (ctx) => {
+  const home = testDirectory('legacy-notice-groups-');
+  mkdirSync(join(home, 'plugins', 'notices'), { recursive: true });
+  const noticesFile = join(home, 'plugins', 'notices', 'notices.json');
+  const groupActions = [{ label: '打开更新页', open: 'plugins/kimi' }];
+  writeFileSync(noticesFile, JSON.stringify([
+    {
+      id: 'ntc_legacy', key: 'client-update:kimi', group: 'client-update', groupActions,
+      from: sysSender, text: 'Kimi 有新版本', at: 1,
+    },
+    { id: 'ntc_custom', key: 'custom:one', group: 'custom-batch', from: sysSender, text: '自定义', at: 2 },
+  ], null, 2));
+
+  let t = await testHost(home);
+  ctx.after(() => t.close());
+  const notices = t.host.runtime.get('notices').list();
+  assert.deepEqual(notices[0]!.group, {
+    key: 'client-update', title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' }, actions: groupActions,
+  });
+  assert.equal(Object.hasOwn(notices[0]!, 'groupActions'), false);
+  assert.deepEqual(notices[1]!.group, { key: 'custom-batch', title: 'custom-batch' });
+
+  const persisted = JSON.parse(readFileSync(noticesFile, 'utf8')) as Record<string, unknown>[];
+  assert.deepEqual(persisted[0]!.group, notices[0]!.group);
+  assert.equal(Object.hasOwn(persisted[0]!, 'groupActions'), false);
+
+  await t.close(true);
+  t = await testHost(home);
+  assert.deepEqual(t.host.runtime.get('notices').list(), notices);
+});
+
 test('Notice.group persists across restart, supports atomic per-group clear with notice.dismissed, and composes cleanly with removeKey and mute', async (ctx) => {
   let t = await testHost();
   ctx.after(() => t.close());

@@ -648,7 +648,7 @@ const CODEX_STATIC_OPTIONS: readonly ConfigField[] = [
 
 export const codexAdapter: Adapter = {
   title: 'Codex',
-  memberTemplate: { name: 'Dex', color: { primary: '#123C34' }, options: { handoffAt: 0.85 } },
+  memberTemplate: { color: { primary: '#123C34' }, options: { handoffAt: 0.85 } },
   icon: '/clients/codex.svg',
   detect: () => detectCommand('codex', { firstLine, onPath }),
   command: COMMAND,

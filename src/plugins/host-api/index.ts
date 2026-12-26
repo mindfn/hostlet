@@ -25,6 +25,8 @@ const invokeInput = object({
 
 function approvalItem({ op, args, asked, note, inputs }: PreparedOp, caller: Caller, why?: string) {
   const summary = op.approval?.(args, asked, caller) ?? {};
+  const hasSummary = [summary.title, summary.target, summary.impact, summary.risk]
+    .some((value) => typeof value === 'string' && value.trim());
   const target = summary.target?.trim() || note;
   const impact = summary.impact?.trim();
   const risk = [summary.risk?.trim(), target !== note && note].filter(Boolean).join('\n');
@@ -34,7 +36,7 @@ function approvalItem({ op, args, asked, note, inputs }: PreparedOp, caller: Cal
   if (impact) fields.push({ label: '影响', value: impact });
   if (risk) fields.push({ label: '风险', value: risk, tone: 'warn' });
   const title = summary.title?.trim() || `执行 ${op.name}`;
-  const code = { label: '操作参数（JSON）', text: JSON.stringify(asked, null, 2) };
+  const code = { label: '操作参数（JSON）', text: JSON.stringify(asked, null, 2), ...(!op.approval || !hasSummary ? { open: true } : {}) };
   return { title, fields, code, ...(inputs && { inputs }) };
 }
 

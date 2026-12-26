@@ -1,28 +1,102 @@
 /* The core and its plugins reach each other only through declared services, events and operations: nothing asks a
    plugin by name, and an optional plugin (recovery) is depended on by no one. */
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { globSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import type { InstanceContext, Plugin, TurnInput } from 'hostlet/sdk';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { testDirectory, testHost, until } from './helpers.ts';
 import { writeJson } from '../src/core/util.ts';
 
-const src = fileURLToPath(new URL('../src/', import.meta.url));
+const root = fileURLToPath(new URL('../', import.meta.url));
+const src = join(root, 'src');
 const sources = (dir: string): { path: string; text: string }[] => readdirSync(join(src, dir), { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
   .map((entry) => { const path = join(entry.parentPath, entry.name); return { path, text: readFileSync(path, 'utf8') }; });
 
-test('the core names no plugin service or plugin event, and nothing outside recovery depends on it', () => {
+/** Every service the core provides, and so may name. */
+const CORE_SERVICES = ['a2a', 'config', 'entry', 'i18n', 'instances', 'members', 'messages', 'notices', 'push', 'store', 'topics'];
+/** Declared by the runtime for itself: it measures with whatever plugin fills them. */
+const RUNTIME_SERVICES = ['measurements', 'spans'];
+/** The one plugin service the core still names, once in each of these files. Nothing may be added. */
+const CONSOLE_USES = ['core/members.ts', 'core/messages.ts', 'core/plugins/external.ts', 'core/topics.ts'];
+/** The size of `src/core` when these gates were set. Growing past it is worth a look, not a failure. */
+const CORE_LINES = 20_205;
+
+interface Call { method: string; name?: string; on: string; at: string }
+/** Calls of `receiver.method(name, …)` for these methods, with the name when it is written out. */
+function calls({ path, text }: { path: string; text: string }, methods: readonly string[]): Call[] {
+  const code = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const file = relative(src, path).replaceAll(sep, '/');
+  const found: Call[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && methods.includes(node.expression.name.text)) {
+      const [first] = node.arguments;
+      found.push({
+        method: node.expression.name.text, on: node.expression.expression.getText(code).replace(/[!?\s]/g, ''),
+        ...(first && ts.isStringLiteralLike(first) ? { name: first.text } : {}),
+        at: `${file}:${code.getLineAndCharacterOfPosition(node.expression.name.getStart(code)).line + 1}`,
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(code);
+  return found;
+}
+const onRuntime = ({ on }: Call) => /(^|\.)(ctx|runtime)$/.test(on);
+const shown = ({ on, method, name, at }: Call) => `${at} ${on}.${method}(${name === undefined ? '…' : `'${name}'`})`;
+
+test('the core names no plugin service or plugin event, and nothing outside recovery depends on it', (t) => {
   const core = [...sources('core'), ...sources('runtime')];
+  const provided = (dirs: string[]) => new Set(dirs.flatMap(sources).flatMap((file) => calls(file, ['provide'])).flatMap(({ name }) => name ?? []));
+  assert.deepEqual([...provided(['core'])].sort(), CORE_SERVICES);
+
+  const plugins = provided(['plugins']);
+  const allowed = ({ name, at }: Call) => at.startsWith('runtime/')
+    ? name === undefined || [...CORE_SERVICES, ...RUNTIME_SERVICES].includes(name)
+    : name !== undefined && CORE_SERVICES.includes(name);
+  const uses = core.flatMap((file) => calls(file, ['get', 'when', 'has']))
+    .filter((call) => (onRuntime(call) || plugins.has(call.name ?? '')) && !allowed(call));
+  const consoleUses = uses.filter(({ name }) => name === 'console');
+  assert.deepEqual(uses.filter((one) => !consoleUses.includes(one)).map(shown), []);
+  assert.deepEqual(consoleUses.map(({ at }) => at.split(':')[0]).sort(), CONSOLE_USES);
+
+  const declared = new Set(core.flatMap(({ text }) => [...text.matchAll(/interface Events \{([\s\S]*?)\n {0,2}\}/g)]
+    .flatMap(([, body]) => [...body!.matchAll(/^ *'([\w.]+)'/gm)].map(([, name]) => name!))));
+  const emitted = new Set(core.flatMap((file) => calls(file, ['emit'])).filter(onRuntime).flatMap(({ name }) => name ?? []));
+  assert.deepEqual(core.flatMap((file) => calls(file, ['on', '_listen'])).filter(onRuntime)
+    .filter(({ name }) => name !== undefined && !declared.has(name) && !emitted.has(name)).map(shown), [], 'the core listens to what it declares or emits itself');
   for (const pattern of [/when\('recovery'\)/, /'recovery\.gaveUp'/, /'turnBlocks'/, /'card\.answered'/, /'skills\.changed'/, /'mcp\.changed'/]) {
     assert.deepEqual(core.filter(({ text }) => pattern.test(text)).map(({ path }) => path), [], String(pattern));
   }
-  const elsewhere = sources('.').filter(({ path }) => !path.includes('/plugins/recovery/'));
+  const elsewhere = sources('.').filter(({ path }) => !path.includes(join(sep, 'plugins', 'recovery', sep)));
   assert.deepEqual(elsewhere.filter(({ text }) => /(?:when|get)\('recovery'\)|'recovery\.gaveUp'|'recovery\.changed', \(\)/.test(text))
     .map(({ path }) => path), []);
+
+  const lines = sources('core').reduce((sum, { text }) => sum + text.split('\n').length - 1, 0);
+  t.diagnostic(`src/core: ${lines} lines${lines > CORE_LINES * 1.05 ? `, more than 5% over ${CORE_LINES}: does the new part belong to a plugin?` : ''}`);
+});
+
+test('the console component library draws no page of its own: no app data, no host route, and an owner for every action', () => {
+  const files = (patterns: string[]) => globSync(patterns, { cwd: root }).map((path) => {
+    const text = readFileSync(join(root, path), 'utf8');
+    return { path: path.replaceAll(sep, '/'), text: path.endsWith('.css') ? text.replace(/\/\*[\s\S]*?\*\//g, '')
+      : ts.transpile(text, { removeComments: true, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }) };
+  });
+  const library = files(['console/pdl/library/**/*.{js,css}']);
+  for (const pattern of [/\bHL\b|\bHL_[A-Z]/, /\/api\//, /cafe|cbauth|callback-auth|hub-icons/i]) {
+    assert.deepEqual(library.filter(({ text }) => pattern.test(text)).map(({ path }) => path), [], String(pattern));
+  }
+  const handlers = files(['console/{app,pdl}/**/*.js', 'src/plugins/*/console/**/*.{js,mjs}']).map(({ text }) => text).join('\n');
+  const handled = (act: string) => new RegExp(`\\bA\\.${act} = |\\b${act}: (async )?function`).test(handlers);
+  /** Drawn by the component catalog's samples only. */
+  const samples = ['noop', 'catalogDialog'];
+  const drawn = library.flatMap(({ path, text }) => [...text.matchAll(/(?:\bact: '|data-act=")([A-Za-z]\w*)['"]/g)].map(([, act]) => ({ act: act!, path })));
+  assert.ok(drawn.length > 100, 'the library still writes its actions this way');
+  assert.deepEqual([...new Set(drawn.filter(({ act }) => !samples.includes(act) && !handled(act)).map(({ act, path }) => `${path}: ${act}`))], []);
 });
 
 function held(calls: { input: TurnInput; emit: InstanceContext['emit'] }[]): Plugin {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
-import { topicText } from 'hostlet/sdk';
+import { topicText } from '../src/sdk/topic-text.ts';
 import type { TopicAbout } from '../src/core/topics.ts';
 import { mention, runTurnInit, testHost, until } from './helpers.ts';
 
@@ -715,5 +715,120 @@ test('untitled topics keep autoTitle through first-message naming, prompt topic-
   again.topics.update(enTopic.id, { title: 'Proper English Title' });
   assert.equal(again.topics.get(enTopic.id)?.autoTitle, undefined);
   assert.equal('autoTitle' in JSON.parse(readFileSync(join(enTopic.dir, 'topic.json'), 'utf8')), false);
+  await again.close();
+});
+
+test('summaryVersion optimistic lock tracks last author, rejects stale or cross-author writes with 409, and survives disk edits and restarts', async () => {
+  const t = await testHost();
+  const alice = t.members.save({ name: 'Alice', handle: 'alice', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  const topic = t.topics.create({ title: '并发摘要测试' });
+
+  // GET /api/topics/:id and /about expose the same dynamically computed summaryVersion.
+  const getTopic = async (id: string) => (await (await fetch(`${t.host.url}/api/topics/${id}`)).json()) as { summaryVersion: string };
+  const getAbout = async (id: string) => (await (await fetch(`${t.host.url}/api/topics/${id}/about`)).json()) as TopicAbout;
+  const putSummary = async (id: string, body: Record<string, unknown>) => {
+    const res = await fetch(`${t.host.url}/api/topics/${id}/summary`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+
+  const vEmpty = (await getTopic(topic.id)).summaryVersion;
+  assert.match(vEmpty, /^[0-9a-f]{16}$/);
+  assert.equal((await getAbout(topic.id)).summaryVersion, vEmpty);
+  assert.match(topicText(t.topics.describe(topic.id)), new RegExp(`^摘要版本：${vEmpty}$`, 'm'));
+
+  // First write into an unwritten empty summary succeeds without expectedVersion; same author can keep writing without friction.
+  const v1 = t.topics.setSummary(topic.id, 'Alice 第一版', alice.id);
+  assert.notEqual(v1, vEmpty);
+  assert.equal((await getTopic(topic.id)).summaryVersion, v1);
+  const v2 = t.topics.setSummary(topic.id, 'Alice 第二版', alice.id);
+  assert.notEqual(v2, v1);
+
+  // Even the same author is rejected when passing a stale expectedVersion explicitly.
+  await assert.rejects(
+    () => entry.invoke('topics.summary_set', { text: 'Alice 旧基线', expectedVersion: v1 }, { member: alice, topicId: topic.id }),
+    (err: any) => err.status === 409 && err.data?.summary === 'Alice 第二版' && err.data?.summaryVersion === v2 && err.message.includes(v2) && err.message.includes('Alice 第二版'),
+  );
+
+  // Another member (Bob) without expectedVersion or with a stale version gets 409 with latest text and summaryVersion.
+  await assert.rejects(
+    () => entry.invoke('topics.summary_set', { text: 'Bob 未带版本' }, { member: bob, topicId: topic.id }),
+    (err: any) => err.status === 409 && err.data?.summary === 'Alice 第二版' && err.data?.summaryVersion === v2 && err.message.includes(v2) && err.message.includes('Alice 第二版'),
+  );
+  await assert.rejects(
+    () => entry.invoke('topics.summary_set', { text: 'Bob 带旧版本', expectedVersion: v1 }, { member: bob, topicId: topic.id }),
+    (err: any) => err.status === 409 && err.data?.summary === 'Alice 第二版' && err.data?.summaryVersion === v2,
+  );
+
+  // Bob succeeds with the matching expectedVersion, becomes last author, and can follow up without expectedVersion.
+  const bobSaved = await entry.invoke('topics.summary_set', { text: 'Alice 第二版 + Bob 补充', expectedVersion: v2 }, { member: bob, topicId: topic.id }) as { ok: true; summaryVersion: string };
+  assert.equal(bobSaved.ok, true);
+  assert.equal(bobSaved.summaryVersion, t.topics.summaryVersion(topic.id));
+  const bobFollowUp = await entry.invoke('topics.summary_set', { text: 'Bob 续写' }, { member: bob, topicId: topic.id }) as { ok: true; summaryVersion: string };
+  assert.equal(t.topics.summary(topic.id), 'Bob 续写');
+
+  // External disk edit changes summaryVersion dynamically and invalidates Bob's implicit self-write ownership.
+  writeFileSync(join(topic.dir, 'summary.md'), '磁盘外部手改\r\n第二行\r\n');
+  const vDisk = (await getTopic(topic.id)).summaryVersion;
+  assert.notEqual(vDisk, bobFollowUp.summaryVersion);
+  assert.equal((await getAbout(topic.id)).summaryVersion, vDisk);
+  await assert.rejects(
+    () => entry.invoke('topics.summary_set', { text: 'Bob 覆盖外部编辑' }, { member: bob, topicId: topic.id }),
+    (err: any) => err.status === 409 && err.data?.summary === '磁盘外部手改\n第二行' && err.data?.summaryVersion === vDisk,
+  );
+  const afterDisk = await entry.invoke('topics.summary_set', { text: 'Bob 合并外部编辑', expectedVersion: vDisk }, { member: bob, topicId: topic.id }) as { ok: true; summaryVersion: string };
+
+  // Owner creating a topic with an initial non-empty summary records owner as last author.
+  const seeded = t.topics.create({ title: '带初始摘要', summary: '机主写的初始摘要' });
+  const seededV = t.topics.summaryVersion(seeded.id);
+  await assert.rejects(
+    () => entry.invoke('topics.summary_set', { text: 'Alice 盲写' }, { member: alice, topicId: seeded.id }),
+    (err: any) => err.status === 409 && err.data?.summary === '机主写的初始摘要' && err.data?.summaryVersion === seededV,
+  );
+  // Owner can self-update seeded summary without expectedVersion, but HTTP conflict returns structured 409 payload.
+  const badOwnerPut = await putSummary(seeded.id, { text: '机主旧版本', expectedVersion: '0000000000000000' });
+  assert.equal(badOwnerPut.status, 409);
+  assert.equal(badOwnerPut.body.summary, '机主写的初始摘要');
+  assert.equal(badOwnerPut.body.summaryVersion, seededV);
+  assert.equal((badOwnerPut.body.i18n as { key?: string } | undefined)?.key, 'host.err.summaryConflict');
+
+  // Legacy topic with non-empty summary.md and no summaryAuthor in topic.json requires expectedVersion on first write.
+  const legacy = t.topics.create({ title: '存量老主题' });
+  writeFileSync(join(legacy.dir, 'summary.md'), '存量摘要\n');
+  const legacyDisk = JSON.parse(readFileSync(join(legacy.dir, 'topic.json'), 'utf8'));
+  delete legacyDisk.summaryAuthor;
+  writeFileSync(join(legacy.dir, 'topic.json'), `${JSON.stringify(legacyDisk, null, 2)}\n`);
+
+  // Restart host: summaryAuthor survives restart so Bob still self-writes freely while Alice and legacy writes require expectedVersion.
+  await t.close(true);
+  const again = await testHost(t.home);
+  const againEntry = again.host.runtime.get('entry');
+  const aliceAgain = again.members.get(alice.id)!;
+  const bobAgain = again.members.get(bob.id)!;
+
+  await assert.rejects(
+    () => againEntry.invoke('topics.summary_set', { text: 'Alice 重启后盲写' }, { member: aliceAgain, topicId: topic.id }),
+    (err: any) => err.status === 409 && err.data?.summaryVersion === afterDisk.summaryVersion,
+  );
+  const bobAfterRestart = await againEntry.invoke('topics.summary_set', { text: 'Bob 重启后自写' }, { member: bobAgain, topicId: topic.id }) as { ok: true; summaryVersion: string };
+  assert.equal(again.topics.summary(topic.id), 'Bob 重启后自写');
+  assert.equal(again.topics.summaryVersion(topic.id), bobAfterRestart.summaryVersion);
+
+  const legacyV = again.topics.summaryVersion(legacy.id);
+  const legacyRes = await fetch(`${again.host.url}/api/topics/${legacy.id}/summary`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '直接覆写存量' }),
+  });
+  assert.equal(legacyRes.status, 409);
+  const legacyBody = await legacyRes.json() as { summary: string; summaryVersion: string };
+  assert.deepEqual([legacyBody.summary, legacyBody.summaryVersion], ['存量摘要', legacyV]);
+  const legacyOk = await fetch(`${again.host.url}/api/topics/${legacy.id}/summary`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '带版本更新存量', expectedVersion: legacyV }),
+  });
+  assert.equal(legacyOk.status, 200);
   await again.close();
 });

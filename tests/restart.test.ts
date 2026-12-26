@@ -66,7 +66,7 @@ test('restart: queue and hot-reload receipts show running and disk core commits'
   t.host.home.codeCommit = boot;
   const reloaded = await memberOp(t, topic.id, ann, 'host.plugin_reload', { name: 'adapter-echo' });
   assert.equal(reloaded.isError === true, false, reloaded.content[0]?.text);
-  assert.match(reloaded.content[0]!.text, /核心提交：运行中 [^；]+；磁盘 [^；]+；重启已排队（未生效）。/);
+  assert.match(reloaded.content[0]!.text, /核心提交：运行中 [^；]+；磁盘 [^；]+。$/);
   assert.equal((await call('DELETE')).status, 200);
   await t.close();
 });
@@ -578,7 +578,6 @@ test('restart: loading the plugin again keeps every asker, the deadline and the 
   writePluginSettings(t.home, 'ops', { autoRestartMinutes: 5 });
   const reloaded = await memberOp(t, one.id, ann, 'host.plugin_reload', { name: 'ops' });
   assert.equal(reloaded.isError === true, false, reloaded.content[0]?.text);
-  assert.match(reloaded.content[0]!.text, /重启已排队（未生效）/);
   const after = (await call('GET')).body.waiting;
   assert.deepEqual(after.askers, before.askers);
   assert.equal(after.next, before.next, 'the deadline set by the first request stands');

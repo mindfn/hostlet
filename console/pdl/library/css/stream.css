@@ -174,11 +174,7 @@
 /* 折叠开关（唯一一个）：无杆尖角，悬停 / 聚焦变强调色；bottom 紧贴在渐隐行下面居中，middle 在右侧（见下）；排队“还有 N 条”也是它 */
 .fold-tg { display: flex; align-items: center; justify-content: center; gap: var(--sp-xs); min-width: var(--ctl-s); height: var(--ic-m); padding: 0 var(--sp-xs); border: 0; background: none; color: var(--fg-faint); font-size: var(--fs-s); cursor: pointer; border-radius: var(--r-s); }
 .fold-tg:hover, .fold-tg:focus-visible { color: var(--accent-fg); }
-[data-fold="bottom"] > .fold-tg, .qbox .fold-tg, .gsec-b > .fold-tg { margin: var(--sp-hair) auto 0; }
-/* 分组列表的一段（gsection）：表头和行一起滚动（组标签从不吸顶） */
-.gsec-b { --row-indent: var(--indent-child); }   /* 父子分组：父标题和子项同一左边；子项只有内容块（标题 + 副行）缩进一个段首距离，右侧的时间、徽标照旧贴右边；嵌套的分组逐层累加 */
-.gsec-b .gsec-b { --row-indent: calc(var(--indent-child) * 2); }
-.gsec > .gsec-h > * { margin-top: 0; padding-top: var(--sp-s); }
+[data-fold="bottom"] > .fold-tg, .qbox .fold-tg { margin: var(--sp-hair) auto 0; }
 /* 对话卡片模板（提议 / 审批、提问、简报）的外框；回执是一行，不用卡片 */
 .vw-card { display: flex; flex-direction: column; gap: var(--sp-s); padding: var(--sp-m) var(--sp-l); border-radius: var(--r-l); background: var(--bg-group); max-width: min(var(--g-w), 100%); }
 .vw-card-t { display: flex; align-items: center; gap: var(--sp-xs); flex-wrap: wrap; }
@@ -221,10 +217,6 @@ button.msg-via:hover > .msg-via-pill { background: var(--bg-hover); }
 /* 执行圈画在头像外面（最大放到 1.5 倍）：直接装着它的容器为了省略文字而裁剪时（组件库里省略号的容器一律 overflow: clip），给圈留出裁剪余量 */
 :is(:has(> .avatar.run), :has(> * > .avatar.run)):not(html, body, .scroll, .scroll-x, .float-body) { overflow-clip-margin: var(--sp-s); }
 .scroll-x:has(.avatar.run) { margin-inline: calc(-1 * var(--sp-s)); padding-inline: var(--sp-s); }   /* 横向滚动条里有执行圈：两边留出圈的地方（内边距 + 等量负外边距，内容不挪） */   /* 这个属性不认 calc()：一格间距（8px）≥ 小 / 中头像的圈最大外扩 */
-/* 回调授权健康点：挂在头像右上角（名单类位置才有），黄 = 有失败，红 = 失败很多 */
-.av-wrap { position: relative; display: inline-flex; flex: none; }
-.av-health { position: absolute; top: calc(-1 * var(--sp-hair)); right: calc(-1 * var(--sp-hair)); width: var(--sp-s); height: var(--sp-s); border: 0; border-radius: 50%; padding: 0; background: var(--warn); box-shadow: 0 0 0 2px var(--surf-anchor); cursor: pointer; flex: none; }
-.av-health[data-health="broken"] { background: var(--danger); }
 /* 执行中的圈：按成员这一回合的状态（data-status，CatStatusType）查一张表——颜色和预设（预设自己定幅度和一个周期里脉冲几次）；所有位置的同一只猫一样
    | 状态                | 颜色     | 预设（次/周期） | 幅度 |
    | spawning / pending  | 成员色   | spawning 1      | 轻   |
@@ -269,8 +261,6 @@ button.msg-via:hover > .msg-via-pill { background: var(--bg-hover); }
 /* 打字时让位：typing-scope 里正在输入时，标了 hideWhileTyping 的元素淡出、不可点；停下后淡回 */
 [data-htype] { transition: opacity var(--dur-med) ease, visibility 0s linear 0s; }
 .typing-scope[data-typing] [data-htype] { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--dur-med) ease, visibility 0s linear var(--dur-med); }
-/* 分组段：收起只露需要注意的那几行；多出的几行在 data-more 时才露（开关只改段上的属性） */
-.gsec[data-collapsed] > .gsec-b > .gsec-rows, .gsec:not([data-collapsed]) > .gsec-b > .gsec-peek, .gsec:not([data-more]) .gsec-x { display: none; }
 /* 中间折叠展开时，尾巴藏起来（结构一直在，开关只改 data-open） */
 [data-fold="middle"][data-open="true"] > .fold-tail { display: none; }
 /* 过程记录：一直画着，收起时藏；开关的箭头展开时转 90°（开关只改属性，不重画消息） */

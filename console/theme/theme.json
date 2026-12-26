@@ -33,8 +33,6 @@
     "select": "选择",
     "status": {
      "connected": "已连接",
-     "draft": "草稿",
-     "error": "出错",
      "notInstalled": "未安装"
     },
     "undo": "撤销",
@@ -100,14 +98,12 @@
     "paneResizeBetween": "调整{0}与{1}分栏宽度",
     "paneResizeTip": "拖动调整栏宽，双击或按 Home 恢复默认",
     "alreadyOpen": "（已打开）",
-    "byBody": "内容 · {0}",
-    "byName": "文件名 · {0}",
     "chooseSplit": "选择并排的标签",
     "closeNamed": "关闭 {0}",
-    "launcher": "打开工具或文件",
-    "launcherSearch": "搜索文件和工具…",
+    "launcher": "打开工具",
+    "launcherSearch": "搜索工具…",
     "newActivity": "有新动态",
-    "noResults": "没有找到「{0}」相关的文件或工具。",
+    "noResults": "没有找到「{0}」相关的工具。",
     "openInWorkbench": "在工作台里打开{0}",
     "openTabs": "打开的内容",
     "panelDivider": "右侧面板分隔条",
@@ -122,7 +118,6 @@
     "unpinRailNamed": "从窄栏取下 {0}",
     "unpinTab": "取消固定",
     "unpinTabNamed": "取消固定 {0}",
-    "viewAll": "查看全部 {0} 条",
     "workbench": "工作台",
     "embeddedBy": "插件「{0}」",
     "loadError": "暂时读不到。",
@@ -169,10 +164,6 @@
      "resize": "拖动调整宽度",
      "resizeHint": "悬停方块的右边缘：出现手柄，拖动调整宽度；编辑布局时手柄隐藏，边缘用来移动区域"
     }
-   },
-   "cbauth": {
-    "healthTip": "回调授权：近 24 小时失败 {0} 次",
-    "topTools": "常用工具"
    },
    "chatNav": {
     "label": "消息导航",
@@ -523,35 +514,6 @@
     "resetLayout": "恢复默认布局",
     "resetOff": "当前已经是默认布局",
     "viewPdl": "查看页面描述"
-   },
-   "threadRow": {
-    "empty": {
-     "pinned": "还没有置顶的对话。",
-     "favorites": "还没有收藏的对话。",
-     "project": "30 天内没有对话。"
-    },
-    "fixed": "固定",
-    "mention": "{0}",
-    "meta": {
-     "hub": "Hub",
-     "replied": "{0} 回复了",
-     "run": "{0} 执行中 · {1} 分",
-     "running": "{0} 已回复"
-    },
-    "more": "更多操作：{0}",
-    "name": "对话名",
-    "otherProjects": "其他项目",
-    "pending": "{0} 件待你决定",
-    "pinned": "已置顶",
-    "section": {
-     "pinned": "置顶",
-     "recent": "最近",
-     "system": "系统",
-     "favorites": "收藏"
-    },
-    "starred": "已收藏",
-    "unassigned": "未分类",
-    "unread": "{0} 条未读"
    },
    "timelinePlayer": {
     "note": {
@@ -1332,6 +1294,10 @@
      "summaryEmpty": "还没有摘要。用途明确后，可以在这里写下要做什么、期望交付什么。",
      "summaryLabel": "内容",
      "summaryHelp": "当前状态的快照（整份替换，非追加）：只写用途、入口、稳定规则和当前卡点；不写进行中事项、待办安排或逐条进展，建议不超过 10 行或 1500 字。",
+     "summaryConflict": "摘要在你编辑期间已被更新。你的草稿仍保留在输入框中，可先对照下方最新内容合并后覆盖保存，或加载最新版本重新编辑。",
+     "summaryReload": "加载最新",
+     "summaryOverwrite": "覆盖保存",
+     "summaryLatest": "当前最新摘要",
      "edit": "编辑",
      "parent": "父主题",
      "dirs": "工作目录",
@@ -1498,6 +1464,8 @@
      "uninstallText": "卸载会删除插件及其配置。",
      "uninstallPurge": "同时清除已保存的密钥",
      "overrideBuiltin": "本地覆盖了内置版本",
+     "bundledUpdate": "随包版本更新，可一键切回",
+     "overrideFallback": "本地覆盖版不可用，暂用随包版（{0}）",
      "restoreBuiltin": "切回随包版",
      "restoreBuiltinTitle": "将「{0}」切回随包版？",
      "restoreBuiltinText": "移除覆盖代码并加载随包版本，保留配置、密钥和主题。",
@@ -1551,8 +1519,6 @@
     "select": "Select",
     "status": {
      "connected": "Connected",
-     "draft": "Draft",
-     "error": "Error",
      "notInstalled": "Not installed"
     },
     "undo": "Undo",
@@ -1618,14 +1584,12 @@
     "paneResizeBetween": "Resize divider between {0} and {1}",
     "paneResizeTip": "Drag to resize, double-click or press Home to reset",
     "alreadyOpen": " (Open)",
-    "byBody": "Content · {0}",
-    "byName": "File name · {0}",
     "chooseSplit": "Choose a tab to split beside",
     "closeNamed": "Close {0}",
-    "launcher": "Open tool or file",
-    "launcherSearch": "Search files and tools…",
+    "launcher": "Open tool",
+    "launcherSearch": "Search tools…",
     "newActivity": "New activity",
-    "noResults": "No files or tools matching \"{0}\".",
+    "noResults": "No tools matching \"{0}\".",
     "openInWorkbench": "Open {0} in workbench",
     "openTabs": "Open tabs",
     "panelDivider": "Workbench divider",
@@ -1640,7 +1604,6 @@
     "unpinRailNamed": "Unpin {0} from rail",
     "unpinTab": "Unpin",
     "unpinTabNamed": "Unpin {0}",
-    "viewAll": "View all {0}",
     "workbench": "Workbench",
     "embeddedBy": "Plugin \"{0}\"",
     "loadError": "Temporarily unavailable.",
@@ -1687,10 +1650,6 @@
      "resize": "Drag to resize width",
      "resizeHint": "Hover the right edge to resize; in layout edit mode, drag edges to move regions"
     }
-   },
-   "cbauth": {
-    "healthTip": "Callback auth: {0} failure(s) in the last 24h",
-    "topTools": "Top tools"
    },
    "chatNav": {
     "label": "Message timeline",
@@ -2041,35 +2000,6 @@
     "resetLayout": "Restore default layout",
     "resetOff": "Already using default layout",
     "viewPdl": "View page description"
-   },
-   "threadRow": {
-    "empty": {
-     "pinned": "No pinned topics yet.",
-     "favorites": "No starred topics yet.",
-     "project": "No topics in the last 30 days."
-    },
-    "fixed": "Fixed",
-    "mention": "{0}",
-    "meta": {
-     "hub": "Hub",
-     "replied": "{0} replied",
-     "run": "{0} running · {1}m",
-     "running": "{0} replied"
-    },
-    "more": "More actions: {0}",
-    "name": "Topic name",
-    "otherProjects": "Other projects",
-    "pending": "{0} waiting for you",
-    "pinned": "Pinned",
-    "section": {
-     "pinned": "Pinned",
-     "recent": "Recent",
-     "system": "System",
-     "favorites": "Starred"
-    },
-    "starred": "Starred",
-    "unassigned": "Uncategorized",
-    "unread": "{0} unread"
    },
    "timelinePlayer": {
     "note": {
@@ -2850,6 +2780,10 @@
      "summaryEmpty": "No summary yet. Once the purpose is clear, describe the goal and expected deliverables here.",
      "summaryLabel": "Content",
      "summaryHelp": "A current-state snapshot (replaces the whole summary): state the goal, entry links, stable rules, and active blockers. Omit ongoing tasks, next steps, and progress logs; aim for ≤10 lines or 1,500 chars.",
+     "summaryConflict": "The summary was updated while you were editing. Your draft is still in the box—merge from the latest summary below and overwrite, or load the latest version.",
+     "summaryReload": "Load latest",
+     "summaryOverwrite": "Overwrite",
+     "summaryLatest": "Latest summary",
      "edit": "Edit",
      "parent": "Parent topic",
      "dirs": "Working directories",
@@ -3016,6 +2950,8 @@
      "uninstallText": "This will remove the plugin and its configuration.",
      "uninstallPurge": "Also delete saved secrets",
      "overrideBuiltin": "Local override of bundled version",
+     "bundledUpdate": "Bundled version updated; switch back with one click",
+     "overrideFallback": "Local override unavailable; using bundled version ({0})",
      "restoreBuiltin": "Switch to bundled version",
      "restoreBuiltinTitle": "Switch \"{0}\" to the bundled version?",
      "restoreBuiltinText": "Remove the override and load the bundled version. Settings, secrets, and topics are kept.",
@@ -6077,10 +6013,60 @@
         "primary": true,
         "act": "hlOverviewSaveSummary",
         "busy": "$.summarySaving",
-        "when": "$.editingSummary"
+        "when": [
+         "$.editingSummary",
+         "!$.summaryConflict"
+        ]
        }
       ],
       "blocks": [
+       {
+        "type": "notice",
+        "tone": "warn",
+        "text": "t:hl.overview.summaryConflict",
+        "when": [
+         "$.editingSummary",
+         "$.summaryConflict"
+        ],
+        "action": [
+         {
+          "type": "button",
+          "sm": true,
+          "label": "t:hl.overview.summaryReload",
+          "act": "hlOverviewReloadSummary"
+         },
+         {
+          "type": "button",
+          "sm": true,
+          "primary": true,
+          "label": "t:hl.overview.summaryOverwrite",
+          "act": "hlOverviewOverwriteSummary",
+          "busy": "$.summarySaving"
+         }
+        ]
+       },
+       {
+        "type": "disclosure",
+        "key": "hl-ov-summary-latest",
+        "open": true,
+        "title": "t:hl.overview.summaryLatest",
+        "when": [
+         "$.editingSummary",
+         "$.summaryConflict"
+        ],
+        "blocks": [
+         {
+          "type": "markdown",
+          "text": "$.summaryConflictText",
+          "when": "$.summaryConflictText"
+         },
+         {
+          "type": "empty",
+          "text": "$.summaryConflictEmpty",
+          "when": "$.summaryConflictEmpty"
+         }
+        ]
+       },
        {
         "type": "input",
         "id": "hl-ov-summary",

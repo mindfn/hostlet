@@ -42,7 +42,6 @@ rtBind('panel', {
   },
   content: function (f, a) { return hlResourceProvider()?.panelContent?.(f, a) || f; },
   chromeVM: function () { return { width: S.ws.width, launcherOpen: S.ws.pop === 'launcher', wide: !!S.panelWide }; },
-  files: function () { return []; },
   before: hlWsWidth,
   afterSwitch: hlViewChanged
 });

@@ -12,7 +12,7 @@
    浮层只引用触发元素的名字：position-anchor: var(--u-anchor)（弹窗写在外壳上，提示写在自己身上），放不下时 position-try-fallbacks 翻到另一边。
    不存坐标、不在滚动 / 改尺寸 / 重画时用 JS 重算位置。重画后这个名字一个元素都找不到了就调 gone（浮层收起），不会摆在旧坐标上。
    浮层一律 position-visibility: always：触发元素常常是悬停才露出的按钮（visibility: hidden），默认的 anchors-visible 会把浮层一起藏掉。 */
-const ANCHOR_KEYS = ['data-spot', 'id', 'data-c', 'data-entry', 'data-act', 'data-hover', 'data-who', 'data-menu', 'data-k', 'data-for', 'data-pop', 'data-v', 'data-id', 'data-i', 'data-page', 'data-mid', 'data-tid'];
+const ANCHOR_KEYS = ['data-spot', 'id', 'data-c', 'data-entry', 'data-act', 'data-hover', 'data-who', 'data-menu', 'data-k', 'data-for', 'data-pop', 'data-v', 'data-id', 'data-i', 'data-page', 'data-mid'];
 const ANCHOR_SEL = '[data-act], [data-hover], [data-tip], [data-spot], [data-entry], [data-okey], [data-view], [data-island], [data-k], [data-id], [data-mid], [id], [data-c]';
 function anchorSig(el) {   /* 没有 data-* 身份时用第一个类名 */
   const ks = ANCHOR_KEYS.filter(function (k) { return el.hasAttribute(k); });

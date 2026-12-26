@@ -196,7 +196,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   function* recentContacts(topicId: string): Iterable<string> {
     yield* kernel.recentHostTurnMembers(topicId);
-    yield* messages.repliers(topicId);
   }
 
   /** Resolve a participant's mentions, reply and fallback in that order. An incoming connector cannot answer itself. */
@@ -232,11 +231,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
     let previous: string | undefined;
     for (const id of recentContacts(topic.id)) {
-      if (id === connector) continue;
-      if (available(id)) return { to: [id] };
-      if (!members.get(id)?.enabled) continue;
-      previous ??= id;
-    }
+        if (id === connector) continue;
+        if (available(id)) return { to: [id] };
+        if (!members.get(id)?.enabled) continue;
+        previous ??= id;
+      }
     const other = (id: string | undefined) => id === connector ? undefined : id;
     const topicDefault = topic.defaultMember && members.get(topic.defaultMember)?.enabled ? other(topic.defaultMember) : undefined;
     const configured = topicDefault || (previous ? undefined : other(reconcileGlobalDefault()));
@@ -1164,9 +1163,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   const startWatchers = () => {
     const rosters = new Map(topics.all().map((topic) => [topic.id, topic.members]));
+    const defaults = new Map(topics.all().map((topic) => [topic.id, topic.defaultMember ?? null]));
     ctx.on('topic.updated', ({ topic }) => {
       const previous = rosters.get(topic.id);
       rosters.set(topic.id, topic.members);
+      const hadDefault = defaults.has(topic.id);
+      const previousDefault = defaults.get(topic.id);
+      const nextDefault = topic.defaultMember ?? null;
+      defaults.set(topic.id, nextDefault);
+      // Persist a boundary only when a topic gets a non-empty default. Clearing it restores
+      // the previous conversation immediately. A newly-created topic is merely registered.
+      if (hadDefault && previousDefault !== nextDefault) kernel.setConversationBoundary(topic.id, !!nextDefault);
       const closed = topic.deletedAt !== null || topic.archivedAt !== null;
       if (!closed && previous === topic.members) return;
       const admits = admittedTo(topic);

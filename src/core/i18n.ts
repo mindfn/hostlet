@@ -120,6 +120,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         },
         plugins: {
           updateAvailable: '插件「{name}」有新版本：{installed} → {latest}',
+          bundledUpdate: '插件「{name}」随包版本更新，可一键切回',
           startFailed: '插件 {name} 启动失败：{error}',
         },
         groups: {
@@ -210,6 +211,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         sessionConflict: 'sessionId 与 withoutSession 不能同时使用',
         sessionEmpty: 'sessionId 不能为空',
         summaryTooLong: '摘要过长（{chars} 字，上限 {max} 字）：摘要是当前状态的快照，过程与历史进展请写进 RFC 或规划回执，精简后再保存。',
+        summaryConflict: '摘要已被更新（当前版本 {summaryVersion}），请先对照最新内容后再保存。',
       },
     },
     en: {
@@ -277,6 +279,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         },
         plugins: {
           updateAvailable: 'Plugin "{name}" has a new version: {installed} → {latest}',
+          bundledUpdate: 'Plugin "{name}" has an updated bundled version; switch back with one click',
           startFailed: 'Plugin {name} failed to start: {error}',
         },
         groups: {
@@ -367,6 +370,7 @@ export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
         sessionConflict: 'sessionId and withoutSession cannot be used together',
         sessionEmpty: 'sessionId cannot be empty',
         summaryTooLong: 'Summary is too long ({chars} chars; limit is {max}). Keep summaries as a short current-state snapshot and move detailed history into the RFC or plan receipts.',
+        summaryConflict: 'The summary was updated elsewhere (current version {summaryVersion}). Review the latest content before saving.',
       },
     },
   },

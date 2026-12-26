@@ -69,6 +69,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       reply_id TEXT NOT NULL, usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
       started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
     );
+    CREATE TABLE IF NOT EXISTS a2a_route_boundaries (
+      topic_id TEXT PRIMARY KEY, turn_rowid INTEGER NOT NULL
+    );
     DROP INDEX IF EXISTS a2a_turns_ended;
     ${turnClientsSchema}
   `);
@@ -129,7 +132,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     COALESCE(t.model, json_extract(t.usage, '$.model')) AS model, t.ended_at, t.usage, c.client`;
   const billRange = `FROM a2a_turns t LEFT JOIN a2a_turn_clients c ON c.turn_id = t.id
     WHERE t.ended_at >= ? AND t.ended_at < ?`;
-  const settledBills = db.prepare(`SELECT ${billColumns}, t.status, t.reply_id, t.started_at,
+  /* What is handed out while it is read gets a statement per reading: iterating a statement again ends the reading still
+     open on it, and callers read side by side. */
+  const settledBills = () => db.prepare(`SELECT ${billColumns}, t.status, t.reply_id, t.started_at,
     json_extract(t.trace, '$.failure') AS trace_failure,
     json_extract(t.trace, '$.modelMismatch') AS trace_model_mismatch ${billRange}`);
   const readBill = (row: Row) => ({
@@ -171,6 +176,16 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       AND COALESCE(model, json_extract(usage, '$.model')) != ''
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
+  const recentTurns = db.prepare(`
+    SELECT member_id, reply_id, trace, depth FROM a2a_turns
+    WHERE topic_id = ? AND origin = 'host' AND rowid > ?
+    ORDER BY started_at DESC, rowid DESC
+  `);
+  const routeBoundary = db.prepare('SELECT turn_rowid FROM a2a_route_boundaries WHERE topic_id = ?');
+  const latestTopicRow = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS turn_rowid FROM a2a_turns WHERE topic_id = ?');
+  const saveRouteBoundary = db.prepare(`INSERT INTO a2a_route_boundaries (topic_id, turn_rowid) VALUES (?, ?)
+    ON CONFLICT(topic_id) DO UPDATE SET turn_rowid = excluded.turn_rowid`);
+  const clearRouteBoundary = db.prepare('DELETE FROM a2a_route_boundaries WHERE topic_id = ?');
   const readMeta = (row: Row): SavedTurnMeta => {
     const parsed = JSON.parse(row.trace as string) as SavedTurnMeta;
     return {
@@ -204,7 +219,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const turnById = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ?`);
   const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE topic_id = ? AND reply_id = ? ORDER BY started_at, id');
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
-  const selectTurnSummaries = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
+  const selectTurnSummaries = () => db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
     FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
   // A participant's turns, counted as the reader may see them: `hidden` (JSON ids) are left out. With nothing hidden the
   // statements stay on their covering indexes.
@@ -940,7 +955,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const a2aQueries = {
     *turnSummaries(topicId: string) {
-      for (const row of selectTurnSummaries.iterate(topicId) as Iterable<Row>) {
+      for (const row of selectTurnSummaries().iterate(topicId) as Iterable<Row>) {
         yield { memberId: row.member_id as string, turn: readTurnSummary(row), usage: readUsage(row) };
       }
     },
@@ -1032,7 +1047,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       return readTurnSummary(last.row);
     },
     *settledUsage(from: number, until: number) {
-      for (const row of settledBills.iterate(from, until) as Iterable<Row>) {
+      for (const row of settledBills().iterate(from, until) as Iterable<Row>) {
         const failure = row.trace_failure === 'session' ? 'session' as const : undefined;
         const modelMismatch = row.trace_model_mismatch as string | null;
         yield {
@@ -1167,12 +1182,44 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const row = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ? AND reply_id = ?`).get(turnId, replyId) as Row | undefined;
       return row ? readTurn(row) : undefined;
     },
-    recentHostTurnMembers: (topicId: string) => {
-      const rows = db.prepare(`
-        SELECT member_id FROM a2a_turns WHERE topic_id = ? AND origin = 'host' AND depth = 0
-        GROUP BY member_id ORDER BY MAX(started_at) DESC
-      `).all(topicId) as { member_id: string }[];
-      return rows.map((row) => row.member_id);
+    setConversationBoundary: (topicId: string, changedToMember: boolean) => {
+      if (changedToMember) {
+        const row = latestTopicRow.get(topicId) as { turn_rowid: number };
+        saveRouteBoundary.run(topicId, row.turn_rowid);
+      } else clearRouteBoundary.run(topicId);
+    },
+    recentHostTurnMembers: function* (topicId: string): Iterable<string> {
+      // A host turn can be opened by a system notice or a non-conversational plugin. Those turns
+      // are addressed work, but they do not establish who the owner is talking to next. Inspect
+      // the turn's frozen inputs instead of identifying any particular notice-producing plugin.
+      const seen = new Set<string>(), fallback = new Set<string>();
+      const boundary = (routeBoundary.get(topicId) as { turn_rowid: number } | undefined)?.turn_rowid ?? 0;
+      const conversational = (message: Message) => {
+        if (message.from.kind !== 'member') return false;
+        if (message.from.id === OWNER_ID) return true;
+        if (message.threadable === false) return false;
+        const sender = members.get(message.from.id);
+        return !!sender && (sender.kind === 'person' || sender.kind === 'agent'
+          || (sender.kind === 'plugin' && (!!sender.persona || members.acceptsDelivery(message.from.id))));
+      };
+      for (const row of recentTurns.iterate(topicId, boundary) as Iterable<{ member_id: string; reply_id: string; trace: string; depth: number }>) {
+        if (seen.has(row.member_id)) continue;
+        const reply = messages.stored(row.reply_id);
+        if (!reply || (reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length)) continue;
+        let delivered: string[] = [];
+        try { delivered = (JSON.parse(row.trace) as { delivered?: unknown }).delivered as string[] ?? []; } catch { /* old or partial rows have no usable source */ }
+        if (!delivered.some((id) => {
+          const message = messages.stored(id);
+          return !!message && conversational(message);
+        })) continue;
+        if (row.depth === 0) {
+          seen.add(row.member_id);
+          yield row.member_id;
+        } else {
+          fallback.add(row.member_id);
+        }
+      }
+      for (const memberId of fallback) if (!seen.has(memberId)) yield memberId;
     },
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],

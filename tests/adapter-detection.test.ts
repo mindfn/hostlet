@@ -6,9 +6,9 @@ import { test } from 'node:test';
 import type { CollectionChange } from '../src/core/push.ts';
 import { testHost, until } from './helpers.ts';
 
-test('each built-in quick-add template has an English name and colour, and its members are shown with the client mark', async () => {
+test('a member added for a built-in client is named after it by default, has a colour, and is shown with the client mark', async () => {
   const t = await testHost();
-  const expected = { agy: 'Pollux', claude: 'Clay', codex: 'Dex', kimi: 'Umbra', opencode: 'Tilde', echo: 'Echo' };
+  const expected = { agy: 'Gemini', claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'opencode', echo: 'Echo' };
   const adapters = new Map(t.instances.adapters().map(({ name, adapter }) => [name, adapter]));
   const productMarks = { agy: '/clients/agy.svg', claude: '/clients/claude.svg', codex: '/clients/codex.svg', kimi: '/clients/kimi.svg', opencode: '/clients/opencode.svg' };
   const builtin = JSON.parse(readFileSync(new URL('../src/plugins/builtin.json', import.meta.url), 'utf8')) as { installed: { id: string }[] };
@@ -23,7 +23,7 @@ test('each built-in quick-add template has an English name and colour, and its m
     const template = adapters.get(id)?.memberTemplate;
     assert.ok(template && typeof template.color === 'object', id);
     assert.equal('avatarPath' in template, false, `${id} brings no picture of its own`);
-    assert.equal(template.name, name);
+    assert.equal(template.name ?? adapters.get(id)?.title, name);
     assert.equal(template.options?.handoffAt, 0.85, id);
   }
   const draft = { ...adapters.get('echo')!.memberTemplate, adapter: 'echo', handle: 'echo' };

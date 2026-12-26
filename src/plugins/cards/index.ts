@@ -166,7 +166,7 @@ function asked(input: NewCard, opts?: { targetIds?: readonly string[] }): Omit<C
       return [{ label: field.label, value: field.value, ...(field.tone === 'warn' ? { tone: field.tone } : {}) }];
     }) : [];
     const validCode = typeof code?.label === 'string' && code.label.trim() && typeof code.text === 'string' && code.text.trim()
-      ? { label: code.label, text: code.text } : undefined;
+      ? { label: code.label, text: code.text, ...(code.open === true ? { open: true } : {}) } : undefined;
     const validInputs = checkedInputs(inputs);
     if (list.length > 1 && !trimmed) throw new Error('要批的事里每一项都要有一句话');
     if (!trimmed && !item.detail?.trim() && !validFields.length && !validCode && !validInputs?.length) {

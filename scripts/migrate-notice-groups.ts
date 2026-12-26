@@ -3,15 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { preparePrivateFiles } from '../packages/platform/src/files.ts';
-import type { LText } from '../src/core/i18n.ts';
-import type { NoticeAction, NoticeGroup } from '../src/core/notices.ts';
-
-const KNOWN_GROUPS: Record<string, { title: string; titleI18n: LText }> = {
-  'client-update': { title: '客户端更新', titleI18n: { key: 'host.notice.groups.clientUpdate' } },
-  'client-setup': { title: '客户端安装与升级', titleI18n: { key: 'host.notice.groups.clientSetup' } },
-  'plugin-update': { title: '插件更新', titleI18n: { key: 'host.notice.groups.pluginUpdate' } },
-  'plugin.failed': { title: '插件启动失败', titleI18n: { key: 'host.notice.groups.pluginFailed' } },
-};
+import { noticeGroupFromLegacyKey, type NoticeAction, type NoticeGroup } from '../src/core/notices.ts';
 
 function readMemberNames(home: string): Map<string, string> {
   const file = join(home, 'members.json');
@@ -26,14 +18,7 @@ function readMemberNames(home: string): Map<string, string> {
 }
 
 function groupForKey(key: string, memberNames: Map<string, string>): Omit<NoticeGroup, 'actions'> {
-  const known = KNOWN_GROUPS[key];
-  if (known) return { key, ...known };
-  if (key.startsWith('member-health:')) {
-    const memberId = key.slice('member-health:'.length);
-    const member = memberNames.get(memberId) ?? memberId;
-    return { key, title: `${member} · 回复失败`, titleI18n: { key: 'member-health.groupTitle', args: { member } } };
-  }
-  return { key, title: key };
+  return noticeGroupFromLegacyKey(key, memberNames);
 }
 
 export interface MigrateNoticeGroupsResult {

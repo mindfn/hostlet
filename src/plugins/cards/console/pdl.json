@@ -330,6 +330,7 @@
           "when": "@code",
           "key": "@code.key",
           "title": "@code.label",
+          "open": "@code.open",
           "blocks": [
            {
             "type": "pre",

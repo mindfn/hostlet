@@ -48,13 +48,11 @@ function mdMentions(s) {
   return s;
 }
 /* 链接 [文字](地址)：地址按括号配对扫描（路径里可以有括号，可以带 :行号）。
-   http(s) 在外部打开；thread:id 和控制台自己的对话地址 /thread/id（?message= 带上消息就跳到那条，&block= 再落到消息里的那张卡片）跳到对话；
-   file:路径、绝对 / 相对路径（/ ./ ../ ~/ 或带扩展名）打开文件预览；其它保持原文 */
+   http(s) 在外部打开；file:路径、绝对 / 相对路径（/ ./ ../ ~/ 或带扩展名）打开文件预览；其它保持原文 */
 function mdLinkTarget(u) {
   if (u.startsWith('#') && u.length > 1) return { k: 'anchor', v: u };
-  const m = /^(file|thread):(.+)$/.exec(u);
-  if (m) return { k: m[1], v: m[2] };
-  if (/^\/thread\/[^/?#]+\/?([?#]|$)/.test(u)) { const a = new URL(u, 'https://pdl.invalid'); return { k: 'thread', v: decodeURIComponent(a.pathname.split('/')[2]), mid: a.searchParams.get('message') || a.searchParams.get('messageId') || '', block: a.searchParams.get('block') || '' }; }
+  const m = /^file:(.+)$/.exec(u);
+  if (m) return { k: 'file', v: m[1] };
   if (/^https?:\/\//i.test(u) && URL.parse(u)) return { k: 'url', v: u };
   if (/^(\/|\.{1,2}\/|~\/)/.test(u) || /^[\p{L}\p{N}_.@%-]+(\/[\p{L}\p{N}_.@%()-]+)*\.\w+(:\d+(-\d+)?)?$/u.test(u)) return { k: 'file', v: u };
   return null;
@@ -91,7 +89,7 @@ function mdConsoleLink(url, tx, ph, keep, bare) {
     return ph('<a class="pdl-inline-link" href="' + url + '"' + attrs + '>') + label + ph('</a>');
   }
   return t.k === 'url' ? ph('<a class="md-ext" href="' + url + '" target="_blank" rel="noopener noreferrer">') + label + ph('</a>')
-    : ph(t.k === 'file' ? '<button type="button" class="pdl-inline-link" data-act="fileOpen" data-v="' + t.v + '" data-tip="' + t.v + '">' : t.mid ? '<button type="button" class="pdl-inline-link mono" data-act="msgJump"' + argAttrs(Object.assign({ t: t.v, mid: t.mid }, t.block ? { block: t.block } : {})) + '>' : '<button type="button" class="pdl-inline-link mono" data-act="thread" data-id="' + t.v + '">') + tx + ph('</button>');
+    : ph('<button type="button" class="pdl-inline-link" data-act="fileOpen" data-v="' + t.v + '" data-tip="' + t.v + '">') + tx + ph('</button>');
 }
 
 /* 正文里的批注：文字范围和气泡共用一份声明，不改变原来的段落结构。 */

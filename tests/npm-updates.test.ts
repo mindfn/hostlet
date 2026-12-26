@@ -13,6 +13,7 @@ import { npmRelease, type NpmRelease } from '../src/core/plugins/npm.ts';
 import {
   PASSIVE_UPDATE_COOLDOWN_MS,
   PLUGIN_UPDATE_NOTICE_GROUP,
+  PLUGIN_UPDATE_NOTICE_PREFIX,
   pluginUpdateChecker,
   pluginUpdateNoticeKey,
   type NpmUpdateCache,
@@ -122,10 +123,10 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
   const notices = lab.host.runtime.get('notices');
 
   const plugins = new Map<string, NpmUpdateTarget>([
-    ['alpha', { id: 'alpha', package: '@scope/alpha', version: '1.0.0', title: 'Alpha Plugin' }],
-    ['beta', { id: 'beta', package: '@scope/beta', version: '1.0.0', title: 'Beta Plugin' }],
-    ['gamma', { id: 'gamma', package: '@scope/gamma', version: '1.0.0', title: 'Gamma Plugin' }],
-    ['delta', { id: 'delta', package: '@scope/delta', version: '1.0.0', title: 'Delta Plugin' }],
+    ['alpha', { id: 'alpha', package: '@scope/alpha', version: '1.0.0', title: 'Alpha Plugin', hostVersion: '0.1.0-alpha.10' }],
+    ['beta', { id: 'beta', package: '@scope/beta', version: '1.0.0', title: 'Beta Plugin', hostVersion: '0.1.0-alpha.10' }],
+    ['gamma', { id: 'gamma', package: '@scope/gamma', version: '1.0.0', title: 'Gamma Plugin', hostVersion: '0.1.0-alpha.10' }],
+    ['delta', { id: 'delta', package: '@scope/delta', version: '1.0.0', title: 'Delta Plugin', hostVersion: '0.1.0-alpha.10' }],
   ]);
 
   // Seed a stale notice for a plugin that no longer exists.
@@ -148,7 +149,7 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
     getNpm: (id) => plugins.get(id),
     cooldownMs: PASSIVE_UPDATE_COOLDOWN_MS,
     concurrency: 2,
-    async fetchRelease(pkg): Promise<NpmRelease> {
+    async fetchCompatibleRelease(pkg): Promise<{ latest: NpmRelease; release: NpmRelease | null; latestCompatible: boolean }> {
       calls.push(pkg);
       active += 1;
       maxActive = Math.max(maxActive, active);
@@ -157,13 +158,14 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
         if (pkg === '@scope/delta' && failDelta) throw new Error('network down');
         if (pkg === '@scope/gamma') {
           // Simulate gamma getting upgraded while its probe was in flight.
-          plugins.set('gamma', { id: 'gamma', package: '@scope/gamma', version: '2.0.0', title: 'Gamma Plugin' });
+          plugins.set('gamma', { id: 'gamma', package: '@scope/gamma', version: '2.0.0', title: 'Gamma Plugin', hostVersion: '0.1.0-alpha.10' });
         }
-        return {
+        const release = {
           package: pkg,
           version: pkg === '@scope/beta' ? '1.0.0' : '1.2.0',
           integrity: sum(Buffer.from(pkg)),
         };
+        return { latest: release, release, latestCompatible: true };
       } finally {
         active -= 1;
       }
@@ -208,6 +210,34 @@ test('pluginUpdateChecker handles cooldown, concurrency, muting, races, and stal
   calls.length = 0;
   await checker.reconcileAndCheck(new AbortController().signal);
   assert.deepEqual(calls, [], 'muted plugin is skipped on passive check');
+});
+
+test('pluginUpdateChecker caches a no-compatible result and does not probe it on every startup', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const target: NpmUpdateTarget = {
+    id: 'legacy-host', package: '@updates/legacy-host', version: '1.0.0', title: 'Legacy Host', hostVersion: '0.1.0-alpha.9',
+  };
+  let calls = 0;
+  const checker = pluginUpdateChecker({
+    home: lab.host.home,
+    notices: () => lab.host.runtime.get('notices'),
+    listNpm: () => [target],
+    getNpm: (id) => id === target.id ? target : undefined,
+    cooldownMs: 60 * 60 * 1000,
+    async fetchCompatibleRelease() {
+      calls += 1;
+      return {
+        latest: { package: target.package, version: '2.0.0', integrity: sum(Buffer.from('latest')), hostlet: '>=0.1.0-alpha.10' },
+        release: null,
+        latestCompatible: false,
+      };
+    },
+  });
+  await checker.reconcileAndCheck(new AbortController().signal);
+  await checker.reconcileAndCheck(new AbortController().signal);
+  assert.equal(calls, 1);
+  assert.deepEqual(lab.host.runtime.get('notices').list().filter((item) => item.key?.startsWith(PLUGIN_UPDATE_NOTICE_PREFIX)), []);
 });
 
 test('startup async npm update check posts grouped notices, respects 24h cooldown, skips --check, and withdraws on upgrade/switch/uninstall', async (t) => {

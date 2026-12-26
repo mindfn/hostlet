@@ -2711,7 +2711,7 @@ test('topic PDL uses the shared vocabulary and resolves row templates without mu
   assert.equal(nav.run("layout.components.get('plugin:topic-view-sample/badge')"), 'topic-view-sample');
   for (const block of [
     { type: 'button', act: 'hlArchive' }, { type: 'button', act: 'open', args: { action: 'hlArchive' } },
-    { type: 'chatpage' }, { type: 'stream' }, { type: 'threads' }, { type: 'pop' },
+    { type: 'chatpage' }, { type: 'stream' }, { type: 'pop' },
     { type: 'view', id: 'page.topic' }, { type: 'text', vm: 'hlTopicHead' },
     { type: 'split', variant: 'unknown', left: [], right: [] }, { type: 'text', undisclosed: true },
     { type: 'frame', src: 'artifacts/../topic.json' }, { type: 'frame', src: 'https://example.invalid' },
@@ -12639,6 +12639,53 @@ test('a floor folds from three replies by default, keeps two, and always shows w
   assert.equal(nav.run('VM.hlStream().items[1].needsYou'), true);
 });
 
+test('an incoming child-topic receipt stays visible when its floor is folded', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
+    fixtureTopics([{ id: 'top_receipt', title: '楼', archivedAt: null }]);
+    const reply = (id, n, parts) => ({ id, seq: n, createdAt: n, from: { kind: 'member', id: 'agy' }, content: id, parts, thread: 'head' });
+    HL.topic = { id: 'top_receipt', text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 9,
+      messages: [
+        { id: 'head', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主线', parts: [] },
+        reply('ordinary-1', 1, []), reply('ordinary-2', 2, []),
+        reply('same-topic-reference', 3, [{ type: 'reference', dir: 'in', address: 'chat-top_receipt/msg-local', title: '同主题引用' }]),
+        reply('receipt', 4, [{ type: 'reference', dir: 'in', address: 'chat-child/msg-result', title: '子主题结果' }]),
+      ] };
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 }, { key: 'chat.floorTail', value: 0 },
+    ] }] };
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['head', 'floor:omit:head:0', 'receipt'], 'the receipt remains visible while ordinary replies fold');
+});
+
+test('an in-reference from the same topic still folds with ordinary replies', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
+    fixtureTopics([{ id: 'top_local_ref', title: '楼', archivedAt: null }]);
+    const reply = (id, n, parts) => ({ id, seq: n, createdAt: n, from: { kind: 'member', id: 'agy' }, content: id, parts, thread: 'head' });
+    HL.topic = { id: 'top_local_ref', text: '', attach: [], live: {}, turns: {}, unread: [],
+      openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 9,
+      messages: [
+        { id: 'head', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主线', parts: [] },
+        reply('ordinary-1', 1, []),
+        reply('same-topic-reference', 2, [{ type: 'reference', dir: 'in', address: 'chat-top_local_ref/msg-local', title: '同主题引用' }]),
+      ] };
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 }, { key: 'chat.floorTail', value: 0 },
+    ] }] };
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['head'], 'same-topic references fold with ordinary replies');
+});
+
 test('a long floor loads one older slice at a time without changing the main list cursor', async () => {
   const { run } = messageNavigation();
   run(`
@@ -19620,11 +19667,11 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.match(sampleHtml, /<ul><li>[\s\S]*<code>routes\/workflow-sop\.ts<\/code>[\s\S]*<b><code>S0-3<\/code><\/b>[\s\S]*<code>@mindfn<\/code>/);
   assert.doesNotMatch(sampleHtml, /\*\*|`/);
   assert.doesNotMatch(sampleHtml, /class="mention"/);
-  assert.doesNotMatch(sampleHtml, /data-act="fileOpen"|ref-chip|data-act="msgJump"|data-act="thread"/);
+  assert.doesNotMatch(sampleHtml, /data-act="fileOpen"|ref-chip|data-act="msgJump"/);
 
   const securityText = [
     'Safe [GitHub Issue](https://github.com/mindfn/hostlet/issues/3?a=1&b=2) and [**bold** http](http://example.com/a) and [Preview](http://127.0.0.1:5173/demo).',
-    'Blocked [js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:1) [file](file:///etc/passwd) [res](res:topic/top_1/a.md) [chat](#chat-top_1) [thread](/thread/top_1) [rel](src/main.ts).',
+    'Blocked [js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:1) [file](file:///etc/passwd) [res](res:topic/top_1/a.md) [chat](#chat-top_1) [path](/etc/hosts) [rel](src/main.ts).',
     'Raw <script>alert(1)</script> and <img src=x onerror=alert(1)> and $a+b$.',
     '> Nested quote with *italic* and `inline`.',
     '```ts',
@@ -19645,8 +19692,8 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.doesNotMatch(secHtml, /<script|<img/i);
   assert.match(secHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(secHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
-  assert.doesNotMatch(secHtml, /href="(?:javascript|data|vbscript|file|res|#chat-|\/thread\/|src\/)/i);
-  assert.doesNotMatch(secHtml, /data-act="(?:fileOpen|msgJump|thread)"|md-rich/);
+  assert.doesNotMatch(secHtml, /href="(?:javascript|data|vbscript|file|res|#chat-|\/etc\/|src\/)/i);
+  assert.doesNotMatch(secHtml, /data-act="(?:fileOpen|msgJump)"|md-rich/);
   assert.match(secHtml, /<blockquote>Nested quote with <i>italic<\/i> and <code>inline<\/code>\.<\/blockquote>/);
   assert.match(secHtml, /<pre><code>[\s\S]*&lt;tag&gt;[\s\S]*<\/code><\/pre>/);
 
@@ -21092,6 +21139,11 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
     { name: 'enabled-stopped', on: true, state: '未运行', error: '' },
     { name: 'foundation-stopped', on: false, state: '未运行', error: '' },
   ]);
+  const fallbackNav = consoleNav(true);
+  fallbackNav.run(`HLP.plugins = [{ name: 'incompatible-override', title: 'Override', state: 'stopped', enabled: true, core: false, foundation: false, provides: [], needs: [], external: true, overrides: 'builtin', overrideWarning: '插件要求 Hostlet >=99.0.0，当前宿主是 0.1.0-alpha.9' }];`);
+  const fallbackItem = JSON.parse(fallbackNav.run('JSON.stringify(hlExtItems()[0])') as string) as { overrideNote: string; installInfo: string };
+  assert.match(fallbackItem.overrideNote, /本地覆盖版不可用/);
+  assert.match(fallbackItem.overrideNote, /插件要求 Hostlet/);
   const fullNav = consoleNav(true);
   fullNav.load('app/config-form.js', 'pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
@@ -21630,10 +21682,8 @@ test('touch devices do not expose hover-reveal rules that cause iOS Safari doubl
   assert.doesNotMatch(hoverUnconditional, /\.stream-message:hover/, 'stream-message:hover reveal must stay inside @media (hover: hover)');
 
   assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr-head:hover > \.lr-main/);
-  assert.match(rowsCss, /@media \(hover: hover\)\s*\{[\s\S]*\.lr:hover \.lr-pin/);
   const rowsUnconditional = stripHoverOnly(rowsCss);
   assert.doesNotMatch(rowsUnconditional, /\.lr-head:hover > \.lr-main/);
-  assert.doesNotMatch(rowsUnconditional, /\.lr:hover \.lr-pin/);
 
   assert.match(capsulesCss, /@media \(hover: hover\)\s*\{[\s\S]*\[data-swap\]:hover \.swap-d/);
   const capsulesUnconditional = stripHoverOnly(capsulesCss);
@@ -25390,4 +25440,92 @@ test('regression: drawer resize, move dialog, mention picker @all, session trace
 
   assert.equal(nav.run('__dashOnChat'), 0, 'ops/dashboard must run 0 times on chat frames');
   assert.ok((nav.run('__dashOnOps') as number) > 0, 'ops/dashboard still runs when ops page is shown');
+});
+
+test('overview summary edit sends locked expectedVersion and resolves 409 conflicts without losing draft', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/theme.js', 'pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`
+    pdlThemeLoad({ frags: pdl.frags, views: pdl.views, rows: pdl.rows }, {});
+    const topic = { id: 'top_sum', title: '摘要锁测试', tags: [], view: null, archivedAt: null };
+    fixtureTopics([topic]);
+    HL.topic = { id: topic.id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    hlMainReset(topic.id);
+    HL.about = { id: topic.id, about: { summary: '初版摘要', summaryVersion: '1111111111111111', topic: { refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] } };
+    globalThis.render = () => {};
+    globalThis.__calls = [];
+    globalThis.__toasts = [];
+    globalThis.__aboutReads = 0;
+    toast = (msg, _a, tone) => { globalThis.__toasts.push({ msg, tone }); };
+    hlAboutRead = async () => { globalThis.__aboutReads++; };
+    globalThis.__server = { summary: '初版摘要', version: '1111111111111111' };
+    hlFetch = async (method, path, body) => {
+      globalThis.__calls.push({ method, path, body });
+      if (method === 'PUT' && path === '/api/topics/top_sum/summary') {
+        if (body.expectedVersion !== globalThis.__server.version) {
+          throw Object.assign(new Error('摘要已被更新'), {
+            status: 409,
+            data: { summary: globalThis.__server.summary, summaryVersion: globalThis.__server.version },
+          });
+        }
+        globalThis.__server.summary = body.text;
+        globalThis.__server.version = '3333333333333333';
+        HL.about.about.summary = body.text;
+        HL.about.about.summaryVersion = '3333333333333333';
+        return { ok: true, summaryVersion: '3333333333333333' };
+      }
+      return { ok: true };
+    };
+  `);
+
+  // 1. Open editor (locks v1), simulate another member pushing v2 into server + HL.about before owner saves.
+  nav.run(`
+    A.hlOverviewEditSummary();
+    INPUTS.hlOverviewSummary({ target: { value: '机主本地改稿' } });
+    globalThis.__server = { summary: '成员并发新摘要', version: '2222222222222222' };
+    HL.about.about.summary = '成员并发新摘要';
+    HL.about.about.summaryVersion = '2222222222222222';
+  `);
+  await nav.run("A.hlOverviewSaveSummary();");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__calls)") as string).at(-1), {
+    method: 'PUT',
+    path: '/api/topics/top_sum/summary',
+    body: { text: '机主本地改稿', expectedVersion: '1111111111111111' },
+  }, 'save sends the version captured when editing started, not the newer pushed version');
+
+  // 409 keeps editor open with user draft intact and exposes latest summary for comparison.
+  const conflictVm = JSON.parse(nav.run("JSON.stringify(VM.hlOverview())") as string);
+  assert.equal(conflictVm.editingSummary, true);
+  assert.equal(conflictVm.summaryDraft, '机主本地改稿');
+  assert.equal(conflictVm.summaryConflict, true);
+  assert.equal(conflictVm.summaryConflictText, '成员并发新摘要');
+  assert.equal(nav.run("globalThis.__aboutReads"), 1);
+  const conflictHtml = nav.run("pdlView('ws.overview')") as string;
+  assert.match(conflictHtml, /data-act="hlOverviewReloadSummary"/);
+  assert.match(conflictHtml, /data-act="hlOverviewOverwriteSummary"/);
+  assert.doesNotMatch(conflictHtml, /data-act="hlOverviewSaveSummary"/);
+  assert.match(conflictHtml, /成员并发新摘要/);
+
+  // 2. Loading latest replaces draft, clears conflict, and locks onto v2.
+  nav.run("A.hlOverviewReloadSummary();");
+  const reloadedVm = JSON.parse(nav.run("JSON.stringify(VM.hlOverview())") as string);
+  assert.equal(reloadedVm.summaryConflict, false);
+  assert.equal(reloadedVm.summaryDraft, '成员并发新摘要');
+
+  // 3. Another concurrent change hits 409 again, then owner merges and explicitly overwrites with the conflict's latest version.
+  nav.run(`
+    INPUTS.hlOverviewSummary({ target: { value: '成员并发新摘要 + 机主补充' } });
+    globalThis.__server = { summary: '第三次并发更新', version: '222222222222222b' };
+  `);
+  await nav.run("A.hlOverviewSaveSummary();");
+  assert.equal(nav.run("VM.hlOverview().summaryConflict"), true);
+  assert.equal(nav.run("VM.hlOverview().summaryConflictText"), '第三次并发更新');
+  await nav.run("A.hlOverviewOverwriteSummary();");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__calls)") as string).at(-1), {
+    method: 'PUT',
+    path: '/api/topics/top_sum/summary',
+    body: { text: '成员并发新摘要 + 机主补充', expectedVersion: '222222222222222b' },
+  });
+  assert.equal(nav.run("VM.hlOverview().editingSummary"), false);
 });

@@ -4,6 +4,7 @@ import { PLUGIN_ID } from './plugin-manifest.ts';
 export interface CatalogEntry {
   package: string;
   id?: string;
+  hostlet?: string;
   name?: string;
   description?: string;
   icon?: string;
@@ -62,11 +63,13 @@ async function readCatalog(address: string): Promise<CatalogEntry[]> {
   for (const item of data.plugins) {
     if (!item || !isNpmPackage(item.package) || plugins.has(item.package)) continue;
     const { name, description } = item;
+    const hostlet = typeof item.hostlet === 'string' && item.hostlet.trim() ? item.hostlet.trim().slice(0, 256) : undefined;
     const id = catalogId(item.id);
     const icon = catalogIcon(item.icon);
     plugins.set(item.package, {
       package: item.package,
       ...(id ? { id } : {}),
+      ...(hostlet ? { hostlet } : {}),
       ...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0, 160) } : {}),
       ...(typeof description === 'string' && description.trim() ? { description: description.trim().slice(0, 500) } : {}),
       ...(icon ? { icon } : {}),

@@ -13,8 +13,8 @@
 'use strict';
 /* 身份的数据（应用登记）：这个文件的身份组件、选成员、提及、徽标只经这里读数据，不认识应用的数据——
    member(id) 成员 · members() 全部成员 · me() 你 · builtinConnector(id) 宿主内置的连接器 ·
-   health() 回调授权健康（没有就 null）· live(id, 回合) 执行状态 · handleWho(句柄) 这个 @ 是谁（成员 / 你 / 插件，和消息作者同一种写法；不是有效的 @ 给 null） */
-const WHO_DATA = { member: function () { return null; }, members: function () { return []; }, me: function () { return {}; }, builtinConnector: function () { return false; }, health: function () { return null; }, live: null, handleWho: function () { return null; } };
+   live(id, 回合) 执行状态 · handleWho(句柄) 这个 @ 是谁（成员 / 你 / 插件，和消息作者同一种写法；不是有效的 @ 给 null） */
+const WHO_DATA = { member: function () { return null; }, members: function () { return []; }, me: function () { return {}; }, builtinConnector: function () { return false; }, live: null, handleWho: function () { return null; } };
 function avatar(m, size) { return whoAva(m, { size: size }); }   /* 身份统一走 whoAva */
 /* 可上传的头像（组件库唯一一个）：点头像本身就是上传，悬停出现上传提示；成员表单和对话框的头像字段都用它 */
 function avatarUp(lead, size, up, data) {
@@ -119,17 +119,8 @@ function whoAva(x, o) {
       : w.kind === 'member' ? ' data-live="' + h(w.id) + '"' + (o.turn != null ? ' data-turn="' + h(o.turn) + '"' : '') + ' data-status="' + h(live) + '"' : '',
     attrs = ' data-kind="' + w.kind + '" data-shape="' + w.shape + '"' + liveAttrs + (w.img ? ' data-img' : '') + whoHover(w, o.place), bg = '--av-bg:' + w.bg + ';--av-ink:' + w.ink + ';--c:' + (w.color || 'initial') + (w.img ? ';--av-img:url(&quot;' + h(w.img) + '&quot;)' : '');   /* 形状、底色、字色、头像图都来自 whoInfo 推出的属性；样式只认 data-shape / data-img（图盖在首字上，读不到图时首字露出来） */
   const face = w.img ? '' : w.glyph;   /* 有图就只画图，首字和图二选一 */
-  const hd = whoHealth(w, o), wrap = function (a) { return hd ? '<span class="av-wrap">' + a + hd + '</span>' : a; };
-  if (o.click && w.act) return wrap('<button type="button" class="' + cls + '"' + attrs + ' style="' + bg + '" data-act="' + w.act + '"' + (w.data || ' data-id="' + w.id + '"') + ' data-tip="' + h((w.verb || tc('who.view')) + tip) + '" aria-label="' + h(tip) + '">' + face + '</button>');
-  return wrap('<span class="' + cls + '"' + attrs + ' style="' + bg + '"' + (o.tip !== false ? ' data-tip="' + h(tip) + '"' : '') + ' aria-hidden="' + (o.tip === false) + '"' + (o.tip !== false ? ' role="img" aria-label="' + h(tip) + '"' : '') + '>' + face + '</span>');
-}
-/* 回调授权健康点（头像的能力，o.health 开）：只用在 运维 › 可观测 › 回调鉴权 的“受影响的猫”里（对话侧每只猫挂点的做法被否了，见 hub-icons.tsx）——近 24 小时有失败就挂一个点，
-   悬停看原因 × 次数、常用工具；点它去设置 › 运维看详情（区域模型自动给“返回”）。数据只读 CB_AUTH（/api/callback-auth/snapshot） */
-function whoHealth(w, o) {
-  const CB_AUTH = WHO_DATA.health(); if (!o.health || w.kind !== 'member' || !CB_AUTH) return '';
-  const c = CB_AUTH.byCat[w.id]; if (!c || c.status === 'healthy') return '';
-  const tip = tc('cbauth.healthTip', c.failures24h) + ' · ' + CB_AUTH.topReasons.map(function (r) { return r.name + ' ×' + r.count; }).join('、') + ' · ' + tc('cbauth.topTools') + ' ' + CB_AUTH.topTools.slice(0, 3).map(function (r) { return r.name; }).join('、');
-  return '<span class="av-health" role="button" tabindex="0" data-health="' + c.status + '" data-act="cbAuthOpen" data-tip="' + h(tip) + '" aria-label="' + h(tip) + '"></span>';   /* 不能是 button：头像常在可点的行里（按钮里不能套按钮） */
+  if (o.click && w.act) return '<button type="button" class="' + cls + '"' + attrs + ' style="' + bg + '" data-act="' + w.act + '"' + (w.data || ' data-id="' + w.id + '"') + ' data-tip="' + h((w.verb || tc('who.view')) + tip) + '" aria-label="' + h(tip) + '">' + face + '</button>';
+  return '<span class="' + cls + '"' + attrs + ' style="' + bg + '"' + (o.tip !== false ? ' data-tip="' + h(tip) + '"' : '') + ' aria-hidden="' + (o.tip === false) + '"' + (o.tip !== false ? ' role="img" aria-label="' + h(tip) + '"' : '') + '>' + face + '</span>';
 }
 function who(x, form, o) {
   o = o || {};
@@ -162,7 +153,7 @@ ENGINE_PARTS.whoText = function (x, o) { return who(x, 'text', o); };
 /* 身份组件只更新自己的状态属性；业务状态由 WHO_DATA 给出。 */
 ENGINE_PARTS.whoSync = function () {
   document.querySelectorAll('[data-live]').forEach(function (el) {
-    const row = el.closest('[data-tid]'), st = row ? WHO_DATA.threadLive(row.dataset.tid, el.dataset.live) : WHO_DATA.live(el.dataset.live, el.hasAttribute('data-turn') ? el.dataset.turn : null);
+    const st = WHO_DATA.live(el.dataset.live, el.hasAttribute('data-turn') ? el.dataset.turn : null);
     if ((el.dataset.status || '') === st) return;
     el.setAttribute('data-status', st); if (el.classList.contains('avatar')) el.classList.toggle('run', !!st);
     localSync(el);

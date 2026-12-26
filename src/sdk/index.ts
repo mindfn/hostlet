@@ -27,34 +27,29 @@ export { firstLine, firstLineSync, layerEnv, onPath, proxyEnv, proxySecrets, run
 export { createReadCache } from '../core/read-cache.ts';
 export type { ReadCache } from '../core/read-cache.ts';
 export { redactText } from '../core/instances.ts';
-export { createTopicCapsContext, createTopicContext, requireTopic } from '../core/topics.ts';
-export { SessionGoneError, TOOL_KINDS, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
+export { createTopicContext, requireTopic } from '../core/topics.ts';
+export { SessionGoneError, TOOL_KINDS, TurnFailureError, isDirRef } from '../core/types.ts';
 export type { ToolKind } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
-export { blockText, contextBlocks, topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
+export { blockText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
-export {
-  EMPTY_PARTS, Phase, createPartsList, defineHook, measureParts, promptFingerprintRuns,
-} from './hooks.ts';
+export { Phase, createPartsList, defineHook, measureParts } from './hooks.ts';
 export type {
   EventPhase, EventPhases, HandoffBlockedContext, HookEntry, HookInfo, LifecycleHook, LifecyclePhase, LifecyclePhases,
   PartInsertPosition, PartSelector, PartSourceMetric, PartsList, PhaseInfo, PhaseInjection, PhaseMode, PipelinePhase,
   PipelinePhases, PromptPart, SessionContext, SessionEndContext, SessionFingerprintEntry, ToolResultContext, ToolResultNote,
   TopicBaseContext, TopicCapsContext, TopicContext, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext,
 } from './hooks.ts';
-export { CAPABILITY_GROUPS, capabilityGroup } from './capability-groups.ts';
+export { CAPABILITY_GROUPS } from './capability-groups.ts';
 export type { CapabilityCardinality, CapabilityGroup, CapabilityGroupId } from './capability-groups.ts';
 export {
   conditionSchema, describeCondition, evaluateCondition, parseConditionPath, readCondition, readConditionPath,
 } from './condition.ts';
-export {
-  isMemoryArtifact, isMemoryArtifactDir, isMemoryDocumentFile, MEMORY_ARTIFACT_MAX_DEPTH,
-  memoryDocumentKey, memoryFileId, memorySummaryId, originOf, resolveSource, whereOf,
-} from './memory-origin.ts';
+export { memoryDocumentKey, originOf, resolveSource, whereOf } from './memory-origin.ts';
 export { isStrongToken, strongNoteMatch, tokenize } from './memory-text.ts';
 export { createMemoryCorpus } from './memory-corpus.ts';
 export type { MemoryCorpus, MemoryCorpusChange, MemoryCorpusTarget } from './memory-corpus.ts';
-export { MEMORY_SESSION_HINT, mountMemoryPlugin } from './memory-plugin.ts';
+export { mountMemoryPlugin } from './memory-plugin.ts';
 export type { MemoryPluginHandle, MemoryPluginOptions } from './memory-plugin.ts';
 
 export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
@@ -90,7 +85,7 @@ export type { Condition, LeafCondition, PathSegment } from './condition.ts';
 
 export { fileMime, sandboxUserContent, SOCKET_HOST, LISTEN_KEY_HEADER } from '../core/entry.ts';
 export { findMentions } from '../core/mentions.ts';
-export { hasContent, messageGist, relayBrief, visibleInTurn, visibleTo, withoutLeadingAttachments } from '../core/messages.ts';
+export { hasContent, messageGist, visibleInTurn, visibleTo, withoutLeadingAttachments } from '../core/messages.ts';
 export { encodedPath } from '../core/resource.ts';
 export { ANCHOR_PREVIEW } from '../core/a2a-window.ts';
 export type { TurnSummary } from '../core/a2a.ts';

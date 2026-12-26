@@ -1,10 +1,10 @@
 /* 边界：一个含义一个组件、不为接口定制、不按位置推导样式 */
 /* 折叠：内容折叠、查看更多、开合的唯一动作 */
 'use strict';
-/* 开合的状态（组件库唯一的一份）：所有开合——折叠块、展开一块（disclosure）、列表里一次展开一行、树的目录、分组段——都记在 S.folds，键按形状分范围：
-   键本身 = 折叠块 / 展开一块（真假）；'row:列表' = 这张列表展开着的那一行；'tree:树' = 展开着的目录 { 路径: 真 }；'sec:段' = 分组段 { c: 收起, m: 露出更多 }。
-   只有分组段存进本机（store 'secs'，刷新还在），别的跟着这次打开。状态路径的根是 folds（通用动作 set / toggle 能直接改，比如 disclosure 的默认开合） */
-const FOLD_ROW = 'row:', FOLD_TREE = 'tree:', FOLD_SEC = 'sec:';
+/* 开合的状态（组件库唯一的一份）：所有开合——折叠块、展开一块（disclosure）、列表里一次展开一行、树的目录——都记在 S.folds，键按形状分范围：
+   键本身 = 折叠块 / 展开一块（真假）；'row:列表' = 这张列表展开着的那一行；'tree:树' = 展开着的目录 { 路径: 真 }。
+   都只跟着这次打开。状态路径的根是 folds（通用动作 set / toggle 能直接改，比如 disclosure 的默认开合） */
+const FOLD_ROW = 'row:', FOLD_TREE = 'tree:';
 const ROW_OPEN = pdlKeyed('rowOpen'), TREE_FOLD = pdlKeyed('treeFold');
 const FOLD_BASE = Object.create(null), FOLD_ROW_MAP = Object.create(null), FOLD_TREE_MAP = Object.create(null), FOLD_TREE_PROXY = Object.create(null);
 function foldRowKeysOf(v) {
@@ -232,21 +232,12 @@ function foldBlock(d) {
     foldMeasure(f); localSync(f);
   });
 }
-/* 开合只有一个动作（fold）：f = row（列表里一次展开一行）| tree（目录）| sec（分组段）| more（段里露出更多）| result（重画的开合）；
+/* 开合只有一个动作（fold）：f = row（列表里一次展开一行）| tree（目录）| result（重画的开合）；
    path = 状态里的手风琴（同一个值再点一下就收起，v 或 i 是这一项）；什么都没写 = 折叠块（S.folds[k]，本地更新） */
-/* 定位到段里的一行之前把它露出来：段收着就展开，在“还有 N 条”里就展开那几条（引擎的 locateNode 经 ENGINE_PARTS.reveal 调） */
-ENGINE_PARTS.reveal = function (el) {
-  const sec = el.closest('.gsec'); if (!sec) return;
-  const key = sec.dataset.sec;
-  if (sec.hasAttribute('data-collapsed')) { const st = secSt(key, true); st.c = false; secSave(); secFlip(el, false); }
-  if (el.closest('.gsec-x') && !sec.hasAttribute('data-more')) { const t = sec.querySelector('[data-f="more"]'); if (t) foldMore({ k: key }, t); }
-};
 A.fold = function (d, el) {
   if (d.path) { const v = d.v != null ? d.v : d.i, cur = pathGet(d.path, d); pathSet(d.path, String(cur) === String(castTo(v, cur, d.cast)) && cur != null ? null : v, d); render(true); return; }
   if (d.f === 'row') return foldRow(d, el);
   if (d.f === 'tree') return foldTree(d, el);
-  if (d.f === 'sec') return foldSec(d, el);
-  if (d.f === 'more') return foldMore(d, el);
   if (d.f === 'queue') return foldQueue(d, el);
   if (d.f === 'result') { S.folds[d.k] = !S.folds[d.k]; render(true); return; }
   foldBlock(d);
