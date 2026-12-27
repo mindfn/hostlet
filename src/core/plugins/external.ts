@@ -1,14 +1,13 @@
-import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { removePath, renamePath } from '#platform';
 import { cp } from 'node:fs/promises';
-import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canonicalPath, removePath, renamePath, runCommandSync } from '#platform';
 import { extractPluginArchive, PLUGIN_ARCHIVE_LIMIT } from '../archive.ts';
 import { writeDocuments } from '../documents.ts';
 import { ArgsError, HttpError, sendUserFile, type Caller } from '../entry.ts';
-import type { Home } from '../home.ts';
+import { isSubpath, type Home } from '../home.ts';
 import { object } from '../ops.ts';
 import { errorText, log, readJson } from '../util.ts';
 import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtime.ts';
@@ -362,7 +361,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   const coreCommitNow = (): string | undefined => {
     if (!existsSync(join(codeRoot, '.git'))) return JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version;
     try {
-      const git = (...args: string[]) => execFileSync('git', ['-C', codeRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const git = (...args: string[]) => runCommandSync('git', ['--no-optional-locks', ...args], {
+        cwd: codeRoot, env: process.env, timeout: 10_000,
+      }).stdout.trim();
       const head = git('rev-parse', '--short', 'HEAD');
       return head && `${head}${git('status', '--porcelain') ? '+changes' : ''}`;
     } catch {
@@ -524,7 +525,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
   function readIndex({ installed }: PluginIndex, root: string, builtin: boolean, reserved: ReadonlySet<string>, problems: string[]) {
     const entries = new Map<string, Installation>();
-    const prefix = resolve(root) + sep;
+    const physicalRoot = canonicalPath(root);
     for (const record of installed) {
       const { id, source, codeDir } = record;
       const validSource = builtin ? source?.kind === 'builtin' :
@@ -536,12 +537,13 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         continue;
       }
       const path = source.kind === 'builtin' ? source.path : id;
-      const dir = typeof path === 'string' && !isAbsolute(path) ? resolve(root, path) : '';
-      if (!dir.startsWith(prefix)) {
+      const dir = typeof path === 'string' && !isAbsolute(path) ? resolve(root, path, codeDir ?? '') : '';
+      // Keep the registered path for updates, but check where the final directory (including .override) points.
+      if (!dir || !isSubpath(root, dir) || !isSubpath(physicalRoot, canonicalPath(dir))) {
         problems.push(`插件 ${id} 的目录必须在清单所在的插件目录内`);
         continue;
       }
-      entries.set(id, { record, dir: codeDir ? join(dir, codeDir) : dir });
+      entries.set(id, { record, dir });
     }
     return entries;
   }

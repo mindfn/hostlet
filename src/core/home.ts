@@ -208,7 +208,7 @@ function ensureHomeMigrationManifest(root: string, topicsDir: string): void {
   writeMigrationManifest(root, 'home', topicsDir);
 }
 
-function isSubpath(parent: string, child: string): boolean {
+export function isSubpath(parent: string, child: string): boolean {
   const rel = relative(parent, child);
   return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }

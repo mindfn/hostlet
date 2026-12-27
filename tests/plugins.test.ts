@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { removePath, renamePath } from '#platform';
+import { linkDirectory, removePath, renamePath } from '#platform';
 import { configOwnership, configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
 import { openHome } from '../src/core/home.ts';
@@ -1048,6 +1048,42 @@ test('an installed manifest-free plugin rereads its entry when switched back on;
   await again.close();
 });
 
+test('plugin indexes require a strict child of the index root before and after resolving directory links', async (t) => {
+  const home = openHome(['--home', testDirectory('plugin-index-')]);
+  const root = home.path('bundle'), physical = home.path('packages');
+  mkdirSync(join(physical, 'inside'), { recursive: true });
+  writeFileSync(join(physical, 'inside', 'index.mjs'), "export default { name: 'listed', start() {} };\n");
+  linkDirectory(physical, root);
+  linkDirectory(join(physical, 'inside'), join(root, 'alias'));
+  linkDirectory(physical, join(root, 'self'));
+  const outside = home.path('bundle-other');
+  mkdirSync(outside);
+  linkDirectory(outside, join(root, 'other'));
+  linkDirectory(outside, home.path('plugins', 'external-link'));
+  mkdirSync(home.path('plugins', 'listed'));
+  linkDirectory(outside, home.path('plugins', 'listed', '.override'));
+
+  // Re-enter the same directory with different casing where native path comparisons allow it.
+  const spelling = relative('bundle', 'BUNDLE') === '' ? 'BUNDLE' : 'bundle';
+  const bundled = (id: string, path: string) => ({ id, source: { kind: 'builtin', path } });
+  writeFileSync(join(root, 'builtin.json'), JSON.stringify({ installed: [
+    bundled('listed', `../${spelling}/alias`),
+    bundled('absolute', join(root, 'inside')), bundled('root', '.'), bundled('sibling', '../bundle-other'),
+    bundled('outside-alias', '../packages/inside'), bundled('linked-root', 'self'), bundled('linked-parent', 'other/missing'),
+  ] }));
+  const source = { kind: 'local-directory', path: outside };
+  writeFileSync(home.path('plugins.json'), JSON.stringify({ installed: [
+    { id: 'external-link', source }, { id: 'listed', source, codeDir: '.override' },
+  ] }));
+
+  const runtime = new Runtime(), packages = pluginPackages(home, runtime);
+  t.after(() => runtime.shutdown(true));
+  for (const plugin of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(plugin);
+  const rejected = ['absolute', 'root', 'sibling', 'outside-alias', 'linked-root', 'linked-parent', 'external-link', 'listed'];
+  assert.deepEqual(await packages.load([], root), rejected.map((id) => `插件 ${id} 的目录必须在清单所在的插件目录内`));
+  assert.equal(runtime.list().find(({ name }) => name === 'listed')?.state, 'started', 'the valid bundled package still starts');
+});
+
 test('bundled packages share configuration, persistence and reloading with installed plugins', async (t) => {
   const id = 'config-fixture', root = testDirectory('built-in-source-'), dir = join(root, 'fixture-package');
   cpSync(new URL('./fixtures/plugin-config/', import.meta.url), dir, { recursive: true });
@@ -1118,6 +1154,7 @@ test('bundled packages share configuration, persistence and reloading with insta
   assert.deepEqual(JSON.parse(readFileSync(secret, 'utf8')), { token });
   assertPrivateFile(secret);
   await reloaded;
+  assert.equal((await get('/' + id)).code?.split('+changes@')[0], home.codeCommit ?? home.codeVersion, 'reload reads the current code from disk');
   const running = await state();
   assert.deepEqual([running.dir, running.endpoint, running.settings.targets, running.configured, running.revision],
     [dir, endpoint, targets, true, 2]);
