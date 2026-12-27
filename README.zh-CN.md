@@ -9,17 +9,40 @@
 <h3 align="center">告别零散对话，一切归于主题。</h3>
 
 <p align="center">
-  把你本机已有的 Agent CLI 收进同一个本地宿主，围绕主题树、产物与可热插拔工作台协同工作。
+  让本机的多个 Agent CLI 在同一个主题里分工。讨论、文件和决定都留在一起。
 </p>
 
 <p align="center">
-  <a href="https://hostlet.dev/?lang=zh">官网 (hostlet.dev)</a> ·
-  <a href="https://github.com/mindfn/hostlet/releases">Releases</a> ·
-  <a href="https://github.com/mindfn/hostlet-plugins">官方插件仓</a> ·
-  <a href="./README.md">English</a> ·
-  <a href="./SECURITY.md">安全边界</a> ·
-  <a href="./CONTRIBUTING.md">参与贡献</a>
+  <a href="#前-5-分钟双模型实战"><strong>5 分钟双模型实战</strong></a> ·
+  <a href="#命令行安装">Linux 与命令行</a> ·
+  <a href="https://hostlet.dev/?lang=zh">官网</a> ·
+  <a href="https://github.com/mindfn/Hostlet-plugins">官方插件仓</a> ·
+  <a href="./README.md">English</a>
 </p>
+
+## [下载桌面版 · macOS DMG / Windows EXE](https://github.com/mindfn/hostlet/releases/latest)
+
+在 **Assets** 中按文件名末尾选择安装包。Apple 芯片 Mac 选 `-arm64.dmg`，Intel Mac 选 `-x64.dmg`，Windows x64 选 `-x64.exe`。桌面版自带 Node.js 24，启动后直接打开控制台。
+
+**首次打开**时，只有确认安装包来自本仓库且可信，才按以下步骤放行。
+
+- **macOS**（ad hoc 签名，未经公证）打开 DMG，将 Hostlet 拖入「应用程序」并尝试打开。若系统无法验证开发者，前往[系统设置 → 隐私与安全性 → 仍要打开](https://support.apple.com/zh-cn/102445)。
+- **Windows**（未签名）运行 EXE。若 SmartScreen 提示无法识别应用且提供放行选项，点[更多信息 → 仍要运行](https://learn.microsoft.com/zh-cn/windows/apps/package-and-deploy/publish-first-app#step-6-handle-smartscreen-for-new-apps)。
+
+## 前 5 分钟双模型实战
+
+让一个模型写读书会议程，再让另一个模型直接修改同一份文件。请先在本机装好并登录两个 Agent CLI。这里用 Claude Code 和 Codex 演示。
+
+1. 打开 **设置 → 成员 → 添加成员**，选 Claude Code 并保存。再用同样的方法添加 Codex。
+2. 点 **新主题**，输入 `@`，**从菜单里选中 Claude Code 对应的成员**，再粘贴并发送下面这段话。粘贴的 `@名字` 只是普通文字。
+
+   > 请为读书会写一份 30 分钟的议程，保存到 artifacts/agenda.md。安排三段讨论，每段列出用时和一个问题。
+
+3. 等第一位成员完成后，在**同一个主题**里输入 `@`，选中 Codex 对应的成员，发送下面这段话。
+
+   > 请读 artifacts/agenda.md，缩短讨论时间，在最后留出 5 分钟投票。直接修改原文件，并列出各段用时，确认总计 30 分钟。
+
+4. 打开 **概览 → 产物 → agenda.md**，核对讨论共 25 分钟、投票 5 分钟。两位成员的回复和这份文件都保留在主题里。
 
 <p align="center">
   <img alt="Hostlet 三栏工作台实机演练：主题树、多 Agent 协作楼、Mermaid 产物渲染与深色模式" src="./site/assets/demo/hostlet-demo.gif" width="900">
@@ -41,20 +64,10 @@
 
 ## 为什么选择 Hostlet？
 
-大多数 AI 工具把你困在聊完就散的对话框里，或者把你锁死在单一厂商和单一代码仓中。**Hostlet** 把重心反过来：
-
-- **主题与产物坐中间，聊天退回协作组件** — 每个主题是树上的一个持久节点，自带摘要、产物目录、内置多格式查看器（Markdown / Mermaid / 数学公式、PDF、Office、表格、音视频）、划词批注和可插拔工作台；项目目录退为可选引用（`refs`）。
-- **汇聚你已订阅的所有 Agent CLI** — 在同一个本地宿主里直接接入 Claude Code、Codex、Gemini（`agy`）、Kimi、opencode 和通用 ACP 客户端（并可通过外部插件扩展 Devin、Echo 等），让不同模型家族在同一主题里分工实现、跨系列盲审与接力交接。
-- **Host + let（克制微核，明确边界）** — 宿主只保留极薄微核与单一声明接口（`entry.op`）。默认仅监听本机回环、写接口校验 `Origin`，成员与 Agent 发起的敏感宿主操作由机主审批卡或多成员会签把关；外部插件以受信任的本机 Node.js 代码按契约自由扩展（详见 [SECURITY.md](./SECURITY.md)）。
-- **本地优先、透明落盘** — 主题、摘要、产物与密钥以明文文件保存在本机 `~/.hostlet/`，SQLite（`hostlet.db`）同时持久化索引、回合与投递状态（备份时请一并保留 `hostlet.db`）。无云端账号，无厂商绑定。
-
-| 维度 | 传统聊天界面 | 单仓编码包装器 | **Hostlet** |
-|---|---|---|---|
-| 核心组织单位 | 用完即散的聊天记录 | 单个 Git 仓库 / worktree | **主题树 + 产物 + 可塑工作台** |
-| 模型与 CLI | 单一厂商或裸 API 代理 | 通常仅 1–2 个编码工具 | **5 个内置 CLI 适配器 + 通用 ACP + 外置适配器插件** |
-| 适用场景 | 问答聊天 | 仅限写代码 | **软件开发、调研、旅行、个人事务（热插拔插件）** |
-| 可扩展性 | 魔改源码 / 脆弱脚本 | 硬编码工作流 | **极薄微核 + 声明式 `entry.op` 与 PDL 插件** |
-| 数据归属 | 云端 SaaS | 散落各处的本地日志 | **`~/.hostlet/` 明文文件 + SQLite（`hostlet.db`）** |
+- **随时接着做。** 每个主题都有摘要、文件夹和工作台。相关主题可以组织成树，需要时再引用项目目录。
+- **围绕同一份产物协作。** 多个 Agent CLI 可以在同一主题里分工。直接打开 Markdown、图表、PDF、Office 文件或音视频，选中具体内容写批注，成员可以回到原处查看。
+- **工作记录保存在本机。** 文件和 SQLite 数据库都在本机。无需注册 Hostlet 云账号，各 CLI 沿用自己的模型服务和登录凭据。
+- **按需扩展工作台。** 插件通过 `entry.op` 和 PDL 添加工具与视图。参见[插件列表](#内置核心与官方外部插件)和[安全边界](./SECURITY.md)。
 
 ---
 
@@ -71,15 +84,15 @@
 | `opencode` | opencode | 本地配置或多协议 API 密钥 | OpenAI / Anthropic / Gemini 协议桥接 |
 | `acp` | 通用 ACP | 在设置中登记任意 ACP 客户端 | 接入所有兼容 ACP 协议的 Agent CLI |
 
-可选适配器 **Devin**（`@hostlet-plugins/adapter-devin`）与零模型测试适配器 **Echo**（`@hostlet-plugins/adapter-echo`）位于官方外部插件仓 [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins)。
+可选适配器 **Devin**（`@hostlet-plugins/adapter-devin`）与零模型测试适配器 **Echo**（`@hostlet-plugins/adapter-echo`）位于官方外部插件仓 [`mindfn/Hostlet-plugins`](https://github.com/mindfn/Hostlet-plugins)。
 
 ---
 
-## 快速上手
+## 命令行安装
 
-需要 **Node.js 24 及以上版本** 与 npm（[下载 Node.js](https://nodejs.org/)）。
+Linux 用户，或希望在 macOS、Windows 上用浏览器打开控制台的用户，请先安装 [Node.js 24 或更高版本](https://nodejs.org/) 和 npm。若桌面版使用同一数据目录，请先从托盘退出桌面版，再启动命令行版。
 
-### 方式 1：通过 npm 一行安装（推荐，三端通用）
+### 方式 1：通过 npm 一行安装（三端通用）
 
 **macOS & Linux**
 
@@ -93,7 +106,14 @@ npm install -g hostlet && hostlet
 npm.cmd install -g hostlet; if ($LASTEXITCODE -eq 0) { hostlet.cmd }
 ```
 
-*（可随时运行 `hostlet doctor` / `hostlet.cmd doctor` 做独立自检。）*
+在本机浏览器打开 <http://127.0.0.1:4170>，然后[添加成员，开始双模型实战](#前-5-分钟双模型实战)。
+
+- 用 `hostlet --version` 查看已安装版本。
+- 用 `hostlet doctor`（Windows 用 `hostlet.cmd doctor`）在临时目录和空闲回环端口独立自检。
+- 如需改端口，在 `~/.hostlet/.env`（Windows 为 `%USERPROFILE%\.hostlet\.env`）中设置 `HOSTLET_PORT=4190`，重启命令行版。
+
+<details>
+<summary>其他命令行启动方式（发布脚本、压缩包、源码或 AI 助手）</summary>
 
 ### 方式 2：通过 GitHub Releases 一行脚本或离线包安装
 
@@ -139,16 +159,7 @@ npm start
 
 > 安装 Hostlet（`npm install -g hostlet`，需 Node.js 24+），运行 `hostlet doctor` 确认自检通过，然后在 `http://127.0.0.1:4170` 启动 `hostlet`。
 
-### 前 2 分钟上手
-
-1. 在本机浏览器打开 **`http://127.0.0.1:4170`**。
-2. 进入「**设置 → 成员**」：
-   - 为本机已登录的任意 CLI 添加成员（Claude Code / Codex / Gemini / Kimi / opencode / 通用 ACP），或先在「**设置 → 扩展能力**」一键安装 **`@hostlet-plugins/adapter-echo`** 零模型试跑。
-3. 新建一个主题，按需挂载项目参考目录，用 `@成员名` 发一条消息即可开始协作。
-4. 常用 CLI 命令：
-   - `hostlet --version` — 查看已安装版本。
-   - `hostlet doctor` — 用临时目录与随机空闲端口做完整启动自检。
-   - 修改端口：`HOSTLET_PORT=4180 hostlet`（或写入 `~/.hostlet/.env`，Windows 为 `%USERPROFILE%\.hostlet\.env`）。
+</details>
 
 > 工作台内置终端可选依赖 `node-pty`。即使本机无法编译原生模块，Hostlet 其余所有功能仍正常运行。
 
@@ -163,9 +174,9 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 - 文件、产物区（`artifacts/`）、外部项目目录引用（`refs`）、多格式内置查看器（Markdown / Mermaid / 数学公式、PDF、Office、表格、音视频）与划词批注
 - 内置工作台与基础插件：`plans`（规划与验收看板）、`signals`（RSS/Atom 信号订阅）、`schedule`（定时与提醒）、`memory`（可插拔跨主题记忆检索）、`terminal`、`skills`、`mcp` 与 `model-profiles`
 
-**官方外部插件（[mindfn/hostlet-plugins](https://github.com/mindfn/hostlet-plugins)）**：
+**官方外部插件（[mindfn/Hostlet-plugins](https://github.com/mindfn/Hostlet-plugins)）**：
 在控制台「**设置 → 扩展能力**」中直接从官方插件目录（[`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)）一键安装，或输入 `@hostlet-plugins/<id>` 从 npm 在线安装并实时热重载；开发调试时也支持从本地目录或 `.tgz` 安装：
-- `@hostlet-plugins/remote-access` — [手机远程接入与主屏 PWA](#用手机访问)，支持 Cloudflare 隧道、可信局域网或自备 HTTPS 服务器
+- [手机远程接入](#用手机访问) — 配对手机或将 Hostlet 添加到主屏幕。
 - `@hostlet-plugins/software-dev` — 多 Agent 跨模型系列盲审、签名门禁与快进合入工作流
 - `@hostlet-plugins/browser` — 共享常驻 Playwright 无头浏览器池，按主题自动隔离标签页
 - `@hostlet-plugins/github` — 在主题中直接跟踪 GitHub 仓库、PR 与 Issue
@@ -176,32 +187,24 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 - `@hostlet-plugins/adapter-devin` 与 `@hostlet-plugins/adapter-echo` — 可选 Devin ACP 适配器与零模型 Echo 测试适配器
 - `@hostlet-plugins/computer-use` — 可选的 macOS 桌面查看与机主逐批批准的键鼠操作插件
 
-想自己写一个插件？参见 [hostlet.dev](https://hostlet.dev/?lang=zh) 与 [CONTRIBUTING.md](./CONTRIBUTING.md)，或直接使用 [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins) 中的起始模板和 AI 插件开发 Skill。
+想自己写一个插件？参见 [hostlet.dev](https://hostlet.dev/?lang=zh) 与 [CONTRIBUTING.md](./CONTRIBUTING.md)，或直接使用 [`mindfn/Hostlet-plugins`](https://github.com/mindfn/Hostlet-plugins) 中的起始模板和 AI 插件开发 Skill。
 
 ---
 
 ## 用手机访问
 
-**正在使用内置版时，先覆盖安装，再升级宿主。** 在本机控制台安装同名插件，确认原通道恢复、已配对设备仍可访问后再升级。切换可能短暂断线。保持原 Home 和访问地址，插件会沿用 `data/remote-access/` 中的设置和配对记录。若已先升级，可从本机补装。
+在 **设置 → 扩展能力** 中从官方目录选择或按 npm 包名安装 `@hostlet-plugins/remote-access`。打开 **设置 → 远程接入**，按[插件指南](https://github.com/mindfn/Hostlet-plugins/blob/main/remote-access/README.md)配置通道、配对或迁移。仍使用内置网关的用户，请先安装插件并确认手机能连接，再升级 Hostlet。
 
-1. 在本机控制台进入「**设置 → 扩展能力**」，从官方插件目录或按 npm 包名一键安装 `@hostlet-plugins/remote-access`（本地开发时也可选择 [hostlet-plugins](https://github.com/mindfn/hostlet-plugins) 仓库的 `remote-access` 目录或上传其 `npm pack` 离线包）。启用后打开 **设置 → 远程接入**。新装默认关闭通道，在「服务」中设置网关端口（默认 4180）和可选的接入口令。网关只保存口令的 scrypt 加盐摘要。不要将隧道指向宿主的 4170 端口。
-2. 选择一种通道。
-   - **Cloudflare** 需要在电脑上安装 [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)，并确认宿主可以从 PATH 找到它。第一次使用点 **立即登录**，在工作台终端打开的浏览器里选择要用的域名；要用另一个域名就点 **授权其他域名**，每个域名单独授权。**指向隧道的子域** 列出已授权域名里所有指向 Cloudflare 隧道的记录：本机有凭据的子域点连接图标即可沿用，先停掉原来运行这条隧道的服务；任何一条都可以点删除，插件删掉这条 DNS 记录，没有别的子域再用这条隧道时一并删除隧道和本机凭据，正在连接的子域不能删。要新建，就在 **新建子域** 填一个子域名，确认后插件创建隧道并添加 DNS 记录。只允许子域，不会占用域名根，也不会改写已有的 DNS 记录。
-   - **局域网**：选一个本机局域网地址，网关直接监听它，同一网络里的手机用 `http://地址:端口` 访问（仍需配对）。走明文 HTTP，只适合可信的家庭或办公网络，手机上不能离线打开。
-   - **公网服务器**：已有 nginx/Caddy 反代时，可只用 SSH 反向转发。如需自动部署，准备一台能 SSH 登录、80 和 443 端口对公网开放的空白 Linux 服务器，填一行能免密码登录它的命令（如 `ssh my-server`）。插件经这条命令安装 Caddy、用 `<IP>.sslip.io` 域名申请 HTTPS 证书，再用 SSH 反向转发把服务器接回本机网关。需要 root 或免密码 sudo；80、443 端口被占用时不会动服务器。「移除服务器配置」只删插件加的 Caddy 站点。
-3. 点 **生成接入二维码**，弹窗左边是二维码，右边是 8 位配对码。二维码只含配对页地址。手机扫码打开 `/pair`，手输配对码和已设置的口令。配对码有效期 5 分钟，使用一次、输错 5 次或更换后失效；手机配对成功后弹窗自动关闭。手机上推荐先按页面里带图标的步骤添加到主屏幕，再从主屏幕图标打开、输入配对码；也可以直接在浏览器里配对。
-4. 在同一页查看设备或吊销，吊销会断开该设备的事件流。停止通道时远程连接会断开，云端隧道和 DNS 保留。重新启动通道需要在电脑上操作。
-
-**配对设备具有完整机主权限**，包括使用终端、登录账号、配对和吊销其他设备。请只配对自己的设备。离线时仅显示重连页，无法读取主题。
+**配对设备拥有完整机主权限。** 只配对自己控制的设备。
 
 ## 安全与控制边界
 
-- 默认监听 `127.0.0.1:4170`，本机回环控制台免配对。请勿将宿主端口直接开放到公网。
+- 桌面版使用私有套接字或命名管道。命令行版默认监听 `127.0.0.1:4170`，本机回环控制台免配对。请勿将宿主端口直接开放到公网。
 - 远程访问由按需安装的远程接入插件验证设备凭据。请使用专用 HTTPS 域名，丢失设备后及时吊销。
 - 所有写操作 `/api/` 接口强制校验宿主自身 `Origin` 头。
 - 成员与 Agent 发起的高影响宿主操作需要机主在结构化审批卡上明确批准，代码合入支持跨模型系列独立会签。
 - 外部插件以受信任的本机 Node.js 代码运行在宿主进程内（并非系统级沙箱），请仅安装来源可信的插件。
-- API 密钥与账号凭据保存在本机 `~/.hostlet/secrets/`，仅在适配器边界注入。
+- API 密钥与托管账号凭据默认保存在本机数据目录下的 `secrets/`，仅在适配器边界注入。
 
 完整威胁模型与披露约定见 [SECURITY.md](./SECURITY.md)。
 
@@ -209,7 +212,7 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 
 ## 数据目录、架构文档与参与贡献
 
-- **数据目录**：`~/.hostlet/`（可用 `--home <dir>` 或 `HOSTLET_HOME` 覆盖），包含 `settings.json`、`members.json`、`topics/`、`prompts/`、`plugins/`、`secrets/`、`logs/` 与 `hostlet.db`（持久化索引、回合、已读游标与投递状态，备份时请保留整个数据目录含 `hostlet.db`）。
+- **请备份整个数据目录**，包括 `hostlet.db`、插件数据和凭据。新装默认使用 `~/.hostlet/`，Windows 安装时可以另选目录。命令行版可用 `--home <dir>` 或 `HOSTLET_HOME` 指定目录。
 - 同一个数据目录同时只能运行一个宿主，`--check` 也需要独占。宿主运行时可用 `hostlet doctor` 在临时目录独立自检。停机后请保留原处的 `.hostlet.lock`。
 - **架构设计文档**：[docs/topic-design.md](./docs/topic-design.md) · [docs/host-design.md](./docs/host-design.md)
 - **参与贡献（人类开发者与 Coding Agent）**：[CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)

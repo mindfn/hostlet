@@ -9,17 +9,40 @@
 <h3 align="center">No more stray chats. Just Topics.</h3>
 
 <p align="center">
-  A local host where your agent CLIs collaborate around topics, artifacts, and pluggable workbenches.
+  Run your agent CLIs together on your computer. Each topic keeps its conversation, files, and decisions in one place.
 </p>
 
 <p align="center">
-  <a href="https://hostlet.dev">Website (hostlet.dev)</a> ·
-  <a href="https://github.com/mindfn/hostlet/releases">Releases</a> ·
-  <a href="https://github.com/mindfn/hostlet-plugins">Official Plugins</a> ·
-  <a href="./README.zh-CN.md">简体中文</a> ·
-  <a href="./SECURITY.md">Security</a> ·
-  <a href="./CONTRIBUTING.md">Contributing</a>
+  <a href="#your-first-5-minutes-with-two-models"><strong>5-minute walkthrough</strong></a> ·
+  <a href="#command-line-setup">Linux &amp; CLI</a> ·
+  <a href="https://hostlet.dev">Website</a> ·
+  <a href="https://github.com/mindfn/Hostlet-plugins">Official plugins</a> ·
+  <a href="./README.zh-CN.md">简体中文</a>
 </p>
+
+## [Download for macOS (DMG) or Windows (EXE)](https://github.com/mindfn/hostlet/releases/latest)
+
+Under **Assets**, choose the file ending in `-arm64.dmg` (Apple silicon), `-x64.dmg` (Intel Mac), or `-x64.exe` (Windows x64). The desktop app includes Node.js 24 and opens its own console.
+
+**First launch** — Only continue past a warning if you downloaded Hostlet from this repository and trust the file.
+
+- **macOS** (ad hoc signed, unnotarized) — Drag Hostlet from the DMG to Applications and open it. If macOS can’t verify the developer, choose [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445).
+- **Windows** (unsigned) — Run the EXE. If SmartScreen flags an unrecognized app and offers the option, choose [More info → Run anyway](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app#step-6-handle-smartscreen-for-new-apps).
+
+## Your first 5 minutes with two models
+
+Have one model draft a book club agenda and another revise it in place. You’ll need two agent CLIs installed and signed in on this computer. The example uses Claude Code and Codex.
+
+1. Open **Settings → Members → Add member**. Select Claude Code and save. Repeat for Codex.
+2. Click **New topic**. Type `@` and **select the Claude Code member from the menu**, then paste and send the prompt below. A pasted `@name` is plain text.
+
+   > Draft a 30-minute book club agenda in artifacts/agenda.md. Give each of three discussions a time limit and a question.
+
+3. Wait for the first member to finish. In the **same topic**, type `@`, select the Codex member and send this prompt.
+
+   > Read artifacts/agenda.md. Shorten the discussions to make room for a five-minute vote at the end. Update the same file and show how the times add up to 30 minutes.
+
+4. Open **Overview → Works → agenda.md**. Check that the discussions take 25 minutes and the vote takes 5. Both members’ replies stay with the file in this topic.
 
 <p align="center">
   <img alt="Hostlet workspace walkthrough: topic tree, multi-agent threads, Mermaid artifact viewer, and dark mode" src="./site/assets/demo/hostlet-demo.gif" width="900">
@@ -41,20 +64,10 @@
 
 ## Why Hostlet?
 
-Most AI tools trap you inside ephemeral chat boxes or lock you into a single vendor and a single Git repo. **Hostlet** flips the center of gravity:
-
-- **Topics & Artifacts First** — Every topic is a node in a tree with its own summary, files/works, built-in viewers (Markdown with Mermaid/math, PDF, Office, spreadsheets, media), selection annotations, and pluggable workbenches. Chat steps back into a collaboration component; project folders become optional references (`refs`).
-- **Bring Your Own Agent CLIs** — Run Claude Code, Codex, Gemini (`agy`), Kimi, opencode, and generic ACP clients inside one local host using your own subscriptions or API keys (with optional external adapter plugins such as Devin and Echo). Let different model families implement, cross-review, and hand off work in the same topic.
-- **Host + let (Small Core, Explicit Boundaries)** — Hostlet keeps a deliberately thin microkernel with a single declarative operation interface (`entry.op`). Agent and member host actions are guarded by loopback isolation, `Origin` checks, and human approval / multi-member signature cards; external plugins extend workflows as trusted local Node.js code (see [SECURITY.md](./SECURITY.md)).
-- **Local-First & File-Backed** — Topics, summaries, artifacts, and secrets live as plain files under `~/.hostlet/`, alongside SQLite (`hostlet.db`) persisting indexes, turns, and delivery state (include `hostlet.db` when backing up). No cloud account, no vendor lock-in.
-
-| Dimension | Traditional Chat UIs | Single-Repo Coding Wrappers | **Hostlet** |
-|---|---|---|---|
-| Primary unit | Ephemeral chat thread | One Git repo / worktree | **Topic tree + artifacts + workbenches** |
-| Models & CLIs | Single vendor or raw API proxy | Usually 1–2 coding tools | **5 built-in CLI adapters + generic ACP + external adapter plugins** |
-| Scope | Q&A chat | Coding only | **Software dev, research, travel, personal ops via hot-reload plugins** |
-| Extensibility | Custom forks / fragile hooks | Hardcoded workflows | **Thin microkernel + declarative `entry.op` & PDL plugins** |
-| Data ownership | Cloud SaaS | Scattered local logs | **Plain files + SQLite (`hostlet.db`) under `~/.hostlet/`** |
+- **Pick up where you left off.** Each topic has a summary, a folder and its own workbench. Group related topics in a tree and attach project directories only when needed.
+- **Review the work together.** Run different agent CLIs in one topic. Open Markdown, diagrams, PDFs, Office files or media and annotate a selection for a member to revisit.
+- **Keep your work locally.** Files and a SQLite database live on your machine. Hostlet needs no cloud account of its own. Each CLI uses its own model provider and credentials.
+- **Extend the workspace.** Plugins add tools and views through `entry.op` and PDL. See the [plugin list](#built-in-core--official-external-plugins) and [security model](./SECURITY.md).
 
 ---
 
@@ -71,13 +84,13 @@ Install and sign in to any CLI you already use on your machine, then add members
 | `opencode` | opencode | Local config or multi-protocol API key | OpenAI / Anthropic / Gemini provider bridging |
 | `acp` | Generic ACP | Custom ACP clients configured in Settings | Connect any ACP-compatible agent CLI |
 
-Optional adapters such as **Devin** (`adapter-devin`) and the zero-model **Echo** test adapter (`adapter-echo`) are available as external plugins in [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins).
+Optional adapters such as **Devin** (`adapter-devin`) and the zero-model **Echo** test adapter (`adapter-echo`) are available as external plugins in [`mindfn/Hostlet-plugins`](https://github.com/mindfn/Hostlet-plugins).
 
 ---
 
-## Quick Start
+## Command-line setup
 
-Requires **Node.js 24 or newer** with npm ([nodejs.org](https://nodejs.org/)).
+For Linux or a browser-based console on macOS or Windows, install [Node.js 24 or newer](https://nodejs.org/) with npm. If the desktop app uses the same data directory, quit it from the tray before starting the CLI.
 
 ### Option 1: Install from npm (macOS / Linux / Windows)
 
@@ -93,7 +106,14 @@ npm install -g hostlet && hostlet
 npm.cmd install -g hostlet; if ($LASTEXITCODE -eq 0) { hostlet.cmd }
 ```
 
-*(Verify anytime with `hostlet doctor` / `hostlet.cmd doctor`.)*
+Open <http://127.0.0.1:4170> on the same computer, then [add members and try the walkthrough](#your-first-5-minutes-with-two-models).
+
+- `hostlet --version` prints the installed version.
+- `hostlet doctor` (`hostlet.cmd doctor` on Windows) checks startup in a temporary directory on a free loopback port.
+- To change the port, set `HOSTLET_PORT=4190` in `~/.hostlet/.env` (Windows: `%USERPROFILE%\.hostlet\.env`) and restart the CLI.
+
+<details>
+<summary>More ways to start the CLI (release scripts, tarball, source or an AI assistant)</summary>
 
 ### Option 2: Install from GitHub Releases (One-Line Installer or Tarball)
 
@@ -139,16 +159,7 @@ Paste this prompt into Claude Code, Codex, Gemini, or any coding CLI you already
 
 > Install Hostlet (`npm install -g hostlet`, requires Node.js 24+), run `hostlet doctor` to verify the installation, and start `hostlet` on `http://127.0.0.1:4170`.
 
-### First 2 Minutes
-
-1. Open **`http://127.0.0.1:4170`** in your browser on the same machine.
-2. Go to **Settings → Members** (`设置 → 成员`):
-   - Add a real member for any CLI already installed and signed in on your machine (e.g. Claude Code, Codex, Gemini, Kimi, opencode, or generic ACP), or install **`@hostlet-plugins/adapter-echo`** from **Settings → Extensions** to test without a model.
-3. Create a topic, attach a reference folder if needed, and mention a member (e.g. `@claude hello`).
-4. Useful CLI commands:
-   - `hostlet --version` — print the installed package version.
-   - `hostlet doctor` — verify startup using a temporary home directory and a free loopback port.
-   - Change port via `HOSTLET_PORT=4180 hostlet` (or persist `HOSTLET_PORT=4180` in `~/.hostlet/.env` / `%USERPROFILE%\.hostlet\.env`).
+</details>
 
 > The optional workbench terminal uses `node-pty`. If native compilation is unavailable on your machine, the rest of Hostlet continues working normally.
 
@@ -163,9 +174,9 @@ Hostlet keeps core orchestration small and pushes domain workflows into hot-relo
 - Files, artifacts (`artifacts/`), referenced project directories (`refs`), built-in viewers (Markdown/Mermaid/math, PDF, Office, spreadsheets, media), and selection annotations
 - Built-in workbenches & plugins: `plans` (planning & acceptance board), `signals` (RSS/Atom feeds), `schedule` (cron & reminders), `memory` (pluggable cross-topic memory & search), `terminal`, `skills`, `mcp`, and `model-profiles`
 
-**Official external plugins ([mindfn/hostlet-plugins](https://github.com/mindfn/hostlet-plugins))**:
+**Official external plugins ([mindfn/Hostlet-plugins](https://github.com/mindfn/Hostlet-plugins))**:
 Install with one click from the official catalog ([`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)) or by npm package name (`@hostlet-plugins/<id>`) in **Settings → Extensions** (`设置 → 扩展能力`), with live hot-reload. Local directory and `.tgz` installs are also supported for plugin development:
-- `@hostlet-plugins/remote-access` — [Access from a phone](#access-from-a-phone) as a Home Screen PWA over a Cloudflare tunnel, trusted LAN, or your own HTTPS server
+- [Access from a phone](#access-from-a-phone) — Pair a phone or add Hostlet to your Home Screen.
 - `@hostlet-plugins/software-dev` — Multi-agent code review, cross-family signing gates, and fast-forward merge workflow
 - `@hostlet-plugins/browser` — Shared Playwright browser pool with per-topic tab isolation
 - `@hostlet-plugins/github` — Track GitHub PRs, Issues, and repositories directly in topics
@@ -176,32 +187,24 @@ Install with one click from the official catalog ([`hostlet.dev/plugins.json`](h
 - `@hostlet-plugins/adapter-devin` & `@hostlet-plugins/adapter-echo` — Optional Devin ACP client adapter and zero-model Echo test adapter
 - `@hostlet-plugins/computer-use` — Optional macOS-only desktop inspection and owner-approved input automation
 
-Want to build your own plugin? See [hostlet.dev](https://hostlet.dev) and [CONTRIBUTING.md](./CONTRIBUTING.md), or copy the starter template and AI plugin-authoring Skill in [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins).
+Want to build your own plugin? See [hostlet.dev](https://hostlet.dev) and [CONTRIBUTING.md](./CONTRIBUTING.md), or copy the starter template and AI plugin-authoring Skill in [`mindfn/Hostlet-plugins`](https://github.com/mindfn/Hostlet-plugins).
 
 ---
 
 ## Access from a phone
 
-**Already using the built-in gateway? Install the plugin over it before upgrading Hostlet.** Use the local console and verify the existing channel and paired phone after a brief reconnect. Keep the same Home and origin to reuse the settings and device records in `data/remote-access/`. If you upgraded first, install the plugin locally to restore access.
+In **Settings → Extensions**, install `@hostlet-plugins/remote-access` from the official catalog or by npm package name. Open **Settings → Remote access** and follow the [plugin guide for setup, pairing and migration](https://github.com/mindfn/Hostlet-plugins/blob/main/remote-access/README.md#english). If you use the built-in gateway, install the plugin and verify access before upgrading Hostlet.
 
-1. In the local console, open **Settings → Extensions** and install `@hostlet-plugins/remote-access` from the Official Catalog or by npm package name (for local development, you can also install the `remote-access` directory from [hostlet-plugins](https://github.com/mindfn/hostlet-plugins) or upload its `npm pack` archive). Enable it and open **Settings → Remote access**. The channel starts off on a fresh installation. Under **Service**, set the gateway port (default 4180) and optional pairing passphrase. The gateway stores only a salted scrypt digest of the passphrase. Keep tunnels away from the core listener on port 4170.
-2. Choose a channel.
-   - **Cloudflare** requires [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the host’s PATH. The first time, click **Sign in** and pick a domain in the browser that the console terminal opens. Use **Authorize another domain** for each additional domain. **Subdomains routed to tunnels** lists every record in the authorized domains that points to a Cloudflare tunnel. Click the link icon to reuse one whose credentials are on this computer, after stopping whatever ran it before. Any of them can be removed: the plugin deletes that DNS record, and the tunnel and its local credentials once no other subdomain uses it. The connected subdomain can't be removed. To add one, enter a name under **New subdomain** and confirm: the plugin creates a tunnel and its DNS record. Only subdomains are allowed, so the zone apex and existing DNS records are never changed.
-   - **LAN**: pick one of this computer's LAN addresses; the gateway listens on it and a phone on the same network opens `http://address:port` (pairing still required). It uses plain HTTP, so keep it to a trusted home or office network; the phone can't open it offline.
-   - **Public server**: use SSH reverse forwarding with an existing nginx/Caddy reverse proxy. For automatic deployment, use a blank Linux server you can SSH into, with ports 80 and 443 open. Enter one command that logs in without a password, such as `ssh my-server`. Through it the plugin installs Caddy, gets an HTTPS certificate for an `<IP>.sslip.io` name, and keeps an SSH reverse forward back to the local gateway. It needs root or passwordless sudo and leaves the server untouched if ports 80 or 443 are taken. **Remove server setup** deletes only the Caddy site the plugin added.
-3. Click **Generate QR code**. A dialog shows the QR code on the left and the eight-character pairing code on the right. The QR code contains only the pairing page URL. Scan it to open `/pair`, then enter the code and the passphrase if configured. The code expires after five minutes, five errors, first use or replacement, and the dialog closes by itself once the phone pairs. On a phone, the pairing page recommends adding Hostlet to the Home Screen first, with icons for each step, then entering the code in the new app. Pairing in the browser is also available.
-4. Revoke lost devices on the same page to end their event streams. Stopping the channel disconnects remote devices and preserves the tunnel and DNS. Start it again from the host.
-
-**A paired device has full owner permissions**, including terminal access, account login, pairing and revoking other devices. Pair only devices you own. The offline screen reconnects without storing topic content.
+**Paired devices have full owner permissions.** Pair only devices you control.
 
 ## Security & Control Boundaries
 
-- Hostlet listens on `127.0.0.1:4170` by default. Local loopback consoles need no pairing. Keep the host port off the public internet.
+- The desktop app uses a private socket or named pipe. The CLI listens on `127.0.0.1:4170` by default. Local loopback consoles need no pairing. Keep the host port off the public internet.
 - The optional remote access plugin verifies device credentials. Use a dedicated HTTPS hostname and promptly revoke lost devices.
 - Every mutating `/api/` request enforces the host's own `Origin` header.
 - Sensitive host operations requested by members or agents require explicit human approval cards or cross-family verification.
 - External plugins run as trusted local Node.js code inside the host process (not an OS sandbox)—install only plugins you trust.
-- API keys and account credentials live locally under `~/.hostlet/secrets/` and are injected at the adapter boundary.
+- API keys and managed account credentials live under `secrets/` in the data directory by default and are injected at the adapter boundary.
 
 Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md).
 
@@ -209,7 +212,7 @@ Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md)
 
 ## Data Layout, Architecture & Contributing
 
-- **Data directory**: `~/.hostlet/` (override with `--home <dir>` or `HOSTLET_HOME`) holds `settings.json`, `members.json`, `topics/`, `prompts/`, `plugins/`, `secrets/`, `logs/`, and `hostlet.db` (persists indexes, turns, read cursors, and delivery state—back up the full data directory including `hostlet.db`).
+- **Back up the entire data directory**, including `hostlet.db`, plugin data and credentials. New installs default to `~/.hostlet/`. The Windows installer lets you choose a folder. The CLI accepts `--home <dir>` or `HOSTLET_HOME`.
 - Only one host can use a data directory at a time, including a host started with `--check`. For an independent startup check while the host is running, use `hostlet doctor`. Leave `.hostlet.lock` in place even after shutdown.
 - **Architecture docs**: [docs/topic-design.md](./docs/topic-design.md) & [docs/host-design.md](./docs/host-design.md)
 - **Contributing (humans & Coding Agents)**: [CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
