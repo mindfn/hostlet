@@ -203,6 +203,7 @@
     { id: 'memory-atlas', tags: ['Memory', 'Graph'], en: 'Cognitive graph memory engine with cross-topic recall and provenance.', zh: '认知图谱记忆引擎，支持跨主题多跳检索与出处回跳。' },
     { id: 'feishu', tags: ['IM Bridge'], en: 'Route Feishu direct chats into Hostlet topics and push updates back.', zh: '把飞书对话桥接到本地 Hostlet 主题并双向推送。' },
     { id: 'weixin', tags: ['IM Bridge'], en: 'Reply to WeChat chats or dispatch local agents remotely via WeChat.', zh: '通过微信远程指挥本机多 Agent 干活或同步回复。' },
+    { id: 'remote-access', tags: ['PWA', 'Mobile'], en: 'Pair phones as a Home Screen PWA over a Cloudflare tunnel, trusted LAN, or your own HTTPS server.', zh: '通过 Cloudflare 隧道、可信局域网或自备 HTTPS 服务器扫码配对手机与主屏 PWA。' },
     { id: 'adapter-devin', tags: ['Adapter', 'ACP'], en: 'External Devin ACP adapter with mid-turn append, session resume, and quota probing.', zh: '外置 Devin ACP 适配器，支持运行中追加、会话续接与额度探测。' },
     { id: 'adapter-echo', tags: ['Adapter', 'Test'], en: 'Zero-model local Echo test adapter for instant trial and workflow regression testing.', zh: '外置零模型回声测试适配器，用于即刻试用与宿主流程验证。' },
     { id: 'computer-use', tags: ['macOS', 'Optional'], en: 'Inspect active macOS windows and run owner-approved keyboard/mouse actions locally.', zh: '可选 macOS 桌面插件，查看前台窗口并在机主逐批批准后执行键鼠操作。' },

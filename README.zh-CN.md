@@ -165,7 +165,7 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 
 **官方外部插件（[mindfn/hostlet-plugins](https://github.com/mindfn/hostlet-plugins)）**：
 在控制台「**设置 → 扩展能力**」中直接从官方插件目录（[`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)）一键安装，或输入 `@hostlet-plugins/<id>` 从 npm 在线安装并实时热重载；开发调试时也支持从本地目录或 `.tgz` 安装：
-- [远程接入](#用手机访问) — 从插件仓的 `remote-access` 目录或离线包安装，支持手机配对与主屏 PWA
+- `@hostlet-plugins/remote-access` — [手机远程接入与主屏 PWA](#用手机访问)，支持 Cloudflare 隧道、可信局域网或自备 HTTPS 服务器
 - `@hostlet-plugins/software-dev` — 多 Agent 跨模型系列盲审、签名门禁与快进合入工作流
 - `@hostlet-plugins/browser` — 共享常驻 Playwright 无头浏览器池，按主题自动隔离标签页
 - `@hostlet-plugins/github` — 在主题中直接跟踪 GitHub 仓库、PR 与 Issue
@@ -184,7 +184,7 @@ Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部
 
 **正在使用内置版时，先覆盖安装，再升级宿主。** 在本机控制台安装同名插件，确认原通道恢复、已配对设备仍可访问后再升级。切换可能短暂断线。保持原 Home 和访问地址，插件会沿用 `data/remote-access/` 中的设置和配对记录。若已先升级，可从本机补装。
 
-1. 在本机「能力扩展」选择 [hostlet-plugins](https://github.com/mindfn/hostlet-plugins) 仓库的 `remote-access` 目录，或上传在该目录运行 `npm pack` 生成的离线包。启用后打开 **设置 → 远程接入**。新装默认关闭通道，在「服务」中设置网关端口（默认 4180）和可选的接入口令。网关只保存口令的 scrypt 加盐摘要。不要将隧道指向宿主的 4170 端口。
+1. 在本机控制台进入「**设置 → 扩展能力**」，从官方插件目录或按 npm 包名一键安装 `@hostlet-plugins/remote-access`（本地开发时也可选择 [hostlet-plugins](https://github.com/mindfn/hostlet-plugins) 仓库的 `remote-access` 目录或上传其 `npm pack` 离线包）。启用后打开 **设置 → 远程接入**。新装默认关闭通道，在「服务」中设置网关端口（默认 4180）和可选的接入口令。网关只保存口令的 scrypt 加盐摘要。不要将隧道指向宿主的 4170 端口。
 2. 选择一种通道。
    - **Cloudflare** 需要在电脑上安装 [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)，并确认宿主可以从 PATH 找到它。第一次使用点 **立即登录**，在工作台终端打开的浏览器里选择要用的域名；要用另一个域名就点 **授权其他域名**，每个域名单独授权。**指向隧道的子域** 列出已授权域名里所有指向 Cloudflare 隧道的记录：本机有凭据的子域点连接图标即可沿用，先停掉原来运行这条隧道的服务；任何一条都可以点删除，插件删掉这条 DNS 记录，没有别的子域再用这条隧道时一并删除隧道和本机凭据，正在连接的子域不能删。要新建，就在 **新建子域** 填一个子域名，确认后插件创建隧道并添加 DNS 记录。只允许子域，不会占用域名根，也不会改写已有的 DNS 记录。
    - **局域网**：选一个本机局域网地址，网关直接监听它，同一网络里的手机用 `http://地址:端口` 访问（仍需配对）。走明文 HTTP，只适合可信的家庭或办公网络，手机上不能离线打开。
