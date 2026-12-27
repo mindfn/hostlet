@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { configOwnership } from '../src/core/config.ts';
@@ -24,6 +26,71 @@ async function install(t: Awaited<ReturnType<typeof testHost>>, source: string) 
 
 async function putConfig(t: Awaited<ReturnType<typeof testHost>>, scope: string, updates: Record<string, unknown>) {
   return fetch(`${t.host.url}/api/config`, json('PUT', { scope, updates }));
+}
+
+for (const failure of ['start', 'error', 'missed'] as const) {
+  test(`settings edits reach the cached owner when the directory watch fails (${failure})`, async (ctx) => {
+    const home = testDirectory('settings-watch-'), file = join(home, 'settings.json');
+    const watcher = Object.assign(new EventEmitter(), { close: ctx.mock.fn() });
+    const error = Object.assign(new Error('EMFILE: too many open files, watch'), { code: 'EMFILE' });
+    const watch = fs.watch;
+    ctx.mock.method(fs, 'watch', (...args: Parameters<typeof fs.watch>) => {
+      if (args[0] !== home) return watch(...args);
+      if (failure === 'start') throw error;
+      return watcher.on('change', args.at(-1) as fs.WatchListener<string>);
+    });
+    syncBuiltinESMExports();
+    ctx.after(() => { ctx.mock.restoreAll(); syncBuiltinESMExports(); });
+    ctx.mock.timers.enable({ apis: ['setInterval'] });
+    const t = await testHost(home);
+    ctx.after(() => t.close());
+    t.members.setOwner({ name: 'Ada', handle: 'ada' });
+    const saved = readFileSync(file, 'utf8');
+    assert.equal(t.members.owner().name, 'Ada');
+    if (failure === 'error') watcher.emit('error', error);
+    if (failure !== 'missed') assert.match(readFileSync(t.host.home.storage.paths.hostLog, 'utf8'), /\[config\].*EMFILE/);
+
+    const events: unknown[] = [];
+    ctx.after(t.host.runtime._listen('config.changed', (event) => { events.push(event); }));
+    const tick = () => ctx.mock.timers.tick(5_000);
+    tick();
+    assert.deepEqual(events, [], 'no second announcement for the host write');
+    writeFileSync(file, saved.replace('Ada', 'Beatrice'));
+    tick();
+    assert.equal(t.members.owner().name, 'Beatrice');
+    if (failure === 'missed') {
+      const notify = () => watcher.emit('change', 'rename', 'settings.json');
+      notify(); // late delivery of the same edit
+      const reads = ctx.mock.method(fs, 'readFileSync');
+      syncBuiltinESMExports();
+      tick();
+      assert.ok(!reads.mock.calls.some(({ arguments: [path] }) => path === file), 'unchanged settings cost no reads');
+      // The editor removes the old file between stat and read. The next check must retry.
+      reads.mock.mockImplementationOnce(() => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); });
+      notify();
+      tick();
+      assert.equal(reads.mock.calls.filter(({ arguments: [path] }) => path === file).length, 2);
+      fs.unlinkSync(file);
+      notify();
+      writeFileSync(file, '{"owner.name":');
+      notify();
+      assert.equal(t.members.owner().name, 'Beatrice', 'a partial save does not invalidate the owner');
+      writeFileSync(file, saved);
+      notify();
+      assert.equal(t.members.owner().name, 'Ada', 'the live watch still notifies immediately');
+    } else {
+      writeFileSync(file, saved);
+    }
+    tick();
+    assert.equal(t.members.owner().name, 'Ada');
+    assert.deepEqual(events, [{ scope: 'settings' }, { scope: 'settings' }]);
+    await t.close();
+    if (failure !== 'start') assert.equal(watcher.close.mock.callCount(), 1);
+    const stats = ctx.mock.method(fs, 'statSync');
+    syncBuiltinESMExports();
+    tick();
+    assert.ok(!stats.mock.calls.some(({ arguments: [path] }) => path === file), 'shutdown stops the metadata check');
+  });
 }
 
 test('static and dynamic declarations share one registry; dynamic fields disappear with the plugin runtime', async () => {

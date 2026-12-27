@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import type { Disposer, Plugin } from '../runtime/runtime.ts';
 import type { Caller, Entry, PolicyEntry } from './entry.ts';
 import type { ApprovalInput } from './types.ts';
@@ -167,12 +167,13 @@ function configurationCall(entry: Entry | undefined, ops: Operations, id: string
  */
 export function configPlugin(home: Home): Plugin {
   let watcher: FSWatcher | undefined;
+  let timer: NodeJS.Timeout | undefined;
   return {
     name: 'config',
     core: true,
     start(ctx) {
       const groups = new Map<string, GroupState>();
-      const lastWrite = new Map<string, string>();
+      let announcedSettings: string | undefined;
       let lifecycle: PluginConfigLifecycle | undefined;
       const pluginId = (scope: string) => scope.startsWith('plugin:') ? scope.slice('plugin:'.length) : undefined;
       const settingsFile = home.path('settings.json');
@@ -301,7 +302,7 @@ export function configPlugin(home: Home): Plugin {
           if (decoded === null) delete data[key];
           else data[key] = decoded;
           writeDocuments(home, [{ path: secret ? secretsFile(scope) : valuesFile(scope), value: data, mode: secret ? 0o600 : undefined }]);
-          if (scope === 'settings') lastWrite.set(settingsFile, documentText(values));
+          if (scope === 'settings') announcedSettings = documentText(values);
           ctx.runtime.emit('config.changed', { scope, key });
         },
         async patch(scope: string, updates: Record<string, unknown>, opts: { owner?: string; operation?: string; caller?: Caller } = {}) {
@@ -339,7 +340,7 @@ export function configPlugin(home: Home): Plugin {
           if (valuesTouched) writes.push({ path: valuesFile(scope), value: values });
           if (secretsTouched) writes.push({ path: secretsFile(scope), value: secrets, mode: 0o600 });
           writeDocuments(home, writes);
-          if (scope === 'settings') lastWrite.set(settingsFile, documentText(values));
+          if (scope === 'settings') announcedSettings = documentText(values);
           for (const key of Object.keys(decoded)) ctx.runtime.emit('config.changed', { scope, key });
           const id = pluginId(scope);
           if (id) ctx.runtime.emit('plugin.changed', { name: id, kind: 'configured' });
@@ -557,17 +558,6 @@ export function configPlugin(home: Home): Plugin {
         },
       }));
 
-      const hasScope = (scope: string) => groups.has(scope);
-      // A declared settings file edited by hand is announced; reads always come from the file itself. What was announced
-      // is the content to compare the next edit with, so an edit back to what the host last wrote is announced too.
-      watcher = watch(home.root, (_event, name) => {
-        if (name !== 'settings.json' || !hasScope('settings') || !existsSync(settingsFile)) return;
-        const text = readFileSync(settingsFile, 'utf8');
-        if (text === lastWrite.get(settingsFile)) return;
-        lastWrite.set(settingsFile, text);
-        log('config', `${name} changed on disk`);
-        ctx.runtime.emit('config.changed', { scope: 'settings' });
-      });
       const publicEnv: Readonly<Record<string, string>> = Object.freeze(
         Object.fromEntries(ENV_PUBLIC.flatMap((key) => home.env[key] === undefined ? [] : [[key, home.env[key]!]])),
       );
@@ -673,9 +663,61 @@ export function configPlugin(home: Home): Plugin {
         },
         run: ({ scope, updates }, caller) => config.patch(scope, updates, { caller }),
       }));
+
+      // A cached consumer may never call config.get again. Check just this file's metadata even when the
+      // directory watch is quiet. Sample before reading so a concurrent replacement gets another check.
+      let stamp: string | undefined, lastError: string | undefined;
+      const checkSettings = (source: 'start' | 'watch' | 'timer') => {
+        let text: string;
+        try {
+          const stat = statSync(settingsFile, { bigint: true, throwIfNoEntry: false });
+          if (!stat) { stamp = undefined; return; }
+          const next = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+          if (source === 'timer' && next === stamp) return;
+          text = readFileSync(settingsFile, 'utf8');
+          stamp = next;
+          if (text !== announcedSettings) {
+            // Don't send listeners to read a half-written document, or log its contents on a parse error.
+            const value: unknown = JSON.parse(text);
+            if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SyntaxError();
+          }
+          lastError = undefined;
+        } catch (error) {
+          // Retry an I/O failure even if the next stat is identical. An invalid document needs another edit.
+          if (!(error instanceof SyntaxError)) stamp = undefined;
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+          const reason = error instanceof SyntaxError ? 'expected a JSON object' : errorText(error);
+          if (reason !== lastError) log('config', 'cannot read settings.json', reason);
+          lastError = reason;
+          return;
+        }
+        if (text === announcedSettings) return;
+        announcedSettings = text;
+        if (source === 'start') return;
+        log('config', 'settings.json changed on disk');
+        ctx.runtime.emit('config.changed', { scope: 'settings' });
+      };
+      checkSettings('start');
+      timer = setInterval(() => checkSettings('timer'), 2_000).unref();
+      const watchFailed = (error: unknown) => {
+        watcher?.close();
+        watcher = undefined;
+        log('config', 'cannot watch settings.json, checking file metadata instead', errorText(error));
+      };
+      try {
+        watcher = watch(home.root, (_event, name) => {
+          if (name === 'settings.json') checkSettings('watch');
+        });
+        watcher.on('error', watchFailed);
+      } catch (error) {
+        watchFailed(error);
+      }
     },
     stop() {
+      clearInterval(timer);
+      timer = undefined;
       watcher?.close();
+      watcher = undefined;
     },
   };
 }
