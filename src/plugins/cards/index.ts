@@ -293,7 +293,7 @@ export default function cardsPlugin(home?: Home): Plugin {
       }
       return messages.revise(message.id, {
         content: renderCard(now, message.from, message.id), parts: [now, ...message.parts.slice(1)],
-        tell: tell.filter((id) => members.canReceive(id)),
+        tell: tell.filter((id) => members.canReceive(id) && visibleTo(message.visibility, id, members.isExternal)),
       });
     };
     /* A client waiting on a permission question, by its turn and question: the instance's answer goes back once. */
@@ -329,7 +329,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         log('cards', `what ${from.id} does with the answer to ${id} failed`, card.answer?.filled ? reason : error);
         outcome = { ok: false, text: reason };
       }
-      const latest = messages.get(id);
+      const latest = card.by ? messages.forMember(card.by).get(id) : undefined;
       const requester = shouldTell && card.by && card.by !== answered.answer.by
         && members.get(card.by)?.enabled && members.acceptsDelivery(card.by)
         && latest && !latest.to.includes(card.by) ? card.by : undefined;
@@ -605,6 +605,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         // Other plugins' cards are followed up by their own plugin, on `card.closed`.
         const tellRequester = (directAgent || card.kind === 'approval') && (reason === 'expired' || reason === 'target_unavailable')
           && card.by && !(card.to ?? []).includes(card.by) && members.canReceive(card.by) && a2a.worksIn(message.topicId, card.by)
+          && visibleTo(message.visibility, card.by, members.isExternal)
           ? [card.by] : [];
         const now = put(message, { ...card, state: 'closed', ...(note ? { note } : {}), ...(reason ? { closeReason: reason } : {}) }, tellRequester);
         ctx.runtime.emit('card.closed', {
@@ -652,7 +653,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         return !!card?.answer?.approved && !card.outcome && (!from || (message.from.kind === from.kind && message.from.id === from.id));
       }),
       get: (id) => {
-        const message = messages.get(id);
+        const message = messages.stored(id);
         return cardOf(message) ? message : undefined;
       },
       pending: ({ topicId, from } = {}) => messages.withPart({ type: 'card', state: 'pending', topicId }).flatMap((message) => {
@@ -671,10 +672,11 @@ export default function cardsPlugin(home?: Home): Plugin {
     // A person who replies in words to a member's choice card that still waits has answered it with words of their
     // own. The reply is theirs and already goes to the member that asked, so the card only takes the answer down.
     ctx.on('message.appended', ({ message }) => {
-      const asking = message.replyTo ? messages.get(message.replyTo) : undefined;
+      if (!message.replyTo || message.from.kind !== 'member' || !isPerson(message.from.id) || !message.content.trim()) return;
+      const asking = messages.forMember(message.from.id).get(message.replyTo);
       const card = cardOf(asking);
-      if (!asking || !card || card.state !== 'pending' || base(card.kind) !== 'choice' || card.other === false || !message.content.trim()) return;
-      if (asking.from.kind !== 'member' || !message.to.includes(asking.from.id) || message.from.kind !== 'member' || !isPerson(message.from.id) || !(card.to ?? []).includes(message.from.id)) return;
+      if (!asking || !card || card.state !== 'pending' || base(card.kind) !== 'choice' || card.other === false) return;
+      if (asking.from.kind !== 'member' || !message.to.includes(asking.from.id) || !(card.to ?? []).includes(message.from.id)) return;
       recordAnswer(asking, card, { by: message.from.id, at: message.createdAt, picked: [], text: message.content.trim() });
     });
 
@@ -750,10 +752,10 @@ export default function cardsPlugin(home?: Home): Plugin {
       });
     const runningFor = (actorId: string, topicId?: string) => [...running].flatMap(([id, at]) => {
       if (topicId && at !== topicId) return [];
-      const message = messages.get(id);
+      const message = messages.forMember(actorId).get(id);
       const card = cardOf(message);
-      if (!message || message.deletedAt !== undefined || !card?.live || card.outcome || topics.get(at)?.deletedAt) return [];
-      return (card.to ?? []).includes(actorId) && message.to.includes(actorId) && visibleTo(message.visibility, actorId, members.isExternal) ? [message] : [];
+      if (!message || !card?.live || card.outcome || topics.get(at)?.deletedAt) return [];
+      return (card.to ?? []).includes(actorId) && message.to.includes(actorId) ? [message] : [];
     });
     /** What waits for the owner: cards to answer, and approved ones with a step still running for them to open. */
     const pendingForOwner = (topicId?: string) => [...pendingFor(OWNER_ID, topicId), ...runningFor(OWNER_ID, topicId)]
@@ -847,7 +849,10 @@ export default function cardsPlugin(home?: Home): Plugin {
       }, ['id']),
       http: ['POST', '/api/cards/:id/withdraw'], agent: true,
       run({ id, note }, { member }) {
-        const { card } = need(id);
+        const { message, card } = need(id);
+        if (member && !visibleTo(message.visibility, member.id, members.isExternal)) {
+          throw new HttpError(404, '没有这张卡');
+        }
         if (!member || member.id !== card.by) {
           throw new HttpError(403, '只有发起这张卡的成员才能撤回');
         }
@@ -858,7 +863,7 @@ export default function cardsPlugin(home?: Home): Plugin {
     // The picture of an option: a file in the card's topic folder, sent as it is. Not an operation: it answers with a file.
     ctx.effect(entry.route('GET', '/api/cards/:id/image/:option', ({ params, res }) => {
       const { message, card } = need(params.id!);
-      if (!visibleTo(message.visibility, OWNER_ID)) throw new HttpError(404, '没有这张卡');
+      if (!visibleTo(message.visibility, OWNER_ID, members.isExternal)) throw new HttpError(404, '没有这张卡');
       const image = card.options?.find((o) => o.id === params.option)?.image;
       const dir = topics.get(message.topicId)?.dir;
       const file = image && dir ? resolve(dir, image) : undefined;
@@ -881,10 +886,12 @@ export default function cardsPlugin(home?: Home): Plugin {
           // A recipient's own words replying directly to this card are their answer; a member relays them. A plugin
           // member declared as the owner's own chat speaks as the owner. Whether the card still waits, and whether
           // that recipient may answer it, is the answer's own check.
-          const words = messages.get(on);
-          const asked = cards.get(id);
-          if (!words || words.deletedAt || !visibleTo(words.visibility, member.id, members.isExternal)) throw new HttpError(404, '没有这条消息');
-          if (!asked || !visibleTo(asked.visibility, member.id, members.isExternal)) throw new HttpError(404, '没有这张卡');
+          const history = messages.forMember(member.id);
+          const words = history.get(on);
+          const rawAsked = history.get(id);
+          const asked = cardOf(rawAsked) ? rawAsked : undefined;
+          if (!words) throw new HttpError(404, '没有这条消息');
+          if (!asked) throw new HttpError(404, '没有这张卡');
           if (words.replyTo !== id) throw new HttpError(409, '这条消息不是直接回复这张卡的');
           const speaker = words.from.kind === 'member' && members.ownerAliases().includes(words.from.id) && members.get(words.from.id)?.enabled ? OWNER_ID : words.from.id;
           if (!(cardOf(asked)?.to ?? []).includes(speaker)) throw new HttpError(403, '这条消息不是这张卡的收件人说的');
@@ -894,9 +901,9 @@ export default function cardsPlugin(home?: Home): Plugin {
           const turnId = topicId ? a2a.live(topicId).find((turn) => turn.memberId === member.id)?.turnId : undefined;
           return cards.answer(id, member.id, { ...answer, ...(turnId ? { turnId } : {}) });
         }
-        const message = answer.ask === undefined ? cards.get(id) : undefined;
+        const message = answer.ask === undefined ? messages.forMember(OWNER_ID).get(id) : undefined;
         const card = cardOf(message);
-        if (message && (card?.to ?? []).includes(OWNER_ID) && card?.state === 'pending') for (const { refresh } of [...refreshers]) await refresh(message);
+        if (message && card && (card.to ?? []).includes(OWNER_ID) && card.state === 'pending') for (const { refresh } of [...refreshers]) await refresh(message);
         return cards.answer(id, OWNER_ID, answer);
       },
       text: (message: Message) => {
