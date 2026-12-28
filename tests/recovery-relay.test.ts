@@ -1211,3 +1211,60 @@ test('restart replay finalizes the journal when automatic handoff committed befo
   assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 2, 'bob not woken twice');
   assert.equal(t.a2a.turns(topic.id, { memberId: caller.id }).length, 0, 'caller not interrupted');
 });
+
+test('handoff replay settles a committed transfer after the original member is paused', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerpausedhandoff', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }]));
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'handoff target available');
+
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const releaseQuota = Promise.withResolvers<void>();
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota' && (args as { member?: string })?.member === ann.id) {
+      quotaEntered.resolve();
+      return releaseQuota.promise.then(() => origInvoke(name, args, callerArg));
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { releaseQuota.resolve(); entry.invoke = origInvoke; });
+
+  failuresLeft = 1;
+  const source = t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail before handoff debt cleared', targets: [ann.id],
+  }).message;
+  await quotaEntered.promise;
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  const journalFile = join(t.home, 'data', 'recovery', 'recovering.json');
+  const beforeHandoff = readJson<{ replyId: string; turnId: string; phase: string }[]>(journalFile, []);
+  assert.deepEqual(beforeHandoff.map(({ replyId, turnId, phase }) => ({ replyId, turnId, phase })),
+    [{ replyId: failed.replyId, turnId: failed.id, phase: 'recovering' }]);
+  const stillOwed = () => t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some(({ messageId }) => messageId === source.id);
+  assert.equal(stillOwed(), true);
+  releaseQuota.resolve();
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id }).filter((turn) => turn.status === 'completed').length === 2, 'target received committed handoff');
+  const handoffs = () => t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recho_'));
+  assert.equal(handoffs().length, 1);
+  assert.ok(handoffs()[0]!.content.includes(source.id), 'the committed handoff includes this input');
+  assert.equal(stillOwed(), false, 'normal handoff clears the input');
+  assert.deepEqual(readJson(journalFile, []), []);
+
+  // Model interruption after the handoff message was committed, before settling any original inputs.
+  // The original member was then paused before the next recovery instance reconciled the journal.
+  t.members.save({ id: ann.id, enabled: false });
+  t.host.runtime.get('store').db.prepare('UPDATE a2a_addressed SET read_at = NULL WHERE topic_id = ? AND member_id = ? AND message_id = ?')
+    .run(topic.id, ann.id, source.id);
+  assert.equal(stillOwed(), true);
+  writeJson(journalFile, beforeHandoff);
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  await until(() => readJson<unknown[]>(journalFile, []).length === 0, 'replayed committed handoff cleared journal');
+  assert.equal(handoffs().length, 1, 'handoff remains single-delivery');
+  assert.equal(stillOwed(), false, 'the already transferred input must also be settled for the paused original member');
+});

@@ -622,17 +622,27 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
       return handoffActive(active, to, handoffMessageId(ref.replyId, ref.turnId));
     },
     reconcileCommittedHandoff(ref) {
-      const msg = messages.stored(handoffMessageId(ref.replyId, ref.turnId), { includeDeleted: true });
-      if (!msg) return undefined;
-      const active = resolve(ref);
-      if (!active) return { remainingSources: [] };
-      const allOwed = [...owedBy(active, inputsOf(active))];
-      const to = msg.to[0];
-      if (to && allOwed.length) {
-        const handedIds = sourceFor(active, to).map(({ id }) => id).filter((id) => allOwed.includes(id));
-        if (handedIds.length) settleHanded(active.ref, handedIds);
-      }
-      return { remainingSources: [...owedBy(active, inputsOf(active))] };
+      const handoffMsg = messages.stored(handoffMessageId(ref.replyId, ref.turnId), { includeDeleted: true });
+      if (!handoffMsg) return undefined;
+      const reply = messages.stored(ref.replyId);
+      const turn = a2a.turns(ref.topicId, { turnId: ref.turnId })[0];
+      const inputIds = new Set<string>([
+        ...(turn?.trace?.delivered ?? turn?.trace?.read ?? reply?.read ?? []),
+        ...(reply?.replyTo ? [reply.replyTo] : []),
+      ]);
+      const owedNow = () => {
+        const unread = new Set(a2a.pending({ topicId: ref.topicId, memberId: ref.memberId }).map(({ messageId }) => messageId));
+        return [...inputIds].filter((id) => unread.has(id) && a2a.failedAttempt(ref.topicId, ref.memberId, id)?.id === ref.turnId);
+      };
+      const isInvitedQuorum = (id: string) => {
+        const m = messages.stored(id);
+        return !!m?.parts.some((part) => part.type === 'card' && part.quorum?.who.includes(ref.memberId));
+      };
+      const before = owedNow();
+      const handedIds = before.filter((id) => !isInvitedQuorum(id) && handoffMsg.content.includes(address.message(ref.topicId, id)));
+      if (handedIds.length) settleHanded(ref, handedIds);
+      if (pending.delete(ref.replyId)) publish(ref.memberId, true);
+      return { remainingSources: owedNow() };
     },
     onTurnFailed(turn, message) {
       const existing = pending.get(message.id);
