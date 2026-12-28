@@ -230,7 +230,7 @@ test('member cards, the real plan board and batch handoff share the settled atte
   t = await testHost(home);
   assert.equal(healthCard(t, ann, first.replyId)?.id, firstCard.id);
   assert.equal(healthCard(t, ann, second.replyId)?.id, secondCard.id);
-  await api(t, 'POST', '/api/plugins/member-health/reload');
+  await api(t, 'POST', '/api/plugins/recovery/reload');
   assert.match(healthCard(t, ann, first.replyId)!.text, /Plan topic/);
   assert.doesNotMatch(healthCard(t, ann, first.replyId)!.text, /Assigned work/);
   const request = {
@@ -245,13 +245,13 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.deepEqual(handed.skipped, []);
   // member-health does not mutate plans directly; it sends a handoff on the original floor instead.
   assert.equal((await board()).assignee, ann.id);
-  const sentA = t.messages.page(a.id).find((message) => message.from.id === 'member-health' && message.to.includes(pat.id))!;
+  const sentA = t.messages.page(a.id).find((message) => message.from.id === 'recovery' && message.to.includes(pat.id))!;
   assert.ok(sentA, 'plan-originated failure is handed off via an ordinary floor message');
   assert.match(sentA.content, /请核对原楼，接手剩余工作/);
   const sent = t.messages.page(b.id).find((message) => message.content.includes('请核对原楼，接手剩余工作') && message.to.includes(pat.id))!;
   assert.ok(sent);
   assert.doesNotMatch(sent.content, /未完成/);
-  assert.equal(sent.from.id, 'member-health');
+  assert.equal(sent.from.id, 'recovery');
   assert.deepEqual(sent.to, [pat.id]);
   assert.equal(sent.thread, null);
   assert.equal(sent.threadable, false);
@@ -356,7 +356,7 @@ for (const restart of [false, true]) {
     assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 2), { attempts: [otherAttempt] });
     assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
 
-    await api(t, 'POST', '/api/plugins/member-health/reload');
+    await api(t, 'POST', '/api/plugins/recovery/reload');
     assert.equal(healthCard(t, ann, first.replyId), undefined);
     assert.deepEqual(actionBody(healthCard(t, ann, second.replyId)!, 2), { attempts: [otherAttempt] });
     const skippedHandoff = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', path + '/handoff', handoff);
@@ -393,7 +393,7 @@ for (const restart of [false, true]) {
     assert.match(t.messages.get(first.replyId)!.content, /Partial answer.*Local Claude finished/s);
     assert.deepEqual(t.a2a.turns(a.id, { memberId: pat.id }), []);
     assert.equal((await board()).assignee, ann.id);
-    await api(t, 'POST', '/api/plugins/member-health/reload');
+    await api(t, 'POST', '/api/plugins/recovery/reload');
     assert.equal(healthCard(t, ann), undefined);
   });
 }
@@ -516,7 +516,7 @@ test('pausing a member with only a signing invitation disables the member withou
   assert.equal(paused.feedback, '已暂停 Ann');
   assert.equal(t.members.get(ann.id)?.enabled, false);
   assert.equal(healthCard(t, ann), undefined);
-  assert.deepEqual(t.messages.page(topic.id).filter((message) => message.from.id === 'member-health'), []);
+  assert.deepEqual(t.messages.page(topic.id).filter((message) => message.from.id === 'recovery'), []);
   assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 1);
 });
 
@@ -568,12 +568,12 @@ test('handoff with pause hands ordinary work, pauses valid remaining plans, and 
 
   assert.equal(t.messages.page(taskTopic.id).some((message) => message.to.includes(bob.id) && message.content.includes('请核对原楼，接手剩余工作') && !message.content.includes('未完成')), true);
   assert.equal(t.messages.page(taskTopic.id).some((message) => message.content.includes('Ann 已暂停')), false);
-  const planPause = t.messages.page(planTopic.id).find((message) => message.from.id === 'member-health' && message.content.includes('Ann 已暂停'))!;
+  const planPause = t.messages.page(planTopic.id).find((message) => message.from.id === 'recovery' && message.content.includes('Ann 已暂停'))!;
   assert.ok(planPause);
   assert.deepEqual(planPause.to, [next.id]);
   assert.match(planPause.content, /原楼的任务/);
   assert.doesNotMatch(planPause.content, new RegExp(`plans/${plan.id}`), 'pause handoff does not embed plan metadata');
-  assert.deepEqual(t.messages.page(inviteTopic.id).filter((message) => message.from.id === 'member-health'), []);
+  assert.deepEqual(t.messages.page(inviteTopic.id).filter((message) => message.from.id === 'recovery'), []);
   assert.equal(t.a2a.turns(inviteTopic.id, { memberId: bob.id }).length, 1);
 });
 
@@ -607,7 +607,7 @@ test('handoff with pause leaves no pause message on handed work and routes the r
   assert.equal(t.messages.page(handedTopic.id).some((message) => message.content.includes('Ann 已暂停')), false);
   const pauseMessage = t.messages.page(remainingTopic.id).find((message) => message.content.includes('Ann 已暂停'))!;
   assert.ok(pauseMessage);
-  assert.equal(pauseMessage.from.id, 'member-health');
+  assert.equal(pauseMessage.from.id, 'recovery');
   assert.deepEqual(pauseMessage.to, [next.id]);
   assert.equal(pauseMessage.thread, null);
   assert.equal(pauseMessage.threadable, false);
@@ -636,12 +636,12 @@ test('a stale handoff with pause cannot disable the member or cancel a queued re
   await until(() => t.a2a.live(topic.id).length === 1, 'an active turn to hold the retry');
   const queued = await api<{ queued: { turnId: string } }>(t, 'POST', '/api/topics/' + topic.id + '/turns/' + first.replyId + '/retry', { turnId: first.id });
   assert.equal(queued.queued.turnId, first.id);
-  const handoffsBefore = t.messages.page(topic.id).filter((message) => message.from.id === 'member-health').length;
+  const handoffsBefore = t.messages.page(topic.id).filter((message) => message.from.id === 'recovery').length;
   const result = await api<{ error?: string }>(t, 'POST', workPath(ann) + '/handoff', staleRequest, 409);
   assert.match(result.error ?? '', /已处理或已有新的尝试/);
   assert.equal(t.members.get(ann.id)?.enabled, true);
   assert.deepEqual(t.a2a.queuedRetries(topic.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [{ replyId: first.replyId, turnId: first.id }]);
-  assert.equal(t.messages.page(topic.id).filter((message) => message.from.id === 'member-health').length, handoffsBefore);
+  assert.equal(t.messages.page(topic.id).filter((message) => message.from.id === 'recovery').length, handoffsBefore);
 });
 
 test('a handoff with pause is stale when any listed attempt is already queued', async (ctx) => {
@@ -707,7 +707,7 @@ test('pause handoffs split visibility so restricted sources stay restricted', as
   assert.match(result.feedback, /没有成员接手/);
 
   const handoffs = (reader: Pick<typeof t.messages, 'page'>) => reader.page(topic.id, { limit: 100 }).filter((message) =>
-    message.from.id === 'member-health' && message.thread === null && message.content.includes('已暂停')
+    message.from.id === 'recovery' && message.thread === null && message.content.includes('已暂停')
     && message.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
   const visibleToPat = handoffs(t.messages.forMember(pat.id));
   assert.equal(visibleToPat.length, 1);
@@ -837,7 +837,7 @@ test('manually deleting or clearing a member-health notice hides the card withou
   t.members.save({ id: ann.id, name: ann.name, handle: ann.handle, adapter: ann.adapter, options: ann.options });
   assert.equal(healthCard(t, ann), undefined);
 
-  await api(t, 'POST', '/api/plugins/member-health/reload');
+  await api(t, 'POST', '/api/plugins/recovery/reload');
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'failed');
 
@@ -905,7 +905,7 @@ test('handoff includes latest visible floor receipt without embedding plan metad
   assert.deepEqual(res.handed, [failed.replyId]);
   assert.deepEqual(res.skipped, []);
 
-  const sent = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(bob.id))!;
+  const sent = t.messages.page(topic.id).find((m) => m.from.id === 'recovery' && m.to.includes(bob.id))!;
   assert.ok(sent);
   assert.doesNotMatch(sent.content, /未完成/);
   assert.match(sent.content, /执行前请先复查/);
@@ -941,7 +941,7 @@ test('handoff distinguishes follow-up tasks without newer receipts from floors w
   await api(t, 'POST', workPath(ann) + '/handoff', {
     attempts: [{ replyId: fail1.replyId, turnId: fail1.id }], to: pat.id,
   });
-  const sent1 = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
+  const sent1 = t.messages.page(topic.id).find((m) => m.from.id === 'recovery' && m.to.includes(pat.id))!;
   assert.ok(sent1);
   assert.match(sent1.content, /请核对原楼，接手剩余工作/);
   assert.match(sent1.content, /执行前请先复查/);
@@ -962,7 +962,7 @@ test('handoff distinguishes follow-up tasks without newer receipts from floors w
   await api(t, 'POST', workPath(lee) + '/handoff', {
     attempts: [{ replyId: fail2.replyId, turnId: fail2.id }], to: bob.id,
   });
-  const sent2 = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(bob.id))!;
+  const sent2 = t.messages.page(topic.id).find((m) => m.from.id === 'recovery' && m.to.includes(bob.id))!;
   assert.ok(sent2);
   assert.doesNotMatch(sent2.content, /未完成/);
   assert.match(sent2.content, new RegExp(floor.id));
@@ -990,7 +990,7 @@ test('pause handoff includes latest visible floor receipt without coupling to pl
 
   const card = healthCard(t, ann)!;
   await api(t, 'POST', workPath(ann) + '/pause', actionBody(card, 0));
-  const pauseMsg = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.content.includes('Ann 已暂停'))!;
+  const pauseMsg = t.messages.page(topic.id).find((m) => m.from.id === 'recovery' && m.content.includes('Ann 已暂停'))!;
   assert.ok(pauseMsg);
   assert.doesNotMatch(pauseMsg.content, /未完成/);
   assert.match(pauseMsg.content, /执行前请先复查/);
@@ -1024,7 +1024,7 @@ test('public handoff never leaks restricted receipts on the same floor', async (
   await api(t, 'POST', workPath(ann) + '/handoff', {
     attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: pat.id,
   });
-  const sent = t.messages.forMember(outsider.id).page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
+  const sent = t.messages.forMember(outsider.id).page(topic.id).find((m) => m.from.id === 'recovery' && m.to.includes(pat.id))!;
   assert.ok(sent, 'public handoff is visible to everyone in the topic');
   assert.equal(sent.visibility, 'all');
   assert.match(sent.content, new RegExp(floor.id));
@@ -1048,7 +1048,7 @@ test('handoff renders English copy when host.lang is en', async (ctx) => {
   await api(t, 'POST', workPath(ann) + '/handoff', {
     attempts: [{ replyId: failed.replyId, turnId: failed.id }], to: pat.id,
   });
-  const sent = t.messages.page(topic.id).find((m) => m.from.id === 'member-health' && m.to.includes(pat.id))!;
+  const sent = t.messages.page(topic.id).find((m) => m.from.id === 'recovery' && m.to.includes(pat.id))!;
   assert.ok(sent);
   assert.match(sent.content, /Please check the original floor and take over any remaining work/);
   assert.match(sent.content, new RegExp(floor.id));

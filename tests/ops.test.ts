@@ -3073,7 +3073,7 @@ test('skills that ship with the host come with the plugin they explain, are ther
   assert.deepEqual((await listed()).map((s) => [s.name, s.plugin, s.enabled]), [
     ['fts-tree', 'fts-tree', true],
     ['host-ops', 'host-api', true], ['host-self-sense', 'host-api', true], ['hostlet-plugin-dev', 'host-api', true],
-    ['model-profile', 'model-profiles', true], ['signal-sources', 'signals', true],
+    ['model-profile', 'model-profiles', true], ['recovery', 'recovery', true], ['signal-sources', 'signals', true],
     ['skill-ops', 'skills', true], ['topic-tidy', 'topic-tools', true], ['works-ops', 'works', true],
   ]);
   await prepare();
@@ -3093,7 +3093,7 @@ test('skills that ship with the host come with the plugin they explain, are ther
 
   // The skill that explains a plugin's tools is not there without the plugin.
   await t.host.runtime.disable('host-api');
-  assert.deepEqual((await listed()).map((s) => s.name), ['fts-tree', 'model-profile', 'signal-sources', 'skill-ops', 'topic-tidy', 'works-ops']);
+  assert.deepEqual((await listed()).map((s) => s.name), ['fts-tree', 'model-profile', 'recovery', 'signal-sources', 'skill-ops', 'topic-tidy', 'works-ops']);
   await prepare();
   assert.ok(!lstatSync(at('host-ops'), { throwIfNoEntry: false }), 'and its link is taken away');
   assert.ok(!lstatSync(at('host-self-sense'), { throwIfNoEntry: false }), 'and the self-sense skill link is taken away');

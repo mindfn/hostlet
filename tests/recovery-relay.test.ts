@@ -1,0 +1,447 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
+import { readJson, writeJson } from '../src/core/util.ts';
+import { recoveryPlugin } from '../src/plugins/recovery/index.ts';
+import { runSessionMcp, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import type { Instance, InstanceContext } from '../src/core/types.ts';
+
+const owner = { kind: 'member', id: 'owner' } as const;
+const manifestDir = fileURLToPath(new URL('../src/plugins/recovery', import.meta.url));
+type T = Awaited<ReturnType<typeof testHost>>;
+
+// A no-network fixture client: a turn carrying `!fail` fails once, everything else answers OK.
+// Local login has two pools: A (fixture-x, and any member without a model) is used up, B (fixture-y) is free.
+let failuresLeft = 1;
+const fixtureQuota = async (ctx?: { key?: unknown }) => ctx?.key ? [] : [
+  { label: 'A', usedPercent: 100, models: ['fixture-x'] },
+  { label: 'B', usedPercent: 10, models: ['fixture-y'] },
+];
+const fixtureOpen = (ctx: InstanceContext): Instance => ({
+  async start() { return 'session-' + Math.random().toString(36).slice(2); },
+  send(input) {
+    const fail = failuresLeft > 0 && input.text.includes('!fail');
+    if (fail) failuresLeft -= 1;
+    const pace = input.text.includes('!slow') ? 800 : 10;
+    setTimeout(() => {
+      if (!fail) ctx.emit({ type: 'text', turn: input.turnId, delta: 'OK' });
+      ctx.emit({
+        type: 'turn_end', turn: input.turnId, outcome: fail ? 'failed' : 'completed',
+        ...(fail ? { error: 'fixture call failed' } : {}),
+      });
+    }, pace);
+  },
+  async interrupt() {},
+  answer() {},
+  async stop() {},
+});
+
+async function boot(probeOptions?: NonNullable<Parameters<typeof recoveryPlugin>[2]>) {
+  failuresLeft = 1;
+  const home = testDirectory('recovery-relay-');
+  if (probeOptions) {
+    writeJson(join(home, 'settings.json'), { 'plugins.disabled': ['recovery'] });
+    if (!readJson<{ endpoints?: unknown }>(join(home, 'data', 'recovery', 'settings.json'), {}).endpoints) {
+      writePluginSettings(home, 'recovery', { endpoints: ['http://127.0.0.1:9/injected'] });
+    }
+  } else {
+    writePluginSettings(home, 'recovery', { endpoints: [] });
+  }
+  const t = await testHost(home);
+  if (probeOptions) {
+    await t.host.runtime.unload('recovery');
+    const { manifest } = readPluginPackage(manifestDir);
+    await t.host.runtime.load(recoveryPlugin(t.host.home, {
+      id: 'recovery', dir: manifestDir, manifest,
+      config: {
+        get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery' }),
+        all: () => t.config.all('plugin:recovery', { owner: 'recovery' }) as never,
+        set: (key, value) => t.config.set('plugin:recovery', key, value, { owner: 'recovery' }),
+        declare: (fields) => t.config.declare({ scope: 'plugin:recovery', owner: 'recovery', fields }),
+        applyOperation: async () => ({ saved: true as const, scope: 'plugin:recovery' }),
+      },
+      secrets: { get: (key) => t.config.get('plugin:recovery', key, { owner: 'recovery', includeSecret: true }) },
+      topic: () => { throw new Error('unused'); },
+      reload: () => {},
+    }, probeOptions));
+  }
+  const entry = t.host.runtime.get('entry');
+  const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
+  t.registerAdapter('fixture', {
+    ...echo,
+    title: 'Fixture client',
+    protocols: ['openai'],
+    append: false,
+    options: async () => [{ key: 'model', kind: 'string', label: 'Model', options: [{ value: 'fixture-x', label: 'Fixture X' }] }],
+    open: fixtureOpen,
+    quota: fixtureQuota,
+  } as never);
+  return { t, entry };
+}
+
+type Entry = Awaited<ReturnType<typeof boot>>['entry'];
+const setup = async (t: T, entry: Entry) => {
+  const key = await entry.invoke('keys.save', { name: 'Fake key', protocol: 'openai', apiKey: 'fake-secret' }) as { id: string };
+  const ann = t.members.save({ name: 'Ann', handle: 'annrelay', adapter: 'fixture' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bobrelay', adapter: 'fixture' });
+  const topic = t.topics.create({ title: 'relay work' });
+  return { key, ann, bob, topic };
+};
+type Piece = { ann: { id: string }; topic: { id: string } };
+
+const bundle = (memberId: string, keyId: string, actions: object[], enabled = true, dryRun = false) => ({
+  policies: [{
+    id: 'p1', enabled, dryRun,
+    when: { path: 'issue.quotaFull', equals: true },
+    actions,
+    guard: { memberIds: [memberId], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
+  }],
+  grants: keyId ? [{ memberId, keyId, workload: '该成员在全部主题的所有工作', providerPermitted: true }] : [],
+});
+
+const sendFailing = async (t: T, piece: Piece, watchHealth = true) => {
+  t.a2a.send({ topicId: piece.topic.id, from: owner, content: '!fail do the work', targets: [piece.ann.id] });
+  await until(() => t.a2a.turns(piece.topic.id, { memberId: piece.ann.id })[0]?.status === 'failed', 'fixture failure');
+  if (watchHealth)
+    await until(() => t.host.runtime.get('memberHealth').status(piece.ann.id, 'owner').failures.length > 0, 'failure on the health card');
+  return t.a2a.turns(piece.topic.id, { memberId: piece.ann.id })[0]!;
+};
+
+const readRuns = async (entry: Entry) =>
+  ((await entry.invoke('recovery.runs', {})) as { runs: { id: string; kind: string; action?: string; target?: string; outcome?: string; dryRun?: boolean }[] }).runs;
+
+test('manual approved switch rotates the key, keeps the model, retries, never reverts', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  t.members.save({ id: ann.id, options: { model: 'fixture-x' } });
+  const turn = await sendFailing(t, { ann, topic });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  const found = await entry.invoke('recovery.candidates', { memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id }) as { credentials: { keyId: string }[] };
+  assert.deepEqual(found.credentials.map((one) => one.keyId), [key.id]);
+
+  const result = await entry.invoke('recovery.switch_credential', {
+    memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id, retry: true,
+  }) as { keyId: string; outcome: string };
+  assert.equal(result.keyId, key.id);
+  assert.match(result.outcome, /重试/);
+  const after = t.members.get(ann.id)!;
+  assert.equal(after.key, key.id, 'the key rotates globally through members.save');
+  assert.equal(after.options?.model, 'fixture-x', 'a compatible model survives the switch');
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'retry completes');
+  assert.equal(t.members.get(ann.id)!.key, key.id, 'nothing switches back');
+});
+
+test('owner can check candidates and switch credential globally without topicId; agents must pass topicId', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  await entry.invoke('recovery.policy_save', { ...bundle('@annrelay', key.id, [{ kind: 'notify' }], false) });
+  // @handle in policy_save normalized to canonical member id.
+  const pol = await entry.invoke('recovery.policies', {}) as { approved: boolean; digest: string; grants: { memberId: string }[]; policies: { guard: { memberIds?: string[] } }[] };
+  assert.equal(pol.approved, true);
+  assert.deepEqual(pol.grants.map((g) => g.memberId), [ann.id]);
+  assert.deepEqual(pol.policies[0]!.guard.memberIds, [ann.id]);
+
+  // Optimistic concurrency: stale base returns 409.
+  await assert.rejects(
+    () => Promise.resolve(entry.invoke('recovery.policy_save', { policies: [], grants: [], base: 'wrong-digest' })),
+    (err: unknown) => (err as { status?: number }).status === 409,
+    'stale base digest rejected with 409',
+  );
+
+  // Owner bare global candidates & switch without topicId.
+  const found = await entry.invoke('recovery.candidates', { memberId: ann.id }) as { credentials: { keyId: string }[]; members: unknown[] };
+  assert.deepEqual(found.credentials.map((c) => c.keyId), [key.id]);
+  assert.deepEqual(found.members, []);
+
+  await entry.invoke('recovery.switch_credential', { memberId: ann.id, keyId: key.id });
+  assert.equal(t.members.get(ann.id)!.key, key.id);
+
+  // Agent without topicId is rejected.
+  await assert.rejects(
+    () => Promise.resolve(entry.invoke('recovery.candidates', { memberId: ann.id }, { member: ann, topicId: topic.id })),
+    /topicId/,
+  );
+});
+
+test('a switch with retry also retries the member\'s other pending failures from before it', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  const other = t.topics.create({ title: 'another topic' });
+  failuresLeft = 2;
+  const turn = await sendFailing(t, { ann, topic });
+  await sendFailing(t, { ann, topic: other });
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length, 2);
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  const result = await entry.invoke('recovery.switch_credential', {
+    memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id, retry: true,
+  }) as { outcome: string };
+  assert.match(result.outcome, /另重试 1 条/);
+  for (const one of [topic, other])
+    await until(() => t.a2a.turns(one.id, { memberId: ann.id }).some((item) => item.status === 'completed'), 'retry completes in ' + one.title);
+  await until(() => t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length === 0, 'no failure left behind');
+});
+
+test('a switch clears a model the new credential cannot confirm instead of keeping it', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  t.members.save({ id: ann.id, options: { model: 'incompatible-model', effort: 'high' } });
+  const turn = await sendFailing(t, { ann, topic });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('recovery.switch_credential', { memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id });
+  const after = t.members.get(ann.id)!;
+  assert.equal(after.key, key.id);
+  assert.equal(after.options?.model, undefined);
+  assert.equal(after.options?.effort, 'high');
+});
+
+test('a member call goes to an approval card and runs only after the owner approves; stale card fails', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  const turn = await sendFailing(t, { ann, topic });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
+  const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
+  const ask = async () => {
+    const res = await fetch(url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_invoke', arguments: { name: 'recovery.switch_credential', args: { memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id }, why: 'test' } } }),
+    });
+    const { result } = await res.json() as { result: { content: { text: string }[] } };
+    return result.content[0]!.text;
+  };
+
+  // First card: becomes stale when member config changes before approval.
+  const staleText = await ask();
+  const cards = t.host.runtime.get('cards');
+  const staleCard = cards.pending({ topicId: topic.id }).find((one) => staleText.includes(one.id))!;
+  assert.ok(staleCard);
+  t.members.save({ id: ann.id, options: { model: 'fixture-x' } });
+  await fetch(`${t.host.url}/api/cards/${staleCard.id}/answer`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
+    body: JSON.stringify({ rev: (cards.get(staleCard.id)!.parts[0] as { rev: number }).rev, approved: true }),
+  });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.notEqual(t.members.get(ann.id)!.key, key.id, 'stale card never rotates');
+
+  // Fresh card: executes cleanly on approval.
+  const freshText = await ask();
+  const freshCard = cards.pending({ topicId: topic.id }).find((one) => freshText.includes(one.id))!;
+  assert.ok(freshCard);
+  const ans = await fetch(`${t.host.url}/api/cards/${freshCard.id}/answer`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
+    body: JSON.stringify({ rev: (cards.get(freshCard.id)!.parts[0] as { rev: number }).rev, approved: true }),
+  });
+  assert.equal(ans.status, 200);
+  await until(() => t.members.get(ann.id)!.key === key.id, 'approved switch executes');
+});
+
+test('automatic policy: switch then handoff fallthrough lands on the only healthy member once and runs carry unique ids', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  await entry.invoke('recovery.policy_save', {
+    policies: [{
+      id: 'p1', enabled: true, dryRun: false,
+      when: { path: 'issue.quotaFull', equals: true },
+      actions: [{ kind: 'switch_credential' }, { kind: 'handoff' }],
+      guard: { memberIds: [ann.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
+    }],
+    grants: [],
+  });
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob settles');
+  const turn = await sendFailing(t, { ann, topic }, false);
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id }).length >= 2, 'handoff reaches bob');
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id }).every((one) => one.status === 'completed'), 'bob completes');
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 2);
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.some((one) => one.replyId === turn.replyId), false);
+
+  const runs = await readRuns(entry);
+  assert.ok(runs.length >= 2);
+  assert.ok(runs.every((r) => typeof r.id === 'string' && r.id.startsWith('run_')), 'every run carries a stable id');
+  assert.equal(new Set(runs.map((r) => r.id)).size, runs.length, 'run ids are unique');
+  await entry.invoke('host.plugin_reload', { name: 'recovery' });
+  const after = await readRuns(entry);
+  assert.equal(after.length, runs.length, 'runs.json persists across reload');
+});
+
+test('dryRun records suggestions without mutating; free pool and unknown quota do not fire', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'switch_credential' }, { kind: 'handoff' }], true, true) });
+  await sendFailing(t, { ann, topic }, false);
+  let dry: { kind: string; action?: string; target?: string }[] = [];
+  for (let i = 0; i < 40; i++) {
+    dry = (await readRuns(entry)).filter((one) => one.kind === 'dryrun');
+    if (dry.length >= 2) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.deepEqual(dry.map((one) => one.action), ['switch_credential', 'handoff']);
+  assert.equal(dry[0]!.target, key.id);
+  assert.notEqual(t.members.get(ann.id)!.key, key.id);
+
+  // Free pool (fixture-y) does not match quotaFull == true.
+  failuresLeft = 1;
+  const annFree = t.members.save({ name: 'AnnFree', handle: 'annfree', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const topic2 = t.topics.create({ title: 'free pool' });
+  await entry.invoke('recovery.policy_save', { ...bundle(annFree.id, key.id, [{ kind: 'handoff' }], true, true) });
+  await sendFailing(t, { ann: annFree, topic: topic2 });
+  await new Promise((r) => setTimeout(r, 300));
+  const dry2 = (await readRuns(entry)).filter((one) => one.kind === 'dryrun' && one.action === 'handoff');
+  assert.equal(dry2.length, 1, 'free pool adds no dryrun');
+
+  // Unknown quota (key has no windows) does not match quotaFull == false.
+  failuresLeft = 1;
+  const annUnk = t.members.save({ name: 'AnnUnk', handle: 'annunk', adapter: 'fixture', key: key.id });
+  const topic3 = t.topics.create({ title: 'unknown quota' });
+  await entry.invoke('recovery.policy_save', {
+    policies: [{ id: 'p-unk', enabled: true, dryRun: true, when: { path: 'issue.quotaFull', equals: false }, actions: [{ kind: 'handoff' }], guard: { memberIds: [annUnk.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 } }],
+    grants: [],
+  });
+  await sendFailing(t, { ann: annUnk, topic: topic3 });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await readRuns(entry)).filter((one) => one.kind === 'dryrun').length, 2, 'null quota is neither full nor free');
+});
+
+test('dismissed historical failure clears on next completed turn (or immediately on dismiss after later success) and unblocks handoff candidates', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  const other = t.topics.create({ title: 'other topic' });
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+
+  // Bob fails once in topic, then owner dismisses Bob's inbox card.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail bob fails', targets: [bob.id] });
+  await until(() => t.host.runtime.get('memberHealth').status(bob.id, 'owner').state === 'failed', 'bob failed');
+  const bobCard = t.host.runtime.get('notices').list().find((n) => n.group?.key === 'member-health:' + bob.id)!;
+  assert.ok(bobCard);
+  const del = await fetch(`${t.host.url}/api/notices/${bobCard.id}`, { method: 'DELETE' });
+  assert.equal(del.status, 200);
+  // Before Bob proves healthy again, state remains failed and Bob is excluded from handoff candidates.
+  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, 'owner').state, 'failed');
+
+  // Ann fails in topic; Bob is currently excluded as a handoff candidate.
+  failuresLeft = 1;
+  const annTurn = await sendFailing(t, { ann, topic });
+  const before = await entry.invoke('recovery.candidates', { memberId: ann.id, topicId: topic.id, replyId: annTurn.replyId, turnId: annTurn.id }) as { members: { memberId: string }[] };
+  assert.equal(before.members.some((m) => m.memberId === bob.id), false, 'dismissed Bob without a newer success stays excluded');
+
+  // Bob completes a healthy turn in another topic -> dismissed old failure is pruned -> Bob returns to state: ok and enters candidates!
+  failuresLeft = 0;
+  t.a2a.send({ topicId: other.id, from: owner, content: 'healthy turn', targets: [bob.id] });
+  await until(() => t.a2a.turns(other.id, { memberId: bob.id })[0]?.status === 'completed', 'bob succeeds');
+  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, 'owner').state, 'ok', 'dismissed failure pruned on later completed turn');
+  const after = await entry.invoke('recovery.candidates', { memberId: ann.id, topicId: topic.id, replyId: annTurn.replyId, turnId: annTurn.id }) as { members: { memberId: string }[] };
+  assert.equal(after.members.some((m) => m.memberId === bob.id), true, 'Bob re-enters handoff candidates immediately');
+
+  // Active (non-dismissed) failure is NOT cleared by success in another topic, but dismissing it afterwards clears it immediately.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail bob fails again', targets: [bob.id] });
+  await until(() => t.host.runtime.get('memberHealth').status(bob.id, 'owner').failures.length === 1, 'bob second failure');
+  failuresLeft = 0;
+  t.a2a.send({ topicId: other.id, from: owner, content: 'another healthy turn', targets: [bob.id] });
+  await until(() => t.a2a.turns(other.id, { memberId: bob.id }).filter((x) => x.status === 'completed').length === 2, 'bob second success');
+  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, 'owner').state, 'failed', 'unhandled non-dismissed notice survives cross-topic success');
+  const bobCard2 = t.host.runtime.get('notices').list().find((n) => n.group?.key === 'member-health:' + bob.id)!;
+  await fetch(`${t.host.url}/api/notices/${bobCard2.id}`, { method: 'DELETE' });
+  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, 'owner').state, 'ok', 'dismissing after a later success clears immediately via in-memory cache');
+});
+
+test('relay yields per-reply to outage probe/queue and runs once outage releases the reply as reachable', async (ctx) => {
+  let resolveProbe!: (reachable: boolean) => void;
+  let probeCalls = 0;
+  const { t, entry } = await boot({
+    probe: () => new Promise<boolean>((resolve) => { probeCalls += 1; resolveProbe = resolve; }),
+    backoffMs: [10_000],
+  });
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  await entry.invoke('recovery.policy_save', {
+    ...bundle(ann.id, key.id, [{ kind: 'switch_credential', retry: true }], true, false),
+  });
+
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail quota hit', targets: [ann.id] });
+  await until(() => probeCalls === 1, 'outage probe started');
+  // While the reply is in outage candidates (probe in flight), relay yields and does NOT rotate yet.
+  await new Promise((r) => setTimeout(r, 250));
+  assert.notEqual(t.members.get(ann.id)!.key, key.id, 'relay yields while reply is owned by outage probe');
+
+  // Probe concludes network IS reachable -> outage releases reply and wakes relay -> relay switches & retries!
+  resolveProbe(true);
+  await until(() => t.members.get(ann.id)!.key === key.id, 'relay runs immediately once outage releases reply');
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'retried turn completes');
+});
+
+test('doing plan handoff, private source exclusion, family ordering, and review exclusion', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, bob, topic } = await setup(t, entry);
+  const carol = t.members.save({ name: 'Carol', handle: 'carolrelay', adapter: 'fixture' });
+  await entry.invoke('profiles.write', { model: 'fixture-a', baseVersion: 0, families: ['one'] }, {});
+  await entry.invoke('profiles.write', { model: 'fixture-b', baseVersion: 0, families: ['two'] }, {});
+  t.members.save({ id: ann.id, options: { model: 'fixture-a' } });
+  t.members.save({ id: bob.id, options: { model: 'fixture-a' } });
+  t.members.save({ id: carol.id, options: { model: 'fixture-b' } });
+  failuresLeft = 0;
+  for (const m of [bob, carol]) {
+    t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [m.id] });
+    await until(() => t.a2a.turns(topic.id, { memberId: m.id })[0]?.status === 'completed', m.name + ' settles');
+  }
+  const asked = t.a2a.send({ topicId: topic.id, from: owner, content: 'plan task', targets: [ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'completed', 'ann settles');
+  const noted = await entry.invoke('plans.note', {
+    title: '在做的事', topic: topic.id, state: 'doing', message: asked.message.id,
+    dispatch: { mode: 'existing', topic: topic.id, member: ann.id },
+  }, {}) as { id: string };
+  await entry.invoke('recovery.handoff', { memberId: ann.id, topicId: topic.id, planId: noted.id, to: bob.id });
+  assert.equal((await entry.invoke('plans.get', { id: noted.id }, {}) as { assignee?: string }).assignee, bob.id);
+
+  // Public failure: same family (Bob) ranks first; review excludes author family (Bob) and unknown author fails closed.
+  failuresLeft = 1;
+  const pubTurn = await sendFailing(t, { ann, topic });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  const args = { memberId: ann.id, topicId: topic.id, replyId: pubTurn.replyId, turnId: pubTurn.id };
+  const pub = await entry.invoke('recovery.candidates', args) as { members: { memberId: string }[] };
+  assert.equal(pub.members[0]?.memberId, bob.id);
+  const rev = await entry.invoke('recovery.candidates', { ...args, review: true, authorId: ann.id }) as { members: { memberId: string }[] };
+  assert.equal(rev.members.some((m) => m.memberId === bob.id), false);
+  assert.equal(rev.members.some((m) => m.memberId === carol.id), true);
+  const unk = await entry.invoke('recovery.candidates', { ...args, review: true }) as { members: unknown[] };
+  assert.equal(unk.members.length, 0);
+
+  // Private failure: Bob cannot see source and is excluded.
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail secret work', targets: [ann.id], visibility: [owner.id, ann.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((x) => x.status === 'failed').length === 2, 'private failure');
+  const privTurn = t.a2a.turns(topic.id, { memberId: ann.id }).find((x) => x.status === 'failed' && x.id !== pubTurn.id)!;
+  const priv = await entry.invoke('recovery.candidates', { memberId: ann.id, topicId: topic.id, replyId: privTurn.replyId, turnId: privTurn.id }) as { members: { memberId: string }[] };
+  assert.equal(priv.members.some((m) => m.memberId === bob.id), false);
+});
+
+test('recovery registers page.recovery (settings, configPage), ops.recovery, bundled recovery skill, and NO topicViews', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const index = await (await fetch(`${t.host.url}/api/console/pdl`)).json() as { plugin: string; topicViews?: unknown[]; views?: Record<string, { route?: string; space?: string; configPage?: boolean }> }[];
+  const rec = index.find((row) => row.plugin === 'recovery')!;
+  assert.ok(rec, 'recovery console fragment registered');
+  assert.equal(rec.topicViews, undefined, 'no redundant topic sidebar view');
+  assert.equal(rec.views?.['page.recovery']?.route, 'recovery');
+  assert.equal(rec.views?.['page.recovery']?.space, 'settings');
+  assert.equal(rec.views?.['page.recovery']?.configPage, true);
+  assert.equal(index.some((row) => row.plugin === 'member-health'), false, 'member-health plugin is gone');
+
+  const { skills } = await entry.invoke('skills.list', {}) as { skills: { name: string }[] };
+  assert.ok(skills.map((one) => one.name).includes('recovery'), 'bundled recovery skill is registered');
+});

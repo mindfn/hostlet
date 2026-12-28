@@ -3,7 +3,7 @@ foundation: true
 console: console/
 name: 异常恢复
 description:
-  default: 回复失败时探测网络，断网期间汇总等待项，恢复后在原回复重试。
+  default: 成员回合失败通知与处置、断网探测自动恢复，以及机主批准后的自动续借策略与凭证授权。
   translations:
-    zh: 回复失败时探测网络，断网期间汇总等待项，恢复后在原回复重试。
-    en: Probe connectivity after a failed reply, collect what waits during an outage, and retry in place when it returns.
+    zh: 成员回合失败通知与处置、断网探测自动恢复，以及机主批准后的自动续借策略与凭证授权。
+    en: Member failure notices and recovery actions, connectivity outage auto-retry, and owner-approved automatic relay policies and credential grants.

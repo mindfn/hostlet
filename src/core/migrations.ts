@@ -8,10 +8,14 @@ import { pathToFileURL } from 'node:url';
 import { removePathSync, renamePathSync } from '#platform';
 import { registerMessageSearchText } from './message-search.ts';
 import { steps as v1 } from './migrations/v1.ts';
+import { steps as v2 } from './migrations/v2.ts';
 import { errorText, log } from './util.ts';
 
 /** What `PRAGMA user_version` of hostlet.db says once the data has the shape this host reads. The only version there is. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+
+const VERSIONS: readonly (readonly Step[])[] = [v1, v2];
+export const allSteps: readonly Step[] = VERSIONS.flat();
 
 /** Where the data is. The topics may lie outside the root, even on another disk. */
 export interface DataRoots {
@@ -194,17 +198,25 @@ export function readUntouched<T>(file: string, read: (db?: DatabaseSync) => T): 
   }
 }
 
+function stepsFor(db: DatabaseSync | undefined, explicit?: readonly Step[]): readonly Step[] {
+  if (explicit !== undefined) return explicit;
+  const version = db ? versionOf(db) : 0;
+  return version >= SCHEMA_VERSION ? [] : VERSIONS.slice(version).flat();
+}
+
 /** What an ordinary start would convert, without writing a byte. Refuses data of a newer host. */
-export function pendingMigrations(data: DataRoots, steps: readonly Step[] = v1): string[] {
-  return readUntouched(join(data.root, 'hostlet.db'), (db) =>
-    db && versionOf(db) === SCHEMA_VERSION ? [] : steps.flatMap((step) => step({ ...data, db })?.what ?? []));
+export function pendingMigrations(data: DataRoots, steps?: readonly Step[]): string[] {
+  return readUntouched(join(data.root, 'hostlet.db'), (db) => {
+    if (db && versionOf(db) === SCHEMA_VERSION) return [];
+    return stepsFor(db, steps).flatMap((step) => step({ ...data, db })?.what ?? []);
+  });
 }
 
 /**
  * Bring the data to the shape this host reads, before the configuration or any plugin does. All of it or nothing: on an
  * error every file and the database are as they were, and the host does not start. Hold the home's lock.
  */
-export function migrate(data: DataRoots, steps: readonly Step[] = v1): void {
+export function migrate(data: DataRoots, steps?: readonly Step[]): void {
   const file = join(data.root, 'hostlet.db');
   const db = existsSync(file) ? new DatabaseSync(file) : undefined;
   try {
@@ -216,11 +228,12 @@ export function migrate(data: DataRoots, steps: readonly Step[] = v1): void {
       registerMessageSearchText(db);
       log('migrations', '数据来自旧版本，正在升级，请等它完成');
     }
+    const selected = stepsFor(db, steps);
     const files = new FileChanges(data, `migration-v${SCHEMA_VERSION}-${new Date().toISOString().replace(/[:.]/g, '-')}`);
     const done: string[] = [];
     let current = '';
     try {
-      for (const step of steps) {
+      for (const step of selected) {
         const work = step({ ...data, db });
         if (!work) continue;
         current = work.what;

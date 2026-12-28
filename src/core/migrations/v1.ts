@@ -463,6 +463,15 @@ const profileObservations: Step = ({ root }) => {
   };
 };
 
+/** Built-in plugins that shipped in v1; frozen here so removing a built-in later never breaks v0 → v1 migration. */
+const V1_BUILTINS = [
+  'prompt', 'cards', 'tools', 'ask-choice', 'models', 'host-api', 'storage', 'topic-tools',
+  'inbox', 'works', 'annotations', 'plans', 'signals', 'background', 'schedule', 'skills',
+  'mcp', 'notes', 'fts-tree', 'handoff', 'keys', 'sessions', 'adapter-codex', 'adapter-claude',
+  'adapter-kimi', 'adapter-opencode', 'adapter-agy', 'adapter-acp', 'terminal', 'console',
+  'ops', 'recovery', 'turn-budget', 'member-health', 'model-profiles',
+] as const;
+
 /**
  * `plugins/<id>/` holds code and `data/<id>/` everything else. Which of the two a directory was is what the install
  * record says: an external plugin has its code there, and beside it the host kept only the settings. A bundled plugin,
@@ -470,10 +479,9 @@ const profileObservations: Step = ({ root }) => {
  */
 const pluginData: Step = ({ root }) => {
   const plugins = join(root, 'plugins');
-  const shipped = (JSON.parse(readFileSync(join(import.meta.dirname, '../../plugins/builtin.json'), 'utf8')) as { installed: { id: string }[] }).installed;
   const index = document(join(root, 'plugins.json'));
   const records = new Map((isData(index) ? list(index.installed) : []).filter(isData).map((record) => [record.id, record]));
-  const dataOnly = new Set<unknown>(['notices', ...shipped.map(({ id }) => id)]);
+  const dataOnly = new Set<unknown>(['notices', ...V1_BUILTINS]);
   const moves = names(plugins).filter((id) => isDirectory(join(plugins, id))).flatMap((id) => {
     const record = records.get(id);
     const all = record ? !!record.codeDir : dataOnly.has(id);

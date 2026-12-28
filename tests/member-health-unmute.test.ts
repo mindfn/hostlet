@@ -139,7 +139,7 @@ for (const mode of ['pause','handoff-pause','new-failure','category'] as const) 
     const first=await send(fresh);
     const refreshed=await cards();
     const retry = first.http===409 ? await send(refreshed) : undefined;
-    const handed = [a,b,c].map(topic=>t.messages.page(topic.id).filter(m=>m.from.id==='member-health').map(m=>m.to.map(id=>t.members.get(id)?.name)));
+    const handed = [a,b,c].map(topic=>t.messages.page(topic.id).filter(m=>m.from.id==='recovery').map(m=>m.to.map(id=>t.members.get(id)?.name)));
 
     assert.equal(first.http,200);
     assert.deepEqual(handed,[[[mode==='pause'?'Carol':'Bob']],[['Carol']],[]]);
@@ -161,7 +161,7 @@ test('restart keeps the suppressed attempt as a health fact, and the next attemp
   assert.equal(notice(t,key),undefined);
   const home=t.home;
   await t.close(true);
-  const path=join(home,'data','member-health','pending.json');
+  const path=join(home,'data','recovery','failures.json');
   const records=readJson<{turnId:string;dismissed?:true}[]>(path,[]);
   const suppressed=records.find(r=>r.turnId===mutedTurn)!;
   assert.ok(suppressed);

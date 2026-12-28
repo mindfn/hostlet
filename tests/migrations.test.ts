@@ -10,8 +10,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { before, test, type TestContext } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { registerMessageSearchText } from '../src/core/message-search.ts';
-import { FileChanges, migrate, pendingMigrations, SCHEMA_VERSION, type DataRoots, type Step } from '../src/core/migrations.ts';
-import { steps } from '../src/core/migrations/v1.ts';
+import { allSteps, FileChanges, migrate, pendingMigrations, SCHEMA_VERSION, type DataRoots, type Step } from '../src/core/migrations.ts';
+import { steps as v1Steps } from '../src/core/migrations/v1.ts';
+import { steps as v2Steps } from '../src/core/migrations/v2.ts';
+const steps = allSteps;
 import { testDirectory, testHost, until } from './helpers.ts';
 
 type Json = Record<string, any>;
@@ -103,6 +105,7 @@ before(async () => {
   }
   const plugin = (...path: string[]) => join(home, 'plugins', ...path);
   rmSync(plugin('ops'), { recursive: true, force: true });
+  rmSync(plugin('recovery', 'failures.json'), { force: true });
   rmSync(join(home, 'data', 'fts-tree'), { recursive: true, force: true });
   rmSync(join(home, 'data', 'model-profiles'), { recursive: true, force: true });
   save(plugin('member-health', 'pending.json'), []);
@@ -153,7 +156,8 @@ function copyOf(name: string): string {
 
 test('a directory of an older host is converted once, and the host then finds everything in it', async (t) => {
   const home = copyOf('all');
-  assert.equal(pendingMigrations(roots(home)).length, steps.length, 'the sample has something for every step');
+  // v1 fixture has 15 v1 steps plus v2's memberHealthIntoRecovery (member-relay is tested in dedicated v2 tests).
+  assert.equal(pendingMigrations(roots(home)).length, v1Steps.length + 1, 'the sample has every v1 step plus member-health -> recovery');
   migrate(roots(home));
 
   assert.deepEqual(tree(join(home, 'plugins')), Object.fromEntries(Object.entries(tree(join(old.home, 'plugins')))
@@ -176,7 +180,8 @@ test('a directory of an older host is converted once, and the host then finds ev
   const notices = read(home, 'data', 'notices', 'notices.json') as Json[];
   assert.deepEqual(notices.map(({ id }) => id), ['ntc_gone', 'ntc_group']);
   assert.deepEqual([notices[1]!.group.key, notices[1]!.group.title, notices[1]!.group.actions.length, 'groupActions' in notices[1]!], ['client-update', '客户端更新', 1, false]);
-  assert.deepEqual((read(home, 'data', 'member-health', 'pending.json') as Json[]).map(({ replyId }) => replyId), [old.failed]);
+  assert.deepEqual((read(home, 'data', 'recovery', 'failures.json') as Json[]).map(({ replyId }) => replyId), [old.failed]);
+  assert.equal(existsSync(join(home, 'data', 'member-health')), false);
   assert.equal('cooldowns' in read(home, 'data', 'recovery', 'pending.json'), false);
 
   const handoff = join(home, 'topics', old.topic, 'handoff');
@@ -217,11 +222,12 @@ test('a directory of an older host is converted once, and the host then finds ev
 test('an error at any step puts the database and every file back', () => {
   const before = contents(old.home);
   const boom = () => { throw new Error('BOOM'); };
-  for (let at = 0; at < steps.length; at++) {
-    const whole = steps.slice(0, at + 1);
+  const activeSteps = [...v1Steps, v2Steps[0]!];
+  for (let at = 0; at < activeSteps.length; at++) {
+    const whole = activeSteps.slice(0, at + 1);
     // Once after the step, and once between its files and its rows.
     for (const failing of [[...whole, () => ({ what: 'boom', files: boom })], [...whole.slice(0, -1), (data) => {
-      const work = steps[at]!(data);
+      const work = activeSteps[at]!(data);
       return work && { ...work, files(files) { work.files?.(files); boom(); } };
     }]] as Step[][]) {
       const home = copyOf(`undo-${at}`);
@@ -265,7 +271,7 @@ test('--check names what is waiting and leaves every byte, with a clean and with
     const before = tree(home);
     const { status, stdout } = run(home);
     assert.equal(status, 0, stdout);
-    assert.equal(stdout.match(/^- /gm)?.length, steps.length, stdout);
+    assert.equal(stdout.match(/^- /gm)?.length, v1Steps.length + 1, stdout);
     assert.deepEqual(tree(home), before);
     assert.equal(existsSync(join(home, '.hostlet.lock')), false);
   }
@@ -403,4 +409,109 @@ test('files move and come back when code and data lie on different disks', (t: T
   migrate(roots(home));
   assert.deepEqual(read(home, 'data', 'plans', 'backups', 'v2', 'a.json'), { a: 1 });
   assert.deepEqual(readdirSync(join(home, 'plugins')), []);
+});
+
+test('v2 migration folds member-health and active external member-relay into recovery without touching the database', () => {
+  const home = copyOf('v2-active');
+  // Bring to v1 first, then simulate a real v1 host with member-health + active external member-relay.
+  migrate(roots(home), v1Steps);
+  withDb(home, (db) => db.exec('PRAGMA user_version = 1'));
+  rmSync(join(home, 'backups'), { recursive: true, force: true });
+
+  save(join(home, 'data', 'member-health', 'pending.json'), [
+    { topicId: old.topic, memberId: old.ann, replyId: old.failed, turnId: 'turn_1', dismissed: true },
+  ]);
+  save(join(home, 'plugin-members.json'), [
+    {
+      id: 'member-health',
+      identity: { name: '成员异常', handle: 'member-health', color: { primary: '#b55a4a' }, icon: 'alert' },
+      receives: false,
+      override: { name: '告警机器人', handle: 'member-health', color: { primary: '#123456' } },
+    },
+  ]);
+  const liveBundle = {
+    bundle: {
+      policies: [{ id: 'agy-live', enabled: true, dryRun: false, when: { path: 'issue.quotaFull', equals: true }, actions: [{ kind: 'notify' }], guard: { memberIds: [old.ann], maxAttemptsPerReply: 1, cooldownSeconds: 60 } }],
+      grants: [{ memberId: old.ann, keyId: 'acc_1', workload: 'all', providerPermitted: true, isolationVerified: true }],
+    },
+    approved: { by: 'owner', at: 123, digest: 'abc' },
+  };
+  save(join(home, 'data', 'member-relay', 'policies.json'), liveBundle);
+  save(join(home, 'data', 'member-relay', 'runs.json'), [
+    { at: 1000, kind: 'policy_save', memberId: '-', outcome: 'saved' },
+    { at: 2000, kind: 'dryrun', memberId: old.ann, outcome: 'preview' },
+  ]);
+  // Intentionally omit attempts.json and switches.json (optional files, matching 4170 reality).
+  save(join(home, 'plugins', 'member-relay', 'plugin.yaml'), 'pluginId: member-relay\n');
+  save(join(home, 'plugins', 'member-relay', 'index.ts'), 'export default () => ({});\n');
+  save(join(home, 'plugins.json'), {
+    installed: [
+      { id: 'sample', version: null, source: { kind: 'local-directory', path: '/nowhere' }, installedAt: 1, updatedAt: 1 },
+      { id: 'member-relay', version: '0.2.0', source: { kind: 'local-directory', path: '/tmp/member-relay' }, installedAt: 2, updatedAt: 2 },
+    ],
+  });
+  const topicFile = join(home, 'topics', old.topic, 'topic.json');
+  save(topicFile, { ...read(topicFile), view: { main: 'chat', panel: 'member-relay.work' }, caps: { 'member-relay': false, plans: true } });
+
+  // pendingMigrations on v1 slices to v2 only (never re-runs v1 steps).
+  assert.equal(pendingMigrations(roots(home)).length, v2Steps.length);
+
+  migrate(roots(home));
+  assert.equal(versionOf(home), 2);
+  assert.deepEqual(pendingMigrations(roots(home)), []);
+
+  // Pure file migration: no VACUUM database backup created!
+  const [backup] = readdirSync(join(home, 'backups'));
+  assert.equal(existsSync(join(home, 'backups', backup!, 'home', 'hostlet.db')), false, 'v2 does not modify database rows or VACUUM backup');
+  assert.equal(existsSync(join(home, 'backups', backup!, 'home', 'plugins', 'member-relay', 'plugin.yaml')), true, 'external code dir moved to backup');
+
+  // member-health -> recovery/failures.json + override copied without colliding handle.
+  assert.equal(existsSync(join(home, 'data', 'member-health')), false);
+  assert.deepEqual(read(home, 'data', 'recovery', 'failures.json'), [
+    { topicId: old.topic, memberId: old.ann, replyId: old.failed, turnId: 'turn_1', dismissed: true },
+  ]);
+  const pm = read(home, 'plugin-members.json') as Json[];
+  assert.equal(pm.some((one) => one.id === 'member-health'), true, 'historical member-health record stays');
+  const recPm = pm.find((one) => one.id === 'recovery')!;
+  assert.deepEqual(recPm.override, { name: '告警机器人', color: { primary: '#123456' } }, 'colliding handle stripped, name/color copied');
+
+  // Active member-relay preserves approved bundle, backfills unique run ids once, retires install & topic view.
+  assert.equal(existsSync(join(home, 'data', 'member-relay')), false);
+  assert.equal(existsSync(join(home, 'plugins', 'member-relay')), false);
+  assert.deepEqual(read(home, 'data', 'recovery', 'policies.json'), liveBundle, 'active approved bundle stays byte-intact');
+  const runs = read(home, 'data', 'recovery', 'runs.json') as Json[];
+  assert.equal(runs.length, 2);
+  assert.ok(runs.every((r) => typeof r.id === 'string' && r.id.startsWith('run_m2_')));
+  assert.notEqual(runs[0]!.id, runs[1]!.id);
+  assert.deepEqual((read(home, 'plugins.json').installed as Json[]).map((p) => p.id), ['sample']);
+  assert.deepEqual(read(topicFile).view, { main: 'chat' });
+  assert.deepEqual(read(topicFile).caps, { plans: true });
+});
+
+test('v2 migration strips approved (fail-closed) when member-relay was disabled or uninstalled, and rolls back cleanly on error', () => {
+  for (const mode of ['disabled', 'uninstalled'] as const) {
+    const home = testDirectory(`migrate-v2-${mode}-`);
+    const liveBundle = {
+      bundle: { policies: [{ id: 'p1', enabled: true, dryRun: false, when: { path: 'issue.quotaFull', equals: true }, actions: [{ kind: 'notify' }], guard: { adapters: ['agy'], maxAttemptsPerReply: 1, cooldownSeconds: 60 } }], grants: [] },
+      approved: { by: 'owner', at: 123, digest: 'abc' },
+    };
+    save(join(home, 'data', 'member-relay', 'policies.json'), liveBundle);
+    if (mode === 'disabled') {
+      save(join(home, 'plugins.json'), { installed: [{ id: 'member-relay', version: '0.2.0' }] });
+      save(join(home, 'settings.json'), { 'plugins.disabled': ['voice', 'member-relay'] });
+    } else {
+      save(join(home, 'plugins.json'), { installed: [] });
+    }
+    const before = tree(home);
+    assert.throws(() => migrate(roots(home), [...v2Steps, () => ({ what: 'boom', files() { throw new Error('BOOM'); } })]), /BOOM.*数据已全部还原/s);
+    assert.deepEqual(tree(home), before, `${mode}: full rollback on failure`);
+
+    migrate(roots(home), v2Steps);
+    const migrated = read(home, 'data', 'recovery', 'policies.json') as Json;
+    assert.equal('approved' in migrated, false, `${mode}: approved stripped so disabled/uninstalled policies fail closed`);
+    assert.deepEqual(migrated.bundle, liveBundle.bundle, `${mode}: policy definitions preserved for owner review`);
+    if (mode === 'disabled') {
+      assert.deepEqual(read(home, 'settings.json')['plugins.disabled'], ['voice']);
+    }
+  }
 });

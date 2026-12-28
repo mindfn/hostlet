@@ -16865,6 +16865,120 @@ test('recovery console view applies recovery pushes in place without refetching 
   assert.equal(nav.run("PLUG_INDEX.get('recovery').ui.models.status().hasItems"), false);
 });
 
+test('recovery settings page renders all 4 tabs with readable names, current account, no-grant badge, incremental run push, and manual switch opts', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/charts.js', 'pdl/library/label-search.js');
+  nav.run('render = () => {}; Object.assign(PDL_VIEWS, pdl.views); Object.assign(PDL_ROWS, pdl.rows);');
+  mountConsolePlugin(nav, 'keys');
+  mountConsolePlugin(nav, 'recovery');
+  nav.run(`
+    HL.members = [
+      { id: 'mem_alhena', name: 'Alhena', handle: 'alhena', kind: 'agent', adapter: 'agy', key: 'acc_1', enabled: true },
+      { id: 'mem_bob', name: 'Bob', handle: 'bob', kind: 'agent', adapter: 'codex', enabled: true },
+    ];
+    fixtureTopicAdd({ id: 'top_1', title: '主题一', archivedAt: null, deletedAt: null });
+    NAV.st[ctPages()] = [navLayer('recovery')];
+    globalThis.__recPolicies = {
+      approved: true,
+      digest: 'dig_1',
+      policies: [
+        {
+          id: 'agy-failover', enabled: true, dryRun: false,
+          when: { path: 'issue.quotaFull', equals: true },
+          actions: [{ kind: 'switch_credential', retry: true }, { kind: 'notify' }],
+          guard: { memberIds: ['mem_alhena'], maxAttemptsPerReply: 1, cooldownSeconds: 3600 },
+        },
+        {
+          id: 'bob-no-grant', enabled: true, dryRun: true,
+          when: { path: 'issue.quotaFull', equals: true },
+          actions: [{ kind: 'switch_credential', retry: true }],
+          guard: { memberIds: ['mem_bob'], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+        },
+      ],
+      grants: [
+        { memberId: 'mem_alhena', keyId: 'acc_1', workload: '全部主题', providerPermitted: true, isolationVerified: true },
+        { memberId: 'mem_alhena', keyId: 'acc_2', workload: '全部主题', providerPermitted: true, isolationVerified: true },
+      ],
+    };
+    globalThis.__recRuns = {
+      runs: [
+        { id: 'run_1', at: 1000, kind: 'policy_save', memberId: '-', outcome: '2 条策略、2 项授权' },
+        { id: 'run_2', at: 2000, kind: 'switch_credential', memberId: 'mem_alhena', topicId: 'top_1', action: 'switch_credential', target: 'acc_2', outcome: '已换凭证并重试' },
+      ],
+    };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/recovery') return Promise.resolve({ outage: false, lastProbeAt: 1000, nextProbeAt: null, items: [] });
+      if (method === 'GET' && path === '/api/recovery/policies') return Promise.resolve(globalThis.__recPolicies);
+      if (method === 'GET' && path === '/api/recovery/runs') return Promise.resolve(globalThis.__recRuns);
+      if (method === 'GET' && path === '/api/keys') return Promise.resolve([
+        { id: 'acc_1', name: 'one@example.com', adapter: 'agy', adapterTitle: 'Gemini' },
+        { id: 'acc_2', name: 'two@example.com', adapter: 'agy', adapterTitle: 'Gemini' },
+      ]);
+      if (method === 'GET' && path === '/api/adapters') return Promise.resolve([{ name: 'agy', title: 'Gemini' }, { name: 'codex', title: 'Codex' }]);
+      if (method === 'POST' && path === '/api/recovery/candidates') return Promise.resolve({ credentials: [{ keyId: 'acc_2', reason: '机主已授权此工作' }], members: [] });
+      return Promise.resolve({});
+    };
+  `);
+  nav.run("PLUG_INDEX.get('recovery').ui.update()");
+  await flushConsolePromises();
+
+  // Tab 1: outage (default) & PDL HTML renders cleanly
+  const outageVm = JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.page())") as string) as {
+    outageTab: boolean; policies: Array<{ id: string; title: string; sub: string; grantWarn: string }>;
+    grants: Array<{ title: string; sub: string; statusText: string; canSwitch: boolean }>;
+    runs: Array<{ key: string; title: string; sub: string }>;
+  };
+  assert.equal(outageVm.outageTab, true);
+  assert.match(nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string, /断网探测与等待队列/);
+
+  // Tab 2: policies - order numbered, human names, no-grant warning on bob-no-grant only
+  assert.equal(outageVm.policies[0]?.title, '#1 · agy-failover');
+  assert.match(outageVm.policies[0]?.sub ?? '', /Alhena/);
+  assert.equal(outageVm.policies[0]?.grantWarn, '');
+  assert.equal(outageVm.policies[1]?.grantWarn, '无可用授权，不会执行');
+  nav.run("A['plugin:recovery/tab']({ v: 'policies' })");
+  assert.match(nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string, /无可用授权，不会执行/);
+
+  // Tab 3: grants - readable names, current account shown, in-use vs ready switch button
+  assert.equal(outageVm.grants[0]?.title, 'Alhena → one@example.com');
+  assert.match(outageVm.grants[0]?.sub ?? '', /当前账号：one@example\.com/);
+  assert.equal(outageVm.grants[0]?.statusText, '当前使用');
+  assert.equal(outageVm.grants[0]?.canSwitch, false);
+  assert.equal(outageVm.grants[1]?.title, 'Alhena → two@example.com');
+  assert.equal(outageVm.grants[1]?.statusText, '可用');
+  assert.equal(outageVm.grants[1]?.canSwitch, true);
+  nav.run("A['plugin:recovery/tab']({ v: 'grants' })");
+  assert.match(nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string, /Alhena → two@example\.com/);
+
+  // Tab 4: runs - policy_save translated, raw IDs resolved, incremental upsert adds 1 row in place
+  assert.equal(outageVm.runs[0]?.key, 'run_2');
+  assert.match(outageVm.runs[0]?.sub ?? '', /two@example\.com/);
+  assert.equal(outageVm.runs[1]?.title, '机主保存了策略');
+  pluginPush(nav, 'recovery.runs', {
+    op: 'upsert',
+    items: [{ id: 'run_3', at: 3000, kind: 'dryrun', dryRun: true, memberId: 'mem_bob', action: 'handoff', target: 'mem_alhena', outcome: '建议 handoff → mem_alhena' }],
+  });
+  await flushConsolePromises();
+  const afterUpsert = JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.page().runs)") as string) as Array<{ key: string; sub: string }>;
+  assert.equal(afterUpsert[0]?.key, 'run_3');
+  assert.equal(afterUpsert[0]?.sub, '建议 handoff → Alhena');
+  nav.run("A['plugin:recovery/tab']({ v: 'runs' })");
+  assert.match(nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string, /建议 handoff → Alhena/);
+
+  // Manual switch dialog shows current account and multi-line opts card (no raw IDs)
+  nav.run("A['plugin:recovery/switchFor']({ memberId: 'mem_alhena', keyId: 'acc_2' })");
+  await flushConsolePromises();
+  const dlg = JSON.parse(nav.run('JSON.stringify(S.dialog)') as string) as {
+    title: string; text: string; fields: Array<{ opts: { items: Array<{ v: string; title: string; sub: string }>; cur: string } }>;
+  };
+  assert.equal(dlg.title, '手动更换凭证（Alhena）');
+  assert.match(dlg.text, /当前账号：one@example\.com/);
+  assert.equal(dlg.fields[0]?.opts.cur, 'acc_2');
+  assert.equal(dlg.fields[0]?.opts.items[0]?.title, '换用 two@example.com');
+  assert.doesNotMatch(dlg.fields[0]?.opts.items[0]?.title ?? '', /acc_2/);
+});
+
 test('core pages fold instructional copy into help tips, keep section heads valid, and give standalone kv blocks the group surface', async () => {
   // 1. Core views move instructional text(meta) into help tips rather than bare body copy.
   const systemDataDir = pdl.views['page.system'].blocks[2];

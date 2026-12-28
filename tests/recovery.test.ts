@@ -886,7 +886,7 @@ for (const via of ['pause', 'handoff-and-pause'] as const) {
     assert.equal(t.members.get(ann.id)?.enabled, true);
     await api(t, 'POST', action(first.messageId).path!, body(first.messageId));
     assert.equal(t.members.get(ann.id)?.enabled, false);
-    const handoffs = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'member-health' && message.to.includes(bob.id)).length);
+    const handoffs = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'recovery' && message.to.includes(bob.id)).length);
     assert.deepEqual(handoffs, [1, 1, 1], 'every topic\'s work is handed over');
     assert.deepEqual((await status(t)).items, []);
   });
@@ -906,7 +906,7 @@ test('a handoff that also pauses hands over only the confirmed attempts, not a f
   const handoff = notice(t, failKey(failed[0]!.messageId))!.actions!.find((action) => action.path!.endsWith('/handoff'))!;
   assert.equal((handoff.body!.current as unknown[]).length, 2);
   await api(t, 'POST', handoff.path!, { ...handoff.body, to: bob.id, pause: true });
-  const handed = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'member-health')
+  const handed = scopes.map((topic) => t.messages.page(topic.id).filter((message) => message.from.id === 'recovery')
     .map((message) => message.to.map((id) => t.members.get(id)?.name)));
   assert.deepEqual(handed, [[['Bob']], [['Carol']], []]);
 });
@@ -1007,14 +1007,14 @@ test('a handoff refuses an attempt whose retry is already queued: no second assi
   const response = await fetch(t.host.url + handoff.path!, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...handoff.body, to: bob.id }) });
   const result = await response.json() as { handed?: string[]; skipped?: unknown[] };
   assert.ok(response.status === 409 || (result.handed ?? []).length === 0, JSON.stringify(result));
-  assert.equal(t.messages.page(topic.id).filter((m) => m.from.id === 'member-health' && m.to.includes(bob.id)).length, 0, 'Bob gets nothing');
+  assert.equal(t.messages.page(topic.id).filter((m) => m.from.id === 'recovery' && m.to.includes(bob.id)).length, 0, 'Bob gets nothing');
   assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).length > 0, 'Ann still owes the work');
   finish(calls[1]!, 'completed');
 });
 
 const handoffOf = (card: Notice) => card.actions!.find((action) => action.path?.endsWith('/handoff'))!;
 const handedTo = (t: Host, topicId: string, memberId: string) =>
-  t.messages.page(topicId).filter((m) => m.from.id === 'member-health' && m.to.includes(memberId)).map((m) => m.content);
+  t.messages.page(topicId).filter((m) => m.from.id === 'recovery' && m.to.includes(memberId)).map((m) => m.content);
 const waitingFor = (t: Host, topicId: string, memberId: string) => t.a2a.pending({ topicId, memberId }).map(({ messageId }) => messageId);
 const liveOf = (t: Host, topicId: string, memberId: string) => t.a2a.live(topicId).find((live) => live.memberId === memberId);
 

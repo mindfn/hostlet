@@ -123,7 +123,7 @@ for (const mode of ['retry', 'pause', 'handoff-pause', 'old-handoff', 'old-retry
     const body: Record<string, unknown> & { attempts: unknown[]; current?: unknown[] }={...action!.body as { attempts: unknown[] },...(mode.includes('handoff')?{to:bob.id,pause:mode==='handoff-pause'}:{})};
     const response=await fetch(t.host.url+action!.path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const result=await response.json() as { feedback?: string };
-    const handled = topics.map(topic=>({topic:topic.title, handoff:t.messages.page(topic.id).filter(m=>m.from.id==='member-health').map(m=>m.to.map(id=>t.members.get(id)?.name)),live:t.a2a.live(topic.id).some(turn=>turn.memberId===ann.id)}));
+    const handled = topics.map(topic=>({topic:topic.title, handoff:t.messages.page(topic.id).filter(m=>m.from.id==='recovery').map(m=>m.to.map(id=>t.members.get(id)?.name)),live:t.a2a.live(topic.id).some(turn=>turn.memberId===ann.id)}));
     console.log(JSON.stringify({mode,visible:visible.length,attempts:body.attempts.length,current:body.current?.length,http:response.status,feedback:result.feedback,handled}));
     assert.deepEqual(handled[2],{topic:'C',handoff:[],live:false});
   });

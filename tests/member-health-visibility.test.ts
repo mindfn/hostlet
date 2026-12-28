@@ -113,7 +113,7 @@ test('a failure muted by reply key stays outside a batch handoff after an in-pla
   assert.deepEqual(visible.map(n => n.key).sort(), [failKey(a.messageId), failKey(b.messageId)].sort());
   const handoff = visible.at(-1)!.group!.actions!.find(action => action.path!.endsWith('/handoff'))!;
   const result = await api<{ feedback: string }>(t,'POST',handoff.path!,{...handoff.body,to:bob.id,pause:false});
-  const handed = topics.map(topic => t.messages.page(topic.id).filter(m=>m.from.id==='member-health').map(m=>m.to.map(id=>t.members.get(id)?.name)));
+  const handed = topics.map(topic => t.messages.page(topic.id).filter(m=>m.from.id==='recovery').map(m=>m.to.map(id=>t.members.get(id)?.name)));
   console.log(JSON.stringify({muted:muted.key,visible:visible.map(n=>n.key),batch:(handoff.body!.attempts as { replyId: string }[]).map(a=>a.replyId),feedback:result.feedback,handed}));
   assert.deepEqual(handed, [[['Bob']],[['Bob']],[]]);
 });
