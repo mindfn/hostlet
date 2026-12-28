@@ -25849,6 +25849,45 @@ test('composer follows the conversation tab by default, enables jump-latest in w
     A.composeQuote({ topicId: 't_doc', kind: 'selection', label: '宽屏选区', excerpt: '摘录3', source: { surface: 'overview', target: 'overview' } });
     const afterWideQuote = { main: hlEffectiveMain('t_doc'), panelWide: S.panelWide, focused: focused.at(-1) };
 
+    // Narrow drawer viewport (<=960px):
+    // 1) Main is chat with a non-chat drawer open covering it (even with panelWide=false) -> quote closes drawer and focuses input.
+    DRAWER_MEDIA.matches = true;
+    ENGINE_PARTS.openTab('panel', 'overview');
+    S.panelWide = false;
+    focused.length = 0;
+    A.composeQuote({ topicId: 't_doc', kind: 'selection', label: '窄屏抽屉选区', excerpt: '摘录4', source: { surface: 'overview', target: 'overview' } });
+    const afterNarrowDrawerQuote = { main: hlEffectiveMain('t_doc'), panel: S.panel, focused: focused.slice() };
+
+    // 2) Main is docs with panel closed and View Transitions enabled -> quote defers focus until the transition callback mounts #hl-input.
+    hlMainOpen('t_doc', 'docs');
+    S.panel = null;
+    HL_DRAWN_STAGE = { topic: HL.topic, main: 'docs' };
+    let transitionCb = null;
+    const origVis = document.visibilityState;
+    const origSvt = document.startViewTransition;
+    const origDe = document.documentElement;
+    const origRender = render;
+    document.visibilityState = 'visible';
+    document.documentElement = { dataset: {} };
+    document.startViewTransition = (cb) => {
+      transitionCb = cb;
+      return { ready: Promise.resolve(), finished: Promise.resolve(), skipTransition() { transitionCb = null; } };
+    };
+    render = (keep, skip) => {
+      if (ENGINE_PARTS.deferRender(keep, skip)) return;
+      origRender(keep, skip);
+    };
+    focused.length = 0;
+    A.composeQuote({ topicId: 't_doc', kind: 'selection', label: '窄屏过渡选区', excerpt: '摘录5', source: { surface: 'docs', target: 'docs' } });
+    const beforeTransitionFinish = { main: hlEffectiveMain('t_doc'), panel: S.panel, pending: !!HL_STAGE_TRANSITION, focused: focused.slice() };
+    transitionCb();
+    const afterTransitionFinish = { main: hlEffectiveMain('t_doc'), panel: S.panel, pending: !!HL_STAGE_TRANSITION, focused: focused.slice() };
+    render = origRender;
+    document.documentElement = origDe;
+    document.startViewTransition = origSvt;
+    document.visibilityState = origVis;
+    DRAWER_MEDIA.matches = false;
+
     return JSON.stringify({
       dockKey: vm.dockKey,
       showJump: vm.showJump,
@@ -25857,6 +25896,9 @@ test('composer follows the conversation tab by default, enables jump-latest in w
       afterQuoteFromClosed,
       afterReplyFromClosed,
       afterWideQuote,
+      afterNarrowDrawerQuote,
+      beforeTransitionFinish,
+      afterTransitionFinish,
     });
   })()`) as string);
   assert.deepEqual(vmCheck, {
@@ -25867,6 +25909,9 @@ test('composer follows the conversation tab by default, enables jump-latest in w
     afterQuoteFromClosed: { panel: 'chat', place: 'panel', focused: 'hl-input' },
     afterReplyFromClosed: { panel: 'chat', place: 'panel', focused: 'hl-input' },
     afterWideQuote: { main: 'chat', panelWide: false, focused: 'hl-input' },
+    afterNarrowDrawerQuote: { main: 'chat', panel: null, focused: ['hl-input'] },
+    beforeTransitionFinish: { main: 'chat', panel: null, pending: true, focused: [] },
+    afterTransitionFinish: { main: 'chat', panel: null, pending: false, focused: ['hl-input'] },
   });
 
   // 4. streamJumpSync marks .panel-body (common ancestor of view.stream and view.composer in ws.chat) when scrolled up >= 240px.

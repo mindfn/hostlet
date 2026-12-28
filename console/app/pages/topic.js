@@ -2,7 +2,7 @@
 'use strict';
 /* ── per-topic PDL presentation: main stage, side panel, decoupled stream & composer ── */
 const HL_STATIC = Object.freeze({ ok: true });
-let HL_DRAWN_STAGE = null, HL_STAGE_TRANSITION = null;
+let HL_DRAWN_STAGE = null, HL_STAGE_TRANSITION = null, HL_PENDING_FOCUS = null;
 const HL_REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)');
 VM.hlStatic = function () { return HL_STATIC; };
 function hlMainViewAllowed(k, id) { return !!hlView(k, 'main', id); }
@@ -147,6 +147,7 @@ ENGINE_PARTS.deferRender = function (keep, skipTransition) {
         if (HL_STAGE_TRANSITION !== transition) return;
         HL_STAGE_TRANSITION = null;
         render(keep, true);
+        hlFlushPendingFocus();
       });
       HL_STAGE_TRANSITION = transition;
       // Snapshot capture can be skipped, for example when the tab stops being visible.
@@ -171,15 +172,32 @@ function hlConversationPinned(id) {
 }
 function hlShowConversation(id) {
   const st = hlMainState(id);
-  if (st.open === HL_CONVERSATION.id) { st.picked = true; if (S.panelWide) S.panelWide = false; return; }
+  if (st.open === HL_CONVERSATION.id) {
+    st.picked = true;
+    if (S.panelWide) S.panelWide = false;
+    if (DRAWER_MEDIA.matches && S.panel) { S.panel = null; S.ws.pop = null; }
+    return;
+  }
   if (DRAWER_MEDIA.matches) hlMainOpen(id, HL_CONVERSATION.id, { remember: false });
   else ENGINE_PARTS.openTab('panel', HL_CONVERSATION.id);
 }
 function hlRevealComposer(id) {
   if (!id) return;
   const place = typeof hlStreamPlace === 'function' ? hlStreamPlace(id) : 'main';
-  if (!place || (place === 'main' && S.panelWide)) hlShowConversation(id);
+  if (!place || (place === 'main' && (S.panelWide || (DRAWER_MEDIA.matches && !!S.panel)))) hlShowConversation(id);
 }
+function hlFlushPendingFocus() {
+  const id = HL_PENDING_FOCUS;
+  if (!id || HL_STAGE_TRANSITION) return;
+  HL_PENDING_FOCUS = null;
+  if (S.route === 'chat') focusField(id);
+}
+function hlFocusComposer() {
+  if (HL_STAGE_TRANSITION) { HL_PENDING_FOCUS = HL_COMPOSE_INPUT; return; }
+  HL_PENDING_FOCUS = null;
+  focusField(HL_COMPOSE_INPUT);
+}
+onRender(hlFlushPendingFocus);
 function hlRevealStream(topicId, mid, openReply) {
   const id = topicId || (HL.topic && HL.topic.id); if (!id) return;
   if (!HL.topic || HL.topic.id !== id || S.route !== 'chat') return A.hlTopic({ id: id, mid: mid, openReply: !!openReply });

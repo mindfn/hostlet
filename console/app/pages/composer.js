@@ -741,7 +741,8 @@ function hlOpenReply(mid) {
   hlSyncDraftTarget(t);
   if (typeof hlRevealComposer === 'function') hlRevealComposer(t.id);
   render(true);
-  focusField(HL_COMPOSE_INPUT);
+  if (typeof hlFocusComposer === 'function') hlFocusComposer();
+  else focusField(HL_COMPOSE_INPUT);
 }
 A.hlReply = function (d) { hlOpenReply(d.mid); };
 A.hlFloorClear = function () {
