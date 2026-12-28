@@ -1080,3 +1080,134 @@ test('concurrent recovery respects each policy credential allowlist when reusing
   }
   assert.deepEqual(mismatches, [], 'recoveries must not reuse a credential outside their own policy allowlist');
 });
+
+test('restart replay finalizes the journal when fallback committed before acknowledgement', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const caller = t.members.save({ name: 'Caller', handle: 'callerackedfallback', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'retry' }]));
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const initialQuota = Promise.withResolvers<unknown>();
+  let firstQuota = true;
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota' && firstQuota) {
+      firstQuota = false;
+      quotaEntered.resolve();
+      return initialQuota.promise;
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { initialQuota.resolve([]); entry.invoke = origInvoke; });
+  const journalFile = join(t.home, 'data', 'recovery', 'recovering.json');
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail before fallback journal acknowledgement', targets: [ann.id],
+  });
+  await quotaEntered.promise;
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  const beforeFallback = readJson<{ replyId: string; turnId: string; phase: string }[]>(journalFile, []);
+  assert.deepEqual(beforeFallback.map(({ replyId, turnId, phase }) => ({ replyId, turnId, phase })),
+    [{ replyId: failed.replyId, turnId: failed.id, phase: 'recovering' }]);
+  initialQuota.resolve([{ label: 'A', usedPercent: 10, models: ['fixture-x'] }]);
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id })[0]?.status === 'completed', 'caller received the fallback');
+  assert.equal(t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recfb_')).length, 1);
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1);
+  assert.deepEqual(readJson(journalFile, []), []);
+
+  // Recreate the crash image: the fallback is durable, but the plugin's original recovering entry has not been cleared.
+  // Reload uses the same ledger-resume path as a process restart. The second quota lookup sees a full pool.
+  writeJson(journalFile, beforeFallback);
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  await until(() => readJson<unknown[]>(journalFile, []).length === 0, 'replayed journal finished');
+  assert.equal(t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recfb_')).length, 1);
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'fallback already published, so this failure must not start a later automatic attempt');
+});
+
+test('restart replay respects a durable queued retry before its journal phase was acknowledged', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const caller = t.members.save({ name: 'Caller', handle: 'callerqueuedcrash', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'retry' }]));
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const releaseQuota = Promise.withResolvers<void>();
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota') {
+      quotaEntered.resolve();
+      return releaseQuota.promise.then(() => origInvoke(name, args, callerArg));
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { releaseQuota.resolve(); entry.invoke = origInvoke; });
+  const journalFile = join(t.home, 'data', 'recovery', 'recovering.json');
+  const journal = () => readJson<{ replyId: string; phase: string }[]>(journalFile, []);
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail before queued journal acknowledgement', targets: [ann.id],
+  });
+  await quotaEntered.promise;
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  const beforeQueue = journal();
+  assert.deepEqual(beforeQueue.map(({ replyId, phase }) => ({ replyId, phase })), [{ replyId: failed.replyId, phase: 'recovering' }]);
+  t.a2a.hold(true);
+  releaseQuota.resolve();
+  await until(() => journal()[0]?.phase === 'queued', 'accepted retry acknowledged by plugin');
+  assert.equal(t.a2a.queuedRetries(topic.id, 'owner').length, 1);
+
+  // Recreate the crash image: core committed the retry row immediately before the plugin wrote queued.
+  writeJson(journalFile, beforeQueue);
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  const fallback = () => t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recfb_'));
+  await until(() => journal()[0]?.phase === 'queued' || fallback().length > 0, 'queued journal has been reconciled after reload', 3_000);
+  assert.equal(t.a2a.queuedRetries(topic.id, 'owner').length, 1, 'core retry is still accepted and waiting');
+  assert.equal(fallback().length, 0, 'accepted retry must not send a premature failure report');
+  assert.deepEqual(journal().map(({ replyId, phase }) => ({ replyId, phase })), [{ replyId: failed.replyId, phase: 'queued' }]);
+});
+
+test('restart replay finalizes the journal when automatic handoff committed before acknowledgement', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerhandoffcrash', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }]));
+  failuresLeft = 0;
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob warmup');
+
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaEntered = Promise.withResolvers<void>();
+  const releaseQuota = Promise.withResolvers<void>();
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota' && (args as { member?: string })?.member === ann.id) {
+      quotaEntered.resolve();
+      return releaseQuota.promise.then(() => origInvoke(name, args, callerArg));
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { releaseQuota.resolve(); entry.invoke = origInvoke; });
+
+  const journalFile = join(t.home, 'data', 'recovery', 'recovering.json');
+  failuresLeft = 1;
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: caller.id }, content: '!fail before handoff ack', targets: [ann.id] });
+  await quotaEntered.promise;
+  const beforeHandoff = readJson<{ replyId: string; turnId: string; phase: string }[]>(journalFile, []);
+  assert.equal(beforeHandoff.length, 1);
+  releaseQuota.resolve();
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id }).length >= 2 && t.a2a.turns(topic.id, { memberId: bob.id }).every((one) => one.status === 'completed'), 'bob finished handoff');
+  await until(() => readJson<unknown[]>(journalFile, []).length === 0, 'handoff cleared journal');
+  assert.equal(t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recho_')).length, 1);
+
+  // Recreate crash right after automatic handoff committed and before recovering.json cleared.
+  writeJson(journalFile, beforeHandoff);
+  await origInvoke('host.plugin_reload', { name: 'recovery' });
+  await until(() => readJson<unknown[]>(journalFile, []).length === 0, 'replayed handoff journal cleared');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recho_')).length, 1, 'no duplicate handoff message');
+  assert.equal(t.messages.page(topic.id).filter(({ id }) => id.startsWith('msg_recfb_')).length, 0, 'no spurious fallback to caller');
+  assert.equal(t.a2a.turns(topic.id, { memberId: bob.id }).length, 2, 'bob not woken twice');
+  assert.equal(t.a2a.turns(topic.id, { memberId: caller.id }).length, 0, 'caller not interrupted');
+});

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { errorText, HttpError, log, OWNER_ID, Phase, readJson, writeJson } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
-import { startFailures } from './failures.ts';
+import { handoffMessageId, startFailures } from './failures.ts';
 import { startOutage, type OutageOptions, type ReleasedFailure } from './outage.ts';
 import { startRelay, type RecoveringItem, type RelayController } from './relay.ts';
 
@@ -56,10 +56,61 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         return reply?.turnId === item.turnId && reply.terminal?.status === 'failed' ? reply : undefined;
       };
 
+      const hasCommittedFallback = (item: Pick<RecoveringItem, 'replyId' | 'turnId'>) =>
+        !!messages.stored(fallbackMessageId(item.replyId, item.turnId), { includeDeleted: true });
+
+      const hasCommittedHandoff = (item: Pick<RecoveringItem, 'replyId' | 'turnId'>) =>
+        !!messages.stored(handoffMessageId(item.replyId, item.turnId), { includeDeleted: true });
+
+      const isQueuedInCore = (item: Pick<RecoveringItem, 'topicId' | 'replyId' | 'turnId'>) =>
+        a2a.queuedRetries(item.topicId, OWNER_ID)
+          .some((r) => r.replyId === item.replyId && r.turnId === item.turnId);
+
+      const hasLiveReplacement = (item: Pick<RecoveringItem, 'topicId' | 'replyId' | 'turnId'>) =>
+        a2a.live(item.topicId)
+          .some((t) => t.messageId === item.replyId && t.turnId !== item.turnId);
+
       const dropRecovering = (replyId: string, topicId: string) => {
         if (!recovering.delete(replyId)) return;
         saveRecovering();
         a2a.notifyTurnContinuation(topicId);
+      };
+
+      /**
+       * Reconcile a journal item against authoritative core state (`messages`, `a2a_turns`, `a2a_retries`)
+       * before acting on it, covering crash windows between a core commit and the plugin's journal write.
+       */
+      const reconcileWithCore = (item: RecoveringItem): 'done' | 'queued' | 'active' => {
+        const reply = replyStillFailed(item);
+        if (!reply || hasLiveReplacement(item)) {
+          dropRecovering(item.replyId, item.topicId);
+          return 'done';
+        }
+        if (hasCommittedFallback(item)) {
+          const turn = a2a.turns(item.topicId, { turnId: item.turnId })[0];
+          if (turn) failures.onTurnFailed(turn, reply);
+          dropRecovering(item.replyId, item.topicId);
+          return 'done';
+        }
+        const committedHandoff = failures.reconcileCommittedHandoff(item);
+        if (committedHandoff) {
+          if (committedHandoff.remainingSources.length) {
+            const remainingCallers = callersOfSources(committedHandoff.remainingSources, item);
+            giveUp(item, { detail: '仅部分交办已转交', recipients: remainingCallers, recordFailure: true });
+          } else {
+            dropRecovering(item.replyId, item.topicId);
+          }
+          return 'done';
+        }
+        if (isQueuedInCore(item)) {
+          if (item.phase !== 'queued') {
+            item.phase = 'queued';
+            saveRecovering();
+            a2a.notifyTurnContinuation(item.topicId);
+          }
+          return 'queued';
+        }
+        return 'active';
       };
 
       /**
@@ -89,7 +140,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
           && a2a.worksIn(item.topicId, memberId),
         );
         const fallbackId = fallbackMessageId(item.replyId, item.turnId);
-        let delivered = !targets.length || !topic || topic.deletedAt !== null || topic.archivedAt !== null || !!messages.stored(fallbackId);
+        let delivered = !targets.length || !topic || topic.deletedAt !== null || topic.archivedAt !== null || hasCommittedFallback(item);
         if (!delivered) {
           const memberName = members.get(item.memberId)?.name ?? item.memberId;
           const parts = [
@@ -152,6 +203,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         const k = `${item.replyId}:${item.turnId}`;
         if (stopped || inFlight.has(k)) return;
         if (recovering.get(item.replyId)?.turnId !== item.turnId || item.phase !== 'recovering') return;
+        if (reconcileWithCore(item) !== 'active') return;
         inFlight.add(k);
         const isStillActive = () => {
           if (stopped) return false;
@@ -203,27 +255,18 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         if (stopped) return;
         for (const item of [...recovering.values()]) {
           if (topicFilter && item.topicId !== topicFilter) continue;
-          const reply = replyStillFailed(item);
-          if (!reply) {
-            dropRecovering(item.replyId, item.topicId);
-            continue;
-          }
+          const state = reconcileWithCore(item);
+          if (state !== 'active') continue;
           if (item.phase === 'fallback') continue;
-          if (item.phase !== 'queued') {
-            // If member was disabled/removed or topic archived while recovering, stop holding and deliver fallback.
-            const topic = topics.get(item.topicId);
-            const member = members.get(item.memberId);
-            if (!topic || topic.deletedAt !== null || topic.archivedAt !== null || !member?.enabled || !a2a.worksIn(item.topicId, item.memberId)) {
-              giveUp(item, { detail: '成员或主题状态已变化' });
-            }
+          if (item.phase === 'queued') {
+            giveUp(item, { detail: '排队中的自动重试已取消' });
             continue;
           }
-          const stillQueued = a2a.queuedRetries(item.topicId, OWNER_ID)
-            .some((r) => r.replyId === item.replyId && r.turnId === item.turnId);
-          const liveNew = a2a.live(item.topicId)
-            .some((t) => t.messageId === item.replyId && t.turnId !== item.turnId);
-          if (!stillQueued && !liveNew) {
-            giveUp(item, { detail: '排队中的自动重试已取消' });
+          // If member was disabled/removed or topic archived while recovering, stop holding and deliver fallback.
+          const topic = topics.get(item.topicId);
+          const member = members.get(item.memberId);
+          if (!topic || topic.deletedAt !== null || topic.archivedAt !== null || !member?.enabled || !a2a.worksIn(item.topicId, item.memberId)) {
+            giveUp(item, { detail: '成员或主题状态已变化' });
           }
         }
       };
@@ -281,7 +324,12 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         },
         isContinuing(turn) {
           const item = recovering.get(turn.replyId);
-          return !!item && item.turnId === turn.id && item.phase === 'recovering' && !!replyStillFailed(item);
+          return !!item
+            && item.turnId === turn.id
+            && item.phase === 'recovering'
+            && !!replyStillFailed(item)
+            && !hasCommittedFallback(item)
+            && !hasCommittedHandoff(item);
         },
       }));
 
@@ -346,15 +394,21 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       const resumeRecovering = () => {
         if (stopped || resumed) return;
         resumed = true;
-        checkQueuedEvictions();
         for (const item of [...recovering.values()]) {
+          const state = reconcileWithCore(item);
+          if (state !== 'active') continue;
+          if (item.phase === 'queued') {
+            giveUp(item, { detail: '排队中的自动重试已取消' });
+            continue;
+          }
           if (item.phase === 'fallback') {
             giveUp(item, { detail: item.fallbackDetail });
             continue;
           }
-          if (item.phase !== 'recovering') continue;
-          if (!replyStillFailed(item)) {
-            dropRecovering(item.replyId, item.topicId);
+          const topic = topics.get(item.topicId);
+          const member = members.get(item.memberId);
+          if (!topic || topic.deletedAt !== null || topic.archivedAt !== null || !member?.enabled || !a2a.worksIn(item.topicId, item.memberId)) {
+            giveUp(item, { detail: '成员或主题状态已变化' });
             continue;
           }
           if (outage.owns(item.replyId)) {
@@ -383,12 +437,9 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
         }
         if (shuttingDown) return;
         for (const item of [...recovering.values()]) {
+          const state = reconcileWithCore(item);
+          if (state !== 'active') continue;
           if (item.phase === 'queued') {
-            const stillQueued = a2a.queuedRetries(item.topicId, OWNER_ID)
-              .some((r) => r.replyId === item.replyId && r.turnId === item.turnId);
-            const liveNew = a2a.live(item.topicId)
-              .some((t) => t.messageId === item.replyId && t.turnId !== item.turnId);
-            if (stillQueued || liveNew) continue;
             giveUp(item, { detail: '排队中的自动重试已取消' });
             continue;
           }

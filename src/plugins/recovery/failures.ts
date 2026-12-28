@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   address, array, errorText, HttpError, ljoin, ltext, object, OWNER_ID, readJson, visibleTo, writeDocuments,
 } from 'hostlet/sdk';
@@ -101,6 +102,9 @@ type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Membe
 type Snapshot = { active: Active; sources: Message[]; visibility: Message['visibility'] };
 type HandoffContext = { floor?: Message; receipt?: Message };
 
+export const handoffMessageId = (replyId: string, turnId: string) =>
+  'msg_recho_' + createHash('sha256').update(`${replyId}:${turnId}`).digest('hex').slice(0, 16);
+
 export interface FailuresController {
   status(memberId: string, viewerId: string): { state: 'ok' | 'failed'; since?: number; failures: Issue[] };
   /** Pending non-dismissed actionable failures visible to `viewerId`, newest first. */
@@ -109,6 +113,8 @@ export interface FailuresController {
   resolveAttempt(ref: Reference, viewerId?: string): Issue | undefined;
   /** Hand off a single failed attempt to `to` (works whether or not the attempt is already in `failures.json`). */
   handoffAttempt(ref: Reference, to: string): { handed: boolean; remainingSources: string[]; reason?: string };
+  /** Reconcile a deterministic automatic handoff message that committed before the recovery journal updated. */
+  reconcileCommittedHandoff(ref: Reference): { remainingSources: string[] } | undefined;
   onTurnFailed(turn: TurnRecord, message: Message): void;
   onTurnCompleted(turn: TurnRecord): void;
   refresh(): void;
@@ -491,7 +497,7 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
       return { started, queued, skipped, feedback: text('retryResult', { started: started.length, queued: queued.length, skipped: skipped.length }) };
     },
   }));
-  const handoffActive = (active: Active, to: string): { handed: boolean; remainingSources: string[]; reason?: string } => {
+  const handoffActive = (active: Active, to: string, messageId?: string): { handed: boolean; remainingSources: string[]; reason?: string } => {
     const replyId = active.ref.replyId;
     const allOwed = [...owedBy(active, inputsOf(active))];
     if (!canTake(active, to)) return { handed: false, remainingSources: allOwed, reason: text('ineligible') };
@@ -514,12 +520,15 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
         ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
       ];
       const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
-      a2a.send({
-        topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
-        ...(fromThread ? { fromThread } : {}),
-        visibility,
-        content: lines.join('\n'),
-      });
+      if (!messageId || !messages.stored(messageId, { includeDeleted: true })) {
+        a2a.send({
+          ...(messageId ? { id: messageId } : {}),
+          topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
+          ...(fromThread ? { fromThread } : {}),
+          visibility,
+          content: lines.join('\n'),
+        });
+      }
       const handedIds = sources.map(({ id }) => id);
       settleHanded(active.ref, handedIds);
       const handedSet = new Set(handedIds);
@@ -610,9 +619,24 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
     handoffAttempt(ref, to) {
       const active = actionable(ref);
       if (!active) return { handed: false, remainingSources: [], reason: text('stale') };
-      return handoffActive(active, to);
+      return handoffActive(active, to, handoffMessageId(ref.replyId, ref.turnId));
+    },
+    reconcileCommittedHandoff(ref) {
+      const msg = messages.stored(handoffMessageId(ref.replyId, ref.turnId), { includeDeleted: true });
+      if (!msg) return undefined;
+      const active = resolve(ref);
+      if (!active) return { remainingSources: [] };
+      const allOwed = [...owedBy(active, inputsOf(active))];
+      const to = msg.to[0];
+      if (to && allOwed.length) {
+        const handedIds = sourceFor(active, to).map(({ id }) => id).filter((id) => allOwed.includes(id));
+        if (handedIds.length) settleHanded(active.ref, handedIds);
+      }
+      return { remainingSources: [...owedBy(active, inputsOf(active))] };
     },
     onTurnFailed(turn, message) {
+      const existing = pending.get(message.id);
+      if (existing && existing.turnId === turn.id) return;
       const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
       if (!resolve(ref)) return;
       pending.set(ref.replyId, ref);

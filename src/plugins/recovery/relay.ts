@@ -1032,6 +1032,8 @@ export function startRelay(
         });
         return { kind: 'handed', remainingSources: res.remainingSources };
       } catch {
+        if (stopped || !isStillActive()) return { kind: 'stale' };
+        if (active() !== approved) return { kind: 'giveup', detail: '恢复策略已变更' };
         if ((members.get(item.memberId)?.key ?? null) !== keyBefore) {
           record({
             at: Date.now(), kind: 'switch_credential', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId,
