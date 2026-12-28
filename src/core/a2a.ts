@@ -38,6 +38,7 @@ const channelStateOutput = object({
     topicId: stringValue, memberId: stringValue, replyId: stringValue, turnId: stringValue,
     waitingOnTurnId: { type: ['string', 'null'] }, queuedAt: numberValue,
   }, ['topicId', 'memberId', 'replyId', 'turnId', 'waitingOnTurnId', 'queuedAt'])),
+  recentContacts: strings,
   messages: array(messageOutput), through: numberValue, turns: array({ type: 'object' }),
 }, ['live', 'unread', 'stalled', 'queuedRetries']);
 
@@ -248,11 +249,25 @@ export const a2aPlugin: Plugin = {
     const cursorsOf = (turn: LiveTurn): LiveCursors => ({
       messageId: turn.messageId, turnId: turn.turnId, delivered: turn.delivered, read: turn.read, unclaimed: turn.unclaimed,
     });
+    /* Recent owner-addressed contacts for routing preview, stopping once a member that can currently receive in this
+       topic is found (matching conversationTargets without scanning older history past a live recipient). */
+    const recentForOwner = (topicId: string): string[] => {
+      const topic = topics.get(topicId);
+      if (!topic || topic.deletedAt) return [];
+      const out: string[] = [];
+      for (const id of a2a.recentContacts(topicId)) {
+        if (members.canReceive(id) && a2a.worksIn(topicId, id)) { out.push(id); break; }
+        if (!out.length && members.get(id)?.enabled) out.push(id);
+      }
+      return out;
+    };
+    const recentPush = push.scoped('channel.recent', { list: recentForOwner });
     const pushed = [
       push.scoped('channel.unread', { list: (topicId) => visibleUnread(topicId, OWNER_ID) }),
       push.scoped('channel.stalled', { list: (topicId) => visibleStalled(topicId, OWNER_ID) }),
       push.scoped('channel.retries', { list: (topicId) => a2a.queuedRetries(topicId, OWNER_ID) }),
       push.scoped('channel.live', { list: (topicId) => a2a.live(topicId, { viewer: OWNER_ID }).map(cursorsOf) }),
+      recentPush,
     ];
     const touched = new Set<string>();
     let flushing = false, active = true;
@@ -275,6 +290,11 @@ export const a2aPlugin: Plugin = {
     };
     ctx.on('channel.updated', ({ topicId }) => touch(topicId));
     ctx.on('turn.started', ({ turn }) => touch(turn.topicId));
+    ctx.on('members.changed', () => recentPush.sync());
+    ctx.on('adapter.changed', () => recentPush.sync());
+    ctx.on('topic.updated', ({ topic }) => {
+      if (!topic.deletedAt) recentPush.sync((scope) => scope === topic.id);
+    });
     onTurnEndedUi = (topicId) => {
       statusRunning(topicId);
       touch(topicId);
@@ -287,7 +307,7 @@ export const a2aPlugin: Plugin = {
         summary: { type: 'boolean', description: '重连快照中的历史消息和回合使用摘要；运行中的回复保留流式更新所需的片段' },
       }, ['id']), output: channelStateOutput, sdk: true,
       http: ['GET', '/api/topics/:id/state'], agent: true, topic: 'id', reach: 'any',
-      run({ id, from, view: mode, summary }, caller) {
+      async run({ id, from, view: mode, summary }, caller) {
         const topic = requireTopic(topics, id);
         const memberId = caller.member?.id ?? OWNER_ID;
         const history = messages.forMember(memberId);
@@ -296,6 +316,7 @@ export const a2aPlugin: Plugin = {
           unread: visibleUnread(topic.id, memberId),
           stalled: visibleStalled(topic.id, memberId),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
+          ...(caller.member ? {} : { recentContacts: await recentPush.read(topic.id) }),
           ...(from === undefined ? {} : {
             messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode), memberId))
               .map((message) => summary ? messagePreview(message) : message),

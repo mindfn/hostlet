@@ -2,7 +2,7 @@
 'use strict';
 /* Open the composer for a new topic. */
 let hlNewCreated = null;
-A.hlNew = function () { hlDraftFlush(); hlComposerPickerClose(); hlNewCreated = null; HU.newParent = ''; HU.newFrom = null; HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; go('chat', { keep: true }); render(true); focusField(HL_COMPOSE_INPUT); };
+A.hlNew = function () { hlDraftFlush(); hlComposerPickerClose(); hlNewCreated = null; HU.newParent = ''; HU.newFrom = null; HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; HU.composeLocal = false; go('chat', { keep: true }); render(true); focusField(HL_COMPOSE_INPUT); };
 A.send = function () {
   const t = HL.topic;
   if (HU.newSending || (t && hlTopic(t.id)?.archivedAt != null)) return;
@@ -103,11 +103,177 @@ function hlComposerModel(o) {
     hasQuote: !!o.hasQuote, quoteLabel: o.quoteLabel || '',
     hasFloor: !!o.hasFloor, floorLabel: o.floorLabel || '',
     attach: draft ? hlAttachmentRow(draft, o.inputId) : (o.attach || null),
+    routeHint: o.routeHint || null,
     placeholder: tc('hl.composer.topicHint', o.placeholder),
     input: { value: text, sending: !!o.sending, disabled: !!o.sending },
     value: text, sending: !!o.sending
   };
 }
+/* Live routing and visibility preview for topics with external members or locked local floors.
+   Mirrors core conversationTargets (markedOnly mentions for owner) and startingVisibility. */
+const HL_MENTION_LINE_PREFIX = /^\s*(?:(?:>\s*)|(?:[-*+]\s+)|(?:\d+[.)]\s+))*/;
+let HL_COMPOSER_HINT_SIG = '';
+function hlComposerHintRemember(sig) { HL_COMPOSER_HINT_SIG = sig || ''; }
+function hlFindMarkedMentions(text, candidates) {
+  if (!text || !text.includes(HL_MENTION_MARK)) return [];
+  const byLength = (candidates || []).map(function (m) { return { memberId: m.id, handle: String(m.handle || '').toLowerCase() }; })
+    .filter(function (x) { return x.handle; })
+    .sort(function (a, b) { return b.handle.length - a.handle.length; });
+  if (!byLength.length) return [];
+  const found = [], seen = new Set();
+  let fenced = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const start = hlMentionSyntax?.mentionLineStart ? hlMentionSyntax.mentionLineStart(raw) : HL_MENTION_LINE_PREFIX.exec(raw)[0].length;
+    const line = raw.slice(start).toLowerCase();
+    if (line.startsWith('```')) { fenced = !fenced; continue; }
+    if (fenced) continue;
+    const prose = line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, ' ');
+    for (let at = prose.indexOf('@'); at >= 0; at = prose.indexOf('@', at + 1)) {
+      if (at > 0 && /[a-z0-9_]/.test(prose.charAt(at - 1))) continue;
+      const hit = byLength.find(function (entry) {
+        return prose.startsWith(entry.handle, at + 1) && prose.charAt(at + 1 + entry.handle.length) === HL_MENTION_MARK;
+      });
+      if (hit && !seen.has(hit.memberId)) { seen.add(hit.memberId); found.push(hit.memberId); }
+    }
+  }
+  return found;
+}
+function hlComposerTargetMessages(t, floor, quote) {
+  if (!t) return { target: null, floorHead: null, quoted: false };
+  const find = function (id) { return id ? (t.messages?.find(function (m) { return m.id === id; }) || t.draftTargets?.[id] || null) : null; };
+  if (floor && (floor.mid || floor.thread)) {
+    return { target: find(floor.mid || floor.thread), floorHead: find(floor.thread), quoted: false };
+  }
+  if (quote) return { target: find(quote), floorHead: null, quoted: true };
+  return { target: null, floorHead: null, quoted: false };
+}
+function hlComposerLockedVisibility(t, floor, quote) {
+  const { target, floorHead } = hlComposerTargetMessages(t, floor, quote);
+  if (hlMsgRestricted(target)) return target.visibility;
+  if (hlMsgRestricted(floorHead)) return floorHead.visibility;
+  return null;
+}
+function hlComposerRoutingState(t, floor, quote, rawText) {
+  const topic = t && hlTopic(t.id);
+  if (!t || !topic || topic.archivedAt != null || hlTopicViewSpec(t.id)?.composer === false) return null;
+  const hasExternal = hlTopicHasExternal(topic.id);
+  const lockedVis = hlComposerLockedVisibility(t, floor, quote);
+  if (!hasExternal && !lockedVis) return null;
+  const text = rawText !== undefined ? rawText : (t.text || '');
+  const availList = hlRecipients(topic.id);
+  const availIds = new Set(availList.map(function (m) { return m.id; }));
+  const available = function (id) { return availIds.has(id); };
+  const { target, quoted } = hlComposerTargetMessages(t, floor, quote);
+  const mentioned = hlFindMarkedMentions(text, HL.members);
+  let specified = mentioned;
+  const answerTo = quoted ? undefined : target?.parts?.map(function (part) { return part.answerTo; }).find(function (id) { return typeof id === 'string'; });
+  if (!specified.length && answerTo && answerTo !== HL.owner.id) specified = [answerTo];
+  if (!specified.length && target?.from?.kind === 'member') {
+    const sender = hlMember(target.from.id);
+    if (target.from.id === HL.owner.id) specified = (target.to || []).filter(function (id) { return id !== HL.owner.id; });
+    else if (!sender || sender.kind !== 'plugin' || sender.canReceive) specified = [target.from.id];
+  }
+  let to = [], channel = false, unavailable = '';
+  if (specified.length) {
+    to = specified.filter(available);
+    if (!to.length) unavailable = specified[0];
+  } else {
+    const routing = topic.routing;
+    if (routing?.mode === 'fix') {
+      if (routing.target === 'topic') channel = true;
+      else if (available(routing.target)) to = [routing.target];
+      else unavailable = routing.target;
+    } else {
+      let previous = '';
+      if (Array.isArray(t.recentContacts)) {
+        for (const id of t.recentContacts) {
+          if (id === HL.owner.id) continue;
+          if (available(id)) { to = [id]; break; }
+          if (!previous && hlMember(id)?.enabled) previous = id;
+        }
+      } else {
+        const msgs = t.messages || [];
+        for (let i = msgs.length - 1; i >= 0 && !to.length; i--) {
+          const m = msgs[i];
+          if (m.from?.kind !== 'member' || m.from.id !== HL.owner.id || !Array.isArray(m.to)) continue;
+          for (const id of m.to) {
+            if (id === HL.owner.id) continue;
+            if (available(id)) { to = [id]; break; }
+            if (!previous && hlMember(id)?.enabled) previous = id;
+          }
+        }
+      }
+      if (!to.length) {
+        const def = !previous ? hlDefaultMemberId() : '';
+        if (def && available(def)) to = [def];
+        else if (previous) unavailable = previous;
+        else if (def) unavailable = def;
+        else if (availList.length === 1) to = [availList[0].id];
+      }
+    }
+  }
+  const blockedIds = lockedVis ? to.filter(function (id) { return !hlVisibilityAllowsMember(lockedVis, hlMember(id)); }) : [];
+  const blockedExternal = blockedIds.map(function (id) { return hlIdentity(id)?.name || id; });
+  let visibility = 'all', locked = false, canToggle = false;
+  if (lockedVis) {
+    visibility = 'local';
+    locked = true;
+  } else if (to.some(hlIsExternalMember) || (channel && !to.length)) {
+    visibility = 'all';
+  } else if (to.length) {
+    const defaultVis = topic.visibility === 'local' ? 'local' : 'all';
+    if (defaultVis === 'local') visibility = 'local';
+    else {
+      canToggle = true;
+      visibility = HL.topic === t && HU.composeLocal ? 'local' : 'all';
+    }
+  }
+  const sep = tc('hl.common.sepList');
+  const local = visibility === 'local';
+  const baseToLabel = blockedExternal.length
+    ? tc('hl.composer.localNoExternal', blockedExternal.join(sep))
+    : to.length
+      ? tc('hl.composer.routeTo', to.map(function (id) { return hlIdentity(id)?.name || id; }).join(sep))
+      : channel
+        ? tc('hl.composer.routeTopic')
+        : unavailable
+          ? tc('hl.composer.routeUnavailable', hlIdentity(unavailable)?.name || unavailable)
+          : tc('hl.composer.routeNone');
+  const toLabel = canToggle && !local ? tc('hl.composer.routePublic', baseToLabel) : baseToLabel;
+  const visTip = blockedExternal.length
+    ? baseToLabel
+    : locked
+      ? tc('hl.composer.visLockedTip')
+      : canToggle
+        ? tc(local ? 'hl.composer.visTogglePublicTip' : 'hl.composer.visToggleLocalTip')
+        : local
+          ? tc('hl.composer.visDefaultLocalTip')
+          : tc('hl.composer.visPublicTip');
+  const sig = [
+    to.join(','), channel ? 1 : 0, unavailable, blockedIds.join(','),
+    visibility, locked ? 1 : 0, canToggle ? 1 : 0, S.lang || ''
+  ].join('|');
+  return {
+    to: to, channel: channel, unavailable: unavailable, blockedExternal: blockedExternal,
+    visibility: visibility, local: local, locked: locked, listScoped: Array.isArray(lockedVis), canToggle: canToggle,
+    toLabel: toLabel, toTone: blockedExternal.length ? 'danger' : '',
+    icon: canToggle || local ? 'lock' : 'globe',
+    visLabel: tc(canToggle || local ? 'hl.composer.visLocal' : 'hl.composer.visPublic'),
+    visTone: blockedExternal.length ? 'danger' : local ? 'info' : '',
+    visTip: visTip,
+    visAct: canToggle ? 'hlComposerToggleLocal' : '',
+    pressed: canToggle ? local : null,
+    sig: sig,
+  };
+}
+A.hlComposerToggleLocal = function () {
+  const t = HL.topic;
+  if (!t || hlComposerSending(t)) return;
+  const hint = hlComposerRoutingState(t, HU.floor, HU.quote);
+  if (!hint?.canToggle) return;
+  HU.composeLocal = !HU.composeLocal;
+  render(true);
+};
 async function hlSaveDraftDirectories(topicId, directories) {
   const path = '/api/topics/' + topicId;
   const read = function () { return hlFetch('GET', path); };
@@ -282,6 +448,24 @@ function hlComposerSend(t, floor, quote, refs, source) {
   const checkContent = hlSerializeTopicMarks(checkPicked.content.trim(), t, false);
   const checkFiles = (t.attach || []).map(function (a) { return a.path; });
   if (!checkContent && !checkFiles.length && !(refs || []).length && !checkPicked.directories.length) return;
+  const initialFloor = HL.topic === t ? HU.floor : floor;
+  const initialQuote = !initialFloor ? (HL.topic === t ? HU.quote : quote) : '';
+  const boundReplyTo = initialFloor ? (initialFloor.mid || initialFloor.thread || '') : '';
+  const boundThread = initialFloor?.thread || boundReplyTo;
+  const boundQuote = !boundReplyTo && initialQuote ? initialQuote : '';
+  const initialTargets = hlComposerTargetMessages(t, initialFloor, initialQuote);
+  const checkHint = hlComposerRoutingState(t, initialFloor, initialQuote, checkContent);
+  if (checkHint?.blockedExternal?.length) {
+    toast(tc('hl.composer.localNoExternal', checkHint.blockedExternal.join(tc('hl.common.sepList'))));
+    return;
+  }
+  // Bind any restricted (or not-yet-loaded) reply/quote target at click time so deleting that message while queued or
+  // in flight stops the send instead of dropping replyTo/quote and turning a restricted message into a public floor.
+  const boundRestricted = Boolean((boundReplyTo || boundQuote) && (checkHint?.locked || (!initialTargets.target && !initialTargets.floorHead)));
+  // Preserve any local-only guarantee already shown at click time (manual toggle, topic default 'local', or 'local'
+  // floor) through draft queuing and HTTP flight so concurrent routing changes cannot silently widen it to 'all'.
+  // Leave member-list (string[]) floors to host inheritance so we never widen a narrower member subset to 'local'.
+  const requestedLocal = Boolean(checkHint?.local && !checkHint.listScoped);
   hlComposerPickerClose(HL_COMPOSE_INPUT);
   const editBeforeQueue = slot.edit, scheduled = hlCancelDraftSave(t.id);
   let shouldLoad = false;
@@ -291,8 +475,25 @@ function hlComposerSend(t, floor, quote, refs, source) {
       return hlDraftWrite(t.id, async function () {
         try {
           const active = HL.topic === t;
-          const sendFloor = active ? HU.floor : (slot.replyTo ? { thread: floor?.thread || slot.replyTo, mid: slot.replyTo } : null);
-          const sendQuote = !sendFloor ? (active ? HU.quote : (slot.quote || '')) : '';
+          const edit = slot.edit;
+          if (boundRestricted) {
+            const gone = (boundReplyTo && (HL_DELETED.has(boundReplyTo) || (boundThread && HL_DELETED.has(boundThread))))
+              || (boundQuote && HL_DELETED.has(boundQuote));
+            if (gone) {
+              if (hlClearDeletedDraftTarget(t, slot, initialFloor) || (scheduled && slot.edit === edit && edit === editBeforeQueue)) {
+                await hlDraftSchedule(t, t.text, { inQueue: true });
+              }
+              if (HL.topic === t) shouldLoad = true;
+              toast(tc('hl.composer.restrictedTargetDeleted'));
+              return;
+            }
+          }
+          const sendFloor = boundRestricted
+            ? (boundReplyTo ? { thread: boundThread, mid: boundReplyTo } : null)
+            : (active ? HU.floor : (slot.replyTo ? { thread: floor?.thread || slot.replyTo, mid: slot.replyTo } : null));
+          const sendQuote = boundRestricted
+            ? boundQuote
+            : (!sendFloor ? (active ? HU.quote : (slot.quote || '')) : '');
           const sendRefs = (active ? hlComposeRefs(t.id) : (slot.refs || refs || [])).slice();
           const raw = source ?? (active ? document.getElementById(HL_COMPOSE_INPUT)?.value : undefined) ?? t.text ?? '';
           const picked = hlTakeDirectories(raw);
@@ -303,7 +504,23 @@ function hlComposerSend(t, floor, quote, refs, source) {
           if (files.length) body.attachments = files;
           if (sendFloor) body.replyTo = sendFloor.mid || sendFloor.thread;
           else if (sendQuote) body.quote = sendQuote;
-          const edit = slot.edit;
+          const sendHint = hlComposerRoutingState(t, sendFloor, sendQuote, content);
+          if (sendHint?.blockedExternal?.length) {
+            if (scheduled && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
+            if (HL.topic === t) shouldLoad = true;
+            toast(tc('hl.composer.localNoExternal', sendHint.blockedExternal.join(tc('hl.common.sepList'))));
+            return;
+          }
+          if (requestedLocal) {
+            const external = (sendHint?.to || []).filter(hlIsExternalMember);
+            if (external.length) {
+              if (scheduled && slot.edit === edit && edit === editBeforeQueue) await hlDraftSchedule(t, t.text, { inQueue: true });
+              if (HL.topic === t) shouldLoad = true;
+              toast(tc('hl.composer.localNoExternal', external.map(function (id) { return hlIdentity(id)?.name || id; }).join(tc('hl.common.sepList'))));
+              return;
+            }
+            body.visibility = 'local';
+          }
           let sent;
           try {
             const revision = await hlDraftRevision(t, slot);
@@ -335,6 +552,7 @@ function hlComposerSend(t, floor, quote, refs, source) {
             if (HL.topic === t) {
               if (sendFloor && (HU.floor?.mid || HU.floor?.thread) === body.replyTo) HU.floor = null;
               else if (sendQuote && HU.quote === sendQuote) HU.quote = '';
+              HU.composeLocal = false;
               hlComposerLoad();
               shouldLoad = true;
             }
@@ -359,6 +577,18 @@ function hlSaveComposerText(input, text) {
   if (draft) {
     draft.text = text;
     hlDraftSchedule(draft, text);
+    if (HL.topic === draft && (hlTopicHasExternal(draft.id) || hlComposerLockedVisibility(draft, HU.floor, HU.quote))) {
+      let hint = hlComposerRoutingState(draft, HU.floor, HU.quote, text);
+      if (HU.composeLocal && !hint?.canToggle) {
+        HU.composeLocal = false;
+        hint = hlComposerRoutingState(draft, HU.floor, HU.quote, text);
+      }
+      const nextSig = hint?.sig || '';
+      if (nextSig !== HL_COMPOSER_HINT_SIG) {
+        HL_COMPOSER_HINT_SIG = nextSig;
+        hlDrawSoon();
+      }
+    }
   } else if (input === HL_COMPOSE_INPUT) {
     HU.newText = text;
     localStorage.setItem('hostlet.newDraft', hlSerializeTopicMarks(text, null, true));
@@ -792,6 +1022,7 @@ function hlSetReplyTarget(mid) {
   if (!t || !m || hlComposerSending(t) || hlTopicViewSpec(t.id)?.composer === false) return;
   hlComposerPickerClose();
   HU.quote = '';
+  HU.composeLocal = false;
   HU.floor = { thread: hlFloorKeyOf(m), mid: mid };
   return t;
 }
@@ -808,6 +1039,7 @@ A.hlReply = function (d) { hlOpenReply(d.mid); };
 A.hlFloorClear = function () {
   if (hlComposerSending(HL.topic)) return;
   HU.floor = null;
+  HU.composeLocal = false;
   hlComposerPickerClose();
   hlSyncDraftTarget(HL.topic);
   render(true);
@@ -818,6 +1050,7 @@ A.hlQuote = function (d) {
   hlComposerPickerClose();
   HU.floor = null;
   HU.quote = d.mid;
+  HU.composeLocal = false;
   hlSyncDraftTarget(HL.topic);
   render(true);
   focusField(HL_COMPOSE_INPUT);
@@ -825,6 +1058,7 @@ A.hlQuote = function (d) {
 A.hlQuoteClear = function () {
   if (hlComposerSending(HL.topic)) return;
   HU.quote = '';
+  HU.composeLocal = false;
   hlSyncDraftTarget(HL.topic);
   render(true);
   focusField(HL_COMPOSE_INPUT);

@@ -45,6 +45,51 @@ A.hlExport = function () {
     render(true);
   } });
 };
+function hlForwardKeep() {
+  const f = HU.forward; if (!f) return f;
+  if (document.getElementById('hl-forward-note')) f.note = val('hl-forward-note', true);
+  return f;
+}
+VM.hlForward = function () {
+  const f = HU.forward;
+  if (!f) return { topics: [], targetTopic: '', pool: [], targets: [], routingHint: '', note: '' };
+  const topics = [['', tc('hl.overview.pickTopic')]].concat(f.choices || []);
+  const targetTopic = f.targetTopic || '';
+  const dest = targetTopic ? hlTopic(targetTopic) : null;
+  const pool = dest ? hlRecipients(dest.id).map(function (m) { return m.id; }) : [];
+  const targets = (f.targets || []).filter(function (id) { return pool.indexOf(id) >= 0; });
+  let routingHint = '';
+  if (dest) {
+    if (dest.routing?.mode === 'fix' && dest.routing.target === 'topic') {
+      routingHint = tc('hl.select.routingTopicHint');
+    } else if (dest.routing?.mode === 'fix') {
+      const fixed = hlFixedMember(dest);
+      routingHint = fixed && pool.indexOf(fixed) >= 0
+        ? tc('hl.select.routingFixHint', hlIdentity(fixed)?.name || fixed)
+        : tc('hl.select.routingUnavailableHint');
+    } else {
+      const def = hlForwardDefaultTargets(dest.id)[0];
+      routingHint = def
+        ? tc('hl.select.routingDefaultHint', hlIdentity(def)?.name || def)
+        : tc('hl.select.routingPickHint');
+    }
+  }
+  return { topics: topics, targetTopic: targetTopic, pool: pool, targets: targets, routingHint: routingHint, note: f.note || '' };
+};
+CHANGES.hlForwardTopic = function (e) {
+  const f = hlForwardKeep(); if (!f) return;
+  f.targetTopic = e.target.value || '';
+  f.targets = f.targetTopic ? hlForwardDefaultTargets(f.targetTopic) : [];
+  if (S.dialog) S.dialog.error = '';
+  render(true);
+};
+A.hlForwardTarget = function (d) {
+  const f = hlForwardKeep(); if (!f || !d.id) return;
+  const i = f.targets.indexOf(d.id);
+  if (i >= 0) f.targets.splice(i, 1); else f.targets.push(d.id);
+  if (S.dialog) S.dialog.error = '';
+  render(true);
+};
 A.hlForwardMessages = async function () {
   const t = HL.topic, selection = t?.selection;
   const ids = hlSelectedMessages(t).map((m) => m.id);
@@ -54,13 +99,17 @@ A.hlForwardMessages = async function () {
   const choices = topics.filter((topic) => topic.id !== t.id && topic.archivedAt == null)
     .map((topic) => [topic.id, hlTopicPath(topic.id).map((part) => part.title).join(' › ')]);
   if (!choices.length) return toast(tc('hl.select.noTarget'));
-  dialog({ title: tc('hl.select.forward'), ok: tc('hl.select.send'), fields: [
-    { id: 'hl-forward-topic', label: tc('hl.overview.refTopic'), options: [['', tc('hl.overview.pickTopic')], ...choices], req: true },
-    { id: 'hl-forward-note', label: tc('hl.select.note'), area: true, placeholder: tc('hl.select.mentionHint'), rows: 3 }
-  ], on: function () {
-    const id = val('hl-forward-topic');
-    if (!id) return false;
-    return hlFetch('POST', '/api/topics/' + id + '/relay', { fromTopic: t.id, messageIds: ids, content: val('hl-forward-note') }).then(function () {
+  HU.forward = { fromTopic: t.id, ids: ids, selection: selection, choices: choices, targetTopic: '', targets: [], note: '' };
+  dialog({ kind: 'hlForward', ok: tc('hl.select.send'), danger: false, on: function () {
+    const f = hlForwardKeep();
+    const id = f?.targetTopic || val('hl-forward-topic');
+    if (!id) { dlgError(tc('hl.select.needTopic')); return false; }
+    const pool = new Set(hlRecipients(id).map(function (m) { return m.id; }));
+    const targets = (f?.targets || []).filter(function (x) { return pool.has(x); });
+    if (!targets.length) { dlgError(tc('hl.select.needRecipient')); return false; }
+    const note = f ? f.note : val('hl-forward-note', true);
+    return hlFetch('POST', '/api/topics/' + id + '/relay', { fromTopic: t.id, messageIds: ids, content: note, targets: targets }).then(function () {
+      HU.forward = null;
       toast(tc('hl.select.sent', ids.length));
       if (HL.topic === t && t.selection === selection) A.hlSelectDone();
     });
@@ -75,7 +124,7 @@ A.hlSubNew = function (d) {
   const id = hlTid(d), parent = hlTopic(id); if (!parent) return;
   hlDraftFlush(); hlComposerPickerClose();
   hlNewCreated = null;
-  HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = '';
+  HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; HU.composeLocal = false;
   HU.newParent = id; HU.newFrom = null;
   hlTopicFolds()[hlTopicKey(id)] = true; hlTopicFoldsSave();
   go('chat', { keep: true }); render(true); focusField(HL_COMPOSE_INPUT);
@@ -159,7 +208,7 @@ A.hlDelete = function (d) {
   const selected = open && inSubtree(open);
   return hlFetch('DELETE', '/api/topics/' + id).then(function () {
     if (!selected || HL.topic?.id !== open) return;
-    HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = '';
+    HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = ''; HU.composeLocal = false;
     return hlNavQuery({ view: 'recent' }).then(function (data) {
       if (HL_TOPIC_OPEN || HL.topic || (S.thread && S.thread !== open)) return;
       const next = data.pages[0].items[0];

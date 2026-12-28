@@ -53,7 +53,7 @@ textarea.input { height: auto; min-height: calc(3lh + 2 * var(--sp-s)); padding:
 .select-t { min-width: 0; overflow: clip; text-overflow: ellipsis; }
 .select-sz { visibility: hidden; }
 .select-p { flex: none; }   /* 下拉的前缀（「分类：」）：文字角色 value（次要墨色），值本身仍是正文墨色 */
-.select-wrap .ic { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--fg-muted); }
+.select-wrap > .select > .ic { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--fg-muted); }
 .switch { width: var(--ctl-l); height: var(--ctl-xs); border-radius: var(--r-full); border: 0; background: var(--line-strong); position: relative; cursor: pointer; flex-shrink: 0; padding: 0; transition: background var(--dur-fast); }
 .switch span { position: absolute; top: calc((var(--ctl-xs) - var(--av-s)) / 2); left: calc((var(--ctl-xs) - var(--av-s)) / 2); width: var(--av-s); height: var(--av-s); border-radius: var(--r-full); background: var(--bg-group); box-shadow: var(--shadow-thumb); transition: transform var(--dur-fast); }
 .tag-ed { min-width: 0; padding-top: var(--sp-hair); }   /* 标签编辑器：一排标签 + 同一排里加一项的输入 */

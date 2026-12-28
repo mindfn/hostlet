@@ -125,6 +125,45 @@ BADGES.hlPanelChat = function () {
 };
 /** The member a topic is fixed to by its routing, when it is fixed to a member rather than its channel. */
 function hlFixedMember(topic) { const r = topic && topic.routing; return r && r.mode === 'fix' && r.target !== 'topic' ? r.target : ''; }
+function hlIsExternalMember(idOrMember) {
+  const m = typeof idOrMember === 'string' ? hlMember(idOrMember) : idOrMember;
+  return m?.external === true;
+}
+function hlMemberWorksIn(m, topicId, onlyMembers) {
+  if (!m) return false;
+  if (m.topics) return !!topicId && m.topics.includes(topicId);
+  return !onlyMembers?.length || onlyMembers.includes(m.id);
+}
+/** Mirror of core's startingVisibility external check: any member admitted to the topic with external === true. */
+function hlTopicHasExternal(topicId, membersOverride) {
+  if (!topicId) return false;
+  const only = membersOverride !== undefined ? membersOverride : hlTopic(topicId)?.members;
+  return HL.members.some(function (m) { return m.external === true && hlMemberWorksIn(m, topicId, only); });
+}
+function hlMsgRestricted(m) {
+  const v = m?.visibility;
+  return v === 'local' || Array.isArray(v);
+}
+function hlVisibilityAllowsMember(vis, member) {
+  if (!vis || vis === 'all') return true;
+  if (vis === 'local') return member?.external !== true;
+  return Array.isArray(vis) ? vis.includes(member?.id) : true;
+}
+/** Mirror of core's handoffRecipient for owner-initiated forwards into a destination topic. */
+function hlForwardDefaultTargets(topicId) {
+  const dest = hlTopic(topicId);
+  if (!dest) return [];
+  const avail = hlRecipients(topicId);
+  const ok = function (id) { return !!id && avail.some(function (m) { return m.id === id; }); };
+  if (dest.routing?.mode === 'fix') {
+    const fixed = hlFixedMember(dest);
+    return ok(fixed) ? [fixed] : [];
+  }
+  const def = hlDefaultMemberId();
+  if (ok(def)) return [def];
+  if (!def && avail.length === 1) return [avail[0].id];
+  return [];
+}
 function hlDefaultMemberId() { return hlConfigField('settings', 'a2a.defaultMember')?.value || ''; }
 function hlDefaultMember() {
   const chosen = hlMember(hlDefaultMemberId());

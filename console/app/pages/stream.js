@@ -368,6 +368,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, working, liveByTurnId) {
     live ? hlObjId(plan.savedById.get(m.id)) : hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted,
     typeof hlMsgPluginVer === 'function' ? hlMsgPluginVer(t.id, m.id) : 0,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
+    Array.isArray(m.visibility) ? 'v:' + m.visibility.join(',') : (m.visibility || ''),
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
     !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,
@@ -491,8 +492,9 @@ function hlChatMetaSync(t) {
   const floorSig = floor ? floor.thread + '|' + floor.count + '|' + floor.head : '';
   const attachSig = t?.attach?.length ? t.attach.map(function (a) { return (a.path || '') + ':' + (a.name || '') + ':' + (a.size || 0); }).join('\x1f') : '';
   const runnerSig = hlLiveRunnerSig(t);
+  const routeHintSig = typeof hlComposerRoutingState === 'function' ? (hlComposerRoutingState(t, HU.floor, HU.quote)?.sig || '') : '';
   const compSig = id + '\0' + (t?.draft?.sending ? 1 : 0) + '\0' + (typeof hlTopicSending === 'function' && hlTopicSending(id) ? 1 : 0)
-    + '\0' + attachSig + '\0' + quoteSig + '\0' + floorSig
+    + '\0' + attachSig + '\0' + quoteSig + '\0' + floorSig + '\0' + routeHintSig
     + '\0' + (String(t?.text || '').trim() ? 1 : 0) + '\0' + (msgLen > 0 ? 1 : 0) + '\0' + runnerSig;
   if (compSig !== HL_COMPOSER_SIG) { HL_COMPOSER_SIG = compSig; HL_CHAT.touch('composer'); }
   const textSig = id + '\0' + (t?.text || '');

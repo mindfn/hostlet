@@ -446,8 +446,16 @@ function hlChatFindModel() {
   });
   return { hits: hits, loading: !job || job.loading, more: job?.more, failed: job?.failed };
 }
-function hlLiveMessage(turn) {
+function hlLiveMessage(turn, byId) {
+  let visibility = turn.visibility;
+  if (visibility === undefined && byId) {
+    const ref = (turn.replyTo && byId.get(turn.replyTo)) || (turn.thread && byId.get(turn.thread));
+    if (typeof hlMsgRestricted === 'function' ? hlMsgRestricted(ref) : (ref?.visibility === 'local' || Array.isArray(ref?.visibility))) {
+      visibility = ref.visibility;
+    }
+  }
   return { id: turn.messageId, turnId: turn.turnId, seq: turn.seq, from: { kind: 'member', id: turn.memberId }, createdAt: turn.startedAt, status: 'processing', content: '', parts: turn.parts,
+    ...(visibility !== undefined ? { visibility } : {}),
     replyTo: turn.replyTo, thread: turn.thread, replyToDeleted: turn.replyToDeleted, threadDeleted: turn.threadDeleted };
 }
 function hlChatAllEntries(t) {
@@ -455,6 +463,7 @@ function hlChatAllEntries(t) {
     return hlCompareActivity(hlLiveActivity(t, a), hlLiveActivity(t, b)) || (a.startedAt - b.startedAt);
   });
   const saved = new Set(t.messages.map(function (m) { return m.id; }));
+  const savedById = new Map(t.messages.map(function (m) { return [m.id, m]; }));
   const all = t.messages.map(function (m) {
     const turn = t.live[m.id];
     return { m: turn ? { ...m, status: 'processing', turnId: turn.turnId } : m, turn: turn || null };
@@ -463,7 +472,7 @@ function hlChatAllEntries(t) {
   for (const turn of live) {
     if (saved.has(turn.messageId) || (timeline && turn.seq != null && t.before != null && turn.seq < t.before)) continue;
     const at = turn.seq == null ? -1 : all.findIndex(function (x) { return x.m.seq > turn.seq || x.m.seq == null; });
-    all.splice(at < 0 ? all.length : at, 0, { m: hlLiveMessage(turn), turn: turn });
+    all.splice(at < 0 ? all.length : at, 0, { m: hlLiveMessage(turn, savedById), turn: turn });
   }
   return { live: live, all: all };
 }
@@ -520,8 +529,9 @@ VM.hlStream = function () {
     const h = new Date().getHours();
     const greet = tc(h < 5 ? 'hl.chat.greetLate' : h < 11 ? 'hl.chat.greetMorning' : h < 13 ? 'hl.chat.greetNoon' : h < 18 ? 'hl.chat.greetAfternoon' : 'hl.chat.greetEvening', HL.owner.name || tc('hl.common.you'));
     const available = hlRecipients(t?.id);
-    const id = (topic && hlFixedMember(topic)) || hlDefaultMemberId();
-    const recipient = id ? available.find(function (m) { return m.id === id; }) : available.length === 1 ? available[0] : null;
+    const channelOnly = topic?.routing?.mode === 'fix' && topic.routing.target === 'topic';
+    const id = channelOnly ? '' : ((topic && hlFixedMember(topic)) || hlDefaultMemberId());
+    const recipient = channelOnly ? null : (id ? available.find(function (m) { return m.id === id; }) : available.length === 1 ? available[0] : null);
     const parent = !t && HU.newParent ? hlTopic(HU.newParent) : null;
     const intro = parent && HU.newFrom ? tc('hl.chat.introPromote', HU.newFrom.head, parent.title)
       : parent ? tc('hl.chat.introSubtopic', parent.title)
@@ -609,6 +619,8 @@ VM.hlComposer = function () {
   const quoted = !archived && HU.quote && (t.messages.find(function (m) { return m.id === HU.quote; }) || t.draftTargets?.[HU.quote]);
   const floor = !archived && HU.floor && HU.floor.thread ? hlComposerFloor(t, HU.floor) : null;
   const refs = archived ? [] : hlComposeRefs(t.id);
+  const routeHint = !archived && !noComposer && typeof hlComposerRoutingState === 'function' ? hlComposerRoutingState(t, HU.floor, HU.quote) : null;
+  if (typeof hlComposerHintRemember === 'function') hlComposerHintRemember(routeHint?.sig || '');
   return Object.assign(hlComposerModel({
     key: 'composer', draft: t, inputId: HL_COMPOSE_INPUT, label: tc('hl.composer.label'), inputAct: 'hlCompose', sendAct: 'send',
     sending: t.draft?.sending || HU.newSending,
@@ -616,7 +628,8 @@ VM.hlComposer = function () {
     hasReferences: !!quoted || !!refs.length || !!floor, hasQuote: !!quoted,
     quoteLabel: quoted ? tc('hl.composer.quotePrefix', quoted.from.kind === 'member' ? name(quoted.from.id) : who(hlFrom(quoted.from), 'text'), hlLine(quoted.gist || quoted.content, 40)) : '',
     hasFloor: !!floor, floorLabel: floor ? tc('hl.composer.floorRef', floor.head, floor.count) : '',
-    placeholder: floor ? tc('hl.composer.floorPh', floor.head) : tc('hl.composer.placeholder')
+    placeholder: floor ? tc('hl.composer.floorPh', floor.head) : tc('hl.composer.placeholder'),
+    routeHint: routeHint
   }), { compose: !archived && !noComposer, dockKey: 'hl-dock-full',
     showJump: !archived && (t.messages.length > 0 || live.length > 0),
     runners: hlRunners(live, name), notices: hlNewsItems(t) });

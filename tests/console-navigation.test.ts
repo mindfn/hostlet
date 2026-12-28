@@ -26880,3 +26880,570 @@ test('composer follows the conversation tab by default, enables jump-latest in w
     scrolledUp: { panelFar: true, chatFar: false },
   });
 });
+
+test('topic settings exposes topicId, oneOf routing (recent / fix member / fix topic), conditional visibility, and un-gated topic.config.sections', async () => {
+  const sectionsBox = pdl.views['dlg.hlTopicSet'].blocks.find((b: { key?: string }) => b.key === 'topic.config.sections');
+  assert.ok(sectionsBox, 'topic.config.sections anchor exists');
+  assert.equal(sectionsBox.when, undefined, 'plugins injected into topic.config.sections can render on basic or cap tabs');
+
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
+  await nav.run(`(async () => {
+    const agent = (id, name) => ({ id, name, handle: id, kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true });
+    const ext = (id, name, extra) => ({ id, name, handle: id, kind: 'plugin', adapter: '', options: {}, enabled: true, external: true, ...extra });
+    HL.members = [
+      agent('ann', 'Ann'),
+      agent('ben', 'Ben'),
+      ext('friend', 'Friend', { topics: ['top_ext'], canReceive: true }),
+      ext('visitor', 'Visitor', { topics: ['top_share'], canReceive: false }),
+    ];
+    fixtureTopics([
+      { id: 'top_cur', title: 'Internal', tags: [], members: [], archivedAt: null },
+      { id: 'top_ext', title: 'Friend Room', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, visibility: 'local', archivedAt: null },
+      { id: 'top_share', title: 'Shared Room', tags: [], members: [], routing: { mode: 'fix', target: 'topic' }, visibility: 'all', archivedAt: null },
+    ]);
+    HL.topic = { id: 'top_cur', messages: [], live: {} };
+    await fixtureAbout('top_cur', undefined, []);
+    HL_TOPIC_CATALOG = new Set(['top_cur', 'top_ext', 'top_share']);
+    hlTopicSetCapsRead = () => {};
+    globalThis.__patches = [];
+    hlPatch = (id, body) => { __patches.push([id, body]); return Promise.resolve(); };
+  })()`);
+
+  // Pure internal topic: topicId matches, routing starts recent, visibility control hidden.
+  nav.run("A.hlTopicSet({ id: 'top_cur' });");
+  const curVm = JSON.parse(nav.run('JSON.stringify(VM.hlTopicSet())') as string);
+  assert.equal(curVm.topicId, 'top_cur');
+  assert.equal(curVm.open, true);
+  assert.equal(curVm.basic, true);
+  assert.equal(curVm.routingMode, 'recent');
+  assert.equal(curVm.routingFix, false);
+  assert.equal(curVm.hasExternal, false);
+
+  // Switch to fix('topic') and save.
+  nav.run("A.hlTsRoutingMode({ v: 'fix' }); S.dialog.on();");
+  let patches = JSON.parse(nav.run('JSON.stringify(__patches)') as string);
+  assert.deepEqual(patches[0], ['top_cur', {
+    title: 'Internal', parentId: 'root', tags: [], members: [],
+    routing: { mode: 'fix', target: 'topic' },
+  }]);
+
+  // Switch target to fixed member 'ann' and save.
+  nav.run("__patches.length = 0; CHANGES.hlTsRoutingTarget({ target: { value: 'ann' } }); S.dialog.on();");
+  patches = JSON.parse(nav.run('JSON.stringify(__patches)') as string);
+  assert.deepEqual(patches[0][1].routing, { mode: 'fix', target: 'ann' });
+
+  // Removing 'ann' from the topic's member restriction resets fixed routing back to recent.
+  nav.run("A.hlTsMember({ id: 'ben' });");
+  assert.equal(nav.run('VM.hlTopicSet().routingMode'), 'recent');
+
+  // Opening another topic's settings from sidebar while top_cur stays open reports the edited topic's topicId!
+  nav.run("__patches.length = 0; A.hlTopicSet({ id: 'top_ext' });");
+  const extVm = JSON.parse(nav.run('JSON.stringify(VM.hlTopicSet())') as string);
+  assert.equal(extVm.topicId, 'top_ext', 'topicId reflects edited sidebar topic, not HL.topic.id');
+  assert.equal(extVm.routingMode, 'fix');
+  assert.equal(extVm.routingFix, true);
+  assert.equal(extVm.routingTarget, 'friend');
+  assert.equal(extVm.routingMember, 'friend');
+  assert.equal(extVm.hasExternal, true);
+  assert.equal(extVm.visibility, 'local');
+
+  // Unchanged save omits both routing and visibility.
+  nav.run("S.dialog.on();");
+  patches = JSON.parse(nav.run('JSON.stringify(__patches)') as string);
+  assert.equal(patches[0][0], 'top_ext');
+  assert.equal(patches[0][1].routing, undefined);
+  assert.equal(patches[0][1].visibility, undefined);
+
+  // Toggling visibility to 'all' and routing to 'recent' sends both.
+  nav.run("__patches.length = 0; A.hlTsVisibility({ v: 'all' }); A.hlTsRoutingMode({ v: 'recent' }); S.dialog.on();");
+  patches = JSON.parse(nav.run('JSON.stringify(__patches)') as string);
+  assert.deepEqual(patches[0][1].routing, { mode: 'recent' });
+  assert.equal(patches[0][1].visibility, 'all');
+
+  // Topic with a read-only external visitor (canReceive: false) still shows visibility and opens fix('topic') accurately.
+  nav.run("A.hlTopicSet({ id: 'top_share' });");
+  const shareVm = JSON.parse(nav.run('JSON.stringify(VM.hlTopicSet())') as string);
+  assert.equal(shareVm.topicId, 'top_share');
+  assert.equal(shareVm.routingMode, 'fix');
+  assert.equal(shareVm.routingTarget, 'topic');
+  assert.equal(shareVm.routingMember, '');
+  assert.equal(shareVm.hasExternal, true, 'read-only external visitor counts as external');
+  assert.equal(shareVm.visibility, 'all');
+  // Empty fix('topic') welcome omits default member name.
+  nav.run("HL.topic = { id: 'top_share', messages: [], live: {}, turns: {}, unread: [], stalled: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set() };");
+  assert.equal(nav.run('VM.hlStream().intro'), nav.run("tc('hl.chat.introPlain')"));
+});
+
+test('restricted messages render lock tag and data-restricted across local, list-scoped, owner, peer, and typing messages', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/capsules.js', 'pdl/library/message.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
+  const html = JSON.parse(nav.run(`(() => {
+    globalThis.pdlTools = () => '';
+    globalThis.landed = () => false;
+    HL.owner = { id: 'owner', kind: 'person', name: 'Me', handle: 'me', enabled: true };
+    HL.members = [{ id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true }];
+    fixtureTopics([{ id: 't1', title: 'Room', tags: [], members: [], archivedAt: null }]);
+    const msgs = [
+      { id: 'm_pub', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: 'public hi', parts: [], createdAt: 1000, thread: null },
+      { id: 'm_loc_me', seq: 2, from: { kind: 'member', id: 'owner' }, to: ['ann'], visibility: 'local', content: 'secret q', parts: [], createdAt: 2000, thread: null },
+      { id: 'm_loc_ann', seq: 3, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: 'local', content: 'secret a', parts: [], createdAt: 3000, replyTo: 'm_loc_me', thread: 'm_loc_me' },
+      { id: 'm_list', seq: 4, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'scoped', parts: [], createdAt: 4000, thread: null },
+    ];
+    const liveTurn = { turnId: 'turn_1', messageId: 'm_live', memberId: 'ann', startedAt: 5000, parts: [{ type: 'text', text: 'typing secret' }], replyTo: 'm_loc_me', thread: 'm_loc_me' };
+    HL.topic = { id: 't1', messages: msgs, live: { m_live: liveTurn }, turns: {}, unread: [], stalled: [], openFloors: new Set(['m_loc_me']), closedFloors: new Set(), expandedRetries: new Set() };
+    const peerNode = ${JSON.stringify(pdl.nodes['chat.node/peer'])};
+    const typingNode = ${JSON.stringify(pdl.nodes['chat.node/typing'])};
+    const plan = hlStreamBuildPlan(HL.topic);
+    const draw = (mid) => {
+      const entry = plan.byMid.get(mid);
+      const item = hlStreamBuildEntry(plan, entry);
+      return pvNode(item.kind === 'typing' ? typingNode : peerNode, item, item);
+    };
+    return JSON.stringify({
+      pub: draw('m_pub'),
+      locMe: draw('m_loc_me'),
+      locAnn: draw('m_loc_ann'),
+      list: draw('m_list'),
+      live: draw('m_live'),
+    });
+  })()`) as string);
+
+  assert.doesNotMatch(html.pub, /data-restricted/);
+  assert.doesNotMatch(html.pub, /仅本机可见/);
+  for (const key of ['locMe', 'locAnn', 'list', 'live'] as const) {
+    assert.match(html[key], /data-restricted/, `${key} carries data-restricted`);
+    assert.match(html[key], /class="pdl-meta-tag"[\s\S]*data-i="lock"[\s\S]*仅本机可见/, `${key} renders lock badge`);
+  }
+});
+
+test('composer live routing hint, bare-@ guard, one-click local toggle, and local floor lock match core truth table', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/format.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js');
+  await nav.run(`(async () => {
+    HL.owner = { id: 'owner', kind: 'person', name: 'Me', handle: 'me', enabled: true };
+    HL.members = [
+      { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'ben', name: 'Ben', handle: 'ben', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'friend', name: 'Friend', handle: 'friend', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, external: true, topics: ['t_group', 't_recent'] },
+      { id: 'visitor', name: 'Visitor', handle: 'visitor', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: false, external: true, topics: ['t_share'] },
+    ];
+    fixtureTopics([
+      { id: 't_internal', title: 'Internal', tags: [], members: [], archivedAt: null },
+      { id: 't_group', title: 'Cat Group', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, visibility: 'local', archivedAt: null },
+      { id: 't_share', title: 'Shared', tags: [], members: [], routing: { mode: 'fix', target: 'topic' }, visibility: 'all', archivedAt: null },
+      { id: 't_recent', title: 'Recent Ext', tags: [], members: [], routing: { mode: 'recent' }, visibility: 'all', archivedAt: null },
+    ]);
+    HLP.config = { groups: [{ scope: 'settings', fields: [{ key: 'a2a.defaultMember', value: 'ben' }] }], env: {} };
+    for (const id of ['t_internal', 't_group', 't_share', 't_recent']) await fixtureAbout(id, undefined, []);
+    globalThis.__toasts = [];
+    toast = (msg) => { __toasts.push(msg); };
+    globalThis.__sent = [];
+    hlFetch = (method, path, body) => {
+      __sent.push([method, path, body ?? null]);
+      if (method === 'GET' && path.endsWith('/draft')) return Promise.resolve({ revision: 1, text: '' });
+      if (method === 'POST' && path.endsWith('/messages')) return Promise.resolve({ message: { id: 'msg_new' }, draft: { revision: 2, text: '' } });
+      return Promise.resolve({});
+    };
+    globalThis.__emitPush = (name, data) => {
+      HL_EVENTS.dispatch(name, { data: JSON.stringify(data) });
+    };
+    globalThis.mkTopic = (id, messages = []) => ({
+      id, messages, live: {}, turns: {}, unread: [], stalled: [], attach: [], text: '',
+      draft: { revision: 1, text: '' }, openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(),
+    });
+  })()`);
+
+  // 1. Pure internal topic: zero hint, zero toggle.
+  nav.run("HL.topic = mkTopic('t_internal'); HU.floor = null; HU.quote = ''; HU.composeLocal = false;");
+  assert.equal(nav.run('VM.hlComposer().routeHint'), null);
+
+  // 2. Cat group (fix(@friend), visibility: 'local'):
+  nav.run("HL.topic = mkTopic('t_group', [{ id: 'm_ann_pub', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: 'hi group', parts: [] }]);");
+  let hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['friend']);
+  assert.equal(hint.visibility, 'all');
+  assert.equal(hint.canToggle, false);
+  assert.equal(hint.toLabel, '发给 Friend');
+  assert.equal(hint.visLabel, '公开');
+
+  // Bare typed '@ann' WITHOUT menu mark (\u2063) must NOT pretend to route to Ann!
+  nav.run("HL.topic.text = '@ann 这句怎么回';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['friend'], 'bare @ann falls through to fix(@friend)');
+  assert.equal(hint.visibility, 'all');
+  assert.equal(hint.toLabel, '发给 Friend');
+
+  // Inline code and fenced code with marked @ann are ignored too.
+  nav.run("HL.topic.text = '`@ann\\u2063`\\n```\\n@ann\\u2063\\n```';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['friend']);
+
+  // Menu-picked '@ann\u2063' routes locally -> static 'local', no fake public switch.
+  nav.run("HL.topic.text = '@ann\\u2063 这句怎么回';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['ann']);
+  assert.equal(hint.visibility, 'local');
+  assert.equal(hint.canToggle, false);
+  assert.equal(hint.visAct, '');
+  assert.equal(hint.visLabel, '仅本机');
+
+  // Addressing both local + external -> 'all', no toggle.
+  nav.run("HL.topic.text = '@ann\\u2063 @friend\\u2063 一起看';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['ann', 'friend']);
+  assert.equal(hint.visibility, 'all');
+  assert.equal(hint.canToggle, false);
+
+  // Replying to Ann's public message in cat group (no @) -> local-only recipient -> 'local'.
+  nav.run("HL.topic.text = '悄悄问一句'; HU.floor = { thread: 'm_ann_pub', mid: 'm_ann_pub' };");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['ann']);
+  assert.equal(hint.visibility, 'local');
+  assert.equal(hint.canToggle, false);
+
+  // 3. Shared topic (fix('topic'), visibility: 'all', read-only external visitor):
+  nav.run("HU.floor = null; HU.composeLocal = false; HL.topic = mkTopic('t_share', [{ id: 'm_loc', seq: 1, from: { kind: 'member', id: 'owner' }, to: ['ann'], visibility: 'local', content: 'whisper', parts: [] }]);");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, []);
+  assert.equal(hint.channel, true);
+  assert.equal(hint.visibility, 'all');
+  assert.equal(hint.canToggle, false);
+  assert.equal(hint.toLabel, '仅发到主题');
+
+  // Menu-picked '@ann\u2063' in shared topic -> default 'all' WITH one-click toggle to 'local'!
+  nav.run("HL.topic.text = '@ann\\u2063 悄悄商量一下';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.equal(hint.visibility, 'all');
+  assert.equal(hint.canToggle, true);
+  assert.equal(hint.pressed, false);
+  assert.equal(hint.visAct, 'hlComposerToggleLocal');
+  assert.equal(hint.toLabel, '发给 Ann · 公开');
+
+  // Toggle to local and send -> POST carries visibility: 'local' and resets HU.composeLocal.
+  nav.run("A.hlComposerToggleLocal();");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.equal(hint.visibility, 'local');
+  assert.equal(hint.pressed, true);
+  assert.equal(hint.visTone, 'info');
+  await nav.run("__sent.length = 0; hlComposerSend(HL.topic, null, '', []);");
+  const sentPost = JSON.parse(nav.run("JSON.stringify(__sent.find((x) => x[0] === 'POST'))") as string);
+  assert.equal(sentPost[1], '/api/topics/t_share/messages');
+  assert.equal(sentPost[2].visibility, 'local');
+  assert.equal(nav.run('HU.composeLocal'), false, 'toggle resets after sending');
+
+  // Deleting @ann via hlSaveComposerText clears HU.composeLocal when target becomes non-toggleable.
+  nav.run("HL.topic.text = '@ann\\u2063 hi'; A.hlComposerToggleLocal();");
+  assert.equal(nav.run('HU.composeLocal'), true);
+  nav.run("hlSaveComposerText('hl-input', 'just room');");
+  assert.equal(nav.run('HU.composeLocal'), false);
+  assert.equal(nav.run('VM.hlComposer().routeHint.toLabel'), '仅发到主题');
+
+  // 4. Local floor lock: no public toggle, @ picker excludes external, marked @external blocks send.
+  nav.run("HL.topic = mkTopic('t_group', [{ id: 'm_loc', seq: 1, from: { kind: 'member', id: 'owner' }, to: ['ann'], visibility: 'local', content: 'private head', parts: [] }]);");
+  nav.run("HU.floor = { thread: 'm_loc', mid: 'm_loc' }; HL.topic.text = '';");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.equal(hint.locked, true);
+  assert.equal(hint.visibility, 'local');
+  assert.equal(hint.canToggle, false);
+  assert.equal(hint.visAct, '');
+  assert.equal(nav.run("hlMentionItems('').map(m => m.id).join(',')"), 'ann,ben', 'external friend excluded from @ picker inside local floor');
+
+  nav.run("HL.topic.text = '@friend\\u2063 leak'; __sent.length = 0; __toasts.length = 0;");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.blockedExternal, ['Friend']);
+  assert.equal(hint.toTone, 'danger');
+  nav.run("hlComposerSend(HL.topic, HU.floor, '', []);");
+  assert.equal(nav.run('__sent.length'), 0, 'blocked before posting to host');
+  assert.match(String(nav.run('__toasts[0]')), /Friend/);
+
+  // 5. Recent external topic follows host recentContacts (even past a 50-message page), live channel.recent pushes, and resync.
+  nav.run("HU.floor = null; HL.topic = mkTopic('t_recent', []);");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint.to)') as string), ['ben']);
+  nav.run("HL.topic.messages.push({ id: 'm_own', seq: 1, from: { kind: 'member', id: 'owner' }, to: ['friend'], content: 'yo', parts: [] });");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint.to)') as string), ['friend']);
+
+  // 5a. Authoritative recentContacts from GET /state wins over a 50-message window containing zero owner messages.
+  await nav.run(`(async () => {
+    const paged = Array.from({ length: 50 }, (_, i) => ({
+      id: 'm_fill_' + i, seq: i + 10, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: 'filler ' + i, parts: [],
+    }));
+    HL.topics.get('t_recent').visibility = 'local';
+    HL_TOPIC_VER.touch('t_recent');
+    const prevFetch = hlFetch;
+    globalThis.__stateRecent = ['friend'];
+    hlFetch = (method, path, body) => {
+      if (method === 'GET' && path.startsWith('/api/topics/t_recent/messages')) return Promise.resolve(paged);
+      if (method === 'GET' && path === '/api/topics/t_recent/state') {
+        return Promise.resolve({ live: [], unread: [], stalled: [], queuedRetries: [], recentContacts: __stateRecent.slice() });
+      }
+      if (method === 'GET' && path.startsWith('/api/topics/t_recent/state?')) {
+        return Promise.resolve({ live: [], unread: [], stalled: [], queuedRetries: [], recentContacts: __stateRecent.slice(), messages: paged, through: 59, turns: [] });
+      }
+      if (method === 'GET' && path === '/api/topics/t_recent/draft') return Promise.resolve({ revision: 1, text: '' });
+      if (method === 'GET' && path.endsWith('/participants')) return Promise.resolve([]);
+      if (method === 'GET' && path.endsWith('/turns?summary=true')) return Promise.resolve([]);
+      return prevFetch(method, path, body);
+    };
+    await hlReadTopic('t_recent', 'floors');
+    globalThis.__restoreRecentFetch = () => { hlFetch = prevFetch; };
+  })()`);
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['friend'], 'paged recent uses host recentContacts instead of falling back to global default');
+  assert.equal(hint.visibility, 'all');
+
+  // 5b. Live channel.recent SSE push updates composer hint without dirtying the message stream.
+  nav.run("HL_STREAM_DIRTY = false; __emitPush('channel.recent', { op: 'replace', scope: 't_recent', items: ['ann'] });");
+  hint = JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint)') as string);
+  assert.deepEqual(hint.to, ['ann']);
+  assert.equal(hint.visibility, 'local');
+  assert.equal(nav.run('HL_STREAM_DIRTY'), false, 'channel.recent does not dirty the message stream');
+
+  // Empty authoritative recentContacts [] falls back to global default 'ben' (does not scan t.messages).
+  nav.run("__emitPush('channel.recent', { op: 'replace', scope: 't_recent', items: [] });");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint.to)') as string), ['ben']);
+
+  // 5c. hlResyncTopic updates recentContacts even when sameChannel is true.
+  await nav.run("(async () => { S.route = 'chat'; __stateRecent = ['friend']; await hlResyncTopic(); __restoreRecentFetch(); })()");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlComposer().routeHint.to)') as string), ['friend']);
+
+  // 6. Queued send preserves confirmed 'local' visibility across a topic switch (and refuses if routing later turns external).
+  await nav.run(`(async () => {
+    const shareTopic = mkTopic('t_share', []);
+    const otherTopic = mkTopic('t_internal', []);
+    HL.topic = shareTopic;
+    HU.floor = null;
+    HU.quote = '';
+    HU.composeLocal = false;
+    shareTopic.text = '@ann\\u2063 secret queued across switch';
+    A.hlComposerToggleLocal();
+    globalThis.__queuedPreviewVis = VM.hlComposer().routeHint.visibility;
+    let releaseQueue;
+    const hold = new Promise((r) => { releaseQueue = r; });
+    hlDraftWrite('t_share', () => hold);
+    __sent.length = 0;
+    const sendPromise = hlComposerSend(shareTopic, null, '', []);
+    // Switch topic before the queued send executes (resets HU.composeLocal and changes HL.topic).
+    hlActivateTopic(otherTopic, { revision: 0, text: '' }, { exists: false, canUndo: false });
+    globalThis.__composeLocalAfterSwitch = HU.composeLocal;
+    globalThis.__activeAfterSwitch = HL.topic.id;
+    releaseQueue();
+    await sendPromise;
+    globalThis.__queuedSentPost = __sent.find((x) => x[0] === 'POST' && x[1] === '/api/topics/t_share/messages') || null;
+  })()`);
+  assert.equal(nav.run('__queuedPreviewVis'), 'local');
+  assert.equal(nav.run('__composeLocalAfterSwitch'), false);
+  assert.equal(nav.run('__activeAfterSwitch'), 't_internal');
+  const queuedPost = JSON.parse(nav.run('JSON.stringify(__queuedSentPost)') as string);
+  assert.ok(queuedPost, 'queued send still posted to original topic');
+  assert.equal(queuedPost[2].visibility, 'local', 'topic switch while queued never drops confirmed local visibility');
+
+  // 6b. If routing shifts to an external contact while a local-confirmed send is queued, refuse instead of leaking public.
+  await nav.run(`(async () => {
+    HL.topics.get('t_recent').visibility = 'all';
+    HL_TOPIC_VER.touch('t_recent');
+    const recentTopic = mkTopic('t_recent', []);
+    recentTopic.recentContacts = ['ann'];
+    const otherTopic = mkTopic('t_internal', []);
+    HL.topic = recentTopic;
+    HU.floor = null;
+    HU.quote = '';
+    HU.composeLocal = false;
+    recentTopic.text = 'private follow up';
+    A.hlComposerToggleLocal();
+    let releaseQueue;
+    const hold = new Promise((r) => { releaseQueue = r; });
+    hlDraftWrite('t_recent', () => hold);
+    __sent.length = 0;
+    __toasts.length = 0;
+    const sendPromise = hlComposerSend(recentTopic, null, '', []);
+    hlActivateTopic(otherTopic, { revision: 0, text: '' }, { exists: false, canUndo: false });
+    recentTopic.recentContacts = ['friend'];
+    releaseQueue();
+    await sendPromise;
+  })()`);
+  assert.equal(nav.run("__sent.filter((x) => x[0] === 'POST').length"), 0, 'refused instead of relaxing confirmed local send to external recipient');
+  assert.match(String(nav.run('__toasts[0]')), /Friend/);
+
+  // 6c. Topic default 'local' (no manual toggle) ALSO locks visibility='local' across draft queue & HTTP flight:
+  //     (i) if recent shifts to external before queue releases -> blocked client-side;
+  //     (ii) if recent has not reached client before POST -> POST carries explicit visibility:'local' for host 409 guard.
+  await nav.run(`(async () => {
+    HL.topics.get('t_recent').visibility = 'local';
+    HL_TOPIC_VER.touch('t_recent');
+    const recentTopic = mkTopic('t_recent', []);
+    recentTopic.recentContacts = ['ann'];
+    HL.topic = recentTopic;
+    HU.floor = null;
+    HU.quote = '';
+    HU.composeLocal = false;
+    recentTopic.text = 'default local queued';
+    const preview = VM.hlComposer().routeHint;
+    globalThis.__defLocalPreview = { visibility: preview.visibility, canToggle: preview.canToggle };
+    let releaseA;
+    const holdA = new Promise((r) => { releaseA = r; });
+    hlDraftWrite('t_recent', () => holdA);
+    __sent.length = 0;
+    __toasts.length = 0;
+    const jobA = hlComposerSend(recentTopic, null, '', []);
+    __emitPush('channel.recent', { op: 'replace', scope: 't_recent', items: ['friend'] });
+    releaseA();
+    await jobA;
+    globalThis.__defLocalBlockedPosts = __sent.filter((x) => x[0] === 'POST').length;
+    globalThis.__defLocalBlockedToast = __toasts[0] || '';
+
+    // (ii) When SSE hasn't arrived before POST leaves the browser, POST still sends explicit visibility: 'local'.
+    recentTopic.recentContacts = ['ann'];
+    recentTopic.text = 'default local in flight';
+    __sent.length = 0;
+    await hlComposerSend(recentTopic, null, '', []);
+    globalThis.__defLocalPost = __sent.find((x) => x[0] === 'POST' && x[1] === '/api/topics/t_recent/messages') || null;
+
+    // (iii) Member-list (string[]) restricted floor omits visibility so host preserves the narrower member subset.
+    const listTopic = mkTopic('t_group', [{ id: 'm_sub', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset', parts: [] }]);
+    HL.topic = listTopic;
+    HU.floor = { thread: 'm_sub', mid: 'm_sub' };
+    listTopic.text = 'reply in subset';
+    __sent.length = 0;
+    await hlComposerSend(listTopic, HU.floor, '', []);
+    globalThis.__listFloorPost = __sent.find((x) => x[0] === 'POST' && x[1] === '/api/topics/t_group/messages') || null;
+  })()`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__defLocalPreview)') as string), { visibility: 'local', canToggle: false });
+  assert.equal(nav.run('__defLocalBlockedPosts'), 0, 'default-local send blocked when recent shifted to external in draft queue');
+  assert.match(String(nav.run('__defLocalBlockedToast')), /Friend/);
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__defLocalPost)') as string)[2].visibility, 'local', 'default-local POST carries explicit visibility:local for host race guard');
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__listFloorPost)') as string)[2].visibility, undefined, 'string[] floor reply omits visibility to avoid widening member subset');
+
+  // 6d. Restricted reply/quote target is bound at click time: deleting the target while queued stops sending and
+  //     keeps the draft instead of falling back to a public main-line floor; even if HU.floor is cleared without
+  //     message.deleted yet, the bound replyTo stays attached so the host rejects a deleted target in flight.
+  await nav.run(`(async () => {
+    const subMsg = { id: 'm_sub_del', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset head', parts: [], thread: null };
+    const subTopic = mkTopic('t_share', [subMsg]);
+    subTopic.draft = { revision: 1, text: 'secret subset reply', replyTo: 'm_sub_del', quote: null, refs: [] };
+    subTopic.text = 'secret subset reply';
+    HL.topic = subTopic;
+    HU.floor = { thread: 'm_sub_del', mid: 'm_sub_del' };
+    HU.quote = '';
+    HU.composeLocal = false;
+    let releaseSub;
+    const holdSub = new Promise((r) => { releaseSub = r; });
+    hlDraftWrite('t_share', () => holdSub);
+    __sent.length = 0;
+    __toasts.length = 0;
+    const subJob = hlComposerSend(subTopic, HU.floor, '', []);
+    // Another window deletes m_sub_del while send is waiting in draft queue!
+    hlMsgRemoved({ id: 'm_sub_del', topicId: 't_share' });
+    releaseSub();
+    await subJob;
+    globalThis.__subDeletedPosts = __sent.filter((x) => x[0] === 'POST').length;
+    globalThis.__subDeletedDraftText = subTopic.text;
+    globalThis.__subDeletedReplyTo = subTopic.draft.replyTo;
+    globalThis.__subDeletedToast = __toasts[0] || '';
+
+    // Restricted quote deleted while queued also stops sending and keeps draft.
+    const qMsg = { id: 'm_quote_del', seq: 2, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset quote', parts: [], thread: null };
+    const qTopic = mkTopic('t_share', [qMsg]);
+    qTopic.draft = { revision: 1, text: 'secret quote follow', replyTo: null, quote: 'm_quote_del', refs: [] };
+    qTopic.text = 'secret quote follow';
+    HL.topic = qTopic;
+    HU.floor = null;
+    HU.quote = 'm_quote_del';
+    let releaseQ;
+    const holdQ = new Promise((r) => { releaseQ = r; });
+    hlDraftWrite('t_share', () => holdQ);
+    __sent.length = 0;
+    __toasts.length = 0;
+    const qJob = hlComposerSend(qTopic, null, HU.quote, []);
+    hlMsgRemoved({ id: 'm_quote_del', topicId: 't_share' });
+    releaseQ();
+    await qJob;
+    globalThis.__quoteDeletedPosts = __sent.filter((x) => x[0] === 'POST').length;
+    globalThis.__quoteDeletedDraftText = qTopic.text;
+
+    // If HU.floor is cleared while queued BEFORE message.deleted arrives, bound replyTo still goes on POST so host enforces target existence & subset visibility.
+    const liveSub = { id: 'm_sub_live', seq: 3, from: { kind: 'member', id: 'ann' }, to: ['owner'], visibility: ['owner', 'ann'], content: 'subset live', parts: [], thread: null };
+    const boundTopic = mkTopic('t_share', [liveSub]);
+    boundTopic.text = 'bound subset reply';
+    HL.topic = boundTopic;
+    HU.floor = { thread: 'm_sub_live', mid: 'm_sub_live' };
+    HU.quote = '';
+    let releaseB;
+    const holdB = new Promise((r) => { releaseB = r; });
+    hlDraftWrite('t_share', () => holdB);
+    __sent.length = 0;
+    const bJob = hlComposerSend(boundTopic, HU.floor, '', []);
+    HU.floor = null;
+    releaseB();
+    await bJob;
+    globalThis.__boundSubPost = __sent.find((x) => x[0] === 'POST' && x[1] === '/api/topics/t_share/messages') || null;
+  })()`);
+  assert.equal(nav.run('__subDeletedPosts'), 0, 'deleted subset floor reply must not post as a public main-line floor');
+  assert.equal(nav.run('__subDeletedDraftText'), 'secret subset reply', 'draft text kept when restricted target is deleted');
+  assert.equal(nav.run('__subDeletedReplyTo'), null, 'stale deleted replyTo cleared from draft');
+  assert.match(String(nav.run('__subDeletedToast')), /已停止发送/);
+  assert.equal(nav.run('__quoteDeletedPosts'), 0, 'deleted restricted quote must not post as a public message');
+  assert.equal(nav.run('__quoteDeletedDraftText'), 'secret quote follow');
+  const boundSubPost = JSON.parse(nav.run('JSON.stringify(__boundSubPost)') as string);
+  assert.equal(boundSubPost[2].replyTo, 'm_sub_live', 'bound restricted replyTo stays attached even if HU.floor clears before POST');
+  assert.equal(boundSubPost[2].visibility, undefined, 'subset reply still omits visibility so host inherits exact string[] subset');
+});
+
+test('forward messages modal prefills recipients from destination topic routing and requires explicit target before sending', async () => {
+  const nav = consoleNav(true);
+  await nav.run(`(async () => {
+    HL.owner = { id: 'owner', kind: 'person', name: 'Me', handle: 'me', enabled: true };
+    HL.members = [
+      { id: 'ann', name: 'Ann', handle: 'ann', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'ben', name: 'Ben', handle: 'ben', kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true },
+      { id: 'friend', name: 'Friend', handle: 'friend', kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, external: true, topics: ['t_fix_friend'] },
+    ];
+    fixtureTopics([
+      { id: 't_src', title: 'Source', tags: [], members: [], archivedAt: null },
+      { id: 't_fix_friend', title: 'Friend Topic', tags: [], members: [], routing: { mode: 'fix', target: 'friend' }, archivedAt: null },
+      { id: 't_fix_topic', title: 'Channel Only', tags: [], members: [], routing: { mode: 'fix', target: 'topic' }, archivedAt: null },
+      { id: 't_recent', title: 'Recent Topic', tags: [], members: [], routing: { mode: 'recent' }, archivedAt: null },
+    ]);
+    HLP.config = { groups: [{ scope: 'settings', fields: [{ key: 'a2a.defaultMember', value: 'ben' }] }], env: {} };
+    HL_TOPIC_CATALOG = new Set(['t_src', 't_fix_friend', 't_fix_topic', 't_recent']);
+    HL.topic = {
+      id: 't_src',
+      messages: [{ id: 'msg_1', seq: 1, from: { kind: 'member', id: 'ann' }, to: ['owner'], content: 'note', parts: [] }],
+      live: {}, selection: { ids: new Set(['msg_1']) },
+    };
+    globalThis.__relays = [];
+    hlFetch = (method, path, body) => { __relays.push([method, path, body]); return Promise.resolve({}); };
+    toast = () => {};
+    await A.hlForwardMessages();
+  })()`);
+
+  // Selecting fix(friend) prefills ['friend'].
+  nav.run("CHANGES.hlForwardTopic({ target: { value: 't_fix_friend' } });");
+  let vm = JSON.parse(nav.run('JSON.stringify(VM.hlForward())') as string);
+  assert.deepEqual(vm.targets, ['friend']);
+  assert.match(vm.routingHint, /Friend/);
+
+  // Removing prefilled friend blocks accidental silent fallback to handoffRecipient.
+  nav.run("A.hlForwardTarget({ id: 'friend' });");
+  assert.equal(nav.run('S.dialog.on()'), false);
+  assert.equal(nav.run('__relays.length'), 0);
+
+  // Selecting fix('topic') prefills [] with channel-only guidance, and picking 'ann' sends explicit targets: ['ann'].
+  nav.run("CHANGES.hlForwardTopic({ target: { value: 't_fix_topic' } });");
+  vm = JSON.parse(nav.run('JSON.stringify(VM.hlForward())') as string);
+  assert.deepEqual(vm.targets, []);
+  assert.match(vm.routingHint, /仅发到主题/);
+  assert.equal(nav.run('S.dialog.on()'), false);
+  nav.run("A.hlForwardTarget({ id: 'ann' }); HU.forward.note = 'please check';");
+  await nav.run('S.dialog.on()');
+  let relays = JSON.parse(nav.run('JSON.stringify(__relays)') as string);
+  assert.deepEqual(relays[0], ['POST', '/api/topics/t_fix_topic/relay', {
+    fromTopic: 't_src', messageIds: ['msg_1'], content: 'please check', targets: ['ann'],
+  }]);
+
+  // Selecting recent topic prefills global default 'ben'.
+  await nav.run("(async () => { HL.topic.selection = { ids: new Set(['msg_1']) }; await A.hlForwardMessages(); CHANGES.hlForwardTopic({ target: { value: 't_recent' } }); })()");
+  vm = JSON.parse(nav.run('JSON.stringify(VM.hlForward())') as string);
+  assert.deepEqual(vm.targets, ['ben']);
+  assert.match(vm.routingHint, /Ben/);
+});

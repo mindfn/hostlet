@@ -40,3 +40,71 @@ test('a topic\'s unread messages, queued retries and running turns\' cursors are
   for (const off of offs) off();
   await t.close();
 });
+
+test('channel.state and channel.recent track host recentContacts across >50-message pages, deletions, dismissals, and roster updates', async () => {
+  let pluginCtx!: import('../src/runtime/runtime.ts').Ctx;
+  const t = await testHost(undefined, [{ name: 'recent-probe', start(ctx) { pluginCtx = ctx; } }]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const ben = t.members.save({ name: 'Ben', handle: 'ben', adapter: 'echo' });
+  t.config.set('settings', 'a2a.defaultMember', ann.id);
+  const topic = t.topics.create({ title: 'paged recent', visibility: 'local' });
+  const friend = pluginCtx.get('members').register(pluginCtx, {
+    namespace: 'friend', name: 'Friend', handle: 'friend', external: true,
+    topics: [topic.id], receive: () => {},
+  });
+
+  const pushes: Array<{ op: string; scope: string; items: string[] }> = [];
+  const off = t.watchPush('channel.recent', (data) => pushes.push(data as { op: string; scope: string; items: string[] }));
+  const ownerState = async () => await (await fetch(`${t.host.url}/api/topics/${topic.id}/state`)).json() as {
+    recentContacts?: string[];
+  };
+  const lastRecent = () => pushes.filter((p) => p.scope === topic.id).at(-1);
+
+  try {
+    // 1. Initial empty topic -> recentContacts is [] for owner, omitted for agent callers.
+    assert.deepEqual((await ownerState()).recentContacts, []);
+    const agentState = await t.host.runtime.get('entry').invoke('channel.state', { id: topic.id }, { member: ann, topicId: topic.id }) as Record<string, unknown>;
+    assert.equal('recentContacts' in agentState, false, 'agents never receive owner recentContacts');
+
+    // 2. Owner addresses external friend, then 55 non-owner messages bury it past the first 50-message page.
+    t.a2a.hold(true);
+    t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: `${mention('friend')} hi friend` });
+    for (let i = 0; i < 55; i++) {
+      t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, content: `filler ${i}`, to: ['owner'] });
+    }
+    const page = await (await fetch(`${t.host.url}/api/topics/${topic.id}/messages?limit=50`)).json() as Array<{ from: { id: string } }>;
+    assert.equal(page.length, 50);
+    assert.equal(page.some((m) => m.from.id === 'owner'), false, 'first page of 50 no longer contains owner message');
+    assert.deepEqual((await ownerState()).recentContacts, [friend.id], 'owner state still returns historical external contact');
+
+    // Sending without @ delivers to friend (public) — matching recentContacts.
+    const follow = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'follow up' });
+    assert.deepEqual(follow.targets, [friend.id]);
+    assert.equal(follow.message.visibility, undefined);
+
+    // 3. Owner switches to Ben -> channel.recent pushes [ben.id]; deleting that message restores [friend.id].
+    const toBen = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: `${mention('ben')} check this` }).message;
+    await until(() => JSON.stringify(lastRecent()?.items) === JSON.stringify([ben.id]), 'channel.recent to push Ben');
+    t.messages.remove(toBen.id, 'owner');
+    await until(() => JSON.stringify(lastRecent()?.items) === JSON.stringify([friend.id]), 'channel.recent to restore Friend after delete');
+
+    // 4. Silent NO_REPLY from Ann dismisses input and reverts channel.recent back to [friend.id].
+    t.a2a.hold(false);
+    t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: `${mention('ann')}\n!say NO_REPLY` });
+    await until(() => t.a2a.live(topic.id).length === 0 && t.a2a.turns(topic.id).length === 1, 'Ann silent turn to settle');
+    await until(() => JSON.stringify((lastRecent() ?? { items: [] }).items) === JSON.stringify([friend.id]),
+      'dismissed silent input reverts channel.recent');
+    assert.deepEqual((await ownerState()).recentContacts, [friend.id], 'dismissed silent input does not steal recentContacts');
+
+    // 5. Disabling the recent contact triggers members.changed -> recentPush.sync() pushes [].
+    t.members.save({ id: ben.id, enabled: true });
+    t.a2a.hold(true);
+    t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: `${mention('ben')} ping` });
+    await until(() => JSON.stringify(lastRecent()?.items) === JSON.stringify([ben.id]), 'channel.recent to switch to Ben');
+    t.members.save({ id: ben.id, enabled: false });
+    await until(() => JSON.stringify(lastRecent()?.items) === JSON.stringify([friend.id]), 'disabling Ben falls back to Friend via sync');
+  } finally {
+    off();
+    await t.close();
+  }
+});

@@ -50,7 +50,7 @@ Object.defineProperty(HL, 'topic', {
 });
 function hlTopicRaw() { return HL_TOPIC_RAW; }
 /* What is open on screen (popups): kept where the engine watches, so opening and closing draws only what changed. */
-const HU = pdlTrack({ pop: null, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
+const HU = pdlTrack({ pop: null, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, composeLocal: false, forward: null, topicQ: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
    a member asked to look into it reads the same thing, and can call the same route again. */
 /* Which browser the page runs in, for the host's log: the brand and major version, and the system. */
@@ -387,8 +387,8 @@ function hlMsgRemoved(d) {
     HL_RUN_VER.touch('turns');
     HL_RUN_VER.touch('trace');
     let targetCleared = false;
-    if (HU.quote === d.id) { HU.quote = ''; targetCleared = true; }
-    if (HU.floor && (HU.floor.mid === d.id || HU.floor.thread === d.id)) { HU.floor = null; targetCleared = true; }
+    if (HU.quote === d.id) { HU.quote = ''; HU.composeLocal = false; targetCleared = true; }
+    if (HU.floor && (HU.floor.mid === d.id || HU.floor.thread === d.id)) { HU.floor = null; HU.composeLocal = false; targetCleared = true; }
     if (targetCleared) {
       if (typeof hlDropDeletedDraftTarget === 'function') hlDropDeletedDraftTarget(t, d.id);
       else if (typeof hlSyncDraftTarget === 'function') hlSyncDraftTarget(t);
@@ -987,6 +987,15 @@ hlChannelPush('channel.live', function (t, items) {
   if (changed && ((typeof hlViewShown === 'function' && hlViewShown('run')) || HU.trajFocus)) HL_RUN_VER.touch('trace');
   return changed;
 });
+HL_EVENTS.listen('channel.recent', function (change) {
+  const t = HL.topic;
+  if (!t || !change || change.scope !== t.id || change.op !== 'replace') return;
+  const next = Array.isArray(change.items) ? change.items : [];
+  if (hlSameValue(t.recentContacts, next)) return;
+  t.recentContacts = next;
+  hlSyncChanged(t);
+  hlDrawSoon();
+});
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }
 function hlRunSessionFoldKey(topic, memberId, key) { return hlRunMembersId(topic) + '-' + memberId + '-' + encodeURIComponent(key); }
@@ -1383,6 +1392,7 @@ function hlActivateTopic(t, draft, localView) {
   HU.trajBack = {};
   HU.runSessionKey = '';
   HU.runSessionTopic = '';
+  HU.composeLocal = false;
   S.thread = t.id;
   HL.topic = t;
   const warm = HL_TOPIC_CACHE.get(t.id) === t;
@@ -1472,7 +1482,9 @@ function hlReadTopic(id, chatView, signal) {
         const finished = new Set(messages.filter(function (m) { return m.status !== 'processing'; }).map(function (m) { return m.turnId; }).filter(Boolean));
         r[1].live.forEach(function (t) { if (!finished.has(t.turnId) && !HL_DELETED.has(t.messageId)) live[t.messageId] = hlMarkDeletedRefs(t); });
         const topic = { id, chatView, messages, live, unread: hlVisibleUnread(r[1].unread), stalled: hlVisibleStalled(r[1].stalled),
-          queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
+          queuedRetries: hlQueuedRetries(r[1].queuedRetries, live),
+          recentContacts: Array.isArray(r[1].recentContacts) ? r[1].recentContacts : null,
+          turns: {}, before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
           openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
           foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set() };
         return hlActivateTopic(topic, r[2], localView);
@@ -1585,17 +1597,24 @@ async function hlResyncTopic() {
     }));
     const nextUnread = hlVisibleUnread(state.unread), stalled = hlVisibleStalled(state.stalled);
     const queued = hlQueuedRetries(state.queuedRetries, live);
+    const nextRecent = Array.isArray(state.recentContacts) ? state.recentContacts : t.recentContacts;
+    const recentChanged = !hlSameValue(t.recentContacts, nextRecent);
     const same = !gapsChanged && messages.length === t.messages.length && messages.every(function (m, i) { return m === t.messages[i]; });
     const sameChannel = same && hlSameValue(t.live, live) && hlSameValue(t.unread, nextUnread) &&
       hlSameValue(t.stalled, stalled) && hlSameValue(t.queuedRetries, queued);
     const changed = new Set([...Object.keys(t.turns), ...Object.keys(turns)]);
     for (const id of changed) if (t.turns[id] === turns[id]) changed.delete(id);
     if (sameChannel && !changed.size && !t.traceReads?.size && !t.runTurnReads?.size) {
+      if (recentChanged) {
+        t.recentContacts = nextRecent;
+        hlDrawSoon();
+      }
       hlParticipantsRead(t);
       return;
     }
     t.messages = messages;
     t.live = live;
+    t.recentContacts = nextRecent;
     Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(t, turn.thread); });
     if (typeof hlKeepReadFloorReplies === 'function') hlKeepReadFloorReplies(t, t.unread, nextUnread);
     t.unread = nextUnread;

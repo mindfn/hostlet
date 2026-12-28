@@ -95,27 +95,57 @@ VM.hlTopicConfig = function (topicId) {
 };
 /* 扩展能力 lives in the topic's settings now: a tab of the same dialog. */
 A.hlCaps = function () { const id = HL.topic && HL.topic.id; if (!id) return; return A.hlTopicSet({ id: id, tab: 'caps' }); };
-/* 主题的设置: what the topic is, in one place — its name, where it sits, its tags, who works in it (nobody chosen: anyone)
-   and who it falls to when something is said there for nobody by name. Saved together. */
+/* 主题的设置: what the topic is, in one place — its name, where it sits, its tags, who works in it (nobody chosen: anyone),
+   its routing policy (recent vs fixed target/channel), and default visibility when external members are present. Saved together. */
+function hlTsTargetFits(topicId, who, memberList) {
+  if (!who) return false;
+  if (who === 'topic') return true;
+  const m = hlMember(who);
+  if (!m?.canReceive) return false;
+  return m.topics ? m.topics.includes(topicId) : !memberList.length || memberList.includes(who);
+}
 VM.hlTopicSet = function () {
-  const s = HU.topicSet, t = s && hlTopic(s.id); if (!t) return { parents: [], pool: [], members: [], defaults: [], tabs: [], hasTabs: false, basic: true, capResetDisabled: true, capResetTip: '' };
+  const s = HU.topicSet, t = s && hlTopic(s.id);
+  if (!t) return { topicId: '', open: false, parents: [], pool: [], members: [], defaults: [], routingMode: 'recent', routingFix: false, routingTarget: '', routingMember: '', routingModes: [], hasExternal: false, visibility: 'all', visibilityModes: [], tabs: [], hasTabs: false, basic: true, capResetDisabled: true, capResetTip: '' };
   const caps = VM.hlTopicConfig(s.id);
   const basic = s.tab !== 'caps' || !caps.tabs.length;
   const tabs = caps.tabs.length ? [{ v: 'basic', label: tc('hl.head.settingsBasic') }].concat(caps.tabs) : [];
   const parents = [['', tc('hl.chat.parentRoot')]].concat(hlTopicCatalog().filter(function (x) { return x.archivedAt == null && x.id !== t.id && hlTopicPath(x.id).every(function (a) { return a.id !== t.id; }); }).map(function (x) { return [x.id, hlTopicPath(x.id).map(function (a) { return a.title; }).join(' › ')]; }));
   const pool = hlRecipients().map(function (m) { return m.id; });
-  // A plugin member registered for this topic is in it whatever the list says: nothing to choose there, but it can be the default.
+  // A plugin member registered for this topic is in it whatever the list says: nothing to choose there, but it can be fixed.
   const registered = hlRecipients(t.id).filter(function (m) { return m.topics; }).map(function (m) { return m.id; });
-  return { title: s.title ?? t.title, parents: parents, parentId: s.parentId ?? (t.parentId || ''), tags: s.tags ?? t.tags.join(' '), pool: pool, members: s.members,
-    defaults: (s.members.length ? pool.filter(function (id) { return s.members.indexOf(id) >= 0; }) : pool).concat(registered), defaultMember: s.defaultMember,
+  const defaults = (s.members.length ? pool.filter(function (id) { return s.members.indexOf(id) >= 0; }) : pool).concat(registered);
+  const routingMode = s.routingMode === 'fix' ? 'fix' : 'recent';
+  const routingFix = routingMode === 'fix';
+  const routingTarget = routingFix ? (s.routingTarget === 'topic' || defaults.indexOf(s.routingTarget) >= 0 ? s.routingTarget : 'topic') : '';
+  const routingMember = routingFix && routingTarget !== 'topic' ? routingTarget : '';
+  const hasExternal = hlTopicHasExternal(t.id, s.members);
+  const visibility = s.visibility === 'local' ? 'local' : 'all';
+  return {
+    topicId: t.id, open: S.dialog?.kind === 'hlTopicSet',
+    title: s.title ?? t.title, parents: parents, parentId: s.parentId ?? (t.parentId || ''), tags: s.tags ?? t.tags.join(' '),
+    pool: pool, members: s.members, defaults: defaults,
+    routingMode: routingMode, routingFix: routingFix, routingTarget: routingTarget, routingMember: routingMember,
+    routingModes: [
+      { v: 'recent', label: tc('hl.topicSet.routingRecent') },
+      { v: 'fix', label: tc('hl.topicSet.routingFix') },
+    ],
+    hasExternal: hasExternal,
+    visibility: visibility,
+    visibilityModes: [
+      { v: 'all', label: tc('hl.topicSet.visibilityAll') },
+      { v: 'local', label: tc('hl.topicSet.visibilityLocal') },
+    ],
     tabs: tabs, hasTabs: tabs.length > 0, tab: basic ? 'basic' : caps.tab, basic: basic, capGroups: basic ? [] : caps.capGroups,
     capResetDisabled: basic || !caps.resetIds.length,
-    capResetTip: caps.resetIds.length ? tc('hl.chat.capResetTip', caps.resetIds.length) : tc('hl.chat.capResetEmpty') };
+    capResetTip: caps.resetIds.length ? tc('hl.chat.capResetTip', caps.resetIds.length) : tc('hl.chat.capResetEmpty')
+  };
 };
 /* Typed fields outlive a switch to another tab: what the inputs hold is kept before they leave the page. */
 function hlTsKeep() {
   const s = HU.topicSet; if (!s || !document.getElementById('hl-ts-title')) return s;
-  s.title = val('hl-ts-title'); s.parentId = val('hl-ts-parent'); s.tags = val('hl-ts-tags'); s.defaultMember = val('hl-ts-default');
+  s.title = val('hl-ts-title'); s.parentId = val('hl-ts-parent'); s.tags = val('hl-ts-tags');
+  if (s.routingMode === 'fix' && document.getElementById('hl-ts-target')) s.routingTarget = val('hl-ts-target') || 'topic';
   return s;
 }
 A.hlTopicSet = function (d) {
@@ -126,22 +156,59 @@ A.hlTopicSet = function (d) {
   }
   const isOpen = id === HL.topic?.id;
   const cachedCaps = isOpen ? hlTopicCaps(id) : null;
-  HU.topicSet = { id: id, tab: d && d.tab === 'caps' ? 'caps' : 'basic', title: t.title, parentId: t.parentId || '', tags: t.tags.join(' '),
-    members: (t.members || []).slice(), defaultMember: hlFixedMember(t) || '', caps: cachedCaps };
+  const members = (t.members || []).slice();
+  const initialFix = t.routing?.mode === 'fix' && hlTsTargetFits(id, t.routing.target, members);
+  HU.topicSet = {
+    id: id, tab: d && d.tab === 'caps' ? 'caps' : 'basic', title: t.title, parentId: t.parentId || '', tags: t.tags.join(' '),
+    members: members,
+    routingMode: initialFix ? 'fix' : 'recent',
+    routingTarget: initialFix ? t.routing.target : '',
+    visibility: t.visibility === 'local' ? 'local' : 'all',
+    caps: cachedCaps
+  };
   dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
-    const s = hlTsKeep(), title = s.title.trim(), who = s.defaultMember;
+    const s = hlTsKeep(), title = s.title.trim();
     if (!title) { s.tab = 'basic'; render(true); return false; }
-    const only = hlMember(who)?.topics, fits = only ? only.includes(id) : !s.members.length || s.members.indexOf(who) >= 0;
-    const chosen = fits ? who : '', patch = { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members };
-    // The select offers recent or a fixed member; a topic fixed to its channel keeps that until something else is chosen.
-    if (chosen !== (hlFixedMember(t) || '')) patch.routing = chosen ? { mode: 'fix', target: chosen } : { mode: 'recent' };
+    const patch = { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members };
+    const curRouting = t.routing?.mode === 'fix' ? { mode: 'fix', target: t.routing.target } : { mode: 'recent' };
+    const nextRouting = s.routingMode === 'fix' && hlTsTargetFits(id, s.routingTarget, s.members)
+      ? { mode: 'fix', target: s.routingTarget }
+      : { mode: 'recent' };
+    if (JSON.stringify(nextRouting) !== JSON.stringify(curRouting)) patch.routing = nextRouting;
+    const curVis = t.visibility === 'local' ? 'local' : 'all';
+    const nextVis = s.visibility === 'local' ? 'local' : 'all';
+    if (nextVis !== curVis) patch.visibility = nextVis;
     return hlPatch(id, patch);
   } });
   if (isOpen) { if (!cachedCaps) HL_TOPIC_CAPS.load(id).catch(hlFail); }
   else hlTopicSetCapsRead(id);
 };
 A.hlTsTab = function (d) { const s = hlTsKeep(); if (!s) return; if (d.v === 'basic') s.tab = 'basic'; else { s.tab = 'caps'; HU.capTab = d.v; } render(true); };
-A.hlTsMember = function (d) { const s = hlTsKeep(); if (!s) return; const i = s.members.indexOf(d.id); if (i >= 0) s.members.splice(i, 1); else s.members.push(d.id); render(true); };
+A.hlTsMember = function (d) {
+  const s = hlTsKeep(); if (!s) return;
+  const i = s.members.indexOf(d.id);
+  if (i >= 0) s.members.splice(i, 1); else s.members.push(d.id);
+  if (s.routingMode === 'fix' && s.routingTarget && s.routingTarget !== 'topic' && !hlTsTargetFits(s.id, s.routingTarget, s.members)) {
+    s.routingMode = 'recent';
+    s.routingTarget = '';
+  }
+  render(true);
+};
+A.hlTsRoutingMode = function (d) {
+  const s = hlTsKeep(); if (!s) return;
+  s.routingMode = d.v === 'fix' ? 'fix' : 'recent';
+  if (s.routingMode === 'fix' && (!s.routingTarget || !hlTsTargetFits(s.id, s.routingTarget, s.members))) s.routingTarget = 'topic';
+  render(true);
+};
+CHANGES.hlTsRoutingTarget = function (e) {
+  const s = HU.topicSet; if (!s) return;
+  s.routingTarget = e.target.value || 'topic';
+};
+A.hlTsVisibility = function (d) {
+  const s = hlTsKeep(); if (!s) return;
+  s.visibility = d.v === 'local' ? 'local' : 'all';
+  render(true);
+};
 /* A topic's source choices, as the plugin pushes them per topic (`spec.resource`, one view a topic). */
 function hlSourceChoiceView(ui, spec) {
   const models = {}, actions = {};

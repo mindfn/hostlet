@@ -51,7 +51,10 @@ function hlMentionAllMembers(topic, available) {
 function hlMentionItems(q) {
   q = q.toLowerCase();
   const topic = HL.topic;
-  const available = hlRecipients(topic?.id);
+  const lockedVis = typeof hlComposerLockedVisibility === 'function' ? hlComposerLockedVisibility(topic, HU.floor, HU.quote) : null;
+  const available = hlRecipients(topic?.id).filter(function (m) {
+    return typeof hlVisibilityAllowsMember === 'function' ? hlVisibilityAllowsMember(lockedVis, m) : true;
+  });
   // A plugin member can opt out of the owner's @ suggestions; a typed line-leading @ still reaches it.
   const items = available.filter(function (m) { return m.suggest !== false && (m.handle.toLowerCase().startsWith(q) || m.name.toLowerCase().includes(q)); });
   if (hlMentionSyntax && topic && 'all'.startsWith(q)) {
@@ -177,7 +180,10 @@ A.hlComposerPick = function (d) {
 };
 A.hlMentionAdd = function (d) {
   const m = hlMember(d.id);
-  if (m?.canReceive && hlWorksHere(HL.topic?.id)(m)) hlInsert(HL_COMPOSE_INPUT, hlMentionText(m), null);
+  const lockedVis = typeof hlComposerLockedVisibility === 'function' ? hlComposerLockedVisibility(HL.topic, HU.floor, HU.quote) : null;
+  if (m?.canReceive && hlWorksHere(HL.topic?.id)(m) && (typeof hlVisibilityAllowsMember !== 'function' || hlVisibilityAllowsMember(lockedVis, m))) {
+    hlInsert(HL_COMPOSE_INPUT, hlMentionText(m), null);
+  }
 };
 function hlComposerPickerKey(e) {
   const p = HU.pop;

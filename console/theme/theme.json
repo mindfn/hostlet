@@ -994,7 +994,33 @@
      "thinking": "正在想",
      "replying": "正在回复",
      "stopWho": "停下 {0}",
-     "draftUpdated": "草稿已更新，本次未发送，请确认后重发"
+     "draftUpdated": "草稿已更新，本次未发送，请确认后重发",
+     "routeTo": "发给 {0}",
+     "routePublic": "{0} · 公开",
+     "routeTopic": "仅发到主题",
+     "routeUnavailable": "{0} 当前不可接收",
+     "routeNone": "未指定收件人",
+     "visPublic": "公开",
+     "visLocal": "仅本机",
+     "visPublicTip": "外部成员可见",
+     "visDefaultLocalTip": "仅发给本机成员，按主题设置仅本机可见",
+     "visLockedTip": "本楼仅本机可见，回复锁定为仅本机",
+     "visToggleLocalTip": "发给本机成员，点击切换为仅本机可见",
+     "visTogglePublicTip": "当前仅本机可见，点击恢复公开",
+     "localNoExternal": "本楼仅本机可见，不能发给外部成员 {0}",
+     "restrictedTargetDeleted": "原受限消息已删除，已停止发送并保留草稿"
+    },
+    "topicSet": {
+     "routing": "投递策略",
+     "routingHelp": "在这里说话没点名、也没回复特定消息时发给谁：跟随最近会找你上次在这里聊过的成员（空主题用全局默认）；固定对象始终发给指定成员或仅发到主题。",
+     "routingRecent": "跟随最近",
+     "routingFix": "固定对象",
+     "routingTarget": "固定投递对象",
+     "routingTopic": "仅发到主题（不唤醒成员）",
+     "visibility": "默认可见性",
+     "visibilityHelp": "主题里有外部成员时，只发给本机成员的消息默认公开还是仅本机可见。发给外部成员的消息始终公开；仅本机楼内回复保持仅本机。",
+     "visibilityAll": "公开",
+     "visibilityLocal": "仅本机"
     },
     "theme": {
      "mode": "明暗模式",
@@ -1163,12 +1189,22 @@
      "source": "原消息",
      "forward": "转发消息…",
      "send": "转发",
+     "recipients": "收件人",
      "note": "转发说明",
+     "notePlaceholder": "可选，写一句转发说明",
      "mentionHint": "可在行首 @成员。未指定时依次找主题默认成员和全局默认成员。",
+     "needTopic": "请先选择目标主题。",
+     "needRecipient": "请至少选择一位收件人。",
+     "routingTopicHint": "该主题固定为仅发到主题，转发时请指定接手成员。",
+     "routingFixHint": "已按目标主题固定投递预填为 {0}，可调整。",
+     "routingUnavailableHint": "目标主题固定的成员当前不可接收，请指定收件人。",
+     "routingDefaultHint": "已按默认投递预填为 {0}，可调整。",
+     "routingPickHint": "请选择目标主题里接手的成员。",
      "noTarget": "没有可转发的其他主题",
      "sent": "已转发 {0} 条消息"
     },
     "msg": {
+     "localOnly": "仅本机可见",
      "tookSec": "{0} 秒",
      "tookMinSec": "{0} 分 {1} 秒",
      "jumpSourceTip": "回看引用出处",
@@ -2494,7 +2530,33 @@
      "thinking": "thinking",
      "replying": "replying",
      "stopWho": "Stop {0}",
-     "draftUpdated": "Draft updated. Nothing was sent; review and send again."
+     "draftUpdated": "Draft updated. Nothing was sent; review and send again.",
+     "routeTo": "To {0}",
+     "routePublic": "{0} · Public",
+     "routeTopic": "Channel only",
+     "routeUnavailable": "{0} cannot receive right now",
+     "routeNone": "No recipient",
+     "visPublic": "Public",
+     "visLocal": "Local only",
+     "visPublicTip": "Visible to external members",
+     "visDefaultLocalTip": "Local recipients only; kept local by topic setting",
+     "visLockedTip": "This floor is local only; replies stay local",
+     "visToggleLocalTip": "Addressing local members only — click to make this message local only",
+     "visTogglePublicTip": "This message is local only — click to make it public",
+     "localNoExternal": "This floor is local only and cannot send to external member(s): {0}",
+     "restrictedTargetDeleted": "The restricted target message was deleted; sending stopped and your draft was kept"
+    },
+    "topicSet": {
+     "routing": "Delivery routing",
+     "routingHelp": "Who receives messages here when nobody is @mentioned and you are not replying: Recent follows whoever you last talked to here (or the global default); Fixed always routes to one member or channel-only.",
+     "routingRecent": "Follow recent",
+     "routingFix": "Fixed target",
+     "routingTarget": "Fixed delivery target",
+     "routingTopic": "Topic only (wake nobody)",
+     "visibility": "Default visibility",
+     "visibilityHelp": "When external members are in this topic, messages addressed only to local members start as Public or Local only. Messages to external members are always Public; local floors stay Local only.",
+     "visibilityAll": "Public",
+     "visibilityLocal": "Local only"
     },
     "theme": {
      "mode": "Color mode",
@@ -2663,12 +2725,22 @@
      "source": "Original message",
      "forward": "Forward messages…",
      "send": "Forward",
+     "recipients": "Recipients",
      "note": "Forwarding note",
+     "notePlaceholder": "Optional forwarding note",
      "mentionHint": "Start a line with @member to choose a recipient. Otherwise the topic or global default handles it.",
+     "needTopic": "Choose a target topic first.",
+     "needRecipient": "Choose at least one recipient.",
+     "routingTopicHint": "This topic is fixed to channel-only; pick who should handle the forwarded messages.",
+     "routingFixHint": "Prefilled from the topic’s fixed routing ({0}); adjust if needed.",
+     "routingUnavailableHint": "The topic’s fixed target cannot receive right now; pick a recipient.",
+     "routingDefaultHint": "Prefilled from default routing ({0}); adjust if needed.",
+     "routingPickHint": "Pick who should handle the forwarded messages.",
      "noTarget": "No other topics to forward to",
      "sent": "Forwarded {0} messages"
     },
     "msg": {
+     "localOnly": "Local only",
      "tookSec": "{0}s",
      "tookMinSec": "{0}m {1}s",
      "jumpSourceTip": "Jump to quoted source",
@@ -4307,6 +4379,23 @@
           "disabled": "$.input.sending"
          },
          {
+          "type": "text",
+          "variant": "meta",
+          "text": "$.routeHint.toLabel",
+          "tone": "$.routeHint.toTone",
+          "when": "$.routeHint"
+         },
+         {
+          "type": "chip",
+          "icon": "$.routeHint.icon",
+          "label": "$.routeHint.visLabel",
+          "tone": "$.routeHint.visTone",
+          "tip": "$.routeHint.visTip",
+          "act": "$.routeHint.visAct",
+          "pressed": "$.routeHint.pressed",
+          "when": "$.routeHint"
+         },
+         {
           "type": "grow"
          },
          {
@@ -5488,6 +5577,73 @@
       "act": "hlEarlier",
       "when": "$.more",
       "disabled": "$.loading"
+     }
+    ]
+   },
+   "dlg.hlForward": {
+    "vm": "hlForward",
+    "title": "t:hl.select.forward",
+    "blocks": [
+     {
+      "type": "label",
+      "text": "t:hl.overview.refTopic"
+     },
+     {
+      "type": "toolbar",
+      "items": [
+       {
+        "type": "select",
+        "id": "hl-forward-topic",
+        "label": "t:hl.overview.refTopic",
+        "from": "$.topics",
+        "value": "$.targetTopic",
+        "change": "hlForwardTopic"
+       }
+      ]
+     },
+     {
+      "type": "box",
+      "when": "$.targetTopic",
+      "blocks": [
+       {
+        "type": "label",
+        "text": "t:hl.select.recipients"
+       },
+       {
+        "type": "toolbar",
+        "items": [
+         {
+          "type": "select",
+          "variant": "member",
+          "multi": true,
+          "id": "hl-forward-targets",
+          "label": "t:hl.select.recipients",
+          "from": "$.pool",
+          "value": "$.targets",
+          "act": "hlForwardTarget"
+         }
+        ]
+       },
+       {
+        "type": "text",
+        "variant": "meta",
+        "text": "$.routingHint",
+        "when": "$.routingHint"
+       }
+      ]
+     },
+     {
+      "type": "label",
+      "text": "t:hl.select.note"
+     },
+     {
+      "type": "input",
+      "rows": 3,
+      "grow": true,
+      "id": "hl-forward-note",
+      "label": "t:hl.select.note",
+      "placeholder": "t:hl.select.notePlaceholder",
+      "value": "$.note"
      }
     ]
    },
@@ -6718,20 +6874,53 @@
        },
        {
         "type": "label",
-        "text": "t:hl.pdl.s235",
-        "help": "t:hl.pdl.s061"
+        "text": "t:hl.topicSet.routing",
+        "help": "t:hl.topicSet.routingHelp"
        },
        {
         "type": "toolbar",
         "items": [
          {
+          "type": "seg",
+          "value": "$.routingMode",
+          "from": "$.routingModes",
+          "act": "hlTsRoutingMode",
+          "label": "t:hl.topicSet.routing"
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "$.routingFix",
+        "items": [
+         {
           "type": "select",
           "variant": "member",
-          "id": "hl-ts-default",
-          "label": "t:hl.pdl.s235r",
+          "id": "hl-ts-target",
+          "label": "t:hl.topicSet.routingTarget",
           "from": "$.defaults",
-          "value": "$.defaultMember",
-          "none": "t:hl.pdl.s154"
+          "value": "$.routingMember",
+          "none": "t:hl.topicSet.routingTopic",
+          "change": "hlTsRoutingTarget"
+         }
+        ]
+       },
+       {
+        "type": "label",
+        "text": "t:hl.topicSet.visibility",
+        "help": "t:hl.topicSet.visibilityHelp",
+        "when": "$.hasExternal"
+       },
+       {
+        "type": "toolbar",
+        "when": "$.hasExternal",
+        "items": [
+         {
+          "type": "seg",
+          "value": "$.visibility",
+          "from": "$.visibilityModes",
+          "act": "hlTsVisibility",
+          "label": "t:hl.topicSet.visibility"
          }
         ]
        }
@@ -6780,7 +6969,6 @@
      {
       "type": "box",
       "key": "topic.config.sections",
-      "when": "!$.basic",
       "blocks": []
      }
     ]
@@ -7798,9 +7986,17 @@
    "chat.node/peer": {
     "frame": "msg",
     "nested": "@inFloor",
+    "restricted": "@restricted",
     "who": "@who",
     "from": "@from",
     "time": "@time",
+    "tags": [
+     {
+      "icon": "lock",
+      "text": "t:hl.msg.localOnly",
+      "when": "@restricted"
+     }
+    ],
     "body": [
      {
       "type": "each",
@@ -8092,6 +8288,7 @@
    "chat.node/retried": {
     "frame": "plain",
     "nested": "@inFloor",
+    "restricted": "@restricted",
     "body": [
      {
       "type": "toolbar",
@@ -8148,9 +8345,17 @@
    "chat.node/typing": {
     "frame": "msg",
     "nested": "@inFloor",
+    "restricted": "@restricted",
     "who": "@who",
     "from": "@from",
     "time": "@time",
+    "tags": [
+     {
+      "icon": "lock",
+      "text": "t:hl.msg.localOnly",
+      "when": "@restricted"
+     }
+    ],
     "body": [
      {
       "type": "each",
