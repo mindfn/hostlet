@@ -541,3 +541,34 @@ test('recovery.runs is read-only with cutoff filtering, supports single delete, 
   assert.equal(reloadedPol.approved, true, 'existing approved policies.json with legacy grants stays approved');
   assert.deepEqual(reloadedPol.policies.map((p) => p.id), ['legacy-agy']);
 });
+
+test('disabling autoRetry during an active outage releases ownership to auto-relay without reloading the plugin', async (ctx) => {
+  const { t, entry } = await boot({ probe: async () => false, backoffMs: [60_000] });
+  ctx.after(() => t.close());
+  const reloaded: unknown[] = [];
+  const unlisten = t.host.runtime._listen('plugin.changed', (event) => {
+    const change = event as { name: string; kind: string };
+    if (change.name === 'recovery' && change.kind === 'reloaded') reloaded.push(change);
+  });
+  ctx.after(unlisten);
+
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'handoff', preferMemberIds: [bob.id] }]));
+  const handoffRuns = async () => (await readRuns(entry)).filter((r) => r.action === 'handoff');
+
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail please handle this', targets: [ann.id] });
+  await until(() => t.host.runtime.get('notices').list().some((n) => n.key === 'recovery.outage'), 'outage owns the failure');
+  assert.deepEqual(await handoffRuns(), [], 'auto-relay yields while outage owns the failure');
+
+  // Turning off autoRetry live releases outage ownership and wakes auto-relay without reloading the plugin.
+  const saveRes = await fetch(t.host.url + '/api/config', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', Origin: t.host.url },
+    body: JSON.stringify({ scope: 'plugin:recovery', updates: { autoRetry: 'false' } }),
+  });
+  assert.equal(saveRes.status, 200);
+  await until(() => t.messages.page(topic.id).some((m) => m.to.includes(bob.id) && m.from.id === 'recovery'), 'auto-relay hands off immediately after outage release');
+  assert.equal((await handoffRuns()).length, 1);
+  assert.deepEqual(reloaded, [], 'plugin never reloaded when autoRetry toggled off');
+});

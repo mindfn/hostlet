@@ -6,6 +6,9 @@ import { networkReachable, parseEndpoints, type ProbeInput } from './probe.ts';
 const id = 'recovery';
 const outageKey = id + '.outage';
 const api = '/api/recovery';
+const outageConfigKeys = new Set(['autoRetry', 'endpoints', 'probeTimeoutSeconds', 'maxAutoRetries', 'maxWaitMinutes']);
+const sameEndpoints = (left: readonly URL[], right: readonly URL[]) =>
+  left.length === right.length && left.every((url, index) => url.href === right[index]!.href);
 const markdownLabel = (text: string) => text.replace(/[\r\n]+/g, ' ').replace(/[[\]\\]/g, '\\$&');
 const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const packs = {
@@ -109,15 +112,22 @@ export function startOutage(
   const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n'), push = ctx.get('push');
   ctx.effect(i18n.register(id, packs));
 
-  ctx.on('config.changed', ({ scope, key }) => {
-    if (scope === 'plugin:recovery' && key !== 'runKeepDays') plugin.reload();
-  });
-  const settings = plugin.config.all();
-  const endpoints = parseEndpoints(Array.isArray(settings.endpoints) ? settings.endpoints : []);
-  const detects = settings.autoRetry === true && endpoints.length > 0;
-  const timeoutMs = Math.trunc(1000 * Math.min(60, Math.max(1, Number(settings.probeTimeoutSeconds) || 1)));
-  const maxRetries = Math.max(0, Math.floor(Number(settings.maxAutoRetries) || 0));
-  const maxWaitMs = optionsMaxWaitMs ?? Math.max(0, Math.floor(Number(settings.maxWaitMinutes) || 0)) * 60_000;
+  const readConfig = () => {
+    const settings = plugin.config.all();
+    const nextEndpoints = parseEndpoints(Array.isArray(settings.endpoints) ? settings.endpoints : []);
+    const nextDetects = settings.autoRetry === true && nextEndpoints.length > 0;
+    const nextTimeoutMs = Math.trunc(1000 * Math.min(60, Math.max(1, Number(settings.probeTimeoutSeconds) || 1)));
+    const nextMaxRetries = Math.max(0, Math.floor(Number(settings.maxAutoRetries) || 0));
+    const nextMaxWaitMs = optionsMaxWaitMs ?? Math.max(0, Math.floor(Number(settings.maxWaitMinutes) || 0)) * 60_000;
+    return {
+      endpoints: nextEndpoints,
+      detects: nextDetects,
+      timeoutMs: nextTimeoutMs,
+      maxRetries: nextMaxRetries,
+      maxWaitMs: nextMaxWaitMs,
+    };
+  };
+  let { endpoints, detects, timeoutMs, maxRetries, maxWaitMs } = readConfig();
   const file = home.path('data', id, 'pending.json');
   const empty: SavedRecovery = { outage: false, lastProbeAt: null, items: [], retryCounts: {} };
   const saved = home.checkOnly ? empty : readJson(file, empty);
@@ -411,6 +421,68 @@ export function startOutage(
     save();
     notifyReleased(released);
   };
+  const dropIneligible = () => {
+    const released: string[] = [];
+    let droppedCandidates = false;
+    let droppedPending = false;
+    for (const [replyId, item] of candidates) {
+      if (mayRetry(replyId) && !outageExpired(item)) continue;
+      candidates.delete(replyId);
+      abandon(item);
+      released.push(item.memberId);
+      droppedCandidates = true;
+    }
+    for (const [replyId, item] of pending) {
+      if (mayRetry(replyId) && !outageExpired(item)) continue;
+      pending.delete(replyId);
+      abandon(item);
+      released.push(item.memberId);
+      droppedPending = true;
+    }
+    return { droppedCandidates, droppedPending, released };
+  };
+  const reconfigure = () => {
+    if (stopped) return;
+    const next = readConfig();
+    const probeChanged = !sameEndpoints(endpoints, next.endpoints) || timeoutMs !== next.timeoutMs;
+    const policyChanged = detects !== next.detects || maxRetries !== next.maxRetries || maxWaitMs !== next.maxWaitMs;
+    if (!probeChanged && !policyChanged) return;
+    endpoints = next.endpoints;
+    detects = next.detects;
+    timeoutMs = next.timeoutMs;
+    maxRetries = next.maxRetries;
+    maxWaitMs = next.maxWaitMs;
+    if (home.checkOnly) return;
+
+    const { droppedCandidates, droppedPending, released } = dropIneligible();
+    const needReset = probeChanged || !endpoints.length
+      || ((!pending.size && !candidates.size) && (droppedPending || droppedCandidates || outage || !!poll));
+    if (needReset) {
+      abortProbe();
+      clearPoll();
+      step = 0;
+    }
+    if (needReset && detects) {
+      if (pending.size) {
+        if (outage) schedule(Math.min(1000, backoffMs[0]!));
+        else background(retryAll(true));
+      } else if (candidates.size && !dispatching) {
+        background(check());
+      }
+    }
+    if (droppedPending || (!pending.size && outage)) {
+      persistPending();
+    } else if (droppedCandidates) {
+      save();
+    } else if (needReset && outage) {
+      showOutage();
+    }
+    notifyReleased(released);
+  };
+  ctx.on('config.changed', ({ scope, key }) => {
+    if (scope === 'plugin:recovery' && (!key || outageConfigKeys.has(key))) reconfigure();
+  });
+
   const stop = () => {
     if (stopped) return;
     stopped = true;
@@ -509,19 +581,7 @@ export function startOutage(
     },
     restore() {
       prune();
-      const released: string[] = [];
-      for (const [replyId, item] of candidates) {
-        if (mayRetry(replyId) && !outageExpired(item)) continue;
-        candidates.delete(replyId);
-        abandon(item);
-        released.push(item.memberId);
-      }
-      for (const [replyId, item] of pending) {
-        if (mayRetry(replyId) && !outageExpired(item)) continue;
-        pending.delete(replyId);
-        abandon(item);
-        released.push(item.memberId);
-      }
+      const { released } = dropIneligible();
       if (pending.size) {
         if (outage) schedule(Math.min(1000, backoffMs[0]!));
         else background(retryAll(true));
