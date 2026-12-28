@@ -128,6 +128,9 @@ export default function (ui) {
 
   const nameOfAdapter = (name) => adaptersMap().get(name)?.title || name;
 
+  /** Who "notify" reaches: the owner by name, not the generic word. */
+  const ownerName = () => ui.owner()?.name || t('ownerFallback');
+
   const keyInfo = (keyId) => {
     const row = keysMap().get(keyId);
     if (!row) return null;
@@ -176,7 +179,7 @@ export default function (ui) {
     if (action.kind === 'switch_credential') return action.retry ? t('actionSwitchRetry') : t('actionSwitch');
     if (action.kind === 'handoff') return t('actionHandoff');
     if (action.kind === 'retry') return t('actionRetry');
-    if (action.kind === 'notify') return t('actionNotify');
+    if (action.kind === 'notify') return t('actionNotify', ownerName());
     return String(action.kind || '');
   };
 
@@ -265,6 +268,7 @@ export default function (ui) {
     const initialPrimary = existingPrimary?.kind === 'switch_credential'
       ? (existingPrimary.retry ? 'switch_retry' : 'switch')
       : existingPrimary?.kind === 'handoff' ? 'handoff'
+      : existingPrimary?.kind === 'retry' ? 'retry'
       : existingPrimary?.kind === 'notify' ? 'notify'
       : 'switch_retry';
     const initialFallback = existing ? existing.actions.some((a, i) => i > 0 && a.kind === 'notify') : true;
@@ -289,9 +293,13 @@ export default function (ui) {
         none: t('scopeMembersNone'), act: 'plugin:recovery/dlgToggleMember', label: t('scopeMembers'),
       },
     };
+    const scopeAll = () => !adaptersField.value.length && !membersField.value.length && !topicsField.value.length;
     const topicsField = {
       id: 'rec-p-topics', label: t('scopeTopics'),
       options: topicOpts, value: [...(existing?.guard?.topicIds ?? [])],
+      /* Enabled policies must narrow at least one scope (readPolicy rejects otherwise): say so while editing, not on save. */
+      get foot() { return enabledField.value && scopeAll() ? t('scopeNeedOne') : ''; },
+      footTone: 'warn',
       control: {
         type: 'select', multi: true, id: 'rec-p-topics', from: '$.options', value: '$.value',
         none: t('scopeTopicsNone'), act: 'plugin:recovery/dlgToggleTopic', label: t('scopeTopics'),
@@ -311,8 +319,9 @@ export default function (ui) {
       options: [
         ['switch_retry', t('actSwitchRetry')],
         ['switch', t('actSwitch')],
+        ['retry', t('actRetry')],
         ['handoff', t('actHandoff')],
-        ['notify', t('actNotify')],
+        ['notify', t('actNotify', ownerName())],
       ],
       change: 'plugin:recovery/dlgActionChanged',
     };
@@ -320,13 +329,12 @@ export default function (ui) {
     const keysField = {
       id: 'rec-p-keys', label: t('policyKeys'), help: t('policyKeysHelp'),
       options: keyOpts, value: [...(existingPrimary?.kind === 'switch_credential' ? (existingPrimary.keyIds ?? []) : [])],
-      disabled: !isSwitchAction(initialPrimary),
       control: {
         type: 'select', multi: true, id: 'rec-p-keys', from: '$.options', value: '$.value',
         none: t('policyKeysNone'), act: 'plugin:recovery/dlgToggleKey', label: t('policyKeys'),
       },
     };
-    const fallbackField = { id: 'rec-p-fallback', label: t('fallbackNotify'), type: 'switch', value: initialFallback };
+    const fallbackField = { id: 'rec-p-fallback', label: t('fallbackNotify', ownerName()), type: 'switch', value: initialFallback };
     const maxField = { id: 'rec-p-max', label: t('maxAttempts'), type: 'number', min: 1, value: String(existing?.guard?.maxAttemptsPerReply ?? 1) };
     const cooldownField = { id: 'rec-p-cooldown', label: t('cooldown'), type: 'number', min: 1, value: String(existing?.guard?.cooldownSeconds ?? 3600) };
     const dryRunField = { id: 'rec-p-dryrun', label: t('dryRunMode'), type: 'switch', value: existing ? !!existing.dryRun : true };
@@ -336,7 +344,17 @@ export default function (ui) {
       title: isEdit ? t('editPolicy') : t('addPolicy'),
       wide: true,
       ok: t('save'),
-      fields: [nameField, adaptersField, membersField, topicsField, condField, actionField, keysField, fallbackField, maxField, cooldownField, dryRunField, enabledField],
+      /* Rows follow the primary action: credentials only matter when switching, the fallback notice only when the action is not notify itself.
+         Hidden rows keep their values, so switching back restores what was picked. */
+      get fields() {
+        const pick = actionField.value;
+        return [
+          nameField, adaptersField, membersField, topicsField, condField, actionField,
+          ...(isSwitchAction(pick) ? [keysField] : []),
+          ...(pick !== 'notify' ? [fallbackField] : []),
+          maxField, cooldownField, dryRunField, enabledField,
+        ];
+      },
       on: () => {
         const id = isEdit ? existing.id : newPolicyId(cur.policies);
         const name = (ui.val('rec-p-name') || '').trim();
@@ -346,14 +364,14 @@ export default function (ui) {
         const enabled = !!enabledField.value;
         if (enabled && !adapters.length && !memberIds.length && !topicIds.length) throw new Error(t('scopeNeedOne'));
 
-        const condPick = ui.val('rec-p-cond') || initialCond;
+        const condPick = condField.value || initialCond;
         const when = condPick === 'quotaFull'
           ? { path: 'issue.quotaFull', equals: true }
           : condPick === 'anyFailure'
             ? { path: 'issue.topicId', exists: true }
             : existing.when;
 
-        const actionPick = ui.val('rec-p-action') || initialPrimary;
+        const actionPick = actionField.value || initialPrimary;
         const keyIds = keysField.value.filter(Boolean);
         const preserveSwitchModel = existingPrimary?.kind === 'switch_credential' && existingPrimary.model
           ? { model: existingPrimary.model } : {};
@@ -367,6 +385,7 @@ export default function (ui) {
         const actions = [];
         if (actionPick === 'switch_retry') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}), retry: true });
         else if (actionPick === 'switch') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}) });
+        else if (actionPick === 'retry') actions.push({ kind: 'retry' });
         else if (actionPick === 'handoff') actions.push({ kind: 'handoff', ...preserveHandoff });
         else actions.push({ kind: 'notify' });
         if (isEdit && actionPick === initialPrimary && existing.actions.length > 1) {
@@ -552,21 +571,14 @@ export default function (ui) {
     },
     changes: {
       dlgCondChanged() {
-        const cond = ui.val('rec-p-cond');
         const actionEl = ui.dialogField('rec-p-action');
-        const keysEl = ui.dialogField('rec-p-keys');
         if (!actionEl) return;
         ui.syncDialog();
-        const nextAction = cond === 'anyFailure' ? 'handoff' : 'switch_retry';
-        actionEl.value = nextAction;
-        if (keysEl) keysEl.disabled = nextAction !== 'switch_retry' && nextAction !== 'switch';
+        actionEl.value = ui.val('rec-p-cond') === 'anyFailure' ? 'handoff' : 'switch_retry';
         ui.render();
       },
       dlgActionChanged() {
         ui.syncDialog();
-        const action = ui.val('rec-p-action');
-        const keysEl = ui.dialogField('rec-p-keys');
-        if (keysEl) keysEl.disabled = action !== 'switch_retry' && action !== 'switch';
         ui.render();
       },
     },

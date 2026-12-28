@@ -55,7 +55,7 @@ function dialogSync(d) {
     if (f.opts) { if (f.opts.custom) { const c = document.getElementById(f.opts.custom.id); if (c) f.opts.custom.value = c.value; } return; }
     if (f.radios) { const r = document.querySelector('input[name="' + f.id + '"]:checked'); if (r) f.value = r.value; return; }   /* 单选：重画（校验失败、提交中）后留在选中的那一项 */
     if (f.type === 'switch' || f.chips || f.swatch || f.avatar || f.kv || f.file) return;
-    const el = document.getElementById(f.id); if (!el) return;
+    const el = document.getElementById(f.id); if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;   /* 只读表单控件：自管状态的控件（如多选的「添加」按钮）可能占用同一个 id，读它会把字段里的数组覆写成空串 */
     if (el.type === 'checkbox') f.checked = el.checked; else f.value = el.tagName === 'TEXTAREA' ? areaValue(el.value, areaBase(f)) : el.value;
   });
 }

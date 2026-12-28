@@ -54,7 +54,7 @@ function selMulti(id, ps, val, o) {
     disabled: on.length >= ps.length,
   });
   return '<div class="chips tag-ed' + (o.cls ? ' ' + o.cls : '') + '"' + (o.disabled ? ' id="' + h(id) + '"' : '') + '>' +
-    (chips.length ? chips.join('') : o.none ? '<span class="faint chip-empty">' + h(o.none) + '</span>' : '') +
+    (chips.length ? chips.join('') : o.none ? chipHtml({ label: h(o.none) }) : '') +   /* 没选 = none 说的范围（如「全部」）：画成一枚不能移除的标签，选了具体项就被它们替换 */
     add + '</div>';
 }
 A.selOpen = function (d, el) {
