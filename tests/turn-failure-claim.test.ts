@@ -331,9 +331,23 @@ test('queued retry keeps failure deferred until evicted by roster/disable change
   assert.equal(f.failureDeliveries().length, 1, 'a2a_failure_deliveries stays until retry actually opens');
   assert.equal(f.receipts(head).length, 0, 'gather keeps waiting while retry is queued');
 
-  // Remove Ben from the topic roster while queued: retry is evicted, failure flushes, and gather settles.
-  f.lab.topics.update(f.topic.id, { members: [f.a.id] });
+  // Simulate a turn-opening SQLite rollback when Ben becomes idle: the accepted retry and its deferred
+  // failure must both remain queued (not prematurely evicted or flushed) until either a retry opens or
+  // explicit invalidation occurs.
+  const db = f.lab.host.runtime.get('store').db;
+  db.exec(`
+    CREATE TEMP TRIGGER abort_deferred_retry_open BEFORE INSERT ON a2a_turns
+    BEGIN SELECT RAISE(ABORT, 'simulated rollback while reopening queued retry'); END;
+  `);
   bBusy.finish('NO_REPLY');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(f.lab.a2a.queuedRetries(f.topic.id, 'owner').length, 1, 'queued retry survives aborted turn-opening tx');
+  assert.equal(f.failureDeliveries().length, 1, 'deferred failure stays paired with surviving queued retry');
+  assert.equal(f.receipts(head).length, 0, 'gather does not abort while queued retry survives rollback');
+  db.exec('DROP TRIGGER IF EXISTS temp.abort_deferred_retry_open');
+
+  // Remove Ben from the topic roster while queued: retry is explicitly invalidated, failure flushes, and gather settles.
+  f.lab.topics.update(f.topic.id, { members: [f.a.id] });
 
   const a = await f.next(f.a, 1);
   assert.equal(f.failureDeliveries().length, 0);

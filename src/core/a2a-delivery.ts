@@ -764,13 +764,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (!live) {
       const retry = nextRetry(pair);
       if (retry) {
-        try {
-          deliver(topicId, member, retry);
-        } catch (error) {
-          log('a2a', `queued retry failed to start: topic=${topicId} member=${member.id} reply=${retry.reply.id}`, errorText(error));
-          const evicted = removeQueuedRetries((req) => req.replyId === retry.reply.id && req.turnId === retry.turn.id);
-          if (evicted.size) channelUpdated(topicId);
-        }
+        deliver(topicId, member, retry);
         return;
       }
       if (skipUnread) return;

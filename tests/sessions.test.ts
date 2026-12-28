@@ -654,7 +654,7 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
         await t.a2a.stop(topic, agent.id);
       }
       await until(() => finished.length > count, `${input} to end`);
-      const { turn, message, systemPromptParts, inputParts, followUp, ...reported } = finished[count]!;
+      const { turn, message, systemPromptParts, inputParts, followUp, claimFailure, ...reported } = finished[count]!;
       assert.equal(turn.status, status, input);
       assert.equal(turn.error, error, input);
       assert.equal(turn.failure, failure, input);
@@ -662,6 +662,7 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
       assert.equal(Object.isFrozen(systemPromptParts), true, input);
       assert.equal(Object.isFrozen(inputParts), true, input);
       assert.equal(typeof followUp, 'function', input);
+      assert.equal(typeof claimFailure, 'function', input);
       assert.deepEqual(message?.terminal, status === 'completed' ? undefined : { status, reason: error }, input);
       assert.deepEqual(reported, {}, input);
     }
