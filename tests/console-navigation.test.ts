@@ -16903,14 +16903,38 @@ test('recovery settings page renders all 4 tabs with readable names, current acc
     };
     globalThis.__recRuns = {
       runs: [
-        { id: 'run_1', at: 1000, kind: 'policy_save', memberId: '-', outcome: '2 条策略、2 项授权' },
         { id: 'run_2', at: 2000, kind: 'switch_credential', memberId: 'mem_alhena', topicId: 'top_1', action: 'switch_credential', target: 'acc_2', outcome: '已换凭证并重试' },
+        { id: 'run_1', at: 1000, kind: 'policy_save', memberId: '-', outcome: '2 条策略、2 项授权' },
       ],
+      total: 3,
+      hasMore: true,
+      remaining: 1,
+      nextCursor: '1000:run_1',
     };
+    globalThis.__recDeleted = [];
+    globalThis.__recCleared = 0;
+    toast = () => {};
     hlFetch = (method, path) => {
       if (method === 'GET' && path === '/api/recovery') return Promise.resolve({ outage: false, lastProbeAt: 1000, nextProbeAt: null, items: [] });
       if (method === 'GET' && path === '/api/recovery/policies') return Promise.resolve(globalThis.__recPolicies);
-      if (method === 'GET' && path === '/api/recovery/runs') return Promise.resolve(globalThis.__recRuns);
+      if (method === 'GET' && path.startsWith('/api/recovery/runs')) {
+        if (path.includes('before=')) {
+          return Promise.resolve({
+            runs: [{ id: 'run_0', at: 500, kind: 'dryrun', dryRun: true, memberId: 'mem_bob', outcome: '旧演练' }],
+            total: 3, hasMore: false, remaining: 0,
+          });
+        }
+        return Promise.resolve(globalThis.__recRuns);
+      }
+      if (method === 'DELETE' && path.startsWith('/api/recovery/runs/')) {
+        globalThis.__recDeleted.push(decodeURIComponent(path.slice('/api/recovery/runs/'.length)));
+        return Promise.resolve({ removed: globalThis.__recDeleted.at(-1) });
+      }
+      if (method === 'DELETE' && path === '/api/recovery/runs') {
+        globalThis.__recCleared++;
+        globalThis.__recRuns = { runs: [], total: 0, hasMore: false, remaining: 0 };
+        return Promise.resolve({ cleared: 2 });
+      }
       if (method === 'GET' && path === '/api/keys') return Promise.resolve([
         { id: 'acc_1', name: 'one@example.com', adapter: 'agy', adapterTitle: 'Gemini' },
         { id: 'acc_2', name: 'two@example.com', adapter: 'agy', adapterTitle: 'Gemini' },
@@ -16964,7 +16988,35 @@ test('recovery settings page renders all 4 tabs with readable names, current acc
   assert.equal(afterUpsert[0]?.key, 'run_3');
   assert.equal(afterUpsert[0]?.sub, '建议 handoff → Alhena');
   nav.run("A['plugin:recovery/tab']({ v: 'runs' })");
-  assert.match(nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string, /建议 handoff → Alhena/);
+  const runsHtml = nav.run("pdlViewOf('page.recovery', VM['plugin:recovery/page']())") as string;
+  assert.match(runsHtml, /建议 handoff → Alhena/);
+  assert.match(runsHtml, /vw-scroll/, 'runs list scrolls independently without full-page scroll');
+  assert.match(runsHtml, /清空记录/);
+  assert.match(runsHtml, /加载更多/);
+
+  // Load next page via moreRuns, delete a single run, and clear all runs
+  nav.run("A['plugin:recovery/moreRuns']()");
+  await flushConsolePromises();
+  const afterMore = JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.page())") as string) as {
+    runs: Array<{ id: string }>; runsMore: boolean;
+  };
+  assert.deepEqual(afterMore.runs.map((r) => r.id), ['run_3', 'run_2', 'run_1', 'run_0']);
+  assert.equal(afterMore.runsMore, false);
+
+  nav.run("A['plugin:recovery/deleteRun']({ id: 'run_0' })");
+  await flushConsolePromises();
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__recDeleted)') as string), ['run_0']);
+  assert.deepEqual(
+    (JSON.parse(nav.run("JSON.stringify(PLUG_INDEX.get('recovery').ui.models.page().runs)") as string) as Array<{ id: string }>).map((r) => r.id),
+    ['run_3', 'run_2', 'run_1'],
+  );
+
+  nav.run("A['plugin:recovery/clearRuns']()");
+  assert.equal(nav.run('S.dialog.title'), '清空记录');
+  nav.run('S.dialog.on()');
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__recCleared'), 1);
+  assert.equal(nav.run("PLUG_INDEX.get('recovery').ui.models.page().runs.length"), 0);
 
   // Manual switch dialog shows current account and multi-line opts card (no raw IDs)
   nav.run("A['plugin:recovery/switchFor']({ memberId: 'mem_alhena', keyId: 'acc_2' })");

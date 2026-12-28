@@ -137,7 +137,7 @@
                 {
                   "type": "view",
                   "id": "config.group",
-                  "data": { "scope": "plugin:recovery", "registration": "runtime" }
+                  "data": { "scope": "plugin:recovery", "registration": "runtime", "section": "outage" }
                 }
               ]
             }
@@ -176,6 +176,7 @@
                 {
                   "type": "list",
                   "id": "recovery-policies",
+                  "scroll": true,
                   "from": "$.policies",
                   "empty": "t:opsRecovery.emptyPolicies",
                   "row": {
@@ -239,6 +240,7 @@
                 {
                   "type": "list",
                   "id": "recovery-grants",
+                  "scroll": true,
                   "from": "$.grants",
                   "empty": "t:opsRecovery.emptyGrants",
                   "row": {
@@ -275,6 +277,12 @@
           ]
         },
         {
+          "type": "view",
+          "id": "config.group",
+          "when": "$.runsTab",
+          "data": { "scope": "plugin:recovery", "registration": "runtime", "section": "runs" }
+        },
+        {
           "type": "box",
           "when": "$.runsTab",
           "blocks": [
@@ -288,12 +296,30 @@
               "title": "t:opsRecovery.runsSection",
               "help": "t:opsRecovery.runsHelp",
               "when": "!$.runsLoading",
+              "actions": [
+                {
+                  "type": "button",
+                  "label": "t:opsRecovery.clearRuns",
+                  "icon": "trash",
+                  "danger": true,
+                  "act": "plugin:recovery/clearRuns",
+                  "when": "$.hasRuns"
+                }
+              ],
               "blocks": [
                 {
                   "type": "list",
                   "id": "recovery-runs",
+                  "scroll": true,
                   "from": "$.runs",
                   "empty": "t:opsRecovery.emptyRuns",
+                  "next": {
+                    "key": "recovery-runs-next",
+                    "act": "plugin:recovery/moreRuns",
+                    "when": "$.runsMore",
+                    "busy": "$.runsLoadingMore",
+                    "remaining": "$.runsRemaining"
+                  },
                   "row": {
                     "layout": "two",
                     "key": "@key",
@@ -304,7 +330,15 @@
                     "args": { "address": "@address" },
                     "cols": [
                       { "v": "@kindText", "w": "state", "tone": "@kindTone" },
-                      { "v": "@time", "w": "time" }
+                      { "v": "@time", "w": "auto" }
+                    ],
+                    "acts": [
+                      {
+                        "label": "t:opsRecovery.deleteRun",
+                        "icon": "delete",
+                        "act": "plugin:recovery/deleteRun",
+                        "args": { "id": "@id" }
+                      }
                     ]
                   }
                 }
@@ -436,8 +470,13 @@
       "grantStatusWarn": "待核实隔离",
       "grantStatusMissing": "已删除",
       "runsSection": "执行与演练记录",
-      "runsHelp": "最近 50 条续借策略、演练与手动操作记录；点击带主题的记录可跳转原楼查看。",
+      "runsHelp": "续借策略、演练与手动操作记录（每页 20 条，按保留天数自动清理）；点击带主题的记录可跳转原楼查看。",
       "emptyRuns": "暂无执行或演练记录。",
+      "deleteRun": "删除记录",
+      "runDeleted": "已删除记录",
+      "clearRuns": "清空记录",
+      "clearRunsConfirm": "清空全部执行与演练记录？此操作不可撤销。",
+      "runsCleared": "已清空执行记录",
       "runOwnerSaved": "机主保存了策略",
       "runKindDryRun": "演练",
       "runKindLive": "执行",
@@ -572,8 +611,13 @@
       "grantStatusWarn": "Unverified",
       "grantStatusMissing": "Deleted",
       "runsSection": "Execution & dry-run history",
-      "runsHelp": "Latest 50 relay policy, dry-run, and manual action records; click an entry with a topic to open it.",
+      "runsHelp": "Relay policy, dry-run, and manual action records (20 per page, auto-pruned by retention days); click an entry with a topic to open it.",
       "emptyRuns": "No execution or dry-run records yet.",
+      "deleteRun": "Delete record",
+      "runDeleted": "Record deleted",
+      "clearRuns": "Clear history",
+      "clearRunsConfirm": "Clear all execution and dry-run records? This cannot be undone.",
+      "runsCleared": "Execution history cleared",
       "runOwnerSaved": "Owner saved policies",
       "runKindDryRun": "Dry run",
       "runKindLive": "Live",

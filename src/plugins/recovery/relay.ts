@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import {
   ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
 } from 'hostlet/sdk';
-import type { Caller, Ctx, Home, Member, QuotaWindow } from 'hostlet/sdk';
+import type { Caller, Ctx, ExternalPluginContext, Home, Member, QuotaWindow } from 'hostlet/sdk';
 import { candidates, quotaFull } from './candidates.ts';
 import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
@@ -39,8 +39,11 @@ export type Run = {
   outcome: string;
 };
 
-const MAX_RUNS_STORED = 100;
-const MAX_RUNS_VISIBLE = 50;
+const MAX_RUNS_STORED = 200;
+const DEFAULT_RUNS_LIMIT = 50;
+const DEFAULT_RUN_KEEP_DAYS = 30;
+const DAY_MS = 86_400_000;
+const PURGE_INTERVAL_MS = 6 * 3_600_000;
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const runId = () => `run_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
 
@@ -50,6 +53,7 @@ export interface RelayController {
 
 export function startRelay(
   home: Home,
+  plugin: ExternalPluginContext,
   ctx: Ctx,
   failures: FailuresController,
   outage: OutageController,
@@ -105,18 +109,67 @@ export function startRelay(
 
   const policiesPush = push.collection('recovery.policies', { list: () => [ownerPolicies()] });
   const runsPush = push.collection('recovery.runs', {
-    list: () => runs.slice(-MAX_RUNS_VISIBLE),
+    list: () => [...runs].reverse().slice(0, DEFAULT_RUNS_LIMIT),
     key: (row) => row.id,
   });
 
+  ctx.effect(plugin.config.declare([
+    {
+      key: 'runKeepDays', kind: 'number', section: 'runs',
+      label: { default: '执行记录保留天数', translations: { en: 'Run history retention' } },
+      description: {
+        default: '续借与演练执行记录保留天数。超期记录会自动清理，0 表示不按天清理（仍保留最近 200 条上限）。',
+        translations: { en: 'Days to keep relay and dry-run records. Older records are cleaned automatically; 0 disables age pruning (200-record cap still applies).' },
+      },
+      default: DEFAULT_RUN_KEEP_DAYS, minimum: 0, unit: 'days', integer: true, presets: [0, 7, 14, 30, 60, 90],
+    },
+  ]));
+
+  const keepDays = () => {
+    const raw = plugin?.config.get('runKeepDays');
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RUN_KEEP_DAYS;
+  };
+
+  const purgeExpiredRuns = (now = Date.now()): string[] => {
+    const days = keepDays();
+    if (!(days > 0) || runs.length === 0) return [];
+    const cutoff = now - days * DAY_MS;
+    const removed: string[] = [];
+    for (let i = runs.length - 1; i >= 0; i--) {
+      if (runs[i]!.at < cutoff) {
+        removed.push(runs[i]!.id);
+        runs.splice(i, 1);
+      }
+    }
+    if (removed.length > 0) {
+      if (!home.checkOnly) writeJson(runsFile, runs);
+      if (!stopped && !home.checkOnly) runsPush.remove(removed);
+    }
+    return removed;
+  };
+
+  if (!home.checkOnly) {
+    purgeExpiredRuns();
+    ctx.on('config.changed', ({ scope, key }) => {
+      if (scope === 'plugin:recovery' && (!key || key === 'runKeepDays')) purgeExpiredRuns();
+    });
+    const purgeTimer = setInterval(() => { if (!stopped) purgeExpiredRuns(); }, PURGE_INTERVAL_MS);
+    purgeTimer.unref?.();
+    ctx.effect(() => clearInterval(purgeTimer));
+  }
+
   const record = (input: Omit<Run, 'id'>) => {
     const run: Run = { id: runId(), ...input };
-    const evictedVisible = runs.length >= MAX_RUNS_VISIBLE ? runs[runs.length - MAX_RUNS_VISIBLE]?.id : undefined;
+    const evicted: string[] = purgeExpiredRuns(run.at);
     runs.push(run);
-    while (runs.length > MAX_RUNS_STORED) runs.shift();
+    while (runs.length > MAX_RUNS_STORED) {
+      const oldest = runs.shift();
+      if (oldest) evicted.push(oldest.id);
+    }
     if (!home.checkOnly) writeJson(runsFile, runs);
     if (!stopped && !home.checkOnly) {
-      if (evictedVisible) runsPush.remove([evictedVisible]);
+      if (evicted.length > 0) runsPush.remove(evicted);
       runsPush.upsert([run]);
     }
   };
@@ -431,17 +484,95 @@ export function startRelay(
   }));
 
   ctx.effect(entry.op({
-    name: 'recovery.runs', about: '只读：最近的续借执行与演练记录（脱敏）。',
+    name: 'recovery.runs', about: '只读：分页查看最近的续借执行与演练记录（最新在前，成员视角脱敏）。',
+    input: object({
+      limit: { type: 'integer', minimum: 1, maximum: MAX_RUNS_STORED, description: `每页条数，默认 ${DEFAULT_RUNS_LIMIT}，上限 ${MAX_RUNS_STORED}` },
+      before: { ...text, description: '上一页返回的 nextCursor（从该条之前继续翻页）' },
+    }),
     http: ['GET', `${api}/runs`], agent: true,
-    run(_args: unknown, caller: Caller) {
-      const all = runs.slice(-MAX_RUNS_VISIBLE);
-      if (!caller.member) return { runs: all };
+    run(raw: { limit?: number; before?: string }, caller: Caller) {
+      purgeExpiredRuns();
+      const newestFirst = [...runs].reverse();
+      const visible = !caller.member
+        ? newestFirst
+        : newestFirst
+            .filter((run) => run.topicId && run.topicId === caller.topicId && (!run.replyId || messages.forMember(caller.member!.id).get(run.replyId)))
+            .map(({ id, at, kind, memberId, action, outcome }) => ({ id, at, kind, memberId, action, outcome }));
+      const total = visible.length;
+      const limit = raw.limit ?? DEFAULT_RUNS_LIMIT;
+      let start = 0;
+      if (raw.before) {
+        const sep = raw.before.indexOf(':');
+        const cursorAt = sep > 0 ? Number(raw.before.slice(0, sep)) : NaN;
+        const cursorId = sep > 0 && Number.isFinite(cursorAt) ? raw.before.slice(sep + 1) : raw.before;
+        const idx = visible.findIndex((run) => run.id === cursorId);
+        if (idx >= 0) {
+          start = idx + 1;
+        } else if (Number.isFinite(cursorAt)) {
+          const older = visible.findIndex((run) => run.at < cursorAt);
+          start = older >= 0 ? older : visible.length;
+        } else {
+          start = visible.length;
+        }
+      }
+      const page = visible.slice(start, start + limit);
+      const remaining = Math.max(0, total - (start + page.length));
+      const hasMore = remaining > 0;
+      const last = page[page.length - 1];
+      const nextCursor = hasMore && last ? `${last.at}:${last.id}` : undefined;
+      return { runs: page, total, hasMore, remaining, ...(nextCursor ? { nextCursor } : {}) };
+    },
+  }));
+
+  ctx.effect(entry.op({
+    name: 'recovery.run_remove', about: '删除一条异常恢复执行与演练记录。',
+    input: object({ id: text }, ['id']),
+    http: ['DELETE', `${api}/runs/:id`], agent: 'approve',
+    validate({ id }) {
+      if (!runs.some((run) => run.id === id)) throw new HttpError(404, '找不到这条执行记录');
+    },
+    bind({ id }) {
+      const found = runs.find((run) => run.id === id);
+      return found ? `recovery_run_remove:${id}:${found.at}:${found.kind}` : undefined;
+    },
+    approval({ id }) {
+      const found = runs.find((run) => run.id === id);
       return {
-        runs: all
-          .filter((run) => run.topicId && run.topicId === caller.topicId && (!run.replyId || messages.forMember(caller.member!.id).get(run.replyId)))
-          .map(({ id, at, kind, memberId, action, outcome }) => ({ id, at, kind, memberId, action, outcome })),
+        title: '删除异常恢复执行记录',
+        target: found ? `${found.policyId ?? found.kind}（${id}）` : id,
       };
     },
+    run({ id }) {
+      const idx = runs.findIndex((run) => run.id === id);
+      if (idx < 0) throw new HttpError(404, '找不到这条执行记录');
+      runs.splice(idx, 1);
+      if (!home.checkOnly) writeJson(runsFile, runs);
+      if (!stopped && !home.checkOnly) runsPush.remove([id]);
+      return { removed: id };
+    },
+    text: () => '已删除。',
+  }));
+
+  ctx.effect(entry.op({
+    name: 'recovery.runs_clear', about: '清空全部异常恢复执行与演练记录。',
+    input: object({}),
+    http: ['DELETE', `${api}/runs`], agent: 'approve',
+    approval() {
+      return {
+        title: '清空异常恢复执行记录',
+        target: `${runs.length} 条记录`,
+      };
+    },
+    run() {
+      const cleared = runs.length;
+      if (cleared > 0) {
+        runs.length = 0;
+        if (!home.checkOnly) writeJson(runsFile, runs);
+        if (!stopped && !home.checkOnly) runsPush.replace();
+      }
+      return { cleared };
+    },
+    text: ({ cleared }) => `已清空 ${cleared} 条记录。`,
   }));
 
   // ---- mutations, owner-approved ----

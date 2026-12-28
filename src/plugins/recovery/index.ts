@@ -24,7 +24,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       const outage = startOutage(home, plugin, ctx, options, (memberIds) => {
         for (const memberId of memberIds) relay?.schedule(memberId);
       });
-      relay = startRelay(home, ctx, failures, outage);
+      relay = startRelay(home, plugin, ctx, failures, outage);
 
       if (home.checkOnly) return;
       ctx.use({

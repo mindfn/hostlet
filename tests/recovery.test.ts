@@ -427,7 +427,7 @@ test('the bundled configuration reload replaces endpoints and leaves pending rep
   const t = await testHost(undefined, [controlled(calls)]);
   const read = async () => (await api<{ groups: { fields: { key: string; value: unknown }[] }[] }>(t, 'GET', '/api/config?scope=plugin:recovery')).groups[0]!;
   const save = (updates: Record<string, string>) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates });
-  assert.deepEqual((await read()).fields.map(({ key }) => key), ['autoRetry', 'endpoints', 'probeTimeoutSeconds', 'maxAutoRetries', 'maxWaitMinutes']);
+  assert.deepEqual((await read()).fields.map(({ key }) => key), ['autoRetry', 'endpoints', 'probeTimeoutSeconds', 'maxAutoRetries', 'maxWaitMinutes', 'runKeepDays']);
   assert.equal(existsSync(pendingFile(t)), false);
   await save({ endpoints: JSON.stringify(['http://127.0.0.1:' + port + '/health']), probeTimeoutSeconds: '1' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recovery-test' });

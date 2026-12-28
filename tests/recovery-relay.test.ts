@@ -287,8 +287,8 @@ test('dryRun records suggestions without mutating; free pool and unknown quota d
     if (dry.length >= 2) break;
     await new Promise((r) => setTimeout(r, 50));
   }
-  assert.deepEqual(dry.map((one) => one.action), ['switch_credential', 'handoff']);
-  assert.equal(dry[0]!.target, key.id);
+  assert.deepEqual(dry.map((one) => one.action), ['handoff', 'switch_credential']);
+  assert.equal(dry[1]!.target, key.id);
   assert.notEqual(t.members.get(ann.id)!.key, key.id);
 
   // Free pool (fixture-y) does not match quotaFull == true.
@@ -444,4 +444,71 @@ test('recovery registers page.recovery (settings, configPage), ops.recovery, bun
 
   const { skills } = await entry.invoke('skills.list', {}) as { skills: { name: string }[] };
   assert.ok(skills.map((one) => one.name).includes('recovery'), 'bundled recovery skill is registered');
+});
+
+test('recovery.runs supports cursor pagination, single delete, clear all, and runKeepDays auto-pruning', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+
+  // Seed 5 runs across distinct ages directly into runs.json and reload recovery:
+  // 40d old (expired under default 30d), 10d old, 3d old, 2d old, 1d old.
+  const now = Date.now();
+  const day = 86_400_000;
+  const seeded = [
+    { id: 'run_40d', at: now - 40 * day, kind: 'policy_save', memberId: '-', outcome: 'old 40d' },
+    { id: 'run_10d', at: now - 10 * day, kind: 'policy_save', memberId: '-', outcome: 'mid 10d' },
+    { id: 'run_3d', at: now - 3 * day, kind: 'dryrun', memberId: ann.id, topicId: topic.id, outcome: 'd3' },
+    { id: 'run_2d', at: now - 2 * day, kind: 'dryrun', memberId: ann.id, topicId: topic.id, outcome: 'd2' },
+    { id: 'run_1d', at: now - 1 * day, kind: 'dryrun', memberId: ann.id, topicId: topic.id, outcome: 'd1' },
+  ];
+  const runsPath = join(t.home, 'data', 'recovery', 'runs.json');
+  writeJson(runsPath, seeded);
+  await entry.invoke('host.plugin_reload', { name: 'recovery' });
+
+  // Startup auto-prune under default runKeepDays=30 dropped run_40d, keeping 4 runs newest-first.
+  const page1 = await entry.invoke('recovery.runs', { limit: 2 }) as {
+    runs: { id: string }[]; total: number; hasMore: boolean; remaining: number; nextCursor?: string;
+  };
+  assert.equal(page1.total, 4);
+  assert.deepEqual(page1.runs.map((r) => r.id), ['run_1d', 'run_2d']);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.remaining, 2);
+  assert.ok(page1.nextCursor);
+
+  // Delete boundary item run_2d, then page 2 with the old nextCursor still returns run_3d & run_10d cleanly.
+  await entry.invoke('recovery.run_remove', { id: 'run_2d' });
+  await assert.rejects(() => entry.invoke('recovery.run_remove', { id: 'run_2d' }), /找不到/);
+  const page2 = await entry.invoke('recovery.runs', { limit: 2, before: page1.nextCursor }) as {
+    runs: { id: string }[]; total: number; hasMore: boolean; remaining: number; nextCursor?: string;
+  };
+  assert.equal(page2.total, 3);
+  assert.deepEqual(page2.runs.map((r) => r.id), ['run_3d', 'run_10d']);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.remaining, 0);
+  assert.equal(page2.nextCursor, undefined);
+
+  // Members require approval for run_remove and runs_clear.
+  await assert.rejects(() => entry.invoke('recovery.run_remove', { id: 'run_3d' }, { member: ann, topicId: topic.id }), /批准/);
+  await assert.rejects(() => entry.invoke('recovery.runs_clear', {}, { member: ann, topicId: topic.id }), /批准/);
+
+  // Lowering runKeepDays to 7 via config immediately purges run_10d.
+  const cfgRes = await fetch(`${t.host.url}/api/config`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'plugin:recovery', updates: { runKeepDays: '7' } }),
+  });
+  assert.equal(cfgRes.status, 200);
+  const afterLower = await entry.invoke('recovery.runs', {}) as { runs: { id: string }[]; total: number };
+  assert.deepEqual(afterLower.runs.map((r) => r.id), ['run_1d', 'run_3d']);
+  assert.equal(afterLower.total, 2);
+
+  // Clear all runs and confirm persistence across reload.
+  const cleared = await entry.invoke('recovery.runs_clear', {}) as { cleared: number };
+  assert.equal(cleared.cleared, 2);
+  await entry.invoke('host.plugin_reload', { name: 'recovery' });
+  const afterClear = await entry.invoke('recovery.runs', {}) as { runs: { id: string }[]; total: number };
+  assert.equal(afterClear.total, 0);
+  assert.deepEqual(afterClear.runs, []);
+  void key;
 });

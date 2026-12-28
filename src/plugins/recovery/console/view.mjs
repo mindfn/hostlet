@@ -15,8 +15,15 @@ export default function (ui) {
 
   let policiesDoc = null;
   let policiesError = '';
-  let runsList = [];
+  const RUNS_PAGE_SIZE = 20;
+  let runsHead = [];
+  let runsOlder = [];
+  let runsDeleted = new Set();
   let runsLoaded = false;
+  let runsMore = false;
+  let runsRemaining = 0;
+  let runsNextCursor = '';
+  let runsLoadingMore = false;
 
   let keyList = null;
   let adapterList = null;
@@ -72,15 +79,36 @@ export default function (ui) {
     if (isPageShown()) ui.render('page');
   });
 
+  const mergedRuns = () => {
+    const byId = new Map();
+    for (const row of runsOlder) {
+      if (row?.id && !runsDeleted.has(row.id)) byId.set(row.id, row);
+    }
+    for (const row of runsHead) {
+      if (row?.id && !runsDeleted.has(row.id)) byId.set(row.id, row);
+    }
+    return [...byId.values()].sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+  };
+
   const runsRes = ui.resource('recovery.runs', {
     key: (row) => row.id,
     read() {
-      return ui.request('GET', api('runs')).then((result) => Array.isArray(result?.runs) ? result.runs : []);
+      return ui.request('GET', api('runs?limit=' + RUNS_PAGE_SIZE)).then((result) => {
+        const list = Array.isArray(result?.runs) ? result.runs : [];
+        runsOlder = [];
+        runsDeleted = new Set();
+        runsMore = !!result?.hasMore;
+        runsRemaining = Number(result?.remaining ?? 0);
+        const tail = list[list.length - 1];
+        runsNextCursor = typeof result?.nextCursor === 'string' ? result.nextCursor : (tail?.id ? `${tail.at ?? 0}:${tail.id}` : '');
+        runsLoadingMore = false;
+        return list;
+      });
     },
   });
   runsRes.hold(() => isPageShown());
   runsRes.on((items) => {
-    runsList = Array.isArray(items) ? items : [];
+    runsHead = Array.isArray(items) ? items : [];
     runsLoaded = true;
     if (isPageShown()) ui.render('page');
   });
@@ -659,7 +687,7 @@ export default function (ui) {
           };
         });
 
-        const runs = [...runsList].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).map((r, idx) => {
+        const runs = mergedRuns().map((r, idx) => {
           const isSave = r.kind === 'policy_save' || r.memberId === '-';
           const targetDisplay = r.target
             ? (r.action === 'handoff' ? nameOfMember(r.target) : keyLabel(r.target))
@@ -681,6 +709,7 @@ export default function (ui) {
             : r.kind === 'policy_save' ? 'info' : 'ok';
           const address = r.topicId ? (r.replyId ? `chat-${r.topicId}/${r.replyId}` : `chat-${r.topicId}`) : '';
           return {
+            id: r.id || '',
             key: r.id || `${r.at}-${idx}`,
             title,
             sub: outcomeText,
@@ -710,6 +739,10 @@ export default function (ui) {
           policies,
           grants,
           runs,
+          hasRuns: runs.length > 0,
+          runsMore,
+          runsLoadingMore,
+          runsRemaining,
         };
       },
     },
@@ -807,6 +840,72 @@ export default function (ui) {
       },
       openRun({ address }) {
         if (address) ui.go(address);
+      },
+      async moreRuns() {
+        if (runsLoadingMore || !runsMore) return;
+        const all = mergedRuns();
+        const lastRow = all[all.length - 1];
+        const cursor = runsNextCursor || (lastRow?.id ? `${lastRow.at ?? 0}:${lastRow.id}` : '');
+        if (!cursor) {
+          runsMore = false;
+          runsRemaining = 0;
+          if (isPageShown()) ui.render('page');
+          return;
+        }
+        runsLoadingMore = true;
+        if (isPageShown()) ui.render('page');
+        try {
+          const result = await ui.request('GET', api('runs?limit=' + RUNS_PAGE_SIZE + '&before=' + encodeURIComponent(cursor)));
+          const page = Array.isArray(result?.runs) ? result.runs : [];
+          if (page.length > 0) runsOlder = [...runsOlder, ...page];
+          runsMore = !!result?.hasMore && page.length > 0;
+          runsRemaining = Number(result?.remaining ?? 0);
+          const tail = page[page.length - 1];
+          runsNextCursor = typeof result?.nextCursor === 'string' ? result.nextCursor : (tail?.id ? `${tail.at ?? 0}:${tail.id}` : '');
+        } catch (error) {
+          ui.fail(error);
+        } finally {
+          runsLoadingMore = false;
+          if (isPageShown()) ui.render('page');
+        }
+      },
+      async deleteRun({ id }) {
+        if (!id) return;
+        try {
+          await ui.request('DELETE', api('runs/' + encodeURIComponent(id)));
+          runsDeleted.add(id);
+          runsHead = runsHead.filter((r) => r.id !== id);
+          runsOlder = runsOlder.filter((r) => r.id !== id);
+          ui.toast(t('runDeleted'));
+          if (isPageShown()) ui.render('page');
+        } catch (error) {
+          ui.fail(error);
+        }
+      },
+      clearRuns() {
+        ui.dialog({
+          title: t('clearRuns'),
+          text: t('clearRunsConfirm'),
+          ok: t('clearRuns'),
+          danger: true,
+          on: async () => {
+            try {
+              await ui.request('DELETE', api('runs'));
+              runsHead = [];
+              runsOlder = [];
+              runsDeleted = new Set();
+              runsMore = false;
+              runsRemaining = 0;
+              runsNextCursor = '';
+              ui.toast(t('runsCleared'));
+              if (isPageShown()) ui.render('page');
+              void runsRes.refresh().catch(() => {});
+            } catch (error) {
+              ui.fail(error);
+              throw error;
+            }
+          },
+        });
       },
       switchFor({ memberId, keyId }) {
         if (memberId) void openSwitchDialog(memberId, keyId).catch(ui.fail);
