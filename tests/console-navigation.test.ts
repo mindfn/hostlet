@@ -25837,6 +25837,31 @@ test('regression: drawer resize, move dialog, mention picker @all, session trace
   assert.ok((nav.run('__dashOnOps') as number) > 0, 'ops/dashboard still runs when ops page is shown');
 });
 
+test('overview summary editing waits for the topic overview and allows a loaded empty summary', async () => {
+  const nav = consoleNav(true);
+  const loading = nav.run(`
+    const topic = { id: 'top_sum', title: '摘要', tags: [] };
+    fixtureTopics([topic]);
+    HL.topic = { id: topic.id };
+    fixtureAbout(topic.id, { summary: '', summaryVersion: 'e3b0c44298fc1c14' });
+  `);
+  assert.equal(nav.run('VM.hlOverview().canEditSummary'), false);
+  nav.run('A.hlOverviewEditSummary()');
+  assert.equal(nav.run('VM.hlOverview().editingSummary'), false);
+
+  await loading;
+  assert.equal(nav.run('VM.hlOverview().canEditSummary'), true);
+  nav.run('A.hlOverviewEditSummary()');
+  assert.equal(nav.run('HU.overviewSummaryEdit.text'), '');
+  assert.equal(nav.run('HU.overviewSummaryEdit.expectedVersion'), 'e3b0c44298fc1c14');
+  assert.equal(nav.run('VM.hlOverview().canEditSummary'), false);
+
+  nav.run('A.hlOverviewCancelSummary(); topic.archivedAt = 1;');
+  assert.equal(nav.run('VM.hlOverview().canEditSummary'), false);
+  nav.run('A.hlOverviewEditSummary()');
+  assert.equal(nav.run('HU.overviewSummaryEdit'), null);
+});
+
 test('overview summary edit sends locked expectedVersion and resolves 409 conflicts without losing draft', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/engine/theme.js', 'pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',

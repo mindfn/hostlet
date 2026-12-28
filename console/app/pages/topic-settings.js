@@ -38,7 +38,7 @@ VM.hlOverview = function () {
   return {
     maintainerMd: maintainerMd,
     archived: archived, canEdit: !archived,
-    canEditSummary: !archived && !summaryEdit,
+    canEditSummary: !archived && !!about && !summaryEdit,
     editingSummary: !!summaryEdit,
     summaryDraft: summaryEdit ? summaryEdit.text : summary,
     summarySaving: !!summaryEdit?.saving,
@@ -584,11 +584,11 @@ A.hlOverviewEditSummary = function () {
   const id = HL.topic?.id, topic = id && hlTopic(id);
   if (!id || !topic || topic.archivedAt != null) return;
   const about = hlTopicAbout(id);
-  const summary = about?.summary || '';
+  if (!about) return;
   HU.overviewSummaryEdit = {
     topicId: id,
-    text: summary,
-    expectedVersion: typeof about?.summaryVersion === 'string' ? about.summaryVersion : undefined,
+    text: about.summary,
+    expectedVersion: about.summaryVersion,
     saving: false,
     conflict: null,
   };
