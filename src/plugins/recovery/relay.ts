@@ -9,7 +9,7 @@ import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
 import type { OutageController } from './outage.ts';
 import { bundleDigest, readBundle } from './policy.ts';
-import type { Action, Bundle, Filter, Grant, Policy, Work } from './policy.ts';
+import type { Action, Bundle, Filter, Policy, Work } from './policy.ts';
 
 const api = '/api/recovery';
 const text = { type: 'string' } as const;
@@ -40,7 +40,6 @@ export type Run = {
 };
 
 const MAX_RUNS_STORED = 200;
-const DEFAULT_RUNS_LIMIT = 50;
 const DEFAULT_RUN_KEEP_DAYS = 30;
 const DAY_MS = 86_400_000;
 const PURGE_INTERVAL_MS = 6 * 3_600_000;
@@ -96,20 +95,32 @@ export function startRelay(
 
   const ownerPolicies = () => {
     const current = active();
-    if (current) return { ...current.bundle, approved: true, digest: current.approved.digest };
+    if (current) return { policies: current.bundle.policies, approved: true, digest: current.approved.digest };
     // Preserve an unapproved bundle (e.g. stripped during migration from disabled member-relay) for owner inspection;
     // runtime execution still fails closed until the owner explicitly saves again.
     return {
       policies: stored?.bundle?.policies ?? [],
-      grants: stored?.bundle?.grants ?? [],
       approved: false,
       digest: '-',
     };
   };
 
+  const keepDays = () => {
+    const raw = plugin?.config.get('runKeepDays');
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RUN_KEEP_DAYS;
+  };
+
+  const visibleRuns = (now = Date.now()): Run[] => {
+    const days = keepDays();
+    const cutoff = days > 0 ? now - days * DAY_MS : -Infinity;
+    const list = days > 0 ? runs.filter((run) => run.at >= cutoff) : runs;
+    return [...list].reverse();
+  };
+
   const policiesPush = push.collection('recovery.policies', { list: () => [ownerPolicies()] });
   const runsPush = push.collection('recovery.runs', {
-    list: () => [...runs].reverse().slice(0, DEFAULT_RUNS_LIMIT),
+    list: () => visibleRuns(),
     key: (row) => row.id,
   });
 
@@ -124,12 +135,6 @@ export function startRelay(
       default: DEFAULT_RUN_KEEP_DAYS, minimum: 0, unit: 'days', integer: true, presets: [0, 7, 14, 30, 60, 90],
     },
   ]));
-
-  const keepDays = () => {
-    const raw = plugin?.config.get('runKeepDays');
-    const parsed = typeof raw === 'number' ? raw : Number(raw);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RUN_KEEP_DAYS;
-  };
 
   const purgeExpiredRuns = (now = Date.now()): string[] => {
     const days = keepDays();
@@ -174,10 +179,8 @@ export function startRelay(
     }
   };
 
-  const grantsFor = (memberId: string): Grant[] => (active()?.bundle.grants ?? []).filter((grant) => grant.memberId === memberId);
   const deps = (): CandidateDeps => ({
     entry, members, instances, a2a, messages, memberHealth: { status: failures.status }, models: models(),
-    grants: grantsFor,
   });
 
   const liveTopic = (topicId: string) => {
@@ -334,11 +337,11 @@ export function startRelay(
     return check;
   }
 
-  async function pickCredential(resolved: Resolved, explicitKeyId: string | undefined) {
-    const found = await candidates(deps(), resolved.work, {}, resolved.sourceIds);
+  async function pickCredential(resolved: Resolved, explicitKeyId: string | undefined, allowedKeyIds?: readonly string[]) {
+    const found = await candidates(deps(), resolved.work, {}, resolved.sourceIds, allowedKeyIds);
     const keyId = explicitKeyId ?? found.credentials[0]?.keyId;
-    if (!keyId) throw new ArgsError('没有可换的授权凭证；授权范围不明时只能转交或通知');
-    if (!found.credentials.some((one) => one.keyId === keyId)) throw new ArgsError('这把凭证不在当前授权的候选里');
+    if (!keyId) throw new ArgsError('没有可换的兼容凭证；只能转交或通知');
+    if (!found.credentials.some((one) => one.keyId === keyId)) throw new ArgsError('这把凭证不在当前可用的候选里');
     return { keyId, listed: found.credentials.map((one) => one.keyId) };
   }
   async function pickMember(resolved: Resolved, filter: Filter, explicitTo: string | undefined) {
@@ -349,13 +352,13 @@ export function startRelay(
     return { to, listed: found.members.map((one) => one.memberId) };
   }
 
-  async function switchCredential(resolved: Resolved, input: { keyId?: string; model?: string; retry?: boolean }) {
+  async function switchCredential(resolved: Resolved, input: { keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean }) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
     const check = prepare(resolved, !!resolved.failure);
     const member = members.get(work.memberId);
     if (!member?.adapter || !member.enabled) throw new HttpError(409, '成员不存在或已停用');
-    const { keyId, listed } = await pickCredential(resolved, input.keyId);
+    const { keyId, listed } = await pickCredential(resolved, input.keyId, input.keyIds);
     let model: string | null | undefined = input.model || undefined;
     if (!model) {
       const current = typeof member.options?.model === 'string' ? member.options.model : undefined;
@@ -428,7 +431,7 @@ export function startRelay(
     if (typeof ref !== 'string' || !ref.trim()) return ref;
     return members.get(ref)?.id ?? members.resolve(ref)?.id ?? ref;
   };
-  const normalizePolicyInput = <T extends { policies: Record<string, unknown>[]; grants?: Record<string, unknown>[] }>(raw: T): T => {
+  const normalizePolicyInput = <T extends { policies: Record<string, unknown>[] }>(raw: T): T => {
     const normList = (arr: unknown) => Array.isArray(arr) ? arr.map(canonicalMemberRef) : arr;
     const policies = raw.policies.map((p) => {
       if (!p || typeof p !== 'object' || Array.isArray(p)) return p;
@@ -442,16 +445,12 @@ export function startRelay(
       }) : p.actions;
       return { ...p, guard, actions };
     });
-    const grants = Array.isArray(raw.grants) ? raw.grants.map((g) => {
-      if (!g || typeof g !== 'object' || Array.isArray(g)) return g;
-      return 'memberId' in g ? { ...g, memberId: canonicalMemberRef(g.memberId) } : g;
-    }) : raw.grants;
-    return { ...raw, policies, ...(grants !== undefined ? { grants } : {}) };
+    return { ...raw, policies };
   };
 
   // ---- read-only operations ----
   ctx.effect(entry.op({
-    name: 'recovery.candidates', about: '只读：现算一件工作可换的授权凭证与可接手的成员及排序理由。',
+    name: 'recovery.candidates', about: '只读：现算一件工作可换的兼容凭证与可接手的成员及排序理由。',
     input: object({ ...workFields, ...filterFields }, ['memberId']),
     http: ['POST', `${api}/candidates`], agent: true,
     async run(raw, caller) {
@@ -467,60 +466,33 @@ export function startRelay(
   }));
 
   ctx.effect(entry.op({
-    name: 'recovery.policies', about: '只读：查看自动续借策略与凭证授权摘要。',
+    name: 'recovery.policies', about: '只读：查看自动续借策略摘要。',
     http: ['GET', `${api}/policies`], agent: true,
     run(_args: unknown, caller: Caller) {
       if (!caller.member) return ownerPolicies();
       const current = active();
-      if (!current) return { policies: [], grants: [], approved: false };
+      if (!current) return { policies: [], approved: false };
       return {
         approved: true,
         policies: current.bundle.policies.map((policy) => ({
-          id: policy.id, enabled: policy.enabled, dryRun: policy.dryRun, actions: policy.actions.map((one) => one.kind),
+          id: policy.id, ...(policy.name ? { name: policy.name } : {}), enabled: policy.enabled, dryRun: policy.dryRun,
+          actions: policy.actions.map((one) => one.kind),
         })),
-        grants: current.bundle.grants.map((grant) => ({ memberId: grant.memberId })),
       };
     },
   }));
 
   ctx.effect(entry.op({
-    name: 'recovery.runs', about: '只读：分页查看最近的续借执行与演练记录（最新在前，成员视角脱敏）。',
-    input: object({
-      limit: { type: 'integer', minimum: 1, maximum: MAX_RUNS_STORED, description: `每页条数，默认 ${DEFAULT_RUNS_LIMIT}，上限 ${MAX_RUNS_STORED}` },
-      before: { ...text, description: '上一页返回的 nextCursor（从该条之前继续翻页）' },
-    }),
+    name: 'recovery.runs', about: '只读：查看最近的续借执行与演练记录（最新在前，按保留天数过滤，成员视角脱敏）。',
     http: ['GET', `${api}/runs`], agent: true,
-    run(raw: { limit?: number; before?: string }, caller: Caller) {
-      purgeExpiredRuns();
-      const newestFirst = [...runs].reverse();
-      const visible = !caller.member
-        ? newestFirst
-        : newestFirst
-            .filter((run) => run.topicId && run.topicId === caller.topicId && (!run.replyId || messages.forMember(caller.member!.id).get(run.replyId)))
-            .map(({ id, at, kind, memberId, action, outcome }) => ({ id, at, kind, memberId, action, outcome }));
-      const total = visible.length;
-      const limit = raw.limit ?? DEFAULT_RUNS_LIMIT;
-      let start = 0;
-      if (raw.before) {
-        const sep = raw.before.indexOf(':');
-        const cursorAt = sep > 0 ? Number(raw.before.slice(0, sep)) : NaN;
-        const cursorId = sep > 0 && Number.isFinite(cursorAt) ? raw.before.slice(sep + 1) : raw.before;
-        const idx = visible.findIndex((run) => run.id === cursorId);
-        if (idx >= 0) {
-          start = idx + 1;
-        } else if (Number.isFinite(cursorAt)) {
-          const older = visible.findIndex((run) => run.at < cursorAt);
-          start = older >= 0 ? older : visible.length;
-        } else {
-          start = visible.length;
-        }
-      }
-      const page = visible.slice(start, start + limit);
-      const remaining = Math.max(0, total - (start + page.length));
-      const hasMore = remaining > 0;
-      const last = page[page.length - 1];
-      const nextCursor = hasMore && last ? `${last.at}:${last.id}` : undefined;
-      return { runs: page, total, hasMore, remaining, ...(nextCursor ? { nextCursor } : {}) };
+    run(_args: unknown, caller: Caller) {
+      const all = visibleRuns();
+      if (!caller.member) return { runs: all };
+      return {
+        runs: all
+          .filter((run) => run.topicId && run.topicId === caller.topicId && (!run.replyId || messages.forMember(caller.member!.id).get(run.replyId)))
+          .map(({ id, at, kind, memberId, action, outcome }) => ({ id, at, kind, memberId, action, outcome })),
+      };
     },
   }));
 
@@ -579,10 +551,9 @@ export function startRelay(
   const approvedAsOwner = { agent: 'approve' as const, loosen: 'owner' as const };
 
   ctx.effect(entry.op({
-    name: 'recovery.policy_save', about: '整组替换自动续借策略与凭证授权。任何修改（含启用、关闭演练）都要机主重新批准。',
+    name: 'recovery.policy_save', about: '整组替换自动续借策略。任何修改（含启用、关闭演练）都要机主重新批准。',
     input: object({
       policies: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      grants: { type: 'array', items: { type: 'object', additionalProperties: true } },
       base: text,
     }, ['policies']),
     http: ['POST', `${api}/policies`], ...approvedAsOwner,
@@ -590,43 +561,48 @@ export function startRelay(
       return normalizePolicyInput(raw);
     },
     validate(raw) {
-      readBundle({ policies: raw.policies, grants: raw.grants ?? [] });
+      readBundle({ policies: raw.policies });
     },
     bind(raw) {
-      return sha256((active()?.approved.digest ?? '-') + '|' + bundleDigest(readBundle({ policies: raw.policies, grants: raw.grants ?? [] })));
+      return sha256((active()?.approved.digest ?? '-') + '|' + bundleDigest(readBundle({ policies: raw.policies })));
     },
     approval(raw) {
-      const bundle = readBundle({ policies: raw.policies, grants: raw.grants ?? [] });
+      const bundle = readBundle({ policies: raw.policies });
       const guardText = (policy: Policy) => [
         policy.guard.memberIds ? '成员 ' + policy.guard.memberIds.join('、') : '',
         policy.guard.adapters ? '客户端 ' + policy.guard.adapters.join('、') : '',
         policy.guard.topicIds ? '主题 ' + policy.guard.topicIds.join('、') : '',
         `每条失败最多 ${policy.guard.maxAttemptsPerReply} 次`, `冷却 ${policy.guard.cooldownSeconds} 秒`,
       ].filter(Boolean).join('，');
+      const actionText = (act: Action) => {
+        if (act.kind === 'switch_credential') {
+          const scope = act.keyIds?.length ? `指定凭证 ${act.keyIds.join('、')}` : '全部兼容凭证（含以后新增的兼容凭证）';
+          return `${act.retry ? '换凭证并重试' : '换凭证'}[${scope}]`;
+        }
+        return JSON.stringify(act);
+      };
       return {
         title: '批准异常恢复策略',
-        target: bundle.policies.map((policy) => `${policy.id}${policy.enabled ? '' : '（停用）'}${policy.dryRun ? '（演练）' : ''}`).join('、') || '（空策略组）',
+        target: bundle.policies.map((policy) => `${policy.name ?? policy.id}${policy.enabled ? '' : '（停用）'}${policy.dryRun ? '（演练）' : ''}`).join('、') || '（空策略组）',
         impact: bundle.policies.map((policy) =>
-          `${policy.id}：当 ${describeCondition(policy.when)} → ${policy.actions.map((one) => JSON.stringify(one)).join('，不行就 ')}（${guardText(policy)}）`,
-        ).join('\n')
-          + (bundle.grants.length ? '\n授权凭证（适用于该成员在全部主题的所有工作，不只一个主题）：\n' + bundle.grants.map((grant) =>
-            `- ${grant.memberId} 可用 ${grant.keyId}：${grant.workload}（机主确认服务商许可${grant.isolationVerified ? '，隔离已核实' : '，隔离未核实'}）`).join('\n') : ''),
-        risk: '批准后插件以机主身份自动执行重试、转交和全局更换成员凭证；旧账号会话结束，不会自动切回。授权范围以卡上所列为准。',
+          `${policy.name ?? policy.id}：当 ${describeCondition(policy.when)} → ${policy.actions.map(actionText).join('，不行就 ')}（${guardText(policy)}）`,
+        ).join('\n'),
+        risk: '批准后插件以机主身份自动执行重试、转交和全局更换成员凭证；未限定凭证时换凭证策略默认覆盖该客户端全部兼容且已登录的凭证（含以后新增的兼容凭证），不逐项检查服务商条款或账号隔离；旧账号会话结束，不会自动切回。',
       };
     },
     run(raw) {
       const currentBase = active()?.approved.digest ?? '-';
       if (raw.base !== undefined && raw.base !== currentBase) {
-        throw new HttpError(409, '策略或授权已被其他窗口更新，请刷新后再保存');
+        throw new HttpError(409, '策略已被其他窗口更新，请刷新后再保存');
       }
-      const bundle = readBundle({ policies: raw.policies, grants: raw.grants ?? [] });
+      const bundle = readBundle({ policies: raw.policies });
       const digest = bundleDigest(bundle);
       const next: Stored = { bundle, approved: { by: OWNER_ID, at: Date.now(), digest } };
       if (!home.checkOnly) writeJson(storedFile, next);
       stored = next;
       if (!stopped && !home.checkOnly) policiesPush.replace();
-      record({ at: Date.now(), kind: 'policy_save', memberId: '-', outcome: `${bundle.policies.length} 条策略、${bundle.grants.length} 项授权` });
-      return { saved: bundle.policies.length, grants: bundle.grants.length, digest };
+      record({ at: Date.now(), kind: 'policy_save', memberId: '-', outcome: `${bundle.policies.length} 条策略` });
+      return { saved: bundle.policies.length, digest };
     },
   }));
 
@@ -634,7 +610,7 @@ export function startRelay(
     sha256(JSON.stringify(members.get(raw.memberId as string)) + '|' + target + '|' + (active()?.approved.digest ?? '-'));
 
   ctx.effect(entry.op({
-    name: 'recovery.switch_credential', about: '给成员换一把机主授权的凭证（对该成员全部主题的工作全局生效，旧会话结束，不自动切回），可选原位重试失败。',
+    name: 'recovery.switch_credential', about: '给成员换一把兼容凭证（对该成员全部主题的工作全局生效，旧会话结束，不自动切回），可选原位重试失败。',
     input: object({ ...workFields, keyId: text, model: text, retry: { type: 'boolean' } }, ['memberId']),
     http: ['POST', `${api}/switch-credential`], ...approvedAsOwner,
     normalize(raw, caller) {
@@ -737,13 +713,16 @@ export function startRelay(
       const key = [work.replyId, work.turnId, policy.id, action.kind].join('|');
       if (drySeen.has(key)) return 'done';
       drySeen.add(key);
-      const preview = await candidates(deps(), work, action.kind === 'handoff' ? action as Filter : {}, resolved.sourceIds);
+      const preview = await candidates(
+        deps(), work,
+        action.kind === 'handoff' ? action as Filter : {},
+        resolved.sourceIds,
+        action.kind === 'switch_credential' ? action.keyIds : undefined,
+      );
       const target = action.kind === 'handoff'
         ? preview.members[0]?.memberId
         : action.kind === 'switch_credential'
-          ? (action.keyId
-            ? (preview.credentials.some((one) => one.keyId === action.keyId) ? action.keyId : undefined)
-            : preview.credentials[0]?.keyId)
+          ? preview.credentials[0]?.keyId
           : undefined;
       const effecting = action.kind === 'handoff' || action.kind === 'switch_credential';
       record({
@@ -762,7 +741,7 @@ export function startRelay(
     if (action.kind === 'notify') {
       notices.add({
         key: `recovery-relay:${work.replyId}`, from: { kind: 'system', id: 'recovery' },
-        text: `异常恢复策略 ${policy.id}：没有可用动作，请机主处理 ${members.get(work.memberId)?.name ?? work.memberId} 的失败。`,
+        text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${members.get(work.memberId)?.name ?? work.memberId} 的失败。`,
       });
       record({ at: Date.now(), kind: 'notify', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
       return 'done';
@@ -779,7 +758,7 @@ export function startRelay(
       return result.started.length || result.queued.length ? 'done' : 'next';
     }
     if (action.kind === 'switch_credential') {
-      const result = await switchCredential(resolved, { keyId: action.keyId, model: action.model, retry: action.retry });
+      const result = await switchCredential(resolved, { keyIds: action.keyIds, model: action.model, retry: action.retry });
       record({
         at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
         policyId: policy.id, action: 'switch_credential', target: result.keyId, candidates: result.candidates, outcome: result.outcome,

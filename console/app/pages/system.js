@@ -48,8 +48,11 @@ VM.hlSystem = function () {
     return Object.assign({}, group, { id: id, title: group.title || plugin.title || id, description: group.description || plugin.description || '',
       state: plugin.error || '', open: navArg('p') === id });
   };
-  const pluginGroups = (HLP.config?.groups || []).filter(function (group) { return group.scope.startsWith('plugin:'); })
-    .map(function (group) { return hlRegistrationGroup(group, 'runtime'); }).filter(Boolean);
+  const pluginGroups = (HLP.config?.groups || []).filter(function (group) {
+    if (!group.scope.startsWith('plugin:')) return false;
+    const id = group.scope.slice('plugin:'.length);
+    return !PLUG_INDEX.get(id)?.configAddress;
+  }).map(function (group) { return hlRegistrationGroup(group, 'runtime'); }).filter(Boolean);
   const target = navArg('p');
   if (target) setTimeout(function () {
     if (S.route !== 'system' || navArg('p') !== target) return;

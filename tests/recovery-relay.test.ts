@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -91,14 +92,13 @@ const setup = async (t: T, entry: Entry) => {
 };
 type Piece = { ann: { id: string }; topic: { id: string } };
 
-const bundle = (memberId: string, keyId: string, actions: object[], enabled = true, dryRun = false) => ({
+const bundle = (memberId: string, actions: object[], enabled = true, dryRun = false, name?: string) => ({
   policies: [{
-    id: 'p1', enabled, dryRun,
+    id: 'p1', ...(name ? { name } : {}), enabled, dryRun,
     when: { path: 'issue.quotaFull', equals: true },
     actions,
     guard: { memberIds: [memberId], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
   }],
-  grants: keyId ? [{ memberId, keyId, workload: '该成员在全部主题的所有工作', providerPermitted: true }] : [],
 });
 
 const sendFailing = async (t: T, piece: Piece, watchHealth = true) => {
@@ -118,7 +118,7 @@ test('manual approved switch rotates the key, keeps the model, retries, never re
   const { key, ann, topic } = await setup(t, entry);
   t.members.save({ id: ann.id, options: { model: 'fixture-x' } });
   const turn = await sendFailing(t, { ann, topic });
-  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, [{ kind: 'notify' }], false) });
   const found = await entry.invoke('recovery.candidates', { memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id }) as { credentials: { keyId: string }[] };
   assert.deepEqual(found.credentials.map((one) => one.keyId), [key.id]);
 
@@ -138,16 +138,30 @@ test('owner can check candidates and switch credential globally without topicId;
   const { t, entry } = await boot();
   ctx.after(() => t.close());
   const { key, ann, topic } = await setup(t, entry);
-  await entry.invoke('recovery.policy_save', { ...bundle('@annrelay', key.id, [{ kind: 'notify' }], false) });
-  // @handle in policy_save normalized to canonical member id.
-  const pol = await entry.invoke('recovery.policies', {}) as { approved: boolean; digest: string; grants: { memberId: string }[]; policies: { guard: { memberIds?: string[] } }[] };
+  await entry.invoke('recovery.policy_save', { ...bundle('@annrelay', [{ kind: 'notify' }], false, false, '我的策略') });
+  // @handle in policy_save normalized to canonical member id; optional name kept; no grants field.
+  const pol = await entry.invoke('recovery.policies', {}) as { approved: boolean; digest: string; policies: { name?: string; guard: { memberIds?: string[] } }[] };
   assert.equal(pol.approved, true);
-  assert.deepEqual(pol.grants.map((g) => g.memberId), [ann.id]);
+  assert.equal(pol.policies[0]!.name, '我的策略');
   assert.deepEqual(pol.policies[0]!.guard.memberIds, [ann.id]);
+  assert.equal('grants' in pol, false, 'grants removed from policy bundle');
+
+  // Legacy single-value keyId on switch_credential action is rejected (only keyIds is supported).
+  await assert.rejects(
+    () => Promise.resolve(entry.invoke('recovery.policy_save', {
+      policies: [{
+        id: 'bad-keyid', enabled: false, dryRun: true,
+        when: { path: 'issue.quotaFull', equals: true },
+        actions: [{ kind: 'switch_credential', keyId: key.id }],
+        guard: { memberIds: [ann.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+      }],
+    })),
+    /未知字段 keyId/,
+  );
 
   // Optimistic concurrency: stale base returns 409.
   await assert.rejects(
-    () => Promise.resolve(entry.invoke('recovery.policy_save', { policies: [], grants: [], base: 'wrong-digest' })),
+    () => Promise.resolve(entry.invoke('recovery.policy_save', { policies: [], base: 'wrong-digest' })),
     (err: unknown) => (err as { status?: number }).status === 409,
     'stale base digest rejected with 409',
   );
@@ -176,7 +190,7 @@ test('a switch with retry also retries the member\'s other pending failures from
   const turn = await sendFailing(t, { ann, topic });
   await sendFailing(t, { ann, topic: other });
   assert.equal(t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length, 2);
-  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, [{ kind: 'notify' }], false) });
   const result = await entry.invoke('recovery.switch_credential', {
     memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id, retry: true,
   }) as { outcome: string };
@@ -192,7 +206,7 @@ test('a switch clears a model the new credential cannot confirm instead of keepi
   const { key, ann, topic } = await setup(t, entry);
   t.members.save({ id: ann.id, options: { model: 'incompatible-model', effort: 'high' } });
   const turn = await sendFailing(t, { ann, topic });
-  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, [{ kind: 'notify' }], false) });
   await entry.invoke('recovery.switch_credential', { memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id });
   const after = t.members.get(ann.id)!;
   assert.equal(after.key, key.id);
@@ -205,7 +219,7 @@ test('a member call goes to an approval card and runs only after the owner appro
   ctx.after(() => t.close());
   const { key, ann, topic } = await setup(t, entry);
   const turn = await sendFailing(t, { ann, topic });
-  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, [{ kind: 'notify' }], false) });
 
   const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
@@ -252,10 +266,9 @@ test('automatic policy: switch then handoff fallthrough lands on the only health
     policies: [{
       id: 'p1', enabled: true, dryRun: false,
       when: { path: 'issue.quotaFull', equals: true },
-      actions: [{ kind: 'switch_credential' }, { kind: 'handoff' }],
+      actions: [{ kind: 'switch_credential', keyIds: ['key_unavailable'] }, { kind: 'handoff' }],
       guard: { memberIds: [ann.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
     }],
-    grants: [],
   });
   t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
   await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob settles');
@@ -279,7 +292,7 @@ test('dryRun records suggestions without mutating; free pool and unknown quota d
   const { t, entry } = await boot();
   ctx.after(() => t.close());
   const { key, ann, topic } = await setup(t, entry);
-  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'switch_credential' }, { kind: 'handoff' }], true, true) });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, [{ kind: 'switch_credential' }, { kind: 'handoff' }], true, true) });
   await sendFailing(t, { ann, topic }, false);
   let dry: { kind: string; action?: string; target?: string }[] = [];
   for (let i = 0; i < 40; i++) {
@@ -295,7 +308,7 @@ test('dryRun records suggestions without mutating; free pool and unknown quota d
   failuresLeft = 1;
   const annFree = t.members.save({ name: 'AnnFree', handle: 'annfree', adapter: 'fixture', options: { model: 'fixture-y' } });
   const topic2 = t.topics.create({ title: 'free pool' });
-  await entry.invoke('recovery.policy_save', { ...bundle(annFree.id, key.id, [{ kind: 'handoff' }], true, true) });
+  await entry.invoke('recovery.policy_save', { ...bundle(annFree.id, [{ kind: 'handoff' }], true, true) });
   await sendFailing(t, { ann: annFree, topic: topic2 });
   await new Promise((r) => setTimeout(r, 300));
   const dry2 = (await readRuns(entry)).filter((one) => one.kind === 'dryrun' && one.action === 'handoff');
@@ -307,7 +320,6 @@ test('dryRun records suggestions without mutating; free pool and unknown quota d
   const topic3 = t.topics.create({ title: 'unknown quota' });
   await entry.invoke('recovery.policy_save', {
     policies: [{ id: 'p-unk', enabled: true, dryRun: true, when: { path: 'issue.quotaFull', equals: false }, actions: [{ kind: 'handoff' }], guard: { memberIds: [annUnk.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 } }],
-    grants: [],
   });
   await sendFailing(t, { ann: annUnk, topic: topic3 });
   await new Promise((r) => setTimeout(r, 300));
@@ -369,7 +381,7 @@ test('relay yields per-reply to outage probe/queue and runs once outage releases
   ctx.after(() => t.close());
   const { key, ann, topic } = await setup(t, entry);
   await entry.invoke('recovery.policy_save', {
-    ...bundle(ann.id, key.id, [{ kind: 'switch_credential', retry: true }], true, false),
+    ...bundle(ann.id, [{ kind: 'switch_credential', retry: true }], true, false),
   });
 
   t.a2a.send({ topicId: topic.id, from: owner, content: '!fail quota hit', targets: [ann.id] });
@@ -411,7 +423,7 @@ test('doing plan handoff, private source exclusion, family ordering, and review 
   // Public failure: same family (Bob) ranks first; review excludes author family (Bob) and unknown author fails closed.
   failuresLeft = 1;
   const pubTurn = await sendFailing(t, { ann, topic });
-  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('recovery.policy_save', { ...bundle(ann.id, [{ kind: 'notify' }], false) });
   const args = { memberId: ann.id, topicId: topic.id, replyId: pubTurn.replyId, turnId: pubTurn.id };
   const pub = await entry.invoke('recovery.candidates', args) as { members: { memberId: string }[] };
   assert.equal(pub.members[0]?.memberId, bob.id);
@@ -446,19 +458,28 @@ test('recovery registers page.recovery (settings, configPage), ops.recovery, bun
   assert.ok(skills.map((one) => one.name).includes('recovery'), 'bundled recovery skill is registered');
 });
 
-test('recovery.runs supports cursor pagination, single delete, clear all, and runKeepDays auto-pruning', async (ctx) => {
+test('recovery.runs is read-only with cutoff filtering, supports single delete, clear all, runKeepDays auto-pruning, and keyIds policy restriction', async (ctx) => {
   const { t, entry } = await boot();
   ctx.after(() => t.close());
   const { key, ann, topic } = await setup(t, entry);
+  const key2 = await entry.invoke('keys.save', { name: 'Second key', protocol: 'openai', apiKey: 'fake-secret-2' }) as { id: string };
 
-  // Seed 5 runs across distinct ages directly into runs.json and reload recovery:
-  // 40d old (expired under default 30d), 10d old, 3d old, 2d old, 1d old.
+  // Policy keyIds restricts switch_credential to key2 only (default without keyIds would rank key before key2).
+  failuresLeft = 1;
+  await entry.invoke('recovery.policy_save', {
+    ...bundle(ann.id, [{ kind: 'switch_credential', keyIds: [key2.id], retry: true }], true, false),
+  });
+  t.a2a.send({ topicId: topic.id, from: owner, content: '!fail do the work', targets: [ann.id] });
+  await until(() => t.members.get(ann.id)!.key === key2.id, 'policy switches specifically to key2');
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'retry settles');
+
+  // Seed 4 runs across distinct ages directly into runs.json and reload recovery:
+  // 40d old (expired under default 30d), 10d old, 2d old, 1d old.
   const now = Date.now();
   const day = 86_400_000;
   const seeded = [
     { id: 'run_40d', at: now - 40 * day, kind: 'policy_save', memberId: '-', outcome: 'old 40d' },
     { id: 'run_10d', at: now - 10 * day, kind: 'policy_save', memberId: '-', outcome: 'mid 10d' },
-    { id: 'run_3d', at: now - 3 * day, kind: 'dryrun', memberId: ann.id, topicId: topic.id, outcome: 'd3' },
     { id: 'run_2d', at: now - 2 * day, kind: 'dryrun', memberId: ann.id, topicId: topic.id, outcome: 'd2' },
     { id: 'run_1d', at: now - 1 * day, kind: 'dryrun', memberId: ann.id, topicId: topic.id, outcome: 'd1' },
   ];
@@ -466,49 +487,57 @@ test('recovery.runs supports cursor pagination, single delete, clear all, and ru
   writeJson(runsPath, seeded);
   await entry.invoke('host.plugin_reload', { name: 'recovery' });
 
-  // Startup auto-prune under default runKeepDays=30 dropped run_40d, keeping 4 runs newest-first.
-  const page1 = await entry.invoke('recovery.runs', { limit: 2 }) as {
-    runs: { id: string }[]; total: number; hasMore: boolean; remaining: number; nextCursor?: string;
-  };
-  assert.equal(page1.total, 4);
-  assert.deepEqual(page1.runs.map((r) => r.id), ['run_1d', 'run_2d']);
-  assert.equal(page1.hasMore, true);
-  assert.equal(page1.remaining, 2);
-  assert.ok(page1.nextCursor);
+  // Startup auto-prune under default runKeepDays=30 dropped run_40d; GET /api/recovery/runs is read-only and returns full newest-first list.
+  const mtimeBeforeRead = statSync(runsPath).mtimeMs;
+  const httpRes = await fetch(`${t.host.url}/api/recovery/runs`);
+  assert.equal(httpRes.status, 200);
+  const initial = await httpRes.json() as { runs: { id: string }[]; next?: unknown };
+  assert.equal(initial.next, undefined);
+  assert.deepEqual(initial.runs.map((r) => r.id), ['run_1d', 'run_2d', 'run_10d']);
+  assert.equal(statSync(runsPath).mtimeMs, mtimeBeforeRead, 'GET /api/recovery/runs must not write runs.json');
 
-  // Delete boundary item run_2d, then page 2 with the old nextCursor still returns run_3d & run_10d cleanly.
+  // Single delete works and 404s on missing id.
   await entry.invoke('recovery.run_remove', { id: 'run_2d' });
   await assert.rejects(() => entry.invoke('recovery.run_remove', { id: 'run_2d' }), /找不到/);
-  const page2 = await entry.invoke('recovery.runs', { limit: 2, before: page1.nextCursor }) as {
-    runs: { id: string }[]; total: number; hasMore: boolean; remaining: number; nextCursor?: string;
-  };
-  assert.equal(page2.total, 3);
-  assert.deepEqual(page2.runs.map((r) => r.id), ['run_3d', 'run_10d']);
-  assert.equal(page2.hasMore, false);
-  assert.equal(page2.remaining, 0);
-  assert.equal(page2.nextCursor, undefined);
+  assert.deepEqual((await readRuns(entry)).map((r) => r.id), ['run_1d', 'run_10d']);
 
   // Members require approval for run_remove and runs_clear.
-  await assert.rejects(() => entry.invoke('recovery.run_remove', { id: 'run_3d' }, { member: ann, topicId: topic.id }), /批准/);
+  await assert.rejects(() => entry.invoke('recovery.run_remove', { id: 'run_1d' }, { member: ann, topicId: topic.id }), /批准/);
   await assert.rejects(() => entry.invoke('recovery.runs_clear', {}, { member: ann, topicId: topic.id }), /批准/);
 
-  // Lowering runKeepDays to 7 via config immediately purges run_10d.
+  // Lowering runKeepDays to 7 via config immediately purges run_10d on disk and in memory.
   const cfgRes = await fetch(`${t.host.url}/api/config`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ scope: 'plugin:recovery', updates: { runKeepDays: '7' } }),
   });
   assert.equal(cfgRes.status, 200);
-  const afterLower = await entry.invoke('recovery.runs', {}) as { runs: { id: string }[]; total: number };
-  assert.deepEqual(afterLower.runs.map((r) => r.id), ['run_1d', 'run_3d']);
-  assert.equal(afterLower.total, 2);
+  assert.deepEqual((await readRuns(entry)).map((r) => r.id), ['run_1d']);
+  assert.deepEqual(readJson<{ id: string }[]>(runsPath, []).map((r) => r.id), ['run_1d']);
 
   // Clear all runs and confirm persistence across reload.
   const cleared = await entry.invoke('recovery.runs_clear', {}) as { cleared: number };
-  assert.equal(cleared.cleared, 2);
+  assert.equal(cleared.cleared, 1);
   await entry.invoke('host.plugin_reload', { name: 'recovery' });
-  const afterClear = await entry.invoke('recovery.runs', {}) as { runs: { id: string }[]; total: number };
-  assert.equal(afterClear.total, 0);
-  assert.deepEqual(afterClear.runs, []);
-  void key;
+  assert.deepEqual(await readRuns(entry), []);
+
+  // Legacy approved policies.json containing `grants` remains approved on reload until re-saved cleanly.
+  const legacyBundle = {
+    policies: [{
+      id: 'legacy-agy', enabled: true, dryRun: false,
+      when: { path: 'issue.quotaFull', equals: true },
+      actions: [{ kind: 'switch_credential', retry: true }],
+      guard: { memberIds: [ann.id], maxAttemptsPerReply: 1, cooldownSeconds: 60 },
+    }],
+    grants: [{ memberId: ann.id, keyId: key.id, workload: 'all', providerPermitted: true }],
+  };
+  const { bundleDigest } = await import('../src/plugins/recovery/policy.ts');
+  writeJson(join(t.home, 'data', 'recovery', 'policies.json'), {
+    bundle: legacyBundle,
+    approved: { by: 'owner', at: Date.now(), digest: bundleDigest(legacyBundle) },
+  });
+  await entry.invoke('host.plugin_reload', { name: 'recovery' });
+  const reloadedPol = await entry.invoke('recovery.policies', {}) as { approved: boolean; policies: { id: string }[] };
+  assert.equal(reloadedPol.approved, true, 'existing approved policies.json with legacy grants stays approved');
+  assert.deepEqual(reloadedPol.policies.map((p) => p.id), ['legacy-agy']);
 });

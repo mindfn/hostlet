@@ -3,7 +3,7 @@ foundation: true
 console: console/
 name: 异常恢复
 description:
-  default: 成员回合失败通知与处置、断网探测自动恢复，以及机主批准后的自动续借策略与凭证授权。
+  default: 成员回合失败通知与处置、断网探测自动恢复，以及机主批准后的自动续借策略。
   translations:
-    zh: 成员回合失败通知与处置、断网探测自动恢复，以及机主批准后的自动续借策略与凭证授权。
-    en: Member failure notices and recovery actions, connectivity outage auto-retry, and owner-approved automatic relay policies and credential grants.
+    zh: 成员回合失败通知与处置、断网探测自动恢复，以及机主批准后的自动续借策略。
+    en: Member failure notices and recovery actions, connectivity outage auto-retry, and owner-approved automatic relay policies.

@@ -1,11 +1,11 @@
-// Browser half of unified Recovery (`ops.recovery` compact card + `page.recovery` settings page).
+// Browser half of unified Recovery (`ops.recovery` compact card + `page.recovery` 3-tab settings page).
 // Subscribes to `recovery`, `recovery.policies`, and `recovery.runs` push collections via `ui.resource`,
 // and reuses shared `keys` and `adapters` resources for human-readable labels without exposing secrets.
 export default function (ui) {
   const t = ui.t;
   const api = (path) => '/api/recovery' + (path ? '/' + path : '');
 
-  let tab = 'outage';
+  let tab = 'policies';
   let opsShown = false;
   let pageShown = false;
 
@@ -15,22 +15,14 @@ export default function (ui) {
 
   let policiesDoc = null;
   let policiesError = '';
-  const RUNS_PAGE_SIZE = 20;
-  let runsHead = [];
-  let runsOlder = [];
-  let runsDeleted = new Set();
+  let runsList = [];
   let runsLoaded = false;
-  let runsMore = false;
-  let runsRemaining = 0;
-  let runsNextCursor = '';
-  let runsLoadingMore = false;
 
   let keyList = null;
   let adapterList = null;
-  const keyStatuses = new Map();
 
   const isPageShown = () => !!ui.shown('recovery');
-  const outageActive = () => opsShown || (isPageShown() && tab === 'outage');
+  const outageActive = () => opsShown || (isPageShown() && tab === 'network');
 
   const recovery = ui.resource('recovery', {
     key: () => 'status',
@@ -79,36 +71,15 @@ export default function (ui) {
     if (isPageShown()) ui.render('page');
   });
 
-  const mergedRuns = () => {
-    const byId = new Map();
-    for (const row of runsOlder) {
-      if (row?.id && !runsDeleted.has(row.id)) byId.set(row.id, row);
-    }
-    for (const row of runsHead) {
-      if (row?.id && !runsDeleted.has(row.id)) byId.set(row.id, row);
-    }
-    return [...byId.values()].sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
-  };
-
   const runsRes = ui.resource('recovery.runs', {
     key: (row) => row.id,
     read() {
-      return ui.request('GET', api('runs?limit=' + RUNS_PAGE_SIZE)).then((result) => {
-        const list = Array.isArray(result?.runs) ? result.runs : [];
-        runsOlder = [];
-        runsDeleted = new Set();
-        runsMore = !!result?.hasMore;
-        runsRemaining = Number(result?.remaining ?? 0);
-        const tail = list[list.length - 1];
-        runsNextCursor = typeof result?.nextCursor === 'string' ? result.nextCursor : (tail?.id ? `${tail.at ?? 0}:${tail.id}` : '');
-        runsLoadingMore = false;
-        return list;
-      });
+      return ui.request('GET', api('runs')).then((result) => Array.isArray(result?.runs) ? result.runs : []);
     },
   });
   runsRes.hold(() => isPageShown());
   runsRes.on((items) => {
-    runsHead = Array.isArray(items) ? items : [];
+    runsList = Array.isArray(items) ? items : [];
     runsLoaded = true;
     if (isPageShown()) ui.render('page');
   });
@@ -163,22 +134,11 @@ export default function (ui) {
     const isAccount = 'adapter' in row && !!row.adapter;
     const kindLabel = isAccount
       ? t('managedAccount', row.adapterTitle || nameOfAdapter(row.adapter))
-      : row.protocol ? t('apiKeyProtocol', row.protocol) : t('grantBadgeApiKey');
-    const st = keyStatuses.get(keyId);
-    const loginText = isAccount && typeof st?.loggedIn === 'boolean'
-      ? (st.loggedIn ? t('loggedIn') : t('loggedOut'))
-      : '';
-    return { row, isAccount, name: row.name || keyId, kindLabel, loginText };
+      : row.protocol ? t('apiKeyProtocol', row.protocol) : t('apiKeyGeneric');
+    return { row, isAccount, name: row.name || keyId, kindLabel };
   };
 
   const keyLabel = (keyId) => keyInfo(keyId)?.name || keyId;
-
-  const currentAccountDisplay = (member) => {
-    if (!member?.key) return t('defaultLogin');
-    const info = keyInfo(member.key);
-    if (!info) return member.key;
-    return [info.name, info.kindLabel].filter(Boolean).join('（') + (info.kindLabel ? '）' : '');
-  };
 
   const topicTitleOf = (topicId) => {
     if (!topicId) return '';
@@ -228,32 +188,17 @@ export default function (ui) {
     return parts.length ? parts.join(' · ') : t('summaryScopeAll');
   };
 
-  const isUsableGrant = (grant, keys) => {
-    if (keys.size === 0) return true;
-    const info = keyInfo(grant.keyId);
-    if (!info) return false;
-    if (info.isAccount && !grant.isolationVerified) return false;
-    return true;
+  const describeCredentialScope = (actions = []) => {
+    const sw = actions.find((a) => a?.kind === 'switch_credential');
+    if (!sw) return '';
+    if (!sw.keyIds?.length) return t('summaryKeysAll');
+    return t('summaryKeysPicked', sw.keyIds.map(keyLabel).join('、'));
   };
 
-  const policyHasUsableGrant = (policy, grants, keys) => {
-    const switchActions = (policy.actions ?? []).filter((a) => a?.kind === 'switch_credential');
-    if (!switchActions.length) return true;
-    const guard = policy.guard ?? {};
-    const scopedMembers = ui.members().filter((m) => {
-      if (m.kind !== 'agent' || !m.adapter) return false;
-      if (guard.memberIds?.length && !guard.memberIds.includes(m.id)) return false;
-      if (guard.adapters?.length && !guard.adapters.includes(m.adapter)) return false;
-      return true;
-    });
-    const scopedIds = scopedMembers.length
-      ? new Set(scopedMembers.map((m) => m.id))
-      : guard.memberIds?.length ? new Set(guard.memberIds) : null;
-    return grants.some((g) => {
-      if (scopedIds && !scopedIds.has(g.memberId)) return false;
-      if (!isUsableGrant(g, keys)) return false;
-      return switchActions.some((act) => !act.keyId || act.keyId === g.keyId);
-    });
+  const policyDisplayName = (policy) => {
+    if (policy?.name) return policy.name;
+    const actionsText = (policy?.actions ?? []).map(describeAction).join(' → ');
+    return `${describeScope(policy?.guard)} · ${describeWhen(policy?.when)} → ${actionsText}`;
   };
 
   const post = async (path, body, okText) => {
@@ -274,63 +219,47 @@ export default function (ui) {
     return fresh;
   };
 
-  const saveBundle = async (policies, grants) => {
+  const saveBundle = async (policies) => {
     const cur = await currentBundle();
     const base = typeof cur?.digest === 'string' ? cur.digest : '-';
-    const res = await post('policies', { policies, grants, base }, t('saved'));
+    const res = await post('policies', { policies, base }, t('saved'));
     if (res && typeof res.digest === 'string') {
-      policiesDoc = { policies, grants, approved: true, digest: res.digest };
+      policiesDoc = { policies, approved: true, digest: res.digest };
       if (isPageShown()) ui.render('page');
     }
     return res;
   };
 
-  // Manual global credential switch dialog (from Credential Grants tab).
-  const openSwitchDialog = async (memberId, preferredKeyId) => {
-    ensureKeys();
-    ensureAdapters();
-    if (keyList && !keyList.ready()) await keyList.load().catch(() => {});
-    const member = ui.member(memberId);
-    let found;
-    try {
-      found = await ui.request('POST', api('candidates'), { memberId });
-    } catch (error) {
-      ui.fail(error);
-      return;
+  const newPolicyId = (existing) => {
+    const taken = new Set((existing ?? []).map((p) => p.id));
+    for (let i = 0; i < 16; i++) {
+      const candidate = `pol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      if (!taken.has(candidate)) return candidate;
     }
-    const items = (found.credentials ?? []).map((one) => {
-      const info = keyInfo(one.keyId);
-      const display = info?.name || one.keyId;
-      const sub = [info?.kindLabel, info?.loginText, one.reason, info ? '' : one.keyId].filter(Boolean).join(' · ');
-      return { v: one.keyId, title: t('switchTo', display), sub };
-    });
-    const title = t('switchTitle', nameOfMember(memberId));
-    if (!items.length) {
-      ui.dialog({ title, text: t('emptyCandidates') });
-      return;
+    return `pol_${Date.now().toString(36)}`;
+  };
+
+  const allKeyOptions = () => {
+    const opts = [];
+    for (const [id] of keysMap()) {
+      const info = keyInfo(id);
+      const label = [info?.name || id, info?.kindLabel].filter(Boolean).join(' · ');
+      opts.push({ v: id, label });
     }
-    const curPick = preferredKeyId && items.some((one) => one.v === preferredKeyId) ? preferredKeyId : items[0].v;
-    const pickField = { id: 'recovery-switch-pick', opts: { items, cur: curPick } };
-    ui.dialog({
-      title,
-      ok: t('confirm'),
-      text: t('switchWarn', currentAccountDisplay(member)),
-      fields: [pickField],
-      on: () => {
-        const keyId = pickField.opts.cur;
-        if (!keyId) return;
-        return post('switch-credential', { memberId, keyId });
-      },
-    });
+    return opts;
   };
 
   const openPolicyDialog = async (existing) => {
     const cur = await currentBundle();
+    ensureKeys();
     ensureAdapters();
+    if (keyList && !keyList.ready()) await keyList.load().catch(() => {});
+    if (adapterList && !adapterList.ready()) await adapterList.load().catch(() => {});
     const isEdit = !!existing;
     const adapterOpts = [...adaptersMap().values()].map((a) => ({ v: a.name, label: a.title || a.name }));
     const agentIds = ui.members().filter((m) => m.kind === 'agent').map((m) => m.id);
     const topicOpts = (ui.topicCatalog?.() ?? []).filter((tp) => tp.archivedAt == null && tp.deletedAt == null).map((tp) => ({ v: tp.id, label: tp.title || tp.id }));
+    const keyOpts = allKeyOptions();
 
     const existingPrimary = existing?.actions?.[0];
     const initialPrimary = existingPrimary?.kind === 'switch_credential'
@@ -343,7 +272,7 @@ export default function (ui) {
       ? 'quotaFull'
       : isAnyFailureWhen(existing.when) ? 'anyFailure' : 'custom';
 
-    const idField = { id: 'rec-p-id', label: t('policyId'), value: existing?.id ?? '', help: t('policyIdHelp'), mono: true, req: true, disabled: isEdit };
+    const nameField = { id: 'rec-p-name', label: t('policyName'), value: existing?.name ?? '', help: t('policyNameHelp') };
     const adaptersField = {
       id: 'rec-p-adapters', label: t('scopeAdapters'),
       options: adapterOpts, value: [...(existing?.guard?.adapters ?? [])],
@@ -385,6 +314,17 @@ export default function (ui) {
         ['handoff', t('actHandoff')],
         ['notify', t('actNotify')],
       ],
+      change: 'plugin:recovery/dlgActionChanged',
+    };
+    const isSwitchAction = (pick) => pick === 'switch_retry' || pick === 'switch';
+    const keysField = {
+      id: 'rec-p-keys', label: t('policyKeys'), help: t('policyKeysHelp'),
+      options: keyOpts, value: [...(existingPrimary?.kind === 'switch_credential' ? (existingPrimary.keyIds ?? []) : [])],
+      disabled: !isSwitchAction(initialPrimary),
+      control: {
+        type: 'select', multi: true, id: 'rec-p-keys', from: '$.options', value: '$.value',
+        none: t('policyKeysNone'), act: 'plugin:recovery/dlgToggleKey', label: t('policyKeys'),
+      },
     };
     const fallbackField = { id: 'rec-p-fallback', label: t('fallbackNotify'), type: 'switch', value: initialFallback };
     const maxField = { id: 'rec-p-max', label: t('maxAttempts'), type: 'number', min: 1, value: String(existing?.guard?.maxAttemptsPerReply ?? 1) };
@@ -396,11 +336,10 @@ export default function (ui) {
       title: isEdit ? t('editPolicy') : t('addPolicy'),
       wide: true,
       ok: t('save'),
-      fields: [idField, adaptersField, membersField, topicsField, condField, actionField, fallbackField, maxField, cooldownField, dryRunField, enabledField],
+      fields: [nameField, adaptersField, membersField, topicsField, condField, actionField, keysField, fallbackField, maxField, cooldownField, dryRunField, enabledField],
       on: () => {
-        const id = isEdit ? existing.id : ui.val('rec-p-id');
-        if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(id)) throw new Error(t('policyIdInvalid'));
-        if (!isEdit && (cur.policies ?? []).some((p) => p.id === id)) throw new Error(t('policyIdDup'));
+        const id = isEdit ? existing.id : newPolicyId(cur.policies);
+        const name = (ui.val('rec-p-name') || '').trim();
         const adapters = adaptersField.value.filter(Boolean);
         const memberIds = membersField.value.filter(Boolean);
         const topicIds = topicsField.value.filter(Boolean);
@@ -415,9 +354,9 @@ export default function (ui) {
             : existing.when;
 
         const actionPick = ui.val('rec-p-action') || initialPrimary;
-        const preserveSwitch = existingPrimary?.kind === 'switch_credential'
-          ? { ...(existingPrimary.keyId ? { keyId: existingPrimary.keyId } : {}), ...(existingPrimary.model ? { model: existingPrimary.model } : {}) }
-          : {};
+        const keyIds = keysField.value.filter(Boolean);
+        const preserveSwitchModel = existingPrimary?.kind === 'switch_credential' && existingPrimary.model
+          ? { model: existingPrimary.model } : {};
         const preserveHandoff = existingPrimary?.kind === 'handoff'
           ? {
               ...(existingPrimary.sameAdapter ? { sameAdapter: true } : {}),
@@ -426,8 +365,8 @@ export default function (ui) {
             }
           : {};
         const actions = [];
-        if (actionPick === 'switch_retry') actions.push({ kind: 'switch_credential', ...preserveSwitch, retry: true });
-        else if (actionPick === 'switch') actions.push({ kind: 'switch_credential', ...preserveSwitch });
+        if (actionPick === 'switch_retry') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}), retry: true });
+        else if (actionPick === 'switch') actions.push({ kind: 'switch_credential', ...preserveSwitchModel, ...(keyIds.length ? { keyIds } : {}) });
         else if (actionPick === 'handoff') actions.push({ kind: 'handoff', ...preserveHandoff });
         else actions.push({ kind: 'notify' });
         if (isEdit && actionPick === initialPrimary && existing.actions.length > 1) {
@@ -441,6 +380,7 @@ export default function (ui) {
         const cooldownSeconds = Math.max(1, Math.floor(Number(ui.val('rec-p-cooldown')) || 60));
         const nextPolicy = {
           id,
+          ...(name ? { name } : {}),
           enabled,
           dryRun: !!dryRunField.value,
           when,
@@ -456,90 +396,7 @@ export default function (ui) {
         const nextPolicies = isEdit
           ? (cur.policies ?? []).map((p) => p.id === existing.id ? nextPolicy : p)
           : [...(cur.policies ?? []), nextPolicy];
-        return saveBundle(nextPolicies, cur.grants ?? []);
-      },
-    });
-  };
-
-  const compatibleKeyOptions = (memberId, existingGrants) => {
-    const member = ui.member(memberId);
-    if (!member?.adapter) return [];
-    const adapter = adaptersMap().get(member.adapter);
-    const protocols = new Set(adapter?.protocols ?? adapter?.capabilities?.keys?.protocols ?? []);
-    const existing = new Set((existingGrants ?? []).filter((g) => g.memberId === memberId).map((g) => g.keyId));
-    const opts = [];
-    for (const [id, row] of keysMap()) {
-      if (existing.has(id)) continue;
-      const isAccount = 'adapter' in row && !!row.adapter;
-      if (isAccount) {
-        if (row.adapter !== member.adapter) continue;
-      } else {
-        if (!row.protocol || (protocols.size > 0 && !protocols.has(row.protocol))) continue;
-      }
-      const info = keyInfo(id);
-      const label = [info?.name || id, info?.kindLabel, info?.loginText].filter(Boolean).join(' · ');
-      opts.push([id, label]);
-    }
-    return opts;
-  };
-
-  const openGrantDialog = async () => {
-    const cur = await currentBundle();
-    ensureKeys();
-    ensureAdapters();
-    if (keyList && !keyList.ready()) await keyList.load().catch(() => {});
-    if (adapterList && !adapterList.ready()) await adapterList.load().catch(() => {});
-
-    const agents = ui.members().filter((m) => m.kind === 'agent' && m.adapter);
-    if (!agents.length) {
-      ui.dialog({ title: t('addGrant'), text: t('emptyMembers') });
-      return;
-    }
-    const firstMember = agents[0];
-    const initialKeys = compatibleKeyOptions(firstMember.id, cur.grants);
-
-    const memberField = {
-      id: 'rec-g-member', label: t('grantMember'), value: firstMember.id,
-      options: agents.map((m) => [m.id, `${m.name}（${nameOfAdapter(m.adapter)}）`]),
-      change: 'plugin:recovery/dlgGrantMemberChanged',
-    };
-    const keyField = {
-      id: 'rec-g-key', label: t('grantKey'), value: initialKeys[0]?.[0] ?? '',
-      options: initialKeys.length ? initialKeys : [['', t('grantKeyNone')]],
-      change: 'plugin:recovery/dlgGrantKeyChanged',
-    };
-    const workloadField = {
-      id: 'rec-g-workload', label: t('grantWorkload'), req: true,
-      value: t('grantWorkloadDefault', firstMember.name),
-    };
-    const providerField = { id: 'rec-g-provider', label: t('grantProviderPermitted'), type: 'switch', value: false };
-    const firstInfo = initialKeys[0] ? keyInfo(initialKeys[0][0]) : null;
-    const isolationField = {
-      id: 'rec-g-iso', label: t('grantIsolationVerified'), type: 'switch',
-      value: false, disabled: !firstInfo?.isAccount,
-    };
-
-    ui.dialog({
-      title: t('addGrant'),
-      wide: true,
-      ok: t('save'),
-      fields: [memberField, keyField, workloadField, providerField, isolationField],
-      on: () => {
-        const memberId = ui.val('rec-g-member');
-        const keyId = ui.val('rec-g-key');
-        const workload = ui.val('rec-g-workload');
-        if (!keyId) throw new Error(t('grantKeyNone'));
-        if (!workload) throw new Error(t('grantWorkload'));
-        if (!providerField.value) throw new Error(t('grantProviderRequired'));
-        const info = keyInfo(keyId);
-        const grant = {
-          memberId,
-          keyId,
-          workload,
-          providerPermitted: true,
-          ...(info?.isAccount && isolationField.value ? { isolationVerified: true } : {}),
-        };
-        return saveBundle(cur.policies ?? [], [...(cur.grants ?? []), grant]);
+        return saveBundle(nextPolicies);
       },
     });
   };
@@ -597,19 +454,6 @@ export default function (ui) {
         void runsRes.load().catch(() => {});
       }
     },
-    events: {
-      'keys.status': function (change) {
-        if (change?.op === 'replace' && Array.isArray(change.items)) {
-          keyStatuses.clear();
-          for (const item of change.items) if (item?.id) keyStatuses.set(item.id, item);
-        } else if (change?.op === 'upsert' && Array.isArray(change.items)) {
-          for (const item of change.items) if (item?.id) keyStatuses.set(item.id, item);
-        } else if (change?.op === 'remove' && Array.isArray(change.ids)) {
-          for (const id of change.ids) keyStatuses.delete(id);
-        }
-        if (isPageShown()) ui.render('page');
-      },
-    },
     models: {
       status() {
         const vm = outageViewModel();
@@ -619,28 +463,27 @@ export default function (ui) {
       page() {
         ensureKeys();
         ensureAdapters();
-        if (tab === 'outage' && !recovery.ready()) void recovery.load().catch(() => {});
+        if (tab === 'network' && !recovery.ready()) void recovery.load().catch(() => {});
         if (!policiesRes.ready()) void policiesRes.load().catch(() => {});
         if (!runsRes.ready()) void runsRes.load().catch(() => {});
         const ovm = outageViewModel();
         const policiesLoading = !policiesDoc && !policiesError;
         const runsLoading = !runsLoaded;
         const policiesRaw = policiesDoc?.policies ?? [];
-        const grantsRaw = policiesDoc?.grants ?? [];
         const unapproved = !policiesLoading && policiesDoc?.approved === false;
-        const keys = keysMap();
+        const policyById = new Map(policiesRaw.map((p) => [p.id, p]));
 
         const policies = policiesRaw.map((p, index) => {
           const statusText = !p.enabled ? t('statusDisabled') : p.dryRun ? t('statusDryRun') : t('statusLive');
           const statusTone = !p.enabled ? '' : p.dryRun ? 'warn' : 'ok';
           const actionsText = (p.actions ?? []).map(describeAction).join(' → ');
-          const usable = policyHasUsableGrant(p, grantsRaw, keys);
+          const summary = `${describeScope(p.guard)} · ${describeWhen(p.when)} → ${actionsText}`;
+          const credScope = describeCredentialScope(p.actions);
           return {
             id: p.id,
-            title: `#${index + 1} · ${p.id}`,
-            sub: `${describeScope(p.guard)} · ${describeWhen(p.when)} → ${actionsText}`,
+            title: `#${index + 1} · ${p.name || summary}`,
+            sub: p.name ? [summary, credScope].filter(Boolean).join(' · ') : credScope,
             meta: t('summaryGuard', p.guard?.maxAttemptsPerReply ?? 2, formatCooldown(p.guard?.cooldownSeconds ?? 60)),
-            grantWarn: !usable ? t('noUsableGrant') : '',
             tone: p.enabled ? '' : 'past',
             enabled: !!p.enabled,
             statusText,
@@ -652,49 +495,15 @@ export default function (ui) {
           };
         });
 
-        const grants = grantsRaw.map((g) => {
-          const member = ui.member(g.memberId);
-          const info = keyInfo(g.keyId);
-          const missing = keys.size > 0 && !info;
-          const inUse = member?.key === g.keyId;
-          const badge = missing ? t('grantBadgeMissing')
-            : info?.isAccount ? (g.isolationVerified ? t('grantBadgeVerified') : t('grantBadgeUnverified'))
-            : '';
-          const statusText = missing ? t('grantStatusMissing')
-            : inUse ? t('grantStatusInUse')
-            : info?.isAccount && !g.isolationVerified ? t('grantStatusWarn')
-            : t('grantStatusOk');
-          const statusTone = missing ? 'danger'
-            : inUse ? 'info'
-            : (info?.isAccount && !g.isolationVerified ? 'warn' : 'ok');
-          const canSwitch = !inUse && !missing && (!info?.isAccount || !!g.isolationVerified) && member?.enabled !== false;
-          const curName = member?.key ? keyLabel(member.key) : t('defaultLogin');
-          return {
-            key: g.memberId + '|' + g.keyId,
-            memberId: g.memberId,
-            keyId: g.keyId,
-            title: `${nameOfMember(g.memberId)} → ${info?.name || g.keyId}`,
-            sub: [
-              t('currentKey', curName),
-              info?.kindLabel,
-              info?.loginText,
-              badge,
-            ].filter(Boolean).join(' · '),
-            meta: g.workload,
-            statusText,
-            statusTone,
-            canSwitch,
-          };
-        });
-
-        const runs = mergedRuns().map((r, idx) => {
+        const runs = [...runsList].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).map((r, idx) => {
           const isSave = r.kind === 'policy_save' || r.memberId === '-';
           const targetDisplay = r.target
             ? (r.action === 'handoff' ? nameOfMember(r.target) : keyLabel(r.target))
             : '';
+          const policyName = r.policyId ? (policyById.get(r.policyId)?.name || r.policyId) : '';
           const title = isSave
             ? t('runOwnerSaved')
-            : [nameOfMember(r.memberId), r.policyId || r.action || r.kind].filter(Boolean).join(' · ');
+            : [nameOfMember(r.memberId), policyName || r.action || r.kind].filter(Boolean).join(' · ');
           const outcomeText = r.target && targetDisplay && r.outcome?.includes(r.target)
             ? r.outcome.replaceAll(r.target, targetDisplay)
             : [r.outcome, targetDisplay ? '→ ' + targetDisplay : ''].filter(Boolean).join(' ');
@@ -723,9 +532,8 @@ export default function (ui) {
 
         return {
           tab,
-          outageTab: tab === 'outage',
           policiesTab: tab === 'policies',
-          grantsTab: tab === 'grants',
+          networkTab: tab === 'network',
           runsTab: tab === 'runs',
           outageLoading: ovm.loading,
           outageError: ovm.error,
@@ -737,12 +545,8 @@ export default function (ui) {
           runsLoading,
           unapproved,
           policies,
-          grants,
           runs,
           hasRuns: runs.length > 0,
-          runsMore,
-          runsLoadingMore,
-          runsRemaining,
         };
       },
     },
@@ -750,39 +554,19 @@ export default function (ui) {
       dlgCondChanged() {
         const cond = ui.val('rec-p-cond');
         const actionEl = ui.dialogField('rec-p-action');
+        const keysEl = ui.dialogField('rec-p-keys');
         if (!actionEl) return;
         ui.syncDialog();
-        actionEl.value = cond === 'anyFailure' ? 'handoff' : 'switch_retry';
+        const nextAction = cond === 'anyFailure' ? 'handoff' : 'switch_retry';
+        actionEl.value = nextAction;
+        if (keysEl) keysEl.disabled = nextAction !== 'switch_retry' && nextAction !== 'switch';
         ui.render();
       },
-      dlgGrantMemberChanged() {
+      dlgActionChanged() {
         ui.syncDialog();
-        const memberId = ui.val('rec-g-member');
-        const member = ui.member(memberId);
-        const keyField = ui.dialogField('rec-g-key');
-        const workloadField = ui.dialogField('rec-g-workload');
-        const isoField = ui.dialogField('rec-g-iso');
-        const opts = compatibleKeyOptions(memberId, policiesDoc?.grants ?? []);
-        if (keyField) {
-          keyField.options = opts.length ? opts : [['', t('grantKeyNone')]];
-          keyField.value = opts[0]?.[0] ?? '';
-        }
-        if (workloadField && member) workloadField.value = t('grantWorkloadDefault', member.name);
-        if (isoField) {
-          const info = opts[0] ? keyInfo(opts[0][0]) : null;
-          isoField.disabled = !info?.isAccount;
-          if (!info?.isAccount) isoField.value = false;
-        }
-        ui.render();
-      },
-      dlgGrantKeyChanged() {
-        ui.syncDialog();
-        const keyId = ui.val('rec-g-key');
-        const isoField = ui.dialogField('rec-g-iso');
-        if (!isoField) return;
-        const info = keyId ? keyInfo(keyId) : null;
-        isoField.disabled = !info?.isAccount;
-        if (!info?.isAccount) isoField.value = false;
+        const action = ui.val('rec-p-action');
+        const keysEl = ui.dialogField('rec-p-keys');
+        if (keysEl) keysEl.disabled = action !== 'switch_retry' && action !== 'switch';
         ui.render();
       },
     },
@@ -794,7 +578,7 @@ export default function (ui) {
       tab({ v }) {
         if (v && v !== tab) {
           tab = v;
-          if (tab === 'outage') void recovery.load().catch(() => {});
+          if (tab === 'network') void recovery.load().catch(() => {});
           ui.render('page');
         }
       },
@@ -841,41 +625,11 @@ export default function (ui) {
       openRun({ address }) {
         if (address) ui.go(address);
       },
-      async moreRuns() {
-        if (runsLoadingMore || !runsMore) return;
-        const all = mergedRuns();
-        const lastRow = all[all.length - 1];
-        const cursor = runsNextCursor || (lastRow?.id ? `${lastRow.at ?? 0}:${lastRow.id}` : '');
-        if (!cursor) {
-          runsMore = false;
-          runsRemaining = 0;
-          if (isPageShown()) ui.render('page');
-          return;
-        }
-        runsLoadingMore = true;
-        if (isPageShown()) ui.render('page');
-        try {
-          const result = await ui.request('GET', api('runs?limit=' + RUNS_PAGE_SIZE + '&before=' + encodeURIComponent(cursor)));
-          const page = Array.isArray(result?.runs) ? result.runs : [];
-          if (page.length > 0) runsOlder = [...runsOlder, ...page];
-          runsMore = !!result?.hasMore && page.length > 0;
-          runsRemaining = Number(result?.remaining ?? 0);
-          const tail = page[page.length - 1];
-          runsNextCursor = typeof result?.nextCursor === 'string' ? result.nextCursor : (tail?.id ? `${tail.at ?? 0}:${tail.id}` : '');
-        } catch (error) {
-          ui.fail(error);
-        } finally {
-          runsLoadingMore = false;
-          if (isPageShown()) ui.render('page');
-        }
-      },
       async deleteRun({ id }) {
         if (!id) return;
         try {
           await ui.request('DELETE', api('runs/' + encodeURIComponent(id)));
-          runsDeleted.add(id);
-          runsHead = runsHead.filter((r) => r.id !== id);
-          runsOlder = runsOlder.filter((r) => r.id !== id);
+          runsList = runsList.filter((r) => r.id !== id);
           ui.toast(t('runDeleted'));
           if (isPageShown()) ui.render('page');
         } catch (error) {
@@ -891,12 +645,7 @@ export default function (ui) {
           on: async () => {
             try {
               await ui.request('DELETE', api('runs'));
-              runsHead = [];
-              runsOlder = [];
-              runsDeleted = new Set();
-              runsMore = false;
-              runsRemaining = 0;
-              runsNextCursor = '';
+              runsList = [];
               ui.toast(t('runsCleared'));
               if (isPageShown()) ui.render('page');
               void runsRes.refresh().catch(() => {});
@@ -906,9 +655,6 @@ export default function (ui) {
             }
           },
         });
-      },
-      switchFor({ memberId, keyId }) {
-        if (memberId) void openSwitchDialog(memberId, keyId).catch(ui.fail);
       },
       addPolicy() {
         void openPolicyDialog(null).catch(ui.fail);
@@ -922,7 +668,7 @@ export default function (ui) {
         try {
           const cur = await currentBundle();
           const next = (cur.policies ?? []).map((p) => p.id === id ? { ...p, enabled: !p.enabled } : p);
-          await saveBundle(next, cur.grants ?? []);
+          await saveBundle(next);
         } catch (error) {
           ui.fail(error);
         }
@@ -932,14 +678,15 @@ export default function (ui) {
         const found = (cur.policies ?? []).find((p) => p.id === id);
         if (!found) return;
         const goingLive = !!found.dryRun;
+        const label = policyDisplayName(found);
         ui.dialog({
-          title: goingLive ? t('switchToLiveTitle', found.id) : t('switchToDryRunTitle', found.id),
+          title: goingLive ? t('switchToLiveTitle', label) : t('switchToDryRunTitle', label),
           text: goingLive ? t('switchToLiveText') : t('switchToDryRunText'),
           ok: goingLive ? t('switchToLive') : t('switchToDryRun'),
           danger: goingLive,
           on: () => {
             const next = (cur.policies ?? []).map((p) => p.id === id ? { ...p, dryRun: !p.dryRun } : p);
-            return saveBundle(next, cur.grants ?? []);
+            return saveBundle(next);
           },
         });
       },
@@ -952,40 +699,26 @@ export default function (ui) {
           if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
           const [item] = list.splice(idx, 1);
           list.splice(nextIdx, 0, item);
-          await saveBundle(list, cur.grants ?? []);
+          await saveBundle(list);
         } catch (error) {
           ui.fail(error);
         }
       },
       async deletePolicy({ id }) {
         const cur = await currentBundle();
+        const found = (cur.policies ?? []).find((p) => p.id === id);
         ui.dialog({
           title: t('deletePolicy'),
-          text: t('deletePolicyConfirm', id),
+          text: t('deletePolicyConfirm', policyDisplayName(found ?? { id })),
           ok: t('delete'),
           danger: true,
-          on: () => saveBundle((cur.policies ?? []).filter((p) => p.id !== id), cur.grants ?? []),
-        });
-      },
-      addGrant() {
-        void openGrantDialog().catch(ui.fail);
-      },
-      async deleteGrant({ memberId, keyId }) {
-        const cur = await currentBundle();
-        ui.dialog({
-          title: t('revokeGrant'),
-          text: t('revokeGrantConfirm', nameOfMember(memberId), keyLabel(keyId)),
-          ok: t('revokeGrant'),
-          danger: true,
-          on: () => saveBundle(
-            cur.policies ?? [],
-            (cur.grants ?? []).filter((g) => !(g.memberId === memberId && g.keyId === keyId)),
-          ),
+          on: () => saveBundle((cur.policies ?? []).filter((p) => p.id !== id)),
         });
       },
       dlgToggleAdapter({ v }) { toggleListField('rec-p-adapters', v); },
       dlgToggleMember({ id }) { toggleListField('rec-p-members', id); },
       dlgToggleTopic({ v }) { toggleListField('rec-p-topics', v); },
+      dlgToggleKey({ v }) { toggleListField('rec-p-keys', v); },
     },
   };
 }

@@ -73,31 +73,31 @@ export function startOutage(
 ): OutageController {
   ctx.effect(plugin.config.declare([
     {
-      key: 'autoRetry', kind: 'boolean', section: 'outage',
+      key: 'autoRetry', kind: 'boolean', section: 'outagePolicy',
       label: { default: '网络恢复后自动重试', translations: { en: 'Retry automatically after network recovery' } },
       description: { default: '关闭后可在原回复上手动重试。', translations: { en: 'When off, retry manually from the original reply.' } },
       default: true,
     },
     {
-      key: 'endpoints', kind: 'list', section: 'outage',
+      key: 'endpoints', kind: 'list', section: 'network',
       label: { default: '网络探测地址', translations: { en: 'Network probe endpoints' } },
       description: { default: '可填 HTTP 或 HTTPS 地址，包括内网地址。清空后停用探测。', translations: { en: 'HTTP or HTTPS endpoints, including internal addresses. Clear the list to disable probing.' } },
       default: ['https://www.google.com/generate_204', 'https://api.openai.com', 'https://api.deepseek.com', 'https://1.1.1.1/cdn-cgi/trace'],
     },
     {
-      key: 'probeTimeoutSeconds', kind: 'number', section: 'outage',
+      key: 'probeTimeoutSeconds', kind: 'number', section: 'network',
       label: { default: '单个地址的超时时间', translations: { en: 'Timeout per endpoint' } },
       description: { default: '每个网络探测地址最多等待多少秒，取值范围为 1 至 60 秒。', translations: { en: 'Maximum seconds to wait for each network probe endpoint, from 1 to 60.' } },
       minimum: 1, maximum: 60, default: 5, unit: 'seconds', integer: true, presets: [3, 5, 10, 15, 30],
     },
     {
-      key: 'maxAutoRetries', kind: 'number', section: 'outage',
+      key: 'maxAutoRetries', kind: 'number', section: 'outagePolicy',
       label: { default: '单条回复的自动重试次数', translations: { en: 'Automatic retries per reply' } },
       description: { default: '设为 0 时，保留探测和手动重试。', translations: { en: 'Set to 0 to keep probing and manual retry only.' } },
       minimum: 0, default: 1, unit: 'count', integer: true, presets: [0, 1, 2, 3, 5],
     },
     {
-      key: 'maxWaitMinutes', kind: 'number', section: 'outage',
+      key: 'maxWaitMinutes', kind: 'number', section: 'outagePolicy',
       label: { default: '自动重试最长等待时间', translations: { en: 'Maximum wait before auto-retry' } },
       description: { default: '断网等待超过该时长后不再自动重试，保留手动重试。设为 0 表示不限时。', translations: { en: 'Stop automatic retries once the network wait exceeds this limit. Set to 0 for no limit.' } },
       minimum: 0, default: 360, unit: 'minutes', integer: true, presets: [0, 30, 60, 180, 360, 720],
@@ -109,7 +109,9 @@ export function startOutage(
   const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n'), push = ctx.get('push');
   ctx.effect(i18n.register(id, packs));
 
-  ctx.on('config.changed', ({ scope }) => { if (scope === 'plugin:recovery') plugin.reload(); });
+  ctx.on('config.changed', ({ scope, key }) => {
+    if (scope === 'plugin:recovery' && key !== 'runKeepDays') plugin.reload();
+  });
   const settings = plugin.config.all();
   const endpoints = parseEndpoints(Array.isArray(settings.endpoints) ? settings.endpoints : []);
   const detects = settings.autoRetry === true && endpoints.length > 0;

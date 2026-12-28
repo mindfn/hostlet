@@ -70,76 +70,22 @@
               "value": "$.tab",
               "act": "plugin:recovery/tab",
               "options": [
-                { "v": "outage", "label": "t:opsRecovery.tabOutage" },
                 { "v": "policies", "label": "t:opsRecovery.tabPolicies" },
-                { "v": "grants", "label": "t:opsRecovery.tabGrants" },
+                { "v": "network", "label": "t:opsRecovery.tabNetwork" },
                 { "v": "runs", "label": "t:opsRecovery.tabRuns" }
               ]
             }
           ]
         },
         {
-          "type": "box",
-          "when": "$.outageTab",
+          "type": "section",
+          "title": "t:opsRecovery.outagePolicyTitle",
+          "when": "$.policiesTab",
           "blocks": [
             {
-              "type": "section",
-              "title": "t:opsRecovery.outageStatusTitle",
-              "actions": [
-                {
-                  "type": "button",
-                  "label": "t:opsRecovery.probeNow",
-                  "icon": "refresh",
-                  "act": "plugin:recovery/probeNow"
-                },
-                {
-                  "type": "button",
-                  "label": "t:opsRecovery.retryAllNow",
-                  "icon": "play",
-                  "primary": true,
-                  "act": "plugin:recovery/retryAllNow",
-                  "when": "$.outageHasItems"
-                },
-                {
-                  "type": "button",
-                  "label": "t:opsRecovery.cancelWait",
-                  "danger": true,
-                  "act": "plugin:recovery/cancelWait",
-                  "when": "$.canCancelOutage"
-                }
-              ],
-              "blocks": [
-                { "type": "empty", "text": "t:opsRecovery.loading", "when": "$.outageLoading" },
-                {
-                  "type": "notice", "tone": "warn", "text": "$.outageError", "when": "$.outageError",
-                  "action": { "type": "button", "label": "t:opsRecovery.reload", "act": "plugin:recovery/reload" }
-                },
-                {
-                  "type": "settings", "from": "$.outageRows", "when": "$.outageRows",
-                  "row": {
-                    "label": "@k",
-                    "ctls": [{ "type": "text", "variant": "value", "text": "@v", "tone": "@tone" }]
-                  }
-                },
-                {
-                  "type": "list", "id": "recovery-outage-pending", "from": "$.outageItems", "when": "$.outageHasItems",
-                  "row": {
-                    "layout": "two", "key": "@id", "title": "@topic", "sub": "@sub",
-                    "act": "hlGo", "args": { "a": "@address" }
-                  }
-                }
-              ]
-            },
-            {
-              "type": "section",
-              "title": "t:opsRecovery.outageConfigTitle",
-              "blocks": [
-                {
-                  "type": "view",
-                  "id": "config.group",
-                  "data": { "scope": "plugin:recovery", "registration": "runtime", "section": "outage" }
-                }
-              ]
+              "type": "view",
+              "id": "config.group",
+              "data": { "scope": "plugin:recovery", "registration": "runtime", "section": "outagePolicy" }
             }
           ]
         },
@@ -187,7 +133,6 @@
                     "meta": "@meta",
                     "tone": "@tone",
                     "cols": [
-                      { "v": "@grantWarn", "w": "auto", "tone": "warn", "when": "@grantWarn" },
                       { "v": "@statusText", "w": "state", "tone": "@statusTone" },
                       {
                         "w": "ctl",
@@ -215,62 +160,64 @@
         },
         {
           "type": "box",
-          "when": "$.grantsTab",
+          "when": "$.networkTab",
           "blocks": [
             {
-              "type": "empty",
-              "text": "t:opsRecovery.loading",
-              "when": "$.policiesLoading"
-            },
-            {
               "type": "section",
-              "title": "t:opsRecovery.grantsSection",
-              "help": "t:opsRecovery.grantsHelp",
-              "when": "!$.policiesLoading",
+              "title": "t:opsRecovery.networkStatusTitle",
               "actions": [
                 {
                   "type": "button",
-                  "label": "t:opsRecovery.addGrant",
-                  "icon": "plus",
+                  "label": "t:opsRecovery.probeNow",
+                  "icon": "refresh",
+                  "act": "plugin:recovery/probeNow"
+                },
+                {
+                  "type": "button",
+                  "label": "t:opsRecovery.retryAllNow",
+                  "icon": "play",
                   "primary": true,
-                  "act": "plugin:recovery/addGrant"
+                  "act": "plugin:recovery/retryAllNow",
+                  "when": "$.outageHasItems"
+                },
+                {
+                  "type": "button",
+                  "label": "t:opsRecovery.cancelWait",
+                  "danger": true,
+                  "act": "plugin:recovery/cancelWait",
+                  "when": "$.canCancelOutage"
                 }
               ],
               "blocks": [
+                { "type": "empty", "text": "t:opsRecovery.loading", "when": "$.outageLoading" },
                 {
-                  "type": "list",
-                  "id": "recovery-grants",
-                  "scroll": true,
-                  "from": "$.grants",
-                  "empty": "t:opsRecovery.emptyGrants",
+                  "type": "notice", "tone": "warn", "text": "$.outageError", "when": "$.outageError",
+                  "action": { "type": "button", "label": "t:opsRecovery.reload", "act": "plugin:recovery/reload" }
+                },
+                {
+                  "type": "settings", "from": "$.outageRows", "when": "$.outageRows",
                   "row": {
-                    "layout": "two",
-                    "key": "@key",
-                    "title": "@title",
-                    "sub": "@sub",
-                    "meta": "@meta",
-                    "cols": [
-                      { "v": "@statusText", "w": "state", "tone": "@statusTone" },
-                      {
-                        "w": "ctl",
-                        "when": "@canSwitch",
-                        "control": {
-                          "type": "button",
-                          "label": "t:opsRecovery.manualSwitch",
-                          "act": "plugin:recovery/switchFor",
-                          "args": { "memberId": "@memberId", "keyId": "@keyId" }
-                        }
-                      }
-                    ],
-                    "acts": [
-                      {
-                        "label": "t:opsRecovery.revokeGrant",
-                        "icon": "trash",
-                        "act": "plugin:recovery/deleteGrant",
-                        "args": { "memberId": "@memberId", "keyId": "@keyId" }
-                      }
-                    ]
+                    "label": "@k",
+                    "ctls": [{ "type": "text", "variant": "value", "text": "@v", "tone": "@tone" }]
                   }
+                },
+                {
+                  "type": "list", "id": "recovery-outage-pending", "from": "$.outageItems", "when": "$.outageHasItems",
+                  "row": {
+                    "layout": "two", "key": "@id", "title": "@topic", "sub": "@sub",
+                    "act": "hlGo", "args": { "a": "@address" }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "section",
+              "title": "t:opsRecovery.networkConfigTitle",
+              "blocks": [
+                {
+                  "type": "view",
+                  "id": "config.group",
+                  "data": { "scope": "plugin:recovery", "registration": "runtime", "section": "network" }
                 }
               ]
             }
@@ -311,15 +258,9 @@
                   "type": "list",
                   "id": "recovery-runs",
                   "scroll": true,
+                  "pagination": {},
                   "from": "$.runs",
                   "empty": "t:opsRecovery.emptyRuns",
-                  "next": {
-                    "key": "recovery-runs-next",
-                    "act": "plugin:recovery/moreRuns",
-                    "when": "$.runsMore",
-                    "busy": "$.runsLoadingMore",
-                    "remaining": "$.runsRemaining"
-                  },
                   "row": {
                     "layout": "two",
                     "key": "@key",
@@ -374,7 +315,7 @@
     "zh": {
       "title": "异常恢复（全局）",
       "pageTitle": "异常恢复",
-      "pageDesc": "统一管理成员失败后的断网自动恢复、自动续借策略、备选凭证授权与执行记录。",
+      "pageDesc": "统一管理断网恢复策略、自动续借策略、网络探测与执行记录。",
       "manage": "设置",
       "loading": "正在读取恢复状态",
       "reload": "重新读取",
@@ -385,12 +326,12 @@
       "pending": "等待重试的回复",
       "last": "最近检测",
       "next": "下次检测",
-      "tabOutage": "断网恢复",
-      "tabPolicies": "自动策略",
-      "tabGrants": "凭证授权",
+      "tabPolicies": "恢复策略",
+      "tabNetwork": "网络检测",
       "tabRuns": "执行记录",
-      "outageStatusTitle": "断网探测与等待队列",
-      "outageConfigTitle": "断网恢复设置",
+      "outagePolicyTitle": "断网恢复策略",
+      "networkStatusTitle": "网络探测与等待队列",
+      "networkConfigTitle": "网络探测设置",
       "probeNow": "立即检测",
       "retryAllNow": "全部重试",
       "cancelWait": "取消等待",
@@ -399,10 +340,9 @@
       "retryDispatched": "已触发等待项重试",
       "waitCanceled": "已取消断网等待",
       "unapprovedNotice": "当前没有生效的已批准策略组（尚未保存，或配置尚未重新确认）。在下方新增或保存一次后即生效。",
-      "policiesSection": "自动策略",
-      "policiesHelp": "按顺序匹配，先命中的策略独占处理；断网等待中的失败会优先让路给断网恢复。可调整顺序、随时启停或切换演练/正式。",
-      "emptyPolicies": "尚未配置自动策略。新增后默认以演练模式运行，确认无误再转正式。",
-      "noUsableGrant": "无可用授权，不会执行",
+      "policiesSection": "自动续借策略",
+      "policiesHelp": "按顺序匹配，先命中的策略独占处理；断网等待中的失败优先让路给断网恢复。换凭证类策略默认使用该客户端全部兼容且已登录的凭证（包含以后新增的凭证），也可在策略内限定具体凭证。",
+      "emptyPolicies": "尚未配置自动续借策略。新增后默认以演练模式运行，确认无误再转正式。",
       "addPolicy": "新增策略",
       "editPolicy": "编辑策略",
       "deletePolicy": "删除策略",
@@ -415,13 +355,11 @@
       "switchToLive": "转正式",
       "switchToDryRun": "切演练",
       "switchToLiveTitle": "将「{0}」转为正式执行？",
-      "switchToLiveText": "关闭演练后，满足条件时插件会以机主身份自动执行换凭证、转交或重试；旧账号会话结束，不会自动切回。",
+      "switchToLiveText": "关闭演练后，满足条件时插件会以机主身份自动执行换凭证、转交或重试；未限定凭证时默认覆盖该客户端全部兼容且已登录的凭证（含以后新增凭证）；旧账号会话结束，不会自动切回。",
       "switchToDryRunTitle": "将「{0}」切回演练模式？",
       "switchToDryRunText": "演练模式下仅在执行记录里写建议，不改成员凭证、不转交、不重试、不发通知。",
-      "policyId": "策略编号",
-      "policyIdHelp": "小写字母、数字和连字符，例如 agy-authorized-failover。",
-      "policyIdInvalid": "策略编号必须是小写字母、数字和连字符（首字符为字母或数字）。",
-      "policyIdDup": "策略编号已存在。",
+      "policyName": "策略名称",
+      "policyNameHelp": "选填，方便识别；留空时自动按范围与动作摘要展示。",
       "scopeAdapters": "限定客户端",
       "scopeAdaptersNone": "全部客户端",
       "scopeMembers": "限定成员",
@@ -434,10 +372,13 @@
       "condAnyFailure": "任意失败（默认预填转交/通知，不依赖报错分类）",
       "condCustom": "保留自定义条件（{0}）",
       "primaryAction": "主动作",
-      "actSwitchRetry": "换已授权凭证并原位重试",
-      "actSwitch": "仅换已授权凭证",
+      "actSwitchRetry": "换凭证并原位重试",
+      "actSwitch": "仅换凭证",
       "actHandoff": "转交给健康成员",
       "actNotify": "仅通知机主",
+      "policyKeys": "可用凭证",
+      "policyKeysNone": "全部兼容凭证（默认）",
+      "policyKeysHelp": "留空默认使用该客户端全部兼容且已登录的凭证（包含以后新增的凭证）；也可多选限定只使用选中的凭证。",
       "fallbackNotify": "前一步走不通时通知机主",
       "maxAttempts": "单条失败最多尝试次数",
       "cooldown": "同一成员切换冷却（秒）",
@@ -445,32 +386,9 @@
       "enabled": "启用此策略",
       "save": "保存",
       "delete": "删除",
-      "saved": "已保存策略与授权",
-      "grantsSection": "凭证授权",
-      "grantsHelp": "授权适用于该成员在全部主题的所有工作，不只一个主题。托管账号须先核实会话隔离后才会参与自动换凭证。",
-      "emptyGrants": "先添加授权，换凭证类策略才会生效。",
-      "addGrant": "新增授权",
-      "manualSwitch": "手动切换",
-      "revokeGrant": "撤销授权",
-      "revokeGrantConfirm": "撤销 {0} 使用「{1}」的授权？撤销后该凭证立即退出候选。",
-      "grantMember": "授权成员",
-      "grantKey": "授权凭证",
-      "grantKeyNone": "没有与该成员客户端兼容的可新增凭证",
-      "grantWorkload": "授权工作范围说明",
-      "grantWorkloadDefault": "{0} 在全部主题的所有工作",
-      "grantProviderPermitted": "机主确认服务商许可此凭证用于该成员的全部主题工作",
-      "grantProviderRequired": "必须显式确认服务商许可后才能保存授权。",
-      "grantIsolationVerified": "已核实该托管账号的会话层隔离（未核实将不会参与自动切换）",
-      "grantBadgeVerified": "隔离已核实",
-      "grantBadgeUnverified": "隔离未核实",
-      "grantBadgeApiKey": "API 密钥",
-      "grantBadgeMissing": "凭证已删除",
-      "grantStatusInUse": "当前使用",
-      "grantStatusOk": "可用",
-      "grantStatusWarn": "待核实隔离",
-      "grantStatusMissing": "已删除",
+      "saved": "已保存恢复策略",
       "runsSection": "执行与演练记录",
-      "runsHelp": "续借策略、演练与手动操作记录（每页 20 条，按保留天数自动清理）；点击带主题的记录可跳转原楼查看。",
+      "runsHelp": "续借策略、演练与手动操作记录（按保留天数自动清理，最多留存 200 条）；点击带主题的记录可跳转原楼查看。",
       "emptyRuns": "暂无执行或演练记录。",
       "deleteRun": "删除记录",
       "runDeleted": "已删除记录",
@@ -483,19 +401,10 @@
       "runKindSave": "配置",
       "runKindError": "异常",
       "runKindLimit": "达上限",
-      "currentKey": "当前账号：{0}",
-      "defaultLogin": "客户端默认登录",
-      "loggedIn": "已登录",
-      "loggedOut": "未登录",
       "managedAccount": "{0} 托管账号",
       "apiKeyProtocol": "{0} 密钥",
-      "switchTitle": "手动更换凭证（{0}）",
-      "switchWarn": "当前账号：{0}。换凭证对该成员全部主题生效：旧账号会话结束、不自动切回。",
-      "switchTo": "换用 {0}",
-      "emptyCandidates": "当前没有符合条件的可切凭证（请确认备选凭证已登录且额度池未满）。",
-      "confirm": "确认切换",
+      "apiKeyGeneric": "API 密钥",
       "done": "已执行",
-      "emptyMembers": "当前没有可配置凭证的客户端成员。",
       "summaryScopeAll": "全部",
       "summaryAdapters": "客户端 {0}",
       "summaryMembers": "成员 {0}",
@@ -503,6 +412,8 @@
       "summaryQuotaFull": "额度池满",
       "summaryAnyFailure": "任意失败",
       "summaryGuard": "最多 {0} 次 · 冷却 {1}",
+      "summaryKeysAll": "凭证：全部兼容凭证",
+      "summaryKeysPicked": "凭证：{0}",
       "actionSwitchRetry": "换凭证并重试",
       "actionSwitch": "换凭证",
       "actionHandoff": "转交成员",
@@ -515,7 +426,7 @@
     "en": {
       "title": "Global recovery",
       "pageTitle": "Recovery",
-      "pageDesc": "Manage connectivity outage retries, automatic relay policies, credential grants, and execution history in one place.",
+      "pageDesc": "Manage outage recovery policies, automatic relay policies, connectivity probes, and execution history in one place.",
       "manage": "Settings",
       "loading": "Loading recovery status",
       "reload": "Reload",
@@ -526,12 +437,12 @@
       "pending": "Replies awaiting retry",
       "last": "Last check",
       "next": "Next check",
-      "tabOutage": "Outage recovery",
       "tabPolicies": "Policies",
-      "tabGrants": "Credential grants",
+      "tabNetwork": "Connectivity",
       "tabRuns": "History",
-      "outageStatusTitle": "Connectivity probe & waiting queue",
-      "outageConfigTitle": "Outage recovery settings",
+      "outagePolicyTitle": "Outage recovery policy",
+      "networkStatusTitle": "Connectivity probe & waiting queue",
+      "networkConfigTitle": "Connectivity probe settings",
       "probeNow": "Check now",
       "retryAllNow": "Retry all",
       "cancelWait": "Stop waiting",
@@ -540,10 +451,9 @@
       "retryDispatched": "Triggered retry for waiting replies",
       "waitCanceled": "Stopped waiting for connectivity",
       "unapprovedNotice": "No approved policy bundle is active yet (not saved, or awaiting confirmation). Add or save below to activate.",
-      "policiesSection": "Automatic policies",
-      "policiesHelp": "Matched in list order; the first match handles the failure. Replies waiting on connectivity yield to outage recovery first.",
-      "emptyPolicies": "No automatic policies configured. New policies start in dry-run mode until you switch them live.",
-      "noUsableGrant": "No usable grant; will not run",
+      "policiesSection": "Automatic relay policies",
+      "policiesHelp": "Matched in list order; the first match handles the failure. Replies waiting on connectivity yield to outage recovery first. Credential-switching policies default to all compatible signed-in credentials (including newly added ones) unless restricted in the policy.",
+      "emptyPolicies": "No automatic relay policies configured. New policies start in dry-run mode until you switch them live.",
       "addPolicy": "Add policy",
       "editPolicy": "Edit policy",
       "deletePolicy": "Delete policy",
@@ -556,13 +466,11 @@
       "switchToLive": "Go live",
       "switchToDryRun": "Set dry run",
       "switchToLiveTitle": "Switch \"{0}\" to live mode?",
-      "switchToLiveText": "When live, the plugin automatically rotates credentials, hands off work, or retries as the owner; old sessions end and never revert automatically.",
+      "switchToLiveText": "When live, the plugin automatically rotates credentials, hands off work, or retries as the owner. Unrestricted credential switches cover all compatible signed-in credentials (including future additions). Old sessions end and never revert automatically.",
       "switchToDryRunTitle": "Switch \"{0}\" to dry-run mode?",
       "switchToDryRunText": "In dry-run mode, suggestions are logged without changing credentials, handing off, retrying, or notifying.",
-      "policyId": "Policy ID",
-      "policyIdHelp": "Lowercase letters, digits, and hyphens, e.g. agy-authorized-failover.",
-      "policyIdInvalid": "Policy ID must start with a lowercase letter or digit and use only a-z, 0-9, and hyphens.",
-      "policyIdDup": "A policy with this ID already exists.",
+      "policyName": "Policy name",
+      "policyNameHelp": "Optional display label; when empty, a live summary of scope and actions is shown.",
       "scopeAdapters": "Clients",
       "scopeAdaptersNone": "All clients",
       "scopeMembers": "Members",
@@ -575,10 +483,13 @@
       "condAnyFailure": "Any failure (prefills handoff/notify without error classification)",
       "condCustom": "Keep custom condition ({0})",
       "primaryAction": "Primary action",
-      "actSwitchRetry": "Switch authorized credential and retry",
-      "actSwitch": "Switch authorized credential only",
+      "actSwitchRetry": "Switch credential and retry",
+      "actSwitch": "Switch credential only",
       "actHandoff": "Hand off to healthy member",
       "actNotify": "Notify owner only",
+      "policyKeys": "Eligible credentials",
+      "policyKeysNone": "All compatible credentials (default)",
+      "policyKeysHelp": "Leave empty to allow all compatible signed-in credentials (including credentials added later), or pick specific ones.",
       "fallbackNotify": "Notify owner if earlier steps cannot act",
       "maxAttempts": "Max attempts per failure",
       "cooldown": "Per-member switch cooldown (seconds)",
@@ -586,32 +497,9 @@
       "enabled": "Enable policy",
       "save": "Save",
       "delete": "Delete",
-      "saved": "Policies and grants saved",
-      "grantsSection": "Credential grants",
-      "grantsHelp": "Grants apply globally across every topic for the member. Managed accounts require verified session isolation before automatic rotation.",
-      "emptyGrants": "Add a credential grant first so credential-switching policies can take effect.",
-      "addGrant": "Add grant",
-      "manualSwitch": "Switch now",
-      "revokeGrant": "Revoke grant",
-      "revokeGrantConfirm": "Revoke {0}'s grant to use \"{1}\"? It leaves candidates immediately.",
-      "grantMember": "Member",
-      "grantKey": "Credential",
-      "grantKeyNone": "No compatible ungranted credential for this member's client",
-      "grantWorkload": "Authorized workload",
-      "grantWorkloadDefault": "All work of {0} across all topics",
-      "grantProviderPermitted": "Owner confirms provider terms permit this credential for all work of this member",
-      "grantProviderRequired": "Provider permission must be explicitly confirmed.",
-      "grantIsolationVerified": "Session isolation verified for this managed account (required for automatic rotation)",
-      "grantBadgeVerified": "Isolation verified",
-      "grantBadgeUnverified": "Isolation unverified",
-      "grantBadgeApiKey": "API key",
-      "grantBadgeMissing": "Credential deleted",
-      "grantStatusInUse": "In use",
-      "grantStatusOk": "Ready",
-      "grantStatusWarn": "Unverified",
-      "grantStatusMissing": "Deleted",
+      "saved": "Recovery policies saved",
       "runsSection": "Execution & dry-run history",
-      "runsHelp": "Relay policy, dry-run, and manual action records (20 per page, auto-pruned by retention days); click an entry with a topic to open it.",
+      "runsHelp": "Relay policy, dry-run, and manual action records (auto-pruned by retention days, capped at 200); click an entry with a topic to open it.",
       "emptyRuns": "No execution or dry-run records yet.",
       "deleteRun": "Delete record",
       "runDeleted": "Record deleted",
@@ -624,19 +512,10 @@
       "runKindSave": "Config",
       "runKindError": "Error",
       "runKindLimit": "Limit",
-      "currentKey": "Current: {0}",
-      "defaultLogin": "Client default login",
-      "loggedIn": "Signed in",
-      "loggedOut": "Signed out",
       "managedAccount": "{0} managed account",
       "apiKeyProtocol": "{0} key",
-      "switchTitle": "Switch credential ({0})",
-      "switchWarn": "Current account: {0}. Switching applies globally across all topics: the old session ends and never reverts automatically.",
-      "switchTo": "Switch to {0}",
-      "emptyCandidates": "No eligible backup credential is available right now (check sign-in status and quota pool).",
-      "confirm": "Confirm switch",
+      "apiKeyGeneric": "API key",
       "done": "Done",
-      "emptyMembers": "No client member available for credential grants.",
       "summaryScopeAll": "All",
       "summaryAdapters": "Client {0}",
       "summaryMembers": "Member {0}",
@@ -644,6 +523,8 @@
       "summaryQuotaFull": "Quota pool full",
       "summaryAnyFailure": "Any failure",
       "summaryGuard": "Max {0} · cooldown {1}",
+      "summaryKeysAll": "Credentials: all compatible",
+      "summaryKeysPicked": "Credentials: {0}",
       "actionSwitchRetry": "Switch & retry",
       "actionSwitch": "Switch credential",
       "actionHandoff": "Hand off",

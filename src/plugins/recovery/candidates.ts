@@ -1,6 +1,6 @@
 import { OWNER_ID, quotaWindowsFor } from 'hostlet/sdk';
 import type { Entry, Member, ModelsService, QuotaWindow } from 'hostlet/sdk';
-import type { Filter, Grant, Work } from './policy.ts';
+import type { Filter, Work } from './policy.ts';
 
 type Members = {
   list(): Member[];
@@ -17,7 +17,6 @@ export interface CandidateDeps {
   messages: { forMember(id: string): { get(id: string): unknown } };
   memberHealth: { status(memberId: string, viewerId: string): { state: string } };
   models?: ModelsService;
-  grants(memberId: string): Grant[];
 }
 
 /**
@@ -33,11 +32,18 @@ export function quotaFull(windows: readonly QuotaWindow[], model: string | null 
 const overlap = (a: readonly string[], b: readonly string[]) => a.some((one) => b.includes(one));
 
 /**
- * Compute credential and member candidates for one piece of work, read-only and at event time. Only
- * owner-granted, provider-permitted references take part; managed accounts must be logged in and have
- * explicitly verified isolation. Nothing secret is read and nothing is probed (local quota snapshots only).
+ * Compute credential and member candidates for one piece of work, read-only and at event time.
+ * By default all compatible credentials registered in Keys (logged-in managed accounts for the same adapter,
+ * or API keys whose protocol is supported by the adapter) are eligible; an optional `allowedKeyIds` list
+ * restricts candidates to that subset. Nothing secret is read and nothing is probed (local quota snapshots only).
  */
-export async function candidates(deps: CandidateDeps, work: Work, filter: Filter, sourceIds: readonly string[] = []) {
+export async function candidates(
+  deps: CandidateDeps,
+  work: Work,
+  filter: Filter,
+  sourceIds: readonly string[] = [],
+  allowedKeyIds?: readonly string[],
+) {
   const { entry, members, instances, a2a, messages, memberHealth, models } = deps;
   const member = members.get(work.memberId);
   const credentials: { keyId: string; reason: string }[] = [];
@@ -47,36 +53,30 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
   const now = Date.now();
   const modelOf = (id: string) => models?.effectiveModel(id);
 
-  // Credentials: explicit grants for this member only, resolved against the current key list. With no grants
-  // the key service is never consulted, and when it is unavailable handoff candidates still come back.
-  const grants = deps.grants(member.id);
-  let byId = new Map<string, { id: string; protocol?: string } | { id: string; adapter: string }>();
-  if (grants.length) {
-    try {
-      const keys = await entry.invoke('keys.list', {}) as ({ id: string; protocol?: string } | { id: string; adapter: string })[];
-      byId = new Map(keys.map((key) => [key.id, key]));
-    } catch { /* keys unavailable: no credentials, members below are unaffected */ }
-  }
-  for (const grant of grants) {
-    if (grant.keyId === member.key) continue;
-    const item = byId.get(grant.keyId);
-    if (!item) continue;
+  // Credentials: all compatible registered credentials (or only `allowedKeyIds` when specified).
+  const allowed = allowedKeyIds?.length ? new Set(allowedKeyIds) : null;
+  let keys: ({ id: string; protocol?: string } | { id: string; adapter: string })[] = [];
+  try {
+    keys = await entry.invoke('keys.list', {}) as ({ id: string; protocol?: string } | { id: string; adapter: string })[];
+  } catch { /* keys unavailable: no credentials, members below are unaffected */ }
+  for (const item of keys) {
+    if (item.id === member.key) continue;
+    if (allowed && !allowed.has(item.id)) continue;
     if ('adapter' in item) {
       if (item.adapter !== member.adapter) continue;
-      if (grant.isolationVerified !== true) continue;
       if (!adapterEntry?.adapter.account) continue;
       try {
-        const status = await entry.invoke('keys.credential_status', { id: grant.keyId }) as { loggedIn?: boolean };
+        const status = await entry.invoke('keys.credential_status', { id: item.id }) as { loggedIn?: boolean };
         if (status.loggedIn !== true) continue;
       } catch { continue; }
     } else {
       if (!item.protocol || !adapterEntry?.adapter.protocols?.includes(item.protocol)) continue;
     }
     try {
-      const quota = await entry.invoke('keys.quota_state', { name: member.adapter, key: grant.keyId }) as { windows: QuotaWindow[] };
+      const quota = await entry.invoke('keys.quota_state', { name: member.adapter, key: item.id }) as { windows: QuotaWindow[] };
       if (quotaFull(quota.windows, modelOf(member.id), now)) continue;
     } catch { /* no reading yet: the window facts are unknown, not exhausted */ }
-    credentials.push({ keyId: grant.keyId, reason: '机主已授权此工作' });
+    credentials.push({ keyId: item.id, reason: allowed ? '策略指定凭证' : '可用凭证' });
   }
   credentials.sort((a, b) => a.keyId < b.keyId ? -1 : 1);
 
