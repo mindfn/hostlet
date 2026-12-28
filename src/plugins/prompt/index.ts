@@ -222,7 +222,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               "- Before taking on work, taking over, or changing shared state, read the owning topic's summary.md (use topic_about({id}) without local file tools) and current design or agreements. For a short reply, read only as needed.",
               '- If shared state differs from what you expected, first use topic_read to check recent messages across this topic before drawing conclusions or asking someone to confirm.',
               '- Work in the owning topic, continuing the existing thread if there is one. When work spans topics, hand each part to the responsible topic and make the changes there.',
-              '- For new work, omit replyTo in post_to_topic. To report back or continue a discussion, set replyTo to the relevant message ID in the destination topic.',
+              '- For new work, omit replyTo in post_to_topic and name the recipients with targets. To report back or continue a discussion, set replyTo to the relevant message ID in the destination topic.',
               '- Keep stage conclusions, current agreements, and deliverables in the owning topic. Report the result in the thread where the user made the request.',
               '- For missing capabilities, check topics.caps first and host.plugin_catalog as needed. See host-self-sense for troubleshooting. Prefer external plugins or overrides for extensions (see hostlet-plugin-dev and host-ops).',
               ...attribution,
@@ -238,7 +238,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               '- 接手、接管或改变共享状态前，先读归属主题的 summary.md（无本地文件工具用 topic_about({id})）和现行设计或约定；普通短答按需读。',
               '- 共享状态与预期不符时，先用 topic_read 查本主题近期消息，再判断原因或请人确认。',
               '- 工作回到归属主题，已有讨论就沿用原楼。跨主题的工作按职责分别交办，在各自主题内修改。',
-              '- 用 post_to_topic 开新任务时省略 replyTo，交回结果或继续已有讨论时填目标主题里那条消息的编号。',
+              '- 用 post_to_topic 开新任务时省略 replyTo 并用 targets 指定收件人，交回结果或继续已有讨论时填目标主题里那条消息的编号。',
               '- 阶段结论、现行约定和产物留在归属主题，在用户发起请求的那一楼回复结果。',
               '- 缺能力时先查 topics.caps，按需查 host.plugin_catalog；排查宿主见 host-self-sense，扩展能力优先用外部或覆盖插件（见 hostlet-plugin-dev、host-ops）。',
               ...attribution,
@@ -301,7 +301,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const reader = history.forMember(member.id);
         const referenceMessage = (id: string) => {
           const m = reader.get(id, { includeDeleted: true });
-          return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility) ? m : undefined;
+          return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility, members.isExternal) ? m : undefined;
         };
         const preview = (m: Message) => {
           const type = m.parts.find((p) => p.type !== 'text')?.type;

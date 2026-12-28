@@ -6575,7 +6575,7 @@ test('a plugin member registered for some topics is offered in those alone and i
     const agent = (id) => ({ id, name: id, handle: id, kind: 'agent', adapter: 'echo', options: {}, enabled: true, canReceive: true });
     const plugin = (id, extra) => ({ id, name: id, handle: id, kind: 'plugin', adapter: '', options: {}, enabled: true, canReceive: true, ...extra });
     HL.members = [agent('ann'), agent('ben'), plugin('open'), plugin('guest', { topics: ['here'] }), plugin('hidden', { topics: [] })];
-    fixtureTopics([{ id: 'here', title: 'Here', tags: [], members: ['ann'], defaultMember: 'guest' }, { id: 'other', title: 'Other', tags: [] }]);
+    fixtureTopics([{ id: 'here', title: 'Here', tags: [], members: ['ann'], routing: { mode: 'fix', target: 'guest' } }, { id: 'other', title: 'Other', tags: [] }]);
     HL.topic = { id: 'here', messages: [], live: {} };
     await fixtureAbout('here', undefined, []);
     HL_TOPIC_CATALOG = new Set(['here', 'other']);
@@ -6597,7 +6597,7 @@ test('a plugin member registered for some topics is offered in those alone and i
   assert.equal(nav.run("VM.hlTopicSet().pool.join(',')"), 'ann,ben,open');
   assert.equal(nav.run("VM.hlTopicSet().defaults.join(',')"), 'ann,guest');
   nav.run("HU.topicSet.title = 'Renamed'; S.dialog.on()");
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__patched[0])')), { title: 'Renamed', parentId: 'root', tags: [], members: ['ann'], defaultMember: 'guest' });
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__patched[0])')), { title: 'Renamed', parentId: 'root', tags: [], members: ['ann'] }, 'an unchanged routing is not sent');
   nav.run("A.hlTopicSet({ id: 'other' })");
   assert.equal(nav.run("VM.hlTopicSet().defaults.join(',')"), 'ann,ben,open', 'another topic does not offer it at all');
 
@@ -6609,7 +6609,7 @@ test('a plugin member registered for some topics is offered in those alone and i
       __patched.length = 0;
       A.hlTopicSet({ id: 'here' }); S.dialog.on();
     `);
-    assert.equal(nav.run('__patched[0].defaultMember'), '', JSON.stringify({ topics, members }));
+    assert.equal(nav.run('JSON.stringify(__patched[0].routing)'), JSON.stringify({ mode: 'recent' }), JSON.stringify({ topics, members }));
   }
 });
 
@@ -15743,7 +15743,7 @@ test('fresh conversation welcome screen shows greeting and intro without member 
       { id: 'clay', name: 'Clay', handle: 'clay', enabled: true, canReceive: true, adapter: 'echo' },
     ];
     HLP.config = { groups: [{ scope: 'settings', fields: [{ key: 'a2a.defaultMember', value: 'clay' }] }] };
-    fixtureTopics([{ id: 'top_empty', title: '空主题', tags: [], archivedAt: null, defaultMember: 'clay' }]);
+    fixtureTopics([{ id: 'top_empty', title: '空主题', tags: [], archivedAt: null, routing: { mode: 'fix', target: 'clay' } }]);
     HL.topic = null;
   `);
 
@@ -17662,7 +17662,7 @@ test('multi-select member picker shows the unrestricted scope as a fixed chip un
       { id: 'mem_a', name: 'Alpha', handle: 'alpha', adapter: 'echo', enabled: true, canReceive: true },
       { id: 'mem_b', name: 'Beta', handle: 'beta', adapter: 'echo', enabled: true, canReceive: true },
     ];
-    const t = { id: 'top_m', title: '成员测试', tags: [], members: [], defaultMember: '', archivedAt: null };
+    const t = { id: 'top_m', title: '成员测试', tags: [], members: [], archivedAt: null };
     fixtureTopics([t]);
     HL.topic = { id: t.id, live: {} };
     await fixtureAbout(t.id, { topic: t, summary: '', above: [], refs: [], topicRefs: [], referencedBy: [] }, []);

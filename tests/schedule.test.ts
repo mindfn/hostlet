@@ -59,7 +59,7 @@ test('a reminder with no explicit recipient uses the topic default', async (suit
   const t = await testHost();
   suite.after(() => t.close());
   const member = t.members.save({ name: 'Default', handle: 'default', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'Reminder conversation', defaultMember: member.id });
+  const topic = t.topics.create({ title: 'Reminder conversation', routing: { mode: 'fix', target: member.id } });
   t.a2a.hold(true);
   const { status } = await api(t, 'POST', '/api/schedule/remind', { id: topic.id, content: 'Take a look when ready' });
   assert.equal(status, 200);
@@ -1747,7 +1747,7 @@ test('conditional notify stays silent when unmatched and delivers topic message 
   const t = await testHost(undefined, [pollFixture]);
   suite.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: '巡检主题', defaultMember: ann.id });
+  const topic = t.topics.create({ title: '巡检主题', routing: { mode: 'fix', target: ann.id } });
   const head = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '巡检原楼', to: [] });
 
   // 1. Unmatched condition -> silent: no message sent, no member woken, run records notified: false.
@@ -1959,7 +1959,7 @@ test('a notify without a condition sends its content after every successful run'
   const t = await testHost();
   suite.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: '巡检主题', defaultMember: ann.id });
+  const topic = t.topics.create({ title: '巡检主题', routing: { mode: 'fix', target: ann.id } });
   t.a2a.hold(true);
   const run = async (fields: object) => {
     const task = await create(t, { topicId: topic.id, op: 'topics.list', args: {}, ...fields }) as Task & { notifySummary?: string };
@@ -2267,7 +2267,7 @@ test('multi-step schedule tasks compose multiple ops sequentially, evaluate cros
   suite.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
-  const topic = t.topics.create({ title: '多步巡检主题', defaultMember: ann.id });
+  const topic = t.topics.create({ title: '多步巡检主题', routing: { mode: 'fix', target: ann.id } });
   t.topics.update(topic.id, { members: [ann.id, bob.id] });
 
   // Mutual exclusivity & invalid shapes.

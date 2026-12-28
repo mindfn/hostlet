@@ -61,10 +61,10 @@ test('mcp.call resolves topic hierarchy with isolated credentials over Streamabl
   testing.after(() => t.close());
   const entry = t.host.runtime.get('entry');
   const worker = t.members.save({ name: 'Worker', handle: 'worker', adapter: 'echo' });
-  const parent = t.topics.create({ title: 'Parent', defaultMember: worker.id });
-  const child = t.topics.create({ title: 'Child', parentId: parent.id, defaultMember: worker.id });
-  const other = t.topics.create({ title: 'Other', defaultMember: worker.id });
-  const archived = t.topics.create({ title: 'Archived', defaultMember: worker.id });
+  const parent = t.topics.create({ title: 'Parent', routing: { mode: 'fix', target: worker.id } });
+  const child = t.topics.create({ title: 'Child', parentId: parent.id, routing: { mode: 'fix', target: worker.id } });
+  const other = t.topics.create({ title: 'Other', routing: { mode: 'fix', target: worker.id } });
+  const archived = t.topics.create({ title: 'Archived', routing: { mode: 'fix', target: worker.id } });
 
   // Configure parent (ancestor), child (topic override), and other with separate secrets in secrets/mcp.json.
   assert.equal((await api(t, 'POST', `/api/topics/${parent.id}/mcp`, { name: 'portal', target: url, env: 'Authorization=Bearer parent-secret' })).status, 200);
@@ -118,7 +118,7 @@ test('mcp.call resolves topic hierarchy with isolated credentials over Streamabl
   );
 
   // Native .mcp.json servers are refused for host-side direct call.
-  const nativeTopic = t.topics.create({ title: 'Native', defaultMember: worker.id });
+  const nativeTopic = t.topics.create({ title: 'Native', routing: { mode: 'fix', target: worker.id } });
   writeFileSync(join(nativeTopic.dir, '.mcp.json'), JSON.stringify({ mcpServers: { portal: { url } } }));
   assert.equal((await api(t, 'POST', '/api/mcp', { name: 'portal', target: url, env: 'Authorization=Bearer global-secret' })).status, 200);
   const nativeCall = await api(t, 'POST', '/api/mcp/portal/call', { tool: 'list_unread', topicId: nativeTopic.id });
@@ -352,7 +352,7 @@ test('mcp.call supports stdio MCP with env credentials, redacts stderr/output se
   testing.after(() => t.close());
   const entry = t.host.runtime.get('entry');
   const worker = t.members.save({ name: 'Worker', handle: 'worker', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'Scheduled tool calls', defaultMember: worker.id });
+  const topic = t.topics.create({ title: 'Scheduled tool calls', routing: { mode: 'fix', target: worker.id } });
 
   const script = join(t.home, 'stdio-mcp.mjs');
   writeFileSync(script, `import { createInterface } from 'node:readline';

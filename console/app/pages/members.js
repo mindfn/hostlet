@@ -122,6 +122,8 @@ BADGES.hlPanelChat = function () {
   const n = hlAttentionItems().filter(function (item) { return item.topicId === tid; }).length;
   return n || (hlNavUnread(tid));
 };
+/** The member a topic is fixed to by its routing, when it is fixed to a member rather than its channel. */
+function hlFixedMember(topic) { const r = topic && topic.routing; return r && r.mode === 'fix' && r.target !== 'topic' ? r.target : ''; }
 function hlDefaultMemberId() { return hlConfigField('settings', 'a2a.defaultMember')?.value || ''; }
 function hlDefaultMember() {
   const chosen = hlMember(hlDefaultMemberId());

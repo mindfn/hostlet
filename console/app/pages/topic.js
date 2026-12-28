@@ -520,7 +520,7 @@ VM.hlStream = function () {
     const h = new Date().getHours();
     const greet = tc(h < 5 ? 'hl.chat.greetLate' : h < 11 ? 'hl.chat.greetMorning' : h < 13 ? 'hl.chat.greetNoon' : h < 18 ? 'hl.chat.greetAfternoon' : 'hl.chat.greetEvening', HL.owner.name || tc('hl.common.you'));
     const available = hlRecipients(t?.id);
-    const id = topic?.defaultMember || hlDefaultMemberId();
+    const id = (topic && hlFixedMember(topic)) || hlDefaultMemberId();
     const recipient = id ? available.find(function (m) { return m.id === id; }) : available.length === 1 ? available[0] : null;
     const parent = !t && HU.newParent ? hlTopic(HU.newParent) : null;
     const intro = parent && HU.newFrom ? tc('hl.chat.introPromote', HU.newFrom.head, parent.title)

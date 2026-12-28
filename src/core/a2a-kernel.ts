@@ -69,9 +69,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       reply_id TEXT NOT NULL, usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
       started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
     );
-    CREATE TABLE IF NOT EXISTS a2a_route_boundaries (
-      topic_id TEXT PRIMARY KEY, turn_rowid INTEGER NOT NULL
-    );
+    DROP TABLE IF EXISTS a2a_route_boundaries;
     DROP INDEX IF EXISTS a2a_turns_ended;
     ${turnClientsSchema}
   `);
@@ -177,16 +175,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       AND COALESCE(model, json_extract(usage, '$.model')) != ''
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
-  const recentTurns = db.prepare(`
-    SELECT member_id, reply_id, trace, depth FROM a2a_turns
-    WHERE topic_id = ? AND origin = 'host' AND rowid > ?
-    ORDER BY started_at DESC, rowid DESC
-  `);
-  const routeBoundary = db.prepare('SELECT turn_rowid FROM a2a_route_boundaries WHERE topic_id = ?');
-  const latestTopicRow = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS turn_rowid FROM a2a_turns WHERE topic_id = ?');
-  const saveRouteBoundary = db.prepare(`INSERT INTO a2a_route_boundaries (topic_id, turn_rowid) VALUES (?, ?)
-    ON CONFLICT(topic_id) DO UPDATE SET turn_rowid = excluded.turn_rowid`);
-  const clearRouteBoundary = db.prepare('DELETE FROM a2a_route_boundaries WHERE topic_id = ?');
   const readMeta = (row: Row): SavedTurnMeta => {
     const parsed = JSON.parse(row.trace as string) as SavedTurnMeta;
     return {
@@ -618,6 +606,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     };
     let message: Message;
     let tooDeep = false;
+    let finalVisibility = visibility;
     let finalTurnParts: Part[] = parts;
     if (target) {
       const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
@@ -639,11 +628,14 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       // except the writers of failed replies: two members that fail do not go on telling each other.
       const relay = hooks.resolveReplyRelay(live, { outcome, text, fullyClaimed, visibility, previous });
       tooDeep = relay.tooDeep;
+      finalVisibility = relay.visibility;
       const content = [previous?.content, text].filter(Boolean).join('\n\n');
       saveTurnParts(live.topicId, live.turnId, finalTurnParts);
       message = messages.closeReply(live.messageId, {
         content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
-        to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to, read: outcome === 'completed' ? live.read : [], reason: error,
+        to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to,
+        ...(relay.visibility !== visibility ? { visibility: relay.visibility } : {}),
+        read: outcome === 'completed' ? live.read : [], reason: error,
       }, (message) => {
         if (outcome === 'completed' && !quiet) {
           live[independent].posted.push({ kind: 'default', messageId: message.id, replyTo: message.replyTo });
@@ -679,14 +671,14 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     closed = true;
     hooks.onTurnEnded(turn);
     if (target || previous) hooks.onChannelUpdated(live.topicId);
-    if (tooDeep) hooks.onReplyTooDeep(live, visibility);
+    if (tooDeep) hooks.onReplyTooDeep(live, finalVisibility);
     for (const wakeUp of idleWaiters.get(k) ?? []) wakeUp();
     idleWaiters.delete(k);
     if (nextInput !== undefined && available()) {
       const input = nextInput;
       settling.delete(k);
       const next = openTurn(topicId, memberId, 'host', live.depth, {
-        replyTo: turn.replyId, thread: message?.thread ?? message?.id, visibility, followUpOf: turnId,
+        replyTo: turn.replyId, thread: message?.thread ?? message?.id, visibility: finalVisibility, followUpOf: turnId,
       });
       sendTurn(next, async () => ({ text: input, parts: EMPTY_PARTS }));
     }
@@ -1183,44 +1175,13 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const row = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ? AND reply_id = ?`).get(turnId, replyId) as Row | undefined;
       return row ? readTurn(row) : undefined;
     },
-    setConversationBoundary: (topicId: string, changedToMember: boolean) => {
-      if (changedToMember) {
-        const row = latestTopicRow.get(topicId) as { turn_rowid: number };
-        saveRouteBoundary.run(topicId, row.turn_rowid);
-      } else clearRouteBoundary.run(topicId);
-    },
-    recentHostTurnMembers: function* (topicId: string): Iterable<string> {
-      // A host turn can be opened by a system notice or a non-conversational plugin. Those turns
-      // are addressed work, but they do not establish who the owner is talking to next. Inspect
-      // the turn's frozen inputs instead of identifying any particular notice-producing plugin.
-      const seen = new Set<string>(), fallback = new Set<string>();
-      const boundary = (routeBoundary.get(topicId) as { turn_rowid: number } | undefined)?.turn_rowid ?? 0;
-      const conversational = (message: Message) => {
-        if (message.from.kind !== 'member') return false;
-        if (message.from.id === OWNER_ID) return true;
-        if (message.threadable === false) return false;
-        const sender = members.get(message.from.id);
-        return !!sender && (sender.kind === 'person' || sender.kind === 'agent'
-          || (sender.kind === 'plugin' && (!!sender.persona || members.acceptsDelivery(message.from.id))));
-      };
-      for (const row of recentTurns.iterate(topicId, boundary) as Iterable<{ member_id: string; reply_id: string; trace: string; depth: number }>) {
-        if (seen.has(row.member_id)) continue;
-        const reply = messages.stored(row.reply_id);
-        if (!reply || (reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length)) continue;
-        let delivered: string[] = [];
-        try { delivered = (JSON.parse(row.trace) as { delivered?: unknown }).delivered as string[] ?? []; } catch { /* old or partial rows have no usable source */ }
-        if (!delivered.some((id) => {
-          const message = messages.stored(id);
-          return !!message && conversational(message);
-        })) continue;
-        if (row.depth === 0) {
-          seen.add(row.member_id);
-          yield row.member_id;
-        } else {
-          fallback.add(row.member_id);
-        }
-      }
-      for (const memberId of fallback) if (!seen.has(memberId)) yield memberId;
+    /** True when the agent's latest attempt for `messageId` ended in a silent empty reply or a deleted reply. */
+    dismissedInput(topicId: string, memberId: string, messageId: string): boolean {
+      const last = lastAttempts(topicId, memberId, [messageId]).get(messageId);
+      if (!last || last.postponed) return false;
+      const reply = messages.stored(last.row.reply_id as string);
+      if (!reply) return true;
+      return reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length;
     },
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],

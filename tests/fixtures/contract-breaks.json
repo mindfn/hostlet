@@ -1,1 +1,3 @@
-{}
+{
+  "topics.update: defaultMember removed": "Replaced by routing ({ mode: 'recent' } | { mode: 'fix', target }); data migration v3 drops the old field (Clowder-AI Air routing RFC)."
+}

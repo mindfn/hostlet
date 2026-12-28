@@ -1215,7 +1215,7 @@ test('signals: a topic follows a feed; what arrives can be marked, dropped or gi
   assert.equal((await (await postView('discuss', first)).json()).topicId, child.id);
   assert.equal(child.view, null, 'the child opens in the default conversation');
   assert.equal(child.title, '第一篇');
-  assert.equal(child.defaultMember, ann.id);
+  assert.equal(child.routing, undefined, 'a discussion topic starts recent');
   const childWorks = await t.host.runtime.get('entry').invoke('works.list', { id: child.id, scope: 'own' }) as { url: string }[];
   assert.equal(childWorks.length, 1);
   const inboxTopic = t.topics.all().find(({ plugin }) => plugin === 'signals')!;
@@ -1413,7 +1413,7 @@ test('external messages clean excerpts once and deliver only to the selected mem
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'Incoming excerpts', defaultMember: bob.id });
+  const topic = t.topics.create({ title: 'Incoming excerpts', routing: { mode: 'fix', target: bob.id } });
   let source!: PluginMember;
   await t.host.runtime.load({
     name: 'excerpt-fixture',
@@ -1479,7 +1479,7 @@ test('external messages clean excerpts once and deliver only to the selected mem
   await t.close();
 });
 
-test('post_to_topic hands the work over to another topic: naming nobody means the member itself there, and the topic it was said from keeps a line about it', async () => {
+test('post_to_topic hands the work over to another topic: a new floor names who takes it, and the topic it was said from keeps a line about it', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
@@ -1494,7 +1494,10 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   assert.match((await client.tool('hostlet', 'post_to_topic', { topicId: here.id, content: 'x' })).text, /这就是你所在的主题/);
   assert.equal((await client.tool('hostlet', 'post_to_topic', { topicId: 'top_nope', content: 'x' })).isError, true);
 
-  const sent = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing' });
+  const unnamed = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing' });
+  assert.equal(unnamed.isError, true);
+  assert.match(unnamed.text, /要指定收件人/);
+  const sent = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing', targets: [ann.id] });
   assert.deepEqual([sent.isError, sent.text], [false, '已发到主题「there」，并叫了 Ann。已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。']);
   await until(() => t.history(there.id).length === 2 && t.a2a.live(there.id).length === 0, 'ann answers in the other topic');
   const [handed] = t.messages.page(there.id, { limit: 10 });
@@ -1522,7 +1525,7 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   t.config.set('settings', 'a2a.maxDepth', 1);
   t.a2a.send({ topicId: here.id, from: { kind: 'member', id: bob.id }, targets: [ann.id], content: '!ask' });
   await until(() => t.a2a.live(here.id).some((turn) => turn.memberId === ann.id), 'ann running a depth-1 turn');
-  const refused = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'again' });
+  const refused = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'again', targets: [ann.id] });
   assert.equal(refused.isError, true);
   assert.match(refused.text, /接力深度已达上限/);
   const toPerson = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@me 这个要你定' });
@@ -1575,7 +1578,7 @@ test('post_to_topic keeps a bounded one-line receipt in the source channel and t
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const here = t.topics.create({ title: '来源' });
-  const there = t.topics.create({ title: '目标', defaultMember: bob.id });
+  const there = t.topics.create({ title: '目标', routing: { mode: 'fix', target: bob.id } });
   const client = await mcp(t, here.id, ann.id);
   t.a2a.hold(true);
 
@@ -1642,9 +1645,9 @@ test('a floor becomes a subtopic: a person hands it over from the floor, which k
 
   // A member out of a turn can say which floor keeps the line too; without one it stays on the main line.
   const client = await mcp(t, here.id, ann.id);
-  assert.equal((await client.tool('hostlet', 'post_to_topic', { topicId: made.id, fromThread: head.id, content: 'onto the floor' })).isError, false);
+  assert.equal((await client.tool('hostlet', 'post_to_topic', { topicId: made.id, fromThread: head.id, content: 'onto the floor', targets: [ann.id] })).isError, false);
   assert.equal(t.messages.page(here.id).at(-1)!.thread, head.id);
-  assert.equal((await client.tool('hostlet', 'post_to_topic', { topicId: made.id, content: 'on the main line' })).isError, false);
+  assert.equal((await client.tool('hostlet', 'post_to_topic', { topicId: made.id, content: 'on the main line', targets: [ann.id] })).isError, false);
   assert.equal(t.messages.page(here.id).at(-1)!.thread, null);
   await t.close();
 });
@@ -1661,7 +1664,7 @@ test('a topic says who works in it and who it falls to: only they are woken ther
 
   assert.deepEqual(t.say(there.id, `${mention('ann')} anyone?`).targets, [ann.id]);
   await until(quiet, 'ann to answer');
-  assert.equal(await patch({ members: [bob.id, cat.id], defaultMember: cat.id }), 200);
+  assert.equal(await patch({ members: [bob.id, cat.id], routing: { mode: 'fix', target: cat.id } }), 200);
   const blocked = t.say(there.id, `${mention('ann')} are you there`);
   assert.deepEqual(blocked.targets, []);
   assert.match(blocked.message.note ?? '', /Ann 不在这个主题的成员名单里/);
@@ -1669,17 +1672,21 @@ test('a topic says who works in it and who it falls to: only they are woken ther
   await until(quiet, 'bob to answer');
 
   const client = await mcp(t, here.id, ann.id);
-  const sent = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing' });
+  const unnamed = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing' });
+  assert.equal(unnamed.isError, true, 'a member opening a floor elsewhere must say who takes it');
+  assert.match(unnamed.text, /固定交给 @cat（fix）/);
+  assert.match(unnamed.text, /@bob、@cat/);
+  const sent = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing', targets: ['@cat'] });
   assert.equal(sent.isError, false, sent.text);
-  assert.deepEqual(t.messages.page(there.id, { limit: 50 }).at(-1)!.to, [cat.id], 'handed over with no name: the default member there, not the sender, who does not work there');
+  assert.deepEqual(t.messages.page(there.id, { limit: 50 }).at(-1)!.to, [cat.id]);
   await until(quiet, 'cat to answer the hand-over');
 
-  assert.equal(await patch({ members: [], defaultMember: '' }), 200);
+  assert.equal(await patch({ members: [], routing: { mode: 'recent' } }), 200);
   assert.deepEqual(t.say(there.id, `${mention('ann')} now you can`).targets, [ann.id], 'nobody named as working here: anyone');
   await until(quiet, 'ann to answer');
   const made = await client.tool('hostlet', 'topic_create', { title: 'opened by ann' });
   assert.equal(made.isError, false, made.text);
-  assert.equal(t.topics.list().find((x) => x.title === 'opened by ann')!.defaultMember, ann.id, 'a topic a member opens falls to that member');
+  assert.equal(t.topics.list().find((x) => x.title === 'opened by ann')!.routing, undefined, 'a topic a member opens starts recent');
   await t.close();
 });
 
@@ -2013,7 +2020,7 @@ test('post_to_topic during a text reply keeps one message with interleaved relay
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const here = t.topics.create({ title: 'From' });
-  const there = t.topics.create({ title: 'To', defaultMember: bob.id });
+  const there = t.topics.create({ title: 'To', routing: { mode: 'fix', target: bob.id } });
   const destHead = t.messages.publish({ topicId: there.id, from: { kind: 'member', id: 'owner' }, content: '目标讨论楼' });
   const client = await mcp(t, here.id, ann.id);
   t.a2a.hold(false);

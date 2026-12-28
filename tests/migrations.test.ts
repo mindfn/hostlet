@@ -457,7 +457,7 @@ test('v2 migration folds member-health and active external member-relay into rec
   assert.equal(pendingMigrations(roots(home)).length, v2Steps.length);
 
   migrate(roots(home));
-  assert.equal(versionOf(home), 2);
+  assert.equal(versionOf(home), SCHEMA_VERSION);
   assert.deepEqual(pendingMigrations(roots(home)), []);
 
   // Pure file migration: no VACUUM database backup created!

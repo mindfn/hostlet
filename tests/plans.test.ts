@@ -173,7 +173,7 @@ test('starting a plan hands it to a topic: a new one under its own, or one that 
   const started = await api(t, 'POST', `/api/plans/${first}/start`, { member: pat.id });
   assert.deepEqual([started.status, started.body.state, started.body.woke], [200, 'doing', ['Pat']]);
   const child = t.topics.get(started.body.at)!;
-  assert.deepEqual([child.title, child.parentId, child.defaultMember], ['第一件', home.id, pat.id]);
+  assert.deepEqual([child.title, child.parentId, child.routing], ['第一件', home.id, undefined]);
   await until(() => t.history(child.id).length === 2 && t.a2a.live(child.id).length === 0, 'the member there to answer');
   assert.equal(t.history(child.id)[0], [
     `plans: 开始做一条规划：「第一件」（${first}）`, `- 它记在主题「提的地方」（${home.id}）里。`,
@@ -231,7 +231,7 @@ test('noting, changing, starting or mentioning a plan emits internal plans.chang
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.a2a.hold(true);
-  const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处', defaultMember: ann.id })];
+  const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处', routing: { mode: 'fix', target: ann.id } })];
   const changed: string[][] = [];
   const legacyPushes: string[] = [];
   const planPushes: { op: string; items?: { id: string; pinned?: boolean; state?: string; at?: string }[]; ids?: string[] }[] = [];
@@ -275,7 +275,7 @@ test('saving an arrangement is quiet; starting in an existing topic delivers the
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const home = t.topics.create({ title: '需求' });
-  const work = t.topics.create({ title: '承接', defaultMember: ann.id });
+  const work = t.topics.create({ title: '承接', routing: { mode: 'fix', target: ann.id } });
   const original = t.messages.publish({ topicId: home.id, from: { kind: 'member', id: 'owner' }, content: '正文的需求原话' });
   const topicIdsBefore = t.topics.list().map((topic) => topic.id);
   const noted = await tool(t, home.id, ann.id, 'plans', 'plan_note', {
@@ -347,7 +347,7 @@ test('a saved new-topic arrangement creates one child under its chosen parent wh
   assert.deepEqual(results.map((r) => r.status).sort(), [200, 400]);
   const [child] = children(), result = results.find((r) => r.status === 200)!.body;
   assert.equal(children().length, 1);
-  assert.deepEqual([child!.title, child!.defaultMember, result.id, result.at, result.woke], ['子题的任务', ann.id, plan.id, child!.id, ['Ann']]);
+  assert.deepEqual([child!.title, child!.routing, result.id, result.at, result.woke], ['子题的任务', undefined, plan.id, child!.id, ['Ann']]);
   assert.deepEqual(t.messages.page(child!.id)[0]!.to, [ann.id]);
 });
 
@@ -382,12 +382,12 @@ test('noting a plan in progress and explicitly assigning it use the chosen recip
   const titled = await note('带标题开工', { dispatch: newChild });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: titled, title: '另起的标题' });
   const [titledAt, titledTo] = await delivery(titled);
-  assert.deepEqual([t.topics.get(titledAt)!.title, t.topics.get(titledAt)!.parentId, t.topics.get(titledAt)!.defaultMember, titledTo],
-    ['另起的标题', parent.id, pat.id, [pat.id]]);
+  assert.deepEqual([t.topics.get(titledAt)!.title, t.topics.get(titledAt)!.parentId, titledTo],
+    ['另起的标题', parent.id, [pat.id]]);
   const reparented = await note('换父题开工', { dispatch: newChild });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: reparented, parent: home.id });
   const [reparentedAt, reparentedTo] = await delivery(reparented);
-  assert.deepEqual([t.topics.get(reparentedAt)!.parentId, t.topics.get(reparentedAt)!.defaultMember, reparentedTo], [home.id, pat.id, [pat.id]]);
+  assert.deepEqual([t.topics.get(reparentedAt)!.parentId, reparentedTo], [home.id, [pat.id]]);
   const retopic = await note('换主题开工', { dispatch: newChild });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: retopic, topic: work.id });
   assert.deepEqual(await delivery(retopic), [work.id, [pat.id]]);
@@ -395,12 +395,12 @@ test('noting a plan in progress and explicitly assigning it use the chosen recip
   const titledExisting = await note('已有主题安排带标题', { dispatch: existing });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: titledExisting, title: '另开子题' });
   const [titledExistingAt, titledExistingTo] = await delivery(titledExisting);
-  assert.deepEqual([t.topics.get(titledExistingAt)!.title, t.topics.get(titledExistingAt)!.parentId, t.topics.get(titledExistingAt)!.defaultMember, titledExistingTo],
-    ['另开子题', home.id, pat.id, [pat.id]]);
+  assert.deepEqual([t.topics.get(titledExistingAt)!.title, t.topics.get(titledExistingAt)!.parentId, titledExistingTo],
+    ['另开子题', home.id, [pat.id]]);
   const overridden = await note('标题和成员都指定', { dispatch: newChild });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: overridden, title: '指定成员', member: 'ann' });
   const [overriddenAt, overriddenTo] = await delivery(overridden);
-  assert.deepEqual([t.topics.get(overriddenAt)!.parentId, t.topics.get(overriddenAt)!.defaultMember, overriddenTo], [parent.id, ann.id, [ann.id]]);
+  assert.deepEqual([t.topics.get(overriddenAt)!.parentId, overriddenTo], [parent.id, [ann.id]]);
   const fourth = await note('编辑时改派', { dispatch: existing });
   const path = `/api/plans/${fourth}`;
   assert.equal((await api(t, 'PATCH', path, { state: 'doing', at: work.id })).status, 200);
@@ -1795,8 +1795,8 @@ test('an automatic start goes to the default member of the topic it goes to, and
   ctx.after(() => t.close());
   t.a2a.hold(true);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const home = t.topics.create({ title: 'Goals', defaultMember: ann.id });
-  const work = t.topics.create({ title: 'Delivery', defaultMember: ann.id });
+  const home = t.topics.create({ title: 'Goals', routing: { mode: 'fix', target: ann.id } });
+  const work = t.topics.create({ title: 'Delivery', routing: { mode: 'fix', target: ann.id } });
   const note = async (title: string, body: Record<string, unknown> = {}) =>
     (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home), ...body })).body.id as string;
   const get = async (id: string) => (await api(t, 'GET', `/api/plans/${id}`)).body;
@@ -2905,7 +2905,7 @@ test('a handoff to the topic’s default member attaches only progress they can 
   // One pair of topics per scenario: no unread handoffs leak into the next scenario's batch.
   const handoffs = (topicId: string) => t.messages.page(topicId).filter((m) => m.content.startsWith('开始做一条规划'));
   const move = async (title: string, visibility?: string[]) => {
-    const workA = t.topics.create({ title: `${title} upstream` }), workB = t.topics.create({ title, defaultMember: sam.id });
+    const workA = t.topics.create({ title: `${title} upstream` }), workB = t.topics.create({ title, routing: { mode: 'fix', target: sam.id } });
     const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home) })).body;
     const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
     assert.equal(res.status, 200, JSON.stringify(res.body));
@@ -2948,7 +2948,7 @@ test('an unnamed handoff never links progress that is not public, even when the 
   const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
   const ren = t.members.save({ name: 'Ren', handle: 'ren', adapter: 'echo' });
   const home = t.topics.create({ title: 'Home' });
-  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', defaultMember: sam.id });
+  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', routing: { mode: 'fix', target: sam.id } });
   // Ren, not the default member, is the one who last spoke in the destination: delivery would prefer him.
   t.messages.publish({ topicId: workB.id, from: { kind: 'member', id: ren.id }, content: '我最近在跟进这里的事' });
   const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Private to default', doc: summaryDoc(home) })).body;
@@ -2979,7 +2979,7 @@ test('an unnamed handoff drops links into a members-only topic even when the mes
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
   const home = t.topics.create({ title: 'Home' });
-  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', defaultMember: sam.id });
+  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', routing: { mode: 'fix', target: sam.id } });
   // The upstream topic names its members: whoever picks the plan up in the destination may not work there.
   t.topics.update(workA.id, { members: [ann.id] });
   const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Public in a closed topic', doc: summaryDoc(home) })).body;
@@ -5606,7 +5606,7 @@ test('non-member plan handoffs speak as plans with threadable floor and answerTo
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const home = t.topics.create({ title: '总控' });
-  const work = t.topics.create({ title: '执行子题', defaultMember: ann.id });
+  const work = t.topics.create({ title: '执行子题', routing: { mode: 'fix', target: ann.id } });
   const drain = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
   const cards = t.host.runtime.get('cards');
 

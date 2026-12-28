@@ -678,6 +678,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
      * there is none the intent is dropped. So a handoff that went out is recorded, never sent again.
      */
     const receiptOf = (plan: Plan) => receipts().find((item) => item.plan === plan.id);
+    /** A topic fixed to an outside member or its channel names nobody here who can take the work. */
+    const fixedAgent = (topic?: Topic) => {
+      const target = topic?.routing?.mode === 'fix' ? topic.routing.target : undefined;
+      return target && members.get(target)?.kind === 'agent' ? target : undefined;
+    };
+    const fixedElsewhere = (topic: Topic) => `主题「${topic.title}」的投递策略固定交给 ${topic.routing?.mode === 'fix' ? topic.routing.target : ''}，不是可以承接的本机成员，请用 member 指定承接的本机成员`;
     const dropReceipt = (id: string) => {
       try { writeReceipts(receipts().filter((item) => item.plan !== id)); } catch (error) { ctx.runtime.onError('plans start receipt ' + id, error); }
     };
@@ -939,7 +945,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const topicId = chat!.slice(5);
       if (!id || !readableTopic(topicId, viewer)) return false;
       const meta = messageMeta(id);
-      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null);
+      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null, members.isExternal);
     };
     const hasPendingWaitCard = (plan: Plan, viewer = OWNER_ID): boolean => {
       if (!isMemberWaiting(plan.waiting) || !plan.waiting.where) return false;
@@ -1079,7 +1085,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             if (!scopes.has(where)) {
               const [chat, id] = where.split('/');
               const routing = id ? storedVisibility(id) : null;
-              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
+              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer, members.isExternal));
             }
             return scopes.get(where)!;
           };
@@ -1132,7 +1138,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const place = plan.at ? topics.get(plan.at) : undefined;
           const source = sourceId(plan.from);
           const rawMeta = source ? messageMeta(source) : null;
-          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null) ? rawMeta : undefined;
+          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null, members.isExternal) ? rawMeta : undefined;
           const shownSource = plan.from.message && visibleSource && !visibleSource.deleted ? visibleSource : undefined;
           const url = shownSource && topics.get(shownSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
           const doc = plan.from.doc && documentSource(plan.from.doc);
@@ -1522,7 +1528,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const floor = source?.thread ? history.get(source.thread) : source;
       if (source && !floor) return;
       const visibility = sharedVisibility([source?.visibility, floor?.visibility,
-        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined]);
+        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined], members.isExternal);
       quietly(() => messages.publish({ topicId: home.id, from: sender, content: text, threadable: false, visibility }));
     };
     // A message that names a plan (its id) is part of what happened to it, unless the trail points at that message already.
@@ -1681,6 +1687,40 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return { where, woke: (sent?.targets ?? []).map(nameOf) };
     }
 
+    const liveVisibilityOf = (caller: Caller) => {
+      const live = liveOf(caller);
+      return live ? messages.storedRouting(live.messageId)?.visibility : undefined;
+    };
+    /** Single-source local agent resolution before sending a plan handoff into an existing topic. */
+    const resolveExistingTarget = (target: Topic, caller: Caller, memberId?: string, onError?: () => void): string | undefined => {
+      try {
+        active(target);
+        checkAssignee(memberId, target);
+      } catch (error) {
+        onError?.();
+        throw error;
+      }
+      if (memberId) return memberId;
+      if (caller.member && target.id === caller.topicId) return undefined;
+      const visibility = liveVisibilityOf(caller);
+      if (target.routing?.mode === 'fix') {
+        const fixed = a2a.handoffRecipient(target.id, { kind: 'agent', visibility });
+        if (!fixed) {
+          onError?.();
+          throw new Error(fixedElsewhere(target));
+        }
+        return fixed;
+      }
+      const resolved = a2a.handoffRecipient(target.id, {
+        kind: 'agent', visibility, ...(caller.member ? { fallback: caller.member.id } : {}),
+      });
+      if (!resolved) {
+        onError?.();
+        throw new HttpError(409, '没有可见且能接收此消息的成员。请指定可在该主题接手的成员。');
+      }
+      return resolved;
+    };
+
     function launch(home: Topic, plan: Plan, caller: Caller, options: StartOptions, from?: Sender, stamp?: Pick<Step, 'by' | 'why'>, note?: string) {
       // Already handed off, not yet recorded: record that handoff instead of sending another.
       const sent = pendingStart(plan);
@@ -1702,15 +1742,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }]);
       if (existing) {
         const target = need(existing);
-        checkAssignee(memberId, target);
-        const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined);
-        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, resolved, from, memberId, note), stamp) };
+        const resolved = resolveExistingTarget(target, caller, memberId, () => dropReceipt(plan.id));
+        const delivery = resolved ? handoff(home, plan, caller, resolved, from, memberId, note) : undefined;
+        return { target, created: false, ...assign(plan, target, caller, delivery, stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
-      const lead = memberId || caller.member?.id || parent.defaultMember;
-      const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient({ defaultMember: lead }, { kind: 'agent' }) : undefined);
-      const delivery = handoff(home, plan, caller, resolved, from, memberId, note);
+      const visibility = liveVisibilityOf(caller);
+      // Nobody named: the member the parent is fixed to, or the global default. A parent fixed to an outside member or to
+      // its channel names nobody who can take the work here.
+      if (!memberId && !caller.member && parent.routing?.mode === 'fix' && !a2a.handoffRecipient(parent, { kind: 'agent', visibility })) {
+        dropReceipt(plan.id);
+        throw new Error(fixedElsewhere(parent));
+      }
+      const lead = memberId || caller.member?.id || a2a.handoffRecipient(parent, { kind: 'agent', visibility });
+      const delivery = handoff(home, plan, caller, lead, from, memberId, note);
       try {
         a2a.checkNewTopicSend(delivery, lead);
       } catch (error) {
@@ -1721,7 +1767,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         title: options.title?.trim() || plan.title,
         parentId: parent.id,
         summary: `承接规划 ${planLink(plan)}。`,
-        ...(lead ? { defaultMember: lead } : {}),
       }, caller.member?.id);
       return { target, created: true, ...assign(plan, target, caller, delivery, stamp) };
     }
@@ -1769,9 +1814,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           woke = launch(topic, plan, caller, { topic: args.at, member: plan.dispatch.member }).woke;
         } else if (args.state === 'doing') {
           const target = need(args.at ?? caller.topicId ?? topic.id);
-          const self = !!caller.member && target.id === caller.topicId;
-          const resolved = !caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined;
-          woke = assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller, resolved)).woke;
+          const resolved = resolveExistingTarget(target, caller);
+          woke = assign(plan, target, caller, resolved ? handoff(topic, plan, caller, resolved) : undefined).woke;
         }
         save([[topic, [...bookOf(topic), plan]]], [plan.at]);
         const result = view(topic, plan, undefined, who(caller));
@@ -2922,8 +2966,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     let autoRunning = false, autoAgain = false, autoStopped = false, autoClock: NodeJS.Timeout | undefined;
     ctx.effect(() => { autoStopped = true; clearTimeout(autoClock); });
     const autoMember = (home: Topic, dispatch: Dispatch) => dispatch.member
-      ?? (dispatch.mode === 'existing' ? topics.get(dispatch.topic ?? '')?.defaultMember : topics.get(dispatch.parent ?? home.id)?.defaultMember)
-      ?? undefined;
+      ?? fixedAgent(topics.get(dispatch.mode === 'existing' ? dispatch.topic ?? '' : dispatch.parent ?? home.id));
     /**
      * The plan's turn, judged on what is current now. A plan whose conditions are met but which cannot go to its member
      * yet comes back with the reason it is held; anything else that should not start (yet) is undefined.

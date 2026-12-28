@@ -24,6 +24,7 @@ const memberOutput = object({
   icon: { type: 'string', description: '插件成员声明的头像图形，控制台图标库里的图形名；客户端成员则是所用客户端的图标地址，没有上传头像时 avatarPath 也是它' },
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
+  external: { type: 'boolean', const: true, description: '插件成员代表本机以外的人（好友、群、访客）时为 true；仅本机可见（local）的消息不给它' },
   topics: { ...array({ type: 'string' }), description: '插件成员只在这些主题里收件，不含子主题；没有这一项就是所有主题' },
   canReceive: { type: 'boolean' },
 }, [...memberSchema.required, 'canReceive']);
@@ -44,8 +45,8 @@ type MemberFields = Omit<Partial<Member>, 'env' | 'options' | 'id' | 'name' | 'a
 type MemberEdit = MemberFields & ({ id: string; name?: string; adapter?: string } | { id?: string; name: string; adapter: string });
 type StoredMember = Member & { avatarPng?: string };
 type Profile = { member: MemberProfile; picture?: ReturnType<typeof profilePicture> };
-type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'topics'>;
-type IdentityOverride = Partial<Omit<Identity, 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'topics'>> & PictureEdit;
+type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'external' | 'topics'>;
+type IdentityOverride = Partial<Omit<Identity, 'persona' | 'icon' | 'suggest' | 'needsHandling' | 'external' | 'topics'>> & PictureEdit;
 type StoredPluginMember = { id: string; identity: Identity; receives: boolean; override?: IdentityOverride };
 type PluginProfile = { stored: StoredPluginMember; profile: Profile };
 
@@ -54,10 +55,15 @@ export type PluginMemberAttachment = {
   name: string;
   data: Uint8Array;
 };
-export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
+export type PluginMemberRegistration = Omit<Identity, 'needsHandling' | 'external'> & {
   namespace?: string;
   /** Route unaddressed messages from this identity as conversation input. */
   needsHandling?: boolean;
+  /**
+   * This identity speaks for somebody outside this host (a friend, a group, a visitor). It does not see `'local'`
+   * messages, and a message to it starts public. Absent: a member of this host, like an `ownerAlias`.
+   */
+  external?: boolean;
   /** Resolving acknowledges delivery. Keep the credential to reply after the receive call. */
   receive?: (delivery: PluginDelivery) => void | Promise<void>;
   /**
@@ -170,6 +176,8 @@ export interface Members {
   acceptsDelivery(id: string): boolean;
   /** Whether this identity may receive a message now. */
   canReceive(id: string): boolean;
+  /** Whether this identity speaks for somebody outside this host (even while stopped). */
+  isExternal(id: string): boolean;
   receiver(id: string): PluginMemberRegistration['receive'];
   isRegisteredSender(sender: Sender): boolean;
   /** The plugin members registered now as the owner's own private chat (`ownerAlias`). */
@@ -429,13 +437,15 @@ export function membersPlugin(home: Home): Plugin {
       },
       acceptsDelivery: (id) => plugins.get(id)?.stored.receives ?? get(id) !== undefined,
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
+      isExternal: (id) => plugins.get(id)?.profile.member.external === true,
       receiver: (id) => registered.get(id)?.receive,
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
       ownerAliases: () => [...registered].filter(([, one]) => one.ownerAlias).map(([id]) => id),
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
-      register(plugin, { namespace, receive, needsHandling, ownerAlias, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics }) {
+      register(plugin, { namespace, receive, needsHandling, ownerAlias, external, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest, topics }) {
         const owner = ctx.runtime.ownerOf(plugin);
         if (namespace !== undefined && !/^[\p{L}\p{N}._-]+$/u.test(namespace)) throw new Error('插件成员 namespace 需要使用字母、数字、点、下划线或连字符');
+        if (external === true && ownerAlias === true) throw new Error('机主自己的私聊（ownerAlias）不能同时是外部成员（external）');
         const id = namespace === undefined ? owner.name : owner.name + ':' + namespace;
         if (registered.has(id) || id === OWNER_ID || find(id)) throw new Error(`成员编号已存在：${id}`);
         validateAppearance({ avatarPath: declaredAvatar, color });
@@ -451,7 +461,7 @@ export function membersPlugin(home: Home): Plugin {
         const identity: Identity = {
           name: name.trim(), handle, ...(color !== undefined && { color }), ...(avatarPath && { avatarPath }),
           ...(persona === true && { persona }), ...(resolvedIcon && { icon: resolvedIcon }), ...(suggest === false && { suggest }),
-          ...(needsHandling === true && { needsHandling }), ...onlyIn(topics),
+          ...(needsHandling === true && { needsHandling }), ...(external === true && { external: true as const }), ...onlyIn(topics),
         };
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
         const sender = Object.freeze({ kind: 'member' as const, id });

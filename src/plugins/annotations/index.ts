@@ -37,7 +37,7 @@ const outcome = { type: 'string', enum: [...outcomes] } satisfies Schema;
 const body = { type: 'string', description: '条目正文' } as const;
 const request = { type: 'string', description: '写回追问时填追问消息里的 request；普通编辑不填' } as const;
 const json = (value: unknown) => JSON.stringify(value);
-const structural = (topic: Topic) => json([topic.parentId, topic.archivedAt, topic.deletedAt, topic.refs, topic.members, topic.defaultMember]);
+const structural = (topic: Topic) => json([topic.parentId, topic.archivedAt, topic.deletedAt, topic.refs, topic.members, topic.routing]);
 
 function bodyText(value: string) {
   const text = value.trim();

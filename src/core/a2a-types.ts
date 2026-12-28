@@ -213,7 +213,7 @@ export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
 };
 export type SendOptions = { recordChange?: (message: Message) => void };
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
-export type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'> & Partial<Pick<Topic, 'id'>>;
+export type RecipientTopic = Pick<Topic, 'members' | 'routing'> & Partial<Pick<Topic, 'id'>>;
 export type MessageReceiver = NonNullable<PluginMemberRegistration['receive']>;
 export type DeliveryGrant = { credential: string; topicId: string; messageId: string; memberId: string; replyId: string };
 
@@ -242,7 +242,8 @@ export interface A2A extends HandoffConsumer {
    * A person can still be asked.
    *
    * `fromTopic`: the topic a member or a person says this in. When that is another topic, it hands the work to this one:
-   * with no names, the target is the other topic's available default member, then the sender itself there.
+   * with no names, a reply goes to the sender of the message it answers; a new floor goes to the member the topic is
+   * fixed to, else the global default, then the sender itself there (members must name the recipient of a new floor).
    * The topic it was said from gets a brief receipt. `summary` supplies the words for that receipt. The receipt goes
    * on the floor `fromThread` heads there; without one, omitting `replyTo` opens a new main-line floor linked back to
    * the originating floor, while providing `replyTo` keeps the receipt on the member's running turn, else the main line.
@@ -259,13 +260,17 @@ export interface A2A extends HandoffConsumer {
   /** Called by a registered plugin member handle. Destination and sender are taken from the grant. */
   replyToDelivery(sender: PluginMember['sender'], credential: string, content: string, targets?: PluginMemberReply['targets'], attachments?: PluginMemberReply['attachments']): Message;
   checkTargets(topicId: string, targets: string[]): void;
-  /** Who takes an unnamed handoff into a topic: topic default, global default, optional fallback, or the sole eligible member when neither default is set. */
+  /**
+   * Who takes an unnamed handoff into a topic. A fixed topic: its fixed member when eligible (none when fixed to the channel),
+   * else the optional fallback, never the global default. Otherwise the global default, the optional fallback, or the sole
+   * eligible member when no global default is set.
+   */
   handoffRecipient(topic: string | RecipientTopic, opts?: { fallback?: string; visibility?: Message['visibility']; kind?: Member['kind'] }): string | undefined;
-  /** Check the first, unquoted hand-off before creating a topic with the given default member. */
-  checkNewTopicSend(input: NewTopicSend, defaultMember?: string): void;
+  /** Check the first, unquoted hand-off before creating a topic; `lead` takes it when it names nobody. */
+  checkNewTopicSend(input: NewTopicSend, lead?: string): void;
   /** Would this member be woken in this topic: a topic can say who works in it, and then only those are. A person is never kept out. */
   worksIn(topicId: string, memberId: string): boolean;
-  /** Most recent people-to-agent conversations, then other published repliers. */
+  /** The members the owner talked to here, most recent first. */
   recentContacts(topicId: string): Iterable<string>;
   /** Waiting for delivery, including deferred items, excluding live inputs and failed/canceled attempts awaiting retry. */
   unread(topicId: string): Unread[];

@@ -14,7 +14,7 @@ import { topicOps } from './topic-ops.ts';
 import { makeTopicIndex, type TopicCursor, type TopicPage } from './topic-index.ts';
 import { makeTopicStatus, type TopicStatus } from './topic-status.ts';
 import { isDirRef, isTopicRef } from './types.ts';
-import type { DirRef, Member, Message, Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
+import type { DirRef, Member, Message, Topic, TopicRef, TopicRefInput, TopicRouting, TopicView } from './types.ts';
 import { log, newId } from './util.ts';
 
 export interface DraftRef {
@@ -66,7 +66,7 @@ export const draftSchema = object({
   refs: array(draftRefSchema),
 }, ['revision', 'text', 'replyTo', 'quote', 'refs']);
 
-type Editable = Pick<Topic, 'title' | 'parentId' | 'tags' | 'refs' | 'pinned' | 'caps' | 'view' | 'members' | 'defaultMember' | 'deletedAt' | 'archivedAt'>;
+type Editable = Pick<Topic, 'title' | 'parentId' | 'tags' | 'refs' | 'pinned' | 'caps' | 'view' | 'members' | 'routing' | 'visibility' | 'deletedAt' | 'archivedAt'>;
 type TopicPatch = Partial<Omit<Editable, 'deletedAt' | 'archivedAt' | 'refs'>> & { refs?: TopicRefInput[] };
 
 export interface DescribedTopicRef {
@@ -180,7 +180,7 @@ export interface Topics {
   refsOf(id: string): DirRef[];
   topicRefsOf(id: string): DescribedTopicRef[];
   referencedBy(id: string): DescribedTopicRef[];
-  create(input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string }, by?: string): Topic;
+  create(input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; routing?: TopicRouting; visibility?: Topic['visibility']; summary?: string }, by?: string): Topic;
   update(id: string, patch: TopicPatch, by?: string): Topic;
   updateWithChange(id: string, patch: TopicPatch, by?: string): { topic: Topic; change?: TreeChange };
   isArchived(id: string): boolean;
@@ -371,7 +371,8 @@ type Row = Record<string, string | number | null>;
 const UNTITLED = '新主题';
 const SYSTEM_TITLE = '系统';
 const SYSTEM_SUMMARY = '收纳系统运行与插件自动创建的主题。';
-const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'pinned', 'caps', 'view', 'members', 'defaultMember'] as const;
+const RECENT: TopicRouting = { mode: 'recent' };
+const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'pinned', 'caps', 'view', 'members', 'routing', 'visibility'] as const;
 const KEEP_DAYS = 'topics.trashKeepDays';
 export const SUMMARY_MAX_CHARS = 'topics.summaryMaxChars';
 const DAY = 86_400_000;
@@ -823,7 +824,7 @@ export function topicsPlugin(home: Home): Plugin {
         return { entry, topic, affected, history };
       };
 
-      const createTopic = (input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string; pinned?: boolean; view?: TopicView | null }, by: string, ownership?: { plugin?: string; system?: boolean }) => {
+      const createTopic = (input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; routing?: TopicRouting; visibility?: Topic['visibility']; summary?: string; pinned?: boolean; view?: TopicView | null }, by: string, ownership?: { plugin?: string; system?: boolean }) => {
         const id = newId('top');
         const now = Date.now();
         const title = input.title?.trim() ?? '';
@@ -831,7 +832,8 @@ export function topicsPlugin(home: Home): Plugin {
         const topic: Topic = {
           id, title: title || UNTITLED, ...(title ? {} : { autoTitle: true as const }), parentId: null, tags: input.tags ?? [], refs,
           pinned: input.pinned ?? false, caps: {}, view: input.view ? normalizeView(input.view) : null, dir: dirOf(id), createdAt: now, lastActiveAt: now, archivedAt: null, deletedAt: null,
-          ...(input.defaultMember ? { defaultMember: input.defaultMember } : {}),
+          ...(input.routing && input.routing.mode !== 'recent' ? { routing: input.routing } : {}),
+          ...(input.visibility === 'local' ? { visibility: input.visibility } : {}),
         };
         if (input.parentId) {
           checkParent(input.parentId);
@@ -919,7 +921,10 @@ export function topicsPlugin(home: Home): Plugin {
           for (const key of TOPIC_PATCH_KEYS) if (Object.hasOwn(source, key)) picked[key] = source[key];
           const { refs, title: rawTitle, ...patch } = picked as TopicPatch;
           const title = rawTitle?.trim();
-          const who = { ...(patch.members !== undefined ? { members: [...new Set((patch.members ?? []).map(String))] } : {}), ...(patch.defaultMember !== undefined ? { defaultMember: String(patch.defaultMember ?? '') } : {}) };
+          const who = patch.members !== undefined ? { members: [...new Set((patch.members ?? []).map(String))] } : {};
+          // Absent, null (an undone change) and `recent` are one routing; absent, null and `all` are one visibility.
+          if (patch.routing !== undefined && JSON.stringify(patch.routing ?? RECENT) === JSON.stringify(topic.routing ?? RECENT)) delete patch.routing;
+          if (patch.visibility !== undefined && (patch.visibility ?? 'all') === (topic.visibility ?? 'all')) delete patch.visibility;
           const edited = change(topic, {
             ...patch, ...who, ...(title ? { title } : {}),
             ...(refs ? { refs: normalizeRefs(id, refs, topic.refs) } : {}),

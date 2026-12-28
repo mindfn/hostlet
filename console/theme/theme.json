@@ -695,7 +695,7 @@
      "s151": "每一项改了立刻生效，存在数据目录的 settings.json 里，也可以直接改文件。",
      "s152": "没有找到这样的主题。",
      "s153": "没有设置，都是默认值。",
-     "s154": "没有（按平台的默认）",
+     "s154": "最近交谈的成员（默认）",
      "s156": "消息操作",
      "s157": "消息节点",
      "s158": "添加",
@@ -769,6 +769,7 @@
      "s233": "预览",
      "s234": "默认",
      "s235": "默认成员",
+     "s235r": "没点名时发给",
      "s236": "查看这段会话的轨迹",
      "s237": "收起主题栏",
      "s238": "全部标为已读"
@@ -2180,7 +2181,7 @@
      "s151": "Changes take effect immediately and are stored in settings.json in the data directory.",
      "s152": "No matching topics found.",
      "s153": "No overrides; all values are default.",
-     "s154": "None (platform default)",
+     "s154": "Whoever you talked to last (default)",
      "s156": "Message actions",
      "s157": "Message nodes",
      "s158": "Add",
@@ -2254,6 +2255,7 @@
      "s233": "Preview",
      "s234": "Default",
      "s235": "Default member",
+     "s235r": "Unaddressed messages go to",
      "s236": "Open this session's trajectory",
      "s237": "Put the topic column away",
      "s238": "Mark all as read"
@@ -6698,7 +6700,7 @@
           "type": "select",
           "variant": "member",
           "id": "hl-ts-default",
-          "label": "t:hl.pdl.s235",
+          "label": "t:hl.pdl.s235r",
           "from": "$.defaults",
           "value": "$.defaultMember",
           "none": "t:hl.pdl.s154"

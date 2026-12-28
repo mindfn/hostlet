@@ -12,7 +12,7 @@ test('a main-line quote of an approval card keeps its usual recipient; a direct 
   const cards = h.host.runtime.get('cards');
   const result: Record<string, string[]> = {};
   for (const mode of ['quote', 'reply', 'mention'] as const) {
-    const topicId = h.topics.create({ title: 'recipient check ' + mode, defaultMember: bob.id }).id;
+    const topicId = h.topics.create({ title: 'recipient check ' + mode, routing: { mode: 'fix', target: bob.id } }).id;
     await entry.say('members.save', { id: '@bob', options: { model: 'm-high' } }, { member: ann, topicId, why: 'test' });
     const card = cards.pending({ topicId })[0]!;
     const content = mode === 'mention' ? mention('bob') + ' 请看一下' : '讨论这件事';

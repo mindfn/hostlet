@@ -8,8 +8,8 @@ import { array, object, type Schema } from './ops.ts';
 import { blockText, topicText } from '../sdk/topic-text.ts';
 import { Phase } from '../sdk/hooks.ts';
 import { createTopicCapsContext, createTopicContext, draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, type TopicAbout, type TreeChange } from './topics.ts';
-import { dirRefSchema as dirRef, isDirRef, isTopicRef, topicRefSchema as topicRef, topicSchema } from './types.ts';
-import type { Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
+import { dirRefSchema as dirRef, isDirRef, isTopicRef, TOPIC_TARGET, topicRefSchema as topicRef, topicSchema } from './types.ts';
+import type { Topic, TopicRef, TopicRefInput, TopicRouting, TopicView } from './types.ts';
 
 /** Where a topic sits when it is under none. */
 const ROOT = 'root';
@@ -32,7 +32,8 @@ const editableTopic = {
   title: fields.title, parentId: fields.parentId, tags: fields.tags, refs: fields.refs, pinned: fields.pinned, caps: fields.caps,
   view: topicView,
   // The tree log uses null for absent values, and undo restores them.
-  members: { ...fields.members, type: ['array', 'null'] }, defaultMember: { type: ['string', 'null'] },
+  members: { ...fields.members, type: ['array', 'null'] },
+  routing: { oneOf: [...fields.routing.oneOf, { type: 'null' }] }, visibility: { type: ['string', 'null'], enum: ['all', 'local', null] },
   archivedAt, deletedAt: fields.deletedAt,
 } as const;
 export const topicOutput = { ...topicSchema, properties: { ...fields, ...editableTopic } };
@@ -377,8 +378,6 @@ export function topicOps(ctx: Ctx): void {
       if (caller.member && !args.title?.trim()) throw new Error('要给新主题一个标题（title）');
       return topics.create({
         title: args.title, summary: args.summary, parentId: parentOf(args.parentId) ?? null, tags: args.tags, refs: refsFrom(args),
-        // Whoever opens a topic is who it falls to when something arrives there for nobody by name.
-        ...(caller.member ? { defaultMember: caller.member.id } : {}),
       }, caller.member?.id);
     },
     text: (made: Topic) => `已开主题「${pathText(made.id)}」，编号 ${made.id}。`,
@@ -393,13 +392,20 @@ export function topicOps(ctx: Ctx): void {
     },
   });
   op({
-    name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
+    name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员、投递策略（routing）、默认可见性和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
     input: object({
       id, title: { type: 'string' }, parentId: { type: ['string', 'null'], description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层` }, tags: strings(),
       refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
       pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
       members: { type: ['array', 'null'], items: { type: 'string', member: true }, description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
-      defaultMember: { type: ['string', 'null'], member: true, description: '没点名的消息交给谁；null 或留空清除' },
+      routing: {
+        oneOf: [
+          object({ mode: { type: 'string', enum: ['recent'] } }, ['mode']),
+          object({ mode: { type: 'string', enum: ['fix'] }, target: { type: 'string', description: `成员编号或 @ 名；填 ${TOPIC_TARGET} 是只发进频道、不叫醒谁` } }, ['mode', 'target']),
+        ],
+        description: `机主在这里没点名、也不是回复时发给谁：{ mode: 'recent' } 跟最近交谈的成员（没有就交全局默认成员），{ mode: 'fix', target } 固定交给 target`,
+      },
+      visibility: { type: 'string', enum: ['all', 'local'], description: '主题里有外部成员时，只发给本机成员的消息默认谁看得到：all 公开，local 仅本机' },
       view: {
         type: ['object', 'null'] as const,
         description: '主题的呈现视图（如 { main: "files", panel: "chat" }）；传 null 恢复默认对话视图。',
@@ -421,7 +427,7 @@ export function topicOps(ctx: Ctx): void {
         ...(parent !== undefined ? { impact: `将主题放到${parent ? topicLabel(parent) + '下' : '顶层'}。移动时子主题随行，继承的引用和能力可能改变` } : {}),
       };
     },
-    async run({ id: which, title, parentId, refs, topicRefs, members, defaultMember, ...rest }: { id: string; title?: string; parentId?: string | null; tags?: string[]; pinned?: boolean; members?: string[] | null; defaultMember?: string | null; view?: TopicView | null } & RefLists, caller) {
+    async run({ id: which, title, parentId, refs, topicRefs, members, routing, ...rest }: { id: string; title?: string; parentId?: string | null; tags?: string[]; pinned?: boolean; members?: string[] | null; routing?: TopicRouting; visibility?: 'all' | 'local'; view?: TopicView | null } & RefLists, caller) {
       const found = need(which);
       const parent = parentOf(parentId);
       const by = caller.member?.id;
@@ -429,7 +435,7 @@ export function topicOps(ctx: Ctx): void {
       const { topic, change } = topics.updateWithChange(found.id, {
         ...rest,
         ...(members !== undefined ? { members: members ?? [] } : {}),
-        ...(defaultMember !== undefined ? { defaultMember: defaultMember ?? '' } : {}),
+        ...(routing ? { routing: routing.mode === 'fix' && routing.target !== TOPIC_TARGET ? { mode: 'fix', target: ctx.get('members').requireId(routing.target) } : routing } : {}),
         ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
         ...(refs || topicRefs ? { refs: refsFrom({ refs, topicRefs }, found.refs) } : {}),
       }, by);

@@ -29,10 +29,13 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string, cardId
       : [];
     const eligible = new Set(options);
     if (options.length <= 1) return { options, eligible, fallback: options[0] };
+    // The topic's routing, as an unnamed message from the owner would go: its fixed member, else whom the owner talked to.
+    const fixed = topic.routing?.mode === 'fix' ? topic.routing.target : undefined;
+    if (fixed && eligible.has(fixed)) return { options, eligible, fallback: fixed };
     for (const id of a2a.recentContacts(topic.id)) {
       if (eligible.has(id)) return { options, eligible, fallback: id };
     }
-    const fallback = [topic.defaultMember, config.get<string>('settings', 'a2a.defaultMember')]
+    const fallback = [config.get<string>('settings', 'a2a.defaultMember')]
       .find((id): id is string => !!id && eligible.has(id));
     return { options, eligible, fallback };
   }

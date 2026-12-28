@@ -76,25 +76,26 @@ test('a plugin sends parsed targets explicitly and its declaration controls unad
   await until(() => host.a2a.turns(room.id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'named member to answer');
   host.a2a.hold(true);
   assert.deepEqual((await incoming('@all take a look')).to, [ann.id, bob.id]);
-  assert.deepEqual((await incoming('Continue; @bob is part of the sentence.')).to, [ann.id]);
-  assert.deepEqual((await incoming('@incoming')).to, [ann.id], 'the receiving connector is never its own target');
+  // What comes in from outside does not move the owner's conversation: unaddressed input goes to the global default.
+  assert.deepEqual((await incoming('Continue; @bob is part of the sentence.')).to, [bob.id]);
+  assert.deepEqual((await incoming('@incoming')).to, [bob.id], 'the receiving connector is never its own target');
   assert.deepEqual((await sendFromAccount(host, {
     topicId: room.id, content: 'Following my first message', replyTo: first.id,
   })).to, [bob.id]);
 
-  const fresh = host.topics.create({ title: 'Fresh topic', defaultMember: ann.id });
+  const fresh = host.topics.create({ title: 'Fresh topic', routing: { mode: 'fix', target: ann.id } });
   const sendFresh = () => sendFromAccount(host, { topicId: fresh.id, content: 'Hello' });
   assert.deepEqual((await sendFresh()).to, [ann.id]);
-  host.topics.update(fresh.id, { defaultMember: inputMember });
-  assert.deepEqual((await sendFresh()).to, [bob.id], 'the sending identity cannot override the global default');
+  host.topics.update(fresh.id, { routing: { mode: 'fix', target: inputMember } });
+  assert.deepEqual((await sendFresh()).to, [bob.id], 'a topic fixed to the sending identity follows recent: the global default');
   host.config.set('settings', 'a2a.defaultMember', '');
-  host.topics.update(fresh.id, { members: [inputMember, bob.id], defaultMember: '' });
+  host.topics.update(fresh.id, { members: [inputMember, bob.id], routing: { mode: 'recent' } });
   assert.deepEqual((await sendFresh()).to, [bob.id], 'one eligible recipient in addition to the sender');
   host.topics.update(fresh.id, { members: [inputMember] });
   const empty = await sendFresh();
   assert.deepEqual(empty.to, []);
   assert.match(empty.note ?? '', /没有可投递的成员/);
-  host.topics.update(fresh.id, { defaultMember: inputMember });
+  host.topics.update(fresh.id, { routing: { mode: 'fix', target: inputMember } });
   assert.deepEqual((await sendFresh()).to, []);
 });
 
@@ -228,7 +229,7 @@ test('an installed package receives scoped channel messages and can return one r
 test('identity overrides and in-flight return credentials survive disable, re-enable and restart', async () => {
   const host = await testHost();
   await install(host);
-  const topic = host.topics.create({ title: 'Resume delivery', defaultMember: west });
+  const topic = host.topics.create({ title: 'Resume delivery', routing: { mode: 'fix', target: west } });
   const source = host.say(topic.id, 'A default delivery').message;
   assert.deepEqual(source.to, [west]);
   await delivered(host, 1);
@@ -276,7 +277,7 @@ test('plugin member send and reply persist binary attachments atomically and ser
   suite.after(() => host.close());
   await install(host);
   const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = host.topics.create({ title: 'Binary attachments', defaultMember: ann.id });
+  const topic = host.topics.create({ title: 'Binary attachments', routing: { mode: 'fix', target: ann.id } });
   const listFiles = () => {
     const dir = join(topic.dir, 'attachments');
     return existsSync(dir) ? readdirSync(dir).sort() : [];
@@ -542,7 +543,7 @@ test('a plugin member registered for some topics is never the default of all', a
   const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const only = host.topics.create({ title: 'With Bo' });
   const guest = register([only.id]);
-  host.topics.update(only.id, { defaultMember: guest.id });
+  host.topics.update(only.id, { routing: { mode: 'fix', target: guest.id } });
   const byDefault = () => host.config.get('settings', 'a2a.defaultMember');
   host.config.set('settings', 'a2a.defaultMember', ann.id);
   host.members.save({ id: ann.id, enabled: false });

@@ -146,7 +146,7 @@ export interface Messages extends MessageReader {
   /** Save the accumulated step count of a reply still being written; its parts live in the turn trace until closeReply. */
   checkpointReply(id: string, steps?: StepSummary): void;
   /** Close a reply: store what was produced and give it its position. */
-  closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
+  closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; visibility?: Message['visibility']; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
   /** Remove an unfinished reply that never had a channel position. */
   discardReply(id: string): void;
   /** Record a completed turn on a message it already published at that message's original position. */
@@ -171,6 +171,8 @@ export interface Messages extends MessageReader {
   repliers(topicId: string): string[];
   /** The member whose completed reply is the most recent in the topic. */
   lastReplier(topicId: string): string | undefined;
+  /** Positioned, non-deleted messages sent by any of `senders` in `topicId`, newest first, with their recipients. */
+  recentBySenders(topicId: string, senders: readonly string[]): Iterable<{ id: string; to: string[] }>;
   /** Replies still open (left over from a host that stopped while they ran). */
   openReplies(): Message[];
   /** Ordered turn attempts persisted for a message in channel.jsonl, rebuildable without a2a_turns. */
@@ -313,8 +315,24 @@ export function withFiles(message: Pick<Message, 'content' | 'attachments'>, dir
 type Row = Record<string, string | number | null>;
 type Tombstone = { op: 'delete'; id: string; by: string; at: number };
 
-export function visibleTo(visibility: Message['visibility'], memberId?: string | null): boolean {
-  return visibility === undefined || visibility === 'all' || (memberId != null && Array.isArray(visibility) && visibility.includes(memberId));
+export function visibleTo(
+  visibility: Message['visibility'],
+  memberId?: string | null,
+  isExternal: (id: string) => boolean = () => false,
+): boolean {
+  if (visibility === undefined || visibility === 'all') return true;
+  if (memberId == null) return false;
+  return visibility === 'local' ? !isExternal(memberId) : visibility.includes(memberId);
+}
+
+/** Narrow several visibility scopes to the audience that satisfies every one of them. */
+export function narrowVisibility(
+  scopes: readonly Message['visibility'][],
+  isExternal: (id: string) => boolean = () => false,
+): Message['visibility'] {
+  const list = scopes.find((scope): scope is string[] => Array.isArray(scope));
+  if (list) return list.filter((id) => scopes.every((scope) => visibleTo(scope, id, isExternal)));
+  return scopes.includes('local') ? 'local' : undefined;
 }
 
 function sameVisibilityScope(a: Message['visibility'], b: Message['visibility']): boolean {
@@ -329,9 +347,16 @@ function sameVisibilityScope(a: Message['visibility'], b: Message['visibility'])
 }
 
 /** May a message with this visibility appear in the background of a turn with that visibility? */
-export function visibleInTurn(messageVisibility: Message['visibility'], memberId: string, turnVisibility?: Message['visibility']): boolean {
-  if (!visibleTo(messageVisibility, memberId)) return false;
-  if (Array.isArray(turnVisibility)) return turnVisibility.every((id) => visibleTo(messageVisibility, id));
+export function visibleInTurn(
+  messageVisibility: Message['visibility'],
+  memberId: string,
+  turnVisibility?: Message['visibility'],
+  isExternal: (id: string) => boolean = () => false,
+): boolean {
+  if (!visibleTo(messageVisibility, memberId, isExternal)) return false;
+  if (Array.isArray(turnVisibility)) return turnVisibility.every((id) => visibleTo(messageVisibility, id, isExternal));
+  // A local turn is read by every local member: a list could reach one it does not name.
+  if (turnVisibility === 'local') return !Array.isArray(messageVisibility);
   return visibleTo(messageVisibility, null);
 }
 
@@ -364,8 +389,9 @@ export const messagesPlugin: Plugin = {
     const push = ctx.get('push');
     const members = ctx.get('members');
     const { db } = store;
-    db.function('message_visible', { deterministic: true }, (route, memberId) =>
-      Number(visibleTo(routing(route as string).visibility, memberId as string | null)));
+    // Not deterministic: `'local'` follows who is external on this host.
+    db.function('message_visible', (route, memberId) =>
+      Number(visibleTo(routing(route as string).visibility, memberId as string | null, members.isExternal)));
     const COLUMNS = ['id', 'topic_id', 'seq', 'from_kind', 'from_id', 'to_members', 'reply_to', 'root', 'threadable', 'attachments', 'content', 'parts', 'steps', 'status', 'turn_id', 'retry_of', 'note', 'terminal_reason', 'read_ids', 'created_at', 'deleted_at', 'deleted_by'];
     const PARTS_COLUMNS = ['message_id', 'topic_id', 'type', 'state'];
     const PART_INDEXES = ['message_parts_message', 'message_parts_lookup'];
@@ -553,6 +579,12 @@ export const messagesPlugin: Plugin = {
       SELECT from_id FROM messages
       WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND (${HAS_CONTENT}) = 1
       GROUP BY from_id ORDER BY MAX(seq) DESC
+    `);
+    const selectRecentBySenders = db.prepare(`
+      SELECT id, to_members FROM messages INDEXED BY messages_topic_seq
+      WHERE topic_id = ? AND seq IS NOT NULL AND deleted_at IS NULL
+        AND from_kind = 'member' AND from_id IN (SELECT value FROM json_each(?))
+      ORDER BY seq DESC
     `);
     const recordMessageTurnStmt = db.prepare('INSERT OR IGNORE INTO message_turns (message_id, topic_id, seq_order, turn_id, prior_parts) VALUES (?, ?, ?, ?, ?)');
     const countMessageTurnsStmt = db.prepare('SELECT COUNT(*) AS n FROM message_turns WHERE message_id = ?');
@@ -745,7 +777,7 @@ export const messagesPlugin: Plugin = {
         const tail = floorPage(topicId, memberId, root, Number.MAX_SAFE_INTEGER, 20);
         if (tail[0]?.floorEarlier && !tail.some((m) => m.id === root)) {
           const head = stored(root);
-          if (head && visibleTo(head.visibility, memberId)) page.push(head);
+          if (head && visibleTo(head.visibility, memberId, members.isExternal)) page.push(head);
         }
         page.push(...tail);
       }
@@ -767,13 +799,13 @@ export const messagesPlugin: Plugin = {
         let count = 0;
         for (const row of floorAudiences.iterate(topicId, root)) {
           const audience = routing(row.to_members as string).visibility;
-          if (memberId === null ? visibleTo(audience) : visibleInTurn(audience, memberId, scope)) count++;
+          if (memberId === null ? visibleTo(audience) : visibleInTurn(audience, memberId, scope, members.isExternal)) count++;
         }
         return count;
       },
       get(id, opts) {
         const message = stored(id, opts);
-        return message && visibleTo(message.visibility, memberId) ? message : undefined;
+        return message && visibleTo(message.visibility, memberId, members.isExternal) ? message : undefined;
       },
       locate(topicId, messageId) {
         const message = this.get(messageId, { includeDeleted: true });
@@ -874,7 +906,7 @@ export const messagesPlugin: Plugin = {
       const branch = rows.map(read);
       if (branch.some((m) => m.id === replyTo)) throw new HttpError(400, '回复链不能成环');
       if (batch.some((m) => m.seq === null || m.status === 'processing')) throw new HttpError(400, '这条回复还在进行中，请先停止再移动');
-      if (target && branch.some((m) => !visibleInTurn(target.visibility, by, m.visibility)))
+      if (target && branch.some((m) => !visibleInTurn(target.visibility, by, m.visibility, members.isExternal)))
         throw new HttpError(400, '目标消息的可见范围不能窄于移动的消息');
       const root = target ? target.thread ?? target.id : null;
       const previous = new Map(branch.map((m) => [m.id, m]));
@@ -1059,14 +1091,15 @@ export const messagesPlugin: Plugin = {
         const normalized = normalizeSteps(steps);
         saveReplySteps.run(normalized ? JSON.stringify(normalized) : null, id);
       },
-      closeReply(id, { content, parts, steps, status, to, reason, read = [] }, settle) {
+      closeReply(id, { content, parts, steps, status, to, visibility, reason, read = [] }, settle) {
         const open = stored(id);
         if (!open) throw new Error(`no such message: ${id}`);
+        const nextVisibility = visibility !== undefined ? visibility : open.visibility;
         const publishedAt = open.seq === null ? Math.max(open.createdAt, Date.now()) : open.createdAt;
         const packed = packParts(parts, steps);
         const message = store.tx(() => {
           db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, steps = ?, status = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
-            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, open.visibility), content, packed.parts, packed.steps, status, reason ?? null, JSON.stringify(read), publishedAt, id);
+            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, nextVisibility), content, packed.parts, packed.steps, status, reason ?? null, JSON.stringify(read), publishedAt, id);
           const message = stored(id)!;
           settle?.(message);
           if (open.seq === null) appended(message);
@@ -1099,20 +1132,30 @@ export const messagesPlugin: Plugin = {
         return message;
       },
       after(topicId, seq, memberId, cutoff = Number.MAX_SAFE_INTEGER, opts) {
-        const { floor, latest } = opts ?? {};
-        const reader = opts?.visibility === undefined || opts.visibility === 'all' ? null : memberId;
+        const { floor, latest, visibility } = opts ?? {};
+        const reader = visibility === undefined || visibility === 'all' ? null : memberId;
         const index = typeof floor === 'string' ? 'messages_topic_root_seq' : 'messages_topic_seq';
         const scope = floor === null ? 'AND root = id' : typeof floor === 'string' ? 'AND root = ?' : '';
         const args: (string | number | null)[] = [topicId, seq, cutoff, reader];
         if (typeof floor === 'string') args.push(floor);
-        if (latest !== undefined) args.push(latest);
-        const rows = db.prepare(
+        const stmt = db.prepare(
           `SELECT * FROM messages INDEXED BY ${index} WHERE topic_id = ? AND seq > ? AND seq <= ? AND ${fromOthers} AND ${visibleExpr('?')}
              AND (status IS NULL OR status = 'completed') ${scope}
-             ORDER BY seq ${latest === undefined ? 'ASC' : 'DESC LIMIT ?'}`,
-        ).all({ $reader: memberId }, ...args) as Row[];
-        if (latest !== undefined) rows.reverse();
-        return rows.map(read);
+             ORDER BY seq ${latest === undefined ? 'ASC' : 'DESC'}`,
+        );
+        if (latest !== undefined) {
+          if (latest <= 0) return [];
+          const picked: Message[] = [];
+          for (const row of stmt.iterate({ $reader: memberId }, ...args) as Iterable<Row>) {
+            const m = read(row);
+            if (!visibleInTurn(m.visibility, memberId, visibility, members.isExternal)) continue;
+            picked.push(m);
+            if (picked.length >= latest) break;
+          }
+          return picked.reverse();
+        }
+        return (stmt.all({ $reader: memberId }, ...args) as Row[]).map(read)
+          .filter((m) => visibleInTurn(m.visibility, memberId, visibility, members.isExternal));
       },
       floorBefore(topicId, before, memberId, floor, visibility) {
         const reader = visibility === undefined || visibility === 'all' ? null : memberId;
@@ -1122,12 +1165,19 @@ export const messagesPlugin: Plugin = {
         if (floor !== null) args.push(floor);
         const rows = db.prepare(`SELECT * FROM messages INDEXED BY ${index} WHERE topic_id = ? AND seq IS NOT NULL AND seq < ? AND deleted_at IS NULL
           AND (status IS NULL OR status = 'completed') AND ${visibleExpr('?')} ${scope} ORDER BY seq`).all(...args) as Row[];
-        return rows.map(read);
+        return rows.map(read).filter((m) => visibleInTurn(m.visibility, memberId, visibility, members.isExternal));
       },
       repliers(topicId) {
         return (selectRepliers.all(topicId) as Row[]).map((row) => row.from_id as string);
       },
       lastReplier: (topicId) => messages.repliers(topicId)[0],
+      *recentBySenders(topicId, senders) {
+        if (!senders.length) return;
+        for (const row of selectRecentBySenders.iterate(topicId, JSON.stringify(senders)) as Iterable<{ id: string; to_members: string }>) {
+          const to = routing(row.to_members).to;
+          if (to.length) yield { id: row.id, to };
+        }
+      },
       openReplies: () => (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read),
       turnsOf(id) {
         return (selectMessageTurnsStmt.all(id) as Row[]).map((row) => ({

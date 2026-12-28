@@ -9,12 +9,13 @@ import { removePathSync, renamePathSync } from '#platform';
 import { registerMessageSearchText } from './message-search.ts';
 import { steps as v1 } from './migrations/v1.ts';
 import { steps as v2 } from './migrations/v2.ts';
+import { steps as v3 } from './migrations/v3.ts';
 import { errorText, log } from './util.ts';
 
 /** What `PRAGMA user_version` of hostlet.db says once the data has the shape this host reads. The only version there is. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
-const VERSIONS: readonly (readonly Step[])[] = [v1, v2];
+const VERSIONS: readonly (readonly Step[])[] = [v1, v2, v3];
 export const allSteps: readonly Step[] = VERSIONS.flat();
 
 /** Where the data is. The topics may lie outside the root, even on another disk. */

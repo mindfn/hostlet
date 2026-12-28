@@ -118,6 +118,25 @@ const topicViewSchema = object({
 }, ['main']);
 export type TopicView = FromSchema<typeof topicViewSchema>;
 
+/** `fix` target meaning the channel itself: the message lands in the topic and wakes nobody. */
+export const TOPIC_TARGET = 'topic';
+/**
+ * Who a message the owner says in a topic without naming anyone or replying goes to. `recent`: the member the owner
+ * talked to last here, else the global default. `fix`: always `target`, a member or `TOPIC_TARGET`. Absent is `recent`.
+ */
+export const topicRoutingSchema = {
+  oneOf: [
+    object({ mode: { type: 'string', enum: ['recent'] } }, ['mode']),
+    object({ mode: { type: 'string', enum: ['fix'] }, target: stringValue }, ['mode', 'target']),
+  ],
+} as const satisfies Schema;
+export type TopicRouting = FromSchema<typeof topicRoutingSchema>;
+/** The member a topic is fixed to, when it is fixed to a member rather than to the channel. */
+export function fixedMember(topic: { routing?: TopicRouting | null }): string | undefined {
+  const routing = topic.routing;
+  return routing?.mode === 'fix' && routing.target !== TOPIC_TARGET ? routing.target : undefined;
+}
+
 /** One thing somebody wants done. A node of the tree with one channel and a folder of its own. */
 export const topicSchema = object({
   title: stringValue, parentId: nullableString, tags: strings, refs: array(topicRefSchema), pinned: booleanValue,
@@ -131,8 +150,12 @@ export const topicSchema = object({
   autoTitle: { type: 'boolean', const: true },
   /** A topic may limit which members are woken. An empty or absent list allows anyone. */
   members: strings,
-  /** Who a message that names nobody is for when nobody has been talked to here yet. */
-  defaultMember: stringValue,
+  routing: topicRoutingSchema,
+  /**
+   * What a message among local members only starts as while the topic has external members: `local` keeps it on this
+   * host. Absent is `all`. Read only when a message is sent without an explicit visibility; the message keeps its own.
+   */
+  visibility: { type: 'string', enum: ['all', 'local'] },
   archivedAt: nullableNumber, deletedAt: nullableNumber,
   /** Its folder stays the same when the topic moves in the tree. */
   id: stringValue, dir: stringValue, createdAt: numberValue, lastActiveAt: numberValue,
@@ -231,7 +254,8 @@ export const messageSchema = object({
   id: stringValue, topicId: stringValue, seq: { type: ['integer', 'null'] },
   from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, floorEarlier: countValue, threadable: booleanValue, attachments: strings,
   content: stringValue, parts: partsSchema, steps: stepsSchema,
-  visibility: { oneOf: [{ type: 'string', enum: ['all'] }, strings] },
+  /** Absent or `all`: everyone. `local`: every member that is not external, as of now. A list: those members. */
+  visibility: { oneOf: [{ type: 'string', enum: ['all', 'local'] }, strings] },
   status: { type: ['string', 'null'], enum: [...messageStatusSchema.enum, null] },
   turnId: nullableString, retryOf: nullableString, note: nullableString, terminal: replyTerminalSchema, read: strings, createdAt: numberValue,
   deletedAt: numberValue, deletedBy: stringValue,
