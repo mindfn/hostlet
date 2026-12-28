@@ -873,3 +873,170 @@ test('cards auto-close on expiresAt and target_unavailable (disable/remove from 
   await until(() => card(t.messages.get(topicScoped.id)!).state === 'closed', 'removed-from-topic card to close');
   assert.equal(card(t.messages.get(topicScoped.id)!).closeReason, 'target_unavailable');
 });
+
+test('local-visibility cards preserve scoped notifications, live inbox, refreshers, text answers and consent relay without leaking to external members', async (ctx) => {
+  let externalCtx!: import('../src/runtime/runtime.ts').Ctx;
+  const externalReceived: Message[] = [];
+  const ran: string[] = [];
+  const t = await testHost(undefined, [{
+    name: 'local-cards-fixture',
+    start(pluginCtx) {
+      externalCtx = pluginCtx;
+      const entry = pluginCtx.get('entry');
+      pluginCtx.effect(entry.group('ext', 'external send fixture'));
+      pluginCtx.effect(entry.op({
+        name: 'ext.group_send', about: 'send to external group',
+        input: object({ text: { type: 'string' }, fail: { type: 'boolean' } }, ['text']),
+        http: ['POST', '/api/ext/group-send'], agent: 'approve', tellWhen: ['failed', 'rejected'],
+        run({ text, fail }: { text: string; fail?: boolean }) {
+          if (fail) throw new Error('群发送失败');
+          ran.push(text);
+          return { ok: true };
+        },
+      }));
+    },
+  }]);
+  ctx.after(() => t.close());
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '猫猫群', visibility: 'local' });
+  const group = externalCtx.get('members').register(externalCtx, {
+    namespace: 'group', name: '猫猫群', handle: 'cat-group', external: true, topics: [topic.id],
+    receive: ({ message }) => { externalReceived.push(message); },
+  });
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: group.id } });
+
+  const cards = t.host.runtime.get('cards');
+  const entry = t.host.runtime.get('entry');
+  const card = (message: Message | undefined) => message!.parts[0] as Card;
+  const idle = () => t.a2a.live(topic.id).length === 0 && t.a2a.unread(topic.id).every((u) => u.memberId === 'owner' || u.memberId === group.id);
+  const askSend = async (args: { text: string; fail?: boolean }) => {
+    await entry.say('ext.group_send', args, { member: ann, topicId: topic.id, why: '外发给群' });
+    const sent = cards.pending({ topicId: topic.id }).at(-1)!;
+    assert.equal(sent.visibility, 'local', 'approval card in a local topic with external member stays local');
+    assert.equal(t.messages.forMember(group.id).get(sent.id), undefined, 'external member cannot see local approval card');
+    assert.equal(cards.get(sent.id)?.id, sent.id, 'cards.get returns local cards consistently with cards.pending');
+    return sent;
+  };
+  const ownerAnswerHttp = async (id: string, body: Record<string, unknown>) => {
+    const res = await fetch(`${t.host.url}/api/cards/${id}/answer`, {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    return (await res.json()) as Message;
+  };
+
+  // 1. Rejected local approval card: notifies requester in local visibility, runs owner refreshers, never leaks to external member.
+  const refreshed: string[] = [];
+  const offRefresh = cards.onRefresh((m) => { refreshed.push(m.id); });
+  const rejected = await askSend({ text: 'reject me' });
+  await ownerAnswerHttp(rejected.id, { rev: 0, approved: false });
+  assert.deepEqual(refreshed, [rejected.id], 'owner refreshers run for local cards');
+  await until(() => cards.get(rejected.id)!.to.includes(ann.id), 'requester to be added to rejected local card');
+  assert.equal(cards.get(rejected.id)!.visibility, 'local');
+  await until(() => t.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id) && idle(), 'ann to wake on local rejection');
+  const rejectReply = t.messages.forMember(ann.id).page(topic.id).find((m) => m.from.id === ann.id && m.replyTo === rejected.id);
+  assert.ok(rejectReply, 'ann replied to the rejected local approval card');
+  assert.equal(rejectReply.visibility, 'local', 'ann reaction stays local');
+  assert.equal(t.messages.forMember(group.id).get(rejectReply.id), undefined);
+  assert.deepEqual(externalReceived, []);
+  offRefresh();
+
+  // 2. Approved-but-failed local approval card: notifies requester in local visibility.
+  const failed = await askSend({ text: 'fail me', fail: true });
+  const turnsBeforeFail = t.a2a.turns(topic.id).length;
+  await ownerAnswerHttp(failed.id, { rev: 0, approved: true });
+  await until(() => card(cards.get(failed.id)).outcome?.ok === false && cards.get(failed.id)!.to.includes(ann.id), 'failed local approval to tell requester');
+  await until(() => t.a2a.turns(topic.id).length > turnsBeforeFail && idle(), 'ann to wake on local failure');
+  assert.equal(t.messages.forMember(group.id).get(failed.id), undefined);
+  assert.deepEqual(externalReceived, []);
+
+  // 3. Approved-and-succeeded local approval card with tellWhen: ['failed', 'rejected']: does NOT wake requester.
+  const succeeded = await askSend({ text: 'quiet ok' });
+  const turnsBeforeOk = t.a2a.turns(topic.id).length;
+  await ownerAnswerHttp(succeeded.id, { rev: 0, approved: true });
+  await until(() => card(cards.get(succeeded.id)).outcome?.ok === true, 'succeeded outcome written');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(ran, ['quiet ok']);
+  assert.equal(cards.get(succeeded.id)!.to.includes(ann.id), false, 'tell: false suppresses waking requester on local card');
+  assert.equal(t.a2a.turns(topic.id).length, turnsBeforeOk);
+
+  // 4. Approved-and-succeeded local approval card with owner text DOES wake requester.
+  const withNote = await askSend({ text: 'ok with note' });
+  await ownerAnswerHttp(withNote.id, { rev: 0, approved: true, text: '发完顺便记一下' });
+  await until(() => card(cards.get(withNote.id)).outcome?.ok === true && cards.get(withNote.id)!.to.includes(ann.id), 'owner text wakes requester');
+  await until(idle, 'ann to finish handling note');
+
+  // 5. Card visibility boundary: requester outside card visibility is never notified, and tell filters invisible members.
+  const { sender: customPlugin } = await registerTestNotifier(t, 'local-custom');
+  t.pluginContext.on('card.answering', ({ message, accept }) => {
+    if (message.from.id === customPlugin.id) accept(() => ({ ok: true, text: 'done' }));
+  });
+  const narrow = cards.send({
+    topicId: topic.id, from: customPlugin, visibility: ['owner', bob.id],
+    card: { kind: 'approval', title: '仅限 owner 和 bob', by: ann.id, items: [{ title: '内部' }] },
+  });
+  cards.answer(narrow.id, 'owner', { rev: 0, approved: true });
+  await until(() => card(cards.get(narrow.id)).outcome?.ok === true, 'narrow outcome written');
+  assert.equal(cards.get(narrow.id)!.to.includes(ann.id), false, 'requester outside visibility is never told');
+  cards.report(narrow.id, { tell: [group.id, ann.id] });
+  assert.deepEqual(cards.get(narrow.id)!.to, ['owner'], 'put filters tell targets outside card visibility');
+
+  // 6. Live step on a local approved card stays visible in GET /api/cards until outcome clears it.
+  const { sender: livePlugin } = await registerTestNotifier(t, 'local-live');
+  t.pluginContext.on('card.answering', ({ message, accept }) => {
+    if (message.from.id === livePlugin.id) accept(() => ({ tell: false }));
+  });
+  const runningLocal = cards.send({
+    topicId: topic.id, from: livePlugin, visibility: 'local',
+    card: { kind: 'approval', title: '本机终端任务', by: ann.id, items: [{ title: '终端' }] },
+  });
+  cards.answer(runningLocal.id, 'owner', { rev: 0, approved: true });
+  cards.report(runningLocal.id, { live: { render: 'terminal', data: { note: '等待确认' } } });
+  const pendingRes = await fetch(`${t.host.url}/api/cards?topicId=${topic.id}`);
+  assert.equal(pendingRes.status, 200);
+  const pendingList = (await pendingRes.json()) as Message[];
+  assert.ok(pendingList.some((m) => m.id === runningLocal.id), 'live local card appears in GET /api/cards for owner');
+  cards.report(runningLocal.id, { outcome: { ok: true, text: '已退出' } });
+  const afterRes = await fetch(`${t.host.url}/api/cards?topicId=${topic.id}`);
+  assert.equal(((await afterRes.json()) as Message[]).some((m) => m.id === runningLocal.id), false, 'cleared live local card leaves GET /api/cards');
+
+  // 7. Person replying in words to a local choice card answers it.
+  const localChoice = cards.send({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, visibility: 'local',
+    card: { kind: 'choice', title: '选方案', options: [{ id: 'a', label: '方案甲' }] },
+  });
+  const textReplyRes = await fetch(`${t.host.url}/api/topics/${topic.id}/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
+    body: JSON.stringify({ content: '用方案甲就行', replyTo: localChoice.id }),
+  });
+  assert.equal(textReplyRes.status, 200);
+  assert.equal(card(cards.get(localChoice.id)).state, 'answered', 'free-text owner reply settles local choice card');
+  assert.equal(card(cards.get(localChoice.id)).answer?.text, '用方案甲就行');
+  await until(idle, 'ann to finish local choice reply');
+
+  // 8. Member relaying owner words (consent `on`) works for local cards and still rejects invisible messages.
+  const consentCard = await askSend({ text: 'consent local' });
+  const ownerWordsRes = await fetch(`${t.host.url}/api/topics/${topic.id}/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
+    body: JSON.stringify({ content: '拒绝发送', replyTo: consentCard.id, targets: [] }),
+  });
+  assert.equal(ownerWordsRes.status, 200);
+  const ownerWords = ((await ownerWordsRes.json()) as { message: Message }).message;
+  assert.equal(ownerWords.visibility, 'local');
+  await assert.rejects(
+    () => entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: t.members.get(group.id)!, topicId: topic.id }),
+    /没有这条消息/,
+  );
+  await assert.rejects(
+    () => entry.say('cards.withdraw', { id: consentCard.id }, { member: t.members.get(group.id)!, topicId: topic.id }),
+    /没有这张卡/,
+  );
+  const relayed = await entry.say('cards.answer', { id: consentCard.id, rev: 0, approved: false, on: ownerWords.id }, { member: ann, topicId: topic.id });
+  assert.match(String(relayed), /已按机主原话拒绝/);
+  assert.equal(card(cards.get(consentCard.id)).answer?.via, 'consent');
+  await until(() => cards.get(consentCard.id)!.to.includes(ann.id) && idle(), 'relayed local rejection to wake requester');
+  assert.deepEqual(externalReceived, []);
+});
