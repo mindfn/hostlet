@@ -20,6 +20,16 @@ export function blockText(block: ContextBlock, cut = 0): string {
   return lines.length ? `${block.title}：\n${lines.join('\n')}` : `${block.title}：（还没有）`;
 }
 
+/** Said only when it is not the default: `recent`, and new messages public. */
+export function routingText(topic: TopicAbout['topic']): string {
+  const routing = topic.routing?.mode === 'fix'
+    ? (topic.routing.target === 'topic' ? '固定只发进频道（fix: topic），没点名不叫醒谁' : `固定交给 ${topic.routing.target}（fix）`)
+    : undefined;
+  const local = topic.visibility === 'local' ? '有外部成员时，只发给本机成员的消息默认仅本机可见（local）' : undefined;
+  if (!routing && !local) return '';
+  return `投递策略：${[routing ?? '跟最近交谈的成员（recent）', local].filter(Boolean).join('；')}`;
+}
+
 /** What a topic is, in words for a member: its description, summary, and any plugin-provided context blocks. */
 export function topicText(about: TopicAbout, extras: string[] = []): string {
   const { topic } = about;
@@ -28,6 +38,7 @@ export function topicText(about: TopicAbout, extras: string[] = []): string {
     `主题：「${about.path.map((p) => p.title).join(' › ')}」（编号 ${topic.id}）${topic.tags.length ? `，标签 ${topic.tags.join('、')}` : ''}`,
     `层级：第 ${about.level} 层（主题树最多 ${about.maxDepth} 层）`,
     `主题目录：${topic.dir}`,
+    ...(routingText(topic) ? [routingText(topic)] : []),
     ...(topic.archivedAt !== null ? ['状态：已归档（只读）'] : []),
     ...about.above.slice().reverse().map((t) => `上级主题「${t.title}」（${t.id}）：${t.summary.split(/\r?\n/)[0]!.slice(0, 120) || '（没有摘要）'}\n  主题目录：${t.dir}`),
     about.refs.length ? `引用的目录：${about.refs.map((r) => r.path).join('、')}` : '引用的目录：没有',

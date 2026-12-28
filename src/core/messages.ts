@@ -313,8 +313,18 @@ export function withFiles(message: Pick<Message, 'content' | 'attachments'>, dir
 type Row = Record<string, string | number | null>;
 type Tombstone = { op: 'delete'; id: string; by: string; at: number };
 
+let externalMember: (id: string) => boolean = () => false;
+/** The members service says who is outside this host. `'local'` is everyone else, decided when it is read. */
+export function setExternalMembers(check: (id: string) => boolean): () => void {
+  externalMember = check;
+  return () => { if (externalMember === check) externalMember = () => false; };
+}
+export const isExternalMember = (id: string): boolean => externalMember(id);
+
 export function visibleTo(visibility: Message['visibility'], memberId?: string | null): boolean {
-  return visibility === undefined || visibility === 'all' || (memberId != null && Array.isArray(visibility) && visibility.includes(memberId));
+  if (visibility === undefined || visibility === 'all') return true;
+  if (memberId == null) return false;
+  return visibility === 'local' ? !externalMember(memberId) : visibility.includes(memberId);
 }
 
 function sameVisibilityScope(a: Message['visibility'], b: Message['visibility']): boolean {
@@ -332,6 +342,8 @@ function sameVisibilityScope(a: Message['visibility'], b: Message['visibility'])
 export function visibleInTurn(messageVisibility: Message['visibility'], memberId: string, turnVisibility?: Message['visibility']): boolean {
   if (!visibleTo(messageVisibility, memberId)) return false;
   if (Array.isArray(turnVisibility)) return turnVisibility.every((id) => visibleTo(messageVisibility, id));
+  // A local turn is read by every local member: a list could reach one it does not name.
+  if (turnVisibility === 'local') return !Array.isArray(messageVisibility);
   return visibleTo(messageVisibility, null);
 }
 
@@ -364,7 +376,8 @@ export const messagesPlugin: Plugin = {
     const push = ctx.get('push');
     const members = ctx.get('members');
     const { db } = store;
-    db.function('message_visible', { deterministic: true }, (route, memberId) =>
+    // Not deterministic: `'local'` follows who is external now.
+    db.function('message_visible', (route, memberId) =>
       Number(visibleTo(routing(route as string).visibility, memberId as string | null)));
     const COLUMNS = ['id', 'topic_id', 'seq', 'from_kind', 'from_id', 'to_members', 'reply_to', 'root', 'threadable', 'attachments', 'content', 'parts', 'steps', 'status', 'turn_id', 'retry_of', 'note', 'terminal_reason', 'read_ids', 'created_at', 'deleted_at', 'deleted_by'];
     const PARTS_COLUMNS = ['message_id', 'topic_id', 'type', 'state'];

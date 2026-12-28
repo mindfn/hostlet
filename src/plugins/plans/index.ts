@@ -678,6 +678,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
      * there is none the intent is dropped. So a handoff that went out is recorded, never sent again.
      */
     const receiptOf = (plan: Plan) => receipts().find((item) => item.plan === plan.id);
+    /** A topic fixed to an outside member or its channel names nobody here who can take the work. */
+    const fixedAgent = (topic?: Topic) => {
+      const target = topic?.routing?.mode === 'fix' ? topic.routing.target : undefined;
+      return target && members.get(target)?.kind === 'agent' ? target : undefined;
+    };
+    const fixedElsewhere = (topic: Topic) => `主题「${topic.title}」的投递策略固定交给 ${topic.routing?.mode === 'fix' ? topic.routing.target : ''}，不是可以承接的本机成员，请用 member 指定承接的本机成员`;
     const dropReceipt = (id: string) => {
       try { writeReceipts(receipts().filter((item) => item.plan !== id)); } catch (error) { ctx.runtime.onError('plans start receipt ' + id, error); }
     };
@@ -1704,12 +1710,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const target = need(existing);
         checkAssignee(memberId, target);
         const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined);
+        if (!memberId && !caller.member && !resolved && target.routing?.mode === 'fix') {
+          dropReceipt(plan.id);
+          throw new Error(fixedElsewhere(target));
+        }
         return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, resolved, from, memberId, note), stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
-      const lead = memberId || caller.member?.id || parent.defaultMember;
-      const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient({ defaultMember: lead }, { kind: 'agent' }) : undefined);
+      // Nobody named: the member the parent is fixed to, or the global default. A parent fixed to an outside member or to
+      // its channel names nobody who can take the work here.
+      if (!memberId && !caller.member && parent.routing?.mode === 'fix' && !a2a.handoffRecipient(parent, { kind: 'agent' })) {
+        dropReceipt(plan.id);
+        throw new Error(fixedElsewhere(parent));
+      }
+      const lead = memberId || caller.member?.id || a2a.handoffRecipient(parent, { kind: 'agent' });
+      const resolved = memberId ?? (!caller.member ? lead : undefined);
       const delivery = handoff(home, plan, caller, resolved, from, memberId, note);
       try {
         a2a.checkNewTopicSend(delivery, lead);
@@ -1721,7 +1737,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         title: options.title?.trim() || plan.title,
         parentId: parent.id,
         summary: `承接规划 ${planLink(plan)}。`,
-        ...(lead ? { defaultMember: lead } : {}),
       }, caller.member?.id);
       return { target, created: true, ...assign(plan, target, caller, delivery, stamp) };
     }
@@ -2922,8 +2937,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     let autoRunning = false, autoAgain = false, autoStopped = false, autoClock: NodeJS.Timeout | undefined;
     ctx.effect(() => { autoStopped = true; clearTimeout(autoClock); });
     const autoMember = (home: Topic, dispatch: Dispatch) => dispatch.member
-      ?? (dispatch.mode === 'existing' ? topics.get(dispatch.topic ?? '')?.defaultMember : topics.get(dispatch.parent ?? home.id)?.defaultMember)
-      ?? undefined;
+      ?? fixedAgent(topics.get(dispatch.mode === 'existing' ? dispatch.topic ?? '' : dispatch.parent ?? home.id));
     /**
      * The plan's turn, judged on what is current now. A plan whose conditions are met but which cannot go to its member
      * yet comes back with the reason it is held; anything else that should not start (yet) is undefined.

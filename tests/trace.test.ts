@@ -97,7 +97,7 @@ test('ops tracing starts without a plugin reload, joins host and browser spans, 
   assert.equal((await fetch(url + '/api/members', { headers: { traceparent: '00-' + beforeId + '-' + parent + '-01' } })).status, 200);
   await invoke('host.config_set', { scope: 'plugin:ops', updates: { trace: true } });
   const member = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = host.topics.create({ title: 'trace test', defaultMember: member.id });
+  const topic = host.topics.create({ title: 'trace test', routing: { mode: 'fix', target: member.id } });
   const route = '/api/topics/' + topic.id + '/messages';
   const body = json({ content: 'turn test content' });
   assert.equal((await fetch(url + route, { ...body, headers: { ...body.headers, traceparent: header } })).status, 200);

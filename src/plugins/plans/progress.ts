@@ -294,8 +294,11 @@ export const dispatchTargetArchived = (topics: TopicLookup, home: Topic, dispatc
   const targetId = dispatch.mode === 'existing' ? dispatch.topic : (dispatch.parent ?? home.id);
   return !!targetId && topicArchived(topics.get(targetId));
 };
-export const sharedVisibility = (scopes: Message['visibility'][]): Message['visibility'] =>
-  scopes.find((scope): scope is string[] => Array.isArray(scope))?.filter((id) => scopes.every((scope) => visibleTo(scope, id)));
+export const sharedVisibility = (scopes: Message['visibility'][]): Message['visibility'] => {
+  const list = scopes.find((scope): scope is string[] => Array.isArray(scope));
+  if (list) return list.filter((id) => scopes.every((scope) => visibleTo(scope, id)));
+  return scopes.includes('local') ? 'local' : undefined;
+};
 export function topicAudience(runtime: Ctx['runtime'], topicId: string): string[] | undefined {
   const only = runtime.get('topics').get(topicId)?.members;
   return only?.length ? [...new Set([...only, ...runtime.get('members').list().filter((m) => m.kind === 'person').map((m) => m.id)])] : undefined;

@@ -131,8 +131,8 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       else finish.run(answer.state, answer.result, source, t.member);
     }
     if (pending) return;
-    const visibility = Array.isArray(head.visibility)
-      ? head.visibility.filter((id) => visibleTo(original.visibility, id)) : original.visibility;
+    const visibility = Array.isArray(head.visibility) ? head.visibility.filter((id) => visibleTo(original.visibility, id))
+      : head.visibility === 'local' && visibleTo(original.visibility) ? 'local' : original.visibility;
     messages.publish({
       topicId: topic, from: { kind: 'system', id: 'a2a' }, replyTo: source,
       content: '本次交单的收件人均已处理完。', to: [author], visibility,

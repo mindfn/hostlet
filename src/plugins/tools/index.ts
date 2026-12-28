@@ -413,7 +413,8 @@ export function toolsPlugin(home: Home): Plugin {
         return `（这一轮已取消${reason ? `：${reason}` : ''}）`;
       };
       const line = (m: Message) => {
-        const scope = Array.isArray(m.visibility) ? `，仅 ${m.visibility.map((id) => nameOf({ kind: 'member', id })).join('、')} 可见` : '';
+        const scope = Array.isArray(m.visibility) ? `，仅 ${m.visibility.map((id) => nameOf({ kind: 'member', id })).join('、')} 可见`
+          : m.visibility === 'local' ? '，仅本机可见' : '';
         return `#${m.seq}（${m.id}${m.thread ? `，在 ${m.thread} 那一楼里` : ''}${m.replyTo ? `，回复 ${m.replyTo}` : ''}${scope}）[${new Date(m.createdAt).toLocaleString()}] ${nameOf(m.from)}${referenceMark(m)}: ${withExcerpts(m, withFiles(m, topics.get(m.topicId)?.dir ?? '') + terminalNote(m))}`;
       };
       const core = (tool: Tool) => ctx.effect(tools.register('hostlet', { ...tool, plugin: 'tools' }));
@@ -499,9 +500,19 @@ export function toolsPlugin(home: Home): Plugin {
             remainingNote;
         },
       });
+      /** What a member opening a floor elsewhere without recipients is told: how the topic routes, and who can take it. */
+      const relayTargetsHint = (topicId: string) => {
+        const topic = requireTopic(topics, topicId);
+        const routing = topic.routing?.mode === 'fix'
+          ? topic.routing.target === 'topic' ? '固定只发进频道（fix: topic）' : `固定交给 @${members.get(topic.routing.target)?.handle ?? topic.routing.target}（fix）`
+          : '跟机主最近交谈的成员（recent）';
+        const open = [...members.list(), ...members.people()]
+          .filter((member) => members.canReceive(member.id) && a2a.worksIn(topicId, member.id)).map((member) => `@${member.handle}`);
+        return `在别的主题开新楼要指定收件人：传 targets（或正文行首 @名字）。主题「${topic.title}」的投递策略是${routing}；能接收的成员：${open.join('、') || '（没有）'}。交回结果请带 replyTo。`;
+      };
       ctx.effect(entry.op({
         name: 'channel.relay',
-        about: '把工作发到对应主题，正文直接写任务和必要背景。开新任务时省略 replyTo（当前主题的回执也在主线另开一楼并附发起楼链接，对方交回结果时会回到这栋新楼）。交回结果或继续已有讨论时，填目标主题里那条消息的编号（回执随本轮回复）。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
+        about: '把工作发到对应主题，正文直接写任务和必要背景。开新任务时省略 replyTo（当前主题的回执也在主线另开一楼并附发起楼链接，对方交回结果时会回到这栋新楼）。交回结果或继续已有讨论时，填目标主题里那条消息的编号（回执随本轮回复）。用 targets（或行首 @名字）指定收件人，自己跨主题接手时把自己放进 targets（或单独一行写自己的 @handle），收到后直接办理，无需回复确认。成员开新楼必须指定收件人，漏了会报错并列出目标主题的投递策略和能接收的成员；带 replyTo 未指定时交回被回复消息的发送者。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
         http: ['POST', '/api/topics/:topicId/relay'], agent: true, topic: 'fromTopic',
         tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools', eager: true },
         input: object({
@@ -509,12 +520,13 @@ export function toolsPlugin(home: Home): Plugin {
           replyTo: { type: 'string', description: '要回复的目标主题消息编号（msg_…），须对发送者可见。省略时在目标主题主线开新楼' },
           fromTopic: { type: 'string', description: '投递的来源主题' },
           fromThread: { type: 'string', description: '回执落在来源主题的哪栋楼（楼主消息编号）。成员在回合里投递通常不用填：省略 replyTo 时回执自动在主线新开一楼，带 replyTo 时随本轮回复' },
-          content: { type: 'string', description: '交接正文。转发原消息时可填写说明，行首 @ 可选收件人。说明留空或未点名时按跨主题默认规则投递。' },
+          content: { type: 'string', description: '交接正文。转发原消息时可填写说明。' },
+          targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。成员开新楼（省略 replyTo）时必须给出（或在正文行首 @）；带 replyTo 时省略即交回被回复消息的发送者' },
           messageIds: { type: 'array', items: { type: 'string' }, minItems: 1, description: '转发来源主题里的消息。宿主按时间整理摘录和原地址' },
           summary: { type: 'string', description: '目标主题要处理的事，留在当前主题的回执中，最多保留 120 字，省略时取正文首句摘录' },
           outsideSource: { type: 'boolean', description: '要求目标在来源主题的子树以外。交接后会归档来源时填 true' },
         }, ['topicId', 'fromTopic', 'content']),
-        run({ topicId, replyTo, fromTopic, fromThread, content, messageIds, summary, outsideSource }, caller) {
+        run({ topicId, replyTo, fromTopic, fromThread, content, targets: named, messageIds, summary, outsideSource }, caller) {
           if (!topicId) throw new Error('要说发到哪个主题（topicId）');
           if (topicId === fromTopic) throw new Error('这就是你所在的主题：在这里发用 post_message，或直接写在回复里。');
           requireTopic(topics, fromTopic);
@@ -522,7 +534,11 @@ export function toolsPlugin(home: Home): Plugin {
             throw new HttpError(409, '目标仍在来源主题的子树内');
           }
           const memberId = caller.member?.id ?? OWNER_ID;
-          let targets: string[] | undefined;
+          const handles = [...members.list(), ...members.people()].map((member) => ({ memberId: member.id, handle: member.handle }));
+          let targets = named?.map((ref) => members.requireId(ref.replace(/^@/, '')));
+          if (targets) a2a.checkTargets(topicId, targets);
+          // A member opening a new floor elsewhere says who takes it: nothing there falls to a default any more.
+          else if (caller.member && replyTo === undefined && !findMentions(content, handles).length) throw new ArgsError(relayTargetsHint(topicId));
           if (messageIds) {
             if (!messageIds.length) throw new ArgsError('至少选择一条消息');
             const history = messages.forMember(memberId);
@@ -535,9 +551,10 @@ export function toolsPlugin(home: Home): Plugin {
             }).sort((a, b) => a.createdAt - b.createdAt || a.seq! - b.seq!);
             const floor = selected[0]!.thread ?? selected[0]!.id;
             if (!caller.member && fromThread === undefined && selected.every((m) => (m.thread ?? m.id) === floor) && history.get(floor)) fromThread = floor;
-            const handles = [...members.list(), ...members.people()].map((member) => ({ memberId: member.id, handle: member.handle }));
-            targets = findMentions(content, handles);
-            a2a.checkTargets(topicId, targets);
+            if (!targets) {
+              targets = findMentions(content, handles);
+              a2a.checkTargets(topicId, targets);
+            }
             const forwarded = selected.map((message) => {
               const gist = messageGist(message) || message.attachments.map((file) => basename(file)).join('、') || '（无正文）';
               const excerpt = gist.replace(/\s+/gu, ' ').trim().replace(/[\\`*_<>[\]]/g, '\\$&');
@@ -546,7 +563,10 @@ export function toolsPlugin(home: Home): Plugin {
             content = [content.trim(), ...forwarded].filter(Boolean).join('\n\n');
             summary ??= `转发 ${selected.length} 条消息`;
           }
-          const sent = a2a.send({ topicId, from: { kind: 'member', id: memberId }, content, targets, replyTo, fromTopic, fromThread, summary, sourceIds: messageIds });
+          const sent = a2a.send({
+            topicId, from: { kind: 'member', id: memberId }, content, targets, replyTo, fromTopic, fromThread, summary, sourceIds: messageIds,
+            requireRecipient: Boolean(named?.length),
+          });
           return { ...sent, open: address.message(topicId, sent.message.id) };
         },
         approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),

@@ -202,13 +202,14 @@ export const a2aPlugin: Plugin = {
         quote: { type: 'string', description: '要在主线上引用的消息编号' },
         targets: { type: 'array', items: { type: 'string', member: true }, description: '显式指定的收件成员' },
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
+        visibility: { type: 'string', enum: ['all', 'local'], description: '这一条谁看得到：all 公开，local 仅本机成员；省略时按回复对象和主题设置决定。仅本机的楼里只能是 local' },
       }, ['id']),
       output: object({
         message: messageOutput, targets: strings, open: stringValue,
         draft: draftSchema,
       }, ['message', 'targets']), sdk: true,
       http: ['POST', '/api/topics/:id/messages'],
-      run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision }) {
+      run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision, visibility }) {
         const content = words.trim();
         const found = requireTopic(topics, id);
         if (!content && !attachments.length) throw new Error('消息不能为空');
@@ -221,7 +222,7 @@ export const a2aPlugin: Plugin = {
         };
         const result = a2a.send({
           topicId: found.id, from: { kind: 'member', id: OWNER_ID },
-          content, targets, ...(attachments.length ? { attachments } : {}), ...place,
+          content, targets, ...(attachments.length ? { attachments } : {}), ...place, ...(visibility ? { visibility } : {}),
         }, { recordChange });
         notifyDraft?.();
         return { ...result, ...(draft && { draft }), open: address.message(id, result.message.id) };

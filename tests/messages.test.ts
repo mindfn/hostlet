@@ -105,7 +105,7 @@ test('a forward uses the destination default or names in the new note and keeps 
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   t.config.set('settings', 'a2a.defaultMember', ann.id);
   const source = t.topics.create({ title: '来源' });
-  const target = t.topics.create({ title: '去向', defaultMember: bob.id });
+  const target = t.topics.create({ title: '去向', routing: { mode: 'fix', target: bob.id } });
   const first = t.messages.publish({ topicId: source.id, from: owner, content: '@ann original first' });
   const second = t.messages.publish({ topicId: source.id, from: owner, content: 'original second', replyTo: first.id });
   const hidden = t.messages.publish({ topicId: source.id, from: owner, content: 'hidden', visibility: [ann.id] });
@@ -146,7 +146,7 @@ test('a targeted relay intersects the delivery audience with the destination roo
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const cat = t.members.save({ name: 'Cat', handle: 'cat', adapter: 'echo' });
   const source = t.topics.create({ title: 'From' });
-  const target = t.topics.create({ title: 'To', defaultMember: cat.id });
+  const target = t.topics.create({ title: 'To', routing: { mode: 'fix', target: cat.id } });
   const head = t.messages.publish({ topicId: target.id, from: owner, content: 'limited', visibility: [ann.id, bob.id, owner.id] });
   const child = t.messages.publish({ topicId: target.id, from: owner, content: 'child', replyTo: head.id });
   const input = { from: { kind: 'member' as const, id: ann.id }, fromTopic: source.id, topicId: target.id,
@@ -177,29 +177,30 @@ test('cross-topic hand-offs and forwards select an eligible default or sender an
   const last = () => t.messages.page(target.id).at(-1)!;
 
   for (const ids of [undefined, [original.id]]) {
-    assert.equal((await relay('请评估', ids)).isError, false);
+    const unnamed = await relay('请评估', ids);
+    assert.equal(unnamed.isError, true, 'a member opening a floor elsewhere names who takes it');
+    assert.match(unnamed.text, /要指定收件人/);
+    assert.equal((await relay('@bob 请评估', ids)).isError, false);
     assert.deepEqual(last().to, [bob.id]);
   }
   t.topics.update(target.id, { members: [ann.id, cat.id] });
-  assert.equal((await relay('', [original.id])).isError, false);
-  assert.deepEqual(last().to, [ann.id]);
+  const direct = t.a2a.send({ topicId: target.id, fromTopic: source.id, from: { kind: 'member', id: ann.id }, content: 'unnamed, in process' });
+  assert.deepEqual(direct.targets, [ann.id], 'the global default does not work there: the sender itself takes it');
   for (const ids of [undefined, [original.id]]) {
     assert.equal((await relay('@bob 请评估', ids)).isError, true, 'a named but excluded member is not an invitation to reroute');
   }
 
-  t.topics.update(target.id, { defaultMember: cat.id });
+  t.topics.update(target.id, { routing: { mode: 'fix', target: cat.id } });
   const restricted = { topicId: target.id, fromTopic: source.id, from: { kind: 'member', id: ann.id } as const, content: 'private' };
   const privateTurn = t.a2a.send({ ...restricted, visibility: [ann.id] });
   assert.deepEqual(privateTurn.targets, [ann.id], 'check visibility before choosing a default');
 
-  t.topics.update(target.id, { members: [cat.id], defaultMember: '' });
+  t.topics.update(target.id, { members: [cat.id], routing: { mode: 'recent' } });
   const counts = () => [t.messages.lastSeq(source.id), t.messages.lastSeq(target.id), t.a2a.unread(target.id).length];
   const before = counts();
-  for (const ids of [undefined, [original.id]]) {
-    const refused = await relay('请评估', ids);
-    assert.equal(refused.isError, true);
-    assert.match(refused.text, /没有可见且能接收/);
-  }
+  const refused = await relay('@ann 请评估');
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /没有可见且能接收/);
   const human = await fetch(`${t.host.url}/api/topics/${target.id}/relay`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ fromTopic: source.id, content: '请处理', messageIds: [original.id] }) });
   assert.equal(human.status, 409);

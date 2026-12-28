@@ -193,7 +193,7 @@ test('usage groups ended attempts by the host calendar, includes missing fields 
 test('a settled attempt retains the executing client when the member seals and replaces the session', async () => {
   const first = await testHost();
   const member = first.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = first.topics.create({ title: 'Client history', defaultMember: member.id });
+  const topic = first.topics.create({ title: 'Client history', routing: { mode: 'fix', target: member.id } });
   first.say(topic.id, '@ann first attempt');
   await until(() => first.a2a.turns(topic.id)[0]?.status === 'completed', 'first attempt to settle');
   const old = first.a2a.turns(topic.id)[0]!;

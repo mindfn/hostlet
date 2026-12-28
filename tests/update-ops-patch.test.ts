@@ -397,20 +397,20 @@ test('topics.update, notes.update, schedule.update and schedule.event_update sup
 
   const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const parent = host.topics.create({ title: 'Parent' });
-  const child = host.topics.create({ title: 'Child', parentId: parent.id, defaultMember: ann.id });
+  const child = host.topics.create({ title: 'Child', parentId: parent.id, routing: { mode: 'fix', target: ann.id } });
   host.topics.update(child.id, { members: [ann.id] });
 
-  // topics.update: empty PATCH is no-op; null clears parentId, members, defaultMember.
+  // topics.update: empty PATCH is no-op; null clears parentId and members; recent clears a fixed routing.
   const logsBefore = host.topics.log(50).length;
   const emptyTopic = await req(host, 'PATCH', `/api/topics/${child.id}`, {});
   assert.equal(emptyTopic.status, 200);
   assert.equal(host.topics.log(50).length, logsBefore);
 
-  const clearedTopic = await req(host, 'PATCH', `/api/topics/${child.id}`, { parentId: null, members: null, defaultMember: null });
+  const clearedTopic = await req(host, 'PATCH', `/api/topics/${child.id}`, { parentId: null, members: null, routing: { mode: 'recent' } });
   assert.equal(clearedTopic.status, 200);
   assert.equal(clearedTopic.body.parentId, null);
   assert.deepEqual(clearedTopic.body.members, []);
-  assert.equal(clearedTopic.body.defaultMember, '');
+  assert.deepEqual(clearedTopic.body.routing, { mode: 'recent' });
 
   // notes.update: empty PATCH is no-op without bumping version.
   const createdNote = await req(host, 'POST', '/api/notes', { text: 'Initial note', topicId: child.id });
@@ -447,7 +447,7 @@ test('topics.update, notes.update, schedule.update and schedule.event_update sup
   const topicProps = (topicUpdateTool.inputSchema as any)?.properties;
   assert.deepEqual(topicProps.parentId.type, ['string', 'null']);
   assert.deepEqual(topicProps.members.type, ['array', 'null']);
-  assert.deepEqual(topicProps.defaultMember.type, ['string', 'null']);
+  assert.equal(topicProps.routing.oneOf.length, 2);
   const memoryUpdateTool = mcpTools.find((one) => one.name === 'memory_update');
   assert.ok(memoryUpdateTool);
   assert.match(memoryUpdateTool.description, /增量修改.*无变更不升版本/);

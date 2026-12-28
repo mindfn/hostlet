@@ -271,11 +271,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       const book = bookOf(), item = itemOf(book, ref, group);
       if (alive(item.topicId)) return item;
       need(inboxId, true);
-      const who = digestMember(group, book);
-      const child = topics.create({
-        title: item.title.slice(0, 60), parentId: group === inboxId ? null : group,
-        ...(who && { defaultMember: who.id }),
-      }, actor);
+      const child = topics.create({ title: item.title.slice(0, 60), parentId: group === inboxId ? null : group }, actor);
       link(item, child, actor);
       item.topicId = child.id;
       if (item.state === 'new') item.state = 'marked';

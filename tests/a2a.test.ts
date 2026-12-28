@@ -140,17 +140,38 @@ test('an operational notice does not become the next conversation recipient', as
   await t.close();
 });
 
-test('changing a topic default takes effect on the next unmentioned send', async () => {
+test('a fixed routing takes effect on the next unmentioned send and a mention does not move it', async () => {
   const t = await testHost();
   const { a, b, topic, idle } = setup(t);
   t.say(topic.id, `${mention('ann')} first`);
   await until(idle, 'ann to reply');
-  t.topics.update(topic.id, { defaultMember: b.id });
-  assert.deepEqual(t.say(topic.id, 'use the new default').targets, [b.id]);
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: b.id } });
+  assert.deepEqual(t.say(topic.id, 'use the fixed member').targets, [b.id]);
   await until(idle, 'bob to reply');
   t.say(topic.id, `${mention('ann')} explicit`);
   await until(idle, 'ann to reply explicitly');
-  assert.deepEqual(t.say(topic.id, 'continue with the conversation').targets, [a.id]);
+  assert.deepEqual(t.say(topic.id, 'still for the fixed member').targets, [b.id], 'a mention is for that message only');
+  await until(idle, 'bob to reply again');
+  t.topics.update(topic.id, { routing: { mode: 'recent' } });
+  assert.deepEqual(t.say(topic.id, 'back to the conversation').targets, [b.id], 'recent: the member the owner talked to last');
+  await until(idle, 'bob to reply once more');
+  await t.close();
+});
+
+test('a topic fixed to its channel delivers to nobody without a note, and replies still reach who they answer', async () => {
+  const t = await testHost();
+  const { a, topic, idle } = setup(t);
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: 'topic' } });
+  const plain = t.say(topic.id, 'just for the channel');
+  assert.deepEqual(plain.targets, []);
+  assert.equal(plain.message.note, null);
+  const own = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, replyTo: plain.message.id, content: 'still nobody' });
+  assert.deepEqual(own.targets, [], 'a reply to my own unaddressed message falls back to the channel');
+  t.say(topic.id, `${mention('ann')} you this time`);
+  await until(idle, 'ann to reply');
+  const fromAnn = t.messages.page(topic.id).at(-1)!;
+  assert.equal(fromAnn.from.id, a.id);
+  assert.deepEqual(t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, replyTo: fromAnn.id, content: 'thanks' }).targets, [a.id]);
   await until(idle, 'ann to reply again');
   await t.close();
 });
@@ -168,8 +189,7 @@ test('a member relay does not replace the member the owner was talking to', asyn
 
 test('a failed empty reply remains the conversation recipient', async () => {
   const t = await testHost();
-  const { a, b, topic, idle } = setup(t);
-  t.topics.update(topic.id, { defaultMember: a.id });
+  const { b, topic, idle } = setup(t);
   t.say(topic.id, `${mention('bob')} fail\n!fail`);
   await until(idle, 'Bob to fail');
   const reply = t.messages.page(topic.id).at(-1)!;
@@ -179,24 +199,24 @@ test('a failed empty reply remains the conversation recipient', async () => {
   await t.close();
 });
 
-test('clearing a topic default keeps the current conversation', async () => {
+test('going back to recent keeps the current conversation', async () => {
   const t = await testHost();
   const { a, b, topic, idle } = setup(t);
   t.say(topic.id, `${mention('ann')} first`);
   await until(idle, 'Ann to answer');
-  t.topics.update(topic.id, { defaultMember: b.id });
-  t.topics.update(topic.id, { defaultMember: '' });
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: b.id } });
+  t.topics.update(topic.id, { routing: { mode: 'recent' } });
   assert.deepEqual(t.say(topic.id, 'continue with Ann').targets, [a.id]);
   await until(idle, 'Ann to answer again');
   await t.close();
 });
 
-test('a changed topic default survives a host restart', async () => {
+test('a changed topic routing survives a host restart', async () => {
   const first = await testHost();
-  const { a, b, topic, idle } = setup(first);
+  const { b, topic, idle } = setup(first);
   first.say(topic.id, `${mention('ann')} first`);
   await until(idle, 'Ann to answer');
-  first.topics.update(topic.id, { defaultMember: b.id });
+  first.topics.update(topic.id, { routing: { mode: 'fix', target: b.id } });
   const topicId = topic.id;
   await first.close(true);
 
@@ -251,11 +271,10 @@ test('no mention can go back to an earlier available member in the conversation'
 
 test('an empty reply does not make its member the next default recipient', async () => {
   const t = await testHost();
-  const { a, b, p, topic, idle } = setup(t);
-  const from = { kind: 'member' as const, id: p.id };
-  t.a2a.send({ topicId: topic.id, from, content: '@ann first' });
+  const { a, b, topic, idle } = setup(t);
+  t.say(topic.id, `${mention('ann')} first`);
   await until(idle, 'ann to answer');
-  t.a2a.send({ topicId: topic.id, from, content: '@bob just read this\n!say NO_REPLY' });
+  t.say(topic.id, `${mention('bob')} just read this\n!say NO_REPLY`);
   await until(idle, 'bob to read without replying');
   const quiet = t.messages.page(topic.id).at(-1)!;
   assert.equal(quiet.from.id, b.id);
@@ -268,11 +287,10 @@ test('an empty reply does not make its member the next default recipient', async
 
 test('historical reply recipients are ordered by their newest visible completed replies', async () => {
   const t = await testHost();
-  const { a, b, p, topic, idle } = setup(t);
-  const from = { kind: 'member' as const, id: p.id };
-  for (const content of ['@ann first', '@bob second', '@ann third']) {
-    t.a2a.send({ topicId: topic.id, from, content });
-    await until(idle, 'the agent hand-over to finish');
+  const { a, b, topic, idle } = setup(t);
+  for (const content of [`${mention('ann')} first`, `${mention('bob')} second`, `${mention('ann')} third`]) {
+    t.say(topic.id, content);
+    await until(idle, 'the member to answer');
   }
   assert.deepEqual(t.messages.repliers(topic.id), [a.id, b.id]);
   t.messages.remove(t.messages.page(topic.id).at(-1)!.id, 'owner');
@@ -297,30 +315,32 @@ test('a failed turn remains conversation history and disabled history falls back
   assert.deepEqual(t.say(topic.id, 'go on').targets, [p.id]);
   await until(idle, 'the new global default to answer');
 
-  t.topics.update(topic.id, { defaultMember: p.id });
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: p.id } });
   assert.deepEqual(t.say(topic.id, 'resume here').targets, [p.id]);
-  await until(idle, 'the new topic default to answer');
+  await until(idle, 'the fixed member to answer');
   await t.close();
 });
 
-test('a disabled topic default is unset and enabled defaults outside the topic roster keep their reasons', async () => {
+test('a fixed member that is disabled or outside the roster keeps its reason and does not fall back', async () => {
   const t = await testHost();
   const { a, b, p, topic } = setup(t);
   t.members.save({ ...b, enabled: false });
-  const disabledDefault = t.topics.create({ title: 'Disabled default' });
-  t.topics.update(disabledDefault.id, { defaultMember: b.id });
+  const disabledFixed = t.topics.create({ title: 'Disabled fixed member' });
+  t.topics.update(disabledFixed.id, { routing: { mode: 'fix', target: b.id } });
   t.config.set('settings', 'a2a.defaultMember', a.id);
-  assert.deepEqual(t.say(disabledDefault.id, 'for my topic default').targets, [a.id]);
+  const disabled = t.say(disabledFixed.id, 'for my fixed member');
+  assert.deepEqual(disabled.targets, []);
+  assert.match(disabled.message.note ?? '', /固定交给的 Bob 已停用/);
 
-  t.topics.update(topic.id, { members: [a.id], defaultMember: p.id });
-  const outsideLocal = t.say(topic.id, 'for the topic default outside the roster');
+  t.topics.update(topic.id, { members: [a.id], routing: { mode: 'fix', target: p.id } });
+  const outsideLocal = t.say(topic.id, 'for the fixed member outside the roster');
   assert.deepEqual(outsideLocal.targets, []);
-  assert.match(outsideLocal.message.note ?? '', /默认成员 Pat 不在这个主题的成员名单里/);
+  assert.match(outsideLocal.message.note ?? '', /固定交给的 Pat 不在这个主题的成员名单里/);
 
-  t.topics.update(topic.id, { members: [p.id], defaultMember: '' });
+  t.topics.update(topic.id, { members: [p.id], routing: { mode: 'recent' } });
   const global = t.say(topic.id, 'for my global default');
   assert.deepEqual(global.targets, []);
-  assert.match(global.message.note ?? '', /默认成员 Ann 不在这个主题的成员名单里/);
+  assert.match(global.message.note ?? '', /默认回复成员 Ann 不在这个主题的成员名单里/);
   assert.equal(t.config.get('settings', 'a2a.defaultMember'), a.id);
   assert.deepEqual(t.host.runtime.get('notices').list(), []);
   await t.close();
@@ -406,7 +426,7 @@ test('explicit mentions keep their recipients and explain each unavailable membe
   const { a, b, topic, idle } = setup(t);
   t.config.set('settings', 'a2a.defaultMember', b.id);
   t.members.save({ ...b, enabled: false });
-  t.topics.update(topic.id, { members: [a.id, b.id], defaultMember: a.id });
+  t.topics.update(topic.id, { members: [a.id, b.id], routing: { mode: 'fix', target: a.id } });
   const disabled = t.say(topic.id, `could ${mention('bob')} help?`);
   assert.deepEqual(disabled.targets, []);
   assert.match(disabled.message.note ?? '', /Bob 已停用/);
@@ -432,7 +452,6 @@ test('a reply keeps its intended recipients when they cannot be reached', async 
   const reply = t.messages.page(topic.id).at(-1)!;
   const both = t.say(topic.id, `${mention('ann')} ${mention('bob')} second question`).message;
   await until(idle, 'both to answer');
-  t.topics.update(topic.id, { defaultMember: a.id });
   t.config.set('settings', 'a2a.defaultMember', b.id);
   t.members.save({ ...b, enabled: false });
   const from = { kind: 'member' as const, id: 'owner' };
@@ -1752,7 +1771,7 @@ test('external human connectors with receive open floors while non-receiving mec
   };
   const t = await testHost(undefined, [plugin]);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'Connector boundary', defaultMember: ann.id });
+  const topic = t.topics.create({ title: 'Connector boundary', routing: { mode: 'fix', target: ann.id } });
 
   const fromHumanBridge = connector.send({ topicId: topic.id, content: '外部真人提问' }).message;
   assert.equal(fromHumanBridge.thread, null);
@@ -2223,7 +2242,7 @@ test('independent relay receipt never hijacks quiet default settlement or gather
   const bob = lab.members.save({ name: 'Bob', handle: 'bob', adapter: 'relay-gather' });
   const cy = lab.members.save({ name: 'Cy', handle: 'cy', adapter: 'echo' });
   const here = lab.topics.create({ title: 'gather-relay-here' });
-  const there = lab.topics.create({ title: 'gather-relay-there', defaultMember: cy.id });
+  const there = lab.topics.create({ title: 'gather-relay-there', routing: { mode: 'fix', target: cy.id } });
   const from = { kind: 'member', id: 'owner' } as const;
 
   const callTool = async (member: typeof ann, name: string, args: Record<string, unknown>) => {
@@ -2880,7 +2899,7 @@ test('answersOwner floor-head inheritance excludes non-conversational operationa
   assert.deepEqual(expiredReply.to, [], 'self-authored closed/expired card without owner answer must not auto-address owner');
 });
 
-test('a2a.handoffRecipient unifies unnamed handoff routing with sole-member fallback only when no defaults are configured', async (ctx) => {
+test('a2a.handoffRecipient unifies unnamed handoff routing with sole-member fallback only when no global default is configured', async (ctx) => {
   let scopedId = '';
   let setScopedTopics!: (topics: string[] | null) => void;
   const scopedPlugin: Plugin = {
@@ -2911,18 +2930,23 @@ test('a2a.handoffRecipient unifies unnamed handoff routing with sole-member fall
   t.topics.update(topic.id, { members: [ann.id] });
   assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), undefined, 'configured default excluded from topic roster must not silently fall back to sole remaining member');
 
-  // Topic default overrides global default; disabled topic default is treated as unset.
-  t.topics.update(topic.id, { members: [], defaultMember: ann.id });
+  // A topic fixed to a member hands to that member, or to nobody: it never falls through to the global default.
+  t.topics.update(topic.id, { members: [], routing: { mode: 'fix', target: ann.id } });
   assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), ann.id);
   t.members.save({ ...ann, enabled: false });
-  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id, 'disabled topic default falls through to global default');
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), undefined, 'a disabled fixed member takes nothing and nobody else is chosen');
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: 'topic' } });
+  assert.equal(t.a2a.handoffRecipient(topic.id), undefined, 'a topic fixed to its channel names nobody');
+  assert.equal(t.a2a.handoffRecipient(topic.id, { fallback: bob.id }), bob.id, 'only the caller\'s own fallback, never the global default');
 
   // New-topic descriptor skips members restricted to specific topics while existing topic accepts them.
   setScopedTopics([topic.id]);
-  t.topics.update(topic.id, { defaultMember: scopedId });
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: scopedId } });
   assert.equal(t.a2a.handoffRecipient(topic.id), scopedId);
-  assert.equal(t.a2a.handoffRecipient({ defaultMember: scopedId }), bob.id, 'topic-scoped default falls through to global default for a new topic');
-  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id, 'kind: agent skips non-agent plugin default and falls through to global default agent');
+  assert.equal(t.a2a.handoffRecipient({ routing: { mode: 'fix', target: scopedId } }), undefined, 'a topic-scoped member cannot take a new topic');
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), undefined, 'kind: agent rejects a fixed plugin member');
+  t.topics.update(topic.id, { routing: { mode: 'recent' } });
+  assert.equal(t.a2a.handoffRecipient(topic.id, { kind: 'agent' }), bob.id, 'recent hands to the global default');
 });
 
 test('pure outgoing receipts whitelist step parts and blank text, and non-conversational card sends rely on explicit threadable', async (ctx) => {

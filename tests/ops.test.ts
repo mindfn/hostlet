@@ -360,7 +360,7 @@ test('the public SDK operations describe their actual successful JSON responses'
   const childPath = `/api/topics/${child.id}`;
   writeFileSync(join(here.dir, 'artifacts', 'contract.txt'), 'SDK example');
   await call('topics.update', topic, {
-    tags: ['sdk'], refs: [t.home], topicRefs: [child.id], members: [ann.id], defaultMember: ann.id,
+    tags: ['sdk'], refs: [t.home], topicRefs: [child.id], members: [ann.id], routing: { mode: 'fix', target: ann.id },
     view: { main: 'files', panel: 'chat', tabs: ['run'], args: { hidden: false } },
   });
   const project = join(t.home, 'plugins');
@@ -379,14 +379,14 @@ test('the public SDK operations describe their actual successful JSON responses'
   await call('topics.archive', childPath + '/archive');
   await call('topics.unarchive', childPath + '/unarchive');
   await call('topics.remove', childPath);
-  const changes = await call<{ id: string; before: { members?: string[] | null; defaultMember?: string | null } }[]>('topics.log');
+  const changes = await call<{ id: string; before: { members?: string[] | null; routing?: unknown } }[]>('topics.log');
   const [removed] = changes;
   assert.deepEqual(await call('topics.undo', '/api/tree/undo', { id: removed!.id }), { ok: true });
-  const roster = changes.find((change) => change.before.members === null && change.before.defaultMember === null);
+  const roster = changes.find((change) => change.before.members === null && change.before.routing === null);
   assert.ok(roster);
   await call('topics.undo', '/api/tree/undo', { id: roster.id });
-  const restored = await call<{ members: string[] | null; defaultMember: string | null }>('topics.get', topic);
-  assert.deepEqual([restored.members, restored.defaultMember], [null, null]);
+  const restored = await call<{ members: string[] | null; routing: unknown }>('topics.get', topic);
+  assert.deepEqual([restored.members, restored.routing], [null, null]);
   await call('members.list');
   await call('members.get', '/api/members/' + ann.id);
   await call('members.owner');
@@ -1109,7 +1109,7 @@ test('annotation follow-ups are ordinary requests that a writeback naming them s
   const author = t.members.save({ name: 'Reviewer', handle: 'reviewer', adapter: 'held' });
   const second = t.members.save({ name: 'Second', handle: 'second', adapter: 'held' });
   const outside = t.members.save({ name: 'Outside', handle: 'outside', adapter: 'held' });
-  const topic = t.topics.create({ title: 'Article', defaultMember: second.id });
+  const topic = t.topics.create({ title: 'Article', routing: { mode: 'fix', target: second.id } });
   t.topics.update(topic.id, { members: [author.id, second.id] });
   const tool = await memberOperations(t, topic.id, author.id);
   const entry = t.host.runtime.get('entry');
@@ -1880,10 +1880,10 @@ test('two approved cleanup cards both install their plugin when the first alread
   assert.deepEqual(t.topics.log(), changes);
 });
 
-function routeOptions(source: string, target: string) {
+function routeOptions(source: string, target: string, recipient = '@ann') {
   return [
     { label: '归档并转过去', open: `#chat-${target}`, steps: [
-      { name: 'channel.relay', args: { topicId: target, outsideSource: true, content: '交接未尽事项', summary: '继续处理' } },
+      { name: 'channel.relay', args: { topicId: target, outsideSource: true, content: '交接未尽事项', summary: '继续处理', targets: [recipient] } },
       { name: 'topics.ref_add', args: { id: target, topicId: source } },
       { name: 'topics.archive', args: { id: source } },
     ] },
@@ -1897,7 +1897,7 @@ test('one approved route option relays as the member, adds the target reference,
   t.a2a.hold(true);
   const { topic: source, topics } = t;
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
-  const target = topics.create({ title: '已有主题', defaultMember: bob.id });
+  const target = topics.create({ title: '已有主题', routing: { mode: 'fix', target: bob.id } });
   const active = topics.create({ title: '活跃后代', parentId: source.id });
   const earlier = topics.create({ title: '已单独归档', parentId: source.id });
   topics.archive(earlier.id);
@@ -1913,7 +1913,7 @@ test('one approved route option relays as the member, adds the target reference,
   utimesSync(repo, 1, 1);
   topics.setSummary(source.id, '复核见 tmp/check.log');
   const treeCount = topics.log().length;
-  const options = routeOptions(source.id, target.id);
+  const options = routeOptions(source.id, target.id, '@bob');
   const direct = await t.invoke('topics.ref_add', options[0]!.steps[1]!.args);
   assert.equal(direct.isError, true);
   assert.match(direct.text, /超出你的直接操作范围/);
@@ -2893,7 +2893,7 @@ test('the tree of topics is the same operations for the console and for members;
   assert.equal(firstSummaries.get(b.id), '先做这个', 'the first notification has the summary supplied by the console');
   assert.equal((await json('POST', '/api/topics', { title: 'x', parentId: 'top_nope' })).status, 400);
   assert.equal((await json('POST', '/api/topics', { title: 'x', color: 'red' })).status, 400, 'what the declaration does not name is refused');
-  assert.equal((await json('PATCH', `/api/topics/${b.id}`, { parentId: 'root', pinned: true, tags: ['t'], members: [ann.id], defaultMember: ann.id })).body.parentId, null);
+  assert.equal((await json('PATCH', `/api/topics/${b.id}`, { parentId: 'root', pinned: true, tags: ['t'], members: [ann.id], routing: { mode: 'fix', target: ann.id } })).body.parentId, null);
   assert.equal((await json('PATCH', `/api/topics/${b.id}`, { parentId: a.id })).body.parentId, a.id);
   assert.equal((await json('PATCH', `/api/topics/${a.id}`, { parentId: b.id })).body.error, '不能把一个主题放到它自己的下面');
   assert.equal((await json('PATCH', '/api/topics/top_nope', { title: 'x' })).status, 404);
@@ -2915,13 +2915,13 @@ test('the tree of topics is the same operations for the console and for members;
   const listed = (await topicTool('tools/list')) as { name: string; inputSchema: { properties: object; required: string[] } }[];
   const topicTools = listed.filter((one) => one.name.startsWith('topic_') && one.name !== 'topic_read');
   assert.deepEqual(topicTools.map((one) => [one.name, Object.keys(one.inputSchema.properties).join(' '), one.inputSchema.required.join(' ')]), [
-    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'title parentId refs topicRefs tags summary', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members defaultMember view', ''],
+    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'title parentId refs topicRefs tags summary', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members routing visibility view', ''],
     ['topic_about', 'id', ''], ['topic_summary', 'text expectedVersion', 'text'],
   ]);
   assert.equal(await topicTool('topic_tree'), `${initialTree}\n- 新主题（${top.id}）\n- a（${a.id}）\n  - b（${b.id}） #t`);
   assert.match(await topicTool('topic_create', { title: 'c', summary: '第一份摘要' }), /^已开主题「a › b › c」，编号 top_/);
   const c = t.topics.children(b.id)[0]!;
-  assert.deepEqual([t.topics.summary(c.id), c.defaultMember, t.topics.log(1)[0]!.by], ['第一份摘要', ann.id, ann.id]);
+  assert.deepEqual([t.topics.summary(c.id), c.routing, t.topics.log(1)[0]!.by], ['第一份摘要', undefined, ann.id]);
   assert.equal(firstSummaries.get(c.id), '第一份摘要', 'the first notification has the summary supplied by the member');
   assert.match(await topicTool('topic_create', {}), /要给新主题一个标题/);
   assert.match(await topicTool('topic_create', { title: 'top one', parentId: 'root' }), /^已开主题「top one」/);
@@ -3005,30 +3005,31 @@ test('member argument aliases resolve to ids through member tools and HTTP', asy
 
   const info = (await tool('host_api_info', { name: 'topics.update' })).text;
   assert.match(info, /"items":\{"type":"string","description":"成员 ID 或句柄，例如 @kimi"\}/);
-  assert.match(info, /"defaultMember":\{"type":\["string","null"\],"description":"没点名的消息交给谁；null 或留空清除。成员 ID 或句柄，例如 @kimi"\}/);
+  assert.match(info, /"routing":\{"oneOf":/);
   assert.doesNotMatch(info, /"member":/);
-  assert.deepEqual(await update({ members: ['@ann', 'pat'], defaultMember: '@lang' }), { text: '已改：「t」。', isError: false });
+  const fixed = (target: string) => ({ mode: 'fix', target });
+  assert.deepEqual(await update({ members: ['@ann', 'pat'], routing: fixed('@lang') }), { text: '已改：「t」。', isError: false });
   assert.deepEqual(t.topics.get(topic.id)!.members, [ann.id, pat.id]);
-  assert.equal(t.topics.get(topic.id)!.defaultMember, 'owner');
+  assert.deepEqual(t.topics.get(topic.id)!.routing, fixed('owner'));
 
   const missing = await update({ members: ['@missing'] });
   assert.equal(missing.isError, true);
   assert.match(missing.text, /没有 @missing 这个 @ 名。可以用 @ann、@pat、@lang/);
-  assert.equal(t.topics.get(topic.id)!.defaultMember, 'owner');
-  assert.match((await tool('host_invoke', { name: 'topics.log', args: { limit: 1 } })).text, /"members":\["@ann","@pat"\],"defaultMember":"@lang"\}$/, 'the log of the tree says them by @ name too');
-  assert.equal((await update({ members: [ann.id, '@PAT'], defaultMember: pat.id })).isError, false);
+  assert.deepEqual(t.topics.get(topic.id)!.routing, fixed('owner'));
+  assert.match((await tool('host_invoke', { name: 'topics.log', args: { limit: 1 } })).text, /"members":\["@ann","@pat"\],"routing":\{"mode":"fix","target":"@lang"\}\}$/, 'the log of the tree says them by @ name too');
+  assert.equal((await update({ members: [ann.id, '@PAT'], routing: fixed(pat.id) })).isError, false);
   assert.deepEqual(t.topics.get(topic.id)!.members, [ann.id, pat.id]);
-  assert.equal(t.topics.get(topic.id)!.defaultMember, pat.id);
-  assert.equal((await update({ defaultMember: 'owner' })).isError, false);
-  assert.equal(t.topics.get(topic.id)!.defaultMember, 'owner');
+  assert.deepEqual(t.topics.get(topic.id)!.routing, fixed(pat.id));
+  assert.equal((await update({ routing: fixed('topic') })).isError, false);
+  assert.deepEqual(t.topics.get(topic.id)!.routing, fixed('topic'), 'the channel itself is not a member reference');
 
   const res = await fetch(`${t.host.url}/api/topics/${topic.id}`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ members: ['@pat'], defaultMember: 'Pat' }),
+    body: JSON.stringify({ members: ['@pat'], routing: fixed('@pat') }),
   });
   assert.equal(res.status, 200);
-  const updated = await res.json() as { members: string[]; defaultMember: string };
-  assert.deepEqual([updated.members, updated.defaultMember], [[pat.id], pat.id]);
+  const updated = await res.json() as { members: string[]; routing: unknown };
+  assert.deepEqual([updated.members, updated.routing], [[pat.id], fixed(pat.id)]);
   await t.close();
 });
 
@@ -3037,7 +3038,7 @@ test('member JSON spells known ids as @ handles, including the owner, and keeps 
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const removed = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   t.members.setOwner({ name: 'Lang', handle: 'lang' });
-  const topic = t.topics.create({ title: `With ${ann.id}`, defaultMember: ann.id });
+  const topic = t.topics.create({ title: `With ${ann.id}`, routing: { mode: 'fix', target: ann.id } });
   t.topics.update(topic.id, { members: [ann.id, 'owner', removed.id] });
   t.members.remove(removed.id);
   t.say(topic.id, `${mention('ann')} hello`);
@@ -3046,10 +3047,10 @@ test('member JSON spells known ids as @ handles, including the owner, and keeps 
   const tool = await hostlet(t, topic.id, ann.id);
   const invoke = async (name: string) => JSON.parse((await tool('host_invoke', { name })).text);
   const get = async (path: string) => (await fetch(`${t.host.url}${path}`)).json();
-  const personTopic = await get(`/api/topics/${topic.id}`) as { members: string[]; defaultMember: string; summaryVersion: string };
-  assert.deepEqual([personTopic.members, personTopic.defaultMember], [[ann.id, 'owner', removed.id], ann.id]);
+  const personTopic = await get(`/api/topics/${topic.id}`) as { members: string[]; routing: unknown; summaryVersion: string };
+  assert.deepEqual([personTopic.members, personTopic.routing], [[ann.id, 'owner', removed.id], { mode: 'fix', target: ann.id }]);
   assert.equal(personTopic.summaryVersion, t.topics.summaryVersion(topic.id));
-  const memberTopic = { ...personTopic, members: ['@ann', '@lang', removed.id], defaultMember: '@ann' };
+  const memberTopic = { ...personTopic, members: ['@ann', '@lang', removed.id], routing: { mode: 'fix', target: '@ann' } };
   assert.deepEqual(await invoke('topics.get'), memberTopic);
 
   const status = await invoke('host.status');

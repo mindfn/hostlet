@@ -127,13 +127,15 @@ A.hlTopicSet = function (d) {
   const isOpen = id === HL.topic?.id;
   const cachedCaps = isOpen ? hlTopicCaps(id) : null;
   HU.topicSet = { id: id, tab: d && d.tab === 'caps' ? 'caps' : 'basic', title: t.title, parentId: t.parentId || '', tags: t.tags.join(' '),
-    members: (t.members || []).slice(), defaultMember: t.defaultMember || '', caps: cachedCaps };
+    members: (t.members || []).slice(), defaultMember: hlFixedMember(t) || '', caps: cachedCaps };
   dialog({ kind: 'hlTopicSet', ok: tc('hl.common.save'), danger: false, on: function () {
     const s = hlTsKeep(), title = s.title.trim(), who = s.defaultMember;
     if (!title) { s.tab = 'basic'; render(true); return false; }
     const only = hlMember(who)?.topics, fits = only ? only.includes(id) : !s.members.length || s.members.indexOf(who) >= 0;
-    return hlPatch(id, { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members,
-      defaultMember: fits ? who : '' });
+    const chosen = fits ? who : '', patch = { title: title, parentId: s.parentId || 'root', tags: s.tags.split(/[\s,，、#]+/).filter(Boolean), members: s.members };
+    // The select offers recent or a fixed member; a topic fixed to its channel keeps that until something else is chosen.
+    if (chosen !== (hlFixedMember(t) || '')) patch.routing = chosen ? { mode: 'fix', target: chosen } : { mode: 'recent' };
+    return hlPatch(id, patch);
   } });
   if (isOpen) { if (!cachedCaps) HL_TOPIC_CAPS.load(id).catch(hlFail); }
   else hlTopicSetCapsRead(id);

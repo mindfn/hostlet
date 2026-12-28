@@ -298,7 +298,8 @@ function hlTopicMetaChanged(prev, next) {
   if (!prev) return true;
   if (prev.deletedAt !== next.deletedAt || prev.title !== next.title || prev.pinned !== next.pinned
       || prev.archivedAt !== next.archivedAt || prev.parentId !== next.parentId
-      || prev.defaultMember !== next.defaultMember || prev.dir !== next.dir || prev.path !== next.path
+      || JSON.stringify(prev.routing) !== JSON.stringify(next.routing) || prev.visibility !== next.visibility
+      || prev.dir !== next.dir || prev.path !== next.path
       || prev.plugin !== next.plugin || prev.system !== next.system) return true;
   return JSON.stringify(prev.caps) !== JSON.stringify(next.caps)
     || JSON.stringify(prev.view) !== JSON.stringify(next.view)
