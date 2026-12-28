@@ -24270,6 +24270,169 @@ test('a session lists its newest turns cut short, loads earlier ones on request,
   assert.equal(run('HL.topic.traceTurns.t100.trace.parts[0].output'), '全部输出', 'a turn read whole stays whole');
 });
 
+function imagePasteFixture() {
+  const { run } = consoleNav(true);
+  run(`
+    S.route = 'chat';
+    fixtureTopics([{ id: 'top_a' }, { id: 'top_b' }]);
+    HL.topic = { id: 'top_a' };
+    const posted = [], inserted = [], failed = [], reads = [], references = [], bitmap = [], editor = { id: HL_COMPOSE_INPUT, value: '', selectionStart: 0, selectionEnd: 0 };
+    const bytes = new Uint8Array([1, 2]).buffer;
+    function image(name, bad = false, type = 'image/png') {
+      return { name, type, async arrayBuffer() {
+        reads.push(name);
+        if (bad) throw new Error('unreadable');
+        return bytes;
+      } };
+    }
+    const item = file => ({ kind: 'file', type: 'image/png', getAsFile: () => file });
+    let prevented = 0, refStatus = 0, uploadError = false;
+    const paste = (files, items = [], text = '', trusted = true) => hlComposerPaste({
+      target: editor, isTrusted: trusted, timeStamp: 42, preventDefault() { prevented++; },
+      clipboardData: { files, items, types: [], getData: () => text },
+    });
+    webLocalConsole = () => true;
+    globalThis.PLATFORM = { pasteImage: async time => { bitmap.push(time); return { type: 'image/png', bytes }; } };
+    hlFail = error => failed.push(error.message);
+    hlReport = () => {};
+    hlFetch = async (method, path, body) => {
+      references.push(body.source);
+      if (refStatus) throw Object.assign(new Error('reference'), { status: refStatus });
+      return { name: 'ref' };
+    };
+    hlRequest = async (method, path, options) => {
+      posted.push([path, options.body.byteLength]);
+      if (uploadError) throw new Error('upload');
+      return { name: path.split('=')[1] };
+    };
+    hlAddDraftAttachment = (id, input, attachment) => inserted.push([id, attachment.name]);
+  `);
+  return { run, value: (expr: string) => JSON.parse(run('JSON.stringify(' + expr + ')')) };
+}
+
+test('image paste captures item files synchronously and uploads one readable representation per file', async () => {
+  const { run, value } = imagePasteFixture();
+  await run(`(async () => {
+    const a = image('a.png'), blocked = image('bad', true, '');
+    await paste([], [item(a), item(a)]);
+    const alt = item(image('b.png'));
+    const pending = paste([blocked], [item(blocked), alt]);
+    alt.getAsFile = () => null;
+    await pending;
+    await paste([a], [item(image('duplicate.png'))]);
+    await paste([image('first.png'), image('last.png')], [item(a)]);
+    await paste([], [item(image('third.png')), item(image('fourth.png'))]);
+    uploadError = true;
+    await paste([a], [item(image('retry.png'))]);
+  })()`);
+  assert.deepEqual(value('reads'), ['a.png', 'bad', 'b.png', 'a.png', 'first.png', 'last.png', 'third.png', 'fourth.png', 'a.png']);
+  assert.deepEqual(value('inserted.map(row => row[1])'), ['a.png', 'b.png', 'a.png', 'first.png', 'last.png', 'third.png', 'fourth.png']);
+  assert.deepEqual(value('[posted.length, bitmap.length, prevented, failed]'), [8, 0, 6, ['upload']]);
+});
+
+test('image paste falls back after a denied reference and unreadable file, never after a failed upload', async () => {
+  const { run, value } = imagePasteFixture();
+  await run(`(async () => {
+    const file = Object.assign(image('temporary', true, ''), { path: '/tmp/temporary' });
+    for (refStatus of [0, 403, 404, 500]) await paste([file]);
+    refStatus = 403;
+    await paste([file], [item(image('alt.png'))]);
+    await paste([], [item(null)]);
+    await paste([{ name: 'empty', type: '', arrayBuffer: async () => new ArrayBuffer(0) }]);
+    await paste([file], [], '', false);
+  })()`);
+  assert.deepEqual(value('[references.length, reads, bitmap]'), [5, ['temporary', 'temporary', 'temporary', 'alt.png', 'temporary'], [42, 42, 42, 42]]);
+  assert.deepEqual(value('inserted.map(row => row[1])'), ['ref', 'pasted.png', 'pasted.png', 'alt.png', 'pasted.png', 'pasted.png']);
+  assert.equal(run('failed.length'), 2);
+  assert.equal(run('failed[0]'), 'reference');
+  assert.match(run('failed[1]'), /浏览器读不到/);
+});
+
+test('image paste respects text, disabled and sending inputs, and never substitutes a bitmap for a group', async () => {
+  const { run, value } = imagePasteFixture();
+  await run(`(async () => {
+    const broken = image('broken.png', true);
+    await paste([], [item(null)], 'plain text');
+    await paste([], [{ kind: 'string', type: 'text/html' }]);
+    editor.disabled = true; await paste([broken]); editor.disabled = false;
+    HL.topic.draft = { sending: true }; await paste([broken]); HL.topic.draft = null;
+    await paste([broken, image('ok.png')]);
+    await paste([image('data.csv', true, 'text/csv')]);
+  })()`);
+  assert.deepEqual(value('[prevented, bitmap.length, reads, inserted, failed.length]'),
+    [4, 0, ['broken.png', 'ok.png', 'data.csv'], [['top_a', 'ok.png']], 2]);
+});
+
+test('image paste keeps its original draft and drops late reads for removed or archived topics', async () => {
+  const { run, value } = imagePasteFixture();
+  await run(`(async () => {
+    let pending = paste([image('one.png')]);
+    HL.topic = { id: 'top_b' };
+    await pending;
+    pending = paste([image('two.png')]);
+    hlTopic('top_b').archivedAt = 1;
+    await pending;
+    HL.topic = { id: 'top_a' };
+    pending = paste([image('three.png')]);
+    HL.topics.delete('top_a');
+    await pending;
+  })()`);
+  assert.deepEqual(value('posted'), [['/api/topics/top_a/attachments?name=one.png', 2]]);
+  assert.deepEqual(value('inserted'), [['top_a', 'one.png']]);
+});
+
+test('image paste in a new draft only creates a topic after one successful read in the same draft', async () => {
+  const { run, value } = imagePasteFixture();
+  await run(`(async () => {
+    HL.topic = null;
+    globalThis.created = 0;
+    hlStartComposerTopic = (text, ready) => { created++; return ready({ id: 'top_new' }); };
+    PLATFORM.pasteImage = async () => { throw new Error('permission denied'); };
+    await paste([image('bad', true, '')]);
+    const one = paste([image('moved.png')]);
+    HU.newParent = 'top_b';
+    await one;
+    const two = paste([image('switched.png')]);
+    HL.topic = { id: 'top_a' };
+    await two;
+    HL.topic = null;
+    await paste([image('once.png')]);
+  })()`);
+  assert.deepEqual(value('[created, failed.length, reads, inserted]'),
+    [1, 1, ['bad', 'moved.png', 'switched.png', 'once.png'], [['top_new', 'once.png']]]);
+});
+
+test('browser image reads need a fresh trusted paste and drop results after a copy', async () => {
+  const { run, heard, load } = consoleNav(true);
+  const before = heard.length;
+  load('pdl/engine/platform.js', 'pdl/platform/web.js');
+  const fire = (kind: string, trusted = true) => {
+    for (const [type, fn] of heard.slice(before)) if (kind === type) fn({ isTrusted: trusted, timeStamp: 5 });
+  };
+  run(`
+    let calls = 0, pasteClock = 10;
+    globalThis.performance = { now: () => pasteClock };
+    document.hasFocus = () => true;
+    navigator.clipboard = { read: async () => {
+      calls++;
+      return [{ types: ['image/png'], getType: async () => ({ arrayBuffer: async () => new ArrayBuffer(3) }) }];
+    } };
+  `);
+  fire('paste', false);
+  assert.equal(await run('PLATFORM.pasteImage(5)'), undefined);
+  fire('paste');
+  assert.equal(await run('PLATFORM.pasteImage(5).then(r => r.bytes.byteLength)'), 3);
+  assert.equal(await run('PLATFORM.pasteImage(5)'), undefined);
+  fire('paste');
+  const pending = run('PLATFORM.pasteImage(5)');
+  fire('copy');
+  assert.equal(await pending, undefined);
+  fire('paste');
+  run('pasteClock = 1200');
+  assert.equal(await run('PLATFORM.pasteImage(5)'), undefined);
+  assert.equal(run('calls'), 2);
+});
+
 test('a pasted file the browser cannot read says so, and nothing is uploaded', async () => {
   const nav = consoleNav(true);
   await nav.run(`(async () => {

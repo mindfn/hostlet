@@ -2,6 +2,7 @@
 /* 平台口（引擎）：引擎要用到的平台能力只经这里——网页 / 安装包（桌面）只换平台这一层（platform/）。
    平台层加载时登记自己的实现：platformProvide({ … })；没登记的能力是空操作。
      clipboard(文字)        写进剪贴板（不可用时静默）
+     pasteImage(timeStamp)  当前粘贴的文件读不到时取该次粘贴的位图 { type, bytes }
      download(文件名, 文字或 {url}, 类型)   下载文件或生成文本文件（网页：浏览器下载）
      pickFile(accept, fn)   选一个文件（网页：文件选择器；fn(File)）
      pickFiles(accept, fn)  选多个文件（fn(File[])）
@@ -14,5 +15,5 @@
      window(动作)           窗口（安装包：最小化、全屏……；网页：无）
  */
 'use strict';
-const PLATFORM = { clipboard: function () {}, clipboardImage: function () { return Promise.reject(); }, download: function () {}, pickFile: function () {}, pickFiles: function () {}, selectFiles: function () { return Promise.resolve([]); }, notify: function () {}, window: function () {}, richRender: function () { return Promise.reject(); }, terminal: function () { return Promise.reject(); } };
+const PLATFORM = { pasteImage: function () {}, clipboard: function () {}, clipboardImage: function () { return Promise.reject(); }, download: function () {}, pickFile: function () {}, pickFiles: function () {}, selectFiles: function () { return Promise.resolve([]); }, notify: function () {}, window: function () {}, richRender: function () { return Promise.reject(); }, terminal: function () { return Promise.reject(); } };
 function platformProvide(impl) { Object.assign(PLATFORM, impl); }

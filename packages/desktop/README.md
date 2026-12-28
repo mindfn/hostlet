@@ -12,6 +12,9 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   to a custom scheme carries no `Origin`, so the shell sets it from Electron's `request.initiatorOrigin` (the origin that
   issued it, not controlled by the page); the host keeps
   taking changes only from `hostlet://app`, and a page of any other origin in a preview frame cannot change it.
+- **Image paste.** When a single pasted file is unreadable, a trusted paste into the focused console composer
+  allows one short-lived request for the clipboard image. The shell returns PNG or JPEG bytes. On macOS it can
+  convert a TIFF accompanying a file URL to PNG with AppKit, passing the image through pipes.
 - **Built-in browser.** With the host on the shell's socket, Settings → External link browser offers “Built-in browser”.
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
   which keeps logins and never shares the console's. No response header is changed.
