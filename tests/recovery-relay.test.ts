@@ -849,3 +849,105 @@ test('pure retry policy recovers silently and post-members.save timeout skips du
   assert.equal(retryInvokeCount, 0, 'member_health.retry was NOT called after claim timed out during members.save');
   assert.equal(t2.a2a.turns(topic2.id, { memberId: ann2.id }).length, 1, 'no duplicate retry turn opened');
 });
+
+test('hot reloading recovery keeps a released attempt in automatic terminal state while preserving manual owner retry', async (ctx) => {
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  const caller = t.members.save({ name: 'Caller', handle: 'callerreload', adapter: 'fixture' });
+  await entry.invoke('recovery.policy_save', bundle(ann.id, [{ kind: 'retry' }]));
+
+  const origInvoke = entry.invoke.bind(entry);
+  const quotaRequest = Promise.withResolvers<void>();
+  const quotaResponse = Promise.withResolvers<unknown>();
+  const reloadedQuota = Promise.withResolvers<void>();
+  let quotaCalls = 0;
+  entry.invoke = ((name, args, callerArg) => {
+    if (name === 'keys.quota') {
+      if (++quotaCalls === 1) {
+        quotaRequest.resolve();
+        return quotaResponse.promise;
+      }
+      return reloadedQuota.promise.then(() => origInvoke(name, args, callerArg));
+    }
+    return origInvoke(name, args, callerArg);
+  }) as typeof entry.invoke;
+  ctx.after(() => { quotaResponse.resolve([]); reloadedQuota.resolve(); entry.invoke = origInvoke; });
+
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail while quota check is pending', targets: [ann.id], gather: true,
+  });
+  await quotaRequest.promise;
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  assert.equal(failed.status, 'failed');
+  assert.ok(!t.messages.stored(failed.replyId)?.to.includes(caller.id), 'first attempt is still claimed');
+
+  const reloaded = await origInvoke('host.plugin_reload', { name: 'recovery' });
+  assert.ok(reloaded);
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id })[0]?.status === 'completed', 'caller received the final failure');
+  assert.match(t.turnInput(t.a2a.turns(topic.id, { memberId: caller.id })[0]!), /Ann：异常中止/);
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1);
+
+  reloadedQuota.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'released attempt must never auto-retry after plugin reload');
+
+  // Owner manual retry remains intact on the inbox notice / member_health.retry.
+  const health = t.host.runtime.get('memberHealth').status(ann.id, 'owner');
+  assert.ok(health.failures.some((f) => f.replyId === failed.replyId && f.turnId === failed.id));
+  const manual = await origInvoke('member_health.retry', {
+    memberId: ann.id,
+    attempts: [{ replyId: failed.replyId, turnId: failed.id }],
+  }, {}) as { started: string[] };
+  assert.deepEqual(manual.started, [failed.replyId]);
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'manual owner retry completes');
+});
+
+test('a later retry policy or switch->handoff fallback does not suppress default failure back-delivery when handoff executes', async (ctx) => {
+  // 1) Quota-dependent policy1 (handoff) wins over policy2 (retry): claim is released before handoff settles inputs.
+  const { t, entry } = await boot();
+  ctx.after(() => t.close());
+  const { ann, bob, topic } = await setup(t, entry);
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
+  const caller = t.members.save({ name: 'Caller', handle: 'callerhandoff', adapter: 'fixture' });
+  const first = bundle(ann.id, [{ kind: 'handoff' }]).policies[0]!;
+  const second = bundle(ann.id, [{ kind: 'retry' }]).policies[0]!;
+  await entry.invoke('recovery.policy_save', { policies: [first, { ...second, id: 'p2' }] });
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'warmup', targets: [bob.id] });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob available');
+
+  t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: caller.id },
+    content: '!fail normal delegation', targets: [ann.id],
+  });
+  await until(() => t.a2a.turns(topic.id, { memberId: bob.id }).length === 2, 'the first policy hands off to bob');
+  await until(() => t.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS n FROM a2a_failure_deliveries').get()?.n === 0, 'fallback completed');
+  const failed = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  assert.equal(failed.status, 'failed');
+  assert.ok(t.messages.stored(failed.replyId)?.to.includes(caller.id), 'automatic handoff preserves default failure back-delivery to caller');
+  await until(() => t.a2a.turns(topic.id, { memberId: caller.id }).some((one) => one.status === 'completed'), 'caller wakes on default failure back-delivery');
+
+  // 2) Single policy with [switch_credential(retry: true), handoff] falls through to handoff when no backup key exists:
+  // default failure back-delivery still reaches the caller intact.
+  const { t: t2, entry: entry2 } = await boot();
+  ctx.after(() => t2.close());
+  const ann2 = t2.members.save({ name: 'Ann2', handle: 'annfallback', adapter: 'fixture', options: { model: 'fixture-x' } });
+  const bob2 = t2.members.save({ name: 'Bob2', handle: 'bobfallback', adapter: 'fixture', options: { model: 'fixture-y' } });
+  const caller2 = t2.members.save({ name: 'Caller2', handle: 'callerfallback', adapter: 'fixture' });
+  const topic2 = t2.topics.create({ title: 'switch fallback to handoff' });
+  await entry2.invoke('recovery.policy_save', bundle(ann2.id, [{ kind: 'switch_credential', retry: true }, { kind: 'handoff' }]));
+  t2.a2a.send({ topicId: topic2.id, from: owner, content: 'warmup', targets: [bob2.id] });
+  await until(() => t2.a2a.turns(topic2.id, { memberId: bob2.id })[0]?.status === 'completed', 'bob2 available');
+
+  failuresLeft = 1;
+  t2.a2a.send({
+    topicId: topic2.id, from: { kind: 'member', id: caller2.id },
+    content: '!fail no backup key fallthrough', targets: [ann2.id],
+  });
+  await until(() => t2.a2a.turns(topic2.id, { memberId: bob2.id }).length === 2, 'fallthrough hands off to bob2');
+  await until(() => t2.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS n FROM a2a_failure_deliveries').get()?.n === 0, 'fallback completed');
+  const failed2 = t2.a2a.turns(topic2.id, { memberId: ann2.id })[0]!;
+  assert.ok(t2.messages.stored(failed2.replyId)?.to.includes(caller2.id), 'switch->handoff fallthrough preserves caller failure back-delivery');
+  await until(() => t2.a2a.turns(topic2.id, { memberId: caller2.id }).some((one) => one.status === 'completed'), 'caller2 wakes on default failure back-delivery');
+});

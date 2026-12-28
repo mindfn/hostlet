@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { Phase } from 'hostlet/sdk';
+import { Phase, readJson, writeJson } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, TurnFailureClaim } from 'hostlet/sdk';
 import { startFailures } from './failures.ts';
 import { startOutage, type OutageOptions } from './outage.ts';
@@ -23,7 +23,7 @@ export interface FailureClaims {
   releaseAll(): void;
 }
 
-function createFailureClaims(onVisibleFallback: (memberId: string) => void): FailureClaims {
+function createFailureClaims(home: Home, onVisibleFallback: (memberId: string) => void): FailureClaims {
   type Tracked = {
     memberId: string;
     replyId: string;
@@ -31,23 +31,33 @@ function createFailureClaims(onVisibleFallback: (memberId: string) => void): Fai
     claim: TurnFailureClaim;
     timer: NodeJS.Timeout;
   };
+  const claimsFile = home.path('data', 'recovery', 'claims.json');
   const active = new Map<string, Tracked>();
-  const ended = new Set<string>();
+  // Persisted across plugin reloads, restarts, and crashes: any (replyId, turnId) in `known` that is no
+  // longer actively held in `active` has already reached an automatic terminal state (released, expired, or
+  // unloaded), so a reloaded recovery instance will never auto-retry an attempt already flushed to callers.
+  const persisted = home.checkOnly ? [] : readJson<string[]>(claimsFile, []);
+  const known = new Set<string>(Array.isArray(persisted) ? persisted.slice(-MAX_ENDED_CLAIMS) : []);
+  const saveKnown = () => {
+    if (!home.checkOnly) writeJson(claimsFile, [...known]);
+  };
   const attemptKey = (replyId: string, turnId: string) => `${replyId}\0${turnId}`;
-  const markEnded = (replyId: string, turnId: string) => {
+  const remember = (replyId: string, turnId: string) => {
     const key = attemptKey(replyId, turnId);
-    ended.delete(key);
-    ended.add(key);
-    while (ended.size > MAX_ENDED_CLAIMS) {
-      const oldest = ended.values().next().value;
+    const had = known.has(key);
+    if (had) known.delete(key);
+    known.add(key);
+    while (known.size > MAX_ENDED_CLAIMS) {
+      const oldest = known.values().next().value;
       if (oldest === undefined) break;
-      ended.delete(oldest);
+      known.delete(oldest);
     }
+    if (!had) saveKnown();
   };
   const finish = (entry: Tracked, notifyOnInactive: boolean) => {
     clearTimeout(entry.timer);
     if (active.get(entry.replyId) === entry) active.delete(entry.replyId);
-    markEnded(entry.replyId, entry.turnId);
+    remember(entry.replyId, entry.turnId);
     const stillActive = entry.claim.active;
     if (stillActive) entry.claim.release();
     if (stillActive || notifyOnInactive) onVisibleFallback(entry.memberId);
@@ -58,7 +68,7 @@ function createFailureClaims(onVisibleFallback: (memberId: string) => void): Fai
       if (previous) {
         clearTimeout(previous.timer);
         active.delete(replyId);
-        markEnded(previous.replyId, previous.turnId);
+        remember(previous.replyId, previous.turnId);
       }
       const entry: Tracked = {
         memberId,
@@ -72,6 +82,7 @@ function createFailureClaims(onVisibleFallback: (memberId: string) => void): Fai
       };
       entry.timer.unref?.();
       active.set(replyId, entry);
+      remember(replyId, turnId);
     },
     isActive(replyId, turnId) {
       const entry = active.get(replyId);
@@ -79,23 +90,24 @@ function createFailureClaims(onVisibleFallback: (memberId: string) => void): Fai
       if (!entry.claim.active) {
         clearTimeout(entry.timer);
         active.delete(replyId);
-        markEnded(entry.replyId, entry.turnId);
+        remember(entry.replyId, entry.turnId);
         return false;
       }
       return true;
     },
     wasClaimed(replyId, turnId) {
       const entry = active.get(replyId);
-      return (entry?.turnId === turnId) || ended.has(attemptKey(replyId, turnId));
+      return (entry?.turnId === turnId) || known.has(attemptKey(replyId, turnId));
     },
     isEnded(replyId, turnId) {
       const entry = active.get(replyId);
-      if (entry?.turnId === turnId && !entry.claim.active) {
+      if (entry?.turnId === turnId) {
+        if (entry.claim.active) return false;
         clearTimeout(entry.timer);
         active.delete(replyId);
-        markEnded(entry.replyId, entry.turnId);
+        remember(entry.replyId, entry.turnId);
       }
-      return ended.has(attemptKey(replyId, turnId));
+      return known.has(attemptKey(replyId, turnId));
     },
     release(replyId, turnId) {
       const entry = active.get(replyId);
@@ -113,7 +125,7 @@ function createFailureClaims(onVisibleFallback: (memberId: string) => void): Fai
       for (const entry of [...active.values()]) {
         clearTimeout(entry.timer);
         active.delete(entry.replyId);
-        markEnded(entry.replyId, entry.turnId);
+        remember(entry.replyId, entry.turnId);
         if (entry.claim.active) entry.claim.release();
       }
     },
@@ -135,7 +147,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
       let stopped = false;
       let relay: RelayController | undefined;
       let failures!: ReturnType<typeof startFailures>;
-      const claims = createFailureClaims((memberId) => {
+      const claims = createFailureClaims(home, (memberId) => {
         if (!stopped) failures.refreshMember(memberId);
       });
       ctx.effect(() => {
