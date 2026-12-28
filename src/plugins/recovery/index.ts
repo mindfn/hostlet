@@ -1,117 +1,16 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { Phase } from 'hostlet/sdk';
-import type { ExternalPluginContext, Home, Plugin, TurnFailureClaim } from 'hostlet/sdk';
+import { errorText, log, OWNER_ID, Phase, readJson, writeJson } from 'hostlet/sdk';
+import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { startFailures } from './failures.ts';
-import { startOutage, type OutageOptions } from './outage.ts';
-import { startRelay, type RelayController } from './relay.ts';
+import { startOutage, type OutageOptions, type ReleasedFailure } from './outage.ts';
+import { startRelay, type RecoveringItem, type RelayController } from './relay.ts';
 
 const id = 'recovery';
-const DEFAULT_SHORT_CLAIM_MS = 15_000;
+const fallbackMessageId = (replyId: string, turnId: string) =>
+  'msg_recfb_' + createHash('sha256').update(`${replyId}:${turnId}`).digest('hex').slice(0, 16);
 
-export interface RecoveryOptions extends OutageOptions {
-  claimTimeoutMs?: number;
-}
-
-export interface FailureClaims {
-  register(memberId: string, replyId: string, turnId: string, claim: TurnFailureClaim, timeoutMs: number): void;
-  isActive(replyId: string, turnId: string): boolean;
-  wasClaimed(replyId: string, turnId: string): boolean;
-  isEnded(replyId: string, turnId: string): boolean;
-  release(replyId: string, turnId?: string): void;
-  releaseMember(memberId: string, keep?: (replyId: string) => boolean): void;
-  releaseAll(): void;
-}
-
-function createFailureClaims(
-  wasPersistedClaimed: (replyId: string, turnId: string) => boolean,
-  onVisibleFallback: (memberId: string) => void,
-): FailureClaims {
-  type Tracked = {
-    memberId: string;
-    replyId: string;
-    turnId: string;
-    claim: TurnFailureClaim;
-    timer: NodeJS.Timeout;
-  };
-  // Active short-bounded claims live in memory for the current plugin instance; durable claimed-attempt
-  // state lives 1:1 on the unresolved failure record in failures.json (never evicted by a capacity cap,
-  // and automatically garbage-collected when the failure resolves). Any persisted claimed attempt not
-  // actively held in `active` has already reached automatic terminal state across reloads, restarts, or crashes.
-  const active = new Map<string, Tracked>();
-  const finish = (entry: Tracked, notifyOnInactive: boolean) => {
-    clearTimeout(entry.timer);
-    if (active.get(entry.replyId) === entry) active.delete(entry.replyId);
-    const stillActive = entry.claim.active;
-    if (stillActive) entry.claim.release();
-    if (stillActive || notifyOnInactive) onVisibleFallback(entry.memberId);
-  };
-  return {
-    register(memberId, replyId, turnId, claim, timeoutMs) {
-      const previous = active.get(replyId);
-      if (previous) {
-        clearTimeout(previous.timer);
-        active.delete(replyId);
-      }
-      const entry: Tracked = {
-        memberId,
-        replyId,
-        turnId,
-        claim,
-        timer: setTimeout(() => {
-          if (active.get(replyId) !== entry) return;
-          if (!entry.claim.active) finish(entry, true);
-        }, Math.max(1, timeoutMs) + 25),
-      };
-      entry.timer.unref?.();
-      active.set(replyId, entry);
-    },
-    isActive(replyId, turnId) {
-      const entry = active.get(replyId);
-      if (!entry || entry.turnId !== turnId) return false;
-      if (!entry.claim.active) {
-        clearTimeout(entry.timer);
-        active.delete(replyId);
-        return false;
-      }
-      return true;
-    },
-    wasClaimed(replyId, turnId) {
-      const entry = active.get(replyId);
-      return (entry?.turnId === turnId) || wasPersistedClaimed(replyId, turnId);
-    },
-    isEnded(replyId, turnId) {
-      const entry = active.get(replyId);
-      if (entry?.turnId === turnId) {
-        if (entry.claim.active) return false;
-        clearTimeout(entry.timer);
-        active.delete(replyId);
-        return true;
-      }
-      return wasPersistedClaimed(replyId, turnId);
-    },
-    release(replyId, turnId) {
-      const entry = active.get(replyId);
-      if (!entry || (turnId !== undefined && entry.turnId !== turnId)) return;
-      finish(entry, false);
-    },
-    releaseMember(memberId, keep) {
-      for (const entry of [...active.values()]) {
-        if (entry.memberId !== memberId) continue;
-        if (keep?.(entry.replyId)) continue;
-        finish(entry, false);
-      }
-    },
-    releaseAll() {
-      for (const entry of [...active.values()]) {
-        clearTimeout(entry.timer);
-        active.delete(entry.replyId);
-        if (entry.claim.active) entry.claim.release();
-      }
-    },
-  };
-}
-
-export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, options: RecoveryOptions = {}): Plugin {
+export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, options: OutageOptions = {}): Plugin {
   return {
     name: id,
     title: '异常恢复',
@@ -119,72 +18,327 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, option
     group: '宿主',
     start(ctx) {
       const entry = ctx.get('entry');
+      const a2a = ctx.get('a2a');
+      const members = ctx.get('members');
+      const messages = ctx.get('messages');
+      const topics = ctx.get('topics');
       ctx.effect(entry.group(id, '异常恢复：断网恢复、续借策略、换凭证与转交'));
       const skillsDir = join(plugin?.dir ?? import.meta.dirname, 'skills');
       ctx.when('skills', (skills) => skills.registerDir(skillsDir));
 
+      const recoveringFile = home.path('data', id, 'recovering.json');
+      const recovering = new Map<string, RecoveringItem>(
+        home.checkOnly ? [] : readJson<RecoveringItem[]>(recoveringFile, []).map((item) => [item.replyId, item]),
+      );
+      const saveRecovering = () => {
+        if (!home.checkOnly) writeJson(recoveringFile, [...recovering.values()]);
+      };
+      const inFlight = new Set<string>();
       let stopped = false;
-      let relay: RelayController | undefined;
-      let failures: ReturnType<typeof startFailures> | undefined;
-      const claims = createFailureClaims(
-        (replyId, turnId) => failures?.wasClaimed(replyId, turnId) ?? false,
-        (memberId) => {
-          if (!stopped) failures?.refreshMember(memberId);
+      let shuttingDown = false;
+      let relay!: RelayController;
+
+      const replyStillFailed = (item: Pick<RecoveringItem, 'replyId' | 'turnId'>) => {
+        const reply = messages.stored(item.replyId);
+        return reply?.turnId === item.turnId && reply.terminal?.status === 'failed' ? reply : undefined;
+      };
+
+      const dropRecovering = (replyId: string, topicId: string) => {
+        if (!recovering.delete(replyId)) return;
+        saveRecovering();
+        a2a.notifyTurnContinuation(topicId);
+      };
+
+      /**
+       * Exit recovery and deliver fallback cleanly:
+       * 1) Send fallback message (with deterministic ID for restart deduplication) BEFORE deleting from recovering.json;
+       * 2) Record the failure in failures.ts so the owner inbox notice appears;
+       * 3) Remove from recovering.json and notify a2a-waits so open gathers settle immediately.
+       */
+      const giveUp = (
+        item: RecoveringItem,
+        opts: { detail?: string; recipients?: readonly string[]; recordFailure?: boolean } = {},
+      ) => {
+        const current = recovering.get(item.replyId);
+        if (!current || current.turnId !== item.turnId) return;
+        const reply = replyStillFailed(item);
+        if (!reply) {
+          dropRecovering(item.replyId, item.topicId);
+          return;
+        }
+        const topic = topics.get(item.topicId);
+        const candidates = opts.recipients ?? item.defaultRecipients;
+        const targets = [...new Set(candidates)].filter((memberId) =>
+          memberId !== item.memberId
+          && members.get(memberId)?.kind !== 'person'
+          && members.canReceive(memberId)
+          && a2a.worksIn(item.topicId, memberId),
+        );
+        const fallbackId = fallbackMessageId(item.replyId, item.turnId);
+        if (targets.length && topic && topic.deletedAt === null && topic.archivedAt === null && !messages.stored(fallbackId)) {
+          const memberName = members.get(item.memberId)?.name ?? item.memberId;
+          const parts = [
+            `${memberName} 处理失败${item.reason ? `（${item.reason}）` : ''}`,
+            opts.detail ? `自动恢复未完成：${opts.detail}` : '自动恢复未完成',
+            '请接手或重试。',
+          ];
+          try {
+            a2a.send({
+              id: fallbackId,
+              topicId: item.topicId,
+              from: { kind: 'system', id },
+              replyTo: item.replyId,
+              targets,
+              requireRecipient: true,
+              ...(item.visibility !== undefined ? { visibility: item.visibility } : {}),
+              content: parts.join('；'),
+            });
+          } catch (error) {
+            log(id, `fallback send skipped for ${item.replyId}`, errorText(error));
+          }
+        }
+        if (opts.recordFailure !== false) {
+          const turn = a2a.turns(item.topicId, { turnId: item.turnId })[0];
+          if (turn) failures.onTurnFailed(turn, reply);
+        }
+        dropRecovering(item.replyId, item.topicId);
+      };
+
+      const callersOfSources = (sourceIds: readonly string[], item: RecoveringItem): string[] => {
+        const allowed = new Set(item.defaultRecipients);
+        const out = new Set<string>();
+        for (const sourceId of sourceIds) {
+          const m = messages.stored(sourceId);
+          if (!m || m.status === 'failed') continue;
+          const answerTo = m.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((v): v is string => typeof v === 'string');
+          const callerId = answerTo ?? (m.from.kind === 'member' ? m.from.id : undefined);
+          if (callerId && allowed.has(callerId)) out.add(callerId);
+        }
+        return [...out];
+      };
+
+      const runRecovering = (item: RecoveringItem) => {
+        const k = `${item.replyId}:${item.turnId}`;
+        if (stopped || inFlight.has(k)) return;
+        if (recovering.get(item.replyId)?.turnId !== item.turnId || item.phase !== 'recovering') return;
+        inFlight.add(k);
+        const isStillActive = () => {
+          if (stopped) return false;
+          const cur = recovering.get(item.replyId);
+          return !!cur && cur.turnId === item.turnId && cur.phase === 'recovering' && !!replyStillFailed(cur);
+        };
+        void relay.recoverItem(item, isStillActive).then((outcome) => {
+          if (stopped) return;
+          const cur = recovering.get(item.replyId);
+          if (!cur || cur.turnId !== item.turnId || cur.phase !== 'recovering') return;
+          if (outcome.kind === 'retried' || outcome.kind === 'stale') {
+            dropRecovering(item.replyId, item.topicId);
+            return;
+          }
+          if (outcome.kind === 'queued') {
+            cur.phase = 'queued';
+            saveRecovering();
+            a2a.notifyTurnContinuation(item.topicId);
+            return;
+          }
+          if (outcome.kind === 'handed') {
+            if (outcome.remainingSources.length) {
+              const remainingCallers = callersOfSources(outcome.remainingSources, cur);
+              giveUp(cur, { detail: '仅部分交办已转交', recipients: remainingCallers, recordFailure: true });
+            } else {
+              dropRecovering(item.replyId, item.topicId);
+            }
+            return;
+          }
+          giveUp(cur, { detail: outcome.detail });
+        }, (error) => {
+          log(id, `recovery pipeline error for ${item.replyId}`, errorText(error));
+          if (!stopped) {
+            const cur = recovering.get(item.replyId);
+            if (cur?.turnId === item.turnId && cur.phase === 'recovering') giveUp(cur);
+          }
+        }).finally(() => {
+          inFlight.delete(k);
+        });
+      };
+
+      const checkQueuedEvictions = (topicFilter?: string) => {
+        if (stopped) return;
+        for (const item of [...recovering.values()]) {
+          if (topicFilter && item.topicId !== topicFilter) continue;
+          const reply = replyStillFailed(item);
+          if (!reply) {
+            dropRecovering(item.replyId, item.topicId);
+            continue;
+          }
+          if (item.phase !== 'queued') {
+            // If member was disabled/removed or topic archived while recovering, stop holding and deliver fallback.
+            const topic = topics.get(item.topicId);
+            const member = members.get(item.memberId);
+            if (!topic || topic.deletedAt !== null || topic.archivedAt !== null || !member?.enabled || !a2a.worksIn(item.topicId, item.memberId)) {
+              giveUp(item, { detail: '成员或主题状态已变化' });
+            }
+            continue;
+          }
+          const stillQueued = a2a.queuedRetries(item.topicId, OWNER_ID)
+            .some((r) => r.replyId === item.replyId && r.turnId === item.turnId);
+          const liveNew = a2a.live(item.topicId)
+            .some((t) => t.messageId === item.replyId && t.turnId !== item.turnId);
+          if (!stillQueued && !liveNew) {
+            giveUp(item, { detail: '排队中的自动重试已取消' });
+          }
+        }
+      };
+
+      const failures = startFailures(home, ctx);
+      const outage = startOutage(
+        home, plugin, ctx, options,
+        (released: readonly ReleasedFailure[]) => {
+          for (const ref of released) {
+            const cur = recovering.get(ref.replyId);
+            if (cur && cur.turnId === ref.turnId && cur.phase === 'recovering') {
+              runRecovering(cur);
+            } else if (!cur) {
+              void relay.handlePassiveFailure(ref).catch((error) => log(id, errorText(error)));
+            }
+          }
+        },
+        (replyId, turnId) => {
+          const cur = recovering.get(replyId);
+          if (cur && cur.turnId === turnId && cur.phase === 'recovering') {
+            giveUp(cur, { detail: '网络不可达，已转入断网退避等待' });
+          }
         },
       );
-      ctx.effect(() => {
-        stopped = true;
-        claims.releaseAll();
-      });
-
-      failures = startFailures(home, ctx, {
-        isClaimed: (replyId, turnId) => claims.isActive(replyId, turnId),
-      });
-      const outage = startOutage(home, plugin, ctx, options, (memberIds) => {
-        for (const memberId of memberIds) relay?.schedule(memberId);
-      }, (replyId, turnId) => {
-        claims.release(replyId, turnId);
-      });
-      relay = startRelay(home, plugin, ctx, failures, outage, claims);
+      relay = startRelay(home, plugin, ctx, failures, outage);
 
       if (home.checkOnly) return;
-      const shortClaimMs = options.claimTimeoutMs ?? DEFAULT_SHORT_CLAIM_MS;
+
+      // Register TurnContinuation BEFORE host.started so a2a-waits sees persisted recovering items on startup.
+      ctx.effect(a2a.registerTurnContinuation({
+        takeOverFailure(info) {
+          if (stopped || outage.isOutage() || !relay.canTakeOverFailure(info)) return false;
+          const prev = recovering.get(info.replyId);
+          const item: RecoveringItem = {
+            topicId: info.topicId,
+            memberId: info.memberId,
+            replyId: info.replyId,
+            turnId: info.turnId,
+            ...(info.visibility !== undefined ? { visibility: info.visibility } : {}),
+            defaultRecipients: [...info.defaultRecipients],
+            keyAtFailure: members.get(info.memberId)?.key ?? null,
+            failedAt: Date.now(),
+            reason: info.error,
+            phase: 'recovering',
+          };
+          recovering.set(item.replyId, item);
+          try {
+            saveRecovering();
+          } catch (error) {
+            if (prev) recovering.set(item.replyId, prev);
+            else recovering.delete(item.replyId);
+            throw error;
+          }
+          return true;
+        },
+        isContinuing(turn) {
+          const item = recovering.get(turn.replyId);
+          return !!item && item.turnId === turn.id && item.phase === 'recovering' && !!replyStillFailed(item);
+        },
+      }));
+
       ctx.use({
         phase: Phase.TURN_ENDED,
-        handle({ turn, message, discardedReplyId, claimFailure }) {
+        handle({ turn, message, discardedReplyId }) {
           if (turn.status === 'completed') {
             outage.onTurnCompleted(turn.replyId);
-            failures!.onTurnCompleted(turn);
+            failures.onTurnCompleted(turn);
+            if (recovering.has(turn.replyId)) dropRecovering(turn.replyId, turn.topicId);
             return;
           }
           if (turn.status !== 'failed' || !message) return;
-          // Claim short-bounded recovery before outage & failures run so:
-          // 1) failures.onTurnFailed suppresses the owner inbox red badge during the short claim window
-          //    and persists `claimed: true` on the unresolved failure record;
-          // 2) if outage is already in outage mode or failures does not track the attempt, releasing
-          //    synchronously inside TURN_ENDED lets core take the default single-write path.
-          let claimed = false;
-          if (!discardedReplyId && !outage.isOutage() && relay?.canClaimShortRecovery(turn, message)) {
-            const claim = claimFailure({ timeoutMs: shortClaimMs });
-            if (claim) {
-              claims.register(turn.memberId, turn.replyId, turn.id, claim, shortClaimMs);
-              claimed = true;
+          const item = recovering.get(turn.replyId);
+          if (item && item.turnId === turn.id) {
+            if (discardedReplyId) {
+              dropRecovering(item.replyId, item.topicId);
+              return;
             }
+            item.failedAt = turn.endedAt ?? item.failedAt;
+            item.reason = turn.error;
+            saveRecovering();
+            outage.onTurnFailed(turn, message, discardedReplyId);
+            if (recovering.get(item.replyId)?.turnId !== item.turnId) return;
+            if (!outage.owns(item.replyId)) runRecovering(item);
+            return;
           }
-          // Outage marks ownership synchronously first (`candidates` / `pending`), then failures emits
-          // `memberHealth.changed`; relay's async drain loop sees `outage.owns(replyId)` with zero race.
           outage.onTurnFailed(turn, message, discardedReplyId);
-          const tracked = failures!.onTurnFailed(turn, message, { claimed });
-          if (claimed && !tracked) claims.release(turn.replyId, turn.id);
+          failures.onTurnFailed(turn, message);
+          if (!outage.owns(turn.replyId)) {
+            void relay.handlePassiveFailure({
+              topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
+            }).catch((error) => log(id, errorText(error)));
+          }
         },
         get: () => ({
-          title: '回合失败时登记通知与断网探测，断网恢复原位重试，在线失败按机主批准的策略自动续借',
+          title: '回合失败时按策略路由自动恢复、登记通知与断网探测',
           when: '成员回合结束时',
         }),
       });
+
+      ctx.on('turn.started', ({ turn }) => {
+        const cur = recovering.get(turn.messageId);
+        if (cur && cur.turnId !== turn.turnId) dropRecovering(cur.replyId, cur.topicId);
+      });
+      ctx.on('turn.retryQueued', ({ replyId, turnId }) => {
+        const cur = recovering.get(replyId);
+        if (cur && cur.turnId === turnId && cur.phase === 'recovering') {
+          cur.phase = 'queued';
+          saveRecovering();
+          a2a.notifyTurnContinuation(cur.topicId);
+        }
+      });
+      ctx.on('message.deleted', ({ topicId, id: replyId }) => {
+        if (recovering.has(replyId)) dropRecovering(replyId, topicId);
+      });
+      ctx.on('members.changed', () => checkQueuedEvictions());
+      ctx.on('topic.updated', ({ topic }) => checkQueuedEvictions(topic.id));
+      ctx.on('channel.updated', ({ topicId }) => checkQueuedEvictions(topicId));
+
+      let resumed = false;
+      const resumeRecovering = () => {
+        if (stopped || resumed) return;
+        resumed = true;
+        checkQueuedEvictions();
+        for (const item of [...recovering.values()]) {
+          if (item.phase !== 'recovering') continue;
+          if (!replyStillFailed(item)) {
+            dropRecovering(item.replyId, item.topicId);
+            continue;
+          }
+          if (outage.owns(item.replyId)) {
+            if (outage.isOutage()) giveUp(item, { detail: '网络不可达，已转入断网退避等待' });
+            continue;
+          }
+          runRecovering(item);
+        }
+      };
+
       ctx.onReady(() => {
-        failures!.refresh();
+        failures.refresh();
         outage.restore();
+        if (ctx.runtime.ready) resumeRecovering();
+      });
+      ctx.on('host.started', resumeRecovering);
+
+      ctx.on('host.stopping', () => { shuttingDown = true; });
+      // Registered LAST so LIFO teardown drains in-flight recovering items on plugin disable/reload
+      // BEFORE failures & TurnContinuation unregister (while host shutdown preserves recovering.json for restart).
+      ctx.effect(() => {
+        stopped = true;
+        if (shuttingDown) return;
+        for (const item of [...recovering.values()]) {
+          giveUp(item, { detail: '异常恢复插件已停用或重载' });
+        }
       });
     },
   };

@@ -16,7 +16,7 @@ import { HttpError } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
-import { messageGist, messageOwnership, narrowVisibility, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
+import { messageGist, narrowVisibility, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, isStepPart, withExcerpts } from './parts.ts';
 import { topicOwnership } from './topics.ts';
 import { fixedMember, TOPIC_TARGET } from './types.ts';
@@ -26,7 +26,7 @@ import type { TurnKernel } from './a2a-kernel.ts';
 import type {
   A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
   PreparedInput, PriorAttempt, QueuedRetry, Receipt, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
-  StalledInput, TurnContextInput, TurnFailureClaim, TurnKernelHooks, TurnRecord, Unread,
+  StalledInput, TurnContextInput, TurnContinuation, TurnFailureTakeOver, TurnKernelHooks, TurnRecord, Unread,
 } from './a2a-types.ts';
 import { createTurnContext, floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
 
@@ -39,7 +39,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const members = ctx.get('members');
   const topics = ctx.get('topics');
   const messages = ctx.get('messages');
-  const msgOwner = messageOwnership(messages);
   const instances = ctx.get('instances');
   const notices = ctx.get('notices');
   db.exec(`
@@ -59,41 +58,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     CREATE TABLE IF NOT EXISTS a2a_retries (
       reply_id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, member_id TEXT NOT NULL, turn_id TEXT NOT NULL, queued_at INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS a2a_failure_deliveries (
-      reply_id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, member_id TEXT NOT NULL,
-      turn_id TEXT NOT NULL, input_ids TEXT NOT NULL, created_at INTEGER NOT NULL
-    );
   `);
   const key = pairKey;
   const interrupted = new Map<string, { turn: TurnRecord; notice?: (turn: InterruptedTurn) => RecoveryNotice }>();
   const retryQueue = new Map<string, RetryRequest[]>();
-  type ActiveFailureClaim = {
-    replyId: string;
-    topicId: string;
-    memberId: string;
-    turnId: string;
-    state: 'active' | 'retried' | 'queued' | 'released' | 'invalidated';
-    timer: NodeJS.Timeout;
-  };
-  type FailureDeliveryRow = {
-    reply_id: string;
-    topic_id: string;
-    member_id: string;
-    turn_id: string;
-    input_ids: string;
-    created_at: number;
-  };
-  const failureClaims = new Map<string, ActiveFailureClaim>();
+  const continuations = new Set<TurnContinuation>();
   const insertRetryRow = db.prepare('INSERT INTO a2a_retries (reply_id, topic_id, member_id, turn_id, queued_at) VALUES (?, ?, ?, ?, ?)');
   const deleteRetryRow = db.prepare('DELETE FROM a2a_retries WHERE reply_id = ?');
-  const upsertFailureDelivery = db.prepare(
-    'INSERT OR REPLACE INTO a2a_failure_deliveries (reply_id, topic_id, member_id, turn_id, input_ids, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-  );
-  const selectFailureDelivery = db.prepare('SELECT reply_id, topic_id, member_id, turn_id, input_ids, created_at FROM a2a_failure_deliveries WHERE reply_id = ?');
-  const selectAllFailureDeliveries = db.prepare('SELECT reply_id, topic_id, member_id, turn_id, input_ids, created_at FROM a2a_failure_deliveries ORDER BY created_at, rowid');
-  const deleteFailureDelivery = db.prepare('DELETE FROM a2a_failure_deliveries WHERE reply_id = ?');
-  const deleteTopicFailureDeliveries = db.prepare('DELETE FROM a2a_failure_deliveries WHERE topic_id = ?');
-  const deleteTopicsFailureDeliveries = db.prepare('DELETE FROM a2a_failure_deliveries WHERE topic_id IN (SELECT value FROM json_each(?))');
 
   /** How many hand-overs from member to member led to a message (0 for what a person or a plugin said). */
   const depthOf = (messageId: string) =>
@@ -127,9 +98,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const active = kernel.liveSlot(request.topicId, request.memberId);
     return { ...request, waitingOnTurnId: active && visibleTo(kernel.visibilityOf(active), viewerId, members.isExternal) ? active.turnId : null };
   };
-  const removeQueuedRetries = (discard: (request: RetryRequest) => boolean, opts?: { flush?: boolean }) => {
+  const removeQueuedRetries = (discard: (request: RetryRequest) => boolean) => {
     const changed = new Set<string>();
-    const evicted: RetryRequest[] = [];
     for (const [pair, queue] of retryQueue) {
       const remaining: RetryRequest[] = [];
       let removed = false;
@@ -137,7 +107,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         if (!discard(request)) remaining.push(request);
         else {
           deleteRetryRow.run(request.replyId);
-          evicted.push(request);
           removed = true;
         }
       }
@@ -145,11 +114,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       changed.add(queue[0]!.topicId);
       if (remaining.length) retryQueue.set(pair, remaining);
       else retryQueue.delete(pair);
-    }
-    for (const request of evicted) {
-      if (opts?.flush !== false) flushPendingFailureDelivery(request.replyId, request.turnId);
-      else deleteFailureDelivery.run(request.replyId);
-      waits.schedule(request.topicId);
     }
     return changed;
   };
@@ -595,7 +559,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const nextRetry = (pair: string) => {
-    if (kernel.isStopped()) return;
     const queue = retryQueue.get(pair);
     while (queue?.length) {
       const request = queue[0]!;
@@ -604,7 +567,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       queue.shift();
       deleteRetryRow.run(request.replyId);
       if (!queue.length) retryQueue.delete(pair);
-      flushPendingFailureDelivery(request.replyId, request.turnId);
       waits.schedule(request.topicId);
     }
   };
@@ -674,16 +636,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         // Reopening replaces the old attempt. Withdraw outstanding callbacks in the same transaction.
         withdrawSuperseded.run(prior.reply.id);
         deleteRetryRow.run(prior.reply.id);
-        deleteFailureDelivery.run(prior.reply.id);
       } } : {}),
     });
     for (const id of live.delivered) stalled.get(pair)?.delete(id);
     if (postponed.size) returned.set(live, postponed);
     if (cutoff !== undefined) scanned.set(live, cutoff);
-    if (prior) {
-      consumeQueuedRetry(topicId, member.id, prior.reply.id);
-      transitionFailureClaim(prior.reply.id, prior.turn.id, 'retried');
-    }
+    if (prior) consumeQueuedRetry(topicId, member.id, prior.reply.id);
     if (resuming) interrupted.delete(pair);
     const reason = previous?.error ? `（原因：${previous.error}）` : '';
     const instruction = (words: string) => `[系统] 上一轮未能完成${reason}${words}${notice ? '\n\n[系统] ' + notice.content : ''}`;
@@ -884,137 +842,22 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     for (const id of affected) void wake(id);
   };
 
-  const claimingFailure = (replyId: string, turnId: string) => {
-    const claim = failureClaims.get(replyId);
-    if (claim?.state === 'active' && claim.turnId === turnId) return true;
-    const row = selectFailureDelivery.get(replyId) as { turn_id: string } | undefined;
-    return row?.turn_id === turnId;
-  };
-  const awaitingSender = (m: Message) => m.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string')
-    ?? (m.from.kind === 'member' ? m.from.id : undefined);
-  const failureRecipients = (topicId: string, memberId: string, visibility: Message['visibility'], inputIds: readonly string[]) => {
-    const here = worksIn(topicId);
-    return [...new Set(inputIds.map((id) => messages.stored(id)).flatMap((m) => {
-      const id = m && m.deletedAt === undefined && m.status !== 'failed' ? awaitingSender(m) : undefined;
-      return id ? [id] : [];
-    }))].filter((id) => id !== memberId && !isPerson(id) && usable(id) && here(id) && visibleTo(visibility, id, members.isExternal));
-  };
-  const flushPendingFailureDelivery = (
-    replyId: string,
-    expectedTurnId?: string,
-    opts?: { ensureChannelRecord?: boolean },
-  ): boolean => {
-    const row = selectFailureDelivery.get(replyId) as FailureDeliveryRow | undefined;
-    if (!row) return false;
-    if (expectedTurnId && row.turn_id !== expectedTurnId) return false;
-    const topic = topics.get(row.topic_id);
-    const reply = messages.stored(replyId);
-    const hasRetry = kernel.liveSlot(row.topic_id, row.member_id)?.messageId === replyId
-      || !!retryQueue.get(key(row.topic_id, row.member_id))?.some((req) => req.replyId === replyId && req.turnId === row.turn_id);
-    if (hasRetry) return false;
-    if (!topic || topic.deletedAt !== null || topic.archivedAt !== null || !reply || reply.topicId !== row.topic_id
-      || reply.status !== 'failed' || reply.turnId !== row.turn_id) {
-      deleteFailureDelivery.run(replyId);
-      waits.schedule(row.topic_id);
-      return false;
+  const isContinuing = (turn: TurnRecord): boolean => {
+    const live = kernel.liveSlot(turn.topicId, turn.memberId);
+    if (turn.interrupted || live?.followUpOf === turn.id || live?.messageId === turn.replyId) return true;
+    if (retryQueue.get(key(turn.topicId, turn.memberId))?.some((r) => r.replyId === turn.replyId)) return true;
+    for (const handler of continuations) {
+      try {
+        if (handler.isContinuing(turn)) return true;
+      } catch (error) {
+        ctx.runtime.onError('a2a.continuation', error);
+      }
     }
-    const persistedInputs = JSON.parse(row.input_ids) as string[];
-    const owedInputs = persistedInputs.filter((id) =>
-      isUnreadAddressed.get(row.topic_id, row.member_id, id) !== undefined
-      && kernel.failedAttempt(row.topic_id, row.member_id, id)?.id === row.turn_id);
-    let to = failureRecipients(row.topic_id, row.member_id, reply.visibility, owedInputs);
-    const limit = config.get<number>('settings', 'a2a.maxDepth');
-    if (limit > 0 && depthOf(replyId) > limit && to.some((id) => !isPerson(id))) {
-      to = to.filter(isPerson);
-    }
-    msgOwner.appendRecipients(replyId, to, (committed) => {
-      if (committed && to.length) redeliver(committed, to);
-      deleteFailureDelivery.run(replyId);
-    }, opts);
-    channelUpdated(row.topic_id);
-    waits.schedule(row.topic_id);
-    if (to.length) void wake(row.topic_id);
-    return true;
+    return false;
   };
-  const transitionFailureClaim = (
-    replyId: string,
-    expectedTurnId: string | undefined,
-    nextState: Exclude<ActiveFailureClaim['state'], 'active'>,
-  ): boolean => {
-    const claim = failureClaims.get(replyId);
-    if (!claim || claim.state !== 'active') return false;
-    if (expectedTurnId && claim.turnId !== expectedTurnId) return false;
-    claim.state = nextState;
-    clearTimeout(claim.timer);
-    failureClaims.delete(replyId);
-    if (nextState === 'released') {
-      if (!flushPendingFailureDelivery(replyId, claim.turnId)) waits.schedule(claim.topicId);
-    } else if (nextState === 'invalidated') {
-      waits.schedule(claim.topicId);
-    }
-    return true;
-  };
-  const activateFailureClaim = (turn: TurnRecord, { timeoutMs }: { timeoutMs: number }): TurnFailureClaim => {
-    if (kernel.isStopped()) return { active: false, release() {} };
-    transitionFailureClaim(turn.replyId, undefined, 'invalidated');
-    const entry: ActiveFailureClaim = {
-      replyId: turn.replyId,
-      topicId: turn.topicId,
-      memberId: turn.memberId,
-      turnId: turn.id,
-      state: 'active',
-      timer: setTimeout(() => {
-        if (!kernel.isStopped()) transitionFailureClaim(entry.replyId, entry.turnId, 'released');
-      }, timeoutMs),
-    };
-    entry.timer.unref();
-    failureClaims.set(turn.replyId, entry);
-    return {
-      get active() {
-        return entry.state === 'active' && !kernel.isStopped();
-      },
-      release() {
-        if (kernel.isStopped()) {
-          if (entry.state === 'active') {
-            entry.state = 'released';
-            clearTimeout(entry.timer);
-            failureClaims.delete(entry.replyId);
-          }
-          return;
-        }
-        transitionFailureClaim(entry.replyId, entry.turnId, 'released');
-      },
-    };
-  };
-  const flushUnboundFailureDeliveries = () => {
-    if (kernel.isStopped()) return;
-    // Evict persisted retries that became ineligible while offline so their deferred failures can flush.
-    for (const [pair, queue] of [...retryQueue]) {
-      const valid = queue.filter((req) => {
-        if (!(retryTarget(req.topicId, req.replyId, req.turnId) instanceof HttpError)) return true;
-        deleteRetryRow.run(req.replyId);
-        return false;
-      });
-      if (valid.length === queue.length) continue;
-      if (valid.length) retryQueue.set(pair, valid);
-      else retryQueue.delete(pair);
-      channelUpdated(queue[0]!.topicId);
-      waits.schedule(queue[0]!.topicId);
-    }
-    const queued = new Set<string>();
-    for (const queue of retryQueue.values()) {
-      for (const req of queue) queued.add(`${req.replyId}\0${req.turnId}`);
-    }
-    for (const row of selectAllFailureDeliveries.all() as FailureDeliveryRow[]) {
-      if (queued.has(`${row.reply_id}\0${row.turn_id}`)) continue;
-      flushPendingFailureDelivery(row.reply_id, row.turn_id, { ensureChannelRecord: true });
-    }
-  };
-
   const waits = deliveryWaits(ctx, kernel, {
     available: (topic, id) => !!members.get(id)?.adapter && usable(id) && worksIn(topic)(id),
-    retrying: (topic, member, reply) => !!retryQueue.get(key(topic, member))?.some((r) => r.replyId === reply),
-    claimingFailure,
+    isContinuing,
     wake,
   });
 
@@ -1073,8 +916,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const sameTopicSourceRef = !source && fromThread !== undefined ? sourceFloorRef(topicId, fromThread, parts, true) : undefined;
     const liveScope = live ? kernel.visibilityOf(live) : undefined;
     const answered = returning?.source ?? (replyTo === undefined ? undefined
-      : messages.forMember(from.id).get(replyTo)
-        ?? (!source && live && (live.delivered.includes(replyTo) || kernel.hasIndependentClaim(live, replyTo)) ? messages.stored(replyTo) : undefined));
+      : from.kind === 'system' ? messages.stored(replyTo)
+        : messages.forMember(from.id).get(replyTo)
+          ?? (!source && live && (live.delivered.includes(replyTo) || kernel.hasIndependentClaim(live, replyTo)) ? messages.stored(replyTo) : undefined));
     const conversational = isConversationalSender(from);
     const threadable = input.threadable ?? (conversational ? undefined : false);
     // The destination parent fixes placement. The floor root bounds both the message and its receipt.
@@ -1093,7 +937,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
     }
     const boundaryScope = (source || plugin) && !visibleTo(boundary?.visibility) ? boundary?.visibility : undefined;
-    let scoped = boundaryScope !== undefined ? narrowVisibility([boundaryScope, audience], members.isExternal) : audience;
+    let scoped = from.kind === 'system' && answered
+      ? narrowVisibility([audience, answered.visibility, floorScope], members.isExternal)
+      : boundaryScope !== undefined ? narrowVisibility([boundaryScope, audience], members.isExternal) : audience;
     // A local floor stays local: nothing said on it may be public or reach an external member.
     if (localFloor) {
       if (visibleTo(scoped)) throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
@@ -1262,13 +1108,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       // except the writers of failed replies: two members that fail do not go on telling each other. A message a
       // plugin sent on a member's behalf (`answerTo`, e.g. a card inviting signers) is awaited by that member.
       const here = worksIn(live.topicId);
+      const awaiting = (m: Message) => m.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string')
+        ?? (m.from.kind === 'member' ? m.from.id : undefined);
+      const asked = () => [...new Set(live.unclaimed.map((id) => messages.stored(id)).flatMap((m) => {
+        const id = m && m.status !== 'failed' ? awaiting(m) : undefined;
+        return id ? [id] : [];
+      }))]
+        .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && here(id));
       const canRelay = outcome === 'completed' && text && !fullyClaimed && !live.followUpOf;
-      let to = outcome === 'failed'
-        ? failureRecipients(live.topicId, live.memberId, visibility, live.unclaimed)
-        : canRelay
-          ? namedIn(text, { kind: 'member', id: live.memberId }, (id) => id !== live.memberId && usable(id) && here(id))
-            .filter((id) => visibleTo(visibility, id, members.isExternal))
-          : [];
+      let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
+        (id) => id !== live.memberId && usable(id) && here(id)) : [];
+      to = to.filter((id) => visibleTo(visibility, id, members.isExternal));
       const topic = !previous && canRelay ? topics.get(live.topicId) : undefined;
       const nextVisibility = topic ? startingVisibility(topic, live.memberId, to, visibility) : visibility;
       if (canRelay && !to.length && answersOwner(live.memberId, live.read, live.thread, nextVisibility, live.parts)) {
@@ -1280,14 +1130,26 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (tooDeep) to = to.filter(isPerson);
       return { to, tooDeep, depth: handover.depth, authority: authorityFor(live, live.memberId), canRelay: !!canRelay, intended, previous, visibility: nextVisibility };
     },
-    hasPendingWait: (live) => waits.hasPending(live.topicId, live.memberId, live.unclaimed),
-    onReplyClosed(live, message, relay, deferFailureDelivery) {
+    takeOverFailure(live, { error, relay }) {
+      if (!continuations.size) return false;
+      const defaultRecipients = relay.to.filter((memberId) => !waits.pendingForLive(live, memberId));
+      const info: TurnFailureTakeOver = {
+        topicId: live.topicId, memberId: live.memberId, replyId: live.messageId, turnId: live.turnId,
+        error, depth: relay.depth, visibility: relay.visibility, defaultRecipients,
+      };
+      for (const handler of continuations) {
+        if (!handler.takeOverFailure) continue;
+        try {
+          if (handler.takeOverFailure(info)) return true;
+        } catch (err) {
+          ctx.runtime.onError('a2a.takeOverFailure', err);
+        }
+      }
+      return false;
+    },
+    onReplyClosed(live, message, relay) {
       setDepth(message.id, relay.depth);
       handoffs.inherit(message.id, relay.authority);
-      if (deferFailureDelivery) {
-        upsertFailureDelivery.run(message.id, live.topicId, live.memberId, live.turnId, JSON.stringify(live.unclaimed), Date.now());
-        return;
-      }
       const blocked = relay.intended.filter((id) => !message.to.includes(id));
       if (relay.tooDeep && relay.canRelay && blocked.length) handoffs.record({
         kind: 'reply', authority: relay.authority, from: live.memberId, sourceTopicId: live.topicId, sourceMessageId: message.id,
@@ -1296,11 +1158,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       });
       if (relay.previous) redeliver(message, relay.to);
     },
-    commitImmediateFailureDelivery(message, relay, firstAppend) {
-      deleteFailureDelivery.run(message.id);
-      if (!firstAppend && relay.to.length) redeliver(message, relay.to);
-    },
-    activateFailureClaim,
     onReplyTooDeep(live, visibility) {
       const ref = live.thread ? sourceFloorRef(live.topicId, live.thread) : undefined;
       messages.publish({
@@ -1414,33 +1271,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     });
     ctx.on('message.deleted', ({ topicId, id }) => {
       deletionVersion++;
-      transitionFailureClaim(id, undefined, 'invalidated');
-      deleteFailureDelivery.run(id);
       db.prepare('DELETE FROM a2a_addressed WHERE message_id = ?').run(id);
       db.prepare('DELETE FROM a2a_sent WHERE message_id = ?').run(id);
       db.prepare('DELETE FROM a2a_delivery_grants WHERE message_id = ?').run(id);
-      removeQueuedRetries((request) => request.replyId === id, { flush: false });
+      removeQueuedRetries((request) => request.replyId === id);
       kernel.cancelIfAllDeleted(topicId, id);
       channelUpdated(topicId);
     });
     ctx.on('topic.purged', ({ topicIds }) => {
-      const purged = new Set(topicIds);
-      for (const claim of [...failureClaims.values()]) {
-        if (purged.has(claim.topicId)) transitionFailureClaim(claim.replyId, claim.turnId, 'invalidated');
-      }
-      deleteTopicsFailureDeliveries.run(JSON.stringify(topicIds));
       db.prepare('DELETE FROM a2a_delivery_grants WHERE topic_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(topicIds));
-    });
-    ctx.on('host.stopping', () => {
-      for (const claim of [...failureClaims.values()]) {
-        claim.state = 'invalidated';
-        clearTimeout(claim.timer);
-        failureClaims.delete(claim.replyId);
-      }
-    });
-    ctx.effect(() => {
-      for (const claim of failureClaims.values()) clearTimeout(claim.timer);
-      failureClaims.clear();
     });
     handoffs = blockedHandoffs(ctx, {
       worksIn: (topicId, memberId) => worksIn(topicId)(memberId),
@@ -1461,16 +1300,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const closed = topic.deletedAt !== null || topic.archivedAt !== null;
       if (!closed && previous === topic.members) return;
       const admits = admittedTo(topic);
-      if (closed) {
-        for (const claim of [...failureClaims.values()]) {
-          if (claim.topicId === topic.id) transitionFailureClaim(claim.replyId, claim.turnId, 'invalidated');
-        }
-        deleteTopicFailureDeliveries.run(topic.id);
-      } else {
-        for (const claim of [...failureClaims.values()]) {
-          if (claim.topicId === topic.id && !admits(claim.memberId)) transitionFailureClaim(claim.replyId, claim.turnId, 'released');
-        }
-      }
       const changed = removeQueuedRetries((request) => request.topicId === topic.id && (closed || !admits(request.memberId)));
       if (changed.size) channelUpdated(topic.id);
       if (closed) {
@@ -1482,9 +1311,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     ctx.on('members.changed', ({ id, removed }) => {
       reconcileGlobalDefault();
       if (removed || !members.get(id)?.enabled) {
-        for (const claim of [...failureClaims.values()]) {
-          if (claim.memberId === id) transitionFailureClaim(claim.replyId, claim.turnId, 'released');
-        }
         for (const topicId of removeQueuedRetries((request) => request.memberId === id)) channelUpdated(topicId);
         void kernel.cancel({ memberId: id }, '成员被移除或停用');
       }
@@ -1495,11 +1321,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     });
     reconcileGlobalDefault();
     // Let every initial onReady callback finish before counting the grace period for interrupted turns.
-    // Flush unbound deferred failure deliveries as soon as plugins finish loading (host.started) so plugin callers
-    // are registered and waits re-evaluate cleanly without waiting for the catch-up delay.
     let catchUp: NodeJS.Timeout | undefined;
     const startCatchUp = () => {
-      flushUnboundFailureDeliveries();
       catchUp = setTimeout(() => {
         catchUpReady = true;
         wakeAll();
@@ -1512,7 +1335,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const methods: Pick<A2A, 'handoffRecipient' | 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
-    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'settleFailed' | 'markSeen' | 'defer'> = {
+    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'settleFailed' | 'markSeen' | 'defer'
+    | 'registerTurnContinuation' | 'notifyTurnContinuation'> = {
   handoffRecipient(topic, opts) {
     const target = typeof topic === 'string' ? topics.get(topic) : topic;
     return target ? handoffRecipient(target, opts) : undefined;
@@ -1627,7 +1451,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       insertRetryRow.run(request.replyId, request.topicId, request.memberId, request.turnId, request.queuedAt);
       if (queue) queue.push(request);
       else retryQueue.set(pair, [request]);
-      transitionFailureClaim(replyId, turnId, 'queued');
       const queued = queuedRetry(request, OWNER_ID);
       ctx.runtime.emit('turn.retryQueued', request);
       channelUpdated(topicId);
@@ -1698,6 +1521,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     kernel.recordDeferred(live, ids.filter((id) => live.unclaimed.includes(id)));
     channelUpdated(topicId);
     return { deferred: ids, remaining: live.read.length, outside: Math.max(0, live.unclaimed.length - live.read.length) };
+  },
+  registerTurnContinuation(handler) {
+    continuations.add(handler);
+    return () => {
+      if (continuations.delete(handler)) waits.refresh();
+    };
+  },
+  notifyTurnContinuation(topicId) {
+    waits.schedule(topicId);
   },
   };
 

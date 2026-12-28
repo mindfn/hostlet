@@ -56,6 +56,13 @@ export interface OutageOptions {
   maxWaitMs?: number;
 }
 
+export interface ReleasedFailure {
+  topicId: string;
+  memberId: string;
+  replyId: string;
+  turnId: string;
+}
+
 export interface OutageController {
   /** Whether outage recovery currently owns `replyId` (either probing in `candidates` or queued in `pending`). */
   owns(replyId: string): boolean;
@@ -74,7 +81,7 @@ export function startOutage(
     probe = networkReachable, backoffMs = [15_000, 30_000, 60_000, 120_000], staggerMs = 500,
     maxWaitMs: optionsMaxWaitMs,
   }: OutageOptions,
-  onReleased: (memberIds: readonly string[]) => void,
+  onReleased: (items: readonly ReleasedFailure[]) => void,
   onEnteredOutage?: (replyId: string, turnId: string) => void,
 ): OutageController {
   ctx.effect(plugin.config.declare([
@@ -260,9 +267,9 @@ export function startOutage(
     checking?.control.abort();
     checking = undefined;
   };
-  const notifyReleased = (membersToWake: Iterable<string>) => {
-    const unique = [...new Set(membersToWake)];
-    if (unique.length && !stopped) onReleased(unique);
+  const toReleased = ({ topicId, memberId, replyId, turnId }: Failure): ReleasedFailure => ({ topicId, memberId, replyId, turnId });
+  const notifyReleased = (items: readonly ReleasedFailure[]) => {
+    if (items.length && !stopped) onReleased(items);
   };
   const forget = (replyId: string, removeCount: boolean, deleted = false) => {
     const item = pending.get(replyId) ?? candidates.get(replyId);
@@ -276,13 +283,13 @@ export function startOutage(
   const prune = () => {
     let changed = false;
     let candidatesChanged = false;
-    const droppedCandidates: string[] = [];
+    const droppedCandidates: ReleasedFailure[] = [];
     for (const [replyId, item] of candidates) {
       const reply = failedReply(item.replyId);
       if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
         candidates.delete(replyId);
         abandon(item);
-        droppedCandidates.push(item.memberId);
+        droppedCandidates.push(toReleased(item));
         candidatesChanged = true;
       }
     }
@@ -325,7 +332,7 @@ export function startOutage(
     }
     const control = new AbortController(), { signal } = control;
     const task = Promise.resolve().then(async () => {
-      const released: string[] = [];
+      const released: ReleasedFailure[] = [];
       for (const [index, group] of [...groups.values()].entries()) {
         if (index > 0) await wait(staggerMs, undefined, { signal, ref: false });
         if (signal.aborted) return;
@@ -347,7 +354,7 @@ export function startOutage(
           pending.delete(item.replyId);
           if (!handedOff) {
             abandon(item);
-            if (valid) released.push(item.memberId);
+            if (valid) released.push(toReleased(item));
           }
           save();
         }
@@ -372,13 +379,13 @@ export function startOutage(
     const task = Promise.resolve().then(() => probe({ endpoints, timeoutMs, signal })).then((reachable) => {
       if (signal.aborted) return null;
       lastProbeAt = Date.now();
-      const released: string[] = [];
+      const released: ReleasedFailure[] = [];
       const enteredOutage: { replyId: string; turnId: string }[] = [];
       // Reachable means this failure was not the network's: release it so inbox notices and auto-relay take over.
       for (const item of candidates.values()) {
         if (reachable || !current(item)) {
           abandon(item);
-          if (reachable) released.push(item.memberId);
+          if (reachable) released.push(toReleased(item));
           continue;
         }
         if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
@@ -415,37 +422,37 @@ export function startOutage(
     abortProbe();
     dispatching?.control.abort();
     dispatching = undefined;
-    const released: string[] = [];
+    const released: ReleasedFailure[] = [];
     for (const item of candidates.values()) {
       abandon(item);
-      released.push(item.memberId);
+      released.push(toReleased(item));
     }
     candidates.clear();
     leaveOutage();
     for (const item of pending.values()) {
       abandon(item);
-      released.push(item.memberId);
+      released.push(toReleased(item));
     }
     pending.clear();
     save();
     notifyReleased(released);
   };
   const dropIneligible = () => {
-    const released: string[] = [];
+    const released: ReleasedFailure[] = [];
     let droppedCandidates = false;
     let droppedPending = false;
     for (const [replyId, item] of candidates) {
       if (mayRetry(replyId) && !outageExpired(item)) continue;
       candidates.delete(replyId);
       abandon(item);
-      released.push(item.memberId);
+      released.push(toReleased(item));
       droppedCandidates = true;
     }
     for (const [replyId, item] of pending) {
       if (mayRetry(replyId) && !outageExpired(item)) continue;
       pending.delete(replyId);
       abandon(item);
-      released.push(item.memberId);
+      released.push(toReleased(item));
       droppedPending = true;
     }
     return { droppedCandidates, droppedPending, released };

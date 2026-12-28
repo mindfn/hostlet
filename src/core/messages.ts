@@ -111,32 +111,6 @@ interface MessageReader {
  */
 export type MessageTurnRef = { turnId: string; priorParts: number };
 
-/** Host-internal write hooks for deferred turn-failure settlement without widening the public Messages service. */
-export interface MessageOwnership {
-  closeReplyDeferred(
-    id: string,
-    result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; visibility?: Message['visibility']; reason?: string; read?: string[] },
-    settle?: (message: Message) => void,
-  ): { message: Message; firstAppend: boolean; openRead: string[] };
-  finishDeferredReply(
-    id: string,
-    opts: { firstAppend: boolean; openRead: readonly string[]; addTo: readonly string[]; onCommit?: (message: Message) => void },
-  ): Message;
-  appendRecipients(
-    id: string,
-    to: readonly string[],
-    onCommit?: (message: Message | undefined) => void,
-    opts?: { ensureChannelRecord?: boolean },
-  ): Message | undefined;
-}
-
-const ownership = new WeakMap<Messages, MessageOwnership>();
-export function messageOwnership(messages: Messages): MessageOwnership {
-  const owner = ownership.get(messages);
-  if (!owner) throw new Error('messages service has no ownership handle');
-  return owner;
-}
-
 export interface Messages extends MessageReader {
   forMember(memberId: string): MessageReader;
   /** The original message for delivery, recovery and execution review. */
@@ -1212,72 +1186,6 @@ export const messagesPlugin: Plugin = {
         }));
       },
     };
-    ownership.set(messages, {
-      closeReplyDeferred(id, { content, parts, steps, status, to, visibility, reason, read = [] }, settle) {
-        const open = stored(id);
-        if (!open) throw new Error(`no such message: ${id}`);
-        const nextVisibility = visibility !== undefined ? visibility : open.visibility;
-        const firstAppend = open.seq === null;
-        const publishedAt = firstAppend ? Math.max(open.createdAt, Date.now()) : open.createdAt;
-        const packed = packParts(parts, steps);
-        const message = store.tx(() => {
-          db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, steps = ?, status = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
-            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, nextVisibility), content, packed.parts, packed.steps, status, reason ?? null, JSON.stringify(read), publishedAt, id);
-          const closed = stored(id)!;
-          settle?.(closed);
-          return closed;
-        });
-        return { message, firstAppend, openRead: open.read };
-      },
-      finishDeferredReply(id, { firstAppend, openRead, addTo, onCommit }) {
-        const message = store.tx(() => {
-          const current = stored(id);
-          if (!current) return stored(id, { includeDeleted: true })!;
-          if (addTo.length) {
-            const merged = [...new Set([...current.to, ...addTo])];
-            db.prepare('UPDATE messages SET to_members = ? WHERE id = ?').run(pack(merged, current.visibility), id);
-          }
-          const committed = stored(id)!;
-          onCommit?.(committed);
-          if (firstAppend) appended(committed);
-          record(committed.topicId, committed);
-          if (firstAppend) topics.noteActivity(committed.topicId, committed.createdAt);
-          return committed;
-        });
-        if (message.deletedAt !== undefined) return message;
-        const emitted = firstAppend ? said(message) : revised(message);
-        const touchedReads = [...new Set([...openRead, ...message.read])];
-        if (message.from.kind === 'member' && touchedReads.length && visibleTo(message.visibility, OWNER_ID)) {
-          notifyReads(message.topicId, touchedReads);
-        }
-        return emitted;
-      },
-      appendRecipients(id, to, onCommit, opts) {
-        let shouldEmit = false;
-        const message = store.tx(() => {
-          const was = stored(id);
-          if (!was) {
-            onCommit?.(undefined);
-            return undefined;
-          }
-          const merged = [...new Set([...was.to, ...to])];
-          const toChanged = merged.length !== was.to.length;
-          if (toChanged) {
-            db.prepare('UPDATE messages SET to_members = ? WHERE id = ?').run(pack(merged, was.visibility), id);
-          }
-          const now = stored(id)!;
-          onCommit?.(now);
-          if (toChanged || opts?.ensureChannelRecord) {
-            record(now.topicId, now);
-            topics.noteActivity(now.topicId, now.createdAt);
-            shouldEmit = true;
-          }
-          return now;
-        });
-        if (message && shouldEmit) return revised(message, []);
-        return message;
-      },
-    });
     ctx.provide('messages', messages);
 
     const entry = ctx.get('entry');

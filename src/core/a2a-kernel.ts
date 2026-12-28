@@ -8,7 +8,7 @@ import { turnAttachments } from './attachments.ts';
 import { HttpError } from './entry.ts';
 import type { StopScope } from './instances.ts';
 import { OWNER_ID } from './members.ts';
-import { messageOwnership, messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
+import { messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
 import { addStepSummary, dialogueParts, foldEvent, isStepPart, stepSummary, textOf } from './parts.ts';
 import { ensureIndex } from './store.ts';
 import { turnClientsSchema } from './turn-clients.ts';
@@ -16,7 +16,7 @@ import { appendTurnTrace, readTurnTrace, startTurnTrace, writeTurnTrace } from '
 import { TurnFailureError } from './types.ts';
 import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInput, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
-import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, ReplyRelay, Row, RunningTurn, SavedTurnMeta, StalledInput, TextMessage, TurnFailureClaim, TurnKernelHooks, TurnRecord, TurnRef, TurnSummary, TurnTrace } from './a2a-types.ts';
+import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, StalledInput, TextMessage, TurnKernelHooks, TurnRecord, TurnRef, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
   NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage, turnInputParts, turnSessionParts,
@@ -61,7 +61,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const members = ctx.get('members');
   const topics = ctx.get('topics');
   const messages = ctx.get('messages');
-  const msgOwner = messageOwnership(messages);
   const instances = ctx.get('instances');
   const push = ctx.get('push');
   db.exec(`
@@ -609,9 +608,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     let tooDeep = false;
     let finalVisibility = visibility;
     let finalTurnParts: Part[] = parts;
-    let deferredClose: { message: Message; firstAppend: boolean; openRead: string[] } | undefined;
-    let deferredRelay: ReplyRelay | undefined;
-    const canClaimFailure = outcome === 'failed' && !live.followUpOf && !target;
     if (target) {
       const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
         ? [{ type: 'text' as const, text: target.content }, ...target.parts] : target.parts;
@@ -631,37 +627,26 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
       // except the writers of failed replies: two members that fail do not go on telling each other.
       const relay = hooks.resolveReplyRelay(live, { outcome, text, fullyClaimed, visibility, previous });
-      tooDeep = relay.tooDeep;
-      finalVisibility = relay.visibility;
+      const takenOver = outcome === 'failed' && !live.followUpOf && hooks.takeOverFailure(live, {
+        error: error ?? null, relay,
+      });
+      const effectiveRelay = takenOver ? { ...relay, to: [] } : relay;
+      tooDeep = effectiveRelay.tooDeep;
+      finalVisibility = effectiveRelay.visibility;
       const content = [previous?.content, text].filter(Boolean).join('\n\n');
       saveTurnParts(live.topicId, live.turnId, finalTurnParts);
-      const deferFailureDelivery = canClaimFailure && (relay.to.length > 0 || hooks.hasPendingWait(live));
-      if (deferFailureDelivery) {
-        deferredRelay = relay;
-        deferredClose = msgOwner.closeReplyDeferred(live.messageId, {
-          content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
-          to: previous ? previous.to : [],
-          ...(relay.visibility !== visibility ? { visibility: relay.visibility } : {}),
-          read: [], reason: error,
-        }, (closedMessage) => {
-          closeTurn(closedMessage.id, traceOf(live, finalTurnParts, false));
-          hooks.onReplyClosed(live, closedMessage, relay, true);
-        });
-        message = deferredClose.message;
-      } else {
-        message = messages.closeReply(live.messageId, {
-          content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
-          to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to,
-          ...(relay.visibility !== visibility ? { visibility: relay.visibility } : {}),
-          read: outcome === 'completed' ? live.read : [], reason: error,
-        }, (closedMessage) => {
-          if (outcome === 'completed' && !quiet) {
-            live[independent].posted.push({ kind: 'default', messageId: closedMessage.id, replyTo: closedMessage.replyTo });
-          }
-          closeTurn(closedMessage.id, traceOf(live, finalTurnParts, outcome === 'completed'));
-          hooks.onReplyClosed(live, closedMessage, relay, false);
-        });
-      }
+      message = messages.closeReply(live.messageId, {
+        content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
+        to: previous ? [...new Set([...previous.to, ...effectiveRelay.to])] : effectiveRelay.to,
+        ...(effectiveRelay.visibility !== visibility ? { visibility: effectiveRelay.visibility } : {}),
+        read: outcome === 'completed' ? live.read : [], reason: error,
+      }, (message) => {
+        if (outcome === 'completed' && !quiet) {
+          live[independent].posted.push({ kind: 'default', messageId: message.id, replyTo: message.replyTo });
+        }
+        closeTurn(message.id, traceOf(live, finalTurnParts, outcome === 'completed'));
+        hooks.onReplyClosed(live, message, effectiveRelay);
+      });
     }
     const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
     if (outcome === 'failed') logFailed(turn);
@@ -670,15 +655,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       message: withReplyModels(messagesOut(messages, [message]))[0]!,
       ...(target ? { discardedReplyId: live.messageId } : {}),
     };
-    if (!deferredClose) pushTurn(live, 'turn.ended', event);
+    pushTurn(live, 'turn.ended', event);
     let nextInput: string | undefined;
     let closed = false;
-    type PendingClaim = {
-      timeoutMs: number;
-      released: boolean;
-      liveClaim?: TurnFailureClaim;
-    };
-    let pendingClaim: PendingClaim | undefined;
     const available = () => !stopped && hooks.canFollowUp(topicId, memberId);
     const canReserve = outcome === 'canceled' && !live.followUpOf;
     const systemPromptParts = live[turnSessionParts] ?? instances.sessionPromptParts(topicId, memberId);
@@ -692,47 +671,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         nextInput = text;
         return true;
       },
-      claimFailure(opts?: { timeoutMs?: number }): TurnFailureClaim | null {
-        if (closed || !canClaimFailure || stopped || pendingClaim) return null;
-        const raw = opts?.timeoutMs;
-        const timeoutMs = typeof raw === 'number' && Number.isFinite(raw) ? Math.min(30_000, Math.max(1, Math.floor(raw))) : 15_000;
-        const state: PendingClaim = { timeoutMs, released: false };
-        pendingClaim = state;
-        return {
-          get active() {
-            return state.liveClaim ? state.liveClaim.active : !state.released;
-          },
-          release() {
-            if (state.liveClaim) state.liveClaim.release();
-            else state.released = true;
-          },
-        };
-      },
     });
     closed = true;
-    if (deferredClose) {
-      if (!pendingClaim || pendingClaim.released) {
-        message = msgOwner.finishDeferredReply(live.messageId, {
-          firstAppend: deferredClose.firstAppend,
-          openRead: deferredClose.openRead,
-          addTo: deferredRelay!.to,
-          onCommit: (committed) => hooks.commitImmediateFailureDelivery(committed, deferredRelay!, deferredClose!.firstAppend),
-        });
-        event.message = withReplyModels(messagesOut(messages, [message]))[0]!;
-        pushTurn(live, 'turn.ended', event);
-      } else {
-        message = msgOwner.finishDeferredReply(live.messageId, {
-          firstAppend: deferredClose.firstAppend,
-          openRead: deferredClose.openRead,
-          addTo: [],
-        });
-        event.message = withReplyModels(messagesOut(messages, [message]))[0]!;
-        pushTurn(live, 'turn.ended', event);
-        pendingClaim.liveClaim = hooks.activateFailureClaim(turn, { timeoutMs: pendingClaim.timeoutMs });
-      }
-    } else if (pendingClaim && !pendingClaim.released) {
-      pendingClaim.liveClaim = hooks.activateFailureClaim(turn, { timeoutMs: pendingClaim.timeoutMs });
-    }
     hooks.onTurnEnded(turn);
     if (target || previous) hooks.onChannelUpdated(live.topicId);
     if (tooDeep) hooks.onReplyTooDeep(live, finalVisibility);

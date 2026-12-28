@@ -96,29 +96,25 @@ const msg = (key: keyof typeof packs.zh, params?: Record<string, string | number
 const md = (s: string) => s.replace(/\s+/g, ' ').replace(/[\\[\]<>\x60*_|]/g, '\\$&');
 const link = (text: string, href: string) => '[' + md(text) + '](#' + href + ')';
 
-type PendingRef = Reference & { dismissed?: true; claimed?: true };
+type PendingRef = Reference & { dismissed?: true };
 type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Member; issue: Issue };
 type Snapshot = { active: Active; sources: Message[]; visibility: Message['visibility'] };
 type HandoffContext = { floor?: Message; receipt?: Message };
 
 export interface FailuresController {
   status(memberId: string, viewerId: string): { state: 'ok' | 'failed'; since?: number; failures: Issue[] };
-  /** Pending non-dismissed actionable failures visible to `viewerId`, newest first (used by auto-relay). */
+  /** Pending non-dismissed actionable failures visible to `viewerId`, newest first. */
   activeFailures(memberId: string, viewerId?: string): Issue[];
-  /** Whether this exact unresolved failure attempt was claimed for short automatic recovery. */
-  wasClaimed(replyId: string, turnId: string): boolean;
-  onTurnFailed(turn: TurnRecord, message: Message, opts?: { claimed?: boolean }): boolean;
+  /** Resolve a failed attempt directly from live channel/turn state (even before it enters `failures.json`). */
+  resolveAttempt(ref: Reference, viewerId?: string): Issue | undefined;
+  /** Hand off a single failed attempt to `to` (works whether or not the attempt is already in `failures.json`). */
+  handoffAttempt(ref: Reference, to: string): { handed: boolean; remainingSources: string[]; reason?: string };
+  onTurnFailed(turn: TurnRecord, message: Message): void;
   onTurnCompleted(turn: TurnRecord): void;
-  refreshMember(memberId: string): void;
   refresh(): void;
 }
 
-export function startFailures(
-  home: Home,
-  ctx: Ctx,
-  opts: { isClaimed?: (replyId: string, turnId: string) => boolean } = {},
-): FailuresController {
-  const isClaimed = opts.isClaimed ?? (() => false);
+export function startFailures(home: Home, ctx: Ctx): FailuresController {
   const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
   const notifier = members.register(ctx, {
     name: '异常恢复', handle: 'recovery', icon: 'alert', color: { primary: '#b55a4a' }, needsHandling: true, suggest: false,
@@ -145,7 +141,7 @@ export function startFailures(
     const turn = a2a.turns(ref.topicId, { turnId: ref.turnId })[0];
     if (!turn) return;
     if (reply.terminal?.status !== 'failed') return;
-    const { dismissed: _dismissed, claimed: _claimed, ...baseRef } = ref;
+    const { dismissed: _dismissed, ...baseRef } = ref;
     return { ref, issue: { ...baseRef, reason: turn.error, failedAt: turn.endedAt ?? turn.startedAt }, turn, reply, member };
   }
   const hasQueuedRetry = ({ topicId, replyId, turnId }: PendingRef) =>
@@ -325,7 +321,7 @@ export function startFailures(
     }
     if (changed) save();
     const groupKey = noticePrefix + memberId;
-    const shown = active.filter(({ ref }) => visible(ref) && !isClaimed(ref.replyId, ref.turnId));
+    const shown = active.filter(({ ref }) => visible(ref));
     const allAttempts = shown.map(({ ref }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
     const base = api + '/' + encodeURIComponent(memberId);
     const pause = (member: Member, body: { attempts: Attempt[] }): NoticeAction => ({ ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
@@ -495,6 +491,48 @@ export function startFailures(
       return { started, queued, skipped, feedback: text('retryResult', { started: started.length, queued: queued.length, skipped: skipped.length }) };
     },
   }));
+  const handoffActive = (active: Active, to: string): { handed: boolean; remainingSources: string[]; reason?: string } => {
+    const replyId = active.ref.replyId;
+    const allOwed = [...owedBy(active, inputsOf(active))];
+    if (!canTake(active, to)) return { handed: false, remainingSources: allOwed, reason: text('ineligible') };
+    const work = active.ref.turnId;
+    if (assigning.has(work)) return { handed: false, remainingSources: allOwed, reason: text('stale') };
+    assigning.add(work);
+    try {
+      const all = sourceFor(active, to), owed = owedBy(active, all.map(({ id }) => id));
+      const sources = all.filter(({ id }) => owed.has(id));
+      if (!sources.length) return { handed: false, remainingSources: allOwed, reason: text('stale') };
+      const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
+      const visibility: Message['visibility'] = sources.every((source) => isPublic(source.visibility))
+        && isPublic(active.reply.visibility)
+        && (!threadFloor || isPublic(threadFloor.visibility)) ? 'all' : [OWNER_ID, to];
+      const context = contextForAttempt(active, sources, visibility, to);
+      const lines = [
+        text(context.receipt ? 'handoffVerify' : 'handoffFallback'),
+        '',
+        ...formatFloorAndSourceLines(context.floor, sources),
+        ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
+      ];
+      const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
+      a2a.send({
+        topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
+        ...(fromThread ? { fromThread } : {}),
+        visibility,
+        content: lines.join('\n'),
+      });
+      const handedIds = sources.map(({ id }) => id);
+      settleHanded(active.ref, handedIds);
+      const handedSet = new Set(handedIds);
+      const remainingSources = allOwed.filter((id) => !handedSet.has(id));
+      if (pending.delete(replyId)) publish(active.ref.memberId, true);
+      return { handed: true, remainingSources };
+    } catch (error) {
+      return { handed: false, remainingSources: allOwed, reason: errorText(error) };
+    } finally {
+      assigning.delete(work);
+    }
+  };
+
   ctx.effect(entry.op({
     name: 'member_health.handoff', about: '把失败回合对应的原楼任务批量交给另一位可接手的成员。',
     input: handoffInput,
@@ -514,47 +552,9 @@ export function startFailures(
       }
       const handed: string[] = [];
       for (const active of actives) {
-        const replyId = active.ref.replyId;
-        if (!canTake(active, to)) {
-          skipped.push({ replyId, reason: text('ineligible') });
-          continue;
-        }
-        const work = active.ref.turnId;
-        if (assigning.has(work)) {
-          skipped.push({ replyId, reason: text('stale') });
-          continue;
-        }
-        assigning.add(work);
-        try {
-          const all = sourceFor(active, to), owed = owedBy(active, all.map(({ id }) => id));
-          const sources = all.filter(({ id }) => owed.has(id));
-          if (!sources.length) throw stale();
-          const threadFloor = active.reply.thread ? ownerHistory.get(active.reply.thread) : undefined;
-          const visibility: Message['visibility'] = sources.every((source) => isPublic(source.visibility))
-            && isPublic(active.reply.visibility)
-            && (!threadFloor || isPublic(threadFloor.visibility)) ? 'all' : [OWNER_ID, to];
-          const context = contextForAttempt(active, sources, visibility, to);
-          const lines = [
-            text(context.receipt ? 'handoffVerify' : 'handoffFallback'),
-            '',
-            ...formatFloorAndSourceLines(context.floor, sources),
-            ...(context.receipt ? [formatReceiptLine(context.receipt)] : []),
-          ];
-          const fromThread = active.reply.thread && context.floor?.id === active.reply.thread ? context.floor.id : undefined;
-          a2a.send({
-            topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
-            ...(fromThread ? { fromThread } : {}),
-            visibility,
-            content: lines.join('\n'),
-          });
-          settleHanded(active.ref, sources.map(({ id }) => id));
-          pending.delete(replyId);
-          handed.push(replyId);
-        } catch (error) {
-          skipped.push({ replyId, reason: errorText(error) });
-        } finally {
-          assigning.delete(work);
-        }
+        const res = handoffActive(active, to);
+        if (res.handed) handed.push(active.ref.replyId);
+        else skipped.push({ replyId: active.ref.replyId, reason: res.reason ?? text('stale') });
       }
       publish(memberId, true);
       let feedback = text('handoffResult', { member: members.get(to)?.name ?? to, handed: handed.length, skipped: skipped.length });
@@ -604,19 +604,19 @@ export function startFailures(
   return {
     status,
     activeFailures,
-    wasClaimed(replyId, turnId) {
-      const ref = pending.get(replyId);
-      return ref?.turnId === turnId && ref.claimed === true;
+    resolveAttempt(ref, viewerId = OWNER_ID) {
+      return resolve(ref, viewerId)?.issue;
     },
-    onTurnFailed(turn, message, opts) {
-      const ref: PendingRef = {
-        topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id,
-        ...(opts?.claimed ? { claimed: true } : {}),
-      };
-      if (!resolve(ref)) return false;
+    handoffAttempt(ref, to) {
+      const active = actionable(ref);
+      if (!active) return { handed: false, remainingSources: [], reason: text('stale') };
+      return handoffActive(active, to);
+    },
+    onTurnFailed(turn, message) {
+      const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
+      if (!resolve(ref)) return;
       pending.set(ref.replyId, ref);
       publish(ref.memberId, true);
-      return true;
     },
     onTurnCompleted(turn) {
       const at = turn.endedAt ?? Date.now();
@@ -631,9 +631,6 @@ export function startFailures(
         }
       }
       if (changed) publish(turn.memberId, true);
-    },
-    refreshMember(memberId) {
-      publish(memberId);
     },
     refresh() {
       const ids = new Set(saved.map(({ memberId }) => memberId));

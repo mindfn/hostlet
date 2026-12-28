@@ -1,7 +1,7 @@
 /** Part of delivery. A reply is either ordinary work for its addressee or a result of a request they are waiting on. */
 import type { Ctx } from '../runtime/runtime.ts';
 import type { TurnKernel } from './a2a-kernel.ts';
-import type { RunningTurn } from './a2a-types.ts';
+import type { RunningTurn, TurnRecord } from './a2a-types.ts';
 import type { Message } from './types.ts';
 import { HttpError } from './entry.ts';
 import { narrowVisibility, visibleInTurn, visibleTo } from './messages.ts';
@@ -15,8 +15,7 @@ type Target = Request & {
 
 export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   available(topic: string, member: string): boolean;
-  retrying(topic: string, member: string, reply: string): boolean;
-  claimingFailure(reply: string, turn: string): boolean;
+  isContinuing(turn: TurnRecord): boolean;
   wake(topic: string, memberId?: string): Promise<void>;
 }) {
   const { db } = ctx.get('store');
@@ -42,12 +41,6 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   const complete = db.prepare('UPDATE a2a_waits SET receipt = ? WHERE source = ? AND receipt IS NULL');
   const results = db.prepare('SELECT * FROM a2a_waits WHERE receipt = ? AND author = ? ORDER BY rowid');
   const hasReceipt = db.prepare('SELECT 1 FROM a2a_waits WHERE receipt = ? AND author = ? LIMIT 1');
-  const hasPendingForSources = db.prepare(`
-    SELECT 1 FROM a2a_waits
-    WHERE topic = ? AND member = ? AND state = 'pending' AND result IS NULL AND receipt IS NULL
-      AND source IN (SELECT value FROM json_each(?))
-    LIMIT 1
-  `);
   const drop = db.prepare('DELETE FROM a2a_waits WHERE source = ?');
   const enqueue = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
 
@@ -87,15 +80,26 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     for (const id of live.delivered) bind.run(returned.has(id) ? null : live.turnId, id, live.memberId);
   }
 
+  /** Whether `author` has a pending gather wait on `live.memberId` that `settled(live)` will bind to `live.turnId`. */
+  function pendingForLive(live: RunningTurn, author: string) {
+    if (live.followUpOf) return false;
+    const returned = kernel.deferredOf(live);
+    const bound = new Set(live.delivered.filter((id) => !returned.has(id)));
+    const rows = pendingBySender.all(live.topicId, live.memberId, author) as Target[];
+    return rows.some((t) => t.result === null && (
+      bound.has(t.source)
+      || (t.attempt !== null && t.attempt === live.turnId)
+      || (live.replyTo !== undefined && t.source === live.replyTo && !returned.has(t.source))
+    ));
+  }
+
   function outcome(t: Target) {
     if (!ops.available(t.topic, t.member)) return { state: 'unavailable' as const, result: null };
     if (!t.attempt) return;
     const turn = kernel.turns(t.topic, { turnId: t.attempt })[0];
     if (!turn || turn.status === 'running') return;
     if (t.result) return { state: 'replied' as const, result: t.result };
-    const live = kernel.liveSlot(t.topic, t.member);
-    if (turn.interrupted || live?.followUpOf === turn.id || live?.messageId === turn.replyId
-      || ops.retrying(t.topic, t.member, turn.replyId) || ops.claimingFailure(turn.replyId, turn.id)) return;
+    if (ops.isContinuing(turn)) return;
     if (turn.status === 'completed') {
       const trace = turn.trace;
       if (!trace?.read.includes(t.source)) return;
@@ -163,7 +167,10 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       }
     });
   }
-  const refresh = () => { for (const row of open.all()) schedule(row.topic as string); };
+  const refresh = () => {
+    if (kernel.isStopped() || !ctx.runtime.ready) return;
+    for (const row of open.all()) schedule(row.topic as string);
+  };
   ctx.on('host.started', refresh);
   ctx.on('message.deleted', ({ topicId, id }) => {
     db.prepare('DELETE FROM a2a_waits WHERE receipt = ?').run(id);
@@ -191,7 +198,5 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     return { ...message, content: [message.content, ...lines].join('\n') };
   }
   const isReceipt = (messageId: string, author: string) => hasReceipt.get(messageId, author) !== undefined;
-  const hasPending = (topic: string, member: string, sources: readonly string[]) =>
-    sources.length > 0 && hasPendingForSources.get(topic, member, JSON.stringify(sources)) !== undefined;
-  return { register, recordClaim, isResult, isReceipt, hasPending, settled, input, schedule };
+  return { register, recordClaim, isResult, isReceipt, pendingForLive, settled, input, schedule, refresh };
 }

@@ -16,7 +16,10 @@ import { partsSchema, senderSchema, usageSchema } from './types.ts';
 import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { errorText, log } from './util.ts';
 
-export type { A2A, LiveTurn, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnFailureClaim, TurnRecord, TurnSummary, Unread } from './a2a-types.ts';
+export type {
+  A2A, LiveTurn, QueuedRetry, SettledUsage, TurnClue, TurnContext, TurnContinuation, TurnDispatchedContext,
+  TurnEndContext, TurnFailureTakeOver, TurnRecord, TurnSummary, Unread,
+} from './a2a-types.ts';
 
 const stringValue = { type: 'string' } as const;
 const numberValue = { type: 'number' } as const;
@@ -65,10 +68,8 @@ export const a2aPlugin: Plugin = {
     let onTurnEndedUi: ((topicId: string) => void) | undefined;
     const hooks: TurnKernelHooks = {
       resolveReplyRelay: (live, input) => delivery.kernelHooks.resolveReplyRelay(live, input),
-      hasPendingWait: (live) => delivery.kernelHooks.hasPendingWait(live),
-      onReplyClosed: (live, message, relay, deferFailureDelivery) => delivery.kernelHooks.onReplyClosed(live, message, relay, deferFailureDelivery),
-      commitImmediateFailureDelivery: (message, relay, firstAppend) => delivery.kernelHooks.commitImmediateFailureDelivery(message, relay, firstAppend),
-      activateFailureClaim: (turn, opts) => delivery.kernelHooks.activateFailureClaim(turn, opts),
+      takeOverFailure: (live, input) => delivery.kernelHooks.takeOverFailure(live, input),
+      onReplyClosed: (live, message, relay) => delivery.kernelHooks.onReplyClosed(live, message, relay),
       onReplyTooDeep: (live, visibility) => delivery.kernelHooks.onReplyTooDeep(live, visibility),
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
       onTurnIdle: (topicId, opts) => delivery.kernelHooks.onTurnIdle(topicId, opts),
@@ -157,6 +158,8 @@ export const a2aPlugin: Plugin = {
       settleFailed: delivery.settleFailed,
       markSeen: delivery.markSeen,
       defer: delivery.defer,
+      registerTurnContinuation: delivery.registerTurnContinuation,
+      notifyTurnContinuation: delivery.notifyTurnContinuation,
     };
     ctx.phase(Phase.TURN_INIT, { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30, mode: 'pipeline' });
     ctx.phase(Phase.TURN_DISPATCHED, { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40, mode: 'event' });

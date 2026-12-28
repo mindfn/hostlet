@@ -3,12 +3,11 @@ import { join } from 'node:path';
 import {
   ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
 } from 'hostlet/sdk';
-import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWindow, TurnRecord } from 'hostlet/sdk';
+import type { Caller, Ctx, ExternalPluginContext, Home, Member, Message, QuotaWindow, TurnFailureTakeOver } from 'hostlet/sdk';
 import { candidates, quotaFull } from './candidates.ts';
 import type { CandidateDeps } from './candidates.ts';
 import type { FailuresController } from './failures.ts';
-import type { FailureClaims } from './index.ts';
-import type { OutageController } from './outage.ts';
+import type { OutageController, ReleasedFailure } from './outage.ts';
 import { bundleDigest, readBundle } from './policy.ts';
 import type { Action, Bundle, Filter, Policy, Work } from './policy.ts';
 
@@ -47,10 +46,34 @@ const PURGE_INTERVAL_MS = 6 * 3_600_000;
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const runId = () => `run_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
 
+export interface RecoveringItem {
+  topicId: string;
+  memberId: string;
+  replyId: string;
+  turnId: string;
+  visibility?: Message['visibility'];
+  defaultRecipients: string[];
+  /** Member credential key at the moment this turn failed (null when using adapter default). */
+  keyAtFailure: string | null;
+  failedAt: number;
+  reason: string | null;
+  phase: 'recovering' | 'queued';
+}
+
+export type RecoveryOutcome =
+  | { kind: 'retried' }
+  | { kind: 'queued' }
+  | { kind: 'handed'; remainingSources: string[] }
+  | { kind: 'giveup'; detail?: string }
+  | { kind: 'stale' };
+
 export interface RelayController {
-  schedule(memberId: string): void;
-  /** Whether an approved live policy may handle this failure via a short-bounded automatic recovery action. */
-  canClaimShortRecovery(turn: TurnRecord, message: Message): boolean;
+  /** Synchronous pre-close check: whether an approved non-dryRun policy wants to route this failure. */
+  canTakeOverFailure(info: TurnFailureTakeOver): boolean;
+  /** Execute the single-turn async recovery pipeline for one persisted `RecoveringItem`. */
+  recoverItem(item: RecoveringItem, isStillActive: () => boolean): Promise<RecoveryOutcome>;
+  /** Execute passive/post-outage policies (`dryRun`, `notify`, or post-outage release) for one specific failure. */
+  handlePassiveFailure(ref: ReleasedFailure): Promise<void>;
 }
 
 export function startRelay(
@@ -59,7 +82,6 @@ export function startRelay(
   ctx: Ctx,
   failures: FailuresController,
   outage: OutageController,
-  claims: FailureClaims,
 ): RelayController {
   const entry = ctx.get('entry');
   const members = ctx.get('members');
@@ -236,7 +258,7 @@ export function startRelay(
     bound?: boolean;
   };
 
-  async function resolveWork(work: Work, viewerId: string, opts: { allowBare?: boolean; allowNoTopic?: boolean; caller?: Caller } = {}): Promise<Resolved> {
+  async function resolveWork(work: Work, viewerId: string, opts: { allowBare?: boolean; allowNoTopic?: boolean; caller?: Caller; liveAttempt?: boolean } = {}): Promise<Resolved> {
     if (work.replyId && work.planId) throw new ArgsError('失败与规划二选一，不能混用');
     if ((work.replyId ? 1 : 0) !== (work.turnId ? 1 : 0)) throw new ArgsError('replyId 与 turnId 要一起给出');
     if (opts.caller?.member && !work.topicId) throw new ArgsError('成员调用必须指定 topicId');
@@ -265,8 +287,10 @@ export function startRelay(
     };
     const resolved: Resolved = { work: trusted, sourceIds: [] };
     if (work.replyId && work.turnId) {
-      const visible = failures.status(work.memberId, viewerId).failures
-        .some((one) => one.topicId === work.topicId && one.replyId === work.replyId && one.turnId === work.turnId);
+      const visible = opts.liveAttempt
+        ? !!failures.resolveAttempt({ topicId: work.topicId, memberId: work.memberId, replyId: work.replyId, turnId: work.turnId }, viewerId)
+        : failures.status(work.memberId, viewerId).failures
+          .some((one) => one.topicId === work.topicId && one.replyId === work.replyId && one.turnId === work.turnId);
       if (!visible) throw new HttpError(409, '这条失败不存在或已处理');
       const reply = messages.forMember(viewerId).get(work.replyId);
       if (!reply) throw new HttpError(404, '看不到这条失败消息');
@@ -326,19 +350,20 @@ export function startRelay(
     return resolved;
   }
 
-  const claimActive = (work: Work) => !work.replyId || !work.turnId || claims.isActive(work.replyId, work.turnId);
-
-  function prepare(resolved: Resolved, needFailure: boolean, requireActiveClaim = false) {
+  function prepare(resolved: Resolved, needFailure: boolean, liveAttempt = false) {
     const approved = active();
     const before = JSON.stringify(members.get(resolved.work.memberId));
     const check = () => {
       if (stopped || approved !== active() || before !== JSON.stringify(members.get(resolved.work.memberId)))
         throw new HttpError(409, '状态已变化，请重新批准');
-      if (requireActiveClaim && !claimActive(resolved.work))
-        throw new HttpError(409, '认领已失效，停止执行');
-      if (needFailure && resolved.failure) {
-        const still = failures.status(resolved.work.memberId, OWNER_ID).failures
-          .some((one) => one.topicId === resolved.work.topicId && one.replyId === resolved.failure!.replyId && one.turnId === resolved.failure!.turnId);
+      if (needFailure && resolved.failure && resolved.work.topicId) {
+        const still = liveAttempt
+          ? !!failures.resolveAttempt({
+            topicId: resolved.work.topicId, memberId: resolved.work.memberId,
+            replyId: resolved.failure.replyId, turnId: resolved.failure.turnId,
+          }, OWNER_ID)
+          : failures.status(resolved.work.memberId, OWNER_ID).failures
+            .some((one) => one.topicId === resolved.work.topicId && one.replyId === resolved.failure!.replyId && one.turnId === resolved.failure!.turnId);
         if (!still) throw new HttpError(409, '这条失败已被处理');
       }
     };
@@ -360,16 +385,10 @@ export function startRelay(
     return { to, listed: found.members.map((one) => one.memberId) };
   }
 
-  async function switchCredential(
-    resolved: Resolved,
-    input: {
-      keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean;
-      requireActiveClaim?: boolean; automatic?: boolean; topicAllowed?: (topicId: string) => boolean;
-    },
-  ) {
+  async function switchCredential(resolved: Resolved, input: { keyId?: string; keyIds?: readonly string[]; model?: string; retry?: boolean }) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
-    const check = prepare(resolved, !!resolved.failure, input.requireActiveClaim === true);
+    const check = prepare(resolved, !!resolved.failure);
     const member = members.get(work.memberId);
     if (!member?.adapter || !member.enabled) throw new HttpError(409, '成员不存在或已停用');
     const { keyId, listed } = await pickCredential(resolved, input.keyId, input.keyIds);
@@ -391,30 +410,17 @@ export function startRelay(
     if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
     if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
     check();
-    // Skip any pending reply owned by outage recovery; during automatic policy switches only include
-    // other failures that still hold an active short claim within this policy's topic scope (never
-    // piggybacking unclaimed or already-ended attempts whose caller already received failure).
-    const includeOther = (one: { topicId: string; replyId: string; turnId: string }) =>
-      !outage.owns(one.replyId)
-      && (!input.automatic || (claims.isActive(one.replyId, one.turnId) && (!input.topicAllowed || input.topicAllowed(one.topicId))));
+    // Skip any pending reply currently owned by outage recovery so switch_credential retry never collides with outage retryAll.
     const before = failures.activeFailures(member.id, OWNER_ID)
-      .filter(includeOther)
-      .map(({ topicId, replyId, turnId }) => ({ topicId, replyId, turnId }));
+      .filter((one) => !outage.owns(one.replyId))
+      .map(({ replyId, turnId }) => ({ replyId, turnId }));
     await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
     switches.set(member.id, Date.now());
     saveSwitches();
     let outcome = '已换凭证';
     if (input.retry && resolved.failure) {
-      if (input.requireActiveClaim && !claimActive(work)) {
-        return { switched: member.id, keyId, candidates: listed, outcome: '已换凭证，但认领已超时未重试' };
-      }
       const own = resolved.failure.replyId;
-      // Re-check every pre-switch failure right before member_health.retry: an older attempt may have
-      // timed out / released or been claimed by outage while members.save was awaiting.
-      const othersBefore = before
-        .filter((one) => one.replyId !== own && includeOther(one))
-        .map(({ replyId, turnId }) => ({ replyId, turnId }));
-      const attemptsList = [resolved.failure, ...othersBefore];
+      const attemptsList = [resolved.failure, ...before.filter((one) => one.replyId !== own)];
       try {
         const retried = await entry.invoke('member_health.retry', { memberId: member.id, attempts: attemptsList }, {}) as
           { started: string[]; queued: string[]; skipped: { replyId: string; reason: string }[] };
@@ -428,23 +434,15 @@ export function startRelay(
     return { switched: member.id, keyId, candidates: listed, outcome };
   }
 
-  async function handoff(
-    resolved: Resolved,
-    filter: Filter,
-    explicitTo: string | undefined,
-    opts: { requireActiveClaim?: boolean; beforeCommit?: () => void } = {},
-  ) {
+  async function handoff(resolved: Resolved, filter: Filter, explicitTo: string | undefined) {
     const work = resolved.work;
     if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
-    const check = prepare(resolved, !!resolved.failure, opts.requireActiveClaim === true);
+    const check = prepare(resolved, !!resolved.failure);
     const member = members.get(work.memberId);
     if (!member?.adapter) throw new HttpError(404, '成员不存在');
     const { to, listed } = await pickMember(resolved, filter, explicitTo);
     check();
     if (resolved.failure) {
-      // Release any short failure claim BEFORE member_health.handoff settles the failed input, so default failure
-      // back-delivery reaches the original caller with intact owed inputs (v3 spec: auto handoff never suppresses it).
-      opts.beforeCommit?.();
       const result = await entry.invoke('member_health.handoff', {
         memberId: member.id, to, pause: false, attempts: [{ replyId: resolved.failure.replyId, turnId: resolved.failure.turnId }],
       }, {}) as { handed: string[]; skipped: { replyId: string; reason: string }[] };
@@ -729,71 +727,149 @@ export function startRelay(
     },
   }));
 
-  // ---- async policy drain loop: never awaits inside TURN_ENDED ----
+  // ---- single-turn async policy execution: never awaits inside takeOverFailure / TURN_ENDED ----
   const inScope = (policy: Policy, member: Member, topicId: string) =>
     (!policy.guard.memberIds || policy.guard.memberIds.includes(member.id))
     && (!policy.guard.adapters || policy.guard.adapters.includes(member.adapter ?? ''))
     && (!policy.guard.topicIds || policy.guard.topicIds.includes(topicId));
   const drySeen = new Set<string>();
-
-  const stillCurrent = (approved: ReturnType<typeof active>, work: Work, requireActiveClaim: boolean) => () =>
-    !stopped && active() === approved
-    && (!requireActiveClaim || claimActive(work))
-    && (!work.replyId || !outage.owns(work.replyId))
-    && failures.activeFailures(work.memberId, OWNER_ID)
-      .some((one) => one.turnId === work.turnId && one.replyId === work.replyId && one.topicId === work.topicId);
-
   const policyUsesQuota = (policy: Policy) => JSON.stringify(policy.when).includes('quotaFull');
 
-  const canClaimShortRecovery = (turn: TurnRecord, _message: Message): boolean => {
+  const canTakeOverFailure = (info: TurnFailureTakeOver): boolean => {
     const approved = active();
     if (!approved || stopped) return false;
-    const member = members.get(turn.memberId);
+    const member = members.get(info.memberId);
     if (!member?.adapter || !member.enabled) return false;
-    const entry0 = attempts.get(turn.replyId);
-    if (entry0?.turnId === turn.id) return false;
-    const lastSwitch = switches.get(member.id) ?? 0;
-    const now = Date.now();
+    const entry0 = attempts.get(info.replyId);
+    if (entry0?.turnId === info.turnId) return false;
     for (const policy of approved.bundle.policies) {
-      if (!policy.enabled || !inScope(policy, member, turn.topicId)) continue;
+      if (!policy.enabled || !inScope(policy, member, info.topicId)) continue;
       const usesQuota = policyUsesQuota(policy);
       let staticMatch = false;
       if (!usesQuota) {
         try {
           staticMatch = evaluateCondition({
             member: { id: member.id, adapter: member.adapter },
-            issue: { quotaFull: null, reason: turn.error ?? null, topicId: turn.topicId },
-            topic: { id: turn.topicId },
+            issue: { quotaFull: null, reason: info.error, topicId: info.topicId },
+            topic: { id: info.topicId },
           }, policy.when);
         } catch {
           staticMatch = false;
         }
         if (!staticMatch) continue;
       }
-      const cooled = now - lastSwitch >= policy.guard.cooldownSeconds * 1000;
-      const canShortRun = !policy.dryRun
+      const actionable = !policy.dryRun
         && (entry0?.count ?? 0) < policy.guard.maxAttemptsPerReply
-        && policy.actions.some((action) =>
-          action.kind === 'retry' || (action.kind === 'switch_credential' && action.retry === true && cooled));
-      if (canShortRun) return true;
-      // An earlier non-quota policy definitely wins in process() and has no short-recovery action; later policies won't run.
+        && policy.actions.some((act) => act.kind === 'retry' || act.kind === 'handoff' || act.kind === 'switch_credential');
+      if (actionable) return true;
+      // An earlier non-quota policy definitely wins (e.g. dryRun / notify-only / over attempt cap); later policies won't run.
       if (staticMatch) return false;
     }
     return false;
   };
 
-  async function runAction(
-    policy: Policy,
-    action: Action,
+  type SwitchWave = { keyId: string; candidates: string[] };
+  const switchWaves = new Map<string, Promise<SwitchWave>>();
+
+  async function rotateMemberCredential(
     resolved: Resolved,
-    requireActiveClaim: boolean,
-    onReleaseClaim?: () => void,
-  ): Promise<'done' | 'next' | 'stop'> {
+    action: Extract<Action, { kind: 'switch_credential' }>,
+    isStillActive: () => boolean,
+  ): Promise<SwitchWave> {
     const work = resolved.work;
-    if (policy.dryRun) {
-      const key = [work.replyId, work.turnId, policy.id, action.kind].join('|');
-      if (drySeen.has(key)) return 'done';
-      drySeen.add(key);
+    if (resolved.bound) throw new HttpError(409, '不可替换已绑定的会签成员');
+    const check = prepare(resolved, !!resolved.failure, true);
+    const member = members.get(work.memberId);
+    if (!member?.adapter || !member.enabled) throw new HttpError(409, '成员不存在或已停用');
+    const { keyId, listed } = await pickCredential(resolved, undefined, action.keyIds);
+    let model: string | null | undefined = action.model || undefined;
+    if (!model) {
+      const current = typeof member.options?.model === 'string' ? member.options.model : undefined;
+      if (current) {
+        let known = false;
+        try {
+          const fields = await entry.invoke('members.adapter_options', { name: member.adapter, key: keyId }) as { key: string; options?: { value: string }[]; suggestions?: { value: string }[] }[];
+          const field = fields.find((one) => one.key === 'model');
+          known = !!field && [...field.options ?? [], ...field.suggestions ?? []].some((one) => one.value === current);
+        } catch { known = false; }
+        if (!known) model = null;
+      }
+    }
+    check();
+    if (!isStillActive()) throw new HttpError(409, '失败恢复已结束');
+    const stillEligible = (await candidates(deps(), resolved.work, {}, resolved.sourceIds, action.keyIds)).credentials.some((one) => one.keyId === keyId);
+    if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
+    if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
+    check();
+    if (!isStillActive()) throw new HttpError(409, '失败恢复已结束');
+    await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
+    switches.set(member.id, Date.now());
+    saveSwitches();
+    return { keyId, candidates: listed };
+  }
+
+  async function autoSwitchCredential(
+    item: RecoveringItem,
+    resolved: Resolved,
+    policy: Policy,
+    action: Extract<Action, { kind: 'switch_credential' }>,
+    isStillActive: () => boolean,
+  ): Promise<RecoveryOutcome | 'next'> {
+    const memberId = item.memberId;
+    const retrySelf = (keyId: string | undefined, listed: string[] | undefined, reused: boolean): RecoveryOutcome => {
+      if (!isStillActive()) return { kind: 'stale' };
+      if (!action.retry) {
+        record({
+          at: Date.now(), kind: 'switch_credential', memberId, topicId: item.topicId, replyId: item.replyId,
+          policyId: policy.id, action: 'switch_credential', ...(keyId ? { target: keyId } : {}),
+          ...(listed ? { candidates: listed } : {}), outcome: reused ? '已换凭证（复用同波切号）' : '已换凭证',
+        });
+        return { kind: 'giveup', detail: '已自动换凭证（策略未开启自动重试）' };
+      }
+      const res = a2a.retry(item.topicId, item.replyId, item.turnId);
+      const queued = 'queued' in res;
+      record({
+        at: Date.now(), kind: 'switch_credential', memberId, topicId: item.topicId, replyId: item.replyId,
+        policyId: policy.id, action: 'switch_credential', ...(keyId ? { target: keyId } : {}),
+        ...(listed ? { candidates: listed } : {}),
+        outcome: queued ? '已换凭证，重试排队' : '已换凭证并重试',
+      });
+      return queued ? { kind: 'queued' } : { kind: 'retried' };
+    };
+
+    const currentKey = () => members.get(memberId)?.key ?? null;
+    if (currentKey() !== item.keyAtFailure) {
+      return retrySelf(currentKey() ?? undefined, undefined, true);
+    }
+
+    const inflight = switchWaves.get(memberId);
+    if (inflight) {
+      const wave = await inflight.catch(() => undefined);
+      if (!isStillActive()) return { kind: 'stale' };
+      if (currentKey() !== item.keyAtFailure) {
+        return retrySelf(wave?.keyId ?? currentKey() ?? undefined, wave?.candidates, true);
+      }
+    }
+
+    const lastSwitch = switches.get(memberId) ?? 0;
+    if (Date.now() - lastSwitch < policy.guard.cooldownSeconds * 1000) return 'next';
+
+    const wavePromise = rotateMemberCredential(resolved, action, isStillActive);
+    switchWaves.set(memberId, wavePromise);
+    try {
+      const wave = await wavePromise;
+      return retrySelf(wave.keyId, wave.candidates, false);
+    } finally {
+      if (switchWaves.get(memberId) === wavePromise) switchWaves.delete(memberId);
+    }
+  }
+
+  async function recordDryRun(policy: Policy, resolved: Resolved) {
+    const work = resolved.work;
+    for (const action of policy.actions) {
+      const k = [work.replyId, work.turnId, policy.id, action.kind].join('|');
+      if (drySeen.has(k)) continue;
+      drySeen.add(k);
       const preview = await candidates(
         deps(), work,
         action.kind === 'handoff' ? action as Filter : {},
@@ -817,219 +893,209 @@ export function startRelay(
           : effecting ? `建议 ${action.kind}，但当前没有候选`
           : `建议 ${action.kind}`,
       });
-      return 'next';
-    }
-    if (requireActiveClaim && !claimActive(work)) return 'stop';
-    if (action.kind === 'notify') {
-      notices.add({
-        key: `recovery-relay:${work.replyId}`, from: { kind: 'system', id: 'recovery' },
-        text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${members.get(work.memberId)?.name ?? work.memberId} 的失败。`,
-      });
-      record({ at: Date.now(), kind: 'notify', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
-      return 'done';
-    }
-    if (action.kind === 'retry') {
-      if (requireActiveClaim && !claimActive(work)) return 'stop';
-      const result = await entry.invoke('member_health.retry', {
-        memberId: work.memberId, attempts: [{ replyId: resolved.failure!.replyId, turnId: resolved.failure!.turnId }],
-      }, {}) as { started: string[]; queued: string[]; skipped: { replyId: string }[] };
-      record({
-        at: Date.now(), kind: 'retry', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
-        policyId: policy.id, action: 'retry',
-        outcome: result.started.length ? '已开始重试' : result.queued.length ? '重试排队' : '重试未生效',
-      });
-      return result.started.length || result.queued.length ? 'done' : 'next';
-    }
-    if (action.kind === 'switch_credential') {
-      const result = await switchCredential(resolved, {
-        keyIds: action.keyIds, model: action.model, retry: action.retry, requireActiveClaim, automatic: true,
-        topicAllowed: (topicId) => !policy.guard.topicIds || policy.guard.topicIds.includes(topicId),
-      });
-      record({
-        at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
-        policyId: policy.id, action: 'switch_credential', target: result.keyId, candidates: result.candidates, outcome: result.outcome,
-      });
-      return 'done';
-    }
-    const result = await handoff(resolved, action as Filter, undefined, {
-      requireActiveClaim,
-      ...(requireActiveClaim ? { beforeCommit: () => {
-        if (work.replyId && work.turnId) claims.release(work.replyId, work.turnId);
-        onReleaseClaim?.();
-      } } : {}),
-    });
-    record({
-      at: Date.now(), kind: 'handoff', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
-      policyId: policy.id, action: 'handoff', target: result.to, candidates: result.candidates, outcome: result.outcome,
-    });
-    return 'done';
-  }
-
-  async function processOne(approved: ReturnType<typeof active>, policy: Policy, resolved: Resolved, requireActiveClaim: boolean) {
-    const work = resolved.work;
-    let claimReleasedByPolicy = false;
-    const current = stillCurrent(approved, work, requireActiveClaim);
-    if (!current()) return;
-    const prevAttempt = attempts.get(work.replyId!);
-    let attemptRecorded = false;
-    if (!policy.dryRun) {
-      if (prevAttempt?.turnId === work.turnId) return;
-      if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) {
-        if (prevAttempt?.limit !== work.turnId) {
-          if (!current()) return;
-          attempts.set(work.replyId!, { turnId: work.turnId!, count: prevAttempt!.count, limit: work.turnId! });
-          saveAttempts();
-          notices.add({
-            key: `recovery-relay-limit:${work.replyId}`, from: { kind: 'system', id: 'recovery' },
-            text: `异常恢复策略 ${policy.id}：${members.get(work.memberId)?.name ?? work.memberId} 的失败已达尝试上限，请机主处理。`,
-          });
-          record({ at: Date.now(), kind: 'limit', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId, policyId: policy.id, outcome: '已达尝试上限' });
-        }
-        return;
-      }
-      if (!current()) return;
-      attempts.set(work.replyId!, { turnId: work.turnId!, count: (prevAttempt?.count ?? 0) + 1 });
-      saveAttempts();
-      attemptRecorded = true;
-    }
-    const rollbackAttempt = () => {
-      if (!attemptRecorded) return;
-      if (prevAttempt) attempts.set(work.replyId!, prevAttempt);
-      else attempts.delete(work.replyId!);
-      saveAttempts();
-      attemptRecorded = false;
-    };
-    const lastSwitch = switches.get(work.memberId) ?? 0;
-    const cooled = Date.now() - lastSwitch >= policy.guard.cooldownSeconds * 1000;
-    const keyBefore = members.get(work.memberId)?.key;
-    for (const action of policy.actions) {
-      if (!policy.dryRun && !current()) {
-        if (requireActiveClaim && !claimReleasedByPolicy && !claimActive(work) && members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
-        return;
-      }
-      if (action.kind === 'switch_credential' && !cooled) continue;
-      if ((action.kind === 'handoff' || action.kind === 'switch_credential') && resolved.bound) {
-        if (policy.dryRun) {
-          record({ at: Date.now(), kind: 'dryrun', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId, policyId: policy.id, dryRun: true, outcome: '绑定复核卡，仅建议通知' });
-          return;
-        }
-        notices.add({
-          key: `recovery-relay-bound:${work.replyId ?? work.planId}`, from: { kind: 'system', id: 'recovery' },
-          text: `异常恢复策略 ${policy.id}：${members.get(work.memberId)?.name ?? work.memberId} 绑定了待决复核卡，不自动替换，请机主处理。`,
-        });
-        record({ at: Date.now(), kind: 'notify', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId, policyId: policy.id, action: 'notify', outcome: '绑定复核卡，仅通知' });
-        return;
-      }
-      try {
-        const step = await runAction(policy, action, resolved, requireActiveClaim, () => { claimReleasedByPolicy = true; });
-        if (step === 'stop') {
-          if (members.get(work.memberId)?.key === keyBefore) rollbackAttempt();
-          return;
-        }
-        if (step !== 'next') return;
-      } catch {
-        if (members.get(work.memberId)?.key !== keyBefore) {
-          record({
-            at: Date.now(), kind: 'switch_credential', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
-            policyId: policy.id, action: action.kind, outcome: '已换凭证，但后续步骤未完成',
-          });
-          return;
-        }
-        if (claimReleasedByPolicy) {
-          record({
-            at: Date.now(), kind: 'error', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
-            policyId: policy.id, action: action.kind, outcome: '动作未生效',
-          });
-          return;
-        }
-        if (requireActiveClaim && !claimActive(work)) {
-          rollbackAttempt();
-          return;
-        }
-        record({
-          at: Date.now(), kind: 'error', memberId: work.memberId, topicId: work.topicId, replyId: work.replyId,
-          policyId: policy.id, action: action.kind, outcome: '动作未生效',
-        });
-      }
     }
   }
 
-  async function process(memberId: string) {
-    const approved = active();
-    if (!approved) {
-      claims.releaseMember(memberId, (replyId) => outage.owns(replyId));
-      return;
-    }
-    const member = members.get(memberId);
-    if (!member?.adapter || !member.enabled) {
-      claims.releaseMember(memberId, (replyId) => outage.owns(replyId));
-      return;
-    }
-    // Active (non-dismissed) failures not currently owned by outage recovery (neither probing nor queued)
-    // and whose claim has not already ended (prevents release() -> memberHealth.changed bounce-back).
-    const open = failures.activeFailures(memberId, OWNER_ID)
-      .filter((one) => !outage.owns(one.replyId) && !claims.isEnded(one.replyId, one.turnId));
-    if (!open.length) return;
-    let full: Promise<boolean | null> | undefined;
-    const poolFull = () => full ??= (entry.invoke('keys.quota', { name: member.adapter, member: member.id, fresh: true }, {}) as Promise<QuotaWindow[]>)
-      .then((windows) => quotaFull(windows, models()?.effectiveModel(member.id)), () => null);
-    for (const failure of open) {
-      if (stopped || active() !== approved || outage.owns(failure.replyId)) continue;
-      if (claims.isEnded(failure.replyId, failure.turnId)) continue;
-      const work: Work = { memberId, topicId: failure.topicId, replyId: failure.replyId, turnId: failure.turnId };
-      const requireActiveClaim = claims.wasClaimed(failure.replyId, failure.turnId);
-      try {
-        if (requireActiveClaim && !claimActive(work)) continue;
-        const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, failure.topicId));
-        if (!policies.length) continue;
-        const quotaFullNow = policies.some(policyUsesQuota) ? await poolFull() : null;
-        if (stopped || active() !== approved || outage.owns(failure.replyId) || (requireActiveClaim && !claimActive(work))) continue;
-        for (const policy of policies) {
-          let matched = false;
-          try {
-            matched = evaluateCondition({
-              member: { id: member.id, adapter: member.adapter },
-              issue: { quotaFull: quotaFullNow, reason: failure.reason, topicId: failure.topicId },
-              topic: { id: failure.topicId },
-            }, policy.when);
-          } catch { matched = false; }
-          if (!matched) continue;
-          try {
-            const resolved = await resolveWork(work, OWNER_ID);
-            if (resolved.failure) await processOne(approved, policy, resolved, requireActiveClaim);
-          } catch { /* no longer current */ }
-          break;
-        }
-      } finally {
-        if (!stopped && !outage.owns(failure.replyId)) {
-          claims.release(failure.replyId, failure.turnId);
-        }
-      }
-    }
-  }
-
-  const pendingQueue = new Set<string>();
-  const running = new Set<string>();
-  async function drain(memberId: string) {
-    running.add(memberId);
+  const fetchQuotaFull = async (member: Member): Promise<boolean | null> => {
     try {
-      while (!stopped && pendingQueue.delete(memberId)) await process(memberId);
+      const windows = await entry.invoke('keys.quota', { name: member.adapter!, member: member.id, fresh: true }, {}) as QuotaWindow[];
+      return quotaFull(windows, models()?.effectiveModel(member.id));
     } catch {
-      record({ at: Date.now(), kind: 'error', memberId, outcome: '策略循环中断' });
-    } finally {
-      running.delete(memberId);
+      return null;
     }
-  }
-
-  const schedule = (memberId: string) => {
-    if (home.checkOnly || stopped) return;
-    pendingQueue.add(memberId);
-    if (!running.has(memberId)) void drain(memberId);
   };
 
-  if (!home.checkOnly) {
-    ctx.on('memberHealth.changed', ({ memberId }) => schedule(memberId));
+  async function recoverItem(item: RecoveringItem, isStillActive: () => boolean): Promise<RecoveryOutcome> {
+    const approved = active();
+    if (stopped || !isStillActive()) return { kind: 'stale' };
+    if (!approved) return { kind: 'giveup', detail: '恢复策略未启用' };
+    const member = members.get(item.memberId);
+    if (!member?.adapter || !member.enabled) return { kind: 'giveup', detail: '成员不可用' };
+    if (outage.owns(item.replyId)) return { kind: 'stale' };
+
+    const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, item.topicId));
+    if (!policies.length) return { kind: 'giveup' };
+
+    const quotaFullNow = policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
+    if (stopped || active() !== approved || !isStillActive()) return { kind: 'stale' };
+    if (outage.owns(item.replyId)) return { kind: 'stale' };
+
+    let matchedPolicy: Policy | undefined;
+    for (const policy of policies) {
+      let matched = false;
+      try {
+        matched = evaluateCondition({
+          member: { id: member.id, adapter: member.adapter },
+          issue: { quotaFull: quotaFullNow, reason: item.reason, topicId: item.topicId },
+          topic: { id: item.topicId },
+        }, policy.when);
+      } catch { matched = false; }
+      if (matched) { matchedPolicy = policy; break; }
+    }
+    if (!matchedPolicy) return { kind: 'giveup' };
+
+    const work: Work = { memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, turnId: item.turnId };
+    let resolved: Resolved;
+    try {
+      resolved = await resolveWork(work, OWNER_ID, { liveAttempt: true });
+    } catch {
+      return { kind: 'stale' };
+    }
+    if (!resolved.failure || !isStillActive()) return { kind: 'stale' };
+
+    if (matchedPolicy.dryRun) {
+      await recordDryRun(matchedPolicy, resolved);
+      return { kind: 'giveup' };
+    }
+
+    const prevAttempt = attempts.get(item.replyId);
+    if (prevAttempt?.turnId === item.turnId) return { kind: 'giveup' };
+    if ((prevAttempt?.count ?? 0) >= matchedPolicy.guard.maxAttemptsPerReply) {
+      if (prevAttempt?.limit !== item.turnId) {
+        attempts.set(item.replyId, { turnId: item.turnId, count: prevAttempt!.count, limit: item.turnId });
+        saveAttempts();
+        notices.add({
+          key: `recovery-relay-limit:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
+          text: `异常恢复策略 ${matchedPolicy.id}：${member.name} 的失败已达尝试上限，请机主处理。`,
+        });
+        record({ at: Date.now(), kind: 'limit', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, policyId: matchedPolicy.id, outcome: '已达尝试上限' });
+      }
+      return { kind: 'giveup', detail: '自动恢复已达尝试上限' };
+    }
+    attempts.set(item.replyId, { turnId: item.turnId, count: (prevAttempt?.count ?? 0) + 1 });
+    saveAttempts();
+
+    const keyBefore = members.get(item.memberId)?.key ?? null;
+    for (const action of matchedPolicy.actions) {
+      if (stopped || active() !== approved || !isStillActive()) return { kind: 'stale' };
+      if ((action.kind === 'handoff' || action.kind === 'switch_credential') && resolved.bound) {
+        notices.add({
+          key: `recovery-relay-bound:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
+          text: `异常恢复策略 ${matchedPolicy.id}：${member.name} 绑定了待决复核卡，不自动替换，请机主处理。`,
+        });
+        record({ at: Date.now(), kind: 'notify', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, policyId: matchedPolicy.id, action: 'notify', outcome: '绑定复核卡，仅通知' });
+        return { kind: 'giveup', detail: '成员绑定待决复核卡，未自动替换' };
+      }
+      if (action.kind === 'notify') {
+        notices.add({
+          key: `recovery-relay:${item.replyId}`, from: { kind: 'system', id: 'recovery' },
+          text: `异常恢复策略 ${matchedPolicy.name ?? matchedPolicy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
+        });
+        record({ at: Date.now(), kind: 'notify', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId, policyId: matchedPolicy.id, action: 'notify', outcome: '已通知机主' });
+        return { kind: 'giveup', detail: '无可用自动恢复动作' };
+      }
+      try {
+        if (action.kind === 'retry') {
+          const res = a2a.retry(item.topicId, item.replyId, item.turnId);
+          const queued = 'queued' in res;
+          record({
+            at: Date.now(), kind: 'retry', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId,
+            policyId: matchedPolicy.id, action: 'retry',
+            outcome: queued ? '重试排队' : '已开始重试',
+          });
+          return queued ? { kind: 'queued' } : { kind: 'retried' };
+        }
+        if (action.kind === 'switch_credential') {
+          const outcome = await autoSwitchCredential(item, resolved, matchedPolicy, action, isStillActive);
+          if (outcome !== 'next') return outcome;
+          continue;
+        }
+        const { to, listed } = await pickMember(resolved, action as Filter, undefined);
+        if (!isStillActive()) return { kind: 'stale' };
+        const res = failures.handoffAttempt({ topicId: item.topicId, memberId: item.memberId, replyId: item.replyId, turnId: item.turnId }, to);
+        if (!res.handed) throw new HttpError(409, res.reason ?? '转交未生效');
+        record({
+          at: Date.now(), kind: 'handoff', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId,
+          policyId: matchedPolicy.id, action: 'handoff', target: to, candidates: listed, outcome: '已转交',
+        });
+        return { kind: 'handed', remainingSources: res.remainingSources };
+      } catch {
+        if ((members.get(item.memberId)?.key ?? null) !== keyBefore) {
+          record({
+            at: Date.now(), kind: 'switch_credential', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId,
+            policyId: matchedPolicy.id, action: action.kind, outcome: '已换凭证，但后续步骤未完成',
+          });
+          return { kind: 'giveup', detail: '已换凭证但重试未生效' };
+        }
+        record({
+          at: Date.now(), kind: 'error', memberId: item.memberId, topicId: item.topicId, replyId: item.replyId,
+          policyId: matchedPolicy.id, action: action.kind, outcome: '动作未生效',
+        });
+      }
+    }
+    return { kind: 'giveup', detail: '自动恢复策略未能完成' };
   }
 
-  return { schedule, canClaimShortRecovery };
+  /**
+   * Handle a single failure that was NOT taken over at `takeOverFailure` (e.g. `dryRun`, `notify`-only,
+   * or a failure explicitly released by outage when `autoRetry` turned off). Never scans historical `failures.json`.
+   */
+  async function handlePassiveFailure(ref: ReleasedFailure) {
+    const approved = active();
+    if (stopped || !approved || outage.owns(ref.replyId)) return;
+    const member = members.get(ref.memberId);
+    if (!member?.adapter || !member.enabled) return;
+    const issue = failures.resolveAttempt(ref, OWNER_ID);
+    if (!issue) return;
+    const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, ref.topicId));
+    if (!policies.length) return;
+    const quotaFullNow = policies.some(policyUsesQuota) ? await fetchQuotaFull(member) : null;
+    if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
+    for (const policy of policies) {
+      let matched = false;
+      try {
+        matched = evaluateCondition({
+          member: { id: member.id, adapter: member.adapter },
+          issue: { quotaFull: quotaFullNow, reason: issue.reason, topicId: ref.topicId },
+          topic: { id: ref.topicId },
+        }, policy.when);
+      } catch { matched = false; }
+      if (!matched) continue;
+      let resolved: Resolved;
+      try {
+        resolved = await resolveWork({ memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, turnId: ref.turnId }, OWNER_ID);
+      } catch { return; }
+      if (!resolved.failure) return;
+      if (policy.dryRun) {
+        await recordDryRun(policy, resolved);
+        return;
+      }
+      const prevAttempt = attempts.get(ref.replyId);
+      if (prevAttempt?.turnId === ref.turnId) return;
+      if ((prevAttempt?.count ?? 0) >= policy.guard.maxAttemptsPerReply) return;
+      attempts.set(ref.replyId, { turnId: ref.turnId, count: (prevAttempt?.count ?? 0) + 1 });
+      saveAttempts();
+      for (const action of policy.actions) {
+        if (stopped || active() !== approved || outage.owns(ref.replyId)) return;
+        if (action.kind === 'notify') {
+          notices.add({
+            key: `recovery-relay:${ref.replyId}`, from: { kind: 'system', id: 'recovery' },
+            text: `异常恢复策略 ${policy.name ?? policy.id}：没有可用动作，请机主处理 ${member.name} 的失败。`,
+          });
+          record({ at: Date.now(), kind: 'notify', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId, policyId: policy.id, action: 'notify', outcome: '已通知机主' });
+          return;
+        }
+        if (action.kind === 'handoff' && !resolved.bound) {
+          try {
+            const { to, listed } = await pickMember(resolved, action as Filter, undefined);
+            const res = failures.handoffAttempt(ref, to);
+            if (!res.handed) continue;
+            record({
+              at: Date.now(), kind: 'handoff', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+              policyId: policy.id, action: 'handoff', target: to, candidates: listed, outcome: '已转交',
+            });
+            return;
+          } catch {
+            record({
+              at: Date.now(), kind: 'error', memberId: ref.memberId, topicId: ref.topicId, replyId: ref.replyId,
+              policyId: policy.id, action: 'handoff', outcome: '动作未生效',
+            });
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  return { canTakeOverFailure, recoverItem, handlePassiveFailure };
 }

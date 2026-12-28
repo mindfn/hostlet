@@ -38,7 +38,7 @@ export type {
   EventPhase, EventPhases, HandoffBlockedContext, HookEntry, HookInfo, LifecycleHook, LifecyclePhase, LifecyclePhases,
   PartInsertPosition, PartSelector, PartSourceMetric, PartsList, PhaseInfo, PhaseInjection, PhaseMode, PipelinePhase,
   PipelinePhases, PromptPart, SessionContext, SessionEndContext, SessionFingerprintEntry, ToolResultContext, ToolResultNote,
-  TopicBaseContext, TopicCapsContext, TopicContext, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnFailureClaim,
+  TopicBaseContext, TopicCapsContext, TopicContext, TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext,
 } from './hooks.ts';
 export { CAPABILITY_GROUPS } from './capability-groups.ts';
 export type { CapabilityCardinality, CapabilityGroup, CapabilityGroupId } from './capability-groups.ts';
@@ -52,7 +52,7 @@ export type { MemoryCorpus, MemoryCorpusChange, MemoryCorpusTarget } from './mem
 export { mountMemoryPlugin } from './memory-plugin.ts';
 export type { MemoryPluginHandle, MemoryPluginOptions } from './memory-plugin.ts';
 
-export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
+export type { A2A, LiveTurn, SettledUsage, TurnContinuation, TurnFailureTakeOver, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';
 export type { Config, ProjectedConfigField, ProjectedConfigGroup } from '../core/config.ts';
 export type * from '../core/config-schema.ts';
