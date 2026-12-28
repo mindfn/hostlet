@@ -1687,6 +1687,40 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return { where, woke: (sent?.targets ?? []).map(nameOf) };
     }
 
+    const liveVisibilityOf = (caller: Caller) => {
+      const live = liveOf(caller);
+      return live ? messages.storedRouting(live.messageId)?.visibility : undefined;
+    };
+    /** Single-source local agent resolution before sending a plan handoff into an existing topic. */
+    const resolveExistingTarget = (target: Topic, caller: Caller, memberId?: string, onError?: () => void): string | undefined => {
+      try {
+        active(target);
+        checkAssignee(memberId, target);
+      } catch (error) {
+        onError?.();
+        throw error;
+      }
+      if (memberId) return memberId;
+      if (caller.member && target.id === caller.topicId) return undefined;
+      const visibility = liveVisibilityOf(caller);
+      if (target.routing?.mode === 'fix') {
+        const fixed = a2a.handoffRecipient(target.id, { kind: 'agent', visibility });
+        if (!fixed) {
+          onError?.();
+          throw new Error(fixedElsewhere(target));
+        }
+        return fixed;
+      }
+      const resolved = a2a.handoffRecipient(target.id, {
+        kind: 'agent', visibility, ...(caller.member ? { fallback: caller.member.id } : {}),
+      });
+      if (!resolved) {
+        onError?.();
+        throw new HttpError(409, '没有可见且能接收此消息的成员。请指定可在该主题接手的成员。');
+      }
+      return resolved;
+    };
+
     function launch(home: Topic, plan: Plan, caller: Caller, options: StartOptions, from?: Sender, stamp?: Pick<Step, 'by' | 'why'>, note?: string) {
       // Already handed off, not yet recorded: record that handoff instead of sending another.
       const sent = pendingStart(plan);
@@ -1708,32 +1742,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }]);
       if (existing) {
         const target = need(existing);
-        checkAssignee(memberId, target);
-        const self = !!caller.member && target.id === caller.topicId && !memberId;
-        const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined);
-        if (!memberId && !self) {
-          if (target.routing?.mode === 'fix' && !a2a.handoffRecipient(target.id, { kind: 'agent' })) {
-            dropReceipt(plan.id);
-            throw new Error(fixedElsewhere(target));
-          }
-          if (caller.member && !a2a.handoffRecipient(target.id, { kind: 'agent', fallback: caller.member.id })) {
-            dropReceipt(plan.id);
-            throw new HttpError(400, '进入进行中需要明确负责成员（请指定承接成员或由承接成员本人接手）');
-          }
-        }
-        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, resolved, from, memberId, note), stamp) };
+        const resolved = resolveExistingTarget(target, caller, memberId, () => dropReceipt(plan.id));
+        const delivery = resolved ? handoff(home, plan, caller, resolved, from, memberId, note) : undefined;
+        return { target, created: false, ...assign(plan, target, caller, delivery, stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
+      const visibility = liveVisibilityOf(caller);
       // Nobody named: the member the parent is fixed to, or the global default. A parent fixed to an outside member or to
       // its channel names nobody who can take the work here.
-      if (!memberId && !caller.member && parent.routing?.mode === 'fix' && !a2a.handoffRecipient(parent, { kind: 'agent' })) {
+      if (!memberId && !caller.member && parent.routing?.mode === 'fix' && !a2a.handoffRecipient(parent, { kind: 'agent', visibility })) {
         dropReceipt(plan.id);
         throw new Error(fixedElsewhere(parent));
       }
-      const lead = memberId || caller.member?.id || a2a.handoffRecipient(parent, { kind: 'agent' });
-      const resolved = memberId ?? (!caller.member ? lead : undefined);
-      const delivery = handoff(home, plan, caller, resolved, from, memberId, note);
+      const lead = memberId || caller.member?.id || a2a.handoffRecipient(parent, { kind: 'agent', visibility });
+      const delivery = handoff(home, plan, caller, lead, from, memberId, note);
       try {
         a2a.checkNewTopicSend(delivery, lead);
       } catch (error) {
@@ -1791,9 +1814,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           woke = launch(topic, plan, caller, { topic: args.at, member: plan.dispatch.member }).woke;
         } else if (args.state === 'doing') {
           const target = need(args.at ?? caller.topicId ?? topic.id);
-          const self = !!caller.member && target.id === caller.topicId;
-          const resolved = !caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined;
-          woke = assign(plan, target, caller, self ? undefined : handoff(topic, plan, caller, resolved)).woke;
+          const resolved = resolveExistingTarget(target, caller);
+          woke = assign(plan, target, caller, resolved ? handoff(topic, plan, caller, resolved) : undefined).woke;
         }
         save([[topic, [...bookOf(topic), plan]]], [plan.at]);
         const result = view(topic, plan, undefined, who(caller));

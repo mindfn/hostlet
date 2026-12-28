@@ -196,7 +196,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   function* recentContacts(topicId: string): Iterable<string> {
-    yield* kernel.recentHostTurnMembers(topicId);
+    // Only what the owner (or an ownerAlias) said moves this: notices, schedules, relays, and incoming external
+    // messages never steal the recent conversation. Both local agents and external plugin members count.
+    const senders = [OWNER_ID, ...members.ownerAliases()];
+    const seen = new Set<string>();
+    for (const { id: messageId, to } of messages.recentBySenders(topicId, senders)) {
+      for (const id of to) {
+        if (seen.has(id) || isPerson(id)) continue;
+        if (members.get(id)?.kind === 'agent' && kernel.dismissedInput(topicId, id, messageId)) continue;
+        seen.add(id);
+        yield id;
+      }
+    }
   }
 
   /**
@@ -464,19 +475,20 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     && m.parts.every((part) => (part.type === 'reference' && part.dir === 'out')
       || isStepPart(part)
       || (part.type === 'text' && !part.text.trim()));
-  // Freeze the background visible to this turn independently of receipts. Do the audience check before counting omissions.
+  // Freeze the background independently of receipts. Local turns see local and public channel context;
+  // public and list-scoped turns only project public background (never narrow list-scoped notes).
   const background = (topicId: string, memberId: string, cutoff: number, batch: Message[]) => {
     const start = cursorOf(topicId, memberId);
-    const scope = batch[0]!.visibility;
+    const backgroundScope = batch[0]!.visibility === 'local' ? 'local' : undefined;
     const allowedRefs = new Map<string, boolean>();
     const refAllowed = (id: string) => {
       if (!allowedRefs.has(id)) {
         const ref = messages.storedRouting(id);
-        allowedRefs.set(id, !!ref && visibleInTurn(ref.visibility, memberId, scope, members.isExternal));
+        allowedRefs.set(id, !!ref && visibleInTurn(ref.visibility, memberId, backgroundScope, members.isExternal));
       }
       return allowedRefs.get(id)!;
     };
-    const candidates = messages.after(topicId, start, memberId, cutoff, { visibility: scope }).filter((m) => {
+    const candidates = messages.after(topicId, start, memberId, cutoff, { visibility: backgroundScope }).filter((m) => {
       if (m.to.includes(memberId) || isPureOutgoingReceipt(m)) return false;
       if ((m.thread && !refAllowed(m.thread)) || (m.replyTo && !refAllowed(m.replyTo))) return false;
       return !m.to.length || !isOperationalNotice(m) || (m.from.kind === 'member' && members.get(m.from.id)?.needsHandling);

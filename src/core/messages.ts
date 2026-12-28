@@ -171,6 +171,8 @@ export interface Messages extends MessageReader {
   repliers(topicId: string): string[];
   /** The member whose completed reply is the most recent in the topic. */
   lastReplier(topicId: string): string | undefined;
+  /** Positioned, non-deleted messages sent by any of `senders` in `topicId`, newest first, with their recipients. */
+  recentBySenders(topicId: string, senders: readonly string[]): Iterable<{ id: string; to: string[] }>;
   /** Replies still open (left over from a host that stopped while they ran). */
   openReplies(): Message[];
   /** Ordered turn attempts persisted for a message in channel.jsonl, rebuildable without a2a_turns. */
@@ -577,6 +579,12 @@ export const messagesPlugin: Plugin = {
       SELECT from_id FROM messages
       WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND (${HAS_CONTENT}) = 1
       GROUP BY from_id ORDER BY MAX(seq) DESC
+    `);
+    const selectRecentBySenders = db.prepare(`
+      SELECT id, to_members FROM messages INDEXED BY messages_topic_seq
+      WHERE topic_id = ? AND seq IS NOT NULL AND deleted_at IS NULL
+        AND from_kind = 'member' AND from_id IN (SELECT value FROM json_each(?))
+      ORDER BY seq DESC
     `);
     const recordMessageTurnStmt = db.prepare('INSERT OR IGNORE INTO message_turns (message_id, topic_id, seq_order, turn_id, prior_parts) VALUES (?, ?, ?, ?, ?)');
     const countMessageTurnsStmt = db.prepare('SELECT COUNT(*) AS n FROM message_turns WHERE message_id = ?');
@@ -1163,6 +1171,13 @@ export const messagesPlugin: Plugin = {
         return (selectRepliers.all(topicId) as Row[]).map((row) => row.from_id as string);
       },
       lastReplier: (topicId) => messages.repliers(topicId)[0],
+      *recentBySenders(topicId, senders) {
+        if (!senders.length) return;
+        for (const row of selectRecentBySenders.iterate(topicId, JSON.stringify(senders)) as Iterable<{ id: string; to_members: string }>) {
+          const to = routing(row.to_members).to;
+          if (to.length) yield { id: row.id, to };
+        }
+      },
       openReplies: () => (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read),
       turnsOf(id) {
         return (selectMessageTurnsStmt.all(id) as Row[]).map((row) => ({

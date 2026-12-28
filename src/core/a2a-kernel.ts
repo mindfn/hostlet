@@ -175,11 +175,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       AND COALESCE(model, json_extract(usage, '$.model')) != ''
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
-  const recentTurns = db.prepare(`
-    SELECT member_id, reply_id, trace FROM a2a_turns
-    WHERE topic_id = ? AND origin = 'host'
-    ORDER BY started_at DESC, rowid DESC
-  `);
   const readMeta = (row: Row): SavedTurnMeta => {
     const parsed = JSON.parse(row.trace as string) as SavedTurnMeta;
     return {
@@ -1180,25 +1175,13 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const row = db.prepare(`SELECT ${turnColumns} FROM a2a_turns WHERE id = ? AND reply_id = ?`).get(turnId, replyId) as Row | undefined;
       return row ? readTurn(row) : undefined;
     },
-    recentHostTurnMembers: function* (topicId: string): Iterable<string> {
-      // Only what the owner said moves this: a turn opened by a notice, a schedule, a plugin, an outside
-      // contact or another member is work, not the owner talking to somebody. The turn's frozen inputs say which.
-      const seen = new Set<string>();
-      const aliases = new Set(members.ownerAliases());
-      const owners = (message: Message) => message.from.kind === 'member' && (message.from.id === OWNER_ID || aliases.has(message.from.id));
-      for (const row of recentTurns.iterate(topicId) as Iterable<{ member_id: string; reply_id: string; trace: string }>) {
-        if (seen.has(row.member_id)) continue;
-        const reply = messages.stored(row.reply_id);
-        if (!reply || (reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length)) continue;
-        let delivered: string[] = [];
-        try { delivered = (JSON.parse(row.trace) as { delivered?: unknown }).delivered as string[] ?? []; } catch { /* old or partial rows have no usable source */ }
-        if (!delivered.some((id) => {
-          const message = messages.stored(id);
-          return !!message && owners(message);
-        })) continue;
-        seen.add(row.member_id);
-        yield row.member_id;
-      }
+    /** True when the agent's latest attempt for `messageId` ended in a silent empty reply or a deleted reply. */
+    dismissedInput(topicId: string, memberId: string, messageId: string): boolean {
+      const last = lastAttempts(topicId, memberId, [messageId]).get(messageId);
+      if (!last || last.postponed) return false;
+      const reply = messages.stored(last.row.reply_id as string);
+      if (!reply) return true;
+      return reply.status === 'completed' && !reply.content.trim() && !reply.parts.length && !reply.attachments.length;
     },
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],

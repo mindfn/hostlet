@@ -231,6 +231,14 @@ test('plan_start by a member into a fix(external | topic) topic rejects before s
   assert.deepEqual(t.messages.forMember('owner').page(topic.id), [], 'no message leaked into friend topic');
   assert.deepEqual(got, [], 'friend received nothing');
 
+  // Member creating and starting a plan via plan_note(state: doing, at: fix(friend)) obeys the same pre-send guard.
+  await assert.rejects(
+    () => entry.invoke('plans.note', { title: 'Direct doing', message: src.id, state: 'doing', at: topic.id }, { member: ann, topicId: origin.id }),
+    /投递策略固定交给/,
+  );
+  assert.deepEqual(t.messages.forMember('owner').page(topic.id), [], 'plan_note(doing) leaked nothing to friend topic');
+  assert.deepEqual(got, [], 'friend still received nothing');
+
   // Same for fix('topic').
   t.topics.update(topic.id, { routing: { mode: 'fix', target: 'topic' } });
   await assert.rejects(
@@ -238,6 +246,32 @@ test('plan_start by a member into a fix(external | topic) topic rejects before s
     /投递策略固定交给/,
   );
   assert.deepEqual(t.messages.forMember('owner').page(topic.id), []);
+
+  // Recent room: global default is an external member, or plan description starts a line with @friend —
+  // plan_start must deliver explicitly to the resolved local agent and never leak to friend.
+  const ext2 = outside();
+  const t2 = await testHost(undefined, [ext2.plugin]);
+  suite.after(() => t2.close());
+  const ann2 = t2.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const origin2 = t2.topics.create({ title: 'Origin2' });
+  const target2 = t2.topics.create({ title: 'Target2', routing: { mode: 'recent' }, visibility: 'local' });
+  const friend2 = ext2.register([target2.id]);
+  const src2 = t2.messages.publish({ topicId: origin2.id, from: owner, content: 'track2' });
+  const entry2 = t2.host.runtime.get('entry');
+  const caller2 = { member: ann2, topicId: origin2.id };
+  t2.config.set('settings', 'a2a.defaultMember', friend2.id);
+  const pGlobal = await entry2.invoke('plans.note', { title: 'Global ext default', message: src2.id }, caller2) as { id: string };
+  await entry2.invoke('plans.start', { id: pGlobal.id, topic: target2.id }, caller2);
+  assert.equal(t2.messages.forMember(friend2.id).page(target2.id).some((m) => m.to.includes(friend2.id)), false);
+  assert.deepEqual(ext2.got, []);
+
+  t2.config.set('settings', 'a2a.defaultMember', ann2.id);
+  const pMention = await entry2.invoke('plans.note', {
+    title: 'Desc mentions friend', description: 'Details\n@friend appears on a new line', message: src2.id,
+  }, caller2) as { id: string };
+  await entry2.invoke('plans.start', { id: pMention.id, topic: target2.id }, caller2);
+  assert.equal(t2.messages.forMember(friend2.id).page(target2.id).some((m) => m.to.includes(friend2.id)), false);
+  assert.deepEqual(ext2.got, []);
 
   // A local waiting origin resolves to a local delivery place with includeRequestLink=true (not redacted).
   const localMsg = t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} wait here`, targets: [ann.id] }).message;
@@ -313,10 +347,11 @@ test('a topic without external members, or one that keeps talk public, starts me
   void ann;
 });
 
-test('only what the owner said moves the recent conversation', async (suite) => {
+test('only what the owner said moves the recent conversation, including external members', async (suite) => {
   const { t, ann, topic, friend, idle } = await room();
   suite.after(() => t.close());
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  t.config.set('settings', 'a2a.defaultMember', ann.id);
   t.topics.update(topic.id, { routing: { mode: 'recent' } });
   t.say(topic.id, `${mention('ann')} first`);
   await until(idle, 'ann to answer');
@@ -325,6 +360,16 @@ test('only what the owner said moves the recent conversation', async (suite) => 
   await until(idle, 'bob to answer the friend and the reminder');
   assert.deepEqual(t.say(topic.id, 'and then?').targets, [ann.id]);
   await until(idle, 'ann to answer again');
+
+  // Owner addresses an external member -> follow-up routes to that external member, not the global default agent.
+  const toFriend = t.say(topic.id, `${mention('friend')} hello friend`);
+  assert.deepEqual(toFriend.targets, [friend.id]);
+  await until(() => !t.a2a.unread(topic.id).some(({ memberId }) => memberId === friend.id), 'friend acknowledges delivery');
+  assert.deepEqual(t.say(topic.id, 'following up with friend').targets, [friend.id]);
+  // A silent NO_REPLY from a local agent must not steal recent away from friend.
+  t.say(topic.id, `${mention('bob')} fyi\n!say NO_REPLY`);
+  await until(idle, 'bob to finish silent read');
+  assert.deepEqual(t.say(topic.id, 'still talking to friend').targets, [friend.id]);
 });
 
 test('post_to_topic: a new floor names its recipients, a reply goes back to who it answers', async (suite) => {
