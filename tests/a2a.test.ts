@@ -2152,8 +2152,8 @@ test('post_to_topic without replyTo opens a main-line floor with origin link for
   };
 
   // 1. Broadcast two independent tasks (omit replyTo) to subA and subB from inside originHead floor.
-  await callTool(hub.id, pat, 'post_to_topic', { topicId: subA.id, content: '@bob 处理子题 A 新任务\n!ask' });
-  await callTool(hub.id, pat, 'post_to_topic', { topicId: subB.id, content: '@bob 处理子题 B 新任务\n!ask' });
+  await callTool(hub.id, pat, 'post_to_topic', { topicId: subA.id, targets: ['@bob'], content: '@bob 处理子题 A 新任务\n!ask' });
+  await callTool(hub.id, pat, 'post_to_topic', { topicId: subB.id, targets: ['@bob'], content: '@bob 处理子题 B 新任务\n!ask' });
 
   const hubReceipts = lab.messages.page(hub.id).filter((m) => m.parts.some((p) => p.type === 'reference' && p.dir === 'out'));
   assert.equal(hubReceipts.length, 2, 'broadcast opens one main-line receipt floor per target topic');
@@ -2187,7 +2187,7 @@ test('post_to_topic without replyTo opens a main-line floor with origin link for
   // 3. Member calling post_to_topic with messageIds and omitting replyTo/fromThread still opens a new main-line receipt
   //    floor (auto-inferred fromThread applies only to human forwards), while explicit fromThread keeps the receipt in originHead.
   const hubTask = lab.a2a.send({ topicId: hub.id, from, replyTo: originHead.id, targets: [], content: '待转发的原楼消息' }).message;
-  await callTool(hub.id, pat, 'post_to_topic', { topicId: subB.id, messageIds: [hubTask.id], content: '@bob 附原消息的新任务' });
+  await callTool(hub.id, pat, 'post_to_topic', { topicId: subB.id, targets: ['@bob'], messageIds: [hubTask.id], content: '@bob 附原消息的新任务' });
   const forwardedReceipt = lab.messages.page(hub.id).at(-1)!;
   assert.equal(forwardedReceipt.thread, null, 'member messageIds without replyTo/fromThread opens a new main-line floor');
   assert.equal(forwardedReceipt.replyTo, null);
@@ -2195,7 +2195,7 @@ test('post_to_topic without replyTo opens a main-line floor with origin link for
   assert.ok(forwardedReceipt.parts.some((p) => p.type === 'reference' && p.dir === 'in' && p.address === `chat-${hub.id}/${originHead.id}`));
 
   await callTool(hub.id, pat, 'post_to_topic', {
-    topicId: subB.id, messageIds: [hubTask.id], fromThread: originHead.id, content: '@bob 显式指定来源楼',
+    topicId: subB.id, targets: ['@bob'], messageIds: [hubTask.id], fromThread: originHead.id, content: '@bob 显式指定来源楼',
   });
   const liveHub = lab.a2a.live(hub.id).find((t) => t.memberId === pat.id)!;
   const liveHubReply = lab.messages.stored(liveHub.messageId)!;
@@ -2261,7 +2261,7 @@ test('independent relay receipt never hijacks quiet default settlement or gather
   const headA = lab.messages.publish({ topicId: here.id, from, content: 'gather floor A' });
   await callTool(ann, 'post_message', { replyTo: headA.id, targets: [bob.id], gather: true, content: '请评估 S' });
   await until(() => calls.filter((c) => c.member === bob.id).length === 1, 'bob turn for S');
-  await callTool(bob, 'post_to_topic', { topicId: there.id, content: '@cy 独立任务 J' });
+  await callTool(bob, 'post_to_topic', { topicId: there.id, targets: ['@cy'], content: '@cy 独立任务 J' });
   const receiptA = lab.messages.page(here.id).find((m) => m.parts.some((p) => p.type === 'reference' && p.dir === 'out'))!;
   assert.equal(receiptA.thread, null);
   calls.find((c) => c.member === bob.id)!.finish('NO_REPLY');
@@ -2286,7 +2286,7 @@ test('independent relay receipt never hijacks quiet default settlement or gather
   await until(() => calls.filter((c) => c.member === bob.id).length === 2, 'bob turn for S2');
   const explicitRes = await callTool(bob, 'post_message', { replyTo: s2Id, targets: [], content: 'S2 明确答复' });
   const explicitId = explicitRes.match(/消息 (msg_[a-z0-9]+)/)![1]!;
-  await callTool(bob, 'post_to_topic', { topicId: there.id, content: '@cy 独立任务 J2' });
+  await callTool(bob, 'post_to_topic', { topicId: there.id, targets: ['@cy'], content: '@cy 独立任务 J2' });
   const receiptB = lab.messages.page(here.id).filter((m) => m.parts.some((p) => p.type === 'reference' && p.dir === 'out')).at(-1)!;
   calls.filter((c) => c.member === bob.id)[1]!.finish('NO_REPLY');
 
@@ -2307,7 +2307,7 @@ test('independent relay receipt never hijacks quiet default settlement or gather
   const sentC = await callTool(ann, 'post_message', { replyTo: headC.id, targets: [bob.id], gather: true, content: '请评估 S3' });
   const s3Id = sentC.match(/消息 (msg_[a-z0-9]+)/)![1]!;
   await until(() => calls.filter((c) => c.member === bob.id).length === 3, 'bob turn for S3');
-  await callTool(bob, 'post_to_topic', { topicId: there.id, content: '@cy 独立任务 J3' });
+  await callTool(bob, 'post_to_topic', { topicId: there.id, targets: ['@cy'], content: '@cy 独立任务 J3' });
   const receiptC = lab.messages.page(here.id).filter((m) => m.parts.some((p) => p.type === 'reference' && p.dir === 'out')).at(-1)!;
   await until(() => lab.a2a.live(there.id).length === 0, 'cy finished J3');
   // Cy returns result X onto receiptC while Bob's turn for S3 is still running (appended outside default scope).

@@ -94,7 +94,7 @@ test('only work in the topic establishes participation, including for cross-topi
   const response = await fetch(url!, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
-      name: 'post_to_topic', arguments: { topicId: there.id, content: '@me for the owner' },
+      name: 'post_to_topic', arguments: { topicId: there.id, targets: ['@me'], content: '@me for the owner' },
     } }),
   });
   const { result } = await response.json() as { result: { isError?: boolean } };

@@ -1496,7 +1496,7 @@ test('post_to_topic hands the work over to another topic: a new floor names who 
 
   const unnamed = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing' });
   assert.equal(unnamed.isError, true);
-  assert.match(unnamed.text, /要指定收件人/);
+  assert.match(unnamed.text, /显式指定收件人/);
   const sent = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'build the thing', targets: [ann.id] });
   assert.deepEqual([sent.isError, sent.text], [false, '已发到主题「there」，并叫了 Ann。已在目标主题触发新回合，本轮完成必要交接后请直接收尾，勿轮询目标主题。']);
   await until(() => t.history(there.id).length === 2 && t.a2a.live(there.id).length === 0, 'ann answers in the other topic');
@@ -1517,7 +1517,7 @@ test('post_to_topic hands the work over to another topic: a new floor names who 
   }
   assert.equal(t.a2a.unread(here.id).length, 0, 'the line wakes nobody');
 
-  await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@bob your part' });
+  await client.tool('hostlet', 'post_to_topic', { topicId: there.id, targets: ['@bob'], content: '@bob your part' });
   await until(() => t.history(there.id).some((line) => line.startsWith('bob: ')), 'someone named is who gets it');
   assert.ok(!t.history(there.id).slice(2).some((line) => line.startsWith('ann: Ann 收到')), 'not ann this time');
 
@@ -1528,11 +1528,11 @@ test('post_to_topic hands the work over to another topic: a new floor names who 
   const refused = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'again', targets: [ann.id] });
   assert.equal(refused.isError, true);
   assert.match(refused.text, /接力深度已达上限/);
-  const toPerson = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@me 这个要你定' });
+  const toPerson = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, targets: ['@me'], content: '@me 这个要你定' });
   assert.equal(toPerson.isError, false, 'asking a person is not a hand-over between agents');
   assert.doesNotMatch(toPerson.text, /已在目标主题触发新回合/, 'relaying only to the owner does not claim an agent turn was triggered');
   t.config.set('settings', 'a2a.maxDepth', 0);
-  const unlimited = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@bob unlimited hop' });
+  const unlimited = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, targets: ['@bob'], content: '@bob unlimited hop' });
   assert.equal(unlimited.isError, false, '0 disables the relay depth cap');
   t.a2a.stop(here.id, ann.id);
   await t.close();
@@ -1594,7 +1594,7 @@ test('post_to_topic keeps a bounded one-line receipt in the source channel and t
     { content: '@bob', brief: '' },
   ];
   for (const { content, summary } of cases) {
-    const result = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content, summary });
+    const result = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, targets: ['@bob'], content, summary });
     assert.equal(result.isError, false, result.text);
   }
   const outgoing = t.messages.page(here.id), incoming = t.messages.page(there.id);
@@ -2343,7 +2343,7 @@ test('both rejected MCP tools retain their destinations and share one original c
   const client = await mcp(t, here.id, bob.id);
   const args = { replyTo: one.id, targets: [pat.id, 'owner'], content: 'please review locally' };
   const post = await client.tool('hostlet', 'post_message', args);
-  const relay = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@pat review selected change', messageIds: [one.id] });
+  const relay = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, targets: ['@pat'], content: '@pat review selected change', messageIds: [one.id] });
   assert.ok(post.isError && relay.isError);
   assert.equal(t.messages.page(there.id).length, 0, 'the cross-topic tool published no original');
   assert.ok(!t.messages.page(here.id).some((m) => m.content === args.content));
@@ -2357,7 +2357,7 @@ test('both rejected MCP tools retain their destinations and share one original c
   assert.equal(t.a2a.blockedHandoffs(there.id, pat.id)[0]!.id, cross.id);
   const privateSource = t.a2a.send({ topicId: here.id, from: { kind: 'member', id: 'owner' },
     visibility: [bob.id], targets: [], content: 'private excerpt' }).message;
-  const refused = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@pat private forwarded request', messageIds: [privateSource.id] });
+  const refused = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, targets: ['@pat'], content: '@pat private forwarded request', messageIds: [privateSource.id] });
   assert.ok(refused.isError);
   const privateFact = t.a2a.blockedHandoffs(here.id, bob.id).find((h) => h.sourceIds?.includes(privateSource.id))!;
   assert.deepEqual(privateFact.visibility, [bob.id]);

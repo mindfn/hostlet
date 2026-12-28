@@ -508,11 +508,11 @@ export function toolsPlugin(home: Home): Plugin {
           : '跟机主最近交谈的成员（recent）';
         const open = [...members.list(), ...members.people()]
           .filter((member) => members.canReceive(member.id) && a2a.worksIn(topicId, member.id)).map((member) => `@${member.handle}`);
-        return `在别的主题开新楼要指定收件人：传 targets（或正文行首 @名字）。主题「${topic.title}」的投递策略是${routing}；能接收的成员：${open.join('、') || '（没有）'}。交回结果请带 replyTo。`;
+        return `在别的主题开新楼必须用 targets 参数显式指定收件人（不从正文行首 @ 推断）。主题「${topic.title}」的投递策略是${routing}；能接收的成员：${open.join('、') || '（没有）'}。交回结果请带 replyTo。`;
       };
       ctx.effect(entry.op({
         name: 'channel.relay',
-        about: '把工作发到对应主题，正文直接写任务和必要背景。开新任务时省略 replyTo（当前主题的回执也在主线另开一楼并附发起楼链接，对方交回结果时会回到这栋新楼）。交回结果或继续已有讨论时，填目标主题里那条消息的编号（回执随本轮回复）。用 targets（或行首 @名字）指定收件人，自己跨主题接手时把自己放进 targets（或单独一行写自己的 @handle），收到后直接办理，无需回复确认。成员开新楼必须指定收件人，漏了会报错并列出目标主题的投递策略和能接收的成员；带 replyTo 未指定时交回被回复消息的发送者。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
+        about: '把工作发到对应主题，正文直接写任务和必要背景。开新任务时省略 replyTo（当前主题的回执也在主线另开一楼并附发起楼链接，对方交回结果时会回到这栋新楼），并必须用非空 targets 指定收件人（自己跨主题接手时把自己放进 targets，不再按正文行首 @ 推断），漏传会报错并列出目标主题的投递策略和能接收的成员。交回结果或继续已有讨论时，填目标主题里那条消息的编号（回执随本轮回复）；省略 targets 时只交回原消息的指定接收人或发送者，不可接收时直接退回且绝不回退到主题默认投递对象。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
         http: ['POST', '/api/topics/:topicId/relay'], agent: true, topic: 'fromTopic',
         tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools', eager: true },
         input: object({
@@ -521,7 +521,7 @@ export function toolsPlugin(home: Home): Plugin {
           fromTopic: { type: 'string', description: '投递的来源主题' },
           fromThread: { type: 'string', description: '回执落在来源主题的哪栋楼（楼主消息编号）。成员在回合里投递通常不用填：省略 replyTo 时回执自动在主线新开一楼，带 replyTo 时随本轮回复' },
           content: { type: 'string', description: '交接正文。转发原消息时可填写说明。' },
-          targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。成员开新楼（省略 replyTo）时必须给出（或在正文行首 @）；带 replyTo 时省略即交回被回复消息的发送者' },
+          targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。成员开新楼（省略 replyTo）时必须传非空 targets（不从正文行首 @ 推断）；带 replyTo 时省略即交回原消息的指定接收人或发送者（不可接收时退回，不回退到主题默认对象）' },
           messageIds: { type: 'array', items: { type: 'string' }, minItems: 1, description: '转发来源主题里的消息。宿主按时间整理摘录和原地址' },
           summary: { type: 'string', description: '目标主题要处理的事，留在当前主题的回执中，最多保留 120 字，省略时取正文首句摘录' },
           outsideSource: { type: 'boolean', description: '要求目标在来源主题的子树以外。交接后会归档来源时填 true' },
@@ -537,8 +537,8 @@ export function toolsPlugin(home: Home): Plugin {
           const handles = [...members.list(), ...members.people()].map((member) => ({ memberId: member.id, handle: member.handle }));
           let targets = named?.map((ref) => members.requireId(ref.replace(/^@/, '')));
           if (targets) a2a.checkTargets(topicId, targets);
-          // A member opening a new floor elsewhere says who takes it: nothing there falls to a default any more.
-          if (caller.member && replyTo === undefined && (targets ? !targets.length : !findMentions(content, handles).length)) {
+          // A member opening a new floor elsewhere must pass non-empty targets explicitly (no leading-@ inference).
+          if (caller.member && replyTo === undefined && !targets?.length) {
             throw new ArgsError(relayTargetsHint(topicId));
           }
           if (messageIds) {

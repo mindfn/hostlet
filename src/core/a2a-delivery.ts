@@ -295,7 +295,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return undefined;
   };
   const sendRecipients = (topic: RecipientTopic, { from, content, targets, requireRecipient }: NewTopicSend, visibility: Message['visibility'], handedOver: boolean,
-    personRoute?: () => { to: string[]; note?: string; channel?: true }, answeredBy?: string, localFloor = false): { to: string[]; note?: string; channel?: true } => {
+    personRoute?: () => { to: string[]; note?: string; channel?: true }, crossReply?: { target?: string }, localFloor = false): { to: string[]; note?: string; channel?: true } => {
     const here = admittedTo(topic);
     const sender = from.kind === 'member' ? from.id : undefined;
     const available = (id: string) => usable(id) && here(id);
@@ -305,12 +305,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const outsider = visibility === 'local' || localFloor ? route.to.find(members.isExternal) : undefined;
     if (outsider) throw new HttpError(409, `这里仅本机可见，不能发给外部成员 ${members.get(outsider)?.name ?? outsider}。要对外说，请在主线另发。`);
     const to = [...new Set(route.to)].filter(eligible);
-    // A forward supplies the names from its new note, even when that list is empty. A reply that names nobody goes
-    // back to who it answers.
+    // A forward supplies the names from its new note, even when that list is empty. A cross-topic reply goes only
+    // to who it answers and never falls back to a new-floor default (which may be an external contact or group).
     if (handedOver && !route.to.length) {
-      const handler = answeredBy !== undefined && answeredBy !== sender && eligible(answeredBy) ? answeredBy
-        : handoffRecipient(topic, { fallback: sender, visibility });
-      if (handler) to.push(handler);
+      if (crossReply) {
+        const target = crossReply.target;
+        if (target !== undefined && target !== sender && eligible(target)) to.push(target);
+        else throw new HttpError(409, '无法自动确定这条跨主题回复的收件人（原消息的发件人或指定接收人不可接收），不会回退到主题默认投递对象。请用 targets 显式指定收件人。');
+      } else {
+        const handler = handoffRecipient(topic, { fallback: sender, visibility });
+        if (handler) to.push(handler);
+      }
     }
     if (!to.length && (handedOver || requireRecipient)) throw new HttpError(409, '没有可见且能接收此消息的成员。请指定可在该主题接手的成员。');
     return { ...route, to };
@@ -927,9 +932,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     // delivery on the same floor by omitting the list.
     const findNext = !source && ((person && given === undefined) || (incoming && !given?.length && (!returning || given !== undefined)));
     const targets = given ?? (explicitOnly && !findNext ? [] : undefined);
+    const answerTargets = source && answered
+      ? [...new Set(answered.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).filter((id): id is string => typeof id === 'string'))]
+      : [];
+    const crossReply = source && answered
+      ? { target: answerTargets.length > 1 ? undefined : answerTargets[0] ?? (answered.from.kind === 'member' ? answered.from.id : undefined) }
+      : undefined;
     const { to, note: routingNote, channel } = sendRecipients(topic, { ...input, targets }, scoped, !!source,
       findNext ? () => conversationTargets(topic, from, content, answered, quote !== undefined) : undefined,
-      source && answered?.from.kind === 'member' ? answered.from.id : undefined, localFloor);
+      crossReply, localFloor);
     const explicitTo = [...to];
     if (agent && !source && !quote && given === undefined && !to.length && content.trim()
       && answersOwner(from.id, answered ? [answered.id] : [], floor, scoped, parts)) {

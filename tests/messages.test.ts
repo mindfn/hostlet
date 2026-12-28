@@ -152,9 +152,10 @@ test('a targeted relay intersects the delivery audience with the destination roo
   const input = { from: { kind: 'member' as const, id: ann.id }, fromTopic: source.id, topicId: target.id,
     replyTo: child.id, content: 'reply', visibility: [ann.id, bob.id, cat.id] };
   assert.throws(() => t.a2a.send({ ...input, targets: [cat.id] }), /没有可见/);
+  assert.throws(() => t.a2a.send(input), /不会回退到主题默认投递对象/);
   assert.deepEqual([t.messages.lastSeq(source.id), t.messages.lastSeq(target.id)], [0, 2]);
-  const { message, targets } = t.a2a.send(input);
-  assert.deepEqual(targets, [ann.id], 'the default member is outside the destination floor');
+  const { message, targets } = t.a2a.send({ ...input, targets: [ann.id] });
+  assert.deepEqual(targets, [ann.id], 'explicit eligible target succeeds within intersected floor audience');
   assert.deepEqual(message.visibility, [ann.id, bob.id]);
   const receipt = t.messages.forMember(bob.id).page(source.id)[0]!;
   assert.deepEqual(receipt.visibility, message.visibility);
@@ -173,21 +174,23 @@ test('cross-topic hand-offs and forwards select an eligible default or sender an
   const target = t.topics.create({});
   const original = t.messages.publish({ topicId: source.id, from: owner, content: '@cat in the original' });
   const tool = await memberTool(t, source.id, ann);
-  const relay = (content: string, messageIds?: string[]) => tool('post_to_topic', { topicId: target.id, content, messageIds });
+  const relay = (content: string, messageIds?: string[], targets?: string[]) =>
+    tool('post_to_topic', { topicId: target.id, content, ...(messageIds ? { messageIds } : {}), ...(targets ? { targets } : {}) });
   const last = () => t.messages.page(target.id).at(-1)!;
 
   for (const ids of [undefined, [original.id]]) {
     const unnamed = await relay('请评估', ids);
     assert.equal(unnamed.isError, true, 'a member opening a floor elsewhere names who takes it');
-    assert.match(unnamed.text, /要指定收件人/);
-    assert.equal((await relay('@bob 请评估', ids)).isError, false);
+    assert.match(unnamed.text, /显式指定收件人/);
+    assert.equal((await relay('@bob 请评估', ids)).isError, true, 'leading @ without targets is rejected on a new floor');
+    assert.equal((await relay('请评估', ids, ['@bob'])).isError, false);
     assert.deepEqual(last().to, [bob.id]);
   }
   t.topics.update(target.id, { members: [ann.id, cat.id] });
   const direct = t.a2a.send({ topicId: target.id, fromTopic: source.id, from: { kind: 'member', id: ann.id }, content: 'unnamed, in process' });
   assert.deepEqual(direct.targets, [ann.id], 'the global default does not work there: the sender itself takes it');
   for (const ids of [undefined, [original.id]]) {
-    assert.equal((await relay('@bob 请评估', ids)).isError, true, 'a named but excluded member is not an invitation to reroute');
+    assert.equal((await relay('请评估', ids, ['@bob'])).isError, true, 'a named but excluded member is not an invitation to reroute');
   }
 
   t.topics.update(target.id, { routing: { mode: 'fix', target: cat.id } });
@@ -198,9 +201,9 @@ test('cross-topic hand-offs and forwards select an eligible default or sender an
   t.topics.update(target.id, { members: [cat.id], routing: { mode: 'recent' } });
   const counts = () => [t.messages.lastSeq(source.id), t.messages.lastSeq(target.id), t.a2a.unread(target.id).length];
   const before = counts();
-  const refused = await relay('@ann 请评估');
+  const refused = await relay('请评估', undefined, ['@ann']);
   assert.equal(refused.isError, true);
-  assert.match(refused.text, /没有可见且能接收/);
+  assert.match(refused.text, /不在这个主题的成员里/);
   const human = await fetch(`${t.host.url}/api/topics/${target.id}/relay`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ fromTopic: source.id, content: '请处理', messageIds: [original.id] }) });
   assert.equal(human.status, 409);
