@@ -18,13 +18,13 @@ function hlNavTouchPath(id) {
 }
 function hlNavSyncSelected() {
   const rawTopic = typeof hlTopicRaw === 'function' ? hlTopicRaw() : HL.topic;
-  const sel = S.route === 'chat' && rawTopic ? rawTopic.id : '';
+  const sel = (typeof HL_TOPIC_OPEN !== 'undefined' && HL_TOPIC_OPEN?.id) || (S.route === 'chat' && rawTopic ? rawTopic.id : '');
   if (sel !== HL_NAV_CUR_ID) {
     hlNavTouch(HL_NAV_CUR_ID);
     hlNavTouch(sel);
     HL_NAV_CUR_ID = sel;
   }
-  const hasNavTopic = !!(sel && HL.topics.has(sel));
+  const hasNavTopic = !!(S.route === 'chat' && rawTopic && HL.topics.has(rawTopic.id));
   if (typeof HL_CHAT !== 'undefined') HL_CHAT.set('hasNavTopic', hasNavTopic);
   const extras = hlNavSelectedExtras();
   for (const [parent, id] of HL_NAV_EXTRAS) if (extras.get(parent) !== id) HL_NAV_BRANCH.touch(parent);

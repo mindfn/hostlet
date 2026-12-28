@@ -23,7 +23,7 @@ const UNITS_STATS = { rowDraws: 0, rowKept: 0, rowPatches: 0, containerDraws: 0,
 
 function pdlUnitsFilling() { return UNITS_FILLING; }
 
-function unitsHeldKeys(id, keys, wasUnits, first) {
+function unitsHeldKeys(id, keys, wasUnits, first, initialKey) {
   UNITS_HELD.get(id);
   const held = UNITS_HELD_MAP.get(id);
   if (held) {
@@ -31,7 +31,7 @@ function unitsHeldKeys(id, keys, wasUnits, first) {
     held.keys.forEach(function (k) { if (!keySet.has(k)) held.keys.delete(k); });
     let lead = 0;
     while (lead < keys.length && held.keys.has(keys[lead])) lead++;
-    if (held.keys.size && lead === held.keys.size && lead < keys.length) return held.keys;
+    if (held.keys.size && (held.pivot ? keySet.has(held.pivot) : lead === held.keys.size && lead < keys.length)) return held.keys;
     UNITS_HELD_MAP.delete(id);
   }
   if (UNITS_FILLING) return null;
@@ -39,7 +39,18 @@ function unitsHeldKeys(id, keys, wasUnits, first) {
   while (lead < keys.length && !(wasUnits && wasUnits.has(keys[lead]))) lead++;
   const n = Math.min(lead, keys.length - first);
   if (n <= first) return null;
-  const entry = { keys: new Set(keys.slice(0, n)), batch: first };
+  // On a return visit, mount a bounded window around the reading position first.
+  // unitsFill consumes the end of the set, so stage the nearest neighbours last.
+  const index = initialKey && lead === keys.length ? keys.indexOf(initialKey) : -1;
+  const entry = { keys: new Set(), batch: first };
+  if (index >= 0 && index < n) {
+    const start = Math.max(0, index - Math.floor(first / 3));
+    entry.pivot = initialKey;
+    for (let a = 0, b = keys.length - 1; a < start || b >= start + first;) {
+      if (start - a > b - (start + first) + 1) entry.keys.add(keys[a++]);
+      else entry.keys.add(keys[b--]);
+    }
+  } else entry.keys = new Set(keys.slice(0, n));
   UNITS_HELD_MAP.set(id, entry);
   if (typeof settleHold === 'function' && typeof requestAnimationFrame === 'function') {
     settleHold(new Promise(function (done) { unitsFill(id, entry, done); }));
@@ -294,7 +305,7 @@ function pdlUnits(spec) {
   };
   const metas = [];
   const parts = [];
-  const held = spec.progressive ? unitsHeldKeys(id, keys, wasUnits, typeof spec.progressive === 'number' ? spec.progressive : UNITS_FIRST) : null;
+  const held = spec.progressive ? unitsHeldKeys(id, keys, wasUnits, typeof spec.progressive === 'number' ? spec.progressive : UNITS_FIRST, source?.initialKey) : null;
   let heldAt = false;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];

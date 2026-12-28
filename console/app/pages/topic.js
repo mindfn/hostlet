@@ -4,6 +4,26 @@
 const HL_STATIC = Object.freeze({ ok: true });
 let HL_DRAWN_STAGE = null, HL_STAGE_TRANSITION = null, HL_PENDING_FOCUS = null;
 const HL_REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)');
+/* While a cold destination is loading the current composer and address still belong to the old topic. */
+function hlTopicLoading(job) {
+  hlDrawSoon();
+  const root = document.documentElement;
+  if (!root) return;
+  const motion = function () { return !HL_REDUCED_MOTION.matches && !motionOff(); };
+  const timer = setTimeout(function () {
+    root.setAttribute('data-topic-loading', motion() ? 'fade' : 'still');
+  }, 140);
+  job.finish = function (opened) {
+    clearTimeout(timer);
+    const faded = root.getAttribute('data-topic-loading') === 'fade';
+    root.removeAttribute('data-topic-loading');
+    if (!opened) hlDrawSoon();
+    else if (faded && motion()) {
+      root.setAttribute('data-topic-enter', '');
+      setTimeout(function () { root.removeAttribute('data-topic-enter'); }, 110);
+    }
+  };
+}
 VM.hlStatic = function () { return HL_STATIC; };
 function hlMainViewAllowed(k, id) { return !!hlView(k, 'main', id); }
 function hlMainViewLabel(k, id = HL.topic?.id) {
@@ -521,7 +541,7 @@ VM.hlStream = function () {
   const showWelcome = !archived && !all.length;
   const { greet, intro, available } = showWelcome ? welcome() : { greet: '', intro: '', available: [] };
   /* The stream keeps every floor together; a member is a search condition, not a filter on the conversation. */
-  const items = pdlKeyedList(plan.keys, function (mid) { return hlStreamReadItem(topicId, mid); });
+  const items = pdlKeyedList(plan.keys, function (mid) { return hlStreamReadItem(topicId, mid); }, { initialKey: t.reading?.mid });
   return {
     none: false, hasTopic: true, id: topicId, items: items, empty: !plan.keys.length, more: t.more,
     earlier: t.more ? { act: 'hlEarlier', loading: !!t.earlierLoading, label: tc('hl.chat.loadEarlier'), loadingLabel: tc('hl.common.loadingShort') } : null,
@@ -675,7 +695,8 @@ function hlEarlier(t = HL.topic) {
   const before = t.before, view = t.chatView || 'floors';
   t.earlierLoading = true;
   const req = hlFetch('GET', '/api/topics/' + t.id + '/messages?view=' + view + '&before=' + before + '&summary=true').then(function (page) {
-    if (t.before !== before || (t.chatView || 'floors') !== view) return t.more;
+    if (t.earlierPromise !== req || t.before !== before || (t.chatView || 'floors') !== view) return t.more;
+    hlSyncChanged(t);
     const byId = new Map(hlVisibleMessages(page).map(function (m) { return [m.id, m]; }));
     t.messages.forEach(function (m) { byId.set(m.id, m); });
     t.messages = Array.from(byId.values()).sort(function (a, b) { return a.seq - b.seq; });
@@ -699,6 +720,9 @@ A.hlChatViewToggle = function () {
   const next = (t.chatView || 'floors') === 'timeline' ? 'floors' : 'timeline';
   const sc = typeof streamRoot === 'function' ? streamRoot() : null;
   const prevAnchor = sc && typeof streamReadingPosition === 'function' ? streamReadingPosition(sc) : null;
+  HL_TOPIC_CACHE.delete(t.id);
+  t.resync?.controller.abort();
+  delete t.resync;
   store.set(hlChatViewStoreKey(t.id), next);
   t.chatView = next;
   t.floorReads = new Set();

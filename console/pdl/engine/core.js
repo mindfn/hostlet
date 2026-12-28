@@ -161,7 +161,7 @@ function pdlKeyedList(keys, readItem, opts) {
       return Reflect.getOwnPropertyDescriptor(t, prop);
     }
   });
-  PDL_KEYED_LISTS.set(list, { keys: ks, read: readItem, sig: sig });
+  PDL_KEYED_LISTS.set(list, { keys: ks, read: readItem, sig: sig, initialKey: opts?.initialKey });
   return list;
 }
 function pdlKeyedListInfo(list) { return PDL_KEYED_LISTS.get(list); }
@@ -736,7 +736,7 @@ function streamReadingPosition(s) {
 /* 先让目标按实际高度排版，结束进场位移后再量它的坐标。 */
 function streamPrepareTarget(el) {
   el.classList.remove('arrive');
-  el.setAttribute('data-scroll-target', '');
+  if (el.dataset?.measure == null) el.setAttribute('data-scroll-target', '');
 }
 function streamAnchorAt(s, el, y, restore) {
   const from = s.scrollTop, a = { st: from, y: y, refs: [anchorRef(s, el)] };

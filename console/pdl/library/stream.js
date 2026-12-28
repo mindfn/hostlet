@@ -44,6 +44,21 @@ if (STREAM_MEASURE) {
     if (!STREAM_MEASURED.has(el)) streamMeasure(el);
   });
 }
+/* A newly mounted stream can still be all 180px placeholders. Lay out only the first
+   viewport around the target before asking the engine to place the anchor. */
+function streamMeasureViewport(s, at) {
+  if (STREAM_MEASURE || !s) return;
+  const row = at ? streamMessage(s, at.mid) : s.querySelector('[data-stream]')?.lastElementChild;
+  if (!row) return;
+  const measured = [];
+  let first = row;
+  for (let i = 0; i < 5 && first.previousElementSibling; i++) first = first.previousElementSibling;
+  for (let n = first; n && measured.length < 12; n = n.nextElementSibling) {
+    n.setAttribute('data-measure', '');
+    measured.push(n);
+  }
+  pdlAfterPaint(function () { measured.forEach(function (n) { n.removeAttribute('data-measure'); }); });
+}
 /* 本地更新记版本时：排版标记是进树后写上的，不算内容 */
 LOCAL_NORM.push(function (root) {
   if (root.removeAttribute) root.removeAttribute('data-measure');
@@ -133,7 +148,7 @@ function tickVisRoot(s) {
    视口里的消息就换了，下一次画出来的刻度 HTML 和上一次不同，整块主区跟着重画，滚一下就冒滚动条 */
 PAINT_SYNC.push(function () {
   document.querySelectorAll('.stream-tick[data-mid]').forEach(function (t) { t.toggleAttribute('data-vis', TICK_VIS.has(t.dataset.mid)); });
-  if (TICK_IO.root) streamJumpSync(TICK_IO.root);
+  if (TICK_IO.root) queueMicrotask(function () { streamJumpSync(TICK_IO.root); });
 });
 treeMatch('#stream', tickVisRoot);
 function tickVisUnwatch(m) {

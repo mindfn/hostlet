@@ -7890,6 +7890,10 @@
          "@usage"
         ],
         "sep": " · "
+       },
+       {
+        "when": ["@turnId", "!@foot", "!@steps", "!@usage"],
+        "lit": " "
        }
       ]
      }
@@ -8184,6 +8188,10 @@
          "@usage"
         ],
         "sep": " · "
+       },
+       {
+        "when": ["@turnId", "!@foot", "!@steps", "!@usage"],
+        "lit": " "
        }
       ]
      }

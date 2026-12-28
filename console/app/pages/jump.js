@@ -113,12 +113,22 @@ function hlFirstTopicFrame(topic) {
     frame = requestAnimationFrame(wait);
   }));
 }
+// Mark the initial rows before any post-render measurements. Let explicit links take precedence below.
+PAINT_SYNC.push(function () {
+  const topic = HL.topic;
+  if (!topic || HL_READING_STREAM?.topic === topic || !hlStreamPlace(topic.id)) return;
+  if (topic.reading === undefined) topic.reading = store.get(hlReadingStreamKey(topic.id), null);
+  streamMeasureViewport(streamRoot(), topic.reading);
+});
 function hlReadingStreamKey(id) { return 'reading-message:' + id; }
 function hlSaveReadingStream() {
   const visit = HL_READING_STREAM;
   if (!visit || visit.restoring || HL_JUMP?.topic === visit.topic || !visit.el.clientHeight) return;
   const at = streamReadingPosition(visit.el);
-  if (at !== undefined) store.set(hlReadingStreamKey(visit.topic.id), at);
+  if (at !== undefined) {
+    visit.topic.reading = at;
+    store.set(hlReadingStreamKey(visit.topic.id), at);
+  }
 }
 beforeRender(function () {
   const visit = HL_READING_STREAM;
@@ -135,7 +145,13 @@ onRender(function () {
     if (!visit.restoring || HL_READING_STREAM !== visit || HL.topic !== topic) return;
     /* The explicit destination is set by the navigation callback after its first paint. */
     if (HL_JUMP?.topic === topic || topic.addressMid) { visit.restoring = false; hlViewportReadSync(); return; }
-    const at = store.get(hlReadingStreamKey(topic.id), null);
+    const at = topic.reading === undefined ? store.get(hlReadingStreamKey(topic.id), null) : topic.reading;
+    if (at?.mid && Number.isFinite(at.off) && visit.el.querySelector && streamMessage(visit.el, at.mid)) {
+      streamScrollTo(at);
+      visit.restoring = false;
+      hlViewportReadSync();
+      return;
+    }
     const latest = function () { streamScrollTo(null); visit.restoring = false; hlViewportReadSync(); };
     if (!at?.mid || !Number.isFinite(at.off)) return latest();
     hlJumpToMessage(topic, at.mid, { off: at.off, after: function () { visit.restoring = false; hlViewportReadSync(); }, unavailable: latest });
