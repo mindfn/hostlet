@@ -210,7 +210,7 @@ function hlFlushPendingFocus() {
   const id = HL_PENDING_FOCUS;
   if (!id || HL_STAGE_TRANSITION) return;
   HL_PENDING_FOCUS = null;
-  if (S.route === 'chat') focusField(id);
+  if (hlIsTopicPage()) focusField(id);
 }
 function hlFocusComposer() {
   if (HL_STAGE_TRANSITION) { HL_PENDING_FOCUS = HL_COMPOSE_INPUT; return; }

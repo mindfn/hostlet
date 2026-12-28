@@ -42,6 +42,9 @@ test('local client status is same-origin only, distinguishes failure from sign-o
   await check('codex', true);
   await check('claude', false);
   await check('opencode', true);
+  // Native auth switch can keep multiple valid credentials for the same integration.
+  command('opencode', list, 'console.log(JSON.stringify([{ id: "test", connections: [{ type: "credential", id: "one" }, { type: "credential", id: "two" }] }]));');
+  await check('opencode', true);
   await check('agy', false);
   await check('echo', null);
   await check('kimi', true);

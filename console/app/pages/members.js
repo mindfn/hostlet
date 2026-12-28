@@ -304,7 +304,7 @@ async function hlFirstInstall(state, row) {
   } catch { /* No confirmed installation action for this platform. */ }
 }
 function hlFirstSync() {
-  if (S.route !== 'chat' || HL.topic || !hlNeedsMember()) {
+  if (!hlIsTopicPage() || HL.topic || !hlNeedsMember()) {
     hlFirst = null;
     return;
   }
@@ -364,6 +364,7 @@ async function hlFirstStatus(state, row, afterLogin) {
   } catch {
     row.loggedIn = null;
   }
+  if (state !== hlFirst || state.rows.get(name) !== row) return;
   if (row.loggedIn === false || (afterLogin && row.loggedIn === true)) delete row.choice;
   hlFirstChanged();
 }

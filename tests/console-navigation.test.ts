@@ -15732,7 +15732,7 @@ test('primary list views declare inner list scrolling backed by shared container
 function firstHome() {
   const nav = consoleNav(true);
   nav.run(`
-    S.route = 'chat'; HL.topic = null;
+    go('chat'); HL.topic = null;
     HL.members = [{ id: 'notice', kind: 'plugin', canReceive: false }];
     fixtureTopics([{ id: 'system', system: true }, { id: 'child', parentId: 'system', system: true }]);
     render = hlDrawSoon = () => {};
@@ -15808,6 +15808,35 @@ test('first home checks only detected clients, keeps manual choices and rechecks
   `);
   await settle();
   assert.deepEqual(value('firstRows()[3]'), ['missing', true, true, '']);
+});
+
+test('the home route loads the same first screen as chat, supports redetection and focuses the composer', async () => {
+  const { run, value, settle } = firstHome();
+  run(`
+    go('home');
+    hlFirst = null;
+    const request = hlFetch, paths = [];
+    hlFetch = async (method, path, data) => {
+      paths.push(path);
+      if (path === '/api/host/paths') return { home: '/hostlet' };
+      if (path.startsWith('/api/adapters')) return clients;
+      return request(method, path, data);
+    };
+    hlFirstSync();
+  `);
+  await settle();
+  assert.equal(run('hlNavHidden()'), true);
+  assert.deepEqual(value('gates()'), [true, false]);
+  assert.equal(run('S.route'), 'home');
+  assert.equal(run('VM.hlFirstMembers().clients.length'), 4);
+  await run('A.hlFirstRefresh()');
+  await settle();
+  assert.equal(run("paths.includes('/api/adapters?fresh=true')"), true);
+  run('hlFirstSync()');
+  await run('A.hlFirstStart()');
+  assert.deepEqual(value('gates()'), [false, true]);
+  assert.equal(run('focused'), 1);
+  assert.equal(run('hlFirst'), null);
 });
 
 test('first home offers manual choice without local access, hides unavailable terminal actions and ignores stale checks', async () => {

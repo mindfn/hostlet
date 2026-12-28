@@ -31,13 +31,16 @@ function authList(stdout: string): { id: string; connections?: unknown }[] {
 function parseIntegrationCredential(stdout: string, integrationId: string): { signedIn: boolean; credentialId?: string } {
   const target = authList(stdout).find((row) => row.id === integrationId);
   if (!target) return { signedIn: false };
-  const { credentialId } = parseConnections(target);
+  const { credentials } = parseConnections(target);
+  // Managed logins must identify exactly one logout target. A local profile can switch between several.
+  if (credentials.length > 1) throw new Error('OpenCode 有多条凭据，无法唯一确定注销对象');
+  const [credentialId] = credentials;
   return credentialId ? { signedIn: true, credentialId } : { signedIn: false };
 }
 
 function parseConnections(target: { id: string; connections?: unknown }) {
   if (!Array.isArray(target.connections)) throw new Error(`OpenCode auth list 的 ${target.id} 缺少 connections`);
-  let credentialId: string | undefined;
+  const credentials: string[] = [];
   for (const connection of target.connections as unknown[]) {
     if (!connection || typeof connection !== 'object' || typeof (connection as { type?: unknown }).type !== 'string') {
       throw new Error('OpenCode auth list 含无效连接');
@@ -45,15 +48,14 @@ function parseConnections(target: { id: string; connections?: unknown }) {
     const { type, id, name } = connection as { type: string; id?: unknown; name?: unknown };
     if (type === 'credential') {
       if (typeof id !== 'string' || !id) throw new Error('OpenCode 凭据缺少 ID');
-      if (credentialId !== undefined) throw new Error('OpenCode 有多条凭据，无法唯一确定注销对象');
-      credentialId = id;
+      credentials.push(id);
     } else if (type === 'env') {
       if (typeof name !== 'string' || !name) throw new Error('OpenCode 环境连接缺少变量名');
     } else {
       throw new Error('OpenCode auth list 含无法识别的连接类型');
     }
   }
-  return { credentialId, connected: target.connections.length > 0 };
+  return { credentials, connected: target.connections.length > 0 };
 }
 
 /** Whether the integration has a stored credential. A list that is not well-formed is unknown, not signed out. */
