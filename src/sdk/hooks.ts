@@ -3,7 +3,7 @@ import type {
 } from '../runtime/runtime.ts';
 import type { TopicBaseContext, TopicCapsContext, TopicContext } from '../core/topics.ts';
 import type { SessionContext, SessionEndContext, SessionFingerprintEntry } from '../core/instances.ts';
-import type { TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext } from '../core/a2a-types.ts';
+import type { TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnFailureClaim } from '../core/a2a-types.ts';
 import type { HandoffBlockedContext } from '../core/blocked-handoffs.ts';
 import type { ToolResultContext, ToolResultNote } from './contracts.ts';
 
@@ -11,7 +11,7 @@ export type {
   EventPhase, EventPhases, LifecyclePhase, LifecyclePhases, PipelinePhase, PipelinePhases,
   TopicBaseContext, TopicCapsContext, TopicContext,
   SessionContext, SessionEndContext, SessionFingerprintEntry,
-  TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext,
+  TurnClue, TurnContext, TurnDispatchedContext, TurnEndContext, TurnFailureClaim,
   HandoffBlockedContext, ToolResultContext, ToolResultNote,
 };
 

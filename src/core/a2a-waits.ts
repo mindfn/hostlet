@@ -16,6 +16,7 @@ type Target = Request & {
 export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   available(topic: string, member: string): boolean;
   retrying(topic: string, member: string, reply: string): boolean;
+  claimingFailure(reply: string, turn: string): boolean;
   wake(topic: string, memberId?: string): Promise<void>;
 }) {
   const { db } = ctx.get('store');
@@ -41,6 +42,12 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
   const complete = db.prepare('UPDATE a2a_waits SET receipt = ? WHERE source = ? AND receipt IS NULL');
   const results = db.prepare('SELECT * FROM a2a_waits WHERE receipt = ? AND author = ? ORDER BY rowid');
   const hasReceipt = db.prepare('SELECT 1 FROM a2a_waits WHERE receipt = ? AND author = ? LIMIT 1');
+  const hasPendingForSources = db.prepare(`
+    SELECT 1 FROM a2a_waits
+    WHERE topic = ? AND member = ? AND state = 'pending' AND result IS NULL AND receipt IS NULL
+      AND source IN (SELECT value FROM json_each(?))
+    LIMIT 1
+  `);
   const drop = db.prepare('DELETE FROM a2a_waits WHERE source = ?');
   const enqueue = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
 
@@ -88,7 +95,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (t.result) return { state: 'replied' as const, result: t.result };
     const live = kernel.liveSlot(t.topic, t.member);
     if (turn.interrupted || live?.followUpOf === turn.id || live?.messageId === turn.replyId
-      || ops.retrying(t.topic, t.member, turn.replyId)) return;
+      || ops.retrying(t.topic, t.member, turn.replyId) || ops.claimingFailure(turn.replyId, turn.id)) return;
     if (turn.status === 'completed') {
       const trace = turn.trace;
       if (!trace?.read.includes(t.source)) return;
@@ -184,5 +191,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     return { ...message, content: [message.content, ...lines].join('\n') };
   }
   const isReceipt = (messageId: string, author: string) => hasReceipt.get(messageId, author) !== undefined;
-  return { register, recordClaim, isResult, isReceipt, settled, input, schedule };
+  const hasPending = (topic: string, member: string, sources: readonly string[]) =>
+    sources.length > 0 && hasPendingForSources.get(topic, member, JSON.stringify(sources)) !== undefined;
+  return { register, recordClaim, isResult, isReceipt, hasPending, settled, input, schedule };
 }

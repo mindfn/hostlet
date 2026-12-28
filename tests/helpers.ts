@@ -347,6 +347,7 @@ export function emitTurnEnded(runtime: Runtime, input: Pick<TurnEndContext, 'tur
     systemPromptParts: input.systemPromptParts ?? EMPTY_PARTS,
     inputParts: input.inputParts ?? EMPTY_PARTS,
     followUp: input.followUp ?? (() => false),
+    claimFailure: input.claimFailure ?? (() => null),
   };
   runtime.emitPhase(Phase.TURN_ENDED, ctx);
   return ctx;
