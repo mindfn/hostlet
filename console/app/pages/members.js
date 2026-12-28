@@ -93,6 +93,7 @@ function hlReadPageOnce(what) {
 }
 function hlSyncPageReads() {
   if (!HL.ready) return;
+  hlFirstSync();
   if (S.route === 'members') {
     hlReadPageOnce('members');
     hlReadPageOnce('instances');
@@ -192,13 +193,16 @@ function hlQuickMember(adapter) {
   return { name: number === 1 ? base : base + ' ' + number, handle: handle, adapter: adapter.name, options: pdlClone(template.options || {}),
     color: template.color, icon: adapter.icon };
 }
+function hlClientIdentity(a) {
+  return { name: a.icon ? a.title : (a.memberTemplate?.name || a.title), avatarPath: a.icon, color: a.memberTemplate?.color };
+}
 VM.hlClients = function () {
   return { empty: tc(HLP.adapters ? 'hl.members.noClients' : 'hl.pdl.s147'), clients: (HLP.adapters || []).map(function (a) {
     const missing = a.capabilities.detect && !a.detected.installed;
     return {
       name: a.name,
       title: a.title,
-      identity: { name: a.icon ? a.title : (a.memberTemplate?.name || a.title), avatarPath: a.icon, color: a.memberTemplate?.color },
+      identity: hlClientIdentity(a),
       meta: a.detected.version || a.detected.note || (missing ? tc('hl.members.clientMissing') : ''),
     };
   }) };
@@ -274,3 +278,206 @@ A.hlAvatarClear = function (d) {
 };
 A.hlClientsRefresh = function () { return hlAdaptersRead(true).then(function () { render(true); }, hlFail); };
 A.hlClients = function () { dialog({ kind: 'hlClients' }); return A.hlClientsRefresh(); };
+
+/* The empty home owns this selection for one visit. Member and adapter collections remain authoritative. */
+let hlFirst = null;
+function hlNeedsMember() {
+  HLP_VER.get('first');
+  return !!(hlFirst?.saving || hlFirst?.saved.size) || !HL.members.some(function (m) { return m.adapter || m.canReceive; });
+}
+function hlFirstChanged() { HLP_VER.touch('first'); hlDrawSoon(); }
+function hlFirstClients() {
+  return (HLP.adapters || []).filter(function (a) { return a.capabilities.detect && !a.capabilities.requiresCommand; });
+}
+// The installer knows which platforms it supports. Its status call never installs anything.
+async function hlFirstInstall(state, row) {
+  const field = hlConfigField('plugin:' + row.adapter.plugin, 'clientSetup');
+  if (!field?.available) return;
+  const step = field.actions?.find(function (action) { return action.id === 'install'; });
+  if (!step?.call || step.call.ask?.length || field.statusCall?.ask?.length) return;
+  try {
+    const status = field.statusCall && await hlFetch('POST', field.statusCall.path, {});
+    if (status && status.step !== 'install' && status.step !== 'progress') return;
+    if (hlFirst !== state || state.rows.get(row.adapter.name) !== row) return;
+    row.install = step.call.path;
+    hlFirstChanged();
+  } catch { /* No confirmed installation action for this platform. */ }
+}
+function hlFirstSync() {
+  if (!hlIsTopicPage() || HL.topic || !hlNeedsMember()) {
+    hlFirst = null;
+    return;
+  }
+  if (!hlFirst) {
+    hlFirst = { rows: new Map(), saved: new Set() };
+    HL_HOST_PATHS.load().catch(hlFail);
+    void hlFirstRead(false);
+  } else if (!hlFirst.reading && hlFirst.source !== HLP.adapters) {
+    hlFirstRows(hlFirst, false);
+  }
+}
+async function hlFirstRead(fresh) {
+  const state = hlFirst;
+  if (!state || state.reading || state.saving) return;
+  state.reading = true;
+  state.error = '';
+  hlFirstChanged();
+  try {
+    await hlAdaptersRead(fresh);
+    if (hlFirst === state) hlFirstRows(state, fresh);
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.reading = false;
+    hlFirstChanged();
+  }
+}
+function hlFirstRows(state, fresh) {
+  const before = state.rows;
+  state.source = HLP.adapters;
+  state.rows = new Map();
+  const check = [];
+  for (const a of hlFirstClients()) {
+    const prior = before.get(a.name);
+    const row = !fresh && prior?.adapter === a ? prior : { adapter: a, choice: prior?.choice, loggedIn: null };
+    state.rows.set(a.name, row);
+    if (row === prior || state.saved.has(a.name) || !webLocalConsole()) continue;
+    if (!a.detected.installed) {
+      if (hlResultView('terminal')) void hlFirstInstall(state, row);
+      continue;
+    }
+    if (!a.capabilities.localLogin) continue;
+    row.loggedIn = undefined;
+    check.push(row);
+  }
+  hlFirstChanged();
+  if (check.length) void hlLoadMemberCredentialsProvider().then(function () {
+    for (const row of check) void hlFirstStatus(state, row);
+  });
+}
+async function hlFirstStatus(state, row, afterLogin) {
+  const name = row.adapter.name;
+  if (state !== hlFirst || state.rows.get(name) !== row) return;
+  try {
+    const result = await ENGINE_PARTS.memberCredentials?.checkLocalLogin?.(name);
+    row.loggedIn = result?.loggedIn ?? null;
+  } catch {
+    row.loggedIn = null;
+  }
+  if (state !== hlFirst || state.rows.get(name) !== row) return;
+  if (row.loggedIn === false || (afterLogin && row.loggedIn === true)) delete row.choice;
+  hlFirstChanged();
+}
+function hlFirstSelectable(row) {
+  return row.adapter.detected.installed && (row.loggedIn === true || row.loggedIn === null);
+}
+function hlFirstChecked(row) {
+  return hlFirstSelectable(row) && (row.choice ?? row.loggedIn === true);
+}
+VM.hlFirstMembers = function () {
+  HLP_VER.get('first');
+  const state = hlFirst, busy = !!(state?.reading || state?.saving || state?.opening);
+  const local = webLocalConsole(), terminal = local && hlResultView('terminal');
+  const clients = Array.from(state?.rows.values() || [], function (row) {
+    const a = row.adapter, saved = state.saved.has(a.name), installed = a.detected.installed;
+    const ready = row.loggedIn === true, pending = row.loggedIn === undefined;
+    const toggle = !saved && hlFirstSelectable(row);
+    const action = terminal && !saved && !pending && !ready &&
+      (installed ? a.capabilities.localLogin && ENGINE_PARTS.memberCredentials?.openLocalLogin : row.install);
+    const name = ready && !saved ? hlQuickMember(a).name : '';
+    const meta = saved ? tc('hl.members.added') : !installed ? tc('hl.members.notFound')
+      : pending ? tc('hl.pdl.s147') : ready ? tc(VIEWPORT.drawer && name === a.title ? 'hl.members.signedInShort' : 'hl.members.signedIn', name)
+      : tc(row.loggedIn === false ? 'hl.members.signInNeeded' : 'hl.members.signInUnknown');
+    return { name: a.name, title: a.title, identity: hlClientIdentity(a), meta: meta,
+      toggle: toggle, on: toggle && hlFirstChecked(row), busy: busy,
+      action: action ? tc(installed ? 'hl.members.signIn' : 'hl.ext.installMenu') : '' };
+  });
+  const path = HLP.hostPaths?.home;
+  const shown = VIEWPORT.drawer ? path?.replace(/^.+([\\/][^\\/]+)$/, '…$1') : path;
+  const selected = clients.some(function (c) { return c.on; });
+  return { clients: clients, busy: busy, narrow: VIEWPORT.drawer, error: state?.error,
+    empty: tc(!state || state.reading ? 'hl.pdl.s147' : 'hl.members.noClients'),
+    path: path ? tc('hl.members.dataLocation', shown) : '', fullPath: path, remote: !local,
+    start: tc(state?.saving ? 'hl.members.adding' : !state?.saved.size ? 'hl.members.start' : selected ? 'common.retry' : 'hl.common.continue'),
+    disabled: busy || !(state?.saved.size || selected) };
+};
+A.hlFirstRefresh = function () { return hlFirstRead(true); };
+A.hlFirstToggle = function (d) {
+  const row = hlFirst?.rows.get(d.name);
+  if (!row || hlFirst.saving || hlFirst.reading || hlFirst.saved.has(d.name) || !hlFirstSelectable(row)) return;
+  row.choice = !hlFirstChecked(row);
+  hlFirstChanged();
+};
+A.hlFirstSetup = async function (d) {
+  const state = hlFirst, row = state?.rows.get(d.name);
+  if (!row || state.opening || state.reading || state.saving || !webLocalConsole() || !hlResultView('terminal')) return;
+  const a = row.adapter, install = !a.detected.installed;
+  if (install ? !row.install : !ENGINE_PARTS.memberCredentials?.openLocalLogin) return;
+  state.opening = true;
+  state.error = '';
+  hlFirstChanged();
+  try {
+    const result = install ? await hlFetch('POST', row.install, {})
+      : { render: 'terminal', data: await ENGINE_PARTS.memberCredentials.openLocalLogin(a.name) };
+    if (state !== hlFirst) return;
+    const command = hlOpenResult(result.render, result.data, result.data?.title || tc('hl.members.loginTitle', a.title), async function (frame) {
+      if (state !== hlFirst) return;
+      const current = state.rows.get(a.name);
+      if (!current) return;
+      if (install) {
+        if (!current.adapter.detected.installed) await hlFirstRead(true);
+      } else await hlFirstStatus(state, current, true);
+      const updated = state.rows.get(a.name);
+      const success = install ? updated?.adapter.detected.installed : updated?.loggedIn;
+      if (success && frame.code === 0 && !frame.signal && S.dialog?.result === command) { S.dialog = null; render(true); }
+    });
+    if (!command) state.error = result.label || tc('hl.members.noTerminal');
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.opening = false;
+    hlFirstChanged();
+  }
+};
+A.hlFirstStart = async function () {
+  const state = hlFirst;
+  if (!state || state.saving || state.reading || state.opening) return;
+  const picked = Array.from(state.rows.values()).filter(function (row) {
+    return !state.saved.has(row.adapter.name) && hlFirstChecked(row);
+  });
+  if (!picked.length && !state.saved.size) return;
+  // A slow check finishing after Start must not add a client to a subsequent retry.
+  for (const row of state.rows.values()) {
+    if (row.loggedIn === undefined) row.choice = false;
+  }
+  state.saving = true;
+  state.error = '';
+  hlFirstChanged();
+  try {
+    const failed = [];
+    await Promise.all(picked.map(async function (row) {
+      const a = row.adapter;
+      try {
+        // SSE may have already confirmed an earlier request whose response was lost.
+        if (!HL.members.some(function (m) { return m.adapter === a.name; })) await hlMemberSave(hlQuickMember(a));
+        state.saved.add(a.name);
+      } catch (error) {
+        failed.push(a.title + ' · ' + error.message);
+      }
+    }));
+    if (state !== hlFirst) return;
+    if (failed.length) { state.error = failed.join('\n'); return; }
+    // A slow event stream can deliver the first member after the HTTP reply.
+    if (!HL.members.some(function (m) { return state.saved.has(m.adapter); })) await HL_MEMBERS.refresh();
+    if (state !== hlFirst) return;
+    hlFirst = null;
+    HLP_VER.touch('first');
+    render(true);
+    hlFocusComposer();
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.saving = false;
+    hlFirstChanged();
+  }
+};

@@ -888,9 +888,9 @@ function hlPluginBind(pk, registration, module) {
       unbind.push(release);
       return release;
     },
-    registerMemberCredentials(read) {
+    registerMemberCredentials(provider) {
       if (ENGINE_PARTS.memberCredentials) throw new Error('A member credentials provider is already registered');
-      ENGINE_PARTS.memberCredentials = read;
+      ENGINE_PARTS.memberCredentials = provider;
       unbind.push(() => { delete ENGINE_PARTS.memberCredentials; });
     },
     onInboxSourceChange: function (fn) {

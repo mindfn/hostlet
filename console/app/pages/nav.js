@@ -62,7 +62,8 @@ VM.hlNavTop = function () {
 };
 HU.navCollapsed = store.get('navCollapsed', null);
 /* Only the desktop column has a collapse preference. The drawer lives in S.navOpen. */
-function hlNavCanHide() { return !VIEWPORT.drawer && (S.route === 'chat' || S.route === 'home'); }
+function hlIsTopicPage() { return S.route === 'chat' || S.route === 'home'; }
+function hlNavCanHide() { return !VIEWPORT.drawer && hlIsTopicPage(); }
 function hlDrawerLayoutChanged() {
   if (!DRAWER_MEDIA.matches) S.navOpen = false;
   const visit = hlPanelVisit;
@@ -80,7 +81,13 @@ function hlNavHidden() {
   if (HU.navCollapsed === true) return true;
   if (HU.navCollapsed === false) return false;
   HL_NAV_VER.get('meta');
-  return HL_NAV.total <= 1 && !HL_NAV.archiveCount && !HL.trash.length;
+  if (HL_NAV.archiveCount || HL.trash.length) return false;
+  if (HL_NAV.total <= 1) return true;
+  // A system topic can have children even before the owner has created a topic.
+  if (HL.topic || !hlNeedsMember()) return false;
+  HL_NAV_BRANCH.get('');
+  const root = HL_NAV.pages.get('');
+  return !!root?.loaded && !root.next && root.ids.every(function (id) { return hlTopic(id)?.system; });
 }
 function hlNavCollapseOnce() {
   if (!hlNavCanHide() || HU.navCollapsed === true) return;

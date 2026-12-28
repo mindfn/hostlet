@@ -808,10 +808,10 @@ test('member edit opens immediately, loads options asynchronously, preserves dra
       options: { model: 'swe-2-high', effort: 'max', contextWindow: '500000' }, env: { FOO: 'bar' },
     }];
     HLP.adapters = [{ name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } }];
-    ENGINE_PARTS.memberCredentials = async () => [
+    ENGINE_PARTS.memberCredentials = { list: async () => [
       { id: 'acct_a', adapter: 'devin', name: 'Account A' },
       { id: 'acct_b', adapter: 'devin', name: 'Account B' },
-    ];
+    ] };
     globalThis.__pending = new Map();
     globalThis.__saved = [];
     hlFetch = (method, path, body) => {
@@ -929,10 +929,10 @@ test('member edit fetches owner detail on demand, sends diff-only PATCH preservi
       { name: 'codex', title: 'Codex', capabilities: { keys: ['openai-responses'], account: true, command: 'codex app-server' } },
       { name: 'claude', title: 'Claude', capabilities: { keys: ['anthropic'], account: true, command: 'claude' }, memberTemplate: { options: { handoffAt: 0.85 } } },
     ];
-    ENGINE_PARTS.memberCredentials = async () => [
+    ENGINE_PARTS.memberCredentials = { list: async () => [
       { id: 'acct_a', adapter: 'codex', name: 'Codex A' },
       { id: 'acct_b', adapter: 'codex', name: 'Codex B' },
-    ];
+    ] };
     globalThis.__posts = [];
     globalThis.__failDetail = false;
     hlFetch = (method, path, body) => {
@@ -1126,7 +1126,7 @@ test('member edit scopes retries to current account and settles credentials and 
     globalThis.__pending = new Map();
     globalThis.__posted = [];
     let releaseCreds;
-    ENGINE_PARTS.memberCredentials = () => new Promise((resolve) => { releaseCreds = resolve; });
+    ENGINE_PARTS.memberCredentials = { list: () => new Promise((resolve) => { releaseCreds = resolve; }) };
     globalThis.__releaseCreds = () => releaseCreds([
       { id: 'key_a', protocol: 'openai', name: 'Key A' },
       { id: 'key_b', protocol: 'openai', name: 'Key B' },
@@ -1225,7 +1225,7 @@ test('member edit keeps draft and settles in-flight options when persona save fa
       options: { model: 'old-model' }, env: {},
     }];
     HLP.adapters = [{ name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } }];
-    ENGINE_PARTS.memberCredentials = async () => [];
+    ENGINE_PARTS.memberCredentials = { list: async () => [] };
     globalThis.__pendingOpts = null;
     globalThis.__savedMembers = [];
     globalThis.__personaCalls = 0;
@@ -1310,7 +1310,7 @@ test('prompt persona field saves once, disappears while disabled, and never cros
       { id: 'm_b', kind: 'agent', name: 'B', handle: 'b', adapter: 'devin', key: '', enabled: true, options: {}, env: {} },
     ];
     HLP.adapters = [{ name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } }];
-    ENGINE_PARTS.memberCredentials = async () => [];
+    ENGINE_PARTS.memberCredentials = { list: async () => [] };
     globalThis.__personaReads = [];
     globalThis.__personaPuts = [];
     globalThis.__memberPosts = [];
@@ -3051,6 +3051,7 @@ test('opening the narrow drawer loads remembered branches regardless of desktop 
     nav.run(`
       DRAWER_MEDIA.matches = true;
       VIEWPORT.drawer = true;
+      HL.members = [{ id: 'existing', adapter: 'echo' }];
       addTopic('root');
       HL_NAV.children.set('root', true);
       const requests = [];
@@ -6431,7 +6432,7 @@ test('member credentials wait only for the fragment that provides them', async (
       return Promise.resolve({});
     };
     ENGINE_PARTS.pluginMount = async function (pk) {
-      if (pk === 'keys') ENGINE_PARTS.memberCredentials = function () { return Promise.resolve([{ id: 'key_one' }]); };
+      if (pk === 'keys') ENGINE_PARTS.memberCredentials = { list: function () { return Promise.resolve([{ id: 'key_one' }]); } };
     };
     hlPluginIndexApply([{ name: 'keys', state: 'started' }, { name: 'ops', state: 'started' }], {
       keys: { revision: 'test', provides: ['memberCredentials'] },
@@ -6467,7 +6468,7 @@ test('the keys fragment stays out of startup and loads when member credentials a
       return Promise.resolve({});
     };
     ENGINE_PARTS.pluginMount = async function (pk) {
-      if (pk === 'keys') ENGINE_PARTS.memberCredentials = function () { return Promise.resolve([{ id: 'key_lazy' }]); };
+      if (pk === 'keys') ENGINE_PARTS.memberCredentials = { list: function () { return Promise.resolve([{ id: 'key_lazy' }]); } };
     };
     globalThis.__startupResult = hlPluginIndexApply([{ name: 'keys', state: 'started' }], {
       keys: { revision: 'test', provides: ['memberCredentials'] }
@@ -15726,6 +15727,176 @@ test('primary list views declare inner list scrolling backed by shared container
   nav.load('pdl/library/buttons.js', 'pdl/library/charts.js');
   const html = nav.run("PDL_COMPONENTS.graph({ fill: true, label: 'Test', nodes: [{ id: 'a', x: 0, y: 0, text: 'A' }], edges: [] }, {}, {})") as string;
   assert.match(html, /class="group g-wrap g-fill vw-scroll"/);
+});
+
+function firstHome() {
+  const nav = consoleNav(true);
+  nav.run(`
+    go('chat'); HL.topic = null;
+    HL.members = [{ id: 'notice', kind: 'plugin', canReceive: false }];
+    fixtureTopics([{ id: 'system', system: true }, { id: 'child', parentId: 'system', system: true }]);
+    render = hlDrawSoon = () => {};
+    webLocalConsole = () => true;
+    hlResultView = kind => kind === 'terminal' ? { view: 'test.terminal' } : null;
+    const clients = ['ready', 'out', 'uncertain', 'missing'].map(name => ({
+      name, title: name, icon: '/clients/' + name, plugin: 'owner-' + name,
+      memberTemplate: { name: 'Agent ' + name, options: { handoffAt: 0.85 } },
+      capabilities: { detect: true, localLogin: true }, detected: { installed: name !== 'missing' }
+    }));
+    HLP.adapters = [...clients, { name: 'custom', capabilities: { detect: true, requiresCommand: true } }];
+    HLP.config = { groups: [{ scope: 'plugin:owner-missing', fields: [{ key: 'clientSetup', available: true,
+      statusCall: { path: '/status' }, actions: [{ id: 'install', call: { path: '/install', ask: [] } }] }] }] };
+    const probes = [], posts = [];
+    let status = 'install', authenticated = false, focused = 0;
+    hlFocusComposer = () => { focused++; };
+    hlFetch = async (method, path, data) => {
+      posts.push([method, path, data]);
+      if (path === '/status') return { step: status };
+      if (path === '/install') return { render: 'terminal', data: { path: '/pty' } };
+      if (path === '/api/members') { HL.members = [...HL.members, data]; return data; }
+      throw Error(path);
+    };
+    ENGINE_PARTS.memberCredentials = {
+      list() { throw Error('must not enumerate managed credentials'); },
+      async checkLocalLogin(name) {
+        probes.push(name);
+        if (name === 'uncertain') throw Error('timed out');
+        return { loggedIn: name === 'ready' || authenticated };
+      },
+      async openLocalLogin(name) { return { path: '/pty/' + name }; }
+    };
+    hlFirst = { rows: new Map(), saved: new Set() };
+    const refresh = () => hlFirstRows(hlFirst, true);
+    const firstRows = () => VM.hlFirstMembers().clients.map(c => [c.name, c.toggle, c.on, c.action]);
+    const gates = () => [VM.hlStream().needMember, VM.hlComposer().compose];
+  `);
+  const value = (expr: string) => JSON.parse(nav.run('JSON.stringify(' + expr + ')'));
+  return { run: nav.run, value, settle: flushConsolePromises };
+}
+
+test('first home checks only detected clients, keeps manual choices and rechecks the login terminal', async () => {
+  const { run, value, settle } = firstHome();
+  assert.deepEqual(value('gates()'), [true, false]);
+  assert.equal(run('hlNavHidden()'), true);
+  assert.equal(run('HU.navCollapsed = false; hlNavHidden()'), false);
+  run('refresh()');
+  await settle();
+  assert.deepEqual(value('probes'), ['ready', 'out', 'uncertain']);
+  assert.deepEqual(value('firstRows()'), [
+    ['ready', true, true, ''], ['out', false, false, '去登录'],
+    ['uncertain', true, false, '去登录'], ['missing', false, false, '安装'],
+  ]);
+  run("A.hlFirstToggle({name:'ready'}); A.hlFirstToggle({name:'out'})");
+  assert.equal(run('VM.hlFirstMembers().disabled'), true);
+  await run('A.hlFirstStart()');
+  assert.deepEqual(value('posts.map(p => p[1])'), ['/status']);
+  run("A.hlFirstToggle({name:'uncertain'}); refresh()");
+  await settle();
+  assert.deepEqual(value('firstRows().map(r => r[2])'), [false, false, true, false]);
+  run("hlOpenResult = (kind, data, title, onExit) => { S.dialog = {result:{kind, data, onExit}}; return S.dialog.result; }");
+  await run("A.hlFirstSetup({name:'out'})");
+  assert.equal(run('S.dialog.result.data.path'), '/pty/out');
+  await run('authenticated = true; S.dialog.result.onExit({code: 0})');
+  assert.equal(run('S.dialog'), null);
+  assert.deepEqual(value('firstRows().map(r => r[2])'), [false, true, true, false]);
+  await run("A.hlFirstSetup({name:'missing'})");
+  assert.equal(run('posts.at(-1)[1]'), '/install');
+  run(`
+    S.dialog = null;
+    HLP.adapters = clients.map(a => a.name === 'missing' ? {...a, detected:{installed:true}} : a);
+    hlFirstSync();
+  `);
+  await settle();
+  assert.deepEqual(value('firstRows()[3]'), ['missing', true, true, '']);
+});
+
+test('the home route loads the same first screen as chat, supports redetection and focuses the composer', async () => {
+  const { run, value, settle } = firstHome();
+  run(`
+    go('home');
+    hlFirst = null;
+    const request = hlFetch, paths = [];
+    hlFetch = async (method, path, data) => {
+      paths.push(path);
+      if (path === '/api/host/paths') return { home: '/hostlet' };
+      if (path.startsWith('/api/adapters')) return clients;
+      return request(method, path, data);
+    };
+    hlFirstSync();
+  `);
+  await settle();
+  assert.equal(run('hlNavHidden()'), true);
+  assert.deepEqual(value('gates()'), [true, false]);
+  assert.equal(run('S.route'), 'home');
+  assert.equal(run('VM.hlFirstMembers().clients.length'), 4);
+  await run('A.hlFirstRefresh()');
+  await settle();
+  assert.equal(run("paths.includes('/api/adapters?fresh=true')"), true);
+  run('hlFirstSync()');
+  await run('A.hlFirstStart()');
+  assert.deepEqual(value('gates()'), [false, true]);
+  assert.equal(run('focused'), 1);
+  assert.equal(run('hlFirst'), null);
+});
+
+test('first home offers manual choice without local access, hides unavailable terminal actions and ignores stale checks', async () => {
+  const { run, value, settle } = firstHome();
+  run('webLocalConsole = () => false; refresh()');
+  await settle();
+  assert.deepEqual(value('[probes, posts]'), [[], []]);
+  assert.deepEqual(value('firstRows().map(r => r.slice(1))'), [[true, false, ''], [true, false, ''], [true, false, ''], [false, false, '']]);
+  run("webLocalConsole = () => true; status = 'unavailable'; delete ENGINE_PARTS.memberCredentials; refresh()");
+  await settle();
+  assert.equal(run('firstRows().some(r => r[3])'), false);
+  run(`
+    hlResultView = () => null;
+    let resolveOld;
+    ENGINE_PARTS.memberCredentials = { checkLocalLogin: name => name === 'ready'
+      ? new Promise(resolve => { resolveOld = resolve; }) : { loggedIn: false }, openLocalLogin() {} };
+    refresh();
+  `);
+  await settle();
+  assert.equal(run('firstRows().some(r => r[3])'), false);
+  run("ENGINE_PARTS.memberCredentials.checkLocalLogin = () => ({loggedIn: false}); refresh()");
+  await settle();
+  run('resolveOld({loggedIn:true})');
+  await settle();
+  assert.equal(run('VM.hlFirstMembers().disabled'), true);
+});
+
+test('first home holds the composer through member pushes, skips saved rows on retry and can continue after a partial save', async () => {
+  for (const retry of [true, false]) {
+    const { run, value, settle } = firstHome();
+    run(`
+      const late = Promise.withResolvers(), check = ENGINE_PARTS.memberCredentials.checkLocalLogin;
+      ENGINE_PARTS.memberCredentials.checkLocalLogin = name => name === 'out' ? late.promise : check(name);
+      refresh();
+    `);
+    await settle();
+    run(`
+      A.hlFirstToggle({name:'uncertain'});
+      const save = hlFetch, failed = Promise.withResolvers();
+      hlFetch = (method, path, data) => data.adapter === 'uncertain' ? failed.promise : save(method, path, data);
+      const saving = A.hlFirstStart();
+      hlFirstSync();
+    `);
+    await settle();
+    assert.deepEqual(value('gates()'), [true, false]);
+    assert.equal(run('HL.members[1].adapter'), 'ready');
+    await run('A.hlFirstStart()');
+    await run("late.resolve({loggedIn:true}); failed.reject(Error('fixture error')); saving");
+    assert.deepEqual(value('gates()'), [true, false]);
+    assert.match(run('VM.hlFirstMembers().error'), /uncertain.*fixture error/);
+    assert.equal(run('firstRows()[0][1]'), false);
+    assert.equal(run('focused'), 0);
+    run('hlFetch = save');
+    if (!retry) run("A.hlFirstToggle({name:'uncertain'})");
+    await run('A.hlFirstStart()');
+    assert.deepEqual(value('gates()'), [false, true]);
+    assert.equal(run('focused'), 1);
+    assert.deepEqual(value("posts.filter(p => p[1] === '/api/members').map(p => p[2].handle)"), retry ? ['ready', 'uncertain'] : ['ready']);
+    assert.deepEqual(value('HL.members[1]'), { handle: 'ready', name: 'Agent ready', adapter: 'ready', options: { handoffAt: 0.85 } });
+  }
 });
 
 test('fresh conversation welcome screen shows greeting and intro without member starter pills', () => {

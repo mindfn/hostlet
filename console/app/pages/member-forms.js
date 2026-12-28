@@ -406,10 +406,13 @@ INPUTS.hlMemberColor = function (e) {
   dlgFieldById(e.target.id).value = e.target.value;
   dlgFieldById('hl-m-photo').avatar.lead.fixedColor = e.target.value;
 };
-async function hlMemberCredentialsRead() {
+function hlLoadMemberCredentialsProvider() {
   const providers = PDL_PLUGINS.filter(function (pk) { return PDL_PLUGIN_FRAGS[pk]?.provides?.includes('memberCredentials'); });
-  await Promise.allSettled(providers.map(function (pk) { return pdlPluginNeed(pk); }));
-  return ENGINE_PARTS.memberCredentials ? ENGINE_PARTS.memberCredentials().catch(function () { return []; }) : [];
+  return Promise.allSettled(providers.map(function (pk) { return pdlPluginNeed(pk); }));
+}
+async function hlMemberCredentialsRead() {
+  await hlLoadMemberCredentialsProvider();
+  return ENGINE_PARTS.memberCredentials ? ENGINE_PARTS.memberCredentials.list().catch(function () { return []; }) : [];
 }
 async function hlMemberEnsureMeta(popup) {
   const edit = popup.memberEdit;

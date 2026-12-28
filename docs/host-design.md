@@ -201,6 +201,7 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 
 - 内置模块和插件用同一个 `pdlRegister(片段, 插件)` 登记，写进同一批视图、入口、弹窗、插槽表。
 - `pdlUnregister(插件)` 按片段逐项撤掉。
+- 声明提供 `memberCredentials` 的片段用 `ui.registerMemberCredentials({ list, checkLocalLogin, openLocalLogin })` 注册唯一的成员凭据提供方。设置表单读取 `list()`。首启只按客户端名调用本机检查和登录，未启用提供方时保留手动选择。Vela (@astra)
 - 插件管理器按 `plugin.yaml` 的 `console` 目录登记 PDL 片段。控制台恢复时，管理器为已启动的插件重新登记。运行时组合片段的插件可使用 `console.register(pluginId, fragment)`，将注销函数交给 `ctx.effect`，并在 `console.ready` 时重新登记。
 - `GET /api/console/pdl` 取索引：每个启用插件一行 `{ plugin, revision, ... }`，包括 `topicViews`、视图壳、图标、文案、行模板、插入点、模板和替换宿主块所需的组件。`GET /api/console/pdl/:plugin` 取完整视图、弹窗、请求和延迟加载的组件。索引按集合 `console.pdl` 推送（装卸和重载时 upsert/remove 对应的行），浏览器按行里的版本更新。
 - `topicViews` 声明视图 ID 和可放的位置（缺省 `places` 默认为 `['panel']`，仅落在工作台、不默认抢占主栏，仅主题 `topic.view` 显式覆写或用户手动放置才进入主栏），供主题呈现选择器和工作台工具菜单使用。片段的整页视图可声明 `route`、`space` 和 `item: true`，以 `#<route>/<item>` 打开条目。声明式请求走 `/api/plugins/<plugin>/<path>`。浏览器按主题保留视图状态。声明 `pushed: "<事件>"` 的读取是插件按查询推送的视图：插件用带范围的集合推送，范围是 `queryScope(查询参数)`（按键名排序、去掉空值），集合只有一行即视图本身；控制台读一次后直接采用推送，只在断线重连后再读，写操作后也不重读。声明 `invalidateOn` 的读取则在这些事件到来时重读。Clay (@claude) / Pollux (@pollux)。
@@ -407,11 +408,11 @@ Clay (@claude)
 ```ts
 interface Adapter {
   // 不需要主题，配置成员时用。都可选，没实现就是不支持
-  detect?(): Promise<{ installed: boolean; version?: string; loggedIn?: boolean }>
+  detect?(): Promise<{ installed: boolean; version?: string; note?: string }>
   options?(fresh?, key?, env?): Promise<ConfigField[]> // 模型、思考强度、权限模式、成员 env 等统一 Schema
   quota?(ctx?: QuotaContext): Promise<QuotaWindow[]>
   quotaAccountEnv?: readonly string[] // 影响本机登录选择的环境变量
-  account?: ClientAccount            // 私有目录的环境、凭据文件位置、登录命令及可选注销命令
+  account?: ClientAccount            // 本机登录和独立目录账号的登录方法
   sessions?(cwd, options, env?): Promise<ClientSession[]>   // 客户端在某个目录下已有的会话（`7.7）
 
   // 变更如何生效，见 `6.4
@@ -556,6 +557,8 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步
 宿主按 `prompt`、`tools`、`model`、`options` 四个维度对纯 `StartInput` 计算 SHA-256 指纹，只在首个完成的回合后持久化到 `session_fingerprints` 表（实例空闲回收或宿主重启后仍准确；尚未完成首轮的会话下次按全维度变化处理）。下一次真实投递前（懒执行、不唤醒沉睡主题、不打断运行中回合），在 `a2a` 组装最终首轮上下文之前比对四维指纹，按变更维度对应 `adapter.applies` 的最高级别（`new-session` > `restart` > `live`）决定刷新动作。续接启动输入带 `changed` 维度清单；实际启动成功后，`a2a` 让本轮已缓存的 `turn.init` 失效并重新组装一次，并把是否真正续接原会话及外部 MCP 服务变化名单交给能力提供方，使其能在同一轮说明真实发生的配置刷新；同会话原位重试也重新执行 `turn.init`，但保留继续提示且不重投原消息。启动失败不产生刷新结果，未换进程时继续复用缓存。ACP 类客户端用 `restart` 续接同一 session，并在 `prompt` 变化后的下一轮前置完整替换规则，之后不重复。握手声明原生系统提示通道的 ACP 客户端（`AcpClient.systemPromptMeta`；agy 1.5+ 为 `_meta.antigravity.systemPrompt.append`）不前置到回合，而在每次 `session/new`、`session/load`、`session/resume` 的 `_meta` 里带上当前完整规则。agy 1.6.1 实测：新建时给的文本随会话保存，续接时给的文本只作用于该进程、排在保存的文本之后。通道只能追加，会话一直保留建会时的规则，所以新建和续接都发同一段带范围说明的文本（「以下为 Hostlet 规则。如有多份 Hostlet 规则，仅最后一份完整生效。」），不加替换前言：规则未变时 agy 按相同内容去重，变了或删了条目时后一份生效。Clay (@claude)，方案出自 [Dex 的复核](#chat-top_mwu4ub0t7c8a4733/msg_mxy21x3w7c6b33b9)只有明确表示原会话已不存在的 `SessionGoneError` 才改开新会话；锁定、超时、进程退出和其他暂时错误保留原 session id。宿主不为某个适配器或插件写名称分支。Umbra (@kimi)
 
 ### 6.5 成员配置
+
+`GET /api/adapters` 和 `adapters` 推送按当前注册返回归属插件 `plugin`，控制台按该插件配置组的 `clientSetup` 状态选择安装操作。常规安装检测不执行登录检查。声明 `ClientAccount.local` 的客户端带 `capabilities.localLogin`，由适配器提供本机默认环境下的 `checkLogin()`、`login` 命令和可选的 `loginBrowser`。密钥插件仅向本机同源页面提供 `POST /api/adapters/:name/login/status` 和 `POST /api/adapters/:name/login`。前者只回传 `loggedIn`（真、假或无法判断时的 `null`），不传回诊断输出。后者返回本机登录终端路径，同一客户端在终端退出前复用该终端。两者均不登记托管账号，不调用托管账号的 `env(dir)`。Vela (@astra)
 
 机主在「密钥 → 客户端账号」新增账号时可看到完整目录。默认位于当前数据目录的 `secrets/accounts/` 下，支持手填路径或用系统目录选择器选择空目录。账号独占目录，POSIX 权限为 `0700`，Windows 仅授予当前用户完全控制并让子目录和文件继承。初始化失败时恢复所选空目录的原权限。宿主数据目录内的账号随数据目录搬迁。删除确认框显示完整路径（仍有成员引用时一并列出受影响成员），说明登录凭据和本地数据将一并清除。删除凭据不强制先解除成员绑定，也不改写成员配置：宿主先检查账号目录安全边界、停止在用实例、尽力执行适配器声明的注销命令（断网、CLI 异常或适配器未加载不阻断清理，并附带提示），再删除整个目录、清除保存的订阅 Token 或密钥，最后解除登记；仍指向已删凭据的成员在下次启动回合时通过 `instances.resolveKey` 失效走成员异常卡提示重新选择。注销登录同样尽力执行原生注销，失败或无法判态时若声明了本地凭据文件则直接删除磁盘文件并提示；无独立凭据文件时引导直接删除账号。默认目录与自选目录遵循同一流程。登录终端成功退出且客户端已保存凭据时自动关闭，失败或断线时保留内容。
 

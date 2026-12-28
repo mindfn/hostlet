@@ -17,7 +17,7 @@ const runOpencode = (command: string, args: readonly string[], options: { cwd: s
  * logout share this one result: a row that is not a list of identified integrations, a target row without a connections
  * array, or a malformed connection (a credential without an id, an env entry without a name) is an unknown state.
  */
-function parseIntegrationCredential(stdout: string, integrationId: string): { signedIn: boolean; credentialId?: string } {
+function authList(stdout: string): { id: string; connections?: unknown }[] {
   const list = JSON.parse(stdout) as unknown;
   if (!Array.isArray(list)) throw new Error('OpenCode auth list 不是列表');
   for (const row of list) {
@@ -25,10 +25,22 @@ function parseIntegrationCredential(stdout: string, integrationId: string): { si
       throw new Error('OpenCode auth list 含无效条目');
     }
   }
-  const target = (list as { id: string; connections?: unknown }[]).find((row) => row.id === integrationId);
+  return list;
+}
+
+function parseIntegrationCredential(stdout: string, integrationId: string): { signedIn: boolean; credentialId?: string } {
+  const target = authList(stdout).find((row) => row.id === integrationId);
   if (!target) return { signedIn: false };
-  if (!Array.isArray(target.connections)) throw new Error(`OpenCode auth list 的 ${integrationId} 缺少 connections`);
-  let credentialId: string | undefined;
+  const { credentials } = parseConnections(target);
+  // Managed logins must identify exactly one logout target. A local profile can switch between several.
+  if (credentials.length > 1) throw new Error('OpenCode 有多条凭据，无法唯一确定注销对象');
+  const [credentialId] = credentials;
+  return credentialId ? { signedIn: true, credentialId } : { signedIn: false };
+}
+
+function parseConnections(target: { id: string; connections?: unknown }) {
+  if (!Array.isArray(target.connections)) throw new Error(`OpenCode auth list 的 ${target.id} 缺少 connections`);
+  const credentials: string[] = [];
   for (const connection of target.connections as unknown[]) {
     if (!connection || typeof connection !== 'object' || typeof (connection as { type?: unknown }).type !== 'string') {
       throw new Error('OpenCode auth list 含无效连接');
@@ -36,15 +48,14 @@ function parseIntegrationCredential(stdout: string, integrationId: string): { si
     const { type, id, name } = connection as { type: string; id?: unknown; name?: unknown };
     if (type === 'credential') {
       if (typeof id !== 'string' || !id) throw new Error('OpenCode 凭据缺少 ID');
-      if (credentialId !== undefined) throw new Error('OpenCode 有多条凭据，无法唯一确定注销对象');
-      credentialId = id;
+      credentials.push(id);
     } else if (type === 'env') {
       if (typeof name !== 'string' || !name) throw new Error('OpenCode 环境连接缺少变量名');
     } else {
       throw new Error('OpenCode auth list 含无法识别的连接类型');
     }
   }
-  return credentialId ? { signedIn: true, credentialId } : { signedIn: false };
+  return { credentials, connected: target.connections.length > 0 };
 }
 
 /** Whether the integration has a stored credential. A list that is not well-formed is unknown, not signed out. */
@@ -163,6 +174,14 @@ export function opencodeAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       // with `--standalone`, so it never reads the owner's login, legacy auth.json or another account's; HOME and
       // XDG_CONFIG_HOME stay untouched so the member's tools keep their usual git/gh environment.
       account: {
+        local: {
+          login: [OPENCODE_COMMAND, '--standalone', 'auth', 'login'],
+          async checkLogin() {
+            const { stdout } = await runOpencode(OPENCODE_COMMAND, ['--standalone', 'auth', 'list', '--format', 'json'],
+              { cwd: tmpdir(), env: { OPENCODE_DISABLE_MODELS_FETCH: '1' }, timeout: 6000 });
+            return authList(stdout).some((row) => parseConnections(row).connected);
+          },
+        },
         // The account directory holds only the client database. Prime it once with an isolated data dir so v2's
         // legacy credential import reads nothing from the owner's data; after that the member runs with its real
         // HOME/XDG and this database, so its tools keep their usual git/gh environment.

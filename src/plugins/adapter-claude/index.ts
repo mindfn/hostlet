@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import {
   createClientSetup, commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill,
   homebrewUpgrade, npmLatestVersion, npmUpgrade, readTurnImages, shellCommand, windowTokens, type ClientSetup, type ClientSetupController,
@@ -495,6 +496,23 @@ const CLAUDE_STATIC_OPTIONS: readonly ConfigField[] = [
     description: 'Claude Code 的权限规则，每行一条，例如 Bash(scripts/release.sh:*)。命中的调用直接执行，不再询问。' },
 ];
 
+const claudeLogin = {
+  login: ['claude', 'auth', 'login'] as [string, ...string[]],
+  loginBrowser: { endpoint: 'https://claude.com/cai/oauth/authorize', env: { BROWSER: 'none' } },
+};
+async function claudeSignedIn(cwd: string, env?: NodeJS.ProcessEnv): Promise<boolean | null> {
+  let stdout: string;
+  try {
+    ({ stdout } = await runCommand('claude', ['auth', 'status', '--json'], { cwd, env, timeout: 10_000 }));
+  } catch (error) {
+    const e = error as { stdout?: string; killed?: boolean };
+    if (e.killed || !e.stdout?.trim()) throw error;
+    stdout = e.stdout;
+  }
+  const { loggedIn } = JSON.parse(stdout);
+  return typeof loggedIn === 'boolean' ? loggedIn : null;
+}
+
 export const claudeAdapter: Adapter = {
   title: 'Claude Code',
   memberTemplate: { name: 'Claude', color: { primary: '#C96A4B' }, options: { handoffAt: 0.85 } },
@@ -506,23 +524,14 @@ export const claudeAdapter: Adapter = {
   skillsDir: '.claude/skills',
   protocols: ['anthropic'],
   account: {
+    local: { ...claudeLogin, checkLogin: () => claudeSignedIn(tmpdir()) },
     env: (dir) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir }),
     methods: [
       {
         id: 'login', name: '客户端登录（claude auth login）',
-        async checkLogin(dir, env) {
-          let stdout = '';
-          try {
-            ({ stdout } = await runCommand('claude', ['auth', 'status', '--json'], { cwd: dir, env, timeout: 10_000 }));
-          } catch (error: any) {
-            if (typeof error?.stdout === 'string' && error.stdout.trim()) stdout = error.stdout;
-            else throw error;
-          }
-          return (JSON.parse(stdout) as { loggedIn?: unknown }).loggedIn === true;
-        },
-        login: ['claude', 'auth', 'login'],
+        ...claudeLogin,
+        async checkLogin(dir, env) { return (await claudeSignedIn(dir, env)) === true; },
         logout: ['claude', 'auth', 'logout'],
-        loginBrowser: { endpoint: 'https://claude.com/cai/oauth/authorize', env: { BROWSER: 'none' } },
       },
       {
         id: 'token', name: '长效订阅 Token（claude setup-token）',
