@@ -4,6 +4,15 @@ import { runCommandSync } from 'hostlet/sdk';
 const builtinDir = 'src/plugins';
 /** Pure type-declaration files that emit no runtime code and never require a host restart. */
 const typeOnlyFiles = new Set(['src/sdk/contracts.ts']);
+/** Top-level directories never loaded by a source-mode host at runtime. */
+const nonRuntimeDirs = ['tests/', 'docs/', 'scripts/', 'site/', '.github/'];
+/** Root documentation files without a .md suffix that the running host never loads. */
+const nonRuntimeFiles = new Set(['LICENSE']);
+const isNonRuntime = (path: string) =>
+  typeOnlyFiles.has(path)
+  || nonRuntimeFiles.has(path)
+  || nonRuntimeDirs.some((prefix) => path.startsWith(prefix))
+  || (!path.includes('/') && path.endsWith('.md'));
 type Builtin = { id: string; source: { kind: string; path: string } };
 
 /** Give the narrower ways to apply a change, when the checkout establishes that the running host can stay up. */
@@ -34,7 +43,7 @@ export function restartAlternatives(
   const plugins = new Set<string>();
   let refreshConsole = false;
   for (const path of paths) {
-    if (path.startsWith('tests/') || path.startsWith('docs/') || typeOnlyFiles.has(path)) continue;
+    if (isNonRuntime(path)) continue;
     // The browser SDK also has modules imported by the host, so it is shared code.
     if (path.startsWith('console/') && !path.startsWith('console/sdk-browser/')) {
       refreshConsole = true;

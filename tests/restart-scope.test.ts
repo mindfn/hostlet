@@ -35,7 +35,20 @@ test('restart scope uses the actual package roots and both committed and working
 
   write('docs/usage.md');
   write('tests/example.test.ts');
-  commit('documentation and tests');
+  write('scripts/bench-console.mjs');
+  write('scripts/build.mjs');
+  write('site/index.html');
+  write('site/app.js');
+  write('.github/workflows/ci.yml');
+  write('.github/pull_request_template.md');
+  write('README.md');
+  write('README.zh-CN.md');
+  write('AGENTS.md');
+  write('CONTRIBUTING.md');
+  write('SECURITY.md');
+  write('LICENSE');
+  assert.deepEqual(advice(), { plugins: [], refreshConsole: false, changed: true });
+  commit('non-runtime scripts, site, workflows, docs, and tests');
   assert.deepEqual(advice(), { plugins: [], refreshConsole: false, changed: true });
 
   write('src/sdk/contracts.ts', 'export interface DemoCard { live?: boolean; }\n');
@@ -46,15 +59,21 @@ test('restart scope uses the actual package roots and both committed and working
   assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: false, changed: true });
 
   write('console/app/view.js');
+  write('scripts/extra-bench.mjs');
   assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: true, changed: true });
   write('src/plugins/different-directory/sub/leaf.ts', 'new plugin');
-  commit('frontend and plugin');
+  commit('frontend, plugin, and benchmark script');
   assert.deepEqual(advice(), { plugins: ['demo'], refreshConsole: true, changed: true });
 
   for (const path of [
-    'src/core/pending.ts', 'src/runtime/pending.ts', 'src/sdk/pending.ts', 'packages/shared/pending.ts',
+    'src/main.ts', 'src/core/pending.ts', 'src/runtime/pending.ts', 'src/sdk/pending.ts',
+    'bin/hostlet.js', 'bin/hostlet-mcp.js',
+    'packages/shared/pending.ts', 'packages/platform/src/pending.ts', 'packages/desktop/README.md',
+    'package.json', 'package-lock.json', 'tsconfig.json',
     'console/sdk-browser/pending.mjs', 'src/plugins/core-builtin/pending.ts', 'src/plugins/unknown/pending.ts',
     'src/plugins/different-directory-sibling/pending.ts', 'src/plugins/lib/pending.ts',
+    'scripts-extra/tool.mjs', 'site-extra/index.html', '.github-extra/ci.yml',
+    'src/scripts/helper.ts', 'src/core/README.md', 'LICENSE.ts', 'src/LICENSE',
   ]) {
     write(path);
     assert.equal(advice(), undefined, path);
@@ -63,6 +82,9 @@ test('restart scope uses the actual package roots and both committed and working
   write('src/plugins/builtin.json');
   assert.equal(advice(), undefined, 'changing the startup catalogue requires a restart');
   git('restore', 'src/plugins/builtin.json');
+  git('mv', 'src/core/shared.ts', 'scripts/moved.ts');
+  assert.equal(advice(), undefined, 'moving a core file into scripts still touches its former location');
+  git('mv', 'scripts/moved.ts', 'src/core/shared.ts');
   git('mv', 'src/core/shared.ts', 'src/plugins/different-directory/moved.ts');
   assert.equal(advice(), undefined, 'moving a core file still touches its former location');
 });

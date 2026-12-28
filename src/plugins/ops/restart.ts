@@ -162,14 +162,14 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       unnecessary: '当前改动无需整机重启，重启请求未入队。',
       reload: '用 host.plugin_reload 分别重载 {plugins}。',
       refresh: '刷新控制台页面以应用前端改动。',
-      testsOrDocs: '本次差异只涉及测试和文档。',
+      nonRuntime: '本次差异只涉及宿主运行时不加载的文件。',
       unchanged: '当前工作区与启动提交一致。',
     },
     en: {
       unnecessary: 'These changes can take effect without restarting the host. The request was not queued.',
       reload: 'Use host.plugin_reload to reload each of {plugins}.',
       refresh: 'Refresh the console to load the frontend changes.',
-      testsOrDocs: 'The changes are limited to tests and documentation.',
+      nonRuntime: 'The changes are limited to files not loaded by the running host.',
       unchanged: 'The working tree matches the startup commit.',
     },
   }));
@@ -685,7 +685,7 @@ export function startRestart(ctx: Ctx, home: Home, ext: ExternalPluginContext) {
       ltext('restart.unnecessary'),
       advice.plugins.length > 0 && ltext('restart.reload', { plugins: advice.plugins.join(', ') }),
       advice.refreshConsole && ltext('restart.refresh'),
-      !advice.plugins.length && !advice.refreshConsole && ltext(advice.changed ? 'restart.testsOrDocs' : 'restart.unchanged'),
+      !advice.plugins.length && !advice.refreshConsole && ltext(advice.changed ? 'restart.nonRuntime' : 'restart.unchanged'),
     ], '\n');
     throw new HttpError(409, zh(message), undefined, message);
   };

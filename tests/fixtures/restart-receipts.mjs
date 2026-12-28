@@ -88,13 +88,18 @@ try {
     assert.equal(boot, host.home.codeCommit);
     assert.equal(host.home.codeCommitClean, true);
     writeFileSync(join(root, 'docs/review-receipt-only.md'), 'A documentation-only change in this disposable clone.\n');
-    execFileSync('git', ['-C', root, 'add', '--', 'docs/review-receipt-only.md']);
-    execFileSync('git', ['-C', root, '-c', 'user.name=Receipt fixture', '-c', 'user.email=receipt@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Document the receipt fixture']);
+    writeFileSync(join(root, 'scripts/bench-receipt-only.mjs'), '// Benchmark script not loaded by the running host.\n');
+    writeFileSync(join(root, 'site/receipt-only.html'), '<p>Static site page.</p>\n');
+    writeFileSync(join(root, '.github/receipt-only.yml'), 'name: receipt-only\n');
+    appendFileSync(join(root, 'README.md'), '\n<!-- non-runtime receipt check -->\n');
+    execFileSync('git', ['-C', root, 'add', '--', 'docs/review-receipt-only.md', 'scripts/bench-receipt-only.mjs', 'site/receipt-only.html', '.github/receipt-only.yml', 'README.md']);
+    execFileSync('git', ['-C', root, '-c', 'user.name=Receipt fixture', '-c', 'user.email=receipt@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Add non-runtime files in the receipt fixture']);
     const invoke = await operations();
     const reload = await invoke('host.plugin_reload', { name: 'background' });
     assert.equal(reload.failed, false, reload.text);
     const restart = await invoke('host.restart', { note: 'scope check' });
     assert.equal(restart.failed, true, restart.text);
+    assert.match(restart.text, /本次差异只涉及宿主运行时不加载的文件/);
     assert.equal(statusLine(reload.text), `核心提交：运行中 ${boot}；磁盘 ${head(root)}。`);
     assert.equal((await api('GET')).waiting, null);
   } else if (scenario === 'install') {
