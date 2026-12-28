@@ -15,6 +15,9 @@ const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), P
 const PLUG_READ_VER = pdlKeyed('plugRead'), PLUG_PEND_VER = pdlKeyed('plugPend');
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
 let plugBootIndex, plugIndexStarted = false, plugReads = new Set(), plugProjected = new Set();
+/* A plugin being reloaded withdraws its fragment before the new one arrives. The page that showed it stays
+   ({ plugin, f }: the owner and the focused layer's frame) until it is back, or the plugin is gone, failed or disabled. */
+let plugRouteWait = null;
 const PLUG_EVENTS = new Map();
 const HL_RESOURCE_OPENERS = new Map();
 let hlDocumentPlugins = {};
@@ -83,6 +86,7 @@ function hlPluginIndexApply(plugins, index) {
   hlDocumentPlugins = index;
   if (typeof hlSyncResourceKinds === 'function') hlSyncResourceKinds();
   const main = HL.topic && hlEffectiveMain(), route = S.route;
+  const routeOwner = route && PLUG_ROUTES.get(route.split('/')[0])?.plugin;
   const panel = HL.topic && hlTopicViewSpec()?.panel, panelWasAvailable = panel && hlPanelViewAllowed(panel);
   const defaults = HL.topic && hlDefaultPanelTabs(HL.topic.id, main).join('\n');
   HLP.plugins = plugins;
@@ -165,7 +169,18 @@ function hlPluginIndexApply(plugins, index) {
   if (HL.topic && route === 'chat' && (main !== hlEffectiveMain() || (panel && panelWasAvailable !== hlPanelViewAllowed(panel))
       || defaults !== hlDefaultPanelTabs(HL.topic.id, main).join('\n'))) hlPanelApplyTopic(HL.topic.id);
   const routeBase = route?.split('/')[0], knownRoute = route && (PAGES[route] || PDL_PAGES[routeBase]?.routeItem || PLUG_ROUTES.get(routeBase)?.item);
-  if (route && !knownRoute) go(startRoute(), { address: true });
+  const reloading = function (pk) {
+    return !index[pk] && plugins.some(function (p) { return p.name === pk && p.enabled && p.state !== 'failed'; });
+  };
+  const focused = function () { return navTopRaw(navFocusC(navTopRaw))?.f; };
+  if (route && !knownRoute) {
+    if (routeOwner && reloading(routeOwner)) plugRouteWait = { plugin: routeOwner, f: focused() };
+    else go(startRoute(), { address: true });
+  } else if (plugRouteWait) {
+    const wait = plugRouteWait;
+    if (S.route || focused() !== wait.f) plugRouteWait = null;   /* Back on its page, or the person has moved on. */
+    else if (!reloading(wait.plugin)) { plugRouteWait = null; go(startRoute(), { address: true }); }
+  }
   render(true);
   if (starting.length) return Promise.all(starting);
 }

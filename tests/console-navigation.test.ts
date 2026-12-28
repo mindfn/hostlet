@@ -15945,6 +15945,54 @@ test('a plugin card links to its settings page without a manifest configuration 
   assert.equal(nav.run('VM.hlExt().sel.configGroup'), null);
 });
 
+test('a reloading plugin keeps the person on its page until the fragment returns, and leaves only when it is gone', () => {
+  const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'sample', settingsExtension);
+  const fragment = `{ sample: Object.assign({ revision: 'r2' }, ${settingsExtension.fragment}) }`;
+  const row = (state: string, enabled = true) => JSON.stringify([{ name: 'sample', state, enabled }]);
+  const at = () => nav.run('JSON.stringify([S.route, navTopRaw(navFocusC(navTopRaw)).f])');
+  const open = () => { nav.run("go('sample-settings')"); assert.equal(at(), '["sample-settings","sample-settings"]'); };
+  const home = nav.run('startRoute()');
+
+  // Reload: the fragment goes first, the page stays (blank) through the state changes, then redraws in place.
+  open();
+  nav.run(`hlPluginIndexApply(${row('stopped')}, {})`);
+  assert.equal(at(), '[null,"sample-settings"]');
+  nav.run(`hlPluginIndexApply(${row('starting')}, {})`);
+  assert.equal(at(), '[null,"sample-settings"]');
+  nav.run(`hlPluginIndexApply(${row('started')}, ${fragment})`);
+  assert.equal(at(), '["sample-settings","sample-settings"]');
+  assert.equal(nav.run('plugRouteWait'), null);
+
+  // A reload that fails, or a stop that turns out to be a disable, leaves once the list says so.
+  for (const [state, enabled] of [['failed', true], ['stopped', false]] as const) {
+    open();
+    nav.run(`hlPluginIndexApply(${row('stopped')}, {})`);
+    assert.equal(at(), '[null,"sample-settings"]');
+    nav.run(`hlPluginIndexApply(${row(state, enabled)}, {})`);
+    assert.equal(nav.run('S.route'), home);
+    nav.run(`hlPluginIndexApply(${row('started')}, ${fragment})`);
+  }
+
+  // Disabled or uninstalled outright: leave at once, as before.
+  open();
+  nav.run(`hlPluginIndexApply(${row('stopped', false)}, {})`);
+  assert.equal(nav.run('S.route'), home);
+  nav.run(`hlPluginIndexApply(${row('started')}, ${fragment})`);
+  open();
+  nav.run('hlPluginIndexApply([], {})');
+  assert.equal(nav.run('S.route'), home);
+  nav.run(`hlPluginIndexApply(${row('started')}, ${fragment})`);
+
+  // Moving elsewhere during the reload ends the wait without sending the person anywhere later.
+  open();
+  nav.run(`hlPluginIndexApply(${row('stopped')}, {})`);
+  nav.run("go('chat')");
+  nav.run(`hlPluginIndexApply(${row('failed')}, {})`);
+  assert.equal(nav.run('S.route'), 'chat');
+  assert.equal(nav.run('plugRouteWait'), null);
+});
+
 test('plugin details and system settings show their registered fields independently of package source', () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');
