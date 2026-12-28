@@ -130,10 +130,9 @@ body.resizing :popover-open iframe { pointer-events: none; }
 
 /* 行内展开：缩进一级，底色略深，和上一行连成一块 */
 
-.vw-view[data-view="page.topic"] > .vw-view[data-view="view.composer"] { flex-shrink: 0; padding: 0 var(--gutter-main) var(--sp-l); position: relative; }
+.vw-view[data-view="view.composer"] { flex-shrink: 0; position: relative; }
+.vw-view[data-view="page.topic"] > .vw-view[data-view="view.composer"] { padding: 0 var(--gutter-main) var(--sp-l); }
 .vw-view[data-view="view.composer"] .composer { position: relative; }
-.vw-view[data-view="view.composer"] > [data-key="hl-dock-compact"] .composer { padding-block: var(--sp-xs); }
-.vw-view[data-view="view.composer"] > [data-key="hl-dock-compact"] .composer:not(:focus-within) textarea { min-height: 1.6lh; padding-block: var(--sp-xs); }
 .vw-view[data-view="view.stream"] > .chat { flex: 1 1 auto; min-height: 0; }
 .composer-wrap:empty { display: none; }
 

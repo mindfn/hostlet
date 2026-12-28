@@ -55,7 +55,7 @@ const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set(), 
 const STREAM_READ_THRESHOLDS = [0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.35, 0.5];
 function streamJumpSync(s) {
   if (!s || !s.isConnected) return;
-  const host = s.closest && (s.closest('[data-view="page.topic"]') || s.closest('.chat'));
+  const host = s.closest && (s.closest('[data-view="page.topic"]') || s.closest('.panel-body') || s.closest('.chat'));
   if (!host) return;
   const far = (s.scrollHeight - s.clientHeight - s.scrollTop) >= 240;
   host.toggleAttribute('data-stream-far', far);

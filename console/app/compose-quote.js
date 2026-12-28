@@ -65,6 +65,7 @@ A.composeQuote = function (d) {
     hlSetReplyTarget(source.target);
   }
   if (typeof hlDraftSchedule === 'function') hlDraftSchedule(HL.topic, HL.topic.text, { immediate: true });
+  if (typeof hlRevealComposer === 'function') hlRevealComposer(id);
   render(true);
   focusField(HL_COMPOSE_INPUT);
 };

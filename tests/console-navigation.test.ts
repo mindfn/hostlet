@@ -25794,3 +25794,112 @@ test('flicker fixes: HL.about removed with HL_VIEW_CAPS isolation, live stream f
     drawSoonCount: 31,
   });
 });
+
+test('composer follows the conversation tab by default, enables jump-latest in ws.chat, and auto-reveals chat on quote or reply', () => {
+  const theme = JSON.parse(read('theme/theme.json'));
+  const composerTopCss = read('pdl/library/css/composer-top.css');
+  const streamCss = read('pdl/library/css/stream.css');
+
+  // 1. Default PDL views: page.topic gates view.composer on mainIsConversation, ws.chat mounts view.composer below view.stream.
+  const pageComposer = theme.pdl.views['page.topic'].blocks.find((b: { id?: string }) => b.id === 'view.composer');
+  assert.deepEqual(pageComposer, { type: 'view', id: 'view.composer', when: '$.mainIsConversation' });
+  const wsChatBlocks = theme.pdl.views['ws.chat'].blocks;
+  assert.equal(wsChatBlocks.at(-1)?.id, 'view.composer');
+  assert.equal(wsChatBlocks.some((b: { blocks?: Array<{ id?: string }> }) => b.blocks?.some(c => c.id === 'view.stream')), true);
+
+  // 2. CSS: composer container works in panel.ws and clears duplicate mobile bottom safe-area; obsolete compact dock rule is removed.
+  assert.match(composerTopCss, /\.vw-view\[data-view="view\.composer"\]\s*\{\s*flex-shrink:\s*0;\s*position:\s*relative;\s*\}/);
+  assert.doesNotMatch(composerTopCss, /hl-dock-compact/);
+  assert.match(streamCss, /\.panel\.ws\s+\.panel-body:has\(>\s*\.vw-view\[data-view="view\.composer"\]\)\s*\{\s*gap:\s*0;\s*padding-bottom:\s*var\(--sp-m\);\s*\}/);
+  const mobileBlock = streamCss.slice(streamCss.indexOf('@media (max-width: 640px)'));
+  assert.match(mobileBlock, /\.panel\.ws:has\(\.composer\)\s*\{\s*padding-bottom:\s*0;\s*\}/);
+  assert.match(mobileBlock, /\.panel\.ws\s+\.panel-body:has\(>\s*\.vw-view\[data-view="view\.composer"\]\)\s*\{\s*padding-inline:\s*0;\s*padding-bottom:\s*0;\s*\}/);
+
+  // 3. VM.hlComposer keeps full dock, normal placeholder, and showJump when main is a non-chat view.
+  const run = workbenchBrowser();
+  const vmCheck = JSON.parse(run(`(() => {
+    registerView({ id: 'docs', title: '文档', icon: 'file', places: ['main', 'panel'] });
+    visit('t_doc', { main: 'docs', panel: 'overview' });
+    HL.topic.live = {};
+    HL.topic.attach = [];
+    HL.topic.messages = [{ id: 'm1', seq: 1, from: { kind: 'member', id: 'owner' }, createdAt: 1000, content: 'hi', parts: [] }];
+    const vm = VM.hlComposer();
+    // Quoting from non-chat main while panel is on overview (or closed) reveals chat tab and focuses input.
+    const focused = [];
+    let uid = 0;
+    globalThis.PLATFORM = { uuid: () => 'ref_' + (++uid) };
+    hlDraftSchedule = () => {};
+    focusField = id => focused.push(id);
+    A.composeQuote({ topicId: 't_doc', kind: 'selection', label: '文档选区', excerpt: '摘录', source: { surface: 'docs', target: 'docs' } });
+    const afterQuoteFromOverview = { panel: S.panel, place: hlStreamPlace('t_doc'), focused: focused.at(-1) };
+
+    S.panel = null;
+    A.composeQuote({ topicId: 't_doc', kind: 'selection', label: '文档选区2', excerpt: '摘录2', source: { surface: 'docs', target: 'docs' } });
+    const afterQuoteFromClosed = { panel: S.panel, place: hlStreamPlace('t_doc'), focused: focused.at(-1) };
+
+    // Replying programmatically while panel is closed also reveals chat tab.
+    S.panel = null;
+    hlOpenReply('m1');
+    const afterReplyFromClosed = { panel: S.panel, place: hlStreamPlace('t_doc'), focused: focused.at(-1) };
+
+    // When chat is in main and right panel is expanded wide, quoting collapses S.panelWide so main composer is visible.
+    hlMainOpen('t_doc', 'chat');
+    ENGINE_PARTS.openTab('panel', 'overview');
+    S.panelWide = true;
+    A.composeQuote({ topicId: 't_doc', kind: 'selection', label: '宽屏选区', excerpt: '摘录3', source: { surface: 'overview', target: 'overview' } });
+    const afterWideQuote = { main: hlEffectiveMain('t_doc'), panelWide: S.panelWide, focused: focused.at(-1) };
+
+    return JSON.stringify({
+      dockKey: vm.dockKey,
+      showJump: vm.showJump,
+      placeholderIsNormal: vm.placeholder === tc('hl.composer.topicHint', tc('hl.composer.placeholder')),
+      afterQuoteFromOverview,
+      afterQuoteFromClosed,
+      afterReplyFromClosed,
+      afterWideQuote,
+    });
+  })()`) as string);
+  assert.deepEqual(vmCheck, {
+    dockKey: 'hl-dock-full',
+    showJump: true,
+    placeholderIsNormal: true,
+    afterQuoteFromOverview: { panel: 'chat', place: 'panel', focused: 'hl-input' },
+    afterQuoteFromClosed: { panel: 'chat', place: 'panel', focused: 'hl-input' },
+    afterReplyFromClosed: { panel: 'chat', place: 'panel', focused: 'hl-input' },
+    afterWideQuote: { main: 'chat', panelWide: false, focused: 'hl-input' },
+  });
+
+  // 4. streamJumpSync marks .panel-body (common ancestor of view.stream and view.composer in ws.chat) when scrolled up >= 240px.
+  const snav = consoleNav(true);
+  snav.run(`
+    globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+    globalThis.ResizeObserver = undefined;
+    treeMatch = () => {};
+    treeDispose = () => {};
+    pdlUnitsOwn = () => () => {};
+    PV.units = {};
+  `);
+  snav.load('pdl/library/stream.js');
+  const farState = JSON.parse(snav.run(`(() => {
+    let panelFar = false, chatFar = false;
+    const panelBody = { toggleAttribute(k, v) { if (k === 'data-stream-far') panelFar = !!v; } };
+    const innerChat = { toggleAttribute(k, v) { if (k === 'data-stream-far') chatFar = !!v; } };
+    const listeners = {};
+    const stream = {
+      isConnected: true, scrollTop: 700, scrollHeight: 1200, clientHeight: 500,
+      closest: sel => sel === '.panel-body' ? panelBody : sel === '.chat' ? innerChat : null,
+      addEventListener: (t, fn) => { listeners[t] = fn; },
+      removeEventListener: (t) => { delete listeners[t]; },
+    };
+    tickVisRoot(stream);
+    const atBottom = { panelFar, chatFar };
+    stream.scrollTop = 300;
+    listeners.scroll();
+    const scrolledUp = { panelFar, chatFar };
+    return JSON.stringify({ atBottom, scrolledUp });
+  })()`) as string);
+  assert.deepEqual(farState, {
+    atBottom: { panelFar: false, chatFar: false },
+    scrolledUp: { panelFar: true, chatFar: false },
+  });
+});

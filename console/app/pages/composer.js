@@ -661,6 +661,7 @@ onStart('boot', function () {
     if (S.route !== 'chat' || !e.dataTransfer || !e.dataTransfer.files.length) return;
     e.preventDefault();
     if (hlComposerSending(HL.topic)) return;
+    if (HL.topic && typeof hlRevealComposer === 'function') hlRevealComposer(HL.topic.id);
     hlAddComposerFiles(HL_COMPOSE_INPUT, hlTransferredFileSources(e.dataTransfer, e.isTrusted));
   });
 });
@@ -738,6 +739,7 @@ function hlOpenReply(mid) {
   const t = hlSetReplyTarget(mid);
   if (!t) return;
   hlSyncDraftTarget(t);
+  if (typeof hlRevealComposer === 'function') hlRevealComposer(t.id);
   render(true);
   focusField(HL_COMPOSE_INPUT);
 }

@@ -171,9 +171,14 @@ function hlConversationPinned(id) {
 }
 function hlShowConversation(id) {
   const st = hlMainState(id);
-  if (st.open === HL_CONVERSATION.id) { st.picked = true; return; }
+  if (st.open === HL_CONVERSATION.id) { st.picked = true; if (S.panelWide) S.panelWide = false; return; }
   if (DRAWER_MEDIA.matches) hlMainOpen(id, HL_CONVERSATION.id, { remember: false });
   else ENGINE_PARTS.openTab('panel', HL_CONVERSATION.id);
+}
+function hlRevealComposer(id) {
+  if (!id) return;
+  const place = typeof hlStreamPlace === 'function' ? hlStreamPlace(id) : 'main';
+  if (!place || (place === 'main' && S.panelWide)) hlShowConversation(id);
 }
 function hlRevealStream(topicId, mid, openReply) {
   const id = topicId || (HL.topic && HL.topic.id); if (!id) return;
@@ -565,9 +570,7 @@ VM.hlComposer = function () {
   const live = Object.keys(t.live).map(function (k) { return t.live[k]; }).sort(function (a, b) { return a.startedAt - b.startedAt; });
   const quoted = !archived && HU.quote && (t.messages.find(function (m) { return m.id === HU.quote; }) || t.draftTargets?.[HU.quote]);
   const floor = !archived && HU.floor && HU.floor.thread ? hlComposerFloor(t, HU.floor) : null;
-  const inOtherView = hlEffectiveMain(t.id) !== HL_CONVERSATION.id;
   const refs = archived ? [] : hlComposeRefs(t.id);
-  const compact = inOtherView && !String(t.text || '').trim() && !(t.attach && t.attach.length) && !quoted && !refs.length && !floor;
   return Object.assign(hlComposerModel({
     key: 'composer', draft: t, inputId: HL_COMPOSE_INPUT, label: tc('hl.composer.label'), inputAct: 'hlCompose', sendAct: 'send',
     sending: t.draft?.sending || HU.newSending,
@@ -575,9 +578,9 @@ VM.hlComposer = function () {
     hasReferences: !!quoted || !!refs.length || !!floor, hasQuote: !!quoted,
     quoteLabel: quoted ? tc('hl.composer.quotePrefix', quoted.from.kind === 'member' ? name(quoted.from.id) : who(hlFrom(quoted.from), 'text'), hlLine(quoted.gist || quoted.content, 40)) : '',
     hasFloor: !!floor, floorLabel: floor ? tc('hl.composer.floorRef', floor.head, floor.count) : '',
-    placeholder: floor ? tc('hl.composer.floorPh', floor.head) : inOtherView ? tc('hl.composer.placeholderOther') : tc('hl.composer.placeholder')
-  }), { compose: !archived && !noComposer, dockKey: compact ? 'hl-dock-compact' : 'hl-dock-full',
-    showJump: !inOtherView && !archived && (t.messages.length > 0 || live.length > 0),
+    placeholder: floor ? tc('hl.composer.floorPh', floor.head) : tc('hl.composer.placeholder')
+  }), { compose: !archived && !noComposer, dockKey: 'hl-dock-full',
+    showJump: !archived && (t.messages.length > 0 || live.length > 0),
     runners: hlRunners(live, name), notices: hlNewsItems(t) });
 };
 /* Combined projection kept for navigation/trajectory tests that inspect the whole chat state at once. */
