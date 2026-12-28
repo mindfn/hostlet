@@ -157,11 +157,11 @@ export function startFailures(home: Home, ctx: Ctx): FailuresController {
   const save = () => { if (!home.checkOnly) writeDocuments(home, [{ path: file, value: [...pending.values()] }]); };
   const isPublic = (visibility: Message['visibility']) => visibility === undefined || visibility === 'all';
   const visibleToScope = (messageVisibility: Message['visibility'], targetVisibility: Message['visibility'], viewerId?: string): boolean => {
-    if (viewerId && !visibleTo(messageVisibility, viewerId)) return false;
+    if (viewerId && !visibleTo(messageVisibility, viewerId, members.isExternal)) return false;
     if (isPublic(messageVisibility)) return true;
     if (isPublic(targetVisibility)) return false;
     if (messageVisibility === 'local' && targetVisibility === 'local') return true;
-    return Array.isArray(targetVisibility) && targetVisibility.every((memberId) => visibleTo(messageVisibility, memberId));
+    return Array.isArray(targetVisibility) && targetVisibility.every((memberId) => visibleTo(messageVisibility, memberId, members.isExternal));
   };
   const visibleTopicMessage = (topicId: string, messageId: string | undefined, targetVisibility: Message['visibility'], viewerId?: string): Message | undefined => {
     if (!messageId) return;

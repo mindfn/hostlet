@@ -7,8 +7,10 @@ import type { PluginMember } from '../src/core/members.ts';
 import { FileChanges } from '../src/core/migrations.ts';
 import { steps as v3Steps } from '../src/core/migrations/v3.ts';
 import { visibleInTurn, visibleTo } from '../src/core/messages.ts';
+import { resolveDeliveryPlace } from '../src/plugins/plans/progress.ts';
 import type { Ctx } from '../src/runtime/runtime.ts';
-import type { Member, Message } from '../src/core/types.ts';
+import type { Member, Message, TurnInput } from '../src/core/types.ts';
+import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { mention, runSessionMcp, testHost, until } from './helpers.ts';
 
 const owner = { kind: 'member', id: 'owner' } as const;
@@ -44,13 +46,34 @@ test('an external member is declared on registration, never together with ownerA
   assert.equal(t.members.get(friend.id)?.external, true);
   const listed = await (await fetch(`${t.host.url}/api/members`)).json() as (Member & { external?: true })[];
   assert.equal(listed.find((one) => one.id === friend.id)?.external, true);
-  assert.equal(visibleTo('local', friend.id), false);
-  assert.equal(visibleTo('local', 'owner'), true);
-  assert.equal(visibleTo('local', null), false, 'local is not public');
-  assert.equal(visibleTo(undefined, friend.id), true);
-  assert.equal(visibleInTurn('local', 'owner', 'local'), true);
-  assert.equal(visibleInTurn('local', 'owner', 'all'), false, 'a public turn does not see a local message');
-  assert.equal(visibleInTurn(['owner'], 'owner', 'local'), false, 'a local turn is read by every local member');
+  assert.equal(visibleTo('local', friend.id, t.members.isExternal), false);
+  assert.equal(visibleTo('local', 'owner', t.members.isExternal), true);
+  assert.equal(visibleTo('local', null, t.members.isExternal), false, 'local is not public');
+  assert.equal(visibleTo(undefined, friend.id, t.members.isExternal), true);
+  assert.equal(visibleInTurn('local', 'owner', 'local', t.members.isExternal), true);
+  assert.equal(visibleInTurn('local', 'owner', 'all', t.members.isExternal), false, 'a public turn does not see a local message');
+  assert.equal(visibleInTurn(['owner'], 'owner', 'local', t.members.isExternal), false, 'a local turn is read by every local member');
+});
+
+test('two hosts in the same process keep external visibility isolated after one closes', async (suite) => {
+  const first = outside();
+  const second = outside();
+  const hostA = await testHost(undefined, [first.plugin]);
+  suite.after(() => hostA.close());
+  const hostB = await testHost(undefined, [second.plugin]);
+  const annA = hostA.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicA = hostA.topics.create({ title: 'Host A shared', visibility: 'local' });
+  const friendA = first.register([topicA.id]);
+  hostA.topics.update(topicA.id, { routing: { mode: 'fix', target: friendA.id } });
+  const aside = hostA.say(topicA.id, `${mention('ann')} secret on host A`);
+  assert.equal(aside.message.visibility, 'local');
+
+  // Closing host B must not clear or disturb host A's external-member check.
+  await hostB.close();
+  assert.equal(hostA.members.isExternal(friendA.id), true);
+  assert.equal(hostA.messages.forMember(friendA.id).get(aside.message.id), undefined);
+  assert.deepEqual(hostA.messages.forMember(friendA.id).page(topicA.id), []);
+  assert.ok(hostA.messages.forMember(annA.id).get(aside.message.id));
 });
 
 test('what a message starts as follows who it is for, and the topic keeps local talk local', async (suite) => {
@@ -81,11 +104,187 @@ test('what a message starts as follows who it is for, and the topic keeps local 
   assert.throws(() => t.a2a.send({ topicId: topic.id, from: owner, replyTo: answer.id, content: 'to them', targets: [friend.id] }), /不能发给外部成员/);
   await until(idle, 'ann to read the follow-up');
 
-  // What the friend says is public, whoever the plugin hands it to.
+  // An unaddressed agent reply in a fix(friend) + local topic stays public for the friend.
   const incoming = (friend as PluginMember).send({ topicId: topic.id, content: 'any news?', targets: [ann.id] });
   assert.equal(incoming.message.visibility, undefined);
   await until(idle, 'ann to answer the friend');
+  const openPost = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: incoming.message.id, content: 'Wednesday works' });
+  assert.equal(openPost.message.visibility, undefined, 'replying without local targets stays public');
+  assert.ok(t.messages.forMember(friend.id).get(openPost.message.id));
+
+  // A local floor rejects explicit array visibility containing an external member too.
+  assert.throws(() => t.a2a.send({ topicId: topic.id, from: owner, replyTo: answer.id, content: 'leak', visibility: ['owner', friend.id] }), /仅本机可见/);
+  // Cross-topic relay without explicit visibility into a local floor keeps it local (never leaks to friend).
+  const other = t.topics.create({ title: 'Side' });
+  const relayed = t.a2a.send({
+    topicId: topic.id, fromTopic: other.id, from: { kind: 'member', id: ann.id },
+    replyTo: answer.id, content: 'internal update', targets: [ann.id],
+  });
+  assert.equal(relayed.message.visibility, 'local');
+  assert.equal(t.messages.forMember(friend.id).get(relayed.message.id), undefined);
+  await until(idle, 'ann to finish');
   await t.close();
+});
+
+test('completed default turn replies narrow to local only when explicitly addressing local members', async (suite) => {
+  const { got, register, plugin } = outside();
+  let nextReply = '';
+  const scripted: typeof echoAdapter = {
+    ...echoAdapter,
+    open(i) {
+      return {
+        ...echoAdapter.open(i),
+        send(input: TurnInput) {
+          i.emit({ type: 'text', turn: input.turnId, delta: nextReply });
+          i.emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+        },
+      };
+    },
+  };
+  const t = await testHost(undefined, [plugin, { name: 'scripted-test', start(c) {
+    c.implement('adapter', { name: 'scripted', adapter: scripted });
+  } }]);
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'scripted' });
+  const topic = t.topics.create({ title: 'Friend room', visibility: 'local' });
+  const friend = register([topic.id]);
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: friend.id } });
+  const idle = () => t.a2a.live(topic.id).length === 0 && t.a2a.unread(topic.id).every((u) => u.memberId === 'owner' || u.memberId === friend.id);
+
+  // 1) Friend asks Ann; Ann ends her turn addressing @owner -> reply narrows to 'local', hidden from friend.
+  nextReply = `${mention(t.members.owner().handle)} private check before answering`;
+  (friend as PluginMember).send({ topicId: topic.id, content: 'can you share the budget?', targets: [ann.id] });
+  await until(idle, 'ann to ask owner privately');
+  const privateCheck = t.messages.forMember('owner').page(topic.id).filter((m) => m.from.id === ann.id).at(-1)!;
+  assert.equal(privateCheck.visibility, 'local');
+  assert.deepEqual(privateCheck.to, ['owner']);
+  assert.equal(t.messages.forMember(friend.id).get(privateCheck.id), undefined);
+  assert.equal(got.some((m) => m.id === privateCheck.id), false);
+
+  // 2) Owner asks @ann and @friend publicly; Ann replies without explicit @ -> answersOwner marks owner unread,
+  //    but visibility stays public so friend still sees the answer.
+  nextReply = 'Wednesday at 2pm works for everyone';
+  const groupAsk = t.say(topic.id, `${mention('ann')} ${mention('friend')} Wednesday at 2pm?`);
+  assert.equal(groupAsk.message.visibility, undefined);
+  await until(idle, 'ann to answer the group publicly');
+  const publicAnswer = t.messages.forMember('owner').page(topic.id).filter((m) => m.from.id === ann.id).at(-1)!;
+  assert.equal(publicAnswer.visibility, undefined);
+  assert.deepEqual(publicAnswer.to, ['owner']);
+  assert.ok(t.messages.forMember(friend.id).get(publicAnswer.id));
+});
+
+test('local turns receive prior local background while excluding narrow private list messages', async (suite) => {
+  const { register, plugin } = outside();
+  const seenPrompts = new Map<string, string[]>();
+  const spy: typeof echoAdapter = {
+    ...echoAdapter,
+    open(i) {
+      return {
+        ...echoAdapter.open(i),
+        send(input: TurnInput) {
+          const list = seenPrompts.get(i.member.id) ?? [];
+          list.push(input.text);
+          seenPrompts.set(i.member.id, list);
+          i.emit({ type: 'text', turn: input.turnId, delta: 'ack' });
+          i.emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+        },
+      };
+    },
+  };
+  const t = await testHost(undefined, [plugin, { name: 'spy-test', start(c) {
+    c.implement('adapter', { name: 'spy', adapter: spy });
+  } }]);
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'spy' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'spy' });
+  const topic = t.topics.create({ title: 'Local bg', visibility: 'local' });
+  const friend = register([topic.id]);
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: friend.id } });
+  const idle = () => t.a2a.live(topic.id).length === 0 && t.a2a.unread(topic.id).every((u) => u.memberId === 'owner' || u.memberId === friend.id);
+
+  // Local aside with Ann, plus a narrow [owner, bob] list message.
+  t.say(topic.id, `${mention('ann')} local-only decision alpha`);
+  await until(idle, 'ann to answer local aside');
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'narrow-list-secret beta', visibility: ['owner', bob.id] });
+
+  // Now Bob gets a local turn: he should see the local aside in background, but NOT the narrow list message.
+  t.say(topic.id, `${mention('bob')} please continue`);
+  await until(idle, 'bob to run local turn');
+  const bobInput = seenPrompts.get(bob.id)?.at(-1) ?? '';
+  assert.match(bobInput, /local-only decision alpha/);
+  assert.doesNotMatch(bobInput, /narrow-list-secret beta/);
+});
+
+test('plan_start by a member into a fix(external | topic) topic rejects before sending, and local plan places stay visible', async (suite) => {
+  const { t, ann, topic, friend, got } = await room();
+  suite.after(() => t.close());
+  const origin = t.topics.create({ title: 'Plan home' });
+  const src = t.messages.publish({ topicId: origin.id, from: owner, content: 'please track this' });
+  const entry = t.host.runtime.get('entry');
+  const plan = await entry.invoke('plans.note', { title: 'Need agent', message: src.id }, { member: ann, topicId: origin.id }) as { id: string };
+
+  // Member starting a plan in a fix(friend) topic without specifying member must fail before publishing anything.
+  await assert.rejects(
+    () => entry.invoke('plans.start', { id: plan.id, topic: topic.id }, { member: ann, topicId: origin.id }),
+    /投递策略固定交给/,
+  );
+  assert.deepEqual(t.messages.forMember('owner').page(topic.id), [], 'no message leaked into friend topic');
+  assert.deepEqual(got, [], 'friend received nothing');
+
+  // Same for fix('topic').
+  t.topics.update(topic.id, { routing: { mode: 'fix', target: 'topic' } });
+  await assert.rejects(
+    () => entry.invoke('plans.start', { id: plan.id, topic: topic.id }, { member: ann, topicId: origin.id }),
+    /投递策略固定交给/,
+  );
+  assert.deepEqual(t.messages.forMember('owner').page(topic.id), []);
+
+  // A local waiting origin resolves to a local delivery place with includeRequestLink=true (not redacted).
+  const localMsg = t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} wait here`, targets: [ann.id] }).message;
+  assert.equal(localMsg.visibility, 'local');
+  const localPlan = {
+    id: 'plan_local_check', title: 'Local wait', state: 'doing' as const, at: topic.id, assignee: ann.id,
+    from: {}, createdAt: Date.now(), updatedAt: Date.now(), trail: [],
+    waiting: { on: ann.id, why: 'check local', where: `chat-${topic.id}/${localMsg.id}`, since: Date.now(), seq: 1 },
+  };
+  const resolved = resolveDeliveryPlace(t.host.runtime, localPlan, ann.id, 'wait', topic.id);
+  assert.equal(resolved.place?.visibility, 'local');
+  assert.equal(resolved.includeRequestLink, true);
+  assert.equal(resolved.redactWaitWhy, false);
+
+  // Blocked handoff from a local source stays local even if the destination attempt itself had public visibility.
+  let releaseBob!: () => void;
+  const ext = outside();
+  const held = await testHost(undefined, [ext.plugin, { name: 'hold-bob', start(c) {
+    c.implement('adapter', { name: 'hold-bob', adapter: { ...echoAdapter, open(i) {
+      return { ...echoAdapter.open(i), send(input: TurnInput) {
+        releaseBob = () => i.emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+      } };
+    } } });
+  } }]);
+  suite.after(() => held.close());
+  held.config.set('settings', 'a2a.maxDepth', 1);
+  const hAnn = held.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const hBob = held.members.save({ name: 'Bob', handle: 'bob', adapter: 'hold-bob' });
+  const hCat = held.members.save({ name: 'Cat', handle: 'cat', adapter: 'echo' });
+  const hRoom = held.topics.create({ title: 'Local origin', visibility: 'local' });
+  const hDest = held.topics.create({ title: 'Plain dest' });
+  const hFriend = ext.register([hRoom.id]);
+  held.topics.update(hRoom.id, { routing: { mode: 'fix', target: hFriend.id } });
+  const localOrigin = held.say(hRoom.id, `${mention('ann')} start local chain`).message;
+  assert.equal(localOrigin.visibility, 'local');
+  const hop1 = held.a2a.send({ topicId: hRoom.id, from: { kind: 'member', id: hAnn.id }, replyTo: localOrigin.id, content: 'pass to bob', targets: [hBob.id] }).message;
+  assert.equal(hop1.visibility, 'local');
+  await until(() => typeof releaseBob === 'function', 'bob turn running at depth 1');
+  assert.throws(
+    () => held.a2a.send({ topicId: hDest.id, fromTopic: hRoom.id, from: { kind: 'member', id: hBob.id }, fromThread: localOrigin.id, content: 'hop2 to cat', targets: [hCat.id], visibility: 'all' }),
+    /接力深度/,
+  );
+  const blocked = held.a2a.blockedHandoffs(hDest.id, 'owner');
+  assert.equal(blocked.length, 1);
+  assert.equal(blocked[0]!.visibility, 'local');
+  assert.deepEqual(held.a2a.blockedHandoffs(hDest.id, hFriend.id), []);
+  releaseBob();
 });
 
 test('a topic without external members, or one that keeps talk public, starts messages public', async (suite) => {
@@ -148,6 +347,10 @@ test('post_to_topic: a new floor names its recipients, a reply goes back to who 
   assert.equal(unnamed.isError, true);
   assert.match(unnamed.text, /跟机主最近交谈的成员（recent）/);
   assert.match(unnamed.text, /@ann、@bob/);
+  const emptyTargets = await call({ content: 'please take this', targets: [] });
+  assert.equal(emptyTargets.isError, true, 'explicit empty targets must not bypass new-floor requirement');
+  assert.match(emptyTargets.text, /跟机主最近交谈的成员（recent）/);
+  assert.deepEqual(t.messages.page(there.id), []);
   assert.equal((await call({ content: '@bob please take this' })).isError, false, 'a leading @ names the recipient too');
   assert.deepEqual(t.messages.page(there.id).at(-1)!.to, [bob.id]);
 

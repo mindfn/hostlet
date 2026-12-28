@@ -611,6 +611,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     };
     let message: Message;
     let tooDeep = false;
+    let finalVisibility = visibility;
     let finalTurnParts: Part[] = parts;
     if (target) {
       const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
@@ -632,11 +633,14 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       // except the writers of failed replies: two members that fail do not go on telling each other.
       const relay = hooks.resolveReplyRelay(live, { outcome, text, fullyClaimed, visibility, previous });
       tooDeep = relay.tooDeep;
+      finalVisibility = relay.visibility;
       const content = [previous?.content, text].filter(Boolean).join('\n\n');
       saveTurnParts(live.topicId, live.turnId, finalTurnParts);
       message = messages.closeReply(live.messageId, {
         content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
-        to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to, read: outcome === 'completed' ? live.read : [], reason: error,
+        to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to,
+        ...(relay.visibility !== visibility ? { visibility: relay.visibility } : {}),
+        read: outcome === 'completed' ? live.read : [], reason: error,
       }, (message) => {
         if (outcome === 'completed' && !quiet) {
           live[independent].posted.push({ kind: 'default', messageId: message.id, replyTo: message.replyTo });
@@ -672,14 +676,14 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     closed = true;
     hooks.onTurnEnded(turn);
     if (target || previous) hooks.onChannelUpdated(live.topicId);
-    if (tooDeep) hooks.onReplyTooDeep(live, visibility);
+    if (tooDeep) hooks.onReplyTooDeep(live, finalVisibility);
     for (const wakeUp of idleWaiters.get(k) ?? []) wakeUp();
     idleWaiters.delete(k);
     if (nextInput !== undefined && available()) {
       const input = nextInput;
       settling.delete(k);
       const next = openTurn(topicId, memberId, 'host', live.depth, {
-        replyTo: turn.replyId, thread: message?.thread ?? message?.id, visibility, followUpOf: turnId,
+        replyTo: turn.replyId, thread: message?.thread ?? message?.id, visibility: finalVisibility, followUpOf: turnId,
       });
       sendTurn(next, async () => ({ text: input, parts: EMPTY_PARTS }));
     }

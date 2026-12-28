@@ -236,7 +236,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       /** May this member's turn with this visibility be told of the job at all? */
       const tellable = (job: LiveJob, memberId: string, visibility?: Message['visibility']) =>
         [job.visibility, ...[...originsOf(job), ...(job.messageId ? [job.messageId] : [])].map((id) => storedOf(id)?.visibility)]
-          .every((scope) => visibleInTurn(scope, memberId, visibility));
+          .every((scope) => visibleInTurn(scope, memberId, visibility, members.isExternal));
       /** The command in short; undefined when its origin vanished before the job's visibility was kept, so nobody can say who may read it. */
       const commandOf = (job: LiveJob) => {
         const origins = originsOf(job);

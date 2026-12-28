@@ -16,7 +16,7 @@ import { HttpError } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
-import { isExternalMember, messageGist, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
+import { messageGist, narrowVisibility, relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, isStepPart, withExcerpts } from './parts.ts';
 import { topicOwnership } from './topics.ts';
 import { fixedMember, TOPIC_TARGET } from './types.ts';
@@ -95,7 +95,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const queuedRetry = (request: RetryRequest, viewerId: string): QueuedRetry => {
     const active = kernel.liveSlot(request.topicId, request.memberId);
-    return { ...request, waitingOnTurnId: active && visibleTo(kernel.visibilityOf(active), viewerId) ? active.turnId : null };
+    return { ...request, waitingOnTurnId: active && visibleTo(kernel.visibilityOf(active), viewerId, members.isExternal) ? active.turnId : null };
   };
   const removeQueuedRetries = (discard: (request: RetryRequest) => boolean) => {
     const changed = new Set<string>();
@@ -270,7 +270,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     { fallback, visibility, kind }: { fallback?: string; visibility?: Message['visibility']; kind?: Member['kind'] } = {},
   ): string | undefined => {
     const here = admittedTo(topic);
-    const eligible = (id: string) => usable(id) && here(id) && visibleTo(visibility, id)
+    const eligible = (id: string) => usable(id) && here(id) && visibleTo(visibility, id, members.isExternal)
       && !isPerson(id) && (!kind || members.get(id)?.kind === kind);
     // Fixed means no global default: the fixed member, else only the caller's own fallback (a sender keeping its work).
     if (topic.routing?.mode === 'fix') return [fixedMember(topic), fallback].find((id): id is string => !!id && eligible(id));
@@ -284,14 +284,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return undefined;
   };
   const sendRecipients = (topic: RecipientTopic, { from, content, targets, requireRecipient }: NewTopicSend, visibility: Message['visibility'], handedOver: boolean,
-    personRoute?: () => { to: string[]; note?: string; channel?: true }, answeredBy?: string): { to: string[]; note?: string; channel?: true } => {
+    personRoute?: () => { to: string[]; note?: string; channel?: true }, answeredBy?: string, localFloor = false): { to: string[]; note?: string; channel?: true } => {
     const here = admittedTo(topic);
     const sender = from.kind === 'member' ? from.id : undefined;
     const available = (id: string) => usable(id) && here(id);
-    const eligible = (id: string) => available(id) && visibleTo(visibility, id);
+    const eligible = (id: string) => available(id) && visibleTo(visibility, id, members.isExternal);
     const route = personRoute?.() ?? { to: targets ?? namedIn(content, from, handedOver ? undefined : (id) => id !== sender && available(id)) };
     // What is said on this host stays on it: a local floor does not take in anyone from outside.
-    const outsider = visibility === 'local' ? route.to.find(isExternalMember) : undefined;
+    const outsider = visibility === 'local' || localFloor ? route.to.find(members.isExternal) : undefined;
     if (outsider) throw new HttpError(409, `这里仅本机可见，不能发给外部成员 ${members.get(outsider)?.name ?? outsider}。要对外说，请在主线另发。`);
     const to = [...new Set(route.to)].filter(eligible);
     // A forward supplies the names from its new note, even when that list is empty. A reply that names nobody goes
@@ -333,12 +333,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const running: Pick<LiveTurn, 'memberId' | 'replyTo'>[] = [];
       const allowed = (id: string) => {
         const m = messages.stored(id);
-        return m && visibleInTurn(m.visibility, init.member.id, init.reply?.visibility);
+        return m && visibleInTurn(m.visibility, init.member.id, init.reply?.visibility, members.isExternal);
       };
       for (const live of kernel.runningValues()) {
         if (live.topicId !== init.topicId || live.memberId === init.member.id || live.stopping) continue;
         if (live.origin === 'host' && live.dispatchedAt === undefined) continue;
-        if (!visibleInTurn(kernel.visibilityOf(live), init.member.id, init.reply?.visibility)) continue;
+        if (!visibleInTurn(kernel.visibilityOf(live), init.member.id, init.reply?.visibility, members.isExternal)) continue;
         if ((live.thread && !allowed(live.thread)) || (live.replyTo && !allowed(live.replyTo))) continue;
         running.push({ memberId: live.memberId, replyTo: live.replyTo });
       }
@@ -423,7 +423,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     saveGrant.run(credential, topicId, id, memberId, newId('msg'));
     return credential;
   };
-  const deliveryVisible = (message: Message, memberId: string) => visibleTo(message.visibility, memberId);
+  const deliveryVisible = (message: Message, memberId: string) => visibleTo(message.visibility, memberId, members.isExternal);
   const markDelivered = (message: Message, memberId: string) => {
     if (!read(memberId, [message.id]).length) return;
     setCursor(message.topicId, memberId, message.seq!);
@@ -464,20 +464,21 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     && m.parts.every((part) => (part.type === 'reference' && part.dir === 'out')
       || isStepPart(part)
       || (part.type === 'text' && !part.text.trim()));
-  // Freeze the public background independently of receipts. Do the audience check before counting omissions.
+  // Freeze the background visible to this turn independently of receipts. Do the audience check before counting omissions.
   const background = (topicId: string, memberId: string, cutoff: number, batch: Message[]) => {
     const start = cursorOf(topicId, memberId);
-    const publicRefs = new Map<string, boolean>();
-    const isPublic = (id: string) => {
-      if (!publicRefs.has(id)) {
+    const scope = batch[0]!.visibility;
+    const allowedRefs = new Map<string, boolean>();
+    const refAllowed = (id: string) => {
+      if (!allowedRefs.has(id)) {
         const ref = messages.storedRouting(id);
-        publicRefs.set(id, !!ref && visibleTo(ref.visibility));
+        allowedRefs.set(id, !!ref && visibleInTurn(ref.visibility, memberId, scope, members.isExternal));
       }
-      return publicRefs.get(id)!;
+      return allowedRefs.get(id)!;
     };
-    const candidates = messages.after(topicId, start, memberId, cutoff).filter((m) => {
+    const candidates = messages.after(topicId, start, memberId, cutoff, { visibility: scope }).filter((m) => {
       if (m.to.includes(memberId) || isPureOutgoingReceipt(m)) return false;
-      if ((m.thread && !isPublic(m.thread)) || (m.replyTo && !isPublic(m.replyTo))) return false;
+      if ((m.thread && !refAllowed(m.thread)) || (m.replyTo && !refAllowed(m.replyTo))) return false;
       return !m.to.length || !isOperationalNotice(m) || (m.from.kind === 'member' && members.get(m.from.id)?.needsHandling);
     });
     return project(topicId, memberId, batch, candidates, start);
@@ -494,7 +495,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         return [...withExcerpts(input, input.content)].length + 2;
       }, (id) => {
         const m = reader.get(id);
-        if (!m || m.topicId !== topicId || m.seq === null || !visibleInTurn(m.visibility, memberId, scope)) return undefined;
+        if (!m || m.topicId !== topicId || m.seq === null || !visibleInTurn(m.visibility, memberId, scope, members.isExternal)) return undefined;
         if (m.seq > start) {
           // Never reclassify pending/directed work for this member or another recipient's operational notice as context.
           if (m.to.includes(memberId)) return undefined;
@@ -830,12 +831,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   /**
    * What a message starts as when nobody chose: as public as what it answers, unless the topic has external members,
-   * this one is among local members only (or fixed to nobody but the channel), and the topic keeps such talk local.
+   * this one is addressed exclusively to local members, and the topic keeps such talk local.
    */
   const startingVisibility = (topic: Topic, from: string, to: readonly string[], inherited: Message['visibility']): Message['visibility'] => {
     if (!visibleTo(inherited) || topic.visibility !== 'local') return inherited;
-    if (isExternalMember(from) || to.some(isExternalMember)) return inherited;
-    if (!to.length && topic.routing?.mode === 'fix' && topic.routing.target === TOPIC_TARGET) return inherited;
+    if (!to.length || members.isExternal(from) || to.some(members.isExternal)) return inherited;
     const here = admittedTo(topic);
     return members.list().some((member) => member.external && here(member.id)) ? 'local' : inherited;
   };
@@ -897,13 +897,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const citation: Part | undefined = quote && answered
       ? { type: 'reference', dir: 'in', address: address.message(topicId, answered.id), title: topic.title }
       : sameTopicSourceRef;
-    const audience = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
-    const replyScope = (source || plugin) && Array.isArray(boundary?.visibility) ? boundary.visibility : undefined;
-    const scoped = replyScope ? replyScope.filter((id) => visibleTo(audience, id)) : audience;
-    // A local floor stays local: nothing said on it may be public.
     const floorScope = floor ? messages.storedRouting(floor)?.visibility : undefined;
-    if ((floorScope === 'local' || answered?.visibility === 'local') && !quote && scoped !== 'local' && !Array.isArray(scoped)) {
+    const localFloor = !quote && (floorScope === 'local' || answered?.visibility === 'local');
+    const audience = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
+    if (localFloor && requested !== undefined && (visibleTo(requested) || (Array.isArray(requested) && requested.some(members.isExternal)))) {
       throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
+    }
+    const boundaryScope = (source || plugin) && !visibleTo(boundary?.visibility) ? boundary?.visibility : undefined;
+    let scoped = boundaryScope !== undefined ? narrowVisibility([boundaryScope, audience], members.isExternal) : audience;
+    // A local floor stays local: nothing said on it may be public or reach an external member.
+    if (localFloor) {
+      if (visibleTo(scoped)) throw new HttpError(409, '这一楼仅本机可见，不能在里面发公开消息。要对外说，请在主线另发。');
+      if (Array.isArray(scoped)) scoped = scoped.filter((id) => !members.isExternal(id));
     }
     const person = sender?.kind === 'person';
     // Replies from an IM carry a parsed list, even when it is empty. A plugin can acknowledge a
@@ -912,12 +917,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const targets = given ?? (explicitOnly && !findNext ? [] : undefined);
     const { to, note: routingNote, channel } = sendRecipients(topic, { ...input, targets }, scoped, !!source,
       findNext ? () => conversationTargets(topic, from, content, answered, quote !== undefined) : undefined,
-      source && answered?.from.kind === 'member' ? answered.from.id : undefined);
+      source && answered?.from.kind === 'member' ? answered.from.id : undefined, localFloor);
+    const explicitTo = [...to];
     if (agent && !source && !quote && given === undefined && !to.length && content.trim()
       && answersOwner(from.id, answered ? [answered.id] : [], floor, scoped, parts)) {
       to.push(OWNER_ID);
     }
-    const visibility = requested === undefined && !returning && from.kind === 'member' ? startingVisibility(topic, from.id, to, scoped) : scoped;
+    const visibility = requested === undefined && !returning && from.kind === 'member' ? startingVisibility(topic, from.id, explicitTo, scoped) : scoped;
     const note = routingNote ?? (person && !to.length && given?.length !== 0 && !channel ? '没有可投递的成员。请先添加成员，或从 @ 菜单选择成员。' : undefined);
     // An unquoted message counts from the turn running in the topic the agent says it in.
     const relayDepth = agent || returning ? handOver(live, to, replyTo) : undefined;
@@ -1007,7 +1013,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         if (relay.sourceFloor) {
           const head = messages.stored(relay.sourceFloor, { includeDeleted: true });
           const visibleOrigin = head && (visibleTo(head.visibility) || sameVisibility(head.visibility, visibility)
-            || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id))));
+            || (Array.isArray(visibility) && visibility.every((id) => visibleTo(head.visibility, id, members.isExternal))));
           const origin = visibleOrigin ? sourceFloorRef(relay.topic.id, relay.sourceFloor, receiptParts) : undefined;
           if (origin) receiptParts.push(origin);
         }
@@ -1071,15 +1077,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const canRelay = outcome === 'completed' && text && !fullyClaimed && !live.followUpOf;
       let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
         (id) => id !== live.memberId && usable(id) && here(id)) : [];
-      to = to.filter((id) => visibleTo(visibility, id));
-      if (canRelay && !to.length && answersOwner(live.memberId, live.read, live.thread, visibility, live.parts)) {
+      to = to.filter((id) => visibleTo(visibility, id, members.isExternal));
+      const topic = !previous && canRelay ? topics.get(live.topicId) : undefined;
+      const nextVisibility = topic ? startingVisibility(topic, live.memberId, to, visibility) : visibility;
+      if (canRelay && !to.length && answersOwner(live.memberId, live.read, live.thread, nextVisibility, live.parts)) {
         to = [OWNER_ID];
       }
       const handover = handOver(live, to, live.replyTo);
       const tooDeep = handover.tooDeep;
       const intended = to;
       if (tooDeep) to = to.filter(isPerson);
-      return { to, tooDeep, depth: handover.depth, authority: authorityFor(live, live.memberId), canRelay: !!canRelay, intended, previous, visibility };
+      return { to, tooDeep, depth: handover.depth, authority: authorityFor(live, live.memberId), canRelay: !!canRelay, intended, previous, visibility: nextVisibility };
     },
     onReplyClosed(live, message, relay) {
       setDepth(message.id, relay.depth);

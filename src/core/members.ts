@@ -13,7 +13,6 @@ import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
 import type { ApprovalInput, Member, Message, Sender } from './types.ts';
 import { newId, readJson, writeJson } from './util.ts';
-import { setExternalMembers } from './messages.ts';
 
 const { name, handle, avatarPath, color, enabled } = memberSchema.properties;
 const avatarPngInput = { type: ['string', 'null'], description: '方形 PNG 的 Base64，最长边 256 像素；null 清除，省略则保留' } as const;
@@ -177,6 +176,8 @@ export interface Members {
   acceptsDelivery(id: string): boolean;
   /** Whether this identity may receive a message now. */
   canReceive(id: string): boolean;
+  /** Whether this identity speaks for somebody outside this host (even while stopped). */
+  isExternal(id: string): boolean;
   receiver(id: string): PluginMemberRegistration['receive'];
   isRegisteredSender(sender: Sender): boolean;
   /** The plugin members registered now as the owner's own private chat (`ownerAlias`). */
@@ -436,6 +437,7 @@ export function membersPlugin(home: Home): Plugin {
       },
       acceptsDelivery: (id) => plugins.get(id)?.stored.receives ?? get(id) !== undefined,
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
+      isExternal: (id) => plugins.get(id)?.profile.member.external === true,
       receiver: (id) => registered.get(id)?.receive,
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
       ownerAliases: () => [...registered].filter(([, one]) => one.ownerAlias).map(([id]) => id),
@@ -560,8 +562,6 @@ export function membersPlugin(home: Home): Plugin {
     ctx.on('members.changed', () => pushed.sync());
     ctx.on('adapter.changed', () => pushed.sync());
     ctx.provide('members', service);
-    // Who `'local'` leaves out is decided here, from the identities as they are stored (stopped ones too).
-    ctx.effect(setExternalMembers((id) => plugins.get(id)?.profile.member.external === true));
 
     const entry = ctx.get('entry');
     ctx.effect(entry.group('members', '成员、适配器、宿主所属人的 @ 名、人设和共同规则'));

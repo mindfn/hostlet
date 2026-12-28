@@ -265,7 +265,7 @@ export default function cardsPlugin(home?: Home): Plugin {
     const isAgent = (id: string) => members.get(id)?.kind === 'agent';
     const renderCard = (card: Card, from: Sender, id?: string) => cardText(card, name, id, { from, isAgent });
     const targetDeliverable = (topicId: string, id: string, visibility?: Message['visibility']) => {
-      if (!visibleTo(visibility, id)) return false;
+      if (!visibleTo(visibility, id, members.isExternal)) return false;
       if (isPerson(id)) return true;
       return !!members.get(id)?.enabled && members.acceptsDelivery(id) && a2a.worksIn(topicId, id);
     };
@@ -618,7 +618,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         const targets = card.to!;
         const isTarget = targets.includes(by);
         const signer = !isTarget && !isPerson(by) && card.quorum?.openedAt !== undefined && card.quorum.who.includes(by);
-        if ((!isTarget && !signer) || !visibleTo(message.visibility, by)) throw new HttpError(403, '这张卡问的不是你');
+        if ((!isTarget && !signer) || !visibleTo(message.visibility, by, members.isExternal)) throw new HttpError(403, '这张卡问的不是你');
         if (card.state !== 'pending') throw new HttpError(409, card.state === 'answered' ? '这张卡已经答过了' : '这张卡已经关了');
         if (card.expiresAt !== undefined && card.expiresAt <= Date.now()) {
           cards.close(id, card.quorum ? '会签卡已过期' : '这张卡已过期', { reason: 'expired' });
@@ -723,7 +723,7 @@ export default function cardsPlugin(home?: Home): Plugin {
         if (!opening || !member) return;
         const lines = cards.pending({ topicId }).flatMap((message) => {
           const card = cardOf(message);
-          if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility)) return [];
+          if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility, members.isExternal)) return [];
           const at = `#${address.message(topicId, message.id)}`;
           const targets = card.to ?? [];
           if (targets.includes(member.id)) return [`- 待我处理的「${card.title}」：${at}`];
@@ -746,14 +746,14 @@ export default function cardsPlugin(home?: Home): Plugin {
     const pendingFor = (actorId: string, topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => {
         const part = m.parts[0];
-        return part?.type === 'card' && (part.to ?? []).includes(actorId) && m.to.includes(actorId) && visibleTo(m.visibility, actorId);
+        return part?.type === 'card' && (part.to ?? []).includes(actorId) && m.to.includes(actorId) && visibleTo(m.visibility, actorId, members.isExternal);
       });
     const runningFor = (actorId: string, topicId?: string) => [...running].flatMap(([id, at]) => {
       if (topicId && at !== topicId) return [];
       const message = messages.get(id);
       const card = cardOf(message);
       if (!message || message.deletedAt !== undefined || !card?.live || card.outcome || topics.get(at)?.deletedAt) return [];
-      return (card.to ?? []).includes(actorId) && message.to.includes(actorId) && visibleTo(message.visibility, actorId) ? [message] : [];
+      return (card.to ?? []).includes(actorId) && message.to.includes(actorId) && visibleTo(message.visibility, actorId, members.isExternal) ? [message] : [];
     });
     /** What waits for the owner: cards to answer, and approved ones with a step still running for them to open. */
     const pendingForOwner = (topicId?: string) => [...pendingFor(OWNER_ID, topicId), ...runningFor(OWNER_ID, topicId)]
@@ -883,8 +883,8 @@ export default function cardsPlugin(home?: Home): Plugin {
           // that recipient may answer it, is the answer's own check.
           const words = messages.get(on);
           const asked = cards.get(id);
-          if (!words || words.deletedAt || !visibleTo(words.visibility, member.id)) throw new HttpError(404, '没有这条消息');
-          if (!asked || !visibleTo(asked.visibility, member.id)) throw new HttpError(404, '没有这张卡');
+          if (!words || words.deletedAt || !visibleTo(words.visibility, member.id, members.isExternal)) throw new HttpError(404, '没有这条消息');
+          if (!asked || !visibleTo(asked.visibility, member.id, members.isExternal)) throw new HttpError(404, '没有这张卡');
           if (words.replyTo !== id) throw new HttpError(409, '这条消息不是直接回复这张卡的');
           const speaker = words.from.kind === 'member' && members.ownerAliases().includes(words.from.id) && members.get(words.from.id)?.enabled ? OWNER_ID : words.from.id;
           if (!(cardOf(asked)?.to ?? []).includes(speaker)) throw new HttpError(403, '这条消息不是这张卡的收件人说的');

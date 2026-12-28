@@ -4,7 +4,7 @@ import type { TurnKernel } from './a2a-kernel.ts';
 import type { RunningTurn } from './a2a-types.ts';
 import type { Message } from './types.ts';
 import { HttpError } from './entry.ts';
-import { visibleInTurn, visibleTo } from './messages.ts';
+import { narrowVisibility, visibleInTurn, visibleTo } from './messages.ts';
 
 const labels = { replied: '已回复', silent: '静默', aborted: '异常中止', unavailable: '不可用' };
 type Outcome = keyof typeof labels;
@@ -49,7 +49,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (source.to.includes(author)) throw new HttpError(400, '汇聚收件人不能包含发起人自己');
     const clients = source.to.filter((member) => ops.available(source.topicId, member));
     if (!clients.length) throw new HttpError(400, '汇聚至少需要一位可接话的客户端成员');
-    if (!visibleTo(source.visibility, author) || !floor(source, author)) throw new HttpError(400, '汇聚发起人须能查看交单及所在楼');
+    if (!visibleTo(source.visibility, author, members.isExternal) || !floor(source, author)) throw new HttpError(400, '汇聚发起人须能查看交单及所在楼');
     for (const member of clients) add.run(source.id, source.topicId, author, member);
   }
 
@@ -131,8 +131,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       else finish.run(answer.state, answer.result, source, t.member);
     }
     if (pending) return;
-    const visibility = Array.isArray(head.visibility) ? head.visibility.filter((id) => visibleTo(original.visibility, id))
-      : head.visibility === 'local' && visibleTo(original.visibility) ? 'local' : original.visibility;
+    const visibility = narrowVisibility([head.visibility, original.visibility], members.isExternal);
     messages.publish({
       topicId: topic, from: { kind: 'system', id: 'a2a' }, replyTo: source,
       content: '本次交单的收件人均已处理完。', to: [author], visibility,
@@ -179,7 +178,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (!rows.length) return message;
     const lines = rows.map((t) => {
       const m = t.result && messages.forMember(member).get(t.result);
-      const id = m && visibleInTurn(m.visibility, member, message.visibility) ? ' · ' + m.id : '';
+      const id = m && visibleInTurn(m.visibility, member, message.visibility, members.isExternal) ? ' · ' + m.id : '';
       return '- ' + (members.get(t.member)?.name ?? t.member) + '：' + labels[t.state as Outcome] + id;
     });
     return { ...message, content: [message.content, ...lines].join('\n') };

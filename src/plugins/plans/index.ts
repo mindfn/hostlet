@@ -945,7 +945,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const topicId = chat!.slice(5);
       if (!id || !readableTopic(topicId, viewer)) return false;
       const meta = messageMeta(id);
-      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null);
+      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null, members.isExternal);
     };
     const hasPendingWaitCard = (plan: Plan, viewer = OWNER_ID): boolean => {
       if (!isMemberWaiting(plan.waiting) || !plan.waiting.where) return false;
@@ -1085,7 +1085,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             if (!scopes.has(where)) {
               const [chat, id] = where.split('/');
               const routing = id ? storedVisibility(id) : null;
-              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
+              scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer, members.isExternal));
             }
             return scopes.get(where)!;
           };
@@ -1138,7 +1138,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const place = plan.at ? topics.get(plan.at) : undefined;
           const source = sourceId(plan.from);
           const rawMeta = source ? messageMeta(source) : null;
-          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null) ? rawMeta : undefined;
+          const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null, members.isExternal) ? rawMeta : undefined;
           const shownSource = plan.from.message && visibleSource && !visibleSource.deleted ? visibleSource : undefined;
           const url = shownSource && topics.get(shownSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
           const doc = plan.from.doc && documentSource(plan.from.doc);
@@ -1528,7 +1528,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const floor = source?.thread ? history.get(source.thread) : source;
       if (source && !floor) return;
       const visibility = sharedVisibility([source?.visibility, floor?.visibility,
-        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined]);
+        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined], members.isExternal);
       quietly(() => messages.publish({ topicId: home.id, from: sender, content: text, threadable: false, visibility }));
     };
     // A message that names a plan (its id) is part of what happened to it, unless the trail points at that message already.
@@ -1709,10 +1709,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (existing) {
         const target = need(existing);
         checkAssignee(memberId, target);
+        const self = !!caller.member && target.id === caller.topicId && !memberId;
         const resolved = memberId ?? (!caller.member ? a2a.handoffRecipient(target.id, { kind: 'agent' }) : undefined);
-        if (!memberId && !caller.member && !resolved && target.routing?.mode === 'fix') {
-          dropReceipt(plan.id);
-          throw new Error(fixedElsewhere(target));
+        if (!memberId && !self) {
+          if (target.routing?.mode === 'fix' && !a2a.handoffRecipient(target.id, { kind: 'agent' })) {
+            dropReceipt(plan.id);
+            throw new Error(fixedElsewhere(target));
+          }
+          if (caller.member && !a2a.handoffRecipient(target.id, { kind: 'agent', fallback: caller.member.id })) {
+            dropReceipt(plan.id);
+            throw new HttpError(400, '进入进行中需要明确负责成员（请指定承接成员或由承接成员本人接手）');
+          }
         }
         return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, resolved, from, memberId, note), stamp) };
       }

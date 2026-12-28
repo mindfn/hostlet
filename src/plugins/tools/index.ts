@@ -538,7 +538,9 @@ export function toolsPlugin(home: Home): Plugin {
           let targets = named?.map((ref) => members.requireId(ref.replace(/^@/, '')));
           if (targets) a2a.checkTargets(topicId, targets);
           // A member opening a new floor elsewhere says who takes it: nothing there falls to a default any more.
-          else if (caller.member && replyTo === undefined && !findMentions(content, handles).length) throw new ArgsError(relayTargetsHint(topicId));
+          if (caller.member && replyTo === undefined && (targets ? !targets.length : !findMentions(content, handles).length)) {
+            throw new ArgsError(relayTargetsHint(topicId));
+          }
           if (messageIds) {
             if (!messageIds.length) throw new ArgsError('至少选择一条消息');
             const history = messages.forMember(memberId);

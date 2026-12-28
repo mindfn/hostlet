@@ -301,7 +301,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const reader = history.forMember(member.id);
         const referenceMessage = (id: string) => {
           const m = reader.get(id, { includeDeleted: true });
-          return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility) ? m : undefined;
+          return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility, members.isExternal) ? m : undefined;
         };
         const preview = (m: Message) => {
           const type = m.parts.find((p) => p.type !== 'text')?.type;
