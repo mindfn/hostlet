@@ -24243,14 +24243,165 @@ test('user scroll, touch, pointerdown, or scroll keys inside the stream immediat
   assert.equal(run('locateSignal'), null);
 });
 
-test('rotating notice CSS makes only the active item interactive while preserving hover pause and fade transition', () => {
+test('rotating notice CSS and RUN_TICK driver keep only the active item interactive without per-frame @property layout churn', () => {
   const streamCss = read('pdl/library/css/stream.css');
-  assert.match(streamCss, /@property --rot-d \{ syntax: '<integer>'; inherits: true; initial-value: 0; \}/);
+  const rowsCss = read('pdl/library/css/rows.css');
+  const motionJs = read('pdl/library/motion.js');
+  // No animated @property or style() container query that forces 60-120Hz idle recalc/layout in Chromium.
+  assert.doesNotMatch(streamCss, /@property --rot-[td]/);
+  assert.doesNotMatch(streamCss, /@keyframes rot\b/);
+  assert.doesNotMatch(streamCss, /@container style\(--rot-d/);
   assert.match(streamCss, /\[data-rot\] \{[^}]*pointer-events: none;/);
-  assert.match(streamCss, /\[data-rot\]:hover \{ animation-play-state: paused; \}/);
-  assert.match(streamCss, /\[data-rot\] > \* \{[^}]*pointer-events: none;/);
-  assert.match(streamCss, /\[data-rot\] > \* > \* \{ pointer-events: auto; \}/);
-  assert.match(streamCss, /@container style\(--rot-d: 1\) \{\s*\[data-rot\] > \* > \* \{ pointer-events: none; visibility: hidden;/);
+  assert.doesNotMatch(streamCss, /\[data-rot\] \{[^}]*animation:/);
+  assert.match(streamCss, /\[data-rot\] > \* \{[^}]*opacity: 0;[^}]*visibility: hidden;[^}]*pointer-events: none;[^}]*transition: opacity var\(--dur-med\)/);
+  assert.match(streamCss, /\[data-rot\] > \[data-rot-on\] \{[^}]*opacity: 1;[^}]*visibility: visible;[^}]*pointer-events: auto;/);
+  assert.match(streamCss, /\[data-rot\] > :not\(\[data-rot-on\]\) \{[^}]*backdrop-filter: none;/);
+  assert.match(streamCss, /:root\[data-motion="reduce"\] \[data-rot\] > \* \{ transition: none; \}/);
+  assert.doesNotMatch(motionJs, /\|(\^)?rot\$/);
+  // doubleRight arrow animation uses opacity only (no SVG path transform/transform-box layout churn).
+  assert.doesNotMatch(rowsCss, /\.tw > \[data-i="doubleRight"\] > path \{[^}]*transform-box:/);
+  assert.doesNotMatch(rowsCss, /@keyframes mo-tw-[12] \{[^}]*translateX/);
+
+  const { run, load } = consoleNav();
+  load('pdl/library/feedback.js');
+  const report = JSON.parse(run(`(() => {
+    const single = rotHtml('div', 'cnotes', ['<div class="cnote">only</div>']);
+    const multi = rotHtml('div', 'cnotes', ['<div class="cnote">A</div>', '<div class="cnote">B</div>', '<div class="cnote">C</div>'], ' data-island="cnotes"');
+
+    function makeChild(text, on) {
+      const attrs = new Map(on ? [['data-rot-on', '']] : []);
+      return {
+        textContent: text,
+        hasAttribute(k) { return attrs.has(k); },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        removeAttribute(k) { attrs.delete(k); },
+      };
+    }
+    function makeRot(texts, opts = {}) {
+      const kids = texts.map((t, i) => makeChild(t, i === 0));
+      return {
+        className: 'cnotes',
+        dataset: { island: opts.island || 'cnotes' },
+        children: kids,
+        paused: !!opts.paused,
+        covered: !!opts.covered,
+        matches(sel) {
+          if (sel === '[data-rot]') return true;
+          if (sel.includes(':hover')) return this.paused;
+          return false;
+        },
+        closest(sel) { return sel === '.layer-covered' && this.covered ? {} : null; },
+        querySelectorAll() { return []; },
+      };
+    }
+
+    let liveRots = [];
+    document.querySelectorAll = (sel) => sel === '[data-rot]' ? liveRots : [];
+    const activeOf = (el) => el.children.map((c) => c.hasAttribute('data-rot-on') ? 1 : 0);
+
+    // 1. Mount 3 items -> ticks 1..7 keep index 0; tick 8 advances to index 1.
+    const r1 = makeRot(['A', 'B', 'C']);
+    liveRots = [r1];
+    rotSync();
+    for (let i = 0; i < 7; i++) rotTick();
+    const after7 = activeOf(r1);
+    rotTick();
+    const after8 = activeOf(r1);
+
+    // 2. Hover / focus pause freezes progression without losing progress; unpausing completes remaining beats.
+    for (let i = 0; i < 3; i++) rotTick();
+    r1.paused = true;
+    for (let i = 0; i < 12; i++) rotTick();
+    const duringPause = activeOf(r1);
+    r1.paused = false;
+    for (let i = 0; i < 4; i++) rotTick();
+    const pauseResumeBefore = activeOf(r1);
+    rotTick();
+    const afterResume = activeOf(r1);
+
+    // 3. Hidden tab and .layer-covered pause progression.
+    document.visibilityState = 'hidden';
+    for (let i = 0; i < 10; i++) rotTick();
+    const whileHidden = activeOf(r1);
+    document.visibilityState = 'visible';
+    r1.covered = true;
+    for (let i = 0; i < 10; i++) rotTick();
+    const whileCovered = activeOf(r1);
+    r1.covered = false;
+
+    // 4. Wrap around from last item back to index 0.
+    for (let i = 0; i < 8; i++) rotTick();
+    const wrapped = activeOf(r1);
+
+    // 5. LOCAL_NORM resets runtime active cursor back to item 0 so island reuse never breaks.
+    for (let i = 0; i < 8; i++) rotTick(); // now at index 1 ('B')
+    const beforeNorm = activeOf(r1);
+    const clone = makeRot(['A', 'B', 'C']);
+    clone.children[0].removeAttribute('data-rot-on');
+    clone.children[1].setAttribute('data-rot-on', '');
+    LOCAL_NORM.forEach((fn) => fn(clone));
+    const afterNorm = activeOf(clone);
+
+    // 6. Updating another item's text while keeping active item 'B' preserves tick progress (no starvation).
+    for (let i = 0; i < 6; i++) rotTick(); // at index 1, ticks = 6
+    const r1UpdatedOther = makeRot(['A updated', 'B', 'C']);
+    liveRots = [r1UpdatedOther];
+    rotSync();
+    const keptAfterOtherUpdate = activeOf(r1UpdatedOther);
+    rotTick(); // ticks = 7
+    const beforeStarveCheck = activeOf(r1UpdatedOther);
+    rotTick(); // ticks = 8 -> advances to index 2 ('C')
+    const advancedAfterOtherUpdate = activeOf(r1UpdatedOther);
+
+    // 7. Dismissing active item 'C' (last item, index 2) wraps cleanly to index 0; dismissing middle item advances to successor.
+    const r2 = makeRot(['A updated', 'B']);
+    liveRots = [r2];
+    rotSync();
+    const afterDismissLast = activeOf(r2);
+
+    for (let i = 0; i < 8; i++) rotTick(); // now at index 1 ('B') in ['A', 'B', 'C'] scenario
+    const r3 = makeRot(['A', 'B', 'C']);
+    liveRots = [r3];
+    rotSync(); // keeps index 1 ('B')
+    const r3AfterDismissMid = makeRot(['A', 'C']);
+    liveRots = [r3AfterDismissMid];
+    rotSync(); // index 1 is now 'C' (the successor)
+    const afterDismissMid = activeOf(r3AfterDismissMid);
+
+    // 8. Dropping to <=1 item clears state; returning to >1 starts cleanly at index 0.
+    liveRots = [];
+    rotSync();
+    const rFresh = makeRot(['X', 'Y']);
+    liveRots = [rFresh];
+    rotSync();
+    const freshAfterEmpty = activeOf(rFresh);
+
+    return JSON.stringify({
+      single, multi, after7, after8, duringPause, pauseResumeBefore, afterResume,
+      whileHidden, whileCovered, wrapped, beforeNorm, afterNorm,
+      keptAfterOtherUpdate, beforeStarveCheck, advancedAfterOtherUpdate,
+      afterDismissLast, afterDismissMid, freshAfterEmpty,
+    });
+  })()`) as string);
+
+  assert.doesNotMatch(report.single, /data-rot/);
+  assert.match(report.multi, /^<div class="cnotes" data-rot data-island="cnotes"><div data-rot-on class="cnote">A<\/div><div class="cnote">B<\/div><div class="cnote">C<\/div><\/div>$/);
+  assert.deepEqual(report.after7, [1, 0, 0]);
+  assert.deepEqual(report.after8, [0, 1, 0]);
+  assert.deepEqual(report.duringPause, [0, 1, 0]);
+  assert.deepEqual(report.pauseResumeBefore, [0, 1, 0]);
+  assert.deepEqual(report.afterResume, [0, 0, 1]);
+  assert.deepEqual(report.whileHidden, [0, 0, 1]);
+  assert.deepEqual(report.whileCovered, [0, 0, 1]);
+  assert.deepEqual(report.wrapped, [1, 0, 0]);
+  assert.deepEqual(report.beforeNorm, [0, 1, 0]);
+  assert.deepEqual(report.afterNorm, [1, 0, 0]);
+  assert.deepEqual(report.keptAfterOtherUpdate, [0, 1, 0]);
+  assert.deepEqual(report.beforeStarveCheck, [0, 1, 0]);
+  assert.deepEqual(report.advancedAfterOtherUpdate, [0, 0, 1]);
+  assert.deepEqual(report.afterDismissLast, [1, 0]);
+  assert.deepEqual(report.afterDismissMid, [0, 1]);
+  assert.deepEqual(report.freshAfterEmpty, [1, 0]);
 });
 
 test('viewport auto-read batches visible ordinary messages, skips pending cards, respects focus/wheel, and keeps read floor replies unfolded during this visit', async () => {

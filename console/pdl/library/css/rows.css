@@ -187,21 +187,19 @@ button.tw:is(:hover, :focus-visible) { color: var(--accent-fg); }   /* 行本身
 [aria-expanded="true"] > .tw, .lr-node[data-open="true"] > .lr > .lr-head > .tw { transform: rotate(90deg); }
 .tw:has(> [data-i="doubleRight"]):not(:hover, :focus-visible) { color: color-mix(in oklab, var(--accent-fg) 45%, var(--fg-strong)); }
 .tw > [data-i="doubleRight"] > path {
-  transform-box: fill-box;
-  transform-origin: center;
   opacity: .3;
   animation: mo-tw-1 var(--loop) linear infinite;
 }
 .tw > [data-i="doubleRight"] > path + path { animation-name: mo-tw-2; }
 @keyframes mo-tw-1 {
-  0%, 100% { opacity: 1; transform: translateX(1px); }
-  33.33% { opacity: .7; transform: translateX(.4px); }
-  66.67% { opacity: .3; transform: translateX(0); }
+  0%, 100% { opacity: 1; }
+  33.33% { opacity: .7; }
+  66.67% { opacity: .3; }
 }
 @keyframes mo-tw-2 {
-  0%, 100% { opacity: .3; transform: translateX(0); }
-  33.33% { opacity: 1; transform: translateX(1px); }
-  66.67% { opacity: .7; transform: translateX(.4px); }
+  0%, 100% { opacity: .3; }
+  33.33% { opacity: 1; }
+  66.67% { opacity: .7; }
 }
 :root[data-motion="reduce"] .tw > [data-i="doubleRight"] > path { animation: none; opacity: .85; }
 @media (prefers-reduced-motion: reduce) {

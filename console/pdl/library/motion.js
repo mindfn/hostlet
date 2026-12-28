@@ -25,7 +25,7 @@ function beatAnims(e) { return e.target.getAnimations().concat(e.pseudoElement ?
 document.addEventListener('animationstart', function (e) {
   if (!e.target.getAnimations) return;
   const roll = /^roll-/.test(e.animationName);   /* 轮换的滚动和它收宽的那一行：同一个时间原点 */
-  if (!/^mo-|^rot$/.test(e.animationName) && !roll) return;
+  if (!/^mo-/.test(e.animationName) && !roll) return;
   beatAnims(e).forEach(function (a) {
     if (a.__beat) return;
     a.__beat = 1;

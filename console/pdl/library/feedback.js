@@ -50,12 +50,106 @@ function emptyState(e) {
   return '<div class="empty' + (e.icon ? ' lead' : '') + '">' + (e.icon ? icon(e.icon, 28) : '') + '<span>' + (e.html != null ? e.html : h(e.text || '')) + (e.help || '') + '</span>' + (e.sub ? '<span class="faint">' + h(e.sub) + '</span>' : '') + (acts ? '<span class="ws-inline">' + acts + '</span>' : '') + '</div>';
 }
 
-/* 轮换（组件库的通用行为）：data-rot 的元素同一时刻只露一个子项，多于一个时按节拍轮换（每项 8 拍），悬停暂停。
-   纯 CSS：显示哪一项是时间的函数（--rot-t 按 steps(n) 随动画走，子项在 --rot-t 等于自己的 --i 时露出），不存游标、不用计时器；
-   诞生时和其它循环一样对齐到大拍（motion.js 的 animationstart）。rotHtml 给出容器和每项的序号 */
+/* 轮换（组件库的通用行为）：data-rot 的元素同一时刻只露带 data-rot-on 的子项，多于一个时由引擎节拍钟 RUN_TICK 按每项 8 拍推进；
+   悬停、聚焦、被切走（.layer-covered）或页面不可见时暂停，平时静止零样式重算与重排。
+   运行期游标不进节点内容版本（LOCAL_NORM 还原为第 0 项），列表未变时原样复用 DOM；删掉当前项后按树键顺接下一项。 */
+const ROT_HOLD = 8;
+const ROT_STATE = new Map();
+const ROT_NODES = new WeakMap();
 function rotHtml(tag, cls, items, attrs) {
   const n = items.length;
-  return '<' + tag + ' class="' + cls + '"' + (n > 1 ? ' data-rot style="--n:' + n + '"' : '') + (attrs || '') + '>' + items.map(function (x, i) { return x.replace(/^<(\w+)/, '<$1 style="--i:' + i + '"'); }).join('') + '</' + tag + '>';
+  const body = n > 1 ? items.map(function (x, i) { return i === 0 ? x.replace(/^<(\w+)/, '<$1 data-rot-on') : x; }).join('') : items.join('');
+  return '<' + tag + ' class="' + cls + '"' + (n > 1 ? ' data-rot' : '') + (attrs || '') + '>' + body + '</' + tag + '>';
+}
+function rotApply(el, idx) {
+  const kids = el.children;
+  const n = kids ? kids.length : 0;
+  if (n <= 1) return 0;
+  const next = ((idx % n) + n) % n;
+  for (let i = 0; i < n; i++) {
+    const want = i === next;
+    if (want !== kids[i].hasAttribute('data-rot-on')) {
+      if (want) kids[i].setAttribute('data-rot-on', '');
+      else kids[i].removeAttribute('data-rot-on');
+    }
+  }
+  return next;
+}
+function rotActiveIndex(el) {
+  const kids = el.children || [];
+  for (let i = 0; i < kids.length; i++) if (kids[i].hasAttribute('data-rot-on')) return i;
+  return 0;
+}
+function rotPaused(el) {
+  try { return !!(el.matches && el.matches(':hover, :focus-within')); } catch (_) { return false; }
+}
+function rotKey(el) {
+  return (typeof treeKey === 'function' && treeKey(el)) || el.className || 'rot';
+}
+function rotSync() {
+  if (typeof document === 'undefined' || !document.querySelectorAll) return;
+  const live = new Set();
+  const seen = Object.create(null);
+  document.querySelectorAll('[data-rot]').forEach(function (el) {
+    const n = el.children ? el.children.length : 0;
+    if (n <= 1) return;
+    const base = rotKey(el);
+    const seq = (seen[base] = (seen[base] || 0) + 1);
+    const k = seq > 1 ? base + '#' + seq : base;
+    live.add(k);
+    const prev = ROT_NODES.get(el);
+    if (prev && prev.key === k) {
+      prev.idx = rotApply(el, prev.idx);
+      ROT_STATE.set(k, prev);
+      return;
+    }
+    const saved = ROT_STATE.get(k);
+    const idx = saved ? (saved.idx >= n ? 0 : saved.idx) : rotActiveIndex(el);
+    const active = rotApply(el, idx);
+    const text = (el.children[active] && el.children[active].textContent) || '';
+    const ticks = saved && saved.idx === active && saved.text === text ? saved.ticks : 0;
+    const st = { key: k, idx: active, ticks: ticks, text: text };
+    ROT_NODES.set(el, st);
+    ROT_STATE.set(k, st);
+  });
+  ROT_STATE.forEach(function (_, k) { if (!live.has(k)) ROT_STATE.delete(k); });
+}
+function rotTick() {
+  if (typeof document === 'undefined' || document.visibilityState === 'hidden' || !document.querySelectorAll) return;
+  document.querySelectorAll('[data-rot]').forEach(function (el) {
+    const n = el.children ? el.children.length : 0;
+    if (n <= 1) return;
+    if (el.closest && el.closest('.layer-covered')) return;
+    if (rotPaused(el)) return;
+    let st = ROT_NODES.get(el);
+    if (!st) {
+      const active = rotActiveIndex(el);
+      st = { key: rotKey(el), idx: active, ticks: 0, text: (el.children[active] && el.children[active].textContent) || '' };
+      ROT_NODES.set(el, st);
+    }
+    st.ticks++;
+    if (st.ticks < ROT_HOLD) return;
+    st.ticks = 0;
+    st.idx = rotApply(el, st.idx + 1);
+    st.text = (el.children[st.idx] && el.children[st.idx].textContent) || '';
+    if (ROT_STATE.has(st.key)) ROT_STATE.set(st.key, st);
+  });
+}
+if (typeof RUN_TICK !== 'undefined') RUN_TICK.push(rotTick);
+if (typeof onRender === 'function') onRender(rotSync);
+if (typeof LOCAL_NORM !== 'undefined') {
+  LOCAL_NORM.push(function (root) {
+    const norm = function (el) {
+      const kids = el.children;
+      if (!kids || kids.length <= 1) return;
+      for (let i = 0; i < kids.length; i++) {
+        if (i === 0) kids[i].setAttribute('data-rot-on', '');
+        else kids[i].removeAttribute('data-rot-on');
+      }
+    };
+    if (root.matches && root.matches('[data-rot]')) norm(root);
+    if (root.querySelectorAll) root.querySelectorAll('[data-rot]').forEach(norm);
+  });
 }
 /* 展开区里的小标题和一行说明，也只有一种写法 */
 /* 加载中：骨架行（列表、弹窗里的列表都用它） */
